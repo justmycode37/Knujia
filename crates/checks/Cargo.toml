@@ -1,0 +1,19 @@
+[package]
+name = "knujia-checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+knujia-core.workspace = true
+knujia-folder.workspace = true
+libc.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

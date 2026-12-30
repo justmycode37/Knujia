@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+knujia-core = { path = "crates/core" }
+knujia-code = { path = "crates/code" }
+knujia-hub = { path = "crates/hub" }
+knujia-checks = { path = "crates/checks" }
+knujia-client = { path = "crates/client" }
+knujia-folder = { path = "crates/folder" }
+knujia-git = { path = "crates/git" }
+knujia-site = { path = "crates/site" }
+
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+getrandom = "0.4"
+libc = "0.2"
+parking_lot = "0.13"
+rayon = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros"] }
+unicode-normalization = "0.1"
+zstd = "0.14"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# Tests need quick builds. The dependencies are built once, so they can be fast.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,145 @@
+//! What travels between an agent's directory and the hub.
+//!
+//! A message is a JSON head and, behind it, the contents of files: the length of the head in four
+//! bytes, the head, then all contents back to back. A message without files may be plain JSON.
+
+use crate::ids::WorkspaceId;
+use crate::objects::{Edits, FileRef};
+use crate::{Error, Hash, Result, err, fail};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+pub type Blobs = HashMap<Hash, Arc<[u8]>>;
+
+/// A call. The state of the agent's directory rides along, so most commands need one round trip.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Request {
+    /// What the agent asked for: the command's fields.
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desk: Option<Desk>,
+}
+
+/// What an agent's directory holds: a snapshot, and edits on top of it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Desk {
+    /// The work the directory was last used for.
+    pub workspace: Option<WorkspaceId>,
+    pub tree: Hash,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edits: Edits,
+    /// What the agent has read since the last request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<Read>,
+}
+
+/// A part of a file that an agent has in its head now. The hub remembers it, and tells the agent
+/// when it is no longer true.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Read {
+    pub path: String,
+    /// The file as it was when it was read.
+    pub hash: Hash,
+    /// The first and last line, or `None` for all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Response {
+    /// What the agent gets to read.
+    pub reply: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desk: Option<Move>,
+}
+
+/// What the directory should hold now. The hub has all edits that were sent, so they count as
+/// part of what is already there.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Move {
+    pub workspace: Option<WorkspaceId>,
+    pub tree: Hash,
+    /// Every path that differs from the directory as it was sent, or `None` if it should go.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, Option<FileRef>>,
+}
+
+pub fn pack(head: &impl Serialize, blobs: &[(Hash, Arc<[u8]>)]) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Head<'a, T> {
+        #[serde(flatten)]
+        head: &'a T,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        blobs: Vec<(Hash, usize)>,
+    }
+    let json = serde_json::to_vec(&Head { head, blobs: blobs.iter().map(|(hash, data)| (*hash, data.len())).collect() })?;
+    if blobs.is_empty() {
+        return Ok(json);
+    }
+    let mut out = Vec::with_capacity(4 + json.len() + blobs.iter().map(|(_, data)| data.len()).sum::<usize>());
+    out.extend_from_slice(&u32::try_from(json.len())?.to_be_bytes());
+    out.extend_from_slice(&json);
+    blobs.iter().for_each(|(_, data)| out.extend_from_slice(data));
+    Ok(out)
+}
+
+/// Reads a message. Every content is checked against its hash.
+pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
+    let broken = || err!("bad_input", "The message arrived damaged.");
+    let bad = |error: serde_json::Error| -> Error { err!("bad_input", "The input is not valid: {error}.") };
+    if message.is_empty() {
+        return Ok((serde_json::from_str("{}").map_err(bad)?, Blobs::new()));
+    }
+    if message[0] == b'{' {
+        return Ok((serde_json::from_slice(message).map_err(bad)?, Blobs::new()));
+    }
+    let (length, rest) = message.split_first_chunk::<4>().ok_or_else(broken)?;
+    let (json, mut rest) = rest.split_at_checked(u32::from_be_bytes(*length) as usize).ok_or_else(broken)?;
+    let mut head: Value = serde_json::from_slice(json).map_err(bad)?;
+    let list = head.as_object_mut().and_then(|map| map.remove("blobs")).unwrap_or_default();
+    let mut blobs = Blobs::new();
+    for (hash, size) in serde_json::from_value::<Vec<(Hash, usize)>>(list).map_err(bad)? {
+        let (data, after) = rest.split_at_checked(size).ok_or_else(broken)?;
+        if Hash::of(data) != hash {
+            fail!("damaged", "A file arrived damaged.");
+        }
+        blobs.insert(hash, data.into());
+        rest = after;
+    }
+    Ok((serde_json::from_value(head).map_err(bad)?, blobs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::Kind;
+    use serde_json::json;
+
+    #[test]
+    fn messages_carry_files() {
+        let data: Arc<[u8]> = b"hello\0world".as_slice().into();
+        let hash = Hash::of(&data);
+        let edits = [("a".to_string(), Some(FileRef { kind: Kind::File, hash })), ("b".to_string(), None)].into();
+        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }] }) };
+        let mut packed = pack(&sent, &[(hash, data.clone())]).unwrap();
+        let (got, blobs) = unpack::<Request>(&packed).unwrap();
+        assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(&sent).unwrap());
+        assert_eq!(blobs[&hash], data);
+        *packed.last_mut().unwrap() ^= 1;
+        assert!(unpack::<Request>(&packed).unwrap_err().is("damaged"));
+        assert!(unpack::<Request>(&packed[..packed.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn plain_json_is_a_message_too() {
+        let (got, _) = unpack::<Request>(br#"{"args":{"a":1}}"#).unwrap();
+        assert_eq!(got.args, json!({ "a": 1 }));
+        assert!(unpack::<Request>(b"").unwrap().0.desk.is_none());
+        assert!(unpack::<Request>(b"{nope").unwrap_err().is("bad_input"));
+        assert!(unpack::<Request>(&[0, 0, 1]).is_err());
+    }
+}
