@@ -10,7 +10,7 @@ import { isApproved, reviewersFor, viewReview, waitingForReview } from './review
 import { tell, type Ctx } from './talk.ts';
 import { addTasks, unmetNeeds, viewTask } from './tasks.ts';
 import { id, num, some, trim } from './util.ts';
-import { claimFor, ownWorkspace, requireSettled, store, sync, viewConflicts, workspaceFiles } from './work.ts';
+import { allConflicts, claimFor, ownWorkspace, requireSettled, store, sync, viewConflicts, workspaceFiles } from './work.ts';
 
 const isOpen = (s: SubmissionRow) => ['queued', 'checking', 'awaiting_review'].includes(s.state);
 
@@ -319,8 +319,8 @@ export class Landing {
     const w = repo.workspace(s.workspace);
     if (w.state !== 'active') return false;
     const later = w.tree !== s.tree ? mergeTrees(repo.objects, s.tree, w.tree, m.tree, mergeOptions(repo, w)) : undefined;
-    const conflicts = later?.conflicts.map((c) => ({ path: c.path, type: c.type, marked: !!c.regions, hash: repo.objects.file(later.tree, c.path)?.hash ?? '' })) ?? [];
-    store(repo, { ...w, base_change: change.id, base_tree: m.tree, tree: later?.tree ?? m.tree, conflicts: JSON.stringify(conflicts) }, `landed ${id('C', change.id)}`);
+    const conflicts = later ? allConflicts(repo, w, later) : '[]';
+    store(repo, { ...w, base_change: change.id, base_tree: m.tree, tree: later?.tree ?? m.tree, conflicts }, `landed ${id('C', change.id)}`);
     const left = !!later && later.tree !== m.tree;
     if (s.closes && !left) repo.db.run(`UPDATE workspaces SET state = 'landed' WHERE id = ?`, w.id);
     return left;

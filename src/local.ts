@@ -183,9 +183,9 @@ async function bringInstalled(from: string, to: string) {
   const find = (dir: string, depth: number): string[] => readdirSync(join(from, dir), { withFileTypes: true }).flatMap((e) => {
     if (!e.isDirectory() || e.name.startsWith('.')) return [];
     const path = dir ? join(dir, e.name) : e.name;
-    return e.name === 'node_modules' ? [path] : depth ? find(path, depth - 1) : [];
+    return e.name === 'node_modules' || (e.name === 'target' && !dir) ? [path] : depth ? find(path, depth - 1) : [];
   });
-  const copy = process.platform === 'darwin' ? ['-cR'] : ['-R', '--reflink=auto'];
+  const copy = process.platform === 'darwin' ? ['-cRp'] : ['-R', '--reflink=auto'];
   await Promise.all(find('', 3).slice(0, 50).map(async (path) => {
     mkdirSync(dirname(join(to, path)), { recursive: true });
     // Only a head start. Whoever needs the packages can still install them.

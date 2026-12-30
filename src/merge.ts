@@ -94,8 +94,8 @@ export function mergeText(
     for (;;) {
       const a = take('y', end);
       const c = take('t', a.end);
-      mine.push(...a.hunks);
-      theirs.push(...c.hunks);
+      append(mine, a.hunks);
+      append(theirs, c.hunks);
       if (c.end === end && !a.hunks.length && !c.hunks.length) break;
       end = c.end;
     }
@@ -103,7 +103,7 @@ export function mergeText(
     const side = mine.length && theirs.length ? undefined : mine.length ? 'y' : 't';
     if (start === done && last && side && side !== last) keptBoth.push(out.length + 1);
     last = side;
-    out.push(...b.slice(done, start));
+    append(out, b.slice(done, start));
     done = end;
     const range = (lines: string[], side: 'y' | 't', used: Hunk[]) => {
       const from = start + shift[side];
@@ -115,11 +115,12 @@ export function mergeText(
     const tl = range(t, 't', theirs);
     const bl = b.slice(start, end);
 
-    if (!theirs.length || same(yl, tl)) out.push(...yl);
-    else if (!mine.length) out.push(...tl);
+    if (!theirs.length || same(yl, tl)) append(out, yl);
+    else if (!mine.length) append(out, tl);
     else if (options.keepBoth && !bl.length && independent(yl, tl)) {
       keptBoth.push(out.length + 1);
-      out.push(...closed(tl), ...yl);
+      append(out, closed(tl));
+      append(out, yl);
     } else {
       // Lines both sides agree on at the edges are not part of the disagreement.
       let head = 0;
@@ -127,7 +128,7 @@ export function mergeText(
       let tail = 0;
       while (tail < yl.length - head && tail < tl.length - head && yl.at(-1 - tail) === tl.at(-1 - tail)) tail++;
       const mid = (lines: string[]) => lines.slice(head, lines.length - tail);
-      out.push(...yl.slice(0, head));
+      append(out, yl.slice(0, head));
       regions.push({
         line: out.length + 1,
         your_line: start + shiftBefore + head + 1,
@@ -135,17 +136,22 @@ export function mergeText(
         yours: utf8(mid(yl).join('')),
         trunk: utf8(mid(tl).join('')),
       });
-      out.push(
+      append(out, [
         `${OPEN}${latin1(labels.yours)}\n`, ...closed(mid(yl)),
         `${BASE}\n`, ...closed(bl),
         `${SPLIT}\n`, ...closed(mid(tl)),
         `${CLOSE}${latin1(labels.trunk)}\n`,
         ...yl.slice(yl.length - tail),
-      );
+      ]);
     }
   }
-  out.push(...b.slice(done));
+  append(out, b.slice(done));
   return { text: out.join(''), regions, keptBoth };
+}
+
+/** Like push(...more), which overflows the stack when a file has 100,000 lines. */
+function append<T>(list: T[], more: T[]) {
+  for (const item of more) list.push(item);
 }
 
 const utf8 = (text: string) => Buffer.from(text, 'latin1').toString('utf8');
@@ -210,52 +216,65 @@ export function mergeFile(
   return { file: { kind, hash: '' }, data, regions: result.regions, keptBoth: result.keptBoth, binary: false };
 }
 
-/** Finds where a deleted file went: an added file with the same or mostly the same lines. */
-export function findRename(objects: Objects, gone: FileRef, added: Delta[]): Delta | undefined {
-  const exact = added.find((d) => d.after!.hash === gone.hash);
-  if (exact) return exact;
-  const size = objects.blobSize(gone.hash);
-  if (gone.kind === 'l' || size < 40) return undefined;
-  const lines = (hash: string) => {
-    const data = objects.blob(hash);
-    return isText(data) ? splitLines(data.toString('latin1')).map((l) => l.trim()).filter(Boolean) : [];
-  };
-  const old = lines(gone.hash);
-  let best: { delta: Delta; score: number } | undefined;
-  for (const delta of added.slice(0, 200)) {
-    const other = objects.blobSize(delta.after!.hash);
-    if (delta.after!.kind === 'l' || other > size * 2.5 || other < size / 2.5) continue;
-    const counts = new Map<string, number>();
-    for (const line of old) counts.set(line, (counts.get(line) ?? 0) + 1);
-    const now = lines(delta.after!.hash);
-    let common = 0;
-    for (const line of now) {
-      const left = counts.get(line) ?? 0;
-      if (left > 0) {
-        common++;
-        counts.set(line, left - 1);
-      }
-    }
-    const score = (2 * common) / (old.length + now.length || 1);
-    if (score >= 0.6 && score > (best?.score ?? 0)) best = { delta, score };
+/** How alike two files are, from 0 to 1: the share of lines they have in common, in any order. */
+function likeness(objects: Objects, lines: (hash: string) => string[], a: FileRef, b: FileRef): number {
+  const [x, y] = [objects.blobSize(a.hash), objects.blobSize(b.hash)];
+  if (a.kind === 'l' || b.kind === 'l' || x < 40 || y > x * 2.5 || y < x / 2.5) return 0;
+  const [old, now] = [lines(a.hash), lines(b.hash)];
+  const counts = new Map<string, number>();
+  for (const line of old) counts.set(line, (counts.get(line) ?? 0) + 1);
+  let common = 0;
+  for (const line of now) {
+    const left = counts.get(line) ?? 0;
+    if (!left) continue;
+    common++;
+    counts.set(line, left - 1);
   }
-  return best?.delta;
+  return (2 * common) / (old.length + now.length || 1);
 }
 
-/** Which added files are really moved ones: new path to old path. */
+const fileName = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+
+/**
+ * Which added files are really moved ones: new path to old path. Every old file has at most one
+ * new place and the other way round, so that two files never end up in one.
+ */
 export function renames(objects: Objects, deltas: Delta[]): Map<string, string> {
-  const gone = deltas.filter((d) => d.before && !d.after);
-  let added = deltas.filter((d) => !d.before && d.after);
   const found = new Map<string, string>();
+  let gone = deltas.filter((d) => d.before && !d.after);
+  const added = new Set(deltas.filter((d) => !d.before && d.after));
+  if (!gone.length || !added.size) return found;
+  const byContent = Map.groupBy(added, (d) => d.after!.hash);
+  // The same content first. Of several, one that kept its name.
+  for (const keepsName of [true, false]) {
+    gone = gone.filter((d) => {
+      const to = byContent.get(d.before!.hash)?.find((a) => added.has(a) && (!keepsName || fileName(a.path) === fileName(d.path)));
+      if (!to) return true;
+      found.set(to.path, d.path);
+      added.delete(to);
+      return false;
+    });
+  }
   // Comparing contents is quadratic, so a huge restructure only gets the exact matches.
-  const small = gone.length * added.length <= 2500;
-  for (const d of gone) {
-    const to = small
-      ? findRename(objects, d.before!, added)
-      : added.find((a) => a.after!.hash === d.before!.hash);
-    if (!to) continue;
-    found.set(to.path, d.path);
-    added = added.filter((a) => a !== to);
+  if (gone.length * added.size > 2500) return found;
+  const known = new Map<string, string[]>();
+  const lines = (hash: string) => {
+    let list = known.get(hash);
+    if (!list) {
+      const data = objects.blob(hash);
+      list = isText(data) ? splitLines(data.toString('latin1')).map((l) => l.trim()).filter(Boolean) : [];
+      known.set(hash, list);
+    }
+    return list;
+  };
+  // The best match of all goes first, so the order of the paths doesn't decide.
+  const pairs = gone.flatMap((from) => [...added].map((to) => ({ from, to, score: likeness(objects, lines, from.before!, to.after!) })))
+    .filter((p) => p.score >= 0.6).sort((a, b) => b.score - a.score);
+  const used = new Set<Delta>();
+  for (const { from, to } of pairs) {
+    if (used.has(from) || used.has(to)) continue;
+    used.add(from).add(to);
+    found.set(to.path, from.path);
   }
   return found;
 }
@@ -273,9 +292,19 @@ export function mergeTrees(
 
   const mine = objects.diff(base, yours);
   const theirs = new Map(objects.diff(base, trunk).map((d) => [d.path, d]));
-  const added = (deltas: Iterable<Delta>) => [...deltas].filter((d) => !d.before && d.after);
-  const myAdded = added(mine);
-  const theirAdded = added(theirs.values());
+  /** Where a side moved its deleted files, worked out when it is first needed. */
+  const moves = (deltas: () => Delta[]) => {
+    let to: Map<string, Delta> | undefined;
+    return (path: string) => {
+      if (!to) {
+        const byPath = new Map(deltas().map((d) => [d.path, d]));
+        to = new Map([...renames(objects, deltas())].map(([now, before]) => [before, byPath.get(now)!]));
+      }
+      return to.get(path);
+    };
+  };
+  const iMoved = moves(() => mine);
+  const theyMoved = moves(() => [...theirs.values()]);
   const edits = new Map<string, FileRef | null>();
 
   const settle = (path: string, from: FileRef | null, y: FileRef, t: FileRef) => {
@@ -307,8 +336,8 @@ export function mergeTrees(
     else if (sameFile(d.after, t.after)) {
       if (!d.before || d.after) continue;
       // Both sides removed it. If both moved it, to different places, there would be two copies.
-      const here = findRename(objects, d.before, myAdded);
-      const there = findRename(objects, d.before, theirAdded);
+      const here = iMoved(d.path);
+      const there = theyMoved(d.path);
       if (here && there && here.path !== there.path) {
         result.conflicts.push({
           path: here.path, type: 'both renamed',
@@ -317,7 +346,7 @@ export function mergeTrees(
       }
     } else if (d.after && t.after) settle(d.path, d.before, d.after, t.after);
     else if (t.after) {
-      const moved = findRename(objects, d.before!, myAdded);
+      const moved = iMoved(d.path);
       if (moved && !theirs.has(moved.path)) {
         settle(moved.path, d.before, moved.after!, t.after);
         edits.set(d.path, null);
@@ -328,7 +357,7 @@ export function mergeTrees(
         });
       }
     } else {
-      const moved = findRename(objects, d.before!, theirAdded);
+      const moved = theyMoved(d.path);
       if (moved && !mine.some((m) => m.path === moved.path)) {
         settle(moved.path, d.before, d.after!, moved.after!);
       } else {
@@ -341,13 +370,14 @@ export function mergeTrees(
     }
   }
 
+  const asides = new Map<string, string>();
   for (;;) {
     const list: Edit[] = [...edits].map(([path, file]) => ({ path, file }));
     const applied = objects.apply(trunk, list);
     if (!applied.collisions.length) return { ...result, tree: applied.tree };
     for (const path of applied.collisions) {
       const file = edits.get(path)!;
-      const aside = asidePath(objects, trunk, path);
+      const aside = asidePath(objects, trunk, path, edits, asides);
       edits.delete(path);
       edits.set(aside, file);
       result.conflicts = result.conflicts.filter((c) => c.path !== path);
@@ -360,19 +390,29 @@ export function mergeTrees(
   }
 }
 
-/** Renames the part of a path that clashes with something in the snapshot. */
-function asidePath(objects: Objects, tree: string, path: string): string {
+/**
+ * Renames the part of a path that clashes with something in the snapshot, to a name nothing else
+ * has. `asides` remembers it, so that everything from one directory stays together.
+ */
+function asidePath(objects: Objects, tree: string, path: string, edits: Map<string, unknown>, asides: Map<string, string>): string {
   const parts = path.split('/');
-  let at: string | undefined = tree;
-  for (const [i, part] of parts.entries()) {
-    const twin: Entry | undefined = objects.tree(at).find((e) => foldName(e[0]) === foldName(part));
-    if (!twin) break;
-    const last = i === parts.length - 1;
-    if (twin[0] !== part || (twin[1] === 'd') === last) {
-      parts[i] = `${part}.yours`;
-      return parts.join('/');
-    }
-    at = twin[2];
+  let at: Entry[] = objects.tree(tree);
+  let i = 0;
+  for (; i < parts.length - 1; i++) {
+    const twin = at.find((e) => foldName(e[0]) === foldName(parts[i]!));
+    if (twin?.[0] !== parts[i] || twin[1] !== 'd') break;
+    at = objects.tree(twin[2]);
   }
-  return `${path}.yours`;
+  const clash = parts.slice(0, i + 1).join('/');
+  let aside = asides.get(clash);
+  if (!aside) {
+    const taken = new Set(at.map((e) => foldName(e[0])));
+    const above = parts.slice(0, i).map((part) => `${part}/`).join('');
+    for (const other of edits.keys()) if (other.startsWith(above)) taken.add(foldName(other.slice(above.length).split('/')[0]!));
+    let name = `${parts[i]}.yours`;
+    for (let n = 2; taken.has(foldName(name)); n++) name = `${parts[i]}.yours-${n}`;
+    aside = above + name;
+    asides.set(clash, aside);
+  }
+  return [aside, ...parts.slice(i + 1)].join('/');
 }

@@ -332,10 +332,16 @@ export function viewConflicts(repo: Repo, conflicts: Conflict[], base: number, w
 }
 
 function adopt(repo: Repo, w: WorkspaceRow, m: TreeMerge, onto: { base_change: number; base_tree: string }, note: string) {
-  const conflicts: OpenConflict[] = m.conflicts.map((c) => ({
+  store(repo, { ...w, ...onto, tree: m.tree, conflicts: allConflicts(repo, w, m) }, note);
+}
+
+/** The conflicts of a merge, and those from before that nobody has settled yet. */
+export function allConflicts(repo: Repo, w: WorkspaceRow, m: TreeMerge): string {
+  const added: OpenConflict[] = m.conflicts.map((c) => ({
     path: c.path, type: c.type, marked: !!c.regions, hash: repo.objects.file(m.tree, c.path)?.hash ?? '',
   }));
-  store(repo, { ...w, ...onto, tree: m.tree, conflicts: JSON.stringify(conflicts) }, note);
+  const before = openConflicts(repo, { ...w, tree: m.tree }).filter((c) => !added.some((a) => a.path === c.path));
+  return JSON.stringify([...before, ...added]);
 }
 
 export function sync(ctx: Ctx, a: { workspace: string }) {

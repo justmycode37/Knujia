@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Folder } from './folder.ts';
 import type { Check } from './policy.ts';
+import type { FileRef } from './objects.ts';
 import type { Repo } from './repo.ts';
 import { trim } from './util.ts';
 
@@ -97,15 +98,25 @@ export class Checks {
         if (known?.ok) continue;
         if (known) return;
         // Before every check: the one before may have changed files.
-        this.#clean(folder);
-        folder.checkout(tree, files, (hash) => objects.blob(hash));
-        const r = await execute(check, cwd, signal);
+        const problem = this.#prepare(folder, tree, files);
+        const r = problem ? { ok: false, detail: `The hub could not prepare the files for this check: ${problem}`, output: '', ms: 0 } : await execute(check, cwd, signal);
         if (signal.aborted) return;
         this.#save(tree, check, { ...r, ok: r.ok ? 1 : 0 });
         if (!r.ok) return;
       }
     } finally {
       this.#free.push(slot);
+    }
+  }
+
+  /** Puts a snapshot in place. A failure counts as the check's result, or it would be tried again forever. */
+  #prepare(folder: Folder, tree: string, files: Map<string, FileRef>): string | undefined {
+    try {
+      this.#clean(folder);
+      folder.checkout(tree, files, (hash) => this.#repo.objects.blob(hash));
+      return undefined;
+    } catch (error) {
+      return (error as Error).message;
     }
   }
 
