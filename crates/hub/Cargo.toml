@@ -12,6 +12,9 @@ workspace = true
 [dependencies]
 axum.workspace = true
 getrandom.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 knujia-checks.workspace = true
 knujia-code.workspace = true
 knujia-core.workspace = true

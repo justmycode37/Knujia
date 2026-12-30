@@ -3,7 +3,7 @@
 use crate::hub::Caller;
 use crate::project::Project;
 use crate::rows::Agent;
-use crate::work;
+use crate::{mind, work};
 use knujia_core::ids::parse_ref;
 use knujia_core::time::now;
 use knujia_core::{Result, err};
@@ -123,12 +123,19 @@ impl Project {
         if !news.is_empty() {
             self.write(|tx| news.iter().try_for_each(|(name, at)| tx.run("UPDATE agents SET seen = ?1 WHERE name = ?2", (at, name)).map(drop)))?;
         }
-        work::sweep(self)
+        work::sweep(self)?;
+        self.previews.tick();
+        crate::crew::look(self)
     }
 }
 
 impl crate::project::Tx<'_> {
     fn meet(&self, who: &Caller) -> Result<()> {
+        let session: Option<String> = self.value("SELECT session FROM agents WHERE name = ?1", (&who.name,))?;
+        if session.is_some_and(|session| session != who.session) {
+            // Another conversation, so nothing of what it has read is in its head any more.
+            mind::forget(self, &who.name)?;
+        }
         self.run(
             "INSERT INTO agents (name, person, model, session, at, seen) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session",

@@ -44,6 +44,10 @@ pub struct Desk {
     /// What the agent has read since the last request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<Read>,
+    /// Only take in the edits. Nobody has asked for anything, and something may be running in there,
+    /// so the directory has to stay as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
 }
 
 /// A part of a file that an agent has in its head now. The hub remembers it, and tells the agent
@@ -137,7 +141,7 @@ mod tests {
         let data: Arc<[u8]> = b"hello\0world".as_slice().into();
         let hash = Hash::of(&data);
         let edits = [("a".to_string(), Some(FileRef { kind: Kind::File, hash })), ("b".to_string(), None)].into();
-        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }] }) };
+        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }], stays: false }) };
         let mut packed = pack(&sent, &[(hash, data.clone())]).unwrap();
         let (got, blobs) = unpack::<Request>(&packed).unwrap();
         assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(&sent).unwrap());

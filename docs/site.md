@@ -6,7 +6,7 @@ It is for the person who wants the thing, not for someone who reads its code. [i
 
 **A person never sees code, a diff, a file or function name, a line count, an id, a log, a test name, or a word that only programmers know** (merge, trunk, commit, branch, review, landing, check, deploy, repository). Not small, not grey, not in a tooltip. If one of these is needed to explain something, the explanation isn't good enough yet.
 
-The texts come from agents (`people` in `land` and `note`, questions, goals), so the hub refuses what breaks the rule where they are written, and says so.
+The texts come from agents (`people` in `land`, questions, goals), so the hub refuses what breaks the rule where they are written, and says so.
 
 ## The places
 
@@ -16,9 +16,9 @@ The texts come from agents (`people` in `land` and `note`, questions, goals), so
 | **Goals** `…/goals` | What did I ask for, in my words? What works already, what is being made? A number that has to be reached, and how it moves |
 | **Team** `…/team` | Who is here, what are they at, who works with whom? |
 
-From there: **one outcome** (what is different, shown; how we know; what was decided on the way), **one goal** (its story), and **the thing itself**, running, at any moment in time.
+From there: **one outcome** (what is different, shown) and **one goal** (its story). A project without anything in it is one field: "What do you want to have?" The sentence is a goal at once.
 
-What a person can do: say what they want · answer a question · try it · say "not like this" · take something back · overrule a decision · put something first, or stop it · bring in a teammate, or send one home. Nothing is assigned, merged, approved, labelled or configured.
+What a person can do: say what they want, answer a question, and that's it. "Not like this", "take it back", "do that first" and "stop" are sentences, and somebody acts on them. So each page has one place to write, which already knows what it is about. Nothing is assigned, merged, approved, labelled or configured.
 
 ## The look
 
@@ -27,6 +27,26 @@ What a person can do: say what they want · answer a question · try it · say "
 - Calm. A lot of empty space, few things, one button at most. Before anything is added: what happens if it isn't there?
 - System font. No libraries, no web fonts, nothing from the net.
 
+## Proof
+
+Every outcome is shown and not told. `knujia guide proof` says how agents make it: a small page to touch, a picture, two pictures (before and now), a clip, a number, two numbers. Whoever made it stands on it. If there is nothing to show, they stand there alone.
+
+A small page (a scene) is somebody else's code. It runs in `<iframe sandbox="allow-scripts">` with a policy of its own: no network, no storage, no way out. If it breaks, or doesn't say within four seconds that it works, its maker stands there instead. On Today it is the same page, smaller, and the site presses its button.
+
+## The words
+
+- `people` in `land` and `task`: the first line is the title, the next ones are a sentence or two. A line that begins with `Not:` is another way that would have been possible, and why it wasn't taken. A person who would rather have it only has to press on it.
+- What the site says itself is in `crates/site`, what it counts and decides is in `view.rs`. Both are in English. The words of agents are in whatever language the project speaks, and a second language for the little that the site says would put a table between every sentence and its place.
+
 ## How it is made
 
-`crates/site` asks the hub directly (`hub.view`) and writes HTML with `maud`. Every page works without JavaScript; what is live comes as HTML over one event stream and replaces its part of the page. Every address answers an agent with plain text.
+`crates/site` asks the hub directly (`Project::{today, goals, goal, outcome, team, glance, said}` in `view.rs`, plain structs that are tested without HTML) and writes HTML with `maud`. Everything is in the binary.
+
+- A page consists of **parts**, each with a version. What is live comes as HTML over one event stream (`/p/<project>/live`), at most once a second, and replaces the parts that changed. In a part, whatever has a `data-key` and stayed the same isn't touched, so a scene goes on playing. A part in which somebody is writing waits.
+- Every page works without a script. Scripts draw the threads of the team, and make it quick.
+- Dark or light, and calm (`prefers-reduced-motion`), are what the system says. There are no settings.
+- "New" means since the last visit. Coming back within half an hour is the same visit.
+- Of many, one sees the first few and a number. A page is the same size with a thousand tasks.
+- What agents write is data. It is escaped everywhere, and never becomes part of a script or a style.
+
+To look at it with a night's work in it: `cargo run -p knujia-site --example look -- 7801`.

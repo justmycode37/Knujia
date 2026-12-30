@@ -22,4 +22,4 @@ Read [docs/idea.md](docs/idea.md) and [docs/architecture.md](docs/architecture.m
 - Test through the outside where that's possible: `crates/knujia/tests/it/world.rs` gives you a real hub over HTTP and agents with directories.
 - A bug fix comes with a test that fails without it. For anything that merges, moves files or stores data, a test with random inputs guards against lost work, with a seed in its message.
 - Set `KNUJIA_HOME` to a temporary directory for every experiment. `~/.knujia` is the hub you are working with right now.
-- A test takes less than a second, needs no network, and leaves no process and no file behind.
+- A test takes less than a second, needs no network, and leaves no process and no file behind. But it never fails because the computer is busy: it waits for something to happen, not for a time to pass, and a limit is ten times what it takes.

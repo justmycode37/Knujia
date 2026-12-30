@@ -42,8 +42,9 @@ pub const MAX_SIZE: u64 = 64 << 20;
 
 const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
+/// Fails for a link. Whoever could put one here would decide what gets overwritten and deleted.
 pub fn open_root(path: &Path) -> Io<OwnedFd> {
-    rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+    rustix::fs::open(path, DIR, Mode::empty())
 }
 
 /// Opens a directory. `None` if there is none under that name.

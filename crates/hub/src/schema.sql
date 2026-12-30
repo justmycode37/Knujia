@@ -29,8 +29,29 @@ CREATE TABLE agents (
   seen INTEGER NOT NULL);
 CREATE INDEX agents_workspace ON agents (workspace) WHERE workspace IS NOT NULL;
 
+-- When a person was here last, and since when things are new to them.
+CREATE TABLE looks (person TEXT PRIMARY KEY, since INTEGER NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
+
 -- What came in last from a directory, by the stamp of the answer it holds (core/wire.rs).
-CREATE TABLE desks (stamp INTEGER PRIMARY KEY, turn INTEGER NOT NULL, tree BLOB NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE desks (agent TEXT NOT NULL, stamp INTEGER NOT NULL, turn INTEGER NOT NULL, tree BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (agent, stamp));
+
+-- What each agent has read since its conversation began: a version of a file, and which lines (0: all).
+CREATE TABLE seen (
+  agent TEXT NOT NULL,
+  path INTEGER NOT NULL REFERENCES paths,
+  first INTEGER NOT NULL,
+  last INTEGER NOT NULL,
+  hash BLOB NOT NULL,
+  at INTEGER NOT NULL,                -- it knows how this went on up to this change
+  heard INTEGER NOT NULL,             -- it hasn't read this, only heard of it from the hub
+  PRIMARY KEY (agent, path, first, last)) WITHOUT ROWID;
+
+-- What the agent of some work has heard about other work, so that it doesn't hear it twice.
+CREATE TABLE told (
+  workspace INTEGER NOT NULL REFERENCES workspaces,
+  other INTEGER NOT NULL REFERENCES workspaces,
+  what TEXT NOT NULL,
+  PRIMARY KEY (workspace, other, what)) WITHOUT ROWID;
 
 -- Trunk. One line without gaps: the change before this one has the id before this one.
 CREATE TABLE changes (
@@ -49,6 +70,7 @@ CREATE TABLE changes (
   detail TEXT NOT NULL,               -- JSON: checks, reviews, proof, what was merged
   at INTEGER NOT NULL);
 CREATE INDEX changes_task ON changes (task) WHERE task IS NOT NULL;
+CREATE INDEX changes_people ON changes (at) WHERE people <> '';
 
 CREATE TABLE change_paths (
   path INTEGER NOT NULL REFERENCES paths,
@@ -66,6 +88,7 @@ CREATE TABLE tasks (
   made_by TEXT NOT NULL,
   wish TEXT NOT NULL,                 -- a person's own words. A task that has some is a goal
   goal INTEGER REFERENCES tasks,      -- the goal it helps to reach
+  people TEXT NOT NULL DEFAULT '',     -- what they will notice when it is done, in their words
   result TEXT NOT NULL,
   at INTEGER NOT NULL,
   updated INTEGER NOT NULL);
@@ -85,6 +108,7 @@ CREATE TABLE workspaces (
   agent TEXT NOT NULL,
   task INTEGER REFERENCES tasks,
   review INTEGER REFERENCES submissions,
+  undoes INTEGER REFERENCES changes,  -- it takes this change back out of trunk
   state TEXT NOT NULL,
   base INTEGER NOT NULL REFERENCES changes, -- the newest change that is in it
   base_tree BLOB NOT NULL,            -- its edits are what differs from this
@@ -124,9 +148,10 @@ CREATE TABLE submissions (
   model TEXT NOT NULL,
   task INTEGER REFERENCES tasks,
   undoes INTEGER REFERENCES changes,
+  handed BLOB NOT NULL,               -- what its author handed in
   base INTEGER NOT NULL REFERENCES changes,
   base_tree BLOB NOT NULL,
-  tree BLOB NOT NULL,
+  tree BLOB NOT NULL,                 -- the same, or what a reviewer has made of it
   summary TEXT NOT NULL,
   why TEXT NOT NULL,
   ruled_out TEXT NOT NULL,
@@ -145,8 +170,9 @@ CREATE TABLE reviews (
   submission INTEGER NOT NULL REFERENCES submissions,
   agent TEXT NOT NULL,
   model TEXT NOT NULL,
-  verdict TEXT,                       -- none yet: they are at it
+  verdict TEXT NOT NULL,
   text TEXT NOT NULL,
+  repaired TEXT NOT NULL,             -- JSON: the files they changed
   at INTEGER NOT NULL,
   PRIMARY KEY (submission, agent)) WITHOUT ROWID;
 
@@ -159,8 +185,10 @@ CREATE TABLE check_runs (
   number REAL,                        -- what it measured
   output TEXT NOT NULL,
   ms INTEGER NOT NULL,
+  forgotten INTEGER NOT NULL DEFAULT 0, -- its author asked for another try
   at INTEGER NOT NULL);
 CREATE INDEX check_runs_tree ON check_runs (tree, name);
+CREATE INDEX check_runs_name ON check_runs (name, run);
 
 CREATE TABLE messages (
   id INTEGER PRIMARY KEY,
@@ -181,27 +209,16 @@ CREATE TABLE receipts (
   PRIMARY KEY (agent, message)) WITHOUT ROWID;
 CREATE INDEX receipts_unread ON receipts (agent, message) WHERE read IS NULL;
 
-CREATE TABLE notes (
-  id INTEGER PRIMARY KEY,
-  agent TEXT NOT NULL,
-  text TEXT NOT NULL,
-  paths TEXT NOT NULL,                -- JSON: patterns. None: the whole project
-  people TEXT NOT NULL,
-  task INTEGER REFERENCES tasks,
-  replaced_by INTEGER REFERENCES notes,
-  at INTEGER NOT NULL);
-
-CREATE TABLE promises (
-  id INTEGER PRIMARY KEY,
-  agent TEXT NOT NULL,
-  task INTEGER REFERENCES tasks,
-  path TEXT NOT NULL,
-  code TEXT NOT NULL,
-  note TEXT NOT NULL,
-  state TEXT NOT NULL,
-  change INTEGER REFERENCES changes,  -- where it was kept
-  at INTEGER NOT NULL);
-CREATE INDEX promises_open ON promises (id) WHERE state = 'open';
+-- Agents whose programs the hub starts.
+CREATE TABLE crew (
+  agent TEXT PRIMARY KEY,
+  program TEXT NOT NULL,
+  model TEXT NOT NULL,                -- what the person asked for. Empty: whatever the program takes
+  dir TEXT NOT NULL,
+  session TEXT NOT NULL,              -- the conversation it is in, as its program calls it
+  until INTEGER NOT NULL,             -- it isn't started before then
+  strikes INTEGER NOT NULL,           -- how often in a row it ended without having done anything
+  trouble TEXT NOT NULL) WITHOUT ROWID; -- why it doesn't work, in words for people
 
 -- Everything that happens, for whoever watches: the site, the copy on GitHub.
 CREATE TABLE events (

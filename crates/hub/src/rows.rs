@@ -1,5 +1,6 @@
 //! The tables of schema.sql as types.
 
+use knujia_core::commands::Verdict;
 use knujia_core::ids::*;
 use knujia_core::time::Millis;
 use knujia_core::{Hash, words};
@@ -77,6 +78,7 @@ rows! {
         made_by: String,
         wish: String,
         goal: Option<TaskId>,
+        people: String,
         result: String,
         at: Millis,
         updated: Millis,
@@ -87,6 +89,7 @@ rows! {
         agent: String,
         task: Option<TaskId>,
         review: Option<SubmissionId>,
+        undoes: Option<ChangeId>,
         state: WorkState,
         base: ChangeId,
         base_tree: Hash,
@@ -118,6 +121,7 @@ rows! {
         model: String,
         task: Option<TaskId>,
         undoes: Option<ChangeId>,
+        handed: Hash,
         base: ChangeId,
         base_tree: Hash,
         tree: Hash,
@@ -134,6 +138,28 @@ rows! {
         updated: Millis,
     }
 
+    Review in reviews {
+        submission: SubmissionId,
+        agent: String,
+        model: String,
+        verdict: Verdict,
+        text: String,
+        repaired: Json<Vec<String>>,
+        at: Millis,
+    }
+
+    CheckRun in check_runs {
+        id: i64,
+        tree: Hash,
+        name: String,
+        run: String,
+        passed: bool,
+        number: Option<f64>,
+        output: String,
+        ms: i64,
+        at: Millis,
+    }
+
     Message in messages {
         id: MessageId,
         sender: String,
@@ -145,27 +171,16 @@ rows! {
         at: Millis,
     }
 
-    Note in notes {
-        id: NoteId,
+    /// An agent whose program the hub starts.
+    Member in crew {
         agent: String,
-        text: String,
-        paths: Json<Vec<String>>,
-        people: String,
-        task: Option<TaskId>,
-        replaced_by: Option<NoteId>,
-        at: Millis,
-    }
-
-    Promise in promises {
-        id: PromiseId,
-        agent: String,
-        task: Option<TaskId>,
-        path: String,
-        code: String,
-        note: String,
-        state: PromiseState,
-        change: Option<ChangeId>,
-        at: Millis,
+        program: String,
+        model: String,
+        dir: String,
+        session: String,
+        until: Millis,
+        strikes: u32,
+        trouble: String,
     }
 
     Event in events {
@@ -219,21 +234,25 @@ words! {
     }
 }
 
-words! {
-    pub enum PromiseState { Open = "open", Kept = "kept", Withdrawn = "withdrawn" }
-}
-
 /// A collision in a workspace that its agent still has to settle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Open {
     pub path: String,
-    /// The file has both versions in it, between markers. Otherwise there is only something to decide.
+    /// The file has both versions in it, between markers. Otherwise `what` says what is to be decided.
     pub marked: bool,
+    #[serde(default)]
+    pub what: String,
     /// What the merge left there. Another content means that somebody decided.
     pub hash: Option<Hash>,
     /// The agent knows. If it lands now without changing anything, it is fine with it.
     #[serde(default)]
     pub told: bool,
+}
+
+impl Open {
+    pub fn line(&self) -> String {
+        if self.marked { self.path.clone() } else { format!("{}: {}", self.path, self.what) }
+    }
 }
 
 /// A column with JSON in it.

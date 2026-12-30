@@ -1,0 +1,510 @@
+//! The agents that the hub itself brings in and keeps going, so that a wish is done in the morning.
+//!
+//! [`look`] compares what should be with what is, every few seconds: who has ended and why, who
+//! has something to do and doesn't run, and whether somebody is missing. What it knows is in the
+//! table `crew`, so a hub that was killed goes on where it was. The programs never outlive their
+//! hub ([`process`]): the next one starts them again, in the conversation they were in.
+
+mod ending;
+mod process;
+pub mod programs;
+
+use crate::hub::{Caller, Ctx};
+use crate::project::{Project, Tx, View};
+use crate::rows::*;
+use crate::{tasks, work};
+use ending::Ending;
+use knujia_core::commands::{BringIn, SendHome};
+use knujia_core::ids::{Ref, parse_ref};
+use knujia_core::policy::Policy;
+use knujia_core::reply::{Reply, some};
+use knujia_core::time::{Millis, now};
+use knujia_core::{Result, err, reply};
+use parking_lot::Mutex;
+use process::Process;
+use programs::{Launch, PROGRAMS, Program};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// What the crew needs of the computer it is on, and only the whole program can do.
+pub trait Host: Send + Sync {
+    /// Lets a new agent in, with a directory of its own in which Knujia knows who it is.
+    fn seat(&self, project: &str, program: &str, model: &str) -> Result<(String, PathBuf)>;
+    /// Sends the last edits in a directory to the hub.
+    fn save(&self, dir: &Path) -> Result<()>;
+    /// How a shell starts Knujia.
+    fn knujia(&self) -> String;
+    /// The directory that it is in.
+    fn bin(&self) -> PathBuf;
+    /// What every agent has to know about it.
+    fn guide(&self) -> &str;
+    /// What agents must not read.
+    fn closed(&self) -> Vec<PathBuf>;
+    /// How many agents can work here at the same time.
+    fn room(&self) -> usize {
+        room()
+    }
+    /// Where a program is, if it is here.
+    fn find(&self, program: &str) -> Option<PathBuf> {
+        programs::on_path(program)
+    }
+}
+
+#[derive(Default)]
+pub struct Crew {
+    host: Option<Arc<dyn Host>>,
+    running: Mutex<Running>,
+    /// Which programs are here, and whether somebody is signed in to them.
+    ready: Arc<Mutex<Ready>>,
+}
+
+#[derive(Default)]
+struct Running {
+    /// What a hub that was killed has left behind is gone.
+    clean: bool,
+    runs: BTreeMap<String, Run>,
+}
+
+#[derive(Default)]
+struct Ready {
+    known: HashMap<&'static str, bool>,
+    asked: Option<Instant>,
+}
+
+/// A program at work.
+struct Run {
+    process: Process,
+    began: Millis,
+    /// What it was woken for, until it has done something.
+    takes: String,
+    /// When it last printed something.
+    heard: Instant,
+}
+
+/// One agent of the crew, for whoever shows the team.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seat {
+    pub agent: String,
+    /// The program it is in, as people call it: "Claude".
+    pub title: &'static str,
+    pub working: bool,
+    /// It can't go on before then.
+    pub asleep_until: Option<Millis>,
+    /// Why it doesn't work, in words for people. Empty if there simply is nothing to do.
+    pub trouble: String,
+}
+
+/// Somebody who could be brought in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    /// What `bring_in` takes.
+    pub agent: &'static str,
+    pub title: &'static str,
+    /// Somebody is signed in to it.
+    pub ready: bool,
+}
+
+/// It doesn't start before somebody brings it in again. Without any trouble, it was sent home.
+const NEVER: Millis = Millis::MAX;
+const MINUTE: Millis = 60_000;
+/// Whoever sleeps for longer than this gives its work to the others.
+const NAP: Millis = 5 * MINUTE;
+/// How long to wait after a program has ended without having done anything, once, twice, and so on.
+/// After the last it isn't started any more.
+const PAUSES: [Millis; 4] = [0, 10_000, MINUTE, 4 * MINUTE];
+/// How long the answer to "are you signed in" counts.
+const READY: Duration = Duration::from_secs(600);
+
+impl Member {
+    /// It isn't part of the crew any more, but would be the same one if it came back.
+    fn is_home(&self) -> bool {
+        self.until == NEVER && self.trouble.is_empty()
+    }
+
+    fn program(&self) -> Result<&'static Program> {
+        programs::find(&self.program).ok_or_else(|| err!("damaged", "{} was in the program {}, which nobody knows.", self.agent, self.program).status(500))
+    }
+
+    fn dir(&self) -> &Path {
+        Path::new(&self.dir)
+    }
+
+    fn store(&self, tx: &Tx) -> Result<()> {
+        tx.run(
+            "INSERT OR REPLACE INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (&self.agent, &self.program, &self.model, &self.dir, &self.session, self.until, self.strikes, &self.trouble),
+        )?;
+        tx.ring(crate::Topic::Events);
+        Ok(())
+    }
+}
+
+fn members(view: &View) -> Result<Vec<Member>> {
+    let mut all: Vec<Member> = view.all("ORDER BY agent", ())?;
+    all.retain(|m| !m.is_home());
+    Ok(all)
+}
+
+/// Whether the hub wakes this agent up when there is something for it.
+pub fn is_member(view: &View, agent: &str) -> Result<bool> {
+    Ok(view.value::<i64>("SELECT 1 FROM crew WHERE agent = ?1", (agent,))?.is_some())
+}
+
+// --- For the site ---
+
+impl Project {
+    pub fn crew(&self) -> Result<Vec<Seat>> {
+        let running = self.crew.running.lock();
+        let seat = |m: Member| {
+            let working = running.runs.contains_key(&m.agent);
+            Ok(Seat {
+                title: m.program()?.title,
+                working,
+                asleep_until: Some(m.until).filter(|until| !working && (now()..NEVER).contains(until)),
+                trouble: if working { String::new() } else { m.trouble },
+                agent: m.agent,
+            })
+        };
+        self.read(members)?.into_iter().map(seat).collect()
+    }
+
+    /// The programs on this computer, as soon as they have been asked.
+    pub fn candidates(&self) -> Vec<Candidate> {
+        let ready = self.crew.ready.lock();
+        PROGRAMS.iter().filter_map(|p| Some(Candidate { agent: p.name, title: p.title, ready: *ready.known.get(p.name)? })).collect()
+    }
+}
+
+// --- What a person does ---
+
+pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
+    let project = ctx.project;
+    let host = project.crew.host()?;
+    let mut running = project.crew.running.lock();
+    if let Some(done) = project.read(|view| ctx.known(view))? {
+        return Ok(done);
+    }
+    let (name, model) = a.agent.trim().split_once(' ').unwrap_or((a.agent.trim(), ""));
+    let program = programs::find(name)
+        .ok_or_else(|| err!("unknown_program", "Nobody is called \"{}\".", knujia_core::reply::short(name, 40)).next(format!("Say one of: {}.", some(PROGRAMS.iter().map(|p| p.name), 9))))?;
+    if host.find(program.name).is_none() {
+        return Err(err!("not_here", "{} is not on this computer.", program.product).status(409).next(format!("Install {}, open it once and sign in.", program.product)));
+    }
+    if project.crew.ready.lock().known.get(program.name) == Some(&false) && !program.is_ready(&host.find(program.name).unwrap_or_default()) {
+        return Err(signed_out(program));
+    }
+    if running.runs.len() >= host.room() {
+        return Err(err!("full", "This computer has no room for another one at work.").status(409).next("Send somebody home first."));
+    }
+    let mut m = join(project, host, program, model.trim())?;
+    let (takes, reply) = project.write(|tx| {
+        let takes = match a.task.as_deref().map(|what| (what, parse_ref(what))) {
+            None => String::new(),
+            Some((_, Some(Ref::Task(id)))) => tx.task(id)?.id.to_string(),
+            Some((what, _)) => tasks::wish(tx, ctx.who, what)?.id.to_string(),
+        };
+        (m.until, m.strikes, m.trouble) = (0, 0, String::new());
+        m.store(tx)?;
+        tx.event("came", &m.agent, &takes, program.title)?;
+        let reply = ctx.once(tx, |_| Ok(Some(reply! { "agent": &m.agent, "task": &takes })))?;
+        Ok((takes, reply.unwrap_or_default()))
+    })?;
+    // The person wants that many, so the hub may keep them at work.
+    allow(project, |agents, there| agents.max(there))?;
+    let what = if takes.is_empty() { project.read(|view| waiting(view, &caller(view, &m)?, &running))? } else { Some(work::Waiting { what: takes, ..work::Waiting::default() }) };
+    if let Some(what) = what {
+        begin(project, host, &mut running, m, what)?;
+    }
+    Ok(reply)
+}
+
+fn signed_out(program: &Program) -> knujia_core::Error {
+    err!("signed_out", "Nobody is signed in to {}.", program.product).status(409).next(format!("Open {} on this computer, sign in, and try again.", program.product))
+}
+
+pub fn send_home(ctx: &Ctx, a: &SendHome) -> Result<Reply> {
+    let project = ctx.project;
+    let host = project.crew.host()?;
+    let mut running = project.crew.running.lock();
+    let found = project.read(members)?.into_iter().find(|m| m.agent == a.agent);
+    let Some(mut m) = found else {
+        if let Some(done) = project.read(|view| ctx.known(view))? {
+            return Ok(done);
+        }
+        return Err(err!("not_ours", "The hub hasn't started {}.", knujia_core::reply::short(&a.agent, 40)).status(409).next("End it in the program that it runs in."));
+    };
+    // Dropping it ends it.
+    drop(running.runs.remove(&m.agent));
+    _ = host.save(m.dir());
+    (m.until, m.trouble, m.session) = (NEVER, String::new(), String::new());
+    let reply = ctx.commit(|tx| {
+        m.store(tx)?;
+        let left = work::leave(tx, &m.agent)?;
+        tx.event("left", &m.agent, "", "")?;
+        Ok(reply! { "home": &m.agent, "back_to_the_team": left })
+    })?;
+    allow(project, |agents, there| agents.min(there))?;
+    Ok(reply)
+}
+
+/// Whoever brings somebody in wants more of them at work, and whoever sends one home wants fewer.
+fn allow(project: &Project, agents: impl Fn(u32, u32) -> u32) -> Result<()> {
+    let policy = project.policy();
+    let agents = agents(policy.agents, project.read(members)?.len() as u32);
+    if agents == policy.agents { Ok(()) } else { project.set_policy(Policy { agents, ..(*policy).clone() }) }
+}
+
+// --- What goes by itself ---
+
+/// Looks after the crew.
+pub fn look(project: &Project) -> Result<()> {
+    let Some(host) = &project.crew.host else { return Ok(()) };
+    // Whoever has it is bringing somebody in. The next look is soon enough.
+    let Some(mut running) = project.crew.running.try_lock() else { return Ok(()) };
+    let running = &mut *running;
+    project.crew.ask_around(host);
+    let all = project.read(members)?;
+    if !std::mem::replace(&mut running.clean, true) {
+        all.iter().for_each(|m| process::clean_up(m.dir()));
+    }
+    for m in all {
+        if let Some(run) = running.runs.get_mut(&m.agent)
+            && let Some(ending) = attend(project, &m, run)?
+        {
+            let began = run.began;
+            running.runs.remove(&m.agent);
+            _ = host.save(m.dir());
+            ended(project, m, began, ending)?;
+        }
+    }
+    // Those who are there already come first.
+    for m in project.read(members)? {
+        if running.runs.len() < host.room()
+            && !running.runs.contains_key(&m.agent)
+            && m.until <= now()
+            && let Some(what) = project.read(|view| waiting(view, &caller(view, &m)?, running))?
+        {
+            begin(project, host, running, m, what)?;
+        }
+    }
+    grow(project, host, running)
+}
+
+/// Brings somebody in, if a person waits for something that nobody here can take.
+fn grow(project: &Project, host: &Arc<dyn Host>, running: &mut Running) -> Result<()> {
+    let all = project.read(members)?;
+    let (what, wanted) = project.read(|view| {
+        let anybody = Caller { model: "somebody".into(), ..Caller::default() };
+        let what = waiting(view, &anybody, running)?;
+        // As long as the person has agents of their own at work, those do it.
+        let others = view.value::<i64>("SELECT 1 FROM agents WHERE NOT person AND seen > ?1 AND name NOT IN (SELECT agent FROM crew)", (now() - NAP,))?;
+        let what = what.filter(|what| !all.is_empty() || what.wished && others.is_none());
+        // Everybody was sent home, but then the person wanted something again.
+        let again = view.value::<i64>("SELECT 1 FROM tasks WHERE wish <> '' AND at > (SELECT max(at) FROM events WHERE kind = 'left')", ())?;
+        Ok((what, project.policy().agents.max(u32::from(again.is_some()))))
+    })?;
+    let Some(what) = what.filter(|_| running.runs.len() < host.room().min(wanted as usize)) else { return Ok(()) };
+    let Some(program) = choose(project, &all) else { return Ok(()) };
+    let mut m = join(project, host, program, "")?;
+    (m.until, m.strikes, m.trouble) = (0, 0, String::new());
+    project.write(|tx| {
+        m.store(tx)?;
+        tx.event("came", &m.agent, &what.what, program.title)
+    })?;
+    begin(project, host, running, m, what)
+}
+
+/// Different models find each other's mistakes, so the one that there is the least of.
+fn choose(project: &Project, all: &[Member]) -> Option<&'static Program> {
+    let ready = project.crew.ready.lock();
+    let of = |p: &Program| all.iter().filter(|m| m.program == p.name).collect::<Vec<_>>();
+    let well = PROGRAMS.iter().filter(|p| ready.known.get(p.name) == Some(&true) && of(p).iter().all(|m| m.strikes == 0 && m.trouble.is_empty()));
+    well.min_by_key(|p| of(p).len())
+}
+
+/// An agent in this program: one that was here before, or a new one.
+fn join(project: &Project, host: &Arc<dyn Host>, program: &Program, model: &str) -> Result<Member> {
+    let known: Vec<Member> = project.read(|view| view.all("WHERE program = ?1 AND model = ?2 AND until = ?3 ORDER BY agent", (program.name, model, NEVER)))?;
+    if let Some(m) = known.into_iter().find(|m| m.dir().exists()) {
+        return Ok(m);
+    }
+    let (agent, dir) = host.seat(&project.name, program.name, model)?;
+    let dir = dir.to_str().ok_or_else(|| err!("bad_path", "The name of the project's folder can't be read."))?.to_string();
+    Ok(Member { agent, program: program.name.into(), model: model.into(), dir, session: String::new(), until: 0, strikes: 0, trouble: String::new() })
+}
+
+fn caller(view: &View, m: &Member) -> Result<Caller> {
+    let agent = view.agent(&m.agent)?.ok_or_else(|| err!("damaged", "{} is in the crew, but not in the team.", m.agent).status(500))?;
+    Ok(Caller { name: agent.name, model: agent.model, session: agent.session, person: false })
+}
+
+/// What there is for an agent, besides that for which somebody was woken already.
+fn waiting(view: &View, who: &Caller, running: &Running) -> Result<Option<work::Waiting>> {
+    let taken: Vec<&str> = running.runs.values().map(|run| &*run.takes).filter(|takes| !takes.is_empty()).collect();
+    work::waiting(view, who, &taken)
+}
+
+/// How many can work at the same time on this computer. The person wants to use it too.
+fn room() -> usize {
+    // SAFETY: two questions about the computer that touch no memory.
+    let memory = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES).max(0) as u64 * libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64 };
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    (cores / 2).min((memory >> 30) as usize / 3).max(1)
+}
+
+const PROMPT: &str = "\
+You belong to a team of AI agents who build something for a person who doesn't program. You work on your own: nobody sees what you write here, and nobody can allow or answer anything now. What you may not do, do another way.
+
+Call Knujia's tool start{take}, do what it gives you, land it, and call start again. When it has nothing for you, end your turn: you will be woken as soon as there is something.
+
+- What the person wants is a wish, not a specification. Decide yourself what a good first version is, and get it working from one end to the other before you make it better.
+- If others could work side by side on it, split it: task with tasks, each in files of its own.
+- The person has to be able to try it. The file Procfile, at the top of the project, says how it is started: one line such as \"web: node server.js\", which has to listen on the port in the variable PORT, and before it, if something must be installed, \"release: npm ci\". A page that needs no server is just an index.html.
+- Test it as the person would use it, not only its parts.
+- Read AGENTS.md first, if there is one.
+
+";
+
+/// Starts the program of an agent for something.
+fn begin(project: &Project, host: &Arc<dyn Host>, running: &mut Running, mut m: Member, what: work::Waiting) -> Result<()> {
+    let program = m.program()?;
+    if !what.mine {
+        // Something new begins with an empty head, which is cheaper, and clearer.
+        m.session.clear();
+    }
+    let began = now();
+    let prompt = if m.session.is_empty() {
+        let take = if what.mine || what.what.is_empty() { String::new() } else { format!(" with take={}", what.what) };
+        PROMPT.replace("{take}", &take) + host.guide()
+    } else {
+        "You ended before your work was done. Call Knujia's tool start: it says where you are. Go on from there.".into()
+    };
+    let launch = Launch { model: &m.model, session: &m.session, prompt: &prompt, knujia: &host.knujia(), bin: &host.bin(), closed: &host.closed() };
+    let started = match host.find(program.name) {
+        Some(path) => Process::start(program.command(&path, &launch), m.dir()),
+        None => Err(err!("not_here", "{} is gone.", program.product)),
+    };
+    match started {
+        Ok(process) => {
+            project.write(|tx| m.store(tx))?;
+            running.runs.insert(m.agent, Run { process, began, takes: what.what, heard: Instant::now() });
+            Ok(())
+        }
+        Err(error) => ended(project, m, began, Ending::Broken(error.message.clone())),
+    }
+}
+
+/// Looks at a program at work. Says how it ended, if it has.
+fn attend(project: &Project, m: &Member, run: &mut Run) -> Result<Option<Ending>> {
+    let went_well = run.process.ended();
+    if went_well.is_some() {
+        // Also what it has started. Then everything it said is there.
+        run.process.stop();
+    }
+    let said = run.process.said();
+    if said.printed {
+        run.heard = Instant::now();
+    }
+    if let Some(session) = said.session.as_ref().filter(|session| **session != m.session) {
+        project.write(|tx| tx.run("UPDATE crew SET session = ?1 WHERE agent = ?2", (session, &m.agent)))?;
+    }
+    if let Some(went_well) = went_well {
+        return Ok(Some(said.ending(went_well)));
+    }
+    if !run.takes.is_empty() && project.read(|view| has_done(view, &m.agent, run.began))? {
+        run.takes.clear();
+    }
+    // Some print something only at the end, but then their hooks are heard.
+    let silence = run.heard.elapsed().min(project.silence(&m.agent));
+    let patience = Duration::from_secs(u64::from(project.policy().agent_timeout_min) * 60);
+    Ok((silence > patience).then(|| Ending::Broken("It hung.".into())))
+}
+
+/// Whether an agent has got anywhere since then.
+fn has_done(view: &View, agent: &str, since: Millis) -> Result<bool> {
+    let done = view.value::<i64>(
+        "SELECT 1 FROM events WHERE id > coalesce((SELECT max(id) FROM events WHERE at < ?2), 0) AND agent = ?1 AND kind NOT IN ('joined', 'came', 'lost')
+         UNION SELECT 1 FROM checkpoints k JOIN workspaces w ON w.id = k.workspace WHERE w.agent = ?1 AND w.updated >= ?2 AND k.at >= ?2",
+        (agent, since),
+    )?;
+    Ok(done.is_some())
+}
+
+/// What follows from the end of a program.
+fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Result<()> {
+    let program = m.program()?;
+    let (done, idle) = project.read(|view| {
+        // What it has told while it ran is newer than what was read before.
+        m.session = view.value("SELECT session FROM crew WHERE agent = ?1", (&m.agent,))?.unwrap_or_default();
+        Ok((has_done(view, &m.agent, began)?, work::waiting(view, &caller(view, &m)?, &[])?.is_none()))
+    })?;
+    m.strikes = if done || idle && ending == Ending::Fine { 0 } else { m.strikes + 1 };
+    let pause = PAUSES.get(m.strikes as usize).map_or(NEVER, |pause| now() + pause);
+    let mut detail = String::new();
+    (m.until, m.trouble) = match ending {
+        Ending::Fine => (pause, if pause == NEVER { format!("{} stops every time before anything is done.", program.title) } else { String::new() }),
+        Ending::UsedUp(until) => (until.unwrap_or(now() + 30 * MINUTE), format!("What your {} account includes is used up for now.", program.title)),
+        Ending::SignedOut => {
+            project.crew.ready.lock().known.insert(program.name, false);
+            (now() + 10 * MINUTE, format!("Nobody is signed in to {} any more. Open it on this computer and sign in.", program.product))
+        }
+        Ending::Unreachable => {
+            // The net comes back some time, also at four in the morning.
+            m.strikes = m.strikes.min(2);
+            (now() + MINUTE, format!("{} can't be reached. Is this computer online?", program.title))
+        }
+        Ending::Forgot => {
+            m.session.clear();
+            (pause, if pause == NEVER { format!("{} can't begin a new conversation.", program.title) } else { String::new() })
+        }
+        Ending::Broken(words) => {
+            detail = words;
+            (pause, format!("{} stops as soon as it starts. An update of {} may help.", program.title, program.product))
+        }
+    };
+    if !detail.is_empty() {
+        eprintln!("{}: the program of {} ended: {detail}", project.name, m.agent);
+    }
+    project.write(|tx| {
+        m.store(tx)?;
+        if !m.trouble.is_empty() {
+            tx.event("stuck", &m.agent, "", &m.trouble)?;
+        }
+        if m.until > now() + NAP || m.strikes >= 2 {
+            work::leave(tx, &m.agent)?;
+        }
+        Ok(())
+    })
+}
+
+impl Crew {
+    pub fn new(host: Option<Arc<dyn Host>>) -> Crew {
+        Crew { host, ..Crew::default() }
+    }
+
+    fn host(&self) -> Result<&Arc<dyn Host>> {
+        self.host.as_ref().ok_or_else(|| err!("no_crew", "This hub can't start agents.").status(409))
+    }
+
+    /// Finds out who could be brought in. Programs take their time to answer, so nobody waits for it.
+    fn ask_around(&self, host: &Arc<dyn Host>) {
+        let mut ready = self.ready.lock();
+        if ready.asked.is_some_and(|at| at.elapsed() < READY) {
+            return;
+        }
+        ready.asked = Some(Instant::now());
+        for program in PROGRAMS {
+            let (host, ready) = (host.clone(), self.ready.clone());
+            std::thread::spawn(move || {
+                let is_ready = host.find(program.name).map(|path| program.is_ready(&path));
+                let known = &mut ready.lock().known;
+                match is_ready {
+                    Some(is_ready) => known.insert(program.name, is_ready),
+                    None => known.remove(program.name),
+                }
+            });
+        }
+    }
+}

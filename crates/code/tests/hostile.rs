@@ -1,9 +1,8 @@
 //! Text can be anything. Nothing here may panic, hang or take long.
 
-use knujia_code::{Meaning, broken, changes, holds, outline, uses};
+use knujia_code::{Meaning, broken, changes, outline, uses};
 use knujia_core::merge::Syntax;
 use std::fs;
-use std::time::{Duration, Instant};
 
 fn samples() -> Vec<(String, Vec<u8>)> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples");
@@ -27,12 +26,11 @@ fn everything(path: &str, a: &[u8], b: &[u8]) {
     for s in outline(path, b) {
         assert!(*s.lines.start() >= 1 && s.lines.start() <= s.lines.end() && *s.lines.end() <= lines, "{path}: {s:?} of {lines}");
     }
-    for c in changes(path, a, b) {
+    for c in changes(&outline(path, a), &outline(path, b)) {
         assert!(!c.to_string().is_empty());
     }
     assert!(uses(path, b).iter().all(|u| u.line >= 1 && u.line <= lines));
-    assert!(broken(path, b).is_none_or(|b| b.line >= 1 && b.line <= lines));
-    holds(path, a, &String::from_utf8_lossy(&b[..b.len().min(200)]));
+    assert!(broken(path, a, b).is_none_or(|b| b.line >= 1 && b.line <= lines));
     Meaning.merge(path, a, b, a);
 }
 
@@ -70,10 +68,13 @@ fn endless_repetition_is_given_up() {
     for (path, _) in samples() {
         for piece in ["(", "{", "[", "<", "\"", "'", "/*", "a.", "a(", "- ", "a: ", "if x {\n", "#", "\n", " ", "\\", "`${", "=", "\"\"\"", "x\n  ", "<a>", "a,", "é"] {
             let text = piece.repeat(size / piece.len());
-            let start = Instant::now();
+            // The time of this thread, as the computer may be busy with something else.
+            let now = || rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+            let start = now();
             outline(&path, text.as_bytes());
-            if start.elapsed() > Duration::from_millis(300 + size as u64 / 200) {
-                slow.push((path.clone(), piece, start.elapsed()));
+            let took = (now() - start).tv_nsec / 1_000_000 + (now() - start).tv_sec * 1000;
+            if took > 300 + size as i64 / 200 {
+                slow.push((path.clone(), piece, took));
             }
         }
     }

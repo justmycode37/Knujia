@@ -1,6 +1,7 @@
 //! From nothing to agents that work together: a project, and the programs that know about it.
 
-use crate::client::{Client, DEFAULT_HUB, Person, Who};
+use knujia_client::local;
+use knujia_client::{Client, Person, Who};
 use crate::guide::SECTION;
 use crate::programs::{self, Launch, PROGRAMS, Program};
 use knujia_core::reply::{Reply, some};
@@ -15,51 +16,86 @@ const END: &str = "<!-- end of knujia -->\n";
 /// history it has in Git.
 pub fn init(words: &[String]) -> Result<Reply> {
     let dir = std::env::current_dir()?;
-    if let Ok(there) = Client::find(&dir, Who::default()) {
-        return Err(err!("already_set_up", "This already is a Knujia project, in {}.", there.project_dir().display()).next("knujia connect tells the agent programs about it."));
+    if let Some((there, _)) = local::find(&dir)? {
+        return Err(err!("already_set_up", "This already is a Knujia project, in {}.", there.display()).next("knujia connect tells the agent programs about it."));
     }
     let mut name = None;
-    let mut hub = DEFAULT_HUB.to_string();
+    let mut hub = None;
     let mut yes = false;
     let mut words = words.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
             "--yes" | "-y" => yes = true,
-            "--hub" => hub = words.next().ok_or_else(|| err!("bad_input", "--hub needs an address."))?.trim_end_matches('/').into(),
+            "--hub" => hub = Some(words.next().ok_or_else(|| err!("bad_input", "--hub needs an address."))?.trim_end_matches('/').to_string()),
             word if !word.starts_with('-') && name.is_none() => name = Some(word.to_string()),
             word => fail!("bad_input", "init doesn't know \"{word}\". It takes a name, --hub <address> and --yes."),
         }
     }
-    let name = name.unwrap_or_else(|| project_name(&dir));
+    let person = Person::at(&hub.map_or_else(local::own_hub, Ok)?)?;
+    let projects = person.projects()?;
+    let name = match name {
+        Some(name) if projects.contains(&name) => return bring(&person, &name, &dir),
+        Some(name) => name,
+        None => {
+            let name = project_name(&dir);
+            // Two folders with the same name are two projects.
+            let more = (2..).map(|n| format!("{name}-{n}"));
+            std::iter::once(name.clone()).chain(more).find(|name| !projects.contains(name)).unwrap_or(name)
+        }
+    };
     let repository = knujia_git::repository(&dir);
-    Person::at(&hub)?.create_project(&name, &dir)?;
+    person.create_project(&name)?;
+    person.settle_in(&name, &dir)?;
     let client = Client::find(&dir, Who::default())?;
+    let mut history = None;
     if repository.is_some() {
         hide_from_git(&dir)?;
-        client.call("import", json!({ "from": dir }))?;
+        // The files come in without it too.
+        history = Some(match client.call("import", json!({ "from": dir })) {
+            Ok(_) => "from Git, which stays as it is".into(),
+            Err(error) => format!("Git's history isn't here: {}", error.message),
+        });
     }
     // What isn't in Git yet, or everything if there is no Git.
-    client.call("land", json!({ "summary": format!("{name} as it was when it came to Knujia"), "why": "Work that wasn't committed yet.", "wait_s": 60 }))?;
+    land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet.")?;
     let rules = guess(&dir);
     if rules.as_object().is_some_and(|rules| !rules.is_empty()) {
         client.call("policy", json!({ "set": rules }))?;
     }
     let here = PROGRAMS.iter().filter(|p| p.is_here()).map(|p| p.title).collect::<Vec<_>>();
-    let mut reply = reply! { "project": name, "history": repository.map(|_| "from Git, which stays as it is"), "rules": rules };
+    let mut reply = reply! { "project": name, "history": history, "rules": rules };
     if here.is_empty() {
         reply.put("next", ["No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp."]);
-    } else if yes || agrees(&format!("Tell {} about Knujia, for this project only?", some(&here, 9)))? {
+    } else if yes {
         reply = reply.and(connect(&[])?);
-        client.call("land", json!({ "summary": "Tell the agent programs about Knujia", "why": "So that every agent finds it.", "wait_s": 60 }))?;
+        land(&client, "Tell the agent programs about Knujia", "So that every agent finds it.")?;
     } else {
         reply.put("next", [format!("knujia connect tells {} about Knujia. It writes only into this project, and knujia disconnect takes it back. Ask the person first.", some(&here, 9))]);
     }
     Ok(reply)
 }
 
+/// A project that the hub has already, for another computer or another directory.
+fn bring(person: &Person, name: &str, dir: &Path) -> Result<Reply> {
+    if std::fs::read_dir(dir)?.next().is_some() {
+        return Err(err!("exists", "There is a project \"{name}\" already.").next("Give this one another name: knujia init <name>.").next("Or call it in an empty directory to have that project there too."));
+    }
+    person.settle_in(name, dir)?;
+    install()?;
+    Client::find(dir, Who::default())?.call("keep", json!({}))?;
+    Ok(reply! { "project": name, "next": ["Its files are here, and so are its agents as soon as you start one."] })
+}
+
+fn land(client: &Client, summary: &str, why: &str) -> Result<()> {
+    match client.call("land", json!({ "summary": summary, "why": why })) {
+        Err(error) if !error.is("nothing_to_land") => Err(error),
+        _ => Ok(()),
+    }
+}
+
 fn project_name(dir: &Path) -> String {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
-    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect();
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_ascii_lowercase() } else { '-' }).take(50).collect();
     Some(name.trim_matches(['-', '.', '_'])).filter(|n| !n.is_empty()).unwrap_or("project").to_string()
 }
 
@@ -71,18 +107,6 @@ fn hide_from_git(dir: &Path) -> Result<()> {
         programs::write(&file, &text, &format!("{}{}.knujia/\n", text, if text.is_empty() || text.ends_with('\n') { "" } else { "\n" }))?;
     }
     Ok(())
-}
-
-/// Asks the person, if one is there. Nobody else can say yes for them.
-fn agrees(question: &str) -> Result<bool> {
-    use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Ok(false);
-    }
-    eprint!("{question} [Y/n] ");
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    Ok(matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes" | "j" | "ja"))
 }
 
 /// `knujia connect [program …]`: tells the agent programs on this computer about Knujia, for this
@@ -137,8 +161,7 @@ fn section(project: &Path, on: bool) -> Result<Vec<String>> {
 /// Puts this program where the configuration expects it, on every computer in the same place. A
 /// link, so that there is only one to update.
 fn install() -> Result<()> {
-    let home = std::env::var_os("KNUJIA_HOME").map(PathBuf::from).or_else(|| Some(std::env::home_dir()?.join(".knujia")));
-    let place = home.ok_or_else(|| err!("no_home", "There is no home directory."))?.join("bin/knujia");
+    let place = local::home()?.join("bin/knujia");
     let me = std::env::current_exe()?.canonicalize()?;
     if place.canonicalize().is_ok_and(|there| there == me) {
         return Ok(());
@@ -220,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_directory_gives_its_name() {
-        for (dir, name) in [("/x/my app", "my-app"), ("/x/.config", "config"), ("/", "project"), ("/x/über", "ber")] {
+        for (dir, name) in [("/x/My app", "my-app"), ("/x/.config", "config"), ("/", "project"), ("/x/über", "ber")] {
             assert_eq!(project_name(Path::new(dir)), name);
         }
     }

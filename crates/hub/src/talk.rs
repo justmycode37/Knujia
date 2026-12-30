@@ -37,6 +37,12 @@ pub fn thread(view: &View, task: TaskId) -> Result<Vec<String>> {
     Ok(messages.iter().map(|m| format!("{} {}: {}", m.id, m.sender, m.text)).collect())
 }
 
+/// What whoever works on these files should know: what was said to them, and to the directories they
+/// are in. The most fitting first.
+pub fn about(_view: &View, _paths: &[String]) -> Result<Vec<String>> {
+    Ok(vec![])
+}
+
 /// What an agent hasn't heard yet: messages, outcomes of its landings, what is no longer true.
 pub fn news(ctx: &Ctx) -> Result<Vec<String>> {
     ctx.project.write(|tx| {

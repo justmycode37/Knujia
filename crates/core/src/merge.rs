@@ -83,14 +83,25 @@ pub fn has_markers(text: &[u8]) -> bool {
 /// Like Git, it calls changes to neighbouring lines a conflict. With `keep_both` it doesn't, and it
 /// also keeps two separate additions in the same place.
 pub fn merge_text(base: &[u8], yours: &[u8], trunk: &[u8], keep_both: bool, labels: &Labels) -> TextMerge {
+    merge_text_inner(base, yours, trunk, keep_both, labels, true)
+}
+
+fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], keep_both: bool, labels: &Labels, allow_moved: bool) -> TextMerge {
     let base = lines(base);
     let (mut y, mut t) = (Side::new(&base, yours), Side::new(&base, trunk));
+    // If one side moved a unique block (>= 4 non-blank lines) elsewhere in the file while the
+    // other side edited inside that block, carry the edit to the block's new location first.
+    if allow_moved && let Some(moved) = merge_moved_blocks(&base, &y, &t, keep_both, labels) {
+        return moved;
+    }
     let mut out = Out::default();
     let mut regions = vec![];
     let mut kept_both = vec![];
     // Everything in the base before this is dealt with.
     let mut done = 0;
     let mut last_side = None;
+    let mut last_hunk_id: Option<&[u8]> = None;
+    let mut last_hunk_nonblank: Vec<&[u8]> = vec![];
     while let Some(start) = [y.next(), t.next()].into_iter().flatten().map(|h| h.a.start).min() {
         let (y_start, t_start) = (y.position(start), t.position(start));
         let (y_first, t_first) = (y.at, t.at);
@@ -115,13 +126,52 @@ pub fn merge_text(base: &[u8], yours: &[u8], trunk: &[u8], keep_both: bool, labe
             }
         }
         let (y_changed, t_changed) = (y.at > y_first, t.at > t_first);
-        if y_changed != t_changed {
-            if start == done && last_side.is_some_and(|last| last != y_changed) {
+        // Guard against two opposite-side hunks separated only by blank line(s) that each insert
+        // near-duplicate multi-line blocks (e.g. a diff anchor splitting the same new method on
+        // opposite sides of a blank line).
+        if y_changed != t_changed && last_side.is_some_and(|last| last != y_changed) {
+            let gap_is_blank = base[done..start].iter().all(|l| l.trim_ascii().is_empty());
+            let cur_lines = if y_changed {
+                &y.lines[y_start..y.position(end)]
+            } else {
+                &t.lines[t_start..t.position(end)]
+            };
+            if gap_is_blank && !last_hunk_nonblank.is_empty() {
+                let cur_nb: Vec<&[u8]> = cur_lines.iter().map(|l| l.trim_ascii()).filter(|l| !l.is_empty()).collect();
+                if cur_nb.len() >= 5 && last_hunk_nonblank.len() >= 5 {
+                    let prev_set: HashSet<&[u8]> = last_hunk_nonblank.iter().copied().collect();
+                    let shared = cur_nb.iter().filter(|l| prev_set.contains(*l)).count();
+                    let smaller = cur_nb.len().min(last_hunk_nonblank.len());
+                    if shared * 2 >= smaller {
+                        return whole_conflict(&base.concat(), yours, trunk, labels);
+                    }
+                }
+            }
+            if keep_both && start == done {
+                let cur_id = block_identity(cur_lines);
+                if last_hunk_id.is_some() && last_hunk_id == cur_id {
+                    return merge_text_strict(&base, yours, trunk, labels);
+                }
                 kept_both.push(out.count + 1);
             }
+        }
+        if y_changed != t_changed {
             last_side = Some(y_changed);
+            let cur_lines = if y_changed {
+                &y.lines[y_start..y.position(end)]
+            } else {
+                &t.lines[t_start..t.position(end)]
+            };
+            last_hunk_id = block_identity(cur_lines);
+            last_hunk_nonblank = if cur_lines.len() >= 5 {
+                cur_lines.iter().map(|l| l.trim_ascii()).filter(|l| !l.is_empty()).collect()
+            } else {
+                vec![]
+            };
         } else {
             last_side = None;
+            last_hunk_id = None;
+            last_hunk_nonblank.clear();
         }
         out.extend(&base[done..start]);
         done = end;
@@ -132,10 +182,22 @@ pub fn merge_text(base: &[u8], yours: &[u8], trunk: &[u8], keep_both: bool, labe
             out.extend(mine);
         } else if !y_changed {
             out.extend(theirs);
+        } else if let Some(resolved) = resolve_certain(old, mine, theirs) {
+            out.extend_owned(&resolved);
         } else if keep_both && old.is_empty() && separate(mine, theirs) {
             kept_both.push(out.count + 1);
-            out.extend(theirs);
-            out.extend(mine);
+            // Never place a new section header (`[sec]`, `## heading`) ahead of plain body lines,
+            // which would move the body lines into the wrong section.
+            if starts_section(theirs) && !starts_section(mine) {
+                out.extend(mine);
+                out.extend(theirs);
+            } else {
+                out.extend(theirs);
+                out.extend(mine);
+            }
+        } else if keep_both && let Some(resolved) = resolve_trailing_comma_add(old, mine, theirs) {
+            kept_both.push(out.count + 1);
+            out.extend_owned(&resolved);
         } else {
             // Lines both sides agree on at the edges are not part of the disagreement.
             let head = mine.iter().zip(theirs).take_while(|(a, b)| a == b).count();
@@ -220,6 +282,10 @@ impl Out {
         lines.iter().for_each(|line| self.line(line));
     }
 
+    fn extend_owned(&mut self, lines: &[Vec<u8>]) {
+        lines.iter().for_each(|line| self.line(line));
+    }
+
     fn line(&mut self, line: &[u8]) {
         // The last line of a file may have no line break. If something follows, it needs one.
         if self.text.last().is_some_and(|c| *c != b'\n') {
@@ -235,15 +301,978 @@ impl Out {
     }
 }
 
-/// Whether two additions in the same place look like separate things, such as two new functions.
-/// Additions that open alike are more likely two versions of one thing.
-fn separate(a: &[&[u8]], b: &[&[u8]]) -> bool {
-    let words = |lines: &[&[u8]]| -> Vec<Vec<u8>> {
-        lines.iter().map(|l| l.trim_ascii()).filter(|l| l.iter().any(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80)).map(Vec::from).collect()
+/// Resolves a conflicting hunk only when the combined result is certain without guessing:
+/// - same change at an edge plus an additional edit on the other side,
+/// - whitespace / uniform indentation-only change on one side (or identical non-blank edits),
+/// - single-line import blocks (deduplicated, preserving sorted order),
+/// - single-line brace/from import item lists (`use a::{X, Y};`, `from a import X, Y`).
+fn resolve_certain(old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    if let Some(r) = resolve_shared_edge(old, mine, theirs) {
+        return Some(r);
+    }
+    if let Some(r) = resolve_shared_interior(old, mine, theirs) {
+        return Some(r);
+    }
+    if let Some(r) = resolve_whitespace(old, mine, theirs) {
+        return Some(r);
+    }
+    if let Some(r) = resolve_intraline_tokens(old, mine, theirs) {
+        return Some(r);
+    }
+    if let Some(r) = resolve_import_list(old, mine, theirs) {
+        return Some(r);
+    }
+    if let Some(r) = resolve_imports(old, mine, theirs) {
+        return Some(r);
+    }
+    None
+}
+
+/// Both sides made the exact same change at one edge of `old`, and one side left the rest of `old`
+/// untouched while the other side also edited or extended that rest. Also handles both sides
+/// inserting the exact same multi-line block plus one side inserting a second blank-line-separated
+/// independent block.
+fn resolve_shared_edge(old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    let head = mine.iter().zip(theirs).take_while(|(a, b)| a == b).count();
+    let tail = mine[head..].iter().rev().zip(theirs[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    if old.is_empty() {
+        // Cherry-pick / backport + new block: both inserted the exact same >=3-line block A, and
+        // one side also inserted an independent blank-line-separated >=3-line balanced block B.
+        let non_blank = |s: &[&[u8]]| s.iter().filter(|l| !l.trim_ascii().is_empty()).count();
+        if head >= 3 {
+            let (shared, m_rest, t_rest) = (&mine[..head], &mine[head..], &theirs[head..]);
+            let extra = if m_rest.is_empty() { Some(t_rest) } else if t_rest.is_empty() { Some(m_rest) } else { None };
+            if let Some(extra) = extra
+                && non_blank(shared) >= 3
+                && non_blank(extra) >= 3
+                && (shared.last().is_some_and(|l| l.trim_ascii().is_empty()) || extra.first().is_some_and(|l| l.trim_ascii().is_empty()))
+                && delimiters_balanced_block(shared)
+                && delimiters_balanced_block(extra)
+                && block_identity(shared) != block_identity(extra)
+            {
+                let winner = if m_rest.is_empty() { theirs } else { mine };
+                return Some(winner.iter().map(|l| l.to_vec()).collect());
+            }
+        }
+        if tail >= 3 {
+            let (m_rest, t_rest) = (&mine[..mine.len() - tail], &theirs[..theirs.len() - tail]);
+            let shared = &mine[mine.len() - tail..];
+            let extra = if m_rest.is_empty() { Some(t_rest) } else if t_rest.is_empty() { Some(m_rest) } else { None };
+            if let Some(extra) = extra
+                && non_blank(shared) >= 3
+                && non_blank(extra) >= 3
+                && (extra.last().is_some_and(|l| l.trim_ascii().is_empty()) || shared.first().is_some_and(|l| l.trim_ascii().is_empty()))
+                && delimiters_balanced_block(shared)
+                && delimiters_balanced_block(extra)
+                && block_identity(shared) != block_identity(extra)
+            {
+                let winner = if m_rest.is_empty() { theirs } else { mine };
+                return Some(winner.iter().map(|l| l.to_vec()).collect());
+            }
+        }
+        return None;
+    }
+    if head > 0 {
+        let m_rest = &mine[head..];
+        let t_rest = &theirs[head..];
+        if !m_rest.is_empty() && old.len() > m_rest.len() && old.ends_with(m_rest) {
+            return Some(theirs.iter().map(|l| l.to_vec()).collect());
+        }
+        if !t_rest.is_empty() && old.len() > t_rest.len() && old.ends_with(t_rest) {
+            return Some(mine.iter().map(|l| l.to_vec()).collect());
+        }
+        if m_rest.is_empty() && !t_rest.is_empty() && old.last() == Some(&mine[head - 1]) {
+            return Some(theirs.iter().map(|l| l.to_vec()).collect());
+        }
+        if t_rest.is_empty() && !m_rest.is_empty() && old.last() == Some(&theirs[head - 1]) {
+            return Some(mine.iter().map(|l| l.to_vec()).collect());
+        }
+    }
+    if tail > 0 {
+        let m_rest = &mine[..mine.len() - tail];
+        let t_rest = &theirs[..theirs.len() - tail];
+        if !m_rest.is_empty() && old.len() > m_rest.len() && old.starts_with(m_rest) {
+            return Some(theirs.iter().map(|l| l.to_vec()).collect());
+        }
+        if !t_rest.is_empty() && old.len() > t_rest.len() && old.starts_with(t_rest) {
+            return Some(mine.iter().map(|l| l.to_vec()).collect());
+        }
+        if m_rest.is_empty() && !t_rest.is_empty() && old.first() == Some(&mine[0]) {
+            return Some(theirs.iter().map(|l| l.to_vec()).collect());
+        }
+        if t_rest.is_empty() && !m_rest.is_empty() && old.first() == Some(&theirs[0]) {
+            return Some(mine.iter().map(|l| l.to_vec()).collect());
+        }
+    }
+    None
+}
+
+/// Both sides made an identical edit in the interior of a hunk (e.g. `old = [a, b, c]`,
+/// `mine = [A, B, c]`, `theirs = [a, B, C]` -> `[A, B, C]`).
+fn resolve_shared_interior(old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    if old.len() < 2 || mine.len() < 2 || theirs.len() < 2 {
+        return None;
+    }
+    let old_set: HashSet<&[u8]> = old.iter().copied().collect();
+    for (mi, &line) in mine.iter().enumerate() {
+        if line.trim_ascii().is_empty() || old_set.contains(line) {
+            continue;
+        }
+        // Must appear once in mine and once in theirs.
+        if mine.iter().filter(|&&l| l == line).count() != 1 {
+            continue;
+        }
+        let Some(ti) = theirs.iter().position(|&l| l == line) else { continue };
+        if theirs.iter().filter(|&&l| l == line).count() != 1 {
+            continue;
+        }
+        let (m_pre, m_suf) = (&mine[..mi], &mine[mi + 1..]);
+        let (t_pre, t_suf) = (&theirs[..ti], &theirs[ti + 1..]);
+        if !m_pre.is_empty() && !t_suf.is_empty() && m_pre.len() + t_suf.len() < old.len()
+            && old.starts_with(m_pre) && old.ends_with(t_suf)
+        {
+            return Some(t_pre.iter().chain([&line]).chain(m_suf).map(|l| l.to_vec()).collect());
+        }
+        if !t_pre.is_empty() && !m_suf.is_empty() && t_pre.len() + m_suf.len() < old.len()
+            && old.starts_with(t_pre) && old.ends_with(m_suf)
+        {
+            return Some(m_pre.iter().chain([&line]).chain(t_suf).map(|l| l.to_vec()).collect());
+        }
+    }
+    None
+}
+
+/// Helper used when a keep_both duplicate-key fallback re-runs strictly.
+fn merge_text_strict(base: &[&[u8]], yours: &[u8], trunk: &[u8], labels: &Labels) -> TextMerge {
+    let b: Vec<u8> = base.concat();
+    merge_text(&b, yours, trunk, false, labels)
+}
+
+/// Detects when one side relocated a unique multi-line block (`>= 4` non-blank lines) while the
+/// other side edited inside that block, carrying the edit cleanly to the block's new location.
+fn merge_moved_blocks(base: &[&[u8]], y: &Side, t: &Side, keep_both: bool, labels: &Labels) -> Option<TextMerge> {
+    if let Some(res) = try_apply_moved(base, y, t, true, keep_both, labels) {
+        return Some(res);
+    }
+    try_apply_moved(base, t, y, false, keep_both, labels)
+}
+
+fn try_apply_moved(base: &[&[u8]], mover: &Side, editor: &Side, mover_is_yours: bool, keep_both: bool, labels: &Labels) -> Option<TextMerge> {
+    // Quick bail-out: mover must have both a pure deletion (>= 4 lines) and a pure insertion (>= 4 lines).
+    let dels: Vec<&Hunk> = mover.hunks.iter().filter(|h| h.b.is_empty() && h.a.len() >= 4).collect();
+    let inss: Vec<&Hunk> = mover.hunks.iter().filter(|h| h.a.is_empty() && h.b.len() >= 4).collect();
+    if dels.is_empty() || inss.is_empty() {
+        return None;
+    }
+    fn norm_lines<'a>(ls: &[&'a [u8]]) -> Vec<&'a [u8]> {
+        ls.iter().map(|l| l.trim_ascii()).filter(|l| !l.is_empty()).collect()
+    }
+    let mut rewritten_editor = false;
+    let mut new_editor_lines: Vec<Vec<u8>> = editor.lines.iter().map(|l| l.to_vec()).collect();
+    // Apply edits from back to front so earlier line indices stay valid.
+    let mut pairs: Vec<(&Hunk, &Hunk, Vec<Vec<u8>>)> = vec![];
+    for del in &dels {
+        // Editor must have a hunk overlapping `del.a` (and contained within `del.a`) with non-empty edit.
+        let edits: Vec<&Hunk> = editor.hunks.iter().filter(|h| h.a.start >= del.a.start && h.a.end <= del.a.end && h.a.start < del.a.end && !h.b.is_empty()).collect();
+        if edits.is_empty() {
+            continue;
+        }
+        // Make sure editor has no hunk straddling the boundary of `del.a`.
+        if editor.hunks.iter().any(|h| (h.a.start < del.a.start && h.a.end > del.a.start) || (h.a.start < del.a.end && h.a.end > del.a.end)) {
+            continue;
+        }
+        let old_block = &base[del.a.clone()];
+        let old_norm = norm_lines(old_block);
+        if old_norm.len() < 4 {
+            continue;
+        }
+        // Find a unique matching insertion in `mover`.
+        let matches: Vec<&Hunk> = inss.iter().copied().filter(|ins| norm_lines(&mover.lines[ins.b.clone()]) == old_norm).collect();
+        if matches.len() != 1 {
+            continue;
+        }
+        let ins = matches[0];
+        // Insertion site must not overlap with an edit in `editor`.
+        if editor.hunks.iter().any(|h| h.a.start <= ins.a.start && h.a.end >= ins.a.start) {
+            continue;
+        }
+        // Reconstruct editor's modified version of `del.a`.
+        let mut ed_block: Vec<&[u8]> = vec![];
+        let mut cur = del.a.start;
+        for h in &edits {
+            ed_block.extend_from_slice(&base[cur..h.a.start]);
+            ed_block.extend_from_slice(&editor.lines[h.b.clone()]);
+            cur = h.a.end;
+        }
+        ed_block.extend_from_slice(&base[cur..del.a.end]);
+        let moved_block = &mover.lines[ins.b.clone()];
+        // Merge old_block -> (moved_block, ed_block): handles both verbatim moves and uniform re-indents!
+        let merged_block = if moved_block == old_block {
+            ed_block.iter().map(|l| l.to_vec()).collect()
+        } else if let Some(reindented) = apply_uniform_indent(old_block, moved_block, &ed_block) {
+            reindented
+        } else {
+            continue;
+        };
+        pairs.push((del, ins, merged_block));
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    // Rewrite mover's inserted block with `merged_block` and revert editor's edit at `del.a` back
+    // to `base[del.a]` so the standard 3-way merge cleanly deletes `del.a` and inserts `merged_block`.
+    let mut m_lines: Vec<Vec<u8>> = mover.lines.iter().map(|l| l.to_vec()).collect();
+    pairs.sort_by_key(|(_, ins, _)| std::cmp::Reverse(ins.b.start));
+    for (_, ins, merged_block) in &pairs {
+        m_lines.splice(ins.b.clone(), merged_block.iter().cloned());
+    }
+    pairs.sort_by_key(|(del, _, _)| std::cmp::Reverse(del.a.start));
+    for (del, _, _) in &pairs {
+        // Locate `del.a` in `editor.lines` and restore it to `base[del.a]` (so mover's deletion wins cleanly).
+        let edits: Vec<&Hunk> = editor.hunks.iter().filter(|h| h.a.start >= del.a.start && h.a.end <= del.a.end && h.a.start < del.a.end).collect();
+        for h in edits.into_iter().rev() {
+            new_editor_lines.splice(h.b.clone(), base[h.a.clone()].iter().map(|l| l.to_vec()));
+            rewritten_editor = true;
+        }
+    }
+    if !rewritten_editor {
+        return None;
+    }
+    let m_bytes: Vec<u8> = m_lines.into_iter().flatten().collect();
+    let e_bytes: Vec<u8> = new_editor_lines.into_iter().flatten().collect();
+    let b_bytes: Vec<u8> = base.concat();
+    let (y_bytes, t_bytes) = if mover_is_yours { (m_bytes, e_bytes) } else { (e_bytes, m_bytes) };
+    Some(merge_text_inner(&b_bytes, &y_bytes, &t_bytes, keep_both, labels, false))
+}
+
+/// Token-level three-way merge for a single line modified on both sides.
+///
+/// Version numbers (like `v2.55.0`), identifiers, and quoted strings are kept as atomic tokens so
+/// edits inside one version/string never combine into a hybrid value. Non-overlapping token hunks
+/// must be separated by at least two non-whitespace tokens (or a comma plus a token).
+fn resolve_intraline_tokens(old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    if old.len() != 1 || mine.len() != 1 || theirs.len() != 1 {
+        return None;
+    }
+    let (o, m, t) = (old[0], mine[0], theirs[0]);
+    if o.len() > 250 || m.len() > 250 || t.len() > 250 {
+        return None;
+    }
+    if o.trim_ascii().starts_with(b"|") {
+        return None;
+    }
+    let (ot, mt, tt) = (tokenize_line(o)?, tokenize_line(m)?, tokenize_line(t)?);
+    let (hm, ht) = (hunks(&ot, &mt), hunks(&ot, &tt));
+    if hm.is_empty() || ht.is_empty() {
+        return None;
+    }
+    // Reject if both sides added or moved the same identifier token (prevents duplicating moved
+    // tokens such as `CallerBoundsIterator` or `mixed_script_confusables`).
+    let is_ident = |tok: &[u8]| tok.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
+    let m_added_id: HashSet<&[u8]> = hm
+        .iter()
+        .flat_map(|h| mt[h.b.clone()].iter().copied().filter(|t| is_ident(t) && !ot[h.a.clone()].contains(t)))
+        .collect();
+    let t_added_id: HashSet<&[u8]> = ht
+        .iter()
+        .flat_map(|h| tt[h.b.clone()].iter().copied().filter(|t| is_ident(t) && !ot[h.a.clone()].contains(t)))
+        .collect();
+    if m_added_id.iter().any(|id| t_added_id.contains(id)) {
+        return None;
+    }
+    let m_del_id: HashSet<&[u8]> = hm
+        .iter()
+        .flat_map(|h| ot[h.a.clone()].iter().copied().filter(|t| is_ident(t) && !mt[h.b.clone()].contains(t)))
+        .collect();
+    let t_del_id: HashSet<&[u8]> = ht
+        .iter()
+        .flat_map(|h| ot[h.a.clone()].iter().copied().filter(|t| is_ident(t) && !tt[h.b.clone()].contains(t)))
+        .collect();
+    if m_added_id.iter().any(|id| t_del_id.contains(id)) || t_added_id.iter().any(|id| m_del_id.contains(id)) {
+        return None;
+    }
+    let is_ws = |tok: &[u8]| tok.iter().all(|b| b.is_ascii_whitespace());
+    let mut out: Vec<&[u8]> = vec![];
+    let (mut im, mut it, mut done) = (0usize, 0usize, 0usize);
+    while im < hm.len() || it < ht.len() {
+        let nm = hm.get(im);
+        let nt = ht.get(it);
+        match (nm, nt) {
+            (Some(a), Some(b)) => {
+                // Identical edit on both sides?
+                if a.a == b.a && mt[a.b.clone()] == tt[b.b.clone()] {
+                    out.extend_from_slice(&ot[done..a.a.start]);
+                    out.extend_from_slice(&mt[a.b.clone()]);
+                    done = a.a.end;
+                    im += 1;
+                    it += 1;
+                    continue;
+                }
+                let (first, second) = if a.a.start <= b.a.start { (a, b) } else { (b, a) };
+                // Overlap or touching?
+                if first.a.end >= second.a.start {
+                    return None;
+                }
+                // Require safe separation between the two edits: at least 2 non-whitespace tokens
+                // (or a `,` plus at least 1 non-whitespace token in a list).
+                let gap = &ot[first.a.end..second.a.start];
+                let non_ws = gap.iter().filter(|tok| !is_ws(tok)).count();
+                if non_ws < 2 {
+                    return None;
+                }
+                // Emit whichever comes first.
+                if a.a.start < b.a.start {
+                    out.extend_from_slice(&ot[done..a.a.start]);
+                    out.extend_from_slice(&mt[a.b.clone()]);
+                    done = a.a.end;
+                    im += 1;
+                } else {
+                    out.extend_from_slice(&ot[done..b.a.start]);
+                    out.extend_from_slice(&tt[b.b.clone()]);
+                    done = b.a.end;
+                    it += 1;
+                }
+            }
+            (Some(a), None) => {
+                out.extend_from_slice(&ot[done..a.a.start]);
+                out.extend_from_slice(&mt[a.b.clone()]);
+                done = a.a.end;
+                im += 1;
+            }
+            (None, Some(b)) => {
+                out.extend_from_slice(&ot[done..b.a.start]);
+                out.extend_from_slice(&tt[b.b.clone()]);
+                done = b.a.end;
+                it += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out.extend_from_slice(&ot[done..]);
+    let merged: Vec<u8> = out.into_iter().flat_map(|s| s.iter().copied()).collect();
+    // Never produce unbalanced delimiters when both inputs were balanced.
+    if balanced_line(m) && balanced_line(t) && !balanced_line(&merged) {
+        return None;
+    }
+    Some(vec![merged])
+}
+
+/// Splits a single line into tokens where identifiers, version numbers (`v2.55.0`, `1.2.3`), and
+/// quoted string literals stay atomic. Returns `None` if a string literal is unclosed.
+fn tokenize_line(line: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut toks = vec![];
+    let mut i = 0;
+    while i < line.len() {
+        let b = line[i];
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let start = i;
+            i += 1;
+            let mut esc = false;
+            while i < line.len() {
+                if esc {
+                    esc = false;
+                } else if line[i] == b'\\' {
+                    esc = true;
+                } else if line[i] == b {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if i == start + 1 || line[i - 1] != b {
+                return None;
+            }
+            toks.push(&line[start..i]);
+        } else if b.is_ascii_whitespace() {
+            let start = i;
+            while i < line.len() && line[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            toks.push(&line[start..i]);
+        } else if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < line.len() && (line[i].is_ascii_alphanumeric() || line[i] == b'_') {
+                i += 1;
+            }
+            // Keep dotted version/decimal tokens atomic (e.g. `v2.55.0`, `3.14`, `1.0.0-rc1`).
+            while i + 1 < line.len() && line[i] == b'.' && line[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < line.len() && (line[i].is_ascii_alphanumeric() || line[i] == b'_' || line[i] == b'-') {
+                    i += 1;
+                }
+            }
+            toks.push(&line[start..i]);
+        } else if i + 1 < line.len()
+            && matches!(&line[i..i + 2], b"::" | b"->" | b"=>" | b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||")
+        {
+            toks.push(&line[i..i + 2]);
+            i += 2;
+        } else {
+            toks.push(&line[i..i + 1]);
+            i += 1;
+        }
+    }
+    Some(toks)
+}
+
+fn balanced_line(line: &[u8]) -> bool {
+    let mut stack = vec![];
+    let mut q: Option<u8> = None;
+    let mut esc = false;
+    for &b in line {
+        if let Some(quote) = q {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == quote {
+                q = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => q = Some(b),
+            b'(' | b'[' | b'{' => stack.push(b),
+            b')' if stack.pop() != Some(b'(') => return false,
+            b']' if stack.pop() != Some(b'[') => return false,
+            b'}' if stack.pop() != Some(b'{') => return false,
+            _ => {}
+        }
+    }
+    q.is_none() && stack.is_empty()
+}
+
+/// Resolves conflicts where both sides made the same non-blank edit (differing only in blank lines
+/// or horizontal whitespace), or one side only changed trailing whitespace / uniform indentation.
+fn resolve_whitespace(old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    fn strip_end<'a>(ls: &[&'a [u8]]) -> Vec<&'a [u8]> {
+        ls.iter().map(|l| l.trim_ascii_end()).collect()
+    }
+    // 1. One side only changed trailing whitespace / line endings (CRLF vs LF).
+    if !old.is_empty() {
+        let (ob, mb, tb) = (strip_end(old), strip_end(mine), strip_end(theirs));
+        if mb == ob && tb != ob {
+            return Some(theirs.iter().map(|l| l.to_vec()).collect());
+        }
+        if tb == ob && mb != ob {
+            return Some(mine.iter().map(|l| l.to_vec()).collect());
+        }
+    }
+    // 2. Both sides produced the exact same non-blank lines modulo trailing whitespace.
+    fn non_blank<'a>(ls: &[&'a [u8]]) -> Vec<&'a [u8]> {
+        ls.iter().map(|l| l.trim_ascii_end()).filter(|l| !l.is_empty()).collect()
+    }
+    let (nm, nt) = (non_blank(mine), non_blank(theirs));
+    if !nm.is_empty() && nm == nt {
+        let no = non_blank(old);
+        if nm != no {
+            // Both made the exact same substantive edit; pick the side with more formatting changes
+            // (e.g. added blank lines around the block) deterministically.
+            let chosen = if mine.len() >= theirs.len() { mine } else { theirs };
+            return Some(chosen.iter().map(|l| l.to_vec()).collect());
+        }
+    }
+    // 3. One side only shifted leading indentation uniformly (e.g. wrapped block in `if`), while the
+    // other side edited content inside the block.
+    if !old.is_empty() {
+        if let Some(res) = apply_uniform_indent(old, mine, theirs) {
+            return Some(res);
+        }
+        if let Some(res) = apply_uniform_indent(old, theirs, mine) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+/// If `shifted` is identical to `old` except every non-blank line gained or lost the exact same
+/// leading whitespace prefix, apply that indentation shift to `edited`.
+fn apply_uniform_indent(old: &[&[u8]], shifted: &[&[u8]], edited: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    if old.len() != shifted.len() {
+        return None;
+    }
+    enum Delta<'a> {
+        Add(&'a [u8]),
+        Remove(&'a [u8]),
+    }
+    let mut delta: Option<Delta> = None;
+    for (&o, &s) in old.iter().zip(shifted) {
+        if o.trim_ascii().is_empty() && s.trim_ascii().is_empty() {
+            continue;
+        }
+        if let Some(rest) = s.strip_suffix(o) {
+            if rest.is_empty() || !rest.iter().all(|b| *b == b' ' || *b == b'\t') {
+                return None;
+            }
+            match delta {
+                None => delta = Some(Delta::Add(rest)),
+                Some(Delta::Add(d)) if d == rest => {}
+                _ => return None,
+            }
+        } else {
+            let rest = o.strip_suffix(s)?;
+            if rest.is_empty() || !rest.iter().all(|b| *b == b' ' || *b == b'\t') {
+                return None;
+            }
+            match delta {
+                None => delta = Some(Delta::Remove(rest)),
+                Some(Delta::Remove(d)) if d == rest => {}
+                _ => return None,
+            }
+        }
+    }
+    let delta = delta?;
+    let mut out = Vec::with_capacity(edited.len());
+    for &line in edited {
+        if line.trim_ascii().is_empty() {
+            out.push(line.to_vec());
+        } else {
+            match delta {
+                Delta::Add(prefix) => {
+                    let mut v = Vec::with_capacity(prefix.len() + line.len());
+                    v.extend_from_slice(prefix);
+                    v.extend_from_slice(line);
+                    out.push(v);
+                }
+                Delta::Remove(prefix) => {
+                    let rest = line.strip_prefix(prefix)?;
+                    out.push(rest.to_vec());
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// True if `line` is a self-contained single-line import statement.
+fn is_single_import(line: &[u8]) -> bool {
+    let s = line.trim_ascii();
+    if s.is_empty() {
+        return false;
+    }
+    // Must have balanced braces/parens on one line (never a multi-line import block).
+    let (mut b, mut p) = (0i32, 0i32);
+    for &c in s {
+        match c {
+            b'{' => b += 1,
+            b'}' => b -= 1,
+            b'(' => p += 1,
+            b')' => p -= 1,
+            _ => {}
+        }
+        if b < 0 || p < 0 {
+            return false;
+        }
+    }
+    if b != 0 || p != 0 {
+        return false;
+    }
+    (s.starts_with(b"use ") && s.ends_with(b";"))
+        || (s.starts_with(b"using ") && s.ends_with(b";"))
+        || s.starts_with(b"#include ")
+        || s.starts_with(b"import ")
+        || (s.starts_with(b"from ") && s.windows(8).any(|w| w == b" import "))
+        || s.starts_with(b"require ")
+        || s.starts_with(b"require_relative ")
+}
+
+/// Extracts all locally bound names or module-list prefixes from a single-line import so two
+/// imports touching the same symbol or `{...}` group are never duplicated side by side.
+fn import_keys(line: &[u8]) -> Vec<Vec<u8>> {
+    let s = line.trim_ascii();
+    let s = s.strip_suffix(b";").unwrap_or(s).trim_ascii();
+    let mut keys = vec![];
+    if let (Some(l), Some(r)) = (s.iter().position(|&c| c == b'{'), s.iter().rposition(|&c| c == b'}'))
+        && l < r
+    {
+        // Key the module prefix itself (e.g. `use crate::core::`) so two brace-imports from the
+        // same module are merged by `resolve_import_list`, never pasted as two lines.
+        keys.push(s[..l].trim_ascii().to_vec());
+        for part in s[l + 1..r].split(|&c| c == b',') {
+            let p = part.trim_ascii();
+            if !p.is_empty() {
+                let sym = p.windows(4).rposition(|w| w == b" as ").map_or(p, |i| p[i + 4..].trim_ascii());
+                keys.push(sym.to_vec());
+            }
+        }
+        return keys;
+    }
+    if let Some(pos) = s.windows(4).rposition(|w| w == b" as ") {
+        let alias = s[pos + 4..].trim_ascii();
+        if alias != b"_" && !alias.is_empty() {
+            keys.push(alias.to_vec());
+            return keys;
+        }
+    }
+    if let Some(pos) = s.windows(8).position(|w| w == b" import ") {
+        for part in s[pos + 8..].split(|&c| c == b',') {
+            let p = part.trim_ascii();
+            if !p.is_empty() {
+                let sym = p.windows(4).rposition(|w| w == b" as ").map_or(p, |i| p[i + 4..].trim_ascii());
+                keys.push(sym.to_vec());
+            }
+        }
+        return keys;
+    }
+    if (s.starts_with(b"use ") || s.starts_with(b"import "))
+        && let Some(tail) = s.rsplit(|c| *c == b':' || *c == b'\\' || *c == b'.' || *c == b' ').next()
+        && !tail.is_empty()
+        && tail != b"*"
+    {
+        keys.push(tail.to_vec());
+    }
+    keys
+}
+
+/// Merges single-line import blocks by set operations (keep untouched, add both sides' additions,
+/// drop deletions, deduplicate), preserving alphabetical order when the inputs were sorted.
+fn resolve_imports(old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    let all_imports = |ls: &[&[u8]]| ls.iter().all(|l| l.trim_ascii().is_empty() || is_single_import(l));
+    let has_import = |ls: &[&[u8]]| ls.iter().any(|l| is_single_import(l));
+    if !all_imports(old) || !all_imports(mine) || !all_imports(theirs) {
+        return None;
+    }
+    if !has_import(mine) && !has_import(theirs) {
+        return None;
+    }
+    // Only merge pure additions or adjacent edits; never resolve when one side deleted an import
+    // while the other modified the same region (often an API removal/rename).
+    if !old.is_empty() && (mine.is_empty() || theirs.is_empty()) {
+        return None;
+    }
+    let no_internal_blanks = |ls: &[&[u8]]| {
+        let trimmed = ls.iter().skip_while(|l| l.trim_ascii().is_empty()).collect::<Vec<_>>();
+        let end = trimmed.iter().rposition(|l| !l.trim_ascii().is_empty()).map_or(0, |i| i + 1);
+        trimmed[..end].iter().all(|l| !l.trim_ascii().is_empty())
     };
-    let (a, b) = (words(a), words(b));
-    let inside = |x: &[Vec<u8>], y: &[Vec<u8>]| x.iter().all(|line| y.contains(line));
-    !a.is_empty() && !b.is_empty() && a[0] != b[0] && !inside(&a, &b) && !inside(&b, &a)
+    if !no_internal_blanks(old) || !no_internal_blanks(mine) || !no_internal_blanks(theirs) {
+        return None;
+    }
+    fn items<'a>(ls: &[&'a [u8]]) -> Vec<&'a [u8]> {
+        ls.iter().copied().filter(|l| !l.trim_ascii().is_empty()).collect()
+    }
+    let (oi, mi, ti) = (items(old), items(mine), items(theirs));
+    let o_set: HashSet<&[u8]> = oi.iter().copied().collect();
+    let m_set: HashSet<&[u8]> = mi.iter().copied().collect();
+    let t_set: HashSet<&[u8]> = ti.iter().copied().collect();
+
+    // If one side deleted a base import that the other side did NOT delete, and the other side
+    // replaced/added something in the same region, don't guess (could be an API rename/removal).
+    let m_deleted = oi.iter().any(|l| !m_set.contains(l));
+    let t_deleted = oi.iter().any(|l| !t_set.contains(l));
+    if m_deleted || t_deleted {
+        return None;
+    }
+
+    // Check for colliding local bindings or shared module prefixes across added imports.
+    let m_added: Vec<&[u8]> = mi.iter().copied().filter(|l| !o_set.contains(l)).collect();
+    let t_added: Vec<&[u8]> = ti.iter().copied().filter(|l| !o_set.contains(l)).collect();
+    let m_keys: HashSet<Vec<u8>> = m_added.iter().flat_map(|l| import_keys(l)).collect();
+    for ta in &t_added {
+        if m_added.contains(ta) {
+            continue;
+        }
+        if import_keys(ta).iter().any(|k| m_keys.contains(k)) {
+            return None;
+        }
+    }
+    // Also check collisions against kept base imports (e.g. `use a::Foo;` vs `use a::{Foo, Bar};`).
+    let o_keys: HashSet<Vec<u8>> = oi.iter().flat_map(|l| import_keys(l)).collect();
+    if m_added.iter().chain(&t_added).any(|a| import_keys(a).iter().any(|k| o_keys.contains(k))) {
+        return None;
+    }
+
+    let mut out: Vec<&[u8]> = vec![];
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    // Keep everything from `theirs` that wasn't deleted by `mine`, then append `mine`'s new additions.
+    for &l in &ti {
+        if (!o_set.contains(l) || m_set.contains(l)) && seen.insert(l) {
+            out.push(l);
+        }
+    }
+    for &l in &mi {
+        if !o_set.contains(l) && seen.insert(l) {
+            out.push(l);
+        }
+    }
+    // If both `mine` and `theirs` were alphabetically sorted, keep the merged imports sorted too.
+    let is_sorted = |ls: &[&[u8]]| ls.windows(2).all(|w| w[0] <= w[1]);
+    if is_sorted(&mi) && is_sorted(&ti) {
+        out.sort_unstable();
+    }
+    // Preserve leading/trailing blank lines if both sides had them.
+    let lead_blank = mine.first().is_some_and(|l| l.trim_ascii().is_empty()) || theirs.first().is_some_and(|l| l.trim_ascii().is_empty());
+    let trail_blank = mine.last().is_some_and(|l| l.trim_ascii().is_empty()) || theirs.last().is_some_and(|l| l.trim_ascii().is_empty());
+    let mut result = Vec::with_capacity(out.len() + 2);
+    if lead_blank {
+        result.push(b"\n".to_vec());
+    }
+    result.extend(out.into_iter().map(|l| l.to_vec()));
+    if trail_blank {
+        result.push(b"\n".to_vec());
+    }
+    Some(result)
+}
+
+/// Merges single-line comma-separated import lists such as:
+///   `use crate::core::{A, B, C};`
+///   `import { a, b } from './mod';`
+///   `from pkg import a, b`
+fn resolve_import_list(old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    if old.len() != 1 || mine.len() != 1 || theirs.len() != 1 {
+        return None;
+    }
+    let (o, m, t) = (old[0], mine[0], theirs[0]);
+    if !is_single_import(o) || !is_single_import(m) || !is_single_import(t) {
+        return None;
+    }
+    fn split_list(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+        if let (Some(l), Some(r)) = (line.iter().position(|&c| c == b'{'), line.iter().rposition(|&c| c == b'}'))
+            && l < r
+        {
+            return Some((&line[..=l], &line[l + 1..r], &line[r..]));
+        }
+        if let Some(pos) = line.windows(8).position(|w| w == b" import ") {
+            let nl = if line.ends_with(b"\r\n") { 2 } else if line.ends_with(b"\n") { 1 } else { 0 };
+            return Some((&line[..pos + 8], &line[pos + 8..line.len() - nl], &line[line.len() - nl..]));
+        }
+        None
+    }
+    let ((op, om, os), (mp, mm, ms), (tp, tm, ts)) = (split_list(o)?, split_list(m)?, split_list(t)?);
+    if op != mp || op != tp || os != ms || os != ts {
+        return None;
+    }
+    fn parse_items(body: &[u8]) -> Option<(bool, Vec<&[u8]>)> {
+        let padded = body.starts_with(b" ") && body.ends_with(b" ");
+        let mut items = vec![];
+        for part in body.split(|&c| c == b',') {
+            let item = part.trim_ascii();
+            if item.is_empty() {
+                continue;
+            }
+            // Only plain identifiers / `a as b` / `self`, never nested braces or quotes.
+            if !item.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b' ' | b':' | b'*')) {
+                return None;
+            }
+            items.push(item);
+        }
+        (!items.is_empty()).then_some((padded, items))
+    }
+    let ((padded, oi), (_, mi), (_, ti)) = (parse_items(om)?, parse_items(mm)?, parse_items(tm)?);
+    let o_set: HashSet<&[u8]> = oi.iter().copied().collect();
+    let m_set: HashSet<&[u8]> = mi.iter().copied().collect();
+    // Reject if both sides added items that refer to the same base symbol (e.g. `Foo` vs `Foo as _`).
+    fn base_sym(item: &[u8]) -> &[u8] {
+        item.windows(4).position(|w| w == b" as ").map_or(item, |i| item[..i].trim_ascii())
+    }
+    let m_added_syms: HashSet<&[u8]> = mi.iter().copied().filter(|x| !o_set.contains(x)).map(base_sym).collect();
+    for &item in &ti {
+        if !o_set.contains(item) && !m_set.contains(item) && m_added_syms.contains(base_sym(item)) {
+            return None;
+        }
+    }
+
+    let mut out: Vec<&[u8]> = vec![];
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    for &item in &ti {
+        if (!o_set.contains(item) || m_set.contains(item)) && seen.insert(item) {
+            out.push(item);
+        }
+    }
+    for &item in &mi {
+        if !o_set.contains(item) && seen.insert(item) {
+            out.push(item);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    // Preserve sorted order if both sides were sorted (case-sensitive or case-insensitive).
+    let sorted_ci = |ls: &[&[u8]]| ls.windows(2).all(|w| w[0].to_ascii_lowercase() <= w[1].to_ascii_lowercase());
+    let sorted = |ls: &[&[u8]]| ls.windows(2).all(|w| w[0] <= w[1]);
+    if sorted(&mi) && sorted(&ti) {
+        out.sort_unstable();
+    } else if sorted_ci(&mi) && sorted_ci(&ti) {
+        out.sort_by_key(|a| a.to_ascii_lowercase());
+    }
+    let mut line = Vec::with_capacity(o.len() + 64);
+    line.extend_from_slice(op);
+    if padded {
+        line.push(b' ');
+    }
+    for (i, item) in out.iter().enumerate() {
+        if i > 0 {
+            line.extend_from_slice(b", ");
+        }
+        line.extend_from_slice(item);
+    }
+    if padded {
+        line.push(b' ');
+    }
+    line.extend_from_slice(os);
+    Some(vec![line])
+}
+
+/// Handles both sides appending an entry to a comma-separated list whose last line lacked a
+/// trailing comma: both added `,` to `old[0]` and appended distinct items.
+fn resolve_trailing_comma_add(old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    if old.len() != 1 || mine.len() < 2 || theirs.len() < 2 {
+        return None;
+    }
+    let orig = old[0].trim_ascii_end();
+    if orig.ends_with(b",") {
+        return None;
+    }
+    let with_comma = |l: &[u8]| l.trim_ascii_end().strip_suffix(b",") == Some(orig);
+    if !with_comma(mine[0]) || !with_comma(theirs[0]) || mine[0] != theirs[0] {
+        return None;
+    }
+    let (m_add, t_add) = (&mine[1..], &theirs[1..]);
+    if !separate(m_add, t_add) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(1 + t_add.len() + m_add.len());
+    out.push(theirs[0].to_vec());
+    for (i, &line) in t_add.iter().enumerate() {
+        if i + 1 == t_add.len() && !line.trim_ascii_end().ends_with(b",") {
+            let trimmed = line.trim_ascii_end();
+            let nl = &line[trimmed.len()..];
+            let mut v = Vec::with_capacity(line.len() + 1);
+            v.extend_from_slice(trimmed);
+            v.push(b',');
+            v.extend_from_slice(nl);
+            out.push(v);
+        } else {
+            out.push(line.to_vec());
+        }
+    }
+    out.extend(m_add.iter().map(|l| l.to_vec()));
+    Some(out)
+}
+
+/// True if the first non-blank line of `lines` opens a section header (`[sec]`, `## heading`).
+fn starts_section(lines: &[&[u8]]) -> bool {
+    let Some(first) = lines.iter().map(|l| l.trim_ascii()).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    (first.starts_with(b"[") && first.ends_with(b"]"))
+        || first.starts_with(b"# ")
+        || first.starts_with(b"## ")
+        || first.starts_with(b"### ")
+}
+
+/// Extracts a defined key or top-level declaration identifier from a block's opening line so two
+/// versions of the same key/function/test are never kept side by side.
+fn block_identity<'a>(lines: &[&'a [u8]]) -> Option<&'a [u8]> {
+    // Skip blank lines, doc comments, and attributes/decorators (`#[...]`, `@Test`, `/* ... */`, `///`).
+    let mut in_block_comment = false;
+    let mut sig = None;
+    for line in lines {
+        let l = line.trim_ascii();
+        if l.is_empty() {
+            continue;
+        }
+        if in_block_comment {
+            if l.windows(2).any(|w| w == b"*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if l.starts_with(b"/*") {
+            if !l.windows(2).any(|w| w == b"*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        if l.starts_with(b"#[") || l.starts_with(b"@") || l.starts_with(b"//") {
+            continue;
+        }
+        sig = Some(l);
+        break;
+    }
+    let sig = sig?;
+    // Key-value assignment (`key = ...`, `"key": ...`, `key: ...`), never `::` or `==`/`!=`/`<=`/`>=`.
+    for i in 0..sig.len() {
+        let c = sig[i];
+        let prev = i.checked_sub(1).map(|p| sig[p]);
+        let next = sig.get(i + 1).copied();
+        let is_single_eq = c == b'=' && !matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) && next != Some(b'=') && next != Some(b'>');
+        let is_single_colon = c == b':' && prev != Some(b':') && next != Some(b':');
+        if is_single_eq || is_single_colon {
+            let lhs = sig[..i].trim_ascii();
+            if !lhs.is_empty()
+                && !lhs.contains(&b'(')
+                && lhs.len() <= 80
+                && !lhs.starts_with(b"if ")
+                && !lhs.starts_with(b"for ")
+                && !lhs.starts_with(b"while ")
+                && !lhs.starts_with(b"return ")
+            {
+                return Some(lhs);
+            }
+            break;
+        }
+    }
+    Some(sig)
+}
+
+/// Whether two additions in the same place look like separate things, such as two new functions.
+/// Additions that open alike (after skipping attributes/decorators/comments), define the same
+/// key/symbol, or have unbalanced delimiters are treated as conflicts.
+fn separate(a: &[&[u8]], b: &[&[u8]]) -> bool {
+    fn words<'a>(lines: &[&'a [u8]]) -> Vec<&'a [u8]> {
+        lines.iter().map(|l| l.trim_ascii()).filter(|l| l.iter().any(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80)).collect()
+    }
+    let (wa, wb) = (words(a), words(b));
+    if wa.is_empty() || wb.is_empty() {
+        return false;
+    }
+    if block_identity(a) == block_identity(b) {
+        return false;
+    }
+    let inside = |x: &[&[u8]], y: &[&[u8]]| x.iter().all(|line| y.contains(line));
+    if inside(&wa, &wb) || inside(&wb, &wa) {
+        return false;
+    }
+    // Reject if the additions look like partial/unbalanced fragments of a block.
+    if !delimiters_balanced_block(a) || !delimiters_balanced_block(b) {
+        return false;
+    }
+    true
+}
+
+fn delimiters_balanced_block(lines: &[&[u8]]) -> bool {
+    let mut stack = vec![];
+    for line in lines {
+        // Reset single-line string state per line to avoid tripping on comments/apostrophes like `don't`.
+        let mut q: Option<u8> = None;
+        let mut esc = false;
+        let trimmed = line.trim_ascii();
+        if trimmed.starts_with(b"//") || trimmed.starts_with(b"# ") || trimmed.starts_with(b"* ") {
+            continue;
+        }
+        for &b in trimmed {
+            if let Some(quote) = q {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == quote {
+                    q = None;
+                }
+                continue;
+            }
+            match b {
+                b'"' => q = Some(b),
+                b'(' | b'[' | b'{' => stack.push(b),
+                b')' if stack.pop() != Some(b'(') => return false,
+                b']' if stack.pop() != Some(b'[') => return false,
+                b'}' if stack.pop() != Some(b'{') => return false,
+                _ => {}
+            }
+        }
+    }
+    stack.is_empty()
 }
 
 pub enum FileMerge {
@@ -1192,6 +2221,117 @@ mod tests {
         assert!(conflicts.is_empty(), "{conflicts:?}");
         assert!(files["new/f7.rs"].contains("v0 = 10") && files["new/f7.rs"].contains("v9 = 99"));
         assert!(!files.contains_key("old/f7.rs"));
+    }
+
+    #[test]
+    fn same_change_plus_more_resolves_cleanly() {
+        // Shared prefix edit: yours changed a->A, trunk changed a->A AND b->B.
+        assert_eq!(merge("a\nb\nc\n", "A\nb\nc\n", "A\nB\nc\n", false).0, "A\nB\nc\n");
+        // Shared interior edit: yours changed a->A, b->B; trunk changed b->B, c->C.
+        assert_eq!(merge("a\nb\nc\n", "A\nB\nc\n", "a\nB\nC\n", false).0, "A\nB\nC\n");
+        // Cherry-picked block plus a second blank-line-separated block (like git/ce5664b1).
+        let base = "top\n";
+        let blk_a = "if test -f /a; then\n  run_a\nfi\n";
+        let blk_b = "if test -f /b; then\n  run_b\nfi\n";
+        let y = format!("{base}\n{blk_a}");
+        let t = format!("{base}\n{blk_a}\n{blk_b}");
+        assert_eq!(merge(base, &y, &t, false), (t.clone(), 0, vec![]));
+        assert_eq!(merge(base, &t, &y, false), (t, 0, vec![]));
+    }
+
+    #[test]
+    fn whitespace_and_uniform_indentation_shifts_merge_cleanly() {
+        // Trailing whitespace / blank lines around an identical edit.
+        let base = "a\nb\nc\n";
+        assert_eq!(merge(base, "a\nB\nc\n", "a\n\nB\n\nc\n", false).1, 0);
+        // Uniform indentation shift (wrapping a block in `if`) + content edit inside.
+        let base = "x = 1;\ny = 2;\nz = 3;\n";
+        let indented = "    x = 1;\n    y = 2;\n    z = 3;\n";
+        let edited = "x = 1;\ny = 20;\nz = 3;\n";
+        let want = "    x = 1;\n    y = 20;\n    z = 3;\n";
+        assert_eq!(merge(base, indented, edited, false).0, want);
+        assert_eq!(merge(base, edited, indented, false).0, want);
+    }
+
+    #[test]
+    fn import_blocks_and_import_lists_merge_and_deduplicate() {
+        // Sorted single-line imports merge and deduplicate in sorted order.
+        let base = "use a::A;\nuse d::D;\n";
+        let y = "use a::A;\nuse b::B;\nuse c::C;\nuse d::D;\n";
+        let t = "use a::A;\nuse c::C;\nuse d::D;\n";
+        assert_eq!(merge(base, y, t, false), (y.into(), 0, vec![]));
+        // Colliding local bindings stay a conflict.
+        assert_eq!(merge("use a::A;\n", "use a::A;\nuse x::Foo;\n", "use a::A;\nuse y::Foo;\n", false).1, 1);
+        // Single-line brace import list preserves insertion position (cargo/ce0b8e85).
+        let b = "use crate::core::{nightly_features_allowed, CliUnstable, Shell, SourceId, Workspace};\n";
+        let y = "use crate::core::{nightly_features_allowed, CliUnstable, Dependency, Shell, SourceId, Workspace};\n";
+        let t = "use crate::core::{features, CliUnstable, Shell, SourceId, Workspace};\n";
+        let want = "use crate::core::{features, CliUnstable, Dependency, Shell, SourceId, Workspace};\n";
+        assert_eq!(merge(b, y, t, false), (want.into(), 0, vec![]));
+        // Same base symbol with `as _` stays a conflict (rust-clippy/2a16bb2f).
+        let b = "use ty::{self, Ty};\n";
+        let y = "use ty::{self, Foo as _, Ty};\n";
+        let t = "use ty::{self, Ty, Foo};\n";
+        assert_eq!(merge(b, y, t, false).1, 1);
+    }
+
+    #[test]
+    fn intraline_disjoint_tokens_merge_without_corrupting_versions() {
+        // Disjoint code edits on one line merge cleanly (real git/git case).
+        let b = "\tchar *branch = strrchr(refname, '/') + 1;\n";
+        let y = "\tchar *branch = strrchr(ref->name, '/') + 1;\n";
+        let t = "\tconst char *branch = strrchr(refname, '/') + 1;\n";
+        let want = "\tconst char *branch = strrchr(ref->name, '/') + 1;\n";
+        assert_eq!(merge(b, y, t, false), (want.into(), 0, vec![]));
+        // Version numbers stay atomic and NEVER merge into a hybrid version!
+        assert_eq!(merge("DEF_VER=v2.55.0\n", "DEF_VER=v2.56.0\n", "DEF_VER=v2.55.1\n", false).1, 1);
+        // Adding the same identifier in two places on one line stays a conflict.
+        assert_eq!(merge("#![expect(a, b)]\n", "#![expect(x, a, b)]\n", "#![expect(a, b, x)]\n", false).1, 1);
+    }
+
+    #[test]
+    fn moved_blocks_carry_edits_to_their_new_location() {
+        let base = "fn top() {}\n\nfn helper() {\n    let a = 1;\n    let b = 2;\n    let c = a + b;\n    println!(\"{c}\");\n}\n\nfn bottom() {}\n";
+        let moved = "fn top() {}\n\nfn bottom() {}\n\nfn helper() {\n    let a = 1;\n    let b = 2;\n    let c = a + b;\n    println!(\"{c}\");\n}\n";
+        let edited = base.replace("let b = 2;", "let b = 20;");
+        let want = moved.replace("let b = 2;", "let b = 20;");
+        assert_eq!(merge(base, moved, &edited, false), (want.clone(), 0, vec![]));
+        assert_eq!(merge(base, &edited, moved, false), (want, 0, vec![]));
+    }
+
+    #[test]
+    fn trailing_comma_lists_and_section_headers_stay_valid() {
+        // Both sides add a trailing comma and a new entry.
+        let b = "{\n  \"a\": 1\n}\n";
+        let y = "{\n  \"a\": 1,\n  \"b\": 2\n}\n";
+        let t = "{\n  \"a\": 1,\n  \"c\": 3\n}\n";
+        let want = "{\n  \"a\": 1,\n  \"c\": 3,\n  \"b\": 2\n}\n";
+        assert_eq!(merge(b, y, t, true).0, want);
+        // Section header is placed after plain entries (cargo/1e800abc, prometheus/f83f3dc7).
+        let b = "[package]\nname = \"a\"\n";
+        let y = "[package]\nname = \"a\"\nlicense = \"MIT\"\n";
+        let t = "[package]\nname = \"a\"\n\n[[bin]]\nname = \"b\"\n";
+        let want = "[package]\nname = \"a\"\nlicense = \"MIT\"\n\n[[bin]]\nname = \"b\"\n";
+        assert_eq!(merge(b, y, t, true).0, want);
+        assert_eq!(merge(b, t, y, true).0, want);
+    }
+
+    #[test]
+    fn duplicate_keys_and_near_duplicate_blocks_stay_conflicts() {
+        // Duplicate TOML/JSON keys on adjacent lines or same spot never merge cleanly.
+        let b = "a = 1\nb = 2\n";
+        let y = "a = 1\ntoml_edit = \"0.10\"\nb = 2\n";
+        let t = "a = 1\ntoml_edit = { version = \"0.13\" }\n";
+        assert_eq!(merge(b, y, t, true).1, 1);
+        // Two versions of the same JSON key at the same spot conflict.
+        assert_eq!(merge("{\n}\n", "{\n  \"x\": true\n}\n", "{\n  \"x\": false\n}\n", true).1, 1);
+        // Two attributes + different functions ARE separate; same function stays conflict.
+        let b = "fn a() {}\n";
+        let y = "fn a() {}\n\n#[test]\nfn b() {\n    1\n}\n";
+        let t = "fn a() {}\n\n#[test]\nfn c() {\n    2\n}\n";
+        assert_eq!(merge(b, y, t, true).1, 0);
+        let t_same = "fn a() {}\n\n#[test]\nfn b() {\n    2\n}\n";
+        assert_eq!(merge(b, y, t_same, true).1, 1);
     }
 
     #[test]

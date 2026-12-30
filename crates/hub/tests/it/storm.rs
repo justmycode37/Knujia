@@ -8,10 +8,10 @@ use std::env::var;
 use std::ops::Range;
 
 /// Random numbers that are the same every time.
-struct Dice(u64);
+pub struct Dice(pub u64);
 
 impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
+    pub fn roll(&mut self, sides: usize) -> usize {
         self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         ((self.0 >> 33) % sides as u64) as usize
     }
@@ -19,13 +19,13 @@ impl Dice {
 
 /// A few in a normal test run. `STORMS=1000 cargo test -p knujia-hub storm` has more of them, and
 /// `SEED=17` only that one.
-fn storms() -> Range<u64> {
+pub fn storms() -> Range<u64> {
     let number = |name| var(name).ok().and_then(|n| n.parse().ok());
     number("SEED").map_or(0..number("STORMS").unwrap_or(5), |seed| seed..seed + 1)
 }
 
 /// Writes a line that nobody else ever writes, somewhere.
-fn edit(who: &mut Agent, dice: &mut Dice, word: &str) {
+pub fn edit(who: &mut Agent, dice: &mut Dice, word: &str) {
     // Nobody writes into the middle of a conflict.
     who.keep_both();
     let path = match who.files.keys().nth(dice.roll(who.files.len() + 2)) {
@@ -91,6 +91,7 @@ fn storm(seed: u64, renames: bool, timeouts: bool) {
                 settle(who);
                 _ = who.call("land", json!({ "summary": word, "why": "-", "more": dice.roll(3) == 0 }));
             }
+            16 if dice.roll(3) > 0 => who.keep(),
             16 => _ = who.ok("keep", json!({})),
             17 => _ = who.lost(&word, ["save", "keep"][dice.roll(2)], json!({})),
             18 => _ = who.lost(&word, "start", json!({ "title": word })),

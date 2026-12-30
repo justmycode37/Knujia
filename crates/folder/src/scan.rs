@@ -3,14 +3,15 @@
 use crate::disk::{self, MAX_SIZE, Stat, Way, What};
 use crate::ignore::Ignore;
 use crate::index::{Dir, Entry, Now};
+use crate::watch::{Dirty, EVERYTHING};
 use knujia_core::objects::Kind;
-use knujia_core::paths::{is_reserved_name, path_problem};
+use knujia_core::paths::{fold_name, is_reserved_name, path_problem};
 use knujia_core::{Hash, Result, fail};
 use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::io::Errno;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,8 +22,6 @@ use unicode_normalization::UnicodeNormalization;
 const TICK: i64 = 20_000_000;
 /// Contents that are kept until they are sent. What is beyond is read again.
 const KEEP: u64 = 64 << 20;
-/// More directories in each other than that are no project.
-const DEEPEST: usize = 200;
 
 pub type Contents = HashMap<Hash, Arc<[u8]>>;
 
@@ -50,10 +49,11 @@ enum Seen {
     Vanished,
 }
 
-pub fn look(root: &OwnedFd, known: &Dir) -> Result<Found> {
+/// Looks only where `dirty` says, and what isn't looked at counts as unchanged.
+pub fn look(root: &OwnedFd, known: &Dir, dirty: &Dirty) -> Result<Found> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
     let look = Look { settled: now - TICK, kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default() };
-    let change = match look.dir(root.as_fd(), "", known, &Ignore::defaults(), false, 0) {
+    let change = match look.dir(root.as_fd(), "", known, &Ignore::defaults(), false, dirty) {
         Ok(change) => change,
         Err(e) => fail!("unreadable", "The directory can't be read: {e}."),
     };
@@ -85,23 +85,30 @@ pub fn is_ignored(root: BorrowedFd, path: &str) -> bool {
 
 impl Look {
     /// `path` is "" or ends with a slash. In an `ignored` directory only known files count.
-    fn dir(&self, dir: BorrowedFd, path: &str, known: &Dir, ignore: &Arc<Ignore>, ignored: bool, depth: usize) -> Result<Dir, Errno> {
+    fn dir(&self, dir: BorrowedFd, path: &str, known: &Dir, ignore: &Arc<Ignore>, ignored: bool, dirty: &Dirty) -> Result<Dir, Errno> {
         // Something may vanish between looking and reading: a program that replaces a file, or a
         // build. That doesn't mean it was deleted, so look again.
+        let mut dirty = Cow::Borrowed(dirty);
         for _ in 0..50 {
-            if let Some(change) = self.dir_once(dir, path, known, ignore, ignored, depth)? {
+            if let Some(change) = self.dir_once(dir, path, known, ignore, ignored, &dirty)? {
                 return Ok(change);
             }
+            dirty.to_mut().here = true;
         }
         self.leave_out(path.trim_end_matches('/'), "changes all the time");
         Ok(Dir::default())
     }
 
-    fn dir_once(&self, dir: BorrowedFd, path: &str, known: &Dir, ignore: &Arc<Ignore>, ignored: bool, depth: usize) -> Result<Option<Dir>, Errno> {
-        let list = disk::list(dir)?;
+    fn dir_once(&self, dir: BorrowedFd, path: &str, known: &Dir, ignore: &Arc<Ignore>, ignored: bool, dirty: &Dirty) -> Result<Option<Dir>, Errno> {
+        // A name that isn't known may be a new directory, one that is ignored, or a known one that
+        // the system spells differently.
+        let strange: HashSet<Cow<str>> = dirty.below.keys().filter(|name| !known.dirs.contains_key(*name)).map(|name| fold_name(name)).collect();
+        let here = dirty.here || dirty.all || !strange.is_empty();
+        let list = if here { disk::list(dir)? } else { vec![] };
         let mut ignore = Cow::Borrowed(ignore);
-        if !ignored && list.iter().any(|(name, what, _)| name == b".gitignore" && matches!(what, What::File(kind) if *kind != Kind::Link)) {
+        if !ignored && (!here || list.iter().any(|(name, what, _)| name == b".gitignore" && matches!(what, What::File(kind) if *kind != Kind::Link))) {
             match disk::read(dir, ".gitignore") {
+                Ok(None) if !here => {}
                 Ok(Some((_, rules))) => ignore = Cow::Owned(ignore.with(path, &rules)),
                 Ok(None) => return Ok(None),
                 // It will be left out with the reason. Without its rules too much would be kept.
@@ -139,25 +146,33 @@ impl Look {
                         continue;
                     }
                     let ignored = ignored || ignore.ignores(&format!("{path}{name}"), true);
+                    let inside = match entry {
+                        Some(_) if !dirty.all => dirty.below.get(&*name).or_else(|| (!strange.is_empty() && strange.contains(&fold_name(&name))).then_some(&EVERYTHING)),
+                        _ => Some(&EVERYTHING),
+                    };
                     if entry.is_some() || !ignored {
-                        dirs.push((name, entry, ignored));
+                        dirs.push((name, entry, ignored, inside));
                     }
                 }
                 What::Other => {}
             }
         }
+        if !here {
+            let ignored = |name: &str| ignored || ignore.ignores(&format!("{path}{name}"), true);
+            dirs.extend(dirty.below.iter().map(|(name, inside)| (Cow::Borrowed(&**name), known.dirs.get(name), ignored(name), Some(inside))));
+        }
 
         let mut change = Dir::default();
         // Files that are known and not in the list are deleted.
-        if files_there < known.files.len() || dirs_there < known.dirs.len() {
-            let there: std::collections::HashSet<Cow<str>> = list.iter().filter(|(_, what, _)| matches!(what, What::File(_)))
+        if here && (files_there < known.files.len() || dirs_there < known.dirs.len()) {
+            let there: HashSet<Cow<str>> = list.iter().filter(|(_, what, _)| matches!(what, What::File(_)))
                 .filter_map(|(name, ..)| std::str::from_utf8(name).ok()).map(|name| known_name(name, &known.files)).collect();
             for (name, entry) in &known.files {
                 if entry.now.is_some() && !there.contains(&**name) {
                     change.files.insert(name.clone(), Entry { now: None, ..*entry });
                 }
             }
-            let there: std::collections::HashSet<&str> = dirs.iter().map(|(name, ..)| &**name).collect();
+            let there: HashSet<&str> = dirs.iter().map(|(name, ..)| &**name).collect();
             for (name, below) in &known.dirs {
                 if !there.contains(&**name) {
                     change.dirs.insert(name.clone(), below.gone());
@@ -178,19 +193,15 @@ impl Look {
         }
 
         let nothing = Dir::default();
-        let below: Vec<(Cow<str>, Result<Option<Dir>, Errno>)> = dirs.into_par_iter().map(|(name, entry, ignored)| {
+        let below: Vec<(Cow<str>, Result<Option<Dir>, Errno>)> = dirs.into_par_iter().filter_map(|(name, entry, ignored, inside)| Some((name, entry, ignored, inside?))).map(|(name, entry, ignored, inside)| {
             let path = format!("{path}{name}/");
             let known = entry.unwrap_or(&nothing);
             if let Some(problem) = path_problem(&path[..path.len() - 1]) {
                 self.leave_out(&path[..path.len() - 1], &problem);
                 return (name, Ok(Some(nothing.clone())));
             }
-            if depth == DEEPEST {
-                self.leave_out(&path[..path.len() - 1], "lies too deep");
-                return (name, Ok(Some(nothing.clone())));
-            }
             let change = match disk::open_dir(dir, &name) {
-                Ok(Some(dir)) => self.dir(dir.as_fd(), &path, known, &ignore, ignored, depth + 1).map(Some),
+                Ok(Some(dir)) => self.dir(dir.as_fd(), &path, known, &ignore, ignored, inside).map(Some),
                 Ok(None) => Ok(None),
                 Err(e) => Err(e),
             };

@@ -1,10 +1,9 @@
 //! What is in a file, and what changed in it.
 
-use crate::languages::Role;
+use crate::languages::{Public, Role};
 use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
-use crate::{Change, Kind, Symbol, SymbolChange};
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use crate::{Change, Kind, Symbol, SymbolChange, last};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use tree_sitter::Node;
 
@@ -15,29 +14,43 @@ pub struct Item<'t> {
     pub symbol: Symbol,
     node: Node<'t>,
     body: Option<Node<'t>>,
-    /// The type it is in, as a place in the list.
-    parent: Option<usize>,
 }
 
 pub fn items<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
-    let mut walk = Walk { parsed, out: vec![] };
-    walk.inside(parsed.tree.root_node(), &Place { prefix: String::new(), parent: None, level: 1, depth: 0 }, None);
+    let root = parsed.tree.root_node();
+    let mut walk = Walk { parsed, exported: exported(parsed, root), out: vec![] };
+    walk.inside(root, &Place { prefix: String::new(), level: 1, depth: 0, public: true, says: true }, None);
+    hash_all(parsed, &mut walk.out);
     walk.out
 }
 
 struct Walk<'t, 'a> {
     parsed: &'t Parsed<'a>,
+    exported: Option<HashSet<&'t [u8]>>,
     out: Vec<Item<'t>>,
+}
+
+/// Names that a script exports in a line of their own. `None` if it doesn't export like that at all.
+fn exported<'t>(p: &'t Parsed, root: Node) -> Option<HashSet<&'t [u8]>> {
+    let exports: Vec<Node> = children(root).into_iter().filter(|n| n.kind() == "export_statement").collect();
+    let mut names = HashSet::new();
+    for alone in exports.iter().filter(|n| n.child_by_field_name("declaration").is_none()) {
+        leaves(*alone, |leaf, _| _ = names.insert(&p.text[leaf.byte_range()]));
+    }
+    (!exports.is_empty()).then_some(names)
 }
 
 struct Place {
     /// What the names in here start with.
     prefix: String,
-    parent: Option<usize>,
     /// Counts the items around, for languages whose outline has an end.
     level: usize,
     /// Counts the nodes around.
     depth: usize,
+    /// Whether what is around can be used from elsewhere.
+    public: bool,
+    /// Whether what is in here has to say so itself. The variants of an enum don't.
+    says: bool,
 }
 
 impl<'t> Walk<'t, '_> {
@@ -107,25 +120,40 @@ impl<'t> Walk<'t, '_> {
         let signature = signature(p, node, body, head..end, kind);
         if node.kind() == "impl_item" && node.child_by_field_name("trait").is_none() {
             // A plain `impl Queue` says nothing that its functions don't say.
-            return self.members(node, body, format!("{full}::"), place, None);
+            return self.members(node, body, Place { prefix: format!("{full}::"), ..*place });
         }
         let shown = if extends { signature.clone() } else { full.clone() };
         let about = about(&p.str(start..comment.max(start))).or_else(|| docstring(p, body)).unwrap_or_default();
+        let public = self.public(node, &signature, &name, place);
         self.out.push(Item {
-            symbol: Symbol { name: shown, kind, lines: p.line(start)..=p.line(end), signature, about },
+            symbol: Symbol { name: shown, public, kind, lines: p.line(start)..=p.line(end), signature, about, usage: NOTHING, inside: NOTHING },
             node,
             body,
-            parent: place.parent,
         });
-        let here = self.out.len() - 1;
         if matches!(kind, Kind::Type | Kind::Section) && place.level < p.language.depth {
-            self.members(node, body, format!("{full}::"), place, Some(here));
+            let says = matches!(node.kind(), "struct_item" | "union_item" | "mod_item" | "internal_module" | "module");
+            self.members(node, body, Place { prefix: format!("{full}::"), level: place.level + 1, depth: place.depth, public, says });
         }
     }
 
-    fn members(&mut self, node: Node<'t>, body: Option<Node<'t>>, prefix: String, place: &Place, parent: Option<usize>) {
-        let level = place.level + usize::from(parent.is_some());
-        let place = Place { prefix, parent: parent.or(place.parent), level, depth: place.depth + 1 };
+    fn public(&self, node: Node, signature: &str, full: &str, place: &Place) -> bool {
+        let name = last(full);
+        let says = |word: &str| signature.split(name).next().unwrap_or_default().split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
+        match self.parsed.language.public {
+            Public::With(word) if place.says && !matches!(node.kind(), "impl_item" | "macro_definition") => {
+                // `exports.go = …` and `Box.prototype.go = …` add to something that is elsewhere.
+                let script = || full.contains("::") || says("declare") || self.exported.as_ref().is_none_or(|names| names.contains(name.as_bytes()));
+                says(word) || word == "export" && script()
+            }
+            Public::With(_) => place.public && !name.starts_with('#') && !says("private"),
+            Public::Without(words) => place.public && !words.iter().any(|word| says(word)),
+            Public::Capital => name.starts_with(char::is_uppercase),
+            Public::NoUnderscore => place.public && (!name.starts_with('_') || name.ends_with("__")),
+        }
+    }
+
+    fn members(&mut self, node: Node<'t>, body: Option<Node<'t>>, place: Place) {
+        let place = Place { depth: place.depth + 1, ..place };
         // In TOML and YAML the members are not in a body of their own.
         let holder = body.or_else(|| node.child_by_field_name("value")).unwrap_or(node);
         self.inside(holder, &place, None);
@@ -229,23 +257,31 @@ fn headings(text: &[u8]) -> Vec<Symbol> {
             found.push((n + 1, level, line[level..].trim().to_string()));
         }
     }
+    let lines: Vec<&str> = text.lines().collect();
+    // Up to the next heading, whatever its level: what is in there, is in that.
+    let inside = |i: usize| {
+        let mut hash = NOTHING;
+        lines[found[i].0..found.get(i + 1).map_or(lines.len(), |next| next.0 - 1)].iter().flat_map(|line| line.split_whitespace()).for_each(|word| add(&mut hash, word.as_bytes()));
+        hash
+    };
     let end = |i: usize| found[i + 1..].iter().find(|(_, level, _)| *level <= found[i].1).map_or(count, |(line, ..)| line - 1);
     (0..found.len().min(2000))
-        .map(|i| Symbol { name: found[i].2.clone(), kind: Kind::Section, lines: found[i].0..=end(i), signature: format!("{} {}", "#".repeat(found[i].1), found[i].2), about: String::new() })
+        .map(|i| Symbol { name: found[i].2.clone(), kind: Kind::Section, lines: found[i].0..=end(i), signature: format!("{} {}", "#".repeat(found[i].1), found[i].2), about: String::new(), public: true, usage: NOTHING, inside: inside(i) })
         .collect()
 }
 
-/// What changing means for one item: how it is used, and what is in it.
-struct Print {
-    signature: u64,
-    body: u64,
+/// The hash of no words.
+pub const NOTHING: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV: the standard library's hashes may change with every version of Rust.
+fn add(hash: &mut u64, word: &[u8]) {
+    word.iter().chain(&[0]).for_each(|byte| *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3));
 }
 
 /// Hashes the words of every item, without comments and without the items in it.
-fn prints(parsed: &Parsed, items: &[Item]) -> Vec<Print> {
+fn hash_all(parsed: &Parsed, items: &mut [Item]) {
     let mut owners: Vec<(usize, usize, usize)> = items.iter().enumerate().map(|(i, item)| (item.node.start_byte(), item.node.end_byte(), i)).collect();
     owners.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
-    let mut hashers: Vec<(DefaultHasher, DefaultHasher)> = items.iter().map(|_| Default::default()).collect();
     let (mut next, mut open): (usize, Vec<usize>) = (0, vec![]);
     leaves(parsed.tree.root_node(), |leaf, above| {
         while next < owners.len() && owners[next].0 <= leaf.start_byte() {
@@ -255,45 +291,57 @@ fn prints(parsed: &Parsed, items: &[Item]) -> Vec<Print> {
         while open.last().is_some_and(|o| owners[*o].1 <= leaf.start_byte()) {
             open.pop();
         }
+        let Some(open) = open.last() else { return };
         let comment = |n: Node| parsed.role(n) == Role::Comment;
         let text = parsed.text[leaf.byte_range()].trim_ascii();
+        let item = &mut items[owners[*open].2];
         // Separators come and go with what stands next to them.
-        if text.is_empty() || matches!(text, b"," | b";") || comment(leaf) || above.is_some_and(comment) {
+        if text.is_empty() || matches!(text, b"," | b";") || comment(leaf) || above.is_some_and(comment) || text == last(&item.symbol.name).as_bytes() {
             return;
         }
-        if let Some(open) = open.last() {
-            let i = owners[*open].2;
-            let inside = items[i].body.is_some_and(|b| leaf.start_byte() >= b.start_byte());
-            text.hash(if inside { &mut hashers[i].1 } else { &mut hashers[i].0 });
+        let inside = item.body.is_some_and(|b| leaf.start_byte() >= b.start_byte());
+        // The brackets around a body say nothing: `{}` is an empty one.
+        if matches!(text, b"{" | b"}") && item.body.is_some_and(|b| leaf.start_byte() == b.start_byte() || leaf.end_byte() == b.end_byte()) {
+            return;
         }
+        add(if inside { &mut item.symbol.inside } else { &mut item.symbol.usage }, text);
     });
-    hashers.into_iter().map(|(a, b)| Print { signature: a.finish(), body: b.finish() }).collect()
 }
 
-pub fn changes(path: &str, before: &[u8], after: &[u8]) -> Vec<SymbolChange> {
-    if before == after {
-        return vec![];
+/// For each symbol, the one it is in.
+fn parents(symbols: &[Symbol]) -> Vec<Option<usize>> {
+    let mut open: Vec<usize> = vec![];
+    let mut out = vec![];
+    for (i, s) in symbols.iter().enumerate() {
+        // An `impl` is called by all it says, and what is in it by the name of the type.
+        let holds = |o: &usize| {
+            let o = &symbols[*o];
+            o.lines.end() >= s.lines.end() && (o.name.contains(' ') || s.name.strip_prefix(o.name.as_str()).is_some_and(|rest| rest.starts_with("::")))
+        };
+        while open.last().is_some_and(|o| !holds(o)) {
+            open.pop();
+        }
+        out.push(open.last().copied());
+        open.push(i);
     }
-    if is_markdown(path) {
-        return changed_headings(before, after);
-    }
-    let (Some(old), Some(new)) = (parse(path, before), parse(path, after)) else { return vec![] };
-    let (old_items, new_items) = (items(&old), items(&new));
-    let (old_prints, new_prints) = (prints(&old, &old_items), prints(&new, &new_items));
+    out
+}
 
+pub fn changes(old: &[Symbol], new: &[Symbol]) -> Vec<SymbolChange> {
+    let (old_parents, new_parents) = (parents(old), parents(new));
     // Two things can have one name. Those that are the same are paired first, then the rest in order.
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-    old_items.iter().enumerate().for_each(|(i, item)| by_name.entry(&item.symbol.name).or_default().push(i));
-    let mut pairs: Vec<Option<usize>> = vec![None; new_items.len()];
+    old.iter().enumerate().for_each(|(i, s)| by_name.entry(&s.name).or_default().push(i));
+    let mut pairs: Vec<Option<usize>> = vec![None; new.len()];
     let same = [
-        |a: &Print, b: &Print| a.signature == b.signature && a.body == b.body,
-        |a: &Print, b: &Print| a.signature == b.signature,
-        |_: &Print, _: &Print| true,
+        |a: &Symbol, b: &Symbol| a.usage == b.usage && a.inside == b.inside,
+        |a: &Symbol, b: &Symbol| a.usage == b.usage,
+        |_: &Symbol, _: &Symbol| true,
     ];
     for same in same {
-        for (n, item) in new_items.iter().enumerate().filter(|(n, _)| pairs[*n].is_none()).collect::<Vec<_>>() {
-            if let Some(free) = by_name.get_mut(item.symbol.name.as_str())
-                && let Some(at) = free.iter().position(|o| same(&old_prints[*o], &new_prints[n]))
+        for (n, symbol) in new.iter().enumerate().filter(|(n, _)| pairs[*n].is_none()).collect::<Vec<_>>() {
+            if let Some(free) = by_name.get_mut(symbol.name.as_str())
+                && let Some(at) = free.iter().position(|o| same(&old[*o], symbol))
             {
                 pairs[n] = Some(free.remove(at));
             }
@@ -301,49 +349,26 @@ pub fn changes(path: &str, before: &[u8], after: &[u8]) -> Vec<SymbolChange> {
     }
 
     let mut out = vec![];
-    let mut report = |item: &Item, change| out.push(SymbolChange { name: item.symbol.name.clone(), kind: item.symbol.kind, change, lines: item.symbol.lines.clone() });
-    for (n, item) in new_items.iter().enumerate() {
-        match pairs[n] {
+    let mut report = |s: &Symbol, public, change| out.push(SymbolChange { name: s.name.clone(), kind: s.kind, public, change, lines: s.lines.clone() });
+    for (n, symbol) in new.iter().enumerate() {
+        match pairs[n].map(|o| &old[o]) {
             // What is in a new type goes without saying.
-            None if item.parent.is_some_and(|p| pairs[p].is_none()) => {}
-            None => report(item, Change::Added { signature: cut(&item.symbol.signature, MAX_SIGNATURE) }),
-            Some(o) if old_prints[o].signature != new_prints[n].signature => {
-                let (before, after) = (&old_items[o].symbol.signature, &item.symbol.signature);
-                let (before, after) = (cut(before, MAX_SIGNATURE), cut(after, MAX_SIGNATURE));
-                report(item, if before == after { Change::Body } else { Change::Signature { before, after } });
+            None if new_parents[n].is_some_and(|p| pairs[p].is_none()) => {}
+            None => report(symbol, symbol.public, Change::Added { signature: symbol.signature.clone() }),
+            Some(old) if old.usage != symbol.usage => {
+                let (before, after) = (old.signature.clone(), symbol.signature.clone());
+                report(symbol, old.public || symbol.public, if before == after { Change::Body } else { Change::Signature { before, after } });
             }
-            Some(o) if old_prints[o].body != new_prints[n].body => report(item, Change::Body),
+            Some(old) if old.inside != symbol.inside => report(symbol, symbol.public, Change::Body),
             Some(_) => {}
         }
     }
-    let mut kept = vec![false; old_items.len()];
+    let mut kept = vec![false; old.len()];
     pairs.iter().flatten().for_each(|o| kept[*o] = true);
-    for (o, item) in old_items.iter().enumerate() {
-        if !kept[o] && item.parent.is_none_or(|p| kept[p]) {
-            report(item, Change::Removed);
+    for (o, symbol) in old.iter().enumerate() {
+        if !kept[o] && old_parents[o].is_none_or(|p| kept[p]) {
+            report(symbol, symbol.public, Change::Removed);
         }
     }
-    out
-}
-
-fn changed_headings(before: &[u8], after: &[u8]) -> Vec<SymbolChange> {
-    let read = |text: &[u8]| -> Vec<(Symbol, Vec<u8>)> {
-        let lines = knujia_core::diff::lines(text);
-        let list = headings(text);
-        // Up to the next heading, whatever its level: a change in there is reported there.
-        (0..list.len()).map(|i| (list[i].clone(), lines[*list[i].lines.start()..list.get(i + 1).map_or(lines.len(), |next| next.lines.start() - 1)].concat())).collect()
-    };
-    let (old, new) = (read(before), read(after));
-    let report = |s: &Symbol, change| SymbolChange { name: s.name.clone(), kind: s.kind, change, lines: s.lines.clone() };
-    let mut old_by_name: HashMap<&str, &Vec<u8>> = old.iter().map(|(s, text)| (s.name.as_str(), text)).collect();
-    let mut out = vec![];
-    for (s, text) in &new {
-        match old_by_name.remove(s.name.as_str()) {
-            None => out.push(report(s, Change::Added { signature: s.signature.clone() })),
-            Some(old) if old.trim_ascii() != text.trim_ascii() => out.push(report(s, Change::Body)),
-            Some(_) => {}
-        }
-    }
-    out.extend(old.iter().filter(|(s, _)| old_by_name.contains_key(s.name.as_str())).map(|(s, _)| report(s, Change::Removed)));
     out
 }

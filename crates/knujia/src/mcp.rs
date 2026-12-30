@@ -1,7 +1,7 @@
 //! Knujia's commands as tools of the Model Context Protocol, over stdin and stdout.
 
-use crate::cli::render_error;
-use crate::client::{Answer, Client, Who};
+use crate::cli::{self, render_error};
+use knujia_client::{Answer, Client, Who};
 use crate::guide::GUIDE;
 use knujia_core::commands::{self, Mark};
 use knujia_core::reply::render;
@@ -22,7 +22,7 @@ const SIGN_OF_LIFE: Duration = Duration::from_secs(15);
 
 struct Server {
     dir: PathBuf,
-    /// The program at the other end, from `initialize`.
+    /// The program at the other end, from `initialize`: "codex-mcp-client" is codex.
     program: Mutex<Option<String>>,
     /// Stands for the conversation if the program doesn't tell us which one it is.
     session: String,
@@ -61,7 +61,7 @@ pub fn serve() -> Result<()> {
         }
         // The program is gone, and with it everyone who waits. What is nearly done may finish.
         for _ in 0..100 {
-            if lock(&server.running).is_empty() {
+            if lock(&server.running).values().all(|given_up| *given_up) {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
@@ -91,7 +91,7 @@ impl Server {
         };
         let result = match method {
             "initialize" => {
-                *lock(&self.program) = params.pointer("/clientInfo/name").and_then(Value::as_str).map(str::to_string);
+                *lock(&self.program) = params.pointer("/clientInfo/name").and_then(Value::as_str).and_then(|name| name.split('-').next()).map(str::to_string);
                 let protocol = PROTOCOLS.iter().find(|p| params["protocolVersion"] == **p).unwrap_or(&PROTOCOLS[0]);
                 json!({
                     "protocolVersion": protocol, "capabilities": { "tools": {} }, "instructions": GUIDE,
@@ -147,7 +147,7 @@ impl Server {
         let mut given = |key: &str| args.remove(key).and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string));
         let told = |path: &str| meta.pointer(path).and_then(Value::as_str).map(str::to_string);
         let program = lock(&self.program).clone();
-        let is_claude = program.as_ref().is_some_and(|p| p.starts_with("claude"));
+        let is_claude = program.as_ref().is_some_and(|p| p == "claude");
         Who {
             name: given("as"),
             session: given("_session")
@@ -174,7 +174,7 @@ impl Server {
                 lock(&self.clients).entry(caller(who)).or_insert(client).clone()
             }
         };
-        let answer = client.call(command.name, args.into())?;
+        let answer = cli::call(&client, command.name, args.into())?;
         Ok((client, answer))
     }
 }

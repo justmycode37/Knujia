@@ -3,7 +3,7 @@
 //! are compared.
 
 use crate::paths::fold_name;
-use crate::{Error, Hash, Result, fail, words};
+use crate::{Error, Hash, Result, words};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
@@ -16,6 +16,10 @@ words! {
         Link = "l",
     }
 }
+
+/// No file in a project can be larger, whatever its policy says. Everybody who has the project holds
+/// it, and most of what is done with a file has all of it in memory.
+pub const MAX_FILE: u64 = 64 << 20;
 
 /// A file in a snapshot. Travels as `["f", "<hash>"]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -376,18 +380,6 @@ impl Source for MemoryStore {
 
     fn blob(&self, hash: Hash) -> Result<Arc<[u8]>> {
         self.0.blobs.get(&hash).cloned().ok_or_else(|| missing("File content", hash))
-    }
-}
-
-/// Refuses edits whose names clash.
-pub fn check_collisions(applied: &Applied) -> Result<()> {
-    if applied.collisions.is_empty() {
-        return Ok(());
-    }
-    let names = crate::reply::some(&applied.collisions, 4);
-    match applied.collisions.is_empty() {
-        true => Ok(()),
-        false => fail!("path_clash", "{names}: the name clashes with another file or folder. Names that differ only by upper and lower case count as the same."),
     }
 }
 

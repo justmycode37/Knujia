@@ -27,6 +27,15 @@ pub enum Role {
     Attribute,
 }
 
+/// How a language says that something can be used from elsewhere.
+#[derive(Clone, Copy)]
+pub enum Public {
+    With(&'static str),
+    Without(&'static [&'static str]),
+    Capital,
+    NoUnderscore,
+}
+
 struct Row {
     /// File endings, or whole file names.
     files: &'static str,
@@ -41,13 +50,14 @@ struct Row {
     lists: &'static str,
     cases: &'static str,
     imports: &'static str,
+    public: Public,
     /// How deep the outline goes.
     depth: usize,
 }
 
 const NONE: Row = Row {
     files: "", grammar: tree_sitter_json::LANGUAGE, functions: "", types: "", values: "", sections: "", wraps: "", spaces: "",
-    members: "", lists: "", cases: "", imports: "", depth: usize::MAX,
+    members: "", lists: "", cases: "", imports: "", public: Public::Without(&["private", "fileprivate"]), depth: usize::MAX,
 };
 
 const JAVASCRIPT: Row = Row {
@@ -60,6 +70,7 @@ const JAVASCRIPT: Row = Row {
     members: "class_body",
     lists: "named_imports export_clause object array",
     imports: "import_statement",
+    public: Public::With("export"),
     ..NONE
 };
 
@@ -84,6 +95,7 @@ const C: Row = Row {
     members: "field_declaration_list enumerator_list",
     lists: "initializer_list",
     imports: "preproc_include",
+    public: Public::Without(&["static"]),
     ..NONE
 };
 
@@ -99,6 +111,7 @@ const ROWS: &[Row] = &[
         lists: "use_list array_expression field_initializer_list",
         cases: "match_arm",
         imports: "use_declaration",
+        public: Public::With("pub"),
         ..NONE
     },
     TYPESCRIPT,
@@ -114,6 +127,7 @@ const ROWS: &[Row] = &[
         lists: "list dictionary set import_from_statement",
         cases: "case_clause",
         imports: "import_statement import_from_statement future_import_statement",
+        public: Public::NoUnderscore,
         ..NONE
     },
     Row {
@@ -127,6 +141,7 @@ const ROWS: &[Row] = &[
         lists: "import_spec_list literal_value",
         cases: "expression_case type_case",
         imports: "import_declaration",
+        public: Public::Capital,
         ..NONE
     },
     Row {
@@ -264,6 +279,7 @@ pub struct Language {
     pub depth: usize,
     /// Macros can stand for anything, so an error may be none.
     pub preprocessed: bool,
+    pub public: Public,
     /// By the number of a kind of node.
     roles: Vec<Role>,
 }
@@ -295,7 +311,7 @@ impl Language {
             None => Role::Other,
         };
         let roles = (0..grammar.node_kind_count() as u16).map(|id| grammar.node_kind_for_id(id).map_or(Role::Other, role)).collect();
-        Language { grammar, depth: row.depth, preprocessed: row.imports == C.imports, roles }
+        Language { grammar, depth: row.depth, preprocessed: row.imports == C.imports, public: row.public, roles }
     }
 }
 

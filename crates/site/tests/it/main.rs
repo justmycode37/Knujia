@@ -1,0 +1,232 @@
+//! The site as a browser gets it, over a hub with a night's work in it.
+
+#[allow(dead_code)]
+mod story;
+
+use axum::body::{Body, Bytes, to_bytes};
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::response::Response;
+use axum::{Extension, Router};
+use futures_core::Stream;
+use knujia_core::time::now;
+use knujia_hub::{Caller, Hub, Topic};
+use knujia_hub::server::Person;
+use knujia_site::router;
+use serde_json::{Value, json};
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use story::{HOUR, Story, ben};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+struct Site {
+    hub: Arc<Hub>,
+    app: Router,
+    _home: TempDir,
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+}
+
+impl Site {
+    fn new() -> Site {
+        let home = tempfile::tempdir().unwrap();
+        let hub = Arc::new(Hub::open(home.path()).unwrap());
+        Site { app: router(hub.clone()).layer(Extension(Person(Some(ben())))), hub, _home: home }
+    }
+
+    async fn send(&self, request: Request<Body>) -> Response {
+        self.app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn get(&self, path: &str) -> Answer {
+        read(self.send(Request::get(path).body(Body::empty()).unwrap()).await).await
+    }
+
+    async fn post(&self, path: &str, words: &str) -> Answer {
+        let request = Request::post(path).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Body::from(words.to_string()));
+        read(self.send(request.unwrap()).await).await
+    }
+}
+
+async fn read(response: Response) -> Answer {
+    let (parts, body) = response.into_parts();
+    let text = String::from_utf8_lossy(&to_bytes(body, usize::MAX).await.unwrap()).into_owned();
+    Answer { status: parts.status, headers: parts.headers, text }
+}
+
+/// What somebody sees or hears of a page: its text, and the labels in it.
+fn seen(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = &html[html.find("<body").unwrap_or(0)..];
+    while let Some(at) = rest.find('<') {
+        out += &rest[..at];
+        let end = at + rest[at..].find('>').unwrap();
+        let tag = &rest[at..end];
+        for name in ["aria-label", "alt", "title", "placeholder", "data-write", "data-title"] {
+            if let Some((_, value)) = tag.split_once(&format!(" {name}=\"")) {
+                out += &format!(" {} ", value.split('"').next().unwrap());
+            }
+        }
+        out.push(' ');
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+/// Where a page leads to inside of the project.
+fn links(html: &str) -> Vec<String> {
+    html.split("href=\"").skip(1).filter_map(|s| s.split('"').next()).filter(|to| to.starts_with("/p/")).map(String::from).collect()
+}
+
+#[tokio::test]
+async fn nobody_ever_sees_an_id_a_path_or_the_words_of_the_workshop() {
+    let site = Site::new();
+    story::night(&site.hub, "knujia");
+    let mut todo = vec!["/".to_string(), "/p/knujia".into()];
+    let mut done: Vec<String> = vec![];
+    while let Some(path) = todo.pop() {
+        if done.contains(&path) {
+            continue;
+        }
+        let page = site.get(&path).await;
+        assert!(page.status == 200 || path == "/", "{path}: {}", page.status);
+        let text = seen(&page.text);
+        for word in text.split(|c: char| c.is_whitespace() || "“”\"(),.!?:;".contains(c)).filter(|word| !word.is_empty()) {
+            let is_id = word.len() > 1 && word.starts_with(['T', 'C', 'S', 'M', 'W']) && word[1..].chars().all(|c| c.is_ascii_digit());
+            let is_code = word.contains(['/', '\\', '_', '{', '<']) || word.contains("::") || word.ends_with(".rs") || word == "rs";
+            let is_workshop = ["merge", "trunk", "commit", "branch", "review", "submission", "workspace", "task", "deploy", "repository", "check"].iter().any(|w| word.to_lowercase().starts_with(w));
+            assert!(!is_id && !is_code && !is_workshop, "“{word}” is on {path}");
+        }
+        todo.extend(links(&page.text));
+        done.push(path);
+    }
+    assert!(done.len() > 12, "only {done:?}");
+}
+
+#[tokio::test]
+async fn what_agents_and_people_write_is_never_part_of_the_page() {
+    let site = Site::new();
+    let evil = "<script>alert(1)</script>\"'><img src=x onerror=alert(1)>";
+    let s = Story::new(&site.hub, "evil", &["opus-1", "opus-2"]);
+    let goal = s.wish(evil, 1, "open");
+    let made = s.made("opus-1", Some(goal), &format!("{evil}\n{evil}\nNot: {evil}, because {evil}"), json!(evil), now() - HOUR);
+    s.made("opus-1", Some(goal), &format!("{evil} 2"), s.blob(b"x", "image/png"), now() - HOUR);
+    let part = s.part(Some(goal), evil, "open");
+    s.work("opus-2", Some(part), None, &[]);
+    s.says("opus-1", "ben", evil, json!([format!("{evil}: {evil}"), "No"]), now());
+    s.says("ben", "opus-1", evil, json!([]), now());
+    for path in ["", "/goals", "/team", &format!("/goal/{}", goal.0), &format!("/outcome/{}", made.0)] {
+        let page = site.get(&format!("/p/evil{path}")).await.text;
+        assert!(page.contains("&lt;script&gt;"), "{path} shows nothing of it");
+        assert!(!page.contains("<script>") && !page.contains("<img src=x") && !page.contains("\"'>"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_is_small_and_quick_and_stays_so_with_a_thousand_tasks() {
+    let site = Site::new();
+    story::night(&site.hub, "knujia");
+    for path in ["", "/goals", "/goal/2", "/team", "/outcome/10"] {
+        let page = site.get(&format!("/p/knujia{path}")).await;
+        assert!(page.status == 200 && page.text.len() < 20_000, "{path}: {} {}", page.status, page.text.len());
+    }
+    story::crowd(&site.hub, "crowd", 200, 1000);
+    for path in ["", "/goals", "/team"] {
+        let began = Instant::now();
+        let page = site.get(&format!("/p/crowd{path}")).await;
+        // Without optimizations, on a busy machine. For real it is a hundredth of that.
+        assert!(began.elapsed() < Duration::from_secs(2), "{path} took {:?}", began.elapsed());
+        assert!(page.status == 200 && page.text.len() < 100_000, "{path}: {} {}", page.status, page.text.len());
+    }
+}
+
+#[tokio::test]
+async fn a_scene_may_run_and_nothing_else() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let scene = s.made("opus-1", None, "It works", s.blob(b"<main>hi</main>", "text/html"), now());
+    let got = site.get(&format!("/p/p/proof/{}/now", scene.0)).await;
+    let rules = got.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(rules.starts_with("sandbox allow-scripts;") && rules.contains("default-src 'none'") && !rules.contains("allow-same-origin"), "{rules}");
+    assert!(got.text.ends_with("<main>hi</main></html>"), "{}", got.text);
+    // The page around it lets nothing in from elsewhere.
+    let page = site.get(&format!("/p/p/outcome/{}", scene.0)).await;
+    assert!(page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("script-src 'self';"));
+
+    // A picture stays a picture, even if a page is in it.
+    let fake = s.made("opus-1", None, "It looks good", s.blob(b"<script>1</script>", "image/png"), now());
+    let got = site.get(&format!("/p/p/proof/{}/now", fake.0)).await;
+    assert_eq!((got.headers[header::CONTENT_TYPE].to_str().unwrap(), got.headers["x-content-type-options"].to_str().unwrap()), ("image/png", "nosniff"));
+    // What is no proof can't be looked up by its address.
+    for path in [format!("/p/p/proof/{}/before", scene.0), "/p/p/proof/99/now".into(), "/p/q/proof/1/now".into()] {
+        assert_eq!(site.get(&path).await.status, 404, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_person_gets_in() {
+    let mut site = Site::new();
+    story::night(&site.hub, "knujia");
+    for who in [None, Some(Caller { name: "opus-1".into(), ..Caller::default() })] {
+        site.app = router(site.hub.clone()).layer(Extension(Person(who)));
+        for path in ["/", "/p/knujia", "/p/knujia/live?place=&since=0", "/p/knujia/proof/10/now"] {
+            let page = site.get(path).await;
+            assert!(page.status == 401 && !page.text.contains("knujia\""), "{path}: {}", page.status);
+        }
+        assert_eq!(site.post("/p/knujia/wish", "text=hi").await.status, 401);
+    }
+}
+
+#[tokio::test]
+async fn the_first_sentence_is_a_wish_at_once() {
+    let site = Site::new();
+    Story::new(&site.hub, "tide-tables", &["opus-1"]);
+    assert!(site.get("/p/tide-tables").await.text.contains("What do you want to have?"));
+    let sent = site.post("/p/tide-tables/wish", "text=A+page+that+says+when+I+can+go+swimming").await;
+    assert_eq!((sent.status, sent.headers[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/p/tide-tables/goals"));
+    let page = seen(&site.get("/p/tide-tables/goals").await.text);
+    assert!(page.contains("“A page that says when I can go swimming”"), "{page}");
+    // From now on there is something to look at.
+    assert!(!site.get("/p/tide-tables").await.text.contains("What do you want to have?"));
+}
+
+#[tokio::test]
+async fn what_is_not_there_says_so_kindly() {
+    let site = Site::new();
+    story::night(&site.hub, "knujia");
+    for path in ["/p/nobody", "/p/knujia/outcome/999", "/p/knujia/goal/999", "/p/knujia/outcome/x", "/p/knujia/what", "/x", "/p/..%2f..%2fetc", "/p/%FF"] {
+        let page = site.get(path).await;
+        assert!([400, 404].contains(&page.status.as_u16()), "{path}: {}", page.status);
+        assert!(!page.text.contains("error") && !page.text.contains("panick"), "{path}: {}", page.text);
+    }
+}
+
+#[tokio::test]
+async fn a_look_at_the_page_gets_only_the_parts_that_changed() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    s.made("opus-1", None, "The first thing works", Value::Null, now() - HOUR);
+    let page = site.get("/p/p").await.text;
+    let live = page.split("data-live=\"").nth(1).and_then(|s| s.split('"').next()).unwrap().replace("&amp;", "&");
+    let mut stream = site.send(Request::get(live).body(Body::empty()).unwrap()).await.into_body().into_data_stream();
+    let parts = |bytes: Bytes| -> Value { serde_json::from_slice(bytes.strip_prefix(b"data: ").unwrap()).unwrap() };
+    let mut next = async || parts(tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))).await.unwrap().unwrap().unwrap());
+
+    // At first everything comes, in the version that the page already has.
+    let first = next().await;
+    assert_eq!(first.as_object().unwrap().len(), 3);
+    for (_, html) in first.as_object().unwrap() {
+        assert!(page.contains(html.as_str().unwrap()), "{html}");
+    }
+    s.made("opus-1", None, "The second thing works", Value::Null, now());
+    s.project.bell.ring([Topic::Events]);
+    let second = next().await;
+    assert_eq!(second.as_object().unwrap().keys().collect::<Vec<_>>(), ["news"]);
+    assert!(second["news"].as_str().unwrap().contains("The second thing works"));
+}

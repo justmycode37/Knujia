@@ -4,7 +4,7 @@
 //! The programs speak five dialects of nearly the same language. `read` understands all of them,
 //! `Dialect::write` answers in the right one, and what happens in between knows of none.
 
-use crate::client::{Client, Who};
+use knujia_client::{Client, Who};
 use crate::shell::{self, resolve};
 use knujia_core::reply::{Reply, render};
 use knujia_core::wire::Read;

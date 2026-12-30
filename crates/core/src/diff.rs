@@ -25,6 +25,7 @@ pub fn is_text(data: &[u8]) -> bool {
 
 /// How the lines of `a` became the lines of `b`.
 pub fn hunks<T: Eq + std::hash::Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
+    let (orig_a, orig_b) = (a, b);
     // Most files differ in a few places, so there is no need to look at the rest twice.
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[head..], &b[head..]);
@@ -39,7 +40,51 @@ pub fn hunks<T: Eq + std::hash::Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
     differ.walk(0..a.len(), 0..b.len());
     differ.same(a.len(), b.len(), 0);
     let shift = |r: Range<usize>| r.start + head..r.end + head;
-    differ.hunks.into_iter().map(|h| Hunk { a: shift(h.a), b: shift(h.b) }).collect()
+    let mut out: Vec<Hunk> = differ.hunks.into_iter().map(|h| Hunk { a: shift(h.a), b: shift(h.b) }).collect();
+    compact_hunks(orig_a, orig_b, &mut out);
+    out
+}
+
+/// Shifts pure insertions and deletions to a canonical rightmost position within their identical-line
+/// window across the full file, merging hunks that meet. Without this, an unrelated edit earlier in
+/// the file changes whether `head` or `tail` eats shared closing braces or blank lines, putting
+/// identical edits at different lines (causing silent duplication!) or sliding an insertion across a
+/// closing brace into another function.
+fn compact_hunks<T: Eq>(a: &[T], b: &[T], hunks: &mut Vec<Hunk>) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0;
+        while i < hunks.len() {
+            let next_a = hunks.get(i + 1).map_or(a.len(), |h| h.a.start);
+            let h = &mut hunks[i];
+            if h.a.is_empty() && !h.b.is_empty() {
+                while h.a.end < next_a && b[h.b.start] == a[h.a.end] {
+                    h.a.start += 1;
+                    h.a.end += 1;
+                    h.b.start += 1;
+                    h.b.end += 1;
+                    changed = true;
+                }
+            } else if h.b.is_empty() && !h.a.is_empty() {
+                while h.a.end < next_a && a[h.a.start] == a[h.a.end] {
+                    h.a.start += 1;
+                    h.a.end += 1;
+                    h.b.start += 1;
+                    h.b.end += 1;
+                    changed = true;
+                }
+            }
+            if i + 1 < hunks.len() && hunks[i].a.end >= hunks[i + 1].a.start {
+                let next = hunks.remove(i + 1);
+                hunks[i].a.end = hunks[i].a.end.max(next.a.end);
+                hunks[i].b.end = hunks[i].b.end.max(next.b.end);
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 struct Differ<'a> {
@@ -267,6 +312,18 @@ pub(crate) mod tests {
         let a = b"fn a() {\n  1\n}\n\nfn c() {\n  3\n}\n";
         let b = b"fn a() {\n  1\n}\n\nfn b() {\n  2\n}\n\nfn c() {\n  3\n}\n";
         assert_eq!(check(a, b), [Hunk { a: 4..4, b: 4..8 }]);
+    }
+
+    #[test]
+    fn identical_insertions_stay_canonical_regardless_of_earlier_edits() {
+        let base = b"hdr1\nhdr2\nfn a() {\n  1\n}\n\nfn c() {\n  3\n}\n";
+        // Only inserts fn b() after fn a().
+        let p1 = b"hdr1\nhdr2\nfn a() {\n  1\n}\n\nfn b() {\n  2\n}\n\nfn c() {\n  3\n}\n";
+        // Also edits hdr1 earlier in the file AND inserts the exact same fn b().
+        let p2 = b"hdr1\nhdr2_new\nfn a() {\n  1\n}\n\nfn b() {\n  2\n}\n\nfn c() {\n  3\n}\n";
+        let h1 = check(base, p1);
+        let h2 = check(base, p2);
+        assert_eq!(h1.last().unwrap().a, h2.last().unwrap().a, "hunk position must not shift across closing braces");
     }
 
     #[test]

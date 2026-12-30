@@ -1,0 +1,17 @@
+/* The agents' characters. Written by characters/build.mjs. Who draws them sets --agent (body, thread), --agent-eye and --sink.
+ * Colour is only on the body and on what belongs to it. Never on text. */
+[data-c="human"] { --agent: var(--blue); --agent-eye: #fff; }
+[data-c="hub"] { --agent: var(--muted); --agent-eye: var(--canvas); }
+
+.mark { display: inline-block; flex: none; width: 1em; height: 1em; font-style: normal; }
+.mark > svg { display: block; width: 100%; height: 100%; overflow: visible; transform-origin: 50% calc(100% - var(--sink)); }
+.mark .body { fill: var(--agent); }
+.mark .eye { fill: none; stroke: var(--agent-eye); stroke-linecap: round; }
+/* It stands on the lower edge of its box, whatever its shape. */
+.mark.stands > svg { translate: 0 var(--sink); }
+.mark[data-state="gone"] { opacity: .5; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .mark:not(.small):is([data-state="asleep"], [data-state="gone"]) > svg { animation: breathe 2.6s ease-in-out infinite alternate; }
+  @keyframes breathe { to { scale: 1.025 .955; } }
+}

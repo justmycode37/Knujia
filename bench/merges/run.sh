@@ -49,8 +49,16 @@ echo "=== Strict mode (keep_both=false) ==="
 "$BIN" eval "$CORPUS"
 
 echo ""
+echo "=== Strict mode + Meaning (keep_both=false, --syntax) ==="
+"$BIN" eval "$CORPUS" --syntax
+
+echo ""
 echo "=== Keep-both mode (keep_both=true) ==="
 "$BIN" eval "$CORPUS" --keep-both
+
+echo ""
+echo "=== Keep-both mode + Meaning (keep_both=true, --syntax) ==="
+"$BIN" eval "$CORPUS" --keep-both --syntax
 
 echo ""
 echo "=== 100,000-file snapshot merge benchmark ==="

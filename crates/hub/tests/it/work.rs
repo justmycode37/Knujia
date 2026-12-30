@@ -1,6 +1,8 @@
 //! Starting, saving, landing and going back.
 
 use crate::world::World;
+use knujia_core::ids::TaskId;
+use knujia_hub::rows::TaskState;
 use serde_json::json;
 
 #[test]
@@ -26,11 +28,10 @@ fn a_call_that_comes_twice_does_nothing_twice() {
 fn an_agent_that_has_lost_track_hears_where_it_was() {
     let world = World::with(&[("a.txt", "a\n")]);
     let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "title": "One", "spec": "Make a.txt better." }));
+    ann.ok("start", json!({ "title": "Make a.txt better" }));
     ann.write("a.txt", "better\n");
     ann.ok("save", json!({ "note": "Half of a.txt is done." }));
     let again = ann.ok("start", json!({}));
-    assert_eq!(again["spec"], "Make a.txt better.");
     assert_eq!(again["so_far"], json!({ "note": "Half of a.txt is done.", "edited": "a.txt" }));
     assert_eq!(ann.ok("recall", json!({}))["so_far"], again["so_far"]);
 }
@@ -45,9 +46,23 @@ fn a_note_says_what_loose_edits_are() {
     // Also before there are any.
     assert_eq!(ben.ok("save", json!({ "note": "Rewriting a.txt" }))["task"], "T3 Rewriting a.txt");
     assert!(ben.workspace.is_some());
+    assert_eq!(world.agent("cid").ok("save", json!({ "note": "\n  \n Removing c.txt \nIt is empty." }))["task"], "T4 Removing c.txt");
     // Nothing to say, nothing to save.
-    let next = world.agent("cid").save();
+    let next = world.agent("dan").ok("save", json!({ "note": " \n" }));
     assert!(next["next"].as_str().unwrap().contains("Call start"), "{next:#}");
+}
+
+#[test]
+fn what_an_agent_wants_with_a_task_is_about_its_own() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    assert!(ann.fails("task", json!({ "state": "open" })).is("bad_input"));
+    ann.start("Look into a.txt");
+    ann.ok("task", json!({ "state": "done", "note": "It is fine." }));
+    let done = world.project.read(|view| view.task(TaskId(2))).unwrap();
+    assert_eq!((done.state, done.result.as_str()), (TaskState::Done, "It is fine."));
+    // Either something that is there, or something new.
+    assert!(ann.fails("start", json!({ "take": "T2", "title": "Two" })).is("bad_input"));
 }
 
 #[test]
@@ -69,9 +84,8 @@ fn saving_brings_in_trunk_unless_it_collides() {
     assert_eq!(ann.read("a.txt"), "ann\n2\n3\n4\n5\n6\nben\n");
     assert_eq!(saved["collides"][0]["path"], "a.txt:1", "{saved:#}");
     assert!(saved["collides"][0]["trunk_side"][0].as_str().unwrap().contains("The first line has to be ben's."));
-    assert!(ann.fails("land", json!({ "summary": "One", "why": "-" })).is("collides"));
-    let saved = ann.ok("save", json!({ "merge": true }));
-    assert_eq!(saved["to_settle"], json!(["a.txt"]));
+    let not = ann.land("One");
+    assert_eq!((not["to_settle"].clone(), not["collides"][0]["path"].as_str()), (json!(["a.txt"]), Some("a.txt:1")), "{not:#}");
     let text = ann.read("a.txt");
     assert!(text.contains("ann\n") && text.contains("ben again\n") && text.contains("yours: ann, T2 One"), "{text}");
     assert!(ann.fails("land", json!({ "summary": "One", "why": "-" })).is("unsettled"));
@@ -129,6 +143,28 @@ fn a_step_lands_and_the_task_goes_on() {
 }
 
 #[test]
+fn what_others_land_meanwhile_is_nobodys_own_edit() {
+    let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let mut team = ["a", "b", "c"].map(|name| world.agent(name));
+    for who in &mut team {
+        let file = format!("{}.txt", who.who.name);
+        who.start(&file);
+        who.write(&file, "new\n");
+        who.save();
+    }
+    for who in &mut team {
+        who.land("Step");
+        // It goes on where it is, and hears only later what the others have landed.
+        who.write(&format!("{}.txt", who.who.name), "newer\n");
+    }
+    for who in &mut team {
+        who.save();
+        let edits = who.ok("start", json!({}))["edits"].clone();
+        assert_eq!(edits, json!([format!("{}.txt", who.who.name)]));
+    }
+}
+
+#[test]
 fn everything_is_there_after_a_restart() {
     let world = World::with(&[("a.txt", "a\n")]);
     let mut ann = world.agent("ann");
@@ -140,4 +176,47 @@ fn everything_is_there_after_a_restart() {
     let mut ann = world.agent("ann");
     ann.save();
     assert_eq!(ann.read("a.txt"), "one\n");
+}
+
+#[test]
+fn edits_without_a_task_have_a_beginning_to_go_back_to() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.write("a.txt", "early\n");
+    ann.save();
+    ann.ok("undo", json!({}));
+    assert_eq!(ann.read("a.txt"), "a\n");
+}
+
+#[test]
+fn edits_without_a_task_never_finish_what_somebody_else_is_on() {
+    let world = World::new();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Work");
+    ann.write("a.txt", "a\n");
+    ann.save();
+    ben.write("b.txt", "b\n");
+    ben.land("Work");
+    assert_eq!(ann.ok("start", json!({}))["task"], "T1 Work");
+    ann.land("Work");
+    assert_eq!(world.trunk().len(), 2);
+}
+
+#[test]
+fn a_file_with_both_versions_in_it_does_not_land_under_another_name() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ben.start("Two");
+    ann.write("a.txt", "ann\n");
+    ann.land("One");
+    ben.write("a.txt", "ben\n");
+    ben.ok("save", json!({ "merge": true }));
+    let both = ben.files.remove("a.txt").unwrap();
+    ben.files.insert("b.txt".into(), both);
+    assert_eq!(ben.save()["to_settle"], json!(["b.txt"]));
+    assert!(ben.fails("land", json!({ "summary": "Two", "why": "-" })).is("unsettled"));
+    ben.write("b.txt", "ann and ben\n");
+    ben.land("Two");
+    assert_eq!(world.trunk(), [("b.txt".to_string(), "ann and ben\n".to_string())].into());
 }

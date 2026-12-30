@@ -1,6 +1,7 @@
+use knujia_code::Meaning;
 use knujia_core::diff::{hunks, is_text, lines};
-use knujia_core::merge::{Labels, Options, has_markers, merge_text, merge_trees};
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore};
+use knujia_core::merge::{FileMerge, Labels, Options, has_markers, merge_file, merge_text, merge_trees};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, Source};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,13 +44,14 @@ fn main() {
             extract(&repos, &corpus, max_per_repo);
         }
         Some("eval") => {
-            let corpus = PathBuf::from(args.get(2).expect("usage: eval <corpus_dir> [--keep-both] [--dump-wrong N] [--dump-kind KIND] [--dump-order N]"));
+            let corpus = PathBuf::from(args.get(2).expect("usage: eval <corpus_dir> [--keep-both] [--syntax] [--dump-wrong N] [--dump-kind KIND] [--dump-order N]"));
             let keep_both = args.iter().any(|a| a == "--keep-both");
+            let use_syntax = args.iter().any(|a| a == "--syntax");
             let dump_wrong = arg_val(&args, "--dump-wrong").and_then(|s| s.parse().ok()).unwrap_or(0);
             let dump_order = arg_val(&args, "--dump-order").and_then(|s| s.parse().ok()).unwrap_or(0);
             let dump_kind = arg_val(&args, "--dump-kind").map(String::from);
             let dump_kind_n = arg_val(&args, "--dump-kind-n").and_then(|s| s.parse().ok()).unwrap_or(10);
-            eval(&corpus, keep_both, dump_wrong, dump_order, dump_kind.as_deref(), dump_kind_n);
+            eval(&corpus, keep_both, use_syntax, dump_wrong, dump_order, dump_kind.as_deref(), dump_kind_n);
         }
         Some("tree-bench") => tree_bench(),
         _ => {
@@ -750,7 +752,7 @@ fn intraline_disjoint(old: &[u8], a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Strict verification of a clean merge result `got` against `human` (and `base`, `p1`, `p2`).
-fn verify_clean(base: &[u8], p1: &[u8], p2: &[u8], human: &[u8], got: &[u8], git_clean_out: Option<&[u8]>) -> Outcome {
+fn verify_clean(path: &str, base: &[u8], p1: &[u8], p2: &[u8], human: &[u8], got: &[u8], git_clean_out: Option<&[u8]>) -> Outcome {
     if got == human {
         return Outcome::Exact;
     }
@@ -765,8 +767,16 @@ fn verify_clean(base: &[u8], p1: &[u8], p2: &[u8], human: &[u8], got: &[u8], git
     {
         return Outcome::Fine;
     }
-    // Otherwise (especially when Git conflicted!), apply STRICT safety checks:
-    // 1. Delimiter balance must not regress relative to human (when p1, p2, human are balanced)
+    // Real tree-sitter syntax check across 20 languages: if p1, p2, and human all parse cleanly
+    // and our merge does not parse, it is unconditionally WRONG!
+    if knujia_code::broken(path, got).is_some()
+        && knujia_code::broken(path, p1).is_none()
+        && knujia_code::broken(path, p2).is_none()
+        && knujia_code::broken(path, human).is_none()
+    {
+        return Outcome::Wrong;
+    }
+    // Delimiter balance fallback for languages without tree-sitter grammar
     if delimiters_balanced(human) && delimiters_balanced(p1) && delimiters_balanced(p2) && !delimiters_balanced(got) {
         return Outcome::Wrong;
     }
@@ -802,19 +812,51 @@ fn is_pure_swap(a: &[&[u8]], b: &[&[u8]]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let hs = hunks(a, b);
-    if hs.is_empty() {
-        return true;
-    }
-    hs.iter().all(|h| {
-        let sa = &a[h.a.clone()];
-        let sb = &b[h.b.clone()];
-        if sa.len() != sb.len() || sa.len() < 2 {
-            return false;
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] == b[i] {
+            i += 1;
+            continue;
         }
-        // Exists split point k such that sa == [X, Y] and sb == [Y, X]
-        (1..sa.len()).any(|k| sa[..k] == sb[sa.len() - k..] && sa[k..] == sb[..sa.len() - k])
-    })
+        // Allow backtracking up to 4 shared attribute/header lines (e.g. `#[test]`, `@Test`)
+        // that precede both swapped blocks: `[A, X, A, Y]` vs `[A, Y, A, X]`.
+        let mut found = None;
+        'search: for back in 0..=i.min(4) {
+            let start = i - back;
+            for end in (i + 2)..=a.len() {
+                let sa = &a[start..end];
+                let sb = &b[start..end];
+                if let Some(k) = (1..sa.len()).find(|&k| sa[..k] == sb[sa.len() - k..] && sa[k..] == sb[..sa.len() - k]) {
+                    let x = &sa[..k];
+                    let y = &sa[k..];
+                    if changes_section(x, y) || changes_section(y, x) {
+                        continue;
+                    }
+                    found = Some(end);
+                    break 'search;
+                }
+            }
+        }
+        match found {
+            Some(end) => i = end,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// True if block `header_side` starts with a section header (`[sec]`, `# heading`) while `other`
+/// does not, so putting `other` after `header_side` moves `other` into the wrong section.
+fn changes_section(header_side: &[&[u8]], other: &[&[u8]]) -> bool {
+    let is_sec = |l: &[u8]| {
+        (l.starts_with(b"[") && l.ends_with(b"]"))
+            || l.starts_with(b"# ")
+            || l.starts_with(b"## ")
+            || l.starts_with(b"### ")
+    };
+    let starts_sec = header_side.first().is_some_and(|l| is_sec(l));
+    let other_starts_sec = other.first().is_some_and(|l| is_sec(l));
+    starts_sec && !other_starts_sec
 }
 
 fn delimiters_balanced(data: &[u8]) -> bool {
@@ -844,7 +886,7 @@ fn delimiters_balanced(data: &[u8]) -> bool {
     stack.is_empty()
 }
 
-fn eval(corpus_dir: &Path, keep_both: bool, dump_wrong: usize, dump_order: usize, dump_kind: Option<&str>, dump_kind_n: usize) {
+fn eval(corpus_dir: &Path, keep_both: bool, use_syntax: bool, dump_wrong: usize, dump_order: usize, dump_kind: Option<&str>, dump_kind_n: usize) {
     let blobs = fs::read(corpus_dir.join("blobs.bin")).unwrap();
     let cases_text = fs::read_to_string(corpus_dir.join("cases.jsonl")).unwrap();
     let cases: Vec<Case> = cases_text.lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -881,11 +923,28 @@ fn eval(corpus_dir: &Path, keep_both: bool, dump_wrong: usize, dump_order: usize
                 Outcome::Fine
             };
 
-            let m = merge_text(b, p1, p2, keep_both, &Labels::default());
-            let knujia_outcome = if !m.regions.is_empty() {
+            let (is_conflict, out_text) = if use_syntax {
+                let mut store = MemoryStore::default();
+                let mut draft = Draft::new(&store);
+                let bh = FileRef { kind: Kind::File, hash: draft.put_blob(b) };
+                let y = FileRef { kind: Kind::File, hash: draft.put_blob(p1) };
+                let t = FileRef { kind: Kind::File, hash: draft.put_blob(p2) };
+                let new = draft.new;
+                store.keep(new);
+                let opts = Options { keep_both, syntax: Some(&Meaning), ..Options::default() };
+                match merge_file(&store, &c.path, Some(bh), y, t, &opts).unwrap() {
+                    FileMerge::Same(f) => (false, store.blob(f.hash).unwrap().to_vec()),
+                    FileMerge::Text(_, m) => (!m.regions.is_empty(), m.text),
+                    FileMerge::Binary => (true, vec![]),
+                }
+            } else {
+                let m = merge_text(b, p1, p2, keep_both, &Labels::default());
+                (!m.regions.is_empty(), m.text)
+            };
+            let knujia_outcome = if is_conflict {
                 Outcome::Conflict
             } else {
-                verify_clean(b, p1, p2, human, &m.text, if c.git_mf_conflict { None } else { Some(git_clean_out.unwrap_or(human)) })
+                verify_clean(&c.path, b, p1, p2, human, &out_text, if c.git_mf_conflict { None } else { Some(git_clean_out.unwrap_or(human)) })
             };
             let keep_text = (dump_wrong > 0 && knujia_outcome == Outcome::Wrong)
                 || (dump_order > 0 && c.git_mf_conflict && knujia_outcome == Outcome::Fine);
@@ -896,7 +955,7 @@ fn eval(corpus_dir: &Path, keep_both: bool, dump_wrong: usize, dump_order: usize
                 kind,
                 git_outcome,
                 knujia_outcome,
-                knujia_text: keep_text.then_some(m.text),
+                knujia_text: keep_text.then_some(out_text),
             }
         })
         .collect();
@@ -952,7 +1011,7 @@ fn eval(corpus_dir: &Path, keep_both: bool, dump_wrong: usize, dump_order: usize
     let solved = total_knujia.on_git_conflict_exact + total_knujia.on_git_conflict_fine;
     let gc_tot = total_knujia.on_git_conflict_total;
 
-    println!("Evaluated {} real file merges in {:.2}s (keep_both={})", rows.len(), elapsed.as_secs_f64(), keep_both);
+    println!("Evaluated {} real file merges in {:.2}s (keep_both={}, syntax={})", rows.len(), elapsed.as_secs_f64(), keep_both, use_syntax);
     println!();
     println!("## Overall");
     println!("| Merger | Total | Same as people | Different but fine | Conflict | Wrong |");

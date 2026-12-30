@@ -1,10 +1,14 @@
 //! One project: its database, and what is kept in memory about it.
 
 use crate::bell::{Bell, Topic};
+use crate::crew::{Crew, Host};
 use crate::db::Db;
+use crate::preview::Previews;
 use crate::rows::*;
 use crate::store::Cache;
 use crate::team::Presence;
+use crate::versions::Versions;
+use crate::{mind, near};
 use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, diff_trees};
 use knujia_core::policy::Policy;
@@ -19,7 +23,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Everything that ever changed about the tables. New steps go to the end.
 const STEPS: &[&str] = &[include_str!("schema.sql")];
@@ -31,19 +35,34 @@ pub struct Project {
     pub bell: Bell,
     policy: RwLock<Arc<Policy>>,
     pub(crate) presence: Presence,
+    pub(crate) versions: Versions,
+    pub(crate) near: near::Footprints,
+    pub(crate) told: mind::Told,
+    pub(crate) crew: Crew,
+    pub(crate) previews: Previews,
+    /// For what goes on in a thread of its own.
+    pub(crate) me: Weak<Project>,
 }
 
 impl Project {
-    pub fn open(name: &str, path: &Path) -> Result<Project> {
+    pub fn open(name: &str, path: &Path, host: Option<Arc<dyn Host>>) -> Result<Arc<Project>> {
         let db = Db::open(path, STEPS)?;
-        let project = Project {
+        // <home>/hub/projects/<name>.db
+        let home = path.ancestors().nth(3).unwrap_or(Path::new("")).to_path_buf();
+        let project = Arc::new_cyclic(|me| Project {
             name: name.into(),
             db,
             cache: Cache::default(),
             bell: Bell::default(),
             policy: RwLock::default(),
             presence: Presence::default(),
-        };
+            versions: Versions::default(),
+            near: near::Footprints::default(),
+            told: mind::Told::default(),
+            crew: Crew::new(host),
+            previews: Previews::new(home),
+            me: me.clone(),
+        });
         let policy = project.write(|tx| {
             if tx.value::<i64>("SELECT 1 FROM changes LIMIT 1", ())?.is_none() {
                 tx.add_change(NewChange { kind: ChangeKind::Start, summary: format!("The beginning of {name}"), ..NewChange::default() })?;
@@ -91,12 +110,10 @@ impl Project {
     }
 
     pub fn set_policy(&self, policy: Policy) -> Result<()> {
-        self.write(|tx| {
-            tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('policy', ?1)", (Json(&policy),))?;
-            tx.ring(Topic::Landing);
-            Ok(())
-        })?;
+        self.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('policy', ?1)", (Json(&policy),)).map(drop))?;
         *self.policy.write() = Arc::new(policy);
+        // Not earlier, or whoever wakes up would still read the old one.
+        self.bell.ring([Topic::Landing]);
         Ok(())
     }
 }
@@ -108,6 +125,10 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
+    pub(crate) fn db(&self) -> &Connection {
+        self.db
+    }
+
     /// Rows of a table: `view.all::<Task>("WHERE state = 'open' ORDER BY id", ())`.
     pub fn all<T: Row>(&self, rest: &str, params: impl Params) -> Result<Vec<T>> {
         let mut statement = self.db.prepare_cached(&select::<T>(rest))?;
@@ -136,6 +157,13 @@ impl View<'_> {
         Ok(self.db.prepare_cached(sql)?.query_row(params, |row| T::try_from(row)).optional()?)
     }
 
+    /// All rows, each as a tuple of its columns.
+    pub fn rows<T: for<'r> TryFrom<&'r rusqlite::Row<'r>, Error = rusqlite::Error>>(&self, sql: &str, params: impl Params) -> Result<Vec<T>> {
+        let mut statement = self.db.prepare_cached(sql)?;
+        let rows = statement.query_map(params, |row| T::try_from(row))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     fn by_id<T: Row>(&self, id: impl ToSql + Display) -> Result<T> {
         let found = self.first("WHERE id = ?1", (&id,))?;
         found.ok_or_else(|| err!("not_found", "There is no {id} in this project.").status(404))
@@ -158,14 +186,6 @@ impl View<'_> {
     }
 
     pub fn message(&self, id: MessageId) -> Result<Message> {
-        self.by_id(id)
-    }
-
-    pub fn note(&self, id: NoteId) -> Result<Note> {
-        self.by_id(id)
-    }
-
-    pub fn promise(&self, id: PromiseId) -> Result<Promise> {
         self.by_id(id)
     }
 

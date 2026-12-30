@@ -67,7 +67,7 @@ fn a_check_has_no_input_and_no_terminal() {
 #[test]
 fn a_measurement_gives_a_number() {
     let mut world = World::new(1);
-    let measure = Some(Measure { unit: "ms".into(), goal: 5.0, more: false });
+    let measure = Some(Measure { unit: "ms".into(), goal: 5.0, more: false, wish: None });
     let number = world.check(&Check { measure: measure.clone(), ..check("echo 'run 1: 7 ms'; echo 'p99: 4.25 ms.'; echo done") });
     assert_eq!((number.ended, number.number), (Ended::Passed, Some(4.25)));
     assert_eq!(world.check(&Check { measure, ..check("echo fast") }).ended, Ended::Failed);

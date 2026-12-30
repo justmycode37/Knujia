@@ -2,7 +2,9 @@
 
 use crate::world::World;
 use knujia_core::commands::Call;
+use knujia_core::ids::TaskId;
 use knujia_core::objects::Kind;
+use knujia_hub::rows::TaskState;
 use serde_json::json;
 
 #[test]
@@ -96,6 +98,21 @@ fn an_old_request_cannot_undo_a_newer_one() {
 }
 
 #[test]
+fn an_old_request_cannot_bring_back_what_was_taken_out() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("secret.txt", "oops\n");
+    let (old, blobs) = ann.desk();
+    ann.remove("secret.txt");
+    ann.lost("1", "save", json!({}));
+    let keep = Call::read("keep", json!({})).unwrap();
+    assert!(world.project.call(&ann.who, "", &keep, Some(&old), &blobs).err().unwrap().is("overtaken"));
+    ann.save();
+    assert!(!ann.files.contains_key("secret.txt"));
+}
+
+#[test]
 fn two_directories_of_one_agent_come_together() {
     let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
     let mut ann = world.agent("ann");
@@ -120,6 +137,26 @@ fn two_directories_of_one_agent_come_together() {
 }
 
 #[test]
+fn a_file_deleted_here_and_edited_there_is_something_to_settle() {
+    let world = World::with(&[("a.txt", "old\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let mut elsewhere = ann.elsewhere();
+    elsewhere.save();
+    ann.write("a.txt", "new\n");
+    ann.save();
+    elsewhere.remove("a.txt");
+    let saved = elsewhere.save();
+    assert!(saved["to_settle"][0].as_str().is_some_and(|open| open.starts_with("a.txt: ")), "{saved:#}");
+    assert_eq!(elsewhere.read("a.txt"), "new\n");
+    // Whatever she does with it now is her decision.
+    elsewhere.remove("a.txt");
+    assert_eq!(elsewhere.save().get("to_settle"), None);
+    elsewhere.land("One");
+    assert!(world.trunk().is_empty());
+}
+
+#[test]
 fn whoever_was_silent_goes_on_as_if_nothing_had_happened() {
     let world = World::with(&[("a.txt", "a\n")]);
     let mut ann = world.agent("ann");
@@ -133,6 +170,86 @@ fn whoever_was_silent_goes_on_as_if_nothing_had_happened() {
     assert_eq!(ann.workspace, work);
     ann.land("One");
     assert_eq!(world.trunk()["a.txt"], "after\n");
+}
+
+#[test]
+fn a_directory_stays_as_it_is_until_its_agent_does_something() {
+    let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    let state = || world.project.read(|view| view.task(TaskId(2))).unwrap().state;
+    ann.start("One");
+    ann.write("a.txt", "ann\n");
+    ann.keep();
+    ben.start("Two");
+    ben.write("b.txt", "ben\n");
+    ben.land("Two");
+    world.time_out();
+    // Something may still run in there, so nothing is pulled away from under it. But nobody is there.
+    ann.keep();
+    assert_eq!((ann.read("b.txt").as_str(), state()), ("b\n", TaskState::Open));
+    // Whoever edits something is there.
+    ann.write("a.txt", "ann again\n");
+    ann.keep();
+    assert_eq!((ann.read("b.txt").as_str(), state()), ("b\n", TaskState::Taken));
+    ann.save();
+    assert_eq!(ann.read("b.txt"), "ben\n");
+    ann.land("One");
+    assert_eq!(world.trunk()["a.txt"], "ann again\n");
+}
+
+#[test]
+fn whoever_comes_back_takes_along_what_belongs_to_nothing() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "one\n");
+    ann.save();
+    let mut elsewhere = ann.elsewhere();
+    world.time_out();
+    elsewhere.write("loose.txt", "loose\n");
+    elsewhere.save();
+    ann.write("a.txt", "one and more\n");
+    ann.save();
+    assert_eq!((ann.read("a.txt"), ann.read("loose.txt")), ("one and more\n".into(), "loose\n".into()));
+}
+
+#[test]
+fn nobody_can_speak_for_the_directory_of_another() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ben.start("Two");
+    ann.write("a.txt", "one\n");
+    ann.lost("1", "save", json!({}));
+    (ben.stamp, ben.turn) = (ann.stamp, ann.turn + 10);
+    ben.write("b.txt", "two\n");
+    ben.lost("2", "save", json!({}));
+    ann.write("a.txt", "one and more\n");
+    ann.save();
+    assert_eq!((ann.read("a.txt").as_str(), ann.files.len()), ("one and more\n", 1));
+}
+
+#[test]
+fn edits_for_something_that_is_over_do_not_land_with_the_next() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let mut elsewhere = ann.elsewhere();
+    elsewhere.save();
+    ann.write("a.txt", "one\n");
+    ann.land("One");
+    ann.start("Two");
+    elsewhere.write("stray.txt", "stray\n");
+    let news = elsewhere.save()["news"].to_string();
+    assert!(news.contains("don't belong to what you are on"), "{news}");
+    assert!(!elsewhere.files.contains_key("stray.txt"));
+    ann.write("a.txt", "two\n");
+    ann.land("Two");
+    assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt"]);
+    // She gets them back when she is done.
+    assert_eq!(ann.ok("start", json!({}))["edits"], json!(["stray.txt"]));
+    ann.land("The stray one");
+    assert_eq!(world.trunk()["stray.txt"], "stray\n");
 }
 
 #[test]
@@ -160,6 +277,21 @@ fn work_that_was_taken_over_keeps_the_late_edits_of_both() {
 }
 
 #[test]
+fn whoever_comes_back_goes_on_from_the_last_one_who_had_the_task() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("a.txt", "ann\n");
+    ann.save();
+    world.time_out();
+    ben.ok("start", json!({ "take": "T2" }));
+    ben.write("a.txt", "ben\n");
+    ben.ok("task", json!({ "task": "T2", "state": "open", "note": "That is as far as I get." }));
+    let begun = ann.ok("start", json!({}));
+    assert_eq!((begun["goes_on_from"]["agent"].as_str(), ann.read("a.txt").as_str()), (Some("ben"), "ben\n"), "{begun:#}");
+}
+
+#[test]
 fn files_that_cannot_be_stored_stay_where_they_are() {
     let world = World::with(&[("a.txt", "a\n")]);
     world.project.set_policy(knujia_core::policy::Policy { max_file_mb: 1, ..Default::default() }).unwrap();
@@ -169,10 +301,14 @@ fn files_that_cannot_be_stored_stay_where_they_are() {
     ann.write("big.bin", &big);
     ann.write("A.TXT", "clash\n");
     ann.write("fine.txt", "fine\n");
+    let deep = "d/".repeat(101) + "deep.txt";
+    ann.write(&deep, "deep\n");
     for _ in 0..2 {
         let saved = ann.save();
         let list = saved["not_saved"].to_string();
-        assert!(list.contains("big.bin: over the limit of 1 MB") && list.contains("A.TXT: its name clashes"), "{saved:#}");
+        for why in ["big.bin: over the limit of 1 MB", "A.TXT: its name clashes", "deep.txt: its name lies in more than 100 directories"] {
+            assert!(list.contains(why), "{saved:#}");
+        }
         assert_eq!((ann.read("big.bin").len(), ann.read("A.TXT").as_str()), (big.len(), "clash\n"));
     }
     ann.land("One");

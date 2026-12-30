@@ -13,6 +13,9 @@ use std::sync::Arc;
 /// Copies what is ignored in `from` to the same places in `to`, unless something is there already.
 /// Each thing appears in one step, so nobody finds half of a `node_modules`. It is first made in
 /// `state`, on the same disk.
+///
+/// That includes files with secrets, such as `.env`: it is the same person on the same computer, and
+/// without them the product doesn't start here. They are ignored here too, so no hub ever gets them.
 pub fn bring(from: &Path, to: &Path, state: &Path) -> Result<()> {
     let work = state.join("bringing");
     _ = std::fs::remove_dir_all(&work);

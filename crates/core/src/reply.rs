@@ -1,11 +1,11 @@
 //! What the hub answers. Every token costs the reader something, so empty fields are left out and
 //! replies are written as text instead of JSON.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// An answer: named fields, in the order they were put in.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Reply(pub Map<String, Value>);
 

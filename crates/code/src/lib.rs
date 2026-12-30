@@ -38,6 +38,14 @@ pub struct Symbol {
     pub signature: String,
     /// The first sentence of its comment, or nothing.
     pub about: String,
+    /// Whether it can be used from other files, by the rules of its language: `pub`, `export`, a
+    /// capital letter. True if that isn't known.
+    pub public: bool,
+    /// Two hashes: of what one has to know to use it, and of what is inside it, but not inside of
+    /// what has a name itself. Comments, formatting and its own name make no difference. They stay
+    /// the same between runs, so they can be stored.
+    pub usage: u64,
+    pub inside: u64,
 }
 
 /// What is in a file, in its order. What is inside a type comes after it. Nothing from inside a function.
@@ -45,12 +53,33 @@ pub fn outline(path: &str, text: &[u8]) -> Vec<Symbol> {
     outline::outline(path, text)
 }
 
+/// The innermost symbol at a line.
+pub fn at(outline: &[Symbol], line: usize) -> Option<&Symbol> {
+    outline.iter().filter(|s| s.lines.contains(&line)).min_by_key(|s| s.lines.end() - s.lines.start())
+}
+
+/// What became of a symbol, among those of a later version, in whichever files they are: what has its
+/// name, or else the only one that is the same but for its name. `None` if it's gone, or if several
+/// could be it.
+pub fn became<'s>(old: &Symbol, now: &'s [Symbol]) -> Option<&'s Symbol> {
+    let mut named = now.iter().filter(|s| s.name == old.name && s.kind == old.kind).peekable();
+    if named.peek().is_some() {
+        let named: Vec<&Symbol> = named.collect();
+        let same = |s: &&&Symbol| (s.usage, s.inside) == (old.usage, old.inside);
+        return named.iter().find(same).or(named.first().filter(|_| named.len() == 1)).copied();
+    }
+    let mut same = now.iter().filter(|s| outline::NOTHING != s.inside && (s.kind, s.usage, s.inside) == (old.kind, old.usage, old.inside));
+    same.next().filter(|_| same.next().is_none())
+}
+
 /// One symbol that isn't what it was. Written out, it is the shortest way to tell an agent:
-/// "new: retry(times: u8)", "Queue::next(wait: u64), was next()", "parse() is gone", "land(): body".
+/// "new: retry(times: u8)", "go() takes wait: u64 too", "x: u16, was x: u8", "parse() is gone", "land(): body".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymbolChange {
     pub name: String,
     pub kind: Kind,
+    /// Whether it can be used from other files, or could be before.
+    pub public: bool,
     pub change: Change,
     /// Where it is now, or where it was if it is gone.
     pub lines: RangeInclusive<usize>,
@@ -76,6 +105,7 @@ impl fmt::Display for SymbolChange {
             Change::Signature { before, after } => match (after_name(name, before), after_name(name, after)) {
                 // It became public, or async, or is another kind of thing now.
                 (old, new) if old == new => write!(f, "{name}{call}: {after}, was {before}"),
+                (old, new) if self.kind == Kind::Function && let Some(told) = parameters(old, new) => write!(f, "{name}() takes {told}"),
                 (old, new) => write!(f, "{name}{new}, was {}{old}", last(name)),
             },
         }
@@ -95,10 +125,50 @@ fn after_name<'a>(name: &str, signature: &'a str) -> &'a str {
     whole.next().map_or("", |(_, after)| after.strip_prefix(['"', '\'']).unwrap_or(after))
 }
 
-/// What changed between two versions of a file, in the order of the new one, then what is gone.
-/// Comments and formatting don't count, and neither does moving something elsewhere in the file.
-pub fn changes(path: &str, before: &[u8], after: &[u8]) -> Vec<SymbolChange> {
-    outline::changes(path, before, after)
+/// Tells of new parameters behind the others, or of some that are gone, if nothing else changed.
+fn parameters(before: &str, after: &str) -> Option<String> {
+    /// What is in front of the parameters, each of them, and what is behind them.
+    fn split(signature: &str) -> Option<(&str, Vec<&str>, &str)> {
+        let open = signature.find('(')?;
+        let (mut depth, mut start, mut list, mut last) = (0, open + 1, vec![], ' ');
+        for (at, c) in signature.char_indices().skip_while(|(at, _)| *at < open) {
+            match c {
+                '(' | '[' | '{' | '<' => depth += 1,
+                '>' if matches!(last, '-' | '=') => {}
+                ')' | ']' | '}' | '>' => depth -= 1,
+                '"' | '\'' => return None,
+                _ => {}
+            }
+            if depth == 0 || depth == 1 && c == ',' {
+                list.push(signature[start..at].trim());
+                start = at + 1;
+            }
+            if depth == 0 {
+                list.retain(|p| !p.is_empty());
+                return Some((&signature[..open], list, &signature[start..]));
+            }
+            last = c;
+        }
+        None
+    }
+    let ((front, old, back), (new_front, new, new_back)) = (split(before)?, split(after)?);
+    if front != new_front || back != new_back {
+        return None;
+    }
+    if let Some(more) = new.strip_prefix(old.as_slice()) {
+        return Some(format!("{} too", more.join(", ")));
+    }
+    let mut left = new.iter().peekable();
+    let gone: Vec<&str> = old.into_iter().filter(|p| left.next_if_eq(&p).is_none()).collect();
+    left.peek().is_none().then(|| format!("no {} any more", gone.join(", ")))
+}
+
+/// What changed between two versions of a file, by their outlines, in the order of the new one, then
+/// what is gone. Comments and formatting don't count, and neither does moving something elsewhere in
+/// the file. It costs next to nothing: reading the code for the outline is what takes time, so keep
+/// those.
+pub fn changes(before: &[Symbol], after: &[Symbol]) -> Vec<SymbolChange> {
+    outline::changes(before, after)
 }
 
 /// A place where a name is called or referred to.
@@ -124,15 +194,12 @@ pub struct Broken {
     pub what: String,
 }
 
-/// `None` if the file is fine, or if its language isn't known.
-pub fn broken(path: &str, text: &[u8]) -> Option<Broken> {
-    read::broken(path, text)
-}
-
-/// Whether the promised code is in a file, however it is formatted and whatever its body is.
-/// Comments don't count. In a language that isn't known, only spaces may differ.
-pub fn holds(path: &str, text: &[u8], promised: &str) -> bool {
-    read::holds(path, text, promised)
+/// What a change broke. `None` if the file is fine, or if that can't be said: no grammar reads
+/// everything that is right (3% of real Rust files), so what couldn't be read before the change
+/// either isn't held against it. For a new file, `before` is empty.
+pub fn broken(path: &str, before: &[u8], after: &[u8]) -> Option<Broken> {
+    let broken = read::broken(path, after)?;
+    read::broken(path, before).is_none().then_some(broken)
 }
 
 /// Merges by meaning: pass it as `merge::Options::syntax`.

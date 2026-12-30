@@ -1,4 +1,4 @@
-use crate::client::{Client, Who};
+use knujia_client::{Answer, Client, Who};
 use crate::programs;
 use knujia_core::commands::{self, Command, Field, Kind, Mark, Missing};
 use knujia_core::ids::parse_ref;
@@ -122,6 +122,15 @@ fn spoken(name: &str) -> String {
     name.replace('_', "-")
 }
 
+/// A command, and where the agent works if it has just got something to do.
+pub fn call(client: &Client, command: &str, args: Value) -> Result<Answer> {
+    let mut answer = client.call(command, args)?;
+    if command == "start" && client.agent().is_some() && answer.reply.get("nothing").is_none() {
+        answer.reply.put("work_in", client.dir());
+    }
+    Ok(answer)
+}
+
 /// Runs one of the commands from the table.
 pub fn run(command: &'static Command, words: Vec<String>) -> Result<()> {
     let json = words.iter().any(|w| w == "--json");
@@ -140,7 +149,7 @@ pub fn run(command: &'static Command, words: Vec<String>) -> Result<()> {
         let who = Who { name: line.name, model: line.model, ..programs::from_environment() };
         let who = if command.is(Mark::Person) { Who::default() } else { who };
         let client = Client::find(&std::env::current_dir()?, who)?;
-        let answer = client.call(command.name, args)?;
+        let answer = call(&client, command.name, args)?;
         let reply = answer.reply.into();
         say(&if json { serde_json::to_string_pretty(&reply)? } else { render(&reply) });
         client.handed_over(&answer.id);
@@ -173,12 +182,13 @@ pub fn render_error(error: &Error) -> String {
 pub fn help(setup: &[(&str, &str)]) -> String {
     let line = |name: &str, about: &str| format!("  {:<11} {}", spoken(name), first_sentence(about));
     let part = |person: bool| commands::visible().filter(move |c| c.is(Mark::Person) == person).map(|c| line(c.name, c.about));
-    let mut out = vec!["Knujia: version control and a place to work together, for agents.".to_string(), String::new()];
+    let mut out = vec!["Knujia: version control and a place to work together, for agents.\n".to_string()];
+    out.push("For people it is knujia, and nothing behind it: it makes this folder a project, or shows the project in the browser.\n\nFor agents:".into());
     out.extend(part(false));
-    out.extend([String::new(), "For people:".into()]);
+    out.push("\nWhat a person can have done for them, or do in a script:".into());
     out.extend(part(true));
     out.extend(setup.iter().map(|(name, about)| line(name, about)));
-    out.extend([String::new(), "knujia help land: its options. --json: replies as JSON. --as ann: which agent you are.".into()]);
+    out.push("\nknujia help land: its options. --json: replies as JSON. --as ann: which agent you are.".into());
     out.join("\n")
 }
 

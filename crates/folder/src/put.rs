@@ -7,6 +7,7 @@
 
 use crate::disk::{self, Stat, Way, What};
 use crate::index::{Dir, Entry, Index, Intent, Now, Place, Step};
+use crate::watch::EVERYTHING;
 use crate::{Put, scan};
 use knujia_core::objects::{FileRef, Kind};
 use knujia_core::paths::fold_name;
@@ -91,9 +92,9 @@ impl<'a> Mover<'a> {
                 return true;
             }
             let Some(path) = new.get(&usual(step)) else { return true };
-            let known = self.index.files.get(&step.path);
+            let known = self.index.files().get(&step.path);
             change.set(&step.path, Entry { now: None, ..known });
-            change.set(path, Entry { now: known.now, ..self.index.files.get(path) });
+            change.set(path, Entry { now: known.now, ..self.index.files().get(path) });
             false
         });
         self.index.learn(&change);
@@ -104,7 +105,7 @@ impl<'a> Mover<'a> {
         let mut way = Way::new(self.root.as_fd());
         let mut out = vec![];
         for step in steps {
-            let now = self.index.files.get(&step.path).now;
+            let now = self.index.files().get(&step.path).now;
             let same = match way.to(&step.path)? {
                 None => now.is_none(),
                 Some((dir, name)) => match (disk::stat(dir, name)?, now) {
@@ -169,12 +170,12 @@ impl<'a> Mover<'a> {
     /// Does what an intent says, from wherever it was cut off.
     fn run(&mut self, intent: Intent, todo: &[bool]) -> Result<Put> {
         let mut change = Dir::default();
-        for path in self.index.files.edits().keys() {
-            let now = self.index.files.get(path).now;
+        for path in self.index.edits().keys() {
+            let now = self.index.files().get(path).now;
             change.set(path, Entry { base: now.map(|now| now.file), now });
         }
         for step in &intent.left_out {
-            change.set(&step.path, Entry { base: step.after, now: self.index.files.get(&step.path).now });
+            change.set(&step.path, Entry { base: step.after, now: self.index.files().get(&step.path).now });
         }
         let mut emptied = BTreeSet::new();
         let mut result: Result<Option<String>> = Ok(None);
@@ -212,7 +213,7 @@ impl<'a> Mover<'a> {
     /// the old snapshot, all of it is an edit, and the hub merges it.
     fn forget(&mut self, intent: &Intent) -> Result<()> {
         for (i, step) in intent.steps.iter().enumerate() {
-            let known = [self.index.files.get(&step.path).now.map(|now| now.file), step.after];
+            let known = [self.index.files().get(&step.path).now.map(|now| now.file), step.after];
             let (old, new) = (self.waiting.try_clone()?, self.new.try_clone()?);
             self.rescue(old.as_fd(), &i.to_string(), &step.path, known)?;
             if let Some((dir, name)) = Way::new(new.as_fd()).to(&step.path)? {
@@ -225,7 +226,7 @@ impl<'a> Mover<'a> {
     }
 
     fn step(&mut self, way: &mut Way, i: usize, to: &Step) -> Result<Done> {
-        let before = self.index.files.get(&to.path).now;
+        let before = self.index.files().get(&to.path).now;
         let new = self.new.try_clone()?;
         let mut new = Way::new(new.as_fd());
         if to.after.is_some() && before.is_some() {
@@ -370,7 +371,7 @@ impl<'a> Mover<'a> {
         }
         let above = path.strip_suffix(name).unwrap_or_default();
         let real = format!("{above}{real}");
-        let unsent = scan::look(self.root, &self.index.files)?.change;
+        let unsent = scan::look(self.root, self.index.files(), &EVERYTHING)?.change;
         let is_edit = unsent.edits().iter().any(|(edit, now)| now.is_some() && edit.strip_prefix(&real).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
         if is_edit {
             return Ok(false);
@@ -435,7 +436,7 @@ impl<'a> Mover<'a> {
         let mut edited = false;
         for (i, to) in intent.steps.iter().enumerate() {
             let number = i.to_string();
-            let before = self.index.files.get(&to.path).now.map(|now| now.file);
+            let before = self.index.files().get(&to.path).now.map(|now| now.file);
             if disk::stat(old, &number)?.is_some()
                 && let Some((dir, name)) = way.to(&to.path)?
                 && disk::stat(dir, name)?.is_none()

@@ -1,10 +1,8 @@
-//! Reading code closely: which names it uses, where it is broken, whether it keeps a promise.
+//! Reading code closely: which names it uses, and where it is broken.
 
 use crate::languages::Role;
-use crate::outline::items;
 use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
-use crate::{Broken, Kind, Use};
-use tree_sitter::Node;
+use crate::{Broken, Use};
 
 pub fn uses(path: &str, text: &[u8]) -> Vec<Use> {
     let Some(parsed) = parse(path, text) else { return vec![] };
@@ -106,91 +104,4 @@ fn unbalanced(parsed: &Parsed) -> Option<Broken> {
         }
     });
     wrong.or_else(|| open.first().map(|first| never_closed(suspect.unwrap_or(*first))))
-}
-
-/// The words and signs of a code, so that formatting doesn't matter. Commas and semicolons before a
-/// closing bracket or at the end are formatting, too.
-fn words(text: &str, out: &mut Vec<String>) {
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let in_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-        if c.is_whitespace() {
-            continue;
-        }
-        if matches!(c, ')' | ']' | '}') && out.last().is_some_and(|last| matches!(last.as_str(), "," | ";")) {
-            out.pop();
-        }
-        let mut word = String::from(c);
-        while in_word(c) && let Some(next) = chars.next_if(|next| in_word(*next)) {
-            word.push(next);
-        }
-        out.push(word);
-    }
-}
-
-pub fn holds(path: &str, text: &[u8], promised: &str) -> bool {
-    let bare = |text: &str| {
-        let mut out = vec![];
-        words(text, &mut out);
-        out
-    };
-    let parsed = parse(path, text);
-    let mut code = text.to_vec();
-    if let Some(parsed) = &parsed {
-        let comment = |n: Node| parsed.role(n) == Role::Comment;
-        leaves(parsed.tree.root_node(), |leaf, above| {
-            if comment(leaf) || above.is_some_and(comment) {
-                code[leaf.byte_range()].fill(b' ');
-            }
-        });
-    }
-    let have = bare(&String::from_utf8_lossy(&code));
-    // What a body is there for is to be written later: `{}`, `{ … }`, `;`, `: ...`.
-    let mut want = bare(promised);
-    while want.last().is_some_and(|w| matches!(w.as_str(), ";" | "," | "{" | "." | "…" | ":")) || want.ends_with(&["{".into(), "}".into()]) {
-        want.pop();
-    }
-    if want.is_empty() || contains(&have, &want) {
-        return !want.is_empty();
-    }
-    // With a body in the promise, or several things in it: each has to be there with its signature.
-    let promised = promised.replace('…', "");
-    let (Some(parsed), Some(promise)) = (&parsed, parse(path, promised.as_bytes())) else { return false };
-    let there = items(parsed);
-    let wanted = items(&promise);
-    !promise.tree.root_node().has_error()
-        && !wanted.is_empty()
-        && wanted.iter().all(|w| {
-            let same = |s: &crate::Symbol| s.kind == w.symbol.kind && bare(&s.signature) == bare(&w.symbol.signature);
-            // A value is all there is to it. A function can have any body.
-            there.iter().any(|t| same(&t.symbol) && (t.symbol.name == w.symbol.name || w.symbol.kind == Kind::Function && t.symbol.name.ends_with(&format!("::{}", w.symbol.name))))
-        })
-}
-
-/// Whether the words appear in this order, side by side.
-fn contains(have: &[String], want: &[String]) -> bool {
-    // Knuth, Morris and Pratt: linear, whatever the texts are.
-    let mut back = vec![0; want.len()];
-    for i in 1..want.len() {
-        let mut k = back[i - 1];
-        while k > 0 && want[k] != want[i] {
-            k = back[k - 1];
-        }
-        back[i] = if want[k] == want[i] { k + 1 } else { 0 };
-    }
-    let mut k = 0;
-    for (i, word) in have.iter().enumerate() {
-        while k > 0 && want[k] != *word {
-            k = back[k - 1];
-        }
-        k = if want[k] == *word { k + 1 } else { 0 };
-        if k == want.len() {
-            // Something that returns nothing isn't kept by something that returns a value.
-            if have.get(i + 1).is_none_or(|next| next != "-" || have.get(i + 2).is_none_or(|next| next != ">")) {
-                return true;
-            }
-            k = back[k - 1];
-        }
-    }
-    false
 }

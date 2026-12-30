@@ -1,21 +1,26 @@
-//! Saves what agents do while they do it, so that nothing depends on them calling anything. It
-//! runs where the hub runs, for the directories on this computer.
+//! Looks after the directories on this computer, where the hub runs. It saves what agents do while
+//! they do it, so that nothing depends on them calling anything. And it does the work of their
+//! commands: it knows what has changed, so it needn't look at every file.
 
-use crate::desk::{Desk, Pace};
-use crate::{Me, agents_dir, local, person_token};
+use crate::connection::{Connection, new_id};
+use crate::desk::Pace;
+use crate::{Answer, Me, agents_dir, local, person_token, wait_of};
 use knujia_core::objects::Edits;
-use knujia_core::{Hash, Result};
+use knujia_core::{Hash, Result, err, fail};
 use local::Config;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How often it looks.
 const LOOK: Duration = Duration::from_millis(500);
-/// Looking at a large directory takes a while. It may use this part of the time.
+/// Looking at a large directory takes a while. It may use this part of the time, unless edits would
+/// wait for longer than a pause.
 const SHARE: u32 = 30;
 /// How long to wait for a burst of writes to end, before a person's folder asks for the newest
 /// trunk again, and before something that failed is tried again.
@@ -23,17 +28,60 @@ const PAUSE: Duration = Duration::from_secs(5);
 
 /// Ends when it is dropped.
 pub struct Keeper {
+    all: Arc<All>,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// The directories that it looks after.
+struct All {
+    home: PathBuf,
+    hub: String,
+    open: Mutex<HashMap<PathBuf, Arc<Me>>>,
+}
+
+/// A command for a directory.
+#[derive(Serialize, Deserialize)]
+struct Errand {
+    dir: PathBuf,
+    args: Value,
+    quick: bool,
 }
 
 impl Keeper {
     /// Looks after all projects on this computer that belong to this hub.
     pub fn start(home: PathBuf, hub: String) -> Keeper {
         let (stop, stopped) = channel();
-        let thread = std::thread::spawn(move || run(&home, &hub, &stopped));
-        Keeper { stop: Some(stop), thread: Some(thread) }
+        let all = Arc::new(All { home, hub, open: Mutex::default() });
+        let shared = all.clone();
+        let thread = std::thread::spawn(move || run(&shared, &stopped));
+        Keeper { all, stop: Some(stop), thread: Some(thread) }
     }
+
+    /// Does what `POST /api/here/<command>` asks for. It takes as long as the command, and asks the
+    /// hub itself.
+    pub fn answer(&self, command: &str, token: &str, id: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let Errand { dir, args, quick } = serde_json::from_slice(body).map_err(|e| err!("bad_input", "The input is not valid: {e}."))?;
+        let me = self.all.get(&dir)?;
+        // Nobody sends us to a directory that isn't theirs.
+        if me.token != token {
+            return Err(err!("no_access", "{} belongs to somebody else.", dir.display()).status(403));
+        }
+        let answer = if quick { me.desk.trip(command, args, id, Pace::Quick) } else { me.call(command, args, id) };
+        Ok(serde_json::to_vec(&answer?)?)
+    }
+}
+
+/// Lets the keeper do a command, from another process.
+pub fn ask(link: &Connection, dir: &Path, command: &str, args: &Value, id: &str, pace: Pace) -> Result<Answer> {
+    let path = format!("here/{command}");
+    let header = format!("x-knujia-call: {id}\r\n");
+    let body = serde_json::to_vec(&Errand { dir: dir.canonicalize()?, args: args.clone(), quick: pace == Pace::Quick })?;
+    let answer = match pace {
+        Pace::Patient | Pace::Aside => link.post(&path, &header, &body, wait_of(args)),
+        Pace::Quick => link.post_quickly(&path, &header, &body),
+    };
+    Ok(serde_json::from_slice(&answer?)?)
 }
 
 impl Drop for Keeper {
@@ -45,9 +93,29 @@ impl Drop for Keeper {
     }
 }
 
-/// A directory that is looked after.
+impl All {
+    fn get(&self, dir: &Path) -> Result<Arc<Me>> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(me) = open.get(dir) {
+            return Ok(me.clone());
+        }
+        if !dirs(&self.home, &self.hub).iter().any(|known| known == dir) {
+            fail!("no_keeper", "{} is not looked after here.", dir.display());
+        }
+        let config = Config::read(dir)?.ok_or_else(|| err!("no_keeper", "{} is gone.", dir.display()))?;
+        let me = Arc::new(match config.agent {
+            Some(_) => Me::agent(dir.into(), config)?,
+            None => Me::new(None, dir.into(), &config, &person_token(&config.hub)?)?,
+        });
+        me.desk.folder.watch();
+        open.insert(dir.into(), me.clone());
+        Ok(me)
+    }
+}
+
+/// What the keeper knows about a directory between two looks.
 struct Kept {
-    me: Me,
+    me: Arc<Me>,
     next: Instant,
     /// The edits at the last look, and since when they haven't been sent.
     seen: Edits,
@@ -57,35 +125,28 @@ struct Kept {
     asked: Option<Instant>,
 }
 
-fn run(home: &Path, hub: &str, stopped: &Receiver<()>) {
-    let mut all: HashMap<PathBuf, Kept> = HashMap::new();
+fn run(all: &All, stopped: &Receiver<()>) {
+    let mut kept: HashMap<PathBuf, Kept> = HashMap::new();
     while stopped.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
-        let dirs = dirs(home, hub);
-        all.retain(|dir, _| dirs.contains(dir));
+        let dirs = dirs(&all.home, &all.hub);
+        kept.retain(|dir, _| dirs.contains(dir));
+        all.open.lock().unwrap_or_else(PoisonError::into_inner).retain(|dir, _| dirs.contains(dir));
         for dir in dirs {
             // What goes wrong here goes wrong for the agent's next command too, which can say so.
-            if !all.contains_key(&dir)
-                && let Ok(me) = open(&dir)
+            if !kept.contains_key(&dir)
+                && let Ok(me) = all.get(&dir)
             {
-                all.insert(dir.clone(), Kept { me, next: Instant::now(), seen: Edits::new(), since: None, sent: Edits::new(), asked: None });
+                kept.insert(dir.clone(), Kept { me, next: Instant::now(), seen: Edits::new(), since: None, sent: Edits::new(), asked: None });
             }
-            if let Some(kept) = all.get_mut(&dir)
+            if let Some(kept) = kept.get_mut(&dir)
                 && kept.next <= Instant::now()
             {
                 let start = Instant::now();
                 kept.bring();
-                let pause = if kept.look().is_ok() { Duration::ZERO } else { PAUSE };
-                kept.next = Instant::now() + pause.max(start.elapsed() * SHARE);
+                let looked = kept.look();
+                kept.next = Instant::now() + if looked.is_ok() { PAUSE.min(start.elapsed() * SHARE) } else { PAUSE };
             }
         }
-    }
-}
-
-fn open(dir: &Path) -> Result<Me> {
-    let config = Config::read(dir)?.ok_or_else(|| knujia_core::err!("no_project", "It is gone."))?;
-    match config.agent {
-        Some(_) => Me::agent(dir.into(), config),
-        None => Me::new(None, dir.into(), &config, &person_token(&config.hub)?),
     }
 }
 
@@ -102,7 +163,7 @@ impl Kept {
     }
 
     fn look(&mut self) -> Result<()> {
-        let desk: &Desk = &self.me.desk;
+        let desk = &self.me.desk;
         let edits = {
             // If somebody has the directory, a command is about to save it.
             let Ok(mut folder) = desk.folder.lock(Duration::ZERO) else { return Ok(()) };
@@ -118,7 +179,9 @@ impl Kept {
         if !settled && recently(self.since) {
             return Ok(());
         }
-        desk.trip("keep", json!({}), Pace::Patient)?;
+        // A person's folder without edits follows trunk.
+        let pace = if self.me.agent.is_some() { Pace::Aside } else { Pace::Patient };
+        desk.trip("keep", json!({}), &new_id(), pace)?;
         (self.sent, self.since, self.asked) = (std::mem::take(&mut self.seen), None, Some(Instant::now()));
         Ok(())
     }
@@ -136,16 +199,26 @@ pub fn remember(project_dir: &Path, hub: &str) -> Result<()> {
     if file.exists() { Ok(()) } else { local::write_private(&file, &dir) }
 }
 
+fn list(dir: PathBuf) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path())
+}
+
+/// The person's folders on this computer, and the project of this hub that is in each.
+pub fn folders(home: &Path, hub: &str) -> Vec<(PathBuf, String)> {
+    let folder = |place: PathBuf| {
+        let dir: PathBuf = serde_json::from_slice(&std::fs::read(place).ok()?).ok()?;
+        let config = Config::read(&dir).ok()??;
+        (config.hub == hub).then_some((dir, config.project))
+    };
+    list(home.join("places")).filter_map(folder).collect()
+}
+
 /// The folders of all projects of a hub, and those of their agents.
 fn dirs(home: &Path, hub: &str) -> Vec<PathBuf> {
-    let list = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
     let mut out = vec![];
-    for place in list(home.join("places")) {
-        let Some(dir) = std::fs::read(&place).ok().and_then(|text| serde_json::from_slice::<PathBuf>(&text).ok()) else { continue };
-        if Config::read(&dir).is_ok_and(|config| config.is_some_and(|c| c.hub == hub)) {
-            out.extend(list(agents_dir(&dir)).filter(|dir| dir.join(".knujia/config.json").exists()));
-            out.push(dir);
-        }
+    for (dir, _) in folders(home, hub) {
+        out.extend(list(agents_dir(&dir)).filter(|dir| dir.join(".knujia/config.json").exists()));
+        out.push(dir);
     }
     out
 }

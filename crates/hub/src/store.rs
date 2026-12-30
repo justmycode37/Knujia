@@ -36,6 +36,12 @@ pub struct Packed {
     known: Vec<(Hash, bool)>,
 }
 
+impl Packed {
+    pub fn is_empty(&self) -> bool {
+        self.new.is_empty() && self.known.is_empty()
+    }
+}
+
 /// Small things and those that hardly get smaller stay as they are.
 fn compress(data: &[u8]) -> Result<Vec<u8>> {
     if data.len() < 100 {

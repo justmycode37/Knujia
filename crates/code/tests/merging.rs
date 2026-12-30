@@ -130,6 +130,71 @@ fn what_is_not_certain_is_a_conflict() {
     conflicts("a.rs", ["fn a() {\n", "fn a() {\n1\n", "fn a() {\n2\n"]);
 }
 
+#[test]
+fn a_name_is_not_imported_twice() {
+    conflicts("a.rs", ["use x::y;\n\nfn a() {}\n", "use x::y;\nuse a::b;\n\nfn a() {}\n", "use x::y;\nuse a::{b, c};\n\nfn a() {}\n"]);
+    conflicts("a.java", ["import x.Y;\n\nclass A {}\n", "import x.Y;\nimport a.B;\n\nclass A {}\n", "import x.Y;\nimport c.B;\n\nclass A {}\n"]);
+}
+
+#[test]
+fn two_versions_of_one_new_element_are_a_conflict() {
+    conflicts("a.yaml", ["repos:\n  - repo: a\n", "repos:\n  - repo: a\n  - repo: mypy\n    rev: 1\n", "repos:\n  - repo: a\n  - repo: mypy\n    rev: 2\n"]);
+    conflicts("a.rs", [
+        "fn a() {\n    x = [\n        new(one::One),\n    ];\n}\n",
+        "fn a() {\n    x = [\n        new(one::One),\n        new(two::Two(1)),\n    ];\n}\n",
+        "fn a() {\n    x = [\n        new(two::Two),\n        new(one::One),\n    ];\n}\n",
+    ]);
+}
+
+#[test]
+fn what_both_wrote_in_different_places_is_not_there_twice() {
+    // One put `may` in the place of `max`, the other behind it.
+    conflicts("a.rs", ["all! { a, max, z }\n", "all! { a, may, z }\n", "all! { a, max, may, z }\n"]);
+    conflicts("a.rs", ["fn a() {\n    1;\n    2;\n}\n", "fn a() {\n    x();\n    1;\n    2;\n}\n", "fn a() {\n    1;\n    2;\n    x();\n}\n"]);
+}
+
+#[test]
+fn a_comment_stays_in_order_and_merges_by_lines() {
+    let text = "//! One.\n//! Two.\n//! Three.\n//! Four.\n//! Five.\n\nfn a() {}\n";
+    let (yours, trunk) = (text.replace("One", "1").replace("{}", "{ 1 }"), text.replace("Five", "5") + "fn b() {}\n");
+    becomes("a.rs", [text, &yours, &trunk, &(yours.replace("Five", "5") + "fn b() {}\n")]);
+    conflicts("a.rs", [text, &text.replace("Two", "2"), &text.replace("Two", "Zwei")]);
+}
+
+#[test]
+fn a_new_first_element_has_a_space_before_it_if_another_comes_first() {
+    becomes("a.rs", ["use a::{m};\n", "use a::{x, m};\n", "use a::{y, m};\n", "use a::{y, x, m};\n"]);
+}
+
+#[test]
+fn a_separator_only_comes_where_one_is_needed() {
+    // The grammar believes that something is missing behind the macro.
+    becomes("a.c", [
+        "API int CHECKED one(int a);\n\nint x;\n",
+        "API int CHECKED one(int a);\n\nint x;\nint y;\n",
+        "API int CHECKED one(int b);\n\nint x;\n",
+        "API int CHECKED one(int b);\n\nint x;\nint y;\n",
+    ]);
+    becomes("a.c", [
+        "int a[] = {\n\t1,\n#ifdef X\n\t2,\n#endif\n\t3,\n};\n",
+        "int a[] = {\n\t1,\n#ifdef X\n\t2,\n#endif\n\t3,\n\t4,\n};\n",
+        "int a[] = {\n\t0,\n\t1,\n#ifdef X\n\t2,\n#endif\n\t3,\n};\n",
+        "int a[] = {\n\t0,\n\t1,\n#ifdef X\n\t2,\n#endif\n\t3,\n\t4,\n};\n",
+    ]);
+}
+
+#[test]
+fn equal_elements_of_a_list_keep_their_places() {
+    becomes("a.js", ["x = [a, '', b, '', c, d];\n", "x = [z, '', a, '', b, '', c, d];\n", "x = [a, '', b, '', c, d, e];\n", "x = [z, '', a, '', b, '', c, d, e];\n"]);
+}
+
+#[test]
+fn a_change_does_not_follow_a_name_to_another_function() {
+    let old = "fn a() {\n    first();\n    second();\n}\n";
+    let new = "fn a() {\n    other();\n}\n";
+    conflicts("a.rs", [old, &format!("{new}\n{}", old.replace("a()", "old_a()")), &old.replace("second", "2")]);
+}
+
 /// Small random numbers, the same in every run.
 struct Random(u64);
 

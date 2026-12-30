@@ -7,19 +7,22 @@ use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
 use crate::{merging, talk, work};
-use knujia_core::objects::{Draft, Edits, Source, diff_trees, find};
-use knujia_core::paths::path_problem;
+use knujia_core::ids::WorkspaceId;
+use knujia_core::objects::{Draft, Edits, Kind, Source, diff_trees, find};
+use knujia_core::paths::{link_problem, path_problem};
 use knujia_core::reply::some;
 use knujia_core::time::now;
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Hash, Result, err};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// What is on an agent's disk, as far as the hub can keep it.
 #[derive(Clone, Debug)]
 pub struct Held {
     pub tree: Hash,
+    /// The work that its edits belong to, if there is any.
+    pub work: Option<WorkspaceId>,
     /// Files that can't be stored, and why. They stay where they are, and nothing touches them.
     pub left_out: BTreeMap<String, String>,
     /// Something was edited since the hub last heard from this directory.
@@ -29,19 +32,21 @@ pub struct Held {
 /// Where the edits in a directory belong.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Home {
-    /// In the work the directory was used for, or if that is over in what its agent does now.
+    /// In the work the directory was used for, or if it had none in what its agent does now.
     Work,
     /// The same, but it had timed out. Nobody took the task meanwhile, so its agent gets it back.
     Back,
     /// It had timed out, and somebody else goes on with it. The edits stay where they were made.
     Old,
-    /// There is none yet, so they are loose until its agent starts or lands something.
+    /// There is none, or it is over. They are loose until its agent starts or lands something.
     New,
 }
 
 struct Plan {
     /// The state that the edits come on top of.
     since: Hash,
+    /// The request says something about its directory that the hub has to remember.
+    is_new: bool,
     held: Held,
     packed: Packed,
     /// Where they belong, and that work before and after they came in.
@@ -52,18 +57,25 @@ struct Plan {
 /// so it doesn't matter if an answer gets lost, or if an agent has two directories.
 pub fn take(ctx: &Ctx, desk: &Desk, blobs: &Blobs) -> Result<Held> {
     let who = &ctx.who.name;
+    if desk.edits.is_empty() {
+        // Most calls bring nothing, and don't have to wait for those that write.
+        let Plan { is_new, held, arrival, .. } = ctx.project.read(|view| plan(view, who, desk, blobs))?;
+        if !is_new && arrival.is_none() {
+            return Ok(held);
+        }
+    }
     ctx.project.change(|view| plan(view, who, desk, blobs), |tx, plan| write(tx, who, desk, plan))
 }
 
 fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
-    let since = last_heard(view, desk)?;
+    let (since, turn) = last_heard(view, who, desk)?;
     if !view.has(since, true)? || !view.has(desk.tree, true)? {
         return Err(err!("unknown_snapshot", "The hub doesn't know the version this directory was made from.").status(409).next("Send all files again."));
     }
     let mut draft = Draft::new(view);
     let (tree, left_out) = apply(view, &mut draft, desk, blobs)?;
-    let held = Held { tree, left_out, is_news: tree != since };
     let (home, before) = find_home(view, who, desk)?;
+    let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, is_news: tree != since };
     let mut after = before.clone();
     let mut collided = vec![];
     if before.tree == since {
@@ -73,16 +85,17 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
         after.tree = tree;
         collided = merged.conflicts;
     }
-    after.conflicts.0 = merging::unsettled(&draft, after.tree, &before.conflicts, &collided)?;
-    let arrival = (after.tree != before.tree || home == Home::Back).then_some((home, before, after));
+    after.conflicts.0 = merging::unsettled(&draft, after.base_tree, after.tree, &before.conflicts, &collided)?;
+    let is_back = home == Home::Back && (held.is_news || !desk.stays);
+    let arrival = (after.tree != before.tree || after.conflicts.0 != before.conflicts.0 || is_back).then_some((home, before, after));
     // What was held has to be there too, or the next request can't be compared with it.
     let packed = view.pack(draft.new)?;
-    Ok(Plan { since, held, packed, arrival })
+    Ok(Plan { since, is_new: desk.stamp != 0 && (held.is_news || desk.turn > turn), held, packed, arrival })
 }
 
 fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
-    let Plan { since, held, packed, arrival } = plan;
-    if last_heard(tx, desk)? != since || !tx.put(&packed)? {
+    let Plan { since, is_new, mut held, packed, arrival } = plan;
+    if last_heard(tx, who, desk)?.0 != since || !tx.put(&packed)? {
         return Ok(None);
     }
     if let Some((home, before, mut after)) = arrival {
@@ -92,30 +105,38 @@ fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
         }
         match home {
             Home::New => {
-                work::open(tx, &mut after)?;
-                work::go_to(tx, &mut after)?;
+                // It begins without the edits, so that there is something to go back to.
+                let mut begun = before.clone();
+                work::open(tx, &mut begun)?;
+                if work::current(tx, who)?.is_none() {
+                    work::go_to(tx, &mut begun)?;
+                } else {
+                    tell_of_strays(tx, who, desk, begun.id)?;
+                }
+                (after.id, after.checkpoint) = (begun.id, begun.checkpoint);
             }
             Home::Back => work::revive(tx, &mut after)?,
             Home::Work | Home::Old => {}
         }
         work::store(tx, Some(&before), &mut after, "", false)?;
+        held.work = Some(after.id);
         if home == Home::Old {
             tell_new_owner(tx, who, &before, &after)?;
         }
     }
-    if held.is_news && desk.stamp != 0 {
-        tx.run("INSERT OR REPLACE INTO desks (stamp, turn, tree, at) VALUES (?1, ?2, ?3, ?4)", (desk.stamp as i64, desk.turn as i64, held.tree, now()))?;
+    if is_new {
+        tx.run("INSERT OR REPLACE INTO desks (agent, stamp, turn, tree, at) VALUES (?1, ?2, ?3, ?4, ?5)", (who, desk.stamp as i64, desk.turn as i64, held.tree, now()))?;
     }
     Ok(Some(held))
 }
 
-/// The state in which the hub last saw this directory.
-fn last_heard(view: &View, desk: &Desk) -> Result<Hash> {
-    let last: Option<(i64, Hash)> = view.row("SELECT turn, tree FROM desks WHERE stamp = ?1", (desk.stamp as i64,))?;
+/// The state in which the hub last saw this directory, and at which turn.
+fn last_heard(view: &View, who: &str, desk: &Desk) -> Result<(Hash, u64)> {
+    let last: Option<(i64, Hash)> = view.row("SELECT turn, tree FROM desks WHERE agent = ?1 AND stamp = ?2", (who, desk.stamp as i64))?;
     match last {
-        None => Ok(desk.tree),
+        None => Ok((desk.tree, 0)),
         Some((turn, _)) if turn as u64 > desk.turn => Err(err!("overtaken", "A later request from this directory was here first.").status(409).next("Try again.")),
-        Some((_, tree)) => Ok(tree),
+        Some((turn, tree)) => Ok((tree, turn as u64)),
     }
 }
 
@@ -124,17 +145,33 @@ fn find_home(view: &View, who: &str, desk: &Desk) -> Result<(Home, Workspace)> {
     if let Some(w) = last {
         match w.state {
             WorkState::Active => return Ok((Home::Work, w)),
+            // A review of something that is decided is over.
+            WorkState::Lost if w.review.map(|id| view.submission(id)).transpose()?.is_some_and(|s| s.state != Landing::Open) => {}
             WorkState::Lost => {
-                let taken = w.task.map(|id| view.task(id)).transpose()?.is_some_and(|t| t.state != TaskState::Open);
-                return Ok((if taken { Home::Old } else { Home::Back }, w));
+                // Somebody may have had the task meanwhile and given it back, with edits of their own.
+                let gone: Option<i64> = view.value(
+                    "SELECT 1 FROM tasks t WHERE id = ?1 AND (state <> 'open' OR EXISTS (SELECT 1 FROM workspaces WHERE task = t.id AND id > ?2))",
+                    (w.task, w.id),
+                )?;
+                return Ok((if gone.is_some() { Home::Old } else { Home::Back }, w));
             }
             WorkState::Landed | WorkState::Closed => {}
         }
     }
-    match work::current(view, who)? {
+    // Edits that were made for something else must not land with what its agent is on now, and a
+    // review is only about the one it looks at.
+    let now = work::current(view, who)?.filter(|now| now.is_loose() || (desk.workspace.is_none() && now.review.is_none()));
+    match now {
         Some(w) => Ok((Home::Work, w)),
         None => Ok((Home::New, work::blank(view, who)?)),
     }
+}
+
+/// An agent is on something, and another directory of it has edits that don't belong to that.
+fn tell_of_strays(tx: &Tx, who: &str, desk: &Desk, kept_in: WorkspaceId) -> Result<()> {
+    let from = desk.workspace.map_or_else(|| "a directory that was for nothing yet".into(), |w| format!("a directory for {w}, which is over"));
+    talk::tell(tx, "", &[who], &format!("There were edits in {from}. They don't belong to what you are on, so they are kept in {kept_in}. You get them back with start when you are done here."), None)?;
+    Ok(())
 }
 
 /// Somebody took over a task, and now there are more edits from the one who had it before.
@@ -174,6 +211,15 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(
                 left_out.insert(path.clone(), format!("over the limit of {mb} MB"));
                 continue;
             }
+            if file.kind == Kind::Link
+                && let Some(problem) = match sent {
+                    Some(target) => link_problem(target),
+                    None => link_problem(&view.blob(file.hash)?),
+                }
+            {
+                left_out.insert(path.clone(), format!("a link that {problem}"));
+                continue;
+            }
             draft.new.blobs.extend(sent.map(|data| (file.hash, data.clone())));
         }
         edits.insert(path.clone(), *file);
@@ -194,15 +240,15 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(
 }
 
 /// What the directory of an agent should hold now: its work, or trunk if it has none.
-pub fn place(view: &View, who: &str, held: &Held) -> Result<Move> {
-    let current = work::current(view, who)?;
-    let tree = match &current {
-        Some(w) => w.tree,
-        None => view.head()?.tree,
+pub fn place(view: &View, who: &str, held: &Held, stays: bool) -> Result<Move> {
+    let (workspace, tree) = match work::current(view, who)? {
+        _ if stays => (held.work, held.tree),
+        Some(w) => (Some(w.id), w.tree),
+        None => (None, view.head()?.tree),
     };
     let deltas = diff_trees(view, held.tree, tree)?.into_iter().filter(|d| !held.left_out.contains_key(&d.path));
     let left_out = held.left_out.keys().map(|path| Ok((path.clone(), find(view, tree, path)?))).collect::<Result<_>>()?;
-    Ok(Move { workspace: current.map(|w| w.id), tree, files: deltas.map(|d| (d.path, d.after)).collect(), left_out })
+    Ok(Move { workspace, tree, files: deltas.map(|d| (d.path, d.after)).collect(), left_out })
 }
 
 /// What travels with an answer. The client asks for the rest.
@@ -211,10 +257,7 @@ const SENT_ALONG: usize = 8 << 20;
 pub fn contents(view: &View, to: &Move) -> Result<Vec<(Hash, Arc<[u8]>)>> {
     let mut blobs: Vec<(Hash, Arc<[u8]>)> = vec![];
     let mut total = 0;
-    let mut hashes: Vec<Hash> = to.files.values().flatten().map(|f| f.hash).collect();
-    hashes.sort_unstable();
-    hashes.dedup();
-    for hash in hashes {
+    for hash in to.files.values().flatten().map(|f| f.hash).collect::<BTreeSet<_>>() {
         total += view.size(hash)? as usize;
         if total > SENT_ALONG {
             break;

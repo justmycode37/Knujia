@@ -37,6 +37,14 @@ pub struct Now {
     pub stat: Option<Stat>,
 }
 
+impl Entry {
+    /// What it is now, if that is different from the snapshot.
+    pub fn edit(&self) -> Option<Option<FileRef>> {
+        let now = self.now.map(|now| now.file);
+        (now != self.base).then_some(now)
+    }
+}
+
 impl Dir {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && self.dirs.is_empty()
@@ -101,9 +109,8 @@ impl Dir {
     pub fn edits(&self) -> Edits {
         let mut out = Edits::new();
         self.walk(&mut |path, entry| {
-            let now = entry.now.map(|now| now.file);
-            if now != entry.base {
-                out.insert(path.into(), now);
+            if let Some(edit) = entry.edit() {
+                out.insert(path.into(), edit);
             }
         });
         out
@@ -154,7 +161,10 @@ impl Default for Place {
 #[derive(Default)]
 pub struct Index {
     pub place: Place,
-    pub files: Dir,
+    files: Dir,
+    /// What is different on disk from the snapshot. Kept up to date, because looking for it takes
+    /// longer than everything else if there are many files.
+    edits: Edits,
     pub intent: Option<Intent>,
     path: PathBuf,
     /// Which file this was read from, and how far.
@@ -172,22 +182,40 @@ impl Index {
         Index { path, ..Index::default() }
     }
 
+    pub fn files(&self) -> &Dir {
+        &self.files
+    }
+
+    pub fn edits(&self) -> &Edits {
+        &self.edits
+    }
+
+    fn apply(&mut self, change: &Dir) {
+        self.files.apply(change);
+        change.walk(&mut |path, entry| match entry.edit() {
+            Some(edit) => _ = self.edits.insert(path.into(), edit),
+            None => _ = self.edits.remove(path),
+        });
+    }
+
     /// Reads what others have written since the last time. A damaged file is like none at all: then
-    /// every file counts as an edit, and the hub finds out which ones it knows.
-    pub fn refresh(&mut self) -> Result<()> {
+    /// every file counts as an edit, and the hub finds out which ones it knows. Says whether this is
+    /// a beginning, so that nothing that was known before counts.
+    pub fn refresh(&mut self) -> Result<bool> {
         let mut file = match File::open(&self.path) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 *self = Index::new(std::mem::take(&mut self.path));
-                return Ok(());
+                return Ok(true);
             }
             file => file?,
         };
         let meta = file.metadata()?;
-        if meta.ino() != self.inode || meta.len() < self.read {
+        let is_new = meta.ino() != self.inode || meta.len() < self.read;
+        if is_new {
             *self = Index { inode: meta.ino(), ..Index::new(std::mem::take(&mut self.path)) };
         }
         if meta.len() == self.read {
-            return Ok(());
+            return Ok(is_new);
         }
         file.seek(SeekFrom::Start(self.read))?;
         let mut data = Vec::with_capacity((meta.len() - self.read) as usize);
@@ -197,27 +225,32 @@ impl Index {
             let Some((place, intent, change)) = decode(record) else { break };
             (self.place, self.intent) = (place, intent);
             if self.read == 0 {
+                self.edits = change.edits();
                 self.files = change;
                 self.full = (HEAD + record.len()) as u64;
             } else {
-                self.files.apply(&change);
+                self.apply(&change);
             }
             self.read += (HEAD + record.len()) as u64;
             rest = after;
         }
-        Ok(())
+        Ok(is_new)
     }
 
     /// Takes over what a scan has found. It would find it again, so a full disk is no reason to stop.
     pub fn learn(&mut self, change: &Dir) {
-        if change.is_empty() && self.place.stamp != 0 {
-            return;
+        if !change.is_empty() || self.place.stamp == 0 {
+            self.turn(change);
         }
+    }
+
+    /// Takes over a change, and makes sure that the hub sees it as later than everything before.
+    pub fn turn(&mut self, change: &Dir) {
         let mut place = if self.place.stamp == 0 { Place::new(self.place.tree, self.place.workspace) } else { self.place };
         // The clock makes sure that it goes up even if the last one couldn't be written down.
         place.turn = (place.turn + 1).max(knujia_core::time::now().max(0) as u64);
         if self.commit(place, self.intent.clone(), change).is_err() {
-            self.files.apply(change);
+            self.apply(change);
             self.place = place;
             // The file doesn't know this, so the next one to be written has everything.
             self.read = 0;
@@ -232,6 +265,7 @@ impl Index {
             let mut files = self.files.clone();
             files.apply(change);
             record = encode(place, intent.as_ref(), &files)?;
+            drop(files);
             let new = self.path.with_extension("new");
             crate::step()?;
             let mut file = File::create(&new)?;
@@ -239,7 +273,7 @@ impl Index {
             self.inode = file.metadata()?.ino();
             crate::step()?;
             std::fs::rename(&new, &self.path)?;
-            (self.files, self.read, self.full) = (files, record.len() as u64, record.len() as u64);
+            (self.read, self.full) = (record.len() as u64, record.len() as u64);
         } else {
             crate::step()?;
             let mut file = OpenOptions::new().write(true).open(&self.path)?;
@@ -255,8 +289,8 @@ impl Index {
             }
             file.write_all(&record)?;
             self.read += record.len() as u64;
-            self.files.apply(change);
         }
+        self.apply(change);
         (self.place, self.intent) = (place, intent);
         Ok(())
     }

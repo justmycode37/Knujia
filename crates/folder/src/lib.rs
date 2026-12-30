@@ -10,6 +10,7 @@ mod ignore;
 mod index;
 mod put;
 mod scan;
+mod watch;
 #[cfg(test)]
 mod tests;
 
@@ -20,13 +21,14 @@ use knujia_core::paths::check_path;
 use knujia_core::wire::{Desk, Move};
 use knujia_core::{Error, Hash, Result, err, fail};
 use put::Mover;
+use watch::{Dirty, Watch};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 pub struct Folder {
@@ -34,6 +36,10 @@ pub struct Folder {
     state: PathBuf,
     /// Stays in memory, so a process that lives longer reads only what others have added.
     index: Mutex<Index>,
+    /// Knows where something happened, if somebody asked for it.
+    watch: OnceLock<Option<Watch>>,
+    /// Where nobody has looked since something happened there.
+    dirty: Mutex<Dirty>,
 }
 
 impl Folder {
@@ -44,11 +50,17 @@ impl Folder {
         std::fs::create_dir_all(&root).map_err(|e| disk_error(&root, e.into()))?;
         std::fs::create_dir_all(&state).map_err(|e| disk_error(&state, e.into()))?;
         let index = Mutex::new(Index::new(state.join("index")));
-        Ok(Folder { root, state, index })
+        Ok(Folder { root, state, index, watch: OnceLock::new(), dirty: Mutex::new(Dirty::everything()) })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// From now on a scan only looks where something happened, for a process that stays. That takes
+    /// a millisecond, no matter how many files there are. Does nothing where the system can't tell.
+    pub fn watch(&self) {
+        self.watch.get_or_init(|| Watch::start(&self.root, &self.state));
     }
 
     /// Copies what is ignored in another directory, such as `node_modules`, if this one doesn't have
@@ -62,6 +74,10 @@ impl Folder {
     pub fn lock(&self, wait: Duration) -> Result<Locked<'_>> {
         let until = Instant::now() + wait;
         let mut nap = Duration::from_micros(200);
+        // Up to the root, if it lies in there.
+        for dir in self.state.ancestors().take_while(|dir| *dir == self.state || *dir != self.root && dir.starts_with(&self.root)) {
+            open_real(dir)?;
+        }
         let file = File::create(self.state.join("lock")).map_err(|e| disk_error(&self.state, e.into()))?;
         let index = loop {
             let index = match self.index.try_lock() {
@@ -89,9 +105,11 @@ impl Folder {
             nap = (nap * 2).min(Duration::from_millis(10));
         };
         let lock = Lock(file);
-        let root = disk::open_root(&self.root).map_err(|e| disk_error(&self.root, e.into()))?;
+        let root = open_real(&self.root)?;
         let mut locked = Locked { folder: self, index, root, contents: BTreeMap::new(), kept: None, _lock: lock };
-        locked.index.refresh().map_err(|e| disk_error(&self.state, e))?;
+        if locked.index.refresh().map_err(|e| disk_error(&self.state, e))? {
+            *locked.dirty() = Dirty::everything();
+        }
         locked.repair()?;
         Ok(locked)
     }
@@ -155,15 +173,38 @@ impl Locked<'_> {
     /// What the hub gets to hear, except for what the agent has read.
     pub fn desk(&self, edits: Edits) -> Desk {
         let Place { tree, workspace, stamp, turn } = self.index.place;
-        Desk { workspace, tree, stamp, turn, edits, read: vec![] }
+        Desk { workspace, tree, stamp, turn, edits, read: vec![], stays: false }
+    }
+
+    /// For a hub that says it has heard something later from here.
+    pub fn later(&mut self) {
+        self.index.turn(&Dir::default());
     }
 
     /// Finds the edits since the snapshot. Reads only files that may have changed.
     pub fn scan(&mut self) -> Result<Scan> {
-        let found = scan::look(&self.root, &self.index.files)?;
+        let dirty = match self.folder.watch.get() {
+            Some(Some(watch)) => {
+                let new = watch.take();
+                let mut dirty = self.dirty();
+                dirty.and(new);
+                dirty.clone()
+            }
+            _ => Dirty::everything(),
+        };
+        let found = scan::look(&self.root, self.index.files(), &dirty)?;
         self.index.learn(&found.change);
         self.contents = found.contents.into_iter().collect();
-        Ok(Scan { edits: self.index.files.edits(), left_out: found.left_out })
+        let mut dirty = self.dirty();
+        *dirty = Dirty::default();
+        // What can't be stored is looked at every time, so that it isn't forgotten.
+        found.left_out.iter().for_each(|(path, _)| dirty.add(path, true));
+        drop(dirty);
+        Ok(Scan { edits: self.index.edits().clone(), left_out: found.left_out })
+    }
+
+    fn dirty(&self) -> MutexGuard<'_, Dirty> {
+        self.folder.dirty.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The content of an edited file, exactly as the last scan saw it. Fails with `changed` if that
@@ -172,7 +213,7 @@ impl Locked<'_> {
         if let Some(data) = self.contents.get(&hash) {
             return Ok(data.clone());
         }
-        let edits = self.index.files.edits();
+        let edits = self.index.edits();
         let mut way = disk::Way::new(self.root.as_fd());
         for (path, _) in edits.iter().filter(|(_, file)| file.is_some_and(|f| f.hash == hash)) {
             if let Ok(Some((dir, name))) = way.to(path)
@@ -186,12 +227,16 @@ impl Locked<'_> {
     }
 
     /// Puts in place what the hub answered to the edits of the last scan. `content` gives what is
-    /// in a file, and is asked in the order of `to.files`.
-    pub fn put(&mut self, to: &Move, content: &mut dyn FnMut(Hash) -> Result<Arc<[u8]>>) -> Result<Put> {
+    /// in a file, and is asked in the order of `to.files`. The hub hasn't heard of the edits in
+    /// `untold`, so they stay edits.
+    pub fn put(&mut self, to: &Move, untold: &[String], content: &mut dyn FnMut(Hash) -> Result<Arc<[u8]>>) -> Result<Put> {
         // A hub could be anybody's, and it must not write outside of the directory.
         to.files.keys().try_for_each(|path| check_path(path))?;
-        let steps = |files: &Edits| files.iter().map(|(path, after)| Step { path: path.clone(), after: *after }).collect::<Vec<_>>();
-        self.go(Place::new(to.tree, to.workspace), steps(&to.files), &steps(&to.left_out), &mut |file| content(file.hash))
+        let step = |(path, after): (&String, &Option<FileRef>)| Step { path: path.clone(), after: *after };
+        let steps = to.files.iter().filter(|(path, _)| !untold.contains(path)).map(step).collect();
+        let mut left_out: Vec<Step> = to.left_out.iter().map(step).collect();
+        left_out.extend(untold.iter().map(|path| Step { path: path.clone(), after: to.files.get(path).copied().unwrap_or(self.index.files().get(path).base) }));
+        self.go(Place::new(to.tree, to.workspace), steps, &left_out, &mut |file| content(file.hash))
     }
 
     /// Makes the directory hold exactly a snapshot, for places where nobody works: edits are thrown
@@ -215,12 +260,12 @@ impl Locked<'_> {
                 }
                 // The snapshot it held is no longer known.
                 Err(e) if e.is("missing_object") => {
-                    self.index.files.walk(&mut |path, _| _ = target.insert(path.into(), None));
+                    self.index.files().walk(&mut |path, _| _ = target.insert(path.into(), None));
                     target.extend(objects::files(source, tree)?.into_iter().map(|(path, file)| (path, Some(file))));
                 }
                 Err(e) => return Err(e),
             }
-            target.retain(|path, file| self.index.files.get(path).now.map(|now| now.file) != *file);
+            target.retain(|path, file| self.index.files().get(path).now.map(|now| now.file) != *file);
             let steps = target.into_iter().map(|(path, after)| Step { path, after }).collect();
             if let Put::Done { .. } = self.go(Place::new(tree, None), steps, &[], &mut |file| source.blob(file.hash))? {
                 return Ok(());
@@ -233,13 +278,13 @@ impl Locked<'_> {
     /// file is an edit of an empty directory.
     pub fn start_over(&mut self) -> Result<()> {
         let mut change = Dir::default();
-        self.index.files.walk(&mut |path, entry| change.set(path, Entry { base: None, ..*entry }));
+        self.index.files().walk(&mut |path, entry| change.set(path, Entry { base: None, ..*entry }));
         self.index.commit(Place::new(*objects::EMPTY_TREE, None), None, &change).map_err(|e| disk_error(&self.folder.state, e))
     }
 
     fn go(&mut self, place: Place, steps: Vec<Step>, left_out: &[Step], content: &mut dyn FnMut(FileRef) -> Result<Arc<[u8]>>) -> Result<Put> {
         let is_there = (place.tree, place.workspace) == (self.index.place.tree, self.index.place.workspace);
-        if steps.is_empty() && left_out.is_empty() && is_there && self.index.files.edits().is_empty() {
+        if steps.is_empty() && left_out.is_empty() && is_there && self.index.edits().is_empty() {
             return Ok(Put::Done { kept: self.kept.take() });
         }
         let done = self.mover()?.go(place, steps, left_out, content).map_err(|e| disk_error(&self.folder.root, e))?;
@@ -265,8 +310,10 @@ impl Locked<'_> {
 /// Removes something that can't be read. If there is more of that below it, the next scan finds it.
 fn force_away(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
+    let allow = |dir: &Path| _ = std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700));
+    path.parent().into_iter().for_each(allow);
     if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        _ = std::fs::set_permissions(path, PermissionsExt::from_mode(0o700));
+        allow(path);
         _ = std::fs::remove_dir_all(path);
     } else {
         _ = std::fs::remove_file(path);
@@ -274,6 +321,15 @@ fn force_away(path: &Path) {
 }
 
 /// Says what is wrong with the disk in a way that can be acted on.
+fn open_real(dir: &Path) -> Result<OwnedFd> {
+    disk::open_root(dir).map_err(|e| match e {
+        Errno::LOOP | Errno::NOTDIR => err!("not_a_directory", "{} is a link or a file. It has to be a directory, or files somewhere else would be changed.", dir.display())
+            .status(409)
+            .next("Move it away or delete it, then do the same again."),
+        e => disk_error(dir, e.into()),
+    })
+}
+
 fn disk_error(at: &Path, error: Error) -> Error {
     if !error.is("internal") {
         return error;

@@ -3,7 +3,7 @@
 use crate::Kind;
 use crate::languages::{Language, Role, language};
 use std::ops::{ControlFlow, Range};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
 /// Over this, a file is data or generated, and nobody wants to hear about its functions.
@@ -26,16 +26,22 @@ pub fn parse<'a>(path: &str, text: &'a [u8]) -> Option<Parsed<'a>> {
     parser.set_language(&language.grammar).ok()?;
     // Finding a way through broken text can take far longer than reading good text. The parser
     // reports about every hundred steps, and good code needs less than two steps for a byte. Some
-    // grammars look through all of the rest at every step, so the clock counts, too.
+    // grammars look through all of the rest at every step, so time counts, too. It's the time of this
+    // thread: on a busy computer the same text has to come out the same.
     let mut left = 500 + text.len() / 16;
-    let end = Instant::now() + Duration::from_millis(300 + text.len() as u64 / 500);
+    let end = thread_time() + Duration::from_millis(300 + text.len() as u64 / 500);
     let mut watch = |_: &tree_sitter::ParseState| {
         left = left.saturating_sub(1);
-        if left == 0 || Instant::now() > end { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        if left == 0 || left.is_multiple_of(16) && thread_time() > end { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     };
     let tree = parser.parse_with_options(&mut |at, _| text.get(at..).unwrap_or_default(), None, Some(ParseOptions::new().progress_callback(&mut watch)))?;
     let starts = std::iter::once(0).chain(text.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i + 1)).collect();
     Some(Parsed { language, text, tree, starts })
+}
+
+fn thread_time() -> Duration {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(time.tv_sec.try_into().unwrap_or(0), time.tv_nsec.try_into().unwrap_or(0))
 }
 
 pub fn children(node: Node) -> Vec<Node> {

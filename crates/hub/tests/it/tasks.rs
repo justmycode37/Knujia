@@ -102,7 +102,7 @@ fn nothing_waits_for_itself() {
 fn a_task_that_was_given_back_goes_to_somebody_else() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
-    ann.ok("start", json!({ "title": "One", "spec": "Do it." }));
+    ann.ok("start", json!({ "title": "One" }));
     ann.write("a.txt", "half\n");
     ann.ok("task", json!({ "task": "T2", "state": "open", "note": "The other half needs a Mac." }));
     // Her directory is on trunk again, and nobody asks her to go on.
@@ -119,4 +119,45 @@ fn a_task_that_was_given_back_goes_to_somebody_else() {
     // When it is something else now, she may be asked again.
     ann.ok("task", json!({ "task": "T2", "spec": "Do it on any machine." }));
     assert_eq!(next(&mut ann), "One");
+}
+
+#[test]
+fn what_everybody_gives_back_stays_until_something_happens() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.ok("task", json!({ "title": "Too hard" }));
+    for who in [&mut ann, &mut ben] {
+        assert_eq!(next(who), "Too hard");
+        who.ok("task", json!({ "state": "open", "note": "It needs a Mac." }));
+    }
+    // Nobody passes it round and round.
+    assert_eq!((next(&mut ann), next(&mut ben)), ("".into(), "".into()));
+    // What happens in the same millisecond has no order.
+    let later = || std::thread::sleep(std::time::Duration::from_millis(2));
+    later();
+    ann.ok("task", json!({ "task": "T2", "spec": "Do it on any machine." }));
+    assert_eq!(next(&mut ben), "Too hard");
+    ben.ok("task", json!({ "state": "done", "note": "It was there already." }));
+    // Somebody sees that it isn't.
+    later();
+    ann.ok("task", json!({ "task": "T2", "state": "open", "note": "No, it wasn't." }));
+    assert_eq!(next(&mut ben), "Too hard");
+}
+
+#[test]
+fn only_those_it_belongs_to_say_what_became_of_a_task() {
+    let world = World::new();
+    let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
+    pat.ok("task", json!({ "title": "make it faster" }));
+    ann.ok("task", json!({ "title": "Tidy up" }));
+    let says = |who: &mut Agent, task, state| who.call("task", json!({ "task": task, "state": state, "note": "-" })).map(drop);
+    assert!(says(&mut ben, "T1", "cancelled").unwrap_err().is("not_yours"));
+    assert!(says(&mut ben, "T2", "done").unwrap_err().is("not_yours"));
+    says(&mut ann, "T2", "done").unwrap();
+    assert!(says(&mut ben, "T2", "open").unwrap_err().is("not_yours"));
+    // Whoever is on a wish says when it has come true, but doesn't give it up.
+    assert_eq!(next(&mut ben), "make it faster");
+    assert!(says(&mut ben, "T1", "cancelled").unwrap_err().is("not_yours"));
+    says(&mut ben, "T1", "done").unwrap();
+    says(&mut pat, "T1", "cancelled").unwrap();
 }

@@ -1,23 +1,26 @@
 //! Every call goes through here: the edits come in, the command does its work, and the directory
 //! gets what it should hold.
 
+use crate::crew::{self, Host};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, desk, landing, mind, notes, promises, reviews, show, talk, tasks, work};
-use knujia_core::commands::{Call, Mark};
-use knujia_core::reply::Reply;
+use crate::{Topic, desk, landing, mind, near, reviews, show, talk, tasks, work};
+use knujia_core::commands::{Call, Mark, Moment};
+use knujia_core::reply::{Reply, short};
 use knujia_core::wire::{Blobs, Desk, Move};
-use knujia_core::{Hash, Result, err, fail};
+use knujia_core::{Hash, Result, err, fail, reply};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct Hub {
     dir: PathBuf,
     /// The projects that somebody has used since the hub started. One that is damaged doesn't
     /// bother the others.
     open: Mutex<BTreeMap<String, Arc<Project>>>,
+    /// What the crew needs. Without it, nobody is started.
+    host: OnceLock<Arc<dyn Host>>,
 }
 
 /// Who calls. The server knows it from their token.
@@ -63,7 +66,12 @@ impl Hub {
     pub fn open(home: &Path) -> Result<Hub> {
         let dir = home.join("hub/projects");
         std::fs::create_dir_all(&dir)?;
-        Ok(Hub { dir, open: Mutex::default() })
+        Ok(Hub { dir, open: Mutex::default(), host: OnceLock::new() })
+    }
+
+    /// From now on the hub can start agents. Before the first project is used.
+    pub fn host(&self, host: Arc<dyn Host>) {
+        _ = self.host.set(host);
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -91,12 +99,17 @@ impl Hub {
         self.load(name)
     }
 
+    /// The project, if somebody has used it since the hub started. Doesn't touch the disk.
+    pub fn is_open(&self, name: &str) -> Option<Arc<Project>> {
+        self.open.lock().get(name).cloned()
+    }
+
     fn load(&self, name: &str) -> Result<Arc<Project>> {
         let mut open = self.open.lock();
         if let Some(project) = open.get(name) {
             return Ok(project.clone());
         }
-        let project = Arc::new(Project::open(name, &self.file(name))?);
+        let project = Project::open(name, &self.file(name), self.host.get().cloned())?;
         open.insert(name.into(), project.clone());
         Ok(project)
     }
@@ -130,22 +143,35 @@ impl Project {
         if let Some(desk) = desk {
             mind::read(&ctx, &desk.read)?;
         }
+        let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
         let Found { mut reply, until } = ctx.run(call)?;
+        // The command is done. Whatever goes wrong with telling others must not take its answer away.
+        // Whoever saves gets this with the answer.
+        if held.as_ref().is_some_and(|held| held.is_news) && !matches!(call, Call::Save(_)) {
+            _ = near::watch(&ctx);
+        }
         let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until };
         if let Some(held) = held {
             let (to, blobs) = self.read(|view| {
-                let to = desk::place(view, &who.name, &held)?;
+                let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays))?;
                 let blobs = desk::contents(view, &to)?;
                 Ok((to, blobs))
             })?;
             if !command.is(Mark::Internal) {
-                reply.put("not_saved", held.left_out.iter().map(|(path, why)| format!("{path}: {why}")).collect::<Vec<_>>());
+                reply.put("not_saved", held.left_out.iter().map(|(path, why)| format!("{}: {why}", short(path, 300))).collect::<Vec<_>>());
             }
-            reply.put("changed_for_you", mind::outdated(&ctx, held.tree, to.tree)?);
             (answer.desk, answer.blobs) = (Some(to), blobs);
         }
-        if !command.is(Mark::Internal) {
-            reply.put("news", talk::news(&ctx)?);
+        // A keeper has no head, and nobody reads what it is told.
+        if !keeper {
+            _ = mind::outdated(&ctx, base);
+            let wants_news = match call {
+                Call::Keep(keep) => keep.moment != Some(Moment::End) || !reply.is_empty(),
+                _ => true,
+            };
+            if wants_news {
+                reply.put("news", talk::news(&ctx)?);
+            }
         }
         answer.reply = reply;
         Ok(answer)
@@ -160,14 +186,21 @@ impl Ctx<'_> {
             Call::Save(a) => work::save(self, a)?,
             Call::Land(a) => landing::land(self, a)?,
             Call::Undo(a) => work::undo(self, a)?,
-            Call::Promise(a) => promises::promise(self, a)?,
             Call::Task(a) => tasks::task(self, a)?,
             Call::Review(a) => reviews::review(self, a)?,
             Call::Show(a) => show::show(self, a)?,
-            Call::Note(a) => notes::note(self, a)?,
             Call::Recall(_) => mind::recall(self)?,
-            Call::Keep(_) => Reply::default(),
-            Call::Policy(_) | Call::BringIn(_) | Call::SendHome(_) | Call::Preview(_) | Call::Import(_) => {
+            Call::Keep(a) => mind::moment(self, a)?,
+            Call::BringIn(a) => crew::bring_in(self, a)?,
+            Call::SendHome(a) => crew::send_home(self, a)?,
+            Call::Preview(a) => reply! { "address": self.project.preview(a.at.as_deref())? },
+            Call::Policy(a) => {
+                if let Some(set) = &a.set {
+                    self.project.set_policy(self.project.policy().with(set)?)?;
+                }
+                reply! { "policy": serde_json::to_value(&*self.project.policy())? }
+            }
+            Call::Import(_) => {
                 fail!("not_built", "{} comes with one of the next landings.", call.command().name)
             }
         }
@@ -188,19 +221,28 @@ impl Ctx<'_> {
 
     /// The same for something that is worked out before, as in [`Project::change`].
     pub fn settle<P>(&self, work_out: impl Fn(&View) -> Result<P>, write: impl Fn(&Tx, P) -> Result<Option<Reply>>) -> Result<Reply> {
+        // After the first time there may be nothing left to work out.
+        if let Some(known) = self.project.read(|view| self.known(view))? {
+            return Ok(known);
+        }
         self.project.change(work_out, |tx, plan| self.once(tx, |tx| write(tx, plan)))
     }
 
-    fn once(&self, tx: &Tx, f: impl FnOnce(&Tx) -> Result<Option<Reply>>) -> Result<Option<Reply>> {
+    /// What the same call was answered before.
+    pub fn known(&self, view: &View) -> Result<Option<Reply>> {
         if self.id.is_empty() {
-            return f(tx);
+            return Ok(None);
         }
-        let known: Option<String> = tx.value("SELECT reply FROM calls WHERE agent = ?1 AND id = ?2", (&self.who.name, self.id))?;
-        if let Some(known) = known {
-            return Ok(Some(serde_json::from_str::<Value>(&known)?.into()));
+        let known: Option<String> = view.value("SELECT reply FROM calls WHERE agent = ?1 AND id = ?2", (&self.who.name, self.id))?;
+        known.map(|known| Ok(serde_json::from_str::<Value>(&known)?.into())).transpose()
+    }
+
+    pub fn once(&self, tx: &Tx, f: impl FnOnce(&Tx) -> Result<Option<Reply>>) -> Result<Option<Reply>> {
+        if let Some(known) = self.known(tx)? {
+            return Ok(Some(known));
         }
         let reply = f(tx)?;
-        if let Some(reply) = &reply {
+        if let Some(reply) = reply.as_ref().filter(|_| !self.id.is_empty()) {
             let text = serde_json::to_string(reply)?;
             tx.run("INSERT INTO calls (agent, id, reply, at) VALUES (?1, ?2, ?3, ?4)", (&self.who.name, self.id, text, knujia_core::time::now()))?;
         }

@@ -1,6 +1,9 @@
 //! The real program, from the outside.
 
 mod mcp;
+mod person;
+mod team;
+mod world;
 
 use std::io::Write;
 use std::path::Path;
@@ -28,7 +31,7 @@ fn help_names_every_word() {
     let dir = tempfile::tempdir().unwrap();
     let (help, ok) = knujia(dir.path(), &["help"], "");
     assert!(ok);
-    for word in ["start", "save", "land", "undo", "say", "promise", "task", "review", "show", "note", "connect"] {
+    for word in ["start", "save", "land", "undo", "say", "task", "review", "show", "connect"] {
         assert!(help.contains(&format!("\n  {word} ")), "{word}");
     }
     assert!(!help.contains("recall") && !help.contains("  keep"));
@@ -42,7 +45,7 @@ fn mistakes_say_what_to_do() {
     let dir = tempfile::tempdir().unwrap();
     let run = |words: &[&str]| knujia(dir.path(), words, "");
     assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\ncode: unknown_command\nnext:\n- knujia help\n".into(), false));
-    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\ncode: bad_input\nnext:\n- The reason. Whoever merges with this later gets to read it.\n".into(), false));
+    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\ncode: bad_input\nnext:\n- The reason. Whoever merges with this later reads it.\n".into(), false));
     let (json, ok) = run(&["land", "a", "--json"]);
     assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");
     assert!(run(&["show"]).0.contains("is not part of a Knujia project"));

@@ -3,15 +3,14 @@
 use crate::{Result, fail};
 use std::borrow::Cow;
 use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::is_nfc;
 
-/// Two names with the same key are one file on macOS and Windows.
+/// Two names with the same key are one file on macOS and Windows. "ß" becomes a capital only as "SS",
+/// and "ſ" only as "S", so that is where a name goes on its way.
 pub fn fold_name(name: &str) -> Cow<'_, str> {
     if name.is_ascii() {
         return if name.bytes().any(|c| c.is_ascii_uppercase()) { name.to_ascii_lowercase().into() } else { name.into() };
     }
-    let lower = name.to_lowercase();
-    if is_nfc(&lower) { lower.into() } else { lower.nfc().collect::<String>().into() }
+    name.chars().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase).nfc().collect::<String>().into()
 }
 
 /// Zero-width and direction marks. Some file systems drop them, so ".g<ZWNJ>it" would become ".git".
@@ -32,8 +31,13 @@ pub fn path_problem(path: &str) -> Option<String> {
     if path.is_empty() {
         return Some("is empty".into());
     }
-    if path.len() > 4096 {
-        return Some("is longer than 4096 bytes".into());
+    // macOS can't open longer ones, and whoever has the project could be on a Mac.
+    if path.len() > 1000 {
+        return Some("is longer than 1000 bytes".into());
+    }
+    // Everything that walks through directories calls itself for each of them.
+    if path.bytes().filter(|c| *c == b'/').count() > 100 {
+        return Some("lies in more than 100 directories".into());
     }
     if path.bytes().any(|c| c < 0x20 || c == 0x7f || c == b'\\') {
         return Some("contains a control character or backslash".into());
@@ -45,6 +49,17 @@ pub fn path_problem(path: &str) -> Option<String> {
         _ if is_reserved_name(part) => Some(format!("contains the reserved name \"{part}\"")),
         _ => None,
     })
+}
+
+/// Why a link can't point to this, or `None` if it can. A directory that has to hold what no disk
+/// takes would never be up to date.
+pub fn link_problem(target: &[u8]) -> Option<&'static str> {
+    match target {
+        [] => Some("points nowhere"),
+        _ if target.len() > 1000 => Some("points to more than 1000 bytes"),
+        _ if target.contains(&0) => Some("points to a zero byte"),
+        _ => None,
+    }
 }
 
 pub fn check_path(path: &str) -> Result<()> {
@@ -119,24 +134,6 @@ impl Pattern {
             matches(parts, &path)
         })
     }
-
-    /// Whether some path is covered by both patterns.
-    pub fn overlaps(&self, other: &Pattern) -> bool {
-        self.options.iter().any(|a| other.options.iter().any(|b| meet(a, b)))
-    }
-
-    /// The directory or file that everything covered lies in, as far as it is written out. Lets a
-    /// caller look at a small range of sorted paths instead of all of them.
-    pub fn root(&self) -> String {
-        let [parts] = self.options.as_slice() else { return String::new() };
-        let names: Vec<&str> = parts.iter().map_while(|part| if let Part::Name(name) = part { Some(name.as_str()) } else { None }).collect();
-        names.join("/")
-    }
-
-    /// Whether this is just a path, without any wildcard.
-    pub fn is_plain(&self) -> bool {
-        self.options.len() == 1 && plain(&self.options[0]).is_some()
-    }
 }
 
 impl std::fmt::Display for Pattern {
@@ -202,51 +199,30 @@ fn name_fits(pattern: &[char], name: &str) -> bool {
 
 /// Whether a pattern covers a path: it may end early, because it covers everything below.
 fn matches(parts: &[Part], path: &[&str]) -> bool {
-    match (parts.split_first(), path.split_first()) {
-        (None, _) => true,
-        (Some((Part::Any, rest)), None) => matches(rest, path),
-        (Some((Part::Any, rest)), Some((_, below))) => matches(rest, path) || matches(parts, below),
-        (Some(_), None) => false,
-        (Some((Part::Name(name), rest)), Some((first, below))) => name == first && matches(rest, below),
-        (Some((Part::Glob(glob), rest)), Some((first, below))) => name_fits(glob, first) && matches(rest, below),
-    }
-}
-
-/// Whether two patterns can cover the same path. When one ends, it covers whatever the other wants.
-fn meet(a: &[Part], b: &[Part]) -> bool {
-    match (a.split_first(), b.split_first()) {
-        (None, _) | (_, None) => true,
-        (Some((Part::Any, rest)), Some((_, below))) => meet(rest, b) || meet(a, below),
-        (Some((_, below)), Some((Part::Any, rest))) => meet(a, rest) || meet(below, b),
-        (Some((x, a)), Some((y, b))) => names_meet(x, y) && meet(a, b),
-    }
-}
-
-fn names_meet(a: &Part, b: &Part) -> bool {
-    match (a, b) {
-        (Part::Name(a), Part::Name(b)) => a == b,
-        (Part::Name(name), Part::Glob(glob)) | (Part::Glob(glob), Part::Name(name)) => name_fits(glob, name),
-        (Part::Glob(a), Part::Glob(b)) => globs_meet(a, b),
-        (Part::Any, _) | (_, Part::Any) => true,
-    }
-}
-
-/// Whether some name fits both patterns. One row of a table at a time: `row[j]` says whether what
-/// is left of `a` can meet what is left of `b` from `j` on.
-fn globs_meet(a: &[char], b: &[char]) -> bool {
-    let mut row: Vec<bool> = (0..=b.len()).map(|j| b[j..].iter().all(|c| *c == '*')).collect();
-    for x in a.iter().rev() {
-        let mut next = vec![false; b.len() + 1];
-        next[b.len()] = *x == '*' && row[b.len()];
-        for j in (0..b.len()).rev() {
-            next[j] = match (x, b[j]) {
-                ('*', _) | (_, '*') => row[j] || next[j + 1],
-                (x, y) => (*x == y || *x == '?' || y == '?') && row[j + 1],
-            };
+    let (mut p, mut n) = (0, 0);
+    let mut any: Option<(usize, usize)> = None;
+    while let Some(part) = parts.get(p) {
+        let fits = path.get(n).is_some_and(|name| match part {
+            Part::Any => false,
+            Part::Name(own) => own == name,
+            Part::Glob(glob) => name_fits(glob, name),
+        });
+        if *part == Part::Any {
+            any = Some((p, n));
+            p += 1;
+        } else if fits {
+            p += 1;
+            n += 1;
+        } else if let Some((at, from)) = any.filter(|(_, from)| *from < path.len()) {
+            // Let the last `**` take one more directory and try again.
+            any = Some((at, from + 1));
+            p = at + 1;
+            n = from + 1;
+        } else {
+            return false;
         }
-        row = next;
     }
-    row[0]
+    true
 }
 
 #[cfg(test)]
@@ -255,12 +231,6 @@ mod tests {
 
     fn covers(pattern: &str, path: &str) -> bool {
         Pattern::new(pattern).unwrap().covers(path)
-    }
-
-    fn overlap(a: &str, b: &str) -> bool {
-        let (a, b) = (Pattern::new(a).unwrap(), Pattern::new(b).unwrap());
-        assert_eq!(a.overlaps(&b), b.overlaps(&a));
-        a.overlaps(&b)
     }
 
     #[test]
@@ -279,24 +249,12 @@ mod tests {
     }
 
     #[test]
-    fn patterns_overlap_if_a_path_fits_both() {
-        for (a, b) in [
-            ("src", "src/a.ts"), ("src/**", "src/a/b"), ("**/*.ts", "src"), ("src/*.ts", "src/a*"), ("a/**/z", "a/b/**"), ("*a", "b*"), ("{a,b}", "{b,c}"),
-            ("a*b*c", "*bc"), ("?", "a"),
-        ] {
-            assert!(overlap(a, b), "{a} {b}");
-        }
-        for (a, b) in [("src", "test"), ("src/*.ts", "src/*.js"), ("a/b", "a/c"), ("a?", "abc"), ("*.ts", "*.tsx"), ("x*", "y*")] {
-            assert!(!overlap(a, b), "{a} {b}");
-        }
-    }
-
-    #[test]
     fn hostile_patterns_stay_cheap() {
         let stars = "*a".repeat(200);
         assert!(!covers(&stars, &"b".repeat(250)));
-        assert!(overlap(&stars, &"a*".repeat(200)));
         assert!(Pattern::new(&"{a,b}".repeat(60)).is_ok());
+        let any = "**/a/".repeat(100) + "b";
+        assert!(!covers(&any, &"a/".repeat(1000)));
     }
 
     #[test]
@@ -305,7 +263,9 @@ mod tests {
             assert_eq!(path_problem(path), None, "{path}");
         }
         let long = format!("a/{}", "x".repeat(256));
-        for path in ["", "/a", "a/", "a//b", ".", "a/../b", "a\\b", "a\nb", ".git/config", "a/.GIT", ".g\u{200c}it", ".git.", "x/.knujia/y", "GIT~1", &long] {
+        let (deep, longer) = ("a/".repeat(101) + "x", format!("{}/", "x".repeat(200)).repeat(5) + "x");
+        assert_eq!(path_problem(&deep[2..]), None);
+        for path in [&deep, &longer, "", "/a", "a/", "a//b", ".", "a/../b", "a\\b", "a\nb", ".git/config", "a/.GIT", ".g\u{200c}it", ".git.", "x/.knujia/y", "GIT~1", &long] {
             assert!(path_problem(path).is_some(), "{path}");
         }
     }
@@ -313,12 +273,8 @@ mod tests {
     #[test]
     fn names_fold_like_file_systems_do() {
         assert_eq!(fold_name("ReadMe"), "readme");
-        assert_eq!(fold_name("A\u{308}"), fold_name("ä"));
-    }
-
-    #[test]
-    fn the_root_of_a_pattern_is_written_out() {
-        let root = |p: &str| Pattern::new(p).unwrap().root();
-        assert_eq!([root("src/a.ts"), root("src/**/x"), root("*.md"), root("{a,b}")], ["src/a.ts", "src", "", ""]);
+        for (a, b) in [("A\u{308}", "ä"), ("Straße", "STRASSE"), ("ẞ", "ß"), ("ſrc", "src"), ("ﬁx", "fix"), ("ΛΟΓΟΣ", "λογος"), ("\u{212a}", "k")] {
+            assert_eq!(fold_name(a), fold_name(b), "{a} {b}");
+        }
     }
 }

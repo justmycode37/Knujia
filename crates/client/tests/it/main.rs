@@ -3,7 +3,7 @@
 mod hub;
 
 use hub::{Hub, Trouble};
-use knujia_client::{Client, Keeper, Person, Who, local};
+use knujia_client::{Client, Person, Who, local};
 use knujia_core::Hash;
 use knujia_core::wire::Read;
 use serde_json::json;
@@ -37,10 +37,16 @@ struct World {
 
 impl World {
     fn new() -> World {
+        World::on(Hub::new())
+    }
+
+    fn on(hub: Hub) -> World {
         home();
-        let world = World { hub: Hub::new(), dir: tempfile::tempdir().unwrap() };
+        let world = World { hub, dir: tempfile::tempdir().unwrap() };
         local::save_token(&world.hub.address, "person").unwrap();
-        Person::at(&world.hub.address).unwrap().create_project("p", world.dir.path()).unwrap();
+        let person = Person::at(&world.hub.address).unwrap();
+        person.create_project("p").unwrap();
+        person.settle_in("p", world.dir.path()).unwrap();
         world
     }
 
@@ -124,6 +130,21 @@ fn many_first_calls_are_one_agent() {
         }
     });
     assert_eq!(w.hub.state().joined.len(), 1);
+
+    // Those with names are who they say, although they share the conversation of their agent.
+    let named = |name: &str| Client::find(w.dir.path(), Who { name: Some(name.into()), session: Some("s".into()), ..Who::default() }).unwrap();
+    std::thread::scope(|s| {
+        for name in ["ann", "ben", "ann", "ben"] {
+            let named = &named;
+            s.spawn(move || {
+                let agent = named(name);
+                agent.call("save", json!({})).unwrap();
+                assert_eq!((agent.agent(), agent.dir().file_name().unwrap().to_str()), (Some(name), Some(name)));
+            });
+        }
+    });
+    assert_eq!(w.hub.state().joined.len(), 3);
+    assert_eq!(w.session("s").agent(), Some("agent-1"));
 }
 
 #[test]
@@ -239,6 +260,25 @@ fn what_cannot_be_kept_is_said_and_stays() {
 }
 
 #[test]
+fn a_large_file_that_is_refused_is_sent_and_said_once() {
+    let w = World::new();
+    let agent = w.agent("ann");
+    w.hub.state().refuses = Some("big".into());
+    write(&agent, "big", &"x".repeat(10 << 20));
+    write(&agent, "bad\nname", "x");
+    w.hub.state().sizes.clear();
+    assert!(agent.call("save", json!({})).unwrap().reply.get("not_saved").is_some());
+    write(&agent, "small", "x");
+    assert!(agent.call("save", json!({})).unwrap().reply.get("not_saved").is_none());
+    assert_eq!(w.hub.state().sizes.iter().filter(|size| **size > 1 << 20).count(), 1);
+    // Somebody else has one with this name. Ours is still there.
+    w.hub.edit("big", Some("theirs"));
+    agent.call("save", json!({})).unwrap();
+    assert_eq!(on_disk(&agent)["big"].len(), 10 << 20);
+    assert_eq!(w.hub.files()["big"], "theirs");
+}
+
+#[test]
 fn waiting_leaves_the_directory_to_others() {
     let w = World::new();
     let agent = w.agent("ann");
@@ -270,7 +310,7 @@ fn a_directory_that_cannot_be_written_does_not_hide_the_answer() {
 /// Whatever goes wrong, in the end everybody's files are on both sides.
 #[test]
 fn nothing_is_lost_on_the_way() {
-    for seed in 0..2u64 {
+    for seed in 0..4u64 {
         let mut state = seed;
         let mut below = |n: u64| {
             state = (state ^ 0x9e37_79b9).wrapping_mul(0x5851_f42d_4c95_7f2d).rotate_left(23).wrapping_add(1);
@@ -278,6 +318,10 @@ fn nothing_is_lost_on_the_way() {
         };
         let w = World::new();
         let mut agent = w.agent("ann");
+        if seed % 2 == 1 {
+            // Now it isn't the client that does the work, and the keeper saves in between.
+            w.hub.keep(home());
+        }
         agent.call("save", json!({})).unwrap();
         let mut expected = BTreeMap::new();
         for step in 0..40 {
@@ -309,6 +353,92 @@ fn nothing_is_lost_on_the_way() {
     }
 }
 
+/// Several agents at the same time on one trunk, with the real hub. Everybody loses answers and
+/// processes, and everybody's edits end up on trunk and in all directories.
+#[test]
+fn a_team_loses_nothing() {
+    const NAMES: [&str; 3] = ["ann", "bob", "cid"];
+    let land = |agent: &Client| agent.call("land", json!({ "summary": "s", "why": "w" }));
+    let seeds = std::env::var("KNUJIA_SEEDS").unwrap_or("0-2".into());
+    let (from, to) = seeds.split_once('-').unwrap();
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = knujia_hub::Hub::open(dir.path()).unwrap().create("p").unwrap();
+        let w = World::on(Hub::with(Some(project)));
+        let team = NAMES.map(|name| w.agent(name));
+        // Everybody has a part of this file, far enough from the others.
+        let shared = |values: &[u64]| (0..3).map(|i| format!("{}: {}\n{}", NAMES[i], values[i], "-\n".repeat(9))).collect::<String>();
+        write(&team[0], "shared", &shared(&[0; 3]));
+        land(&team[0]).unwrap();
+        for agent in &team {
+            agent.call("save", json!({})).unwrap();
+        }
+        if seed % 2 == 1 {
+            w.hub.keep(home());
+        }
+        let work = |i: usize| {
+            let mut state = seed * 3 + i as u64 + 77;
+            let mut below = |n: u64| {
+                state = (state ^ 0x9e37_79b9).wrapping_mul(0x5851_f42d_4c95_7f2d).rotate_left(23).wrapping_add(1);
+                state % n
+            };
+            let mut agent = w.agent(NAMES[i]);
+            let mut files = BTreeMap::new();
+            for step in 1..=9 {
+                let mine = format!("{}/{}", NAMES[i], below(3));
+                write(&agent, &mine, &format!("{step}\n"));
+                files.insert(mine, format!("{step}\n"));
+                let text = fs::read_to_string(agent.dir().join("shared")).unwrap();
+                let mut lines: Vec<String> = text.lines().map(String::from).collect();
+                lines[i * 10] = format!("{}: {step}", NAMES[i]);
+                write(&agent, "shared", &(lines.join("\n") + "\n"));
+                w.hub.state().trouble = (0..below(4)).map(|_| [Trouble::Before, Trouble::After, Trouble::Late][below(3) as usize]).collect();
+                let done = match below(6) {
+                    0 => agent.hook(json!({})).or_else(|_| agent.call("save", json!({}))),
+                    1 | 2 => land(&agent),
+                    3 => {
+                        agent = w.agent(NAMES[i]);
+                        agent.call("save", json!({}))
+                    }
+                    _ => agent.call("save", json!({})),
+                };
+                done.unwrap_or_else(|e| panic!("seed {seed} {} step {step}: {e:?}", NAMES[i]));
+            }
+            files
+        };
+        let mut expected = std::thread::scope(|scope| {
+            let threads = [0, 1, 2].map(|i| scope.spawn({
+                let work = &work;
+                move || work(i)
+            }));
+            threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect::<BTreeMap<_, _>>()
+        });
+        w.hub.state().trouble.clear();
+        for agent in &team {
+            if let Err(e) = land(agent) {
+                assert!(e.is("nothing_to_land"), "seed {seed}: {e:?}");
+            }
+        }
+        expected.insert("shared".into(), shared(&[9; 3]));
+        for agent in &team {
+            agent.call("save", json!({})).unwrap();
+            assert_eq!(on_disk(agent), expected, "seed {seed} {:?}", agent.agent());
+        }
+    }
+}
+
+#[test]
+fn a_project_can_be_reached_through_a_link() {
+    let w = World::new();
+    let link = w.dir.path().with_extension("link");
+    std::os::unix::fs::symlink(w.dir.path(), &link).unwrap();
+    let person = Client::find(&link, Who::default());
+    let agent = Client::find(&link, Who { name: Some("ann".into()), ..Who::default() });
+    fs::remove_file(&link).unwrap();
+    person.unwrap().call("save", json!({})).unwrap();
+    agent.unwrap().call("save", json!({})).unwrap();
+}
+
 #[test]
 fn the_keeper_saves_without_being_asked() {
     let w = World::new();
@@ -317,10 +447,27 @@ fn the_keeper_saves_without_being_asked() {
     let person = Client::find(w.dir.path(), Who::default()).unwrap();
     w.hub.edit("b", Some("1"));
     fs::create_dir(w.dir.path().join("node_modules")).unwrap();
-    let keeper = Keeper::start(home(), w.hub.address.clone());
+    w.hub.keep(home());
     write(&agent, "a", "1");
     wait_for("the agent's edit", || w.hub.files().contains_key("a"));
     wait_for("the person's folder", || person.dir().join("b").exists());
     assert!(agent.dir().join("node_modules").exists());
-    drop(keeper);
+}
+
+#[test]
+fn the_keeper_does_the_work_of_a_command() {
+    let w = World::new();
+    let (ann, bob) = (w.agent("ann"), w.agent("bob"));
+    w.hub.keep(home());
+    write(&ann, "a", "1");
+    let answer = ann.call("save", json!({ "note": "x" })).unwrap();
+    assert_eq!((answer.reply.get("n"), w.hub.files()["a"].as_str()), (Some(&json!(1)), "1"));
+    ann.hook(json!({ "moment": "after" })).unwrap();
+    assert!(w.hub.state().sizes.len() > 2);
+    // Only for those who the directory belongs to.
+    let config = local::Config::read(ann.dir()).unwrap().unwrap();
+    local::Config { token: Some("token of bob".into()), ..config }.write(ann.dir()).unwrap();
+    let thief = w.agent("ann");
+    assert!(thief.call("save", json!({})).unwrap_err().is("no_access"));
+    bob.call("save", json!({})).unwrap();
 }

@@ -1,3 +1,5 @@
+use crate::ids::TaskId;
+use crate::objects::MAX_FILE;
 use crate::paths::Pattern;
 use crate::{Result, err, fail, words};
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,8 @@ pub struct Policy {
     pub keep_both: bool,
     /// How many states of trunk are checked at the same time.
     pub parallel_checks: u32,
+    /// How many agents the hub keeps at work by itself, as long as there is something to do. None: 0.
+    pub agents: u32,
     /// An agent silent for this long loses its task to the pool. Its saved work is handed on.
     pub agent_timeout_min: u32,
     pub max_file_mb: u32,
@@ -81,6 +85,9 @@ pub struct Measure {
     /// More is better, as with speed or coverage. By default less is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
+    /// The person's wish that this number is about. Its stairs show every measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wish: Option<TaskId>,
 }
 
 fn ten_minutes() -> u32 {
@@ -104,6 +111,7 @@ impl Default for Policy {
             blind_reviews: true,
             keep_both: true,
             parallel_checks: 2,
+            agents: 3,
             agent_timeout_min: 30,
             max_file_mb: 20,
             preview: None,
@@ -117,9 +125,6 @@ impl Policy {
     pub fn with(&self, patch: &Map<String, Value>) -> Result<Policy> {
         let mut all = serde_json::to_value(self)?;
         for (key, value) in patch {
-            if all.get(key).is_none() && !["preview", "mirror"].contains(&key.as_str()) {
-                fail!("bad_policy", "There is no setting \"{key}\". Settings: {}.", all.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default());
-            }
             all[key] = value.clone();
         }
         let next: Policy = serde_json::from_value(all).map_err(|e| {
@@ -133,8 +138,9 @@ impl Policy {
         for (name, value, min, max) in [
             ("approvals", self.approvals, 0, 10),
             ("parallel_checks", self.parallel_checks, 1, 16),
+            ("agents", self.agents, 0, 50),
             ("agent_timeout_min", self.agent_timeout_min, 1, 1440),
-            ("max_file_mb", self.max_file_mb, 1, 1000),
+            ("max_file_mb", self.max_file_mb, 1, (MAX_FILE >> 20) as u32),
         ] {
             if !(min..=max).contains(&value) {
                 fail!("bad_policy", "{name} must be from {min} to {max}.");

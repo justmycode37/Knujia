@@ -58,10 +58,11 @@ fn connect(path: &Path) -> Result<Connection> {
     db.set_prepared_statement_cache_capacity(400);
     db.busy_timeout(Duration::from_secs(10))?;
     // Checkpoints go all the way to the disk (macOS doesn't do that otherwise), so losing power can
-    // cost the last moment but never damages what was there before.
+    // cost the last moment but never damages what was there before. That takes a tenth of a second
+    // and more, and somebody waits for it: so not after every 30 landings, but after 250.
     db.execute_batch(
         "PRAGMA page_size = 8192; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA checkpoint_fullfsync = 1;
-         PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 67108864;",
+         PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 8000;",
     )?;
     Ok(db)
 }

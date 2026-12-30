@@ -6,7 +6,7 @@ mod keeper;
 pub mod local;
 mod slips;
 
-use connection::Connection;
+use connection::{Connection, new_id};
 use desk::{Desk, Pace};
 use knujia_core::commands::{self, Mark};
 use knujia_core::paths::check_path;
@@ -14,14 +14,14 @@ use knujia_core::reply::Reply;
 use knujia_core::wire::Read;
 use knujia_core::{Result, err, fail};
 use local::Config;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub use keeper::Keeper;
+pub use keeper::{Keeper, folders};
 
 /// Who is calling, as far as it is known.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -36,7 +36,7 @@ pub struct Who {
 }
 
 /// A reply, and the id under which the hub knows whether the agent got it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Answer {
     pub reply: Reply,
     pub id: String,
@@ -54,6 +54,7 @@ pub struct Client {
 struct Me {
     agent: Option<String>,
     dir: PathBuf,
+    token: String,
     desk: Desk,
 }
 
@@ -87,7 +88,8 @@ impl Client {
             None if config.agent.is_some() => Some(Me::agent(found, config)?),
             None if client.who.session.is_none() => {
                 let token = person_token(&client.config.hub)?;
-                Some(Me::new(None, client.project_dir.clone(), &client.config, &token)?)
+                // A folder takes no link as its root, but a person may well have come through one.
+                Some(Me::new(None, client.project_dir.canonicalize()?, &client.config, &token)?)
             }
             None => None,
         };
@@ -115,31 +117,34 @@ impl Client {
     /// The whole round trip of a command: edits to the hub, the command, and the directory to where
     /// it should be then.
     pub fn call(&self, command: &str, args: Value) -> Result<Answer> {
-        let desk = &self.me()?.desk;
-        let wait = Duration::from_secs(args.get("wait_s").and_then(Value::as_u64).unwrap_or_default().min(3600));
-        if !commands::find(command)?.is(Mark::Desk) {
-            return desk.ask(command, args, wait);
+        let me = self.me()?;
+        let is_desk = commands::find(command)?.is(Mark::Desk);
+        let id = new_id();
+        if is_desk && let Some(answer) = self.by_keeper(me, command, &args, &id, Pace::Patient) {
+            return answer;
         }
-        if wait.is_zero() {
-            return desk.trip(command, args, Pace::Patient);
-        }
-        // Nobody else could use the directory while this waits, so it waits without it.
-        desk.trip("keep", json!({}), Pace::Patient)?;
-        let mut answer = desk.ask(command, args, wait)?;
-        match desk.trip("keep", json!({}), Pace::Patient) {
-            Ok(after) => answer.reply = answer.reply.and(after.reply),
-            Err(e) => answer.reply.put("directory", format!("It is not up to date yet, the next command tries again. {}", e.message)),
-        }
-        Ok(answer)
+        me.call(command, args, &id)
     }
 
     /// Asks for news in the middle of an agent's work, and saves on the way. Fails at once if the
     /// hub doesn't answer, because the agent waits.
     pub fn hook(&self, args: Value) -> Result<Answer> {
-        match self.me.get() {
-            Some(me) => me.desk.trip("keep", args, Pace::Quick),
-            None => fail!("not_joined", "This agent hasn't joined yet."),
+        let Some(me) = self.me.get() else { fail!("not_joined", "This agent hasn't joined yet.") };
+        let id = new_id();
+        match self.by_keeper(me, "keep", &args, &id, Pace::Quick) {
+            Some(answer) => answer,
+            None => me.desk.trip("keep", args, &id, Pace::Quick),
         }
+    }
+
+    /// The hub on this computer watches the directory, so it is quicker with everything than a
+    /// process that has just begun. `None` if there is nobody who does that.
+    fn by_keeper(&self, me: &Me, command: &str, args: &Value, id: &str, pace: Pace) -> Option<Result<Answer>> {
+        if !local::is_local(&self.config.hub) {
+            return None;
+        }
+        let answer = keeper::ask(&me.desk.link, &me.dir, command, args, id, pace);
+        (!answer.as_ref().is_err_and(|e| e.is("no_keeper"))).then_some(answer)
     }
 
     /// The agent has this answer in front of it. News in others is given again.
@@ -177,9 +182,11 @@ impl Client {
     fn join(&self) -> Result<Me> {
         let Who { name, model, client, session } = &self.who;
         let agents = agents_dir(&self.project_dir);
-        if let Some(session) = session
-            && let Some(name) = local::session_agent(&self.project_dir, session)?
-            && let Some(config) = Config::read(&agents.join(&name))?
+        let known = session.as_ref().map(|session| local::session_agent(&self.project_dir, session)).transpose()?.flatten();
+        // Another process may have been here first. A name says more than the conversation, which
+        // an agent shares with its helpers.
+        if let Some(name) = name.as_ref().or(known.as_ref())
+            && let Some(config) = Config::read(&agents.join(name))?
         {
             return Me::agent(agents.join(name), config);
         }
@@ -201,7 +208,10 @@ impl Client {
         let dir = agents.join(&agent);
         let config = Config { hub: hub.clone(), project: project.clone(), agent: Some(agent.clone()), token: Some(token) };
         config.write(&dir)?;
-        if let Some(session) = session {
+        // The first one is most likely the main agent, and helpers with names come later.
+        if let Some(session) = session
+            && (name.is_none() || known.is_none())
+        {
             local::remember_session(&self.project_dir, session, &agent)?;
         }
         keeper::remember(&self.project_dir, hub)?;
@@ -217,8 +227,32 @@ impl Me {
 
     fn new(agent: Option<String>, dir: PathBuf, config: &Config, token: &str) -> Result<Me> {
         let desk = Desk::new(&dir, &config.project, Connection::new(&config.hub, token)?)?;
-        Ok(Me { agent, dir, desk })
+        Ok(Me { agent, dir, token: token.into(), desk })
     }
+
+    fn call(&self, command: &str, args: Value, id: &str) -> Result<Answer> {
+        let desk = &self.desk;
+        let wait = wait_of(&args);
+        if !commands::find(command)?.is(Mark::Desk) {
+            return desk.ask(command, args, id, wait);
+        }
+        if wait.is_zero() {
+            return desk.trip(command, args, id, Pace::Patient);
+        }
+        // Nobody else could use the directory while this waits, so it waits without it.
+        desk.trip("keep", json!({}), &new_id(), Pace::Patient)?;
+        let mut answer = desk.ask(command, args, id, wait)?;
+        match desk.trip("keep", json!({}), &new_id(), Pace::Patient) {
+            Ok(after) => answer.reply = answer.reply.and(after.reply),
+            Err(e) => answer.reply.put("directory", format!("It is not up to date yet, the next command tries again. {}", e.message)),
+        }
+        Ok(answer)
+    }
+}
+
+/// How long a command wants to wait for something to happen.
+fn wait_of(args: &Value) -> Duration {
+    Duration::from_secs(args.get("wait_s").and_then(Value::as_u64).unwrap_or_default().min(3600))
 }
 
 /// Where the directories of a project's agents are.
@@ -235,7 +269,7 @@ fn check_name(name: &str) -> Result<()> {
 }
 
 fn person_token(hub: &str) -> Result<String> {
-    local::person_token(hub)?.ok_or_else(|| err!("no_access", "You have no access to {hub}.").status(401).next("Ask the person to run knujia login <hub> <token>. knujia token prints theirs, where they have access."))
+    local::person_token(hub)?.ok_or_else(|| err!("no_access", "You have no access to {hub}.").status(401).next("The person can type knujia login where they have access. It says what to type here."))
 }
 
 /// A person's own connection to a hub, for what isn't about one project.
@@ -251,12 +285,37 @@ impl Person {
             // The first time, this also makes the person's token.
             local::ensure(hub)?;
         }
-        Ok(Person { hub: hub.into(), link: Connection::new(hub, &person_token(hub)?)? })
+        Person::with(hub, &person_token(hub)?)
     }
 
-    /// Makes a project and writes `.knujia/config.json` into the directory.
-    pub fn create_project(&self, name: &str, dir: &Path) -> Result<()> {
+    pub fn with(hub: &str, token: &str) -> Result<Person> {
+        Ok(Person { hub: hub.into(), link: Connection::new(hub, token)? })
+    }
+
+    pub fn projects(&self) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Projects {
+            projects: Vec<String>,
+        }
+        Ok(serde_json::from_slice::<Projects>(&self.link.post("projects", "", b"{}", Duration::ZERO)?)?.projects)
+    }
+
+    /// An address that shows the website to this person, once and soon.
+    pub fn link(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Link {
+            url: String,
+        }
+        Ok(self.hub.clone() + &serde_json::from_slice::<Link>(&self.link.post("link", "", b"{}", Duration::ZERO)?)?.url)
+    }
+
+    pub fn create_project(&self, name: &str) -> Result<()> {
         self.link.post("projects", "", &serde_json::to_vec(&json!({ "create": name }))?, Duration::ZERO)?;
+        Ok(())
+    }
+
+    /// From now on this directory belongs to the project.
+    pub fn settle_in(&self, name: &str, dir: &Path) -> Result<()> {
         Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(dir)?;
         keeper::remember(dir, &self.hub)
     }

@@ -2,7 +2,7 @@
 //! Knujia. Everything here was tried with the programs themselves (December 2026), except Gemini
 //! CLI and Cursor, where it follows their documentation.
 
-use crate::client::Who;
+use knujia_client::Who;
 use knujia_core::{Result, err};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -140,7 +140,7 @@ impl Launch {
     }
 }
 
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 

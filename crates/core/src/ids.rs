@@ -73,10 +73,6 @@ ids! {
     /// Work that is on trunk.
     ChangeId "C" "change",
     MessageId "M" "message",
-    /// Something the project has learned.
-    NoteId "N" "note",
-    /// Code that somebody said will exist.
-    PromiseId "P" "promise",
     /// A state of a workspace to come back to.
     CheckpointId "K" "checkpoint",
 }
@@ -94,8 +90,6 @@ pub enum Ref {
     Submission(SubmissionId),
     Change(ChangeId),
     Message(MessageId),
-    Note(NoteId),
-    Promise(PromiseId),
     Checkpoint(CheckpointId),
 }
 
@@ -110,8 +104,6 @@ pub fn parse_ref(text: &str) -> Option<Ref> {
         'S' => Ref::Submission(SubmissionId(n)),
         'C' => Ref::Change(ChangeId(n)),
         'M' => Ref::Message(MessageId(n)),
-        'N' => Ref::Note(NoteId(n)),
-        'P' => Ref::Promise(PromiseId(n)),
         'K' => Ref::Checkpoint(CheckpointId(n)),
         _ => return None,
     })

@@ -131,6 +131,13 @@ impl Products {
         Ok(out)
     }
 
+    /// Somebody still looks at this one, if it runs.
+    pub fn touch(&self, tree: Hash) {
+        if let Some(mut open) = self.open.try_lock() {
+            open.iter_mut().filter(|product| product.tree == tree).for_each(|product| product.seen = Instant::now());
+        }
+    }
+
     /// Ends what nobody has looked at for this long.
     pub fn close_idle(&self, after: Duration) {
         // While one is being opened, the others can wait for the next time.

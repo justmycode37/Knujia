@@ -2,15 +2,17 @@
 
 use crate::connection::{Connection, new_id};
 use crate::slips::Slips;
-use crate::Answer;
-use knujia_core::objects::EMPTY_TREE;
+use crate::{Answer, local};
+use knujia_core::objects::{EMPTY_TREE, Edits};
 use knujia_core::reply::Reply;
 use knujia_core::wire::{Blobs, Move, Read, Request, Response, pack, unpack};
-use knujia_core::{Hash, Result, err, reply};
+use knujia_core::time::now;
+use knujia_core::{Hash, Result, err};
 use knujia_folder::{Folder, Locked, Put, Scan};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,11 +23,26 @@ const BUSY: Duration = Duration::from_secs(120);
 
 pub struct Desk {
     pub folder: Folder,
-    link: Connection,
+    pub link: Connection,
     project: String,
     /// Answers that the agent has seen, and files that it has read.
     got: Slips,
     read: Slips,
+    left_out: PathBuf,
+}
+
+/// A file that the hub doesn't want is offered again after this time, because its rules may have
+/// changed. Small ones don't matter, and go with every request.
+const REFUSED: i64 = 10 * 60 * 1000;
+const SMALL: usize = 1 << 20;
+
+/// What was left out before, so that it is neither sent nor said again with every command.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct LeftOut {
+    /// Large files, and when the hub refused them.
+    refused: BTreeMap<Hash, i64>,
+    /// What the agent has heard.
+    told: Vec<String>,
 }
 
 /// How a request treats whoever waits for it.
@@ -35,13 +52,16 @@ pub enum Pace {
     Patient,
     /// Somebody wants it at once or not at all.
     Quick,
+    /// Nobody has asked. Edits are saved, and the directory stays as it is, because an agent works
+    /// in it.
+    Aside,
 }
 
 impl Desk {
     pub fn new(dir: &Path, project: &str, link: Connection) -> Result<Desk> {
         let own = dir.join(".knujia/desk");
         let folder = Folder::open(dir, &own)?;
-        Ok(Desk { folder, link, project: project.into(), got: Slips::new(own.join("got")), read: Slips::new(own.join("read")) })
+        Ok(Desk { folder, link, project: project.into(), got: Slips::new(own.join("got")), read: Slips::new(own.join("read")), left_out: own.join("left_out.json") })
     }
 
     pub fn handed_over(&self, id: &str) {
@@ -58,25 +78,32 @@ impl Desk {
     }
 
     /// A command that has nothing to do with the directory.
-    pub fn ask(&self, command: &str, args: Value, wait: Duration) -> Result<Answer> {
-        let id = new_id();
-        let (response, _) = self.send(command, &Request { args, desk: None }, &[], &id, wait, Pace::Patient)?;
-        Ok(Answer { reply: response.reply.into(), id })
+    pub fn ask(&self, command: &str, args: Value, id: &str, wait: Duration) -> Result<Answer> {
+        let (response, _) = self.send(command, &Request { args, desk: None }, &[], id, wait, Pace::Patient)?;
+        Ok(Answer { reply: response.reply.into(), id: id.into() })
     }
 
     /// A command that works on the directory: edits to the hub, the command, and the directory to
     /// where it should be then.
-    pub fn trip(&self, command: &str, args: Value, pace: Pace) -> Result<Answer> {
+    pub fn trip(&self, command: &str, args: Value, id: &str, pace: Pace) -> Result<Answer> {
         let mut folder = self.folder.lock(if pace == Pace::Quick { Duration::from_millis(500) } else { BUSY })?;
-        let (mut command, mut args) = (command, args);
+        let (mut command, mut args, mut id) = (command, args, id.to_string());
         let mut answer: Option<Answer> = None;
         let mut problem = "Files in it keep changing.".to_string();
+        let known: LeftOut = std::fs::read(&self.left_out).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
         for _ in 0..8 {
-            let found = folder.scan()?;
-            let id = new_id();
-            let (response, blobs) = match self.exchange(&folder, &found, command, &args, &id, pace) {
+            let mut left_out = known.clone();
+            left_out.refused.retain(|_, at| (0..REFUSED).contains(&(now() - *at)));
+            let Scan { mut edits, left_out: unfit } = folder.scan()?;
+            let untold: Vec<String> = edits.iter().filter(|(_, file)| file.is_some_and(|file| left_out.refused.contains_key(&file.hash))).map(|(path, _)| path.clone()).collect();
+            untold.iter().for_each(|path| _ = edits.remove(path));
+            let (response, blobs) = match self.exchange(&folder, &edits, command, &args, &id, pace) {
                 Err(e) if e.is("unknown_snapshot") && folder.tree() != *EMPTY_TREE => {
                     folder.start_over()?;
+                    continue;
+                }
+                Err(e) if e.is("overtaken") => {
+                    folder.later();
                     continue;
                 }
                 // A file has changed between looking and sending.
@@ -87,15 +114,31 @@ impl Desk {
                 }
                 other => other?,
             };
-            let answer = answer.get_or_insert_with(|| Answer { reply: told(command, response.reply, found), id });
+            let mut reply = Reply::from(response.reply);
+            let unfit: Vec<String> = unfit.into_iter().map(|(path, why)| format!("{path}: {why}")).collect();
+            if unfit != left_out.told && command != "keep" {
+                let more = reply.get("not_saved").and_then(Value::as_array).cloned().unwrap_or_default();
+                reply.put("not_saved", unfit.iter().cloned().map(Value::from).chain(more).collect::<Vec<_>>());
+                left_out.told = unfit;
+            }
+            for file in response.desk.iter().flat_map(|to| to.left_out.keys()).filter_map(|path| *edits.get(path)?) {
+                if folder.read(file.hash).is_ok_and(|data| data.len() > SMALL) {
+                    left_out.refused.insert(file.hash, now());
+                }
+            }
+            if left_out != known {
+                // Without it, only something is said or sent twice.
+                _ = local::write_private(&self.left_out, &left_out);
+            }
+            let answer = answer.get_or_insert_with(|| Answer { reply, id: id.clone() });
             let Some(to) = response.desk else { return Ok(answer.take()) };
-            match self.put(&mut folder, &to, blobs) {
+            match self.put(&mut folder, &to, &untold, blobs) {
                 Ok(Put::Done { kept }) => {
                     answer.reply.put("kept", kept.map(|at| format!("Files that no version has were in the way. They are in {} now.", at.display())));
                     return Ok(answer.take());
                 }
                 // Somebody is editing. The command is done, only the directory isn't there yet.
-                Ok(Put::Changed(_)) => (command, args) = ("keep", json!({})),
+                Ok(Put::Changed(_)) => (command, args, id) = ("keep", json!({}), new_id()),
                 Err(e) => {
                     problem = format!("{} {}", e.message, e.next.join(" "));
                     break;
@@ -109,14 +152,15 @@ impl Desk {
     }
 
     /// Sends what the directory holds, with the contents that the hub may not have.
-    fn exchange(&self, folder: &Locked, found: &Scan, command: &str, args: &Value, id: &str, pace: Pace) -> Result<(Response, Blobs)> {
-        let mut desk = folder.desk(found.edits.clone());
+    fn exchange(&self, folder: &Locked, edits: &Edits, command: &str, args: &Value, id: &str, pace: Pace) -> Result<(Response, Blobs)> {
+        let mut desk = folder.desk(edits.clone());
+        desk.stays = pace == Pace::Aside;
         let slips = self.read.names();
         let read: BTreeSet<_> = slips.iter().filter_map(|name| serde_json::from_slice::<Vec<Read>>(&self.read.read(name)?).ok()).flatten().map(|r| (r.path, r.hash, r.lines)).collect();
         desk.read = read.into_iter().map(|(path, hash, lines)| Read { path, hash, lines }).collect();
         let request = Request { args: args.clone(), desk: Some(desk) };
 
-        let hashes: HashSet<Hash> = found.edits.values().flatten().map(|file| file.hash).collect();
+        let hashes: HashSet<Hash> = edits.values().flatten().map(|file| file.hash).collect();
         let mut contents = vec![];
         let mut size = 0;
         for hash in hashes {
@@ -162,10 +206,10 @@ impl Desk {
         Ok(())
     }
 
-    fn put(&self, folder: &mut Locked, to: &Move, mut have: Blobs) -> Result<Put> {
+    fn put(&self, folder: &mut Locked, to: &Move, untold: &[String], mut have: Blobs) -> Result<Put> {
         let mut seen = HashSet::new();
         let mut ahead: VecDeque<Hash> = to.files.values().flatten().map(|file| file.hash).filter(|hash| !have.contains_key(hash) && seen.insert(*hash)).collect();
-        folder.put(to, &mut |hash| {
+        folder.put(to, untold, &mut |hash| {
             if let Some(data) = have.get(&hash) {
                 return Ok(data.clone());
             }
@@ -204,7 +248,7 @@ impl Desk {
     fn post(&self, what: &str, headers: &str, body: &[u8], wait: Duration, pace: Pace) -> Result<Vec<u8>> {
         let path = format!("p/{}/{what}", self.project);
         match pace {
-            Pace::Patient => self.link.post(&path, headers, body, wait),
+            Pace::Patient | Pace::Aside => self.link.post(&path, headers, body, wait),
             Pace::Quick => self.link.post_quickly(&path, headers, body),
         }
     }
@@ -214,15 +258,4 @@ impl Answer {
     fn take(&mut self) -> Answer {
         Answer { reply: std::mem::take(&mut self.reply), id: std::mem::take(&mut self.id) }
     }
-}
-
-/// What the hub says, and which files it never got to see.
-fn told(command: &str, reply: Value, found: Scan) -> Reply {
-    let reply = Reply::from(reply);
-    if found.left_out.is_empty() || !matches!(command, "start" | "save" | "land") {
-        return reply;
-    }
-    let mut not_saved: Vec<Value> = found.left_out.into_iter().map(|(path, why)| format!("{path}: {why}").into()).collect();
-    not_saved.extend(reply.get("not_saved").and_then(Value::as_array).cloned().unwrap_or_default());
-    reply.and(reply! { "not_saved": not_saved })
 }

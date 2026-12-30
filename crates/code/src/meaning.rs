@@ -12,20 +12,69 @@ use crate::Kind;
 use crate::languages::Role;
 use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
 use knujia_core::diff::{hunks, lines};
-use std::cell::RefCell;
+use knujia_core::merge::{Labels, merge_text};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use tree_sitter::Node;
 
 pub fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
     let (b, y, t) = (parse(path, base)?, parse(path, yours)?, parse(path, trunk)?);
-    let merger = Merger { b: &b, y: &y, t: &t, inline: RefCell::default() };
+    let merger = Merger { b: &b, y: &y, t: &t, inline: RefCell::default(), disagree: Cell::default() };
     let root = |p: &'_ Parsed| 0..p.text.len();
     let out = merger.node([b.tree.root_node(), y.tree.root_node(), t.tree.root_node()], [root(&b), root(&y), root(&t)], true, 0)?;
     // Some grammars can't read everything that is right, above all in C with its macros. So it's enough
     // that nothing got worse.
-    let whole = errors(&parse(path, &out)?) <= errors(&b).min(errors(&y)).min(errors(&t));
-    (whole && merger.keeps_all(&out)).then_some(out)
+    let result = parse(path, &out)?;
+    let whole = errors(&result) <= errors(&b).min(errors(&y)).min(errors(&t));
+    let twice = imported_twice(&result);
+    let clear = twice.is_empty() || twice.is_subset(&(&imported_twice(&y) | &imported_twice(&t)));
+    (whole && clear && merger.keeps_all(&out)).then_some(out)
+}
+
+/// Names that two imports in one place both bring in. `use a::{B, C}` and `use a::B` each make sense
+/// alone, and so do `B` from here and `B` from there.
+fn imported_twice<'a>(p: &Parsed<'a>) -> HashSet<&'a [u8]> {
+    let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
+    let mut within = |import: Node| {
+        let place = import.parent().map(|n| n.id());
+        let mut last: Option<&[u8]> = None;
+        let mut see = |next: &'a [u8]| {
+            let name = last.replace(next).filter(|name| is_word(name) && *name != b"self" && *name != b"_");
+            if let Some(name) = name.filter(|_| matches!(next, b"," | b"}" | b")" | b";" | b"from" | b""))
+                && !seen.insert((place, name))
+            {
+                twice.insert(name);
+            }
+        };
+        leaves(import, |leaf, _| see(&p.text[leaf.byte_range()]));
+        see(b"");
+    };
+    // What C# imports are the names in a namespace, not its own.
+    let mut open = vec![(p.tree.root_node(), 0)];
+    while let Some((node, depth)) = open.pop() {
+        match p.role(node) {
+            Role::Import if node.kind() != "using_directive" => within(node),
+            _ if depth < MAX_DEPTH => open.extend(children(node).into_iter().map(|kid| (kid, depth + 1))),
+            _ => {}
+        }
+    }
+    twice
+}
+
+fn is_word(text: &[u8]) -> bool {
+    !text.is_empty() && text.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80)
+}
+
+/// The words of a text that say something.
+fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|c| !is_word(&[*c])).filter(|word| word.len() > 2 && !word[0].is_ascii_digit())
+}
+
+/// What Git would do.
+fn by_lines(base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
+    let merged = merge_text(base, yours, trunk, false, &Labels::default());
+    merged.regions.is_empty().then_some(merged.text)
 }
 
 fn errors(p: &Parsed) -> usize {
@@ -43,6 +92,8 @@ struct Merger<'a> {
     /// Lines of your version and of trunk's that a list is on to which both added. In the result
     /// they are one line, so it can't be the same as either.
     inline: RefCell<[HashSet<usize>; 2]>,
+    /// Set when both are known to disagree, so no simpler way to merge may be tried.
+    disagree: Cell<bool>,
 }
 
 /// A child of a node with everything that goes with it.
@@ -60,6 +111,8 @@ struct Unit<'t> {
     key: Option<String>,
     /// Whether it means the same whatever is added next to it.
     free: bool,
+    /// Whether it stands in a list, with separators between it and its neighbours.
+    element: bool,
     /// Whether what is in it is free: members, imports, elements.
     opens: bool,
 }
@@ -153,6 +206,10 @@ impl<'a> Merger<'a> {
         let y_pairs = pair(self.b, rows_b, self.y, rows_y);
         let t_pairs = pair(self.b, rows_b, self.t, rows_t);
         let order = self.order(&rows, &y_pairs, &t_pairs)?;
+        if self.says_twice(&rows, &order) || self.became_another(&rows, &order) || matches!(self.b.role(b), Role::List | Role::Import) && self.one_in_two_versions(&rows, &order, &rb) {
+            self.disagree.set(true);
+            return None;
+        }
         self.write(&rows, &order, depth)
     }
 
@@ -190,7 +247,10 @@ impl<'a> Merger<'a> {
                 Some(l) if other.text(o) == lead.text(*l) || other.p.role(other.units[o].node) == Role::Import => same(*l, o),
                 // Two things with one name.
                 None if !names.contains(name_of(key)) => {}
-                _ => return None,
+                _ => {
+                    self.disagree.set(true);
+                    return None;
+                }
             }
         }
         let lead_runs: HashMap<_, &Run> = lead.runs.iter().map(|run| ((run.before, run.after), run)).collect();
@@ -253,6 +313,71 @@ impl<'a> Merger<'a> {
         Some(out)
     }
 
+    /// Whether both wrote the same in different places, so that it would be there twice.
+    fn says_twice(&self, rows: &[Row; 3], order: &[Place]) -> bool {
+        let mut count: HashMap<&[u8], [usize; 4]> = HashMap::new();
+        let mut see = |side: usize, unit: &Unit, column: usize| if unit.node.is_named() { count.entry(self.p(side).text(&unit.range)).or_default()[column] += 1 };
+        (0..3).for_each(|side| rows[side].units.iter().for_each(|unit| see(side, unit, side)));
+        for from in order {
+            let [y, t] = [from.y.map(|n| &rows[1].units[n]), from.t.map(|n| &rows[2].units[n])];
+            y.into_iter().for_each(|unit| see(1, unit, 3));
+            t.filter(|t| y.is_none_or(|y| self.y.text(&y.range) != self.t.text(&t.range))).into_iter().for_each(|unit| see(2, unit, 3));
+        }
+        count.values().any(|[b, y, t, out]| y > b && t > b && out > y.max(t))
+    }
+
+    /// Whether something that both changed has given its name away: one side has a new thing that has
+    /// more of the old lines than what is called like that now. Then the other side's change would
+    /// come to the wrong one.
+    fn became_another(&self, rows: &[Row; 3], order: &[Place]) -> bool {
+        fn telling<'t>(p: &'t Parsed, unit: &Unit) -> impl Iterator<Item = &'t [u8]> {
+            lines(&p.text[unit.range.clone()]).into_iter().map(|line| line.trim_ascii()).filter(|line| line.len() > 3)
+        }
+        let both_changed = |from: &&Place| from.b.is_some() && self.pick(rows, from, |u| u.range.clone()).is_none();
+        if !order.iter().any(|from| both_changed(&from)) {
+            return false;
+        }
+        [1, 2].into_iter().any(|side| {
+            let at = |from: &Place| if side == 1 { from.y } else { from.t };
+            let p = self.p(side);
+            // Lines that many have say nothing, and looking at all of them would take forever.
+            let mut owners: HashMap<&[u8], Vec<usize>> = HashMap::new();
+            for n in order.iter().filter(|from| from.b.is_none()).filter_map(at) {
+                for line in telling(p, &rows[side].units[n]) {
+                    let owners = owners.entry(line).or_default();
+                    if owners.len() < 9 && owners.last() != Some(&n) {
+                        owners.push(n);
+                    }
+                }
+            }
+            order.iter().filter(both_changed).any(|from| {
+                let (Some(b), Some(n)) = (from.b, at(from)) else { return false };
+                let now: HashSet<&[u8]> = telling(p, &rows[side].units[n]).collect();
+                let (mut here, mut there) = (0, HashMap::new());
+                for line in telling(self.b, &rows[0].units[b]) {
+                    here += usize::from(now.contains(line));
+                    owners.get(line).filter(|owners| owners.len() < 9).into_iter().flatten().for_each(|n| *there.entry(n).or_insert(0) += 1);
+                }
+                there.into_values().any(|there| there > here)
+            })
+        })
+    }
+
+    /// Whether what one added to a list and what the other added share a word that nobody used there
+    /// before. Then they are probably the same thing, said differently.
+    fn one_in_two_versions(&self, rows: &[Row; 3], order: &[Place], base: &Range<usize>) -> bool {
+        let new = |side: usize, at: fn(&Place) -> Option<usize>| {
+            let units = order.iter().filter(|from| from.b.is_none() && (from.y.is_none() || from.t.is_none())).filter_map(at).map(move |n| &rows[side].units[n]);
+            units.filter(|unit| unit.key.as_ref().is_some_and(|key| key.starts_with("text "))).flat_map(move |unit| words(self.p(side).text(&unit.range)))
+        };
+        let yours: HashSet<&[u8]> = new(1, |from| from.y).collect();
+        let mut shared = new(2, |from| from.t).filter(|word| yours.contains(word)).peekable();
+        shared.peek().is_some() && {
+            let known: HashSet<&[u8]> = words(self.b.text(base)).collect();
+            shared.any(|word| !known.contains(word))
+        }
+    }
+
     fn write(&self, rows: &[Row; 3], order: &[Place], depth: usize) -> Option<Vec<u8>> {
         let [b, y, t] = rows;
         let mut out = vec![];
@@ -262,6 +387,7 @@ impl<'a> Merger<'a> {
         let trailing = pick(last_has(b), last_has(y), last_has(t)).unwrap_or(last_has(y));
         let element = |from: &Place| from.any(rows).is_some_and(|(_, u)| u.is_element());
         let last_element = order.iter().rposition(element);
+        let each_on_its_line = rows.iter().zip([self.b, self.y, self.t]).any(|(row, p)| row.units.iter().any(Unit::is_element) && row.units.iter().filter(|u| u.is_element()).all(|u| p.text(&u.lead).contains(&b'\n')));
         let mut space_before: Option<Vec<u8>> = None;
         let mut comment_before = false;
         for (i, from) in order.iter().enumerate() {
@@ -269,8 +395,11 @@ impl<'a> Merger<'a> {
             let mut lead = self.lead(rows, from, i)?;
             if element(from) {
                 // One element per line stays one element per line.
-                if from.b.is_none() && !lead.contains(&b'\n') && let Some(space) = space_before.as_ref().filter(|s| s.contains(&b'\n')) {
-                    lead = space.clone();
+                match &space_before {
+                    Some(space) if from.b.is_none() && !lead.contains(&b'\n') && each_on_its_line => lead = space.clone(),
+                    // It was the first in its version, and isn't any more.
+                    Some(_) if lead.is_empty() && from.stands_first(rows) => lead = b" ".to_vec(),
+                    _ => {}
                 }
                 space_before = Some(lead.clone());
             }
@@ -279,16 +408,18 @@ impl<'a> Merger<'a> {
             }
             out.extend_from_slice(&lead);
             out.extend(self.unit(rows, from, depth)?);
-            let own = self.pick(rows, from, |u| u.separator.clone());
-            let next_is_element = order.get(i + 1).is_some_and(element);
-            match comma {
-                Some(comma) if element(from) && (next_is_element || Some(i) == last_element) => {
-                    let line_ends = comma == b';' && order.get(i + 1).and_then(|next| self.lead(rows, next, i + 1)).is_none_or(|lead| lead.contains(&b'\n'));
-                    if if line_ends { !own.unwrap_or(b";").is_empty() } else { next_is_element || trailing } {
-                        out.push(comma);
-                    }
-                }
-                _ => out.extend_from_slice(own?),
+            // Only what was the last in its version can lack a separator that it needs now. All others
+            // know better: macros in C stand where the grammar would like to see one.
+            let own = self.pick(rows, from, |u| u.separator.clone()).unwrap_or_default();
+            let next = order.get(i + 1).filter(|next| element(next));
+            let needs = |comma| own.is_empty() && from.stands_last(rows) && match next {
+                Some(next) => comma == b',' || !self.lead(rows, next, i + 1).unwrap_or_default().contains(&b'\n'),
+                None => comma == b',' && trailing,
+            };
+            match comma.filter(|_| element(from)) {
+                Some(comma) if needs(comma) => out.push(comma),
+                Some(b',') if next.is_none() && Some(i) == last_element && !trailing => {}
+                _ => out.extend_from_slice(own),
             }
             let trail = self.pick(rows, from, |u| u.trail.clone())?;
             out.extend_from_slice(trail);
@@ -348,12 +479,16 @@ impl<'a> Merger<'a> {
         };
         // The comments are one part, the thing itself is the other.
         let comments = |p: &'a Parsed, u: &Unit| p.text(&(u.range.start..u.node.start_byte()));
-        let mut out = pick(comments(self.b, b), comments(self.y, y), comments(self.t, t))?.to_vec();
+        let (b_says, y_says, t_says) = (comments(self.b, b), comments(self.y, y), comments(self.t, t));
+        let mut out = pick(b_says, y_says, t_says).map(Vec::from).or_else(|| by_lines(b_says, y_says, t_says))?;
         let ranges = [self.b.range(b.node), self.y.range(y.node), self.t.range(t.node)];
         let text = pick(self.b.text(&ranges[0]), self.y.text(&ranges[1]), self.t.text(&ranges[2]));
         out.extend(match text {
             Some(text) => text.to_vec(),
-            None => self.node([b.node, y.node, t.node], ranges, b.opens, depth + 1)?,
+            None => {
+                let whole = || by_lines(self.b.text(&ranges[0]), self.y.text(&ranges[1]), self.t.text(&ranges[2]));
+                self.node([b.node, y.node, t.node], ranges.clone(), b.opens, depth + 1).or_else(|| if b.opens || self.disagree.get() { None } else { whole() })?
+            }
         });
         Some(out)
     }
@@ -417,15 +552,28 @@ fn pick<T: PartialEq>(base: T, yours: T, trunk: T) -> Option<T> {
 }
 
 impl Place {
+    /// Whether this is the first element of its list where it comes from.
+    fn stands_first(&self, rows: &[Row; 3]) -> bool {
+        self.own().all(|(side, n)| !rows[side].units[..n].last().is_some_and(Unit::is_element))
+    }
+
+    fn stands_last(&self, rows: &[Row; 3]) -> bool {
+        self.own().any(|(side, n)| !rows[side].units[n + 1..].iter().any(Unit::is_element))
+    }
+
+    /// Its places in your version and in trunk's.
+    fn own(&self) -> impl Iterator<Item = (usize, usize)> {
+        [(1, self.y), (2, self.t)].into_iter().filter_map(|(side, at)| Some((side, at?)))
+    }
+
     fn any<'r, 't>(&self, rows: &'r [Row<'t>; 3]) -> Option<(usize, &'r Unit<'t>)> {
         [(1, self.y), (2, self.t), (0, self.b)].into_iter().find_map(|(side, at)| Some((side, &rows[side].units[at?])))
     }
 }
 
 impl Unit<'_> {
-    /// Stands in a list, with separators between it and its neighbours.
     fn is_element(&self) -> bool {
-        self.free && self.node.is_named()
+        self.element && self.node.is_named()
     }
 }
 
@@ -464,12 +612,15 @@ fn row<'t>(p: &Parsed, node: Node<'t>, range: Range<usize>, free: bool) -> Optio
     // Comments and attributes that wait for what they belong to.
     let mut waiting: Vec<(Node, Range<usize>)> = vec![];
     let unit = |node: Node<'t>, start: usize, end: usize, at: usize, key: Option<String>, free: bool, opens: bool| Unit {
-        range: start..end, node, separator: end..end, trail: end..end, lead: at..start, key, free, opens,
+        range: start..end, node, separator: end..end, trail: end..end, lead: at..start, key, free, element: free, opens,
     };
-    let alone = |units: &mut Vec<Unit<'t>>, node: Node<'t>, range: Range<usize>, at: &mut usize| {
-        let key = free.then(|| format!("text {}", p.flat(range.clone())));
-        units.push(unit(node, range.start, range.end, *at, key, free, false));
-        *at = range.end;
+    // Comments that belong to nothing. They are read from top to bottom, so they keep their place.
+    let alone = |units: &mut Vec<Unit<'t>>, waiting: &mut Vec<(Node<'t>, Range<usize>)>, at: &mut usize| {
+        if let (Some((_, first)), Some((node, last))) = (waiting.first(), waiting.last()) {
+            units.push(unit(*node, first.start, last.end, *at, None, false, false));
+            *at = last.end;
+        }
+        waiting.clear();
     };
     for (kid, field, range) in kids {
         let from = waiting.last().map_or(at, |(_, r)| r.end);
@@ -488,7 +639,7 @@ fn row<'t>(p: &Parsed, node: Node<'t>, range: Range<usize>, free: bool) -> Optio
             }
             // An empty line separates a comment from what follows.
             if role == Role::Comment && between.iter().filter(|c| **c == b'\n').count() > 1 {
-                waiting.drain(..).for_each(|(node, range)| alone(&mut units, node, range, &mut at));
+                alone(&mut units, &mut waiting, &mut at);
             }
             waiting.push((kid, range));
             continue;
@@ -506,7 +657,7 @@ fn row<'t>(p: &Parsed, node: Node<'t>, range: Range<usize>, free: bool) -> Optio
         }
         let gap = between.iter().filter(|c| **c == b'\n').count() > 1;
         if gap && waiting.iter().all(|(n, _)| p.role(*n) == Role::Comment) {
-            waiting.drain(..).for_each(|(node, range)| alone(&mut units, node, range, &mut at));
+            alone(&mut units, &mut waiting, &mut at);
         }
         let start = waiting.first().map_or(range.start, |(_, r)| r.start);
         waiting.clear();
@@ -516,7 +667,7 @@ fn row<'t>(p: &Parsed, node: Node<'t>, range: Range<usize>, free: bool) -> Optio
         units.push(unit(kid, start, range.end, at, key, kid_free, body == Some(kid) || opens(p, kid)));
         at = range.end;
     }
-    waiting.drain(..).for_each(|(node, range)| alone(&mut units, node, range, &mut at));
+    alone(&mut units, &mut waiting, &mut at);
     text.get(at..range.end).filter(|rest| rest.trim_ascii().is_empty())?;
     Some(Row { units, tail: at..range.end })
 }
@@ -603,6 +754,13 @@ fn tell_apart(versions: [&Parsed; 3], rows: &mut [Row; 3]) {
             }
         }
         for (key, places) in places.iter().filter(|(_, places)| places.iter().any(|p| p.len() > 1)) {
+            // Nothing tells equal elements of a list apart but their places.
+            if key.starts_with("text ") {
+                for (row, places) in rows.iter_mut().zip(places) {
+                    places.iter().for_each(|n| (row.units[*n].key, row.units[*n].free) = (None, false));
+                }
+                continue;
+            }
             let count = last || places[0].len() == places[1].len() && places[0].len() == places[2].len();
             for ((row, p), places) in rows.iter_mut().zip(versions).zip(places) {
                 for (nth, n) in places.iter().enumerate() {

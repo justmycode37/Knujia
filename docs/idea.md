@@ -9,9 +9,9 @@ So Knujia doesn't start from commits, branches and pull requests. It starts from
 | An agent… | So Knujia… |
 |---|---|
 | **knows only what is in its head**, and that was true when it read it | knows what the agent has read, and tells it exactly what is no longer true: "you read `land()` ten minutes ago, it takes a `proof` now". Git keeps directories up to date. Knujia keeps minds up to date |
-| **pays for every word it reads**, and forgets something else for it | answers in few words, never says the same thing twice, and has ten commands instead of 150 |
+| **pays for every word it reads**, and forgets something else for it | answers in few words, never says the same thing twice, and has eight commands instead of 150 |
 | **forgets everything** when its context is full or a new conversation begins | keeps its diary by itself: what it was doing, what it tried, why that was wrong, who said what. One word, `start`, and it is back |
-| **can't see the others** | tells it when somebody comes near, before it hurts, and lets it build on a promise instead of waiting |
+| **can't see the others** | tells it when somebody comes near, before it hurts, and an interface that landed a minute ago is in its directory |
 | **can't be interrupted, and doesn't exist while it waits** | never makes it wait. News comes with whatever it does next |
 | **is sure of itself, also when it is wrong** | believes nothing: it merges, runs the checks, and lets a different model try to break it |
 | **may be gone in the next second**: no more quota, a crash, a closed lid | has every keystroke. The next agent goes on at the same line, with the same plan |
@@ -19,9 +19,9 @@ So Knujia doesn't start from commits, branches and pull requests. It starts from
 | **has no hands on a merge tool and no eyes for red and green** | merges by meaning. Where two intentions collide, it gets both with their reasons |
 | **doesn't know what time it is** | says how long ago things were, and what happened since |
 
-What disappears: commit, push, pull, fetch, rebase, stash, branch, checkout, worktree, pull request, issue, label, milestone, board, pipeline, blame. What remains is ten words:
+What disappears: commit, push, pull, fetch, rebase, stash, branch, checkout, worktree, pull request, issue, label, milestone, board, pipeline, blame. What remains is eight words:
 
-`start` `save` `land` `undo` `say` `promise` `task` `review` `show` `note`
+`start` `save` `land` `undo` `say` `task` `review` `show`
 
 ## What does the person need who wants the thing?
 

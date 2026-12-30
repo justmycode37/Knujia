@@ -1,25 +1,30 @@
 //! `knujia`, the one program: command line, MCP server, hooks and setup.
 
 mod cli;
-mod client;
+mod crew;
 mod guide;
 mod hook;
+mod host;
 mod mcp;
+mod person;
 mod programs;
 mod setup;
 mod shell;
 
 use knujia_core::reply::render;
-use knujia_core::{Result, VERSION, commands, err};
+use knujia_core::{Result, VERSION, commands, err, reply};
 
-/// What there is besides the commands of the hub, for people and programs.
+/// What there is besides the commands of the hub. A person needs none of it: for them it is
+/// `knujia` and nothing else. And `mcp` and `hook` are called by programs.
 const SETUP: &[(&str, &str)] = &[
-    ("init", "Make this directory a project, with the history it has in Git."),
+    ("init", "Make this directory a project, with the history it has in Git. With --yes also connect."),
     ("connect", "Tell the agent programs on this computer about Knujia, for this project."),
     ("disconnect", "Take that out again."),
-    ("mcp", "Serve the commands to an agent's program as tools."),
-    ("hook", "What an agent's program calls by itself, before and after its tools."),
-    ("guide", "What agents need to know."),
+    ("open", "Show the website to the person. --print gives its address instead."),
+    ("guide", "What agents need to know. knujia guide proof: how to show a person what became better."),
+    ("login", "Use the same hub on another computer. It says how."),
+    ("serve", "Be the hub. Needed only for one that others reach: --host 0.0.0.0."),
+    ("stop", "Stop the hub on this computer. It starts again when somebody needs it."),
 ];
 
 fn main() {
@@ -30,6 +35,10 @@ fn main() {
 }
 
 fn run(mut words: Vec<String>) -> Result<()> {
+    if words.is_empty() && person::is_there() {
+        person::come_in();
+        return Ok(());
+    }
     if words.is_empty() {
         // Where you are, and what there is to do.
         return cli::run(commands::find("show")?, words);
@@ -40,7 +49,14 @@ fn run(mut words: Vec<String>) -> Result<()> {
         "init" => cli::say(&render(&setup::init(&words)?.into())),
         "connect" => cli::say(&render(&setup::connect(&words)?.into())),
         "disconnect" => cli::say(&render(&setup::disconnect()?.into())),
-        "guide" => cli::say(guide::GUIDE),
+        "open" => cli::say(&render(&match host::open(words.iter().any(|w| w == "--print"))? {
+            None => reply! { "open": "in the browser" },
+            Some(link) => reply! { "open_this": link },
+        }.into())),
+        "login" => cli::say(&render(&host::login(&words)?.into())),
+        "stop" => cli::say(&render(&host::stop()?.into())),
+        "serve" => host::serve(&words)?,
+        "guide" => cli::say(if words.first().is_some_and(|w| w == "proof") { guide::PROOF } else { guide::GUIDE }),
         "mcp" => mcp::serve()?,
         "hook" => hook::run(words.first().map(String::as_str)),
         "__version" | "version" => cli::say(VERSION),

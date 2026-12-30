@@ -5,9 +5,10 @@ use crate::project::View;
 use crate::rows::{Open, Workspace};
 use knujia_core::ids::ChangeId;
 use knujia_core::merge::{Conflict, Labels, Merged, Options, has_markers, merge_trees};
-use knujia_core::objects::{Draft, Source, find};
+use knujia_core::objects::{Draft, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short};
-use knujia_core::{Hash, Result, reply};
+use knujia_core::{Hash, Result, err, reply};
+use std::collections::BTreeMap;
 
 /// Merges two states that both come from `base`. In the files, `yours` gets the name of the work,
 /// and `trunk` that of whoever landed there since its base.
@@ -26,23 +27,53 @@ pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: H
 
 /// What is left to settle in a snapshot: the collisions of a merge, and the ones from before that
 /// nobody has dealt with.
-pub fn unsettled(source: &dyn Source, tree: Hash, before: &[Open], new: &[Conflict]) -> Result<Vec<Open>> {
-    let mut open = vec![];
+pub fn unsettled(source: &dyn Source, base: Hash, tree: Hash, before: &[Open], new: &[Conflict]) -> Result<Vec<Open>> {
+    let mut open = BTreeMap::new();
+    let mut is_gone = false;
     for old in before {
         let hash = find(source, tree, &old.path)?.map(|f| f.hash);
-        let left = match hash {
-            Some(hash) if old.marked => has_markers(&source.blob(hash)?),
-            hash => !old.marked && hash == old.hash,
-        };
-        if left && !new.iter().any(|c| c.path == old.path) {
-            open.push(old.clone());
+        is_gone |= old.marked && hash.is_none();
+        if if old.marked { has_both(source, hash)? } else { hash == old.hash } {
+            open.insert(old.path.clone(), old.clone());
         }
     }
-    for c in new {
-        let hash = find(source, tree, &c.path)?.map(|f| f.hash);
-        open.push(Open { path: c.path.clone(), marked: !c.regions.is_empty(), hash, told: false });
+    if is_gone {
+        // It may have another name now.
+        open.extend(marked(source, base, tree)?.into_iter().map(|(path, hash)| (path.clone(), Open { path, marked: true, what: String::new(), hash: Some(hash), told: false })));
     }
-    Ok(open)
+    for c in new {
+        let marked = !c.regions.is_empty();
+        let hash = find(source, tree, &c.path)?.map(|f| f.hash);
+        open.insert(c.path.clone(), Open { path: c.path.clone(), marked, what: if marked { String::new() } else { c.detail.clone() }, hash, told: false });
+    }
+    Ok(open.into_values().collect())
+}
+
+/// Work with two versions of something still in it must not land.
+pub fn check_settled(view: &View, w: &Workspace) -> Result<()> {
+    match marked(view, w.base_tree, w.tree)?.first() {
+        None => Ok(()),
+        Some((path, _)) => Err(err!("unsettled", "{path} still has both versions in it.").status(409).next("Settle what stands between the markers first.")),
+    }
+}
+
+/// Edited files that have two versions in them, between markers that weren't there before.
+fn marked(source: &dyn Source, base: Hash, tree: Hash) -> Result<Vec<(String, Hash)>> {
+    let mut found = vec![];
+    for d in diff_trees(source, base, tree)? {
+        let (old, new) = (d.before.map(|f| f.hash), d.after.map(|f| f.hash));
+        if let Some(hash) = new.filter(|hash| Some(*hash) != old)
+            && has_both(source, new)?
+            && !has_both(source, old)?
+        {
+            found.push((d.path, hash));
+        }
+    }
+    Ok(found)
+}
+
+fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {
+    file.map_or(Ok(false), |hash| Ok(has_markers(&source.blob(hash)?)))
 }
 
 /// Collisions as an agent needs them: where, what to do, and what the other side wanted. The two

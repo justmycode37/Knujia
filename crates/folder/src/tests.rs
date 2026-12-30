@@ -187,7 +187,7 @@ impl World {
 }
 
 fn put(folder: &mut Locked, to: &Move, blobs: &Blobs) -> Result<Put> {
-    folder.put(to, &mut |hash| Ok(blobs[&hash].clone()))
+    folder.put(to, &[], &mut |hash| Ok(blobs[&hash].clone()))
 }
 
 fn read_dir(root: &Path) -> Files {
@@ -611,6 +611,98 @@ fn what_cannot_be_stored_is_reported() {
     assert_eq!(scan.left_out, [("bad\nname".into(), "contains a control character or backslash".into()), ("huge".into(), "is larger than 64 MB".into())]);
 }
 
+#[test]
+fn directories_that_lie_too_deep_are_reported_once() {
+    let w = World::new();
+    let deepest = vec!["d"; 101].join("/");
+    for path in ["x/y/a", "x/y/b", "a", "x/a"] {
+        w.write(&format!("{deepest}/{path}"), "x");
+    }
+    let scan = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap();
+    assert_eq!(scan.edits.into_keys().collect::<Vec<_>>(), Vec::<String>::new());
+    let problem = |path: &str| (format!("{deepest}/{path}"), "lies in more than 100 directories".to_string());
+    assert_eq!(scan.left_out, [problem("a"), problem("x")]);
+}
+
+/// A check could put a link to the person's documents in the place of its own directory. Filling
+/// that would delete them.
+#[test]
+fn a_link_in_the_place_of_the_directory_changes_nothing_behind_it() {
+    let mut w = World::new();
+    let tree = w.snapshot(&[("new".to_string(), (Kind::File, b"x".to_vec()))].into());
+    for name in ["docs", "docs/.knujia", "slot", "state", "slot/.knujia"] {
+        fs::create_dir(w.at(name)).unwrap();
+    }
+    w.write("docs/letter", "dear");
+    for (root, state, link) in [("slot", "state", "slot"), ("slot", "state", "state"), ("slot", "slot/.knujia/desk", "slot/.knujia"), ("slot", "slot/.knujia/desk", "slot")] {
+        let folder = Folder::open(w.at(root), w.at(state)).unwrap();
+        fs::rename(w.at(link), w.at("away")).unwrap();
+        symlink(w.at("docs"), w.at(link)).unwrap();
+        for folder in [Ok(folder), Folder::open(w.at(root), w.at(state))].into_iter().flatten() {
+            let error = folder.lock(Duration::ZERO).and_then(|mut locked| locked.fill(&w.store, tree)).unwrap_err();
+            assert!(error.is("not_a_directory"), "{link}: {error:?}");
+        }
+        assert_eq!(fs::read_to_string(w.at("docs/letter")).unwrap(), "dear");
+        assert!(!w.at("docs/new").exists() && !w.at("docs/lock").exists());
+        fs::remove_file(w.at(link)).unwrap();
+        fs::rename(w.at("away"), w.at(link)).unwrap();
+    }
+}
+
+/// Whatever happens to the files, looking only where something happened finds the same.
+#[test]
+fn a_watched_folder_misses_nothing() {
+    // Elsewhere the others are different files, which no snapshot can hold together.
+    let names = &["a", "c", "new", "b", "B", "ä", "a\u{308}"][..if cfg!(target_os = "macos") { 7 } else { 3 }];
+    for seed in seeds(1) {
+        let (mut r, mut w) = (Random(seed), World::new());
+        w.go(&random_files(&mut r));
+        let folder = w.folder();
+        folder.watch();
+        assert_eq!(folder.watch.get().unwrap().is_some(), cfg!(target_os = "macos"));
+        let mut log = vec![];
+        for step in 0..60 {
+            for _ in 0..1 + r.below(3) {
+                let path = |r: &mut Random| (0..1 + r.below(3)).map(|_| names[r.below(names.len())]).collect::<Vec<_>>().join("/");
+                let (one, other) = (path(&mut r), path(&mut r));
+                let (from, to) = (w.at(&one), w.at(&other));
+                let what = r.below(8);
+                log.push(format!("{what} {one} {other}"));
+                match what {
+                    0 | 1 => _ = fs::write(&from, ["1", "2", "3"][r.below(3)]),
+                    2 => _ = fs::create_dir_all(from.parent().unwrap()).and_then(|()| fs::write(&from, "deep")),
+                    3 => _ = fs::remove_file(&from).or_else(|_| fs::remove_dir_all(&from)),
+                    4 => _ = fs::rename(&from, &to),
+                    5 if from.is_file() => _ = fs::set_permissions(&from, fs::Permissions::from_mode([0o644, 0o755][r.below(2)])),
+                    6 => _ = fs::write(from.with_file_name(".gitignore"), ["a\n", "b/\n", "new\n", ""][r.below(4)]),
+                    _ => _ = symlink("a", &from),
+                }
+            }
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            if r.chance(20) {
+                // Somebody else moves the directory meanwhile, or it moves itself.
+                let to = random_files(&mut r);
+                if r.chance(50) {
+                    drop(locked);
+                    w.go(&to);
+                    locked = folder.lock(Duration::ZERO).unwrap();
+                } else {
+                    let to = w.snapshot(&to);
+                    let from = w.send(&mut locked);
+                    let (to, blobs) = w.answer(from, to);
+                    put(&mut locked, &to, &blobs).unwrap();
+                }
+            }
+            locked.scan().unwrap();
+            let edits = locked.index.edits().clone();
+            assert_eq!(edits, locked.index.files().edits(), "seed {seed} step {step}");
+            let missed = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING).unwrap().change;
+            locked.index.learn(&missed);
+            assert_eq!(edits, *locked.index.edits(), "seed {seed} step {step}: {log:#?}");
+        }
+    }
+}
+
 // --- Things in the way ---
 
 #[test]
@@ -646,6 +738,27 @@ fn what_the_hub_did_not_take_stays_an_edit() {
     assert_eq!(put(&mut folder, &to, &blobs).unwrap(), DONE);
     assert_eq!(show(&w.on_disk()), ["a File 2", "b File 2", "new File 2"]);
     assert_eq!(folder.scan().unwrap().edits, [("a".into(), file("2")), ("new".into(), file("2"))].into());
+}
+
+#[test]
+fn what_the_hub_was_not_told_stays_an_edit() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1"), ("b", "1"), ("c", "1")]));
+    for path in ["a", "b", "new"] {
+        w.write(path, "2");
+    }
+    let tree = w.snapshot(&files(&[("a", "3"), ("b", "1"), ("c", "3"), ("new", "3")]));
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    let mut edits = folder.scan().unwrap().edits;
+    // The hub only knows that c is as it was.
+    let (to, blobs) = w.answer(folder.tree(), tree);
+    folder.put(&to, &["a".into(), "b".into(), "new".into()], &mut |hash| Ok(blobs[&hash].clone())).unwrap();
+    assert_eq!(show(&w.on_disk()), ["a File 2", "b File 2", "c File 3", "new File 2"]);
+    assert_eq!(folder.scan().unwrap().edits, edits);
+    edits.clear();
+    drop(folder);
+    assert_eq!(w.check(), tree);
 }
 
 #[test]
@@ -709,9 +822,10 @@ fn filling_replaces_what_cannot_be_read() {
     let tree = w.snapshot(&files(&[("a", "x"), ("d/e/b", "x")]));
     w.folder().lock(Duration::ZERO).unwrap().fill(&w.store, tree).unwrap();
     w.write("bad\nname", "x");
+    w.write("closed/bad\nname", "x");
     std::thread::sleep(Duration::from_millis(10));
-    for path in ["a", "d/e", "d"] {
-        fs::set_permissions(w.at(path), fs::Permissions::from_mode(0o000)).unwrap();
+    for (path, mode) in [("a", 0), ("d/e", 0), ("d", 0), ("closed", 0o500)] {
+        fs::set_permissions(w.at(path), fs::Permissions::from_mode(mode)).unwrap();
     }
     w.folder().lock(Duration::ZERO).unwrap().fill(&w.store, tree).unwrap();
     assert_eq!(show(&w.on_disk()), ["a File x", "d/e/b File x"]);
@@ -791,6 +905,7 @@ fn how_fast() {
     time("lock", &mut || drop(w.folder().lock(Duration::ZERO).unwrap()));
     time("lock and scan in a new process", &mut || assert!(w.folder().lock(Duration::ZERO).unwrap().scan().unwrap().edits.is_empty()));
     let folder = w.folder();
+    folder.watch();
     time("scan again", &mut || assert!(folder.lock(Duration::ZERO).unwrap().scan().unwrap().edits.is_empty()));
     let mut n = 0;
     time("edit, scan, put", &mut || {

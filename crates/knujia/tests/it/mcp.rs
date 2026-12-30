@@ -21,7 +21,7 @@ fn a_program_gets_to_know_us() {
     assert_eq!(answers[1]["result"]["protocolVersion"], "2025-06-18");
     assert!(answers[1]["result"]["instructions"].as_str().unwrap().contains("directory of your own"));
     let tools = answers[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 8);
     let tokens = answers[2]["result"].to_string().len() / 4;
     assert!(tokens < 2600, "The tools cost every conversation {tokens} tokens.");
     assert_eq!(answers[3]["error"]["code"], -32700);

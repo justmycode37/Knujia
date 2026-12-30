@@ -1,0 +1,411 @@
+//! The way to trunk: merged, checked, and told how it went.
+
+use crate::world::World;
+use knujia_core::Hash;
+use knujia_core::ids::ChangeId;
+use knujia_core::objects::{Draft, Edits, FileRef, Kind};
+use serde_json::json;
+
+const CODE: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+
+#[test]
+fn checks_run_on_the_merged_result() {
+    let world = World::with(&[("lib.sh", "greet() { echo hi; }\n"), ("main.sh", ". ./lib.sh\ngreet\n")]);
+    world.check("sh -e main.sh && ([ ! -f extra.sh ] || sh -e extra.sh)");
+    let _line = world.line();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Rename greet");
+    ben.start("Greet more");
+    ann.write("lib.sh", "welcome() { echo hi; }\n");
+    ann.write("main.sh", ". ./lib.sh\nwelcome\n");
+    ben.write("extra.sh", ". ./lib.sh\ngreet\n");
+    let handed = ann.land("Rename greet to welcome");
+    assert_eq!((handed["handed_in"].as_str(), handed["waits_for"].as_str()), (Some("S2"), Some("the check test")), "{handed:#}");
+    world.settled();
+    ben.land("Greet more");
+    world.settled();
+    let news = ben.news();
+    assert!(news.contains("S3 \"Greet more\" didn't land. It fails the check \"test\""), "{news}");
+    assert!(news.contains("not found") && news.contains("C3 by ann: Rename greet to welcome"), "{news}");
+    assert!(!world.trunk().contains_key("extra.sh"));
+    ben.write("extra.sh", ". ./lib.sh\nwelcome\n");
+    ben.land("Greet more");
+    world.settled();
+    assert!(world.trunk().contains_key("extra.sh"));
+    assert!(ann.news().contains("S2 landed as C3: Rename greet to welcome."));
+}
+
+#[test]
+fn a_known_answer_lands_at_once() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    let line = world.line();
+    ann.land("One");
+    world.settled();
+    ann.start("Two");
+    ann.write("a.txt", "2\n");
+    drop(line);
+    assert!(ann.land("Two")["handed_in"].is_string());
+    let _line = world.line();
+    world.settled();
+    // Trunk was like this before, so the check has passed on it.
+    ann.start("Three");
+    ann.write("a.txt", "1\n");
+    assert_eq!(ann.land("Three")["landed"], "C5");
+    // Nothing that the check cares about.
+    world.rules(json!({ "checks": [{ "name": "test", "run": "true", "paths": ["src"] }] }));
+    ann.start("Four");
+    ann.write("a.txt", "4\n");
+    assert_eq!(ann.land("Four")["landed"], "C6");
+}
+
+#[test]
+fn many_land_together_and_the_one_that_fails_is_found() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("[ ! -f bad5 ] && ([ ! -f half11 ] || [ ! -f half17 ])");
+    let mut team: Vec<_> = (0..24).map(|i| world.agent(&format!("a{i}"))).collect();
+    for (i, who) in team.iter_mut().enumerate() {
+        who.start(&format!("t{i}"));
+        who.write(&match i { 5 => "bad5".into(), 11 | 17 => format!("half{i}"), _ => format!("f{i}") }, "x\n");
+        who.land(&format!("t{i}"));
+    }
+    let _line = world.line();
+    world.settled();
+    let failed = world.column("SELECT agent FROM submissions WHERE state = 'failed' ORDER BY id");
+    assert_eq!(failed, ["a5", "a17"]);
+    assert_eq!(world.trunk().len(), 1 + 22);
+    let runs = world.count("SELECT count(*) FROM check_runs");
+    assert!(runs < 24, "{runs} runs for 24 landings");
+}
+
+#[test]
+fn nobody_is_blamed_for_a_trunk_that_fails_itself() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("grep -q repaired b.txt");
+    let _line = world.line();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.land("One");
+    world.wait_for("a task", || world.count("SELECT count(*) FROM tasks WHERE made_by = ''") == 1);
+    let repair = ben.ok("start", json!({}));
+    assert!(repair["task"].as_str().unwrap().contains("Trunk fails the check \"test\""), "{repair:#}");
+    // Whoever repairs it hears it if that wasn't enough.
+    ben.write("b.txt", "almost\n");
+    ben.land("Repairs b.txt");
+    world.wait_for("the answer", || world.count("SELECT count(*) FROM submissions WHERE state = 'failed'") == 1);
+    assert!(ben.news().contains("Trunk fails it too."));
+    ben.write("b.txt", "repaired\n");
+    ben.land("Repairs b.txt");
+    world.settled();
+    assert_eq!(world.trunk()["a.txt"], "1\n");
+    assert!(ann.news().contains("landed"));
+}
+
+#[test]
+fn a_flaky_check_blames_nobody() {
+    let world = World::with(&[("a.txt", CODE)]);
+    // Fails the first time it sees a certain file.
+    world.check("[ -f $HOME/seen ] || { touch $HOME/seen; echo the moon is full; exit 1; }");
+    world.rules(json!({ "parallel_checks": 1 }));
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.land("One");
+    let _line = world.line();
+    world.settled();
+    assert!(ann.news().contains("S2 landed as C3"));
+    let spec = world.column("SELECT spec FROM tasks WHERE title = 'The check \"test\" is flaky'");
+    assert!(spec.len() == 1 && spec[0].contains("the moon is full"), "{spec:?}");
+}
+
+#[test]
+fn landing_the_same_again_gives_the_check_another_try() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let flag = tempfile::tempdir().unwrap();
+    let flag = flag.path().canonicalize().unwrap().join("open");
+    world.check(&format!("! grep -q 1 a.txt || [ -f {} ]", flag.display()));
+    let _line = world.line();
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.land("One");
+    world.settled();
+    assert!(ann.news().contains("fails the check"));
+    std::fs::write(&flag, "").unwrap();
+    ann.land("One");
+    world.settled();
+    assert!(ann.news().contains("S3 landed"));
+}
+
+#[test]
+fn a_collision_in_the_line_goes_back_with_both_sides() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("sleep 0.1");
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ben.start("Uno");
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    ben.write("a.txt", &CODE.replace("one", "uno"));
+    ann.ok("land", json!({ "summary": "Digits", "why": "They are shorter." }));
+    ben.land("Italian");
+    ben.start("Something else");
+    let _line = world.line();
+    world.settled();
+    let news = ben.news();
+    assert!(news.contains("collides with what landed meanwhile: a.txt") && news.contains("start take=T3"), "{news}");
+    assert_eq!(ben.read("a.txt"), CODE.replace("one", "1"));
+    let back = ben.ok("start", json!({ "take": "T3" }));
+    assert_eq!(back["came_back"]["submission"], "S3 collided", "{back:#}");
+    assert!(back["came_back"]["collides"][0]["trunk_side"][0].as_str().unwrap().contains("They are shorter."));
+    let text = ben.read("a.txt");
+    assert!(text.contains("uno\n") && text.contains("1\n") && text.contains("<<<<<<<"), "{text}");
+    ben.keep_both();
+    ben.land("Italian and digits");
+    world.settled();
+    assert!(!world.trunk()["a.txt"].contains("<<<"));
+    assert_eq!(world.column("SELECT state FROM submissions ORDER BY id"), ["landed", "landed", "collided", "landed"]);
+}
+
+#[test]
+fn what_is_edited_while_landing_lands_later() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    ann.land("One");
+    ann.write("a.txt", &CODE.replace("one", "1").replace("seven", "7"));
+    ann.ok("keep", json!({}));
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.trunk()["a.txt"], CODE.replace("one", "1"));
+    ann.land("The rest");
+    world.settled();
+    assert_eq!(world.trunk()["a.txt"], CODE.replace("one", "1").replace("seven", "7"));
+}
+
+#[test]
+fn landing_again_replaces_what_was_in_line() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.ok("land", json!({ "summary": "A step", "why": "It is the first.", "more": true }));
+    ann.write("a.txt", "1\n2\n");
+    ann.land("All of it");
+    // The same once more keeps its place.
+    assert_eq!(ann.land("All of it, really")["handed_in"], "S3");
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.column("SELECT state FROM submissions ORDER BY id"), ["landed", "withdrawn", "landed"]);
+    assert_eq!(world.column("SELECT summary FROM changes WHERE id = 3"), ["All of it, really"]);
+    assert_eq!(world.trunk()["a.txt"], "1\n2\n");
+}
+
+#[test]
+fn a_number_must_not_get_worse_until_the_goal_is_reached_and_then_stays_there() {
+    let world = World::with(&[("ms.txt", "20\n")]);
+    world.rules(json!({ "checks": [{ "name": "speed", "run": "cat ms.txt", "measure": { "unit": "ms", "goal": 5 } }] }));
+    let _line = world.line();
+    let mut ann = world.agent("ann");
+    let mut now = "20";
+    for (number, lands) in [("12", true), ("14", false), ("12.3", true), ("4", true), ("4.9", true), ("5.1", false)] {
+        ann.start(number);
+        ann.write("ms.txt", &format!("{number}\n"));
+        ann.land(number);
+        world.settled();
+        let news = ann.news();
+        if lands {
+            now = number;
+        } else {
+            let before = format!("{number} ms, and trunk has {now} ms. The goal is 5 ms or less.");
+            assert!(news.contains(&before), "{news}");
+            let kept = world.column("SELECT detail FROM submissions ORDER BY id DESC LIMIT 1").remove(0);
+            assert!(kept.contains(&format!("\"numbers\":{{\"speed\":{number}")), "{kept}");
+            ann.write("ms.txt", &format!("{now}\n"));
+            ann.ok("task", json!({ "task": world.column("SELECT 'T' || max(id) FROM tasks").remove(0), "state": "cancelled", "note": "Slower." }));
+        }
+        assert_eq!(world.trunk()["ms.txt"].trim(), now, "{news}");
+    }
+    let numbers = world.column("SELECT json_extract(detail, '$.numbers.speed') || '' FROM changes WHERE id > 2 ORDER BY id");
+    assert_eq!(numbers, ["12.0", "12.3", "4.0", "4.9"]);
+}
+
+#[test]
+fn a_change_goes_out_and_comes_back() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    ann.land("One");
+    ben.start("Seven");
+    ben.write("a.txt", &ben.read("a.txt").replace("seven", "7"));
+    ben.land("Seven");
+    ben.write("b.txt", "Something of his own.\n");
+    let undone = ben.ok("undo", json!({ "what": "C3", "why": "It broke counting." }));
+    assert_eq!(undone["landed"], "C5", "{undone:#}");
+    ben.save();
+    assert_eq!((world.trunk()["a.txt"].clone(), ben.read("a.txt")), (CODE.replace("seven", "7"), CODE.replace("seven", "7")));
+    assert!(ben.read("b.txt").starts_with("Something") && !world.trunk().contains_key("b.txt"));
+    assert!(ann.news().contains("C3 is out of trunk again (C5), so T2 is open again. It broke counting."));
+    let state = || world.column("SELECT state FROM tasks WHERE id = 2").remove(0);
+    assert_eq!(state(), "open");
+    assert!(ann.fails("undo", json!({ "what": "C3", "why": "Again." })).is("nothing_to_undo"));
+    ann.ok("undo", json!({ "what": "C5", "why": "Counting was fine." }));
+    assert_eq!((world.trunk()["a.txt"].clone(), state()), (CODE.replace("one", "1").replace("seven", "7"), "done".into()));
+}
+
+#[test]
+fn whoever_undoes_settles_what_stands_on_it() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let mut ann = world.agent("ann");
+    for (from, to) in [("one", "1"), ("1", "uno")] {
+        ann.start(to);
+        ann.write("a.txt", &ann.read("a.txt").replace(from, to));
+        ann.land(to);
+    }
+    let not = ann.ok("undo", json!({ "what": "C3", "why": "No digits." }));
+    assert_eq!(not["to_settle"], json!(["a.txt"]), "{not:#}");
+    ann.write("a.txt", CODE);
+    ann.land("No digits any more");
+    assert_eq!(world.trunk()["a.txt"], CODE);
+    assert_eq!(world.column("SELECT kind FROM changes ORDER BY id"), ["start", "land", "land", "land", "undo"]);
+    // For a person, the team does it.
+    let mut boss = world.person("boss");
+    boss.save();
+    ann.start("Again");
+    ann.write("a.txt", &CODE.replace("one", "eins"));
+    ann.land("Again");
+    let asked = boss.ok("undo", json!({ "what": "C4", "why": "I liked it." }));
+    assert!(asked["next"].as_str().unwrap().contains("the team"), "{asked:#}");
+    assert!(ann.ok("start", json!({}))["to_settle"][0] == "a.txt");
+}
+
+/// What somebody pushed with Git: `path` with `text` in it, on top of a change.
+fn push(world: &World, on: i64, path: &str, text: &str, sha: &str) {
+    let detail = json!({ "origin": { "sha": sha } }).as_object().unwrap().clone();
+    let pushed = world.project.write(|tx| {
+        let base = tx.get_change(ChangeId(on))?.tree;
+        let mut draft = Draft::new(&**tx);
+        let data: std::sync::Arc<[u8]> = text.as_bytes().into();
+        let file = FileRef { kind: Kind::File, hash: Hash::of(&data) };
+        draft.new.blobs.insert(file.hash, data);
+        let tree = draft.apply(base, &Edits::from([(path.into(), Some(file))]))?.tree;
+        tx.put(&tx.pack(draft.new)?)?;
+        knujia_hub::landing::import(tx, "Grace", base, tree, "From Git", "It was pushed.", detail)
+    });
+    pushed.unwrap();
+}
+
+#[test]
+fn what_comes_from_git_goes_the_same_way() {
+    let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("Numbers");
+    ann.write("a.txt", "one\n2\n3\n4\n5\n");
+    ann.land("Words");
+    let _line = world.line();
+    push(&world, 2, "a.txt", "1\n2\n3\n4\nfive\n", "aaa");
+    world.settled();
+    assert_eq!(world.trunk()["a.txt"], "one\n2\n3\n4\nfive\n");
+    // Nothing is left of it, but Git has to hear that it is in.
+    push(&world, 2, "a.txt", "1\n2\n3\n4\nfive\n", "bbb");
+    world.settled();
+    // This one collides. Whoever has time settles it, and the commit stays with the task.
+    push(&world, 2, "a.txt", "uno\n2\n3\n4\n5\n", "ccc");
+    world.settled();
+    let task = ann.ok("start", json!({}));
+    assert_eq!(task["to_settle"], json!(["a.txt"]), "{task:#}");
+    ann.keep_both();
+    ann.land("Both");
+    world.settled();
+    assert_eq!(world.trunk()["a.txt"], "uno\none\n2\n3\n4\nfive\n");
+    let origins = world.column("SELECT kind || ' ' || json_extract(detail, '$.origin.sha') FROM changes WHERE json_extract(detail, '$.origin') IS NOT NULL ORDER BY id");
+    assert_eq!(origins, ["import aaa", "import bbb", "land ccc"]);
+}
+
+#[test]
+fn proof_is_kept_by_its_contents() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("old.png", "old");
+    ann.write("new.png", "new");
+    ann.write("net.html", "<main><img src='https://example.com/a.png'></main>");
+    let land = |proof: &str| json!({ "summary": "One", "why": "-", "proof": [proof, "1.4 s -> 2 ms"] });
+    assert!(ann.fails("land", land("gone.png")).is("no_proof"));
+    assert!(ann.fails("land", land("net.html")).is("bad_proof"));
+    assert_eq!(ann.ok("land", land("old.png -> new.png"))["landed"], "C3");
+    let proof = world.column("SELECT json_extract(detail, '$.proof') FROM changes WHERE id = 3").remove(0);
+    let proof: serde_json::Value = serde_json::from_str(&proof).unwrap();
+    assert_eq!((proof[0]["kind"].as_str(), proof[0]["blob"].as_str()), (Some("picture"), Some(knujia_core::Hash::of(b"new").to_string().as_str())));
+    assert_eq!(proof[1], json!({ "kind": "number", "text": "2 ms", "before": { "text": "1.4 s" } }));
+    // The first is what people see, and a number is one they can see.
+    ann.write("a.txt", "b");
+    let two = json!({ "summary": "Two", "why": "-", "people": "It is faster", "proof": ["1.4 s -> 2 ms"] });
+    let id = ann.ok("land", two)["landed"].as_str().unwrap().parse().unwrap();
+    assert_eq!(world.project.outcome(id).unwrap().proof, Some(knujia_hub::view::Proof::Race("1.4 s".into(), "2 ms".into())));
+}
+
+#[test]
+fn a_failure_is_known_before_landing_and_so_is_a_success() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("! grep -q wrong a.txt");
+    let line = world.line();
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let runs = || world.count("SELECT count(*) FROM check_runs WHERE tree <> (SELECT tree FROM changes ORDER BY id DESC LIMIT 1)");
+    // On a computer that is busy with something else nothing runs early.
+    let checked = |n| {
+        world.wait_for("an early check", || runs() == n || !line.slots.spare());
+        runs() == n
+    };
+    ann.write("a.txt", "wrong\n");
+    ann.save();
+    if !checked(1) {
+        return;
+    }
+    world.wait_for("the news", || world.count("SELECT count(*) FROM receipts WHERE agent = 'ann' AND read IS NULL") == 1);
+    assert!(ann.news().contains("so far fails a check"));
+    ann.write("a.txt", "right\n");
+    ann.save();
+    if checked(2) {
+        assert_eq!(ann.land("One")["landed"], "C3");
+    }
+}
+
+/// `cargo test --release -p knujia-hub --test it numbers -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn numbers() {
+    use std::time::Instant;
+    let world = World::with(&[("a.txt", CODE)]);
+    let n = 2000;
+    let mut ann = world.agent("ann");
+    let started = Instant::now();
+    for i in 0..n {
+        // Few files, or this would measure how fast the agent's side finds out what is new.
+        ann.write(&format!("d{}/f", i % 40), &format!("{i}\n"));
+        assert!(ann.land("One more")["landed"].is_string());
+    }
+    println!("{:.0} landings per second without checks, one agent after its own answer", n as f64 / started.elapsed().as_secs_f64());
+    world.check("sleep 1");
+    world.rules(json!({ "parallel_checks": 2 }));
+    let mut team: Vec<_> = (0..50).map(|i| world.agent(&format!("a{i}"))).collect();
+    let _line = world.line();
+    let started = Instant::now();
+    for (i, who) in team.iter_mut().enumerate() {
+        who.write(&format!("t{i}"), "x\n");
+        who.land(&format!("t{i}"));
+    }
+    println!("50 handed in after {:.2} s", started.elapsed().as_secs_f64());
+    world.settled();
+    let runs = world.count("SELECT count(*) FROM check_runs");
+    println!("50 at once with a check of 1 s: {:.1} s, {runs} runs", started.elapsed().as_secs_f64());
+    assert_eq!(world.count("SELECT count(*) FROM submissions WHERE state <> 'landed'"), 0);
+}

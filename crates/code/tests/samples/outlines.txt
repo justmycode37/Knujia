@@ -8,7 +8,7 @@ queue.c
   7-7 Type mode = enum mode
   7-7 Value mode::A = A
   7-7 Value mode::B = B
-  8-8 Function next = static int *next(struct queue *q, int wait)
+  8-8 Function next = static int *next(struct queue *q, int wait)  private
   9-9 Value count = int count = 0
   10-10 Function f = void f(void)
 queue.cpp
@@ -25,12 +25,12 @@ queue.cpp
   7-7 Value Mode::A = A
   7-7 Value Mode::B = B
   9-9 Function Queue::next = int Queue::next(int wait)
-  10-10 Value LIMIT = static const int LIMIT = 3
+  10-10 Value LIMIT = static const int LIMIT = 3  private
   11-11 Function name = char *name(void)
   12-12 Type V = using V = std::vector<int>
 queue.cs
   3-11 Type Queue = [Serializable] public class Queue<T> : Base  (Holds jobs.)
-  6-6 Value Queue::Max = private const int Max = 3
+  6-6 Value Queue::Max = private const int Max = 3  private
   6-6 Value Queue::Size = public int Size { get; set; }
   7-7 Function Queue::Queue = public Queue(int a)
   8-8 Function Queue::Next = public T Next(int wait)
@@ -49,7 +49,7 @@ queue.css
   5-5 Section spin = @keyframes spin
 queue.go
   6-7 Type Queue = type Queue struct  (Queue holds jobs.)
-  7-7 Value Queue::items = items []int
+  7-7 Value Queue::items = items []int  private
   7-7 Value Queue::Max = Max int
   8-8 Type Run = type Run interface
   8-8 Function Run::Go = Go(a int) error
@@ -58,12 +58,12 @@ queue.go
   13-13 Value Max = const Max = 3
   14-15 Value P = P = iota
   16-16 Value Q = Q
-  18-18 Value v = var v, w = 1, 2
+  18-18 Value v = var v, w = 1, 2  private
   19-20 Function Queue::Next = func (q *Queue[T]) Next(wait int) (int, error)  (Next takes one.)
-  21-21 Function main = func main()
+  21-21 Function main = func main()  private
 queue.java
   3-13 Type Queue = @Entity public class Queue<T> extends Base implements Run  (Holds jobs.)
-  6-6 Value Queue::MAX = private static final int MAX = 3
+  6-6 Value Queue::MAX = private static final int MAX = 3  private
   7-7 Function Queue::Queue = public Queue(int a)
   8-9 Function Queue::next = @Override public T next(int wait) throws E  (Next.)
   10-10 Type Queue::In = interface In
@@ -77,10 +77,10 @@ queue.java
 queue.js
   1-1 Value x = const x = require('y')
   2-2 Function exports::go = exports.go = function (a)
-  3-3 Type A = class A
-  3-3 Value A::b = static b = 1
-  3-3 Function A::c = c()
-  4-4 Function gen = function* gen()
+  3-3 Type A = class A  private
+  3-3 Value A::b = static b = 1  private
+  3-3 Function A::c = c()  private
+  4-4 Function gen = function* gen()  private
   9-9 Function Box::prototype::grow = Box.prototype.grow = function(by)
 queue.json
   2-2 Section name = "name": "queue"
@@ -90,7 +90,7 @@ queue.json
   7-7 Section files = "files": ["a", "b"]
 queue.kt
   5-18 Type Queue = @Serializable data class Queue<T>(val items: List<T>, var size: Int = 1) : Base()  (Holds jobs.)
-  8-8 Value Queue::max = private val max = 3
+  8-8 Value Queue::max = private val max = 3  private
   10-10 Function Queue::next = fun next(wait: Int): T?
   12-17 Type Queue::Companion = companion object
   13-13 Value Queue::Companion::X = const val X = 1
@@ -112,7 +112,7 @@ queue.md
 queue.php
   4-9 Type Queue = #[Attr] final class Queue extends Base implements Run  (Holds jobs.)
   7-7 Value Queue::MAX = const MAX = 3
-  7-7 Value Queue::$size = private int $size = 1
+  7-7 Value Queue::$size = private int $size = 1  private
   8-8 Function Queue::next = public function next(int $wait = 1): ?Job
   10-10 Type Run = interface Run
   10-10 Function Run::go = function go()
@@ -139,7 +139,7 @@ queue.rb
   11-11 Function App::Queue::make = def self.make
 queue.rs
   5-7 Type Queue = pub struct Queue<T>  (Holds jobs.)
-  7-7 Value Queue::items = items: Vec<T>
+  7-7 Value Queue::items = items: Vec<T>  private
   7-7 Value Queue::max = pub max: usize
   9-10 Type Mode = pub enum Mode  (How.)
   10-10 Value Mode::Fast = Fast
@@ -148,17 +148,17 @@ queue.rs
   18-18 Type impl fmt::Display for Queue<u8> = impl fmt::Display for Queue<u8>
   18-18 Function Queue::fmt = fn fmt(&self)
   19-19 Value MAX = pub const MAX: usize = 3
-  20-20 Value X = static mut X: u8 = 1
-  21-21 Type Run = trait Run
-  21-21 Value Run::N = const N: u8
-  21-21 Function Run::run = fn run(&self)
-  21-21 Type Run::Out = type Out
-  22-22 Type inner = mod inner
+  20-20 Value X = static mut X: u8 = 1  private
+  21-21 Type Run = trait Run  private
+  21-21 Value Run::N = const N: u8  private
+  21-21 Function Run::run = fn run(&self)  private
+  21-21 Type Run::Out = type Out  private
+  22-22 Type inner = mod inner  private
   22-22 Function inner::deep = pub fn deep()
   23-23 Function hi = macro_rules! hi
-  24-24 Type Alias = type Alias = Queue<u8>
-  25-25 Type tests = mod tests
-  25-25 Function tests::works = fn works()
+  24-24 Type Alias = type Alias = Queue<u8>  private
+  25-25 Type tests = mod tests  private
+  25-25 Function tests::works = fn works()  private
 queue.sh
   2-2 Value MAX = MAX=3
   3-4 Function go = go()  (Goes.)
@@ -166,7 +166,7 @@ queue.sh
   6-6 Value Y = export Y=2
 queue.swift
   2-10 Type Queue = @MainActor public final class Queue<T>: Base, Run  (Holds jobs.)
-  4-4 Value Queue::items = private var items: [T] = []
+  4-4 Value Queue::items = private var items: [T] = []  private
   5-5 Value Queue::max = static let max = 3
   6-6 Function Queue::init = init(a: Int)
   7-7 Function Queue::next = func next(_ wait: Int, for x: Int = 1) async throws -> T?
@@ -194,11 +194,11 @@ queue.toml
 queue.ts
   3-4 Function load = export async function load<T>(x: string, y = 2): Promise<T>  (Loads.)
   5-5 Function run = export const run = async (a: number)
-  6-6 Value LIMIT = const LIMIT = 5
-  6-6 Value other = other = 3
+  6-6 Value LIMIT = const LIMIT = 5  private
+  6-6 Value other = other = 3  private
   7-14 Type Box = export default class Box extends Base<string> implements I
-  8-8 Value Box::size = private size = 1
-  9-9 Value Box::#x = static #x: number
+  8-8 Value Box::size = private size = 1  private
+  9-9 Value Box::#x = static #x: number  private
   10-10 Function Box::constructor = constructor(private a: string)
   11-11 Function Box::area = get area(): number
   12-12 Function Box::grow = grow(by: number)
@@ -207,18 +207,18 @@ queue.ts
   15-15 Value I::name = name: string
   15-15 Function I::f = f(x: number): void
   16-16 Type U = export type U = 'a' | 'b'
-  17-17 Type E = enum E
-  17-17 Value E::A = A
-  17-17 Value E::B = B = 2
-  18-18 Type N = namespace N
+  17-17 Type E = enum E  private
+  17-17 Value E::A = A  private
+  17-17 Value E::B = B = 2  private
+  18-18 Type N = namespace N  private
   18-18 Function N::inside = export function inside()
   21-21 Function ext = declare function ext(a: string): void
-  22-22 Function over = function over(a: string): void
-  23-23 Function over = function over(a: any)
+  22-22 Function over = function over(a: string): void  private
+  23-23 Function over = function over(a: any)  private
 queue.tsx
-  2-2 Type Props = type Props
-  2-2 Value Props::name = name: string
-  2-2 Value Props::size = size?: number
+  2-2 Type Props = type Props  private
+  2-2 Value Props::name = name: string  private
+  2-2 Value Props::size = size?: number  private
   3-7 Function Queue = export const Queue: React.FC<Props> = ({ name })  (Shows a queue.)
   8-8 Function Page = export default function Page()
 queue.yaml

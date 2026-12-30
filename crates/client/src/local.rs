@@ -1,13 +1,14 @@
 //! What lies on this computer: which hub and which project a directory belongs to, tokens, which
 //! conversation is which agent, and the hub itself if it runs here.
 
+use crate::connection::new_id;
 use knujia_core::{Result, VERSION, err, fail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,8 @@ fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
     }
 }
 
-fn private_dir(dir: &Path) -> Result<()> {
+/// Makes a directory that only its owner can look into.
+pub fn private_dir(dir: &Path) -> Result<()> {
     Ok(DirBuilder::new().recursive(true).mode(0o700).create(dir)?)
 }
 
@@ -40,9 +42,8 @@ fn private_dir(dir: &Path) -> Result<()> {
 pub fn write_private(file: &Path, value: &impl Serialize) -> Result<()> {
     let dir = file.parent().unwrap_or(Path::new("."));
     private_dir(dir)?;
-    let new = file.with_extension(format!("{}.new", std::process::id()));
-    // Left over from a process with the same number that didn't come to an end.
-    _ = fs::remove_file(&new);
+    // Other processes, and other threads of this one, may be writing the same file.
+    let new = file.with_extension(format!("{}.new", new_id()));
     let mut out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
     let written = out.write_all(format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes()).and_then(|()| out.sync_all()).and_then(|()| fs::rename(&new, file));
     if written.is_err() {
@@ -130,16 +131,25 @@ pub fn remember_session(project_dir: &Path, session: &str, agent: &str) -> Resul
 
 // --- The hub on this computer ---
 
-pub const DEFAULT_HUB: &str = "http://127.0.0.1:7420";
+/// The hub of this home. The first time it is the first port that is free: others on this computer
+/// may have a hub too.
+pub fn own_hub() -> Result<String> {
+    let known = read::<Map<String, Value>>(&home()?.join("credentials.json"))?.unwrap_or_default();
+    if let Some(hub) = known.keys().find(|hub| is_local(hub)) {
+        return Ok(hub.clone());
+    }
+    let port = (7420..7520).find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap_or(7420);
+    Ok(format!("http://127.0.0.1:{port}"))
+}
 
 fn address(hub: &str) -> &str {
     hub.strip_prefix("http://").unwrap_or(hub).split('/').next().unwrap_or_default()
 }
 
-/// Whether a hub runs on this computer, so that we may start it.
+/// Whether a hub is one that we may start. Another name for this computer, such as localhost, can be
+/// the end of a tunnel to a hub elsewhere.
 pub fn is_local(hub: &str) -> bool {
-    let address = address(hub);
-    hub.starts_with("http://") && matches!(address.rsplit_once(':').map_or(address, |(host, _)| host), "127.0.0.1" | "localhost" | "[::1]")
+    hub.starts_with("http://") && address(hub).split(':').next() == Some("127.0.0.1")
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,6 +213,8 @@ pub fn ensure(hub: &str) -> Result<()> {
     let begun = Instant::now();
     while begun.elapsed() < Duration::from_secs(20) {
         if about(hub).is_some() {
+            // If it ends before we do, somebody has to take note, or it seems to be there still.
+            std::thread::spawn(move || child.wait());
             return Ok(());
         }
         if child.try_wait()?.is_some() {
@@ -263,7 +275,7 @@ mod tests {
     #[test]
     fn a_directory_knows_its_project() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { hub: DEFAULT_HUB.into(), project: "p".into(), agent: None, token: None };
+        let config = Config { hub: "http://127.0.0.1:7420".into(), project: "p".into(), agent: None, token: None };
         config.write(dir.path()).unwrap();
         let deep = dir.path().join("a/b");
         fs::create_dir_all(&deep).unwrap();
@@ -299,11 +311,25 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_whole_when_many_threads_write_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x/config.json");
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let file = &file;
+                scope.spawn(move || (0..20).for_each(|i| write_private(file, &(thread, i)).unwrap()));
+            }
+        });
+        assert!(read::<(i32, i32)>(&file).unwrap().is_some());
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn only_a_hub_on_this_computer_is_ours() {
-        for hub in ["http://127.0.0.1:7420", "http://localhost", "http://[::1]:80"] {
+        for hub in ["http://127.0.0.1:7420", "http://127.0.0.1"] {
             assert!(is_local(hub), "{hub}");
         }
-        for hub in ["https://localhost", "http://example.org:7420", "http://127.0.0.1.example.org", ""] {
+        for hub in ["http://localhost:7420", "https://127.0.0.1", "http://example.org:7420", "http://127.0.0.1.example.org", ""] {
             assert!(!is_local(hub), "{hub}");
         }
     }
