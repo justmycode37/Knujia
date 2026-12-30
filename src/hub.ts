@@ -29,6 +29,7 @@ export class Hub {
   #db: Db;
   #projects = new Map<string, Project>();
   #sweeper: NodeJS.Timeout;
+  #closed = false;
 
   constructor(dir: string) {
     this.dir = dir;
@@ -134,7 +135,8 @@ export class Hub {
     return createServer((req, res) => {
       this.#handle(req, res).catch((error: unknown) => {
         const known = error instanceof KnujiaError;
-        if (!known) console.error(error);
+        // Whoever was still waiting when the hub closed finds the database gone. That is no fault.
+        if (!known && !this.#closed) console.error(error);
         if (res.headersSent) return void res.end();
         reply(res, known ? error.status : 500, { error: known ? error.toJSON() : { code: 'internal', message: 'The hub failed. Its log has the details.' } });
       });
@@ -185,6 +187,7 @@ export class Hub {
   }
 
   close() {
+    this.#closed = true;
     clearInterval(this.#sweeper);
     for (const { repo } of this.#projects.values()) repo.close();
     this.#db.close();

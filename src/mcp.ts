@@ -68,8 +68,10 @@ class McpServer {
       const text = render({ ...(name === 'start' && { you: agent }), ...reply });
       const shared = name === 'start' && reply.resumed && !as
         ? '\nIf this is not your work, another agent uses this connection too. Call start with a name of your own in "as".' : '';
-      return { content: [{ type: 'text', text: text + shared }] };
+      // Nobody waits for the answer to a cancelled call.
+      return stop.signal.aborted ? undefined : { content: [{ type: 'text', text: text + shared }] };
     } catch (error) {
+      if (stop.signal.aborted) return undefined;
       if (!(error instanceof KnujiaError)) console.error(error);
       const known = error instanceof KnujiaError ? error.toJSON() : { code: 'internal', message: String((error as Error).message ?? error) };
       return { content: [{ type: 'text', text: render({ error: known.message, ...known, message: undefined }) }], isError: true };
@@ -127,7 +129,7 @@ export async function serveMcp() {
     }
     const done = server.handle(m).then(
       (result) => {
-        if (m.id !== undefined) send({ id: m.id, result });
+        if (m.id !== undefined && result !== undefined) send({ id: m.id, result });
       },
       (error: Error & { rpc?: number }) => {
         if (m.id !== undefined) send({ id: m.id, error: { code: error.rpc ?? -32603, message: error.message } });
