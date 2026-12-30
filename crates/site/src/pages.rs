@@ -65,7 +65,7 @@ pub fn page(project: &Project, place: Place, since: Millis) -> Result<Page> {
                 title: format!("Team · {}", project.name),
                 class: "wide",
                 own: &["team"],
-                parts: vec![("team", team(&base, &found))],
+                parts: vec![("team", team(&base, &found, &project.crew()?, &project.candidates()))],
                 composer: quiet.then(|| wish("What do you want next?")),
             })
         }
@@ -94,6 +94,7 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
         parts: vec![
             ("news", if better > 0 { news(base, &t) } else { quiet(&t) }),
             ("asks", asks),
+            ("thing", thing(base, &t)),
             ("said", feed(&project.said(view::Place::Today(since))?, false)),
         ],
         composer: Some(wish("What do you want next?")),
@@ -111,6 +112,16 @@ fn news(base: &str, t: &Today) -> Html {
         header {
             h1 { (count(n)) @if n == 1 { " thing" } @else { " things" } " got better" (when) "." }
             ul class="better" { @for o in t.better.iter().take(MANY) { (card(base, o)) } }
+        }
+    }
+}
+
+/// The way to the product itself, if there is one.
+fn thing(base: &str, t: &Today) -> Html {
+    let who = t.better.first().map(|o| &o.who).or(t.next.as_ref());
+    html! {
+        @if t.can_try {
+            section class="thing" { (mark(who.map_or(0, |f| f.n), "waiting", "large", None)) h2 { "This is how it is now." } a class="primary" href={ (base) "/try" } { "Try it" } }
         }
     }
 }
@@ -291,7 +302,20 @@ pub fn projects(all: &[(String, Glance)], hour: i32) -> Page {
     Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("projects", list)], composer: None }
 }
 
-/// For whoever isn't signed in, and for what isn't there.
+/// For whoever isn't signed in, on a phone for example. The server reads the number.
+pub fn sign_in() -> Page {
+    let form = html! {
+        form class="begin" action="/in" {
+            (mark(0, "waiting", "huge", None))
+            h1 { label for="code" { "Which number does your computer show?" } }
+            p class="lead" { "Ask any of your agents there for it." }
+            input class="digits" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus;
+        }
+    };
+    Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("door", form)], composer: None }
+}
+
+/// For what isn't there.
 pub fn door(state: &str, title: &str, lead: &str) -> Page {
     Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", alone(0, state, title, lead))], composer: None }
 }

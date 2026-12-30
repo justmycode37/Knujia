@@ -7,13 +7,17 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::Mutex;
+use std::time::Duration;
 
 pub struct World {
     /// The person's folder.
     pub dir: PathBuf,
     pub address: String,
-    hub: Child,
+    hub: Mutex<Child>,
     root: tempfile::TempDir,
+    /// How long the body of a request takes after its head.
+    pub lag: Duration,
 }
 
 impl World {
@@ -38,8 +42,8 @@ impl World {
             std::fs::write(file, text).unwrap();
         }
         std::fs::create_dir_all(&dir).unwrap();
-        let (hub, address) = hub(root.path(), "0");
-        let world = World { dir, address, hub, root };
+        let (hub, address) = hub(root.path(), "0", "");
+        let world = World { dir, address, hub: Mutex::new(hub), root, lag: Duration::ZERO };
         world.ok(&["init", "--hub", &world.address]);
         world
     }
@@ -47,8 +51,13 @@ impl World {
     /// The program, for whoever is in the person's folder.
     pub fn command(&self) -> Command {
         let mut command = command(&self.dir);
-        command.env("KNUJIA_HOME", self.root.path().join("home"));
+        command.env("KNUJIA_HOME", self.home());
         command
+    }
+
+    /// Everything that belongs to the person and not to a project.
+    pub fn home(&self) -> PathBuf {
+        self.root.path().join("home")
     }
 
     /// Runs `knujia` as the person, or as whoever `session` is.
@@ -110,24 +119,32 @@ impl World {
     }
 
     /// The hub is gone at once, as if its computer had lost power.
-    pub fn kill(&mut self) {
-        self.hub.kill().unwrap();
-        self.hub.wait().unwrap();
+    pub fn kill(&self) {
+        let mut hub = self.hub.lock().unwrap();
+        hub.kill().unwrap();
+        hub.wait().unwrap();
+    }
+
+    /// Starts the hub again, one whose plug is pulled at some moment (core/plug.rs).
+    pub fn serve(&self, plug: &str) {
+        let port = self.address.rsplit_once(':').unwrap().1;
+        *self.hub.lock().unwrap() = hub(self.root.path(), port, plug).0;
+    }
+
+    /// How the hub has ended, if it has.
+    pub fn has_ended(&self) -> Option<i32> {
+        self.hub.lock().unwrap().try_wait().unwrap().map(|status| status.code().unwrap_or(-1))
     }
 
     /// A request as anybody could send it.
     pub fn post(&self, token: &str, path: &str, body: &str) -> (u16, Value) {
-        // The hub may refuse a request before it has read all of it. Then the system can throw away
-        // what it answered, and only asking again helps.
-        let ask = || {
-            let mut stream = TcpStream::connect(self.address.strip_prefix("http://").unwrap()).ok()?;
-            let head = format!("POST /api/{path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
-            stream.write_all((head + body).as_bytes()).ok()?;
-            let mut answer = String::new();
-            stream.read_to_string(&mut answer).ok()?;
-            Some(answer)
-        };
-        let answer = (0..50).find_map(|_| ask()).expect("the hub answers");
+        let mut stream = TcpStream::connect(self.address.strip_prefix("http://").unwrap()).unwrap();
+        write!(stream, "POST /api/{path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len()).unwrap();
+        // Some of it comes later, as from a computer far away.
+        std::thread::sleep(self.lag);
+        stream.write_all(body.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
         let (head, body) = answer.split_once("\r\n\r\n").unwrap();
         (head[9..12].parse().unwrap(), serde_json::from_str(body).unwrap())
     }
@@ -140,17 +157,21 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        _ = self.hub.kill();
-        _ = self.hub.wait();
+        self.kill();
         // Somebody may have started another one meanwhile.
         self.run(None, &["stop"], "");
     }
 }
 
-fn hub(root: &std::path::Path, port: &str) -> (Child, String) {
-    let mut child = command(root).env("USER", "Ann").env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display())).args(["serve", "--port", port]).spawn().unwrap();
+fn hub(root: &std::path::Path, port: &str, plug: &str) -> (Child, String) {
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let mut child = command(root).env("USER", "Ann").env("PATH", path).env("KNUJIA_PLUG", plug).args(["serve", "--port", port]).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    if line.is_empty() && !plug.is_empty() {
+        // Its plug was pulled before it was there.
+        return (child, String::new());
+    }
     let Some(address) = line.trim().strip_prefix("The hub is at ") else {
         let out = child.wait_with_output().unwrap();
         panic!("{line} {}", String::from_utf8_lossy(&out.stderr));

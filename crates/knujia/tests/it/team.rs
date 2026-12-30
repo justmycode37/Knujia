@@ -59,7 +59,7 @@ fn a_hook_says_who_calls_our_tools() {
 
 #[test]
 fn without_a_hub_hooks_are_silent_and_the_next_command_starts_one() {
-    let mut world = World::with(&[("a.txt", "one\n")]);
+    let world = World::with(&[("a.txt", "one\n")]);
     begin(&world, "s1", "One");
     let file = world.desk("claude").join("a.txt");
     world.kill();

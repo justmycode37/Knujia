@@ -51,6 +51,13 @@ pub struct Versions {
     pub collisions: Known<Option<String>>,
 }
 
+impl Versions {
+    /// What is in a version of a file whose text is at hand, for those who look into many at once.
+    pub fn outline(&self, path: &str, version: Hash, text: &[u8]) -> Arc<Vec<Symbol>> {
+        self.outlines.get(path, &[Some(version)], || Ok(knujia_code::outline(path, text))).unwrap_or_default()
+    }
+}
+
 impl View<'_> {
     fn content(&self, version: Option<Hash>) -> Result<Arc<[u8]>> {
         version.map_or_else(|| Ok(Arc::default()), |hash| self.blob(hash))

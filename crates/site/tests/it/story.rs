@@ -1,7 +1,7 @@
 //! A hub with a night's work in it, as a team would have left it.
 
 use knujia_core::ids::*;
-use knujia_core::objects::{EMPTY_TREE, NewObjects};
+use knujia_core::objects::{EMPTY_TREE, Entry, FileRef, Kind, NewObjects, Node, Tree};
 use knujia_core::policy::{Check, Measure, Policy};
 use knujia_core::time::{Millis, now};
 use knujia_core::Hash;
@@ -46,6 +46,20 @@ impl Story {
         let detail = json!({ "proof": if proof.is_null() { json!([]) } else { json!([proof]) } }).as_object().cloned().unwrap();
         let new = NewChange { agent: who.into(), task, summary: "Rewrite src/hub/store.rs, close T12".into(), people: people.into(), detail, at: Some(at), ..NewChange::default() };
         self.project.write(|tx| Ok(tx.add_change(new)?.id)).unwrap()
+    }
+
+    /// A product of one page, and what is new about it.
+    pub fn shows(&self, who: &str, people: &str, page: &str) -> ChangeId {
+        let mut new = NewObjects::default();
+        let hash = Hash::of(page.as_bytes());
+        new.blobs.insert(hash, page.as_bytes().into());
+        let tree = Tree::new(vec![Entry { name: "index.html".into(), node: Node::File(FileRef { kind: Kind::File, hash }) }]);
+        let root = tree.hash();
+        new.trees.insert(root, Arc::new(tree));
+        let change = self.made(who, None, people, Value::Null, now());
+        self.project.write(|tx| tx.put(&tx.pack(new)?)).unwrap();
+        self.sql("UPDATE changes SET tree = ?1 WHERE id = ?2", &[&root, &change]);
+        change
     }
 
     pub fn wish(&self, wish: &str, priority: u32, state: &str) -> TaskId {

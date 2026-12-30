@@ -16,9 +16,6 @@ pub struct Policy {
     pub reviewers: Reviewers,
     /// Reviewers can't see each other's verdicts until they have given their own.
     pub blind_reviews: bool,
-    /// When two agents add things in the same place or change neighbouring lines, keep both. Only
-    /// done if there are checks to catch a wrong guess.
-    pub keep_both: bool,
     /// How many states of trunk are checked at the same time.
     pub parallel_checks: u32,
     /// How many agents the hub keeps at work by itself, as long as there is something to do. None: 0.
@@ -109,7 +106,6 @@ impl Default for Policy {
             approvals: 0,
             reviewers: Reviewers::Any,
             blind_reviews: true,
-            keep_both: true,
             parallel_checks: 2,
             agents: 3,
             agent_timeout_min: 30,
@@ -178,7 +174,7 @@ mod tests {
     #[test]
     fn settings_change_one_by_one() {
         let policy = set(json!({ "approvals": 2, "checks": [{ "name": "tests", "run": "true" }], "reviewers": "other_model" })).unwrap();
-        assert_eq!((policy.approvals, policy.checks[0].timeout_s, policy.reviewers, policy.keep_both), (2, 600, Reviewers::OtherModel, true));
+        assert_eq!((policy.approvals, policy.checks[0].timeout_s, policy.reviewers), (2, 600, Reviewers::OtherModel));
         let policy = set(json!({ "mirror": { "remote": "https://example.org/x.git" } })).unwrap();
         assert_eq!(policy.mirror.as_ref().unwrap().branch, "main");
         assert_eq!(policy.with(json!({ "mirror": null }).as_object().unwrap()).unwrap(), Policy::default());

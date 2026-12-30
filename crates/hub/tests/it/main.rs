@@ -9,6 +9,7 @@ mod reviews;
 mod server;
 mod mind;
 mod preview;
+mod show;
 mod storm;
 mod tasks;
 mod team;

@@ -2,7 +2,8 @@
 //! conversation is which agent, and the hub itself if it runs here.
 
 use crate::connection::new_id;
-use knujia_core::{Result, VERSION, err, fail};
+use knujia_core::{Result, VERSION, err, fail, plug};
+use knujia_folder::open_own;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -10,7 +11,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -26,8 +27,9 @@ pub fn home() -> Result<PathBuf> {
 // --- Files that are whole or not there ---
 
 fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
-    match fs::read(file) {
-        Ok(text) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display())),
+    let mut text = vec![];
+    match open_own(file, File::options().read(true)).and_then(|mut file| file.read_to_end(&mut text)) {
+        Ok(_) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display())),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -45,6 +47,7 @@ pub fn write_private(file: &Path, value: &impl Serialize) -> Result<()> {
     // Other processes, and other threads of this one, may be writing the same file.
     let new = file.with_extension(format!("{}.new", new_id()));
     let mut out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    plug::moment();
     let written = out.write_all(format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes()).and_then(|()| out.sync_all()).and_then(|()| fs::rename(&new, file));
     if written.is_err() {
         _ = fs::remove_file(&new);
@@ -209,7 +212,9 @@ pub fn ensure(hub: &str) -> Result<()> {
     command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
     CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
     // A group of its own, so that it doesn't end with the shell of whoever needed it first.
-    let mut child = command.current_dir(&home).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).process_group(0).spawn()?;
+    command.current_dir(&home).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).process_group(0);
+    let mut child = command.spawn()?;
+    let mut ended = String::new();
     let begun = Instant::now();
     while begun.elapsed() < Duration::from_secs(20) {
         if about(hub).is_some() {
@@ -217,7 +222,13 @@ pub fn ensure(hub: &str) -> Result<()> {
             std::thread::spawn(move || child.wait());
             return Ok(());
         }
-        if child.try_wait()?.is_some() {
+        if let Some(status) = child.try_wait()? {
+            // Somebody stopped it before it could answer. That says nothing about the next one.
+            if matches!(status.signal(), Some(9 | 15)) {
+                child = command.spawn()?;
+                continue;
+            }
+            ended = format!(" ({status})");
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -225,7 +236,7 @@ pub fn ensure(hub: &str) -> Result<()> {
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);
-    Err(err!("hub_down", "The hub on this computer did not start. {}", said.trim()).status(503).next(format!("See {}.", data.join("hub.log").display())))
+    Err(err!("hub_down", "The hub on this computer did not start{ended}. {}", said.trim()).status(503).next(format!("See {}.", data.join("hub.log").display())))
 }
 
 fn pid_file(home: &Path) -> Option<u32> {

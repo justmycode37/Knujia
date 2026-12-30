@@ -65,12 +65,19 @@ document.addEventListener('submit', async (e) => {
   e.preventDefault();
   $('.trouble', form)?.remove();
   const words = new URLSearchParams(new FormData(form, e.submitter)), text = field?.value.trim();
-  const went = await fetch(form.action, { method: 'POST', body: words, headers: { 'x-quick': '1' } }).then((r) => r.ok, () => false);
-  if (!went) return form.prepend(make('<p class="trouble" role="alert">That didn’t arrive. Send it again.</p>'));
+  const answer = await fetch(form.action, { method: 'POST', body: words, headers: { 'x-quick': '1' } }).catch(() => {});
+  if (!answer?.ok) {
+    const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Send it again.</p>');
+    // Where one only presses a button, the reason is one that a person can do something about.
+    if (answer && form.matches('.plain')) trouble.textContent = await answer.text();
+    return form.prepend(trouble);
+  }
+  if (form.matches('.plain')) form.closest('[popover]').hidePopover();
   if (field) { field.value = ''; field.dispatchEvent(new Event('input', { bubbles: true })); }
-  if (form.closest('.with')) {
+  if (field && (form.matches('.pin') || form.closest('.with'))) {
     const said = make('<p class="bubble fresh"></p>');
-    said.textContent = text; form.before(said, make('<p class="fresh" role="status">Got it.</p>'));
+    said.textContent = text; (form.matches('.pin') ? form.firstElementChild : form).before(said, make('<p class="fresh" role="status">Got it.</p>'));
+    form.dispatchEvent(new Event('sent'));
   }
   if (form === composer) to_end = true;
   $$('details[open]', form).forEach((d) => (d.open = false));
@@ -92,3 +99,6 @@ document.addEventListener('click', (e) => {
   if (!from) return;
   e.preventDefault(); box.value = from.dataset.write; box.focus();
 });
+
+// The door opens by itself with the last digit.
+$('.digits')?.addEventListener('input', ({ target }) => { if (target.value.length === target.maxLength) target.form.requestSubmit(); });

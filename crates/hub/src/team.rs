@@ -125,7 +125,8 @@ impl Project {
         }
         work::sweep(self)?;
         self.previews.tick();
-        crate::crew::look(self)
+        crate::crew::look(self)?;
+        self.index.catch_up(self, Duration::from_secs(2))
     }
 }
 

@@ -27,7 +27,7 @@
 
 /* Nobody has anything to do: they are the picture */
 .words:has(> .all) { justify-content: center; } .shore.all { justify-content: center; } .all > ul .mark { font-size: 5.5rem; } .all > .bring { padding-bottom: 1.5rem; }
-.many + .shore { flex-direction: column; align-items: flex-start; gap: 1rem; } .many + .shore > .bring { order: -1; padding: 0; }
+.many + .shore { flex-direction: column; align-items: flex-start; gap: 1rem; } .many + .shore > .bring { order: -1; padding: 0; background: var(--canvas); border-radius: 99px; }
 .many + .shore > ul { max-width: 12rem; gap: .375rem; } .many + .shore > ul .mark { font-size: 2.5rem; }
 
 /* The picture */
@@ -38,20 +38,23 @@
 .talking .team li[data-who]:not(:has(> :popover-open)), .talking .shore > ul > li:not(:has(> :popover-open)), .talking h2, .talking .threads > g > g:not(.its) { opacity: .25; }
 .weave li { transition: opacity .3s; }
 .weave li:has(> :popover-open) .mark { scale: 1.15; }
-.with, .newcomers { inset: auto; margin: .75rem 0; width: 20rem; max-width: calc(100vw - 2rem); padding: 1.125rem; border: 0; border-radius: 26px; color: var(--text); background: var(--glass); -webkit-backdrop-filter: blur(26px) saturate(1.5); backdrop-filter: blur(26px) saturate(1.5); box-shadow: var(--edge), var(--drop); position-area: bottom; position-try-fallbacks: flip-block; }
-.with:popover-open { display: grid; gap: .875rem; animation: focus-in .24s var(--ease); }
-.with form { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: .25rem; border-radius: 99px; background: var(--soft); }
+.with, .newcomers { inset: auto; margin: .75rem; width: 20rem; max-width: calc(100vw - 2rem); padding: 1.125rem; border: 0; border-radius: 26px; color: var(--text); background: var(--glass); -webkit-backdrop-filter: blur(26px) saturate(1.5); backdrop-filter: blur(26px) saturate(1.5); box-shadow: var(--edge), var(--drop); position-anchor: --who; position-area: bottom; position-try-fallbacks: flip-block; }
+/* Safari has to be told whose words these are. */
+[data-who], .bring { anchor-scope: --who; } [data-who] > button, .bring > button { anchor-name: --who; }
+/* No grid: Safari makes one as high as the page. */
+.with > * + * { margin-top: .875rem; } .with:popover-open { animation: focus-in .24s var(--ease); }
+.with form:not(.plain) { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: .25rem; border-radius: 99px; background: var(--soft); }
 .with input { padding: 0 .5rem 0 .875rem; outline: 0; min-width: 0; } .with form:focus-within { box-shadow: 0 0 0 2px var(--blue); }
-.with .bubble { margin: 0 0 0 auto; }
-.with .quiet, .bring > button { border-radius: 8px; } .with .quiet { justify-self: start; min-height: 1.75rem; font-size: .9375rem; color: var(--muted); } .with .quiet:hover { color: var(--text); }
+.with .bubble { width: fit-content; margin-left: auto; }
+.with .quiet, .bring > button { border-radius: 8px; } .with .quiet { min-height: 1.75rem; font-size: .9375rem; color: var(--muted); } .with .quiet:hover { color: var(--text); }
 @supports not (position-area: bottom) { .with, .newcomers { inset: 0; margin: auto; height: fit-content; } }
 
 /* ---------- Bring someone in ---------- */
 .bring { flex: none; padding-bottom: .5rem; }
 .bring > button { color: var(--muted); min-height: 2.5rem; } .bring > button:hover { color: var(--text); }
 .newcomers { width: 17rem; padding: .5rem; } .newcomers:popover-open { animation: focus-in .24s var(--ease); }
-.newcomers button { display: flex; align-items: center; gap: 1rem; width: 100%; padding: .625rem .75rem; border-radius: 20px; text-align: left; } .newcomers button:hover { background: var(--soft); }
-.newcomers .mark.stands { font-size: 2.75rem; } .newcomers small { display: block; }
+.newcomers button { width: 100%; min-height: 3rem; padding: .625rem 1rem; border-radius: 20px; text-align: left; } .newcomers button:not(:disabled):hover { background: var(--soft); }
+.newcomers b { display: block; font-weight: 500; } .newcomers small { color: var(--muted); } .newcomers :disabled b { color: var(--muted); } .newcomers .trouble { padding: .625rem 1rem; }
 
 /* ---------- In a narrow place the product flows down beside them ---------- */
 @container (max-width: 45.99rem) {

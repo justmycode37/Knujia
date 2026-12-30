@@ -107,6 +107,11 @@ impl Project {
     }
 }
 
+/// Whether there is anything to try. Pages ask it all the time, so it starts nothing.
+pub fn can_try(view: &View, at: Option<&str>) -> bool {
+    tree_at(view, at).and_then(|tree| way(view, tree)).is_ok()
+}
+
 fn tree_at(view: &View, at: Option<&str>) -> Result<Hash> {
     let Some(at) = at else { return Ok(view.head()?.tree) };
     match parse_ref(at) {

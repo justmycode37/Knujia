@@ -10,8 +10,7 @@ use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::{near, talk, work};
-use crate::versions::last;
-use knujia_code::{Change as What, Kind, Symbol, SymbolChange};
+use knujia_code::{Change as What, Kind, SymbolChange};
 use knujia_core::commands::{Keep, Moment};
 use knujia_core::ids::*;
 use knujia_core::objects::{FileRef, diff_trees, find};
@@ -283,16 +282,6 @@ fn moved_to(view: &View, path: &str, by: ChangeId) -> Result<Option<String>> {
     view.value("SELECT p.path FROM change_paths c JOIN paths p ON p.id = c.path JOIN paths f ON f.id = c.moved_from WHERE f.path = ?1 AND c.change = ?2", (path, by))
 }
 
-/// Whether nothing outside of its file can use it, as far as that can be seen.
-fn is_private(path: &str, s: &Symbol) -> bool {
-    match path.rsplit('.').next() {
-        _ if s.kind == Kind::Section => false,
-        Some("rs") => !s.signature.contains("pub") && !s.signature.starts_with("macro_rules"),
-        Some("go") => last(&s.name).starts_with(char::is_lowercase),
-        _ => last(&s.name).starts_with(['_', '#']),
-    }
-}
-
 /// Whoever reads lines with more functions than this on them isn't after one of them.
 const JUST_THIS: usize = 5;
 
@@ -392,7 +381,7 @@ impl Concerns<'_> {
             return Ok(why);
         }
         // Whoever leaves the file as it is has no use for its private parts.
-        let has_use = self.mine.is_some_and(|mine| mine.has(self.path)) || self.view.outline(self.path, step.before)?.iter().any(|s| s.name == change.name && !is_private(self.path, s));
+        let has_use = self.mine.is_some_and(|mine| mine.has(self.path)) || change.public;
         if has_use && !body && change.kind != Kind::Section && mine.is_some() && self.used_in(&change.name)?.is_some() {
             return Ok(Some(Concern::Calls));
         }

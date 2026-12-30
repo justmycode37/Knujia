@@ -12,6 +12,8 @@ use knujia_site::router;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+const TIDES: &str = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>Tide tables</title><style>body{font:18px system-ui;margin:0;display:grid;place-content:center;height:100vh;text-align:center;background:#eef7fb;color:#124}h1{font-size:3rem;margin:0}button{font:inherit;padding:.6em 1.2em;border-radius:99px;border:0;background:#0a84c6;color:#fff}</style><h1>High tide at 14:20</h1>";
+
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
@@ -41,9 +43,21 @@ async fn main() {
     let goal = one.wish("a page that shows when the tide comes in", 1, "done");
     one.made("neon-4", Some(goal), "Today’s tides\nYou can see them.", Value::Null, now() - 2 * story::HOUR);
     one.made("fable-1", Some(goal), "Any beach you like\nAlso the one behind your house.", json!("400 beaches"), now() - story::HOUR);
+    for (who, people, more) in [
+        ("neon-4", "It says how long you can swim", "<p>You can swim until 17:00."),
+        ("fable-1", "Any beach, with one press", "<p>You can swim until 17:00.<p><button onclick=\"document.querySelector('h1').textContent = 'High tide at 15:05'\">Another beach</button>"),
+    ] {
+        one.shows(who, people, &format!("{TIDES}{more}"));
+    }
     story::crowd(&hub, "crowd", 200, 1000);
     let app = router(hub).layer(Extension(Person(Some(story::ben()))));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("a free port");
     println!("http://127.0.0.1:{port}");
-    axum::serve(listener, app).await.expect("a server");
+    // Ends by itself when it is told to, so that its directory goes too.
+    let mut told = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a signal");
+    tokio::select! {
+        served = axum::serve(listener, app) => served.expect("a server"),
+        _ = told.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
 }

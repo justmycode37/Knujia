@@ -231,7 +231,9 @@ fn a_big_wish_gets_several_models_and_never_two_for_the_same_task() {
     assert_eq!(starts.len(), 3, "the policy says three");
     let titles: Vec<&str> = world.project.crew().unwrap().iter().map(|seat| seat.title).collect();
     assert!(["Claude", "GPT", "Gemini"].iter().all(|title| titles.contains(title)), "{titles:?}");
-    assert!(starts[1].2.contains("take=T3") && starts[2].2.contains("take=T4"), "{starts:?}");
+    // Both begin at once, and either may be the first to say so.
+    let took = |task: &str| starts[1..].iter().filter(|start| start.2.contains(task)).count();
+    assert_eq!((took("take=T3"), took("take=T4")), (1, 1), "{starts:?}");
 }
 
 #[test]

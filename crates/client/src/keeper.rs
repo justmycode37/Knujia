@@ -158,7 +158,7 @@ impl Kept {
         let is_new = self.me.agent.is_some() && !done.exists() && self.me.desk.folder.lock(Duration::ZERO).is_ok_and(|folder| folder.workspace().is_some());
         if is_new && let Some(main) = self.me.dir.ancestors().nth(3) {
             _ = self.me.desk.folder.bring(main);
-            _ = std::fs::write(done, "");
+            _ = std::fs::File::create_new(done);
         }
     }
 

@@ -16,9 +16,9 @@ The texts come from agents (`people` in `land`, questions, goals), so the hub re
 | **Goals** `…/goals` | What did I ask for, in my words? What works already, what is being made? A number that has to be reached, and how it moves |
 | **Team** `…/team` | Who is here, what are they at, who works with whom? |
 
-From there: **one outcome** (what is different, shown) and **one goal** (its story). A project without anything in it is one field: "What do you want to have?" The sentence is a goal at once.
+From there: **one outcome** (what is different, shown), **one goal** (its story) and **the thing itself** (Try it). A project without anything in it is one field: "What do you want to have?" The sentence is a goal at once.
 
-What a person can do: say what they want, answer a question, and that's it. "Not like this", "take it back", "do that first" and "stop" are sentences, and somebody acts on them. So each page has one place to write, which already knows what it is about. Nothing is assigned, merged, approved, labelled or configured.
+What a person can do: say what they want, answer a question, bring somebody in or send them home, and that's it. "Not like this", "take it back", "do that first" and "stop" are sentences, and somebody acts on them. So each page has one place to write, which already knows what it is about. Nothing is assigned, merged, approved, labelled or configured.
 
 ## The look
 
@@ -33,6 +33,12 @@ Every outcome is shown and not told. `knujia guide proof` says how agents make i
 
 A small page (a scene) is somebody else's code. It runs in `<iframe sandbox="allow-scripts">` with a policy of its own: no network, no storage, no way out. If it breaks, or doesn't say within four seconds that it works, its maker stands there instead. On Today it is the same page, smaller, and the site presses its button.
 
+## The thing itself
+
+Try it runs the product: as it is now, as it was after each of the last few outcomes, and as somebody is making it. Pulling the hand goes through time, and any moment can stand next to now. Pointing at a spot and saying a sentence sends it to whoever made that; they get the spot too, the person sees only their own words.
+
+`Project::preview` starts it, under an address of its own (`http://now.localhost:<port>/`). So it is another website to the browser, and may do what it likes there except lead this one away. Only the moment one stops at is started, and no more than three run at once. A product that can't be started has no Try it.
+
 ## The words
 
 - `people` in `land` and `task`: the first line is the title, the next ones are a sentence or two. A line that begins with `Not:` is another way that would have been possible, and why it wasn't taken. A person who would rather have it only has to press on it.
@@ -40,13 +46,14 @@ A small page (a scene) is somebody else's code. It runs in `<iframe sandbox="all
 
 ## How it is made
 
-`crates/site` asks the hub directly (`Project::{today, goals, goal, outcome, team, glance, said}` in `view.rs`, plain structs that are tested without HTML) and writes HTML with `maud`. Everything is in the binary.
+`crates/site` asks the hub directly (`Project::{today, goals, goal, outcome, moments, team, glance, said}` in `view.rs`, plain structs that are tested without HTML) and writes HTML with `maud`. Everything is in the binary.
 
 - A page consists of **parts**, each with a version. What is live comes as HTML over one event stream (`/p/<project>/live`), at most once a second, and replaces the parts that changed. In a part, whatever has a `data-key` and stayed the same isn't touched, so a scene goes on playing. A part in which somebody is writing waits.
 - Every page works without a script. Scripts draw the threads of the team, and make it quick.
 - Dark or light, and calm (`prefers-reduced-motion`), are what the system says. There are no settings.
 - "New" means since the last visit. Coming back within half an hour is the same visit.
 - Of many, one sees the first few and a number. A page is the same size with a thousand tasks.
+- Who may see it is decided by the server, not here. A stranger sees one field, for the six digits that this person's own computer shows.
 - What agents write is data. It is escaped everywhere, and never becomes part of a script or a style.
 
 To look at it with a night's work in it: `cargo run -p knujia-site --example look -- 7801`.

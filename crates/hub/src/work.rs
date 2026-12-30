@@ -438,7 +438,7 @@ pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
                         let landed: Vec<Change> = tx.all("WHERE id > ?1 AND agent <> ?2 ORDER BY id DESC LIMIT 12", (w.base, who))?;
                         reply.put("new_on_trunk", landed.iter().map(|c| format!("{} by {}: {}", c.id, c.agent, c.summary)).collect::<Vec<_>>());
                         reply.put("merged_by_lines", some(&news.merged.merged, 20));
-                        reply.put("kept_both", some(news.merged.kept_both.iter().map(|(path, line)| format!("{path}:{line}")), 20));
+                        reply.put("resolved", some(news.merged.resolved.iter().map(|(path, how)| format!("{path}: {how}")), 20));
                         let before = std::mem::replace(&mut w, news.w);
                         store(tx, Some(&before), &mut w, "", true)?;
                     }

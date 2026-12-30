@@ -45,20 +45,12 @@ echo "Extracting real merge corpus..."
 "$BIN" extract "$REPOS" "$CORPUS" 1200
 
 echo ""
-echo "=== Strict mode (keep_both=false) ==="
+echo "=== Knujia core only (--no-syntax) ==="
+"$BIN" eval "$CORPUS" --no-syntax
+
+echo ""
+echo "=== Knujia (core + Meaning, default) ==="
 "$BIN" eval "$CORPUS"
-
-echo ""
-echo "=== Strict mode + Meaning (keep_both=false, --syntax) ==="
-"$BIN" eval "$CORPUS" --syntax
-
-echo ""
-echo "=== Keep-both mode (keep_both=true) ==="
-"$BIN" eval "$CORPUS" --keep-both
-
-echo ""
-echo "=== Keep-both mode + Meaning (keep_both=true, --syntax) ==="
-"$BIN" eval "$CORPUS" --keep-both --syntax
 
 echo ""
 echo "=== 100,000-file snapshot merge benchmark ==="

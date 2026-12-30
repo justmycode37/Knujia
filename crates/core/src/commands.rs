@@ -307,7 +307,7 @@ commands! {
         path: Option<String>,
     }
 
-    /// See or change the project's rules: checks, approvals, reviewers, blind_reviews, keep_both,
+    /// See or change the project's rules: checks, approvals, reviewers, blind_reviews,
     /// parallel_checks, agent_timeout_min, max_file_mb, preview, mirror.
     policy [Person] Policy {
         /// Settings to change.

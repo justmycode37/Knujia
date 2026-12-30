@@ -85,6 +85,7 @@ pub fn version(html: &Html) -> String {
 pub fn icon(name: &str) -> Html {
     let path = match name {
         "send" => "M12 19V5M6 11l6-6 6 6",
+        "point" => "m5 5 5.5 14 2.2-6.3L19 10.5Z",
         _ => "m7 7 10 10M17 7 7 17",
     };
     html! { svg class="i" viewBox="0 0 24 24" aria-hidden="true" { path d=(path) {} } }
@@ -141,7 +142,7 @@ pub fn ask(base: &str, q: &Question) -> Html {
     }
 }
 
-fn time(at: i64) -> String {
+pub fn time(at: i64) -> String {
     let (hour, minute) = clock(at);
     format!("{hour}:{minute:02}")
 }
@@ -154,7 +155,7 @@ pub fn feed(said: &[Said], quiet_about: bool) -> Html {
                 @for s in said {
                     @match &s.who {
                         None => article class="mine" { div { @if !quiet_about && !s.about.is_empty() { p class="of" { (s.about) } } p class="bubble" { (s.text) } } },
-                        Some(who) => article class="say" { (mark(who.n, "writing", "", None)) div { p class="who" { b class="name" { (who.name) } } p class="words" { (s.text) } } },
+                        Some(who) => article class="say" { (mark(who.n, "writing", "", None)) div { p class="who" { b class="name" { (who.name) } @if !quiet_about && !s.about.is_empty() { " " (s.about) } } p class="words" { (s.text) } } },
                     }
                 }
             }

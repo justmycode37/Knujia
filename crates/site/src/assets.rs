@@ -12,7 +12,7 @@ macro_rules! files {
 }
 
 const FILES: &[(&str, &str)] =
-    files!["style.css", "marks.css", "today.css", "first.css", "goals.css", "team.css", "outcome.css", "marks.js", "site.js", "goals.js", "team.js", "outcome.js"];
+    files!["style.css", "marks.css", "today.css", "first.css", "goals.css", "team.css", "outcome.css", "try.css", "marks.js", "site.js", "goals.js", "team.js", "outcome.js", "try.js"];
 
 pub const SCENE_CSS: &str = include_str!("../assets/scene.css");
 pub const SCENE_JS: &str = include_str!("../assets/scene.js");

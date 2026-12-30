@@ -206,7 +206,6 @@ fn what_changed(view: &View, from: Hash, to: Hash) -> Result<Vec<String>> {
 }
 
 /// The verdicts that somebody may see. Whoever could still give one only learns that there are some.
-#[allow(dead_code)] // for show
 pub fn visible(view: &View, who: &Caller, s: &Submission) -> Result<Vec<String>> {
     let all = all(view, s.id)?;
     let own = all.iter().any(|r| r.agent == who.name);

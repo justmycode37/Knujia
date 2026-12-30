@@ -1,6 +1,6 @@
 //! SQLite: one connection writes, any number read at the same time.
 
-use knujia_core::{Result, err};
+use knujia_core::{Result, err, plug};
 use parking_lot::Mutex;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
@@ -48,7 +48,9 @@ impl Db {
         let db = self.writer.lock();
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
         let result = f(&tx)?;
+        plug::moment();
         tx.commit()?;
+        plug::moment();
         Ok(result)
     }
 }

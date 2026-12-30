@@ -186,7 +186,7 @@ fn what_was_said_about_an_outcome_stands_next_to_it() {
     let world = World::new();
     world.agent("ann").save();
     world.project.meet(&world.person("ben").who, true).unwrap();
-    let mine = says(&world, "ben", "", &about("Search finds everything", "Not my old ones"), json!([]), None, now());
+    let mine = says(&world, "ben", "", &about("Search finds everything", "", "Not my old ones"), json!([]), None, now());
     says(&world, "ann", "ben", "They come next.", json!([]), Some(mine), now());
     says(&world, "ben", "", "Is anybody here?", json!([]), None, now());
     says(&world, "ann", "bob", "Between the two of us", json!([]), None, now());
@@ -194,6 +194,19 @@ fn what_was_said_about_an_outcome_stands_next_to_it() {
     let one = [(String::new(), "Not my old ones".to_string()), ("ann".into(), "They come next.".into())];
     assert_eq!(texts(Place::Outcome("Search finds everything")), one);
     assert_eq!(texts(Place::Today(0)).len(), 3);
+}
+
+#[test]
+fn what_is_said_about_a_wish_comes_with_the_wish() {
+    let world = World::new();
+    let (goal, _) = wish(&world, "please, softer colours", &[]);
+    let first = says(&world, "ann", "ben", "They are softer now.", json!([]), None, now());
+    let sure = says(&world, "ben", "", "Are you sure?", json!([]), Some(first), now());
+    says(&world, "ann", "ben", "Look yourself.", json!([]), Some(sure), now());
+    sql(&world, &format!("UPDATE messages SET task = {}", goal.0));
+    let abouts = |place| world.project.said(place).unwrap().into_iter().map(|s| s.about).collect::<Vec<_>>();
+    // Once is enough: who answers is still talking about the same.
+    assert_eq!(abouts(Place::Today(0)), ["“please, softer colours”", "", ""]);
 }
 
 #[test]
@@ -232,7 +245,7 @@ fn the_team_stands_next_to_what_it_works_on() {
     assert_eq!(names, [("ann", Some(Side::Right)), ("cat", Some(Side::Left)), ("bob", None)]);
     assert_eq!((team.at_work[0].does.as_str(), team.at_work[0].goal), ("It sees", Some(goal)));
     assert_eq!(team.at_work[1].does, "looks after what nobody sees");
-    assert_eq!(team.free.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["dan", "planner"]);
+    assert_eq!(team.free.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["planner", "dan"]);
     assert_eq!(team.wishes, [(goal, "Search".to_string())]);
 }
 
@@ -243,4 +256,38 @@ fn long_wishes_keep_their_beginning_and_their_end() {
     assert!(cut.chars().count() <= 60 && cut.starts_with("I want to be able") && cut.ends_with("online at all"), "{cut}");
     assert_eq!(short("Search", 60), "Search");
     short(&"🦊".repeat(200), 60);
+}
+
+#[test]
+fn one_can_go_back_to_what_was_new_and_look_at_what_is_coming() {
+    let world = World::new();
+    assert!(world.project.moments().unwrap().is_empty());
+    let (_, parts) = wish(&world, "a page about tides", &["Any beach you like"]);
+    let mut ann = world.agent("ann");
+    ann.start("Tides");
+    ann.write("index.html", "<h1>High tide at 14:20</h1>");
+    ann.save();
+    let page: Hash = world.project.read(|view| view.value("SELECT tree FROM workspaces WHERE agent = 'ann'", ())).unwrap().unwrap();
+    // Step 6 was nothing that anybody could try, and what nobody notices is no moment either.
+    for i in 1..=9 {
+        let (people, tree) = (if i == 9 { String::new() } else { format!("Step {i}\nIt works.") }, if i == 6 { *EMPTY_TREE } else { page });
+        made_at(&world, "ann", None, &people, json!({}), now(), tree);
+    }
+    let mut ben = world.agent("bob");
+    ben.ok("start", json!({ "take": parts[0] }));
+    let moments = world.project.moments().unwrap();
+    let names: Vec<&str> = moments.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Step 4", "Step 5", "Step 7", "Now", "Any beach you like, not finished yet"]);
+    assert_eq!((moments[0].at.as_deref(), moments[3].at.as_deref(), moments[4].at.as_deref()), (Some("C5"), None, Some("bob")));
+}
+
+#[test]
+fn a_spot_is_for_agents_and_people_see_only_their_words() {
+    let world = World::new();
+    wish(&world, "a page about tides", &[]);
+    for (title, spot, text) in [("Tides", "10% from the left", "Bigger: much"), ("Tides", "", "And”, blue: please"), ("A “b” c", "", "x")] {
+        says(&world, "ben", "", &about(title, spot, text), json!([]), None, now());
+        let said = world.project.said(Place::Today(0)).unwrap().pop().unwrap();
+        assert_eq!((said.about.as_str(), said.text.as_str()), (title, text));
+    }
 }

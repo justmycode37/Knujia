@@ -73,7 +73,7 @@ fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// What Git would do.
 fn by_lines(base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
-    let merged = merge_text(base, yours, trunk, false, &Labels::default());
+    let merged = merge_text(base, yours, trunk, &Labels::default());
     merged.regions.is_empty().then_some(merged.text)
 }
 
@@ -486,8 +486,18 @@ impl<'a> Merger<'a> {
         out.extend(match text {
             Some(text) => text.to_vec(),
             None => {
-                let whole = || by_lines(self.b.text(&ranges[0]), self.y.text(&ranges[1]), self.t.text(&ranges[2]));
-                self.node([b.node, y.node, t.node], ranges.clone(), b.opens, depth + 1).or_else(|| if b.opens || self.disagree.get() { None } else { whole() })?
+                let whole = || {
+                    let text = by_lines(self.b.text(&ranges[0]), self.y.text(&ranges[1]), self.t.text(&ranges[2]))?;
+                    // A line-level merge inside a node (e.g. disjoint tokens or re-indentation)
+                    // combines lines from both sides into new lines, so `keeps_all` should not
+                    // expect the unmerged originals verbatim.
+                    let mut inline = self.inline.borrow_mut();
+                    inline[0].extend(self.y.line(ranges[1].start)..=self.y.line(ranges[1].end));
+                    inline[1].extend(self.t.line(ranges[2].start)..=self.t.line(ranges[2].end));
+                    Some(text)
+                };
+                self.node([b.node, y.node, t.node], ranges.clone(), b.opens, depth + 1)
+                    .or_else(|| if b.opens || self.disagree.get() { None } else { whole() })?
             }
         });
         Some(out)

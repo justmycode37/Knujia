@@ -10,7 +10,7 @@ use crate::hub::Ctx;
 use crate::project::{NewChange, Project, Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
-use crate::{Topic, merging, proof, reviews, talk, tasks, work};
+use crate::{Topic, merging, near, proof, reviews, talk, tasks, work};
 use knujia_checks::{Slots, Stop};
 use knujia_core::commands::Land;
 use knujia_core::ids::*;
@@ -33,6 +33,8 @@ struct Handed {
     tree: Hash,
     merged: Merged,
     packed: Packed,
+    /// What it calls that isn't on trunk any more as it was.
+    outdated: Vec<String>,
     /// The checks know already that it is fine, and nobody is before it.
     ready: bool,
 }
@@ -52,10 +54,11 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
         let mut draft = Draft::new(view);
         let (tree, merged) = merging::merge(view, &mut draft, &w, w.base_tree, w.tree, head.tree)?;
         let ready = merged.conflicts.is_empty() && matches!(checking::judge(view, &draft, head.tree, tree)?, Verdict::Passed) && !somebody_waits(view, &w)?;
-        Ok(Handed { w, tree, merged, ready, head, packed: view.pack(draft.new)? })
+        let outdated = near::outdated_calls(view, &w, head.tree)?;
+        Ok(Handed { w, tree, merged, outdated, ready, head, packed: view.pack(draft.new)? })
     };
     ctx.settle(work_out, |tx, plan| {
-        let Handed { mut w, head, tree, merged, packed, ready } = plan;
+        let Handed { mut w, head, tree, merged, packed, outdated, ready } = plan;
         let now_on = work::current(tx, &ctx.who.name)?;
         if now_on.is_none_or(|now| (now.id, now.tree, now.base) != (w.id, w.tree, w.base)) || tx.head()?.id != head.id || !tx.put(&packed)? {
             return Ok(None);
@@ -69,6 +72,15 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
             w.conflicts.iter_mut().for_each(|c| c.told = true);
             tx.run("UPDATE workspaces SET conflicts = ?1 WHERE id = ?2", (&w.conflicts, w.id))?;
             return Ok(Some(reply));
+        }
+        if !outdated.is_empty() {
+            // With the newest trunk as its base, landing again goes through.
+            work::bring_in(tx, &mut w)?;
+            return Ok(Some(reply! {
+                "not_landed": "It merges, but what you use has changed on trunk.",
+                "you_use": outdated,
+                "next": "Trunk is in your files now. Repair what doesn't fit any more, and land again. If it fits, land it as it is.",
+            }));
         }
         if w.is_loose() && w.undoes.is_none() {
             let task = tasks::found(tx, ctx.who, &short(&a.summary, 80))?;

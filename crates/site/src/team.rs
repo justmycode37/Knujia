@@ -2,7 +2,8 @@
 //! This writes everybody with their words, team.js draws the threads.
 
 use crate::marks::{colour, mark};
-use crate::page::{count, send};
+use crate::page::{count, send, time};
+use knujia_hub::crew::{Candidate, Seat};
 use knujia_hub::view::{Face, Side, Team, Worker, short};
 use maud::{Html, html};
 
@@ -13,7 +14,8 @@ const GROUPS: usize = 5;
 /// Of a crowd one sees so many, first whoever needs an answer. The rest is a number.
 const SEEN: usize = 12;
 
-pub fn team(base: &str, team: &Team) -> Html {
+/// The team, and which of them the hub itself has started: only those can be sent home.
+pub fn team(base: &str, team: &Team, crew: &[Seat], candidates: &[Candidate]) -> Html {
     let all = &team.at_work;
     let alone = all.len() <= ROOM;
     let headline = match all.len() {
@@ -29,15 +31,16 @@ pub fn team(base: &str, team: &Team) -> Html {
         section class="weave" aria-label="The team" {
             div class="words" {
                 @if alone && !all.is_empty() {
-                    ol class="team" { @for w in all { (worker(base, w, true)) } }
+                    ol class="team" { @for w in all { (worker(base, w, true, crew)) } }
                 } @else if !all.is_empty() {
                     ol class="team many" {
-                        @for (title, them) in groups(team) { li class="group" { h2 { (title) } ol { @for w in them.iter().take(SEEN) { (worker(base, w, false)) } } (others(them.len())) } }
+                        @for (title, them) in groups(team) { li class="group" { h2 { (title) } ol { @for w in them.iter().take(SEEN) { (worker(base, w, false, crew)) } } (others(them.len())) } }
                     }
                 }
                 div class={ "shore" @if all.is_empty() { " all" } } style={ "--thick:" (thick) "px" } data-better=(better) {
-                    ul aria-label="Free" { @for face in team.free.iter().take(SEEN) { (free(base, face)) } }
+                    ul aria-label="Free" { @for face in team.free.iter().take(SEEN) { (free(base, face, crew)) } }
                     (others(team.free.len()))
+                    (bring(base, candidates))
                 }
             }
         }
@@ -68,7 +71,7 @@ fn groups(team: &Team) -> Vec<(String, Vec<&Worker>)> {
     groups
 }
 
-fn worker(base: &str, w: &Worker, alone: bool) -> Html {
+fn worker(base: &str, w: &Worker, alone: bool, crew: &[Seat]) -> Html {
     let side = w.side.filter(|_| alone);
     let look = side.map(|side| if side == Side::Right { "right" } else { "left" });
     // Whoever only tries to break what another made has nothing of its own that flows down.
@@ -85,19 +88,50 @@ fn worker(base: &str, w: &Worker, alone: bool) -> Html {
                 @if !alone { p { b { (w.face.name) } " " (w.does) } }
                 p { (w.says) }
                 (tell(base, &w.face, w.asks.map(|id| id.0), if w.asks.is_some() { "Your answer" } else { "Say something" }))
+                (home(base, &w.face, crew))
             }
         }
     }
 }
 
-fn free(base: &str, face: &Face) -> Html {
+fn free(base: &str, face: &Face, crew: &[Seat]) -> Html {
     let id = format!("with-{}", face.name);
+    let seat = crew.iter().find(|seat| seat.agent == face.name);
+    let rests = seat.and_then(|seat| seat.asleep_until).map_or_else(|| "has nothing to do".into(), |until| format!("sleeps until {}", time(until)));
+    let trouble = seat.map(|seat| &seat.trouble).filter(|why| !why.is_empty());
     html! {
         li data-who=(face.name) {
-            button type="button" popovertarget=(id) aria-label={ (face.name) " has nothing to do" } { (mark(face.n, face.mood.word(), "stands", None)) }
+            button type="button" popovertarget=(id) aria-label={ (face.name) " " (rests) } { (mark(face.n, face.mood.word(), "stands", None)) }
             div class="with" id=(id) popover aria-label=(face.name) {
-                p { b { (face.name) } " has nothing to do." }
+                p { b { (face.name) } " " (rests) "." }
+                @if let Some(why) = trouble { p { (why) } }
                 (tell(base, face, None, "Give it something to do"))
+                (home(base, face, crew))
+            }
+        }
+    }
+}
+
+/// Its work is saved, and somebody else goes on with it. So nobody has to ask twice.
+fn home(base: &str, face: &Face, crew: &[Seat]) -> Html {
+    html! {
+        @if crew.iter().any(|seat| seat.agent == face.name) {
+            form class="plain" method="post" action={ (base) "/home" } { button class="quiet" name="agent" value=(face.name) { "Send it home" } }
+        }
+    }
+}
+
+/// Whoever could come, by the program they live in.
+fn bring(base: &str, candidates: &[Candidate]) -> Html {
+    html! {
+        @if !candidates.is_empty() {
+            div class="bring" {
+                button type="button" popovertarget="newcomers" { "Bring someone in" }
+                form class="newcomers plain" id="newcomers" popover method="post" action={ (base) "/bring" } {
+                    @for c in candidates {
+                        button name="agent" value=(c.agent) disabled[!c.ready] { b { (c.title) } @if !c.ready { small { "Open it on this computer and sign in first." } } }
+                    }
+                }
             }
         }
     }

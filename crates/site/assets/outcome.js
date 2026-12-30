@@ -10,7 +10,7 @@
     const frame = Object.assign(document.createElement('iframe'), { src: `${stage.dataset.scene}${card ? '#small' : ''}`, title: stage.dataset.title });
     frame.setAttribute('sandbox', 'allow-scripts');
     if (card) { frame.tabIndex = -1; frame.setAttribute('aria-hidden', 'true'); }
-    const gone = () => { stage.classList.remove('loading', 'ready'); frame.remove(); ready(); };
+    const gone = () => { stage.classList.remove('loading', 'ready'); stage.classList.add('broken'); frame.remove(); ready(); };
     addEventListener('message', ({ source, data }) => {
       if (source !== frame.contentWindow) return;
       if (data?.broken) gone();

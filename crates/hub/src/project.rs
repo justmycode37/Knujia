@@ -5,6 +5,7 @@ use crate::crew::{Crew, Host};
 use crate::db::Db;
 use crate::preview::Previews;
 use crate::rows::*;
+use crate::show::index::Index;
 use crate::store::Cache;
 use crate::team::Presence;
 use crate::versions::Versions;
@@ -42,6 +43,7 @@ pub struct Project {
     pub(crate) previews: Previews,
     /// For what goes on in a thread of its own.
     pub(crate) me: Weak<Project>,
+    pub(crate) index: Index,
 }
 
 impl Project {
@@ -49,6 +51,7 @@ impl Project {
         let db = Db::open(path, STEPS)?;
         // <home>/hub/projects/<name>.db
         let home = path.ancestors().nth(3).unwrap_or(Path::new("")).to_path_buf();
+        let index = Index::open(path)?;
         let project = Arc::new_cyclic(|me| Project {
             name: name.into(),
             db,
@@ -59,6 +62,7 @@ impl Project {
             versions: Versions::default(),
             near: near::Footprints::default(),
             told: mind::Told::default(),
+            index,
             crew: Crew::new(host),
             previews: Previews::new(home),
             me: me.clone(),

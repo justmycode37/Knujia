@@ -11,6 +11,7 @@ use knujia_checks::{Slots, Stop};
 use knujia_hub::{Answer, Caller, Hub, Project, Topic};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -114,8 +115,14 @@ impl World {
 
     /// The hub stops and starts again.
     pub fn restart(self) -> World {
+        self.restart_after(|_| {})
+    }
+
+    /// The hub stops, something happens to its files, and it starts again.
+    pub fn restart_after(self, change: impl FnOnce(&Path)) -> World {
         let World { hub, project, home, host } = self;
         drop((hub, project));
+        change(home.path());
         let hub = Hub::open(home.path()).unwrap();
         host.iter().for_each(|host| hub.host(host.clone()));
         let project = hub.project("test").unwrap();

@@ -94,6 +94,7 @@ CREATE TABLE tasks (
   updated INTEGER NOT NULL);
 CREATE INDEX tasks_open ON tasks (priority DESC, id) WHERE state = 'open';
 CREATE INDEX tasks_title ON tasks (lower(title)) WHERE state IN ('open', 'taken');
+CREATE INDEX tasks_updated ON tasks (updated, id);
 CREATE INDEX tasks_goal ON tasks (goal) WHERE goal IS NOT NULL;
 
 CREATE TABLE task_needs (

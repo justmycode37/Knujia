@@ -3,6 +3,7 @@
 //! ```text
 //! lib      addresses, and what is live
 //! pages    today, goals, one goal, one outcome     team, stairs, proof    their pictures
+//!                                              trying                 the product itself
 //! page     the frame, and what pages share         marks                  the characters
 //! ```
 
@@ -14,13 +15,14 @@ mod pages;
 mod proof;
 mod stairs;
 mod team;
+mod trying;
 
-use axum::extract::{Form, Path, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
-use knujia_core::commands::{Call, Say};
+use knujia_core::commands::{BringIn, Call, Say, SendHome};
 use knujia_core::ids::{ChangeId, MessageId};
 use knujia_core::objects::Source;
 use knujia_core::time::now;
@@ -42,7 +44,11 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/", get(index))
         .route("/p/{project}/say", post(say))
         .route("/p/{project}/wish", post(wish))
+        .route("/p/{project}/bring", post(bring))
+        .route("/p/{project}/home", post(home))
         .route("/p/{project}/live", get(live::live))
+        .route("/p/{project}/try", get(trying))
+        .route("/p/{project}/door", get(open_door))
         .route("/p/{project}/proof/{change}/{which}", get(proof))
         .route("/p/{project}", get(show))
         .route("/p/{project}/{*place}", get(show))
@@ -56,7 +62,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
 }
 
 /// Nothing from elsewhere, and nobody else may put this site into theirs.
-const RULES: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self' http://localhost:*; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const RULES: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self' http://localhost:* http://*.localhost:*; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 fn answer(status: StatusCode, page: &Page, at: &At) -> Response {
     let own = [(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(RULES)), (header::CACHE_CONTROL, HeaderValue::from_static("no-store")), (header::REFERRER_POLICY, HeaderValue::from_static("same-origin"))];
@@ -71,7 +77,7 @@ fn missing() -> Response {
 
 async fn only_people(Extension(Person(who)): Extension<Person>, mut request: axum::extract::Request, next: middleware::Next) -> Response {
     let Some(who) = who.filter(|who| who.person) else {
-        return answer(StatusCode::UNAUTHORIZED, &door("waiting", "Who is there?", "Ask any of your agents to open Knujia, and you are in."), &OUTSIDE);
+        return answer(StatusCode::UNAUTHORIZED, &pages::sign_in(), &OUTSIDE);
     };
     request.extensions_mut().insert(who);
     next.run(request).await
@@ -119,6 +125,30 @@ async fn show(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Pa
     )
 }
 
+#[derive(Deserialize)]
+struct Moment {
+    /// A change, or an agent. Without it, it is now.
+    at: Option<String>,
+}
+
+async fn trying(State(hub): State<Arc<Hub>>, Path(name): Path<String>, Query(asked): Query<Moment>) -> Response {
+    or_missing(
+        ask(move || {
+            let project = hub.project(&name)?;
+            let moments = project.moments()?;
+            let at = moments.iter().position(|m| m.at == asked.at).ok_or_else(|| err!("not_found", "There is no such moment.").status(404))?;
+            let page = trying::trying(&name, &moments, at, project.preview(asked.at.as_deref()).ok().as_deref());
+            Ok(answer(StatusCode::OK, &page, &At { project: &name, place: None, live: None }))
+        })
+        .await,
+    )
+}
+
+/// Where the product runs, for the script that goes through time.
+async fn open_door(State(hub): State<Arc<Hub>>, Path(name): Path<String>, Query(asked): Query<Moment>) -> Response {
+    ask(move || hub.project(&name)?.preview(asked.at.as_deref())).await.map_or_else(|e| StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR).into_response(), IntoResponse::into_response)
+}
+
 /// What agents made to show it.
 async fn proof(State(hub): State<Arc<Hub>>, Path((name, change, which)): Path<(String, i64, String)>) -> Response {
     let found = ask(move || {
@@ -148,12 +178,28 @@ struct Words {
     /// The title of the outcome that it is about.
     #[serde(default)]
     about: String,
+    /// Where they pointed.
+    #[serde(default)]
+    spot: String,
 }
 
 async fn say(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, headers: HeaderMap, Form(words): Form<Words>) -> Response {
-    let text = if words.about.is_empty() { words.text.trim().into() } else { knujia_hub::view::about(&words.about, words.text.trim()) };
+    let text = if words.about.is_empty() { words.text.trim().into() } else { knujia_hub::view::about(&words.about, &words.spot, words.text.trim()) };
     let call = Call::Say(Say { to: Some(words.to).filter(|to| !to.is_empty()), text, reply_to: words.reply.map(MessageId), options: vec![], wait_s: None });
     done(ask(move || command(&*hub.project(&name)?, &who, &call)).await, &headers)
+}
+
+#[derive(Deserialize)]
+struct Who {
+    agent: String,
+}
+
+async fn bring(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, headers: HeaderMap, Form(Who { agent }): Form<Who>) -> Response {
+    done(ask(move || command(&*hub.project(&name)?, &who, &Call::BringIn(BringIn { agent, task: None }))).await, &headers)
+}
+
+async fn home(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, headers: HeaderMap, Form(Who { agent }): Form<Who>) -> Response {
+    done(ask(move || command(&*hub.project(&name)?, &who, &Call::SendHome(SendHome { agent }))).await, &headers)
 }
 
 /// The first wish. It is a goal at once, in their words.
@@ -173,7 +219,7 @@ fn command(project: &Project, who: &Caller, call: &Call) -> Result<()> {
 fn done(result: Result<()>, headers: &HeaderMap) -> Response {
     let text = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok()).unwrap_or_default();
     if headers.contains_key("x-quick") {
-        return result.map_or_else(|e| StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), |()| StatusCode::NO_CONTENT).into_response();
+        return result.map_or_else(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message.clone()).into_response(), |()| StatusCode::NO_CONTENT.into_response());
     }
     let from = text(header::REFERER).parse::<Uri>().ok().map_or_else(|| "/".into(), |uri| uri.path().to_string());
     or_missing(result.map(|()| Redirect::to(if from.starts_with("//") { "/" } else { &from }).into_response()))

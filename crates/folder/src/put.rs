@@ -8,7 +8,7 @@
 use crate::disk::{self, Stat, Way, What};
 use crate::index::{Dir, Entry, Index, Intent, Now, Place, Step};
 use crate::watch::EVERYTHING;
-use crate::{Put, scan};
+use crate::{Put, open_real, scan};
 use knujia_core::objects::{FileRef, Kind};
 use knujia_core::paths::fold_name;
 use knujia_core::{Result, err, fail};
@@ -475,7 +475,10 @@ impl<'a> Mover<'a> {
 
     /// A place for something that nobody else has, outside of the directory.
     fn keep(&mut self, path: &str) -> Result<PathBuf> {
-        let kept = self.kept.get_or_insert_with(|| self.state.join("kept").join(knujia_core::time::now().to_string()));
+        let all = self.state.join("kept");
+        std::fs::create_dir_all(&all)?;
+        open_real(&all)?;
+        let kept = self.kept.get_or_insert_with(|| all.join(knujia_core::time::now().to_string()));
         let to = kept.join(path);
         std::fs::create_dir_all(to.parent().unwrap_or(kept))?;
         Ok(to)

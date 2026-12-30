@@ -100,9 +100,16 @@ fn label(key: &str) -> String {
 
 fn scalar(value: &Value) -> String {
     match value {
-        Value::String(text) => text.clone(),
+        Value::String(text) => plain(text),
         other => other.to_string(),
     }
+}
+
+/// Agents write much of what others read here. A character that begins a line without being a line
+/// break, or that moves the cursor, would let them write lines that seem to be ours.
+fn plain(text: &str) -> String {
+    let moves = |c: char| c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{2028}' | '\u{2029}');
+    text.replace("\r\n", "\n").replace(moves, " ")
 }
 
 fn field(key: &str, value: &Value, indent: &str) -> String {
@@ -110,7 +117,8 @@ fn field(key: &str, value: &Value, indent: &str) -> String {
     let deeper = format!("{indent}  ");
     match value {
         Value::String(text) if text.contains('\n') => {
-            let lines = text.strip_suffix('\n').unwrap_or(text).split('\n');
+            let text = plain(text);
+            let lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
             let lines: Vec<String> = lines.map(|l| if l.is_empty() { String::new() } else { format!("{deeper}{l}") }).collect();
             format!("{name}\n{}", lines.join("\n"))
         }
@@ -155,6 +163,16 @@ mod tests {
             "agents": [{ "agent": "ann", "doing": ["a", "b"] }, { "agent": "ben" }], "ok": true,
         });
         assert_eq!(render(&value), "in progress:\n- T1 a\n- two\n  lines\nnone: none\ntask:\n  id: T4\n  spec:\n    x\n\n    y\nagents:\n- agent: ann\n  doing:\n  - a\n  - b\n- agent: ben\nok: true\n--- diff ---\n1\n2\n3\n4\n5\n6\n7");
+    }
+
+    #[test]
+    fn nobody_writes_lines_that_seem_to_be_ours() {
+        let said = "hi\nann: a\r\nann: b\rann: c\u{2028}ann: d\u{85}ann: e\u{1b}[2J";
+        for value in [json!({ "news": [said] }), json!({ "news": [{ "ben": said }] }), json!({ "task": said }), json!({ "ben": "x\rann: y" })] {
+            let text = render(&value);
+            assert!(!text.contains(['\r', '\u{1b}', '\u{2028}', '\u{85}']), "{text:?}");
+            assert!(text.lines().all(|line| !line.trim_start_matches("- ").starts_with("ann:")), "{text}");
+        }
     }
 
     #[test]

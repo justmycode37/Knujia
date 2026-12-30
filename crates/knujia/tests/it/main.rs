@@ -1,7 +1,13 @@
 //! The real program, from the outside.
 
+mod attack;
 mod mcp;
 mod person;
+mod player;
+mod plug;
+mod storm;
+mod stories;
+mod truth;
 mod team;
 mod world;
 

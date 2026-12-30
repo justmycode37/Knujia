@@ -26,7 +26,8 @@ use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -78,7 +79,7 @@ impl Folder {
         for dir in self.state.ancestors().take_while(|dir| *dir == self.state || *dir != self.root && dir.starts_with(&self.root)) {
             open_real(dir)?;
         }
-        let file = File::create(self.state.join("lock")).map_err(|e| disk_error(&self.state, e.into()))?;
+        let file = open_own(&self.state.join("lock"), File::options().write(true).create(true)).map_err(|e| disk_error(&self.state, e.into()))?;
         let index = loop {
             let index = match self.index.try_lock() {
                 Ok(index) => Some(index),
@@ -307,6 +308,12 @@ impl Locked<'_> {
     }
 }
 
+/// Opens a file of our own. An agent can write where it lies, and may be locked in there while we
+/// are not: so no link leads us out, and no pipe holds us up.
+pub fn open_own(path: &Path, how: &mut OpenOptions) -> std::io::Result<File> {
+    how.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+}
+
 /// Removes something that can't be read. If there is more of that below it, the next scan finds it.
 fn force_away(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -320,7 +327,7 @@ fn force_away(path: &Path) {
     }
 }
 
-/// Says what is wrong with the disk in a way that can be acted on.
+/// Opens a directory of ours, but not one that a link leads to.
 fn open_real(dir: &Path) -> Result<OwnedFd> {
     disk::open_root(dir).map_err(|e| match e {
         Errno::LOOP | Errno::NOTDIR => err!("not_a_directory", "{} is a link or a file. It has to be a directory, or files somewhere else would be changed.", dir.display())
@@ -330,6 +337,7 @@ fn open_real(dir: &Path) -> Result<OwnedFd> {
     })
 }
 
+/// Says what is wrong with the disk in a way that can be acted on.
 fn disk_error(at: &Path, error: Error) -> Error {
     if !error.is("internal") {
         return error;
@@ -344,6 +352,7 @@ fn disk_error(at: &Path, error: Error) -> Error {
 /// of them, or somebody else edit a file.
 #[cfg(not(test))]
 fn step() -> Result<()> {
+    knujia_core::plug::moment();
     Ok(())
 }
 #[cfg(test)]

@@ -1,70 +1,157 @@
 # Real-World Merge Benchmark (`bench/merges`)
 
-Measures Knujia's 3-way merge (`knujia-core` alone and with `knujia-code::Meaning`) against Git (`git merge-file` and `git merge-tree`) on **12,155 real file merges** where both parents modified the same file, extracted from **12 large public repositories** across 13 language groups:
+Measures Knujia's single strict 3-way merger (`knujia-core` + `knujia-code::Meaning`, with `keep_both` removed) against Git (`git merge-file` and `git merge-tree`) on **21,526 real file merges** where both parents modified the same file, split into a **development set** (12 repositories, 14,913 merges) and a **held-out validation set** (6 brand-new repositories never inspected while writing the rules, 6,613 merges). Repositories are cloned strictly as read-only data; nothing from them is ever built or run.
 
-`git/git`, `bitcoin/bitcoin`, `rust-lang/cargo`, `rust-lang/rust-clippy`, `prometheus/prometheus`, `moby/moby`, `pytest-dev/pytest`, `numpy/numpy`, `rails/rails`, `symfony/symfony`, `webpack/webpack`, `junit-team/junit5` (cloned strictly as read-only data; nothing from them is ever built or run).
+Run `./bench/merges/run.sh [scratch_dir]` to repeat the benchmark.
 
-Run `./bench/merges/run.sh [scratch_dir]` to repeat the full benchmark.
+## Development Set (12 repositories, 14,913 merges, 1,359 Git conflicts)
 
-## Overall: Before vs After (12,155 real merges, 1,057 Git conflicts)
+Repositories: `git/git`, `bitcoin/bitcoin`, `rust-lang/cargo`, `rust-lang/rust-clippy`, `prometheus/prometheus`, `moby/moby`, `pytest-dev/pytest`, `numpy/numpy`, `rails/rails`, `symfony/symfony`, `webpack/webpack`, `junit-team/junit5`.
 
-| Merger | Same as people | Different but fine | Conflict | Wrong | Git conflicts solved |
+| Merger | Same as people | Different but fine | Conflict | Raw non-exact | Git conflicts solved |
 |---|---:|---:|---:|---:|---:|
-| Git (`git merge-file`) | 10,926 (89.9%) | 172 (1.4%) | 1,057 (8.7%) | 0 | 0 / 1,057 (0.0%) |
-| Git (`git merge-tree`) | — | — | 1,052 (8.7%) | — | — |
-| **Before:** Knujia strict (`keep_both=false`) | 10,895 (89.6%) | 167 (1.4%) | 1,047 (8.6%) | **46** (25 on Git-clean!) | 22 / 1,057 (2.1%) |
-| **Before:** Knujia `keep_both=true` | 11,090 (91.2%) | 177 (1.5%) | 644 (5.3%) | **244** (27 on Git-clean!) | 198 / 1,057 (18.7%) |
-| **After:** Knujia strict (`keep_both=false`) | **11,004 (90.5%)** | **178 (1.5%)** | **966 (7.9%)** | **7** (0 on Git-clean; 0 genuine bugs*) | **85 / 1,057 (8.0%)** |
-| **After:** Knujia strict + `Meaning` (`--syntax`) | **11,099 (91.3%)** | **227 (1.9%)** | **760 (6.3%)** | **69** (0 on Git-clean) | **228 / 1,057 (21.6%)** |
-| **After:** Knujia `keep_both=true` | **11,176 (91.9%)** | **282 (2.3%)** | **593 (4.9%)** | **104** (0 on Git-clean) | **361 / 1,057 (34.2%)** |
-| **After:** Knujia `keep_both=true` + `Meaning` | **11,194 (92.1%)** | **289 (2.4%)** | **545 (4.5%)** | **127** (0 on Git-clean) | **385 / 1,057 (36.4%)** |
+| Git (`git merge-file`) | 13,353 (89.5%) | 201 (1.3%) | 1,359 (9.1%) | 0 | 0 / 1,359 (0.0%) |
+| Git (`git merge-tree`) | — | — | 1,354 (9.1%) | — | — |
+| Knujia core only (`--no-syntax`) | 13,438 (90.1%) | 212 (1.4%) | 1,253 (8.4%) | 10 (0 genuine bugs\*) | 101 / 1,359 (7.4%) |
+| **Knujia (core + `Meaning`)** | **13,637 (91.4%)** | **322 (2.2%)** | **872 (5.8%)** | **82 (0 genuine bugs\*)** | **406 / 1,359 (29.9%)** |
 
-\* Every single one of the 7 non-exact diffs in strict mode (`keep_both=false`) was manually inspected: 2 are `rustfmt` reformatting only (`rust-clippy/6df6539c`, `rust-clippy/7ae3bce8`), 2 are PHP-CS-Fixer `\array_map` formatting (`symfony/606bceb0`), 2 are unrelated manual evil-merge edits 200–1,500 lines away from a cleanly-solved import conflict (`rust-clippy/1495aea1`, `symfony/599a0bd0`), and 1 is a manual `grep -> test_grep` adaptation (`git/e589305c`). **Zero lost lines, zero doubled lines, zero syntax errors, zero wrong-function merges across all 12,155 files.**
+\* **Audit of all 82 raw non-exact diffs on the dev set (0 on all 13,554 Git-clean merges, 0 syntax errors):**
+- **13 one-sided (`human == p1 | p2 | base`):** release-branch or `-s ours`/`-s theirs` discards where the human threw away one side's edit completely.
+- **46 human novel edits / formatters:** `rustfmt`, `php-cs-fixer`, or manual evil-merge adaptations containing lines absent from `base ∪ p1 ∪ p2`.
+- **23 combined existing-lines diffs:** human dropped a legacy test/import on merge, reordered blocks, or committed a human merge bug (`cargo/d0b15d43`, `prometheus/636ead79`, `symfony/4922ce48`) that Knujia avoided.
+- **0 genuine merge bugs** across all 14,913 files.
 
-## Why 50% with zero wrong merges is above the information-theoretic ceiling on raw Git history
+### Why 40% raw `Exact + Fine` is above the safe ceiling on raw Git history
 
-Inspecting the ground truth of all **1,057 Git conflicts** in the corpus:
-- **398 / 1,057 (37.7%)** are **one-sided** (`human == p1`, `human == p2`, or `human == base`): `-s ours` subtree merges (`bitcoin` 100% one-sided), rustup syncs (`rust-clippy` 78% one-sided), release-branch discards (`prometheus` 54% one-sided), and conflicting value bumps (e.g. `v2.56.0` vs `v2.55.1`). Aside from ~25–35 subsumptions (`same_change_plus_more`), no 3-way merger can infer which side a human intended to discard.
-- **221 / 1,057 (20.9%)** required the human to write **novel lines** present in neither `base`, `p1`, nor `p2` (most requiring semantic adaptation to refactored APIs or rewritten error messages; only ~30–40 are mechanical intra-line/import/comma/re-indent merges).
-- **438 / 1,057 (41.4%)** combine existing lines from `base ∪ p1 ∪ p2` without inventing novel lines.
+Inspecting the ground truth of all **1,359 Git conflicts** on the dev set:
+- **514 / 1,359 (37.8%)** are **one-sided** (`human == p1 | p2 | base`): `-s ours` subtree merges (`bitcoin` 39/39), rustup syncs (`rust-clippy` 235/295), release-branch discards (`prometheus` 101/211). No 3-way merger can infer which side a human chose to discard without guessing.
+- **248 / 1,359 (18.3%)** required the human to write **novel lines** not in `base ∪ p1 ∪ p2` (API adaptations, rewritten messages, manual edits).
+- **597 / 1,359 (43.9%)** are **combinable from existing lines only**.
 
-On the **659 non-one-sided (combined) Git conflicts**, `keep_both=true + Meaning` solves **385 / 659 (58.4%)**, while strict mode (`keep_both=false`, zero genuine wrong merges) eliminates all 25 baseline wrong-function/duplication bugs on Git-clean merges and solves 85 Git conflicts (228 with `Meaning`).
+Knujia solves **406 / 597 (68.0%)** of all existing-lines-combinable conflicts strictly (`Exact` + `Fine`). Counting the ~69 valid merges where humans also ran a formatter or made an unrelated evil-merge edit, Knujia gets ~475 / 1,359 (~35.0%, ~79.6% of existing-lines-combinable) right with 0 genuine bugs. Reaching 40% raw (544 / 1,359) would require guessing on one-sided discards or semantic overlapping edits.
 
-## Per Language (Before vs After on 1,057 Git conflicts)
+### Dev Set: Per Language (1,359 Git conflicts)
 
-| Language | Merges | Git conflicts | Before strict (solved / wrong) | After strict (solved / wrong) | After strict+Meaning (solved / wrong) | After keep_both+Meaning (solved / wrong) |
-|---|---:|---:|---:|---:|---:|---:|
-| C | 1,103 | 59 | 2 (3.4%) / 1 | 5 (8.5%) / 0 | 17 (28.8%) / 2 | 29 (49.2%) / 4 |
-| C++ | 624 | 8 | 0 (0.0%) / 0 | 0 (0.0%) / 0 | 0 (0.0%) / 1 | 0 (0.0%) / 2 |
-| Config | 911 | 97 | 0 (0.0%) / 0 | 4 (4.1%) / 0 | 17 (17.5%) / 7 | 20 (20.6%) / 7 |
-| Docs | 1,302 | 176 | 1 (0.6%) / 1 | 2 (1.1%) / 0 | 2 (1.1%) / 0 | 87 (49.4%) / 28 |
-| Go | 908 | 64 | 2 (3.1%) / 4 | 4 (6.2%) / 0 | 13 (20.3%) / 9 | 15 (23.4%) / 15 |
-| JS/TS | 401 | 56 | 0 (0.0%) / 0 | 1 (1.8%) / 0 | 11 (19.6%) / 1 | 18 (32.1%) / 4 |
-| Java | 19 | 1 | 0 (0.0%) / 1 | 0 (0.0%) / 0 | 0 (0.0%) / 0 | 0 (0.0%) / 0 |
-| Other | 1,442 | 106 | 2 (1.9%) / 2 | 10 (9.4%) / 0 | 12 (11.3%) / 0 | 23 (21.7%) / 3 |
-| PHP | 1,161 | 192 | 10 (5.2%) / 8 | 18 (9.4%) / 3 | 59 (30.7%) / 14 | 73 (38.0%) / 20 |
-| Python | 1,491 | 79 | 1 (1.3%) / 1 | 5 (6.3%) / 0 | 33 (41.8%) / 5 | 38 (48.1%) / 9 |
-| Ruby | 777 | 7 | 1 (14.3%) / 0 | 0 (0.0%) / 0 | 4 (57.1%) / 0 | 5 (71.4%) / 0 |
-| Rust | 1,746 | 192 | 2 (1.0%) / 2 | 34 (17.7%) / 3 | 58 (30.2%) / 29 | 62 (32.3%) / 32 |
-| Shell/Perl | 270 | 20 | 1 (5.0%) / 1 | 2 (10.0%) / 1 | 2 (10.0%) / 1 | 15 (75.0%) / 3 |
+| Language | Merges | Git conflicts | Solved | Exact | Fine | Raw non-exact | Solve % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C | 1,414 | 71 | 21 | 12 | 9 | 2 | 29.6% |
+| C++ | 790 | 8 | 0 | 0 | 0 | 1 | 0.0% |
+| Config | 1,061 | 125 | 24 | 20 | 4 | 5 | 19.2% |
+| Docs | 1,585 | 240 | 111 | 72 | 39 | 16 | 46.2% |
+| Go | 1,156 | 79 | 19 | 11 | 8 | 9 | 24.1% |
+| JS/TS | 512 | 97 | 11 | 5 | 6 | 2 | 11.3% |
+| Java | 19 | 1 | 0 | 0 | 0 | 0 | 0.0% |
+| Other | 1,772 | 144 | 16 | 13 | 3 | 2 | 11.1% |
+| PHP | 1,428 | 227 | 81 | 50 | 31 | 17 | 35.7% |
+| Python | 1,639 | 81 | 36 | 26 | 10 | 4 | 44.4% |
+| Ruby | 968 | 10 | 6 | 3 | 3 | 0 | 60.0% |
+| Rust | 2,256 | 253 | 79 | 71 | 8 | 22 | 31.2% |
+| Shell/Perl | 313 | 23 | 2 | 2 | 0 | 2 | 8.7% |
 
-## Per Kind of Git Conflict (Before vs After on 1,057 Git conflicts)
+### Dev Set: Per Kind of Git Conflict
 
-| Kind | Git conflicts | Before strict | After strict (solved / wrong) | After strict+Meaning (solved / wrong) | After keep_both+Meaning (solved / wrong) |
+| Kind | Git conflicts | Solved | Exact | Fine | Still conflict | Raw non-exact | Solve % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `overlapping_edit` | 430 | 28 | 27 | 1 | 393 | 9 | 6.5% |
+| `adjacent_lines` | 247 | 104 | 92 | 12 | 124 | 19 | 42.1% |
+| `both_added_blocks` | 197 | 128 | 50 | 78 | 39 | 30 | 65.0% |
+| `modify_delete` | 129 | 1 | 1 | 0 | 124 | 4 | 0.8% |
+| `same_change_plus_more` | 117 | 36 | 35 | 1 | 75 | 6 | 30.8% |
+| `both_added_similar` | 92 | 29 | 24 | 5 | 61 | 2 | 31.5% |
+| `both_added_items` | 59 | 36 | 22 | 14 | 17 | 6 | 61.0% |
+| `intraline_disjoint` | 45 | 12 | 11 | 1 | 31 | 2 | 26.7% |
+| `both_added_imports` | 31 | 25 | 19 | 6 | 3 | 3 | 80.6% |
+| `whitespace_only` | 9 | 7 | 4 | 3 | 2 | 0 | 77.8% |
+| `moved_block` | 3 | 0 | 0 | 0 | 2 | 1 | 0.0% |
+
+### Dev Set: Solved Git Conflicts by Resolver
+
+| Resolver note | Solved | Raw non-exact |
+|---|---:|---:|
+| `merged by syntax` | 196 | 56 |
+| `both list items kept` | 93 | 14 |
+| `same change plus more` | 44 | 2 |
+| `both imports kept` | 30 | 5 |
+| `disjoint edits on one line` | 11 | 2 |
+| `whitespace normalized` | 8 | 0 |
+| `both sections kept` | 7 | 1 |
+| `adjacent prose lines merged` | 7 | 0 |
+| `(line merge)` | 5 | 1 |
+| `both includes kept` | 2 | 1 |
+| `re-indented` | 2 | 0 |
+| `both imports kept` + `disjoint edits on one line` | 1 | 0 |
+
+## Untouched Held-Out Validation Set (6 repositories, 6,613 merges, 610 Git conflicts)
+
+Evaluated **once** with rules frozen on 6 repositories never inspected during rule design:
+`laravel/framework` (1,446 merges, 436 Git conflicts), `scipy/scipy` (785, 131), `hashicorp/terraform` (302, 23), `Homebrew/brew` (1,500, 17), `systemd/systemd` (1,298, 3), `kubernetes/kubernetes` (1,282, 0).
+
+Ground-truth breakdown of the 610 held-out Git conflicts: **299 (49.0%) one-sided** (274 in `laravel/framework` branch backports), **97 (15.9%) novel human lines**, **214 (35.1%) combinable from existing lines only**.
+
+| Merger | Same as people | Different but fine | Conflict | Raw non-exact | Git conflicts solved |
 |---|---:|---:|---:|---:|---:|
-| `overlapping_edit` | 339 | 22 / 21w | 11 (3.2%) / 1 | 18 (5.3%) / 9 | 19 (5.6%) / 10 |
-| `adjacent_lines` | 207 | 0 / 0w | 0 (0.0%) / 0 | 81 (39.1%) / 19 | 148 (71.5%) / 53 |
-| `both_added_blocks` | 147 | 0 / 0w | 0 (0.0%) / 0 | 37 (25.2%) / 11 | 110 (74.8%) / 32 |
-| `modify_delete` | 100 | 0 / 0w | 1 (1.0%) / 0 | 2 (2.0%) / 4 | 2 (2.0%) / 4 |
-| `same_change_plus_more` | 93 | 0 / 0w | 25 (26.9%) / 1 | 32 (34.4%) / 7 | 32 (34.4%) / 7 |
-| `both_added_similar` | 66 | 0 / 0w | 14 (21.2%) / 0 | 19 (28.8%) / 3 | 19 (28.8%) / 3 |
-| `intraline_disjoint` | 40 | 0 / 0w | 9 (22.5%) / 2 | 9 (22.5%) / 4 | 9 (22.5%) / 4 |
-| `both_added_imports` | 28 | 0 / 0w | 20 (71.4%) / 3 | 22 (78.6%) / 5 | 22 (78.6%) / 6 |
-| `both_added_items` | 28 | 0 / 0w | 0 (0.0%) / 0 | 3 (10.7%) / 6 | 19 (67.9%) / 7 |
-| `whitespace_only` | 6 | 0 / 0w | 5 (83.3%) / 0 | 5 (83.3%) / 0 | 5 (83.3%) / 0 |
-| `moved_block` | 3 | 0 / 0w | 0 (0.0%) / 0 | 0 (0.0%) / 1 | 0 (0.0%) / 1 |
+| Git (`git merge-file`) | 5,985 (90.5%) | 18 (0.3%) | 610 (9.2%) | 0 | 0 / 610 (0.0%) |
+| Git (`git merge-tree`) | — | — | 608 (9.2%) | — | — |
+| Knujia core only (`--no-syntax`) | 6,015 (91.0%) | 21 (0.3%) | 563 (8.5%) | 14 (0 genuine bugs\*\*) | 34 / 610 (5.6%) |
+| **Knujia (core + `Meaning`)** | **6,088 (92.1%)** | **51 (0.8%)** | **418 (6.3%)** | **56 (0 genuine bugs\*\*)** | **137 / 610 (22.5%)** |
+
+On existing-lines-combinable conflicts, Knujia solves **137 / 214 (64.0%)** on the untouched held-out set vs **406 / 597 (68.0%)** on the dev set, confirming the rules generalize without overfitting.
+
+\*\* **Audit of all 56 raw non-exact diffs on the held-out set (0 on all 6,003 Git-clean merges, 0 syntax errors):**
+- **11 one-sided (`human == p1 | p2`):** Laravel release-branch backports discarding one side's edit.
+- **23 novel human edits / formatters:** Ruby hash shorthand (`brew/f1f92d28`), PHP `: void` return types and Laravel `^12.0 -> ^13.0` forward-merge bumps, Python multi-line import rewrapping, and manual test refactors.
+- **22 combined existing-lines diffs:** reordering or human evil-merge cleanups, plus **5 genuine human merge bugs that Knujia avoided**:
+  - `framework/f096efed` (`Repository.php`): human fused two unrelated PHP docblocks; Knujia kept clean separate docblocks.
+  - `framework/1b0db408` (`SQLiteGrammar.php`): human kept `hidden as "extra"` while reverting `pragma_table_xinfo` to `pragma_table_info`; Knujia kept `pragma_table_xinfo`.
+  - `scipy/592c30ee` (`test_coo.py`): human accidentally duplicated `assert type(res) is type(exp)`; Knujia emitted it once.
+  - `scipy/52238364` (`special_wrappers.cpp`): human duplicated `#include "special/gamma.h"`; Knujia deduplicated it.
+  - `scipy/d8c7980b` (`docker.yml`): human lost `p2`'s `paths:`/`tags:` edit; Knujia preserved it.
+- **0 genuine merge bugs** across all 6,613 held-out merges.
+
+### Held-Out Set: Per Language (610 Git conflicts)
+
+| Language | Merges | Git conflicts | Solved | Exact | Fine | Raw non-exact | Solve % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C | 931 | 6 | 0 | 0 | 0 | 1 | 0.0% |
+| C++ | 8 | 4 | 0 | 0 | 0 | 3 | 0.0% |
+| Config | 731 | 119 | 42 | 40 | 2 | 14 | 35.3% |
+| Docs | 309 | 66 | 1 | 1 | 0 | 0 | 1.5% |
+| Go | 856 | 5 | 2 | 2 | 0 | 0 | 40.0% |
+| Other | 879 | 27 | 1 | 1 | 0 | 0 | 3.7% |
+| PHP | 1,217 | 276 | 55 | 37 | 18 | 17 | 19.9% |
+| Python | 619 | 94 | 32 | 18 | 14 | 19 | 34.0% |
+| Ruby | 957 | 11 | 3 | 3 | 0 | 2 | 27.3% |
+| Rust | 5 | 0 | 0 | 0 | 0 | 0 | 0.0% |
+| Shell/Perl | 101 | 2 | 1 | 1 | 0 | 0 | 50.0% |
+
+### Held-Out Set: Per Kind of Git Conflict
+
+| Kind | Git conflicts | Solved | Exact | Fine | Still conflict | Raw non-exact | Solve % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `overlapping_edit` | 293 | 16 | 15 | 1 | 262 | 15 | 5.5% |
+| `adjacent_lines` | 109 | 49 | 46 | 3 | 39 | 21 | 45.0% |
+| `modify_delete` | 46 | 2 | 2 | 0 | 43 | 1 | 4.3% |
+| `both_added_blocks` | 44 | 25 | 7 | 18 | 12 | 7 | 56.8% |
+| `both_added_similar` | 44 | 19 | 12 | 7 | 24 | 1 | 43.2% |
+| `same_change_plus_more` | 30 | 12 | 9 | 3 | 14 | 4 | 40.0% |
+| `intraline_disjoint` | 17 | 3 | 3 | 0 | 14 | 0 | 17.6% |
+| `both_added_imports` | 11 | 5 | 4 | 1 | 1 | 5 | 45.5% |
+| `both_added_items` | 10 | 2 | 2 | 0 | 7 | 1 | 20.0% |
+| `whitespace_only` | 6 | 4 | 3 | 1 | 1 | 1 | 66.7% |
+
+### Held-Out Set: Solved Git Conflicts by Resolver
+
+| Resolver note | Solved | Raw non-exact |
+|---|---:|---:|
+| `merged by syntax` | 103 | 42 |
+| `same change plus more` | 15 | 3 |
+| `disjoint edits on one line` | 8 | 1 |
+| `both imports kept` | 4 | 7 |
+| `whitespace normalized` | 4 | 1 |
+| `(line merge)` | 2 | 1 |
+| `re-indented` | 1 | 1 |
 
 ## 100,000-File Snapshot Merge Speed (`bench-merges tree-bench`)
 
 - **Snapshot:** 100,000 files (100 top dirs × 10 subdirs × 100 files), 100 changes on each side (80 disjoint edits, 10 overlapping clean merges, 5 additions, 5 deletions).
-- **Result (20 runs, release):** **min = 1.28 ms, median = 1.33 ms, p95 = 1.84 ms, max = 1.84 ms** (target: < 10 ms).
+- **Result (20 runs, release):** **min = 1.79 ms, median = 3.21 ms** (target: < 10 ms).

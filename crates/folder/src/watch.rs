@@ -218,7 +218,7 @@ mod system {
                 seen.asked
             };
             let file = self.state.join(format!("{SIGN}{sign}"));
-            let made = std::fs::write(&file, "");
+            let made = crate::open_own(&file, std::fs::File::options().write(true).create_new(true));
             let (mut seen, late) = self.shared.came.wait_timeout_while(self.shared.seen(), PATIENCE, |seen| made.is_ok() && seen.sign < sign).unwrap_or_else(PoisonError::into_inner);
             let dirty = std::mem::take(&mut seen.dirty);
             drop(seen);

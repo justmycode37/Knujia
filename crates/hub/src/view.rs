@@ -4,6 +4,7 @@
 //! what agents write for each other, so they stay out: what a person reads was written for people
 //! (`people`), is their own wish, or is one of the few sentences in this file.
 
+use crate::preview::can_try;
 use crate::project::{Project, View};
 use crate::rows::*;
 use knujia_core::ids::*;
@@ -20,6 +21,8 @@ const VISIT: Millis = 30 * MINUTE;
 pub const PATIENCE: Millis = HOUR;
 /// An agent without work rests after this.
 const TIRED: Millis = 30 * MINUTE;
+/// How many steps back one can go in the product.
+const MOMENTS: usize = 4;
 
 words! {
     /// What an agent's eyes show.
@@ -106,7 +109,7 @@ pub struct Said {
     pub id: MessageId,
     /// Nobody: the person said it.
     pub who: Option<Face>,
-    /// The outcome that it is about.
+    /// The outcome or the wish that it is about.
     pub about: String,
     pub text: String,
 }
@@ -191,6 +194,8 @@ pub struct Worker {
     pub face: Face,
     /// What it does, to be read behind its name.
     pub does: String,
+    /// `does` is what will be there in the end.
+    pub is_named: bool,
     /// What it has to say when somebody turns to it.
     pub says: String,
     /// The question it has for the person.
@@ -220,6 +225,15 @@ pub struct Team {
     pub better: Vec<Face>,
     /// The words of the wishes they work for.
     pub wishes: Vec<(TaskId, String)>,
+}
+
+/// The product at some time, or as somebody is making it.
+#[derive(Clone, Debug)]
+pub struct Moment {
+    /// What `preview` takes. Nothing is now.
+    pub at: Option<String>,
+    pub name: String,
+    pub who: Face,
 }
 
 /// A project among others.
@@ -261,7 +275,7 @@ impl Project {
                 questions: questions(view, &people, since)?,
                 next: people.free(&workers).into_iter().next().or_else(|| workers.first().map(|w| w.face.clone())),
                 at_work: workers.into_iter().map(|w| w.face).collect(),
-                can_try: self.policy().preview.is_some(),
+                can_try: can_try(view, None),
                 untouched,
             })
         })
@@ -321,6 +335,26 @@ impl Project {
         })
     }
 
+    /// What one can go back to and look ahead at, as far as it can be tried, the oldest first. Each is called by what was new
+    /// then, or will be.
+    pub fn moments(&self) -> Result<Vec<Moment>> {
+        self.read(|view| {
+            let people = Faces::read(view)?;
+            let mut past = still_there(view, view.all("WHERE people <> '' ORDER BY id DESC LIMIT 20", ())?)?;
+            past.truncate(MOMENTS + 1);
+            let mut found: Vec<Moment> =
+                past.iter().map(|c| Moment { at: Some(c.id.to_string()), name: title_and_say(&c.people).0.into(), who: people.face(&c.agent, Mood::Landed) }).collect();
+            if let Some(last) = found.first_mut() {
+                (last.at, last.name) = (None, "Now".into());
+            }
+            found.reverse();
+            let making = workers(view, &people)?.into_iter().filter(|w| w.face.mood != Mood::Reading && w.is_named);
+            found.extend(making.take(MOMENTS / 2).map(|w| Moment { at: Some(w.face.name.clone()), name: format!("{}, not finished yet", w.does.trim_end_matches('.')), who: w.face }));
+            found.retain(|m| can_try(view, m.at.as_deref()));
+            Ok(found)
+        })
+    }
+
     pub fn glance(&self, person: &str) -> Result<Glance> {
         self.read(|view| {
             let since = view.value::<Millis>("SELECT at FROM looks WHERE person = ?1", (person,))?.unwrap_or(0);
@@ -357,12 +391,12 @@ impl Faces<'_> {
         Face { name: name.into(), n: self.all.get(name).map_or(0, |(n, _)| *n), mood }
     }
 
-    /// Who is here and has nothing to do, whoever was busy last first.
+    /// Who is here and has nothing to do. Everybody keeps their place; whoever sleeps stands last.
     fn free(&self, at_work: &[Worker]) -> Vec<Face> {
         let mut free: Vec<&(u32, Agent)> = self.all.values().filter(|(_, a)| self.view.project.is_here(&a.name) && !at_work.iter().any(|w| w.face.name == a.name)).collect();
-        free.sort_by_key(|(n, agent)| (std::cmp::Reverse(agent.seen), *n));
-        let mood = |agent: &Agent| if now() - agent.seen > TIRED { Mood::Asleep } else { Mood::Waiting };
-        free.into_iter().map(|(_, agent)| self.face(&agent.name, mood(agent))).collect()
+        let asleep = |agent: &Agent| now() - agent.seen > TIRED;
+        free.sort_by_key(|(n, agent)| (asleep(agent), *n));
+        free.into_iter().map(|(_, agent)| self.face(&agent.name, if asleep(agent) { Mood::Asleep } else { Mood::Waiting })).collect()
     }
 }
 
@@ -401,13 +435,13 @@ fn workers(view: &View, people: &Faces) -> Result<Vec<Worker>> {
             Some(goal) => format!("“{}”", short(first_line(&view.task(goal)?.wish), 60)),
             None => "looks after what nobody sees".into(),
         };
-        let mut both = vec![Worker { face: people.face(&w.agent, mood), does, says, asks: asks.map(|(id, _)| *id), goal, tries, tested: false, side: None }];
+        let mut both = vec![Worker { face: people.face(&w.agent, mood), does, is_named: !task.people.is_empty(), says, asks: asks.map(|(id, _)| *id), goal, tries, tested: false, side: None }];
         if let Some(s) = last.filter(|_| handed_in) {
             let readers: Vec<&Workspace> = active.iter().filter(|r| r.review == Some(s.id)).collect();
             for r in readers {
                 if placed.insert(r.agent.clone()) {
                     let says = format!("If I can’t break what {} made, it’s yours.", w.agent);
-                    both.push(Worker { face: people.face(&r.agent, Mood::Reading), does: format!("tries to break what {} made", w.agent), says, asks: None, goal, tries: 0, tested: false, side: None });
+                    both.push(Worker { face: people.face(&r.agent, Mood::Reading), does: format!("tries to break what {} made", w.agent), is_named: false, says, asks: None, goal, tries: 0, tested: false, side: None });
                     both[0].tested = true;
                 }
             }
@@ -699,9 +733,18 @@ fn questions(view: &View, people: &Faces, since: Millis) -> Result<Vec<Question>
     Ok(found)
 }
 
-/// An outcome has no id that agents know, so what a person says about one begins with its title.
-pub fn about(title: &str, text: &str) -> String {
-    format!("About “{title}”: {text}")
+/// An outcome has no id that agents know, so what a person says about one begins with its title, and
+/// with the spot if they pointed at one.
+pub fn about(title: &str, spot: &str, text: &str) -> String {
+    let comma = if spot.is_empty() { "" } else { ", " };
+    format!("About “{title}”{comma}{spot}: {text}")
+}
+
+/// The title and the words of what `about` wrote.
+fn read_about(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("About “")?;
+    let end = [rest.find("”: "), rest.find("”, ")].into_iter().flatten().min()?;
+    Some((&rest[..end], rest[end..].split_once(": ")?.1))
 }
 
 fn said(view: &View, people: &Faces, place: Place) -> Result<Vec<Said>> {
@@ -720,13 +763,15 @@ fn said(view: &View, people: &Faces, place: Place) -> Result<Vec<Said>> {
     all.reverse();
     let mut found: Vec<Said> = vec![];
     for m in all {
-        let (about, text) = m.text.strip_prefix("About “").and_then(|rest| rest.split_once("”: ")).unwrap_or(("", &m.text));
+        let (about, text) = read_about(&m.text).unwrap_or(("", &m.text));
         let answers = m.reply_to.is_some_and(|id| found.iter().any(|said| said.id == id));
         if matches!(place, Place::Outcome(title) if title != about && !answers) {
             continue;
         }
+        let wish = m.task.filter(|_| about.is_empty() && !answers).map(|id| view.task(id)).transpose()?.map(|t| t.wish).unwrap_or_default();
+        let about = if wish.is_empty() { about.into() } else { format!("“{}”", short(first_line(&wish), 60)) };
         let who = people.all.contains_key(&m.sender).then(|| people.face(&m.sender, Mood::Writing));
-        found.push(Said { id: m.id, who, about: about.into(), text: text.into() });
+        found.push(Said { id: m.id, who, about, text: text.into() });
     }
     Ok(found.split_off(found.len().saturating_sub(12)))
 }

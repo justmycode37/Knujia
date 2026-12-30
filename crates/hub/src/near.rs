@@ -116,7 +116,7 @@ pub fn called(name: &str, kind: Kind) -> String {
 /// Whether a file that uses some name can mean the one that is defined in `path`. There are many
 /// functions called `new`, so it also has to mention the type, or the file: `near` for
 /// `hub/src/near.rs`, `code` for `code/src/lib.rs`.
-fn refers(text: &[u8], path: &str, name: &str) -> bool {
+pub fn refers(text: &[u8], path: &str, name: &str) -> bool {
     const SAY_NOTHING: [&str; 7] = ["src", "lib", "mod", "index", "main", "init", "__init__"];
     let from = name.rsplit("::").nth(1).or_else(|| path.rsplit('/').map(|part| part.split('.').next().unwrap_or_default()).find(|part| !part.is_empty() && !SAY_NOTHING.contains(part)));
     let Some(from) = from.map(str::as_bytes) else { return false };
@@ -199,21 +199,42 @@ fn meetings(view: &View, w: &Workspace) -> Result<Vec<Meeting>> {
     Ok(found)
 }
 
-/// What one changes and the other has begun to call. `to_me` is for the one who calls.
-fn broken_calls(view: &View, changer: &Footprint, caller: &Footprint, changer_name: &str, caller_name: &str) -> Result<Vec<Fact>> {
-    let mut facts = vec![];
+/// What one changes, in which file, and where the other has begun to call it.
+fn calls<'a>(view: &View, changer: &'a Footprint, caller: &Footprint) -> Result<Vec<(&'a str, &'a SymbolChange, String)>> {
+    let mut found = vec![];
     for g in &changer.files {
         for c in g.changes.iter().filter(|c| matches!(c.kind, Kind::Function | Kind::Type) && matches!(c.change, What::Signature { .. } | What::Removed)) {
             if let Some(place) = caller.calls(view, &g.path, &c.name)? {
-                facts.push(Fact {
-                    key: format!("calls {}", c.name),
-                    to_me: format!("{changer_name} is changing what you use in {place}, not landed yet: {c} ({})", g.path),
-                    to_them: format!("{caller_name} has begun to use {} as it was, in {place}", called(&c.name, c.kind)),
-                });
+                found.push((&*g.path, c, place));
             }
         }
     }
-    Ok(facts)
+    Ok(found)
+}
+
+/// `to_me` is for the one who calls.
+fn broken_calls(view: &View, changer: &Footprint, caller: &Footprint, changer_name: &str, caller_name: &str) -> Result<Vec<Fact>> {
+    let fact = |(path, c, place): (&str, &SymbolChange, String)| Fact {
+        key: format!("calls {}", c.name),
+        to_me: format!("{changer_name} is changing what you use in {place}, not landed yet: {c} ({path})"),
+        to_them: format!("{caller_name} has begun to use {} as it was, in {place}", called(&c.name, c.kind)),
+    };
+    Ok(calls(view, changer, caller)?.into_iter().map(fact).collect())
+}
+
+/// What this work has begun to call, and trunk has changed since its base. Such work merges without
+/// a conflict and is broken all the same, which nobody sees where no check does.
+pub fn outdated_calls(view: &View, w: &Workspace, trunk: Hash) -> Result<Vec<String>> {
+    if w.base_tree == trunk {
+        return Ok(vec![]);
+    }
+    let landed = footprint(view, &Workspace { id: WorkspaceId(0), tree: trunk, ..w.clone() })?;
+    let moved = |c: &SymbolChange| landed.files.iter().find(|f| f.changes.iter().any(|new| new.name == c.name && matches!(new.change, What::Added { .. })));
+    let line = |(path, c, place): (&str, &SymbolChange, String)| match moved(c).filter(|_| c.change == What::Removed) {
+        Some(to) => format!("{place}: {} is in {} now, not in {path}", called(&c.name, c.kind), to.path),
+        None => format!("{place}: {c} ({path})"),
+    };
+    Ok(calls(view, &landed, &*footprint(view, w)?)?.into_iter().map(line).collect())
 }
 
 /// Where the edits of two agents to one file don't merge, if so.
@@ -226,8 +247,7 @@ fn collision(view: &View, w: &Workspace, f: &Touched, other: &Workspace, g: &Tou
     let ((base_a, a), (base_b, b)) = if (w.base, w.id) < (other.base, other.id) { ((f.before, mine), (g.before, theirs)) } else { ((g.before, theirs), (f.before, mine)) };
     let hash = |f: FileRef| Some(f.hash);
     let place = view.project.versions.collisions.get(&f.path, &[base_a.and_then(hash), hash(a), base_b.and_then(hash), hash(b)], || {
-        let policy = view.project.policy();
-        let options = Options { keep_both: policy.keep_both && !policy.checks.is_empty(), labels: None, syntax: Some(&knujia_code::Meaning) };
+        let options = Options { labels: None, syntax: Some(&knujia_code::Meaning) };
         let mut draft = Draft::new(view);
         let mut a = a;
         if base_a != base_b

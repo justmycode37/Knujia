@@ -27,6 +27,7 @@ hyper-util = { version = "0.1", features = ["service", "tokio"] }
 futures-core = "0.3"
 libc = "0.2"
 maud = { version = "0.28", features = ["axum"] }
+memchr = "2"
 parking_lot = "0.13"
 rayon = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -48,8 +49,9 @@ type_complexity = "allow"
 unsafe_op_in_unsafe_fn = "deny"
 
 # Tests need quick builds. The dependencies are built once, so they can be fast.
+# A panic names its file and line without debug info, and half of every build directory was made of it.
 [profile.dev]
-debug = "line-tables-only"
+debug = false
 
 [profile.dev.package."*"]
 opt-level = 2

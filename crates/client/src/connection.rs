@@ -2,7 +2,7 @@
 //! call has an id, and the hub answers a call that it has seen before with its first answer.
 
 use crate::local;
-use knujia_core::{Error, Result, err, fail};
+use knujia_core::{Error, Result, err, fail, plug};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,10 +104,12 @@ impl Connection {
         let out = stream.get_mut();
         // The hub may refuse a body before it has all of it. Then its answer says why.
         let sent = out.write_all(head.as_bytes()).and_then(|()| out.write_all(body));
+        plug::moment();
         let (status, answer, stays_open) = match receive(&mut stream) {
             Err(e) => return Err(sent.err().unwrap_or(e)),
             Ok(answer) => answer,
         };
+        plug::moment();
         if sent.is_ok() && stays_open {
             self.idle.lock().unwrap_or_else(PoisonError::into_inner).push(stream);
         }
@@ -176,6 +178,10 @@ pub fn new_id() -> String {
     let mut bytes = [0; 12];
     getrandom::fill(&mut bytes).expect("the system has random numbers");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn is_id(text: &str) -> bool {
+    text.len() == 24 && text.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 #[cfg(test)]

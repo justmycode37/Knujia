@@ -1,0 +1,209 @@
+//! Everything at once: agents side by side in directories on a disk, some with a second one, and a
+//! hub that somebody kills now and then. No edit may get lost, or come twice.
+
+use crate::player::{Player, Said};
+use crate::truth;
+use crate::world::World;
+use std::collections::BTreeSet;
+use std::env::var;
+use std::fs;
+use std::ops::Range;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::time::Duration;
+
+/// Random numbers that are the same every time. What happens at the same time isn't, so a seed
+/// only makes it likely to see something again.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % sides as u64) as usize
+    }
+}
+
+fn number(name: &str) -> Option<u64> {
+    var(name).ok()?.parse().ok()
+}
+
+/// One in a normal test run. `STORMS=100 cargo test -p knujia storm` has more, `SEED=17` only that
+/// one, and `AGENTS` and `STEPS` make them larger.
+fn storms() -> Range<u64> {
+    number("SEED").map_or(0..number("STORMS").unwrap_or(1), |seed| seed..seed + 1)
+}
+
+/// An agent, and what is known about what it did.
+struct Hand<'w> {
+    player: Player<'w>,
+    dice: Dice,
+    /// Lines that nobody else ever writes. They have to be somewhere at the end.
+    lines: BTreeSet<String>,
+}
+
+impl Hand<'_> {
+    fn call(&mut self, words: &[&str]) -> Said {
+        let said = self.player.say(words);
+        let code = said.reply["error"]["code"].as_str().unwrap_or_default();
+        assert!(said.ok || !["", "internal", "hub_down", "damaged", "bad_input"].contains(&code), "{:?} {words:?}: {:#}", self.player.name, said.reply);
+        said
+    }
+
+    /// Settles all conflicts: what either side has stays, once.
+    fn keep_both(&self) {
+        for (path, text) in self.player.files() {
+            if !text.contains("\n>>>>>>> trunk: ") {
+                continue;
+            }
+            let (mut inside, mut before) = (false, false);
+            let (mut settled, mut there): (Vec<&str>, BTreeSet<&str>) = Default::default();
+            for line in text.lines() {
+                match line {
+                    _ if line.starts_with("<<<<<<< yours: ") => (inside, before) = (true, false),
+                    _ if line.starts_with(">>>>>>> trunk: ") => (inside, before) = (false, false),
+                    "||||||| before" => before = true,
+                    "=======" => before = false,
+                    _ if before => {}
+                    _ => {
+                        if there.insert(line) || !inside {
+                            settled.push(line);
+                        }
+                    }
+                }
+            }
+            self.player.write(&path, &(settled.join("\n") + "\n"));
+        }
+    }
+
+    fn settle(&mut self) {
+        self.call(&["save", "--merge"]);
+        self.keep_both();
+    }
+
+    fn pick(&mut self) -> Option<(String, String)> {
+        let files = self.player.files();
+        let at = self.dice.roll(files.len() + 1);
+        files.into_iter().nth(at)
+    }
+
+    fn edit(&mut self, line: &str) {
+        self.keep_both();
+        let (path, text) = self.pick().unwrap_or_else(|| (format!("{}/{line}.txt", ["src", "docs", "a/b/c"][self.dice.roll(3)]), String::new()));
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.insert(self.dice.roll(lines.len() + 1), line);
+        self.player.write(&path, &(lines.join("\n") + "\n"));
+        self.lines.insert(line.into());
+    }
+
+    fn rename(&mut self, name: &str) {
+        if let Some((path, _)) = self.pick() {
+            self.player.write(&format!("moved/{name}.txt"), "");
+            fs::rename(self.player.dir.join(path), self.player.dir.join(format!("moved/{name}.txt"))).unwrap();
+        }
+    }
+
+    /// Lands what it has, and closes what turned out to need nothing. `false` if there is nothing.
+    fn finish(&mut self) -> bool {
+        self.settle();
+        if self.call(&["land", "The end", "The storm is over."]).ok {
+            return true;
+        }
+        let begun = self.call(&["start"]).reply;
+        let edited = begun["so_far"].get("edited").is_some() || begun.get("goes_on_from").is_some();
+        if let Some((task, _)) = begun["task"].as_str().and_then(|task| task.split_once(' '))
+            && !edited
+        {
+            self.call(&["task", "--task", task, "--state", "done", "--note", "Nothing to change."]);
+        }
+        begun.get("nothing").is_none()
+    }
+}
+
+/// The same agent on another computer, which has its token and an empty directory.
+fn elsewhere<'w>(world: &'w World, player: &Player<'w>) -> Player<'w> {
+    let name = player.name.clone().unwrap();
+    let dir = world.dir.with_file_name(format!("{name}-elsewhere"));
+    fs::create_dir_all(dir.join(".knujia")).unwrap();
+    fs::copy(player.dir.join(".knujia/config.json"), dir.join(".knujia/config.json")).unwrap();
+    // It is known by its directory there. The name would lead to the first one.
+    Player { world, name: None, dir }
+}
+
+fn storm(seed: u64) {
+    let names = ["amy", "ben", "cid", "dot", "eli", "fay", "gus", "hal", "ida", "jon", "kay", "leo", "mia", "ned", "ola", "pia", "ray", "sue", "tom", "uma"];
+    let names = &names[..number("AGENTS").map_or(4, |n| n as usize).min(names.len())];
+    let steps = number("STEPS").unwrap_or(15);
+    let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n"), ("src/b.txt", "1\n2\n3\n"), ("src/c.txt", "")]);
+    let hands: Vec<Mutex<Hand>> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let player = world.agent(name);
+            player.ok(&["save"]);
+            Mutex::new(Hand { player, dice: Dice(seed * 100 + i as u64), lines: BTreeSet::new() })
+        })
+        .collect();
+    let second = elsewhere(&world, &hands[0].lock().unwrap().player);
+    let mut hands = hands;
+    hands.push(Mutex::new(Hand { player: second, dice: Dice(seed * 100 + 99), lines: BTreeSet::new() }));
+
+    let busy = AtomicUsize::new(hands.len());
+    std::thread::scope(|scope| {
+        for (i, hand) in hands.iter().enumerate() {
+            let busy = &busy;
+            scope.spawn(move || {
+                // The one who pulls the plug has to stop also if this goes wrong.
+                struct Done<'a>(&'a AtomicUsize);
+                impl Drop for Done<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, SeqCst);
+                    }
+                }
+                let _done = Done(busy);
+                let hand = &mut *hand.lock().unwrap();
+                for step in 0..steps {
+                    let word = format!("s{seed}-{i}-{step}");
+                    match hand.dice.roll(20) {
+                        0..=8 => hand.edit(&word),
+                        9 => hand.rename(&word),
+                        10 | 11 => _ = hand.call(&["start", "--title", &word]),
+                        12 => _ = hand.call(&["save"]),
+                        13 => hand.settle(),
+                        14..=16 => {
+                            hand.settle();
+                            _ = hand.call(&["land", &word, "Because of the storm."]);
+                        }
+                        17 => _ = hand.call(&["show"]),
+                        _ => _ = hand.call(&["show", "a.txt"]),
+                    }
+                }
+            });
+        }
+        let mut dice = Dice(seed);
+        while busy.load(SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(50 + dice.roll(600) as u64));
+            world.kill_hub();
+        }
+    });
+
+    // The storm is over. Everybody finishes what they have, and what others have left behind.
+    let mut hands: Vec<Hand> = hands.into_iter().map(|hand| hand.into_inner().unwrap()).collect();
+    let mut rounds = 0;
+    while hands.iter_mut().map(Hand::finish).filter(|more| *more).count() > 0 {
+        rounds += 1;
+        assert!(rounds < 50, "seed {seed}: this never ends");
+    }
+    hands.iter_mut().for_each(|hand| _ = hand.call(&["save"]));
+    let trunk = world.trunk();
+    for line in hands.iter().flat_map(|hand| &hand.lines) {
+        // It may be in two files: whoever is asked which one to keep keeps both.
+        let most = trunk.values().map(|text| text.lines().filter(|there| there == line).count()).max();
+        assert_eq!(most, Some(1), "seed {seed}: {line}");
+    }
+    truth::check(&world, &hands.iter().filter(|hand| hand.player.name.is_some()).map(|hand| &hand.player).collect::<Vec<_>>());
+}
+
+#[test]
+fn nothing_gets_lost_in_a_storm() {
+    storms().for_each(storm);
+}

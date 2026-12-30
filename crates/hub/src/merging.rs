@@ -5,24 +5,21 @@ use crate::project::View;
 use crate::rows::{Open, Workspace};
 use knujia_core::ids::ChangeId;
 use knujia_core::merge::{Conflict, Labels, Merged, Options, has_markers, merge_trees};
-use knujia_core::objects::{Draft, Source, diff_trees, find};
+use knujia_core::objects::{Draft, FileRef, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short};
-use knujia_core::{Hash, Result, err, reply};
+use knujia_core::{Hash, Result, err, keys, reply};
 use std::collections::BTreeMap;
 
 /// Merges two states that both come from `base`. In the files, `yours` gets the name of the work,
 /// and `trunk` that of whoever landed there since its base.
 pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, trunk: Hash) -> Result<(Hash, Merged)> {
-    let policy = view.project.policy();
     let task = w.task.and_then(|id| view.task(id).ok());
     let name = task.map_or_else(|| w.agent.clone(), |t| format!("{}, {} {}", w.agent, t.id, short(&t.title, 60)));
     let labels = |path: &str| {
         let last = view.changes_of(path, w.base, 1).unwrap_or_default().pop();
         Labels { yours: name.clone(), trunk: last.map_or_else(|| "landed".into(), |c| format!("{} by {}, {}", c.id, c.agent, short(&c.summary, 60))) }
     };
-    // Keeping both sides is a guess, so only if there are checks to catch a wrong one.
-    let keep_both = policy.keep_both && !policy.checks.is_empty();
-    merge_trees(draft, base, yours, trunk, &Options { keep_both, labels: Some(&labels), syntax: Some(&knujia_code::Meaning) })
+    merge_trees(draft, base, yours, trunk, &Options { labels: Some(&labels), syntax: Some(&knujia_code::Meaning) })
 }
 
 /// What is left to settle in a snapshot: the collisions of a merge, and the ones from before that
@@ -49,12 +46,22 @@ pub fn unsettled(source: &dyn Source, base: Hash, tree: Hash, before: &[Open], n
     Ok(open.into_values().collect())
 }
 
-/// Work with two versions of something still in it must not land.
+/// What must never be on trunk: two versions of something, or a key that opens something.
 pub fn check_settled(view: &View, w: &Workspace) -> Result<()> {
-    match marked(view, w.base_tree, w.tree)?.first() {
-        None => Ok(()),
-        Some((path, _)) => Err(err!("unsettled", "{path} still has both versions in it.").status(409).next("Settle what stands between the markers first.")),
+    let read = |file: Option<FileRef>| file.map(|f| view.blob(f.hash)).transpose().map(Option::unwrap_or_default);
+    for d in diff_trees(view, w.base_tree, w.tree)? {
+        let (before, text) = (read(d.before)?, read(d.after)?);
+        if has_markers(&text) && !has_markers(&before) {
+            return Err(err!("unsettled", "{} still has both versions in it.", d.path).status(409).next("Settle what stands between the markers first."));
+        }
+        if let Some(key) = keys::added(&d.path, &before, &text) {
+            return Err(err!("holds_a_key", "{}:{} holds a key of {}. What lands goes to everybody who gets the project, and stays in its history.", d.path, key.line, key.whose)
+                .status(409)
+                .next("Read it from the environment. Its value belongs into .env in the project's own folder, the one with .knujia in it: that is never versioned, and every new directory gets it.")
+                .next("If it opens nothing, write \"fake\" next to it."));
+        }
     }
+    Ok(())
 }
 
 /// Edited files that have two versions in them, between markers that weren't there before.

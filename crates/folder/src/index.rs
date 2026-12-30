@@ -5,11 +5,12 @@
 //! count, and another process that knows the beginning only reads what is new.
 
 use crate::disk::Stat;
+use crate::open_own;
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::{Hash, Result};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -202,7 +203,7 @@ impl Index {
     /// every file counts as an edit, and the hub finds out which ones it knows. Says whether this is
     /// a beginning, so that nothing that was known before counts.
     pub fn refresh(&mut self) -> Result<bool> {
-        let mut file = match File::open(&self.path) {
+        let mut file = match open_own(&self.path, File::options().read(true)) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 *self = Index::new(std::mem::take(&mut self.path));
                 return Ok(true);
@@ -268,7 +269,7 @@ impl Index {
             drop(files);
             let new = self.path.with_extension("new");
             crate::step()?;
-            let mut file = File::create(&new)?;
+            let mut file = open_own(&new, File::options().write(true).create(true).truncate(true))?;
             file.write_all(&record)?;
             self.inode = file.metadata()?.ino();
             crate::step()?;
@@ -276,7 +277,7 @@ impl Index {
             (self.read, self.full) = (record.len() as u64, record.len() as u64);
         } else {
             crate::step()?;
-            let mut file = OpenOptions::new().write(true).open(&self.path)?;
+            let mut file = open_own(&self.path, File::options().write(true))?;
             // Whatever comes after the last good record was cut off by a crash.
             file.set_len(self.read)?;
             file.seek(SeekFrom::Start(self.read))?;

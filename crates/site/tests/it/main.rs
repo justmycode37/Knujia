@@ -177,7 +177,8 @@ async fn only_a_person_gets_in() {
         site.app = router(site.hub.clone()).layer(Extension(Person(who)));
         for path in ["/", "/p/knujia", "/p/knujia/live?place=&since=0", "/p/knujia/proof/10/now"] {
             let page = site.get(path).await;
-            assert!(page.status == 401 && !page.text.contains("knujia\""), "{path}: {}", page.status);
+            assert!(page.status == 401 && !page.text.contains("Pull the plug"), "{path}: {}", page.status);
+            assert!(page.text.contains("action=\"/in\""), "{path} has no door");
         }
         assert_eq!(site.post("/p/knujia/wish", "text=hi").await.status, 401);
     }
@@ -220,7 +221,7 @@ async fn a_look_at_the_page_gets_only_the_parts_that_changed() {
 
     // At first everything comes, in the version that the page already has.
     let first = next().await;
-    assert_eq!(first.as_object().unwrap().len(), 3);
+    assert_eq!(first.as_object().unwrap().len(), 4);
     for (_, html) in first.as_object().unwrap() {
         assert!(page.contains(html.as_str().unwrap()), "{html}");
     }
@@ -229,4 +230,24 @@ async fn a_look_at_the_page_gets_only_the_parts_that_changed() {
     let second = next().await;
     assert_eq!(second.as_object().unwrap().keys().collect::<Vec<_>>(), ["news"]);
     assert!(second["news"].as_str().unwrap().contains("The second thing works"));
+}
+
+#[tokio::test]
+async fn the_product_runs_under_an_address_of_its_own_and_can_be_pulled_through_time() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    assert!(!site.get("/p/p").await.text.contains("Try it"));
+    let first = s.shows("opus-1", "A first page", "<h1>One</h1>");
+    s.shows("opus-1", "A better page", "<h1>Two</h1>");
+    assert!(site.get("/p/p").await.text.contains("href=\"/p/p/try\""));
+
+    let page = site.get("/p/p/try").await;
+    let address = page.text.split("<iframe src=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+    assert!(address.starts_with("http://") && address.contains(".localhost:"), "{address}");
+    assert!(page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("frame-src 'self' http://localhost:* http://*.localhost:*"));
+    assert!(seen(&page.text).contains("A first page") && seen(&page.text).contains("Now"), "{}", seen(&page.text));
+    // What it was then has another address. A moment that nobody knows has none.
+    let then = site.get(&format!("/p/p/door?at={first}")).await;
+    assert!(then.status == 200 && then.text != address && then.text.starts_with("http://"), "{}", then.text);
+    assert_eq!(site.get("/p/p/try?at=C99").await.status, 404);
 }

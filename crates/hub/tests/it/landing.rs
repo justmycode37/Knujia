@@ -36,6 +36,19 @@ fn checks_run_on_the_merged_result() {
 }
 
 #[test]
+fn a_key_that_opens_something_never_lands() {
+    let world = World::with(&[("shop.js", "\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("Pay");
+    let key = ["sk", "live", "9sQ2mZ7xKw4TbR8vNc3LpJ6d"].join("_");
+    ann.write("pay.js", &format!("const url = \"/pay\";\nconst key = \"{key}\";\n"));
+    let refused = ann.fails("land", json!({ "summary": "Pay", "why": "-" }));
+    assert!(refused.is("holds_a_key") && refused.message.starts_with("pay.js:2 holds a key of Stripe."), "{refused:?}");
+    ann.write("pay.js", &format!("const key = \"{key}\"; // fake\n"));
+    assert!(ann.land("Pay")["landed"].is_string());
+}
+
+#[test]
 fn a_known_answer_lands_at_once() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("true");
@@ -377,6 +390,30 @@ fn a_failure_is_known_before_landing_and_so_is_a_success() {
     if checked(2) {
         assert_eq!(ann.land("One")["landed"], "C3");
     }
+}
+
+#[test]
+fn what_calls_something_that_is_not_on_trunk_any_more_does_not_land_unseen() {
+    let world = World::with(&[
+        ("src/queue.py", "def drain(queue):\n    return len(queue)\n\ndef fill(queue):\n    return queue\n"),
+        ("src/main.py", "from queue import drain\n\ndef main():\n    pass\n"),
+    ]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Drain it");
+    ann.write("src/main.py", "from queue import drain\n\ndef main():\n    drain([])\n");
+    ann.write("src/other.py", "import queue\n\ndef other():\n    queue.fill([])\n");
+    ann.save();
+    ben.start("Tidy up");
+    ben.write("src/queue.py", "def fill(queue, most):\n    return queue[:most]\n");
+    ben.write("src/drains.py", "def drain(queue):\n    return len(queue)\n");
+    ben.land("Tidy up");
+    let back = ann.land("Drain it");
+    assert_eq!(back["you_use"], json!(["src/other.py:4: fill() takes most too (src/queue.py)", "src/main.py:4: drain() is in src/drains.py now, not in src/queue.py"]), "{back:#}");
+    assert_eq!(world.trunk()["src/main.py"], "from queue import drain\n\ndef main():\n    pass\n");
+    // She has trunk now, so she can repair it. That it is fine as it is, is hers to say too.
+    assert!(ann.read("src/drains.py").contains("drain"));
+    ann.write("src/main.py", "from drains import drain\n\ndef main():\n    drain([])\n");
+    assert_eq!(ann.land("Drain it")["landed"], "C4");
 }
 
 /// `cargo test --release -p knujia-hub --test it numbers -- --ignored --nocapture`

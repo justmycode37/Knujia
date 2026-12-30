@@ -512,6 +512,7 @@ dependencies = [
  "knujia-code",
  "knujia-core",
  "libc",
+ "memchr",
  "parking_lot",
  "rayon",
  "rusqlite",

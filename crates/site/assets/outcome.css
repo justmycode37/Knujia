@@ -5,9 +5,11 @@
 .stage > .maker { position: absolute; z-index: 1; bottom: 100%; right: 3.5rem; line-height: 0; }
 .stage iframe { display: block; width: 100%; height: var(--tall); border: 0; border-radius: inherit; }
 
-/* A scene comes when it says that it works. Until then, and if it breaks, whoever made it stands there. */
-.proof .stage.loading { height: 0; margin: 0; overflow: hidden; visibility: hidden; } .proof .stage[data-scene]:not(.loading, .ready) { display: none; }
-.proof:has(.loading, .ready) > .mark { display: none; }
+/* A scene is there when it says that it works. Its place is there from the beginning, so nothing jumps. If it breaks, and without a script, whoever made it stands there instead. */
+.proof .stage[data-scene] { min-height: var(--tall); } .loading iframe { visibility: hidden; }
+.proof .stage.broken { display: none; }
+@media (scripting: none) { .proof .stage[data-scene] { display: none; } }
+@media (scripting: enabled) { .proof:has(.stage[data-scene]:not(.broken)) > .mark { display: none; } }
 
 /* A number, and what it was before */
 .number { display: grid; align-content: center; justify-items: center; gap: .5rem; min-height: 20rem; padding: 2rem; text-align: center; color: var(--muted); font-size: 1.125rem; }
