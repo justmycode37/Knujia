@@ -20,7 +20,7 @@ export type Conflict = {
 export type TextMerge = {
   text: string;
   regions: Region[];
-  /** Lines where both sides added something in the same place and both were kept. */
+  /** Lines where both sides changed the same spot without contradicting each other, and both were kept. */
   keptBoth: number[];
 };
 
@@ -38,6 +38,9 @@ export const hasMarkers = (text: string) => /^(<<<<<<< yours: |>>>>>>> trunk: |\
 /**
  * Three-way merge by lines. Text is handled as latin1, one character per byte, so bytes that
  * aren't valid UTF-8 survive untouched.
+ *
+ * Like Git, it calls changes to neighbouring lines a conflict. With `keepBoth` it doesn't, and it
+ * also keeps two separate additions in the same place.
  */
 export function mergeText(
   base: string, yours: string, trunk: string,
@@ -56,22 +59,38 @@ export function mergeText(
   const shift = { y: 0, t: 0 };
   let done = 0;
 
+  const next = (side: 'y' | 't') => sides[side][at[side]];
+  /** Takes the changes of one side that belong to a range ending at `end`. */
   const take = (side: 'y' | 't', end: number): { end: number; hunks: Hunk[] } => {
     const taken: Hunk[] = [];
-    while (at[side] < sides[side].length && sides[side][at[side]]!.a0 <= end) {
-      const h = sides[side][at[side]++]!;
+    for (let h = next(side); h && (options.keepBoth ? h.a0 < end : h.a0 <= end); h = next(side)) {
+      at[side]++;
       taken.push(h);
       end = Math.max(end, h.a1);
     }
     return { end, hunks: taken };
   };
+  let last: 'y' | 't' | undefined;
 
-  while (at.y < sides.y.length || at.t < sides.t.length) {
-    const start = Math.min(sides.y[at.y]?.a0 ?? Infinity, sides.t[at.t]?.a0 ?? Infinity);
-    // Grow the range until neither side has another change touching it.
+  while (next('y') || next('t')) {
+    const start = Math.min(next('y')?.a0 ?? Infinity, next('t')?.a0 ?? Infinity);
     let end = start;
     const mine: Hunk[] = [];
     const theirs: Hunk[] = [];
+    if (options.keepBoth) {
+      // What is added in front of a line has nothing to do with a change to that line.
+      const first = { y: next('y')?.a0 === start && next('y'), t: next('t')?.a0 === start && next('t') };
+      const adds = { y: first.y && first.y.a1 === start, t: first.t && first.t.a1 === start };
+      const only = adds.y && !adds.t ? 'y' : adds.t && !adds.y ? 't' : undefined;
+      for (const side of ['y', 't'] as const) {
+        const h = first[side];
+        if (!h || (only && only !== side)) continue;
+        at[side]++;
+        (side === 'y' ? mine : theirs).push(h);
+        end = Math.max(end, h.a1);
+      }
+    }
+    // Grow the range until neither side has another change in it.
     for (;;) {
       const a = take('y', end);
       const c = take('t', a.end);
@@ -80,6 +99,10 @@ export function mergeText(
       if (c.end === end && !a.hunks.length && !c.hunks.length) break;
       end = c.end;
     }
+    // Neighbours were both kept. That is a guess, so it is reported.
+    const side = mine.length && theirs.length ? undefined : mine.length ? 'y' : 't';
+    if (start === done && last && side && side !== last) keptBoth.push(out.length + 1);
+    last = side;
     out.push(...b.slice(done, start));
     done = end;
     const range = (lines: string[], side: 'y' | 't', used: Hunk[]) => {

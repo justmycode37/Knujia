@@ -1,12 +1,13 @@
 import { fail } from './errors.ts';
 import { hasMarkers, mergeTrees, type Conflict, type TreeMerge } from './merge.ts';
-import { addLeases, mergeOptions, nearby, radar, trunkNews, viewChange, warnOthers } from './nearby.ts';
-import { notesFor, recentChanges } from './history.ts';
+import { notesFor, recentChanges, viewChange } from './history.ts';
+import { mergeOptions, nearby, radar, setPlan, trunkNews, warnBoth } from './nearby.ts';
 import { isHash, type Edit, type FileKind } from './objects.ts';
-import { checkPath, overlaps } from './paths.ts';
+import { checkPath, cleanPattern } from './paths.ts';
+import { promisesFor } from './promises.ts';
 import { OPEN_STATES, type Repo, type SubmissionRow, type TaskRow, type WorkspaceRow } from './repo.ts';
-import type { Ctx } from './talk.ts';
-import { addTasks, closeWork, describeTask, unmetNeeds, viewTask } from './tasks.ts';
+import { tell, type Ctx } from './talk.ts';
+import { addTasks, closeWork, describeTask, needsOf, unmetNeeds, viewTask } from './tasks.ts';
 import { ago, id, num, some, trim } from './util.ts';
 
 /** A conflict the workspace still has to settle. `hash` is what the sync wrote there. */
@@ -25,7 +26,6 @@ export function sweep(repo: Repo) {
     repo.db.tx(() => {
       repo.db.run(`UPDATE workspaces SET state = 'orphaned' WHERE id = ?`, w.id);
       repo.db.run(`UPDATE tasks SET state = 'open', assignee = NULL, updated = ? WHERE id = ? AND state = 'claimed'`, Date.now(), w.task);
-      repo.db.run('DELETE FROM leases WHERE workspace = ?', w.id);
       repo.event('orphaned', w.agent, id('T', w.task), `silent for ${ago(w.seen)}, so the task is free again`);
     });
   }
@@ -47,14 +47,14 @@ function pickTask(repo: Repo, agent: string): TaskRow | undefined {
   );
   const scored = ready.map((task) => {
     const near = nearby(repo, agent, JSON.parse(task.paths) as string[]);
-    return { task, crowd: near.length, shut: near.some((n) => n.lease?.includes('exclusive on ')) };
+    return { task, crowd: near.length, shut: near.some((n) => n.exclusive) };
   });
   return scored
     .filter((s) => !s.shut)
     .sort((a, b) => b.task.priority - a.task.priority || a.crowd - b.crowd || a.task.id - b.task.id)[0]?.task;
 }
 
-function claim(repo: Repo, agent: string, task: TaskRow): WorkspaceRow {
+export function claimFor(repo: Repo, agent: string, task: TaskRow): WorkspaceRow {
   const name = id('T', task.id);
   if (task.state === 'done' || task.state === 'cancelled') {
     fail('task_closed', `${name} is ${task.state}.`, { next: ['Call start with no task to get the next one.'] });
@@ -86,7 +86,7 @@ function claim(repo: Repo, agent: string, task: TaskRow): WorkspaceRow {
     inherit?.note ?? '', inherit?.conflicts ?? '[]', now, now,
   ).id;
   repo.db.run(`UPDATE tasks SET state = 'claimed', assignee = ?, updated = ? WHERE id = ?`, agent, now, task.id);
-  addLeases(repo, { agent, workspace: n, patterns: JSON.parse(task.paths) as string[], mode: 'intent', reason: `${name} ${task.title}` });
+  setPlan(repo, repo.workspace(n), JSON.parse(task.paths) as string[], task.title);
   store(repo, repo.workspace(n), 'start');
   repo.event('claimed', agent, name, task.title);
   return repo.workspace(n);
@@ -95,19 +95,24 @@ function claim(repo: Repo, agent: string, task: TaskRow): WorkspaceRow {
 export async function start(ctx: Ctx, a: { task?: string; title?: string; spec?: string; paths?: string[]; wait_s?: number }) {
   const { repo, agent } = ctx;
   sweep(repo);
-  const before = activeWorkspace(repo, agent.name)?.id;
-  const named = a.task || a.title;
-  const take = () => repo.db.tx(() => {
-    if (a.title) return claim(repo, agent.name, addTasks(ctx, [{ title: a.title, spec: a.spec, paths: a.paths }])[0]!.task);
-    if (a.task) return claim(repo, agent.name, repo.task(num('T', a.task)));
+  let resumed = false;
+  const choose = (): WorkspaceRow | undefined => {
+    if (a.title) return claimFor(repo, agent.name, addTasks(ctx, [{ title: a.title, spec: a.spec, paths: a.paths }])[0]!.task);
+    if (a.task) return claimFor(repo, agent.name, repo.task(num('T', a.task)));
     const current = activeWorkspace(repo, agent.name);
     if (current) return current;
     const next = pickTask(repo, agent.name);
-    return next && claim(repo, agent.name, next);
+    return next && claimFor(repo, agent.name, next);
+  };
+  const take = () => repo.db.tx(() => {
+    const newest = repo.db.get<{ id: number | null }>('SELECT max(id) AS id FROM workspaces')!.id ?? 0;
+    const w = choose();
+    resumed = !!w && w.id <= newest;
+    return w;
   });
-  const w = named ? take()! : await repo.until(take, a.wait_s ?? 0, ctx.signal);
+  const w = a.task || a.title ? take()! : await repo.until(take, a.wait_s ?? 0, ctx.signal);
   if (!w) return nothingReady(repo);
-  return describeWork(repo, w, w.id === before);
+  return describeWork(repo, w, resumed);
 }
 
 function nothingReady(repo: Repo) {
@@ -134,6 +139,11 @@ function describeWork(repo: Repo, w: WorkspaceRow, resumed: boolean) {
   const inherited = !resumed && edited.length > 0 && previous;
   const last = repo.db.get<SubmissionRow>('SELECT * FROM submissions WHERE workspace = ? ORDER BY id DESC LIMIT 1', w.id);
   const conflicts = openConflicts(repo, w);
+  const near = nearby(repo, w.agent, patterns);
+  const others = repo.db.all<{ agent: string }>(
+    `SELECT DISTINCT w.agent FROM workspaces w JOIN presence p ON p.agent = w.agent WHERE w.state = 'active' AND w.agent <> ? AND p.seen > ?`,
+    w.agent, repo.aliveSince(),
+  );
   return trim({
     workspace: id('W', w.id), tree: w.tree, resumed: resumed || undefined,
     task: describeTask(repo, task),
@@ -145,8 +155,44 @@ function describeWork(repo: Repo, w: WorkspaceRow, resumed: boolean) {
     last_landing: resumed && last ? { submission: id('S', last.id), state: last.state, ...(JSON.parse(last.detail) as object) } : undefined,
     unresolved: conflicts.map((c) => c.path),
     notes: notesFor(repo, patterns),
+    promises: promisesFor(repo, w.agent, patterns, needsOf(repo, task.id).map((t) => t.id)),
     recent_changes: recentChanges(repo, patterns, 4),
-    nearby: nearby(repo, w.agent, patterns),
+    nearby: near,
+    next: near.length || others.length
+      ? [`${some((near.length ? near : others).map((n) => n.agent))} ${near.length > 1 || (!near.length && others.length > 1) ? 'are' : 'is'} working ${near.length ? 'in the same area' : 'too'}. Before you edit, call plan with the files and functions you will change.`]
+      : undefined,
+  });
+}
+
+// --- Planning ---
+
+/** Says what will change, before it does. Agents working in the same place hear of it. */
+export function plan(ctx: Ctx, a: { workspace?: string; paths: string[]; text: string; exclusive?: boolean }) {
+  const { repo, agent } = ctx;
+  return repo.db.tx(() => {
+    const w = ownWorkspace(ctx, a.workspace);
+    const patterns = a.paths.map(cleanPattern);
+    const near = nearby(repo, agent.name, patterns);
+    const names = [...new Set(near.map((n) => n.agent))];
+    if (near.some((n) => n.exclusive) || (a.exclusive && near.length)) {
+      const owner = near.find((n) => n.exclusive)?.agent;
+      fail('area_taken', owner ? `${owner} has this area to themselves for now.` : `${some(names)} already ${names.length > 1 ? 'work' : 'works'} there, so you can't have it to yourself.`, {
+        status: 409, data: { nearby: near },
+        next: [`Ask them: say with to="${owner ?? names[0]}", kind="question" and wait_s=50.`, ...(owner ? ['Or plan around their files.'] : ['Or plan without exclusive. Merging handles most overlaps.'])],
+      });
+    }
+    setPlan(repo, w, patterns, a.text, a.exclusive);
+    if (near.length) {
+      tell(repo, names, {
+        from: agent.name, target: names.join(', '), refs: [id('W', w.id)],
+        body: `My plan for ${id('T', w.task)} "${repo.task(w.task).title}": ${a.text} (${some(patterns, 8)})`,
+      });
+    }
+    repo.event('plan', agent.name, id('W', w.id), `${a.text} (${some(patterns)})`);
+    return trim({
+      planned: patterns, exclusive: a.exclusive || undefined, nearby: near,
+      next: near.length ? [`${some(names)} heard your plan. If your changes collide with theirs, agree on who does what before you edit: say.`] : undefined,
+    });
   });
 }
 
@@ -160,8 +206,8 @@ export function workspaceFiles(repo: Repo, w: number): string[] {
 export function store(repo: Repo, w: WorkspaceRow, note: string): number {
   const now = Date.now();
   const checkpoint = repo.db.run(
-    'INSERT INTO checkpoints (workspace, base_change, base_tree, tree, conflicts, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    w.id, w.base_change, w.base_tree, w.tree, w.conflicts, note, now,
+    'INSERT INTO checkpoints (workspace, parent, base_change, base_tree, tree, conflicts, note, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    w.id, w.checkpoint, w.base_change, w.base_tree, w.tree, w.conflicts, note, now,
   ).id;
   restore(repo, { ...w, checkpoint });
   return checkpoint;
@@ -208,10 +254,19 @@ function openConflicts(repo: Repo, w: WorkspaceRow, settled: string[] = []): Ope
   });
 }
 
+/** Refuses to go on while conflicts from the last sync are open. */
+export function requireSettled(repo: Repo, w: WorkspaceRow) {
+  const open = openConflicts(repo, w);
+  if (!open.length) return;
+  fail('unresolved_conflicts', `Settle ${some(open.map((c) => c.path))} from the last sync first.`, {
+    status: 409, next: ['Edit out the conflict markers. For a file without markers, save with resolved=["path"].'],
+  });
+}
+
 const KINDS = new Set<FileKind>(['f', 'x', 'l']);
 
-function readEdits(repo: Repo, edits: Record<string, [FileKind, string] | null>): Edit[] {
-  const limit = repo.policy.max_file_mb * 1024 * 1024;
+function readEdits(repo: Repo, edits: Record<string, [FileKind, string] | null>, limited = true): Edit[] {
+  const limit = limited ? repo.policy.max_file_mb * 1024 * 1024 : Infinity;
   return Object.entries(edits).map(([path, file]) => {
     checkPath(path);
     if (file === null) return { path, file };
@@ -236,7 +291,7 @@ export function applyEdits(repo: Repo, tree: string, edits: Record<string, [File
 }
 
 export function save(ctx: Ctx, a: {
-  workspace: string; parent: string; edits: Record<string, [FileKind, string] | null>; note?: string; resolved?: string[];
+  workspace: string; parent: string; edits: Record<string, [FileKind, string] | null>; note?: string; resolved?: string[]; auto?: boolean;
 }) {
   const { repo } = ctx;
   return repo.db.tx(() => {
@@ -253,14 +308,14 @@ export function save(ctx: Ctx, a: {
     const checkpoint = changed || a.note || next.conflicts !== w.conflicts ? store(repo, next, a.note ?? '') : w.checkpoint;
     const now = repo.workspace(w.id);
     const near = radar(repo, now);
-    warnOthers(repo, now, near);
+    const trunk = trunkNews(repo, now);
+    warnBoth(repo, now, near, trunk, !!a.auto);
     if (changed) repo.event('saved', w.agent, id('W', w.id), a.note ?? '');
     return trim({
       workspace: id('W', w.id), checkpoint: checkpoint ? id('K', checkpoint) : undefined, tree,
       files_changed: workspaceFiles(repo, w.id).length,
       unresolved: left.map((c) => (c.marked ? `${c.path}: conflict markers are still in it` : `${c.path}: decide, then save with resolved=["${c.path}"]`)),
-      others_in_your_files: near,
-      trunk: trunkNews(repo, now),
+      others_in_your_files: near, trunk,
     });
   });
 }
@@ -287,12 +342,7 @@ export function sync(ctx: Ctx, a: { workspace: string }) {
   const { repo } = ctx;
   return repo.db.tx(() => {
     const w = ownWorkspace(ctx, a.workspace);
-    const open = openConflicts(repo, w);
-    if (open.length) {
-      fail('unresolved_conflicts', `Settle ${some(open.map((c) => c.path))} from the last sync first.`, {
-        next: ['Edit out the conflict markers, then save. For a file with no markers, save with resolved=["path"].'],
-      });
-    }
+    requireSettled(repo, w);
     const head = repo.head();
     if (w.base_tree === head.tree) {
       if (w.base_change !== head.id) repo.db.run('UPDATE workspaces SET base_change = ? WHERE id = ?', head.id, w.id);
@@ -333,11 +383,12 @@ export function undo(ctx: Ctx, a: { workspace: string; to?: string }) {
   const { repo } = ctx;
   return repo.db.tx(() => {
     const w = ownWorkspace(ctx, a.workspace);
-    type Row = { id: number; workspace: number; base_change: number; base_tree: string; tree: string; conflicts: string; note: string; at: number };
+    type Row = { id: number; workspace: number; parent: number | null; base_change: number; base_tree: string; tree: string; conflicts: string; note: string; at: number };
     const rows = repo.db.all<Row>('SELECT * FROM checkpoints WHERE workspace = ? ORDER BY id DESC', w.id);
-    const target = a.to
-      ? rows.find((r) => r.id === num('K', a.to!))
-      : rows.find((r) => r.id < (w.checkpoint ?? Infinity) && r.tree !== w.tree);
+    const find = (n: number | null | undefined) => rows.find((r) => r.id === n);
+    let target = find(a.to ? num('K', a.to) : w.checkpoint);
+    // Back along the states this one came from. Edits that were undone before are not among them.
+    if (!a.to) while (target && target.tree === w.tree) target = find(target.parent);
     const list = rows.slice(0, 15).map((r) => trim({ checkpoint: id('K', r.id), note: r.note, ago: ago(r.at), current: r.id === (target?.id ?? w.checkpoint) || undefined }));
     if (!target) {
       fail('nothing_to_undo', a.to ? `${a.to} is not a checkpoint of ${id('W', w.id)}.` : 'This is the oldest state.', { data: { checkpoints: list } });
@@ -370,5 +421,27 @@ export function workspaceState(ctx: Ctx, a: { workspace: string }) {
   return { state: w.agent === ctx.agent.name ? w.state : 'orphaned', tree: w.tree };
 }
 
-/** Whether two agents' declared areas meet. */
-export const areasMeet = (a: string[], b: string[]) => a.some((p) => b.some((q) => overlaps(p, q)));
+/** Appends changes from elsewhere to trunk, such as a Git history. Files that can't be stored are left out. */
+export function importChanges(ctx: Ctx, a: {
+  changes: { summary: string; why?: string; author?: string; at?: number; git?: string; edits: Record<string, [FileKind, string] | null> }[];
+}) {
+  const { repo, agent } = ctx;
+  const clashes = new Set<string>();
+  repo.db.tx(() => {
+    for (const c of a.changes) {
+      let edits = readEdits(repo, c.edits, false);
+      let applied = repo.objects.apply(repo.head().tree, edits);
+      while (applied.collisions.length) {
+        for (const path of applied.collisions) clashes.add(path);
+        edits = edits.filter((e) => !applied.collisions.includes(e.path));
+        applied = repo.objects.apply(repo.head().tree, edits);
+      }
+      repo.addChange({
+        kind: 'import', tree: applied.tree, agent: { name: c.author ?? agent.name, role: 'human', model: '' },
+        summary: c.summary, why: c.why ?? '', at: c.at, extra: c.git ? { git: c.git } : {},
+      });
+    }
+  });
+  repo.event('imported', agent.name, id('C', repo.head().id), `${a.changes.length} changes`);
+  return { trunk: id('C', repo.head().id), clashes: [...clashes] };
+}

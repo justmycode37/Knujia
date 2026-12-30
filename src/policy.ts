@@ -11,7 +11,7 @@ export type Policy = {
   reviewers: 'any' | 'other_model';
   /** Reviewers can't see each other's verdicts until they have given their own. */
   blind_reviews: boolean;
-  /** When two agents add separate things in the same place, keep both. Needs checks to be safe. */
+  /** When two agents add things in the same place or change neighbouring lines, keep both. Only done if there are checks to catch a wrong guess. */
   keep_both: boolean;
   /** How many queued submissions are checked ahead of time. */
   parallel_checks: number;

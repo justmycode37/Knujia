@@ -6,7 +6,6 @@ import { ago, id, num, parseId, short, trim } from './util.ts';
 export type Ctx = { repo: Repo; agent: Agent; signal?: AbortSignal };
 
 export const HUB = 'hub';
-export const MESSAGE_KINDS = ['info', 'question', 'request', 'blocker'];
 
 /** Delivers a message to inboxes. */
 export function tell(repo: Repo, to: Iterable<string>, m: {
@@ -29,16 +28,16 @@ export const viewMessage = (m: MessageRow) => trim({
   refs: JSON.parse(m.refs) as string[], ago: ago(m.at),
 });
 
-/** Agents with unlanded work on a path, or a lease over it, then whoever last changed it. */
+/** Agents with unlanded work or a plan on a path, and whoever last changed it. */
 function aroundPath(repo: Repo, path: string): string[] {
   const near = new Set<string>();
   const changed = repo.db.all<{ agent: string; path: string }>(
     `SELECT w.agent, p.path FROM workspace_paths p JOIN workspaces w ON w.id = p.workspace WHERE w.state = 'active'`,
   );
   for (const row of changed) if (overlaps(path, row.path)) near.add(row.agent);
-  for (const lease of repo.db.all<{ agent: string; pattern: string }>('SELECT agent, pattern FROM leases')) {
-    if (overlaps(path, lease.pattern)) near.add(lease.agent);
-  }
+  for (const plan of repo.db.all<{ agent: string; pattern: string }>(
+    `SELECT p.agent, p.pattern FROM plans p JOIN workspaces w ON w.id = p.workspace WHERE w.state = 'active'`,
+  )) if (overlaps(path, plan.pattern)) near.add(plan.agent);
   const last = repo.db.get<{ agent: string }>(
     'SELECT c.agent FROM change_paths p JOIN changes c ON c.id = p.change WHERE p.path = ? ORDER BY c.id DESC LIMIT 1', path,
   );
@@ -47,7 +46,7 @@ function aroundPath(repo: Repo, path: string): string[] {
   return [...near].filter((name) => known.has(name));
 }
 
-function audience(repo: Repo, to: string): { readers: string[]; target: string; task?: number } {
+export function audience(repo: Repo, to: string): { readers: string[]; target: string; task?: number } {
   const everyone = repo.db.all<{ agent: string; role: string }>('SELECT agent, role FROM presence');
   const name = to.trim().replace(/^@/, '');
   if (name === 'all') return { readers: repo.online().map((a) => a.name), target: 'all' };
@@ -109,7 +108,7 @@ export function markRead(repo: Repo, agent: string, messages: number[]) {
   }
 }
 
-const unreadRows = (repo: Repo, agent: string, limit: number) => repo.db.all<MessageRow>(
+export const unreadRows = (repo: Repo, agent: string, limit: number) => repo.db.all<MessageRow>(
   'SELECT m.* FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ? AND r.read IS NULL ORDER BY m.id LIMIT ?',
   agent, limit,
 );

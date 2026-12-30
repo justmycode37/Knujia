@@ -152,7 +152,6 @@ export function closeWork(repo: Repo, t: TaskRow, state: 'dropped' | 'discarded'
   for (const w of repo.db.all<WorkspaceRow>(`SELECT * FROM workspaces WHERE task = ? AND state = 'active'`, t.id)) {
     repo.db.run('UPDATE workspaces SET state = ?, updated = ? WHERE id = ?', state, Date.now(), w.id);
     repo.db.run(`UPDATE submissions SET state = 'withdrawn', updated = ? WHERE workspace = ? AND state IN ${OPEN_STATES}`, Date.now(), w.id);
-    repo.db.run('DELETE FROM leases WHERE workspace = ?', w.id);
     if (w.agent !== by) {
       tell(repo, [w.agent], {
         from: by, target: id('T', t.id), task: t.id, kind: 'info',

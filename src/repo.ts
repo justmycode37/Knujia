@@ -38,13 +38,16 @@ export type ReviewRow = {
   id: number; submission: number; agent: string; role: Agent['role']; model: string;
   verdict: 'pending' | 'approve' | 'request_changes' | 'comment'; body: string; findings: string; at: number;
 };
-export type LeaseRow = {
-  id: number; agent: string; workspace: number | null; pattern: string; mode: 'intent' | 'exclusive';
-  reason: string; at: number; expires: number | null;
+export type PlanRow = {
+  id: number; agent: string; workspace: number; pattern: string; exclusive: number; text: string; at: number;
 };
 export type MessageRow = {
   id: number; sender: string; target: string; task: number | null; kind: string; body: string;
   reply_to: number | null; refs: string; at: number;
+};
+export type PromiseRow = {
+  id: number; agent: string; workspace: number | null; task: number | null; path: string; code: string; note: string;
+  state: 'open' | 'kept' | 'withdrawn' | 'replaced'; told: string; change: number | null; at: number;
 };
 export type NoteRow = {
   id: number; agent: string; kind: string; title: string; body: string; paths: string;
@@ -79,8 +82,8 @@ CREATE TABLE IF NOT EXISTS workspace_paths (
   workspace INTEGER NOT NULL REFERENCES workspaces, path TEXT NOT NULL, PRIMARY KEY (workspace, path)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS workspace_paths_path ON workspace_paths (path);
 CREATE TABLE IF NOT EXISTS checkpoints (
-  id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL REFERENCES workspaces, base_change INTEGER NOT NULL, base_tree TEXT NOT NULL,
-  tree TEXT NOT NULL, conflicts TEXT NOT NULL, note TEXT NOT NULL, at INTEGER NOT NULL);
+  id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL REFERENCES workspaces, parent INTEGER REFERENCES checkpoints,
+  base_change INTEGER NOT NULL, base_tree TEXT NOT NULL, tree TEXT NOT NULL, conflicts TEXT NOT NULL, note TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS checkpoints_workspace ON checkpoints (workspace);
 CREATE TABLE IF NOT EXISTS submissions (
   id INTEGER PRIMARY KEY, workspace INTEGER NOT NULL REFERENCES workspaces, agent TEXT NOT NULL, model TEXT NOT NULL,
@@ -95,9 +98,12 @@ CREATE TABLE IF NOT EXISTS check_runs (
   id INTEGER PRIMARY KEY, tree TEXT NOT NULL, name TEXT NOT NULL, run TEXT NOT NULL, ok INTEGER NOT NULL,
   detail TEXT NOT NULL, output TEXT NOT NULL, ms INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS check_runs_tree ON check_runs (tree);
-CREATE TABLE IF NOT EXISTS leases (
-  id INTEGER PRIMARY KEY, agent TEXT NOT NULL, workspace INTEGER REFERENCES workspaces, pattern TEXT NOT NULL, mode TEXT NOT NULL,
-  reason TEXT NOT NULL, at INTEGER NOT NULL, expires INTEGER);
+CREATE TABLE IF NOT EXISTS plans (
+  id INTEGER PRIMARY KEY, agent TEXT NOT NULL, workspace INTEGER NOT NULL REFERENCES workspaces, pattern TEXT NOT NULL,
+  exclusive INTEGER NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS promises (
+  id INTEGER PRIMARY KEY, agent TEXT NOT NULL, workspace INTEGER REFERENCES workspaces, task INTEGER REFERENCES tasks, path TEXT NOT NULL,
+  code TEXT NOT NULL, note TEXT NOT NULL, state TEXT NOT NULL, told TEXT NOT NULL, change INTEGER REFERENCES changes, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY, sender TEXT NOT NULL, target TEXT NOT NULL, task INTEGER REFERENCES tasks, kind TEXT NOT NULL,
   body TEXT NOT NULL, reply_to INTEGER REFERENCES messages, refs TEXT NOT NULL, at INTEGER NOT NULL);
@@ -156,6 +162,12 @@ export class Repo {
     });
   }
 
+  /** Calls `fn` after every event. */
+  listen(fn: () => void) {
+    this.#bus.on('event', fn);
+    return () => void this.#bus.off('event', fn);
+  }
+
   /** Waits until `check` finds something, or the time is up. Costs nothing while waiting. */
   async until<T>(check: () => T | undefined, seconds: number, signal?: AbortSignal): Promise<T | undefined> {
     const deadline = Date.now() + seconds * 1000;
@@ -209,6 +221,7 @@ export class Repo {
   change = (n: number) => this.#row<ChangeRow>('changes', 'C', n);
   message = (n: number) => this.#row<MessageRow>('messages', 'M', n);
   note = (n: number) => this.#row<NoteRow>('notes', 'N', n);
+  promise = (n: number) => this.#row<PromiseRow>('promises', 'P', n);
 
   head(): ChangeRow {
     return this.db.get<ChangeRow>('SELECT * FROM changes ORDER BY id DESC LIMIT 1')!;

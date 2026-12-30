@@ -1,14 +1,14 @@
 import { fail } from './errors.ts';
 
-export type IdKind = 'T' | 'W' | 'S' | 'C' | 'M' | 'N' | 'K';
+export type IdKind = 'T' | 'W' | 'S' | 'C' | 'M' | 'N' | 'P' | 'K';
 const KIND_NAMES: Record<IdKind, string> = {
-  T: 'task', W: 'workspace', S: 'submission', C: 'change', M: 'message', N: 'note', K: 'checkpoint',
+  T: 'task', W: 'workspace', S: 'submission', C: 'change', M: 'message', N: 'note', P: 'promise', K: 'checkpoint',
 };
 
 export const id = (kind: IdKind, n: number) => `${kind}${n}`;
 
 export function parseId(text: string): { kind: IdKind; n: number } | null {
-  const m = /^([TWSCMNK])(\d{1,12})$/i.exec(text.trim());
+  const m = /^([TWSCMNPK])(\d{1,12})$/i.exec(text.trim());
   return m ? { kind: m[1]!.toUpperCase() as IdKind, n: Number(m[2]) } : null;
 }
 

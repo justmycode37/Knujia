@@ -49,6 +49,24 @@ describe('mergeText', () => {
     assert.equal(mergeText(base, `${base}x = 1\n`, `${base}x = 1\ny = 2\n`, { keepBoth: true }).regions.length, 1);
   });
 
+  test('changes to neighbouring lines are both kept with keepBoth, and reported', () => {
+    const b = lines('a', 'b', 'c');
+    const cases = [
+      [lines('A', 'b', 'c'), lines('a', 'B', 'c'), lines('A', 'B', 'c'), [2]],
+      [lines('a', 'x', 'b', 'c'), lines('a', 'B', 'c'), lines('a', 'x', 'B', 'c'), [3]],
+      [lines('a', 'B', 'c'), lines('a', 'b', 'x', 'c'), lines('a', 'B', 'x', 'c'), [3]],
+      [lines('b', 'c'), lines('a', 'B', 'c'), lines('B', 'c'), [1]],
+      [lines('A', 'b', 'c'), lines('a', 'b', 'C'), lines('A', 'b', 'C'), []],
+    ] as const;
+    for (const [y, t, want, at] of cases) {
+      const m = mergeText(b, y, t, { keepBoth: true });
+      assert.deepEqual([m.text, m.regions.length, m.keptBoth], [want, 0, at], JSON.stringify([y, t]));
+      assert.equal(mergeText(b, t, y, { keepBoth: true }).text, want);
+      if (at.length) assert.equal(mergeText(b, y, t).regions.length, 1);
+    }
+    assert.equal(mergeText(b, lines('X', 'c'), lines('a', 'B', 'c'), { keepBoth: true }).regions.length, 1);
+  });
+
   test('kept blocks never run together when a file has no final line break', () => {
     const m = mergeText('a\n', 'a\nmine', 'a\ntheirs', { keepBoth: true });
     assert.equal(m.text, 'a\ntheirs\nmine');
