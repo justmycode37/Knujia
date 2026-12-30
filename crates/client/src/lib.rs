@@ -4,6 +4,7 @@ mod connection;
 mod desk;
 mod keeper;
 pub mod local;
+mod program;
 mod slips;
 
 use connection::{Connection, new_id};
@@ -14,6 +15,7 @@ use knujia_core::reply::Reply;
 use knujia_core::wire::Read;
 use knujia_core::{Result, err, fail};
 use local::Config;
+use program::Program;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -66,7 +68,7 @@ impl Client {
         let Some((found, config)) = local::find(dir)? else {
             return Err(err!("no_project", "{} is not part of a Knujia project.", dir.display()).next("knujia init makes it one."));
         };
-        let above = config.agent.as_ref().and_then(|_| found.ancestors().nth(3)).filter(|above| found.parent() == Some(&agents_dir(above)));
+        let above = config.agent.as_ref().and_then(|_| project_of(&found));
         let main = above.and_then(|above| Some((above.to_path_buf(), Config::read(above).ok()??)));
         // On another computer, an agent's directory may stand alone.
         let (project_dir, main) = main.unwrap_or_else(|| (found.clone(), config.clone()));
@@ -151,6 +153,17 @@ impl Client {
     pub fn handed_over(&self, id: &str) {
         if let Some(me) = self.me.get() {
             me.desk.handed_over(id);
+        }
+    }
+
+    /// For a process that the agent's program has started itself: when that program ends, the hub on
+    /// this computer notices. What somebody types in a shell may come from anywhere, so it says
+    /// nothing about who is there.
+    pub fn lives_in_what_started_us(&self) {
+        if let Some(me) = self.me.get().filter(|me| me.agent.is_some())
+            && let Some(program) = Program::above()
+        {
+            program.remember(&me.dir);
         }
     }
 
@@ -260,6 +273,11 @@ fn agents_dir(project_dir: &Path) -> PathBuf {
     project_dir.join(".knujia/agents")
 }
 
+/// The person's folder, if this is an agent's directory in it.
+fn project_of(dir: &Path) -> Option<&Path> {
+    dir.ancestors().nth(3).filter(|above| dir.parent() == Some(&agents_dir(above)))
+}
+
 /// A name becomes a directory, so it must be nothing but a name.
 fn check_name(name: &str) -> Result<()> {
     if name.contains('/') || name.starts_with('.') {
@@ -288,8 +306,28 @@ impl Person {
         Person::with(hub, &person_token(hub)?)
     }
 
-    pub fn with(hub: &str, token: &str) -> Result<Person> {
+    fn with(hub: &str, token: &str) -> Result<Person> {
         Ok(Person { hub: hub.into(), link: Connection::new(hub, token)? })
+    }
+
+    /// Lets the person use this hub from here, with the code that `code` gave them elsewhere.
+    pub fn log_in(hub: &str, code: &str) -> Result<Person> {
+        #[derive(Deserialize)]
+        struct Known {
+            token: String,
+        }
+        let Known { token } = serde_json::from_slice(&Person::with(hub, "")?.link.post("login", "", &serde_json::to_vec(&json!({ "code": code }))?, Duration::ZERO)?)?;
+        local::save_token(hub, &token)?;
+        Person::with(hub, &token)
+    }
+
+    /// Six digits that let this person in on another computer, once and soon.
+    pub fn code(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Code {
+            code: String,
+        }
+        Ok(serde_json::from_slice::<Code>(&self.link.post("code", "", b"{}", Duration::ZERO)?)?.code)
     }
 
     pub fn projects(&self) -> Result<Vec<String>> {

@@ -89,7 +89,7 @@ fn a_function_comes_with_everything_about_it() {
     ben.start("A queue that waits");
     ben.write("src/queue.rs", &ben.read("src/queue.rs").replace("next(&mut self)", "next(&mut self, wait: u32)"));
     ben.save();
-    for what in ["next", "next()", "Queue::next", "Queue.next", "queue::Queue::next", "src/queue.rs:next", "queue.rs:Queue::next", "NEXT"] {
+    for what in ["next", "next()", "Queue::next", "Queue.next", "queue::Queue::next", "src::Queue::next", "src/queue.rs:next", "queue.rs:Queue::next", "NEXT"] {
         let reply = show(&mut ann, what);
         assert_eq!(reply["at"], "src/queue.rs:7-13 Queue::next()", "{what}: {reply:#}");
     }
@@ -180,7 +180,7 @@ fn lines_files_and_directories() {
     assert!(ann.fails("show", json!({ "what": "src/queue.rs:99" })).message.contains("has only 18 lines"));
     let long = format!("{WORKER}\n{}", (0..80).map(|i| format!("/// Job {i}.\npub fn job_{i}() {{\n    work();\n}}\n")).collect::<String>());
     land(&mut ann, "src/worker.rs", &long, "Jobs", "There were none.");
-    for path in ["src/worker.rs", "worker.rs", "./src/worker.rs", "/home/ann/project/src/worker.rs"] {
+    for path in ["src/worker.rs", "worker.rs", "worker", "./src/worker.rs", "/home/ann/project/src/worker.rs"] {
         let file = show(&mut ann, path);
         assert_eq!((file["at"].as_str(), file["about"].as_str()), (Some("src/worker.rs, 339 lines"), Some("Does the jobs.")), "{path}");
         assert!(text(&file["outline"]).contains("\n20 pub fn job_0()  // Job 0.\n"), "{file:#}");
@@ -188,6 +188,16 @@ fn lines_files_and_directories() {
     let dir = show(&mut ann, "src/");
     assert_eq!(dir["has"], json!(["queue.rs", "worker.rs: Does the jobs."]));
     assert_eq!(dir["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(show(&mut ann, "src")["at"], "src/");
+    land(&mut ann, "lib/deep/inside/x.rs", "mod queue;\n", "Deep", "Somebody has to be.");
+    assert_eq!(show(&mut ann, "deep")["at"], "lib/deep/");
+    assert_eq!(show(&mut ann, "deep/inside")["at"], "lib/deep/inside/");
+    // A file is meant more often than a field, and a function more often than a file.
+    land(&mut ann, "src/state.rs", "pub struct Now {\n    pub worker: u32,\n    pub queue: u32,\n}\n\npub fn deep() {}\n", "State", "It has fields.");
+    let worker = show(&mut ann, "worker");
+    assert_eq!((worker["at"].as_str(), &worker["also"]), (Some("src/worker.rs, 339 lines"), &json!(["src/state.rs:Now::worker"])));
+    let deep = show(&mut ann, "deep");
+    assert_eq!((deep["at"].as_str(), &deep["also"]), (Some("src/state.rs:6-6 deep()"), &json!(["lib/deep"])));
 }
 
 #[test]
@@ -232,6 +242,13 @@ fn everything_with_an_id() {
     has(show(&mut ben, "C1..C3"), &["C3 by ann", "C2 by first", "src/queue.rs: new"]);
     has(show(&mut ben, "C2.."), &["C3 by ann", "src/queue.rs: body of Queue::next()"]);
     has(show(&mut ben, "next"), &["wished for", "T2"]);
+    person.ok("say", json!({ "text": "Can it do two jobs at once?" }));
+    has(show(&mut ben, ""), &["not answered:\n- M", "pia to", "Can it do two jobs at once?"]);
+    let id = show(&mut ben, "")["not_answered"][0].as_str().unwrap().split(' ').next().unwrap().to_string();
+    has(show(&mut ben, &id), &["Can it do two jobs at once?"]);
+    ben.ok("say", json!({ "text": "Yes, it can.", "reply_to": id }));
+    assert_eq!(show(&mut ben, "").get("not_answered"), None);
+    has(show(&mut ben, &id), &["replies:", "Yes, it can."]);
     for nothing in ["C99", "T99", "S99", "M99", "K99", "W99"] {
         assert!(ben.fails("show", json!({ "what": nothing })).is("not_found"));
     }

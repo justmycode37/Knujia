@@ -115,7 +115,7 @@ async fn what_agents_and_people_write_is_never_part_of_the_page() {
     let evil = "<script>alert(1)</script>\"'><img src=x onerror=alert(1)>";
     let s = Story::new(&site.hub, "evil", &["opus-1", "opus-2"]);
     let goal = s.wish(evil, 1, "open");
-    let made = s.made("opus-1", Some(goal), &format!("{evil}\n{evil}\nNot: {evil}, because {evil}"), json!(evil), now() - HOUR);
+    let made = s.made("opus-1", Some(goal), &format!("{evil}\n{evil}\nNot: {evil}, because {evil}"), json!({ "text": evil }), now() - HOUR);
     s.made("opus-1", Some(goal), &format!("{evil} 2"), s.blob(b"x", "image/png"), now() - HOUR);
     let part = s.part(Some(goal), evil, "open");
     s.work("opus-2", Some(part), None, &[]);
@@ -198,6 +198,24 @@ async fn the_first_sentence_is_a_wish_at_once() {
 }
 
 #[tokio::test]
+async fn what_is_said_about_an_outcome_goes_to_its_maker_and_stands_there() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1", "opus-2"]);
+    let made = s.made("opus-1", None, "The tides, at a glance", Value::Null, now());
+    let path = format!("/p/p/outcome/{}", made.0);
+    let about = format!("{made} “The tides, at a glance”");
+    assert!(site.get(&path).await.text.contains(&format!("name=\"about\" value=\"{about}\"")));
+    let encoded: String = about.bytes().map(|b| format!("%{b:02X}")).collect();
+    assert_eq!(site.post("/p/p/say", &format!("text=Bigger+please&to=&about={encoded}&spot=top+left")).await.status, StatusCode::SEE_OTHER);
+    let heard: String = s.project.read(|view| view.value("SELECT about FROM messages WHERE text = 'Bigger please'", ())).unwrap().unwrap();
+    assert_eq!(heard, format!("{about}, top left"));
+    for path in [path.as_str(), "/p/p"] {
+        let page = seen(&site.get(path).await.text);
+        assert!(page.contains("Bigger please") && !page.contains("top left") && !page.contains(&made.to_string()), "{page}");
+    }
+}
+
+#[tokio::test]
 async fn what_is_not_there_says_so_kindly() {
     let site = Site::new();
     story::night(&site.hub, "knujia");
@@ -237,6 +255,10 @@ async fn the_product_runs_under_an_address_of_its_own_and_can_be_pulled_through_
     let site = Site::new();
     let s = Story::new(&site.hub, "p", &["opus-1"]);
     assert!(!site.get("/p/p").await.text.contains("Try it"));
+    // Before anybody has made anything better there is only now.
+    s.shows("ben", "", "<h1>Zero</h1>");
+    let page = site.get("/p/p/try").await;
+    assert!(page.status == 200 && page.text.contains("<iframe") && !page.text.contains("class=\"time\""));
     let first = s.shows("opus-1", "A first page", "<h1>One</h1>");
     s.shows("opus-1", "A better page", "<h1>Two</h1>");
     assert!(site.get("/p/p").await.text.contains("href=\"/p/p/try\""));
@@ -250,4 +272,37 @@ async fn the_product_runs_under_an_address_of_its_own_and_can_be_pulled_through_
     let then = site.get(&format!("/p/p/door?at={first}")).await;
     assert!(then.status == 200 && then.text != address && then.text.starts_with("http://"), "{}", then.text);
     assert_eq!(site.get("/p/p/try?at=C99").await.status, 404);
+}
+
+#[tokio::test]
+async fn of_many_things_that_got_better_one_sees_six_and_first_what_can_be_seen() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let today = async || site.get("/p/p").await.text;
+    let count = |page: &str, what: &str| page.matches(what).count();
+    s.made("opus-1", None, "Seen", json!({ "text": "400 things" }), now() - HOUR);
+    for i in 1..=5 {
+        s.made("opus-1", None, &format!("Said {i}"), Value::Null, now());
+    }
+    let page = today().await;
+    assert_eq!((count(&page, "class=\"card\""), count(&page, "data-key=\"line")), (1, 5));
+    assert!(!seen(&page).contains("more") && page.find("Seen") < page.find("Said"));
+    for i in 2..=7 {
+        s.made("opus-1", None, &format!("Seen {i}"), json!({ "text": "400 things" }), now());
+    }
+    let page = today().await;
+    assert_eq!((count(&page, "class=\"card\""), count(&page, "data-key=\"line")), (6, 0));
+    assert!(seen(&page).contains("6 more"), "{}", seen(&page));
+}
+
+#[tokio::test]
+async fn no_wish_that_came_true_is_an_empty_block() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    for (wish, people, proof) in [("Search", "It finds", Value::Null), ("Faster", "It flies", json!({ "text": "2 ms", "before": { "text": "1.4 s" } })), ("Safe", "It holds", Value::Null)] {
+        let goal = s.wish(wish, 1, "done");
+        s.made("opus-1", Some(goal), people, proof, now());
+    }
+    let page = seen(&site.get("/p/p/goals").await.text);
+    assert!(["It finds", "2 ms", "It holds"].iter().all(|what| page.contains(what)), "{page}");
 }

@@ -15,11 +15,12 @@ const GROUPS: usize = 5;
 const SEEN: usize = 12;
 
 /// The team, and which of them the hub itself has started: only those can be sent home.
-pub fn team(base: &str, team: &Team, crew: &[Seat], candidates: &[Candidate]) -> Html {
+pub fn team(base: &str, team: &Team, crew: &[Seat], candidates: &[Candidate], ready: Option<String>) -> Html {
     let all = &team.at_work;
     let alone = all.len() <= ROOM;
     let headline = match all.len() {
-        0 => "Everything is done.".to_string(),
+        0 if team.free.is_empty() => "Nobody is here yet.".to_string(),
+        0 => ready.unwrap_or_else(|| "Nobody is at work.".into()),
         1 => "One is at work.".into(),
         n => format!("{} are at work.", count(n)),
     };

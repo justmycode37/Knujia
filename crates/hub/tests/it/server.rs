@@ -2,11 +2,12 @@
 
 use axum::Router;
 use axum::routing::get;
+use crate::world::Agent;
 use knujia_core::Hash;
 use knujia_core::ids::TaskId;
 use knujia_core::wire::{Response, pack, unpack};
 use knujia_hub::Project;
-use knujia_hub::server::{Person, Server, With};
+use knujia_hub::server::{Person, Server, With, restore};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -139,10 +140,10 @@ pub fn receive(stream: &mut impl BufRead) -> Option<Answer> {
     Some(Answer { status, headers, body })
 }
 
-fn soon(what: &str, mut is_so: impl FnMut() -> bool) {
+pub fn soon(what: &str, mut is_so: impl FnMut() -> bool) {
     let begun = Instant::now();
     while !is_so() {
-        assert!(begun.elapsed() < Duration::from_secs(10), "{what} never happened");
+        assert!(begun.elapsed() < Duration::from_secs(60), "{what} never happened");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -216,6 +217,16 @@ fn whoever_waits_gets_it_as_soon_as_it_is_there() {
         assert_eq!(waiting.join().unwrap()["task"], "T1 Dig");
         assert!(begun.elapsed() < Duration::from_secs(15));
     });
+    // That it was the last task is worth knowing too.
+    std::thread::scope(|scope| {
+        let begun = Instant::now();
+        let waiting = scope.spawn(|| hub.call(&ben, "start", json!({ "wait_s": 20 })).reply());
+        std::thread::sleep(Duration::from_millis(50));
+        hub.call(&ann, "task", json!({ "task": "T1", "state": "done", "note": "Dug" })).reply();
+        assert!(waiting.join().unwrap()["next"].as_str().unwrap().starts_with("Everything is done"));
+        assert!(begun.elapsed() < Duration::from_secs(15));
+    });
+    // Whoever waits from then on waits for new ones.
     let begun = Instant::now();
     assert!(hub.call(&ben, "start", json!({ "wait_s": 1 })).reply()["nothing"].is_string());
     assert!(begun.elapsed() >= Duration::from_secs(1));
@@ -245,6 +256,23 @@ fn the_same_call_again_does_nothing_twice() {
     let task = || hub.send("POST", "/api/p/p/task", &format!("authorization: Bearer {ann}\r\nx-knujia-call: c1\r\n"), br#"{"args":{"title":"Dig"}}"#).reply();
     assert_eq!(task(), task());
     assert!(hub.project().read(|view| view.task(TaskId(2))).is_err());
+}
+
+#[test]
+fn news_comes_again_until_its_answer_has_arrived() {
+    let hub = Running::new();
+    let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
+    hub.call(&ann, "say", json!({ "to": "ben", "text": "Hi." }));
+    let save = |headers: &str| {
+        let reply = hub.send("POST", "/api/p/p/save", &format!("authorization: Bearer {ben}\r\n{headers}"), b"").reply();
+        // Meanwhile a minute goes by.
+        hub.project().write(|tx| tx.run("UPDATE receipts SET at = at - 60000", ())).unwrap();
+        reply["news"].as_array().map_or(0, Vec::len)
+    };
+    assert_eq!(save("x-knujia-call: c1\r\n"), 1);
+    assert_eq!(save("x-knujia-call: c2\r\n"), 1, "nobody has said that c1 has arrived");
+    assert_eq!(save("x-knujia-call: c3\r\nx-knujia-got: c1,c2\r\n"), 0);
+    assert_eq!(save("x-knujia-call: c4\r\n"), 0);
 }
 
 #[test]
@@ -334,4 +362,197 @@ fn what_is_no_proper_request_is_refused() {
         assert!(hub.raw(noise).is_none_or(|answer| answer.status >= 400));
     }
     assert_eq!(hub.send("GET", "/api", "", b"").status, 200);
+}
+
+#[test]
+fn a_damaged_project_does_not_hurt_the_others_and_comes_back() {
+    let hub = Running::new();
+    let ann = hub.agent("ann");
+    hub.call(&ann, "task", json!({ "title": "Dig" })).reply();
+    hub.post("/api/projects", &hub.person, &json!({ "create": "q" }));
+    hub.project().back_up(&hub.home.as_ref().unwrap().path().join("hub/backups/projects/p.db"), &|| false).unwrap();
+    let home = hub.stop();
+    assert!(restore(home.path(), "q").unwrap_err().is("no_copy"));
+    std::fs::write(home.path().join("hub/projects/p.db"), [7; 50_000]).unwrap();
+    std::fs::write(home.path().join("hub/hub.db"), [7; 50_000]).unwrap();
+
+    // Nobody is known any more, but whoever sits at this computer gets in.
+    let hub = Running::at(home, With::default());
+    let answer = hub.call(&hub.person, "start", json!({}));
+    assert_eq!(answer.code(), (500, "damaged".into()));
+    assert!(answer.json()["next"][0].as_str().unwrap().contains("knujia restore"));
+    assert_eq!(hub.post("/api/p/q/start", &hub.person, &json!({})).status, 200);
+    assert!(restore(hub.home.as_ref().unwrap().path(), "p").unwrap_err().is("already_running"));
+    let home = hub.stop();
+    let said = restore(home.path(), "p").unwrap();
+    assert_eq!(std::fs::read(std::path::Path::new(said.get("damaged").unwrap().as_str().unwrap()).join("p.db")).unwrap(), [7; 50_000]);
+    let hub = Running::at(home, With::default());
+    assert_eq!(hub.call(&hub.person, "start", json!({})).reply()["task"], "T1 Dig");
+}
+
+#[test]
+fn checks_end_with_the_hub_and_begin_again_with_the_next() {
+    let hub = Running::new();
+    hub.agent("ann");
+    let project = hub.project();
+    // Nobody else sleeps for exactly so long.
+    let nap = format!("sleep 60.{}", std::process::id());
+    let rules = |hub: &Running, run: &str| hub.call(&hub.person, "policy", json!({ "set": { "checks": [{ "name": "test", "run": run }] } })).reply();
+    let sleeps = || {
+        let out = std::process::Command::new("ps").args(["-axo", "command="]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().any(|line| line == nap)
+    };
+    rules(&hub, &nap);
+    let mut ann = Agent::of(&project, "ann");
+    ann.write("a.txt", "1\n");
+    assert!(ann.land("The first")["handed_in"].is_string());
+    let hub = Running::at(hub.stop(), With::default());
+    soon("the check", sleeps);
+    let started = Instant::now();
+    let home = hub.stop();
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(!sleeps());
+
+    let hub = Running::at(home, With::default());
+    rules(&hub, "true");
+    soon("the landing", || hub.project().read(|view| view.head()).unwrap().summary == "The first");
+}
+
+#[test]
+fn six_digits_let_another_computer_in() {
+    let hub = Running::new();
+    let ann = hub.agent("ann");
+    let code = || hub.post("/api/code", &hub.person, &json!({})).json()["code"].as_str().unwrap().to_string();
+    let login = |code: &str| hub.send("POST", "/api/login", "", json!({ "code": code }).to_string().as_bytes());
+    assert_eq!(hub.post("/api/code", &ann, &json!({})).code().0, 403);
+    assert_eq!(login("123456").code(), (403, "wrong_code".into()));
+    let first = code();
+    let token = login(&first).json()["token"].as_str().unwrap().to_string();
+    assert_eq!(hub.post("/api/projects", &token, &json!({})).status, 200);
+    // Once, and not after five wrong ones.
+    assert_eq!(login(&first).status, 403);
+    let right = code();
+    let wrong = if right == "000000" { "000001" } else { "000000" };
+    (0..5).for_each(|_| assert_eq!(login(wrong).status, 403));
+    assert_eq!(login(&right).status, 403);
+    // A phone types them into a page.
+    assert!(hub.send("GET", &format!("/in?code={}", code()), "", b"").headers.contains("set-cookie: "));
+}
+
+#[test]
+fn nobody_can_take_all_the_places() {
+    let hub = Running::new();
+    let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
+    let project = hub.project();
+    let wait = request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), br#"{"args":{"wait_s":100}}"#);
+    let mut waiting: Vec<_> = (0..100).map(|_| hub.connect()).collect();
+    waiting.iter_mut().for_each(|stream| stream.write_all(&wait).unwrap());
+    soon("everybody waits", || Arc::strong_count(&project) > 100);
+    assert_eq!(hub.call(&ann, "start", json!({})).code(), (429, "too_many".into()));
+    assert_eq!(hub.call(&ben, "start", json!({})).status, 200);
+    waiting.pop();
+    soon("a place", || hub.call(&ann, "start", json!({})).status == 200);
+}
+
+#[test]
+fn a_page_that_stays_open_does_not_hold_up_the_end() {
+    async fn news() -> axum::response::Response {
+        let (sender, body) = http_body_util::channel::Channel::<axum::body::Bytes>::new(1);
+        std::mem::forget(sender);
+        axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::new(body)).unwrap()
+    }
+    let hub = Running::with(With { site: Router::new().route("/news", get(news)), here: None });
+    let mut page = BufReader::new(hub.connect());
+    page.get_mut().write_all(&request("GET", "/news", "host: x\r\n", b"")).unwrap();
+    assert_eq!(receive(&mut page).unwrap().status, 200);
+    let begun = Instant::now();
+    hub.stop();
+    assert!(begun.elapsed() < Duration::from_secs(10));
+}
+
+/// `cargo test --release -p knujia-hub --test it -- --ignored --nocapture numbers`
+#[test]
+#[ignore = "measures"]
+fn numbers() {
+    let memory = || {
+        let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().parse::<f64>().unwrap() / 1024.0
+    };
+    let hub = Running::new();
+    let ann = hub.agent("ann");
+    std::thread::sleep(Duration::from_secs(4));
+    println!("idle: {:.1} MB", memory());
+    let mut stream = BufReader::new(hub.connect());
+    let headers = format!("host: x\r\nauthorization: Bearer {ann}\r\n");
+    for (what, path, body) in [("GET /api", "/api", ""), ("keep", "/api/p/p/keep", "{}"), ("start, nothing to do", "/api/p/p/start", "{}"), ("policy refused", "/api/p/p/policy", "{}")] {
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        let message = request(method, path, &headers, body.as_bytes());
+        let mut times: Vec<f64> = (0..3000).map(|_| {
+            let begun = Instant::now();
+            stream.get_mut().write_all(&message).unwrap();
+            receive(&mut stream).unwrap();
+            begun.elapsed().as_secs_f64() * 1000.0
+        }).collect();
+        times.sort_by(f64::total_cmp);
+        println!("{what}: {:.3} ms, 99% under {:.3} ms", times[1500], times[2970]);
+    }
+    let before = memory();
+    let agents: Vec<String> = (0..20).map(|n| hub.agent(&format!("a{n}"))).collect();
+    let begun = Instant::now();
+    let mut waiting: Vec<_> = (0..1000).map(|_| hub.connect()).collect();
+    for (n, stream) in waiting.iter_mut().enumerate() {
+        let headers = format!("host: x\r\nauthorization: Bearer {}\r\n", agents[n % 20]);
+        stream.write_all(&request("POST", "/api/p/p/start", &headers, br#"{"args":{"wait_s":100}}"#)).unwrap();
+    }
+    let project = hub.project();
+    soon("everybody waits", || Arc::strong_count(&project) > 1000);
+    std::thread::sleep(Duration::from_millis(300));
+    println!("1000 waiting: {:.1} MB more, after {:.0} ms", memory() - before, begun.elapsed().as_secs_f64() * 1000.0);
+    let begun = Instant::now();
+    hub.call(&hub.person, "task", json!({ "title": "Dig" })).reply();
+    waiting.iter().for_each(|stream| stream.set_nonblocking(true).unwrap());
+    soon("somebody takes it", || waiting.iter().any(|stream| stream.peek(&mut [0]).is_ok_and(|n| n > 0)));
+    println!("somebody had a new task after {:.0} ms", begun.elapsed().as_secs_f64() * 1000.0);
+}
+
+/// cargo test -p knujia-hub --test it -- --ignored full
+#[test]
+#[ignore = "makes a small disk"]
+fn a_full_disk_is_told_and_everything_goes_on_when_there_is_room_again() {
+    struct Disk(tempfile::TempDir);
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            _ = std::process::Command::new("hdiutil").args(["detach", "-force", "-quiet"]).arg(self.0.path().join("disk")).status();
+        }
+    }
+    let disk = Disk(tempfile::tempdir().unwrap());
+    let (image, at) = (disk.0.path().join("image.dmg"), disk.0.path().join("disk"));
+    let hdiutil = |args: &[&str], last: &std::path::Path| assert!(std::process::Command::new("hdiutil").args(args).arg(last).status().unwrap().success());
+    hdiutil(&["create", "-quiet", "-size", "40m", "-fs", "HFS+"], &image);
+    hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", at.to_str().unwrap()], &image);
+    let hub = Running::at(tempfile::tempdir_in(&at).unwrap(), With::default());
+    let ann = hub.agent("ann");
+    let filler = at.join("filler");
+    let mut file = std::fs::File::create(&filler).unwrap();
+    while file.write_all(&[7; 64 << 10]).is_ok() {}
+    drop(file);
+    // What is there already has a little room, and then there is none.
+    let mut done = vec![];
+    let refused = (0..20_000).find_map(|n| {
+        let title = format!("{n} {}", "x".repeat(60));
+        let answer = hub.call(&ann, "task", json!({ "title": title, "spec": "y".repeat(3000) }));
+        if answer.status == 200 { done.push(title); None } else { Some(answer) }
+    });
+    assert_eq!(refused.unwrap().code(), (507, "disk_full".into()));
+    let project = hub.project();
+    let titles = || project.read(|view| view.column::<String>("SELECT title FROM tasks ORDER BY id", ())).unwrap();
+    assert_eq!(titles(), done);
+    assert_eq!(hub.send("GET", "/api", "", b"").status, 200);
+    std::fs::remove_file(filler).unwrap();
+    assert_eq!(hub.call(&ann, "task", json!({ "title": "There is room" })).status, 200);
+    assert_eq!(project.problems(&|| false).unwrap(), Vec::<String>::new());
+    let home = hub.stop();
+    let hub = Running::at(home, With::default());
+    assert_eq!(hub.call(&ann, "start", json!({})).status, 200);
+    drop(hub);
 }

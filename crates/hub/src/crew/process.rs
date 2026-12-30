@@ -20,32 +20,38 @@ pub struct Process {
     watcher: Child,
     program: Child,
     mark: String,
+    /// When it was started, in seconds since 1970.
+    since: i64,
     said: Arc<Mutex<Said>>,
     all_heard: Receiver<()>,
 }
 
-const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; kill -TERM 0; sleep 2; kill -9 0";
+const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; kill -TERM 0; sleep 1; kill -9 0";
 
 /// Whatever a program starts inherits this variable with the directory of its agent, and is found
 /// by it, even when it has left the group and its parent is gone.
 const MARK: &str = "KNUJIA_CREW";
 
 /// How long a program may take to end when it is asked to.
-const PATIENCE: Duration = Duration::from_secs(2);
+const PATIENCE: Duration = Duration::from_secs(1);
 
 /// More of one line isn't kept. Programs print whole files as one line.
 const LINE: u64 = 1 << 20;
 
 impl Process {
     pub fn start(mut command: Command, dir: &Path) -> Result<Process> {
+        let since = knujia_core::time::now() / 1000;
         let mut watcher = Command::new("/bin/sh").args(["-c", WATCH]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+        // A program behind our walls has its temporary files here.
+        _ = std::fs::create_dir_all(dir.join(".knujia/tmp"));
         let mut start = || -> Result<_> {
             let (read, write) = std::io::pipe()?;
             let program = command
                 .current_dir(dir)
                 .env(MARK, dir)
-                // The one in the person's home is closed to it.
+                // Those in the person's home are closed to it.
                 .env("npm_config_cache", dir.join(".knujia/npm"))
+                .env("npm_config_userconfig", dir.join(".knujia/npmrc"))
                 .stdin(Stdio::null())
                 .stdout(write.try_clone()?)
                 .stderr(write)
@@ -76,7 +82,7 @@ impl Process {
             }
             _ = done.send(());
         });
-        Ok(Process { watcher, program, mark: mark(dir), said, all_heard })
+        Ok(Process { watcher, program, mark: mark(dir), since, said, all_heard })
     }
 
     /// What it has told about itself so far.
@@ -100,8 +106,8 @@ impl Process {
         }
         let group = Pid::from_raw(self.watcher.id() as i32);
         let signal = |signal| _ = group.map(|group| kill_process_group(group, signal));
-        // Now they still have their parents.
-        let family = family(&self.mark, Some(self.program.id() as i32));
+        // As long as it runs, all that it has started still have their parents.
+        let family = if self.ended().is_none() { family(&self.mark, self.since, Some(self.program.id() as i32)) } else { vec![] };
         signal(Signal::TERM);
         let asked = Instant::now();
         while asked.elapsed() < PATIENCE && matches!(self.program.try_wait(), Ok(None)) {
@@ -111,7 +117,7 @@ impl Process {
         family.into_iter().for_each(end);
         _ = self.program.wait();
         _ = self.watcher.wait();
-        sweep(&self.mark);
+        sweep(&self.mark, self.since);
         // With everybody gone the pipe is closed. The limit is for one that got away.
         _ = self.all_heard.recv_timeout(PATIENCE);
     }
@@ -129,13 +135,13 @@ fn mark(dir: &Path) -> String {
 
 /// Ends what a hub that was killed has left running for an agent.
 pub fn clean_up(dir: &Path) {
-    sweep(&mark(dir));
+    sweep(&mark(dir), 0);
 }
 
-fn sweep(mark: &str) {
+fn sweep(mark: &str, since: i64) {
     // Until nobody is found: one of them may just have started another.
     for _ in 0..100 {
-        let left = family(mark, None);
+        let left = family(mark, since, None);
         if left.is_empty() {
             break;
         }
@@ -149,17 +155,19 @@ fn end(pid: i32) {
 }
 
 /// Everybody with the mark, and all that descend from them or from `program`. The system doesn't
-/// show the variables of its own programs, such as sleep, so the mark alone isn't enough.
-fn family(mark: &str, program: Option<i32>) -> Vec<i32> {
+/// show the variables of its own programs, such as sleep, so the mark alone isn't enough. Whoever
+/// was there before `since` can't be one of them, and there are hundreds of those.
+fn family(mark: &str, since: i64, program: Option<i32>) -> Vec<i32> {
     let me = std::process::id() as i32;
     let mut entry = format!("{mark}\0").into_bytes();
     entry.insert(0, 0);
     let mut found: HashSet<i32> = program.into_iter().collect();
     let mut others = vec![];
     for pid in system::processes().into_iter().filter(|pid| *pid > 1 && *pid != me) {
+        let Some((parent, _)) = system::origin(pid).filter(|(_, began)| *began >= since) else { continue };
         if system::environment(pid).is_some_and(|env| env.windows(entry.len()).any(|part| part == entry)) {
             found.insert(pid);
-        } else if let Some(parent) = system::parent(pid) {
+        } else {
             others.push((pid, parent));
         }
     }
@@ -184,13 +192,14 @@ mod system {
         pids
     }
 
-    pub fn parent(pid: i32) -> Option<i32> {
+    /// Its parent, and when it began, in seconds since 1970.
+    pub fn origin(pid: i32) -> Option<(i32, i64)> {
         // SAFETY: a struct of numbers, for which zeros are fine.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = size_of_val(&info) as c_int;
         // SAFETY: the kernel writes no more than the size it is given.
         let written = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast::<c_void>(), size) };
-        (written == size).then_some(info.pbi_ppid as i32)
+        (written == size).then_some((info.pbi_ppid as i32, info.pbi_start_tvsec as i64))
     }
 
     /// Arguments and variables, with zeros between them.
@@ -215,9 +224,10 @@ mod system {
         std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
     }
 
-    pub fn parent(pid: i32) -> Option<i32> {
+    /// Its parent. When it began takes more to find out than its variables, so everybody is new.
+    pub fn origin(pid: i32) -> Option<(i32, i64)> {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        status.lines().find_map(|line| line.strip_prefix("PPid:")?.trim().parse().ok())
+        status.lines().find_map(|line| Some((line.strip_prefix("PPid:")?.trim().parse().ok()?, i64::MAX)))
     }
 
     pub fn environment(pid: i32) -> Option<Vec<u8>> {

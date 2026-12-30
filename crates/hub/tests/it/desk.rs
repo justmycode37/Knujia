@@ -198,7 +198,7 @@ fn a_directory_stays_as_it_is_until_its_agent_does_something() {
 }
 
 #[test]
-fn whoever_comes_back_takes_along_what_belongs_to_nothing() {
+fn work_that_comes_back_stays_apart_from_edits_that_belong_to_nothing() {
     let world = World::with(&[("a.txt", "a\n")]);
     let mut ann = world.agent("ann");
     ann.start("One");
@@ -209,8 +209,17 @@ fn whoever_comes_back_takes_along_what_belongs_to_nothing() {
     elsewhere.write("loose.txt", "loose\n");
     elsewhere.save();
     ann.write("a.txt", "one and more\n");
-    ann.save();
-    assert_eq!((ann.read("a.txt"), ann.read("loose.txt")), ("one and more\n".into(), "loose\n".into()));
+    let news = ann.save()["news"].to_string();
+    assert!(news.contains("loose.txt") && news.contains("waits in W"), "{news}");
+    // Her last edits there come too late to go anywhere else.
+    elsewhere.write("loose.txt", "loose and more\n");
+    elsewhere.save();
+    assert_eq!((elsewhere.read("a.txt").as_str(), elsewhere.files.contains_key("loose.txt")), ("one and more\n", false));
+    ann.land("One");
+    assert_eq!(world.trunk(), [("a.txt".into(), "one and more\n".into())].into());
+    assert_eq!(ann.ok("start", json!({}))["edits"], json!(["loose.txt"]));
+    ann.land("The loose one");
+    assert_eq!(world.trunk()["loose.txt"], "loose and more\n");
 }
 
 #[test]

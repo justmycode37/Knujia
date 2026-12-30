@@ -1,5 +1,4 @@
 use super::*;
-use knujia_core::wire::Blobs;
 use knujia_core::objects::{Applied, Draft, Kind, MemoryStore, diff_trees};
 use std::cell::RefCell;
 use std::fs;
@@ -187,7 +186,7 @@ impl World {
 }
 
 fn put(folder: &mut Locked, to: &Move, blobs: &Blobs) -> Result<Put> {
-    folder.put(to, &[], &mut |hash| Ok(blobs[&hash].clone()))
+    folder.put(to, &[], &mut |next| Ok([(next[0], blobs[&next[0]].clone())].into()))
 }
 
 fn read_dir(root: &Path) -> Files {
@@ -604,7 +603,7 @@ fn what_cannot_be_stored_is_reported() {
     let w = World::new();
     w.write("bad\nname", "x");
     w.write("ok", "x");
-    fs::File::create(w.at("huge")).unwrap().set_len(disk::MAX_SIZE + 1).unwrap();
+    fs::File::create(w.at("huge")).unwrap().set_len(objects::MAX_FILE + 1).unwrap();
     assert!(std::process::Command::new("mkfifo").arg(w.at("pipe")).status().unwrap().success());
     let scan = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap();
     assert_eq!(scan.edits.into_keys().collect::<Vec<_>>(), ["ok"]);
@@ -753,7 +752,7 @@ fn what_the_hub_was_not_told_stays_an_edit() {
     let mut edits = folder.scan().unwrap().edits;
     // The hub only knows that c is as it was.
     let (to, blobs) = w.answer(folder.tree(), tree);
-    folder.put(&to, &["a".into(), "b".into(), "new".into()], &mut |hash| Ok(blobs[&hash].clone())).unwrap();
+    folder.put(&to, &["a".into(), "b".into(), "new".into()], &mut |next| Ok([(next[0], blobs[&next[0]].clone())].into())).unwrap();
     assert_eq!(show(&w.on_disk()), ["a File 2", "b File 2", "c File 3", "new File 2"]);
     assert_eq!(folder.scan().unwrap().edits, edits);
     edits.clear();
@@ -789,7 +788,7 @@ fn ignored_files_make_room_only_when_they_must() {
 #[test]
 fn a_file_too_large_to_store_makes_room_too() {
     let mut w = World::new();
-    fs::File::create(w.at("data")).unwrap().set_len(disk::MAX_SIZE + 1).unwrap();
+    fs::File::create(w.at("data")).unwrap().set_len(objects::MAX_FILE + 1).unwrap();
     assert!(matches!(w.go(&files(&[("data", "small")])), Put::Done { kept: Some(_) }));
     assert_eq!(show(&w.on_disk()), ["data File small"]);
 }
@@ -876,7 +875,7 @@ fn a_new_directory_gets_what_was_installed() {
     symlink("x/index.js", main.at("node_modules/link")).unwrap();
     new.go(&all);
     new.write("web/dist/z", "mine");
-    new.folder().bring(main.dir.path()).unwrap();
+    new.folder().beside(main.dir.path()).bring().unwrap();
     let is = show(&new.on_disk());
     assert_eq!(is, [".gitignore File /target\n.venv\n", "node_modules/link Link x/index.js", "node_modules/x/index.js File main", "target/debug/app File main", "web/.gitignore File dist/\n", "web/a File 1", "web/dist/z File mine", "web/node_modules/y File main"]);
     assert!(edits(&new).is_empty());
@@ -885,6 +884,68 @@ fn a_new_directory_gets_what_was_installed() {
     // A copy, not the same file.
     new.write("target/debug/app", "new");
     assert_eq!(fs::read(main.at("target/debug/app")).unwrap(), b"main");
+}
+
+/// Whatever is in the other directory, the new one holds the snapshot, and nobody's edits.
+#[test]
+fn a_new_directory_takes_over_the_files_of_another() {
+    for seed in seeds(20) {
+        let (mut r, mut main, mut new) = (Random(seed), World::new(), World::new());
+        let mut all = random_files(&mut r);
+        all.insert("deep/er/x".into(), file("x"));
+        all.insert("deep/y".into(), file("y"));
+        main.go(&all);
+        for _ in 0..r.below(4) {
+            match r.below(6) {
+                0 => _ = fs::remove_dir_all(main.at("deep/er")),
+                1 => _ = fs::write(main.at("deep/er/new"), "edit"),
+                2 => _ = fs::write(main.at("a"), "edit"),
+                3 => _ = fs::remove_dir_all(main.at("deep/er")).and_then(|()| symlink(main.at("a"), main.at("deep/er"))),
+                4 => _ = fs::set_permissions(main.at("deep"), fs::Permissions::from_mode(0o500)),
+                _ => _ = fs::create_dir(main.at("deep/node_modules")).and_then(|()| fs::write(main.at("deep/node_modules/z"), "big")),
+            }
+        }
+        let before = show(&main.on_disk());
+        let tree = new.snapshot(&all);
+        let (to, blobs) = new.answer(*objects::EMPTY_TREE, tree);
+        let folder = new.folder().beside(main.dir.path());
+        assert!(matches!(put(&mut folder.lock(Duration::ZERO).unwrap(), &to, &blobs).unwrap(), Put::Done { kept: None }), "seed {seed}");
+        assert_eq!((show(&new.on_disk()), show(&main.on_disk())), (show(&all), before), "seed {seed}");
+        assert!(edits(&new).is_empty(), "seed {seed}");
+        fs::set_permissions(main.at("deep"), fs::Permissions::from_mode(0o700)).unwrap();
+        new.write("deep/y", "mine");
+        assert_eq!(edits(&new), ["deep/y f"]);
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn files_that_were_taken_over_keep_their_time_and_nobody_sends_them() {
+    let (mut main, mut new) = (World::new(), World::new());
+    let all = files(&[("src/a", "1"), ("src/b/c", "2"), ("src/changed", "3"), ("top", "4")]);
+    main.go(&all);
+    std::thread::sleep(Duration::from_millis(10));
+    main.write("src/changed", "edit");
+    main.write("src/node_modules/x", "big");
+    let tree = new.snapshot(&all);
+    let (to, blobs) = new.answer(*objects::EMPTY_TREE, tree);
+    let folder = new.folder().beside(main.dir.path());
+    let mut sent = 0;
+    folder.lock(Duration::ZERO).unwrap().put(&to, &[], &mut |next| {
+        sent += 1;
+        Ok([(next[0], blobs[&next[0]].clone())].into())
+    }).unwrap();
+    assert_eq!(show(&new.on_disk()), show(&all));
+    assert_eq!(sent, 1);
+    for path in ["src/a", "src/b/c", "top"] {
+        let time = |w: &World| fs::metadata(w.at(path)).unwrap().modified().unwrap();
+        assert_eq!(time(&main), time(&new), "{path}");
+    }
+    // Another process died when it had just cloned a directory that nobody may write in.
+    new.write(".knujia/moving/new/src/x", "left");
+    fs::set_permissions(new.at(".knujia/moving/new/src"), fs::Permissions::from_mode(0o500)).unwrap();
+    new.go(&files(&[("top", "5")]));
+    assert_eq!(show(&new.on_disk()), ["top File 5"]);
 }
 
 /// Numbers for 100,000 files: `cargo test --release -p knujia-folder -- --ignored --nocapture`
@@ -902,6 +963,12 @@ fn how_fast() {
     let start = Instant::now();
     w.folder().lock(Duration::ZERO).unwrap().fill(&w.store, tree).unwrap();
     println!("fill: {:.0} ms, index {} MB", start.elapsed().as_secs_f64() * 1000.0, fs::metadata(w.at(".knujia/index")).unwrap().len() >> 20);
+    let mut other = World::new();
+    other.snapshot(&all);
+    let (to, blobs) = other.answer(*objects::EMPTY_TREE, tree);
+    let start = Instant::now();
+    put(&mut other.folder().beside(w.dir.path()).lock(Duration::ZERO).unwrap(), &to, &blobs).unwrap();
+    println!("the same for another agent: {:.0} ms", start.elapsed().as_secs_f64() * 1000.0);
     time("lock", &mut || drop(w.folder().lock(Duration::ZERO).unwrap()));
     time("lock and scan in a new process", &mut || assert!(w.folder().lock(Duration::ZERO).unwrap().scan().unwrap().edits.is_empty()));
     let folder = w.folder();

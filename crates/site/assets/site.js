@@ -61,7 +61,7 @@ const composer = $('.composer'), box = $('.composer textarea');
 document.addEventListener('submit', async (e) => {
   const form = e.target, field = $('[name=text]:not(button)', form);
   if (field && !field.value.trim()) { e.preventDefault(); return field.focus(); }
-  if (form.matches('.begin')) return;
+  if (form.matches('.begin')) return stream?.close();   // it leads to another page
   e.preventDefault();
   $('.trouble', form)?.remove();
   const words = new URLSearchParams(new FormData(form, e.submitter)), text = field?.value.trim();
@@ -69,7 +69,7 @@ document.addEventListener('submit', async (e) => {
   if (!answer?.ok) {
     const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Send it again.</p>');
     // Where one only presses a button, the reason is one that a person can do something about.
-    if (answer && form.matches('.plain')) trouble.textContent = await answer.text();
+    if (answer?.status === 409 && form.matches('.plain')) trouble.textContent = await answer.text();
     return form.prepend(trouble);
   }
   if (form.matches('.plain')) form.closest('[popover]').hidePopover();

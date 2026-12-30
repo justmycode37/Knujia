@@ -18,6 +18,19 @@ pub struct Line {
     pub help: bool,
 }
 
+/// How many words before the command are options that every command has.
+pub fn in_front(words: &[String]) -> usize {
+    let mut n = 0;
+    while let Some(word) = words.get(n) {
+        n += match word.split_once('=').map_or((word.as_str(), false), |(name, _)| (name, true)) {
+            ("--as" | "--model", false) => 2,
+            ("--as" | "--model", true) | ("--json", false) => 1,
+            _ => break,
+        };
+    }
+    n.min(words.len())
+}
+
 /// Reads a command line. A bare `-` stands for what `stdin` gives.
 pub fn read(command: &Command, words: Vec<String>, stdin: &mut dyn FnMut() -> Result<String>) -> Result<Line> {
     let mut line = Line::default();
@@ -151,8 +164,9 @@ pub fn run(command: &'static Command, words: Vec<String>) -> Result<()> {
         let client = Client::find(&std::env::current_dir()?, who)?;
         let answer = call(&client, command.name, args)?;
         let reply = answer.reply.into();
-        say(&if json { serde_json::to_string_pretty(&reply)? } else { render(&reply) });
-        client.handed_over(&answer.id);
+        if arrives(&if json { serde_json::to_string_pretty(&reply)? } else { render(&reply) }) {
+            client.handed_over(&answer.id);
+        }
         Ok(())
     });
     match done {
@@ -166,8 +180,14 @@ pub fn run(command: &'static Command, words: Vec<String>) -> Result<()> {
 
 /// Prints, and doesn't mind if the reader has left, as `head` does.
 pub fn say(text: &str) {
+    _ = arrives(text);
+}
+
+/// Prints, and says whether all of it got out. News in what didn't has to come again.
+pub fn arrives(text: &str) -> bool {
     use std::io::Write;
-    _ = writeln!(std::io::stdout(), "{text}");
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{text}").and_then(|()| out.flush()).is_ok()
 }
 
 /// An error as text: what happened first.
@@ -205,13 +225,26 @@ pub fn help_for(command: &Command) -> String {
     for field in command.fields {
         let more = match &field.kind {
             Kind::Word(words) => format!(" One of: {}.", words.join(", ")),
-            Kind::List(Kind::Fields(_)) | Kind::Object | Kind::Fields(_) => " As JSON.".into(),
+            Kind::List(Kind::Fields(fields)) => format!(" As JSON: {}", example(fields)),
+            Kind::Object | Kind::Fields(_) => " As JSON.".into(),
             Kind::List(_) => " Can be repeated.".into(),
             _ => String::new(),
         };
         out.push(format!("  --{:<10} {}", spoken(field.name()), format!("{}{more}", field.about).trim_start()).trim_end().to_string());
     }
     out.join("\n")
+}
+
+/// What a list of such objects looks like.
+fn example(fields: &[Field]) -> String {
+    let (needed, free): (Vec<_>, Vec<_>) = fields.iter().partition(|f| f.missing == Missing::Fails);
+    let names: Vec<String> = needed.iter().chain(&free).map(|f| match f.kind {
+        Kind::Number => format!("\"{}\": 1", f.name()),
+        Kind::List(_) => format!("\"{}\": [\"…\"]", f.name()),
+        _ => format!("\"{}\": \"…\"", f.name()),
+    }).collect();
+    let needed: Vec<_> = needed.iter().map(|f| f.name()).collect();
+    format!("[{{{}}}, …]. Each needs only {}.", names.join(", "), some(&needed, 9))
 }
 
 #[cfg(test)]

@@ -28,7 +28,7 @@ async fn main() {
         pair["before"] = file("cut-off.png", "image/png");
         let old = now() - 12 * story::HOUR;
         for (people, proof) in [
-            ("It survives a crash at any moment\nYou said: “it must never lose anything”.", json!("4,000 crashes, nothing lost")),
+            ("It survives a crash at any moment\nYou said: “it must never lose anything”.", json!({ "text": "4,000 crashes, nothing lost" })),
             ("Every wish is a staircase\nOne sees at once how far it is.", file("stairs.png", "image/png")),
             ("On the phone, every title can be read\nThree of them were cut off.", pair),
             ("When a wish comes true, the stairs turn blue\nIt happens once.", file("stairs.mp4", "video/mp4")),
@@ -42,7 +42,7 @@ async fn main() {
     let one = story::Story::new(&hub, "museum", &["fable-1", "neon-4"]);
     let goal = one.wish("a page that shows when the tide comes in", 1, "done");
     one.made("neon-4", Some(goal), "Today’s tides\nYou can see them.", Value::Null, now() - 2 * story::HOUR);
-    one.made("fable-1", Some(goal), "Any beach you like\nAlso the one behind your house.", json!("400 beaches"), now() - story::HOUR);
+    one.made("fable-1", Some(goal), "Any beach you like\nAlso the one behind your house.", json!({ "text": "400 beaches" }), now() - story::HOUR);
     for (who, people, more) in [
         ("neon-4", "It says how long you can swim", "<p>You can swim until 17:00."),
         ("fable-1", "Any beach, with one press", "<p>You can swim until 17:00.<p><button onclick=\"document.querySelector('h1').textContent = 'High tide at 15:05'\">Another beach</button>"),

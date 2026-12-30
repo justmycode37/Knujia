@@ -1,9 +1,11 @@
 //! Everything at once: agents side by side in directories on a disk, some with a second one, and a
-//! hub that somebody kills now and then. No edit may get lost, or come twice.
+//! hub that somebody kills now and then. No edit and no message may get
+//! lost, or come twice.
 
 use crate::player::{Player, Said};
 use crate::truth;
 use crate::world::World;
+use serde_json::json;
 use std::collections::BTreeSet;
 use std::env::var;
 use std::fs;
@@ -28,10 +30,17 @@ fn number(name: &str) -> Option<u64> {
 }
 
 /// One in a normal test run. `STORMS=100 cargo test -p knujia storm` has more, `SEED=17` only that
-/// one, and `AGENTS` and `STEPS` make them larger.
+/// one, `AGENTS` and `STEPS` make them larger, and `TALK=1` shows every word.
 fn storms() -> Range<u64> {
     number("SEED").map_or(0..number("STORMS").unwrap_or(1), |seed| seed..seed + 1)
 }
+
+/// A line that the check doesn't let through.
+const BROKEN: &str = "broken";
+
+/// Refusals that are part of an ordinary day. The same agent may begin a review, end it or bring in a
+/// conflict in its other directory, and a review is over when the author hands in something newer.
+const EXPECTED: [&str; 4] = ["nothing_to_land", "in_review", "not_reviewing", "unsettled"];
 
 /// An agent, and what is known about what it did.
 struct Hand<'w> {
@@ -39,36 +48,55 @@ struct Hand<'w> {
     dice: Dice,
     /// Lines that nobody else ever writes. They have to be somewhere at the end.
     lines: BTreeSet<String>,
+    /// What it said, and to whom. And everything that it heard.
+    said: Vec<(String, String)>,
+    heard: Vec<String>,
 }
 
 impl Hand<'_> {
     fn call(&mut self, words: &[&str]) -> Said {
         let said = self.player.say(words);
         let code = said.reply["error"]["code"].as_str().unwrap_or_default();
-        assert!(said.ok || !["", "internal", "hub_down", "damaged", "bad_input"].contains(&code), "{:?} {words:?}: {:#}", self.player.name, said.reply);
+        if var("TALK").is_ok() {
+            eprintln!("{:?} {words:?} -> {}", self.player.dir.file_name(), said.reply);
+        }
+        // Anything else would mean that a part of the storm never happens.
+        assert!(said.ok || EXPECTED.contains(&code), "{:?} {words:?}: {:#}", self.player.name, said.reply);
+        self.heard.extend(said.reply["news"].as_array().into_iter().flatten().map(|text| text.as_str().unwrap().to_string()));
         said
     }
 
-    /// Settles all conflicts: what either side has stays, once.
+    fn talk(&mut self, to: &str, word: String) {
+        self.call(&["say", to, &word]);
+        self.said.push((word, to.into()));
+    }
+
+    /// Settles all conflicts: what is on trunk stays where it is, and what is new comes after it. If
+    /// two agents moved the same line to different places, it would be in both of them.
     fn keep_both(&self) {
         for (path, text) in self.player.files() {
             if !text.contains("\n>>>>>>> trunk: ") {
                 continue;
             }
-            let (mut inside, mut before) = (false, false);
-            let (mut settled, mut there): (Vec<&str>, BTreeSet<&str>) = Default::default();
+            let (mut settled, mut yours, mut trunk) = (vec![], vec![], vec![]);
+            let mut part = 0;
             for line in text.lines() {
                 match line {
-                    _ if line.starts_with("<<<<<<< yours: ") => (inside, before) = (true, false),
-                    _ if line.starts_with(">>>>>>> trunk: ") => (inside, before) = (false, false),
-                    "||||||| before" => before = true,
-                    "=======" => before = false,
-                    _ if before => {}
-                    _ => {
-                        if there.insert(line) || !inside {
-                            settled.push(line);
-                        }
+                    _ if line.starts_with("<<<<<<< yours: ") => part = 1,
+                    "||||||| before" => part = 2,
+                    "=======" => part = 3,
+                    _ if line.starts_with(">>>>>>> trunk: ") => {
+                        yours.retain(|line| !trunk.contains(line));
+                        settled.append(&mut trunk);
+                        settled.append(&mut yours);
+                        part = 0;
                     }
+                    _ => match part {
+                        0 => settled.push(line),
+                        1 => yours.push(line),
+                        2 => {}
+                        _ => trunk.push(line),
+                    },
                 }
             }
             self.player.write(&path, &(settled.join("\n") + "\n"));
@@ -78,6 +106,34 @@ impl Hand<'_> {
     fn settle(&mut self) {
         self.call(&["save", "--merge"]);
         self.keep_both();
+    }
+
+    /// Takes whatever comes next. A review gets its verdict, and what the reviewer has changed goes
+    /// along. `false` if there is nothing.
+    fn next(&mut self, strict: bool) -> bool {
+        let begun = self.call(&["start"]).reply;
+        if begun.get("review").is_some() {
+            let verdict = if strict && self.dice.roll(3) == 0 { "changes" } else { "approve" };
+            self.call(&["review", verdict, "I have looked at it."]);
+            return true;
+        }
+        let has_edits = begun["so_far"].get("edited").is_some() || begun.get("goes_on_from").is_some() || begun.get("came_back").is_some();
+        if let Some((task, _)) = begun["task"].as_str().and_then(|task| task.split_once(' '))
+            && !strict
+            && !has_edits
+        {
+            self.call(&["task", "--task", task, "--state", "done", "--note", "Nothing to change."]);
+        }
+        begun.get("nothing").is_none()
+    }
+
+    /// Takes out what the check doesn't let through.
+    fn repair(&mut self) {
+        for (path, text) in self.player.files() {
+            if text.contains(BROKEN) {
+                self.player.write(&path, &text.lines().filter(|line| *line != BROKEN).map(|line| format!("{line}\n")).collect::<String>());
+            }
+        }
     }
 
     fn pick(&mut self) -> Option<(String, String)> {
@@ -91,6 +147,9 @@ impl Hand<'_> {
         let (path, text) = self.pick().unwrap_or_else(|| (format!("{}/{line}.txt", ["src", "docs", "a/b/c"][self.dice.roll(3)]), String::new()));
         let mut lines: Vec<&str> = text.lines().collect();
         lines.insert(self.dice.roll(lines.len() + 1), line);
+        if self.dice.roll(6) == 0 {
+            lines.push(BROKEN);
+        }
         self.player.write(&path, &(lines.join("\n") + "\n"));
         self.lines.insert(line.into());
     }
@@ -102,20 +161,13 @@ impl Hand<'_> {
         }
     }
 
-    /// Lands what it has, and closes what turned out to need nothing. `false` if there is nothing.
+    /// Lands what it has, and takes what is left. `false` if there is nothing.
     fn finish(&mut self) -> bool {
         self.settle();
-        if self.call(&["land", "The end", "The storm is over."]).ok {
-            return true;
-        }
-        let begun = self.call(&["start"]).reply;
-        let edited = begun["so_far"].get("edited").is_some() || begun.get("goes_on_from").is_some();
-        if let Some((task, _)) = begun["task"].as_str().and_then(|task| task.split_once(' '))
-            && !edited
-        {
-            self.call(&["task", "--task", task, "--state", "done", "--note", "Nothing to change."]);
-        }
-        begun.get("nothing").is_none()
+        self.repair();
+        // It is also content as long as it is on its way, and it may come back.
+        let is_on_its_way = self.call(&["land", "The end", "The storm is over."]).ok;
+        self.next(false) || is_on_its_way
     }
 }
 
@@ -134,18 +186,21 @@ fn storm(seed: u64) {
     let names = &names[..number("AGENTS").map_or(4, |n| n as usize).min(names.len())];
     let steps = number("STEPS").unwrap_or(15);
     let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n"), ("src/b.txt", "1\n2\n3\n"), ("src/c.txt", "")]);
+    // Every other storm has reviews too.
+    let rules = json!({ "checks": [{ "name": "whole", "run": format!("! grep -rqx {BROKEN} .") }], "approvals": seed % 2 });
+    world.person().ok(&["policy", "--set", &rules.to_string()]);
     let hands: Vec<Mutex<Hand>> = names
         .iter()
         .enumerate()
         .map(|(i, name)| {
             let player = world.agent(name);
             player.ok(&["save"]);
-            Mutex::new(Hand { player, dice: Dice(seed * 100 + i as u64), lines: BTreeSet::new() })
+            Mutex::new(Hand { player, dice: Dice(seed * 100 + i as u64), lines: BTreeSet::new(), said: vec![], heard: vec![] })
         })
         .collect();
     let second = elsewhere(&world, &hands[0].lock().unwrap().player);
     let mut hands = hands;
-    hands.push(Mutex::new(Hand { player: second, dice: Dice(seed * 100 + 99), lines: BTreeSet::new() }));
+    hands.push(Mutex::new(Hand { player: second, dice: Dice(seed * 100 + 99), lines: BTreeSet::new(), said: vec![], heard: vec![] }));
 
     let busy = AtomicUsize::new(hands.len());
     std::thread::scope(|scope| {
@@ -173,8 +228,12 @@ fn storm(seed: u64) {
                             hand.settle();
                             _ = hand.call(&["land", &word, "Because of the storm."]);
                         }
-                        17 => _ = hand.call(&["show"]),
-                        _ => _ = hand.call(&["show", "a.txt"]),
+                        17 => _ = hand.next(true),
+                        // To everybody but itself, which is also the one with two directories.
+                        _ => {
+                            let to = names[(i % names.len() + 1 + hand.dice.roll(names.len() - 1)) % names.len()];
+                            hand.talk(to, format!("m{seed}-{i}-{step}."));
+                        }
                     }
                 }
             });
@@ -191,14 +250,20 @@ fn storm(seed: u64) {
     let mut rounds = 0;
     while hands.iter_mut().map(Hand::finish).filter(|more| *more).count() > 0 {
         rounds += 1;
-        assert!(rounds < 50, "seed {seed}: this never ends");
+        assert!(rounds < 300, "seed {seed}: this never ends");
     }
     hands.iter_mut().for_each(|hand| _ = hand.call(&["save"]));
+    for (word, to) in hands.iter().flat_map(|hand| &hand.said) {
+        // Whoever has two directories hears it in one of them.
+        let heard: Vec<&String> = hands.iter().flat_map(|hand| &hand.heard).filter(|text| text.contains(word)).collect();
+        assert_eq!(heard.len(), 1, "seed {seed}: {word} for {to}: {heard:?}");
+    }
     let trunk = world.trunk();
+    assert!(!trunk.values().any(|text| text.contains(BROKEN)), "seed {seed}: trunk doesn't pass its check");
     for line in hands.iter().flat_map(|hand| &hand.lines) {
         // It may be in two files: whoever is asked which one to keep keeps both.
         let most = trunk.values().map(|text| text.lines().filter(|there| there == line).count()).max();
-        assert_eq!(most, Some(1), "seed {seed}: {line}");
+        assert_eq!(most, Some(1), "seed {seed}: {line} {trunk:#?}");
     }
     truth::check(&world, &hands.iter().filter(|hand| hand.player.name.is_some()).map(|hand| &hand.player).collect::<Vec<_>>());
 }

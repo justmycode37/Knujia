@@ -74,6 +74,11 @@ impl View<'_> {
         Ok(knujia_code::changes(&self.outline(path, before)?, &self.outline(path, after)?))
     }
 
+    /// Whether a file could be read before an edit, and can't be any more.
+    pub fn is_broken(&self, path: &str, before: Option<Hash>, after: Option<Hash>) -> Result<bool> {
+        Ok(after.is_some() && knujia_code::broken(path, &self.content(before)?, &self.content(after)?).is_some())
+    }
+
     /// The names on lines that are new in `after`, each with the first of them: what somebody has
     /// just begun to rely on.
     pub fn new_uses(&self, path: &str, before: Option<Hash>, after: Option<Hash>) -> Result<Arc<HashMap<String, usize>>> {

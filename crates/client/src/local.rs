@@ -201,7 +201,7 @@ pub fn ensure(hub: &str) -> Result<()> {
     // Somebody else may have done it while we waited.
     if let Some(there) = about(hub) {
         // One that isn't from our home belongs to somebody else, whatever its version.
-        if !is_older(&there.knujia, VERSION) || pid_file(&home) != Some(there.pid) {
+        if !is_older(&there.knujia, VERSION) || running(&home) != Some(there.pid) {
             return Ok(());
         }
         end(there.pid)?;
@@ -239,17 +239,24 @@ pub fn ensure(hub: &str) -> Result<()> {
     Err(err!("hub_down", "The hub on this computer did not start{ended}. {}", said.trim()).status(503).next(format!("See {}.", data.join("hub.log").display())))
 }
 
-fn pid_file(home: &Path) -> Option<u32> {
-    fs::read_to_string(home.join("hub/hub.pid")).ok()?.trim().parse().ok()
+/// The process of this home's hub. It keeps its file locked as long as it lives. If nobody does, the
+/// number in it is from before a crash, and may belong to any program by now.
+fn running(home: &Path) -> Option<u32> {
+    use rustix::fs::{FlockOperation, flock};
+    let mut file = File::open(home.join("hub/hub.pid")).ok()?;
+    if flock(&file, FlockOperation::NonBlockingLockShared) != Err(rustix::io::Errno::WOULDBLOCK) {
+        _ = flock(&file, FlockOperation::Unlock);
+        return None;
+    }
+    let mut pid = String::new();
+    file.read_to_string(&mut pid).ok()?;
+    pid.trim().parse().ok()
 }
 
 /// Stops the hub of this home. It starts again when somebody needs it, and goes on with what it
 /// was doing. Says whether it ran.
 pub fn stop() -> Result<bool> {
-    match pid_file(&home()?) {
-        Some(pid) if is_alive(pid) => end(pid).map(|()| true),
-        _ => Ok(false),
-    }
+    running(&home()?).map(end).transpose().map(|ended| ended.is_some())
 }
 
 fn is_alive(pid: u32) -> bool {

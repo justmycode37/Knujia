@@ -3,7 +3,7 @@
 use knujia_client::local;
 use knujia_client::{Client, Person, Who};
 use crate::guide::SECTION;
-use crate::programs::{self, Launch, PROGRAMS, Program};
+use crate::programs::{self, Edit, Launch, PROGRAMS, Program};
 use knujia_core::reply::{Reply, some};
 use knujia_core::{Result, err, fail, reply};
 use serde_json::{Value, json};
@@ -31,6 +31,10 @@ pub fn init(words: &[String]) -> Result<Reply> {
             word => fail!("bad_input", "init doesn't know \"{word}\". It takes a name, --hub <address> and --yes."),
         }
     }
+    // Whatever can't be read is said before anything has happened.
+    let repository = knujia_git::repository(&dir);
+    let hidden = repository.is_some().then(|| hidden_from_git(&dir)).transpose()?.flatten();
+    Edit::new(&dir, "AGENTS.md")?;
     let person = Person::at(&hub.map_or_else(local::own_hub, Ok)?)?;
     let projects = person.projects()?;
     let name = match name {
@@ -43,13 +47,12 @@ pub fn init(words: &[String]) -> Result<Reply> {
             std::iter::once(name.clone()).chain(more).find(|name| !projects.contains(name)).unwrap_or(name)
         }
     };
-    let repository = knujia_git::repository(&dir);
     person.create_project(&name)?;
     person.settle_in(&name, &dir)?;
     let client = Client::find(&dir, Who::default())?;
     let mut history = None;
     if repository.is_some() {
-        hide_from_git(&dir)?;
+        hidden.map(Edit::write).transpose()?;
         // The files come in without it too.
         history = Some(match client.call("import", json!({ "from": dir })) {
             Ok(_) => "from Git, which stays as it is".into(),
@@ -100,13 +103,16 @@ fn project_name(dir: &Path) -> String {
 }
 
 /// Git shouldn't see our files. This list of Git's isn't part of the project.
-fn hide_from_git(dir: &Path) -> Result<()> {
-    let file = dir.join(".git/info/exclude");
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
-    if dir.join(".git").is_dir() && !text.lines().any(|l| l == ".knujia/") {
-        programs::write(&file, &text, &format!("{}{}.knujia/\n", text, if text.is_empty() || text.ends_with('\n') { "" } else { "\n" }))?;
+fn hidden_from_git(dir: &Path) -> Result<Option<Edit>> {
+    let git = dir.join(".git");
+    if !git.is_dir() {
+        return Ok(None);
     }
-    Ok(())
+    let mut edit = Edit::new(&git, "info/exclude")?;
+    if !edit.before.lines().any(|l| l == ".knujia/") {
+        edit.after += if edit.before.is_empty() || edit.before.ends_with('\n') { ".knujia/\n" } else { "\n.knujia/\n" };
+    }
+    Ok(Some(edit))
 }
 
 /// `knujia connect [program …]`: tells the agent programs on this computer about Knujia, for this
@@ -119,14 +125,7 @@ pub fn connect(words: &[String]) -> Result<Reply> {
     }
     install()?;
     let launch = Launch::new();
-    let mut changed = section(&project, true)?;
-    let mut left_alone = vec![];
-    for program in &chosen {
-        match programs::configure(program, &project, Some(&launch)) {
-            Ok(files) => changed.extend(files),
-            Err(error) => left_alone.push(error.message.clone()),
-        }
-    }
+    let (changed, left_alone) = tell(&project, &chosen, Some(&launch))?;
     let title = |p: &&Program| p.title;
     Ok(reply! {
         "connected": some(chosen.iter().map(title), 9),
@@ -139,23 +138,28 @@ pub fn connect(words: &[String]) -> Result<Reply> {
 
 pub fn disconnect() -> Result<Reply> {
     let project = project()?;
-    let mut changed = section(&project, false)?;
-    for program in PROGRAMS {
-        changed.extend(programs::configure(program, &project, None)?);
-    }
-    Ok(reply! { "changed": if changed.is_empty() { json!("nothing, no program was connected") } else { json!(changed) } })
+    let (changed, left_alone) = tell(&project, &PROGRAMS.iter().collect::<Vec<_>>(), None)?;
+    Ok(reply! { "changed": if changed.is_empty() { json!("nothing, no program was connected") } else { json!(changed) }, "left_alone": left_alone })
 }
 
 fn project() -> Result<PathBuf> {
     Ok(Client::find(&std::env::current_dir()?, Who::default())?.project_dir().to_path_buf())
 }
 
-/// The few lines in AGENTS.md that every program reads.
-fn section(project: &Path, on: bool) -> Result<Vec<String>> {
-    let path = project.join("AGENTS.md");
-    let before = std::fs::read_to_string(&path).unwrap_or_default();
-    let after = programs::with_section(&before, BEGIN, END, on.then_some(&format!("{SECTION}\n")));
-    Ok(if programs::write(&path, &before, &after)? { vec!["AGENTS.md".into()] } else { vec![] })
+/// Tells the programs about us, or takes that back. Also a few lines in AGENTS.md, which every
+/// program reads. Gives the files that changed, and why others were left alone.
+fn tell(project: &Path, programs: &[&Program], launch: Option<&Launch>) -> Result<(Vec<String>, Vec<String>)> {
+    let mut agents = Edit::new(project, "AGENTS.md")?;
+    agents.after = programs::with_section(&agents.before, BEGIN, END, launch.map(|_| format!("{SECTION}\n")).as_deref());
+    let (mut edits, mut left_alone) = (vec![agents], vec![]);
+    for program in programs {
+        match programs::configure(program, project, launch) {
+            Ok(more) => edits.extend(more),
+            Err(error) => left_alone.push(error.message.clone()),
+        }
+    }
+    let changed = edits.into_iter().filter_map(|edit| edit.write().transpose()).collect::<Result<_>>()?;
+    Ok((changed, left_alone))
 }
 
 /// Puts this program where the configuration expects it, on every computer in the same place. A
@@ -222,9 +226,6 @@ fn guess(dir: &Path) -> Value {
     if checks.is_empty() && let Some(line) = std::fs::read_to_string(dir.join("Makefile")).unwrap_or_default().lines().find(|l| is_make_test(l)) {
         checks.push(check("tests", format!("make {}", line.split(':').next().unwrap_or("test"))));
     }
-    if preview.is_none() && has("index.html") {
-        preview = Some(json!({ "run": "python3 -m http.server $PORT" }));
-    }
     reply! { "checks": checks, "preview": preview }.into()
 }
 
@@ -254,6 +255,6 @@ mod tests {
         assert_eq!(vite, r#"{"checks":[{"name":"test","run":"pnpm install --frozen-lockfile --silent && pnpm run test"}],"preview":{"run":"pnpm run dev -- --port $PORT --strictPort","prepare":"pnpm install --frozen-lockfile --silent"}}"#);
         assert_eq!(guessed(&[("package.json", r#"{"scripts":{"test":"echo \"Error: no test specified\""}}"#)]), "{}");
         assert_eq!(guessed(&[("package.json", "nope"), ("Cargo.toml", "")]), r#"{"checks":[{"name":"tests","run":"cargo test --quiet"}]}"#);
-        assert_eq!(guessed(&[("Makefile", "all:\n\ntest: all\n"), ("index.html", "")]), r#"{"checks":[{"name":"tests","run":"make test"}],"preview":{"run":"python3 -m http.server $PORT"}}"#);
+        assert_eq!(guessed(&[("Makefile", "all:\n\ntest: all\n"), ("index.html", "")]), r#"{"checks":[{"name":"tests","run":"make test"}]}"#);
     }
 }

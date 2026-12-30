@@ -14,6 +14,7 @@ knujia
 
 It asks one question, makes the folder a project, tells the agent programs on this computer about it, and opens the website. From then on, type `knujia` to see how things are going. Your folder always has the newest state, and a Git repository in it stays as it is.
 
+- Any other program that reads `AGENTS.md`, or can start `knujia mcp` as an MCP server, can join in.
 - `knujia disconnect` takes out everything that it wrote into the settings of your agent programs. They are all in the project's folder.
 - `knujia login` brings the same team to your other computer.
 - Everything stays on your computer: projects are files in `~/.knujia`, and the hub listens only to this computer unless you say otherwise.

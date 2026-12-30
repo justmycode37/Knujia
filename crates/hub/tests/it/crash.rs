@@ -21,7 +21,10 @@ fn go_on(who: &mut Agent, dice: &mut Dice) {
 fn finish(who: &mut Agent) -> bool {
     let begun = who.ok("start", json!({}));
     if begun.get("review").is_some() {
-        who.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+        // It may have been decided since.
+        if let Err(e) = who.call("review", json!({ "verdict": "approve", "text": "Fine." })) {
+            assert!(e.is("not_reviewing"), "{e:?}");
+        }
         return true;
     }
     who.ok("save", json!({ "merge": true }));

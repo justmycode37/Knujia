@@ -100,7 +100,7 @@ impl Story {
     }
 
     pub fn says(&self, from: &str, to: &str, text: &str, options: Value, at: Millis) -> MessageId {
-        MessageId(self.sql("INSERT INTO messages (sender, target, text, options, at) VALUES (?1, ?2, ?3, ?4, ?5)", &[&from, &to, &text, &options.to_string(), &at]))
+        MessageId(self.sql("INSERT INTO messages (sender, target, text, options, at, about, state) VALUES (?1, ?2, ?3, ?4, ?5, '', iif(?4 = '[]', 'said', 'open'))", &[&from, &to, &text, &options.to_string(), &at]))
     }
 
     /// What was measured at each change that has `number`.
@@ -147,7 +147,7 @@ pub fn night(hub: &Hub, name: &str) -> Story {
     let plug = s.blob(include_bytes!("plug.html"), "text/html");
     let mirror = s.blob(include_bytes!("github.html"), "text/html");
     s.made("opus-2", Some(safe), "Pull the plug, and nothing is lost\nYou said: “even if my Mac dies”. So let it die.\nNot: every few seconds, because then a crash costs you your last words", plug, night);
-    s.made("neon-scale", None, "Search finds everything in a blink\nYou said: “make it feel instant”.", json!("1.4 s -> 2 ms"), night + 1);
+    s.made("neon-scale", None, "Search finds everything in a blink\nYou said: “make it feel instant”.", json!({ "text": "2 ms", "before": { "text": "1.4 s" } }), night + 1);
     s.made("opus-3", Some(github), "Your GitHub stays up to date by itself\nEven when GitHub is down. Switch it off.", mirror, night + 2);
     s.measured(fast, "ms", 5.0, &numbers);
 

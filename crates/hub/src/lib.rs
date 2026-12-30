@@ -11,17 +11,22 @@
 //! checking   what checks found out   proof      what shows that work does what it should
 //! crew       agents that the hub itself brings in and keeps going
 //! preview    the product itself, to try it
-//! talk       messages and news       near       who is in whose way
+//! talk       messages and news       answers    who answers a person, or that nobody did
+//! near       who is in whose way
 //! mind       what each agent has read, and what of it is no longer true
 //! show       looking things up       names      names in texts
 //! merging    merges with names, reasons and a list of what is left to settle
 //! view       what people see
 //! versions   what differs between two versions of a file
 //! project    reading and writing     db, store, rows, bell    what that stands on
+//! care       keeps a project small, and a good copy of it
+//! mirror     where it came from in Git, and where it goes
 //! server     the hub as a process, and over HTTP
 //! ```
 
+mod answers;
 pub mod bell;
+pub mod care;
 mod checking;
 pub mod crew;
 mod db;
@@ -30,6 +35,7 @@ pub mod hub;
 pub mod landing;
 mod merging;
 mod mind;
+mod mirror;
 mod names;
 mod near;
 mod preview;
@@ -48,6 +54,7 @@ mod versions;
 mod work;
 
 pub use bell::Topic;
+pub use names::for_people;
 pub use hub::{Answer, Caller, Hub};
 pub use project::Project;
 pub use team::Newcomer;

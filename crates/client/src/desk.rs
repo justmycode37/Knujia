@@ -2,7 +2,7 @@
 
 use crate::connection::{Connection, new_id};
 use crate::slips::Slips;
-use crate::{Answer, local};
+use crate::{Answer, local, project_of};
 use knujia_core::objects::{EMPTY_TREE, Edits};
 use knujia_core::reply::Reply;
 use knujia_core::wire::{Blobs, Move, Read, Request, Response, pack, unpack};
@@ -11,7 +11,7 @@ use knujia_core::{Hash, Result, err};
 use knujia_folder::{Folder, Locked, Put, Scan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,7 +60,10 @@ pub enum Pace {
 impl Desk {
     pub fn new(dir: &Path, project: &str, link: Connection) -> Result<Desk> {
         let own = dir.join(".knujia/desk");
-        let folder = Folder::open(dir, &own)?;
+        let mut folder = Folder::open(dir, &own)?;
+        if let Some(project) = project_of(dir) {
+            folder = folder.beside(project);
+        }
         Ok(Desk { folder, link, project: project.into(), got: Slips::new(own.join("got")), read: Slips::new(own.join("read")), left_out: own.join("left_out.json") })
     }
 
@@ -207,30 +210,16 @@ impl Desk {
     }
 
     fn put(&self, folder: &mut Locked, to: &Move, untold: &[String], mut have: Blobs) -> Result<Put> {
-        let mut seen = HashSet::new();
-        let mut ahead: VecDeque<Hash> = to.files.values().flatten().map(|file| file.hash).filter(|hash| !have.contains_key(hash) && seen.insert(*hash)).collect();
-        folder.put(to, untold, &mut |hash| {
-            if let Some(data) = have.get(&hash) {
-                return Ok(data.clone());
+        folder.put(to, untold, &mut |wanted| {
+            if have.contains_key(&wanted[0]) {
+                return Ok(std::mem::take(&mut have));
             }
-            // Not all of it is in memory at once: the files are written in this order. One that
-            // comes a second time much later is asked for again.
-            have.clear();
-            let mut next = vec![hash];
-            while next.len() < 1000
-                && let Some(hash) = ahead.pop_front()
-            {
-                if hash != next[0] {
-                    next.push(hash);
-                }
-            }
+            // Not all of it is in memory at once. An answer has its limits too, and what isn't in
+            // it is asked for again.
+            let mut seen = HashSet::new();
+            let next: Vec<Hash> = wanted.iter().copied().filter(|hash| seen.insert(*hash)).take(1000).collect();
             let answer = self.post("fetch", "", &serde_json::to_vec(&json!({ "blobs": next }))?, Duration::ZERO, Pace::Patient)?;
-            have = unpack::<Value>(&answer)?.1;
-            // An answer has its limits too.
-            for hash in next.into_iter().rev().filter(|hash| !have.contains_key(hash)) {
-                ahead.push_front(hash);
-            }
-            have.get(&hash).cloned().ok_or_else(|| knujia_core::objects::missing("File content", hash))
+            Ok(unpack::<Value>(&answer)?.1)
         })
     }
 
@@ -243,6 +232,11 @@ impl Desk {
         let answer = unpack(&self.post(command, &headers, &pack(request, contents)?, wait, pace)?)?;
         self.got.remove(&got);
         Ok(answer)
+    }
+
+    /// The program that the agent ran in has ended.
+    pub fn say_gone(&self) -> Result<()> {
+        self.post("gone", "", b"", Duration::ZERO, Pace::Quick).map(drop)
     }
 
     fn post(&self, what: &str, headers: &str, body: &[u8], wait: Duration, pace: Pace) -> Result<Vec<u8>> {

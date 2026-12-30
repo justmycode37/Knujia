@@ -14,6 +14,7 @@ use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::{tasks, work};
 use ending::Ending;
+pub use knujia_checks::Walls;
 use knujia_core::commands::{BringIn, SendHome};
 use knujia_core::ids::{Ref, parse_ref};
 use knujia_core::policy::Policy;
@@ -22,7 +23,7 @@ use knujia_core::time::{Millis, now};
 use knujia_core::{Result, err, reply};
 use parking_lot::Mutex;
 use process::Process;
-use programs::{Launch, PROGRAMS, Program};
+use programs::{Launch, PROGRAMS, Program, Readiness};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,8 +41,8 @@ pub trait Host: Send + Sync {
     fn bin(&self) -> PathBuf;
     /// What every agent has to know about it.
     fn guide(&self) -> &str;
-    /// What agents must not read.
-    fn closed(&self) -> Vec<PathBuf>;
+    /// What an agent may touch that works in this directory. The first of `own` is the directory.
+    fn walls(&self, dir: &Path) -> Walls;
     /// How many agents can work here at the same time.
     fn room(&self) -> usize {
         room()
@@ -69,7 +70,7 @@ struct Running {
 
 #[derive(Default)]
 struct Ready {
-    known: HashMap<&'static str, bool>,
+    known: HashMap<&'static str, Readiness>,
     asked: Option<Instant>,
 }
 
@@ -102,8 +103,9 @@ pub struct Candidate {
     /// What `bring_in` takes.
     pub agent: &'static str,
     pub title: &'static str,
-    /// Somebody is signed in to it.
     pub ready: bool,
+    /// Why it isn't ready, in words for people.
+    pub trouble: String,
 }
 
 /// It doesn't start before somebody brings it in again. Without any trouble, it was sent home.
@@ -152,6 +154,11 @@ pub fn is_member(view: &View, agent: &str) -> Result<bool> {
     Ok(view.value::<i64>("SELECT 1 FROM crew WHERE agent = ?1", (agent,))?.is_some())
 }
 
+/// Whether the hub starts this agent as soon as there is something for it.
+pub fn can_wake(view: &View, agent: &str) -> Result<bool> {
+    Ok(view.value::<i64>("SELECT 1 FROM crew WHERE agent = ?1 AND until <= ?2", (agent, now()))?.is_some())
+}
+
 // --- For the site ---
 
 impl Project {
@@ -173,7 +180,8 @@ impl Project {
     /// The programs on this computer, as soon as they have been asked.
     pub fn candidates(&self) -> Vec<Candidate> {
         let ready = self.crew.ready.lock();
-        PROGRAMS.iter().filter_map(|p| Some(Candidate { agent: p.name, title: p.title, ready: *ready.known.get(p.name)? })).collect()
+        let candidate = |p: &Program| ready.known.get(p.name).map(|known| Candidate { agent: p.name, title: p.title, ready: *known == Readiness::Ready, trouble: hindrance(p, *known).unwrap_or_default() });
+        PROGRAMS.iter().filter_map(candidate).collect()
     }
 }
 
@@ -189,11 +197,17 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
     let (name, model) = a.agent.trim().split_once(' ').unwrap_or((a.agent.trim(), ""));
     let program = programs::find(name)
         .ok_or_else(|| err!("unknown_program", "Nobody is called \"{}\".", knujia_core::reply::short(name, 40)).next(format!("Say one of: {}.", some(PROGRAMS.iter().map(|p| p.name), 9))))?;
-    if host.find(program.name).is_none() {
+    let Some(path) = host.find(program.name) else {
         return Err(err!("not_here", "{} is not on this computer.", program.product).status(409).next(format!("Install {}, open it once and sign in.", program.product)));
-    }
-    if project.crew.ready.lock().known.get(program.name) == Some(&false) && !program.is_ready(&host.find(program.name).unwrap_or_default()) {
-        return Err(signed_out(program));
+    };
+    // The person may have just signed in. And whoever hasn't been asked yet is asked now.
+    let known = project.crew.ready.lock().known.get(program.name).copied();
+    if known != Some(Readiness::Ready) {
+        let now = readiness(host, program, &path);
+        project.crew.ready.lock().known.insert(program.name, now);
+        if let Some(why) = hindrance(program, now) {
+            return Err(err!("not_ready", "{why}").status(409).next("Bring in somebody else, or try again when that is settled."));
+        }
     }
     if running.runs.len() >= host.room() {
         return Err(err!("full", "This computer has no room for another one at work.").status(409).next("Send somebody home first."));
@@ -220,8 +234,22 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
     Ok(reply)
 }
 
-fn signed_out(program: &Program) -> knujia_core::Error {
-    err!("signed_out", "Nobody is signed in to {}.", program.product).status(409).next(format!("Open {} on this computer, sign in, and try again.", program.product))
+/// Whether a program can work here. It is asked in an empty directory, behind the walls it would have.
+fn readiness(host: &Arc<dyn Host>, program: &Program, path: &Path) -> Readiness {
+    let lobby = std::env::temp_dir().join(format!("knujia-{}-{}-{}", program.name, std::process::id(), now()));
+    _ = std::fs::create_dir_all(lobby.join(".knujia/tmp"));
+    let answer = program.readiness(path, &host.walls(&lobby));
+    _ = std::fs::remove_dir_all(lobby);
+    answer
+}
+
+/// Why a program can't be used here, in one sentence for people.
+fn hindrance(program: &Program, readiness: Readiness) -> Option<String> {
+    match readiness {
+        Readiness::Ready => None,
+        Readiness::SignedOut => Some(format!("Nobody is signed in to {}: open it on this computer and sign in.", program.product)),
+        Readiness::Exposed => Some(format!("{} only works here if it can also read your passwords, so it stays out.", program.title)),
+    }
 }
 
 pub fn send_home(ctx: &Ctx, a: &SendHome) -> Result<Reply> {
@@ -320,7 +348,7 @@ fn grow(project: &Project, host: &Arc<dyn Host>, running: &mut Running) -> Resul
 fn choose(project: &Project, all: &[Member]) -> Option<&'static Program> {
     let ready = project.crew.ready.lock();
     let of = |p: &Program| all.iter().filter(|m| m.program == p.name).collect::<Vec<_>>();
-    let well = PROGRAMS.iter().filter(|p| ready.known.get(p.name) == Some(&true) && of(p).iter().all(|m| m.strikes == 0 && m.trouble.is_empty()));
+    let well = PROGRAMS.iter().filter(|p| ready.known.get(p.name) == Some(&Readiness::Ready) && of(p).iter().all(|m| m.strikes == 0 && m.trouble.is_empty()));
     well.min_by_key(|p| of(p).len())
 }
 
@@ -381,7 +409,7 @@ fn begin(project: &Project, host: &Arc<dyn Host>, running: &mut Running, mut m: 
     } else {
         "You ended before your work was done. Call Knujia's tool start: it says where you are. Go on from there.".into()
     };
-    let launch = Launch { model: &m.model, session: &m.session, prompt: &prompt, knujia: &host.knujia(), bin: &host.bin(), closed: &host.closed() };
+    let launch = Launch { model: &m.model, session: &m.session, prompt: &prompt, knujia: &host.knujia(), bin: &host.bin(), walls: &host.walls(m.dir()) };
     let started = match host.find(program.name) {
         Some(path) => Process::start(program.command(&path, &launch), m.dir()),
         None => Err(err!("not_here", "{} is gone.", program.product)),
@@ -447,8 +475,8 @@ fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Res
         Ending::Fine => (pause, if pause == NEVER { format!("{} stops every time before anything is done.", program.title) } else { String::new() }),
         Ending::UsedUp(until) => (until.unwrap_or(now() + 30 * MINUTE), format!("What your {} account includes is used up for now.", program.title)),
         Ending::SignedOut => {
-            project.crew.ready.lock().known.insert(program.name, false);
-            (now() + 10 * MINUTE, format!("Nobody is signed in to {} any more. Open it on this computer and sign in.", program.product))
+            project.crew.ready.lock().known.insert(program.name, Readiness::SignedOut);
+            (now() + 10 * MINUTE, hindrance(program, Readiness::SignedOut).unwrap_or_default())
         }
         Ending::Unreachable => {
             // The net comes back some time, also at four in the morning.
@@ -498,10 +526,10 @@ impl Crew {
         for program in PROGRAMS {
             let (host, ready) = (host.clone(), self.ready.clone());
             std::thread::spawn(move || {
-                let is_ready = host.find(program.name).map(|path| program.is_ready(&path));
+                let readiness = host.find(program.name).map(|path| readiness(&host, program, &path));
                 let known = &mut ready.lock().known;
-                match is_ready {
-                    Some(is_ready) => known.insert(program.name, is_ready),
+                match readiness {
+                    Some(readiness) => known.insert(program.name, readiness),
                     None => known.remove(program.name),
                 }
             });

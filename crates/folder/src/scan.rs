@@ -1,10 +1,10 @@
 //! Looking at a directory: many threads, and only what may have changed is read.
 
-use crate::disk::{self, MAX_SIZE, Stat, Way, What};
+use crate::disk::{self, Stat, Way, What};
 use crate::ignore::Ignore;
 use crate::index::{Dir, Entry, Now};
 use crate::watch::{Dirty, EVERYTHING};
-use knujia_core::objects::Kind;
+use knujia_core::objects::{Kind, MAX_FILE};
 use knujia_core::paths::{fold_name, is_reserved_name, path_problem};
 use knujia_core::{Hash, Result, fail};
 use rayon::prelude::*;
@@ -239,7 +239,7 @@ impl Look {
             Ok(None) => return Seen::Vanished,
             Err(e) => {
                 self.leave_out(&path, &match e {
-                    Errno::FBIG => format!("is larger than {} MB", MAX_SIZE >> 20),
+                    Errno::FBIG => format!("is larger than {} MB", MAX_FILE >> 20),
                     e => format!("can't be read: {e}"),
                 });
                 // As it is in the snapshot, and to be looked at again.

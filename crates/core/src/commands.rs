@@ -346,8 +346,9 @@ commands! {
     /// Where an agent is and what it has to know, for one that has just forgotten everything.
     recall [Internal Desk] Recall {}
 
-    /// Brings in the history of a Git repository, as the beginning of a project.
-    import [Internal Person] Import {
+    /// Brings in the history of a Git repository, as the beginning of a project. What the person's
+    /// folder holds goes on top of it.
+    import [Internal Person Desk] Import {
         /// Its address, or its path on the computer that the hub runs on.
         from: String,
     }

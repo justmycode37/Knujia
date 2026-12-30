@@ -64,7 +64,8 @@ fn an_agent_hears_once_that_a_function_is_not_as_it_has_read_it() {
     assert_eq!(after(&mut ann), NONE);
     // But when it changes again.
     lands(&world, "src/queue.rs", "wait: u64", "wait: u8");
-    assert_eq!(news(&ann.save()), ["Not as you know it any more, C4 by ben, Ben was here: src/queue.rs: Queue::next(&mut self, wait: u8) -> Option<Job>, was next(&mut self, wait: u64) -> Option<Job>"]);
+    // The save says itself what C4 is about.
+    assert_eq!(news(&ann.save()), ["Not as you know it any more, C4 by ben: src/queue.rs: Queue::next(&mut self, wait: u8) -> Option<Job>, was next(&mut self, wait: u64) -> Option<Job>"]);
 }
 
 #[test]
@@ -130,6 +131,22 @@ fn whoever_calls_something_hears_that_it_changed_even_without_having_read_it() {
     lands(&world, "src/queue.rs", ", max: usize)", ")");
     cid.write("src/list.rs", "fn go(list: Vec<u8>) {\n    list.drain(..);\n}\n");
     assert_eq!(after(&mut cid), NONE);
+}
+
+#[test]
+fn whoever_has_forgotten_hears_it_again_though_nothing_has_moved() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    replace(&mut ann, "src/main.rs", "    start();", "    start();\n    queue::drain(&mut q);");
+    lands(&world, "src/queue.rs", "drain(queue: &mut Queue)", "drain(queue: &mut Queue, max: usize)");
+    let heard = after(&mut ann);
+    assert!(heard.len() == 1 && heard[0].contains("drain() takes max: usize too"), "{heard:?}");
+    assert_eq!(after(&mut ann), NONE);
+    let again = news(&ann.ok("recall", json!({})));
+    assert_eq!((again, after(&mut ann)), (heard.clone(), vec![]));
+    ann.who.session = "another".into();
+    assert_eq!(after(&mut ann), heard);
+    assert_eq!(after(&mut ann), NONE);
 }
 
 #[test]
@@ -207,17 +224,36 @@ fn two_in_the_same_function_both_hear_it_once_and_again_only_if_it_gets_worse() 
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
     // Now it doesn't merge any more.
     replace(&mut cid, "src/queue.rs", "self.jobs.pop()", "self.look();\n        self.jobs.pop()");
-    assert_eq!(after(&mut cid), ["Your edits and those of ann don't merge: Queue::next() in src/queue.rs. ann is on T2 Work of ann: Queue::next() gets a limit"]);
-    assert_eq!(after(&mut ann), ["Your edits and those of cid don't merge: Queue::next() in src/queue.rs. cid is on T3 Work of cid"]);
+    assert_eq!(after(&mut cid), ["Your edits and those of ann don't merge: Queue::next() in src/queue.rs"]);
+    assert_eq!(after(&mut ann), ["Your edits and those of cid don't merge: Queue::next() in src/queue.rs"]);
     replace(&mut cid, "src/queue.rs", "self.look();", "self.look(1);");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
-    // Whoever asks hears it again.
+    // Not with a save either: whoever was told knows it.
     let saved = ann.save();
-    assert_eq!((saved["near"].as_array().unwrap().len(), news(&saved)), (1, vec![]), "{saved:#}");
+    assert!(!saved.to_string().contains("cid"), "{saved:#}");
+    // Unless they have forgotten. Then all of it is news.
+    ann.ok("recall", json!({}));
+    let heard = news(&ann.save());
+    assert!(heard.len() == 1 && heard[0].contains("don't merge") && !cid.save().to_string().contains("ann"), "{heard:?}");
+    ann.who.session = "another".into();
+    assert_eq!(news(&ann.save()), heard);
 }
 
 #[test]
-fn a_save_that_brings_two_together_tells_the_plan_once() {
+fn a_save_says_who_is_near_in_one_place_only() {
+    let world = world();
+    let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
+    replace(&mut ann, "src/queue.rs", "self.jobs.pop()", "None");
+    ann.save();
+    replace(&mut cid, "src/queue.rs", "self.jobs.pop()", "self.jobs.next()");
+    for note in [json!({ "note": "Queue::next() is faster" }), json!({ "note": "Queue::next() is faster, and tested" }), json!({})] {
+        let saved = cid.ok("save", note.clone()).to_string();
+        assert_eq!(saved.matches("ann is on T2").count(), usize::from(note == json!({ "note": "Queue::next() is faster" })), "{saved}");
+    }
+}
+
+#[test]
+fn whoever_meets_somebody_hears_once_what_they_are_up_to() {
     let world = world();
     let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
     replace(&mut ann, "src/queue.rs", "self.jobs.pop()", "self.jobs.pop_front()");
@@ -242,6 +278,67 @@ fn nobody_hears_that_something_is_under_way_when_it_is_over() {
 }
 
 #[test]
+fn half_an_edit_and_a_conflict_take_no_function_away() {
+    let world = world();
+    let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
+    replace(&mut ann, "src/main.rs", "    start();", "    start();\n    queue::drain(&mut q);");
+    assert_eq!(after(&mut ann), NONE);
+    // Cid has written the beginning of something, and nothing below it can be read.
+    replace(&mut cid, "src/queue.rs", "pub fn drain(queue: &mut Queue) -> usize {", "<<<<<<< yours\npub fn drain(queue: &mut Queue -> {{\n=======\n");
+    assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
+    // The same with the marks of a real conflict.
+    let mut dan = at_work(&world, "dan");
+    replace(&mut dan, "src/queue.rs", "queue.len()", "queue.jobs.len()");
+    after(&mut dan);
+    lands(&world, "src/queue.rs", "queue.len()", "queue.max");
+    let saved = dan.ok("save", json!({ "merge": true }));
+    assert!(dan.read("src/queue.rs").contains("<<<<<<<"), "{saved:#}");
+    after(&mut dan);
+    assert!(!format!("{:?}", after(&mut ann)).contains("dan"));
+}
+
+#[test]
+fn what_collides_is_not_told_again_as_news() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    replace(&mut ann, "src/queue.rs", "self.jobs.pop()", "None");
+    after(&mut ann);
+    let mut ben = at_work(&world, "ben");
+    replace(&mut ben, "src/queue.rs", "self.jobs.pop()", "self.jobs.next()");
+    replace(&mut ben, "src/queue.rs", "drain(queue: &mut Queue)", "drain(queue: Queue)");
+    ann.look("src/queue.rs", None);
+    ben.land("Next");
+    let said = ann.ok("save", json!({ "merge": true }));
+    assert!(said["collides"][0]["path"].as_str().unwrap().starts_with("src/queue.rs:"), "{said:#}");
+    // That another function has changed too, the collision doesn't say.
+    let heard = format!("{:?}", news(&said));
+    assert!(!heard.contains("Queue::next") && heard.contains("drain("), "{said:#}");
+}
+
+#[test]
+fn before_it_stops_an_agent_hears_once_who_waits_for_its_answer() {
+    let world = world();
+    let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
+    ann.ok("say", json!({ "to": "cid", "text": "Which port do you take?" }));
+    after(&mut cid);
+    let mut end = || cid.ok("keep", json!({ "moment": "end" }))["you_were_asked"].to_string();
+    assert!(end().contains("Which port"));
+    assert_eq!(end(), "null");
+}
+
+#[test]
+fn whoever_has_landed_doesnt_hear_who_was_in_their_way() {
+    let world = world();
+    let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
+    replace(&mut ann, "src/queue.rs", "self.jobs.pop()", "None");
+    after(&mut ann);
+    replace(&mut cid, "src/queue.rs", "self.jobs.pop()", "self.jobs.next()");
+    assert_eq!(after(&mut cid).len(), 1);
+    assert_eq!(news(&ann.land("Empty")), NONE);
+    assert_eq!(after(&mut ann), NONE);
+}
+
+#[test]
 fn one_calls_what_the_other_is_changing() {
     let world = world();
     let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
@@ -250,6 +347,11 @@ fn one_calls_what_the_other_is_changing() {
     replace(&mut cid, "src/queue.rs", "drain(queue: &mut Queue)", "drain(queue: Queue)");
     assert_eq!(after(&mut cid), ["ann has begun to use drain() as it was, in src/main.rs:5. ann is on T2 Work of ann"]);
     assert_eq!(after(&mut ann), ["cid is changing what you use in src/main.rs:5, not landed yet: drain(queue: Queue) -> usize, was drain(queue: &mut Queue) -> usize (src/queue.rs). cid is on T3 Work of cid"]);
+    // Another signature is news for her, but for him nothing has changed.
+    replace(&mut cid, "src/queue.rs", "drain(queue: Queue)", "drain(queue: Queue, max: usize)");
+    assert_eq!(after(&mut cid), NONE);
+    let heard = after(&mut ann);
+    assert!(heard.len() == 1 && heard[0].contains("max: usize"), "{heard:?}");
     // When it lands she knows it already, but now it is true.
     replace(&mut cid, "src/queue.rs", "queue.len()", "0");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
@@ -268,28 +370,8 @@ fn moving_a_file_is_in_nobodys_way_but_deleting_it_is() {
     cid.write("src/jobs.rs", &text.replace("queue.len()", "queue.max"));
     assert_eq!((after(&mut cid).len(), after(&mut ann).len()), (1, 1));
     cid.remove("src/jobs.rs");
-    assert_eq!(after(&mut cid), ["ann is changing src/queue.rs, which you delete. ann is on T2 Work of ann"]);
-    assert_eq!(after(&mut ann), ["cid deletes src/queue.rs, which you are changing. cid is on T3 Work of cid"]);
-}
-
-#[test]
-fn a_plan_reaches_those_who_are_there_and_nobody_else() {
-    let world = world();
-    let (mut ann, mut cid, mut dan) = (at_work(&world, "ann"), at_work(&world, "cid"), at_work(&world, "dan"));
-    replace(&mut ann, "src/queue.rs", "self.jobs.pop()", "None");
-    replace(&mut dan, "src/main.rs", "hello", "bye");
-    after(&mut ann);
-    after(&mut dan);
-    let saved = cid.ok("save", json!({ "note": "Queue::next() returns an iterator, in queue.rs" }));
-    assert_eq!(saved["near"], json!(["ann edits Queue::next() in src/queue.rs, for T2 Work of ann"]));
-    assert_eq!(after(&mut ann), ["cid is near you, on T3 Work of cid: Queue::next() returns an iterator, in queue.rs"]);
-    assert_eq!(after(&mut dan), NONE);
-    cid.ok("save", json!({ "note": "Queue::next() returns an iterator, in queue.rs" }));
-    assert_eq!(after(&mut ann), NONE);
-    // Who plans the same hears of it too, before anybody has written a line.
-    let saved = world.agent("eve").ok("save", json!({ "note": "Rewriting Queue::next" }));
-    assert_eq!(saved["near"][1], "cid is on T3 Work of cid: Queue::next() returns an iterator, in queue.rs", "{saved:#}");
-    assert_eq!(after(&mut cid).len(), 1);
+    assert_eq!(after(&mut cid), ["ann is changing src/queue.rs, which you delete"]);
+    assert_eq!(after(&mut ann), ["cid deletes src/queue.rs, which you are changing"]);
 }
 
 #[test]

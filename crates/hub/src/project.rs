@@ -1,6 +1,7 @@
 //! One project: its database, and what is kept in memory about it.
 
 use crate::bell::{Bell, Topic};
+use crate::care::Care;
 use crate::crew::{Crew, Host};
 use crate::db::Db;
 use crate::preview::Previews;
@@ -12,10 +13,11 @@ use crate::versions::Versions;
 use crate::{mind, near};
 use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, diff_trees};
-use knujia_core::policy::Policy;
+use knujia_core::policy::{Policy, Remote};
 use knujia_core::time::{Millis, now};
 use knujia_core::{Hash, Result, err};
-use parking_lot::RwLock;
+use knujia_git::Mirror;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Params, ToSql};
 use serde_json::Value;
@@ -23,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 /// Everything that ever changed about the tables. New steps go to the end.
@@ -33,6 +35,11 @@ pub struct Project {
     pub name: String,
     db: Db,
     pub(crate) cache: Cache,
+    pub(crate) care: Care,
+    /// Where the hub has the data of all projects.
+    pub(crate) dir: PathBuf,
+    /// Opened when it is needed first, with the rule that it follows.
+    pub(crate) mirror: Mutex<Option<(Option<Remote>, Arc<Mirror>)>>,
     pub bell: Bell,
     policy: RwLock<Arc<Policy>>,
     pub(crate) presence: Presence,
@@ -49,6 +56,7 @@ pub struct Project {
 impl Project {
     pub fn open(name: &str, path: &Path, host: Option<Arc<dyn Host>>) -> Result<Arc<Project>> {
         let db = Db::open(path, STEPS)?;
+        let newest = db.read(|db| Ok(db.query_one("SELECT coalesce(max(id), 0) FROM objects", (), |row| row.get(0))?))?;
         // <home>/hub/projects/<name>.db
         let home = path.ancestors().nth(3).unwrap_or(Path::new("")).to_path_buf();
         let index = Index::open(path)?;
@@ -56,6 +64,9 @@ impl Project {
             name: name.into(),
             db,
             cache: Cache::default(),
+            care: Care::new(newest),
+            dir: path.ancestors().nth(2).unwrap_or(Path::new("")).into(),
+            mirror: Mutex::default(),
             bell: Bell::default(),
             policy: RwLock::default(),
             presence: Presence::default(),
@@ -109,6 +120,11 @@ impl Project {
         self.write(|tx| write(tx, work_out(tx)?))?.ok_or_else(|| err!("busy", "Others kept changing the same thing.").status(503).next("Try again."))
     }
 
+    /// Writes everything into one new file, in one step.
+    pub fn copy_to(&self, file: &Path) -> Result<()> {
+        self.db.copy_to(file)
+    }
+
     pub fn policy(&self) -> Arc<Policy> {
         self.policy.read().clone()
     }
@@ -149,6 +165,16 @@ impl View<'_> {
         let mut statement = self.db.prepare_cached(sql)?;
         let rows = statement.query_map(params, |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Every row, one after the other, for tables that are too large to have in memory.
+    pub fn each(&self, sql: &str, mut each: impl FnMut(&rusqlite::Row) -> Result<()>) -> Result<()> {
+        let mut statement = self.db.prepare(sql)?;
+        let mut rows = statement.query(())?;
+        while let Some(row) = rows.next()? {
+            each(row)?;
+        }
+        Ok(())
     }
 
     /// The first column of the first row.

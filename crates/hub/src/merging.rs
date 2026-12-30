@@ -46,15 +46,17 @@ pub fn unsettled(source: &dyn Source, base: Hash, tree: Hash, before: &[Open], n
     Ok(open.into_values().collect())
 }
 
-/// What must never be on trunk: two versions of something, or a key that opens something.
+/// What must never be on trunk: two versions of something, or a key that opens something. What
+/// people bring along is theirs, and a project begins with whatever lies in its folder.
 pub fn check_settled(view: &View, w: &Workspace) -> Result<()> {
+    let by_a_person = view.agent(&w.agent)?.is_some_and(|agent| agent.person);
     let read = |file: Option<FileRef>| file.map(|f| view.blob(f.hash)).transpose().map(Option::unwrap_or_default);
     for d in diff_trees(view, w.base_tree, w.tree)? {
         let (before, text) = (read(d.before)?, read(d.after)?);
         if has_markers(&text) && !has_markers(&before) {
             return Err(err!("unsettled", "{} still has both versions in it.", d.path).status(409).next("Settle what stands between the markers first."));
         }
-        if let Some(key) = keys::added(&d.path, &before, &text) {
+        if !by_a_person && let Some(key) = keys::added(&d.path, &before, &text) {
             return Err(err!("holds_a_key", "{}:{} holds a key of {}. What lands goes to everybody who gets the project, and stays in its history.", d.path, key.line, key.whose)
                 .status(409)
                 .next("Read it from the environment. Its value belongs into .env in the project's own folder, the one with .knujia in it: that is never versioned, and every new directory gets it.")

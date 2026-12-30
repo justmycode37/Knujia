@@ -1,7 +1,7 @@
 //! Who may do what. A person's token opens every project of the hub, and lets agents in. An agent's
 //! token is that agent, in that project, and nobody else.
 
-use super::{Person, Server};
+use super::{Person, Server, log};
 use crate::db::Db;
 use crate::hub::Caller;
 use axum::body::Body;
@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 const STEPS: &[&str] = &["
 -- Only the hashes are here, so nobody can use what they find in this file or in a copy of it.
@@ -29,12 +31,18 @@ CREATE TABLE tokens (
   at INTEGER NOT NULL) WITHOUT ROWID;
 "];
 
-/// How long a link to the site is good for.
+/// How long a link to the site is good for, or a code.
 const LINK: Duration = Duration::from_secs(120);
+
+/// How often somebody may get the six digits wrong.
+const TRIES: u32 = 5;
+/// How many requests somebody can have at the same time. Those who wait count too.
+const AT_ONCE: usize = 100;
 
 /// Whose a token is.
 #[derive(Debug)]
 pub struct Identity {
+    pub places: Arc<Semaphore>,
     /// `None` for a person.
     pub project: Option<String>,
     pub who: Caller,
@@ -46,6 +54,10 @@ pub struct Access {
     tokens: RwLock<HashMap<Hash, Arc<Identity>>>,
     /// Who is let in by the code in a link, once.
     links: Mutex<HashMap<String, (String, Instant)>>,
+    /// Six digits that let another computer of this person in, since when, and how many tries are left.
+    code: Mutex<Option<(String, String, Instant, u32)>>,
+    /// How many tokens the last copy has.
+    copied: AtomicUsize,
 }
 
 impl Access {
@@ -56,11 +68,33 @@ impl Access {
             let rows = all.query_map((), |row| {
                 let project: Option<String> = row.get(1)?;
                 let who = Caller { name: row.get(2)?, model: row.get(3)?, session: row.get(4)?, person: project.is_none() };
-                Ok((row.get(0)?, Arc::new(Identity { project, who })))
+                Ok((row.get(0)?, Arc::new(Identity { places: Arc::new(Semaphore::new(AT_ONCE)), project, who })))
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        Ok(Access { db, tokens: RwLock::new(tokens), links: Mutex::default() })
+        Ok(Access { db, tokens: RwLock::new(tokens), links: Mutex::default(), code: Mutex::default(), copied: AtomicUsize::new(0) })
+    }
+
+    /// Like [`Access::open`]. If the file is damaged, the last copy takes its place, and without one
+    /// everybody has to come in again. That is better than no hub at all.
+    pub fn open_or_mend(path: &Path, copy: &Path) -> Result<Access> {
+        let first = Access::open(path);
+        if !first.as_ref().is_err_and(|e| e.is("damaged")) {
+            return first;
+        }
+        log("hub.db is damaged, so the last copy takes its place");
+        std::fs::rename(path, path.with_extension("damaged"))?;
+        ["db-wal", "db-shm"].iter().for_each(|end| _ = std::fs::remove_file(path.with_extension(end)));
+        if copy.exists() {
+            std::fs::copy(copy, path)?;
+        }
+        Access::open(path)
+    }
+
+    /// Copies all tokens, if there are more than the copy has.
+    pub fn back_up(&self, to: &Path) -> Result<()> {
+        let now = self.tokens.read().len();
+        if self.copied.swap(now, Ordering::Relaxed) == now { Ok(()) } else { self.db.copy_to(to) }
     }
 
     pub fn who(&self, token: &str) -> Option<Arc<Identity>> {
@@ -80,7 +114,7 @@ impl Access {
             db.execute("INSERT INTO tokens (hash, project, name, model, session, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", (hash, project, &who.name, &who.model, &who.session, now()))?;
             Ok(())
         })?;
-        self.tokens.write().insert(hash, Arc::new(Identity { project: project.map(String::from), who: who.clone() }));
+        self.tokens.write().insert(hash, Arc::new(Identity { places: Arc::new(Semaphore::new(AT_ONCE)), project: project.map(String::from), who: who.clone() }));
         Ok(token)
     }
 
@@ -93,7 +127,27 @@ impl Access {
         Ok(code)
     }
 
-    fn follow(&self, code: &str) -> Option<String> {
+    /// Six digits for another computer, or for a phone. Only the newest ones count.
+    pub fn code(&self, person: &str) -> Result<String> {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).map_err(|e| err!("internal", "no random numbers: {e}").status(500))?;
+        let code = format!("{:06}", u64::from_le_bytes(bytes) % 1_000_000);
+        *self.code.lock() = Some((code.clone(), person.into(), Instant::now(), TRIES));
+        Ok(code)
+    }
+
+    /// Who is let in by this code: the one in a link, or six digits.
+    pub fn follow(&self, code: &str) -> Option<String> {
+        if code.len() == 6 {
+            let mut open = self.code.lock();
+            let (right, person, at, tries) = open.as_mut()?;
+            *tries -= 1;
+            let person = (at.elapsed() < LINK && right == code).then(|| person.clone());
+            if person.is_some() || *tries == 0 {
+                *open = None;
+            }
+            return person;
+        }
         self.links.lock().remove(code).filter(|(_, at)| at.elapsed() < LINK).map(|(person, _)| person)
     }
 }
@@ -121,7 +175,7 @@ impl Server {
     pub fn caller(&self, head: &Parts) -> Result<Arc<Identity>> {
         let headers = &head.headers;
         if let Some(token) = bearer(headers) {
-            return self.access.who(token).ok_or_else(|| err!("no_access", "This hub doesn't know you.").status(401).next("Ask the person to run knujia login <hub> <token>. knujia token prints theirs, where they have access."));
+            return self.access.who(token).ok_or_else(|| err!("no_access", "This hub doesn't know you.").status(401).next("Ask the person to run knujia login <hub> <code>. knujia login, without anything behind it, prints both where they have access."));
         }
         let id = self.signed_in(headers).ok_or_else(|| err!("no_access", "This needs a token.").status(401))?;
         if !is_from_us(&head.method, headers) {
@@ -139,9 +193,12 @@ impl Server {
         self.access.who(token).filter(|id| id.who.person)
     }
 
-    /// Answers a link that signs in: `GET /in/<code>`.
+    /// Answers a link that signs in: `GET /in/<code>`, or `GET /in?code=<six digits>` from a page
+    /// that asks for them.
     pub fn sign_in(&self, request: &Request<Body>) -> Option<Response> {
-        let code = request.uri().path().strip_prefix("/in/").filter(|_| request.method() == Method::GET)?;
+        let uri = request.uri();
+        let typed = || uri.query().filter(|_| uri.path() == "/in")?.strip_prefix("code=");
+        let code = uri.path().strip_prefix("/in/").or_else(typed).filter(|_| request.method() == Method::GET)?;
         let answer = Response::builder().status(303).header(LOCATION, "/").header("cache-control", "no-store");
         // Whoever is in already stays who they are, and an old link leads to the site all the same.
         let person = self.access.follow(code).filter(|_| self.signed_in(request.headers()).is_none() && is_our_name(text(request.headers(), HOST)));

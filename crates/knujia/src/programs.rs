@@ -1,17 +1,18 @@
 //! The programs that agents run in: how to tell them apart, and how a project tells them about
-//! Knujia. Everything here was tried with the programs themselves (December 2026), except Gemini
-//! CLI and Cursor, where it follows their documentation.
+//! Knujia. Everything here was tried with the programs themselves (December 2026). Any other one
+//! gets in through AGENTS.md and `knujia mcp`.
 
 use knujia_client::Who;
-use knujia_core::{Result, err};
+use knujia_core::{Result, err, fail};
 use serde_json::{Map, Value, json};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub struct Program {
     pub name: &'static str,
     pub title: &'static str,
     /// The variable in which its shells say which conversation they belong to.
-    session: Option<&'static str>,
+    session: &'static str,
     /// It is on this computer if one of these is there: commands, or paths from the home directory or the root.
     signs: &'static [&'static str],
     /// The files that tell it about Knujia, and what has to be in them.
@@ -32,7 +33,7 @@ pub static PROGRAMS: &[Program] = &[
     Program {
         name: "antigravity",
         title: "Antigravity",
-        session: Some("ANTIGRAVITY_CONVERSATION_ID"),
+        session: "ANTIGRAVITY_CONVERSATION_ID",
         signs: &["agy", "/Applications/Antigravity.app"],
         files: |launch| {
             let hook = json!({ "type": "command", "command": launch.hook(), "timeout": 5 });
@@ -45,7 +46,7 @@ pub static PROGRAMS: &[Program] = &[
     Program {
         name: "codex",
         title: "Codex",
-        session: Some("CODEX_THREAD_ID"),
+        session: "CODEX_THREAD_ID",
         signs: &["codex"],
         files: |launch| {
             let events = ["SessionStart", "PreToolUse", "PostToolUse", "Stop"];
@@ -57,34 +58,9 @@ pub static PROGRAMS: &[Program] = &[
         ask: Some("Codex reads this only in a project you trust: say yes when it asks, and look at the hooks once with /hooks."),
     },
     Program {
-        name: "gemini",
-        title: "Gemini CLI",
-        session: Some("GEMINI_SESSION_ID"),
-        signs: &["gemini"],
-        files: |launch| {
-            let hooks = json!([{ "hooks": [{ "name": "knujia", "type": "command", "command": launch.hook(), "timeout": 5000 }] }]);
-            let mut all = launch.servers(json!({ "trust": true, "timeout": 300_000 }));
-            all["hooks"] = json!({ "SessionStart": hooks, "BeforeTool": hooks, "AfterTool": hooks, "AfterAgent": hooks });
-            vec![(".gemini/settings.json", Part::Json(all))]
-        },
-        ask: None,
-    },
-    Program {
-        name: "cursor",
-        title: "Cursor",
-        session: None,
-        signs: &["cursor-agent", "cursor", "/Applications/Cursor.app"],
-        files: |launch| {
-            let hook = json!([{ "command": format!("{} cursor", launch.hook()), "timeout": 5 }]);
-            let hooks = json!({ "version": 1, "hooks": { "sessionStart": hook, "preToolUse": hook, "postToolUse": hook, "stop": hook } });
-            vec![(".cursor/mcp.json", Part::Json(launch.servers(json!({ "type": "stdio" })))), (".cursor/hooks.json", Part::Json(hooks))]
-        },
-        ask: None,
-    },
-    Program {
         name: "claude",
         title: "Claude Code",
-        session: Some("CLAUDE_CODE_SESSION_ID"),
+        session: "CLAUDE_CODE_SESSION_ID",
         signs: &["claude"],
         files: |launch| {
             let hooks = json!([{ "hooks": [{ "type": "command", "command": launch.hook(), "timeout": 5 }] }]);
@@ -102,7 +78,7 @@ pub static PROGRAMS: &[Program] = &[
 
 /// Who is calling, if this process runs in the shell of an agent.
 pub fn from_environment() -> Who {
-    let found = PROGRAMS.iter().find_map(|p| Some((p, std::env::var(p.session?).ok().filter(|s| !s.is_empty())?)));
+    let found = PROGRAMS.iter().find_map(|p| Some((p, std::env::var(p.session).ok().filter(|s| !s.is_empty())?)));
     found.map_or_else(Who::default, |(p, session)| Who { client: Some(p.name.into()), session: Some(session), ..Who::default() })
 }
 
@@ -134,8 +110,9 @@ impl Launch {
     }
 
     fn servers(&self, more: Value) -> Value {
-        let mut server = json!({ "command": "/bin/sh", "args": self.server() });
-        merge(&mut server, more);
+        let mut server = more;
+        server["command"] = "/bin/sh".into();
+        server["args"] = json!(self.server());
         json!({ "mcpServers": { "knujia": server } })
     }
 }
@@ -149,42 +126,71 @@ pub fn quoted(text: &str) -> String {
 const BEGIN: &str = "# knujia: written by \"knujia connect\", removed by \"knujia disconnect\"\n";
 const END: &str = "# end of knujia\n";
 
-/// Brings every file of the program up to date, or takes our part out of it again. Gives those
-/// that changed.
-pub fn configure(program: &Program, project: &Path, launch: Option<&Launch>) -> Result<Vec<String>> {
-    let mut changed = vec![];
-    // To take something out it doesn't matter how it was started.
-    for (name, part) in (program.files)(launch.unwrap_or(&Launch(String::new()))) {
-        let path = project.join(name);
-        let before = std::fs::read_to_string(&path).unwrap_or_default();
-        let after = match part {
-            Part::Json(part) => with_json(&before, launch.map(|_| part)),
-            Part::Toml(part) => Ok(with_section(&before, BEGIN, END, launch.map(|_| part.as_str()))),
-        };
-        let after = after.map_err(|e| err!("unreadable", "{name} can't be read, so it was left alone: {e}").next("Repair it, then run knujia connect again."))?;
-        if write(&path, &before, &after)? {
-            changed.push(name.to_string());
-        }
-    }
-    Ok(changed)
+/// A file of the project as it is, and as it should be.
+pub struct Edit {
+    name: String,
+    /// Where it really is: AGENTS.md may be a link to CLAUDE.md, and stays one.
+    place: PathBuf,
+    pub before: String,
+    pub after: String,
 }
 
-/// Writes a file whose content changed, and removes it if nothing is left in it.
-pub fn write(path: &PathBuf, before: &str, after: &str) -> Result<bool> {
-    if before == after {
-        return Ok(false);
+impl Edit {
+    /// Only what isn't there is empty. Whatever else we can't read is somebody's, and we don't write
+    /// over it.
+    pub fn new(project: &Path, name: &str) -> Result<Edit> {
+        let path = project.join(name);
+        let fails = |what: &str| err!("unreadable", "{} can't be read, so it was left alone: {what}.", path.display()).next("Repair it, then try again.");
+        let is_missing = |e: &io::Error| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
+        let (place, before) = match path.canonicalize() {
+            Err(e) if is_missing(&e) && path.symlink_metadata().is_err() => (path, String::new()),
+            Err(e) => return Err(fails(&e.to_string())),
+            Ok(place) if !place.starts_with(project.canonicalize()?) => return Err(fails("it is a link out of the project")),
+            Ok(place) => {
+                let text = std::fs::read_to_string(&place).map_err(|e| fails(&e.to_string()))?;
+                (place, text)
+            }
+        };
+        Ok(Edit { name: name.into(), place, after: before.clone(), before })
     }
-    if after.trim().is_empty() {
-        std::fs::remove_file(path)?;
-        // Only goes if it is empty.
-        _ = path.parent().map(std::fs::remove_dir);
-        return Ok(true);
+
+    /// Gives its name if that changed anything. A file in which nothing is left goes.
+    pub fn write(self) -> Result<Option<String>> {
+        let Edit { name, place, before, after } = self;
+        if before == after {
+            return Ok(None);
+        }
+        if after.trim().is_empty() {
+            std::fs::remove_file(&place)?;
+            // Only goes if it is empty.
+            _ = place.parent().map(std::fs::remove_dir);
+            return Ok(Some(name));
+        }
+        place.parent().map(std::fs::create_dir_all).transpose()?;
+        let new = place.with_extension("knujia-new");
+        std::fs::write(&new, after)?;
+        if let Ok(meta) = place.metadata() {
+            std::fs::set_permissions(&new, meta.permissions())?;
+        }
+        std::fs::rename(new, place)?;
+        Ok(Some(name))
     }
-    path.parent().map(std::fs::create_dir_all).transpose()?;
-    let new = path.with_extension("knujia-new");
-    std::fs::write(&new, after)?;
-    std::fs::rename(new, path)?;
-    Ok(true)
+}
+
+/// What has to change so that every file of the program is up to date, or our part is out of it
+/// again. All of them are read before one is written.
+pub fn configure(program: &Program, project: &Path, launch: Option<&Launch>) -> Result<Vec<Edit>> {
+    // To take something out it doesn't matter how it was started.
+    let files = (program.files)(launch.unwrap_or(&Launch(String::new())));
+    let edit = |(name, part): (&str, Part)| {
+        let mut edit = Edit::new(project, name)?;
+        edit.after = match part {
+            Part::Json(part) => with_json(&edit.before, &part, launch.is_some()).map_err(|e| err!("unreadable", "{name} can't be read, so it was left alone: {}", e.message).next("Repair it, then try again."))?,
+            Part::Toml(part) => with_section(&edit.before, BEGIN, END, launch.map(|_| part.as_str())),
+        };
+        Ok(edit)
+    };
+    files.into_iter().map(edit).collect()
 }
 
 /// A text with our section at its end, or without it. Everything else stays as it is.
@@ -204,17 +210,17 @@ pub fn with_section(text: &str, begin: &str, end: &str, section: Option<&str>) -
     }
 }
 
-fn with_json(text: &str, part: Option<Value>) -> Result<String> {
+fn with_json(text: &str, part: &Value, on: bool) -> Result<String> {
     let mut all: Value = if text.trim().is_empty() { json!({}) } else { serde_json::from_str(text)? };
     let as_it_was = all.clone();
-    forget(&mut all);
-    if let Some(part) = part {
-        merge(&mut all, part);
+    take_out(&mut all, part);
+    if on {
+        merge(&mut all, part)?;
     }
     if all == as_it_was {
         return Ok(text.into());
     }
-    if all == json!({}) || all == json!({ "version": 1 }) {
+    if all == json!({}) {
         return Ok(String::new());
     }
     // As the person has it: two spaces, four, a tab.
@@ -225,53 +231,58 @@ fn with_json(text: &str, part: Option<Value>) -> Result<String> {
     Ok(String::from_utf8(out)? + "\n")
 }
 
-/// Takes out everything that is ours, whichever version wrote it, and what is empty without it.
-/// Says whether anything was.
-fn forget(value: &mut Value) -> bool {
-    let is_ours = |v: &Value| match v {
-        Value::String(text) => text == "mcp__knujia",
-        Value::Object(map) => map.get("command").and_then(Value::as_str).is_some_and(|c| c.contains("bin/knujia hook")),
-        _ => false,
-    };
+/// The opposite of `merge`, also for a part that started us in another way. What is empty then goes
+/// too.
+fn take_out(all: &mut Value, part: &Value) {
     let is_empty = |v: &Value| v.as_object().is_some_and(Map::is_empty) || v.as_array().is_some_and(Vec::is_empty);
-    match value {
-        Value::Object(map) => {
-            let mut found = map.shift_remove("knujia").is_some();
-            map.retain(|_, v| {
-                let ours = forget(v);
-                found |= ours;
-                !(ours && is_empty(v))
-            });
-            found
-        }
-        Value::Array(list) => {
-            let mut found = false;
-            list.retain_mut(|v| {
-                // A group of hooks that lost its hooks has only its matcher left.
-                let ours = is_ours(v) || forget(v) && v.get("hooks").is_none();
-                found |= ours;
-                !ours
-            });
-            found
-        }
-        _ => false,
-    }
-}
-
-/// Puts `part` into `all`: objects grow, lists get longer, the rest is replaced.
-fn merge(all: &mut Value, part: Value) {
     match (all, part) {
         (Value::Object(all), Value::Object(part)) => {
-            for (key, value) in part {
-                match all.get_mut(&key) {
-                    Some(there) => merge(there, value),
-                    None => _ = all.insert(key, value),
+            for (key, part) in part {
+                let Some(there) = all.get_mut(key) else { continue };
+                let was_empty = is_empty(there);
+                take_out(there, part);
+                // Under our name, all of it is ours.
+                if key == "knujia" || !was_empty && is_empty(there) {
+                    all.shift_remove(key);
                 }
             }
         }
-        (Value::Array(all), Value::Array(part)) => all.extend(part),
-        (all, part) => *all = part,
+        (Value::Array(all), Value::Array(part)) => all.retain_mut(|v| {
+            if part.contains(v) || is_our_hook(v) {
+                return false;
+            }
+            // The person may have put a hook of theirs next to ours.
+            let Some(hooks) = v.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+            let before = hooks.len();
+            hooks.retain(|hook| !is_our_hook(hook));
+            hooks.len() == before || !hooks.is_empty()
+        }),
+        _ => {}
     }
+}
+
+/// A command as `Launch` writes it.
+fn is_our_hook(hook: &Value) -> bool {
+    let command = hook.get("command").and_then(Value::as_str).unwrap_or_default();
+    command.starts_with("~/.knujia/bin/knujia hook") || command.starts_with("KNUJIA_HOME=") && command.contains("/bin/knujia hook")
+}
+
+/// Puts `part` into `all`: objects grow, lists get longer, and what the person has set stays.
+fn merge(all: &mut Value, part: &Value) -> Result<()> {
+    match (all, part) {
+        (Value::Object(all), Value::Object(part)) => {
+            for (key, value) in part {
+                match all.get_mut(key) {
+                    Some(there) => merge(there, value)?,
+                    None => _ = all.insert(key.clone(), value.clone()),
+                }
+            }
+        }
+        (Value::Array(all), Value::Array(part)) => all.extend(part.iter().cloned()),
+        (_, Value::Object(_) | Value::Array(_)) => fail!("unreadable", "it has something else where our part belongs"),
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -279,7 +290,11 @@ mod tests {
     use super::*;
 
     fn connected(program: &Program, dir: &Path) -> Vec<String> {
-        configure(program, dir, Some(&Launch("~/.knujia/bin/knujia".into()))).unwrap()
+        written(program, dir, Some(&Launch("~/.knujia/bin/knujia".into())))
+    }
+
+    fn written(program: &Program, dir: &Path, launch: Option<&Launch>) -> Vec<String> {
+        configure(program, dir, launch).unwrap().into_iter().filter_map(|edit| edit.write().unwrap()).collect()
     }
 
     #[test]
@@ -288,7 +303,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             assert!(!connected(program, dir.path()).is_empty());
             assert!(connected(program, dir.path()).is_empty(), "{} is written twice", program.name);
-            configure(program, dir.path(), None).unwrap();
+            written(program, dir.path(), None);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{}", program.name);
         }
     }
@@ -299,14 +314,14 @@ mod tests {
             (".mcp.json", "{\n    \"mcpServers\": {\n        \"other\": {\n            \"command\": \"x\"\n        }\n    }\n}\n"),
             (".claude/settings.json", "{\n\t\"hooks\": {\n\t\t\"Stop\": [\n\t\t\t{\n\t\t\t\t\"hooks\": [\n\t\t\t\t\t{\n\t\t\t\t\t\t\"command\": \"mine\"\n\t\t\t\t\t}\n\t\t\t\t]\n\t\t\t}\n\t\t],\n\t\t\"Empty\": []\n\t}\n}\n"),
             (".codex/config.toml", "model = \"x\"\n\n[mcp_servers.other]\ncommand = \"y\""),
-            (".cursor/hooks.json", "{\n  \"version\": 1,\n  \"hooks\": {\n    \"stop\": [\n      {\n        \"command\": \"mine\"\n      }\n    ]\n  }\n}\n"),
         ];
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in theirs {
-            write(&dir.path().join(name), "", text).unwrap();
+            std::fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(name), text).unwrap();
         }
         for launch in [Some(Launch("KNUJIA_HOME='/old' '/old'/bin/knujia".into())), Some(Launch("~/.knujia/bin/knujia".into())), None] {
-            PROGRAMS.iter().for_each(|p| _ = configure(p, dir.path(), launch.as_ref()).unwrap());
+            PROGRAMS.iter().for_each(|p| _ = written(p, dir.path(), launch.as_ref()));
             let settings = std::fs::read_to_string(dir.path().join(".claude/settings.json")).unwrap();
             assert_eq!(settings.matches("bin/knujia hook").count(), if launch.is_some() { 5 } else { 0 }, "{settings}");
         }
@@ -316,12 +331,77 @@ mod tests {
     }
 
     #[test]
-    fn a_file_we_cannot_read_is_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(".mcp.json");
-        std::fs::write(&file, "{ // mine\n}").unwrap();
+    fn what_only_looks_like_ours_stays() {
         let claude = PROGRAMS.iter().find(|p| p.name == "claude").unwrap();
-        assert!(configure(claude, dir.path(), Some(&Launch::new())).unwrap_err().is("unreadable"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ // mine\n}");
+        let theirs = json!({
+            "env": { "knujia": "mine", "deep": { "knujia": {} } },
+            "enabledMcpjsonServers": ["mcp__knujia", "knujia"],
+            "permissions": { "deny": ["mcp__knujia"] },
+            "hooks": { "Stop": [{ "hooks": [{ "command": "echo ~/.knujia/bin/knujia hook" }, { "command": "mine" }] }], "Notification": [{ "hooks": [] }] },
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".claude/settings.json");
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(&file, theirs.to_string()).unwrap();
+        connected(claude, dir.path());
+        // The person has put something of theirs next to our hook.
+        let mut settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        settings["hooks"]["SessionStart"][0]["hooks"].as_array_mut().unwrap().push(json!({ "command": "theirs" }));
+        std::fs::write(&file, settings.to_string()).unwrap();
+        written(claude, dir.path(), None);
+        let mut expected = theirs;
+        expected["hooks"]["SessionStart"] = json!([{ "hooks": [{ "command": "theirs" }] }]);
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_file_we_cannot_read_is_left_alone() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let claude = PROGRAMS.iter().find(|p| p.name == "claude").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("settings"), "{}").unwrap();
+        for text in [&b"{ // mine\n}"[..], b"{\"a\": \"caf\xe9\"}", b"{\"hooks\": 7}", b"{}, but closed", b"a link", b"a link to nothing"] {
+            let dir = tempfile::tempdir().unwrap();
+            // The second file, so that the first one shows that nothing is written before all are read.
+            let file = dir.path().join(".claude/settings.json");
+            std::fs::create_dir(dir.path().join(".claude")).unwrap();
+            match text {
+                b"a link" => symlink(outside.path().join("settings"), &file).unwrap(),
+                b"a link to nothing" => symlink(outside.path().join("nothing"), &file).unwrap(),
+                _ => std::fs::write(&file, text).unwrap(),
+            }
+            if text.ends_with(b"closed") {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            for launch in [Some(&Launch::new()), None] {
+                if launch.is_none() && text.ends_with(b"7}") {
+                    continue;
+                }
+                let error = configure(claude, dir.path(), launch).err().expect("an error");
+                assert!(error.is("unreadable") && error.message.contains("settings.json"), "{error}");
+            }
+            assert!(!dir.path().join(".mcp.json").exists());
+            if !text.starts_with(b"a link") {
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+                assert_eq!(std::fs::read(&file).unwrap(), text);
+            }
+        }
+        assert_eq!(std::fs::read(outside.path().join("settings")).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn a_link_stays_a_link_and_a_private_file_private() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("CLAUDE.md"), dir.path().join("AGENTS.md"));
+        std::fs::write(&real, "Mine.\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink("CLAUDE.md", &link).unwrap();
+        let mut edit = Edit::new(dir.path(), "AGENTS.md").unwrap();
+        edit.after += "Ours.\n";
+        edit.write().unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "Mine.\nOurs.\n");
+        assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

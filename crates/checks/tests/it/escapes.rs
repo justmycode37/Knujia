@@ -38,6 +38,15 @@ fn a_check_writes_only_to_its_slot() {
 }
 
 #[test]
+fn a_check_can_ask_whether_its_server_still_runs() {
+    let mut world = World::new(1);
+    if sandboxed() {
+        return;
+    }
+    assert_eq!(world.says("sleep 60 & /bin/ps -o command= -p $!; kill $!"), "sleep 60");
+}
+
+#[test]
 fn a_check_cannot_make_others_act_for_it() {
     let mut world = World::new(1);
     let linux = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or("99".into());

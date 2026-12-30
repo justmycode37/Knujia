@@ -27,7 +27,7 @@ pub fn place(look: &Look, what: &str) -> Result<Option<Reply>> {
     let Some((path, rest)) = what.split_once(':') else { return Ok(None) };
     let path = match look.node(path)? {
         Some(Node::File(_)) => path.to_string(),
-        _ => match file_named(look, path)?.into_iter().next() {
+        _ => match named(look, path)?.into_iter().next() {
             Some(path) => path,
             None => return Ok(None),
         },
@@ -55,15 +55,14 @@ fn segments(name: &str) -> Vec<String> {
     parts.map(str::to_lowercase).collect()
 }
 
-/// Whether something in a file can be called this: `next`, `Queue::next`, or `queue::next` after
-/// its file.
+/// Whether something in a file can be called this: `next`, `Queue::next`, or `hub::queue::next`
+/// after where it is.
 fn fits(path: &str, name: &str, wanted: &[String]) -> bool {
-    let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem).to_lowercase();
-    let name = name.to_lowercase();
-    let whole: Vec<&str> = stem.split('/').filter(|p| !matches!(*p, "src" | "lib" | "mod" | "index" | "main")).chain(name.split("::")).collect();
-    let own = name.split("::").count();
-    // The last part has to be the name itself, not the file.
-    !wanted.is_empty() && own > 0 && whole.len() >= wanted.len() && whole[whole.len() - wanted.len()..].iter().zip(wanted).all(|(a, b)| *a == b)
+    let whole = format!("{}/{}", path.rsplit_once('.').map_or(path, |(stem, _)| stem), name.replace("::", "/")).to_lowercase();
+    let mut parts = whole.rsplit('/');
+    // The last part has to be the name itself. Between the others there may be more.
+    let Some((last, around)) = wanted.split_last() else { return false };
+    parts.next() == Some(last) && around.iter().rev().all(|w| parts.any(|part| part == w))
 }
 
 struct Found {
@@ -88,7 +87,9 @@ fn defined(look: &Look, name: &str) -> Result<Vec<Found>> {
         .into_par_iter()
         .filter(|f| has(f))
         .flat_map_iter(|f| {
-            let symbols: Vec<Symbol> = outline(versions, &f).iter().filter(|s| fits(&f.path, &s.name, &wanted)).cloned().collect();
+            // `mod queue;` only says that there is a file.
+            let is_mod = |s: &Symbol| s.signature.split_whitespace().rev().nth(1) == Some("mod");
+            let symbols: Vec<Symbol> = outline(versions, &f).iter().filter(|s| fits(&f.path, &s.name, &wanted) && !is_mod(s)).cloned().collect();
             symbols.into_iter().map(move |s| Found { f: File { path: f.path.clone(), file: f.file, text: f.text.clone() }, s })
         })
         .collect();
@@ -116,27 +117,49 @@ pub fn places(look: &Look, name: &str) -> Result<Vec<String>> {
     Ok(look.fit(defined(look, name)?.iter().map(Found::name).collect(), 3, ""))
 }
 
-pub fn symbol_named(look: &Look, name: &str) -> Result<Option<Reply>> {
-    let found = defined(look, name)?;
-    let Some(best) = found.first() else { return Ok(None) };
-    symbol(look, &best.f, &best.s, found[1..].iter().map(Found::name).collect()).map(Some)
+/// Whatever is called like this: a function or a type before a file, and a file before a mere field.
+pub fn called(look: &Look, name: &str) -> Result<Option<Reply>> {
+    let (symbols, mut files) = (defined(look, name)?, named(look, name)?);
+    let mut also: Vec<String> = symbols.iter().map(Found::name).collect();
+    match symbols.first() {
+        Some(best) if files.is_empty() || matches!(best.s.kind, Kind::Function | Kind::Type) => {
+            also.splice(..1, files.into_iter().take(1));
+            symbol(look, &best.f, &best.s, also).map(Some)
+        }
+        _ if files.is_empty() => Ok(None),
+        _ => {
+            let mut found = place(look, &files.remove(0))?.unwrap_or_default();
+            found.put("also", look.fit(files.into_iter().chain(also).collect(), 5, ""));
+            Ok(Some(found))
+        }
+    }
 }
 
-/// Files with this name, or this end of a path.
-pub fn file_named(look: &Look, name: &str) -> Result<Vec<String>> {
-    if name.is_empty() || name.contains(char::is_whitespace) || !name.contains(['.', '/', '_']) && !name.starts_with(char::is_uppercase) {
+/// Files and directories with this name, or this end of a path. The ending can be left out.
+pub fn named(look: &Look, name: &str) -> Result<Vec<String>> {
+    if name.is_empty() || name.contains(char::is_whitespace) {
         return Ok(vec![]);
     }
     let end = format!("/{}", name.to_lowercase());
-    let mut paths = look.files_with(&[words::file_name(name)], 200)?;
-    paths.retain(|p| format!("/{}", p.to_lowercase()).ends_with(&end));
+    let fits = |path: &String| {
+        let path = format!("/{}", path.to_lowercase());
+        path.ends_with(&end) || path.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(&end))
+    };
+    let key = words::file_name(name);
+    let mut paths: Vec<String> = look.files_with(std::slice::from_ref(&key), 200)?.into_iter().chain(look.files_with(&[format!("{key}_*")], 200)?).filter(fits).collect();
+    for path in look.files_with(&[words::dir_name(name)], 100)? {
+        let at = format!("/{}", path.to_lowercase()).find(&format!("{end}/"));
+        paths.extend(at.and_then(|at| path.get(..at + end.len() - 1)).map(String::from));
+    }
+    // The nearest to the root is meant more often.
+    paths.sort_by_key(|p| (is_test(p, ""), p.matches('/').count(), p.len(), p.clone()));
+    paths.dedup();
     let mut there = vec![];
     for path in paths {
-        if look.node(&path)?.is_some() {
+        if look.is_there(&path)? {
             there.push(path);
         }
     }
-    there.sort_by_key(|p| (is_test(p, ""), p.len()));
     Ok(there)
 }
 
@@ -234,7 +257,8 @@ fn why(look: &Look, f: &File, s: Option<&Symbol>, text: &str, reply: &mut Reply)
     }
     let rest: Vec<ChangeId> = story.steps.iter().skip(3).map(|s| s.change.id).collect();
     if !rest.is_empty() || story.cut {
-        list.push(format!("earlier: {}", if story.cut { format!("{} and before", some(rest, 8)) } else { some(rest, 8) }));
+        let more = if story.cut { ", and more before that" } else { "" };
+        list.push(format!("earlier: {}{more}", if rest.is_empty() { "not looked at".into() } else { some(rest, 8) }));
     }
     reply.put("why", look.fit(list, 4, ""));
     // The words of the person are what all of it is for.
@@ -291,17 +315,14 @@ fn file(look: &Look, path: &str) -> Result<Reply> {
         format!("{}{} {}{about}", "  ".repeat(inner.min(4)), s.lines.start(), one_line(&s.signature, 160))
     };
     // If not everything fits, the details go first.
-    let whole: Vec<String> = symbols.iter().map(line).collect();
-    let fits = |list: &[String]| list.iter().map(|l| l.len() + 1).sum::<usize>() <= look.room.get();
     let main = || symbols.iter().filter(|s| s.kind != Kind::Value && !is_test(path, &s.name));
-    let list = [whole, main().map(line).collect(), main().map(|s| format!("{} {}", s.lines.start(), call(s))).collect()].into_iter().find(|list| fits(list));
-    let mut list = list.unwrap_or_else(|| main().map(|s| format!("{} {}", s.lines.start(), call(s))).collect());
-    let mut left = look.room.get();
-    let shown = list.iter().take_while(|l| { let fits = l.len() < left; left = left.saturating_sub(l.len() + 1); fits }).count();
-    list.truncate(shown);
-    if shown < symbols.len() {
-        reply.put("left_out", format!("{} smaller things. For one of them: show {path}:<name>", symbols.len() - shown));
+    let forms: [Vec<String>; 3] = [symbols.iter().map(line).collect(), main().map(line).collect(), main().map(|s| format!("{} {}", s.lines.start(), call(s))).collect()];
+    let size = |list: &[String]| list.iter().map(|line| line.len() + 4).sum::<usize>();
+    let fitting = forms.iter().position(|list| size(list) <= look.room.get()).unwrap_or(2);
+    if fitting > 0 {
+        reply.put("left_out", format!("fields and tests. For anything in it: show {path}:<name>"));
     }
+    let list = look.fit(forms.into_iter().nth(fitting).unwrap_or_default(), usize::MAX, "");
     reply.put("outline", quoted(&list.join("\n")));
     Ok(reply)
 }
@@ -359,10 +380,9 @@ fn directory(look: &Look, path: &str) -> Result<Reply> {
             }
         });
     }
-    let below = format!("{path}/%");
     let last: Vec<Change> = look.view.all(
         "WHERE id IN (SELECT c.change FROM paths p CROSS JOIN change_paths c ON c.path = p.id WHERE p.path > ?1 AND p.path < ?2) AND id <= ?3 ORDER BY id DESC LIMIT 3",
-        (below.trim_end_matches('%'), format!("{path}0"), look.upto),
+        (format!("{path}/"), format!("{path}0"), look.upto),
     )?;
     Ok(reply! {
         "at": format!("{path}/"),

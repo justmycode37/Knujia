@@ -9,6 +9,9 @@
 
   // --- What runs. The hub keeps a few of them awake, so no more than those stay here. ---
   const awake = [at];
+  /** Until the product is there, whoever made it stands there. The browser knows what has come already. */
+  const starts = (page) => { if (performance.getEntriesByName(page.src).length) return; page.classList.add('starts'); page.onload = () => page.classList.remove('starts'); };
+  $$('iframe', room).forEach(starts);
   async function wake(i) {
     const frame = frames[i], known = awake.indexOf(i);
     if (known >= 0) awake.splice(known, 1);
@@ -22,7 +25,7 @@
     if (!awake.includes(i)) return;
     if (!answer) return frame.append(make('<p class="told">This doesn’t start right now.</p>'));
     const page = Object.assign(document.createElement('iframe'), { title: frame.dataset.name });
-    page.setAttribute('sandbox', room.dataset.may); page.src = answer; frame.append(page);
+    page.setAttribute('sandbox', room.dataset.may); page.src = answer; starts(page); frame.append(page);
   }
 
   function draw() {
@@ -80,7 +83,7 @@
   function quiet() { ring?.remove(); veil.remove(); pin.hidden = true; shell.hidden = false; $$('.bubble, [role=status], .trouble', pin).forEach((el) => el.remove()); point.setAttribute('aria-pressed', false); }
   function tell(frame, x, y, spot, text = '') {
     ring?.remove(); $$('.bubble, [role=status]', pin).forEach((el) => el.remove()); shell.hidden = false; pin.hidden = false;
-    pin.elements.to.value = text ? '' : frame.dataset.who; pin.elements.about.value = frame.dataset.name; pin.elements.spot.value = spot; field.value = text;
+    pin.elements.to.value = frame.dataset.who; pin.elements.about.value = frame.dataset.about; pin.elements.spot.value = spot; field.value = text;
     const all = pin.parentElement.getBoundingClientRect(), up = y > all.height * .6;
     if (spot) { ring = make('<i class="ring"></i>'); Object.assign(ring.style, { left: `${x}px`, top: `${y}px` }); pin.before(ring); }
     Object.assign(pin.style, { left: `${Math.min(all.width - pin.offsetWidth - 8, Math.max(8, x - 28))}px`, top: up ? 'auto' : `${y + 32}px`, bottom: up ? `${all.height - y + 32}px` : 'auto' });

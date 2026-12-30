@@ -4,7 +4,7 @@ use super::access::{Identity, bearer, text};
 use super::{NoAnswer, Server, With, tell};
 use crate::project::Project;
 use crate::team::Newcomer;
-use crate::Topic;
+use crate::{Topic, db};
 use axum::body::Body;
 use axum::response::Response;
 use http_body_util::BodyExt;
@@ -26,6 +26,8 @@ use tokio::time::{Instant, timeout};
 pub const ROOM_KB: usize = 1 << 20;
 /// Besides one file as large as the project allows, a request has at most this.
 const BODY: usize = 16 << 20;
+/// From here on a body may only come in if the disk has room. What is small may tidy up.
+const LARGE: usize = 64 << 10;
 /// How long nothing at all may come in the middle of a body.
 const SILENCE: Duration = Duration::from_secs(30);
 /// How long somebody who is refused may go on sending, and pause meanwhile.
@@ -64,7 +66,13 @@ impl Server {
         if head.method == Method::GET && matches!(path[..], [] | [""]) {
             return json(json!({ "knujia": VERSION, "pid": std::process::id() }));
         }
+        if path[..] == ["login"] && head.method == Method::POST {
+            let body = self.receive(head, body, 1000).await?;
+            let server = self.clone();
+            return self.work(&self.turns, move || server.login(&body)).await;
+        }
         let by = self.caller(head)?;
+        let _place = by.places.clone().try_acquire_owned().map_err(|_| err!("too_many", "{} asks for too much at the same time.", by.who.name).status(429).next("Wait for some of the answers first."))?;
         if head.method != Method::POST {
             return Err(nothing_here());
         }
@@ -81,6 +89,7 @@ impl Server {
                 let code = self.access.link(&by.who.name)?;
                 json(json!({ "url": format!("/in/{code}") }))
             }
+            ["code"] => json(json!({ "code": self.access.code(&by.who.name)? })),
             ["projects"] => {
                 let body = self.receive(head, body, BODY).await?;
                 let server = self.clone();
@@ -100,6 +109,9 @@ impl Server {
         let size = text(&head.headers, CONTENT_LENGTH).parse::<usize>().map_err(|_| err!("bad_input", "The request has to say how long it is.").status(411))?;
         if size > limit {
             return Err(err!("too_large", "The request has {} MB, and at most {} are possible.", size >> 20, limit >> 20).status(413));
+        }
+        if size > LARGE && db::free(&self.dir)? < db::SPARE / 4 {
+            return Err(db::disk_full());
         }
         let busy = || err!("busy", "The hub gets too much at once.").status(503).next("Try again in a moment.");
         let _room = timeout(SILENCE * 2, self.room.acquire_many((size >> 10) as u32)).await.map_err(|_| busy())??;
@@ -125,6 +137,17 @@ impl Server {
             None => fail!("no_keeper", "Nobody looks after directories here."),
         };
         self.work(&self.here, work).await.map(Some)
+    }
+
+    /// Lets a person in on another computer, with the six digits that this one shows.
+    fn login(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
+        #[derive(Deserialize)]
+        struct Args {
+            code: String,
+        }
+        let Args { code } = read(body)?;
+        let person = self.access.follow(&code).ok_or_else(|| err!("wrong_code", "This code is wrong, or it is too old.").status(403).next("Get a new one with knujia login on the computer that has access. It is good for two minutes."))?;
+        json(json!({ "token": self.person(&person, None)? }))
     }
 
     fn projects(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -176,14 +199,29 @@ impl Server {
         let body = self.receive(head, body, BODY.max(((project.policy().max_file_mb as usize) << 20) + (1 << 20))).await?;
         match what.as_str() {
             "blobs" => self.work(&self.turns, move || keep(&project, &body)).await,
+            "gone" => {
+                let ended = move || {
+                    project.has_ended(&by.who)?;
+                    json(json!({}))
+                };
+                self.work(&self.turns, ended).await
+            }
             "fetch" => self.work(&self.turns, move || fetch(&project, &body)).await,
-            _ => self.command(by, project, what, id, body).await,
+            _ => {
+                let got = text(&head.headers, "x-knujia-got").to_string();
+                self.command(by, project, what, id, got, body).await
+            }
         }
     }
 
     /// A command that waits has no thread while it does: it is made again when something happened.
-    async fn command(&self, by: Arc<Identity>, project: Arc<Project>, name: String, id: String, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        let ready = self.work(&self.turns, move || Waiting::new(by, project, &name, id, &body)?.call()).await?;
+    async fn command(&self, by: Arc<Identity>, project: Arc<Project>, name: String, id: String, got: String, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        let first = move || {
+            let calls: Vec<&str> = got.split(',').map(str::trim).filter(|id| !id.is_empty()).take(200).collect();
+            project.heard(&by.who.name, &calls)?;
+            Waiting::new(by, project, &name, id, &body)?.call()
+        };
+        let ready = self.work(&self.turns, first).await?;
         let (mut answer, mut waiting) = (ready.0, ready.1);
         let until = Instant::now() + Duration::from_secs(waiting.wait_s.into());
         let mut ends = self.ends.subscribe();
@@ -192,7 +230,11 @@ impl Server {
                 () = waiting.project.bell.wait(&answer.until, answer.since, until) => {}
                 _ = ends.wait_for(|ends| *ends) => return Ok(None),
             }
+            let was_done = answer.all_done;
             (answer, waiting) = self.work(&self.turns, move || waiting.call()).await?;
+            if answer.all_done && !was_done {
+                break;
+            }
         }
         Ok(Some(answer.body))
     }
@@ -226,6 +268,7 @@ struct Ready {
     since: u64,
     /// Empty if there is nothing to wait for.
     until: Vec<Topic>,
+    all_done: bool,
 }
 
 impl Waiting {
@@ -243,10 +286,8 @@ impl Waiting {
         // Before looking, so that nothing slips through between looking and waiting.
         let since = self.project.bell.now();
         let answer = self.project.call(&self.by.who, &self.id, &self.call, self.desk.as_ref(), &self.blobs)?;
-        // News is an answer too. It would be lost if this were asked again.
-        let until = if answer.reply.get("news").is_some() { vec![] } else { answer.until };
         let body = pack(&Answered { reply: answer.reply.into(), desk: answer.desk }, &answer.blobs)?;
-        Ok((Ready { body, since, until }, self))
+        Ok((Ready { body, since, until: answer.until, all_done: answer.all_done }, self))
     }
 }
 

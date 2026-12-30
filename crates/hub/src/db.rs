@@ -1,10 +1,14 @@
 //! SQLite: one connection writes, any number read at the same time.
 
-use knujia_core::{Result, err, plug};
+use knujia_core::reply::some;
+use knujia_core::{Error, Result, err, plug};
 use parking_lot::Mutex;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// So many connections stay open for the next ones who read. Each has a memory of its own.
+const IDLE: usize = 8;
 
 pub struct Db {
     path: PathBuf,
@@ -17,11 +21,11 @@ impl Db {
     /// Opens a database and brings its tables up to date. `steps` is everything that ever changed
     /// about them: a new step goes to the end, and an old one stays as it is.
     pub fn open(path: &Path, steps: &[&str]) -> Result<Db> {
-        let mut writer = connect(path)?;
+        let mut writer = connect(path).map_err(|e| if is_damaged(&e.message) { damaged(std::slice::from_ref(&e.message)) } else { e })?;
         let version: i64 = writer.pragma_query_one(None, "user_version")?;
         let done = usize::try_from(version).unwrap_or(usize::MAX);
         if done > steps.len() {
-            return Err(err!("newer_data", "{} was written by a newer version of Knujia.", path.display()).status(500).next("Use the newer version. This one would damage it."));
+            return Err(err!("newer_data", "{} was written by a newer version of Knujia.", path.file_name().unwrap_or_default().display()).status(500).next("Use the newer version. This one would damage it."));
         }
         for (i, step) in steps.iter().enumerate().skip(done) {
             let tx = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
@@ -39,7 +43,10 @@ impl Db {
         let tx = db.unchecked_transaction()?;
         let result = f(&tx);
         tx.finish()?;
-        self.readers.lock().push(db);
+        let mut idle = self.readers.lock();
+        if idle.len() < IDLE {
+            idle.push(db);
+        }
         result
     }
 
@@ -53,6 +60,46 @@ impl Db {
         plug::moment();
         Ok(result)
     }
+
+    /// Writes everything into one new file, in one step, while others go on.
+    pub fn copy_to(&self, file: &Path) -> Result<()> {
+        let dir = file.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let size = std::fs::metadata(&self.path)?.len();
+        if free(dir)? < size + SPARE {
+            return Err(disk_full());
+        }
+        let new = file.with_extension("new");
+        // Left over from a hub that was killed.
+        _ = std::fs::remove_file(&new);
+        connect(&self.path)?.execute("VACUUM INTO ?1", (new.to_str(),))?;
+        std::fs::File::open(&new)?.sync_all()?;
+        std::fs::rename(&new, file)?;
+        Ok(std::fs::File::open(dir)?.sync_all()?)
+    }
+}
+
+/// Copies must not take the last room on the disk. Work needs that more.
+pub const SPARE: u64 = 1 << 30;
+
+/// How much room the disk has.
+pub fn free(dir: &Path) -> Result<u64> {
+    let disk = rustix::fs::statvfs(dir)?;
+    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
+pub fn disk_full() -> Error {
+    err!("disk_full", "The disk of the hub is full.").status(507).next("Make room there and try again. What was saved before is safe, and your files are where they were.")
+}
+
+/// What SQLite says about a file that isn't what it was.
+pub fn is_damaged(message: &str) -> bool {
+    message.contains("malformed") || message.contains("not a database")
+}
+
+pub fn damaged(problems: &[String]) -> Error {
+    let next = "knujia restore <project> brings back the last good copy. What is damaged stays next to it.";
+    err!("damaged", "The hub's data are damaged: {}.", some(problems, 5)).status(500).next(next)
 }
 
 fn connect(path: &Path) -> Result<Connection> {

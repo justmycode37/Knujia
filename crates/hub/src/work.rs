@@ -138,8 +138,16 @@ pub fn revive(tx: &Tx, w: &mut Workspace) -> Result<()> {
     if let Some(task) = w.task {
         tasks::take(tx, task, &w.agent)?;
     }
-    if current(tx, &w.agent)?.is_none_or(|now| now.is_loose()) {
-        go_to(tx, w)?;
+    let now = current(tx, &w.agent)?;
+    if now.as_ref().is_some_and(|now| !now.is_loose()) {
+        return Ok(());
+    }
+    // Nobody chose this, so nothing is mixed: loose edits would land with work they don't belong to.
+    tx.run("UPDATE agents SET workspace = ?1 WHERE name = ?2", (w.id, &w.agent))?;
+    if let Some(loose) = now.filter(Workspace::has_edits) {
+        let what = w.task.map_or(w.id.to_string(), |task| task.to_string());
+        let text = format!("You are on {what} again. What you edited meanwhile ({}) doesn't belong to it, so it waits in {}. You get it back with start when you are done here.", some(edited(tx, &loose)?, 5), loose.id);
+        talk::tell(tx, "", &[&w.agent], &text, None)?;
     }
     Ok(())
 }
@@ -181,6 +189,8 @@ pub fn leave(tx: &Tx, who: &str) -> Result<Vec<String>> {
 
 enum Next {
     Mine(Workspace),
+    /// A person waits for an answer.
+    Answer(MessageId),
     Review(SubmissionId),
     Task(Task),
 }
@@ -200,11 +210,14 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
             let (mut w, mine) = match next {
                 None => return Ok(None),
                 Some(Next::Mine(w)) => (w, true),
+                Some(Next::Answer(message)) => return crate::answers::hand_over(tx, ctx.who, message).map(Some),
                 Some(Next::Review(submission)) => (reviews::open(tx, ctx.who, submission)?, false),
                 Some(Next::Task(task)) => claim(tx, &ctx.who.name, &task)?,
             };
             go_to(tx, &mut w)?;
-            describe(tx, &w, mine).map(Some)
+            let mut reply = describe(tx, &w, mine)?;
+            reply.put("you_were_asked", crate::answers::forgotten(tx, &ctx.who.name)?);
+            Ok(Some(reply))
         })?;
         if let Some(reply) = begun {
             return Ok(reply.into());
@@ -213,13 +226,16 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
     if ctx.project.read(|view| crew::is_member(view, &ctx.who.name))? {
         return Ok(reply! { "nothing": "There is nothing for you now.", "next": "End your turn. You will be woken as soon as there is something." }.into());
     }
-    Ok(Found { reply: ctx.project.read(nothing)?, until: vec![crate::Topic::Tasks, crate::Topic::Landing, crate::Topic::Inbox(ctx.who.name.clone())] })
+    let reply = ctx.project.read(nothing)?;
+    let all_done = reply.get("in_progress").or(reply.get("waiting")).is_none();
+    Ok(Found { reply, until: vec![Topic::Tasks, Topic::Landing, Topic::Inbox(ctx.who.name.clone())], all_done })
 }
 
 fn taken(view: &View, what: &str) -> Result<Next> {
     match parse_ref(what) {
         Some(Ref::Task(id)) => Ok(Next::Task(view.task(id)?)),
         Some(Ref::Submission(id)) => Ok(Next::Review(id)),
+        Some(Ref::Message(id)) => crate::answers::open(view, id).map(|()| Next::Answer(id)),
         _ => Err(err!("bad_id", "\"{}\" is neither a task such as T4 nor a submission such as S5.", short(what, 40))),
     }
 }
@@ -227,7 +243,7 @@ fn taken(view: &View, what: &str) -> Result<Next> {
 /// What `start` would give an agent.
 #[derive(Debug, Default, PartialEq)]
 pub struct Waiting {
-    /// The task or the submission.
+    /// The task, the submission or the message.
     pub what: String,
     /// It is on it already.
     pub mine: bool,
@@ -237,7 +253,10 @@ pub struct Waiting {
 
 /// Whether there is something for an agent, apart from what others are about to take.
 pub fn waiting(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Waiting>> {
-    Ok(next(view, who, taken)?.map(|next| match next {
+    let Some(next) = next(view, who, taken)? else { return Ok(None) };
+    Ok(Some(match next {
+        // Whoever was asked still knows what it is about.
+        Next::Answer(id) => Waiting { what: id.to_string(), mine: view.message(id)?.agent.as_ref() == Some(&who.name), wished: true },
         Next::Mine(w) => Waiting { what: w.task.map(|id| id.to_string()).unwrap_or_default(), mine: true, wished: false },
         Next::Review(id) => Waiting { what: id.to_string(), ..Waiting::default() },
         Next::Task(task) => Waiting { what: task.id.to_string(), mine: false, wished: task.goal().is_some() },
@@ -265,6 +284,9 @@ fn next(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Next>> {
     let (here, waits): (Vec<_>, Vec<_>) = loose.into_iter().filter(|w| w.is_loose() && w.has_edits()).partition(|w| Some(w.id) == now);
     if let Some(w) = waits.into_iter().next() {
         return Ok(Some(Next::Mine(w)));
+    }
+    if let Some(message) = crate::answers::next(view, who, taken)? {
+        return Ok(Some(Next::Answer(message.id)));
     }
     if let Some(submission) = reviews::next(view, who)?.filter(|id| !taken.contains(&&*id.to_string())) {
         return Ok(Some(Next::Review(submission)));
@@ -413,11 +435,10 @@ pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
         let news = behind.then(|| renew(view, &w)).transpose()?;
         Ok(Some((w, news)))
     };
-    let mut saved = ctx.settle(work_out, |tx, plan| {
+    ctx.settle(work_out, |tx, plan| {
         let mut reply = Reply::default();
         let mut collides = vec![];
-        let now = current(tx, who)?;
-        if now.as_ref().map(|w| (w.id, w.tree, w.base)) != plan.as_ref().map(|(w, _)| (w.id, w.tree, w.base)) {
+        if current(tx, who)?.as_ref() != plan.as_ref().map(|(w, _)| w) {
             return Ok(None);
         }
         let mut w = match plan {
@@ -468,13 +489,7 @@ pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
             tx.event("saved", who, w.id, note)?;
         }
         Ok(Some(reply))
-    })?;
-    let mut near = near::collisions(ctx).unwrap_or_default();
-    if let Some(note) = &a.note {
-        near.extend(near::plan(ctx, note).unwrap_or_default());
-    }
-    saved.put("near", near);
-    Ok(saved)
+    })
 }
 
 /// From now on this is the work on a task.
@@ -572,6 +587,5 @@ fn last_save(view: &View, w: &Workspace) -> Result<Option<Checkpoint>> {
 /// Tells everyone who is on a task, or was.
 pub fn tell_those_on(tx: &Tx, task: TaskId, from: &str, text: &str) -> Result<()> {
     let agents: Vec<String> = tx.column("SELECT DISTINCT agent FROM workspaces WHERE task = ?1 AND state = 'active' AND agent <> ?2", (task, from))?;
-    talk::tell(tx, from, &agents, text, Some(task))?;
-    Ok(())
+    talk::update(tx, &agents, task, text, Some(task))
 }

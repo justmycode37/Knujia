@@ -43,6 +43,19 @@ fn agents_on_one_connection_are_told_apart_by_their_threads() {
     assert!(again.contains("Two") && again.contains("b.txt"), "{again}");
 }
 
+/// After a crash its number is left over, and the system may have given it to anybody since.
+#[test]
+fn stopping_the_hub_never_ends_a_program_of_somebody_else() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.kill();
+    let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    std::fs::write(world.home().join("hub/hub.pid"), format!("{}\n", other.id())).unwrap();
+    let (said, _) = world.run(None, &["stop"], "");
+    let ended = other.try_wait().unwrap();
+    _ = other.kill().and_then(|()| other.wait());
+    assert!(ended.is_none() && said.contains("wasn't running"), "{ended:?} {said}");
+}
+
 #[test]
 fn a_command_finds_the_hub_running_again() {
     let world = World::with(&[("a.txt", "a\n")]);
@@ -80,4 +93,35 @@ fn edits_are_saved_without_a_word() {
     kim.start("Half done");
     kim.write("a.txt", "half\n");
     wait_for("the keeper", || truth::holds(&world, &kim)["a.txt"] == "half\n");
+}
+
+#[test]
+fn a_check_decides_what_lands() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.person().ok(&["policy", "--set", r#"{"checks":[{"name":"whole","run":"! grep -q broken a.txt"}]}"#]);
+    let kim = world.agent("kim");
+    kim.start("Change it");
+    kim.write("a.txt", "broken\n");
+    kim.land("Broke it");
+    wait_for("the check", || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
+    assert_eq!(world.trunk()["a.txt"], "a\n");
+    kim.write("a.txt", "b\n");
+    kim.land("Repaired it");
+    wait_for("the landing", || world.trunk()["a.txt"] == "b\n");
+}
+
+#[test]
+fn whoever_waits_wakes_up_when_what_a_task_needs_has_landed() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (kim, ben) = (world.agent("kim"), world.agent("ben"));
+    kim.ok(&["task", "--tasks", r#"[{"title":"First","key":"first"},{"title":"Second","needs":["first"]}]"#]);
+    assert!(kim.start("First")["task"].as_str().unwrap().ends_with("First"));
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| ben.ok(&["start", "--wait_s", "50"]));
+        kim.write("a.txt", "b\n");
+        kim.land("The first part");
+        let begun = waiting.join().unwrap();
+        assert!(begun["task"].as_str().unwrap().ends_with("Second"), "{begun}");
+    });
+    assert_eq!(ben.read("a.txt"), "b\n");
 }

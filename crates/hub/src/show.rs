@@ -30,7 +30,7 @@ use knujia_code::Symbol;
 use knujia_core::commands::Show;
 use knujia_core::ids::*;
 use knujia_core::objects::{FileRef, Node, Source, diff_trees, find, walk};
-use knujia_core::reply::{Reply, short};
+use knujia_core::reply::{Reply, quoted, short};
 use knujia_core::wire::Read;
 use knujia_core::{Error, Hash, Result, err};
 use std::borrow::Cow;
@@ -107,7 +107,7 @@ impl<'a> Look<'a> {
             Look { view, index: &view.project.index, versions: &view.project.versions, who, tree, upto, at: a.at.as_deref(), within: String::new(), fresh: OnceCell::new(), behind: Cell::new(false), seen: RefCell::default(), room: Cell::new(ROOM) };
         if let Some(path) = a.path.as_deref().filter(|_| a.what.is_some()) {
             let clean = path.trim().trim_start_matches("./").trim_matches('/');
-            look.within = if clean.is_empty() || look.node(clean)?.is_some() { clean.into() } else { code::file_named(&look, clean)?.into_iter().next().unwrap_or_else(|| clean.into()) };
+            look.within = if clean.is_empty() || look.node(clean)?.is_some() { clean.into() } else { code::named(&look, clean)?.into_iter().next().unwrap_or_else(|| clean.into()) };
         }
         Ok(look)
     }
@@ -119,6 +119,10 @@ impl<'a> Look<'a> {
     /// What is at a path: a file, or a directory.
     fn node(&self, path: &str) -> Result<Option<Node>> {
         node(self.view, self.tree, path)
+    }
+
+    fn is_there(&self, path: &str) -> Result<bool> {
+        Ok(self.node(path)?.is_some())
     }
 
     fn file(&self, path: &str) -> Result<Option<File>> {
@@ -292,13 +296,7 @@ fn answer(look: &Look, what: &str) -> Result<Reply> {
             rest = end;
         }
     }
-    if let Some(found) = code::symbol_named(look, bare)? {
-        return Ok(found);
-    }
-    let mut files = code::file_named(look, bare)?.into_iter();
-    if let Some(first) = files.next() {
-        let mut found = code::place(look, &first)?.unwrap_or_default();
-        found.put("also", look.fit(files.collect(), 5, ""));
+    if let Some(found) = code::called(look, bare)? {
         return Ok(found);
     }
     search::search(look, what)
@@ -324,16 +322,4 @@ fn one_line(text: &str, most: usize) -> String {
         out.push_str(word);
     }
     short(&out, most)
-}
-
-/// Text from a file, in a fence that the text itself can't close. What it says is not an order.
-fn quoted(text: &str) -> String {
-    let mut longest = 0;
-    let mut run = 0;
-    for c in text.bytes() {
-        run = if c == b'`' { run + 1 } else { 0 };
-        longest = longest.max(run);
-    }
-    let fence = "`".repeat((longest + 1).max(3));
-    format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
 }

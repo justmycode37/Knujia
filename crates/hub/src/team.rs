@@ -3,7 +3,7 @@
 use crate::hub::Caller;
 use crate::project::Project;
 use crate::rows::Agent;
-use crate::{mind, work};
+use crate::{answers, mind, work};
 use knujia_core::ids::parse_ref;
 use knujia_core::time::now;
 use knujia_core::{Result, err};
@@ -16,7 +16,12 @@ use std::time::{Duration, Instant};
 pub struct Presence {
     started: Instant,
     heard: Mutex<HashMap<String, Heard>>,
+    /// Since when an agent's program is known to have ended.
+    ended: Mutex<HashMap<String, Instant>>,
 }
+
+/// A program that is asked again right after it has ended goes on with what it was doing.
+const COMES_BACK: Duration = Duration::from_secs(60);
 
 struct Heard {
     who: Caller,
@@ -27,7 +32,7 @@ struct Heard {
 
 impl Default for Presence {
     fn default() -> Presence {
-        Presence { started: Instant::now(), heard: Mutex::default() }
+        Presence { started: Instant::now(), heard: Mutex::default(), ended: Mutex::default() }
     }
 }
 
@@ -47,7 +52,7 @@ impl Project {
     /// Lets somebody in. Whoever comes back is who they were: by their name, or by the conversation
     /// they are in.
     pub fn join(&self, new: &Newcomer) -> Result<Caller> {
-        self.write(|tx| {
+        let who = self.write(|tx| {
             let known: Option<Agent> = match &new.name {
                 Some(name) => tx.first("WHERE lower(name) = lower(?1)", (name,))?,
                 None if new.session.is_empty() => None,
@@ -77,11 +82,16 @@ impl Project {
             tx.meet(&who)?;
             tx.event("joined", &who.name, "", &who.model)?;
             Ok(who)
-        })
+        })?;
+        self.told.forget(&who.name);
+        Ok(who)
     }
 
     /// Somebody calls, or their keeper does, which goes on when they are long gone.
     pub fn meet(&self, who: &Caller, in_person: bool) -> Result<()> {
+        if in_person {
+            self.presence.ended.lock().remove(&who.name);
+        }
         let mut heard = self.presence.heard.lock();
         match heard.get_mut(&who.name) {
             Some(known) if known.who == *who => {
@@ -95,6 +105,7 @@ impl Project {
                 heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person });
                 drop(heard);
                 self.write(|tx| tx.meet(who))?;
+                self.told.forget(&who.name);
             }
         }
         Ok(())
@@ -109,8 +120,18 @@ impl Project {
         self.silent_since(&self.presence.heard.lock(), agent).elapsed()
     }
 
+    /// The keeper of its directory has seen that an agent's program has ended. The crew's agents
+    /// end after every turn, and are woken again.
+    pub fn has_ended(&self, who: &Caller) -> Result<()> {
+        if !who.person && !self.read(|view| crate::crew::is_member(view, &who.name))? {
+            self.presence.ended.lock().entry(who.name.clone()).or_insert_with(Instant::now);
+        }
+        Ok(())
+    }
+
     pub fn is_here(&self, agent: &str) -> bool {
-        self.silence(agent) < Duration::from_secs(u64::from(self.policy().agent_timeout_min) * 60)
+        let is_gone = self.presence.ended.lock().get(agent).is_some_and(|ended| ended.elapsed() >= COMES_BACK);
+        !is_gone && self.silence(agent) < Duration::from_secs(u64::from(self.policy().agent_timeout_min) * 60)
     }
 
     /// What has to be looked after all the time. The server calls it every few seconds.
@@ -124,6 +145,7 @@ impl Project {
             self.write(|tx| news.iter().try_for_each(|(name, at)| tx.run("UPDATE agents SET seen = ?1 WHERE name = ?2", (at, name)).map(drop)))?;
         }
         work::sweep(self)?;
+        answers::tick(self)?;
         self.previews.tick();
         crate::crew::look(self)?;
         self.index.catch_up(self, Duration::from_secs(2))
@@ -169,6 +191,8 @@ fn nickname(model: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use knujia_core::commands::Call;
+    use serde_json::{Value, json};
 
     #[test]
     fn models_have_nicknames() {
@@ -181,6 +205,33 @@ mod tests {
         for model in ["", "5.6", "ünï", "all"] {
             assert_eq!(nickname(model), None, "{model}");
         }
+    }
+
+    #[test]
+    fn an_agent_whose_program_has_ended_is_gone_after_a_minute() {
+        let home = tempfile::tempdir().unwrap();
+        let project = crate::Hub::open(home.path()).unwrap().create("p").unwrap();
+        let call = |who: &Caller, command, args| Value::from(project.call(who, "", &Call::read(command, args).unwrap(), None, &Default::default()).unwrap().reply);
+        let join = |name: &str| project.join(&Newcomer { name: Some(name.into()), ..Newcomer::default() }).unwrap();
+        let (ann, bob) = (join("ann"), join("bob"));
+        call(&ann, "start", json!({ "title": "One" }));
+        let a_minute_later = || {
+            let mut ended = project.presence.ended.lock();
+            ended.values_mut().for_each(|at| *at = at.checked_sub(COMES_BACK).unwrap());
+            drop(ended);
+            project.tick().unwrap();
+        };
+        project.has_ended(&ann).unwrap();
+        project.tick().unwrap();
+        assert!(project.is_here("ann"), "she may come back");
+        call(&ann, "show", json!({}));
+        a_minute_later();
+        assert!(project.is_here("ann"), "she has come back");
+        project.has_ended(&ann).unwrap();
+        a_minute_later();
+        assert!(!project.is_here("ann") && project.is_here("bob"));
+        let next = call(&bob, "start", json!({}));
+        assert!(next["task"].as_str().unwrap().contains("One"), "{next}");
     }
 
     #[test]

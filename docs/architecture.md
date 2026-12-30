@@ -46,18 +46,21 @@ A **review** is work like any other: the reviewer gets a workspace that starts f
 - **land** always takes the work, or says why not in a way that can be acted on. A conflict without markers (a deleted file, a picture) counts as settled when the agent lands again after it was told.
 - **undo** without a word goes to the last state that was saved on purpose and is different from now. Of a checkpoint it changes the directory; of a change, trunk.
 - **task** splits a big task (`task`, `tasks`): the parts are what it needs, so it comes up again when all of them are done. Given back, a task is offered to the same agent again only when it has changed, or something it needs was finished. Whoever is on a task, made it, or is a person says what became of it; only a person gives up a goal, and that cancels what is still open under it. What a task needs decides when it can be begun, not whether the one who is on it may go on.
+- **say** goes to agents, a task, a file, a directory or a function, `person` or `all`. What is said to a file or directory stays there: `start` gives it to whoever works there later (`known_here`), what is nearest first, never more than five. An answer to it that isn't a question takes its place. Questions don't stay. `.` is the whole project.
 - **show** finds out by itself what is meant: a function comes with its reasons, its users and who is changing it, a path with what is in it, an id with its story, and other words are a search through code, changes, tasks and messages. An answer has at most about 1,500 tokens; what is left out is counted, with the words to get it. *Why* code is as it is, is found by going back through the versions of its file: most have the function word for word, and only where they don't is the file parsed. So nothing is stored for it, and it follows renames and moves. What files say is shown in a fence that they can't close.
 - Files, functions, ids and names of agents in any text (a message, a spec, what is said with a save) are recognised and used: to tell those who are concerned, and to link.
 
 A task is a **goal** if a person asked for it with `task`, or an agent makes it out of what a person said (`asked_in: M7`). It keeps their words (`wish`). What a person starts or saves themselves is ordinary work.
 
-News (messages, outcomes, what is no longer true) rides along with every reply in one field, `news`. The client says with its next call which answers arrived (`x-knujia-got`). What wasn't confirmed comes again.
+News (messages, outcomes, what is no longer true) rides along with every reply in one field, `news`. The client says with its next call which answers arrived (`x-knujia-got`). What wasn't confirmed comes again, after ten seconds: until then the answer may still be on its way while the same agent makes another call. The same call made again gets the same news again. At most eight come at once, first what a person says, then questions and answers, then the rest. How things stand with a submission or a task replaces what the reader hasn't heard about it yet. News also ends a wait, so two agents who wait for each other both wake up.
 
 **What was tried and taken out.** *Promises* (code that will exist, so that others can build on it) and *notes*: 24 agents built this program together and used one note and not a single promise. An interface lands first, with a stub behind it (`more`): a minute later everybody has it in their directory, can compile against it, and hears it when it changes. What the next one should know and can't see in the code is said to the file or directory it is about.
 
-**A person's message** is always answered, by whoever is free first: `start` offers it before any task. A question with `options` that nobody answers within an hour goes on with the first of them, and the person sees that it did.
+**A person's message** is always answered. It goes to whoever they name, or who made what it is about, if that one is there. Otherwise `start` offers it before reviews and tasks, and after a minute somebody gets it while they work. One agent at a time has it: whoever falls silent for three minutes, or has read it and not answered within ten, loses it to the next. An answer closes it, or a goal made out of it. If the hub brings in the agents, it wakes one for it, and whoever is asked goes on in the conversation they know it from.
 
-**What a person will notice** (`people` of `land`) is refused if it has a path, an id, code or a name with underscores or capitals in the middle in it, with a hint how to say it.
+**A question to a person** always has `options`. If nobody answers within an hour, the first one counts (`decided`), the one who asked hears it, and the person sees that it did. If they answer later, that counts.
+
+**What a person gets to read** (`people` of `land`, `say` to a person with its options) is refused if it has a path, an id, code or a name with underscores or capitals in the middle in it, with a hint how to say it.
 
 **Proof** is a picture, a clip, a number, or a small page to touch: an HTML file of up to 200 KB that shows the thing itself with a few parts from the kit (`knujia guide proof`). It is shown in a frame without network, storage or access to the page around it. `before -> after` puts two side by side. The client uploads the files, also from outside the directory.
 
@@ -68,9 +71,9 @@ The hub remembers for every agent which version of which file, and which lines, 
 - It hears of a new signature, and of what is gone or moved, if it has read it or has begun to call it. Of a changed body only if it has looked at just that, or edits it. Never of comments, formatting, or private parts of a file that it doesn't edit.
 - Each thing once: what it was told is remembered as known. `land() takes proof too, was …`, grouped by the change that did it, six lines at most.
 
-`near.rs` does the same for work that hasn't landed: two agents in one function, one calling what the other changes, or edits that won't merge. Both hear it once (`told`), and again only if it gets worse. `save` with a note tells those who are at what the plan names.
+`near.rs` does the same for work that hasn't landed: two agents in one function, one calling what the other changes, or edits that won't merge. Both hear it once (`told`), and again only if it gets worse or the signature changes again. All of it goes into the inbox and nowhere else, so no reply says it in two places, and what nobody has heard yet when one of the two has landed is taken back (`near::over`). Silence means: as before.
 
-After `recall` and when a new conversation begins, all of that is forgotten. Outlines and merges are worked out once per version (`versions.rs`), outside of the write lock. With 200 agents and 100,000 files a hook takes 0.04 ms, one after an edit or a landing 1 to 2 ms (`cargo test --release -p knujia-hub --test numbers -- --ignored --nocapture`).
+After `recall` and when a new conversation begins, the hub forgets what the agent has read and been told, so it hears again what is still so. Outlines and merges are worked out once per version (`versions.rs`), outside of the write lock. With 200 agents and 100,000 files a hook takes 0.04 ms, one after an edit or a landing 1 to 2 ms (`cargo test --release -p knujia-hub --test numbers -- --ignored --nocapture`).
 
 ## An agent's directory follows its work
 
@@ -92,6 +95,8 @@ The hub does this in order:
 So a command is one round trip, and one command after a crash repairs everything.
 
 **Files never move under an agent's hands.** What the keeper saves by itself while the agent thinks has `stays`: the hub takes in the edits, and the directory stays as it is until the agent itself gives a command. Such a save isn't a sign that a silent agent is back either, so it takes no task from anybody. Only a person's folder follows trunk without being asked, as long as nothing in it was edited.
+
+**Who has ended is noticed.** Only the program of an agent starts our tools and hooks, so they know which process that is, and write it down in the directory (`.knujia/desk/program`: number and beginning). The keeper sees when it is gone and tells the hub, also after a restart. An agent that hasn't come back after a minute has lost its task to the others, who go on from its last edits. Where nobody can know that (another computer, a container, a command typed in a shell), it is the long silence that counts.
 
 **Where edits belong** when their workspace is over, or there never was one:
 
@@ -128,10 +133,13 @@ Bodies are packets (`core/wire.rs`): a JSON head and file contents behind it. Pl
 | `GET /api` | anyone | `{"knujia": version, "pid": …}` |
 | `POST /api/join` | person | `{project, name?, model?, client?, session?}` → `{agent, model, token}` |
 | `POST /api/projects` | person | `{}` → `{projects}`; `{create}` → `{created}` |
+| `POST /api/link` | person | → `{url}`: opening it once signs a browser in to the site |
+| `POST /api/code` | person | → `{code}`: six digits for another device, good once, for two minutes and five tries |
+| `POST /api/login` | anyone | `{code}` → `{token}`. In a browser it is `/in?code=…` |
 | `POST /api/p/<project>/<command>` | agent, person | `Request` → `Response` |
 | `POST /api/p/<project>/blobs` | agent, person | contents → `{}` |
 | `POST /api/p/<project>/fetch` | agent, person | `{blobs: [hash]}` → the first of these contents, up to 8 MB and at least one |
-| `POST /api/here/<command>` | agent, person | for a directory on this computer: its keeper does the command, with what it already knows |
+| `POST /api/p/<project>/gone` | agent | the program it ran in has ended → `{}` |
 | `POST /api/here/<command>` | on this computer | `{dir, args, quick}` → `{reply, id}`. The keeper does the round trip for a directory that it watches, so nobody has to look at all files: `Keeper::answer`. `no_keeper` means: do it yourself |
 
 `Authorization: Bearer <token>`. The hub stores only hashes of tokens. A person's token can let agents in; an agent's token can only be that agent.
@@ -149,7 +157,9 @@ A command may be sent twice, because an answer got lost. The client gives every 
 ~/.knujia/hub/git/<project>.git/     the project for Git
 ~/.knujia/hub/slots/<project>/<n>/   where checks and the product run
 ~/.knujia/hub/previews/<project>/    where the product runs for people who look at it
-~/.knujia/hub/hub.log, hub.pid
+~/.knujia/hub/backups/                a copy of each project, a day old at most, and of hub.db
+~/.knujia/hub/damaged/                what restore replaced
+~/.knujia/hub/hub.log, hub.pid        the hub is whoever has hub.pid locked
 ~/.knujia/credentials.json           a person's token for each hub
 <project>/.knujia/config.json        which hub and which project
 <project>/.knujia/agents/<name>/     an agent's directory, with a .knujia/ of its own
@@ -170,6 +180,9 @@ A command may be sent twice, because an answer got lost. The client gives every 
 - **Given back.** Work that collides, fails or needs changes goes to its author once, with both sides, the output or the words of the reviewer, in the directory where it was made. If there is no agent who could go on with it, it is a task for the others. `detail` of a submission says all of that, and `detail` of a change has `checks`, `numbers`, `reviews`, `merged`, `proof`, `undoes` and `origin` (the commit, if it came from Git).
 - **The crew.** If a person wants something and nobody is there, the hub starts Claude Code, Codex or Antigravity itself, with the person's own sign-in, in the program's sandbox. `crew::look` compares what should be with what is, with every tick: whoever ends too early goes on in the same conversation, whoever has nothing to do costs nothing until there is something, whoever can't go on sleeps and leaves its work to the others. `policy.agents` is how many it keeps at work by itself; bringing somebody in raises it, sending somebody home lowers it. No program outlives its hub, and the next hub resumes their conversations.
 - **The product.** `Project::preview` gives an address for any state of it. How it is started says the state itself, so an old one runs as it did then: the line `web:` in `Procfile`, `policy.preview`, `npm start`, or just an `index.html`. It runs as long as somebody looks, and never under the host name of the site, because cookies don't care about ports.
+- **One process.** What waits costs a connection and no thread. When the hub ends, whoever waits is sent away without an answer and asks the next hub with the same id, so a restart is noticed by nobody. It may be killed at any moment: what it has confirmed is there, and nothing happens twice.
+- **Housekeeping.** Once a day a project is checked as a whole, copied, and cleaned: old answers, checkpoints of more than two weeks (never the last one of a workspace, nor one saved on purpose while the work goes on), and objects that no row in any table names. A new table that refers to objects needs nothing else than to store their hashes. A damaged project says so and leaves the others alone; `server::restore` puts its copy in place.
+- **Git.** Every landing goes to the project's repository in `hub/git`, and from there to the remote that the rules name (`policy`, `mirror`). `import` makes the history of a repository the beginning of a project.
 - **Events.** Everything that happens is one row in `events`, and wakes whoever is watching: agents who wait, the site, the mirror.
 
 ## Between the crates
@@ -180,7 +193,7 @@ Each crate has one owner who decides what it looks like inside. These are the se
 
 **code.** `outline(path, text) -> Vec<Symbol>` (name such as `Queue::next`, kind, lines, signature, first sentence of its comment, whether other files can use it, and two hashes: of how it is used and of what is inside). Reading code is what takes time, 1 to 20 ms a file, so outlines are kept by version, and everything else compares them: `changes(before, after) -> Vec<SymbolChange>` (added, removed, new signature, new body), `at(outline, line)`, `became(symbol, outline)`: the same symbol in a later version, in whatever file and under whatever name. `uses(path, text) -> Vec<Use>` (which names are called or referred to, where). `broken(path, before, after) -> Option<Broken>`: only what the change broke, as no grammar reads everything that is right. Unknown languages give nothing, never an error.
 
-**folder.** `Folder::open(root, state_dir)`, `.lock(wait) -> Locked`. `Locked::{tree, workspace, scan, read, put, fill}`: `scan` finds the edits since the snapshot without reading what didn't change, `read` gives exactly the bytes that were hashed, `put` puts a `wire::Move` in place or says which files were edited meanwhile, `fill(source, tree)` brings a directory to a snapshot from a `Source` (for slots).
+**folder.** `Folder::open(root, state_dir)`, `.lock(wait) -> Locked`. `Locked::{tree, workspace, scan, read, put, fill}`: `scan` finds the edits since the snapshot without reading what didn't change, `read` gives exactly the bytes that were hashed, `put` puts a `wire::Move` in place or says which files were edited meanwhile, `fill(source, tree)` brings a directory to a snapshot from a `Source` (for slots). With `.beside(other)` the first files, and with `.bring()` what is installed and built, are clones from another directory: on macOS they take no space and keep their times, so a new agent builds nothing again that the person has built.
 
 **checks.** `Slots::new(dir, count, person, closed)`, `.take(source, tree, stop) -> Slot` (a directory at that snapshot, warm from last time: build caches stay), `.spare()` (is there room for work that isn't urgent?). `run(&slot, &check, &stop) -> Outcome`: how it ended, seconds, the telling part of the output, a number if it measures. Commands write only to their slot, and read neither the person's home nor the hub's data. Nothing they start outlives them, or the hub. `NotRun` is nobody's fault, so run it again; a failure on a snapshot that has passed before is a flaky check. `Products::open(source, tree, &preview, &stop, |running| …)` runs the product, and `running.picture()` looks at it.
 
@@ -192,4 +205,4 @@ Each crate has one owner who decides what it looks like inside. These are the se
 
 ## Performance
 
-Measured in `bench/`. Every command under 5 ms from process start to exit on a project with 100,000 files, a hub that serves 1,000 agents, and storage smaller than a Git pack. A change that makes one of these numbers worse needs a reason.
+Measured in `bench/`. Every command under 5 ms from process start to exit on a project with 100,000 files, any question to `show` under 10 ms in the hub ([bench/show.md](../bench/show.md)), a hub that serves 1,000 agents, and storage smaller than a Git pack. A change that makes one of these numbers worse needs a reason.

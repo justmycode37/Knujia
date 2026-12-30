@@ -151,7 +151,7 @@ impl Index {
     }
 
     fn texts(&self, project: &Project, state: &mut State, end: Instant) -> Result<()> {
-        while Instant::now() < end {
+        loop {
             let mut rows: Vec<(i64, String)> = vec![];
             let mut add = |kind, id, text: String| rows.push((row(kind, id), distinct(words::of(&text))));
             project.read(|view| {
@@ -172,12 +172,14 @@ impl Index {
                 }
                 Ok(())
             })?;
-            if rows.is_empty() {
-                break;
+            if !rows.is_empty() {
+                self.write(&rows, state)?;
             }
-            self.write(&rows, state)?;
+            // At least once, however little time there is: what was just said has to be found.
+            if rows.len() < ROWS || Instant::now() > end {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     fn write(&self, rows: &[(i64, String)], state: &State) -> Result<()> {
@@ -239,6 +241,7 @@ fn row(kind: Kind, id: i64) -> i64 {
 fn file_words(path: &str, text: &[u8]) -> String {
     let mut found = words::of(path);
     found.push(words::file_name(path));
+    found.extend(path.split('/').rev().skip(1).map(words::dir_name));
     if is_text(text) {
         found.extend(words::of(&readable(text)));
         for name in knujia_code::outline(path, text).iter().filter_map(|s| words::last_name(&s.name)) {

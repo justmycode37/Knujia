@@ -52,8 +52,12 @@ fn mistakes_say_what_to_do() {
     let run = |words: &[&str]| knujia(dir.path(), words, "");
     assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\ncode: unknown_command\nnext:\n- knujia help\n".into(), false));
     assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\ncode: bad_input\nnext:\n- The reason. Whoever merges with this later reads it.\n".into(), false));
-    let (json, ok) = run(&["land", "a", "--json"]);
-    assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");
+    for words in [["land", "a", "--json"], ["--json", "land", "a"]] {
+        let (json, ok) = run(&words);
+        assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");
+    }
+    assert!(run(&["--as", "ann", "bring-inn"]).0.contains("no command \"bring-inn\""));
+    assert!(run(&["--as", "ann"]).0.contains("is not part of a Knujia project"));
     assert!(run(&["show"]).0.contains("is not part of a Knujia project"));
 }
 

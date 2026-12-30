@@ -1,7 +1,7 @@
 //! The system calls. Everything goes through open directories, one name at a time, so a link in the
 //! place of a directory never leads out of the folder.
 
-use knujia_core::objects::{FileRef, Kind};
+use knujia_core::objects::{FileRef, Kind, MAX_FILE};
 use knujia_core::{Hash, Result, fail};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
@@ -36,9 +36,6 @@ pub enum What {
     /// A socket, a pipe, a device.
     Other,
 }
-
-/// Larger files aren't kept. The rules of a project go up to 60 MB.
-pub const MAX_SIZE: u64 = 64 << 20;
 
 const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
@@ -238,13 +235,13 @@ pub fn read(at: BorrowedFd, name: &str) -> Io<Option<(FileRef, Vec<u8>)>> {
         if FileType::from_raw_mode(mode as _) != FileType::RegularFile {
             return Ok(None);
         }
-        if stat.size > MAX_SIZE {
+        if stat.size > MAX_FILE {
             return Err(Errno::FBIG);
         }
         let mut data = Vec::with_capacity(stat.size as usize + 1);
-        let mut file = File::from(file).take(MAX_SIZE + 1);
+        let mut file = File::from(file).take(MAX_FILE + 1);
         file.read_to_end(&mut data).map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
-        if data.len() as u64 > MAX_SIZE {
+        if data.len() as u64 > MAX_FILE {
             return Err(Errno::FBIG);
         }
         (self::kind(mode as u32), data)
@@ -307,12 +304,19 @@ pub fn remove_dir(at: BorrowedFd, name: &str) -> bool {
 /// Removes everything that has this name, and doesn't mind if there is nothing.
 pub fn remove_all(at: BorrowedFd, name: &str) -> Io<()> {
     let Some(dir) = open_dir(at, name)? else { return remove(at, name) };
+    open_up(dir.as_fd())?;
     for (below, what, _) in list(dir.as_fd())? {
         // Only what we made ourselves is removed like this, and its names are fine.
         let below = String::from_utf8(below).map_err(|_| Errno::ILSEQ)?;
         if what == What::Dir { remove_all(dir.as_fd(), &below)? } else { remove(dir.as_fd(), &below)? }
     }
     if remove_dir(at, name) { Ok(()) } else { Err(Errno::NOTEMPTY) }
+}
+
+/// Makes sure that its owner can work in a directory.
+pub fn open_up(dir: BorrowedFd) -> Io<()> {
+    let mode = Mode::from_raw_mode(rustix::fs::fstat(dir)?.st_mode);
+    if mode.contains(Mode::RWXU) { Ok(()) } else { rustix::fs::fchmod(dir, mode | Mode::RWXU) }
 }
 
 /// False if something has that name already.

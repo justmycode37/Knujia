@@ -9,6 +9,8 @@ const DEFINES: char = '\u{e000}';
 const IN_NAME: char = '\u{e001}';
 /// Marks the name of a file.
 const FILE: char = '\u{e002}';
+/// Marks the name of a directory that the file is in.
+const DIR: char = '\u{e003}';
 
 pub fn defines(name: &str) -> String {
     format!("{DEFINES}{}", name.to_lowercase())
@@ -18,9 +20,16 @@ pub fn in_name(word: &str) -> String {
     format!("{IN_NAME}{word}")
 }
 
+fn as_word(mark: char, name: &str) -> String {
+    format!("{mark}{}", name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "_"))
+}
+
 pub fn file_name(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    FILE.to_string() + &name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "_")
+    as_word(FILE, path.rsplit('/').next().unwrap_or(path))
+}
+
+pub fn dir_name(path: &str) -> String {
+    as_word(DIR, path.rsplit('/').next().unwrap_or(path))
 }
 
 /// What a name is called without the types around it. A whole `impl A for B` has none.

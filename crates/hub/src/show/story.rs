@@ -11,7 +11,6 @@ use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Node, Source, find};
 use knujia_core::{Hash, Result};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 pub struct Step {
     pub change: Change,
@@ -22,7 +21,7 @@ pub struct Step {
 pub struct Story {
     /// The newest first. The last one made it, unless `cut`.
     pub steps: Vec<Step>,
-    /// There was no time to look at everything.
+    /// There is more than anybody wants to look at.
     pub cut: bool,
 }
 
@@ -39,14 +38,17 @@ fn does(s: &Symbol) -> Option<(u64, u64)> {
     (s.kind == Kind::Function).then_some((s.usage, s.inside))
 }
 
-const TIME: Duration = Duration::from_millis(80);
+/// The most versions of a file that are looked at, and the most of them that are read closely. Not a
+/// time, or the same question would have another answer whenever the computer is busy.
+const MOST_VERSIONS: usize = 500;
+const MOST_STEPS: usize = 40;
 
 /// The story of these lines, which may be a symbol, as of the newest change in the version that
 /// is looked at.
 pub fn story(look: &Look, f: &File, symbol: Option<&Symbol>, text: &str) -> Result<Story> {
     let mut story = Story { steps: vec![], cut: false };
     let mut part = Part { path: f.path.clone(), name: symbol.map(|s| s.name.clone()), text: text.trim().into(), does: symbol.and_then(does) };
-    let end = Instant::now() + TIME;
+    let mut versions = 0;
     let mut below = ChangeId(look.upto.0 + 1);
     // The agent's own edits aren't on trunk yet, so the story begins with what they were made from.
     let trunk = look.view.get_change(look.upto)?.tree;
@@ -60,7 +62,8 @@ pub fn story(look: &Look, f: &File, symbol: Option<&Symbol>, text: &str) -> Resu
     loop {
         let row = "SELECT c.change, m.path FROM change_paths c JOIN paths p ON p.id = c.path LEFT JOIN paths m ON m.id = c.moved_from WHERE p.path = ?1 AND c.change < ?2 ORDER BY c.change DESC LIMIT 1";
         let Some((change, moved_from)) = look.view.row::<(ChangeId, Option<String>)>(row, (&part.path, below))? else { break };
-        if Instant::now() > end {
+        versions += 1;
+        if versions > MOST_VERSIONS || story.steps.len() == MOST_STEPS {
             story.cut = true;
             break;
         }

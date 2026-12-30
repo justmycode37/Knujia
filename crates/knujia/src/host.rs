@@ -47,27 +47,40 @@ pub fn stop() -> Result<Reply> {
     Ok(reply! { "hub": if local::stop()? { "stopped, and starts again when somebody needs it" } else { "wasn't running" } })
 }
 
-/// `knujia login <hub> <token>`: from now on this person can use that hub from this computer.
+/// `knujia restore <project>`: the last good copy of a project, in place of one that is damaged.
+pub fn restore(words: &[String]) -> Result<Reply> {
+    let [project] = words else { fail!("bad_input", "It is knujia restore <project>.") };
+    let home = local::home()?;
+    // Agents that are at work start the hub again right after it has stopped.
+    for _ in 0..20 {
+        local::stop()?;
+        match knujia_hub::server::restore(&home, project) {
+            Err(e) if e.is("already_running") => {}
+            done => return done,
+        }
+    }
+    fail!("busy", "The hub starts again and again, because agents are at work.")
+}
+
+/// `knujia login <hub> <code>`: from now on this person can use that hub from this computer.
 /// Without anything behind it, it says what to type on another one.
 pub fn login(words: &[String]) -> Result<Reply> {
     match words {
         [] => {
             let hub = here()?;
-            Person::at(&hub)?;
-            let token = local::person_token(&hub)?.unwrap_or_default();
+            let code = Person::at(&hub)?.code()?;
             // Nobody else can reach a hub on this computer, but whoever may log in here can make a tunnel.
             let port = hub.rsplit(':').next().filter(|_| local::is_local(&hub));
             let tunnel = port.map(|port| format!("ssh -NL 7400:127.0.0.1:{port} <this computer>, in a terminal that stays open"));
             let address = if tunnel.is_some() { "http://localhost:7400" } else { &hub };
-            Ok(reply! { "on_the_other_computer": tunnel.into_iter().chain([format!("knujia login {address} {token}")]).collect::<Vec<_>>() })
+            Ok(reply! { "on_the_other_computer": tunnel.into_iter().chain([format!("knujia login {address} {code}")]).collect::<Vec<_>>(), "the_code": "is good for two minutes, once" })
         }
-        [hub, token] => {
+        [hub, code] => {
             let hub = hub.trim_end_matches('/');
-            let projects = Person::with(hub, token)?.projects()?;
-            local::save_token(hub, token)?;
+            let projects = Person::log_in(hub, code)?.projects()?;
             Ok(reply! { "hub": hub, "projects": some(&projects, 20), "next": [format!("In an empty directory, knujia init <project> --hub {hub} brings one of them here.")] })
         }
-        _ => Err(err!("bad_input", "It is knujia login <hub> <token>.").next("knujia login, without anything behind it, prints both where the person has access.")),
+        _ => Err(err!("bad_input", "It is knujia login <hub> <code>.").next("knujia login, without anything behind it, prints both where the person has access.")),
     }
 }
 

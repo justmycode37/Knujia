@@ -1,6 +1,9 @@
 //! The way to trunk: merged, checked, and told how it went.
 
 use crate::world::World;
+use knujia_core::objects::EMPTY_TREE;
+use knujia_hub::project::chain;
+use knujia_hub::rows::Change;
 use knujia_core::Hash;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, Edits, FileRef, Kind};
@@ -46,6 +49,10 @@ fn a_key_that_opens_something_never_lands() {
     assert!(refused.is("holds_a_key") && refused.message.starts_with("pay.js:2 holds a key of Stripe."), "{refused:?}");
     ann.write("pay.js", &format!("const key = \"{key}\"; // fake\n"));
     assert!(ann.land("Pay")["landed"].is_string());
+    // A folder becomes a project as it is.
+    let mut person = world.person("Benaja");
+    person.write("old.js", &format!("const key = \"{key}\";\n"));
+    assert!(person.land("What was there")["landed"].is_string());
 }
 
 #[test]
@@ -445,4 +452,51 @@ fn numbers() {
     let runs = world.count("SELECT count(*) FROM check_runs");
     println!("50 at once with a check of 1 s: {:.1} s, {runs} runs", started.elapsed().as_secs_f64());
     assert_eq!(world.count("SELECT count(*) FROM submissions WHERE state <> 'landed'"), 0);
+}
+
+#[test]
+fn landing_the_same_edits_twice_at_once_makes_one_task() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.rules(json!({ "approvals": 1 }));
+    for round in 1..=10 {
+        let mut ann = world.agent(&format!("ann{round}"));
+        ann.save();
+        ann.write("a.txt", &format!("{round}\n{CODE}"));
+        ann.save();
+        let mut other = ann.elsewhere();
+        other.save();
+        std::thread::scope(|scope| {
+            scope.spawn(|| if round % 2 == 0 { ann.land("From here") } else { ann.ok("save", json!({ "note": "From here" })) });
+            scope.spawn(|| other.land("From there"));
+        });
+        assert_eq!(world.count("SELECT count(*) FROM tasks WHERE state = 'taken'"), round, "one for each agent");
+    }
+}
+
+#[test]
+fn nobody_changes_the_history_without_a_trace() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.land("One");
+    let changes: Vec<Change> = world.project.read(|view| view.all("ORDER BY id", ())).unwrap();
+    let (first, last) = (&changes[0], &changes[1]);
+    assert_eq!(chain(Some(first.hash), last).unwrap(), last.hash);
+    let ways: [fn(&mut Change); 7] = [
+        |c| c.tree = *EMPTY_TREE,
+        |c| c.agent = "ben".into(),
+        |c| c.model.push('x'),
+        |c| c.summary.push('x'),
+        |c| c.why.push('x'),
+        |c| c.at += 1,
+        |c| c.submission = None,
+    ];
+    for (n, change) in ways.iter().enumerate() {
+        let mut forged = last.clone();
+        change(&mut forged);
+        assert_ne!(chain(Some(first.hash), &forged).unwrap(), last.hash, "way {n}");
+    }
+    // What came before can't be changed either.
+    assert_ne!(chain(None, last).unwrap(), last.hash);
 }

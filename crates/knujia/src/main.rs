@@ -24,6 +24,7 @@ const SETUP: &[(&str, &str)] = &[
     ("guide", "What agents need to know. knujia guide proof: how to show a person what became better."),
     ("login", "Use the same hub on another computer. It says how."),
     ("serve", "Be the hub. Needed only for one that others reach: --host 0.0.0.0."),
+    ("restore", "Go back to the last good copy of a project, when its data is damaged."),
     ("stop", "Stop the hub on this computer. It starts again when somebody needs it."),
 ];
 
@@ -39,11 +40,13 @@ fn run(mut words: Vec<String>) -> Result<()> {
         person::come_in();
         return Ok(());
     }
-    if words.is_empty() {
+    let options = cli::in_front(&words);
+    if options == words.len() {
         // Where you are, and what there is to do.
         return cli::run(commands::find("show")?, words);
     }
-    let name = words.remove(0).replace('-', "_");
+    let typed = words.remove(options);
+    let name = typed.replace('-', "_");
     let command = |name: &str| commands::visible().find(|c| c.name == name);
     match name.as_str() {
         "init" => cli::say(&render(&setup::init(&words)?.into())),
@@ -54,16 +57,17 @@ fn run(mut words: Vec<String>) -> Result<()> {
             Some(link) => reply! { "open_this": link },
         }.into())),
         "login" => cli::say(&render(&host::login(&words)?.into())),
+        "restore" => cli::say(&render(&host::restore(&words)?.into())),
         "stop" => cli::say(&render(&host::stop()?.into())),
         "serve" => host::serve(&words)?,
         "guide" => cli::say(if words.first().is_some_and(|w| w == "proof") { guide::PROOF } else { guide::GUIDE }),
         "mcp" => mcp::serve()?,
-        "hook" => hook::run(words.first().map(String::as_str)),
+        "hook" => hook::run(),
         "__version" | "version" => cli::say(VERSION),
         "help" | "__help" | "_h" => cli::say(&words.first().and_then(|name| command(&name.replace('-', "_"))).map_or_else(|| cli::help(SETUP), cli::help_for)),
         _ => match command(&name) {
             Some(command) => cli::run(command, words)?,
-            None => return Err(err!("unknown_command", "There is no command \"{name}\".").next("knujia help")),
+            None => return Err(err!("unknown_command", "There is no command \"{typed}\".").next("knujia help")),
         },
     }
     Ok(())

@@ -138,6 +138,11 @@ impl World {
         Agent::new(&self.project, Caller { name: name.into(), person: true, ..Caller::default() })
     }
 
+    /// Where the hub has its data.
+    pub fn home(&self) -> &std::path::Path {
+        self.home.path()
+    }
+
     /// The files on trunk.
     pub fn trunk(&self) -> BTreeMap<String, String> {
         self.project.read(|view| texts(view, view.head()?.tree)).unwrap()
@@ -187,6 +192,8 @@ pub struct Agent {
     pub turn: u64,
     /// What its program has read since the last call.
     pub has_read: Vec<Read>,
+    /// Calls whose answers have arrived since the last one.
+    got: Vec<String>,
 }
 
 static COUNT: AtomicU64 = AtomicU64::new(1);
@@ -197,7 +204,12 @@ fn count() -> u64 {
 
 impl Agent {
     fn new(project: &Arc<Project>, who: Caller) -> Agent {
-        Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, has_read: vec![] }
+        Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, has_read: vec![], got: vec![] }
+    }
+
+    /// An agent of a project that is served by somebody else.
+    pub fn of(project: &Arc<Project>, name: &str) -> Agent {
+        Agent::new(project, Caller { name: name.into(), ..Caller::default() })
     }
 
     /// From now on it talks to another hub.
@@ -208,6 +220,11 @@ impl Agent {
     /// Another directory of the same agent.
     pub fn elsewhere(&self) -> Agent {
         Agent::new(&self.project, self.who.clone())
+    }
+
+    /// The same agent, after the hub has started again.
+    pub fn moved_to(self, world: &World) -> Agent {
+        Agent { project: world.project.clone(), ..self }
     }
 
     /// Forgets which snapshot the directory holds, so that every file counts as an edit.
@@ -280,6 +297,8 @@ impl Agent {
         let call = Call::read(command, args)?;
         let (desk, blobs) = self.desk();
         let desk = find(command)?.is(Mark::Desk).then_some(desk);
+        self.project.heard(&self.who.name, &self.got.iter().map(String::as_str).collect::<Vec<_>>())?;
+        self.got.clear();
         self.project.call(&self.who, id, &call, desk.as_ref(), &blobs)
     }
 
@@ -312,7 +331,9 @@ impl Agent {
     /// A command, as its client makes it. Every call in every test checks that the directory then
     /// holds exactly the snapshot it should.
     pub fn call(&mut self, command: &str, args: Value) -> Result<Value> {
-        let answer = self.send(&count().to_string(), command, args)?;
+        let id = count().to_string();
+        let answer = self.send(&id, command, args)?;
+        self.got.push(id);
         if let Some(to) = answer.desk {
             self.put(to, answer.blobs);
         }
@@ -349,6 +370,7 @@ impl Agent {
     /// The same call again, by its id.
     pub fn again(&mut self, id: &str, command: &str, args: Value) -> Value {
         let answer = self.send(id, command, args).unwrap();
+        self.got.push(id.into());
         if let Some(to) = answer.desk {
             self.put(to, answer.blobs);
         }

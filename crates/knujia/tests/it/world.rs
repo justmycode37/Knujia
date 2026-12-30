@@ -4,7 +4,6 @@ use crate::command;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -32,8 +31,9 @@ impl World {
         for (name, script) in programs {
             let file = root.path().join("bin").join(name);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, format!("#!/bin/sh\n{script}")).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Not a new program, because macOS examines every one of those, which takes long.
+            std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/program.sh"), &file).unwrap();
+            std::fs::write(file.with_extension("sh"), script).unwrap();
         }
         let dir = root.path().canonicalize().unwrap().join("p");
         for (path, text) in files {

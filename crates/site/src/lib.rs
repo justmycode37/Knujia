@@ -175,7 +175,7 @@ struct Words {
     to: String,
     /// The question that this answers.
     reply: Option<i64>,
-    /// The title of the outcome that it is about.
+    /// What it is about: the outcome's id, which decides who hears it, and its title.
     #[serde(default)]
     about: String,
     /// Where they pointed.
@@ -184,9 +184,9 @@ struct Words {
 }
 
 async fn say(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, headers: HeaderMap, Form(words): Form<Words>) -> Response {
-    let text = if words.about.is_empty() { words.text.trim().into() } else { knujia_hub::view::about(&words.about, &words.spot, words.text.trim()) };
-    let call = Call::Say(Say { to: Some(words.to).filter(|to| !to.is_empty()), text, reply_to: words.reply.map(MessageId), options: vec![], wait_s: None });
-    done(ask(move || command(&*hub.project(&name)?, &who, &call)).await, &headers)
+    let about = [words.about, words.spot].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
+    let say = Say { to: Some(words.to).filter(|to| !to.is_empty()), text: words.text, reply_to: words.reply.map(MessageId), options: vec![], wait_s: None };
+    done(ask(move || hub.project(&name)?.say(&who, "", &say, &about).map(drop)).await, &headers)
 }
 
 #[derive(Deserialize)]

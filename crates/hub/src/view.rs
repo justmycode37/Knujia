@@ -4,6 +4,7 @@
 //! what agents write for each other, so they stay out: what a person reads was written for people
 //! (`people`), is their own wish, or is one of the few sentences in this file.
 
+use crate::answers;
 use crate::preview::can_try;
 use crate::project::{Project, View};
 use crate::rows::*;
@@ -17,12 +18,12 @@ const MINUTE: Millis = 60_000;
 const HOUR: Millis = 60 * MINUTE;
 /// Whoever comes back after this long is on a new visit, and sees what is new since the last one.
 const VISIT: Millis = 30 * MINUTE;
-/// How long a question to a person waits before its first answer counts.
-pub const PATIENCE: Millis = HOUR;
 /// An agent without work rests after this.
 const TIRED: Millis = 30 * MINUTE;
 /// How many steps back one can go in the product.
 const MOMENTS: usize = 4;
+/// So few steps are no stairs.
+const FEW: usize = 2;
 
 words! {
     /// What an agent's eyes show.
@@ -111,17 +112,18 @@ pub struct Said {
     pub who: Option<Face>,
     /// The outcome or the wish that it is about.
     pub about: String,
+    /// What the person had said, if this answers it and it doesn't stand right above.
+    pub answers: String,
     pub text: String,
 }
 
 /// Where people talk with the team.
 #[derive(Clone, Copy, Debug)]
-pub enum Place<'a> {
+pub enum Place {
     /// Everything that was said since then.
     Today(Millis),
     Goal(TaskId),
-    /// By its title.
-    Outcome(&'a str),
+    Outcome(ChangeId),
 }
 
 /// Since when things are new to somebody.
@@ -186,6 +188,8 @@ pub struct Goal {
     pub who: Option<Face>,
     pub steps: Vec<Step>,
     pub reached: bool,
+    /// It came true in a step or two, and this says better than stairs what it is.
+    pub shown: Option<Outcome>,
 }
 
 /// Somebody at work.
@@ -268,7 +272,12 @@ impl Project {
             let changes: Vec<Change> = view.all("WHERE people <> '' AND at > ?1 ORDER BY id DESC", (since,))?;
             let better = still_there(view, changes)?.iter().map(|c| outcome(view, &people, c)).collect::<Result<Vec<_>>>()?;
             let workers = workers(view, &people)?;
-            let untouched = view.value::<i64>("SELECT 1 FROM tasks LIMIT 1", ())?.is_none() && view.value::<i64>("SELECT 1 FROM changes WHERE kind <> 'start' LIMIT 1", ())?.is_none();
+            // What a project brings along from before is nothing that anybody made here.
+            let is_begun = view.value::<i64>(
+                "SELECT EXISTS (SELECT 1 FROM tasks WHERE wish <> '' OR made_by NOT IN (SELECT name FROM agents WHERE person))
+                 OR EXISTS (SELECT 1 FROM changes WHERE kind <> 'start' AND agent NOT IN (SELECT name FROM agents WHERE person))",
+                (),
+            )?;
             Ok(Today {
                 since: Since::from(since, now()),
                 better,
@@ -276,7 +285,7 @@ impl Project {
                 next: people.free(&workers).into_iter().next().or_else(|| workers.first().map(|w| w.face.clone())),
                 at_work: workers.into_iter().map(|w| w.face).collect(),
                 can_try: can_try(view, None),
-                untouched,
+                untouched: is_begun == Some(0),
             })
         })
     }
@@ -344,9 +353,9 @@ impl Project {
             past.truncate(MOMENTS + 1);
             let mut found: Vec<Moment> =
                 past.iter().map(|c| Moment { at: Some(c.id.to_string()), name: title_and_say(&c.people).0.into(), who: people.face(&c.agent, Mood::Landed) }).collect();
-            if let Some(last) = found.first_mut() {
-                (last.at, last.name) = (None, "Now".into());
-            }
+            // Whoever made the newest one stands at now.
+            let last = if found.is_empty() { people.face("", Mood::Waiting) } else { found.remove(0).who };
+            found.insert(0, Moment { at: None, name: "Now".into(), who: last });
             found.reverse();
             let making = workers(view, &people)?.into_iter().filter(|w| w.face.mood != Mood::Reading && w.is_named);
             found.extend(making.take(MOMENTS / 2).map(|w| Moment { at: Some(w.face.name.clone()), name: format!("{}, not finished yet", w.does.trim_end_matches('.')), who: w.face }));
@@ -632,7 +641,10 @@ fn goal(
             steps.push(blank(StepState::Open, "Not yet.".into()));
         }
     }
-    Ok(Goal { id: task.id, wish: task.wish.trim().into(), unit: measured.map(|m| m.unit), who, steps, reached })
+    let is_quick = reached && measured.is_none() && steps.len() <= FEW;
+    let made = steps.iter().rev().filter(|_| is_quick).filter_map(|s| s.change).map(|id| outcome(view, people, &view.get_change(id)?)).collect::<Result<Vec<_>>>()?;
+    let shown = made.iter().find(|o| o.proof.is_some()).or(made.first()).cloned();
+    Ok(Goal { id: task.id, wish: task.wish.trim().into(), unit: measured.map(|m| m.unit), who, steps, reached, shown })
 }
 
 /// The step that a change was. If it was planned, the plan says what it is, and the change how it came.
@@ -720,31 +732,23 @@ fn questions(view: &View, people: &Faces, since: Millis) -> Result<Vec<Question>
         // The last word counts, but the hub's own never counts more than a person's.
         let answers: Vec<Message> = view.all("WHERE reply_to = ?1 AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) ORDER BY sender = '', id DESC", (m.id,))?;
         let options: Vec<(String, String)> = m.options.iter().map(|o| o.split_once(':').map_or((o.trim().into(), String::new()), |(a, b)| (a.trim().into(), b.trim().into()))).collect();
-        let answer = match answers.first() {
-            Some(a) => Some((Answer { text: a.text.clone(), silent: a.sender.is_empty() }, a.at)),
-            None if now() > m.at + PATIENCE => Some((Answer { text: options[0].0.clone(), silent: true }, m.at + PATIENCE)),
-            None => None,
-        };
-        if answer.as_ref().is_none_or(|(_, at)| *at > since) {
-            found.push(Question { id: m.id, who: people.face(&m.sender, Mood::Waiting), text: m.text.clone(), options, until: m.at + PATIENCE, answer: answer.map(|(a, _)| a) });
+        let answer = answers.first().map(|a| if a.sender.is_empty() { Answer { text: options[0].0.clone(), silent: true } } else { Answer { text: a.text.clone(), silent: false } });
+        if answers.first().is_none_or(|a| a.at > since) {
+            found.push(Question { id: m.id, who: people.face(&m.sender, Mood::Waiting), text: m.text.clone(), options, until: m.at + answers::HOUR, answer });
         }
     }
     found.reverse();
     Ok(found)
 }
 
-/// An outcome has no id that agents know, so what a person says about one begins with its title, and
-/// with the spot if they pointed at one.
-pub fn about(title: &str, spot: &str, text: &str) -> String {
-    let comma = if spot.is_empty() { "" } else { ", " };
-    format!("About “{title}”{comma}{spot}: {text}")
+/// What a person pointed at, in words for them. An agent reads `C41 “Title”, top left`.
+fn pointed_at(about: &str) -> &str {
+    about.split_once('“').and_then(|(_, rest)| rest.rsplit_once('”')).map_or("", |(title, _)| title)
 }
 
-/// The title and the words of what `about` wrote.
-fn read_about(text: &str) -> Option<(&str, &str)> {
-    let rest = text.strip_prefix("About “")?;
-    let end = [rest.find("”: "), rest.find("”, ")].into_iter().flatten().min()?;
-    Some((&rest[..end], rest[end..].split_once(": ")?.1))
+/// What a person said in this message, or nothing if an agent did.
+fn theirs(view: &View, id: MessageId) -> Result<String> {
+    Ok(view.value("SELECT text FROM messages WHERE id = ?1 AND sender IN (SELECT name FROM agents WHERE person)", (id,))?.unwrap_or_default())
 }
 
 fn said(view: &View, people: &Faces, place: Place) -> Result<Vec<Said>> {
@@ -763,15 +767,26 @@ fn said(view: &View, people: &Faces, place: Place) -> Result<Vec<Said>> {
     all.reverse();
     let mut found: Vec<Said> = vec![];
     for m in all {
-        let (about, text) = read_about(&m.text).unwrap_or(("", &m.text));
-        let answers = m.reply_to.is_some_and(|id| found.iter().any(|said| said.id == id));
-        if matches!(place, Place::Outcome(title) if title != about && !answers) {
+        let about = pointed_at(&m.about);
+        let is_answer = m.reply_to.is_some_and(|id| found.iter().any(|said| said.id == id));
+        if matches!(place, Place::Outcome(id) if !m.about.starts_with(&format!("{id} ")) && !is_answer) {
             continue;
         }
-        let wish = m.task.filter(|_| about.is_empty() && !answers).map(|id| view.task(id)).transpose()?.map(|t| t.wish).unwrap_or_default();
-        let about = if wish.is_empty() { about.into() } else { format!("“{}”", short(first_line(&wish), 60)) };
         let who = people.all.contains_key(&m.sender).then(|| people.face(&m.sender, Mood::Writing));
-        found.push(Said { id: m.id, who, about, text: text.into() });
+        let above = found.last().map(|said| said.id);
+        let wish = match m.task.filter(|_| about.is_empty() && !is_answer && !matches!(place, Place::Goal(_))) {
+            Some(id) => view.task(id)?.goal().map(|goal| view.task(goal)).transpose()?.map(|goal| goal.wish).unwrap_or_default(),
+            None => String::new(),
+        };
+        // The person's words stand below what they are about, and those of an agent below what they answer.
+        let (about, answers) = match (&who, m.reply_to) {
+            (None, _) if !wish.is_empty() => (format!("“{}”", short(first_line(&wish), 60)), String::new()),
+            (None, _) => (about.into(), String::new()),
+            (_, Some(id)) if above == Some(id) => (about.into(), String::new()),
+            (_, Some(id)) => (about.into(), theirs(view, id)?),
+            _ => (about.into(), wish),
+        };
+        found.push(Said { id: m.id, who, about, answers: short(first_line(&answers), 80), text: m.text });
     }
     Ok(found.split_off(found.len().saturating_sub(12)))
 }

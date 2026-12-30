@@ -3,12 +3,11 @@
 use crate::world::{Agent, World};
 use knujia_core::Result;
 use knujia_core::time::now;
-use knujia_hub::crew::{Host, Seat};
+use knujia_hub::crew::{Host, Seat, Walls};
 use knujia_hub::{Newcomer, Project};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -18,6 +17,8 @@ use std::time::{Duration, Instant};
 struct Computer {
     root: PathBuf,
     project: Mutex<Weak<Project>>,
+    /// What nobody may read has the text "SECRET".
+    secrets: tempfile::TempDir,
     _dir: tempfile::TempDir,
 }
 
@@ -48,8 +49,8 @@ impl Host for Computer {
     fn guide(&self) -> &str {
         "THE GUIDE"
     }
-    fn closed(&self) -> Vec<PathBuf> {
-        vec!["/secrets".into()]
+    fn walls(&self, dir: &Path) -> Walls {
+        Walls { closed: vec![self.secrets.path().into()], own: vec![dir.into(), self.root.clone()], ..Walls::default() }
     }
     fn find(&self, program: &str) -> Option<PathBuf> {
         Some(self.root.join("bin").join(program)).filter(|file| file.exists())
@@ -63,17 +64,11 @@ impl Computer {
         fs::create_dir(root.join("bin")).unwrap();
         fs::write(root.join("does"), WORKS).unwrap();
         for program in programs {
-            let file = root.join("bin").join(program);
-            // In one piece, because several may start at the same time.
-            let script = format!(
-                "#!/bin/sh\nroot='{0}'\ncase \"$1 $2\" in 'auth status'|'login status'|'usage --json') [ ! -e \"$root/signed-out-{program}\" ]; exit;; esac\n\
-                me=$(basename \"$PWD\")\necho \"$me $$ $(echo \"$*\" | tr '\\n' ' ')\" > \"$root/start-$$\"\ncat \"$root/start-$$\" >> \"$root/starts\"\nif [ -e \"$root/does-{program}\" ]; then . \"$root/does-{program}\"; else . \"$root/does\"; fi\n",
-                root.display()
-            );
-            fs::write(&file, script).unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/program.sh"), root.join("bin").join(program)).unwrap();
         }
-        Arc::new(Computer { root, project: Mutex::default(), _dir: dir })
+        let secrets = tempfile::tempdir().unwrap();
+        fs::write(secrets.path().join("key"), "SECRET").unwrap();
+        Arc::new(Computer { root, project: Mutex::default(), secrets, _dir: dir })
     }
 
     fn world(self: &Arc<Computer>) -> World {
@@ -157,7 +152,8 @@ fn a_wish_brings_somebody_in() {
     until(&world, "somebody starts", || computer.starts().len() == 1);
     let (agent, _, words) = &computer.starts()[0];
     assert_eq!(agent, "claude");
-    for part in ["Call Knujia's tool start with take=T1", "THE GUIDE", "--permission-prompts none", "\"allowUnsandboxedCommands\":false", "/secrets", "knujia mcp"] {
+    let closed = computer.secrets.path().to_str().unwrap();
+    for part in [closed, "Call Knujia's tool start with take=T1", "THE GUIDE", "--permission-prompts none", "\"allowUnsandboxedCommands\":false", "knujia mcp"] {
         assert!(words.contains(part), "{part} isn't in {words}");
     }
     assert!(seat(&world, "claude").working);
@@ -216,6 +212,35 @@ fn whoever_ends_too_early_goes_on_in_the_same_conversation_and_sleeps_when_all_i
 }
 
 #[test]
+fn a_question_of_a_person_wakes_one_agent_and_it_still_knows_what_it_said() {
+    let computer = Computer::with(&["claude", "codex"]);
+    let world = computer.world();
+    until(&world, "both are known", || world.project.candidates().len() == 2);
+    let mut ann = world.person("ann");
+    ann.ok("say", json!({ "text": "Can it send mail?" }));
+    until(&world, "somebody comes to answer", || computer.starts().len() == 1);
+    settle(&world);
+    let (agent, _, words) = computer.starts().remove(0);
+    assert!(words.contains("take=M1"), "{words}");
+    assert_eq!(computer.starts().len(), 1, "one is enough");
+    let mut answering = world.agent(&agent);
+    let asked = answering.ok("start", json!({ "take": "M1" }));
+    assert!(asked["answer_first"].as_str().unwrap().contains("Can it send mail?"), "{asked}");
+    answering.ok("say", json!({ "reply_to": "M1", "text": "Yes, as soon as you tell me the address." }));
+    assert_eq!(answering.fails("start", json!({ "take": "M1" })).code, "not_open");
+    computer.tell_to_end(&agent);
+    until(&world, "it sleeps", || !seat(&world, &agent).working);
+    settle(&world);
+    assert_eq!(computer.starts().len(), 1, "everything is answered");
+
+    // Much later. Nobody else knows what "that" is.
+    world.gone(|| ann.ok("say", json!({ "reply_to": "M2", "text": "Do that with the one of the club." })));
+    until(&world, "it is asked again", || computer.starts().len() == 2);
+    let (again, _, words) = computer.starts().remove(1);
+    assert!(again == agent && words.contains(&format!("talk-of-{agent}")), "{again}: {words}");
+}
+
+#[test]
 fn a_big_wish_gets_several_models_and_never_two_for_the_same_task() {
     let computer = Computer::with(&["claude", "codex", "agy"]);
     let world = computer.world();
@@ -231,9 +256,10 @@ fn a_big_wish_gets_several_models_and_never_two_for_the_same_task() {
     assert_eq!(starts.len(), 3, "the policy says three");
     let titles: Vec<&str> = world.project.crew().unwrap().iter().map(|seat| seat.title).collect();
     assert!(["Claude", "GPT", "Gemini"].iter().all(|title| titles.contains(title)), "{titles:?}");
-    // Both begin at once, and either may be the first to say so.
-    let took = |task: &str| starts[1..].iter().filter(|start| start.2.contains(task)).count();
-    assert_eq!((took("take=T3"), took("take=T4")), (1, 1), "{starts:?}");
+    // They start at the same time, so either may be the first.
+    for take in ["take=T3", "take=T4"] {
+        assert_eq!(starts[1..].iter().filter(|start| start.2.contains(take)).count(), 1, "{starts:?}");
+    }
 }
 
 #[test]
@@ -321,12 +347,13 @@ fn without_a_connection_it_tries_until_there_is_one() {
 #[test]
 fn nobody_is_brought_in_who_is_not_signed_in() {
     let computer = Computer::with(&["claude", "codex"]);
-    fs::write(computer.root.join("signed-out-claude"), "").unwrap();
+    fs::write(computer.root.join("asked-claude"), "exit 1").unwrap();
     let world = computer.world();
     until(&world, "both are known", || world.project.candidates().len() == 2);
-    assert_eq!(world.project.candidates().iter().map(|c| (c.title, c.ready)).collect::<Vec<_>>(), [("Claude", false), ("GPT", true)]);
+    let why = "Nobody is signed in to Claude Code: open it on this computer and sign in.";
+    assert_eq!(world.project.candidates().iter().map(|c| (c.title, c.ready, &*c.trouble)).collect::<Vec<_>>(), [("Claude", false, why), ("GPT", true, "")]);
     let mut ann = world.person("ann");
-    assert!(ann.fails("bring_in", json!({ "agent": "claude" })).is("signed_out"));
+    assert!(ann.fails("bring_in", json!({ "agent": "claude" })).is("not_ready"));
     assert!(ann.fails("bring_in", json!({ "agent": "gemini" })).is("not_here"));
     assert!(ann.fails("bring_in", json!({ "agent": "bob" })).is("unknown_program"));
     assert!(world.agent("opus").fails("bring_in", json!({ "agent": "codex" })).is("only_people"));
@@ -374,6 +401,7 @@ fn whoever_is_sent_home_ends_at_once_and_its_work_stays() {
     assert_eq!((computer.starts().len(), world.project.crew().unwrap().len()), (1, 0), "nobody takes the place of somebody who was sent home");
 
     std::thread::sleep(Duration::from_millis(2));
+    computer.does("claude", WORKS);
     wish(&world, "Two");
     until(&world, "a new wish brings somebody in", || computer.starts().len() == 2);
 }
@@ -449,4 +477,44 @@ fn nobody_outlives_a_hub_that_is_killed() {
         assert!(killed.elapsed() < Duration::from_secs(20), "somebody was left behind");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// In a sandbox already, as in the checks of this project, nobody can get another one.
+fn sandboxed() -> bool {
+    cfg!(target_os = "macos") && !std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1) (allow default)", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
+}
+
+#[test]
+fn whoever_cannot_be_told_what_not_to_read_is_kept_from_it() {
+    if sandboxed() {
+        return;
+    }
+    let computer = Computer::with(&["agy"]);
+    let key = computer.secrets.path().join("key");
+    computer.does("", &format!("cat '{0}' > got 2>&1; echo no > '{0}'; cat /etc/hosts > allowed; {WORKS}", key.display()));
+    let world = computer.world();
+    wish(&world, "One");
+    until(&world, "it has tried", || computer.root.join("gemini/allowed").exists() || computer.root.join("agy/allowed").exists());
+    let desk = computer.root.join(&computer.starts()[0].0);
+    let got = fs::read_to_string(desk.join("got")).unwrap();
+    assert!(got.contains("denied") || got.contains("not permitted"), "{got}");
+    assert_eq!(fs::read_to_string(key).unwrap(), "SECRET");
+}
+
+#[test]
+fn a_program_that_needs_to_read_the_keys_stays_out() {
+    if sandboxed() {
+        return;
+    }
+    let computer = Computer::with(&["agy"]);
+    let key = computer.secrets.path().join("key");
+    fs::write(computer.root.join("asked-agy"), format!("cat '{}' > /dev/null", key.display())).unwrap();
+    let world = computer.world();
+    until(&world, "it is known", || world.project.candidates().len() == 1);
+    let out = &world.project.candidates()[0];
+    assert_eq!((out.ready, &*out.trouble), (false, "Gemini only works here if it can also read your passwords, so it stays out."));
+    wish(&world, "One");
+    settle(&world);
+    assert!(world.project.crew().unwrap().is_empty());
+    assert!(world.person("ann").fails("bring_in", json!({ "agent": "gemini" })).is("not_ready"));
 }

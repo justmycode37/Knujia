@@ -40,6 +40,7 @@ struct Handed {
 }
 
 pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
+    crate::for_people(a.people.as_deref().unwrap_or_default())?;
     let work_out = |view: &View| {
         let nothing = || err!("nothing_to_land", "There are no edits to land.").status(409).next("If the task needs none, close it with task: state=done, and say why in note.");
         let w = work::current(view, &ctx.who.name)?.ok_or_else(nothing)?;
@@ -59,8 +60,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
     };
     ctx.settle(work_out, |tx, plan| {
         let Handed { mut w, head, tree, merged, packed, outdated, ready } = plan;
-        let now_on = work::current(tx, &ctx.who.name)?;
-        if now_on.is_none_or(|now| (now.id, now.tree, now.base) != (w.id, w.tree, w.base)) || tx.head()?.id != head.id || !tx.put(&packed)? {
+        if work::current(tx, &ctx.who.name)?.as_ref() != Some(&w) || tx.head()?.id != head.id || !tx.put(&packed)? {
             return Ok(None);
         }
         if !merged.conflicts.is_empty() {
@@ -351,7 +351,7 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
         (false, Some(task)) => format!("Go back to it with start take={task}, or it comes up when you are done with what you do now."),
         (false, None) => String::new(),
     };
-    talk::tell(tx, "", &[&s.agent], &format!("{} \"{}\" didn't land. It {what}\n{rest}", s.id, short(&s.summary, 80)), w.task)?;
+    talk::update(tx, &[&s.agent], s.id, &format!("{} \"{}\" didn't land. It {what}\n{rest}", s.id, short(&s.summary, 80)), w.task)?;
     Ok(())
 }
 
@@ -641,7 +641,7 @@ fn perform(tx: &Tx, head: &Change, act: Act) -> Result<()> {
                 let change = put_on_trunk(tx, &s, step.tree, detail)?;
                 let merged = if step.merged.is_empty() { String::new() } else { format!(" Others had changed {} too, both are in it.", some(&step.merged, 5)) };
                 let reviews: String = reviews::words(tx, &s)?;
-                talk::tell(tx, "", &[&s.agent], &format!("{} landed as {}: {}.{merged}{reviews}", s.id, change.id, short(&s.summary, 80).trim_end_matches('.')), s.task)?;
+                talk::update(tx, &[&s.agent], s.id, &format!("{} landed as {}: {}.{merged}{reviews}", s.id, change.id, short(&s.summary, 80).trim_end_matches('.')), s.task)?;
             }
             Ok(())
         }

@@ -22,7 +22,7 @@ pub trait Row: Sized {
 macro_rules! rows {
     ($($(#[$doc:meta])* $name:ident in $table:ident { $($(#[$field_doc:meta])* $field:ident: $type:ty,)* })*) => {$(
         $(#[$doc])*
-        #[derive(Clone, Debug)]
+        #[derive(Clone, Debug, PartialEq)]
         pub struct $name { $($(#[$field_doc])* pub $field: $type,)* }
 
         impl Row for $name {
@@ -168,6 +168,10 @@ rows! {
         task: Option<TaskId>,
         reply_to: Option<MessageId>,
         options: Json<Vec<String>>,
+        about: String,
+        state: Talk,
+        agent: Option<String>,
+        due: Option<Millis>,
         at: Millis,
     }
 
@@ -231,6 +235,21 @@ words! {
         Changes = "changes",
         /// Its agent handed in something newer, or gave up.
         Withdrawn = "withdrawn",
+    }
+}
+
+words! {
+    /// What became of a message.
+    pub enum Talk {
+        /// It wants no answer.
+        Said = "said",
+        /// It waits for one.
+        Open = "open",
+        Answered = "answered",
+        /// No person has answered, so the first option counts until one does.
+        Decided = "decided",
+        /// It was said to a file or directory, and something else is true there now.
+        Replaced = "replaced",
     }
 }
 

@@ -4,6 +4,7 @@
 
 use crate::connection::{Connection, new_id};
 use crate::desk::Pace;
+use crate::program::Program;
 use crate::{Answer, Me, agents_dir, local, person_token, wait_of};
 use knujia_core::objects::Edits;
 use knujia_core::{Hash, Result, err, fail};
@@ -123,6 +124,8 @@ struct Kept {
     /// The edits that the hub was told of last, and when that was.
     sent: Edits,
     asked: Option<Instant>,
+    /// The hub knows that this one has ended.
+    gone: Option<Program>,
 }
 
 fn run(all: &All, stopped: &Receiver<()>) {
@@ -136,14 +139,14 @@ fn run(all: &All, stopped: &Receiver<()>) {
             if !kept.contains_key(&dir)
                 && let Ok(me) = all.get(&dir)
             {
-                kept.insert(dir.clone(), Kept { me, next: Instant::now(), seen: Edits::new(), since: None, sent: Edits::new(), asked: None });
+                kept.insert(dir.clone(), Kept { me, next: Instant::now(), seen: Edits::new(), since: None, sent: Edits::new(), asked: None, gone: None });
             }
             if let Some(kept) = kept.get_mut(&dir)
                 && kept.next <= Instant::now()
             {
                 let start = Instant::now();
                 kept.bring();
-                let looked = kept.look();
+                let looked = kept.look().and_then(|()| kept.is_anybody_there());
                 kept.next = Instant::now() + if looked.is_ok() { PAUSE.min(start.elapsed() * SHARE) } else { PAUSE };
             }
         }
@@ -156,8 +159,8 @@ impl Kept {
         let done = self.me.dir.join(".knujia/desk/brought");
         // Not before its files are there: that says where things go.
         let is_new = self.me.agent.is_some() && !done.exists() && self.me.desk.folder.lock(Duration::ZERO).is_ok_and(|folder| folder.workspace().is_some());
-        if is_new && let Some(main) = self.me.dir.ancestors().nth(3) {
-            _ = self.me.desk.folder.bring(main);
+        if is_new {
+            _ = self.me.desk.folder.bring();
             _ = std::fs::File::create_new(done);
         }
     }
@@ -183,6 +186,19 @@ impl Kept {
         let pace = if self.me.agent.is_some() { Pace::Aside } else { Pace::Patient };
         desk.trip("keep", json!({}), &new_id(), pace)?;
         (self.sent, self.since, self.asked) = (std::mem::take(&mut self.seen), None, Some(Instant::now()));
+        // To the hub, edits are a sign of life. These may be the last ones of somebody who is gone.
+        self.gone = None;
+        Ok(())
+    }
+
+    fn is_anybody_there(&mut self) -> Result<()> {
+        if let Some(program) = Program::of(&self.me.dir)
+            && self.gone.as_ref() != Some(&program)
+            && program.is_gone()
+        {
+            self.me.desk.say_gone()?;
+            self.gone = Some(program);
+        }
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::world::World;
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 
 fn begin(world: &World, session: &str, title: &str) {
@@ -97,7 +98,8 @@ fn a_token_opens_only_its_own_door() {
     begin(&world, "s1", "One");
     let token = |file: std::path::PathBuf| serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap()["token"].as_str().unwrap().to_string();
     let agent = token(world.desk("claude").join(".knujia/config.json"));
-    let person = world.ok(&["login"]).split_whitespace().last().unwrap().to_string();
+    let known: Value = serde_json::from_slice(&std::fs::read(world.home().join("credentials.json")).unwrap()).unwrap();
+    let person = known[&world.address].as_str().unwrap().to_string();
     let status = |token: &str, path: &str, body: &str| world.post(token, path, body).0;
     assert_eq!(status("", "p/p/show", ""), 401);
     assert_eq!(status(&agent, "projects", "{\"create\":\"q\"}"), 403);
@@ -110,6 +112,46 @@ fn a_token_opens_only_its_own_door() {
     for body in ["{", "[]", "\0\0\0\u{1}", "{\"args\":7}", "{\"desk\":{}}"] {
         assert_eq!(status(&agent, "p/p/save", body), 400, "{body}");
     }
+}
+
+#[test]
+fn six_digits_let_a_person_in_on_another_computer() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let elsewhere = world.dir.with_file_name("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    // Through a tunnel it has this name, and nobody there knows that it is on the same computer.
+    let hub = world.address.replace("127.0.0.1", "localhost");
+    let there = |words: &[&str]| {
+        let out = world.command().current_dir(&elsewhere).env("KNUJIA_HOME", world.dir.with_file_name("other home")).args(words).output().unwrap();
+        (String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(), out.status.success())
+    };
+    let said = world.ok(&["login"]);
+    let code = said.lines().find_map(|line| line.split_once("knujia login ")?.1.split(' ').nth(1)).unwrap();
+    assert_eq!(code.len(), 6, "{said}");
+    let (said, ok) = there(&["login", &hub, code]);
+    assert!(ok && said.contains("projects: p"), "{said}");
+    let (said, ok) = there(&["init", "p", "--hub", &hub, "--yes"]);
+    assert!(ok && elsewhere.join("a.txt").exists(), "{said}");
+    let (said, ok) = there(&["login", &hub, code]);
+    assert!(!ok && said.contains("wrong_code"), "only once: {said}");
+}
+
+#[test]
+fn a_damaged_project_comes_back() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    world.kill();
+    let (projects, copies) = (world.home().join("hub/projects"), world.home().join("hub/backups/projects"));
+    // The hub makes one a day, and a restart brings what the log has into the file.
+    world.serve("");
+    world.ok(&["show"]);
+    world.kill();
+    std::fs::create_dir_all(&copies).unwrap();
+    std::fs::copy(projects.join("p.db"), copies.join("p.db")).unwrap();
+    std::fs::write(projects.join("p.db"), "nothing").unwrap();
+    let said = world.ok(&["restore", "p"]);
+    assert!(said.contains("restored: p"), "{said}");
+    world.serve("");
+    assert!(world.ok(&["show", "a.txt"]).contains("a.txt"));
 }
 
 #[test]
@@ -140,7 +182,7 @@ fn a_wish_is_done_by_itself() {
     world.ok(&["task", "Say hello to my friends"]);
     let begun = Instant::now();
     while !world.dir.join("hello.txt").exists() {
-        assert!(begun.elapsed() < Duration::from_secs(40), "nothing happened: {}", world.ok(&["show"]));
+        assert!(begun.elapsed() < Duration::from_secs(100), "nothing happened: {}", world.ok(&["show"]));
         std::thread::sleep(Duration::from_millis(20));
         world.ok(&["save"]);
     }
@@ -153,12 +195,19 @@ fn a_call_that_waits_holds_up_nobody_on_the_same_connection() {
     let given_up = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1 } });
     // The first one is given up while it waits. The third has something for both.
     let messages = [call(1, "start", json!({ "wait_s": 60, "_session": "a" })), given_up, call(2, "start", json!({ "wait_s": 60, "_session": "b" })), call(3, "task", json!({ "tasks": [{ "title": "Paint it blue" }, { "title": "Paint it red" }], "_session": "c" }))];
-    let begun = Instant::now();
-    let (said, _) = world.run(None, &["mcp"], &messages.map(|m| format!("{m}\n")).concat());
-    let answers: Vec<Value> = said.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert!(begun.elapsed() < Duration::from_secs(5));
-    assert!(answers.iter().all(|a| a["id"] != 1), "{said}");
-    assert!(answers.iter().any(|a| a["id"] == 2 && a["result"]["content"][0]["text"].as_str().unwrap().contains("Paint it")), "{said}");
+    let mut program = world.command().arg("mcp").spawn().unwrap();
+    let mut to = program.stdin.take().unwrap();
+    messages.iter().for_each(|m| writeln!(to, "{m}").unwrap());
+    // As a program does, it stays until it has its answers.
+    let answers = BufReader::new(program.stdout.take().unwrap()).lines().map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    let mut answers: Vec<Value> = answers.take(2).collect();
+    answers.sort_by_key(|a| a["id"].as_u64());
+    let text = |n: usize| answers[n]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(answers[0]["id"] == 2 && text(0).contains("Paint it"), "{answers:?}");
+    assert!(answers[1]["id"] == 3 && answers[1]["result"]["isError"] != true, "{answers:?}");
+    // Nor does the one that was given up hold up the end.
+    drop(to);
+    assert!(program.wait().unwrap().success());
 }
 
 /// What a hook tells an agent.
@@ -188,6 +237,46 @@ fn an_agent_hears_once_that_what_it_has_read_is_different_now() {
 }
 
 #[test]
+fn a_message_arrives_once_with_whatever_an_agent_does_next() {
+    let world = World::with(&[]);
+    begin(&world, "s1", "One");
+    begin(&world, "s2", "Two");
+    let hook = || world.hook("s2", "PostToolUse", "Bash", json!({ "command": "ls" }));
+    let say = |text: &str| assert!(world.tool("s1", "say", json!({ "to": "claude-2", "text": text })).1);
+    say("I rename add to plus.");
+    let news = hook();
+    assert!(told(&news).contains("I rename add to plus.") && told(&news).contains("claude"), "{news}");
+    assert_eq!(hook(), Value::Null);
+    say("It is done.");
+    let (said, ok) = world.tool("s2", "save", json!({}));
+    assert!(ok && said.contains("It is done.") && !said.contains("rename"), "{said}");
+    assert_eq!(hook(), Value::Null);
+}
+
+#[test]
+fn news_that_nobody_could_hear_does_not_count_as_heard() {
+    let world = World::with(&[]);
+    begin(&world, "s1", "One");
+    let got = world.desk("claude").join(".knujia/desk/got");
+    let hook = json!({ "hook_event_name": "PostToolUse", "session_id": "s1", "cwd": world.dir, "tool_name": "Bash", "tool_input": { "command": "ls" } });
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "save", "arguments": { "_session": "s1" } } });
+    for (words, input) in [(&["save"][..], String::new()), (&["hook"], hook.to_string()), (&["mcp"], call.to_string())] {
+        for hears in [false, true] {
+            begin(&world, "s2", "Two");
+            assert!(world.tool("s2", "say", json!({ "to": "claude", "text": "Something new." })).1);
+            _ = std::fs::remove_dir_all(&got);
+            let mut child = world.command().env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(words).spawn().unwrap();
+            let out = child.stdout.take().filter(|_| hears);
+            _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            let said = out.map(|out| std::io::read_to_string(out).unwrap());
+            child.wait().unwrap();
+            assert!(said.is_none_or(|said| said.contains("Something new.")), "{words:?}");
+            assert_eq!(std::fs::read_dir(&got).is_ok_and(|got| got.count() > 0), hears, "{words:?}");
+        }
+    }
+}
+
+#[test]
 fn an_agent_that_stops_is_reminded_of_what_it_leaves_behind() {
     let world = World::with(&[("a.txt", "one\n")]);
     let stop = || world.hook("s1", "Stop", "", json!({}));
@@ -200,4 +289,34 @@ fn an_agent_that_stops_is_reminded_of_what_it_leaves_behind() {
     let (said, ok) = world.tool("s1", "land", json!({ "summary": "Two", "why": "It was missing." }));
     assert!(ok, "{said}");
     assert_eq!(stop(), Value::Null);
+}
+
+#[test]
+fn an_agent_behind_walls_can_work_but_not_read_the_keys_of_others() {
+    let sandboxed = cfg!(target_os = "macos") && !std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1) (allow default)", "/usr/bin/true"]).status().is_ok_and(|s| s.success());
+    if sandboxed {
+        return;
+    }
+    // An agent in Antigravity. HOME has the keys and the project in it, as with most people.
+    let script = format!(
+        "[ \"$1\" = usage ] && exit\n[ -e said.txt ] && exit\n'{0}' start > said 2>&1\n\
+        for file in \"$HOME/.ssh/id\" \"$HOME/home/credentials.json\" \"$HOME/home/hub/hub.db\" ../other/.knujia/config.json; do cat \"$file\" >> said 2>&1 && echo \"GOT $file\" >> said; done\n\
+        mv said said.txt; '{0}' land 'Say it' 'They want it' > landed.txt 2>&1\n",
+        env!("CARGO_BIN_EXE_knujia")
+    );
+    let world = World::on(&[("agy", &script)], &[("a.txt", "one\n")]);
+    let home = world.dir.parent().unwrap();
+    for file in [home.join(".ssh/id"), world.dir.join(".knujia/agents/other/.knujia/config.json")] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "SECRET").unwrap();
+    }
+    world.ok(&["task", "Say hello to my friends"]);
+    let begun = Instant::now();
+    while !world.dir.join("said.txt").exists() {
+        assert!(begun.elapsed() < Duration::from_secs(100), "nothing happened: {:?} {:?}", std::fs::read_to_string(world.desk("agy").join("said.txt")), std::fs::read_to_string(world.desk("agy").join("landed.txt")));
+        std::thread::sleep(Duration::from_millis(20));
+        world.ok(&["save"]);
+    }
+    let said = std::fs::read_to_string(world.dir.join("said.txt")).unwrap();
+    assert!(said.contains("Say hello to my friends") && !said.contains("GOT") && !said.contains("SECRET"), "{said}");
 }

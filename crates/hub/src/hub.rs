@@ -3,7 +3,7 @@
 
 use crate::crew::{self, Host};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, desk, landing, mind, near, reviews, show, talk, tasks, work};
+use crate::{Topic, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
 use knujia_core::reply::{Reply, short};
 use knujia_core::wire::{Blobs, Desk, Move};
@@ -46,11 +46,13 @@ pub struct Found {
     pub reply: Reply,
     /// There was nothing yet. Whoever has time calls again when one of these rings.
     pub until: Vec<Topic>,
+    /// And nobody is at anything. If that wasn't so when the waiting began, it is worth waking for.
+    pub all_done: bool,
 }
 
 impl From<Reply> for Found {
     fn from(reply: Reply) -> Found {
-        Found { reply, until: vec![] }
+        Found { reply, until: vec![], all_done: false }
     }
 }
 
@@ -60,6 +62,7 @@ pub struct Answer {
     /// Contents of the files in `desk`, up to a certain size.
     pub blobs: Vec<(Hash, Arc<[u8]>)>,
     pub until: Vec<Topic>,
+    pub all_done: bool,
 }
 
 impl Hub {
@@ -104,6 +107,12 @@ impl Hub {
         self.open.lock().get(name).cloned()
     }
 
+    /// Whatever is talking to other computers right now stops.
+    pub fn stop(&self) {
+        let open: Vec<_> = self.open.lock().values().cloned().collect();
+        open.iter().filter_map(|project| project.mirror.lock().clone()).for_each(|(_, mirror)| mirror.stop());
+    }
+
     fn load(&self, name: &str) -> Result<Arc<Project>> {
         let mut open = self.open.lock();
         if let Some(project) = open.get(name) {
@@ -144,13 +153,13 @@ impl Project {
             mind::read(&ctx, &desk.read)?;
         }
         let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
-        let Found { mut reply, until } = ctx.run(call)?;
+        let Found { mut reply, until, all_done } = ctx.run(call)?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
-        // Whoever saves gets this with the answer.
-        if held.as_ref().is_some_and(|held| held.is_news) && !matches!(call, Call::Save(_)) {
+        // A save may have brought in what they no longer merge with.
+        if held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_)) {
             _ = near::watch(&ctx);
         }
-        let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until };
+        let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until, all_done };
         if let Some(held) = held {
             let (to, blobs) = self.read(|view| {
                 let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays))?;
@@ -164,13 +173,18 @@ impl Project {
         }
         // A keeper has no head, and nobody reads what it is told.
         if !keeper {
-            _ = mind::outdated(&ctx, base);
+            _ = mind::outdated(&ctx, base, &reply);
             let wants_news = match call {
                 Call::Keep(keep) => keep.moment != Some(Moment::End) || !reply.is_empty(),
                 _ => true,
             };
             if wants_news {
-                reply.put("news", talk::news(&ctx)?);
+                // Whoever waits is only woken by news, and then the waiting is over.
+                let news = talk::news(&ctx, (!answer.until.is_empty()).then_some(call))?;
+                if !news.is_empty() {
+                    answer.until.clear();
+                }
+                reply.put("news", news);
             }
         }
         answer.reply = reply;
@@ -190,6 +204,7 @@ impl Ctx<'_> {
             Call::Review(a) => reviews::review(self, a)?,
             Call::Show(a) => show::show(self, a)?,
             Call::Recall(_) => mind::recall(self)?,
+            Call::Import(a) => mirror::import(self, a)?,
             Call::Keep(a) => mind::moment(self, a)?,
             Call::BringIn(a) => crew::bring_in(self, a)?,
             Call::SendHome(a) => crew::send_home(self, a)?,
@@ -199,9 +214,6 @@ impl Ctx<'_> {
                     self.project.set_policy(self.project.policy().with(set)?)?;
                 }
                 reply! { "policy": serde_json::to_value(&*self.project.policy())? }
-            }
-            Call::Import(_) => {
-                fail!("not_built", "{} comes with one of the next landings.", call.command().name)
             }
         }
         .into())

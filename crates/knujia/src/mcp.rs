@@ -8,7 +8,7 @@ use knujia_core::reply::render;
 use knujia_core::{Result, VERSION, fail};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -71,10 +71,13 @@ pub fn serve() -> Result<()> {
 }
 
 fn send(message: Value) {
+    _ = arrives(message);
+}
+
+fn arrives(message: Value) -> bool {
     let mut line = json!({ "jsonrpc": "2.0" });
     line.as_object_mut().expect("it is one").extend(message.as_object().cloned().unwrap_or_default());
-    let mut out = std::io::stdout().lock();
-    _ = writeln!(out, "{line}").and_then(|()| out.flush());
+    cli::arrives(&line.to_string())
 }
 
 impl Server {
@@ -133,8 +136,9 @@ impl Server {
             if answer.is_err() {
                 result["isError"] = true.into();
             }
-            send(json!({ "id": id, "result": result }));
-            if let Ok((client, answer)) = answer {
+            if arrives(json!({ "id": id, "result": result }))
+                && let Ok((client, answer)) = answer
+            {
                 client.handed_over(&answer.id);
             }
         }
@@ -175,6 +179,7 @@ impl Server {
             }
         };
         let answer = cli::call(&client, command.name, args.into())?;
+        client.lives_in_what_started_us();
         Ok((client, answer))
     }
 }

@@ -75,3 +75,16 @@ fn the_link_opens_the_website_once() {
     assert!(!get(&world, link, "").contains("set-cookie"));
     assert_ne!(get(&world, "/p/p", "").lines().next(), page.lines().next());
 }
+
+#[test]
+fn a_file_that_cannot_be_read_stops_everything_before_it_begins() {
+    let world = World::with(&[]);
+    let dir = world.dir.with_file_name("latin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = b"Caf\xe9 rules\n";
+    std::fs::write(dir.join("AGENTS.md"), text).unwrap();
+    let (said, ok) = world.run_in("latin", &["init", "--yes", "--hub", &world.address]);
+    assert!(!ok && said.contains("AGENTS.md") && said.contains("unreadable"), "{said}");
+    assert_eq!(std::fs::read(dir.join("AGENTS.md")).unwrap(), text);
+    assert!(!dir.join(".knujia").exists());
+}

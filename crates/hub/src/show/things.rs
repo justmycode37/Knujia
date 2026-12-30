@@ -64,9 +64,11 @@ pub fn glance(look: &Look) -> Result<Reply> {
     let goals: Vec<Task> = view.all("WHERE wish <> '' AND state IN ('open', 'taken') ORDER BY id LIMIT 50", ())?;
     let open: Vec<Task> = view.all("WHERE state = 'open' ORDER BY priority DESC, id LIMIT 100", ())?;
     let last: Vec<Change> = view.all("ORDER BY id DESC LIMIT 5", ())?;
+    let asked: Vec<Message> = view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())?;
     Ok(reply! {
         "team": look.fit(team, 20, ""),
         "landing": look.fit(landing.iter().map(|s| format!("{} by {}: {}", s.id, s.agent, one_line(&s.summary, 120))).collect(), 8, ""),
+        "not_answered": look.fit(asked.iter().map(|m| said(m, |text| one_line(text, 160))).collect(), 6, ""),
         "wished_for": look.fit(goals.iter().map(|t| format!("{} {}", t.id, one_line(&t.title, 120))).collect(), 8, ""),
         "open": look.fit(open.iter().map(|t| tasks::line(view, t, false)).collect::<Result<_>>()?, 10, ""),
         "trunk": look.fit(last.iter().map(change_line).collect(), 5, "show C1.."),
@@ -217,10 +219,15 @@ fn task(look: &Look, id: TaskId) -> Result<Reply> {
     Ok(reply)
 }
 
+/// `M7 ann to ben, 3m ago: Does next() wait?`
+fn said(m: &Message, text: impl Fn(&str) -> String) -> String {
+    format!("{} {} to {}, {} ago: {}", m.id, if m.sender.is_empty() { "the hub" } else { &m.sender }, one_line(&m.target, 100), ago(m.at), text(&m.text))
+}
+
 /// A message with what it answers and what was answered.
 fn message(look: &Look, id: MessageId) -> Result<Reply> {
     let m = look.view.message(id)?;
-    let line = |m: &Message, most| format!("{} {} to {}, {} ago: {}", m.id, if m.sender.is_empty() { "the hub" } else { &m.sender }, m.target, ago(m.at), short(&m.text, most));
+    let line = |m: &Message, most| said(m, |text| short(text, most));
     let replies: Vec<Message> = look.view.all("WHERE reply_to = ?1 ORDER BY id LIMIT 50", (id,))?;
     Ok(reply! {
         "answers": m.reply_to.map(|id| look.view.message(id)).transpose()?.map(|m| line(&m, 600)),

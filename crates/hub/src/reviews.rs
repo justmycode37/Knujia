@@ -340,7 +340,7 @@ pub fn over(tx: &Tx, s: &Submission, how: &str) -> Result<()> {
         if !(landed && w.has_edits()) {
             work::close(tx, &w, WorkState::Closed)?;
         }
-        talk::tell(tx, "", &[&w.agent], &format!("{} {how}, so it needs no review any more.{rest}", s.id), None)?;
+        talk::update(tx, &[&w.agent], s.id, &format!("{} {how}, so it needs no review any more.{rest}", s.id), None)?;
     }
     Ok(())
 }

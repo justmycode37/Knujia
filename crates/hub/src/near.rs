@@ -5,7 +5,7 @@ use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::versions::last;
-use crate::{mind, names, talk, work};
+use crate::{mind, talk, work};
 use knujia_code::{Change as What, Kind, SymbolChange};
 use knujia_core::ids::*;
 use knujia_core::merge::{FileMerge, Options, merge_file, renames};
@@ -55,10 +55,15 @@ pub fn footprint(view: &View, w: &Workspace) -> Result<Arc<Footprint>> {
         let old = was.get(&*d.path);
         let (before, after) = (old.map_or(d.before, |old| old.before), d.after);
         let hash = |file: Option<FileRef>| file.map(|f| f.hash);
+        let mut changes = if few { view.changes_between(&d.path, hash(before), hash(after))? } else { vec![] };
+        // Half of an edit can't be read, and then functions seem to be gone that are still there.
+        if changes.iter().any(|c| c.change == What::Removed) && view.is_broken(&d.path, hash(before), hash(after))? {
+            changes.retain(|c| c.change != What::Removed);
+        }
         Ok(Touched {
             path: d.path.clone(),
             was: old.map(|old| old.path.clone()),
-            changes: if few { view.changes_between(&d.path, hash(before), hash(after))? } else { vec![] },
+            changes,
             uses: if few && after.is_some() { view.new_uses(&d.path, hash(before), hash(after))? } else { Arc::default() },
             before,
             after,
@@ -152,21 +157,32 @@ struct Meeting {
     facts: Vec<Fact>,
 }
 
-/// The same fact, as each side has to hear it. `key` says when it is another one: nothing for "you
-/// are at the same place", which is said once however many places there are.
+/// The same fact, as each side has to hear it. The keys say when it is another one: nothing for
+/// "you are at the same place", which is said once however many places there are.
 struct Fact {
-    key: String,
-    to_me: String,
-    to_them: String,
+    to_me: (String, String),
+    to_them: (String, String),
+}
+
+impl Fact {
+    fn new(key: &str, to_me: String, to_them: String) -> Fact {
+        Fact { to_me: (key.into(), to_me), to_them: (key.into(), to_them) }
+    }
+}
+
+/// Whoever is settling a conflict has both versions in their files, which says nothing about what
+/// they will do.
+fn is_readable(w: &Workspace) -> bool {
+    w.has_edits() && !w.conflicts.iter().any(|c| c.marked)
 }
 
 fn meetings(view: &View, w: &Workspace) -> Result<Vec<Meeting>> {
-    if w.review.is_some() || !w.has_edits() {
+    if w.review.is_some() || !is_readable(w) {
         return Ok(vec![]);
     }
     let mine = footprint(view, w)?;
     let mut found = vec![];
-    for other in others(view, &w.agent)?.into_iter().filter(Workspace::has_edits) {
+    for other in others(view, &w.agent)?.into_iter().filter(is_readable) {
         let theirs = footprint(view, &other)?;
         let mut facts = vec![];
         for f in &mine.files {
@@ -175,23 +191,23 @@ fn meetings(view: &View, w: &Workspace) -> Result<Vec<Meeting>> {
                 let keeps = |who: &str| format!("{who} is changing {}, which you delete", f.path);
                 let deletes = |who: &str| format!("{who} deletes {}, which you are changing", f.path);
                 let (to_me, to_them) = if f.after.is_none() { (keeps(&other.agent), deletes(&w.agent)) } else { (deletes(&other.agent), keeps(&w.agent)) };
-                facts.push(Fact { key: format!("lines {}", f.path), to_me, to_them });
+                facts.push(Fact::new(&format!("lines {}", f.path), to_me, to_them));
                 continue;
             }
             if let Some(place) = collision(view, w, f, &other, g)? {
                 let say = |who: &str| format!("Your edits and those of {who} don't merge: {place}");
-                facts.push(Fact { key: format!("lines {}", f.path), to_me: say(&other.agent), to_them: say(&w.agent) });
+                facts.push(Fact::new(&format!("lines {}", f.path), say(&other.agent), say(&w.agent)));
                 continue;
             }
             let same = f.changes.iter().filter(|c| c.kind == Kind::Function && g.changes.iter().any(|d| d.name == c.name && d.kind == c.kind));
             let same = some(same.map(|c| called(&c.name, c.kind)), 4);
             if !same.is_empty() {
                 let say = |who: &str| format!("{who} is changing {same} in {} too", f.path);
-                facts.push(Fact { key: String::new(), to_me: say(&other.agent), to_them: say(&w.agent) });
+                facts.push(Fact::new("", say(&other.agent), say(&w.agent)));
             }
         }
         facts.extend(broken_calls(view, &theirs, &mine, &other.agent, &w.agent)?);
-        facts.extend(broken_calls(view, &mine, &theirs, &w.agent, &other.agent)?.into_iter().map(|f| Fact { key: f.key, to_me: f.to_them, to_them: f.to_me }));
+        facts.extend(broken_calls(view, &mine, &theirs, &w.agent, &other.agent)?.into_iter().map(|f| Fact { to_me: f.to_them, to_them: f.to_me }));
         if !facts.is_empty() {
             found.push(Meeting { other, facts });
         }
@@ -215,9 +231,9 @@ fn calls<'a>(view: &View, changer: &'a Footprint, caller: &Footprint) -> Result<
 /// `to_me` is for the one who calls.
 fn broken_calls(view: &View, changer: &Footprint, caller: &Footprint, changer_name: &str, caller_name: &str) -> Result<Vec<Fact>> {
     let fact = |(path, c, place): (&str, &SymbolChange, String)| Fact {
-        key: format!("calls {}", c.name),
-        to_me: format!("{changer_name} is changing what you use in {place}, not landed yet: {c} ({path})"),
-        to_them: format!("{caller_name} has begun to use {} as it was, in {place}", called(&c.name, c.kind)),
+        // Another signature is news again for whoever calls it.
+        to_me: (format!("calls {c}"), format!("{changer_name} is changing what you use in {place}, not landed yet: {c} ({path})")),
+        to_them: (format!("calls {}", c.name), format!("{caller_name} has begun to use {} as it was, in {place}", called(&c.name, c.kind))),
     };
     Ok(calls(view, changer, caller)?.into_iter().map(fact).collect())
 }
@@ -282,11 +298,11 @@ pub fn first_time(tx: &Tx, w: WorkspaceId, other: WorkspaceId, what: &str) -> Re
 }
 
 /// What is news of a meeting for one of the two.
-fn news<'a>(tx: &Tx, w: WorkspaceId, other: WorkspaceId, facts: impl Iterator<Item = (&'a str, &'a str)>) -> Result<Vec<&'a str>> {
+fn news<'a>(tx: &Tx, w: WorkspaceId, other: WorkspaceId, facts: impl Iterator<Item = &'a (String, String)>) -> Result<Vec<&'a str>> {
     let mut news = vec![];
     for (key, text) in facts {
         if first_time(tx, w, other, key)? {
-            news.push(text);
+            news.push(text.as_str());
         }
     }
     if !news.is_empty() {
@@ -304,51 +320,56 @@ fn doing(view: &View, w: &Workspace) -> Result<String> {
     Ok(if note.is_empty() { on } else { format!("{on}: {note}") })
 }
 
-/// Tells an agent about work that is under way.
-fn tell(tx: &Tx, who: &str, about: &Workspace, text: &str) -> Result<()> {
-    let id = talk::tell(tx, "", &[who], text, None)?;
-    tx.run("UPDATE messages SET target = ?1 WHERE id = ?2", (about.id.to_string(), id))?;
+/// What the other is on, for whoever doesn't know that yet.
+fn is_on(tx: &Tx, me: &Workspace, other: &Workspace) -> Result<String> {
+    Ok(if first_time(tx, me.id, other.id, "on")? { format!(". {} is on {}", other.agent, doing(tx, other)?) } else { String::new() })
+}
+
+/// Tells the agent of some work about other work that is under way.
+fn tell(tx: &Tx, me: &Workspace, other: &Workspace, text: &str) -> Result<()> {
+    let id = talk::tell(tx, "", &[&me.agent], text, None)?;
+    tx.run("UPDATE messages SET target = ?1 WHERE id = ?2", (format!("{} for {}", other.id, me.id), id))?;
     Ok(())
 }
 
-/// This work has landed or was given up. Whoever hasn't heard yet that it is under way never will.
+/// This work has landed or was given up. What nobody has heard yet about it and other work, nobody
+/// needs to hear: not that it is under way, and not who was in its way.
 pub fn over(tx: &Tx, w: WorkspaceId) -> Result<()> {
-    tx.run("UPDATE receipts SET read = ?1 WHERE read IS NULL AND (SELECT sender = '' AND target = ?2 FROM messages WHERE id = message)", (now(), w.to_string()))?;
+    tx.run(
+        "UPDATE receipts SET read = ?1 WHERE read IS NULL AND (SELECT sender = '' AND (target LIKE ?2 || ' for W%' OR target LIKE 'W% for ' || ?2) FROM messages WHERE id = message)",
+        (now(), w.to_string()),
+    )?;
     Ok(())
 }
 
-/// Edits came in. Tells both sides what they should know of each other, each thing once.
+/// Whether this is with the hub as it is. Then it is for the others to get along with it.
+fn is_handed_in(view: &View, w: &Workspace) -> Result<bool> {
+    Ok(view.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 AND state = 'open' AND handed = ?2", (w.id, w.tree))?.is_some())
+}
+
+/// Edits came in. Tells both sides what they should know of each other, each thing once. It goes
+/// into their inboxes and nowhere else, so nobody hears it in two places.
 pub fn watch(ctx: &Ctx) -> Result<()> {
-    meet(ctx, false).map(drop)
-}
-
-/// The same, and says all of it again to whoever asks for it with a save.
-pub fn collisions(ctx: &Ctx) -> Result<Vec<String>> {
-    meet(ctx, true)
-}
-
-fn meet(ctx: &Ctx, asked: bool) -> Result<Vec<String>> {
     let (w, meetings) = ctx.project.read(|view| {
         let Some(w) = work::current(view, &ctx.who.name)? else { return Ok((None, vec![])) };
         let meetings = meetings(view, &w)?;
         Ok((Some(w), meetings))
     })?;
-    let Some(w) = w.filter(|_| !meetings.is_empty()) else { return Ok(vec![]) };
+    let Some(w) = w.filter(|_| !meetings.is_empty()) else { return Ok(()) };
     ctx.project.write(|tx| {
-        let mut all = vec![];
         for Meeting { other, facts } in &meetings {
-            let mine = news(tx, w.id, other.id, facts.iter().map(|f| (f.key.as_str(), f.to_me.as_str())))?;
-            let theirs = news(tx, other.id, w.id, facts.iter().map(|f| (f.key.as_str(), f.to_them.as_str())))?;
-            if asked {
-                all.push(format!("{}. {} is on {}", facts.iter().map(|f| f.to_me.as_str()).collect::<Vec<_>>().join(". "), other.agent, doing(tx, other)?));
-            } else if !mine.is_empty() {
-                tell(tx, &ctx.who.name, other, &format!("{}. {} is on {}", mine.join(". "), other.agent, doing(tx, other)?))?;
-            }
-            if !theirs.is_empty() {
-                tell(tx, &other.agent, &w, &format!("{}. {} is on {}", theirs.join(". "), w.agent, doing(tx, &w)?))?;
+            let sides: [(&Workspace, &Workspace, fn(&Fact) -> &(String, String)); 2] = [(&w, other, |f| &f.to_me), (other, &w, |f| &f.to_them)];
+            for (me, them, side) in sides {
+                if is_handed_in(tx, me)? {
+                    continue;
+                }
+                let news = news(tx, me.id, them.id, facts.iter().map(side))?;
+                if !news.is_empty() {
+                    tell(tx, me, them, &(news.join(". ") + &is_on(tx, me, them)?))?;
+                }
             }
         }
-        Ok(all)
+        Ok(())
     })
 }
 
@@ -380,69 +401,15 @@ pub fn before(ctx: &Ctx, about: &str) -> Result<()> {
     ctx.project.write(|tx| {
         for (other, same) in &there {
             if first_time(tx, w.id, other.id, "")? {
-                let text = format!("{} is changing {} in {path} right now, not landed yet. {} is on {}", other.agent, some(same, 4), other.agent, doing(tx, other)?);
-                tell(tx, who, other, &text)?;
+                let text = format!("{} is changing {} in {path} right now, not landed yet{}", other.agent, some(same, 4), is_on(tx, &w, other)?);
+                tell(tx, &w, other, &text)?;
             }
         }
         Ok(())
     })
 }
 
-// --- Plans ---
-
-/// What a text is about, as far as it names it.
-struct Named {
-    paths: Vec<String>,
-    functions: Vec<String>,
-}
-
-impl Named {
-    fn new(text: &str) -> Named {
-        Named { paths: names::paths(text), functions: names::functions(text) }
-    }
-
-    /// Often only the last part of a path is written, or of a function's name.
-    fn has(&self, f: &Touched) -> bool {
-        let same_end = |long: &str, short: &str, joint: &str| long == short || long.strip_suffix(short).is_some_and(|rest| rest.ends_with(joint));
-        self.paths.iter().any(|p| same_end(&f.path, p, "/")) || f.changes.iter().any(|c| self.functions.iter().any(|n| same_end(&c.name, n, "::")))
-    }
-}
-
-/// An agent has said what it changes next. Whoever edits the files and functions it names hears
-/// that, and it hears who they are.
-pub fn plan(ctx: &Ctx, note: &str) -> Result<Vec<String>> {
-    let named = Named::new(note);
-    let who = &ctx.who.name;
-    let (w, there) = ctx.project.read(|view| {
-        let mut there = vec![];
-        for other in others(view, who)? {
-            let print = footprint(view, &other)?;
-            let files: Vec<&Touched> = print.files.iter().filter(|f| named.has(f)).collect();
-            let plans = Named::new(&other.note);
-            let same_plan = files.is_empty() && (named.functions.iter().any(|f| plans.functions.contains(f)) || named.paths.iter().any(|p| p.contains('.') && plans.paths.contains(p)));
-            if !files.is_empty() || same_plan {
-                let line = at_work(view, &other, &files)?;
-                there.push((other, line));
-            }
-        }
-        Ok((work::current(view, who)?, there))
-    })?;
-    let Some(w) = w.filter(|_| !there.is_empty()) else { return Ok(vec![]) };
-    ctx.project.write(|tx| {
-        let on = doing(tx, &Workspace { note: String::new(), ..w.clone() })?;
-        let key = format!("plan {}", Hash::of(note.as_bytes()).short());
-        let has_it = "SELECT 1 FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ?1 AND r.read IS NULL AND m.sender = '' AND m.target = ?2 AND instr(m.text, ?3) LIMIT 1";
-        for (other, _) in &there {
-            // The same save may have just told them why they are in each other's way, with this note.
-            let has_it = tx.value::<i64>(has_it, (&other.agent, w.id.to_string(), doing(tx, &w)?))?.is_some();
-            if first_time(tx, other.id, w.id, &key)? && !has_it {
-                tell(tx, &other.agent, &w, &format!("{who} is near you, on {on}: {}", short(note, 400)))?;
-            }
-        }
-        Ok(())
-    })?;
-    Ok(there.into_iter().map(|(_, line)| line).collect())
-}
+// --- Around a task ---
 
 /// `ben edits store(), set() in src/work.rs, for T5 Faster saves: they skip what is there`
 fn at_work(view: &View, w: &Workspace, files: &[&Touched]) -> Result<String> {
@@ -454,8 +421,6 @@ fn at_work(view: &View, w: &Workspace, files: &[&Touched]) -> Result<String> {
     let doing = doing(view, w)?;
     Ok(if edits.is_empty() { format!("{} is on {doing}", w.agent) } else { format!("{} edits {edits}, for {doing}", w.agent) })
 }
-
-// --- Around a task ---
 
 /// Which files others are editing.
 pub type Crowd = BTreeMap<String, BTreeSet<WorkspaceId>>;

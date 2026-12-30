@@ -3,7 +3,7 @@
 use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
-use crate::{Topic, names, near, talk, work};
+use crate::{Topic, answers, names, near, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
@@ -45,13 +45,22 @@ fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
     {
         fail!("not_a_wish", "{} is not from a person.", m.id);
     }
-    let list = if a.tasks.is_empty() {
+    let mut list = if a.tasks.is_empty() {
         let title = a.title.clone().or_else(|| asked.as_ref().map(|m| short(m.text.lines().next().unwrap_or_default(), 80)));
         let title = title.ok_or_else(|| err!("bad_input", "Give it a title, or say with task which one to change."))?;
         vec![NewTask { key: None, title, spec: a.spec.clone(), priority: a.priority, needs: a.needs.clone().unwrap_or_default(), people: a.people.clone() }]
     } else {
         a.tasks.clone()
     };
+    if let Some(m) = &asked {
+        answers::close(tx, m.id)?;
+        if !m.about.is_empty() {
+            // Whoever takes it has to know what they were looking at.
+            for new in &mut list {
+                new.spec = Some(format!("{}\n{} was about {}.", new.spec.as_deref().unwrap_or_default(), m.id, m.about).trim().into());
+            }
+        }
+    }
     let origin = match asked {
         Some(m) => Origin { wish: Some(m.text), goal: None },
         None if who.person => Origin { wish: Some(String::new()), goal: None },
@@ -118,6 +127,7 @@ fn add(tx: &Tx, who: &Caller, list: &[NewTask], origin: &Origin) -> Result<Vec<(
     let mut keys = HashMap::new();
     let mut added = vec![];
     for new in list {
+        names::for_people(new.people.as_deref().unwrap_or_default())?;
         let title = new.title.trim();
         if title.is_empty() {
             fail!("bad_input", "Every task needs a title.");
@@ -174,6 +184,7 @@ fn change(tx: &Tx, who: &Caller, task: &Task, a: &Args) -> Result<Reply> {
         set_needs(tx, task.id, &needs.iter().map(|need| need.parse()).collect::<Result<Vec<_>>>()?)?;
     }
     if a.title.is_some() || a.spec.is_some() || a.priority.is_some() || a.people.is_some() {
+        names::for_people(a.people.as_deref().unwrap_or_default())?;
         tx.run(
             "UPDATE tasks SET title = ?2, spec = ?3, priority = ?4, people = ?5, updated = ?6 WHERE id = ?1",
             (task.id, a.title.as_deref().unwrap_or(&task.title), a.spec.as_deref().unwrap_or(&task.spec), a.priority.unwrap_or(task.priority), a.people.as_deref().unwrap_or(&task.people), now()),

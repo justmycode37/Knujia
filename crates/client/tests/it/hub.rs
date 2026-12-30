@@ -37,6 +37,8 @@ pub struct State {
     /// Commands that were really done, without `keep`.
     pub done: Vec<(String, Value)>,
     pub joined: Vec<Value>,
+    /// Whose program has ended.
+    pub gone: Vec<String>,
     pub got: Vec<String>,
     pub read: Vec<String>,
     /// The hub can't keep this one.
@@ -202,6 +204,10 @@ impl State {
         }
         let command = path.strip_prefix("p/p/").ok_or_else(|| err!("no_project", "Which one?").status(404))?;
         match command {
+            "gone" => {
+                self.gone.push(token.into());
+                return json(json!({}));
+            }
             "blobs" => {
                 let (_, blobs) = unpack::<Value>(body)?;
                 self.store.0.blobs.extend(blobs);

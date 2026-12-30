@@ -27,7 +27,14 @@ fn sql(world: &World, sql: &str) {
 
 fn says(world: &World, from: &str, to: &str, text: &str, options: Value, reply_to: Option<MessageId>, at: Millis) -> MessageId {
     let row = (from, to, text, options.to_string(), reply_to, at);
-    MessageId(world.project.write(|tx| tx.insert("INSERT INTO messages (sender, target, text, options, reply_to, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", row)).unwrap())
+    MessageId(world.project.write(|tx| tx.insert("INSERT INTO messages (sender, target, text, options, reply_to, at, about, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'said')", row)).unwrap())
+}
+
+/// What somebody says about an outcome, as the website hands it on.
+fn points(world: &World, who: &str, about: &str, text: &str) -> MessageId {
+    let id = says(world, who, "", text, json!([]), None, now());
+    world.project.write(|tx| tx.run("UPDATE messages SET about = ?1 WHERE id = ?2", (about, id))).unwrap();
+    id
 }
 
 /// A person's wish, and its parts.
@@ -159,24 +166,32 @@ fn today_tells_what_is_new_since_the_last_visit() {
     assert_eq!((new.id, new.title.as_str(), new.say.as_str()), (c, "Search finds everything", "It even forgives typos."));
     assert_eq!(new.instead.as_deref(), Some("Ask a server, because it would see your photos"));
     assert_eq!(new.proof, Some(Proof::Scene(Hash::of(b"x"))));
-    assert!(!today.untouched && World::new().project.today(0).unwrap().untouched);
+    assert!(!today.untouched);
+    // What a person brings along from before is no beginning either.
+    let fresh = World::new();
+    fresh.project.meet(&fresh.person("ben").who, true).unwrap();
+    made(&fresh, "ben", None, "", json!({}));
+    sql(&fresh, "INSERT INTO tasks (title, spec, priority, state, made_by, wish, people, result, at, updated) VALUES ('As it was', '', 1, 'done', 'ben', '', '', '', 1, 1)");
+    assert!(fresh.project.today(0).unwrap().untouched);
 }
 
 #[test]
 fn a_question_says_what_happens_without_an_answer() {
     let world = World::new();
-    world.agent("ann").save();
-    world.project.meet(&world.person("ben").who, true).unwrap();
+    let (mut ann, mut ben) = (world.agent("ann"), world.person("ben"));
+    world.project.meet(&ben.who, true).unwrap();
     let options = json!(["Only here: nothing leaves your Mac", "Everywhere"]);
-    let asked = says(&world, "ann", "ben", "Where should your photos be?", options.clone(), None, now());
-    says(&world, "ann", "person", "And the old ones?", options, None, now() - 2 * HOUR);
+    ann.ok("say", json!({ "to": "person", "text": "And the old ones?", "options": options }));
+    sql(&world, "UPDATE messages SET at = at - 7200000, due = due - 7200000");
+    world.project.tick().unwrap();
+    let asked = ann.ok("say", json!({ "to": "ben", "text": "Where should your photos be?", "options": options }))["sent"].clone();
     let look = || world.project.today(now() - 3 * HOUR).unwrap().questions;
-    assert_eq!(look()[0].options, [("Only here".into(), "nothing leaves your Mac".into()), ("Everywhere".into(), String::new())]);
-    assert!(look()[0].answer.is_none() && look()[0].until > now());
-    let silent = look()[1].answer.clone().unwrap();
+    let silent = look()[0].answer.clone().unwrap();
     assert!(silent.silent && silent.text == "Only here");
-    says(&world, "ben", "ann", "Everywhere", json!([]), Some(asked), now());
-    let answer = look()[0].answer.clone().unwrap();
+    assert_eq!(look()[1].options, [("Only here".into(), "nothing leaves your Mac".into()), ("Everywhere".into(), String::new())]);
+    assert!(look()[1].answer.is_none() && look()[1].until > now());
+    ben.ok("say", json!({ "reply_to": asked, "text": "Everywhere" }));
+    let answer = look()[1].answer.clone().unwrap();
     assert!(!answer.silent && answer.text == "Everywhere");
     assert!(world.project.said(Place::Today(0)).unwrap().is_empty(), "an answer to a question isn't also something that was said");
 }
@@ -186,27 +201,65 @@ fn what_was_said_about_an_outcome_stands_next_to_it() {
     let world = World::new();
     world.agent("ann").save();
     world.project.meet(&world.person("ben").who, true).unwrap();
-    let mine = says(&world, "ben", "", &about("Search finds everything", "", "Not my old ones"), json!([]), None, now());
+    let mine = points(&world, "ben", "C4 “Search finds everything”", "Not my old ones");
+    points(&world, "ben", "C41 “Search finds everything”", "Another one of the same name");
     says(&world, "ann", "ben", "They come next.", json!([]), Some(mine), now());
     says(&world, "ben", "", "Is anybody here?", json!([]), None, now());
     says(&world, "ann", "bob", "Between the two of us", json!([]), None, now());
     let texts = |place| world.project.said(place).unwrap().into_iter().map(|s| (s.who.map(|f| f.name).unwrap_or_default(), s.text)).collect::<Vec<_>>();
     let one = [(String::new(), "Not my old ones".to_string()), ("ann".into(), "They come next.".into())];
-    assert_eq!(texts(Place::Outcome("Search finds everything")), one);
-    assert_eq!(texts(Place::Today(0)).len(), 3);
+    assert_eq!(texts(Place::Outcome(ChangeId(4))), one);
+    assert_eq!(texts(Place::Today(0)).len(), 4);
+}
+
+#[test]
+fn an_answer_says_what_it_answers_unless_that_stands_right_above() {
+    let world = World::new();
+    let (goal, parts) = wish(&world, "write it in rust\nor something really solid", &["It is fast"]);
+    let first = says(&world, "ben", "", "Make the title blue", json!([]), None, now());
+    let second = points(&world, "ben", "C4 “Tides”", "Bigger please");
+    says(&world, "planner", "ben", "It is bigger.", json!([]), Some(second), now());
+    let blue = says(&world, "planner", "ben", "It is blue.", json!([]), Some(first), now());
+    says(&world, "planner", "ben", "Is it blue enough?", json!([]), Some(blue), now());
+    says(&world, "planner", "ben", "All of it.", json!([]), None, now());
+    world.project.write(|tx| tx.run("UPDATE messages SET task = ?1 WHERE text = 'All of it.'", (parts[0],))).unwrap();
+    let said = world.project.said(Place::Today(0)).unwrap();
+    let answers: Vec<_> = said.iter().filter(|s| s.who.is_some()).map(|s| (s.text.as_str(), s.answers.as_str())).collect();
+    assert_eq!(answers, [("It is bigger.", ""), ("It is blue.", "Make the title blue"), ("Is it blue enough?", ""), ("All of it.", "write it in rust")]);
+    world.project.write(|tx| tx.run("UPDATE messages SET task = ?1 WHERE text = 'All of it.'", (goal,))).unwrap();
+    assert_eq!(world.project.said(Place::Goal(goal)).unwrap()[0].answers, "");
+}
+
+#[test]
+fn a_wish_that_came_true_at_once_is_what_came_of_it() {
+    let world = World::new();
+    let shown = |parts: usize, proof: &[Value]| {
+        let (goal, _) = wish(&world, "Search", &vec!["It finds"; parts]);
+        for (i, proof) in proof.iter().enumerate() {
+            made(&world, "ann", Some(goal), &format!("Result {i}"), json!({ "proof": [proof] }));
+        }
+        world.project.write(|tx| tx.run("UPDATE tasks SET state = 'done' WHERE id = ?1", (goal,))).unwrap();
+        world.project.goal(goal, 0).unwrap().shown.map(|o| (o.title, o.proof.is_some()))
+    };
+    let number = json!({ "text": "400 things" });
+    // The last one that can be seen, or else the last one.
+    assert_eq!(shown(0, &[number.clone(), json!(null)]), Some(("Result 0".into(), true)));
+    assert_eq!(shown(0, &[json!(null), json!(null)]), Some(("Result 1".into(), false)));
+    assert_eq!(shown(0, &[number.clone(), number.clone(), number]), None);
 }
 
 #[test]
 fn what_is_said_about_a_wish_comes_with_the_wish() {
     let world = World::new();
     let (goal, _) = wish(&world, "please, softer colours", &[]);
+    world.agent("ann").save();
     let first = says(&world, "ann", "ben", "They are softer now.", json!([]), None, now());
     let sure = says(&world, "ben", "", "Are you sure?", json!([]), Some(first), now());
     says(&world, "ann", "ben", "Look yourself.", json!([]), Some(sure), now());
     sql(&world, &format!("UPDATE messages SET task = {}", goal.0));
-    let abouts = |place| world.project.said(place).unwrap().into_iter().map(|s| s.about).collect::<Vec<_>>();
+    let abouts = |place| world.project.said(place).unwrap().into_iter().map(|s| s.about + &s.answers).collect::<Vec<_>>();
     // Once is enough: who answers is still talking about the same.
-    assert_eq!(abouts(Place::Today(0)), ["“please, softer colours”", "", ""]);
+    assert_eq!(abouts(Place::Today(0)), ["please, softer colours", "", ""]);
 }
 
 #[test]
@@ -285,8 +338,8 @@ fn one_can_go_back_to_what_was_new_and_look_at_what_is_coming() {
 fn a_spot_is_for_agents_and_people_see_only_their_words() {
     let world = World::new();
     wish(&world, "a page about tides", &[]);
-    for (title, spot, text) in [("Tides", "10% from the left", "Bigger: much"), ("Tides", "", "And”, blue: please"), ("A “b” c", "", "x")] {
-        says(&world, "ben", "", &about(title, spot, text), json!([]), None, now());
+    for (title, about, text) in [("Tides", "C4 “Tides”, 10% from the left", "Bigger: much"), ("Now", "“Now”", "And”, blue: please"), ("A “b” c", "C4 “A “b” c”", "x"), ("", "nonsense”“", "y")] {
+        points(&world, "ben", about, text);
         let said = world.project.said(Place::Today(0)).unwrap().pop().unwrap();
         assert_eq!((said.about.as_str(), said.text.as_str()), (title, text));
     }

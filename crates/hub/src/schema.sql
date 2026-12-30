@@ -34,6 +34,7 @@ CREATE TABLE looks (person TEXT PRIMARY KEY, since INTEGER NOT NULL, at INTEGER 
 
 -- What came in last from a directory, by the stamp of the answer it holds (core/wire.rs).
 CREATE TABLE desks (agent TEXT NOT NULL, stamp INTEGER NOT NULL, turn INTEGER NOT NULL, tree BLOB NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (agent, stamp));
+CREATE INDEX desks_at ON desks (at);
 
 -- What each agent has read since its conversation began: a version of a file, and which lines (0: all).
 CREATE TABLE seen (
@@ -194,21 +195,39 @@ CREATE INDEX check_runs_name ON check_runs (name, run);
 CREATE TABLE messages (
   id INTEGER PRIMARY KEY,
   sender TEXT NOT NULL,               -- empty: the hub itself
-  target TEXT NOT NULL,               -- as the sender wrote it
+  target TEXT NOT NULL,               -- agents, T4, a path, "person", "team", "all". From the hub: what its news is about
   text TEXT NOT NULL,
   task INTEGER REFERENCES tasks,
   reply_to INTEGER REFERENCES messages,
   options TEXT NOT NULL,              -- JSON: the answers to choose from
+  about TEXT NOT NULL,                -- what a person had in front of them when they wrote it
+  state TEXT NOT NULL,
+  agent TEXT,                         -- who is to answer a person
+  due INTEGER,                        -- when the hub looks after it again
   at INTEGER NOT NULL);
 CREATE INDEX messages_task ON messages (task, id) WHERE task IS NOT NULL;
 CREATE INDEX messages_reply_to ON messages (reply_to) WHERE reply_to IS NOT NULL;
+CREATE INDEX messages_open ON messages (id) WHERE state = 'open';
+CREATE INDEX messages_due ON messages (due) WHERE due IS NOT NULL;
 
+-- What was said to files and directories, for whoever works there later.
+CREATE TABLE places (
+  path TEXT NOT NULL,                 -- ".": the whole project
+  message INTEGER NOT NULL REFERENCES messages,
+  PRIMARY KEY (path, message)) WITHOUT ROWID;
+CREATE INDEX places_message ON places (message);
+
+-- Who gets a message, and whether it has arrived.
 CREATE TABLE receipts (
   agent TEXT NOT NULL,
   message INTEGER NOT NULL REFERENCES messages,
-  read INTEGER,
+  rank INTEGER NOT NULL,              -- the smallest comes first
+  given TEXT,                         -- the call it was given with
+  at INTEGER,                         -- when that was
+  read INTEGER,                       -- since when it is known that the answer to that call arrived
   PRIMARY KEY (agent, message)) WITHOUT ROWID;
-CREATE INDEX receipts_unread ON receipts (agent, message) WHERE read IS NULL;
+CREATE INDEX receipts_unread ON receipts (agent, rank, message) WHERE read IS NULL;
+CREATE INDEX receipts_given ON receipts (agent, given) WHERE read IS NULL AND given IS NOT NULL;
 
 -- Agents whose programs the hub starts.
 CREATE TABLE crew (
@@ -237,3 +256,4 @@ CREATE TABLE calls (
   reply TEXT NOT NULL,
   at INTEGER NOT NULL,
   PRIMARY KEY (agent, id)) WITHOUT ROWID;
+CREATE INDEX calls_at ON calls (at);

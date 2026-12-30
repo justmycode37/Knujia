@@ -1,12 +1,13 @@
-//! How long a hook takes in the hub: 200 agents at work in a project with 100,000 files.
+//! How long things take in a project with 100,000 files: a hook with 200 agents at work, and `show`.
 //!
 //! cargo test --release -p knujia-hub --test numbers -- --ignored --nocapture
 
 use knujia_core::commands::Call;
 use knujia_core::ids::WorkspaceId;
-use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::wire::{Blobs, Desk, Read};
 use knujia_core::Hash;
+use knujia_hub::project::NewChange;
 use knujia_hub::{Caller, Hub, Project};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -132,4 +133,46 @@ fn hooks() {
     show("the first hook after that, with what is no longer true", hooks);
     assert_eq!(heard, 10 * AGENTS);
     println!("{} MB on disk", std::fs::metadata(home.path().join("hub/projects/large.db")).unwrap().len() >> 20);
+}
+
+/// How long `show` takes with 100,000 files and as many changes, how big the index is, and how long
+/// it takes to make it.
+#[test]
+#[ignore = "takes a minute or two, and only says something with --release"]
+fn lookups() {
+    let home = tempfile::tempdir().unwrap();
+    let hub = Hub::open(home.path()).unwrap();
+    let project = hub.create("big").unwrap();
+    // Real projects have rare words and common ones.
+    let word = |n: usize| { let n = n.wrapping_mul(2_654_435_761) % 1_000_003; format!("{}{}", ["ba", "ke", "li", "mo", "nu", "ra", "se", "ti"][n % 8], ["dor", "fin", "gal", "hem", "jup", "kos", "lam", "mir", "nox"][n / 8 % 9].to_string() + &(n % (1 + n % 3000)).to_string()) };
+    let sentence = |n: usize| (0..12).map(|w| word(n * 12 + w)).collect::<Vec<_>>().join(" ");
+    project
+        .write(|tx| {
+            let mut draft = Draft::new(&**tx);
+            let edits: Edits = (0..FILES).map(|i| { let text = format!("//! {}\n\n{}", sentence(i), text(i, "", &format!("take_{}(count);", i / 2))); (path(i), Some(FileRef { kind: Kind::File, hash: draft.put_blob(text.into_bytes()) })) }).collect();
+            let tree = draft.apply(*EMPTY_TREE, &edits)?.tree;
+            tx.put(&tx.pack(draft.new)?)?;
+            let first = tx.add_change(NewChange { tree, summary: "Everything".into(), ..NewChange::default() })?;
+            for i in 0..FILES {
+                tx.run(
+                    "INSERT INTO changes (id, hash, tree, kind, agent, model, summary, why, ruled_out, people, detail, at) VALUES (?1, ?2, ?3, 'land', ?4, '', ?5, ?6, '', '', '{}', 0)",
+                    (first.id.0 + 1 + i as i64, first.hash, tree, format!("agent-{}", i % 50), sentence(i + 7), sentence(i + 9)),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let started = Instant::now();
+    // Each tick does a part, until there is nothing left to do.
+    while { let tick = Instant::now(); project.tick().unwrap(); tick.elapsed() > Duration::from_millis(50) } {}
+    let size = |name: &str| std::fs::metadata(home.path().join("hub/projects").join(name)).map_or(0, |file| file.len() >> 20);
+    println!("the index: {:.0?}, {} MB, and the project {} MB", started.elapsed(), size("big.index"), size("big.db"));
+    let who = Caller { name: "ann".into(), ..Caller::default() };
+    let some = word(77);
+    for what in ["", "take_500", "src/part3", "src/part0/area0/file0.rs", &some, &format!("how {} {} {}", word(1200), word(1201), word(1202)), "work count next", "\"take_77(count)\"", "nothing_like_it"] {
+        let call = Call::read("show", json!({ "what": what })).unwrap();
+        let mut times: Vec<Duration> = (0..21).map(|_| { let started = Instant::now(); _ = project.call(&who, "", &call, None, &Blobs::new()); started.elapsed() }).collect();
+        times.sort();
+        println!("show {what}: {:.1?}", times[10]);
+    }
 }

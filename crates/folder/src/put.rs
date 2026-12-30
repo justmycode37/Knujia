@@ -8,10 +8,11 @@
 use crate::disk::{self, Stat, Way, What};
 use crate::index::{Dir, Entry, Index, Intent, Now, Place, Step};
 use crate::watch::EVERYTHING;
-use crate::{Put, open_real, scan};
-use knujia_core::objects::{FileRef, Kind};
+use crate::{Put, bring, open_real, scan};
+use knujia_core::objects::{FileRef, Kind, missing};
 use knujia_core::paths::fold_name;
-use knujia_core::{Result, err, fail};
+use knujia_core::wire::Blobs;
+use knujia_core::{Hash, Result, err, fail};
 use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::io::Errno;
@@ -33,6 +34,8 @@ pub struct Mover<'a> {
     pub root: &'a OwnedFd,
     pub root_path: &'a Path,
     pub state: &'a Path,
+    /// Another directory of the same project.
+    other: Option<&'a Path>,
     /// New files wait in `new`, under their path. What was taken away lies next to it, under the
     /// number of its step.
     waiting: OwnedFd,
@@ -48,20 +51,20 @@ const WAITING: &str = "moving";
 const NEW: &str = "new";
 
 impl<'a> Mover<'a> {
-    pub fn new(index: &'a mut Index, root: &'a OwnedFd, root_path: &'a Path, state: &'a Path) -> Result<Mover<'a>> {
+    pub fn new(index: &'a mut Index, root: &'a OwnedFd, root_path: &'a Path, state: &'a Path, other: Option<&'a Path>) -> Result<Mover<'a>> {
         let dir = disk::open_root(state)?;
         disk::make_dir(dir.as_fd(), WAITING)?;
         let damaged = || err!("damaged", "{} is not a directory.", state.join(WAITING).display()).next("Delete it.");
         let waiting = disk::open_dir(dir.as_fd(), WAITING)?.ok_or_else(damaged)?;
         disk::make_dir(waiting.as_fd(), NEW)?;
         let new = disk::open_dir(waiting.as_fd(), NEW)?.ok_or_else(damaged)?;
-        Ok(Mover { index, root, root_path, state, waiting, new, made: vec![], whole: None, kept: None })
+        Ok(Mover { index, root, root_path, state, other, waiting, new, made: vec![], whole: None, kept: None })
     }
 
-    /// Makes `steps` true. `content` gives what is in a new file; it is asked once for each, in
-    /// their order. The edits that the index knows of count as part of the new snapshot, except for
+    /// Makes `steps` true. `content` gets a list of what new files will hold, in their order, and
+    /// gives at least the first of it. The edits that the index knows of count as part of the new snapshot, except for
     /// those in `left_out`, which says what the snapshot has instead.
-    pub fn go(&mut self, place: Place, mut steps: Vec<Step>, left_out: &[Step], content: &mut dyn FnMut(FileRef) -> Result<Arc<[u8]>>) -> Result<Put> {
+    pub fn go(&mut self, place: Place, mut steps: Vec<Step>, left_out: &[Step], content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Put> {
         if cfg!(target_os = "macos") {
             self.respell(&mut steps);
         }
@@ -134,32 +137,51 @@ impl<'a> Mover<'a> {
         matches!(way.to(path).map(|to| to.map(|(dir, name)| disk::read(dir, name).is_err())), Ok(Some(true)))
     }
 
-    fn write(&mut self, steps: &[Step], content: &mut dyn FnMut(FileRef) -> Result<Arc<[u8]>>) -> Result<()> {
-        let mut batch: Vec<(&str, Kind, Arc<[u8]>)> = vec![];
+    fn write(&mut self, steps: &[Step], content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<()> {
+        let mut cloned = HashMap::new();
+        if cfg!(target_os = "macos") && self.index.files().is_empty()
+            && let Some(other) = self.other
+        {
+            crate::step()?;
+            let files = steps.iter().filter_map(|step| Some((step.path.as_str(), step.after?))).collect();
+            match bring::files(other, &self.state.join(WAITING).join(NEW), &files) {
+                Ok(there) => cloned = there,
+                // Then all of them are written.
+                Err(_) => self.clean_up()?,
+            }
+        }
+        let wanted: Vec<Hash> = steps.iter().filter(|step| !cloned.contains_key(&step.path)).filter_map(|step| Some(step.after?.hash)).collect();
+        let (mut have, mut next) = (Blobs::new(), 0);
+        let mut batch: Vec<(usize, &str, Kind, Arc<[u8]>)> = vec![];
+        self.made = vec![None; steps.len()];
         let mut size = 0;
         let above = |path: &str| path.rfind('/').unwrap_or(0);
         for (i, step) in steps.iter().enumerate() {
             match step.after {
-                Some(file) => {
-                    let data = content(file)?;
+                Some(file) if !cloned.contains_key(&step.path) => {
+                    if !have.contains_key(&file.hash) {
+                        have = content(&wanted[next..])?;
+                    }
+                    next += 1;
+                    let data = have.get(&file.hash).ok_or_else(|| missing("File content", file.hash))?.clone();
                     size += data.len();
-                    batch.push((&step.path, file.kind, data));
+                    batch.push((i, &step.path, file.kind, data));
                 }
-                None => self.made.push(None),
+                _ => self.made[i] = cloned.get(&step.path).copied(),
             }
             if size > 32 << 20 || batch.len() == 4096 || i + 1 == steps.len() {
                 crate::step()?;
                 // Files of one directory get into each other's way, those of others don't.
-                let dirs: Vec<_> = batch.chunk_by(|(a, ..), (b, ..)| a[..above(a)] == b[..above(b)]).collect();
+                let dirs: Vec<_> = batch.chunk_by(|(_, a, ..), (_, b, ..)| a[..above(a)] == b[..above(b)]).collect();
                 let made: Vec<Vec<_>> = dirs.into_par_iter().map(|files| {
                     let mut way = Way::new(self.new.as_fd());
-                    way.make(files[0].0)?;
-                    files.iter().map(|(path, kind, data)| match way.to(path)? {
-                        Some((dir, name)) => disk::create(dir, name, *kind, data),
+                    way.make(files[0].1)?;
+                    files.iter().map(|(i, path, kind, data)| match way.to(path)? {
+                        Some((dir, name)) => Ok((*i, disk::create(dir, name, *kind, data)?)),
                         None => fail!("damaged", "{} was deleted.", self.state.join(WAITING).display()),
                     }).collect::<Result<_>>()
                 }).collect::<Result<_>>()?;
-                self.made.extend(made.into_iter().flatten());
+                made.into_iter().flatten().for_each(|(i, stat)| self.made[i] = stat);
                 batch.clear();
                 size = 0;
             }

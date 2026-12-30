@@ -4,6 +4,7 @@
 //! the command line, and not from the settings in the project: agents write the project, and what
 //! stands in such settings runs outside of the sandbox.
 
+use knujia_checks::Walls;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,6 +21,9 @@ pub struct Program {
     also: &'static [&'static str],
     /// Says with its exit code whether it is signed in, without costing anything.
     signed_in: &'static [&'static str],
+    /// It can't be told what not to read, so it runs behind our walls, with these places in the
+    /// person's home as its own.
+    ours: Option<&'static [&'static str]>,
     words: fn(&Launch) -> Vec<String>,
 }
 
@@ -33,15 +37,15 @@ pub struct Launch<'a> {
     pub knujia: &'a str,
     /// The directory that `knujia` is in.
     pub bin: &'a Path,
-    /// What the agent must not read: tokens, and other projects.
-    pub closed: &'a [PathBuf],
+    /// What it may touch.
+    pub walls: &'a Walls,
 }
 
 /// The hub brings in those further up first.
 pub static PROGRAMS: &[Program] = &[
-    Program { name: "claude", title: "Claude", product: "Claude Code", also: &["anthropic"], signed_in: &["auth", "status"], words: claude },
-    Program { name: "codex", title: "GPT", product: "Codex", also: &["gpt", "openai"], signed_in: &["login", "status"], words: codex },
-    Program { name: "agy", title: "Gemini", product: "Antigravity", also: &["gemini", "antigravity", "google"], signed_in: &["usage", "--json"], words: antigravity },
+    Program { name: "claude", title: "Claude", product: "Claude Code", also: &["anthropic"], signed_in: &["auth", "status"], ours: None, words: claude },
+    Program { name: "codex", title: "GPT", product: "Codex", also: &["gpt", "openai"], signed_in: &["login", "status"], ours: None, words: codex },
+    Program { name: "agy", title: "Gemini", product: "Antigravity", also: &["gemini", "antigravity", "google"], signed_in: &["usage", "--json"], ours: Some(&[".gemini/antigravity-cli"]), words: antigravity },
 ];
 
 pub fn find(name: &str) -> Option<&'static Program> {
@@ -61,12 +65,17 @@ fn words(list: &[&str]) -> Vec<String> {
 
 fn claude(l: &Launch) -> Vec<String> {
     let hook = json!([{ "hooks": [{ "type": "command", "command": format!("{} hook", l.knujia), "timeout": 5 }] }]);
+    let w = l.walls;
+    // The sandbox is only for commands. These rules are for its own tools, and know no exceptions.
+    let outside = w.closed.iter().filter(|closed| !w.own.iter().any(|own| own.starts_with(closed)));
+    let unread: Vec<String> = outside.flat_map(|path| [format!("Read(/{})", path.display()), format!("Read(/{}/**)", path.display())]).collect();
+    let seen = [&w.open[..], &w.own].concat();
     let settings = json!({
         // Every command is in the sandbox. Without "Bash", those it can't read well enough are refused.
-        "permissions": { "allow": ["mcp__knujia", "Bash", "WebSearch", "WebFetch"] },
+        "permissions": { "allow": ["mcp__knujia", "Bash", "WebSearch", "WebFetch"], "deny": unread },
         "sandbox": {
             "enabled": true, "failIfUnavailable": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false,
-            "filesystem": { "denyRead": l.closed }, "network": { "allowedDomains": HOSTS, "allowLocalBinding": true },
+            "filesystem": { "denyRead": w.closed, "allowRead": seen }, "network": { "allowedDomains": HOSTS, "allowLocalBinding": true },
         },
         "hooks": { "SessionStart": hook, "PreToolUse": hook, "PostToolUse": hook, "Stop": hook, "SubagentStop": hook },
     });
@@ -85,12 +94,14 @@ fn claude(l: &Launch) -> Vec<String> {
 fn codex(l: &Launch) -> Vec<String> {
     // JSON texts and lists are valid TOML, objects aren't.
     let text = |text: &str| json!(text).to_string();
-    let closed: Vec<String> = l.closed.iter().map(|path| format!("{}=\"deny\"", text(&path.to_string_lossy()))).collect();
+    // What is named more exactly counts.
+    let rule = |paths: &[PathBuf], may: &str| paths.iter().map(|path| format!("{}=\"{may}\"", text(&path.to_string_lossy()))).collect::<Vec<_>>();
+    let files = [rule(&l.walls.closed, "deny"), rule(&l.walls.open, "read"), rule(&l.walls.own, "write")].concat();
     let mut settings = vec![
         "approval_policy=\"never\"".to_string(),
         "default_permissions=\"crew\"".into(),
         "permissions.crew.extends=\":workspace\"".into(),
-        format!("permissions.crew.filesystem={{{}}}", closed.join(",")),
+        format!("permissions.crew.filesystem={{{}}}", files.join(",")),
         // Without it, not even a server of one's own can be tried.
         "permissions.crew.network.enabled=true".into(),
         "mcp_servers.knujia.command=\"/bin/sh\"".into(),
@@ -114,11 +125,11 @@ fn codex(l: &Launch) -> Vec<String> {
     all
 }
 
-/// The only one that takes Knujia from the project alone, where `knujia connect` puts it, and that
-/// can't be told what not to read.
+/// The only one that takes Knujia from the project alone, where `knujia connect` puts it. Its own
+/// sandbox can't be inside of ours, and a server that it shares with others would be outside.
 fn antigravity(l: &Launch) -> Vec<String> {
-    let settings = json!({ "permissions": { "allow": ["mcp(knujia/*)"] } });
-    let mut all = words(&["--print", l.prompt, "--output-format", "json", "--mode", "accept-edits", "--sandbox", "--settings", &settings.to_string()]);
+    let settings = json!({ "permissions": { "allow": ["mcp(knujia/*)", "command(*)"] } });
+    let mut all = words(&["--print", l.prompt, "--output-format", "json", "--mode", "accept-edits", "--no-server", "--settings", &settings.to_string()]);
     if !l.model.is_empty() {
         all.extend(words(&["--model", l.model]));
     }
@@ -139,11 +150,12 @@ fn is_of_a_conversation(name: &str) -> bool {
 impl Program {
     pub fn command(&self, path: &Path, launch: &Launch) -> Command {
         // A computer that falls asleep because nobody touches it would do nothing all night.
-        let mut command = if cfg!(target_os = "macos") { Command::new("/usr/bin/caffeinate") } else { Command::new(path) };
+        let mut command = Command::new(if cfg!(target_os = "macos") { "/usr/bin/caffeinate" } else { "/usr/bin/env" });
         if cfg!(target_os = "macos") {
-            command.arg("-i").arg(path);
+            command.arg("-i");
         }
-        command.args((self.words)(launch));
+        self.confine(&mut command, path, launch.walls);
+        command.arg(path).args((self.words)(launch));
         std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_of_a_conversation)).for_each(|(name, _)| _ = command.env_remove(name));
         // So that agents can run knujia themselves, such as for its guides.
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -151,9 +163,38 @@ impl Program {
         command
     }
 
-    /// Whether somebody is signed in. Takes up to a few seconds.
-    pub fn is_ready(&self, path: &Path) -> bool {
-        let Ok(mut asked) = Command::new(path).args(self.signed_in).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    /// Puts it behind our walls, if it has none of its own that are good enough.
+    fn confine(&self, command: &mut Command, path: &Path, walls: &Walls) {
+        let Some(own) = self.ours else { return };
+        let person = std::env::home_dir().unwrap_or_default();
+        let person = person.canonicalize().unwrap_or(person);
+        let mut walls = walls.clone();
+        if let Some(dir) = walls.own.first() {
+            command.env("TMPDIR", dir.join(".knujia/tmp"));
+        }
+        walls.own.extend(own.iter().map(|name| person.join(name)));
+        walls.open.extend(knujia_checks::tools(&person));
+        walls.open.push(path.into());
+        walls.closed.push(person);
+        knujia_checks::confine(command, &walls);
+    }
+
+    /// Whether it can work here: somebody is signed in, and it gets along behind the walls. Takes
+    /// up to a few seconds.
+    pub fn readiness(&self, path: &Path, walls: &Walls) -> Readiness {
+        let mut inside = Command::new("/usr/bin/env");
+        self.confine(&mut inside, path, walls);
+        if self.answers(inside.arg(path)) {
+            Readiness::Ready
+        } else if self.ours.is_some() && self.answers(&mut Command::new(path)) {
+            Readiness::Exposed
+        } else {
+            Readiness::SignedOut
+        }
+    }
+
+    fn answers(&self, command: &mut Command) -> bool {
+        let Ok(mut asked) = command.args(self.signed_in).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_secs(20) {
             match asked.try_wait() {
@@ -166,6 +207,14 @@ impl Program {
         _ = asked.wait();
         false
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Readiness {
+    Ready,
+    SignedOut,
+    /// It is signed in, but only works if it can also read what is none of its business.
+    Exposed,
 }
 
 /// Where a command is.
@@ -190,11 +239,14 @@ mod tests {
 
     #[test]
     fn nobody_gets_to_read_what_is_closed() {
-        let closed = ["/home/a b/keys".into()];
-        let launch = Launch { model: "", session: "s", prompt: "go on", knujia: "knujia", bin: Path::new("/bin"), closed: &closed };
-        assert!(claude(&launch).iter().any(|word| word.contains("\"denyRead\":[\"/home/a b/keys\"]")));
+        let walls = Walls { closed: vec!["/a b/keys".into(), "/p/.knujia".into()], open: vec!["/k".into()], own: vec!["/p/.knujia/me".into()], ..Walls::default() };
+        let launch = Launch { model: "", session: "s", prompt: "go on", knujia: "knujia", bin: Path::new("/bin"), walls: &walls };
+        let claude = claude(&launch).join(" ");
+        for part in ["\"denyRead\":[\"/a b/keys\",\"/p/.knujia\"]", "\"allowRead\":[\"/k\",\"/p/.knujia/me\"]", "\"deny\":[\"Read(//a b/keys)\",\"Read(//a b/keys/**)\"]"] {
+            assert!(claude.contains(part), "{part} isn't in {claude}");
+        }
         let codex = codex(&launch);
-        assert!(codex.contains(&"permissions.crew.filesystem={\"/home/a b/keys\"=\"deny\"}".into()));
+        assert!(codex.contains(&"permissions.crew.filesystem={\"/a b/keys\"=\"deny\",\"/p/.knujia\"=\"deny\",\"/k\"=\"read\",\"/p/.knujia/me\"=\"write\"}".into()));
         assert_eq!((&codex[..2], &codex[codex.len() - 2..]), (&words(&["exec", "resume"])[..], &words(&["s", "go on"])[..]));
     }
 

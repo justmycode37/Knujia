@@ -19,4 +19,5 @@ mod slots;
 
 pub use product::{Products, Running, start};
 pub use run::{Ended, Outcome, Stop, run};
+pub use sandbox::{Walls, confine, tools};
 pub use slots::{Slot, Slots};

@@ -100,6 +100,7 @@ fn wait_for(what: &str, is: impl Fn() -> bool) {
 fn a_new_agent_joins_with_its_first_call() {
     let w = World::new();
     w.hub.edit("a", Some("1"));
+    fs::write(w.dir.path().join("a"), "1").unwrap();
     let agent = w.session("s1");
     assert_eq!((agent.agent(), agent.dir()), (None, w.dir.path()));
     assert!(agent.hook(json!({})).unwrap_err().is("not_joined"));
@@ -107,6 +108,11 @@ fn a_new_agent_joins_with_its_first_call() {
     assert_eq!(agent.agent(), Some("agent-1"));
     assert_eq!(agent.dir(), w.dir.path().join(".knujia/agents/agent-1"));
     assert_eq!(on_disk(&agent), [("a".into(), "1".into())].into());
+    if cfg!(target_os = "macos") {
+        // A clone of the person's file, so what they have built from it is still good.
+        let time = |dir: &Path| fs::metadata(dir.join("a")).unwrap().modified().unwrap();
+        assert_eq!(time(agent.dir()), time(w.dir.path()));
+    }
 
     // The same conversation in another process, and from inside its directory.
     assert_eq!(w.session("s1").agent(), Some("agent-1"));
@@ -470,4 +476,26 @@ fn the_keeper_does_the_work_of_a_command() {
     let thief = w.agent("ann");
     assert!(thief.call("save", json!({})).unwrap_err().is("no_access"));
     bob.call("save", json!({})).unwrap();
+}
+
+#[test]
+fn the_hub_hears_that_an_agents_program_has_ended() {
+    let w = World::new();
+    let agent = w.agent("ann");
+    agent.call("save", json!({})).unwrap();
+    agent.lives_in_what_started_us();
+    let file = agent.dir().join(".knujia/desk/program");
+    let mut program: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    w.hub.keep(home());
+    // It has looked, and whoever started this test is still there.
+    write(&agent, "a", "1");
+    wait_for("the edit", || w.hub.files().contains_key("a"));
+    assert!(w.hub.state().gone.is_empty());
+    // As if that number had belonged to another process then.
+    program["began"] = 1.into();
+    fs::write(&file, program.to_string()).unwrap();
+    wait_for("the news", || w.hub.state().gone == ["token of ann"]);
+    // What it wrote last looks like a sign of life, so the hub has to hear it again.
+    write(&agent, "a", "2");
+    wait_for("the news after the last edit", || w.hub.state().gone.len() == 2);
 }

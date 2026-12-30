@@ -14,13 +14,15 @@ pub fn trying(project: &str, moments: &[Moment], at: usize, address: Option<&str
     let base = format!("/p/{project}");
     let now = moments.iter().position(|m| m.at.is_none()).unwrap_or(0);
     let last = moments.len().saturating_sub(1).max(1) as f64;
+    // What came true has an id, and what is still being made has the name of its maker.
+    let about = |m: &Moment| format!("{} “{}”", m.at.as_deref().unwrap_or_default(), m.name).trim().to_string();
     let query = |m: &Moment| m.at.as_ref().map(|at| format!("?at={at}")).unwrap_or_default();
     let html = html! {
         a class="out glass" href=(base) aria-label="Back" { (icon("x")) }
         h1 class="skip" { "Try it" }
         div class="room" data-now=(now) data-at=(at) data-may=(MAY) {
             @for (i, m) in moments.iter().enumerate() {
-                article class={ "frame" @if i == at { " front shown" } } aria-label=(m.name) data-name=(m.name) data-who=(m.who.name) data-door={ (base) "/door" (query(m)) } {
+                article class={ "frame" @if i == at { " front shown" } } aria-label=(m.name) data-name=(m.name) data-about=(about(m)) data-who=(m.who.name) data-door={ (base) "/door" (query(m)) } {
                     (mark(m.who.n, "waiting", "huge", None))
                     @if i == at { @match address {
                         Some(address) => iframe src=(address) title=(m.name) sandbox=(MAY) {},

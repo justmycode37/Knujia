@@ -4,7 +4,7 @@ use crate::guide::GUIDE;
 use crate::programs::quoted;
 use knujia_client::{Client, Who, folders};
 use knujia_core::{Result, err};
-use knujia_hub::crew::Host;
+use knujia_hub::crew::{Host, Walls};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +14,13 @@ pub struct Computer {
     pub hub: String,
 }
 
-/// Where people keep the keys to other things.
-const KEYS: [&str; 6] = [".ssh", ".aws", ".gnupg", ".netrc", ".config/gh", ".config/gcloud"];
+/// Where people keep the keys to other things, and where their browsers are signed in.
+const KEYS: &[&str] = &[
+    ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".azure", ".kube", ".docker", ".config/gh", ".config/gcloud", ".config/op", ".password-store",
+    "Library/Keychains", "Library/Cookies", "Library/Safari", "Library/Containers/com.apple.Safari", "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
+    "Library/Application Support/BraveSoftware", "Library/Application Support/Microsoft Edge", "Library/Application Support/Arc", "Library/Application Support/Chromium",
+    "Library/Application Support/Vivaldi", ".local/share/keyrings", ".mozilla", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", "snap/firefox",
+];
 
 fn me() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| "knujia".into())
@@ -50,9 +55,12 @@ impl Host for Computer {
         GUIDE
     }
 
-    fn closed(&self) -> Vec<PathBuf> {
+    fn walls(&self, dir: &Path) -> Walls {
         let person = std::env::home_dir().unwrap_or_default();
-        let ours = ["hub", "credentials.json"].map(|name| self.home.join(name));
-        ours.into_iter().chain(KEYS.map(|name| person.join(name))).collect()
+        let mut closed: Vec<PathBuf> = KEYS.iter().map(|name| person.join(name)).filter(|path| path.exists()).collect();
+        closed.push(self.home.clone());
+        // <project>/.knujia/agents/<name>: the others have tokens of their own.
+        closed.extend(dir.ancestors().nth(2).filter(|above| above.ends_with(".knujia")).map(Path::to_path_buf));
+        Walls { closed, open: vec![self.home.join("bin"), me()], own: vec![dir.into()], ..Walls::default() }
     }
 }

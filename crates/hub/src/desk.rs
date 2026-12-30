@@ -89,7 +89,8 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     let is_back = home == Home::Back && (held.is_news || !desk.stays);
     let arrival = (after.tree != before.tree || after.conflicts.0 != before.conflicts.0 || is_back).then_some((home, before, after));
     // What was held has to be there too, or the next request can't be compared with it.
-    let packed = view.pack(draft.new)?;
+    let mut packed = view.pack(draft.new)?;
+    packed.relies_on(tree);
     Ok(Plan { since, is_new: desk.stamp != 0 && (held.is_news || desk.turn > turn), held, packed, arrival })
 }
 

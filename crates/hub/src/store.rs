@@ -19,6 +19,10 @@ impl Cache {
         self.0.lock().get(&hash).cloned()
     }
 
+    pub fn clear(&self) {
+        self.0.lock().clear();
+    }
+
     fn put(&self, hash: Hash, tree: Arc<Tree>) {
         let mut trees = self.0.lock();
         if trees.len() >= CACHED_TREES {
@@ -34,9 +38,16 @@ pub struct Packed {
     new: Vec<(Hash, bool, usize, Vec<u8>)>,
     /// These were there already, and have to be there still when the rest is written.
     known: Vec<(Hash, bool)>,
+    /// How often objects had been deleted then.
+    sweeps: i64,
 }
 
 impl Packed {
+    /// A snapshot that was there already, and that something will refer to.
+    pub fn relies_on(&mut self, tree: Hash) {
+        self.known.push((tree, true));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.new.is_empty() && self.known.is_empty()
     }
@@ -60,19 +71,32 @@ impl View<'_> {
     }
 
     fn object(&self, hash: Hash, is_tree: bool) -> Result<Option<Vec<u8>>> {
-        let Some(size) = self.value::<i64>("SELECT size FROM objects WHERE hash = ?1 AND is_tree = ?2", (hash, is_tree))? else {
-            return Ok(None);
-        };
-        let size = usize::try_from(size)?;
-        let data: Vec<u8> = self.value("SELECT data FROM objects WHERE hash = ?1 AND is_tree = ?2", (hash, is_tree))?.unwrap_or_default();
-        // What didn't get smaller was stored as it is.
-        let data = if data.len() == size { data } else { zstd::bulk::decompress(&data, size)? };
-        let actual = if is_tree { Hash::of_parts(&[b"tree\0", &data]) } else { Hash::of(&data) };
-        if actual != hash {
-            return Err(err!("damaged", "The stored object {} is damaged.", hash.short()).status(500).next("The disk may be failing. Restore the newest backup."));
-        }
-        Ok(Some(data))
+        let row: Option<(i64, Vec<u8>)> = self.row("SELECT size, data FROM objects WHERE hash = ?1 AND is_tree = ?2", (hash, is_tree))?;
+        row.map(|(size, data)| unpacked(hash, is_tree, size, data)).transpose()
     }
+
+    /// Reads an object to see whether that still works.
+    pub fn check(&self, id: i64) -> Result<()> {
+        let row: Option<(Hash, bool, i64, Vec<u8>)> = self.row("SELECT hash, is_tree, size, data FROM objects WHERE id = ?1", (id,))?;
+        row.map(|(hash, is_tree, size, data)| unpacked(hash, is_tree, size, data)).transpose().map(drop)
+    }
+
+    /// A directory, straight from the disk, or nothing if there is none with this hash.
+    pub fn stored_tree(&self, hash: Hash) -> Result<Option<Tree>> {
+        self.object(hash, true)?.map(|data| Tree::decode(&data)).transpose()
+    }
+
+    fn sweeps(&self) -> Result<i64> {
+        Ok(self.value("SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'sweeps'", ())?.unwrap_or(0))
+    }
+}
+
+fn unpacked(hash: Hash, is_tree: bool, size: i64, data: Vec<u8>) -> Result<Vec<u8>> {
+    let size = usize::try_from(size)?;
+    // What didn't get smaller was stored as it is.
+    let data = if data.len() == size { Ok(data) } else { zstd::bulk::decompress(&data, size) };
+    let is_right = |data: &Vec<u8>| hash == if is_tree { Hash::of_parts(&[b"tree\0", data]) } else { Hash::of(data) };
+    data.ok().filter(is_right).ok_or_else(|| err!("damaged", "The stored object {} is damaged.", hash.short()).status(500).next("The disk may be failing. knujia restore brings back the last good copy."))
 }
 
 impl Source for View<'_> {
@@ -101,7 +125,7 @@ impl Source for View<'_> {
 
 impl View<'_> {
     pub fn pack(&self, new: NewObjects) -> Result<Packed> {
-        let mut packed = Packed::default();
+        let mut packed = Packed { sweeps: self.sweeps()?, ..Packed::default() };
         let mut todo: Vec<(Hash, bool, Arc<[u8]>)> = vec![];
         for (hash, data) in new.blobs {
             if self.has(hash, false)? { packed.known.push((hash, false)) } else { todo.push((hash, false, data)) }
@@ -117,16 +141,27 @@ impl View<'_> {
 }
 
 impl Tx<'_> {
-    /// Stores what isn't there yet. `false` if something that was there is gone by now: pack again.
+    /// Stores what isn't there yet. `false` if something was deleted since it was packed: pack again.
     pub fn put(&self, packed: &Packed) -> Result<bool> {
+        // It may have been below something that was there, so looking at `known` isn't enough.
+        if packed.sweeps != self.sweeps()? {
+            return Ok(false);
+        }
+        self.project.care.uses(packed.known.iter().map(|(hash, _)| *hash).chain(packed.new.iter().map(|(hash, ..)| *hash)));
+        for (hash, is_tree, size, data) in &packed.new {
+            self.run("INSERT OR IGNORE INTO objects (hash, is_tree, size, data) VALUES (?1, ?2, ?3, ?4)", (hash, is_tree, *size as i64, data))?;
+        }
         for (hash, is_tree) in &packed.known {
             if !self.has(*hash, *is_tree)? {
                 return Ok(false);
             }
         }
-        for (hash, is_tree, size, data) in &packed.new {
-            self.run("INSERT OR IGNORE INTO objects (hash, is_tree, size, data) VALUES (?1, ?2, ?3, ?4)", (hash, is_tree, *size as i64, data))?;
-        }
         Ok(true)
+    }
+
+    /// Remembers that objects were deleted.
+    pub fn swept(&self) -> Result<()> {
+        self.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('sweeps', ?1)", ((self.sweeps()? + 1).to_string(),))?;
+        Ok(())
     }
 }

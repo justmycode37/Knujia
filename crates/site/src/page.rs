@@ -23,7 +23,7 @@ pub struct Composer {
     pub hint: &'static str,
     /// Who hears it: an agent, a wish, or nothing for whoever is free first.
     pub to: String,
-    /// The outcome that it is about.
+    /// The outcome that it is about. Its maker hears it.
     pub about: String,
 }
 
@@ -152,10 +152,12 @@ pub fn feed(said: &[Said], quiet_about: bool) -> Html {
     html! {
         @if !said.is_empty() {
             section class="feed" id="said" aria-live="polite" aria-label="What you said" {
-                @for s in said {
+                @for (i, s) in said.iter().enumerate() {
+                    // Whoever goes on talking doesn't say their name again.
+                    @let goes_on = i > 0 && said[i - 1].who.as_ref().map(|w| &w.name) == s.who.as_ref().map(|w| &w.name);
                     @match &s.who {
                         None => article class="mine" { div { @if !quiet_about && !s.about.is_empty() { p class="of" { (s.about) } } p class="bubble" { (s.text) } } },
-                        Some(who) => article class="say" { (mark(who.n, "writing", "", None)) div { p class="who" { b class="name" { (who.name) } @if !quiet_about && !s.about.is_empty() { " " (s.about) } } p class="words" { (s.text) } } },
+                        Some(who) => article class="say" { (mark(who.n, "writing", "", None)) div { @if !goes_on { p class="who" { b class="name" { (who.name) } } } @if !s.answers.is_empty() { p class="you" { "You said: “" (s.answers) "”" } } p class="words" { (s.text) } } },
                     }
                 }
             }

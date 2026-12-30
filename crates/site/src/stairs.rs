@@ -26,7 +26,7 @@ fn hero(goal: &Goal) -> Option<&Face> {
     if goal.reached { goal.steps.last().and_then(|s| s.who.as_ref()) } else { goal.who.as_ref() }
 }
 
-/// How high each step is, in percent. Words climb evenly. Numbers fill the way between the lowest
+/// How high each step is, in percent. Words climb evenly, and a single step is a low one. Numbers fill the way between the lowest
 /// and the highest, by their square root, so the last small ones are still steps. What failed is as
 /// high as the step before it: nothing changed.
 fn heights(goal: &Goal) -> Vec<f64> {
@@ -34,7 +34,7 @@ fn heights(goal: &Goal) -> Vec<f64> {
     let size = |s: &Step| s.value.map_or(0.0, |v| v.max(0.0).sqrt());
     let (low, high) = real().map(size).fold((f64::MAX, f64::MIN), |(low, high), v| (low.min(v), high.max(v)));
     let way = if high > low { high - low } else { 1.0 };
-    let (all, mut n, mut share) = (real().count().max(1) as f64, 0.0, 0.0);
+    let (all, mut n, mut share) = (real().count().max(3) as f64, 0.0, 0.0);
     let share_of = |s: &Step| {
         if s.state != StepState::Failed {
             n += 1.0;
@@ -103,11 +103,11 @@ fn state(state: StepState) -> &'static str {
     }
 }
 
-/// The one sentence below the stairs.
-pub fn told(goal: &Goal) -> &str {
+/// The one sentence below the stairs. `rest` is what to say while nobody is on it.
+pub fn told<'a>(goal: &'a Goal, rest: &'a str) -> &'a str {
     match here(goal) {
         Some(at) if hero(goal).is_some() => &goal.steps[at].say,
-        _ => "Nobody is on it right now.",
+        _ => rest,
     }
 }
 

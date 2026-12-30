@@ -18,7 +18,7 @@ use index::{Dir, Entry, Index, Place, Step};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{self, Edits, FileRef, Source};
 use knujia_core::paths::check_path;
-use knujia_core::wire::{Desk, Move};
+use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err, fail};
 use put::Mover;
 use watch::{Dirty, Watch};
@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 pub struct Folder {
     root: PathBuf,
     state: PathBuf,
+    /// Another directory of the same project, which new files are cloned from.
+    other: Option<PathBuf>,
     /// Stays in memory, so a process that lives longer reads only what others have added.
     index: Mutex<Index>,
     /// Knows where something happened, if somebody asked for it.
@@ -51,7 +53,13 @@ impl Folder {
         std::fs::create_dir_all(&root).map_err(|e| disk_error(&root, e.into()))?;
         std::fs::create_dir_all(&state).map_err(|e| disk_error(&state, e.into()))?;
         let index = Mutex::new(Index::new(state.join("index")));
-        Ok(Folder { root, state, index, watch: OnceLock::new(), dirty: Mutex::new(Dirty::everything()) })
+        Ok(Folder { root, state, other: None, index, watch: OnceLock::new(), dirty: Mutex::new(Dirty::everything()) })
+    }
+
+    /// The first files are clones of those in another directory of the same project, as far as it has
+    /// the same ones, on macOS.
+    pub fn beside(self, other: &Path) -> Folder {
+        Folder { other: Some(other.into()), ..self }
     }
 
     pub fn root(&self) -> &Path {
@@ -64,10 +72,11 @@ impl Folder {
         self.watch.get_or_init(|| Watch::start(&self.root, &self.state));
     }
 
-    /// Copies what is ignored in another directory, such as `node_modules`, if this one doesn't have
+    /// Copies what is ignored in the other directory, such as `node_modules`, if this one doesn't have
     /// it. That can take a while, and doesn't keep anybody from working.
-    pub fn bring(&self, from: &Path) -> Result<()> {
-        bring::bring(from, &self.root, &self.state).map_err(|e| disk_error(&self.root, e))
+    pub fn bring(&self) -> Result<()> {
+        let Some(other) = &self.other else { return Ok(()) };
+        bring::bring(other, &self.root, &self.state).map_err(|e| disk_error(&self.root, e))
     }
 
     /// Everything else needs the lock. It is gone when it is dropped, or when the process dies, and
@@ -227,17 +236,17 @@ impl Locked<'_> {
         fail!("changed", "A file has changed since the last scan.")
     }
 
-    /// Puts in place what the hub answered to the edits of the last scan. `content` gives what is
-    /// in a file, and is asked in the order of `to.files`. The hub hasn't heard of the edits in
-    /// `untold`, so they stay edits.
-    pub fn put(&mut self, to: &Move, untold: &[String], content: &mut dyn FnMut(Hash) -> Result<Arc<[u8]>>) -> Result<Put> {
+    /// Puts in place what the hub answered to the edits of the last scan. `content` gets a
+    /// list of what is needed, in order, and gives as much as it likes, but at least the first of
+    /// it. The hub hasn't heard of the edits in `untold`, so they stay edits.
+    pub fn put(&mut self, to: &Move, untold: &[String], content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Put> {
         // A hub could be anybody's, and it must not write outside of the directory.
         to.files.keys().try_for_each(|path| check_path(path))?;
         let step = |(path, after): (&String, &Option<FileRef>)| Step { path: path.clone(), after: *after };
         let steps = to.files.iter().filter(|(path, _)| !untold.contains(path)).map(step).collect();
         let mut left_out: Vec<Step> = to.left_out.iter().map(step).collect();
         left_out.extend(untold.iter().map(|path| Step { path: path.clone(), after: to.files.get(path).copied().unwrap_or(self.index.files().get(path).base) }));
-        self.go(Place::new(to.tree, to.workspace), steps, &left_out, &mut |file| content(file.hash))
+        self.go(Place::new(to.tree, to.workspace), steps, &left_out, content)
     }
 
     /// Makes the directory hold exactly a snapshot, for places where nobody works: edits are thrown
@@ -268,7 +277,7 @@ impl Locked<'_> {
             }
             target.retain(|path, file| self.index.files().get(path).now.map(|now| now.file) != *file);
             let steps = target.into_iter().map(|(path, after)| Step { path, after }).collect();
-            if let Put::Done { .. } = self.go(Place::new(tree, None), steps, &[], &mut |file| source.blob(file.hash))? {
+            if let Put::Done { .. } = self.go(Place::new(tree, None), steps, &[], &mut |next| Ok([(next[0], source.blob(next[0])?)].into()))? {
                 return Ok(());
             }
         }
@@ -283,7 +292,7 @@ impl Locked<'_> {
         self.index.commit(Place::new(*objects::EMPTY_TREE, None), None, &change).map_err(|e| disk_error(&self.folder.state, e))
     }
 
-    fn go(&mut self, place: Place, steps: Vec<Step>, left_out: &[Step], content: &mut dyn FnMut(FileRef) -> Result<Arc<[u8]>>) -> Result<Put> {
+    fn go(&mut self, place: Place, steps: Vec<Step>, left_out: &[Step], content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Put> {
         let is_there = (place.tree, place.workspace) == (self.index.place.tree, self.index.place.workspace);
         if steps.is_empty() && left_out.is_empty() && is_there && self.index.edits().is_empty() {
             return Ok(Put::Done { kept: self.kept.take() });
@@ -304,7 +313,7 @@ impl Locked<'_> {
     }
 
     fn mover(&mut self) -> Result<Mover<'_>> {
-        Mover::new(&mut self.index, &self.root, &self.folder.root, &self.folder.state)
+        Mover::new(&mut self.index, &self.root, &self.folder.root, &self.folder.state, self.folder.other.as_deref())
     }
 }
 

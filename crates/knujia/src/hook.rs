@@ -1,7 +1,7 @@
 //! What an agent's program calls at certain moments: `knujia hook`. This is how news reaches an
 //! agent that doesn't ask, and how it is kept from old habits.
 //!
-//! The programs speak five dialects of nearly the same language. `read` understands all of them,
+//! The programs speak three dialects of nearly the same language. `read` understands all of them,
 //! `Dialect::write` answers in the right one, and what happens in between knows of none.
 
 use knujia_client::{Client, Who};
@@ -16,9 +16,7 @@ use std::path::{Path, PathBuf};
 enum Dialect {
     Claude,
     Codex,
-    Gemini,
     Antigravity,
-    Cursor,
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,19 +64,17 @@ enum Say {
 }
 
 /// Never in the way: whatever goes wrong in here, the agent goes on as if we weren't there.
-pub fn run(program: Option<&str>) {
+pub fn run() {
     let mut input = vec![];
     if std::io::Read::read_to_end(&mut std::io::stdin(), &mut input).is_err() {
         return;
     }
     let Some(event) = serde_json::from_slice(&input).ok().and_then(|input: Value| read(&input)) else { return };
-    // Cursor also runs the hooks of Claude Code. One of the two is enough.
-    if event.dialect == Dialect::Cursor && program != Some("cursor") {
-        return;
-    }
     if let Ok(Some(answer)) = Hook::new(&event).and_then(|hook| hook.decide(&event)) {
-        crate::cli::say(&event.dialect.write(&event, answer.say).to_string());
-        if let Some((client, id)) = answer.from {
+        let is_told = crate::cli::arrives(&event.dialect.write(&event, answer.say).to_string());
+        if let Some((client, id)) = answer.from
+            && is_told
+        {
             client.handed_over(&id);
         }
     }
@@ -108,6 +104,7 @@ impl Hook {
     fn new(event: &Event) -> Result<Hook> {
         let find = |session: String| Client::find(&event.cwd, Who { session: Some(session), ..Who::default() });
         let own = find(event.session())?;
+        own.lives_in_what_started_us();
         if own.agent().is_some() || event.helper.is_none() {
             let desk = own.agent().map(|_| own.dir().to_path_buf());
             return Ok(Hook { is_agent: desk.is_some(), desk, client: own });
@@ -115,6 +112,7 @@ impl Hook {
         // A helper works in the directory of the agent that called it, but what it reads isn't in
         // the agent's head, and news for the agent would be lost on it.
         let parent = find(event.session.clone())?;
+        parent.lives_in_what_started_us();
         Ok(Hook { desk: parent.agent().map(|_| parent.dir().to_path_buf()), is_agent: false, client: parent })
     }
 
@@ -239,24 +237,19 @@ fn read(input: &Value) -> Option<Event> {
     let name = text(&["/hook_event_name", "/hookEventName"])?;
     let dialect = if input.get("hookEventName").is_some() {
         Dialect::Antigravity
-    } else if input.get("cursor_version").is_some() {
-        Dialect::Cursor
-    } else if input.get("timestamp").is_some() || matches!(name, "BeforeTool" | "AfterTool" | "AfterAgent") {
-        Dialect::Gemini
     } else if input.get("turn_id").is_some() {
         Dialect::Codex
     } else {
         Dialect::Claude
     };
-    let cwd = PathBuf::from(text(&["/cwd", "/workspacePaths/0", "/workspace_roots/0"])?);
+    let cwd = PathBuf::from(text(&["/cwd", "/workspacePaths/0"])?);
     let tool = || read_tool(input, &cwd);
     let moment = match name {
-        "SessionStart" | "sessionStart" => Moment::Begin,
-        "PreToolUse" | "preToolUse" | "BeforeTool" => Moment::Before(tool()),
-        "PostToolUse" | "postToolUse" | "AfterTool" => Moment::After(tool()),
-        "Stop" | "stop" | "SubagentStop" | "AfterAgent" => {
-            let is_set = |key: &str| input.get(key).is_some_and(|v| v.as_bool() == Some(true) || v.as_u64() > Some(0));
-            Moment::End { again: ["stop_hook_active", "continuationActive", "loop_count"].into_iter().any(is_set) }
+        "SessionStart" => Moment::Begin,
+        "PreToolUse" => Moment::Before(tool()),
+        "PostToolUse" => Moment::After(tool()),
+        "Stop" | "SubagentStop" => {
+            Moment::End { again: ["stop_hook_active", "continuationActive"].iter().any(|key| input.get(key) == Some(&true.into())) }
         }
         _ => return None,
     };
@@ -264,7 +257,7 @@ fn read(input: &Value) -> Option<Event> {
         dialect,
         name: name.into(),
         moment,
-        session: text(&["/conversationId", "/conversation_id", "/session_id"])?.into(),
+        session: text(&["/conversationId", "/session_id"])?.into(),
         helper: text(&["/agent_id"]).map(str::to_string),
         model: text(&["/model", "/modelName"]).map(str::to_string),
         cwd,
@@ -276,17 +269,17 @@ fn read_tool(input: &Value, cwd: &Path) -> Tool {
     let name = input.get("tool_name").or(input.pointer("/toolCall/name")).and_then(Value::as_str).unwrap_or_default();
     let args = input.get("tool_input").or(input.pointer("/toolCall/args")).unwrap_or(&Value::Null);
     let text = |keys: &[&str]| keys.iter().find_map(|k| args.get(k)?.as_str());
-    let path = text(&["file_path", "Path", "absolute_path", "notebook_path", "path"]).map(|p| resolve(cwd, p));
+    let path = text(&["file_path", "Path", "notebook_path"]).map(|p| resolve(cwd, p));
     match (name, path) {
         // Antigravity calls them all through one tool.
         ("call_mcp_tool", _) if args["ServerName"] == "knujia" => Tool::Knujia(args["Arguments"].clone()),
-        (name, _) if name.starts_with("mcp__knujia__") || name.starts_with("mcp_knujia_") => Tool::Knujia(args.clone()),
+        (name, _) if name.starts_with("mcp__knujia__") => Tool::Knujia(args.clone()),
         ("apply_patch", _) => Tool::Edit { paths: patched(text(&["command", "patch", "input"]).unwrap_or_default(), cwd), old: None },
         ("Read" | "read_file", Some(path)) => Tool::Read { path, lines: lines_read(input, args) },
-        ("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Delete" | "write_file" | "replace" | "edit_file", Some(path)) => {
+        ("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "edit_file", Some(path)) => {
             Tool::Edit { paths: vec![path], old: text(&["old_string", "Target"]).map(str::to_string) }
         }
-        ("Bash" | "Shell" | "run_shell_command" | "run_command", _) => Tool::Shell(text(&["command", "CommandLine"]).unwrap_or_default().into()),
+        ("Bash" | "run_command", _) => Tool::Shell(text(&["command", "CommandLine"]).unwrap_or_default().into()),
         _ => Tool::Other,
     }
 }
@@ -305,9 +298,9 @@ fn lines_read(input: &Value, args: &Value) -> Option<(u32, u32)> {
     if let Some((from, count, all)) = shown {
         return (count < all).then(|| (from.max(1), (from + count).saturating_sub(1).max(1)));
     }
-    let arg = |keys: [&str; 3]| keys.iter().find_map(|k| number(args.get(k)));
-    let from = arg(["offset", "StartLine", "start_line"]);
-    let to = arg(["EndLine", "end_line", ""]).or_else(|| Some(from.unwrap_or(1).saturating_add(arg(["limit", "", ""])?).saturating_sub(1)));
+    let arg = |key: &str| number(args.get(key));
+    let from = arg("offset").or_else(|| arg("StartLine"));
+    let to = arg("EndLine").or_else(|| Some(from.unwrap_or(1).saturating_add(arg("limit")?).saturating_sub(1)));
     (from.is_some() || to.is_some()).then(|| (from.unwrap_or(1).max(1), to.unwrap_or(u32::MAX)))
 }
 
@@ -330,10 +323,7 @@ impl Dialect {
                 json!({ "hookSpecificOutput": { "hookEventName": event.name, "permissionDecision": "deny", "permissionDecisionReason": why } })
             }
             (Dialect::Claude | Dialect::Codex, Say::Change(args)) => specific("updatedInput", args),
-            (Dialect::Claude | Dialect::Codex | Dialect::Gemini, Say::Tell(text)) => specific("additionalContext", text.into()),
-
-            (Dialect::Gemini, Say::Stop(why)) => json!({ "decision": "deny", "reason": why }),
-            (Dialect::Gemini, Say::Change(args)) => specific("tool_input", args),
+            (Dialect::Claude | Dialect::Codex, Say::Tell(text)) => specific("additionalContext", text.into()),
 
             (Dialect::Antigravity, Say::Stop(why)) => json!({ "decision": if ended { "continue" } else { "deny" }, "reason": why }),
             (Dialect::Antigravity, Say::Change(args)) => json!({ "overwrite": { "Arguments": args } }),
@@ -342,11 +332,6 @@ impl Dialect {
                 Some(result) => json!({ "overwriteResult": format!("{result}\n\n{text}") }),
                 None => json!({ "injectSteps": [{ "systemMessage": { "systemMessage": text } }] }),
             },
-
-            (Dialect::Cursor, Say::Stop(why)) if ended => json!({ "followup_message": why }),
-            (Dialect::Cursor, Say::Stop(why)) => json!({ "permission": "deny", "agent_message": why }),
-            (Dialect::Cursor, Say::Change(args)) => json!({ "permission": "allow", "updated_input": args }),
-            (Dialect::Cursor, Say::Tell(text)) => json!({ "additional_context": text }),
         }
     }
 }
@@ -410,12 +395,10 @@ mod tests {
     }
 
     #[test]
-    fn the_others_are_told_apart() {
-        let gemini = event(json!({ "session_id": "g", "cwd": "/p", "timestamp": "2026-12-30", "hook_event_name": "BeforeTool", "tool_name": "replace", "tool_input": { "file_path": "a", "old_string": "b" } }));
-        assert_eq!((gemini.dialect, gemini.moment), (Dialect::Gemini, Moment::Before(Tool::Edit { paths: vec!["/p/a".into()], old: Some("b".into()) })));
-        let cursor = event(json!({ "conversation_id": "c", "cursor_version": "3", "workspace_roots": ["/p"], "hook_event_name": "stop", "loop_count": 1 }));
-        assert_eq!((cursor.dialect, cursor.moment, cursor.cwd), (Dialect::Cursor, Moment::End { again: true }, "/p".into()));
-        assert_eq!(read(&json!({ "hook_event_name": "Notification", "session_id": "x", "cwd": "/" })), None);
+    fn what_we_do_not_know_is_left_alone() {
+        for name in ["Notification", "BeforeTool", "preToolUse"] {
+            assert_eq!(read(&json!({ "hook_event_name": name, "session_id": "x", "cwd": "/" })), None);
+        }
     }
 
     #[test]
