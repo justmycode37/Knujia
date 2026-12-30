@@ -288,7 +288,80 @@ pub fn merge_file(source: &dyn Source, path: &str, base: Option<FileRef>, yours:
     }
     let labels = options.labels.map(|labels| labels(path)).unwrap_or_default();
     // Two versions of a new file are never both kept: that would paste one after the other.
-    Ok(FileMerge::Text(kind, merge_text(&b, &y, &t, options.keep_both && base.is_some(), &labels)))
+    let keep = options.keep_both && base.is_some();
+    let mut merged = merge_text(&b, &y, &t, keep, &labels);
+    if let Some(syntax) = options.syntax {
+        merged = with_syntax(syntax, path, &b, &y, &t, base.is_some(), keep, &labels, merged);
+    }
+    Ok(FileMerge::Text(kind, merged))
+}
+
+/// Gives `syntax` a turn when line merging conflicted, guessed, or broke a file that parsed on both
+/// sides.
+fn with_syntax(
+    syntax: &dyn Syntax,
+    path: &str,
+    base: &[u8],
+    yours: &[u8],
+    trunk: &[u8],
+    has_base: bool,
+    keep_both: bool,
+    labels: &Labels,
+    merged: TextMerge,
+) -> TextMerge {
+    let had_markers = has_markers(base) || has_markers(yours) || has_markers(trunk);
+    let try_merge = || {
+        if !has_base {
+            return None;
+        }
+        let text = syntax.merge(path, base, yours, trunk)?;
+        (!has_markers(&text) || had_markers).then_some(TextMerge { text, regions: vec![], kept_both: vec![] })
+    };
+    let tried = !merged.regions.is_empty() || !merged.kept_both.is_empty();
+    if tried && let Some(clean) = try_merge() {
+        return clean;
+    }
+    if !merged.regions.is_empty() {
+        return merged;
+    }
+    if syntax.is_valid(path, &merged.text) == Some(false)
+        && syntax.is_valid(path, yours) == Some(true)
+        && syntax.is_valid(path, trunk) == Some(true)
+    {
+        if !tried && let Some(clean) = try_merge() {
+            return clean;
+        }
+        if keep_both {
+            let strict = merge_text(base, yours, trunk, false, labels);
+            if !strict.regions.is_empty() {
+                return strict;
+            }
+        }
+        return whole_conflict(base, yours, trunk, labels);
+    }
+    merged
+}
+
+/// A single conflict over the part where the three versions differ, when a clean line merge broke
+/// syntax and no line-level hunk overlapped.
+fn whole_conflict(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels) -> TextMerge {
+    let (b, y, t) = (lines(base), lines(yours), lines(trunk));
+    let head = b.iter().zip(&y).zip(&t).take_while(|((a, b), c)| a == b && b == c).count();
+    let tail = b[head..].iter().rev().zip(y[head..].iter().rev()).zip(t[head..].iter().rev()).take_while(|((a, b), c)| a == b && b == c).count();
+    let (mb, my, mt) = (&b[head..b.len() - tail], &y[head..y.len() - tail], &t[head..t.len() - tail]);
+    let text = |s: &[&[u8]]| String::from_utf8_lossy(&s.concat()).into_owned();
+    let mut out = Out::default();
+    out.extend(&y[..head]);
+    let region = Region { line: out.count + 1, your_line: head + 1, base: text(mb), yours: text(my), trunk: text(mt) };
+    out.marker(OPEN, &labels.yours);
+    out.extend(my);
+    out.marker(BASE, "");
+    out.extend(mb);
+    out.marker(SPLIT, "");
+    out.extend(mt);
+    out.marker(CLOSE, &labels.trunk);
+    out.extend(&y[y.len() - tail..]);
+    TextMerge { text: out.text, regions: vec![region], kept_both: vec![] }
 }
 
 #[derive(Debug, Default)]
@@ -313,21 +386,26 @@ pub fn merge_trees(draft: &mut Draft, base: Hash, yours: Hash, trunk: Hash, opti
     let theirs = diff_trees(draft, base, trunk)?;
     let mut merger = Merger {
         options,
+        trunk,
+        yours,
         mine: mine.iter().map(|d| (d.path.as_str(), d)).collect(),
         theirs: theirs.iter().map(|d| (d.path.as_str(), d)).collect(),
-        i_moved: Moves { deltas: &mine, found: OnceCell::new() },
-        they_moved: Moves { deltas: &theirs, found: OnceCell::new() },
+        i_moved: Moves::new(&mine),
+        they_moved: Moves::new(&theirs),
         edits: Edits::new(),
         out: Merged::default(),
     };
     for delta in &mine {
         merger.add(draft, delta)?;
     }
+    merger.relocate_theirs(draft, &theirs)?;
     merger.finish(draft, trunk)
 }
 
 struct Merger<'a> {
     options: &'a Options<'a>,
+    trunk: Hash,
+    yours: Hash,
     mine: HashMap<&'a str, &'a Delta>,
     theirs: HashMap<&'a str, &'a Delta>,
     i_moved: Moves<'a>,
@@ -349,6 +427,23 @@ impl Merger<'_> {
             return Ok(());
         }
         let Some(theirs) = self.theirs.get(path).copied() else {
+            // If you added a file into a directory that trunk renamed whole, follow the directory.
+            if mine.before.is_none()
+                && let Some(file) = mine.after
+                && let Some(moved) = self.they_moved.relocate(draft, self.trunk, path)?
+                && !self.mine.contains_key(moved.as_str())
+            {
+                let existing = match self.edits.get(&moved) {
+                    Some(entry) => *entry,
+                    None => crate::objects::find(draft, self.trunk, &moved)?,
+                };
+                if let Some(existing) = existing {
+                    self.settle(draft, &moved, None, file, existing)?;
+                } else {
+                    self.edits.insert(moved, Some(file));
+                }
+                return Ok(());
+            }
             self.edits.insert(path.into(), mine.after);
             return Ok(());
         };
@@ -384,6 +479,34 @@ impl Merger<'_> {
                     self.conflict(path, Clash::TrunkDeleted, "Your changed version is in place. Delete it if it should go.", vec![]);
                 }
             },
+        }
+        Ok(())
+    }
+
+    /// Moves files trunk added into a directory that you renamed whole.
+    fn relocate_theirs(&mut self, draft: &mut Draft, theirs: &[Delta]) -> Result<()> {
+        for delta in theirs {
+            if delta.before.is_some()
+                || self.mine.contains_key(delta.path.as_str())
+                || self.edits.contains_key(&delta.path)
+            {
+                continue;
+            }
+            let Some(file) = delta.after else { continue };
+            let Some(moved) = self.i_moved.relocate(draft, self.yours, &delta.path)? else { continue };
+            if self.theirs.contains_key(moved.as_str()) {
+                continue;
+            }
+            self.edits.insert(delta.path.clone(), None);
+            let existing = match self.edits.get(&moved) {
+                Some(entry) => *entry,
+                None => crate::objects::find(draft, self.trunk, &moved)?,
+            };
+            if let Some(yours) = existing {
+                self.settle(draft, &moved, None, yours, file)?;
+            } else {
+                self.edits.insert(moved, Some(file));
+            }
         }
         Ok(())
     }
@@ -461,13 +584,18 @@ fn aside(source: &dyn Source, tree: Hash, path: &str, edits: &Edits, asides: &mu
     Ok([&[asides[&clash].as_str()], &parts[i + 1..]].concat().join("/"))
 }
 
-/// Where one side moved files to. Worked out when it is first needed.
+/// Where one side moved files and directories to. Worked out when it is first needed.
 struct Moves<'a> {
     deltas: &'a [Delta],
     found: OnceCell<(HashMap<&'a str, &'a Delta>, HashMap<&'a str, &'a str>)>,
+    dirs: OnceCell<HashMap<String, String>>,
 }
 
 impl<'a> Moves<'a> {
+    fn new(deltas: &'a [Delta]) -> Moves<'a> {
+        Moves { deltas, found: OnceCell::new(), dirs: OnceCell::new() }
+    }
+
     fn found(&self, source: &dyn Source) -> Result<&(HashMap<&'a str, &'a Delta>, HashMap<&'a str, &'a str>)> {
         if self.found.get().is_none() {
             let pairs = renames(source, self.deltas)?;
@@ -485,6 +613,85 @@ impl<'a> Moves<'a> {
     fn from(&self, source: &dyn Source, new: &str) -> Result<Option<&'a str>> {
         Ok(self.found(source)?.1.get(new).copied())
     }
+
+    /// Directories wholly renamed by this side: every moved file left for the same target,
+    /// majority of deleted files moved there, and the old directory no longer exists in `tree`.
+    fn dir_renames(&self, source: &dyn Source, tree: Hash) -> Result<&HashMap<String, String>> {
+        if self.dirs.get().is_none() {
+            let mut map = HashMap::new();
+            let has_deletes = self.deltas.iter().any(|d| d.before.is_some() && d.after.is_none());
+            let has_adds = self.deltas.iter().any(|d| d.before.is_none() && d.after.is_some());
+            if has_deletes && has_adds {
+                let (to, _) = self.found(source)?;
+                let mut moved: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+                for (old, new_delta) in to {
+                    let (old_dir, new_dir) = (parent(old), parent(&new_delta.path));
+                    if !old_dir.is_empty() && old_dir != new_dir {
+                        *moved.entry(old_dir).or_default().entry(new_dir).or_default() += 1;
+                    }
+                }
+                if !moved.is_empty() {
+                    let mut gone_in: HashMap<&str, usize> = HashMap::new();
+                    for d in self.deltas {
+                        if d.before.is_some() && d.after.is_none() {
+                            let dir = parent(&d.path);
+                            if !dir.is_empty() {
+                                *gone_in.entry(dir).or_default() += 1;
+                            }
+                        }
+                    }
+                    for (old_dir, targets) in moved {
+                        if targets.len() != 1 {
+                            continue;
+                        }
+                        let (&new_dir, &count) = targets.iter().next().expect("len is 1");
+                        let total_gone = gone_in.get(old_dir).copied().unwrap_or(0);
+                        if count * 2 > total_gone && !dir_exists(source, tree, old_dir)? {
+                            map.insert(old_dir.to_string(), new_dir.to_string());
+                        }
+                    }
+                }
+            }
+            _ = self.dirs.set(map);
+        }
+        Ok(self.dirs.get().expect("it was just set"))
+    }
+
+    /// If an ancestor directory of `path` was wholly renamed by this side, returns its new path.
+    fn relocate(&self, source: &dyn Source, tree: Hash, path: &str) -> Result<Option<String>> {
+        if !path.contains('/') {
+            return Ok(None);
+        }
+        let dirs = self.dir_renames(source, tree)?;
+        if dirs.is_empty() {
+            return Ok(None);
+        }
+        let mut dir = parent(path);
+        while !dir.is_empty() {
+            if let Some(target) = dirs.get(dir) {
+                let tail = &path[dir.len() + 1..];
+                let moved = if target.is_empty() { tail.to_string() } else { format!("{target}/{tail}") };
+                return Ok(Some(moved));
+            }
+            dir = parent(dir);
+        }
+        Ok(None)
+    }
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn dir_exists(source: &dyn Source, tree: Hash, dir: &str) -> Result<bool> {
+    let mut at = tree;
+    for part in dir.split('/') {
+        match source.tree(at)?.get(part) {
+            Some(Node::Dir(hash)) => at = hash,
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Files that were moved: the deleted one and the added one that belongs to it. Every file is in
@@ -510,10 +717,38 @@ pub fn renames<'a>(source: &dyn Source, deltas: &'a [Delta]) -> Result<Vec<(&'a 
         let pairs = from.iter().flat_map(|a| to.iter().map(move |b| (*a, *b))).filter(|(a, b)| !tiny || name(&a.path) == name(&b.path));
         matcher.settle(pairs.map(|(a, b)| (closeness(&a.path, &b.path), a, b)).collect());
     }
-    // Comparing contents is quadratic, so a huge restructuring only gets the exact matches.
+    // Same-basename likeness next (linear in directory size, so huge folder renames with edits still match).
+    let mut known = HashMap::new();
+    let (gone, added): (Vec<_>, Vec<_>) = (gone.into_iter().filter(|d| matcher.is_free(d)).collect(), added.into_iter().filter(|d| matcher.is_free(d)).collect());
+    if !gone.is_empty() && !added.is_empty() {
+        let mut by_name: HashMap<&str, (Vec<&Delta>, Vec<&Delta>)> = HashMap::new();
+        for d in &gone {
+            by_name.entry(name(&d.path)).or_default().0.push(*d);
+        }
+        for d in &added {
+            if let Some(entry) = by_name.get_mut(name(&d.path)) {
+                entry.1.push(*d);
+            }
+        }
+        let mut pairs = vec![];
+        for (from, to) in by_name.values() {
+            if from.is_empty() || to.is_empty() || from.len() * to.len() > 64 {
+                continue;
+            }
+            for a in from {
+                for b in to {
+                    let score = likeness(source, &mut known, a.before, b.after)?;
+                    if score >= 600 {
+                        pairs.push((score * 100 + closeness(&a.path, &b.path), *a, *b));
+                    }
+                }
+            }
+        }
+        matcher.settle(pairs);
+    }
+    // Comparing arbitrary pairs is quadratic, so a huge restructuring stops at exact + same-basename matches.
     let (gone, added): (Vec<_>, Vec<_>) = (gone.into_iter().filter(|d| matcher.is_free(d)).collect(), added.into_iter().filter(|d| matcher.is_free(d)).collect());
     if gone.len() * added.len() <= 2500 {
-        let mut known = HashMap::new();
         let mut pairs = vec![];
         for a in &gone {
             for b in &added {
@@ -810,6 +1045,165 @@ mod tests {
                     let text = String::from_utf8_lossy(&store.blob(file.hash).unwrap()).into_owned();
                     let line = text.lines().next().unwrap_or_default().to_string();
                     assert!(!line.starts_with(tag) || all.contains(&line), "seed {seed}: {line} of {path} is gone: {merged:?}");
+                }
+            }
+        }
+    }
+
+    struct StubSyntax {
+        balanced: bool,
+        answer: Option<Vec<u8>>,
+    }
+
+    impl Syntax for StubSyntax {
+        fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool> {
+            if !path.ends_with(".rs") {
+                return None;
+            }
+            if !self.balanced {
+                return Some(true);
+            }
+            let mut depth = 0i32;
+            for &b in text {
+                match b {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return Some(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(depth == 0)
+        }
+
+        fn merge(&self, path: &str, _base: &[u8], _yours: &[u8], _trunk: &[u8]) -> Option<Vec<u8>> {
+            path.ends_with(".rs").then(|| self.answer.clone()).flatten()
+        }
+    }
+
+    fn merge_one(base: Option<&str>, yours: &str, trunk: &str, path: &str, options: &Options) -> TextMerge {
+        let mut store = MemoryStore::default();
+        let mut draft = Draft::new(&store);
+        let put = |d: &mut Draft, s: &str| FileRef { kind: Kind::File, hash: d.put_blob(s.as_bytes()) };
+        let b = base.map(|s| put(&mut draft, s));
+        let (y, t) = (put(&mut draft, yours), put(&mut draft, trunk));
+        let new = draft.new;
+        store.keep(new);
+        match merge_file(&store, path, b, y, t, options).unwrap() {
+            FileMerge::Text(_, m) => m,
+            _ => panic!("expected text merge"),
+        }
+    }
+
+    #[test]
+    fn syntax_resolves_conflicts_and_upgrades_guesses() {
+        let syn = StubSyntax { balanced: true, answer: Some(b"fn a() { 1 }\nfn b() { 2 }\n".to_vec()) };
+        let opts = Options { keep_both: false, syntax: Some(&syn), ..Options::default() };
+        let m = merge_one(Some("fn a() {}\n"), "fn a() { 1 }\n", "fn a() { 2 }\n", "a.rs", &opts);
+        assert!(m.regions.is_empty() && m.kept_both.is_empty());
+        assert_eq!(m.text, b"fn a() { 1 }\nfn b() { 2 }\n");
+
+        // When keep_both guessed, Syntax replaces it and clears kept_both.
+        let opts = Options { keep_both: true, syntax: Some(&syn), ..Options::default() };
+        let m = merge_one(Some("a\nb\n"), "A\nb\n", "a\nB\n", "a.rs", &opts);
+        assert!(m.regions.is_empty() && m.kept_both.is_empty());
+        assert_eq!(m.text, b"fn a() { 1 }\nfn b() { 2 }\n");
+
+        // Two brand-new files are never merged by Syntax either.
+        let m = merge_one(None, "fn a() {}\n", "fn b() {}\n", "a.rs", &opts);
+        assert_eq!(m.regions.len(), 1);
+    }
+
+    #[test]
+    fn a_clean_merge_that_breaks_valid_code_becomes_a_conflict() {
+        let syn = StubSyntax { balanced: true, answer: None };
+        // Both sides are balanced, and their edits are far apart, yet the line merge is unbalanced.
+        let base = "{\n1\n2\n3\n4\n}\n";
+        let yours = "1\n2\n3\n4\n";
+        let trunk = "{\n1\n2\n}\n{\n3\n4\n}\n";
+        let opts = Options { keep_both: false, syntax: Some(&syn), ..Options::default() };
+        let m = merge_one(Some(base), yours, trunk, "a.rs", &opts);
+        assert_eq!(m.regions.len(), 1);
+        assert!(has_markers(&m.text));
+
+        // Unknown extension leaves line merge alone.
+        let m = merge_one(Some(base), yours, trunk, "a.txt", &opts);
+        assert!(m.regions.is_empty());
+
+        // If one input was already broken, a broken merge is not turned into a conflict.
+        let m = merge_one(Some(base), "1\n2\n3\n4\n}\n", trunk, "a.rs", &opts);
+        assert!(m.regions.is_empty());
+
+        // If Syntax::merge rescues a broken clean merge, take its result.
+        let rescue = StubSyntax { balanced: true, answer: Some(b"1\n2\n3\n4\n".to_vec()) };
+        let opts = Options { keep_both: false, syntax: Some(&rescue), ..Options::default() };
+        let m = merge_one(Some(base), yours, trunk, "a.rs", &opts);
+        assert!(m.regions.is_empty());
+        assert_eq!(m.text, b"1\n2\n3\n4\n");
+    }
+
+    #[test]
+    fn settling_a_conflict_keeps_it_settled_on_the_next_merge() {
+        let base = "a\nb\nc\nd\ne\n";
+        let yours = "a\nmine\nc\nd\ne\n";
+        let trunk = "a\ntheirs\nc\nd\ne\n";
+        let first = merge(base, yours, trunk, false);
+        assert_eq!(first.1, 1);
+        // After resolving against trunk, merging with a later trunk change elsewhere stays clean.
+        let settled = "a\nboth\nc\nd\ne\n";
+        let trunk2 = "a\ntheirs\nc\nd\nE\n";
+        let second = merge(trunk, settled, trunk2, false);
+        assert_eq!(second, ("a\nboth\nc\nd\nE\n".into(), 0, vec![]));
+        assert!(!has_markers(second.0.as_bytes()));
+    }
+
+    #[test]
+    fn a_new_file_follows_a_directory_that_was_renamed() {
+        let a = body();
+        let b = format!("// b\n{}", body());
+        let added = "const fresh = true;\n";
+        let base = &[("old/a.rs", a.as_str()), ("old/b.rs", b.as_str())];
+        let renamed = &[("new/a.rs", a.as_str()), ("new/b.rs", b.as_str())];
+        let with_new = &[("old/a.rs", a.as_str()), ("old/b.rs", b.as_str()), ("old/c.rs", added)];
+        let want = map(&[("new/a.rs", &a), ("new/b.rs", &b), ("new/c.rs", added)]);
+        // Both directions: trunk renamed dir while you added, and you renamed dir while trunk added.
+        assert_eq!(trees(base, with_new, renamed, false), (want.clone(), vec![]));
+        assert_eq!(trees(base, renamed, with_new, false), (want, vec![]));
+
+        // If the old directory still has a surviving file, do not guess a directory rename.
+        let partial = &[("new/a.rs", a.as_str()), ("old/b.rs", b.as_str())];
+        assert_eq!(trees(base, with_new, partial, false), (map(&[("new/a.rs", &a), ("old/b.rs", &b), ("old/c.rs", added)]), vec![]));
+    }
+
+    #[test]
+    fn large_directory_renames_with_edits_still_match_by_basename() {
+        // 60 files (> sqrt(2500)) moved and each edited by one line.
+        let base_owned: Vec<(String, String)> = (0..60).map(|i| (format!("old/f{i}.rs"), format!("// file {i}\n{}", body()))).collect();
+        let moved_owned: Vec<(String, String)> = (0..60).map(|i| (format!("new/f{i}.rs"), format!("// file {i}\n{}", body().replace("v0 = 0", "v0 = 10")))).collect();
+        let mut edited_owned = base_owned.clone();
+        edited_owned[7].1 = edited_owned[7].1.replace("v9 = 9", "v9 = 99");
+        fn refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+            v.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect()
+        }
+        let (files, conflicts) = trees(&refs(&base_owned), &refs(&edited_owned), &refs(&moved_owned), false);
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        assert!(files["new/f7.rs"].contains("v0 = 10") && files["new/f7.rs"].contains("v9 = 99"));
+        assert!(!files.contains_key("old/f7.rs"));
+    }
+
+    #[test]
+    fn clean_merges_never_introduce_conflict_markers() {
+        for seed in 1..2000 {
+            let mut next = random(seed);
+            let base: Vec<String> = (0..next(10)).map(|_| format!("{}\n", ["a", "b", "c", "}", ""][next(5)])).collect();
+            let (b, y, t) = (base.concat(), edit(&mut next, &base, "y").concat(), edit(&mut next, &base, "t").concat());
+            for keep in [false, true] {
+                let m = merge_text(b.as_bytes(), y.as_bytes(), t.as_bytes(), keep, &Labels::default());
+                if m.regions.is_empty() {
+                    assert!(!has_markers(&m.text), "seed {seed} keep={keep}: markers in clean merge");
                 }
             }
         }

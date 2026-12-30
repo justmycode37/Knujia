@@ -1,0 +1,230 @@
+queue.c
+  2-2 Value MAX = #define MAX 3
+  3-4 Type queue = struct queue  (Holds jobs.)
+  4-4 Value queue::max = int max
+  5-5 Type point_t = typedef struct point_t
+  5-5 Value point_t::x = int x
+  6-6 Type cb = typedef int (*cb)(int)
+  7-7 Type mode = enum mode
+  7-7 Value mode::A = A
+  7-7 Value mode::B = B
+  8-8 Function next = static int *next(struct queue *q, int wait)
+  9-9 Value count = int count = 0
+  10-10 Function f = void f(void)
+queue.cpp
+  2-2 Function MAX = #define MAX(a) 3
+  5-5 Type Queue = class Queue : public Base
+  5-5 Function Queue::Queue = Queue(int a)
+  5-5 Function Queue::~Queue = ~Queue()
+  5-5 Function Queue::next = int next(int wait) const
+  5-5 Value Queue::items = T *items
+  5-5 Function Queue::operator== = bool operator==(const Queue& o)
+  6-6 Type P = struct P
+  6-6 Value P::x = int x
+  7-7 Type Mode = enum class Mode
+  7-7 Value Mode::A = A
+  7-7 Value Mode::B = B
+  9-9 Function Queue::next = int Queue::next(int wait)
+  10-10 Value LIMIT = static const int LIMIT = 3
+  11-11 Function name = char *name(void)
+  12-12 Type V = using V = std::vector<int>
+queue.cs
+  3-11 Type Queue = [Serializable] public class Queue<T> : Base  (Holds jobs.)
+  6-6 Value Queue::Max = private const int Max = 3
+  6-6 Value Queue::Size = public int Size { get; set; }
+  7-7 Function Queue::Queue = public Queue(int a)
+  8-8 Function Queue::Next = public T Next(int wait)
+  9-9 Type Queue::Mode = enum Mode
+  9-9 Value Queue::Mode::A = A
+  9-9 Value Queue::Mode::B = B
+  10-10 Function Queue::Cb = delegate void Cb(int a)
+  12-12 Type IRun = interface IRun
+  12-12 Function IRun::Go = void Go(int a)
+  13-13 Type P = record P(int X)
+  14-14 Type S = struct S
+queue.css
+  2-2 Section :root = :root
+  3-3 Section .box > a:hover, #id = .box > a:hover, #id
+  4-4 Section @media (min-width: 1px) = @media (min-width: 1px)
+  5-5 Section spin = @keyframes spin
+queue.go
+  6-7 Type Queue = type Queue struct  (Queue holds jobs.)
+  7-7 Value Queue::items = items []int
+  7-7 Value Queue::Max = Max int
+  8-8 Type Run = type Run interface
+  8-8 Function Run::Go = Go(a int) error
+  9-10 Type A = A int
+  11-11 Type B = B = string
+  13-13 Value Max = const Max = 3
+  14-15 Value P = P = iota
+  16-16 Value Q = Q
+  18-18 Value v = var v, w = 1, 2
+  19-20 Function Queue::Next = func (q *Queue[T]) Next(wait int) (int, error)  (Next takes one.)
+  21-21 Function main = func main()
+queue.java
+  3-13 Type Queue = @Entity public class Queue<T> extends Base implements Run  (Holds jobs.)
+  6-6 Value Queue::MAX = private static final int MAX = 3
+  7-7 Function Queue::Queue = public Queue(int a)
+  8-9 Function Queue::next = @Override public T next(int wait) throws E  (Next.)
+  10-10 Type Queue::In = interface In
+  10-10 Function Queue::In::go = void go()
+  11-11 Type Queue::Mode = enum Mode
+  11-11 Value Queue::Mode::FAST = FAST
+  11-11 Value Queue::Mode::SLOW = SLOW(1)
+  11-11 Value Queue::Mode::x = int x
+  11-11 Function Queue::Mode::Mode = Mode(int a)
+  12-12 Type Queue::P = record P(int x, int y)
+queue.js
+  1-1 Value x = const x = require('y')
+  2-2 Function exports::go = exports.go = function (a)
+  3-3 Type A = class A
+  3-3 Value A::b = static b = 1
+  3-3 Function A::c = c()
+  4-4 Function gen = function* gen()
+  9-9 Function Box::prototype::grow = Box.prototype.grow = function(by)
+queue.json
+  2-2 Section name = "name": "queue"
+  3-6 Section scripts = "scripts"
+  4-4 Section scripts::test = "test": "node --test"
+  5-5 Section scripts::deep = "deep"
+  7-7 Section files = "files": ["a", "b"]
+queue.kt
+  5-18 Type Queue = @Serializable data class Queue<T>(val items: List<T>, var size: Int = 1) : Base()  (Holds jobs.)
+  8-8 Value Queue::max = private val max = 3
+  10-10 Function Queue::next = fun next(wait: Int): T?
+  12-17 Type Queue::Companion = companion object
+  13-13 Value Queue::Companion::X = const val X = 1
+  15-16 Function Queue::Companion::make = fun make()
+  20-23 Type Mode = enum class Mode
+  21-21 Value Mode::FAST = FAST
+  22-22 Value Mode::SLOW = SLOW
+  25-27 Type Run = interface Run
+  26-26 Function Run::go = fun go()
+  29-29 Type One = object One
+  31-33 Function top = fun String.top(a: Int)
+  35-35 Type A = typealias A = Int
+  37-37 Value top = val top = 1
+queue.md
+  1-13 Section Queue = # Queue
+  5-12 Section Use = ## Use
+  11-12 Section More = ### More
+  13-13 Section End = ## End
+queue.php
+  4-9 Type Queue = #[Attr] final class Queue extends Base implements Run  (Holds jobs.)
+  7-7 Value Queue::MAX = const MAX = 3
+  7-7 Value Queue::$size = private int $size = 1
+  8-8 Function Queue::next = public function next(int $wait = 1): ?Job
+  10-10 Type Run = interface Run
+  10-10 Function Run::go = function go()
+  11-11 Type T = trait T
+  11-11 Type Mode = enum Mode: string
+  11-11 Value Mode::A = case A = 'a'
+  11-11 Value Mode::B = case B = 'b'
+  12-12 Function top = function top($a)
+  13-13 Value X = const X = 1
+queue.py
+  4-4 Value MAX = MAX = 3
+  5-5 Value x = x: int = 4
+  6-14 Type Box = @dataclass class Box(Base)  (Holds things.)
+  9-9 Value Box::size = size: int = 1
+  10-12 Function Box::grow = def grow(self, by: int = 1) -> int  (Makes it bigger.)
+  13-14 Function Box::area = @property async def area(self)
+  15-16 Function top = def top(a, *b, **c)
+queue.rb
+  2-13 Type App = module App  (Holds jobs.)
+  4-4 Value App::MAX = MAX = 3
+  5-12 Type App::Queue = class Queue < Base
+  7-7 Function App::Queue::initialize = def initialize(a)
+  8-10 Function App::Queue::next = def next(wait: 1)
+  11-11 Function App::Queue::make = def self.make
+queue.rs
+  5-7 Type Queue = pub struct Queue<T>  (Holds jobs.)
+  7-7 Value Queue::items = items: Vec<T>
+  7-7 Value Queue::max = pub max: usize
+  9-10 Type Mode = pub enum Mode  (How.)
+  10-10 Value Mode::Fast = Fast
+  10-10 Value Mode::Slow = Slow { by: u32 }
+  13-16 Function Queue::next = pub fn next(&mut self, wait: u64) -> Option<T> where T: Copy  (Takes the next one.)
+  18-18 Type impl fmt::Display for Queue<u8> = impl fmt::Display for Queue<u8>
+  18-18 Function Queue::fmt = fn fmt(&self)
+  19-19 Value MAX = pub const MAX: usize = 3
+  20-20 Value X = static mut X: u8 = 1
+  21-21 Type Run = trait Run
+  21-21 Value Run::N = const N: u8
+  21-21 Function Run::run = fn run(&self)
+  21-21 Type Run::Out = type Out
+  22-22 Type inner = mod inner
+  22-22 Function inner::deep = pub fn deep()
+  23-23 Function hi = macro_rules! hi
+  24-24 Type Alias = type Alias = Queue<u8>
+  25-25 Type tests = mod tests
+  25-25 Function tests::works = fn works()
+queue.sh
+  2-2 Value MAX = MAX=3
+  3-4 Function go = go()  (Goes.)
+  5-5 Function stop = function stop
+  6-6 Value Y = export Y=2
+queue.swift
+  2-10 Type Queue = @MainActor public final class Queue<T>: Base, Run  (Holds jobs.)
+  4-4 Value Queue::items = private var items: [T] = []
+  5-5 Value Queue::max = static let max = 3
+  6-6 Function Queue::init = init(a: Int)
+  7-7 Function Queue::next = func next(_ wait: Int, for x: Int = 1) async throws -> T?
+  8-8 Type Queue::Mode = enum Mode: String
+  8-8 Value Queue::Mode::fast = case fast, slow(by: Int)
+  9-9 Function Queue::subscript = subscript(i: Int) -> T
+  11-11 Type S = struct S
+  11-11 Value S::x = var x: Int { 1 }
+  12-12 Type Run = protocol Run
+  12-12 Function Run::go = func go()
+  12-12 Value Run::y = var y: Int { get }
+  13-13 Type extension Queue: Codable = extension Queue: Codable
+  13-13 Function Queue::more = func more()
+  14-14 Type A = typealias A = Int
+  15-15 Value top = let top = 1
+  16-16 Function main = func main()
+  17-17 Type Act = actor Act
+queue.toml
+  1-1 Section name = name = "x"
+  2-4 Section package = [package]
+  3-3 Section package::version = version = "1"
+  4-4 Section package::a.b = a.b = 2
+  5-6 Section bin = [[bin]]
+  6-6 Section bin::list = list = [1, 2]
+queue.ts
+  3-4 Function load = export async function load<T>(x: string, y = 2): Promise<T>  (Loads.)
+  5-5 Function run = export const run = async (a: number)
+  6-6 Value LIMIT = const LIMIT = 5
+  6-6 Value other = other = 3
+  7-14 Type Box = export default class Box extends Base<string> implements I
+  8-8 Value Box::size = private size = 1
+  9-9 Value Box::#x = static #x: number
+  10-10 Function Box::constructor = constructor(private a: string)
+  11-11 Function Box::area = get area(): number
+  12-12 Function Box::grow = grow(by: number)
+  13-13 Function Box::go = go = ()
+  15-15 Type I = export interface I
+  15-15 Value I::name = name: string
+  15-15 Function I::f = f(x: number): void
+  16-16 Type U = export type U = 'a' | 'b'
+  17-17 Type E = enum E
+  17-17 Value E::A = A
+  17-17 Value E::B = B = 2
+  18-18 Type N = namespace N
+  18-18 Function N::inside = export function inside()
+  21-21 Function ext = declare function ext(a: string): void
+  22-22 Function over = function over(a: string): void
+  23-23 Function over = function over(a: any)
+queue.tsx
+  2-2 Type Props = type Props
+  2-2 Value Props::name = name: string
+  2-2 Value Props::size = size?: number
+  3-7 Function Queue = export const Queue: React.FC<Props> = ({ name })  (Shows a queue.)
+  8-8 Function Page = export default function Page()
+queue.yaml
+  2-2 Section name = name: ci
+  3-3 Section on = on: [push]
+  4-9 Section jobs = jobs
+  5-9 Section jobs::test = test
+  10-10 Section q = "q": 1
+  12-12 Section b = b: 2

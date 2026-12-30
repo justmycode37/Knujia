@@ -2,9 +2,7 @@
 //! tests all read this one table, so they can't disagree.
 
 use crate::ids::*;
-use crate::objects::Edits;
 use crate::reply::some;
-use crate::time::Millis;
 use crate::{Error, Result, err, words};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -86,8 +84,8 @@ inputs! {
     u32 => Kind::Number,
     TaskWord => Kind::Word(TaskWord::WORDS),
     Verdict => Kind::Word(Verdict::WORDS),
+    Moment => Kind::Word(Moment::WORDS),
     Map<String, Value> => Kind::Object,
-    Imported => Kind::Object,
 }
 
 impl Input for bool {
@@ -110,18 +108,12 @@ words! {
     pub enum TaskWord { Open = "open", Done = "done", Cancelled = "cancelled" }
 }
 words! {
-    pub enum Verdict { Approve = "approve", Changes = "changes" }
+    /// When a hook runs: before an agent edits something, after it did anything, and when it is
+    /// about to stop.
+    pub enum Moment { Before = "before", After = "after", End = "end" }
 }
-
-/// A change that comes from somewhere else, such as a commit.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Imported {
-    pub author: String,
-    pub at: Millis,
-    pub summary: String,
-    #[serde(default)]
-    pub why: String,
-    pub edits: Edits,
+words! {
+    pub enum Verdict { Approve = "approve", Changes = "changes" }
 }
 
 /// Defines structs together with their fields as data. The comments are what agents get to read.
@@ -234,8 +226,8 @@ commands! {
         /// What the person will notice, in their words and without any of ours: "Search finds
         /// everything at once". Leave out if they won't notice anything.
         people: Option<String>,
-        /// What shows it: a picture or clip (its path), or a number. With an arrow it is before and
-        /// after: "old.png -> new.png", "1.4 s -> 2 ms".
+        /// What shows it: the path of a picture, a clip or a small page to touch (see "knujia guide
+        /// proof"), or a number. With an arrow, before and after: "old.png -> new.png", "1.4 s -> 2 ms".
         proof: Vec<String>,
         /// This is a step, and the task stays yours.
         more: bool,
@@ -281,7 +273,7 @@ commands! {
 
     /// Add a task or change one. Split work so that agents can work side by side: in different
     /// files, or with a promise between them. A task closes by itself when its work lands.
-    task Task {
+    task [Desk] Task {
         /// The one to change, such as T4. Leave out to add one.
         task: Option<TaskId>,
         /// What to do, in a few words.
@@ -298,7 +290,8 @@ commands! {
         note: Option<String>,
         /// The person's message this comes from, such as M7. It becomes a goal, in their words.
         asked_in: Option<MessageId>,
-        /// Add several at once.
+        /// Add several at once. With task they are its parts: it waits, and comes back when all of
+        /// them are done.
         tasks: Vec<NewTask>,
     }
 
@@ -340,7 +333,7 @@ commands! {
     }
 
     /// See or change the project's rules: checks, approvals, reviewers, blind_reviews, keep_both,
-    /// parallel_checks, agent_timeout_min, max_file_mb, preview.
+    /// parallel_checks, agent_timeout_min, max_file_mb, preview, mirror.
     policy [Person] Policy {
         /// Settings to change.
         set: Option<Map<String, Value>>,
@@ -366,16 +359,22 @@ commands! {
         at: Option<String>,
     }
 
-    /// Saves a directory on its own while its agent works, and says nothing. A person's directory
-    /// without edits moves to the newest trunk.
-    keep [Internal Desk] Keep {}
+    /// Saves a directory on its own while its agent works, and says nothing, unless a hook asks. A
+    /// person's directory without edits moves to the newest trunk.
+    keep [Internal Desk] Keep {
+        /// Set by a hook, which can tell the agent something at this moment.
+        moment: Option<Moment>,
+        /// Before: what the agent is about to edit, such as src/a.rs:40-60.
+        about: Option<String>,
+    }
 
     /// Where an agent is and what it has to know, for one that has just forgotten everything.
     recall [Internal Desk] Recall {}
 
-    /// Lands changes from elsewhere, such as commits, one after the other.
+    /// Brings in the history of a Git repository, as the beginning of a project.
     import [Internal Person] Import {
-        changes: Vec<Imported>,
+        /// Its address, or its path on the computer that the hub runs on.
+        from: String,
     }
 }
 
@@ -554,7 +553,7 @@ mod tests {
     #[test]
     fn errors_name_the_field() {
         assert_eq!(error::<Land>(json!({ "summary": "a" })), "\"why\" is missing.");
-        assert_eq!(error::<Keep>(json!({ "x": 1 })), "There is no field \"x\". It takes none.");
+        assert_eq!(error::<Recall>(json!({ "x": 1 })), "There is no field \"x\". It takes none.");
         assert_eq!(error::<Undo>(json!({ "from": "K1" })), "There is no field \"from\". Fields: what, why.");
         assert_eq!(error::<Start>(json!({ "wait_s": -1 })), "wait_s must be a whole number.");
         assert_eq!(error::<Task>(json!({ "task": "K1" })), "\"K1\" is not a task id. They look like T12.");

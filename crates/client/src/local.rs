@@ -1,0 +1,315 @@
+//! What lies on this computer: which hub and which project a directory belongs to, tokens, which
+//! conversation is which agent, and the hub itself if it runs here.
+
+use knujia_core::{Result, VERSION, err, fail};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Where everything is that belongs to this person and not to a project.
+pub fn home() -> Result<PathBuf> {
+    match std::env::var_os("KNUJIA_HOME").filter(|home| !home.is_empty()) {
+        Some(home) => Ok(home.into()),
+        None => Ok(std::env::home_dir().ok_or_else(|| err!("no_home", "There is no home directory. Set KNUJIA_HOME to a directory for Knujia."))?.join(".knujia")),
+    }
+}
+
+// --- Files that are whole or not there ---
+
+fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
+    match fs::read(file) {
+        Ok(text) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display())),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn private_dir(dir: &Path) -> Result<()> {
+    Ok(DirBuilder::new().recursive(true).mode(0o700).create(dir)?)
+}
+
+/// Writes a file that only its owner can read, in one step.
+pub fn write_private(file: &Path, value: &impl Serialize) -> Result<()> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    private_dir(dir)?;
+    let new = file.with_extension(format!("{}.new", std::process::id()));
+    // Left over from a process with the same number that didn't come to an end.
+    _ = fs::remove_file(&new);
+    let mut out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    let written = out.write_all(format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes()).and_then(|()| out.sync_all()).and_then(|()| fs::rename(&new, file));
+    if written.is_err() {
+        _ = fs::remove_file(&new);
+    }
+    Ok(written?)
+}
+
+/// Changes a file of names and texts. Others who do the same wait, so that nothing gets lost.
+fn change(file: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    private_dir(dir)?;
+    let lock = File::create(file.with_extension("lock"))?;
+    lock.lock()?;
+    let mut all = read(file)?.unwrap_or_default();
+    change(&mut all);
+    write_private(file, &all)
+}
+
+fn text(file: &Path, key: &str) -> Result<Option<String>> {
+    Ok(read::<Map<String, Value>>(file)?.and_then(|all| Some(all.get(key)?.as_str()?.to_string())))
+}
+
+// --- Which project ---
+
+/// Which hub and project a directory belongs to, in its `.knujia/config.json`. An agent's
+/// directory also says whose it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub hub: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl Config {
+    pub fn read(dir: &Path) -> Result<Option<Config>> {
+        read(&dir.join(".knujia/config.json"))
+    }
+
+    pub fn write(&self, dir: &Path) -> Result<()> {
+        write_private(&dir.join(".knujia/config.json"), self)
+    }
+}
+
+/// The nearest directory that belongs to a project, looking upwards.
+pub fn find(from: &Path) -> Result<Option<(PathBuf, Config)>> {
+    for dir in from.ancestors() {
+        if let Some(config) = Config::read(dir)? {
+            return Ok(Some((dir.to_path_buf(), config)));
+        }
+    }
+    Ok(None)
+}
+
+// --- Who ---
+
+/// A person's token for a hub.
+pub fn person_token(hub: &str) -> Result<Option<String>> {
+    text(&home()?.join("credentials.json"), hub)
+}
+
+pub fn save_token(hub: &str, token: &str) -> Result<()> {
+    change(&home()?.join("credentials.json"), |all| _ = all.insert(hub.into(), token.into()))
+}
+
+/// Which agent a conversation is. Conversations outlive processes: a resumed one is the same agent.
+pub fn session_agent(project_dir: &Path, session: &str) -> Result<Option<String>> {
+    text(&project_dir.join(".knujia/sessions.json"), session)
+}
+
+/// More than anyone can have open. The oldest are forgotten.
+const SESSIONS: usize = 1000;
+
+pub fn remember_session(project_dir: &Path, session: &str, agent: &str) -> Result<()> {
+    change(&project_dir.join(".knujia/sessions.json"), |all| {
+        all.shift_remove(session);
+        all.insert(session.into(), agent.into());
+        let too_many = all.len().saturating_sub(SESSIONS);
+        *all = std::mem::take(all).into_iter().skip(too_many).collect();
+    })
+}
+
+// --- The hub on this computer ---
+
+pub const DEFAULT_HUB: &str = "http://127.0.0.1:7420";
+
+fn address(hub: &str) -> &str {
+    hub.strip_prefix("http://").unwrap_or(hub).split('/').next().unwrap_or_default()
+}
+
+/// Whether a hub runs on this computer, so that we may start it.
+pub fn is_local(hub: &str) -> bool {
+    let address = address(hub);
+    hub.starts_with("http://") && matches!(address.rsplit_once(':').map_or(address, |(host, _)| host), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+#[derive(Debug, Deserialize)]
+struct About {
+    /// Its version.
+    knujia: String,
+    pid: u32,
+}
+
+/// Asks who is there. `None` if nobody answers, or not a hub.
+fn about(hub: &str) -> Option<About> {
+    let patience = Duration::from_secs(2);
+    let address = address(hub).to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&address, patience).ok()?;
+    stream.set_read_timeout(Some(patience)).ok()?;
+    stream.write_all(format!("GET /api HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    let mut answer = String::new();
+    stream.take(64 * 1024).read_to_string(&mut answer).ok()?;
+    serde_json::from_str(answer.split_once("\r\n\r\n")?.1).ok()
+}
+
+/// Set in the shells of agents. The hub isn't part of anyone's conversation, and neither are the
+/// agents it starts.
+const CONVERSATION: [&str; 9] = [
+    "AI_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID",
+    "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
+];
+
+/// Makes sure that a hub on this computer runs, and isn't older than we are.
+pub fn ensure(hub: &str) -> Result<()> {
+    if about(hub).is_some_and(|there| !is_older(&there.knujia, VERSION)) {
+        return Ok(());
+    }
+    if !is_local(hub) {
+        fail!("hub_down", "The hub at {hub} does not answer.");
+    }
+    // It would be locked in with whoever started it.
+    if std::env::var_os("CODEX_SANDBOX").is_some() {
+        return Err(err!("hub_down", "The hub can't be started or reached from inside this sandbox.").status(503).next("Use Knujia's tools instead of the command line: they run outside of it."));
+    }
+    let home = home()?;
+    let data = home.join("hub");
+    private_dir(&data)?;
+    let lock = File::create(home.join("start.lock"))?;
+    lock.lock()?;
+    // Somebody else may have done it while we waited.
+    if let Some(there) = about(hub) {
+        // One that isn't from our home belongs to somebody else, whatever its version.
+        if !is_older(&there.knujia, VERSION) || pid_file(&home) != Some(there.pid) {
+            return Ok(());
+        }
+        end(there.pid)?;
+    }
+    let mut log = OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(data.join("hub.log"))?;
+    let begin = log.seek(SeekFrom::End(0))?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
+    CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
+    // A group of its own, so that it doesn't end with the shell of whoever needed it first.
+    let mut child = command.current_dir(&home).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).process_group(0).spawn()?;
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(20) {
+        if about(hub).is_some() {
+            return Ok(());
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut said = String::new();
+    log.seek(SeekFrom::Start(begin))?;
+    _ = log.take(4000).read_to_string(&mut said);
+    Err(err!("hub_down", "The hub on this computer did not start. {}", said.trim()).status(503).next(format!("See {}.", data.join("hub.log").display())))
+}
+
+fn pid_file(home: &Path) -> Option<u32> {
+    fs::read_to_string(home.join("hub/hub.pid")).ok()?.trim().parse().ok()
+}
+
+/// Stops the hub of this home. It starts again when somebody needs it, and goes on with what it
+/// was doing. Says whether it ran.
+pub fn stop() -> Result<bool> {
+    match pid_file(&home()?) {
+        Some(pid) if is_alive(pid) => end(pid).map(|()| true),
+        _ => Ok(false),
+    }
+}
+
+fn is_alive(pid: u32) -> bool {
+    use rustix::process::{Pid, test_kill_process};
+    // Not allowed to touch it means that it is there.
+    i32::try_from(pid).ok().and_then(Pid::from_raw).is_some_and(|pid| !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH)))
+}
+
+fn end(pid: u32) -> Result<()> {
+    use rustix::process::{Pid, Signal, kill_process};
+    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+        kill_process(pid, Signal::TERM)?;
+    }
+    let begun = Instant::now();
+    while is_alive(pid) {
+        if begun.elapsed() > Duration::from_secs(20) {
+            fail!("busy", "The hub (process {pid}) does not stop.");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Compares versions such as 0.10.2. What isn't a number counts as 0.
+fn is_older(this: &str, that: &str) -> bool {
+    let parts = |version: &str| version.split(['.', '-']).take(3).map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
+    parts(this) < parts(that)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_knows_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { hub: DEFAULT_HUB.into(), project: "p".into(), agent: None, token: None };
+        config.write(dir.path()).unwrap();
+        let deep = dir.path().join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        assert_eq!(find(&deep).unwrap(), Some((dir.path().to_path_buf(), config)));
+        fs::write(dir.path().join(".knujia/config.json"), "{").unwrap();
+        assert!(find(&deep).unwrap_err().is("damaged"));
+    }
+
+    #[test]
+    fn sessions_are_kept_when_many_come_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let dir = dir.path();
+                scope.spawn(move || remember_session(dir, &format!("s{n}"), &format!("a{n}")).unwrap());
+            }
+        });
+        for n in 0..16 {
+            assert_eq!(session_agent(dir.path(), &format!("s{n}")).unwrap(), Some(format!("a{n}")));
+        }
+        assert_eq!(session_agent(dir.path(), "x").unwrap(), None);
+    }
+
+    #[test]
+    fn files_are_private_and_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x/credentials.json");
+        write_private(&file, &"secret").unwrap();
+        write_private(&file, &"other").unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_a_hub_on_this_computer_is_ours() {
+        for hub in ["http://127.0.0.1:7420", "http://localhost", "http://[::1]:80"] {
+            assert!(is_local(hub), "{hub}");
+        }
+        for hub in ["https://localhost", "http://example.org:7420", "http://127.0.0.1.example.org", ""] {
+            assert!(!is_local(hub), "{hub}");
+        }
+    }
+
+    #[test]
+    fn versions_have_an_order() {
+        assert!(is_older("0.2.0", "0.10.0") && is_older("0.2.0", "0.2.1") && !is_older("0.2.0", "0.2.0") && !is_older("1.0.0", "0.9.9"));
+    }
+}

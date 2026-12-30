@@ -1,0 +1,216 @@
+//! HTTP to one hub, as little of it as is needed. Whatever breaks on the way is tried again: every
+//! call has an id, and the hub answers a call that it has seen before with its first answer.
+
+use crate::local;
+use knujia_core::{Error, Result, err, fail};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// How long a hub may be away before we give up. It takes a second or two to start again.
+const AWAY: Duration = Duration::from_secs(15);
+/// How long the hub may think about something, on top of what the call wants to wait.
+const THINK: Duration = Duration::from_secs(180);
+/// Longer lines than this are no HTTP.
+const LINE: u64 = 64 << 10;
+
+pub struct Connection {
+    hub: String,
+    /// Host and port.
+    address: String,
+    token: String,
+    /// Open connections that nobody is using.
+    idle: Mutex<Vec<BufReader<TcpStream>>>,
+    /// The hub was there once, and it isn't older than we are.
+    is_ready: AtomicBool,
+}
+
+impl Connection {
+    pub fn new(hub: &str, token: &str) -> Result<Connection> {
+        let Some(address) = hub.strip_prefix("http://").map(|rest| rest.trim_end_matches('/')) else {
+            return Err(err!("bad_address", "{hub} is no address of a hub.").next("It looks like http://10.0.0.5:7420. For a hub behind https, use a tunnel such as ssh -L 7420:localhost:7420."));
+        };
+        if address.is_empty() || token.contains(['\r', '\n']) || address.contains(['/', ' ', '\r', '\n']) {
+            fail!("bad_address", "{hub} is no address of a hub.");
+        }
+        let has_port = address.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+        let address = if has_port { address.into() } else { format!("{address}:80") };
+        Ok(Connection { hub: hub.into(), address, token: token.into(), idle: Mutex::default(), is_ready: AtomicBool::new(false) })
+    }
+
+    /// Asks until there is an answer. `wait` is how long the call itself may take to answer.
+    pub fn post(&self, path: &str, headers: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>> {
+        let until = Instant::now() + AWAY;
+        let mut nap = Duration::from_millis(5);
+        loop {
+            if !self.is_ready.load(Ordering::Relaxed) && local::is_local(&self.hub) {
+                local::ensure(&self.hub)?;
+                self.is_ready.store(true, Ordering::Relaxed);
+            }
+            let error = match self.send(path, headers, body, wait + THINK) {
+                Ok((status, answer)) => return read(status, answer),
+                Err(e) => e,
+            };
+            self.is_ready.store(false, Ordering::Relaxed);
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || Instant::now() > until {
+                return Err(self.down(&error));
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_secs(1));
+        }
+    }
+
+    /// Asks once, for someone who can't wait.
+    pub fn post_quickly(&self, path: &str, headers: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let (status, answer) = self.send(path, headers, body, Duration::from_secs(2)).map_err(|e| self.down(&e))?;
+        read(status, answer)
+    }
+
+    fn down(&self, error: &io::Error) -> Error {
+        err!("hub_down", "The hub at {} does not answer: {error}.", self.hub).status(503).next("Try again. Your files are safe, and nothing is done twice.")
+    }
+
+    fn send(&self, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>)> {
+        let head = format!(
+            "POST /api/{path} HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {}\r\ncontent-type: application/octet-stream\r\n{headers}content-length: {}\r\n\r\n",
+            self.address, self.token, body.len()
+        );
+        // A connection that was idle may be closed on the other side. Then a new one is worth a try
+        // at once.
+        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        if let Some(stream) = idle
+            && let Ok(answer) = self.exchange(stream, &head, body, patience)
+        {
+            return Ok(answer);
+        }
+        let mut last = io::Error::new(ErrorKind::NotFound, "there is no such address");
+        for address in self.address.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&address, Duration::from_secs(5).min(patience)) {
+                Ok(stream) => {
+                    stream.set_nodelay(true)?;
+                    return self.exchange(BufReader::with_capacity(64 << 10, stream), &head, body, patience);
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn exchange(&self, mut stream: BufReader<TcpStream>, head: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>)> {
+        stream.get_ref().set_read_timeout(Some(patience))?;
+        stream.get_ref().set_write_timeout(Some(patience))?;
+        let out = stream.get_mut();
+        // The hub may refuse a body before it has all of it. Then its answer says why.
+        let sent = out.write_all(head.as_bytes()).and_then(|()| out.write_all(body));
+        let (status, answer, stays_open) = match receive(&mut stream) {
+            Err(e) => return Err(sent.err().unwrap_or(e)),
+            Ok(answer) => answer,
+        };
+        if sent.is_ok() && stays_open {
+            self.idle.lock().unwrap_or_else(PoisonError::into_inner).push(stream);
+        }
+        Ok((status, answer))
+    }
+}
+
+fn read(status: u16, answer: Vec<u8>) -> Result<Vec<u8>> {
+    if status < 300 { Ok(answer) } else { Err(Error::from_json(status, serde_json::from_slice(&answer).unwrap_or_default())) }
+}
+
+/// Reads an answer: its status, its body, and whether the connection can be used again.
+fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool)> {
+    let bad = || io::Error::new(ErrorKind::InvalidData, "that is no hub");
+    let status = line(stream)?.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let (mut length, mut chunked, mut stays_open) = (None, false, true);
+    loop {
+        let line = line(stream)?;
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').ok_or_else(bad)?;
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => length = Some(value.parse::<u64>().map_err(|_| bad())?),
+            "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
+            "connection" => stays_open = !value.eq_ignore_ascii_case("close"),
+            _ => {}
+        }
+    }
+    let mut body = vec![];
+    let mut take = |stream: &mut dyn BufRead, size: u64| match stream.take(size).read_to_end(&mut body)? as u64 {
+        read if read < size => Err(io::Error::from(ErrorKind::UnexpectedEof)),
+        _ => Ok(()),
+    };
+    if chunked {
+        // Our hub doesn't do this, but what stands between us and it may.
+        loop {
+            let size = line(stream)?;
+            let size = u64::from_str_radix(size.split(';').next().unwrap_or_default().trim(), 16).map_err(|_| bad())?;
+            if size == 0 {
+                while !line(stream)?.is_empty() {}
+                break;
+            }
+            take(stream, size)?;
+            line(stream)?;
+        }
+    } else {
+        take(stream, length.ok_or_else(bad)?)?;
+    }
+    Ok((status, body, stays_open))
+}
+
+fn line(stream: &mut impl BufRead) -> io::Result<String> {
+    let mut line = String::new();
+    stream.take(LINE).read_line(&mut line)?;
+    match line.strip_suffix('\n') {
+        Some(line) => Ok(line.trim_end_matches('\r').into()),
+        // Also if nothing came at all: the hub has closed the connection.
+        None => Err(ErrorKind::UnexpectedEof.into()),
+    }
+}
+
+/// A new id for a call.
+pub fn new_id() -> String {
+    let mut bytes = [0; 12];
+    getrandom::fill(&mut bytes).expect("the system has random numbers");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn got(text: &str) -> io::Result<(u16, Vec<u8>, bool)> {
+        receive(&mut text.as_bytes())
+    }
+
+    #[test]
+    fn answers_are_read_in_both_forms() {
+        assert_eq!(got("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi").unwrap(), (200, b"hi".into(), true));
+        assert_eq!(got("HTTP/1.1 409 Conflict\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n2\r\nhi\r\n4;x=y\r\n you\r\n0\r\n\r\n").unwrap(), (409, b"hi you".into(), false));
+    }
+
+    #[test]
+    fn what_is_cut_off_or_no_answer_is_an_error() {
+        let whole = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+        for end in 0..whole.len() {
+            assert!(got(&whole[..end]).is_err(), "{end}");
+        }
+        let long = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "y".repeat(100_000));
+        for text in ["SSH-2.0-OpenSSH\r\n", "HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200 OK\r\ncontent-length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nxyz\r\n", &long] {
+            assert!(got(text).is_err(), "{}", &text[..40.min(text.len())]);
+        }
+    }
+
+    #[test]
+    fn an_address_is_checked() {
+        for hub in ["https://a", "a:1", "http://", "http://a/b", "http://a\r\nx: y"] {
+            assert!(Connection::new(hub, "t").is_err_and(|e| e.is("bad_address")), "{hub}");
+        }
+        assert_eq!(Connection::new("http://a/", "t").unwrap().address, "a:80");
+        assert_eq!(Connection::new("http://[::1]:7420", "t").unwrap().address, "[::1]:7420");
+        assert!(Connection::new("http://a", "t\r\nx: y").is_err());
+    }
+}

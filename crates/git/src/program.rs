@@ -1,0 +1,186 @@
+//! Runs `git`.
+
+use knujia_core::{Error, Result, err, fail};
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Settings that hold whatever a person has configured: no hooks, no cleaning up behind our back,
+/// and no addresses that run a program. On a Mac Git would take "a" and "A" for one name, and the
+/// same trunk would get other commits than on Linux.
+const ALWAYS: [&str; 8] = [
+    "core.hooksPath=/dev/null",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "protocol.ext.allow=never",
+    "core.ignoreCase=false",
+    "core.protectHFS=false",
+    "core.protectNTFS=false",
+    // Quicker than a file for every object, and `Mirror::exchange` tidies up.
+    "fastimport.unpackLimit=1",
+];
+
+/// On a Mac `git` first looks for the real one, every time. That takes three times as long as most
+/// of what we ask it.
+fn program() -> &'static Path {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    FOUND.get_or_init(|| {
+        let out = Command::new("git").arg("--exec-path").stdin(Stdio::null()).output();
+        let real = out.ok().map(|out| Path::new(String::from_utf8_lossy(&out.stdout).trim()).join("git"));
+        real.filter(|path| ["/Applications/", "/Library/Developer/"].iter().any(|dir| path.starts_with(dir)) && path.exists()).unwrap_or_else(|| "git".into())
+    })
+}
+
+fn git(repo: &Path) -> Command {
+    let mut command = Command::new(program());
+    command.arg("--git-dir").arg(repo);
+    ALWAYS.iter().for_each(|setting| _ = command.args(["-c", setting]));
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+}
+
+/// For work inside the mirror. Nothing of the person's setup gets in, so the results are the same
+/// for everyone.
+pub fn local(repo: &Path) -> Command {
+    let mut command = git(repo);
+    command.env_clear().envs(std::env::vars_os().filter(|(name, _)| ["PATH", "TMPDIR", "DEVELOPER_DIR"].iter().any(|n| name == n)));
+    command.envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("LC_ALL", "C"), ("TZ", "UTC")]);
+    command
+}
+
+/// For talking to other repositories. Uses the person's credentials, and never asks for any.
+pub fn remote(repo: &Path) -> Command {
+    let mut command = git(repo);
+    person(&mut command);
+    command
+}
+
+fn person(command: &mut Command) {
+    // A hub that was started from a Git hook would otherwise work in that repository.
+    ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE"].iter().for_each(|name| _ = command.env_remove(name));
+    command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never"), ("GCM_INTERACTIVE", "never"), ("LC_ALL", "C")]);
+}
+
+/// Asks a person's repository something. `None` if there is no answer.
+pub fn ask(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut command = Command::new(program());
+    person(&mut command);
+    let out = command.arg("-C").arg(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A program that ends when nobody needs it any more.
+pub struct Running(pub Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        _ = self.0.kill();
+        _ = self.0.wait();
+    }
+}
+
+pub fn spawn(command: &mut Command) -> Result<Running> {
+    command.spawn().map(Running).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => no_git(),
+        _ => error.into(),
+    })
+}
+
+fn no_git() -> Error {
+    err!("no_git", "Git is not installed on the computer that the hub runs on.").next("Install Git, for example with \"xcode-select --install\" or your package manager.")
+}
+
+/// What Git said about a failure, in one line.
+pub fn failure(what: &str, stderr: &[u8]) -> Error {
+    let text = String::from_utf8_lossy(stderr);
+    // On a Mac without developer tools there is a `git` that only offers to install them.
+    if text.contains("xcode-select") || text.contains("xcrun:") {
+        return no_git();
+    }
+    let said: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("hint:")).collect();
+    err!("git_failed", "Git could not {what}: {}", knujia_core::reply::short(&said.join(" "), 600))
+}
+
+/// Runs a command to its end and gives its output.
+pub fn run(command: &mut Command, what: &str) -> Result<Vec<u8>> {
+    let out = finish(spawn(command)?, None, &AtomicBool::new(false))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(failure(what, &out.stderr)) }
+}
+
+/// The same for a question: `None` if Git says no.
+pub fn check(command: &mut Command, what: &str) -> Result<Option<Vec<u8>>> {
+    let out = finish(spawn(command)?, None, &AtomicBool::new(false))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(out.stdout)),
+        Some(1) => Ok(None),
+        _ => Err(failure(what, &out.stderr)),
+    }
+}
+
+/// Runs a command that depends on a network. It is stopped, with everything it started, when the
+/// time is up or `stop` is set.
+///
+/// What it complains about goes to a file: an SSH connection that is kept for later would hold a
+/// pipe open, and we would wait for it.
+pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, stop: &AtomicBool) -> Result<Vec<u8>> {
+    let said = repo.join("knujia.said");
+    let mut command = remote(repo);
+    command.args(args).process_group(0).stderr(std::fs::File::create(&said)?);
+    let out = finish(spawn(&mut command)?, Some(limit), stop)?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let error = failure(what, &std::fs::read(&said).unwrap_or_default());
+    Err(match error.is("git_failed") {
+        true => error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question."),
+        false => error,
+    })
+}
+
+/// Waits for a program while reading what it says. With a limit it must lead its own process group.
+fn finish(mut running: Running, limit: Option<Duration>, stop: &AtomicBool) -> Result<Output> {
+    let started = Instant::now();
+    let child = &mut running.0;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    thread::scope(|scope| {
+        let read = |pipe: Option<Box<dyn Read + Send>>| {
+            scope.spawn(move || {
+                let mut data = vec![];
+                pipe.map(|mut pipe| pipe.read_to_end(&mut data)).transpose().map(|_| data)
+            })
+        };
+        let out = read(stdout.map(|p| Box::new(p) as _));
+        let err = read(stderr.map(|p| Box::new(p) as _));
+        let mut late = false;
+        let status = match limit {
+            None => child.wait()?,
+            Some(limit) => {
+                let mut nap = Duration::from_millis(1);
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        break status;
+                    }
+                    if started.elapsed() > limit || stop.load(Ordering::Relaxed) {
+                        late = true;
+                        if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
+                            _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                        }
+                        break child.wait()?;
+                    }
+                    thread::sleep(nap);
+                    nap = (nap * 2).min(Duration::from_millis(50));
+                }
+            }
+        };
+        if late {
+            fail!("git_timeout", "Git got no answer within {} s.", started.elapsed().as_secs());
+        }
+        let done = |data: thread::Result<std::io::Result<Vec<u8>>>| data.map_err(|_| err!("internal", "Reading from Git failed.").status(500))?.map_err(Error::from);
+        Ok(Output { status, stdout: done(out.join())?, stderr: done(err.join())? })
+    })
+}

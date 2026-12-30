@@ -30,6 +30,15 @@ pub struct Desk {
     /// The work the directory was last used for.
     pub workspace: Option<WorkspaceId>,
     pub tree: Hash,
+    /// Which answer the directory holds: another random number whenever one was put in place. If
+    /// the hub gets the same one twice, its last answer was lost or came too late, and only what
+    /// changed since the last request is new. Without this, an agent would collide with itself.
+    #[serde(default)]
+    pub stamp: u64,
+    /// Goes up with the edits that were found since then. So a request that was held up somewhere
+    /// can't undo what a later one has brought.
+    #[serde(default)]
+    pub turn: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub edits: Edits,
     /// What the agent has read since the last request.
@@ -66,6 +75,10 @@ pub struct Move {
     /// Every path that differs from the directory as it was sent, or `None` if it should go.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, Option<FileRef>>,
+    /// Edits that were sent and are not part of `tree`, because the hub can't store them, with what
+    /// `tree` has instead. They stay in the directory as edits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub left_out: BTreeMap<String, Option<FileRef>>,
 }
 
 pub fn pack(head: &impl Serialize, blobs: &[(Hash, Arc<[u8]>)]) -> Result<Vec<u8>> {
@@ -124,7 +137,7 @@ mod tests {
         let data: Arc<[u8]> = b"hello\0world".as_slice().into();
         let hash = Hash::of(&data);
         let edits = [("a".to_string(), Some(FileRef { kind: Kind::File, hash })), ("b".to_string(), None)].into();
-        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }] }) };
+        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }] }) };
         let mut packed = pack(&sent, &[(hash, data.clone())]).unwrap();
         let (got, blobs) = unpack::<Request>(&packed).unwrap();
         assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(&sent).unwrap());

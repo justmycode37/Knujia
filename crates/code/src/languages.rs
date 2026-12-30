@@ -1,0 +1,326 @@
+//! The languages, as one table. A row says what the grammar of a language calls the things that
+//! Knujia knows. Everything else works the same for all of them.
+
+use crate::Kind;
+use std::sync::OnceLock;
+use tree_sitter_language::LanguageFn;
+
+/// What a node of the syntax tree is to Knujia.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Role {
+    Other,
+    /// Has a name and is worth talking about.
+    Item(Kind),
+    /// Goes around an item and belongs to it, such as `export` or a decorated function.
+    Wrap,
+    /// Holds items without being one itself: a namespace, an `#ifdef`.
+    Space,
+    /// Holds the members of a type.
+    Members,
+    /// Its elements can be added independently of each other: an array, a dictionary, names of an import.
+    List,
+    /// One case of a `match`. Only for languages where cases don't fall through.
+    Case,
+    Import,
+    Comment,
+    /// Belongs to the item that follows: `#[test]`.
+    Attribute,
+}
+
+struct Row {
+    /// File endings, or whole file names.
+    files: &'static str,
+    grammar: LanguageFn,
+    functions: &'static str,
+    types: &'static str,
+    values: &'static str,
+    sections: &'static str,
+    wraps: &'static str,
+    spaces: &'static str,
+    members: &'static str,
+    lists: &'static str,
+    cases: &'static str,
+    imports: &'static str,
+    /// How deep the outline goes.
+    depth: usize,
+}
+
+const NONE: Row = Row {
+    files: "", grammar: tree_sitter_json::LANGUAGE, functions: "", types: "", values: "", sections: "", wraps: "", spaces: "",
+    members: "", lists: "", cases: "", imports: "", depth: usize::MAX,
+};
+
+const JAVASCRIPT: Row = Row {
+    files: "js mjs cjs jsx",
+    grammar: tree_sitter_javascript::LANGUAGE,
+    functions: "function_declaration generator_function_declaration method_definition",
+    types: "class_declaration",
+    values: "variable_declarator field_definition assignment_expression",
+    wraps: "export_statement lexical_declaration variable_declaration expression_statement",
+    members: "class_body",
+    lists: "named_imports export_clause object array",
+    imports: "import_statement",
+    ..NONE
+};
+
+const TYPESCRIPT: Row = Row {
+    files: "ts mts cts",
+    grammar: tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+    functions: "function_declaration generator_function_declaration function_signature method_definition method_signature abstract_method_signature",
+    types: "class_declaration abstract_class_declaration interface_declaration enum_declaration type_alias_declaration internal_module module",
+    values: "variable_declarator public_field_definition property_signature enum_assignment property_identifier assignment_expression",
+    wraps: "export_statement lexical_declaration variable_declaration expression_statement ambient_declaration",
+    members: "class_body interface_body object_type enum_body",
+    ..JAVASCRIPT
+};
+
+const C: Row = Row {
+    files: "c h",
+    grammar: tree_sitter_c::LANGUAGE,
+    functions: "function_definition preproc_function_def",
+    types: "struct_specifier union_specifier enum_specifier type_definition",
+    values: "declaration field_declaration enumerator preproc_def",
+    spaces: "linkage_specification preproc_ifdef preproc_if preproc_else preproc_elif declaration_list",
+    members: "field_declaration_list enumerator_list",
+    lists: "initializer_list",
+    imports: "preproc_include",
+    ..NONE
+};
+
+const ROWS: &[Row] = &[
+    Row {
+        files: "rs",
+        grammar: tree_sitter_rust::LANGUAGE,
+        functions: "function_item function_signature_item macro_definition",
+        types: "struct_item enum_item union_item trait_item impl_item mod_item type_item associated_type",
+        values: "const_item static_item field_declaration enum_variant",
+        spaces: "foreign_mod_item",
+        members: "declaration_list field_declaration_list enum_variant_list",
+        lists: "use_list array_expression field_initializer_list",
+        cases: "match_arm",
+        imports: "use_declaration",
+        ..NONE
+    },
+    TYPESCRIPT,
+    Row { files: "tsx", grammar: tree_sitter_typescript::LANGUAGE_TSX, ..TYPESCRIPT },
+    JAVASCRIPT,
+    Row {
+        files: "py pyi",
+        grammar: tree_sitter_python::LANGUAGE,
+        functions: "function_definition",
+        types: "class_definition type_alias_statement",
+        values: "assignment",
+        wraps: "decorated_definition expression_statement",
+        lists: "list dictionary set import_from_statement",
+        cases: "case_clause",
+        imports: "import_statement import_from_statement future_import_statement",
+        ..NONE
+    },
+    Row {
+        files: "go",
+        grammar: tree_sitter_go::LANGUAGE,
+        functions: "function_declaration method_declaration method_elem",
+        types: "type_spec type_alias",
+        values: "const_spec var_spec field_declaration",
+        wraps: "type_declaration const_declaration var_declaration var_spec_list",
+        members: "field_declaration_list interface_type",
+        lists: "import_spec_list literal_value",
+        cases: "expression_case type_case",
+        imports: "import_declaration",
+        ..NONE
+    },
+    Row {
+        files: "java",
+        grammar: tree_sitter_java::LANGUAGE,
+        functions: "method_declaration constructor_declaration compact_constructor_declaration",
+        types: "class_declaration interface_declaration enum_declaration record_declaration annotation_type_declaration",
+        values: "field_declaration enum_constant constant_declaration",
+        spaces: "enum_body_declarations",
+        members: "class_body interface_body enum_body annotation_type_body",
+        lists: "array_initializer",
+        cases: "switch_rule",
+        imports: "import_declaration",
+        ..NONE
+    },
+    C,
+    Row {
+        files: "cpp cc cxx hpp hh hxx ino",
+        grammar: tree_sitter_cpp::LANGUAGE,
+        types: "struct_specifier union_specifier enum_specifier type_definition class_specifier alias_declaration concept_definition",
+        wraps: "template_declaration",
+        spaces: "linkage_specification preproc_ifdef preproc_if preproc_else preproc_elif declaration_list namespace_definition",
+        ..C
+    },
+    Row {
+        files: "cs",
+        grammar: tree_sitter_c_sharp::LANGUAGE,
+        functions: "method_declaration constructor_declaration destructor_declaration delegate_declaration",
+        types: "class_declaration struct_declaration interface_declaration record_declaration enum_declaration",
+        values: "field_declaration property_declaration event_field_declaration event_declaration enum_member_declaration",
+        spaces: "namespace_declaration",
+        members: "declaration_list enum_member_declaration_list",
+        lists: "initializer_expression",
+        cases: "switch_expression_arm",
+        imports: "using_directive",
+        ..NONE
+    },
+    Row {
+        files: "rb rake gemspec rakefile gemfile",
+        grammar: tree_sitter_ruby::LANGUAGE,
+        functions: "method singleton_method",
+        types: "class module",
+        values: "assignment",
+        lists: "array hash",
+        imports: "call",
+        ..NONE
+    },
+    Row {
+        files: "php",
+        grammar: tree_sitter_php::LANGUAGE_PHP,
+        functions: "function_definition method_declaration",
+        types: "class_declaration interface_declaration trait_declaration enum_declaration",
+        values: "const_declaration property_declaration enum_case",
+        members: "declaration_list enum_declaration_list",
+        lists: "array_creation_expression namespace_use_group",
+        cases: "match_conditional_expression",
+        imports: "namespace_use_declaration",
+        ..NONE
+    },
+    Row {
+        files: "swift",
+        grammar: tree_sitter_swift::LANGUAGE,
+        functions: "function_declaration init_declaration deinit_declaration protocol_function_declaration subscript_declaration",
+        types: "class_declaration protocol_declaration typealias_declaration associatedtype_declaration",
+        values: "property_declaration protocol_property_declaration enum_entry",
+        members: "class_body enum_class_body protocol_body",
+        lists: "array_literal dictionary_literal",
+        cases: "switch_entry",
+        imports: "import_declaration",
+        ..NONE
+    },
+    Row {
+        files: "kt kts",
+        grammar: tree_sitter_kotlin_ng::LANGUAGE,
+        functions: "function_declaration secondary_constructor",
+        types: "class_declaration object_declaration companion_object type_alias",
+        values: "property_declaration enum_entry",
+        members: "class_body enum_class_body",
+        lists: "collection_literal",
+        cases: "when_entry",
+        imports: "import",
+        ..NONE
+    },
+    Row {
+        files: "sh bash zsh bashrc zshrc",
+        grammar: tree_sitter_bash::LANGUAGE,
+        functions: "function_definition",
+        values: "variable_assignment",
+        wraps: "declaration_command",
+        lists: "array",
+        ..NONE
+    },
+    Row {
+        files: "json jsonc webmanifest",
+        grammar: tree_sitter_json::LANGUAGE,
+        sections: "pair",
+        members: "object",
+        lists: "array",
+        depth: 2,
+        ..NONE
+    },
+    Row {
+        files: "toml cargo.lock poetry.lock uv.lock",
+        grammar: tree_sitter_toml_ng::LANGUAGE,
+        sections: "table table_array_element pair",
+        members: "inline_table",
+        lists: "array",
+        depth: 2,
+        ..NONE
+    },
+    Row {
+        files: "yaml yml",
+        grammar: tree_sitter_yaml::LANGUAGE,
+        sections: "block_mapping_pair flow_pair",
+        spaces: "document block_node",
+        members: "block_mapping flow_mapping",
+        lists: "block_sequence flow_sequence",
+        depth: 2,
+        ..NONE
+    },
+    Row {
+        files: "css scss",
+        grammar: tree_sitter_css::LANGUAGE,
+        sections: "rule_set media_statement keyframes_statement supports_statement at_rule keyframe_block declaration",
+        members: "block keyframe_block_list",
+        imports: "import_statement",
+        depth: 1,
+        ..NONE
+    },
+];
+
+/// A row that is ready to use.
+pub struct Language {
+    pub grammar: tree_sitter::Language,
+    pub depth: usize,
+    /// Macros can stand for anything, so an error may be none.
+    pub preprocessed: bool,
+    /// By the number of a kind of node.
+    roles: Vec<Role>,
+}
+
+impl Language {
+    pub fn role(&self, node: tree_sitter::Node) -> Role {
+        if node.is_named() { self.roles.get(node.kind_id() as usize).copied().unwrap_or(Role::Other) } else { Role::Other }
+    }
+
+    fn new(row: &Row) -> Language {
+        let grammar: tree_sitter::Language = row.grammar.into();
+        let named = [
+            (row.functions, Role::Item(Kind::Function)),
+            (row.types, Role::Item(Kind::Type)),
+            (row.values, Role::Item(Kind::Value)),
+            (row.sections, Role::Item(Kind::Section)),
+            (row.wraps, Role::Wrap),
+            (row.spaces, Role::Space),
+            (row.members, Role::Members),
+            // What is an import and a list, like in Python, is mostly the import.
+            (row.imports, Role::Import),
+            (row.lists, Role::List),
+            (row.cases, Role::Case),
+        ];
+        let role = |kind: &str| match named.iter().find(|(kinds, _)| kinds.split(' ').any(|k| k == kind)) {
+            Some((_, role)) => *role,
+            None if kind.contains("comment") => Role::Comment,
+            None if matches!(kind, "attribute_item" | "decorator" | "inner_attribute_item") => Role::Attribute,
+            None => Role::Other,
+        };
+        let roles = (0..grammar.node_kind_count() as u16).map(|id| grammar.node_kind_for_id(id).map_or(Role::Other, role)).collect();
+        Language { grammar, depth: row.depth, preprocessed: row.imports == C.imports, roles }
+    }
+}
+
+/// The language of a file, by its name.
+pub fn language(path: &str) -> Option<&'static Language> {
+    static READY: [OnceLock<Language>; ROWS.len()] = [const { OnceLock::new() }; ROWS.len()];
+    let file = path.rsplit('/').next()?.to_lowercase();
+    let ending = file.rsplit('.').next()?;
+    let find = |name: &str| ROWS.iter().position(|row| row.files.split(' ').any(|f| f == name));
+    let row = find(&file).or_else(|| find(ending))?;
+    Some(READY[row].get_or_init(|| Language::new(&ROWS[row])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_name_in_the_table_exists_in_its_grammar() {
+        for row in ROWS {
+            let grammar: tree_sitter::Language = row.grammar.into();
+            let lists = [row.functions, row.types, row.values, row.sections, row.wraps, row.spaces, row.members, row.lists, row.cases, row.imports];
+            for kind in lists.iter().flat_map(|list| list.split_whitespace()) {
+                assert_ne!(grammar.id_for_node_kind(kind, true), 0, "{} has no {kind}", row.files);
+            }
+        }
+    }
+}

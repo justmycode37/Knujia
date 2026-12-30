@@ -186,6 +186,8 @@ async function bringInstalled(from: string, to: string) {
     return e.name === 'node_modules' || (e.name === 'target' && !dir) ? [path] : depth ? find(path, depth - 1) : [];
   });
   const copy = process.platform === 'darwin' ? ['-cRp'] : ['-R', '--reflink=auto'];
+  // Without it, everything copied here would count as the agent's own files.
+  await run('cp', [join(from, '.gitignore'), to]).catch(() => {});
   await Promise.all(find('', 3).slice(0, 50).map(async (path) => {
     mkdirSync(dirname(join(to, path)), { recursive: true });
     // Only a head start. Whoever needs the packages can still install them.

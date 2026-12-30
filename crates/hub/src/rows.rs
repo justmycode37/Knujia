@@ -1,0 +1,294 @@
+//! The tables of schema.sql as types.
+
+use knujia_core::ids::*;
+use knujia_core::time::Millis;
+use knujia_core::{Hash, words};
+use rusqlite::ToSql;
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::ops::{Deref, DerefMut};
+
+/// What can be read with [`View::all`](crate::project::View::all).
+pub trait Row: Sized {
+    const TABLE: &'static str;
+    const COLUMNS: &'static str;
+    fn read(row: &rusqlite::Row) -> rusqlite::Result<Self>;
+}
+
+/// Defines structs that have the same fields as a table, in any order.
+macro_rules! rows {
+    ($($(#[$doc:meta])* $name:ident in $table:ident { $($(#[$field_doc:meta])* $field:ident: $type:ty,)* })*) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Debug)]
+        pub struct $name { $($(#[$field_doc])* pub $field: $type,)* }
+
+        impl Row for $name {
+            const TABLE: &'static str = stringify!($table);
+            const COLUMNS: &'static str = {
+                let all = concat!($(stringify!($table), ".", stringify!($field), ", "),*);
+                all.split_at(all.len() - 2).0
+            };
+            fn read(row: &rusqlite::Row) -> rusqlite::Result<$name> {
+                let mut at = 0..;
+                Ok($name { $($field: row.get(at.next().unwrap_or(0usize))?),* })
+            }
+        }
+    )*};
+}
+
+rows! {
+    Agent in agents {
+        id: i64,
+        name: String,
+        person: bool,
+        model: String,
+        session: String,
+        workspace: Option<WorkspaceId>,
+        at: Millis,
+        seen: Millis,
+    }
+
+    Change in changes {
+        id: ChangeId,
+        hash: Hash,
+        tree: Hash,
+        kind: ChangeKind,
+        agent: String,
+        model: String,
+        task: Option<TaskId>,
+        submission: Option<SubmissionId>,
+        summary: String,
+        why: String,
+        ruled_out: String,
+        people: String,
+        detail: Json<Map<String, Value>>,
+        at: Millis,
+    }
+
+    Task in tasks {
+        id: TaskId,
+        title: String,
+        spec: String,
+        priority: u32,
+        state: TaskState,
+        agent: Option<String>,
+        made_by: String,
+        wish: String,
+        goal: Option<TaskId>,
+        result: String,
+        at: Millis,
+        updated: Millis,
+    }
+
+    Workspace in workspaces {
+        id: WorkspaceId,
+        agent: String,
+        task: Option<TaskId>,
+        review: Option<SubmissionId>,
+        state: WorkState,
+        base: ChangeId,
+        base_tree: Hash,
+        tree: Hash,
+        checkpoint: Option<CheckpointId>,
+        note: String,
+        conflicts: Json<Vec<Open>>,
+        at: Millis,
+        updated: Millis,
+    }
+
+    Checkpoint in checkpoints {
+        id: CheckpointId,
+        workspace: WorkspaceId,
+        parent: Option<CheckpointId>,
+        base: ChangeId,
+        base_tree: Hash,
+        tree: Hash,
+        conflicts: Json<Vec<Open>>,
+        note: String,
+        by_hand: bool,
+        at: Millis,
+    }
+
+    Submission in submissions {
+        id: SubmissionId,
+        workspace: WorkspaceId,
+        agent: String,
+        model: String,
+        task: Option<TaskId>,
+        undoes: Option<ChangeId>,
+        base: ChangeId,
+        base_tree: Hash,
+        tree: Hash,
+        summary: String,
+        why: String,
+        ruled_out: String,
+        people: String,
+        proof: Json<Vec<Value>>,
+        more: bool,
+        state: Landing,
+        detail: Json<Map<String, Value>>,
+        change: Option<ChangeId>,
+        at: Millis,
+        updated: Millis,
+    }
+
+    Message in messages {
+        id: MessageId,
+        sender: String,
+        target: String,
+        text: String,
+        task: Option<TaskId>,
+        reply_to: Option<MessageId>,
+        options: Json<Vec<String>>,
+        at: Millis,
+    }
+
+    Note in notes {
+        id: NoteId,
+        agent: String,
+        text: String,
+        paths: Json<Vec<String>>,
+        people: String,
+        task: Option<TaskId>,
+        replaced_by: Option<NoteId>,
+        at: Millis,
+    }
+
+    Promise in promises {
+        id: PromiseId,
+        agent: String,
+        task: Option<TaskId>,
+        path: String,
+        code: String,
+        note: String,
+        state: PromiseState,
+        change: Option<ChangeId>,
+        at: Millis,
+    }
+
+    Event in events {
+        id: i64,
+        kind: String,
+        agent: String,
+        about: String,
+        text: String,
+        at: Millis,
+    }
+}
+
+words! {
+    pub enum ChangeKind {
+        /// The beginning of a project.
+        Start = "start",
+        Land = "land",
+        /// Takes an earlier change back out.
+        Undo = "undo",
+        Import = "import",
+    }
+}
+
+words! {
+    pub enum TaskState { Open = "open", Taken = "taken", Done = "done", Cancelled = "cancelled" }
+}
+
+words! {
+    pub enum WorkState {
+        Active = "active",
+        Landed = "landed",
+        /// Over without landing. If it was a task, the next one who takes it goes on from here.
+        Closed = "closed",
+        /// Its agent was silent for too long. It can come back as long as nobody else took the task.
+        Lost = "lost",
+    }
+}
+
+words! {
+    /// Where a submission is.
+    pub enum Landing {
+        /// On its way: merged, checked, reviewed.
+        Open = "open",
+        Landed = "landed",
+        Collided = "collided",
+        Failed = "failed",
+        /// A reviewer wants something changed.
+        Changes = "changes",
+        /// Its agent handed in something newer, or gave up.
+        Withdrawn = "withdrawn",
+    }
+}
+
+words! {
+    pub enum PromiseState { Open = "open", Kept = "kept", Withdrawn = "withdrawn" }
+}
+
+/// A collision in a workspace that its agent still has to settle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Open {
+    pub path: String,
+    /// The file has both versions in it, between markers. Otherwise there is only something to decide.
+    pub marked: bool,
+    /// What the merge left there. Another content means that somebody decided.
+    pub hash: Option<Hash>,
+    /// The agent knows. If it lands now without changing anything, it is fine with it.
+    #[serde(default)]
+    pub told: bool,
+}
+
+/// A column with JSON in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Json<T>(pub T);
+
+impl<T> Deref for Json<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Serialize> ToSql for Json<T> {
+    fn to_sql(&self, to: Assign) -> rusqlite::Result<()> {
+        let text = serde_json::to_string(&self.0).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+        text.to_sql(to)
+    }
+}
+
+impl<T: DeserializeOwned> FromSql for Json<T> {
+    fn column_result(value: ValueRef) -> FromSqlResult<Json<T>> {
+        serde_json::from_str(value.as_str()?).map(Json).map_err(|e| FromSqlError::Other(e.into()))
+    }
+}
+
+impl Task {
+    /// A person asked for it.
+    pub fn is_goal(&self) -> bool {
+        !self.wish.is_empty()
+    }
+
+    /// The goal it helps to reach, or is.
+    pub fn goal(&self) -> Option<TaskId> {
+        if self.is_goal() { Some(self.id) } else { self.goal }
+    }
+
+    pub fn is_over(&self) -> bool {
+        matches!(self.state, TaskState::Done | TaskState::Cancelled)
+    }
+}
+
+impl Workspace {
+    /// Edits that belong to no task yet.
+    pub fn is_loose(&self) -> bool {
+        self.task.is_none() && self.review.is_none()
+    }
+
+    pub fn has_edits(&self) -> bool {
+        self.tree != self.base_tree
+    }
+}

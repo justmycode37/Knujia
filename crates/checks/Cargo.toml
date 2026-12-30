@@ -13,6 +13,7 @@ workspace = true
 knujia-core.workspace = true
 knujia-folder.workspace = true
 libc.workspace = true
+parking_lot.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]

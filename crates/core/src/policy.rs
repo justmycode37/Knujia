@@ -25,6 +25,23 @@ pub struct Policy {
     /// How to run the product, so that people and agents can try it at any point in time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
+    /// A Git repository that always has the newest trunk, such as one on GitHub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<Remote>,
+}
+
+/// What people push to this branch comes back as work to land.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    /// An address or a path, for the Git of whoever runs the hub.
+    pub remote: String,
+    #[serde(default = "main_branch")]
+    pub branch: String,
+}
+
+fn main_branch() -> String {
+    "main".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,6 +67,9 @@ pub struct Check {
     /// The check also measures something: the last number it prints counts, and it must not get worse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<Measure>,
+    /// It gets no network, except for this computer itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
 }
 
 /// "Every command under 5 ms" is `{ "unit": "ms", "goal": 5 }`.
@@ -87,6 +107,7 @@ impl Default for Policy {
             agent_timeout_min: 30,
             max_file_mb: 20,
             preview: None,
+            mirror: None,
         }
     }
 }
@@ -96,7 +117,7 @@ impl Policy {
     pub fn with(&self, patch: &Map<String, Value>) -> Result<Policy> {
         let mut all = serde_json::to_value(self)?;
         for (key, value) in patch {
-            if all.get(key).is_none() && key != "preview" {
+            if all.get(key).is_none() && !["preview", "mirror"].contains(&key.as_str()) {
                 fail!("bad_policy", "There is no setting \"{key}\". Settings: {}.", all.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default());
             }
             all[key] = value.clone();
@@ -152,6 +173,9 @@ mod tests {
     fn settings_change_one_by_one() {
         let policy = set(json!({ "approvals": 2, "checks": [{ "name": "tests", "run": "true" }], "reviewers": "other_model" })).unwrap();
         assert_eq!((policy.approvals, policy.checks[0].timeout_s, policy.reviewers, policy.keep_both), (2, 600, Reviewers::OtherModel, true));
+        let policy = set(json!({ "mirror": { "remote": "https://example.org/x.git" } })).unwrap();
+        assert_eq!(policy.mirror.as_ref().unwrap().branch, "main");
+        assert_eq!(policy.with(json!({ "mirror": null }).as_object().unwrap()).unwrap(), Policy::default());
     }
 
     #[test]

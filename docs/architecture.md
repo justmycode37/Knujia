@@ -41,14 +41,23 @@ A **review** is work like any other: the reviewer gets a workspace that starts f
 
 `core/commands.rs` says what each takes. What isn't obvious from there:
 
-- **start** looks in this order: unfinished work of one's own (a landing that failed or collided comes first), a message that wants an answer from this agent, a review that it may give, the best open task: goals and what they need first, then by priority, far from where others are editing. If nothing is there it waits, and wakes up for any of these.
-- **save** brings in the newest trunk by itself when it merges cleanly and parses. If not, it says what collides and with whose reason, and changes nothing unless `merge` is set. Whoever works near the files and functions that the note names, or that were edited, hears of it.
+- **start** looks in this order: unfinished work of one's own (a landing that failed or collided comes first), loose edits that wait, a message that wants an answer from this agent, a review that it may give, the best open task: goals and what they need first, then by priority, far from where others are editing. If nothing is there it waits, and wakes up for any of these.
+- **save** brings in the newest trunk by itself when it merges cleanly and parses. If not, it says what collides and with whose reason, and changes nothing unless `merge` is set. As long as marked conflicts aren't settled it brings in nothing more: no conflict inside a conflict. With a `note`, edits that belong to nothing yet become a task. Whoever works near the files and functions that the note names, or that were edited, hears of it.
 - **land** always takes the work, or says why not in a way that can be acted on. A conflict without markers (a deleted file, a picture) counts as settled when the agent lands again after it was told.
-- **undo** of a checkpoint changes the directory; of a change, trunk; of a promise, what others rely on.
+- **undo** without a word goes to the last state that was saved on purpose and is different from now. Of a checkpoint it changes the directory; of a change, trunk; of a promise, what others rely on.
+- **task** splits a big task (`task`, `tasks`): the parts are what it needs, so it comes up again when all of them are done. Given back, a task is offered to the same agent again only when it has changed, or something it needs was finished. Cancelling a goal cancels what is still open under it.
 - **show** is one question with many answers. Search looks at the code, changes with their reasons, notes, tasks and messages.
 - Files, functions, ids and names of agents in any text (a note, a message, a spec) are recognised and used: to tell those who are concerned, and to link.
 
-News (messages, outcomes, what is no longer true) rides along with every reply, and is only marked as read when that reply went out.
+A task is a **goal** if a person asked for it with `task`, or an agent makes it out of what a person said (`asked_in: M7`). It keeps their words (`wish`). What a person starts or saves themselves is ordinary work.
+
+News (messages, outcomes, what is no longer true) rides along with every reply in one field, `news`. The client says with its next call which answers arrived (`x-knujia-got`). What wasn't confirmed comes again.
+
+**A person's message** is always answered, by whoever is free first: `start` offers it before any task. A question with `options` that nobody answers within an hour goes on with the first of them, and the person sees that it did.
+
+**What a person will notice** (`people` of `land` and `note`) is refused if it has a path, an id, code or a name with underscores or capitals in the middle in it, with a hint how to say it.
+
+**Proof** is a picture, a clip, a number, or a small page to touch: an HTML file of up to 100 KB that shows the thing itself with a few parts from the kit (`knujia guide proof`). It is shown in a frame without network, storage or access to the page around it. `before -> after` puts two side by side. The client uploads the files, also from outside the directory.
 
 ## What an agent has in its head
 
@@ -61,21 +70,38 @@ This is the heart of the client, and the reason why there is no checkout, stash,
 The hub knows which workspace an agent is on. The directory only holds a snapshot, `tree`, and edits on top of it. With every command that has to do with the directory (`Mark::Desk` in `commands.rs`) the client sends what it holds, and the hub answers with what it should hold:
 
 ```
-Request  { args, desk: { workspace, tree, edits, read } }  + contents of edited files
-Response { reply, desk: { workspace, tree, files } }       + contents of files to write
+Request  { args, desk: { workspace, tree, stamp, turn, edits, read } }  + contents of edited files
+Response { reply, desk: { workspace, tree, files, left_out } }          + contents of files to write
 ```
 
 The hub does this in order:
 
-1. **Edits first.** If the workspace is still at `tree`, the edits are applied. If it moved on without the directory (a landing, a crash, a second directory), base `tree`, yours `tree + edits` and the workspace are merged. If the work is over (landed, dropped, taken by someone else), the edits wait for the next one, and `land` or `save` make a task for them. An edit never gets lost, whatever happened.
+1. **Edits first.** They go to the workspace the directory was used for. If that has moved on without the directory (a landing, a crash, a second directory), base `tree`, yours `tree + edits` and the workspace are merged. An edit always has a home, whatever happened, and is never mixed into work it wasn't made for (see below).
 2. **The command.**
 3. **Where the directory should be now**: the agent's current workspace, or trunk if there is none. `files` has every path that differs from what the client sent.
 
 So a command is one round trip, and one command after a crash repairs everything.
 
+**Where edits belong** when their workspace is over, or there never was one:
+
+| What happened | Where they go |
+|---|---|
+| The agent has no work | A **loose** workspace: no task, no review, but saved, merged and shown to others like any other |
+| Then it starts a new task | The loose edits are the beginning of it |
+| It starts or takes up work that has edits of its own | They come along if everything merges cleanly on the newest trunk. Otherwise they wait, and `start` offers them later. Never into a review |
+| Its work timed out, nobody took it | The work is alive again, with the edits |
+| Somebody else has taken it meanwhile | The edits stay in the old workspace, and both are told |
+| It edits after handing in | They are part of the submission's workspace, and loose when that has landed |
+
+**When an answer gets lost** the directory still has the edits that the hub already took in. The client puts a new random `stamp` on the directory with every answer that it put in place, and counts `turn` up with every scan that finds something new. The hub remembers what came in last under a stamp, and compares the next request with that instead of `tree`. So an agent never collides with itself, and a request that was overtaken by a later one is refused (`overtaken`) instead of turning time back.
+
+**What the client does about errors:** `overtaken`: scan and ask again. `unknown_snapshot`: the hub doesn't know `tree` any more, so send everything once with the empty tree. `missing_object`: send the contents of `missing`, and ask again.
+
 A command that waits (`wait_s`) must not keep the directory locked. The client first sends `keep`, then the command without edits, and then `keep` again to bring the directory up to date.
 
 The client never overwrites an edit it hasn't sent. If a file changed while the answer was on its way, nothing is written, and the client begins again with a new scan.
+
+Files that can't be stored (too large, a path that some systems can't have) stay where they are. The reply says so once (`not_saved`), and `left_out` says what the snapshot has at their place, so that they still count as edits.
 
 A person's main folder is a desk like any other. Without edits it follows trunk by itself.
 
@@ -99,13 +125,14 @@ Bodies are packets (`core/wire.rs`): a JSON head and file contents behind it. Pl
 
 A session (`session`: whatever the agent program calls its conversation) is remembered with the token. Two names with the same session are one author, so they can't review each other.
 
-A command may be sent twice, because an answer got lost. The client gives every call an id (`x-knujia-call`), and the hub answers a repeated one with the first answer.
+A command may be sent twice, because an answer got lost. The client gives every call an id (`x-knujia-call`), and the hub answers a repeated one with the first answer: it is stored in the same transaction as what the command did.
 
 ## On disk
 
 ```
 ~/.knujia/hub/projects/<name>.db     a project
 ~/.knujia/hub/hub.db                 tokens
+~/.knujia/hub/git/<project>.git/     the project for Git
 ~/.knujia/hub/slots/<project>/<n>/   where checks and the product run
 ~/.knujia/hub/hub.log, hub.pid
 ~/.knujia/credentials.json           a person's token for each hub
@@ -117,8 +144,9 @@ A command may be sent twice, because an answer got lost. The client gives every 
 
 ## The hub
 
-- **Store.** One connection writes, under a lock, in short transactions. Any number of connections read at the same time (WAL). Merges, diffs and checks happen outside the write lock; a write then makes sure that what it relied on is still true.
-- **Waiting.** Whoever waits sleeps until a topic it cares about is touched (its inbox, a submission, the tasks). Claiming happens in the same transaction as looking.
+- **Store.** One connection writes, under a lock, in short transactions. Any number of connections read at the same time (WAL). Merges, diffs and checks happen outside the write lock; a write then makes sure that what it relied on is still true (`Project::change`).
+- **Waiting.** A command never waits. If there is nothing yet, it returns the topics that could change that (its inbox, a submission, the tasks), and the server calls it again when one of them rings, or gives the answer it has when the time is up. Claiming happens in the same transaction as looking.
+- **Who is there.** An agent is known from its first call: its model's nickname and a number (`opus`, `opus-2`) if it doesn't say one, and the same name for the same conversation. Every call is a sign of life; the keeper's only if something was edited. Silence counts only while the hub was awake, so a closed lid takes nobody's work away. `Project::tick()` runs every few seconds: it writes down who was seen, and frees the work of those who are gone.
 - **Checks run early.** While an agent writes, the hub already merges its latest save with trunk and runs the checks that its edits touch, whenever a slot is free. The results are kept by snapshot. A failure reaches the agent while it still knows what it did, and when it lands, the answer is usually there.
 - **Landing.** One loop per project. Work that is approved is merged into a line, and the longest line that passes the checks lands at once. If a check fails, the hub finds out whose work it is, by halves, and trunk itself is tested before anyone is blamed. Checks and reviews run side by side.
 - **Events.** Everything that happens is one row in `events`, and wakes whoever is watching: agents who wait, the site, the mirror.
@@ -133,13 +161,13 @@ Each crate has one owner who decides what it looks like inside. These are the se
 
 **folder.** `Folder::open(root, state_dir)`, `.lock(wait) -> Locked`. `Locked::{tree, workspace, scan, read, put, fill}`: `scan` finds the edits since the snapshot without reading what didn't change, `read` gives exactly the bytes that were hashed, `put` puts a `wire::Move` in place or says which files were edited meanwhile, `fill(source, tree)` brings a directory to a snapshot from a `Source` (for slots).
 
-**checks.** `Slots::new(dir, count)`, `.take(source, tree) -> Slot` (a directory at that snapshot, warm from last time: build caches stay). `run(&Slot, &Job, &Stop) -> Outcome` (passed, seconds, the telling part of the output, a number if it measures). `start(&Slot, &Preview, port) -> Running` for the product.
+**checks.** `Slots::new(dir, count, person, closed)`, `.take(source, tree, stop) -> Slot` (a directory at that snapshot, warm from last time: build caches stay), `.spare()` (is there room for work that isn't urgent?). `run(&slot, &check, &stop) -> Outcome`: how it ended, seconds, the telling part of the output, a number if it measures. Commands write only to their slot, and read neither the person's home nor the hub's data. Nothing they start outlives them, or the hub. `NotRun` is nobody's fault, so run it again; a failure on a snapshot that has passed before is a flaky check. `Products::open(source, tree, &preview, &stop, |running| …)` runs the product, and `running.picture()` looks at it.
 
-**git.** `read(repo, each)` gives the commits of a repository one by one as `Imported`, with contents. `Mirror::open(dir)`, `.add(changes, source)`, `.push(remote)`, `.incoming() -> Vec<Imported>`.
+**git.** One `Mirror` per project, a bare repository that has trunk as commits: `~/.knujia/hub/git/<project>.git`. `.import(from, store, keep)` brings in the history of a path or an address, on the hub's side. `.last()` and `.add(changes, source)` go after every landing and take milliseconds. `.exchange()` talks to the remote, for as long as that takes, and gives a commit that people have pushed; `.incoming(commit, source)` makes it work to land. A change that came from Git has an `Origin`: the hub stores it with the change and hands it back, and that is why the same trunk has the same commits everywhere. Leaving Knujia is `git clone`.
 
 **client.** `Client::find(dir, options)` finds the project, the hub and the agent. `Client::call(command, args) -> Value` is the whole round trip, directory included. `local::{ensure, stop, …}` for a hub on this computer. `Keeper` saves all agent directories of a project while the agents work.
 
-**hub.** `Hub::open(home)`, `hub.call(who, project, Call, desk) -> Answer` is everything HTTP does, without HTTP. `hub.view(project)` is what the website asks: today, goals, team, one outcome, as plain structs, in words for people.
+**hub.** `Hub::open(home)`, `hub.call(who, project, Call, desk) -> Answer` is everything HTTP does, without HTTP. `Project::{today, goals, team, outcome}` (`view.rs`) is what the website asks: plain structs, in words for people.
 
 ## Performance
 

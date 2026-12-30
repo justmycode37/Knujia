@@ -1,0 +1,277 @@
+use crate::{Stop, load, sandbox};
+use knujia_core::objects::{Node, Source, Tree};
+use knujia_core::{Hash, Result, fail};
+use knujia_folder::Folder;
+use parking_lot::{Condvar, Mutex};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// The directories in which a project's commands run. They keep what git would ignore, such as
+/// installs and build caches, so that only the first run is slow.
+#[derive(Clone)]
+pub struct Slots(Arc<Inner>);
+
+struct Inner {
+    dir: PathBuf,
+    count: usize,
+    person: PathBuf,
+    closed: Vec<PathBuf>,
+    state: Mutex<State>,
+    freed: Condvar,
+    /// The disk can copy a directory without copying its contents, as far as we know.
+    clones: AtomicBool,
+}
+
+#[derive(Default)]
+struct State {
+    /// The one used last is at the end: it is the warmest.
+    idle: Vec<usize>,
+    /// Those in use, with the number of the take.
+    busy: BTreeMap<usize, u64>,
+    takes: u64,
+}
+
+/// A directory of one's own that holds a snapshot. Goes back when dropped.
+///
+/// ```text
+/// files/   the snapshot, where commands start
+/// home/    their HOME, with download caches of its own
+/// tmp/     their TMPDIR, emptied before every use
+/// state/   what `folder` knows about files/. Commands can't write here.
+/// alive    a file that only commands of this slot may write to, which is how they are found
+/// ```
+pub struct Slot {
+    slots: Slots,
+    number: usize,
+    dir: PathBuf,
+    /// The files at the top of the snapshot. When they are the same, so are the dependencies.
+    pub(crate) top: String,
+    /// Something has passed in here, so it is worth being copied.
+    pub(crate) warm: AtomicBool,
+}
+
+impl Slots {
+    /// `person` is the home of whoever runs the hub. Commands get the tools and download caches in
+    /// it, and nothing else. `closed` is what else they must not read: the hub's data.
+    ///
+    /// Ends whatever a hub that was killed has left running in here.
+    pub fn new(dir: &Path, count: usize, person: &Path, closed: &[&Path]) -> Result<Slots> {
+        fs::create_dir_all(dir)?;
+        // The sandbox compares real paths.
+        let dir = dir.canonicalize()?;
+        let mut idle = vec![];
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            sandbox::sweep(&entry.path());
+            match entry.file_name().to_str().and_then(|name| name.parse().ok()) {
+                Some(number) if (1..=count).contains(&number) => idle.push(number),
+                _ => remove(&entry.path()),
+            }
+        }
+        let closed = closed.iter().filter_map(|path| path.canonicalize().ok()).collect();
+        let person = person.canonicalize()?;
+        Ok(Slots(Arc::new(Inner { dir, count: count.max(1), person, closed, state: Mutex::new(State { idle, ..State::default() }), freed: Condvar::new(), clones: AtomicBool::new(true) })))
+    }
+
+    /// Waits for a free slot and puts a snapshot in it.
+    pub fn take(&self, source: &dyn Source, tree: Hash, stop: &Stop) -> Result<Slot> {
+        let mut slot = self.wait(stop)?;
+        match slot.fill(source, tree) {
+            Ok(()) => Ok(slot),
+            Err(error) if error.is("missing_object") => Err(error),
+            Err(_) => {
+                // Whatever is wrong with it, a new one is right.
+                remove(&slot.dir);
+                slot.fill(source, tree)?;
+                Ok(slot)
+            }
+        }
+    }
+
+    /// Whether a slot is free and the computer has some room, for work that isn't urgent. What is
+    /// urgent never waits for a quiet moment, because there may be none.
+    pub fn spare(&self) -> bool {
+        self.0.state.lock().busy.len() < self.0.count && !load::busy()
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.0.count
+    }
+
+    /// When the disk is nearly full, the idle slots go. They are only there to save time.
+    fn make_space(&self) {
+        let free = rustix::fs::statvfs(&self.0.dir).map_or(u64::MAX, |disk| disk.f_bavail.saturating_mul(disk.f_frsize));
+        if free < SPARE_DISK {
+            // With the lock, so that nobody takes one of them meanwhile.
+            let mut state = self.0.state.lock();
+            state.idle.drain(..).for_each(|number| remove(&self.0.dir.join(number.to_string())));
+        }
+    }
+
+    fn wait(&self, stop: &Stop) -> Result<Slot> {
+        let mut state = self.0.state.lock();
+        while state.busy.len() >= self.0.count {
+            if stop.stopped() {
+                fail!("stopped", "Nobody needs the result any more.");
+            }
+            self.0.freed.wait_for(&mut state, Duration::from_millis(250));
+        }
+        let unused = |state: &State| (1..).find(|n| !state.busy.contains_key(n)).unwrap_or(1);
+        let number = state.idle.pop().unwrap_or_else(|| unused(&state));
+        state.takes += 1;
+        let take = state.takes;
+        state.busy.insert(number, take);
+        Ok(Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), warm: AtomicBool::new(false) })
+    }
+}
+
+impl Slot {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Where the snapshot is.
+    pub fn files(&self) -> PathBuf {
+        self.dir.join("files")
+    }
+
+    /// Brings it to a snapshot. What an earlier command wrote is taken back, except for what is
+    /// ignored. Also between two checks on the same snapshot, so that they don't depend on each other.
+    pub fn fill(&mut self, source: &dyn Source, tree: Hash) -> Result<()> {
+        let top = source.tree(tree)?;
+        if !self.dir.join("alive").exists() {
+            remove(&self.dir);
+            fs::create_dir_all(self.dir.join("files"))?;
+            furnish(&self.dir.join("home"), self.person(), &top)?;
+            fs::write(self.dir.join("alive"), "")?;
+        }
+        remove(&self.dir.join("tmp"));
+        self.slots.make_space();
+        for name in ["files", "home", "tmp", "state"] {
+            fs::create_dir_all(self.dir.join(name))?;
+        }
+        self.top = top.entries().iter().filter(|e| matches!(e.node, Node::File(_))).map(|e| format!("{e:?}\n")).collect();
+        Folder::open(self.files(), self.dir.join("state"))?.lock(Duration::from_secs(10))?.fill(source, tree)
+    }
+
+    pub(crate) fn person(&self) -> &Path {
+        &self.slots.0.person
+    }
+
+    pub(crate) fn closed(&self) -> &[PathBuf] {
+        &self.slots.0.closed
+    }
+
+    pub(crate) fn is_newest_of_several(&self) -> bool {
+        let state = self.slots.0.state.lock();
+        state.busy.len() > 1 && state.busy.values().max() == state.busy.get(&self.number)
+    }
+
+    /// The first slot that something passed in is copied for the others, so they start warm. Only
+    /// now is it certain that nobody is writing in it.
+    fn multiply(&self) {
+        let Slots(all) = &self.slots;
+        let mut state = all.state.lock();
+        let Some(number) = (1..=all.count).find(|n| !state.busy.contains_key(n) && !state.idle.contains(n)) else { return };
+        // It counts as taken until it is there.
+        state.busy.insert(number, 0);
+        drop(state);
+        let (new, dir) = (all.dir.join(format!("new-{number}")), all.dir.join(number.to_string()));
+        remove(&dir);
+        let done = clone(&self.dir, &new) && fs::rename(&new, &dir).is_ok();
+        let mut state = all.state.lock();
+        state.busy.remove(&number);
+        if done {
+            state.idle.insert(0, number);
+        } else {
+            all.clones.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.warm.load(Ordering::Relaxed) && self.slots.0.clones.load(Ordering::Relaxed) {
+            self.multiply();
+        }
+        let mut state = self.slots.0.state.lock();
+        state.busy.remove(&self.number);
+        state.idle.push(self.number);
+        self.slots.0.freed.notify_all();
+    }
+}
+
+const SPARE_DISK: u64 = 5 << 30;
+
+/// Download caches of the person, and the files at the top of a project that say who needs them. A
+/// new slot gets copies, so that nothing is downloaded twice.
+const CACHES: [(&str, &[&str]); 13] = [
+    (".cargo/registry/cache", &["Cargo.toml"]),
+    (".cargo/registry/index", &["Cargo.toml"]),
+    (".cargo/git/db", &["Cargo.toml"]),
+    (".npm/_cacache", &["package-lock.json"]),
+    (".bun/install/cache", &["bun.lock", "bun.lockb"]),
+    ("Library/pnpm/store", &["pnpm-lock.yaml"]),
+    ("Library/Caches/Yarn", &["yarn.lock"]),
+    ("Library/Caches/ms-playwright", &["package.json", "pyproject.toml"]),
+    (".cache/ms-playwright", &["package.json", "pyproject.toml"]),
+    ("Library/Caches/pip", &["requirements.txt", "pyproject.toml"]),
+    (".cache/uv", &["uv.lock"]),
+    ("go/pkg/mod/cache/download", &["go.mod"]),
+    (".m2/repository", &["pom.xml"]),
+];
+
+/// Makes a home for commands: links to the person's tools, and copies of download caches.
+fn furnish(home: &Path, person: &Path, project: &Tree) -> Result<()> {
+    fs::create_dir_all(home)?;
+    let place = |name: &str, put: fn(&Path, &Path) -> bool| {
+        let (from, to) = (person.join(name), home.join(name));
+        if from.exists() && to.parent().is_some_and(|parent| fs::create_dir_all(parent).is_ok()) {
+            put(&from, &to);
+        }
+    };
+    sandbox::TOOLS.iter().for_each(|name| place(name, |from, to| std::os::unix::fs::symlink(from, to).is_ok()));
+    let needed = CACHES.iter().filter(|(_, signs)| signs.iter().any(|sign| project.get(sign).is_some()));
+    needed.for_each(|(name, _)| place(name, clone));
+    Ok(())
+}
+
+/// Copies a directory without copying its contents, where the file system can do that. Otherwise
+/// there is no copy: it isn't worth the wait and the space.
+fn clone(from: &Path, to: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let done = {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let text = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap_or_default();
+        // SAFETY: both texts end with a zero and live until it returns.
+        unsafe { libc::clonefile(text(from).as_ptr(), text(to).as_ptr(), 0) == 0 }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let done = std::process::Command::new("cp").args(["-a", "--reflink=always"]).args([from, to]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    if !done {
+        remove(to);
+    }
+    done
+}
+
+/// Removes a directory, also one with parts that are read-only, such as Go's module cache.
+fn remove(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn open_up(dir: &Path) {
+        _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                open_up(&entry.path());
+            }
+        }
+    }
+    if fs::symlink_metadata(path).is_ok() && fs::remove_dir_all(path).is_err() {
+        open_up(path);
+        _ = fs::remove_dir_all(path).or_else(|_| fs::remove_file(path));
+    }
+}

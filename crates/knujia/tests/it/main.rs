@@ -1,1 +1,57 @@
-//! Tests of everything together: a real hub, real directories, the real program.
+//! The real program, from the outside.
+
+mod mcp;
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Runs `knujia` and gives what it printed, and whether it was content.
+fn knujia(dir: &Path, words: &[&str], input: &str) -> (String, bool) {
+    let mut child = command(dir).args(words).spawn().unwrap();
+    // It may be done before it has read everything.
+    _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    (String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(), out.status.success())
+}
+
+/// With a home of its own, and nothing from the agent who runs these tests.
+fn command(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_knujia"));
+    command.current_dir(dir).env_clear().env("HOME", dir).env("KNUJIA_HOME", dir.join("home")).env("PATH", "/usr/bin:/bin");
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+}
+
+#[test]
+fn help_names_every_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let (help, ok) = knujia(dir.path(), &["help"], "");
+    assert!(ok);
+    for word in ["start", "save", "land", "undo", "say", "promise", "task", "review", "show", "note", "connect"] {
+        assert!(help.contains(&format!("\n  {word} ")), "{word}");
+    }
+    assert!(!help.contains("recall") && !help.contains("  keep"));
+    let (land, _) = knujia(dir.path(), &["help", "land"], "");
+    assert!(land.starts_with("knujia land <summary> <why>\n") && land.contains("--ruled-out"), "{land}");
+    assert_eq!(knujia(dir.path(), &["land", "--help"], ""), (land, true));
+}
+
+#[test]
+fn mistakes_say_what_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |words: &[&str]| knujia(dir.path(), words, "");
+    assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\ncode: unknown_command\nnext:\n- knujia help\n".into(), false));
+    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\ncode: bad_input\nnext:\n- The reason. Whoever merges with this later gets to read it.\n".into(), false));
+    let (json, ok) = run(&["land", "a", "--json"]);
+    assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");
+    assert!(run(&["show"]).0.contains("is not part of a Knujia project"));
+}
+
+#[test]
+fn a_hook_is_never_in_the_way() {
+    let dir = tempfile::tempdir().unwrap();
+    for input in ["", "nope", "[]", "{\"hook_event_name\":\"PreToolUse\"}", "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"x\",\"cwd\":\"/\",\"tool_name\":\"Edit\",\"tool_input\":7}"] {
+        assert_eq!(knujia(dir.path(), &["hook"], input), (String::new(), true), "{input}");
+    }
+}

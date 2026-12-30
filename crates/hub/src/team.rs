@@ -1,0 +1,185 @@
+//! Who belongs to the team, and who is here right now.
+
+use crate::hub::Caller;
+use crate::project::Project;
+use crate::rows::Agent;
+use crate::work;
+use knujia_core::ids::parse_ref;
+use knujia_core::time::now;
+use knujia_core::{Result, err};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// When each agent was last heard from. A clock that jumps, or a night with the lid closed, must
+/// not make everybody look dead, so only the time counts in which the hub was awake.
+pub struct Presence {
+    started: Instant,
+    heard: Mutex<HashMap<String, Heard>>,
+}
+
+struct Heard {
+    who: Caller,
+    at: Instant,
+    /// The database knows it too.
+    written: bool,
+}
+
+impl Default for Presence {
+    fn default() -> Presence {
+        Presence { started: Instant::now(), heard: Mutex::default() }
+    }
+}
+
+/// Somebody who wants in.
+#[derive(Clone, Debug, Default)]
+pub struct Newcomer {
+    /// Whoever doesn't say one gets a name that tells what they are, such as "opus-2".
+    pub name: Option<String>,
+    pub model: String,
+    /// The program it runs in, such as "claude".
+    pub program: String,
+    pub session: String,
+    pub person: bool,
+}
+
+impl Project {
+    /// Lets somebody in. Whoever comes back is who they were: by their name, or by the conversation
+    /// they are in.
+    pub fn join(&self, new: &Newcomer) -> Result<Caller> {
+        self.write(|tx| {
+            let known: Option<Agent> = match &new.name {
+                Some(name) => tx.first("WHERE lower(name) = lower(?1)", (name,))?,
+                None if new.session.is_empty() => None,
+                None => tx.first("WHERE session = ?1 ORDER BY id DESC LIMIT 1", (&new.session,))?,
+            };
+            if let Some(agent) = &known
+                && agent.person != new.person
+            {
+                return Err(err!("name_taken", "{} is {}.", agent.name, if agent.person { "a person" } else { "an agent" }).status(409).next("Choose another name."));
+            }
+            let name = match (known, &new.name) {
+                (Some(agent), _) => agent.name,
+                (None, Some(name)) => good_name(name)?.into(),
+                (None, None) => {
+                    let stem = nickname(&new.model).or_else(|| nickname(&new.program)).unwrap_or_else(|| "agent".into());
+                    let is_free = |name: &String| Ok::<_, knujia_core::Error>(tx.value::<i64>("SELECT 1 FROM agents WHERE lower(name) = ?1", (name,))?.is_none());
+                    let mut name = stem.clone();
+                    let mut n = 1;
+                    while !is_free(&name)? {
+                        n += 1;
+                        name = format!("{stem}-{n}");
+                    }
+                    name
+                }
+            };
+            let who = Caller { name, model: new.model.clone(), session: new.session.clone(), person: new.person };
+            tx.meet(&who)?;
+            tx.event("joined", &who.name, "", &who.model)?;
+            Ok(who)
+        })
+    }
+
+    /// Somebody calls, or their keeper does, which goes on when they are long gone.
+    pub fn meet(&self, who: &Caller, in_person: bool) -> Result<()> {
+        let mut heard = self.presence.heard.lock();
+        match heard.get_mut(&who.name) {
+            Some(known) if known.who == *who => {
+                if in_person {
+                    (known.at, known.written) = (Instant::now(), false);
+                }
+            }
+            // The first call since the hub started, or it has another model now.
+            _ => {
+                let at = if in_person { Instant::now() } else { self.silent_since(&heard, &who.name) };
+                heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person });
+                drop(heard);
+                self.write(|tx| tx.meet(who))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn silent_since(&self, heard: &HashMap<String, Heard>, agent: &str) -> Instant {
+        heard.get(agent).map_or(self.presence.started, |heard| heard.at)
+    }
+
+    /// For how long an agent has been silent.
+    pub fn silence(&self, agent: &str) -> Duration {
+        self.silent_since(&self.presence.heard.lock(), agent).elapsed()
+    }
+
+    pub fn is_here(&self, agent: &str) -> bool {
+        self.silence(agent) < Duration::from_secs(u64::from(self.policy().agent_timeout_min) * 60)
+    }
+
+    /// What has to be looked after all the time. The server calls it every few seconds.
+    pub fn tick(&self) -> Result<()> {
+        let mut news = vec![];
+        for (name, heard) in self.presence.heard.lock().iter_mut().filter(|(_, heard)| !heard.written) {
+            heard.written = true;
+            news.push((name.clone(), now() - heard.at.elapsed().as_millis() as i64));
+        }
+        if !news.is_empty() {
+            self.write(|tx| news.iter().try_for_each(|(name, at)| tx.run("UPDATE agents SET seen = ?1 WHERE name = ?2", (at, name)).map(drop)))?;
+        }
+        work::sweep(self)
+    }
+}
+
+impl crate::project::Tx<'_> {
+    fn meet(&self, who: &Caller) -> Result<()> {
+        self.run(
+            "INSERT INTO agents (name, person, model, session, at, seen) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session",
+            (&who.name, who.person, &who.model, &who.session, now()),
+        )?;
+        Ok(())
+    }
+}
+
+/// These mean something else wherever a name can stand.
+const NOT_NAMES: &[&str] = &["all", "everyone", "hub", "knujia", "me", "nobody", "person", "somebody", "trunk"];
+
+fn good_name(name: &str) -> Result<&str> {
+    let letters = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+    if !letters || !(1..=40).contains(&name.len()) || !name.as_bytes()[0].is_ascii_alphanumeric() || parse_ref(name).is_some() || NOT_NAMES.contains(&name.to_lowercase().as_str()) {
+        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as opus-2."));
+    }
+    Ok(name)
+}
+
+/// What people call a model: "claude-opus-5-6" is opus, "gpt-6.3-astra" is astra.
+fn nickname(model: &str) -> Option<String> {
+    let makers = ["anthropic", "claude", "google", "gemini", "openai", "gpt", "models"];
+    let model = model.to_lowercase();
+    let words = || model.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()) && !w[1..].bytes().all(|c| c.is_ascii_digit()));
+    let word = words().find(|w| !makers.contains(w)).or_else(|| words().next_back())?;
+    good_name(word).ok().map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_have_nicknames() {
+        for (model, name) in [
+            ("claude-opus-5-6", "opus"), ("anthropic/claude-haiku-5-5-20251001", "haiku"), ("gpt-6.3-astra", "astra"), ("gemini-4-neon", "neon"),
+            ("gpt-6", "gpt"), ("gemini 4", "gemini"), ("deepseek-v3", "deepseek"), ("Qwen3-Coder", "qwen3"), ("claude", "claude"),
+        ] {
+            assert_eq!(nickname(model).as_deref(), Some(name), "{model}");
+        }
+        for model in ["", "5.6", "ünï", "all"] {
+            assert_eq!(nickname(model), None, "{model}");
+        }
+    }
+
+    #[test]
+    fn names_that_mean_something_else_are_refused() {
+        for name in ["", "T4", "all", "Person", "a/b", "-a", "a b", &"a".repeat(41)] {
+            assert!(good_name(name).unwrap_err().is("bad_name"), "{name}");
+        }
+        assert!(good_name("opus-2.b_c").is_ok());
+    }
+}

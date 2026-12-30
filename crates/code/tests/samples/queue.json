@@ -1,0 +1,8 @@
+{
+  "name": "queue",
+  "scripts": {
+    "test": "node --test",
+    "deep": {"er": 1}
+  },
+  "files": ["a", "b"]
+}

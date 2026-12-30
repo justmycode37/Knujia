@@ -1,0 +1,803 @@
+use super::*;
+use knujia_core::wire::Blobs;
+use knujia_core::objects::{Applied, Draft, Kind, MemoryStore, diff_trees};
+use std::cell::RefCell;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use tempfile::TempDir;
+use unicode_normalization::UnicodeNormalization;
+
+// --- Dying, failing and editing at any step ---
+
+type Hook = Box<dyn FnMut(usize) -> Result<()>>;
+thread_local! {
+    static HOOK: RefCell<Option<(usize, Hook)>> = const { RefCell::new(None) };
+}
+
+pub fn step() -> Result<()> {
+    let Some((n, mut hook)) = HOOK.take() else { return Ok(()) };
+    let result = hook(n);
+    HOOK.set(Some((n + 1, hook)));
+    result
+}
+
+/// Runs something with a hook. Gives the number of steps, and the result unless it died.
+fn hooked<T>(hook: impl FnMut(usize) -> Result<()> + 'static, run: impl FnOnce() -> T) -> (usize, Option<T>) {
+    HOOK.set(Some((0, Box::new(hook))));
+    let result = catch_unwind(AssertUnwindSafe(run));
+    let steps = HOOK.take().map_or(0, |(n, _)| n);
+    match result {
+        Ok(result) => (steps, Some(result)),
+        Err(e) if e.is::<Died>() => (steps, None),
+        Err(e) => resume_unwind(e),
+    }
+}
+
+struct Died;
+
+/// Nothing in this crate cleans up while it unwinds, except for the lock, which the system would
+/// do too. So this leaves the same as `kill -9`, and there are thousands of them in a second.
+fn die_at(at: usize) -> impl FnMut(usize) -> Result<()> {
+    move |n| if n == at { HOOK.set(None); resume_unwind(Box::new(Died)) } else { Ok(()) }
+}
+
+// --- A world of random snapshots ---
+
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ z >> 31) % n as u64) as usize
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// A few seeds each time. `KNUJIA_SEEDS=100-200` tries others.
+fn seeds(few: u64) -> std::ops::Range<u64> {
+    let Ok(range) = std::env::var("KNUJIA_SEEDS") else { return 0..few };
+    let (from, to) = range.split_once('-').unwrap();
+    from.parse().unwrap()..to.parse().unwrap()
+}
+
+type Files = BTreeMap<String, (Kind, Vec<u8>)>;
+
+fn file(text: &str) -> (Kind, Vec<u8>) {
+    (Kind::File, text.into())
+}
+
+fn files(list: &[(&str, &str)]) -> Files {
+    list.iter().map(|(path, text)| (path.to_string(), file(text))).collect()
+}
+
+/// Few names, so files, directories, links and names with other capitals often swap places.
+fn random_files(r: &mut Random) -> Files {
+    fn fill(r: &mut Random, prefix: &str, depth: usize, out: &mut Files) {
+        for names in [["a", "a"], ["b", "B"], ["ä", "a\u{308}"], ["c", "c"]] {
+            if r.chance(35) {
+                continue;
+            }
+            let path = format!("{prefix}{}", names[r.below(2)]);
+            if depth > 0 && r.chance(45) {
+                fill(r, &format!("{path}/"), depth - 1, out);
+            } else {
+                let content = match r.below(10) {
+                    0 | 1 => (Kind::Link, ["b", "../a", "/nowhere"][r.below(3)].into()),
+                    n => (if n < 5 { Kind::Executable } else { Kind::File }, ["", "one\n", "two\n", "six\n"][r.below(4)].into()),
+                };
+                out.insert(path, content);
+            }
+        }
+    }
+    let mut out = Files::new();
+    fill(r, "", 2, &mut out);
+    out
+}
+
+struct World {
+    dir: TempDir,
+    store: MemoryStore,
+}
+
+impl World {
+    fn new() -> World {
+        World { dir: tempfile::tempdir().unwrap(), store: MemoryStore::default() }
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.dir.path().join(path)
+    }
+
+    fn folder(&self) -> Folder {
+        Folder::open(self.dir.path(), self.at(".knujia")).unwrap()
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        fs::create_dir_all(self.at(path).parent().unwrap()).unwrap();
+        fs::write(self.at(path), text).unwrap();
+    }
+
+    fn snapshot(&mut self, files: &Files) -> Hash {
+        let mut draft = Draft::new(&self.store);
+        let edits = files.iter().map(|(path, (kind, data))| (path.clone(), Some(FileRef { kind: *kind, hash: draft.put_blob(data.as_slice()) }))).collect();
+        let Applied { tree, collisions } = draft.apply(*objects::EMPTY_TREE, &edits).unwrap();
+        assert!(collisions.is_empty(), "{collisions:?}");
+        let new = draft.new;
+        self.store.keep(new);
+        tree
+    }
+
+    /// The snapshot a scan leads to, with the contents it can read. This is what the hub would have.
+    fn send(&mut self, folder: &mut Locked) -> Hash {
+        let edits = folder.scan().unwrap().edits;
+        let mut draft = Draft::new(&self.store);
+        for file in edits.values().flatten() {
+            assert_eq!(draft.put_blob(folder.read(file.hash).unwrap()), file.hash);
+        }
+        let Applied { tree, collisions } = draft.apply(folder.tree(), &edits).unwrap();
+        assert!(collisions.is_empty(), "{collisions:?}");
+        let new = draft.new;
+        self.store.keep(new);
+        tree
+    }
+
+    /// What the hub would answer to bring a directory from one snapshot to another.
+    fn answer(&self, from: Hash, to: Hash) -> (Move, Blobs) {
+        let files: BTreeMap<_, _> = diff_trees(&self.store, from, to).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let blobs = files.values().flatten().map(|f| (f.hash, self.store.blob(f.hash).unwrap())).collect();
+        (Move { workspace: Some(WorkspaceId(7)), tree: to, files, left_out: Edits::new() }, blobs)
+    }
+
+    fn go(&mut self, files: &Files) -> Put {
+        let to = self.snapshot(files);
+        let folder = self.folder();
+        let mut folder = folder.lock(Duration::ZERO).unwrap();
+        let from = self.send(&mut folder);
+        let (to, blobs) = self.answer(from, to);
+        put(&mut folder, &to, &blobs).unwrap()
+    }
+
+    /// Everything in the directory, with names in the usual form.
+    fn on_disk(&self) -> Files {
+        read_dir(self.dir.path())
+    }
+
+    /// What was saved from being overwritten.
+    fn kept(&self) -> Files {
+        let kept = self.at(".knujia/kept");
+        if kept.exists() { read_dir(&kept) } else { Files::new() }
+    }
+
+    /// The snapshot and the edits on top of it are what is on the disk, and nothing else.
+    fn check(&mut self) -> Hash {
+        let folder = self.folder();
+        let mut folder = folder.lock(Duration::ZERO).unwrap();
+        let tree = self.send(&mut folder);
+        let known: Files = objects::files(&self.store, tree).unwrap().into_iter()
+            .map(|(path, f)| (path.nfc().collect(), (f.kind, self.store.blob(f.hash).unwrap().to_vec()))).collect();
+        assert_eq!(show(&known), show(&self.on_disk()));
+        folder.tree()
+    }
+}
+
+fn put(folder: &mut Locked, to: &Move, blobs: &Blobs) -> Result<Put> {
+    folder.put(to, &mut |hash| Ok(blobs[&hash].clone()))
+}
+
+fn read_dir(root: &Path) -> Files {
+    fn below(at: &Path, prefix: &str, out: &mut Files) {
+        for entry in fs::read_dir(at).unwrap().map(Result::unwrap) {
+            let name: String = entry.file_name().to_str().unwrap().nfc().collect();
+            let (path, full) = (format!("{prefix}{name}"), entry.path());
+            let kind = entry.file_type().unwrap();
+            if name == ".knujia" {
+                continue;
+            } else if kind.is_dir() {
+                below(&full, &format!("{path}/"), out);
+            } else if kind.is_symlink() {
+                out.insert(path, (Kind::Link, fs::read_link(&full).unwrap().to_str().unwrap().into()));
+            } else {
+                let kind = if entry.metadata().unwrap().mode() & 0o100 != 0 { Kind::Executable } else { Kind::File };
+                out.insert(path, (kind, fs::read(&full).unwrap()));
+            }
+        }
+    }
+    let mut out = Files::new();
+    below(root, "", &mut out);
+    out
+}
+
+fn show(files: &Files) -> Vec<String> {
+    let mut lines: Vec<String> = files.iter().map(|(path, (kind, data))| format!("{path} {kind:?} {}", String::from_utf8_lossy(data)).nfc().collect()).collect();
+    lines.sort();
+    lines
+}
+
+const DONE: Put = Put::Done { kept: None };
+
+// --- Moving ---
+
+#[test]
+fn a_move_ends_at_exactly_the_snapshot() {
+    for seed in seeds(3) {
+        let (mut r, mut w) = (Random(seed), World::new());
+        for step in 0..8 {
+            let to = random_files(&mut r);
+            assert_eq!(w.go(&to), DONE, "seed {seed} step {step}");
+            assert_eq!(show(&w.on_disk()), show(&to), "seed {seed} step {step}");
+            assert_eq!(w.check(), w.snapshot(&to), "seed {seed} step {step}");
+        }
+    }
+}
+
+#[test]
+fn edits_lead_from_the_snapshot_to_what_is_there() {
+    for seed in seeds(12) {
+        let (mut r, mut w, mut other) = (Random(seed), World::new(), World::new());
+        w.go(&random_files(&mut r));
+        let to = random_files(&mut r);
+        other.go(&to);
+        // The way other programs would do it: without anybody asking us.
+        for (from, target) in [(&w, w.at(".knujia/away")), (&other, w.dir.path().to_path_buf())] {
+            fs::create_dir_all(&target).unwrap();
+            for entry in fs::read_dir(from.dir.path()).unwrap().map(Result::unwrap).filter(|e| e.file_name() != ".knujia") {
+                fs::rename(entry.path(), target.join(entry.file_name())).unwrap();
+            }
+        }
+        assert_eq!(show(&w.on_disk()), show(&to));
+        w.check();
+    }
+}
+
+#[test]
+fn files_that_are_the_same_are_left_alone() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1"), ("b", "2")]));
+    let before = fs::metadata(w.at("a")).unwrap();
+    w.go(&files(&[("a", "1"), ("b", "3")]));
+    let after = fs::metadata(w.at("a")).unwrap();
+    assert_eq!((before.ino(), before.ctime_nsec()), (after.ino(), after.ctime_nsec()));
+}
+
+// --- Whatever goes wrong ---
+
+/// A directory with edits, and a move that is about to happen.
+fn about_to_move(seed: u64) -> (World, Files, Files) {
+    let (mut r, mut w) = (Random(seed), World::new());
+    w.go(&random_files(&mut r));
+    let mut edited = w.on_disk();
+    for path in ["a", "c"] {
+        if edited.contains_key(path) {
+            fs::remove_file(w.at(path)).unwrap();
+            w.write(path, "mine\n");
+            edited.insert(path.into(), file("mine\n"));
+        }
+    }
+    let mut to = random_files(&mut r);
+    if r.chance(50) {
+        // Most moves change little.
+        let (some, rest) = (to, edited.clone());
+        to = rest.into_iter().filter(|(path, _)| !path.starts_with('b') && !path.starts_with('B')).collect();
+        to.extend(some.into_iter().filter(|(path, _)| path.starts_with('b') || path.starts_with('B')));
+    }
+    w.snapshot(&to);
+    (w, edited, to)
+}
+
+#[test]
+fn a_crash_at_any_step_is_repaired() {
+    let mut deaths = 0;
+    for seed in seeds(2) {
+        for at in 0.. {
+            let (mut w, before, after) = about_to_move(seed);
+            let (_, result) = hooked(die_at(at), || w.go(&after));
+            if result.is_some() {
+                break;
+            }
+            deaths += 1;
+            // The repair may be cut off too, more than once.
+            for again in 0..3 {
+                hooked(die_at((at + again) % 5), || w.folder().lock(Duration::ZERO).map(drop).unwrap());
+            }
+            let tree = w.check();
+            let is = show(&w.on_disk());
+            if tree == w.snapshot(&after) {
+                assert_eq!(is, show(&after), "seed {seed} step {at}");
+            } else {
+                assert_eq!(is, show(&before), "seed {seed} step {at}");
+            }
+            assert!(w.kept().is_empty(), "seed {seed} step {at}: {:?}", w.kept());
+            assert_eq!(w.go(&after), DONE, "seed {seed} step {at}");
+            assert_eq!(show(&w.on_disk()), show(&after), "seed {seed} step {at}");
+            assert_eq!(w.check(), w.snapshot(&after), "seed {seed} step {at}");
+        }
+    }
+    assert!(deaths > 20, "{deaths}");
+}
+
+#[test]
+fn a_failing_disk_loses_nothing() {
+    for seed in seeds(2) {
+        for at in 0.. {
+            let (mut w, _, after) = about_to_move(seed);
+            let to = w.snapshot(&after);
+            // From this step on nothing works, or only this one doesn't.
+            for forever in [true, false] {
+                let (steps, _) = hooked(move |n| if n == at || forever && n > at { Err(Errno::NOSPC.into()) } else { Ok(()) }, || {
+                    let folder = w.folder();
+                    let Ok(mut folder) = folder.lock(Duration::ZERO) else { return };
+                    let from = w.send(&mut folder);
+                    let (to, blobs) = w.answer(from, to);
+                    if let Err(e) = put(&mut folder, &to, &blobs) {
+                        assert!(e.is("disk"), "{e:?}");
+                    }
+                });
+                w.check();
+                if steps < at {
+                    break;
+                }
+            }
+            w.go(&after);
+            assert_eq!(show(&w.on_disk()), show(&after), "seed {seed} step {at}");
+            assert!(w.kept().is_empty());
+            if at > 40 {
+                break;
+            }
+        }
+    }
+}
+
+/// Somebody writes a file at any moment of a move, and right after it the power goes out or not.
+/// What they wrote is there afterwards, in its place or among what was kept.
+#[test]
+fn an_edit_at_any_moment_of_a_move_stays() {
+    let mut met = 0;
+    // In 15 the edit is taken away by a move that dies, and a second one follows.
+    for seed in seeds(2).chain([15]) {
+        for at in 0..60 {
+            let mut r = Random(seed * 1000 + at as u64);
+            let (mut w, before, after) = about_to_move(seed);
+            let paths: Vec<&String> = before.keys().chain(after.keys()).collect();
+            let path = paths[r.below(paths.len())].clone();
+            let full = w.at(&path);
+            let by_rename = r.chance(50);
+            let dies = r.chance(50).then(|| at + 1 + r.below(3));
+            let written = std::rc::Rc::new(std::cell::Cell::new(false));
+            let wrote = written.clone();
+            let mut die = dies.map(die_at);
+            let hook = move |n| {
+                // Same size as "mine\n", as an editor would do it: in place or with a new file.
+                if n == at && fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) {
+                    let target = if by_rename { full.with_extension("tmp") } else { full.clone() };
+                    fs::write(&target, "EDIT\n").unwrap();
+                    fs::rename(&target, &full).unwrap();
+                    wrote.set(true);
+                }
+                die.as_mut().map_or(Ok(()), |die| die(n))
+            };
+            let (steps, result) = hooked(hook, || w.go(&after));
+            // They go on typing before anybody has cleaned up.
+            let again = result.is_none() && r.chance(50) && w.at(&path).symlink_metadata().is_ok_and(|m| m.is_file()) && fs::read(w.at(&path)).unwrap() != b"EDIT\n";
+            if again {
+                w.write(&path, "LAST\n");
+            }
+            if result.is_some() && steps <= at {
+                break;
+            }
+            if !written.get() {
+                continue;
+            }
+            met += 1;
+            let context = format!("seed {seed} step {at} {path} dies {dies:?}");
+            w.check();
+            let found = |text: &str| [w.on_disk(), w.kept()].iter().any(|files| files.values().any(|(_, data)| data == text.as_bytes()));
+            assert!(found("EDIT\n"), "{context}: {:?}", show(&w.on_disk()));
+            assert!(!again || found("LAST\n"), "{context}: {:?}", show(&w.on_disk()));
+        }
+    }
+    assert!(met > 10, "{met}");
+}
+
+#[test]
+fn a_damaged_index_only_means_more_edits() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1"), ("d/b", "2")]));
+    w.go(&files(&[("a", "3"), ("d/b", "2"), ("c", "4")]));
+    let index = fs::read(w.at(".knujia/index")).unwrap();
+    for at in (0..index.len()).step_by(29) {
+        fs::write(w.at(".knujia/index"), &index[..at]).unwrap();
+        w.check();
+        let mut broken = index.clone();
+        broken[at] ^= 0x55;
+        fs::write(w.at(".knujia/index"), &broken).unwrap();
+        w.check();
+        w.go(&files(&[("a", "5")]));
+        assert_eq!(show(&w.on_disk()), ["a File 5"]);
+        for (path, text) in [("a", "3"), ("d/b", "2"), ("c", "4")] {
+            w.write(path, text);
+        }
+    }
+}
+
+/// The only test with a real process that is really killed.
+#[test]
+fn the_lock_dies_with_its_process() {
+    const DIR: &str = "KNUJIA_TEST_HOLD_LOCK";
+    if let Some(dir) = std::env::var_os(DIR) {
+        let dir = PathBuf::from(dir);
+        let folder = Folder::open(&dir, dir.join(".knujia")).unwrap();
+        let _locked = folder.lock(Duration::ZERO).unwrap();
+        fs::write(dir.join("held"), "").unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+        return;
+    }
+    let w = World::new();
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe).args(["--exact", "tests::the_lock_dies_with_its_process"]).env(DIR, w.dir.path())
+        .stdout(std::process::Stdio::null()).spawn().unwrap();
+    while !w.at("held").exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let folder = w.folder();
+    assert!(folder.lock(Duration::from_millis(5)).err().unwrap().is("busy"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(folder.lock(Duration::ZERO).is_ok());
+}
+
+#[test]
+fn only_one_at_a_time() {
+    let w = World::new();
+    let (a, b) = (w.folder(), w.folder());
+    let held = a.lock(Duration::ZERO).unwrap();
+    assert!(a.lock(Duration::ZERO).is_err() && b.lock(Duration::from_millis(3)).is_err());
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| b.lock(Duration::from_secs(5)).map(drop));
+        std::thread::sleep(Duration::from_millis(3));
+        drop(held);
+        waits.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn processes_see_what_others_did() {
+    let mut w = World::new();
+    let (a, b) = (w.folder(), w.folder());
+    for (i, folder) in [&a, &b, &b, &a, &b].into_iter().enumerate() {
+        let to = w.snapshot(&files(&[("a", &i.to_string())]));
+        let mut folder = folder.lock(Duration::ZERO).unwrap();
+        let from = w.send(&mut folder);
+        let (to, blobs) = w.answer(from, to);
+        assert_eq!(put(&mut folder, &to, &blobs).unwrap(), DONE);
+        assert_eq!(folder.workspace(), Some(WorkspaceId(7)));
+        assert!(folder.scan().unwrap().edits.is_empty());
+    }
+}
+
+#[test]
+fn the_hub_can_tell_requests_apart() {
+    let mut w = World::new();
+    let desk = |w: &World| {
+        let folder = w.folder();
+        let mut folder = folder.lock(Duration::ZERO).unwrap();
+        folder.scan().unwrap();
+        let desk = folder.desk(Edits::new());
+        (desk.stamp, desk.turn)
+    };
+    let first = desk(&w);
+    assert!(first.0 != 0 && first == desk(&w));
+    w.write("a", "1");
+    let edited = desk(&w);
+    assert!(edited.0 == first.0 && edited.1 > first.1);
+    w.go(&files(&[("a", "2")]));
+    assert!(desk(&w).0 != first.0);
+}
+
+// --- Finding edits ---
+
+/// The edits as text: "a f", or "a -" if it is gone.
+fn edits(w: &World) -> Vec<String> {
+    let edits = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap().edits;
+    edits.iter().map(|(path, file)| format!("{path} {}", file.map_or("-".into(), |f| f.kind.to_string()))).collect()
+}
+
+#[test]
+fn an_edit_cannot_hide() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "aaa"), ("b", "bbb")]));
+    assert!(edits(&w).is_empty());
+    // The same size, and with its time set back. Then only the clock of the file system tells, and
+    // on Linux that ticks every four milliseconds.
+    std::thread::sleep(Duration::from_millis(10));
+    let time = fs::metadata(w.at("a")).unwrap().modified().unwrap();
+    w.write("a", "AAA");
+    fs::File::options().write(true).open(w.at("a")).unwrap().set_modified(time).unwrap();
+    assert_eq!(edits(&w), ["a f"]);
+    fs::set_permissions(w.at("b"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(edits(&w), ["a f", "b x"]);
+}
+
+#[test]
+fn an_edit_right_after_a_scan_is_found() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "0000")]));
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    for i in 0..300 {
+        let text = format!("{i:04}");
+        fs::write(w.at("a"), &text).unwrap();
+        let hash = Hash::of(text.as_bytes());
+        assert_eq!(folder.scan().unwrap().edits.get("a").copied().flatten().map_or(Hash::of(b"0000"), |f| f.hash), hash);
+    }
+}
+
+#[test]
+fn other_capitals_are_a_new_name() {
+    let mut w = World::new();
+    w.go(&files(&[("README", "x"), ("Src/a", "x"), ("Src/b", "y")]));
+    fs::rename(w.at("README"), w.at("readme")).unwrap();
+    fs::rename(w.at("Src"), w.at("src")).unwrap();
+    assert_eq!(edits(&w), ["README -", "Src/a -", "Src/b -", "readme f", "src/a f", "src/b f"]);
+    w.go(&files(&[("Readme", "x"), ("SRC/a", "x"), ("SRC/b", "z")]));
+    let mut names: Vec<_> = fs::read_dir(w.dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, [".knujia", "Readme", "SRC"]);
+    assert!(edits(&w).is_empty());
+}
+
+#[test]
+fn a_directory_with_ignored_files_can_get_other_capitals() {
+    let mut w = World::new();
+    w.go(&files(&[(".gitignore", "*.log"), ("Src/a", "x")]));
+    w.write("Src/x.log", "log");
+    w.go(&files(&[(".gitignore", "*.log"), ("src/a", "x")]));
+    assert!(edits(&w).is_empty(), "{:?}", edits(&w));
+}
+
+#[test]
+fn ignored_files_are_not_seen_unless_they_are_known() {
+    let mut w = World::new();
+    w.go(&files(&[(".gitignore", "dist/\n*.log\n"), ("dist/keep", "1"), ("sub/.gitignore", "!keep.log\n")]));
+    for path in ["dist/keep", "dist/other", "x.log", "sub/keep.log", "sub/x.log", "node_modules/a", ".git/config", "sub/.git/config"] {
+        w.write(path, "2");
+    }
+    assert_eq!(edits(&w), ["dist/keep f", "sub/keep.log f"]);
+}
+
+#[test]
+fn links_are_never_followed() {
+    let (mut w, outside) = (World::new(), World::new());
+    outside.write("a", "private");
+    w.go(&files(&[("src/a", "x"), ("b", "x")]));
+    fs::remove_dir_all(w.at("src")).unwrap();
+    symlink(outside.dir.path(), w.at("src")).unwrap();
+    assert_eq!(edits(&w), ["src l", "src/a -"]);
+    w.go(&files(&[("src/a", "new"), ("b", "x")]));
+    assert_eq!(fs::read(outside.at("a")).unwrap(), b"private");
+    assert_eq!(show(&w.on_disk()), ["b File x", "src/a File new"]);
+}
+
+#[test]
+fn what_cannot_be_read_is_not_deleted() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "x"), ("d/b", "x"), ("c", "x")]));
+    w.write("a", "y");
+    let lock = |path: &str, mode| fs::set_permissions(w.at(path), fs::Permissions::from_mode(mode)).unwrap();
+    lock("a", 0);
+    lock("d", 0);
+    let scan = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap();
+    lock("d", 0o755);
+    lock("a", 0o644);
+    assert!(scan.edits.is_empty(), "{scan:?}");
+    assert_eq!(scan.left_out.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["a", "d"]);
+    assert_eq!(edits(&w), ["a f"]);
+}
+
+#[test]
+fn what_cannot_be_stored_is_reported() {
+    let w = World::new();
+    w.write("bad\nname", "x");
+    w.write("ok", "x");
+    fs::File::create(w.at("huge")).unwrap().set_len(disk::MAX_SIZE + 1).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(w.at("pipe")).status().unwrap().success());
+    let scan = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap();
+    assert_eq!(scan.edits.into_keys().collect::<Vec<_>>(), ["ok"]);
+    assert_eq!(scan.left_out, [("bad\nname".into(), "contains a control character or backslash".into()), ("huge".into(), "is larger than 64 MB".into())]);
+}
+
+// --- Things in the way ---
+
+#[test]
+fn nothing_is_written_over_a_new_edit() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1"), ("b", "1"), ("c", "1")]));
+    let to = w.snapshot(&files(&[("a", "2"), ("b", "2"), ("new", "2")]));
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    let from = w.send(&mut folder);
+    let (to, blobs) = w.answer(from, to);
+    w.write("b", "mine");
+    w.write("c", "mine");
+    w.write("new", "mine");
+    assert_eq!(put(&mut folder, &to, &blobs).unwrap(), Put::Changed(vec!["c".into(), "b".into(), "new".into()]));
+    assert_eq!(show(&w.on_disk()), ["a File 1", "b File mine", "c File mine", "new File mine"]);
+    assert_eq!(folder.scan().unwrap().edits.len(), 3);
+}
+
+#[test]
+fn what_the_hub_did_not_take_stays_an_edit() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1")]));
+    w.write("a", "2");
+    w.write("new", "2");
+    let to = w.snapshot(&files(&[("a", "1"), ("b", "2")]));
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    let sent = w.send(&mut folder);
+    let (_, blobs) = w.answer(sent, to);
+    let file = |text: &str| Some(FileRef { kind: Kind::File, hash: Hash::of(text.as_bytes()) });
+    let to = Move { workspace: None, tree: to, files: [("b".into(), file("2"))].into(), left_out: [("a".into(), file("1")), ("new".into(), None)].into() };
+    assert_eq!(put(&mut folder, &to, &blobs).unwrap(), DONE);
+    assert_eq!(show(&w.on_disk()), ["a File 2", "b File 2", "new File 2"]);
+    assert_eq!(folder.scan().unwrap().edits, [("a".into(), file("2")), ("new".into(), file("2"))].into());
+}
+
+#[test]
+fn a_hub_cannot_write_outside() {
+    let w = World::new();
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    for path in ["../x", "/x", "a/../../x", ".git/hooks/x", ".knujia/x", "a//b", ""] {
+        let to = Move { workspace: None, tree: Hash::of(b""), files: [(path.into(), None)].into(), left_out: Edits::new() };
+        assert!(put(&mut folder, &to, &Blobs::new()).unwrap_err().is("bad_path"), "{path}");
+    }
+}
+
+#[test]
+fn ignored_files_make_room_only_when_they_must() {
+    let mut w = World::new();
+    let ignore = (".gitignore", "build\n*.log\n");
+    w.go(&files(&[ignore, ("src/a", "1")]));
+    w.write("build/out", "big");
+    w.write("src/x.log", "log");
+    assert_eq!(w.go(&files(&[ignore])), DONE);
+    assert!(w.at("build/out").exists() && w.at("src/x.log").exists());
+    let Put::Done { kept: Some(kept) } = w.go(&files(&[ignore, ("build", "a file"), ("src/x.log/a", "1")])) else { panic!() };
+    assert_eq!((fs::read(kept.join("build/out")).unwrap(), fs::read(kept.join("src/x.log")).unwrap()), (b"big".to_vec(), b"log".to_vec()));
+    assert!(edits(&w).is_empty());
+}
+
+#[test]
+fn a_file_too_large_to_store_makes_room_too() {
+    let mut w = World::new();
+    fs::File::create(w.at("data")).unwrap().set_len(disk::MAX_SIZE + 1).unwrap();
+    assert!(matches!(w.go(&files(&[("data", "small")])), Put::Done { kept: Some(_) }));
+    assert_eq!(show(&w.on_disk()), ["data File small"]);
+}
+
+#[test]
+fn a_directory_without_rights_says_so() {
+    let mut w = World::new();
+    w.go(&files(&[("d/a", "1"), ("b", "1")]));
+    let to = w.snapshot(&files(&[("d/a", "2"), ("b", "2")]));
+    fs::set_permissions(w.at("d"), fs::Permissions::from_mode(0o555)).unwrap();
+    let error = {
+        let folder = w.folder();
+        let mut folder = folder.lock(Duration::ZERO).unwrap();
+        let from = w.send(&mut folder);
+        let (to, blobs) = w.answer(from, to);
+        put(&mut folder, &to, &blobs).unwrap_err()
+    };
+    assert!(error.is("disk") && error.message.contains("denied"), "{error:?}");
+    w.check();
+    fs::set_permissions(w.at("d"), fs::Permissions::from_mode(0o755)).unwrap();
+    w.go(&files(&[("d/a", "2"), ("b", "2")]));
+    assert_eq!(show(&w.on_disk()), ["b File 2", "d/a File 2"]);
+}
+
+// --- For places where nobody works ---
+
+#[test]
+fn filling_replaces_what_cannot_be_read() {
+    let mut w = World::new();
+    let tree = w.snapshot(&files(&[("a", "x"), ("d/e/b", "x")]));
+    w.folder().lock(Duration::ZERO).unwrap().fill(&w.store, tree).unwrap();
+    w.write("bad\nname", "x");
+    std::thread::sleep(Duration::from_millis(10));
+    for path in ["a", "d/e", "d"] {
+        fs::set_permissions(w.at(path), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    w.folder().lock(Duration::ZERO).unwrap().fill(&w.store, tree).unwrap();
+    assert_eq!(show(&w.on_disk()), ["a File x", "d/e/b File x"]);
+}
+
+#[test]
+fn filling_throws_edits_away_and_keeps_what_is_ignored() {
+    for seed in seeds(6) {
+        let (mut r, mut w) = (Random(seed), World::new());
+        for step in 0..5 {
+            let mut to = random_files(&mut r);
+            to.insert(".gitignore".into(), file("cache/\n"));
+            let tree = w.snapshot(&to);
+            // Half of the time from a store that doesn't know the snapshot before.
+            let mut other = World::new();
+            other.snapshot(&to);
+            let store = if r.chance(50) { &w.store } else { &other.store };
+            w.folder().lock(Duration::ZERO).unwrap().fill(store, tree).unwrap();
+            let mut there = w.on_disk();
+            assert_eq!(there.remove("cache/x").is_some(), step > 0);
+            assert_eq!(show(&there), show(&to), "seed {seed} step {step}");
+            w.write("cache/x", "warm");
+            w.write("left/behind", "by a check");
+            for path in to.keys().filter(|path| *path != ".gitignore").take(2) {
+                _ = fs::remove_file(w.at(path));
+            }
+        }
+    }
+}
+
+#[test]
+fn starting_over_makes_every_file_an_edit() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1"), ("d/b", "2")]));
+    w.folder().lock(Duration::ZERO).unwrap().start_over().unwrap();
+    assert_eq!(edits(&w), ["a f", "d/b f"]);
+    assert_eq!(w.check(), *objects::EMPTY_TREE);
+}
+
+#[test]
+fn a_new_directory_gets_what_was_installed() {
+    let (mut main, mut new) = (World::new(), World::new());
+    let all = files(&[(".gitignore", "/target\n.venv\n"), ("web/.gitignore", "dist/\n"), ("web/a", "1")]);
+    main.go(&all);
+    for path in ["node_modules/x/index.js", "web/node_modules/y", "web/dist/z", "target/debug/app", ".venv/pyvenv.cfg", "edited", "gone/node_modules/x"] {
+        main.write(path, "main");
+    }
+    symlink("x/index.js", main.at("node_modules/link")).unwrap();
+    new.go(&all);
+    new.write("web/dist/z", "mine");
+    new.folder().bring(main.dir.path()).unwrap();
+    let is = show(&new.on_disk());
+    assert_eq!(is, [".gitignore File /target\n.venv\n", "node_modules/link Link x/index.js", "node_modules/x/index.js File main", "target/debug/app File main", "web/.gitignore File dist/\n", "web/a File 1", "web/dist/z File mine", "web/node_modules/y File main"]);
+    assert!(edits(&new).is_empty());
+    let time = |w: &World| fs::metadata(w.at("target/debug/app")).unwrap().modified().unwrap();
+    assert_eq!(time(&main), time(&new));
+    // A copy, not the same file.
+    new.write("target/debug/app", "new");
+    assert_eq!(fs::read(main.at("target/debug/app")).unwrap(), b"main");
+}
+
+/// Numbers for 100,000 files: `cargo test --release -p knujia-folder -- --ignored --nocapture`
+#[test]
+#[ignore = "takes a while and prints numbers"]
+fn how_fast() {
+    let mut w = World::new();
+    let all: Files = (0..100_000).map(|i| (format!("src/m{:02}/part{:02}/file_{i}.rs", i % 100, i / 100 % 100), file(&format!("fn f{i}() {{}}\n").repeat(40)))).collect();
+    let tree = w.snapshot(&all);
+    let time = |what: &str, run: &mut dyn FnMut()| {
+        let mut times: Vec<f64> = (0..5).map(|_| { let start = Instant::now(); run(); start.elapsed().as_secs_f64() * 1000.0 }).collect();
+        times.sort_by(f64::total_cmp);
+        println!("{what}: {:.1} ms (best {:.1})", times[2], times[0]);
+    };
+    let start = Instant::now();
+    w.folder().lock(Duration::ZERO).unwrap().fill(&w.store, tree).unwrap();
+    println!("fill: {:.0} ms, index {} MB", start.elapsed().as_secs_f64() * 1000.0, fs::metadata(w.at(".knujia/index")).unwrap().len() >> 20);
+    time("lock", &mut || drop(w.folder().lock(Duration::ZERO).unwrap()));
+    time("lock and scan in a new process", &mut || assert!(w.folder().lock(Duration::ZERO).unwrap().scan().unwrap().edits.is_empty()));
+    let folder = w.folder();
+    time("scan again", &mut || assert!(folder.lock(Duration::ZERO).unwrap().scan().unwrap().edits.is_empty()));
+    let mut n = 0;
+    time("edit, scan, put", &mut || {
+        n += 1;
+        fs::write(w.at("src/m00/part00/file_0.rs"), format!("{n}")).unwrap();
+        let mut folder = folder.lock(Duration::ZERO).unwrap();
+        let tree = w.send(&mut folder);
+        put(&mut folder, &Move { workspace: None, tree, files: Edits::new(), left_out: Edits::new() }, &Blobs::new()).unwrap();
+    });
+}
