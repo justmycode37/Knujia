@@ -1,12 +1,14 @@
-//! What a project seems to need, from the files at its top. `file` reads one of them, if it is there.
+//! What a project seems to need, from the files at its top and its first tests. `file` reads one of
+//! them, if it is there.
 
 use crate::Preview;
 use knujia_core::policy::Check;
 use serde_json::Value;
 
 /// What has to pass before work lands. For the first day of a project: after that people decide.
-pub fn checks(file: &dyn Fn(&str) -> Option<String>) -> Vec<Check> {
-    guess_checks(&Look { file, on_path: &on_path })
+/// `names` lists the files right in a directory, such as "" or "src/".
+pub fn checks(file: &dyn Fn(&str) -> Option<String>, names: &dyn Fn(&str) -> Vec<String>) -> Vec<Check> {
+    guess_checks(&Look { file, on_path: &on_path }, names)
 }
 
 /// How the product is started. What the project says itself, in a Procfile, comes first.
@@ -38,10 +40,21 @@ fn on_path(program: &str) -> bool {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| dir.join(program).is_file())
 }
 
-fn guess_checks(look: &Look) -> Vec<Check> {
+fn guess_checks(look: &Look, names: &dyn Fn(&str) -> Vec<String>) -> Vec<Check> {
+    // Where small projects have their tests, with what is in them. A name alone says too little.
+    let tests: Vec<(String, String)> = ["", "test/", "tests/", "spec/", "src/", "lib/", "__tests__/"].iter()
+        .flat_map(|dir| names(dir).into_iter().filter(|name| is_test(name)).map(move |name| format!("{dir}{name}")))
+        .take(100).map(|path| (path.clone(), look.read(&path))).collect();
     let mut checks = vec![];
-    if let Some(package) = Package::read(look) {
-        let mut names: Vec<_> = ["typecheck", "lint", "test"].into_iter().filter(|name| package.script(name).is_some_and(|line| !line.contains("no test specified"))).collect();
+    // Node finds these by itself.
+    let node = tests.iter().any(|(path, text)| (path.contains(".test.") || path.starts_with("test")) && !path.starts_with("tests/") && text.contains("node:test"));
+    let package = Package::read(look);
+    if package.is_none() && node {
+        checks.push(Check::new("test", "node --test"));
+    }
+    if let Some(package) = package {
+        let is_written = |name: &str| package.script(name).is_some_and(|line| !line.contains("no test specified"));
+        let mut names: Vec<_> = ["typecheck", "lint", "test"].into_iter().filter(|name| is_written(name) || *name == "test" && node).collect();
         // What nobody has written tests for should at least still build. Next.js writes types that a
         // typecheck needs, and checks all of them, only when it builds.
         let build = package.script("build").unwrap_or_default();
@@ -51,22 +64,29 @@ fn guess_checks(look: &Look) -> Vec<Check> {
         }
         for name in names {
             let install = package.install.as_ref().filter(|_| checks.is_empty()).map(|line| format!("{line} && ")).unwrap_or_default();
-            checks.push(Check::new(name, &format!("{install}{} run {name}", package.manager)));
+            let run = if is_written(name) || name == "build" { format!("{} run {name}", package.manager) } else { "node --test".into() };
+            checks.push(Check::new(name, &(install + &run)));
         }
     }
-    let mut tests = |run: &str| checks.push(Check::new("tests", run));
-    if look.any(&["Cargo.toml"]) {
-        tests("cargo test --quiet");
-    } else if look.any(&["go.mod"]) {
-        tests("go test ./...");
-    } else if look.any(&["Package.swift"]) {
-        tests("swift test --quiet");
-    } else if let Some(run) = python_tests(look) {
-        tests(&run);
-    } else if let Some(line) = look.read("Makefile").lines().find(|line| line.starts_with("test:") || line.starts_with("check:")) {
-        tests(&format!("make {}", line.split(':').next().unwrap_or("test")));
-    }
+    let run = match () {
+        () if look.any(&["Cargo.toml"]) => Some("cargo test --quiet".into()),
+        () if look.any(&["go.mod"]) => Some("go test ./...".into()),
+        () if look.any(&["Package.swift"]) => Some("swift test --quiet".into()),
+        // Not every computer has kept the wrapper's right to be started.
+        () if look.any(&["pom.xml"]) => Some(format!("{} -B -ntp test", if look.any(&["mvnw"]) { "sh mvnw" } else { "mvn" })),
+        () if look.any(&["build.gradle", "build.gradle.kts"]) => Some(format!("{} test", if look.any(&["gradlew"]) { "sh gradlew" } else { "gradle" })),
+        () if names("").iter().any(|name| [".sln", ".slnx", ".csproj", ".fsproj"].iter().any(|end| name.ends_with(end))) => Some("dotnet test".into()),
+        () => python_tests(look, &tests).or_else(|| ruby_tests(look, &tests)).or_else(|| php_tests(look, &tests)),
+    };
+    let make = || look.read("Makefile").lines().find_map(|line| ["test", "check"].into_iter().find(|name| line.starts_with(&format!("{name}:")))).map(|name| format!("make {name}"));
+    checks.extend(run.or_else(make).map(|run| Check::new("tests", &run)));
     checks
+}
+
+/// `test_sum.py`, `sum_test.rb`, `sum.test.js`, `sum_spec.rb`, `SumTest.php`.
+fn is_test(name: &str) -> bool {
+    let (stem, end) = name.rsplit_once('.').unwrap_or((name, ""));
+    ["py", "rb", "php", "js", "mjs", "cjs"].contains(&end) && (stem.starts_with("test") || ["test", "Test", "spec"].iter().any(|word| stem.ends_with(word)))
 }
 
 fn guess_preview(look: &Look) -> Option<Preview> {
@@ -143,11 +163,17 @@ const NEEDS: [&str; 9] = ["pyproject.toml", "requirements.txt", "requirements-de
 /// from the cache.
 const PATH: &str = "PATH=~/venv/bin:$PATH";
 
-fn python_tests(look: &Look) -> Option<String> {
+fn python_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
+    let tests: Vec<_> = tests.iter().filter(|(path, text)| path.ends_with(".py") && text.contains("def test")).collect();
     let (more, run): (&[&str], _) = match () {
         () if look.any(&["pytest.ini", "conftest.py", "tests/conftest.py"]) || look.says(&NEEDS, "pytest") => (&["pytest"], "python -m pytest -q"),
         () if look.any(&["manage.py"]) => (&["django"], "python manage.py test"),
-        () if look.any(&["tests.py", "test.py", "tests/__init__.py"]) => (&[], "python -m unittest -q"),
+        // Python's own runner finds neither functions without a class nor these names.
+        () if tests.iter().any(|(path, text)| path.ends_with("_test.py") || text.contains("import pytest") || text.lines().any(|line| line.starts_with("def test") || line.starts_with("async def test"))) => (&["pytest"], "python -m pytest -q"),
+        () if look.any(&["tests/__init__.py", "test/__init__.py"]) || tests.iter().any(|(path, _)| !path.contains('/')) => (&[], "python -m unittest -q"),
+        // It doesn't look into a directory that is no package, unless it is told to.
+        () if tests.iter().any(|(path, _)| path.starts_with("tests/")) => (&[], "python -m unittest discover -q -s tests"),
+        () if tests.iter().any(|(path, _)| path.starts_with("test/")) => (&[], "python -m unittest discover -q -s test"),
         () => return None,
     };
     Some(python(look, more).map_or_else(|| run.replacen("python", "python3", 1), |install| format!("{install} && {PATH} {run}")))
@@ -189,6 +215,31 @@ fn python(look: &Look, more: &[&str]) -> Option<String> {
     Some(if is_said { install("") } else { format!("for v in 3.12 3.10; do {} && break; done", install(" -p $v")) })
 }
 
+// --- Ruby and PHP ---
+
+fn ruby_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
+    let has = |end: &str| tests.iter().any(|(path, _)| path.ends_with(end));
+    let run = match () {
+        () if look.any(&["bin/rails"]) && look.any(&["test/test_helper.rb"]) => "ruby bin/rails test",
+        () if look.any(&[".rspec", "spec/spec_helper.rb"]) || has("_spec.rb") => "rspec",
+        () if ["TestTask", "task :test", "task test"].iter().any(|word| look.says(&["Rakefile"], word)) => "rake test",
+        () if tests.iter().any(|(path, _)| path.starts_with("test/") && path.ends_with(".rb")) => "ruby -Ilib -Itest -e 'Dir[\"./test/**/{test_*,*_test}.rb\"].each { |file| require file }'",
+        () => return None,
+    };
+    Some(if look.any(&["Gemfile"]) { format!("export BUNDLE_PATH=~/bundle && bundle install --quiet && bundle exec {run}") } else { run.into() })
+}
+
+fn php_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
+    let composer: Value = serde_json::from_str(&(look.file)("composer.json")?).ok()?;
+    let run = match () {
+        () if !composer["scripts"]["test"].is_null() => "composer test",
+        () if look.any(&["phpunit.xml", "phpunit.xml.dist"]) => "vendor/bin/phpunit",
+        () if tests.iter().any(|(path, _)| path.starts_with("tests/") && path.ends_with(".php")) => "vendor/bin/phpunit tests",
+        () => return None,
+    };
+    Some(format!("composer install --quiet --no-interaction && {run}"))
+}
+
 fn in_python(install: &str, release: Option<String>, run: &str) -> Preview {
     let release = release.map(|line| format!(" && export {PATH} && {line}")).unwrap_or_default();
     Preview { run: format!("export {PATH}; {run}"), prepare: Some(format!("{install}{release}")) }
@@ -220,7 +271,8 @@ mod tests {
 
     /// On a computer with these programs.
     fn checked(here: &[&str], files: Files) -> Vec<String> {
-        guess_checks(&Look { file: &read(files), on_path: &|name| here.contains(&name) }).into_iter().map(|check| check.run).collect()
+        let names = |dir: &str| files.iter().filter_map(|(path, _)| path.strip_prefix(dir)).filter(|name| !name.contains('/')).map(String::from).collect();
+        guess_checks(&Look { file: &read(files), on_path: &|name| here.contains(&name) }, &names).into_iter().map(|check| check.run).collect()
     }
 
     fn started(here: &[&str], files: Files) -> Option<(String, String)> {
@@ -260,10 +312,42 @@ mod tests {
         assert_eq!(run(&["uv"], &[("uv.lock", ""), ("tests/conftest.py", "")]), format!("{new}UV_PROJECT_ENVIRONMENT=~/venv uv sync -q --frozen {path} pytest -q"));
         let package = "[project]\n[project.optional-dependencies]\ntest = [\"pytest\"]\n[build-system]\n";
         assert_eq!(run(&["uv"], &[("pyproject.toml", package)]), format!("for v in 3.12 3.10; do uv venv -q --clear -p $v ~/venv && uv pip install -q -p ~/venv -e '.[test]' pytest && break; done {path} pytest -q"));
-        assert_eq!(run(&[], &[("requirements.txt", "flask"), ("tests.py", "")]), format!("python3 -m venv --clear ~/venv && ~/venv/bin/pip install -q -r requirements.txt {path} unittest -q"));
+        assert_eq!(run(&[], &[("requirements.txt", "flask"), ("tests.py", CLASS)]), format!("python3 -m venv --clear ~/venv && ~/venv/bin/pip install -q -r requirements.txt {path} unittest -q"));
         assert!(run(&["uv"], &[("requirements.txt", "flask"), ("pytest.ini", ""), (".python-version", "3.14")]).starts_with(&format!("{new}uv pip install ")));
         assert_eq!(run(&[], &[("tests/__init__.py", "")]), "python3 -m unittest -q");
         assert_eq!(run(&[], &[("requirements.txt", "flask")]), "");
+    }
+
+    const CLASS: &str = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n";
+
+    #[test]
+    fn tests_beside_the_code_are_found_with_nothing_that_points_to_them() {
+        fn run(files: Files) -> String {
+            checked(&[], files).join(", ")
+        }
+        assert_eq!(run(&[("calc.py", ""), ("test_calc.py", CLASS)]), "python3 -m unittest -q");
+        assert_eq!(run(&[("tests/test_calc.py", CLASS)]), "python3 -m unittest discover -q -s tests");
+        for (path, text) in [("test_calc.py", "def test_a(): pass"), ("calc_test.py", CLASS)] {
+            assert!(run(&[(path, text)]).ends_with("install -q pytest && PATH=~/venv/bin:$PATH python -m pytest -q"), "{path}");
+        }
+        // The name alone is no test.
+        assert_eq!(run(&[("test_data.py", "ROWS = 3"), ("contest.js", "")]), "");
+
+        let node = "import { test } from 'node:test'";
+        let nothing = r#"{ "scripts": { "test": "echo \"Error: no test specified\"", "build": "tsc" }, "dependencies": { "x": "1" } }"#;
+        assert_eq!(run(&[("calc.test.js", node)]), "node --test");
+        assert!(run(&[("package.json", nothing), ("test/calc.js", node), ("test/test.js", node)]).ends_with("--prefer-offline && node --test"));
+        assert_eq!(run(&[("package.json", r#"{ "scripts": { "test": "jest" } }"#), ("calc.test.js", node)]), "npm run test");
+
+        assert!(run(&[("test/test_calc.rb", "")]).starts_with("ruby -Ilib -Itest -e "));
+        assert_eq!(run(&[("Rakefile", "Minitest::TestTask.create"), ("test/test_calc.rb", "")]), "rake test");
+        assert!(run(&[("Gemfile", ""), ("spec/calc_spec.rb", "")]).ends_with("&& bundle exec rspec"));
+        assert!(run(&[("composer.json", "{}"), ("tests/CalcTest.php", "")]).ends_with("&& vendor/bin/phpunit tests"));
+        assert!(run(&[("composer.json", r#"{ "scripts": { "test": "pest" } }"#)]).ends_with("&& composer test"));
+        for (file, way) in [("pom.xml", "mvn -B -ntp test"), ("build.gradle.kts", "gradle test"), ("Calc.sln", "dotnet test")] {
+            assert_eq!(run(&[(file, "")]), way);
+        }
+        assert_eq!(run(&[("build.gradle", ""), ("gradlew", "")]), "sh gradlew test");
     }
 
     #[test]

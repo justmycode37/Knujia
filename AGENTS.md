@@ -1,8 +1,13 @@
 # Working on Knujia
 
-Knujia is version control and a project hub for AI agents: what Git and GitHub would be if agents had been the users from the start. It is versioned with itself, so work goes through Knujia, not through Git. `knujia guide` explains how.
+Knujia is version control and a project hub for AI agents. It is versioned with itself, so work goes through Knujia, not through Git: `knujia guide` explains how. [docs/architecture.md](docs/architecture.md) says how it is built, [docs/idea.md](docs/idea.md) why, [docs/site.md](docs/site.md) how the website works. Read the one you need before you change something.
 
-Read [docs/idea.md](docs/idea.md) and [docs/architecture.md](docs/architecture.md) first. For the website also [docs/site.md](docs/site.md).
+## Two rules without exceptions
+
+On 31 December 2026 a test of ours ended every program of the person whose computer it ran on. So:
+
+- **No test and no script sends a signal to anything but a process that it has started itself, by its exact number.** No `kill -1`, no `pkill`, no `killall`, no number from a list or an old file.
+- **Nobody runs our tests inside a sandbox of their own making.** `cargo test -p <crate>`, plainly. The tests build walls themselves, and inside of others they behave differently.
 
 ## The code
 
@@ -17,9 +22,16 @@ Read [docs/idea.md](docs/idea.md) and [docs/architecture.md](docs/architecture.m
 
 ## Testing
 
-- `cargo test -p <crate>` for what you touch, `cargo clippy --workspace --all-targets` without warnings. The hub runs everything before it lands your work.
+- `cargo test -p <crate>` and `cargo clippy -p <crate> --all-targets -- -D warnings` for what you touch. The hub runs everything before it lands your work.
 - Test names are sentences that say what holds: `an_edit_follows_a_file_that_moved`.
 - Test through the outside where that's possible: `crates/knujia/tests/it/world.rs` gives you a real hub over HTTP and agents with directories.
 - A bug fix comes with a test that fails without it. For anything that merges, moves files or stores data, a test with random inputs guards against lost work, with a seed in its message.
-- Set `KNUJIA_HOME` to a temporary directory for every experiment. `~/.knujia` is the hub you are working with right now.
+- `~/.knujia` is the hub you are working with right now. Every experiment gets a `KNUJIA_HOME`, a `HOME` and a port of its own, and its hub `PATH=/usr/bin:/bin`, or it starts agents on the person's account.
 - A test takes less than a second, needs no network, and leaves no process and no file behind. But it never fails because the computer is busy: it waits for something to happen, not for a time to pass, and a limit is ten times what it takes.
+
+## The running hub
+
+Two scripts in the main folder. Look into them before you use them.
+
+- `.knujia/deploy "message"` brings trunk into the main folder and to GitHub.
+- `.knujia/update` builds trunk and gives the running hub the new binary. If that doesn't work, the old one goes on.

@@ -363,33 +363,18 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
         };
         let s = tx.submission(id)?;
         merging::check_settled(tx, &w)?;
-        let mut seen = seen(tx, &w)?;
-        let weaker_now = s.detail.get(WEAKER).cloned().unwrap_or_default();
-        if a.verdict == Verdict::Approve && seen.weaker != weaker_now && !weaker_now.is_null() {
-            let reply = reply! { "not_given": format!("{id} changes what keeps mistakes out, and that wasn't known when you opened it."), "checked_differently": &weaker_now, "next": "Say yes only if nothing is lost, or if whoever wished for this wants that. Then call review again." };
-            seen.weaker = weaker_now;
-            sees(tx, &w, seen)?;
-            return Ok(reply);
-        }
-        let mut repaired = work::edited(tx, &w)?;
-        let mut left_out = String::new();
-        if a.verdict == Verdict::Approve && !repaired.is_empty() {
-            if !ctx.who.person {
-                // Nobody would look at that any more: whoever repairs also says yes.
-                let mine = weaker(tx, &**tx, w.base_tree, w.tree)?;
-                let still = weaker(tx, &**tx, s.base_tree, w.tree)?;
-                let file = |line: &str| line.split([':', ',']).next().unwrap_or_default().to_string();
-                if let Some(less) = mine.iter().find(|m| still.iter().any(|s| file(s) == file(m))) {
-                    return Err(err!("weaker", "What you changed takes away something that keeps mistakes out: {less}.").status(409).next("Put it back and call review again. If it should go, call review --verdict changes: its author gets your files, and somebody else looks at them."));
-                }
-            }
-            match seen.snapshots {
-                Some([from, to, before]) if [from, to] == [s.base_tree, s.tree] => join(tx, &s, &w, before)?,
-                _ => {
-                    hand_over(tx, &s, &w)?;
-                    left_out = format!("{id} isn't what you have opened any more, as another reviewer has repaired it too. So {} gets your changes as a proposal.", s.agent);
-                    repaired.clear();
-                }
+        let seen = seen(tx, &w)?;
+        let repaired = work::edited(tx, &w)?;
+        if a.verdict == Verdict::Approve {
+            let as_opened = seen.snapshots.filter(|[from, to, _]| [*from, *to] == [s.base_tree, s.tree]);
+            let weaker_now = s.detail.get(WEAKER).cloned().unwrap_or_default();
+            // A yes is for what somebody has seen.
+            let Some([_, _, before]) = as_opened.filter(|_| weaker_now.is_null() || weaker_now == seen.weaker) else {
+                return look_again(tx, ctx.who, &s, &w, weaker_now);
+            };
+            if !repaired.is_empty() {
+                check_repair(tx, ctx.who, &s, &w)?;
+                join(tx, &s, &w, before)?;
             }
         }
         tx.run(
@@ -412,17 +397,60 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
             return Ok(reply! { "now": format!("{} gets it back, with your words{}.", s.agent, if proposed { " and your changes" } else { "" }) });
         }
         let now = if approved(tx, &tx.submission(id)?)? { "It goes on to trunk." } else { "It needs another review." };
-        Ok(reply! { "now": now, "your_repair": left_out })
+        Ok(reply! { "now": now })
     })
 }
 
+/// It isn't what this reviewer has opened any more: somebody else has repaired something, or the checks
+/// have found something out. So it is opened once more as it is now, with their own repair in it.
+fn look_again(tx: &Tx, who: &Caller, s: &Submission, w: &Workspace, weaker_now: Value) -> Result<Reply> {
+    work::close(tx, w, WorkState::Closed)?;
+    let mut now = open(tx, who, s.id)?;
+    let mut draft = Draft::new(&**tx);
+    let (tree, merged) = merging::merge(tx, &mut draft, w, w.base_tree, w.tree, now.tree)?;
+    let fits = merged.conflicts.is_empty();
+    if !fits {
+        hand_over(tx, s, w)?;
+    } else if tree != now.tree {
+        tx.put(&tx.pack(draft.new)?)?;
+        let before = now.clone();
+        now.tree = tree;
+        work::store(tx, Some(&before), &mut now, "", true)?;
+    }
+    work::go_to(tx, &mut now)?;
+    let others: Vec<String> = all(tx, s.id)?.into_iter().filter(|r| r.agent != who.name).flat_map(|r| r.repaired.0).collect();
+    Ok(reply! {
+        "not_given": format!("{} isn't what you have opened any more. Your directory has it as it is now.", s.id),
+        "repaired_since": some(&others, 20),
+        "checked_differently": &weaker_now,
+        "your_repair": (!fits).then(|| format!("It doesn't fit to that any more, so {} gets it as a proposal.", s.agent)),
+        "next": if weaker_now.is_null() { "Look at what is new, and call review again." } else { "It changes what keeps mistakes out. Say yes only if nothing is lost, or if whoever wished for this wants that. Call review again." },
+    })
+}
+
+/// Nobody would look at a repair any more: whoever repairs also says yes. So it can't make the checks
+/// weaker, unless it is a person's.
+fn check_repair(tx: &Tx, who: &Caller, s: &Submission, w: &Workspace) -> Result<()> {
+    if who.person {
+        return Ok(());
+    }
+    let mine = weaker(tx, &**tx, w.base_tree, w.tree)?;
+    let still = weaker(tx, &**tx, s.base_tree, w.tree)?;
+    let file = |line: &str| line.split([':', ',']).next().unwrap_or_default().to_string();
+    match mine.iter().find(|m| still.iter().any(|s| file(s) == file(m))) {
+        Some(less) => Err(err!("weaker", "What you changed takes away something that keeps mistakes out: {less}.").status(409).next("Put it back and call review again. If it should go, call review --verdict changes: its author gets your files, and somebody else looks at them.")),
+        None => Ok(()),
+    }
+}
+
 /// What a reviewer has repaired becomes part of the submission, which stands on the snapshot that
-/// they had in front of them from now on.
+/// they had in front of them from now on. Whoever said yes before has seen something else.
 fn join(tx: &Tx, s: &Submission, w: &Workspace, before: Hash) -> Result<()> {
     let mut detail = s.detail.clone();
     detail.entry(MADE_ON).or_insert_with(|| s.base_tree.to_string().into());
     tx.run("UPDATE submissions SET base = ?1, base_tree = ?2, tree = ?3, detail = ?4, updated = ?5 WHERE id = ?6", (w.base, before, w.tree, detail, now(), s.id))?;
     tx.run("UPDATE workspaces SET joined = 1 WHERE id = ?1", (w.id,))?;
+    tx.run("DELETE FROM reviews WHERE submission = ?1", (s.id,))?;
     note_weaker(tx, &mut tx.submission(s.id)?)
 }
 

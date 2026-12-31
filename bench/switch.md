@@ -42,16 +42,6 @@ These need GitHub, or a tool for it. Nothing could be posted there, so there is 
 
 A binary file of 5 MB lands like any other, and without a network everything goes on: the hub is on your computer. With Git a commit works offline too, but nobody else gets it. The fortieth is a save: Knujia does it by itself.
 
-## What was missing
-
-The first round had gaps where one really wants Git back. They are closed, without a ninth word:
-
-- `undo src/a.py` takes back only that file, and `undo src/a.py --at C12` (or a colleague's name) brings it from there. It was all or nothing.
-- What is gone is found: who took it out, in which change, and how to see it as it was. A Git commit is understood as the change it became.
-- Each line of a range has its own reason, as with `git blame`.
-- Two agents who each added a package collided. So did two entries of any list of tables in TOML.
-- A new value in quotes in TOML or YAML, such as a version or the script of a workflow, was not told as a change.
-
 Left out on purpose: tags and dates as names of versions, since `show "3.5"` finds the change of that release, and copying somebody's file over yours, since it throws away what landed meanwhile.
 
 ## How far to trust this

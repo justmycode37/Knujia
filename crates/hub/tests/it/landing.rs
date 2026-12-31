@@ -821,9 +821,9 @@ fn a_project_that_begins_empty_gets_its_check_with_the_first_trunk_that_has_one(
     let runs = || world.project.policy().checks.iter().map(|check| check.run.clone()).collect::<Vec<_>>();
     let mut ann = world.agent("ann");
     ann.start("Tests");
-    ann.write("Makefile", "test:\n\ttrue\n");
+    ann.write("tests/test_a.py", "import unittest\nclass A(unittest.TestCase):\n    def test_a(self): pass\n");
     ann.land("It can be tested");
-    world.wait_for("the check", || runs() == ["make test"]);
+    world.wait_for("the check", || runs() == ["python3 -m unittest discover -q -s tests"]);
     // From here on it is up to people, also if they want none.
     world.wait_for("the guess to be over", || world.count("SELECT count(*) FROM settings WHERE key = 'guessed'") == 1);
     world.rules(json!({ "checks": [] }));

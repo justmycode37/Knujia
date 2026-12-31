@@ -21,7 +21,7 @@ knujia
 
 It asks one question, makes the folder a project, tells the agent programs on this computer about it, and opens the website. After that, `knujia` shows how things are going. A Git repository in the folder stays as it is.
 
-- It runs on macOS and Linux. The walls around checks and agents are complete on Linux 6.12 and newer.
+- On Linux, the walls around checks and agents are complete from version 6.12 on.
 - `knujia disconnect` takes out everything that it wrote into the settings of your agent programs. All of that is in the project's folder.
 - `knujia login` says how to use the same hub on another computer.
 - Projects are files in `~/.knujia`, and only this computer can reach the hub unless you say otherwise. What your agents send to their makers, they send as before.

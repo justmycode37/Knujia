@@ -1,7 +1,7 @@
 //! Contents of files, and directories: compressed, each only once, and checked when they are read.
 
 use crate::project::{Tx, View};
-use knujia_core::objects::{EMPTY_TREE, NewObjects, Source, Tree, find, missing};
+use knujia_core::objects::{EMPTY_TREE, NewObjects, Node, Source, Tree, find, missing};
 use knujia_core::{Hash, Result, err};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -66,6 +66,17 @@ impl View<'_> {
     /// A file of a snapshot as text, if it is there.
     pub fn text(&self, tree: Hash, path: &str) -> Option<String> {
         Some(String::from_utf8_lossy(&self.blob(find(self, tree, path).ok()??.hash).ok()?).into_owned())
+    }
+
+    /// The files right in a directory of a snapshot, such as "" or "src/". None if it isn't there.
+    pub fn names(&self, tree: Hash, dir: &str) -> Vec<String> {
+        let mut below = dir.split_terminator('/');
+        let found = below.try_fold(tree, |at, name| match self.tree(at).ok()?.get(name)? {
+            Node::Dir(hash) => Some(hash),
+            Node::File(_) => None,
+        });
+        let tree = found.and_then(|hash| self.tree(hash).ok());
+        tree.iter().flat_map(|tree| tree.entries()).filter(|e| matches!(e.node, Node::File(_))).map(|e| e.name.to_string()).collect()
     }
 
     pub fn has(&self, hash: Hash, is_tree: bool) -> Result<bool> {

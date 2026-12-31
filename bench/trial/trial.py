@@ -298,7 +298,11 @@ class Knujia:
         me = ["--as", agent.name, "--json"]
         kn = lambda *args, **more: json.loads(agent.sh(self.knujia, *args, *me, **more) or "{}")
         agent.dir = self.repo / ".knujia/agents" / agent.name
+        # The hub notices when the program of a real one is gone. This one is a thread, so the person says it.
+        left = f"SELECT id FROM tasks WHERE state = 'taken' AND agent = '{agent.replaces}' AND id NOT IN (SELECT task FROM submissions WHERE state = 'open')"
         while not agent.is_dead:
+            for task in self.rows(left):
+                self.pat("task", f"T{task}", "--state", "open", "--note", f"{agent.replaces} has crashed.")
             begun = kn("start", cwd=self.repo)
             if "answer_first" in begun:
                 kn("say", "--reply-to", re.search(r"M\d+", begun["answer_first"])[0], "--text", "Your accountant can read it now.")
@@ -310,7 +314,9 @@ class Knujia:
             task = int(begun["task"].split()[0][1:])
             if "came_back" in begun or "edited" in begun.get("so_far", {}):
                 kn("save")
-                run("sh", "-c", f"cd '{self.repo}' && {self.knujia} save && cp -R split tests '{agent.dir}/'", env=self.env)
+                self.pat("save")
+                for part in ("split", "tests"):
+                    shutil.copytree(self.repo / part, agent.dir / part, dirs_exist_ok=True)
             if not agent.do(task):
                 kn("task", f"T{task}", "--state", "open", "--needs", f"T{task - 1}", "--note", "It needs the code of the one before it.")
                 continue
