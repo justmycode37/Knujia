@@ -30,7 +30,8 @@ fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
 
 #[test]
 fn one_word_is_enough_for_a_person() {
-    let world = World::with(&[]);
+    // On some computers there is none, and then nobody has to be told anything.
+    let world = World::on(&[("claude", "exit 1")], &[]);
     let chairs = world.dir.with_file_name("chairs");
     std::fs::create_dir(&chairs).unwrap();
     std::fs::write(chairs.join("oak.txt"), "One leg is missing.\n").unwrap();

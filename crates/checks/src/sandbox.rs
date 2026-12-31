@@ -70,7 +70,7 @@ pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp
 
 /// Keeps what the hub has open from a program that it starts: one that runs for long would hold the output
 /// of another, whose reader then waits for it. Linux opens nothing that could be passed on.
-pub fn only_its_own(command: &mut Command) {
+pub fn only_its_own(#[cfg_attr(not(target_os = "macos"), expect(unused_variables))] command: &mut Command) {
     #[cfg(target_os = "macos")]
     // SAFETY: between fork and exec it makes system calls only. What isn't open is an error that harms nobody.
     unsafe {

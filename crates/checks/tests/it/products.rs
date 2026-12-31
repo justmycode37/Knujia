@@ -41,6 +41,16 @@ fn a_product_with_a_port_of_its_own_is_found_by_the_address_it_prints() {
     assert_eq!(get(&running.entrance), Some("mine".into()));
 }
 
+/// Such as one that isn't ready yet, or a starter that gives its port to the real server.
+#[test]
+fn a_product_that_closes_its_first_connections_is_found_all_the_same() {
+    let mut world = World::new(1);
+    let slow = SERVER.replace("while ($c", "for (1..3) { close $s->accept } while ($c");
+    let running = product(&mut world, "ready", &Preview { run: slow, prepare: None }).unwrap();
+    // One that was seen in the moment before it was closed counts too, so some may be left.
+    assert!((0..4).any(|_| get(&running.entrance).as_deref() == Some("ready")));
+}
+
 /// Something else of the person's on this computer, such as the hub or a database.
 struct Service {
     port: u16,

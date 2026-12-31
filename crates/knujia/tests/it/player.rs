@@ -155,7 +155,7 @@ impl Player<'_> {
 
 /// An agent's program that speaks MCP with ours.
 pub struct Mcp {
-    child: Child,
+    pub child: Child,
     to: ChildStdin,
     from: BufReader<ChildStdout>,
     count: u64,

@@ -132,7 +132,6 @@ fn a_check_gets_nothing_that_the_hub_has_open() {
     assert_eq!(world.says(&format!("[ -e /dev/fd/{} ] || echo closed", open.as_raw_fd())), "closed");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn a_check_can_ask_whether_its_server_still_runs() {
     let mut world = World::new(1);
@@ -143,7 +142,7 @@ fn a_check_can_ask_whether_its_server_still_runs() {
 }
 
 #[test]
-fn a_check_cannot_make_others_act_for_it() {
+fn a_check_ends_nothing_of_anybody_else() {
     let mut world = World::new(1);
     let linux = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or("99".into());
     let version: Vec<u32> = linux.split(['.', '-']).filter_map(|part| part.trim().parse().ok()).collect();
@@ -154,10 +153,17 @@ fn a_check_cannot_make_others_act_for_it() {
     // Only ever at a process of this test. Aimed at everybody it would end all that the person has open
     // if the walls weren't there, and once they weren't.
     let said = world.says(&format!("kill -9 {}", other.id()));
-    assert!(said.contains(REFUSED) && other.try_wait().unwrap().is_none(), "{said}");
-    other.kill().unwrap();
-    other.wait().unwrap();
-    if cfg!(target_os = "linux") {
+    let ended = other.try_wait().unwrap();
+    _ = other.kill().and_then(|()| other.wait());
+    assert!(said.contains("not permitted") && ended.is_none(), "{ended:?} {said}");
+}
+
+/// They would do for it what it can't do itself.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_check_reaches_no_service_of_the_system_and_no_socket_that_is_a_file() {
+    let mut world = World::new(1);
+    if inside() {
         return;
     }
     assert_eq!(world.says("/usr/bin/security authorize system.preferences 2>&1 | cut -c1-2"), "NO");
