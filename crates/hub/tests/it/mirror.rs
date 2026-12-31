@@ -14,7 +14,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A repository with some history.
-fn repository(dir: &Path) {
+pub fn repository(dir: &Path) {
     git(dir, &["init", "--quiet", "--initial-branch=main"]);
     for n in 1..4 {
         std::fs::write(dir.join("a.txt"), format!("{n}\n")).unwrap();
@@ -79,6 +79,49 @@ fn what_a_person_deleted_stays_deleted_if_the_answer_to_the_import_gets_lost() {
         kim.ok("land", json!({ "summary": "As it was", "why": "Not committed yet." }));
         assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt"], "{lost}");
     }
+}
+
+#[test]
+fn what_lands_before_the_answer_to_an_import_is_heard_brings_nothing_back() {
+    let from = tempfile::tempdir().unwrap();
+    ["gone.txt", "same.txt"].iter().for_each(|path| std::fs::write(from.path().join(path), "1\n").unwrap());
+    repository(from.path());
+    let world = World::new();
+    let mut kim = world.person("kim");
+    kim.write("same.txt", "1\n");
+    kim.lost("1", "import", json!({ "from": from.path() }));
+    let mut ann = world.agent("ann");
+    ann.start("More");
+    ann.write("a.txt", "4\n");
+    ann.write("same.txt", "2\n");
+    ann.write("new.txt", "new\n");
+    ann.land("More");
+    kim.ok("keep", json!({}));
+    // She had deleted a.txt too, but nobody knows whether she would have deleted this one.
+    assert_eq!(kim.files.keys().collect::<Vec<_>>(), ["a.txt", "new.txt", "same.txt"]);
+    assert_eq!(kim.read("same.txt"), "2\n");
+}
+
+/// It has never had any of the files, so none of them is deleted there.
+#[test]
+fn a_second_folder_with_a_file_in_it_empties_nothing() {
+    let from = tempfile::tempdir().unwrap();
+    ["other.txt", "same.txt"].iter().for_each(|path| std::fs::write(from.path().join(path), "1\n").unwrap());
+    repository(from.path());
+    let world = World::new();
+    let mut kim = world.person("kim");
+    kim.write("a.txt", "3\n");
+    kim.write("same.txt", "1\n");
+    kim.ok("import", json!({ "from": from.path() }));
+    kim.ok("keep", json!({}));
+    let mut there = kim.elsewhere();
+    there.write("AGENTS.md", "Be kind.\n");
+    for _ in 0..2 {
+        there.ok("keep", json!({}));
+        kim.ok("keep", json!({}));
+    }
+    assert_eq!(kim.files.keys().collect::<Vec<_>>(), ["AGENTS.md", "a.txt", "same.txt"]);
+    assert_eq!(kim.files, there.files);
 }
 
 /// The hub takes no new ones, but these everybody has already.

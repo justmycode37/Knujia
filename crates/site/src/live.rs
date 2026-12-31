@@ -4,14 +4,13 @@
 use crate::page::{part, version};
 use crate::pages::{Place, page};
 use crate::{StatusCode, ask, header};
-use axum::Extension;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
 use knujia_core::Result;
 use knujia_core::time::Millis;
-use knujia_hub::{Caller, Hub, Topic};
+use knujia_hub::{Hub, Topic};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -24,7 +23,7 @@ use tokio::time::{Instant, sleep};
 
 /// However much happens, a page changes at most this often.
 const CALM: Duration = Duration::from_millis(1000);
-/// Some things change only because time goes by: somebody falls asleep, a question decides itself.
+/// Some things change only because time goes by: somebody falls asleep.
 const ANYWAY: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
@@ -34,10 +33,10 @@ pub struct Asked {
     since: Millis,
 }
 
-pub async fn live(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Query(asked): Query<Asked>) -> Response {
+pub async fn live(State(hub): State<Arc<Hub>>, Path(name): Path<String>, Query(asked): Query<Asked>) -> Response {
     let Some(place) = Place::read(&asked.place) else { return StatusCode::NOT_FOUND.into_response() };
     let Ok(project) = ask(move || hub.project(&name)).await else { return StatusCode::NOT_FOUND.into_response() };
-    let topics = [Topic::Events, Topic::Tasks, Topic::Landing, Topic::Inbox(who.name)];
+    let topics = [Topic::Events, Topic::Tasks, Topic::Landing];
     let (tx, rx) = channel(1);
     tokio::spawn(async move {
         let mut known: HashMap<&str, String> = HashMap::new();

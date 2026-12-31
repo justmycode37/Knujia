@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The rules of a project. Only people change them. Whatever a hub can find out by itself is none:
-/// how long an agent may be silent, how many checks this computer can run at once, how the product
-/// is started, and that a reviewer with another model sees more.
+/// how long an agent may be silent, how many checks this computer can run at once, and that a
+/// reviewer with another model sees more.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {

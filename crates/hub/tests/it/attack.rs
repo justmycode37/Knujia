@@ -68,7 +68,7 @@ fn whatever_a_command_is_given_the_hub_goes_on() {
             let who = &mut team[dice.roll(3)];
             let command = COMMANDS[dice.roll(COMMANDS.len())];
             // These start programs, or go to other computers.
-            if ["bring_in", "preview", "import"].contains(&command.name) {
+            if ["bring_in", "import"].contains(&command.name) {
                 continue;
             }
             if dice.roll(3) == 0 {
@@ -175,7 +175,7 @@ fn nobody_works_in_the_name_of_another() {
     // What she saved, and her task.
     assert!(eve.call("undo", json!({ "what": hers.checkpoint.unwrap().to_string() })).is_err());
     assert_eq!(eve.ok("start", json!({ "what": hers.task.unwrap().to_string() }))["nothing"], "T2 Honest work (ann is on it)");
-    for command in ["policy", "bring_in", "send_home", "preview", "import"] {
+    for command in ["policy", "bring_in", "send_home", "import"] {
         let args = json!({ "agent": "ann", "from": "/", "set": { "approvals": 0 } });
         let fields = COMMANDS.iter().find(|c| c.name == command).unwrap().fields;
         let args: Map<_, _> = args.as_object().unwrap().clone().into_iter().filter(|(key, _)| fields.iter().any(|f| f.name() == key)).collect();

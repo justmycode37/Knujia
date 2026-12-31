@@ -64,7 +64,7 @@ impl Stop {
 pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
     let started = Instant::now();
     let end = |ended, detail: String, output, number| Outcome { ended, seconds: started.elapsed().as_secs_f64(), detail, output, number, ran: None };
-    let mut line = match Line::start(slot, &check.run, &[("CI", "1"), ("TZ", "UTC")]) {
+    let mut line = match Line::start(slot, &check.run) {
         Ok(line) => line,
         Err(error) => return end(Ended::NotRun, format!("It could not be started: {error}"), String::new(), None),
     };

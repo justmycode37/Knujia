@@ -10,7 +10,6 @@
 //! landing    the way to trunk        reviews    second opinions that repair
 //! checking   what checks found out   proof      what shows that work does what it should
 //! crew       agents that the hub itself brings in and keeps going
-//! preview    the product itself, to try it
 //! talk       messages and news       answers    who answers a person, or that nobody did
 //! near       who is in whose way
 //! mind       what each agent has read, and what of it is no longer true
@@ -39,7 +38,6 @@ mod mirror;
 mod models;
 mod names;
 mod near;
-mod preview;
 pub mod project;
 mod proof;
 mod reviews;

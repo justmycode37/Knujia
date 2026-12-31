@@ -1,5 +1,6 @@
 //! Everything at once, in any order: no edit may get lost.
 
+use super::mirror::repository;
 use super::world::{Agent, World};
 use knujia_core::Hash;
 use knujia_core::objects::{Source, files};
@@ -7,6 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env::var;
 use std::ops::Range;
+use std::path::Path;
 
 /// Random numbers that are the same every time.
 pub struct Dice(pub u64);
@@ -368,4 +370,154 @@ fn nothing_gets_lost_or_doubled_in_a_persons_folder() {
 #[test]
 fn nothing_gets_lost_in_a_persons_folder_when_files_move() {
     storms().for_each(|seed| beside_a_person(seed, true));
+}
+
+/// What lies in the folder that a project is made of.
+const BEGINNING: [(&str, &str); 4] = [("a.txt", "3\n"), ("gone.txt", "1\n2\n3\n"), ("src/b.txt", "1\n2\n3\n4\n5\n6\n7\n8\n"), ("src/c.txt", "1\n")];
+
+/// Kim has two folders of one project that began in Git. Answers get lost, reviews begin and end between
+/// her edits, and old saves are cleaned away.
+fn two_folders(seed: u64, from: &Path) {
+    let world = World::new();
+    let mut dice = Dice(seed);
+    let mut kim = [world.person("kim"), world.person("kim").elsewhere()];
+    let [mut ann, mut ben] = ["ann", "ben"].map(|name| world.agent(name));
+    // Which file each word was written into, and what she has deleted.
+    let (mut words, mut deleted) = (BTreeMap::new(), BTreeSet::new());
+    let mut paths: BTreeSet<String> = BEGINNING.iter().map(|(path, _)| path.to_string()).collect();
+    BEGINNING.iter().for_each(|(path, text)| kim[0].write(path, text));
+    for path in ["gone.txt", "src/c.txt"] {
+        if dice.roll(2) == 0 {
+            kim[0].remove(path);
+            deleted.insert(path.to_string());
+        }
+    }
+    let import = json!({ "from": from });
+    if dice.roll(2) == 0 { _ = kim[0].lost("import", "import", import) } else { _ = kim[0].ok("import", import) }
+    // What was gone before is still gone when the folder has heard of the import. Not so if a review
+    // is the first that it hears of, with other files: then it may come back afterwards.
+    let mut stays_gone = Some(deleted.clone());
+    world.rules(json!({ "approvals": 1 }));
+    let land = |ben: &mut Agent, id: &str| {
+        _ = ben.call("start", json!({ "what": id }));
+        if ben.call("review", json!({ "verdict": "approve", "text": "Fine." })).is_ok_and(|said| said["now"] == "It goes on to trunk.") {
+            let _line = world.line();
+            world.wait_for("the line", || world.count(&format!("SELECT count(*) FROM submissions WHERE state = 'open' AND 'S' || id = '{id}'")) == 0);
+        }
+    };
+    let log = var("LOG").is_ok();
+    for step in 0..80 {
+        let at = dice.roll(2);
+        let what = dice.roll(24);
+        let who = &mut kim[at];
+        if log {
+            println!("{step}: {what} in {at}");
+        }
+        let open = world.column("SELECT 'S' || id FROM submissions WHERE state = 'open'");
+        let one = open.get(dice.roll(open.len().max(1)));
+        match what {
+            0..=5 => {
+                let word = format!("kim-{step}");
+                edit(who, &mut dice, &word);
+                words.insert(word.clone(), places(who)[&word].clone());
+            }
+            6 if step % 3 == 0 && !who.files.is_empty() => {
+                let path = who.files.keys().nth(dice.roll(who.files.len())).unwrap().clone();
+                who.remove(&path);
+                deleted.insert(path);
+            }
+            6 => _ = who.lost("", "keep", json!({})),
+            7..=11 => {
+                _ = who.ok("keep", json!({}));
+                let is_review = world.count("SELECT count(*) FROM workspaces WHERE agent = 'kim' AND state = 'active' AND review IS NOT NULL") > 0;
+                for path in stays_gone.take_if(|_| at == 0).into_iter().flatten().filter(|_| !is_review) {
+                    let is_back = who.files.contains_key(&path) && BEGINNING.contains(&(&path, &who.read(&path)));
+                    assert!(!is_back, "seed {seed}, step {step}: {path} is back");
+                }
+            }
+            12 => _ = who.call("land", json!({ "summary": format!("Kim's {step}"), "why": "-" })),
+            13 | 14 => if let Some(id) = one {
+                let args = json!({ "what": id });
+                if what == 13 { _ = who.call("start", args) } else { _ = who.send("", "start", args) }
+            },
+            15..=17 => {
+                let word = format!("ann-{step}");
+                _ = ann.start(&word);
+                edit(&mut ann, &mut dice, &word);
+                settle(&mut ann);
+                _ = ann.call("land", json!({ "summary": word, "why": "-" }));
+            }
+            18..=20 => if let Some(id) = one {
+                land(&mut ben, id);
+            },
+            21 => if let Some(task) = world.column("SELECT 'T' || task FROM submissions WHERE state = 'open' AND agent = 'ann'").first() {
+                _ = ann.call("task", json!({ "task": task, "state": "cancelled", "note": "No." }));
+            },
+            22 => world.time_out(),
+            _ => world.weeks_pass(),
+        }
+        for (at, who) in kim.iter().enumerate() {
+            if log {
+                println!("   {at}: {:?}", who.files.keys().map(|path| (path, who.read(path))).collect::<Vec<_>>());
+            }
+            assert!(!texts(who).iter().any(|text| text.contains("<<<<<<<")), "seed {seed}, step {step}");
+        }
+        if log {
+            println!("   ROWS {:?}", world.column("SELECT 'W' || w.id || ifnull(' review S' || review, '') || ' ' || state || iif(w.id = (SELECT workspace FROM agents WHERE name = 'kim'), ' NOW', '') || (SELECT group_concat(' K' || k.id || '^' || ifnull(parent, 0) || ' C' || base || ' ' || substr(hex(k.tree), 1, 4) || ifnull(' by ' || stamp, ''), ';') FROM checkpoints k WHERE k.workspace = w.id) FROM workspaces w WHERE agent = 'kim'"));
+            println!("   HAS {:?}", kim.iter().map(|who| (who.tree.to_string()[..4].to_string(), who.workspace, who.stamp)).collect::<Vec<_>>());
+        }
+        let trunk = world.trunk();
+        for (path, text) in &trunk {
+            words.extend(words_in([text].into_iter()).into_iter().map(|word| (word.to_string(), path.clone())));
+        }
+        paths.extend(trunk.into_keys());
+    }
+    // Reviews come to their end, and agents bring what she has to trunk, wherever it doesn't merge.
+    world.rules(json!({ "approvals": 0 }));
+    world.time_out();
+    for round in 0.. {
+        assert!(round < 60, "seed {seed}: this never ends");
+        for at in [0, 1, 0] {
+            kim[at].ok("keep", json!({}));
+        }
+        for id in world.column("SELECT 'S' || id FROM submissions WHERE state = 'open'") {
+            land(&mut ben, &id);
+        }
+        if log {
+            println!("END {round}: {:?}", world.column("SELECT 'W' || id || ' ' || agent || ' ' || state || ifnull(' T' || task, '') || ifnull(' review S' || review, '') || CASE WHEN tree = base_tree THEN ' empty' ELSE '' END FROM workspaces WHERE state IN ('active', 'lost') UNION ALL SELECT 'S' || id || ' ' || state || ' ' || agent || ' T' || task FROM submissions WHERE state <> 'landed' UNION ALL SELECT 'T' || id || ' ' || state || ifnull(' ' || agent, '') FROM tasks WHERE state IN ('open', 'taken')"));
+        }
+        if finish_something(&mut ann) | finish_something(&mut ben) {
+            continue;
+        }
+        let begun = ann.start(&format!("The rest {round}"))["not_on_trunk"].to_string();
+        let Some((_, at)) = begun.split_once("undo . --at ") else { break };
+        let at: String = at.chars().take_while(|c| c.is_alphanumeric()).collect();
+        let done = ann.call("undo", json!({ "what": ".", "at": at }));
+        if log {
+            println!("END {round}: {begun}\n   {done:?}");
+        }
+    }
+    let trunk = world.trunk();
+    for who in &mut kim {
+        who.ok("keep", json!({}));
+        let has: BTreeMap<String, String> = who.files.keys().map(|path| (path.clone(), who.read(path))).collect();
+        assert_eq!(has, trunk, "seed {seed}");
+    }
+    let gone: Vec<_> = paths.iter().filter(|path| !trunk.contains_key(*path) && !deleted.contains(*path)).collect();
+    assert!(gone.is_empty(), "seed {seed}: {gone:?} are gone, and nobody has deleted them");
+    // What she wrote into somebody else's work during a review stays with that.
+    let trees: Vec<Hash> = world.project.read(|view| view.column("SELECT tree FROM workspaces UNION SELECT tree FROM changes WHERE id = (SELECT max(id) FROM changes)", ())).unwrap();
+    let kept: BTreeSet<String> = trees.into_iter().flat_map(|tree| words_in(world.files_of(tree).values()).into_iter().map(String::from).collect::<Vec<_>>()).collect();
+    for (word, path) in &words {
+        assert!(kept.contains(word) || deleted.contains(path), "seed {seed}: {word} in {path} is gone");
+    }
+}
+
+#[test]
+fn nothing_gets_lost_between_two_folders_of_a_person() {
+    let from = tempfile::tempdir().unwrap();
+    std::fs::create_dir(from.path().join("src")).unwrap();
+    BEGINNING.iter().for_each(|(path, text)| std::fs::write(from.path().join(path), text).unwrap());
+    repository(from.path());
+    storms().for_each(|seed| two_folders(seed, from.path()));
 }

@@ -412,7 +412,7 @@ fn a_check_reaches_no_service_of_the_system_and_no_socket_that_is_a_file() {
     assert_eq!(world.says(own), "1");
 }
 
-/// Whoever is there instead of the hub is sent tokens. A product that reaches it reads all projects.
+/// Whoever is there instead of the hub is sent tokens. A check that reaches it could read all projects.
 #[test]
 fn nobody_takes_the_place_of_the_hub_and_only_agents_reach_it() {
     if inside() {

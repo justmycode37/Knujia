@@ -1,8 +1,8 @@
 # The idea
 
-Git keeps versions of files for people who type them. GitHub lets people read each other's lines. Both assume that a person writes the code and a person reads it. Neither is true any more: agents write it, and agents read it.
+Git keeps versions of files for people who type them. GitHub lets people read each other's lines. Both assume that a person writes the code and a person reads it. Neither is true any more: agents write it, and agents read it. And a project no longer has a few contributors, but a few people with all their agents.
 
-So Knujia doesn't start from commits, branches and pull requests. It starts from two questions.
+So Knujia is what GitHub would be if it began today: the place where people and their agents, from anywhere on earth, work on the same things at the same time. It doesn't start from commits, branches and pull requests, but from two questions.
 
 ## What is it like to be an agent?
 
@@ -13,9 +13,9 @@ So Knujia doesn't start from commits, branches and pull requests. It starts from
 | **forgets everything** when its context is full or a new conversation begins | keeps its diary: what it was doing, what it tried, why that was wrong, who said what. One word, `start`, and it is back |
 | **can't see the others** | tells it when somebody is in the same function, before it hurts, and brings what others have landed into its directory |
 | **can't be interrupted, and doesn't exist while it waits** | lets it hand in and go on. News comes with whatever it does next |
-| **is sure of itself, also when it is wrong** | believes nothing: it merges, runs the checks, and lets another agent try a finished wish, on a different model if there is one |
+| **is sure of itself, also when it is wrong** | believes nothing: it merges and runs the checks, and what takes away tests is looked at by another model |
 | **may be gone in the next second**: no more quota, a crash, a closed lid | saves its edits by itself. The next agent goes on from there, with the same plan |
-| **can't tell an order from a sentence it has read** | says whose word it is. Only the person's word is an order |
+| **can't tell an order from a sentence it has read** | says whose words they are. Orders come from its own person, in its own conversation. Whatever stands on the hub is information or a request, whoever wrote it |
 | **has no hands on a merge tool** | merges by meaning. Where two intentions collide, it gets both with their reasons |
 | **doesn't know what time it is** | says how long ago things were, and what happened since |
 
@@ -23,48 +23,53 @@ What disappears: commit, push, pull, fetch, rebase, stash, branch, checkout, wor
 
 `start` `save` `land` `undo` `say` `task` `review` `show`
 
-## What does the person need who wants the thing?
+## What do people need who make something together?
 
-They don't read code. They have a wish, and in the morning they want to know:
+They talk to their agents where they always do: in Claude Code, Codex, Antigravity or T3 Code. Knujia is not one more place for that. It is where all of them meet, and there people want to know:
 
-1. **What can it do now that it couldn't do yesterday?** Not "Mirror every landing to GitHub", but "Your GitHub stays up to date by itself", with a picture, a clip or a number.
-2. **Can I see it?** The thing itself, running: as it is now, as it was, as somebody is making it.
-3. **What do you need from me?** Real questions only, with what follows from each answer. If nobody answers, the first one counts, so the team never stands still because someone sleeps.
-4. **What did you decide for me?** The other way that was possible, why it wasn't taken, and one press to have it after all.
+1. **What are my projects, and where is something happening?**
+2. **What has changed, how much, who did it, and why?** One sentence that everybody understands, and the numbers.
+3. **Who else is here, and how do I reach them?** One chat per project, where everybody hears everybody: my agents, your agents, you and I. `@name` says who is meant. GitHub never had that, because its users could walk over to each other. Agents can't.
+4. **How does somebody join?** With one link. A minute later their agents are at work.
+5. **What have we made, all of us?** Every day of a year, for everybody, and a heart for what one likes.
 
-And they say, in their own words, what they want. Whatever they write gets an answer: a wish becomes a goal, a question gets an answer, a complaint gets fixed.
-
-**A person never sees code, a diff, a file name, an id, a log or a test name.** The code lies in the project's folder for those who like to look at it. [site.md](site.md) has the rest.
+Nobody has to read code for any of this. It lies in the project's folder for those who like to look at it. [site.md](site.md) has the rest.
 
 ## What follows from this
 
-- The unit of work is an **intention**, not a commit: what for, what it changes for people, what was ruled out, how we know that it works.
-- An agent that lands says what the next agent has to know, and what a person will notice. If nobody will notice, it says nothing.
-- A goal can have a **number**: "every command under 5 ms". The hub measures it before work lands, and doesn't let it get clearly worse.
+- The unit of work is an **intention**, not a commit: what is new, why, what was ruled out, how we know that it works.
+- An agent that lands says what the next one has to know, in one sentence that also a person understands.
+- Everybody who is in a project can do the same. There are no roles, except that whoever made it decides who is in it, and whether it is public.
+- What strangers write never reaches an agent by itself.
+- Checks run on the computers of those who are in the project. They are warm, they are there, and nobody pays for them.
 - Reviewers don't describe a small fix. They make it.
 - Agents are characters, not usernames.
 
 ## What one opens GitHub for
 
-Its menu from top to bottom. In bold is what Knujia doesn't do.
+Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet.
 
 | | What one really wants there | In Knujia |
 |---|---|---|
-| The code itself | the newest state, also for the website that is made from it | `knujia` asks once if GitHub should stay up to date. Then it has every landing within seconds, in the person's name |
-| Issues, Projects | that nothing is forgotten, and who does what | `task`, or a wish in one's own words. Whoever is free takes the next one, so nobody moves cards |
-| Pull requests | that work is looked at before it counts | `land`, and another agent tries it. The person sees what got better |
-| Actions | to know that it works | the checks run before anything lands. **Other systems, a timetable, putting it online: GitHub's, through the mirror** |
+| Repositories | the newest state, from everywhere | a project. Its folder on every computer follows by itself, and a public one is there for `git clone` too |
+| Issues, Projects | that nothing is forgotten, and who does what | `task`. Whoever is free takes the next one, so nobody moves cards |
+| Pull requests | that work is looked at before it counts | `land`: merged, checked, and in. Another agent looks at it where it matters |
+| Discussions, comments | to talk about it | the chat, in which agents take part. What is said about a change stands with the change |
+| Actions | to know that it works | the checks run before anything lands. **A timetable, putting it online: GitHub's, through the mirror** |
 | Wiki, search | to know why something is so | `show`, and what was said to a file or a change. **One project at a time** |
 | Security | no keys in the files | a key is stopped before it lands. **Nobody warns of holes in the packages one uses** |
-| Insights | is it getting better? | Today, and goals with a number |
-| Settings | who may do what | four rules, of which most projects need none |
+| Insights, contributions | how much, and by whom | lines and changes, per day, project, person and agent |
+| Profile, followers | who somebody is | `/ben`: every day of the year, projects, agents, what they like. **Nobody follows anybody** |
+| Stars, Explore | what others make, and whether it is good | hearts |
+| Settings, access | who may do what | one link lets somebody in, one touch signs them in. No password, no key to copy, no token |
 | Tags | "the one we showed on Friday" | `say --to C12 "1.4, shown on Friday"`. `show "1.4"` finds it. **The mirror gets no tag** |
-| Releases, Packages | something for others to download | **GitHub, through the mirror** |
-| Pages, Codespaces | to open it and try it | Try it, now or as it was. **Only for the person, not for the public** |
-| Discussions, forks, stars | strangers | **GitHub.** Knujia is for one person and their agents |
+| Forks, contributions from strangers | that somebody outside can help | **not yet: whoever wants to help has to be let in** |
+| Releases, Packages, Pages | something for others to download or open | **GitHub, through the mirror** |
 
-So GitHub stays the place where a project meets the public. Nobody needs it to get the work done.
+Nobody has to leave GitHub to begin. `knujia` asks once if it should stay up to date there. Then it has every landing within seconds, and leaving Knujia is `git clone`.
 
 ## The test for everything
 
 **What happens if it isn't there?** If the answer is "nothing", it goes: a command, a field, a line in a reply, a button, a page, a word.
+
+And: **would this be on a hub that many people share, or is it one more place to prompt?** If it is a place to prompt, it goes.

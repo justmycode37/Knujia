@@ -10,6 +10,7 @@ use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, Edits, NewObjects, Source, Tree, files};
 use knujia_core::paths::fold_name;
 use knujia_core::reply::{Reply, some};
+use knujia_core::wire::Desk;
 use knujia_core::{Hash, Result, err, reply};
 use knujia_git::{Commit, Incoming, Mirror, Origin};
 use std::collections::HashMap;
@@ -186,8 +187,9 @@ impl Source for Inside<'_> {
     }
 }
 
-/// The history of a Git repository becomes the beginning of a project: all of it, or nothing.
-pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
+/// The history of a Git repository becomes the beginning of a project: all of it, or nothing. `desk` is the
+/// folder it is made of.
+pub fn import(ctx: &Ctx, a: &Import, desk: Option<&Desk>) -> Result<Reply> {
     let mirror = ctx.project.mirror()?;
     let done = ctx.commit(|tx| {
         if tx.head()?.id != ChangeId(1) {
@@ -205,6 +207,9 @@ pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
         let left_out = mirror.import(&a.from, &mut Inside(tx), keep)?;
         go_on_from(tx, &ctx.who.name)?;
         let head = tx.head()?;
+        if let Some(desk) = desk {
+            tx.run("INSERT INTO settings (key, value) VALUES ('made_of', ?1)", (Json((desk.stamp, head.id)),))?;
+        }
         tx.event("imported", &ctx.who.name, head.id, "")?;
         tx.ring(crate::Topic::Landing);
         Ok(reply! { "changes": head.id.0 - 1, "newest": head.summary, "left_out": some(left_out, 20) })

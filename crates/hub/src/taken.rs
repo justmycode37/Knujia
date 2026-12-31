@@ -34,7 +34,7 @@ fn of(view: &View, work: WorkspaceId) -> Result<Vec<Taken>> {
 }
 
 /// A snapshot with some edits on top. Where they don't fit it stays as it is, and those paths come back too.
-fn add(draft: &mut Draft, onto: Hash, [from, to]: [Hash; 2]) -> Result<(Hash, BTreeSet<String>)> {
+pub fn add(draft: &mut Draft, onto: Hash, [from, to]: [Hash; 2]) -> Result<(Hash, BTreeSet<String>)> {
     let (tree, merged) = merge_trees(draft, from, onto, to, &Options { labels: None, syntax: Some(&knujia_code::Meaning) })?;
     // Of two files with one name, one has got this ending.
     let clash: BTreeSet<String> = merged.conflicts.iter().flat_map(|c| [&*c.path, c.path.trim_end_matches(".yours")]).map(String::from).collect();
@@ -255,8 +255,11 @@ pub fn not_on_trunk(view: &View, stuck: bool) -> Result<Vec<String>> {
             left += 1;
         }
         let news = work::renew(view, w)?;
-        let collides = person && !news.merged.conflicts.is_empty();
-        if !collides && (stuck || !news.w.has_edits()) {
+        // Their folder may show something else: a review that they come back from, or what this didn't fit.
+        let shown = work::current(view, who)?.map(|now| now.id);
+        let is_apart = person && shown != Some(w.id) && view.value::<i64>("SELECT 1 FROM workspaces WHERE id = ?1 AND went_to = ?2", (w.id, shown))?.is_none();
+        let collides = person && !is_apart && !news.merged.conflicts.is_empty();
+        if !collides && (stuck && !is_apart || !news.w.has_edits()) {
             continue;
         }
         let mut draft = Draft::new(view);
@@ -267,8 +270,8 @@ pub fn not_on_trunk(view: &View, stuck: bool) -> Result<Vec<String>> {
             continue;
         }
         let what = if person { "has edited this in the project's own folder" } else { "stopped before landing this" };
-        let then = if collides { "It collides with trunk, so nothing new gets there. Settle that too" } else { "If your person means that, take it along before you edit" };
-        lines.push(format!("{who} {what}: {edits}. {then}: undo . --at {who}"));
+        let then = if is_apart { "It didn't fit what else they have, so it is in no folder any more. If your person means it, take it along before you edit" } else if collides { "It collides with trunk, so nothing new gets there. Settle that too" } else { "If your person means that, take it along before you edit" };
+        lines.push(format!("{who} {what}: {edits}. {then}: undo . --at {}", if shown == Some(w.id) { who.clone() } else { w.id.to_string() }));
     }
     Ok(lines)
 }

@@ -179,21 +179,6 @@ fn landing_and_passing_at_the_same_time_loses_neither() {
     assert!(world.path("hub/slots/1.kept").exists());
 }
 
-/// Such as the data of a preview that somebody looks at.
-#[test]
-fn when_the_disk_is_full_only_what_checks_have_left_goes() {
-    let mut world = World::new(2);
-    let [good, _] = world.trees();
-    assert!(world.runs(good, "true", &[good]).passed());
-    world.slots.settle(|_| true);
-    let (kept, theirs) = (world.path("hub/slots/1.kept"), world.path("hub/slots/data-1a2b"));
-    assert!(kept.exists());
-    fs::create_dir(&theirs).unwrap();
-    world.slots.keep_free(u64::MAX);
-    assert!(world.slots.take(&world.store, good, |_| true, &Stop::default()).err().unwrap().is("disk_full"));
-    assert!(!kept.exists() && theirs.exists());
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn what_a_check_locks_is_removed_all_the_same() {

@@ -266,7 +266,7 @@ pub fn stranger() -> Error {
 }
 
 /// The site's cookie. Cookies don't care about ports, so any program on this computer whose page is
-/// opened gets to see it, also the products that agents build. So it is only the hash of the person's
+/// opened gets to see it. So it is only the hash of the person's
 /// token, and good for looking and nothing else. The token itself is in the storage of the site,
 /// which no other port can read, and its script sends it along with whatever the person does.
 const SIGNED_IN: &str = "knujia";

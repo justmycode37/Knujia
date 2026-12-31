@@ -1,64 +1,16 @@
-//! The way to a product. Whoever writes one can print any address, and somebody else may listen on
-//! its port: the hub itself, a database, or another program on the same port of `[::1]`. So it
-//! doesn't count who listens, but who has taken the connection, and nothing is said on it before
-//! that is known to be a process of the product.
+//! Who is at the other end of a connection on this computer. A hub that has crashed leaves its port to
+//! whoever takes it, and would be sent tokens. So it doesn't count who listens there, but which process
+//! has taken the connection, and nothing is said on it before that is known.
 
-use crate::group::Members;
-use knujia_core::{Result, err};
-use parking_lot::Mutex;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(any(target_os = "linux", test))]
+use std::net::SocketAddr;
+use std::net::TcpStream;
 
-#[derive(Clone)]
-pub struct Entrance {
-    pub at: SocketAddr,
-    members: Members,
-    /// Who has taken the last connection. Usually that is who takes the next.
-    last: Arc<Mutex<Option<i32>>>,
-}
-
-/// How long a visitor waits for a product that is busy with another one.
-const PATIENCE: Duration = Duration::from_secs(60);
-
-impl Entrance {
-    pub fn new(at: SocketAddr, members: Members) -> Entrance {
-        Entrance { at, members, last: Arc::default() }
-    }
-
-    /// A connection to the product, and to nobody else.
-    pub fn connect(&self) -> Result<TcpStream> {
-        let nobody = || err!("product_gone", "The product doesn't answer any more.").status(503);
-        let stream = TcpStream::connect_timeout(&self.at, Duration::from_secs(5)).map_err(|_| nobody())?;
-        let begun = Instant::now();
-        let mut pause = Duration::from_millis(1);
-        while !self.has_taken(&stream) {
-            if is_over(&stream) || begun.elapsed() > PATIENCE || self.members.all().is_empty() {
-                return Err(nobody());
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(Duration::from_millis(100));
-        }
-        Ok(stream)
-    }
-
-    /// Whether a process of the product has taken this connection.
-    pub fn has_taken(&self, stream: &TcpStream) -> bool {
-        let last = *self.last.lock();
-        let taker = taker(stream, last.into_iter().filter(|pid| self.members.has(*pid))).or_else(|| taker(stream, self.members.all()));
-        if taker.is_some() {
-            *self.last.lock() = taker;
-        }
-        taker.is_some()
-    }
-}
-
-/// The one among these processes that holds the other end of a connection on this computer. As long
-/// as nobody has taken it, nobody does.
-pub fn taker(stream: &TcpStream, among: impl IntoIterator<Item = i32>) -> Option<i32> {
-    let end = system::End::of(stream.peer_addr().ok()?, stream.local_addr().ok()?)?;
-    among.into_iter().find(|pid| end.is_held_by(*pid))
+/// Whether this process holds the other end. As long as nobody has taken it, nobody does.
+pub fn has_taken(pid: i32, stream: &TcpStream) -> bool {
+    let ends = || Some((stream.peer_addr().ok()?, stream.local_addr().ok()?));
+    ends().and_then(|(own, theirs)| system::End::of(own, theirs)).is_some_and(|end| end.is_held_by(pid))
 }
 
 /// Whether the other side has ended a connection on which nobody has said anything yet. Then nobody will take it
@@ -190,6 +142,7 @@ fn number_in(table: &str, own: SocketAddr, theirs: SocketAddr) -> Option<u64> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::time::Duration;
 
     #[test]
     fn a_connection_belongs_to_whoever_has_taken_it() {
@@ -199,12 +152,12 @@ mod tests {
         for (listens, address) in [("127.0.0.1:0", "127.0.0.1"), ("[::1]:0", "[::1]"), ("0.0.0.0:0", "127.0.0.1"), ("[::]:0", "[::1]"), ("[::]:0", "127.0.0.1")] {
             let listener = TcpListener::bind(listens).unwrap();
             let stream = TcpStream::connect(format!("{address}:{}", listener.local_addr().unwrap().port())).unwrap();
-            assert_eq!((taker(&stream, [me]), is_over(&stream)), (None, false), "{listens}: nobody has taken it yet");
+            assert_eq!((has_taken(me, &stream), is_over(&stream)), (false, false), "{listens}: nobody has taken it yet");
             let taken = listener.accept().unwrap();
-            assert_eq!((taker(&stream, [1, me]), is_over(&stream)), (Some(me), false), "{listens}");
-            assert_eq!(taker(&stream, [std::os::unix::process::parent_id() as i32]), None, "{listens}");
+            assert_eq!((has_taken(me, &stream), has_taken(1, &stream), is_over(&stream)), (true, false, false), "{listens}");
+            assert!(!has_taken(std::os::unix::process::parent_id() as i32, &stream), "{listens}");
             drop(taken);
-            assert!(taker(&stream, [me]).is_none() && ends(&stream), "{listens}: it has closed its end");
+            assert!(!has_taken(me, &stream) && ends(&stream), "{listens}: it has closed its end");
             let waits = TcpStream::connect(stream.peer_addr().unwrap()).unwrap();
             drop(listener);
             assert!(ends(&waits), "{listens}: nobody will ever take it");

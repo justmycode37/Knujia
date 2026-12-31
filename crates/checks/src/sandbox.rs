@@ -57,8 +57,8 @@ pub struct Walls {
     /// No sockets that are files on Linux, not even its own, because they can't be told from those
     /// of others. Behind some of them somebody starts whatever they are asked to, without walls.
     pub no_sockets: bool,
-    /// May ask the hub, as agents do. For everybody else its address is closed: a product would read
-    /// all projects with what the browser of whoever looks at it sends along.
+    /// May ask the hub, as agents do. For everybody else its address is closed: a page that a
+    /// check opens could read all projects with what a browser sends along.
     pub asks_hub: bool,
 }
 
@@ -144,7 +144,7 @@ pub fn only_its_own(#[cfg_attr(not(target_os = "macos"), expect(unused_variables
 }
 
 /// The real path of something that may not be there any more.
-pub(crate) fn real_path(path: &Path) -> PathBuf {
+fn real_path(path: &Path) -> PathBuf {
     path.parent().and_then(|dir| dir.canonicalize().ok()).map_or_else(|| path.into(), |dir| dir.join(path.file_name().unwrap_or_default()))
 }
 
@@ -169,7 +169,7 @@ fn walls_of(slot: &Slot) -> Walls {
     Walls {
         closed: [&[slot.person().into(), slot.dir().into()], slot.closed()].concat(),
         open: tools(slot.person()),
-        own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into_iter().chain(slot.data.clone()).collect(),
+        own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into(),
         whose: Some(slot.dir().into()),
         ..Walls::default()
     }
@@ -183,7 +183,6 @@ pub fn command(slot: &Slot) -> Result<Command> {
     command.args(["-n", "10"]);
     confine(&mut command, &walls_of(slot), slot.dir(), "home", "tmp")?;
     command.current_dir(slot.files());
-    command.envs(slot.data.iter().map(|data| ("DATA", data)));
     Ok(command)
 }
 
@@ -734,8 +733,8 @@ mod system {
 }
 
 pub use system::inside;
-pub(crate) use system::{belongs, give_up_rights};
-pub use system::processes;
+pub(crate) use system::give_up_rights;
+use system::{belongs, processes};
 
 /// Ends everything that runs for a directory ([`Walls::whose`]), also what has left its process group.
 pub fn sweep(whose: &Path) {

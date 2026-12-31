@@ -5,8 +5,10 @@ use knujia_core::commands::{self, Call, Mark, Missing, find};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::merge::has_markers;
 use knujia_core::objects::{self, EMPTY_TREE, Edits, FileRef, Kind};
+use knujia_core::time::now;
 use knujia_core::wire::{Blobs, Desk, Move, Read};
 use knujia_core::{Error, Hash, Result};
+use knujia_hub::answers::HOUR;
 use knujia_hub::crew::Host;
 use knujia_checks::{Slots, Stop};
 use knujia_hub::{Answer, Caller, Hub, Project, Topic};
@@ -194,6 +196,14 @@ impl World {
 
     pub fn files_of(&self, tree: Hash) -> BTreeMap<String, String> {
         self.project.read(|view| texts(view, tree)).unwrap()
+    }
+
+    /// Two weeks later, when housekeeping has been here.
+    pub fn weeks_pass(&self) {
+        for table in ["checkpoints", "desks"] {
+            self.project.write(|tx| tx.run(&format!("UPDATE {table} SET at = at - ?1"), (15 * 24 * HOUR,)).map(drop)).unwrap();
+        }
+        self.project.forget(now(), &|| false).unwrap();
     }
 
     /// Everybody has been silent for too long, and the hub sees it.

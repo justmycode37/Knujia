@@ -1,22 +1,22 @@
-/* The characters come to life. Written by build.mjs from life.js. */
+/* The characters come to life. marks.rs draws the same faces and the same eyes, and says what the numbers are. */
 (() => {
-const { abs, min, max, random } = Math, f = (n) => n.toFixed(2);
-const OPEN = { x: 0, y: 0, dx: 0, dy: .6, bend: 0, w: 2.1, lid: 0, squash: 0, turn: 0, size: 1 };
+const { abs, min, max, random, hypot } = Math, f = (n) => n.toFixed(2);
+const OPEN = { x: 0, y: 0, dx: 0, dy: 1.6, left: 0, right: 1.95, width: 1.95, lid: 0, squash: 0, turn: 0, size: 1 };
 const FACES = {
-	writing: { x: .8, y: .6, dy: .45 },
-	reading: { x: -.8, y: .1, dy: .3 },
-	waiting: { dy: .7, w: 2.5 },
-	landed: { y: -.1, dx: 1.35, dy: 0, bend: 1.3, w: 1.4 },
-	asleep: { y: .7, dx: 1.25, dy: 0, bend: -.75, w: 1.3 },
-	stuck: { x: -.6, y: 1, dx: .7, dy: .4, w: 1.8, squash: .1 },
+	writing: { x: .8, y: .6, dy: 1.45, right: 1.8 },
+	reading: { x: -.8, y: .1, dy: 1.25, right: 1.65 },
+	waiting: { dy: 1.8, right: 2.15, width: 2.15 },
+	landed: { y: -.1, dx: -1.2, dy: 0, left: 1.5, right: 1.5, width: 1.85 },
+	asleep: { y: .7, dx: -1.1, dy: 0, right: 0, width: 1.75 },
+	stuck: { x: -.3, y: .7, dy: 1.45, left: 1.8, right: 1.8, squash: .1 },
 };
 FACES.gone = FACES.asleep;
 const face = (state) => ({ ...OPEN, ...FACES[state] });
-const eyes = ([ex, ey, gap], { x, y, dx, dy, bend, w, lid }) => [-1, 1].map((side) => {
-	const k = 1 + side * x * .12, at = (part, up) => `${f(dx * part)} ${f(dy * part - up)}`;
+const eyes = ([ex, ey, gap], { x, y, dx, dy, left, right, width, lid }) => [[-1, left], [1, right]].map(([side, tip]) => {
+	const k = 1 + side * x * .12, out = tip / 2 / hypot(dx, dy), px = dy * out, py = -dx * out;
 	return {
-		d: `M${at(-1, 0)}C${at(-.6, bend)} ${at(.6, bend)} ${at(1, 0)}`, 'stroke-width': f(w),
-		transform: `translate(${f(ex + (x * .7 + side) * gap)} ${f(ey + y * 1.9)})scale(${f(side * k)} ${f(k - lid * .7)})`,
+		d: `M${f(px - dx)} ${f(py - dy)}L${f(-px)} ${f(-py)}L${f(px + dx)} ${f(py + dy)}`, 'stroke-width': f(width),
+		transform: `translate(${f(ex + (x * .55 + side) * gap)} ${f(ey + y * 1.6)})scale(${f(side * k)} ${f(k - lid * .75)})`,
 	};
 });
 const SPRINGS = { lid: [1800, 70], squash: [330, 14], turn: [110, 11] }, EYE = [600, 40];
@@ -24,7 +24,7 @@ const marks = new WeakMap(), awake = new Set(), before = {};
 const any = (a, b) => a + random() * (b - a), often = (p) => random() < p;
 const aim = (m, ...at) => { m.want = at; [m.to.x, m.to.y] = m.glance || at; };
 const wear = (m, state, at) => { m.to = face(state); aim(m, ...at ?? [m.to.x, m.to.y]); };
-function* blinking(m) { for (;;) { yield often(.2) ? .16 : any(1, 7); m.to.lid = +(m.to.dx < 1); yield .08; m.to.lid = 0; } }
+function* blinking(m) { for (;;) { yield often(.2) ? .16 : any(1, 7); m.to.lid = +(m.to.dy > 1); yield .08; m.to.lid = 0; } }
 function* looking(m, far) {
 	for (const [x, y] = m.want; ;) { yield any(.8, 3); aim(m, x + any(-far, far), y + any(-far, far)); }
 }

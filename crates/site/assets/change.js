@@ -6,7 +6,7 @@
 
   /** Resolves when the scene is on the page. A scene can say anything, so only these few words count, and only from its own frame. */
   const show = (stage) => new Promise((ready) => {
-    const card = !!stage.closest('.card'), face = $('.maker .mark, .made > .mark, .made > .on .mark', stage.closest('.card, .proof'));
+    const card = !!stage.closest('.card'), face = $('.maker .mark, .mark:first-child', stage.closest('li, .proof'));
     const frame = Object.assign(document.createElement('iframe'), { src: `${stage.dataset.scene}${card ? '#small' : ''}`, title: stage.dataset.title });
     frame.setAttribute('sandbox', 'allow-scripts');
     if (card) { frame.tabIndex = -1; frame.setAttribute('aria-hidden', 'true'); }

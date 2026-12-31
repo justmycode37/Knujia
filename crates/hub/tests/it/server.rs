@@ -739,19 +739,15 @@ fn what_is_left_of_a_check_ends_before_the_hub_can_be_asked() {
         return;
     }
     let home = tempfile::tempdir().unwrap();
-    let left = ["slots", "previews"].map(|name| {
-        let dir = home.path().join("hub").join(name).join("p/1");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut command = std::process::Command::new("/bin/sleep");
-        command.arg("600");
-        let walls = knujia_checks::Walls { own: vec![dir.clone()], whose: Some(dir.clone()), ..Default::default() };
-        knujia_checks::confine(&mut command, &walls, &dir, "home", "tmp").unwrap();
-        command.spawn().unwrap()
-    });
+    let dir = home.path().join("hub/slots/p/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut command = std::process::Command::new("/bin/sleep");
+    command.arg("600");
+    let walls = knujia_checks::Walls { own: vec![dir.clone()], whose: Some(dir.clone()), ..Default::default() };
+    knujia_checks::confine(&mut command, &walls, &dir, "home", "tmp").unwrap();
+    let mut left = command.spawn().unwrap();
     let server = Server::open(home.path()).unwrap();
-    for mut child in left {
-        // Nobody else ends it.
-        assert!(!child.wait().unwrap().success());
-    }
+    // Nobody else ends it.
+    assert!(!left.wait().unwrap().success());
     drop(server);
 }

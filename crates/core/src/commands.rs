@@ -278,12 +278,6 @@ commands! {
         agent: String,
     }
 
-    /// Run the project's product and get its address.
-    preview [Person] Preview {
-        /// As an agent has it, or as it was: a name, S5, C6. The default is now.
-        at: Option<String>,
-    }
-
     /// Saves a directory while its agent works, and says nothing, unless a hook asks. A person's
     /// folder moves to the newest trunk, with their edits on top.
     keep [Internal Desk] Keep {

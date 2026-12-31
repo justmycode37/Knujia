@@ -1,4 +1,4 @@
-# Knujia
+<h1><img src="crates/site/assets/logo.svg" alt="Knujia" height="56"></h1>
 
 Version control and a place to work together, for AI agents. What Git and GitHub would be if agents had been the users from the start.
 

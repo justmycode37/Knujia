@@ -3,7 +3,8 @@
 
 use crate::connection::new_id;
 use knujia_core::{Result, VERSION, err, fail, plug};
-use knujia_checks::{can_look, inside, is_over, taker};
+use crate::other_end::{can_look, has_taken, is_over};
+use knujia_checks::inside;
 use knujia_folder::{Own, open_or_make};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -273,7 +274,7 @@ pub fn is_with_hub(stream: &TcpStream) -> io::Result<bool> {
     let (begun, mut seen, mut pause) = (Instant::now(), Instant::now(), Duration::from_millis(1));
     loop {
         let hub = running(&home).and_then(|pid| i32::try_from(pid).ok());
-        if hub.is_some_and(|pid| taker(stream, [pid]).is_some()) {
+        if hub.is_some_and(|pid| has_taken(pid, stream)) {
             return Ok(true);
         }
         // It went to a hub that has ended since. The one that is there now doesn't know of it.

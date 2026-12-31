@@ -6,12 +6,13 @@ use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
-use crate::{crew, merging, talk, work};
+use crate::care::CHECKPOINTS;
+use crate::{crew, merging, taken, talk, work};
 use knujia_core::ids::{ChangeId, WorkspaceId};
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MAX_FILE, Source, diff_trees, find};
+use knujia_core::objects::{Draft, Edits, FileRef, Kind, MAX_FILE, Source, diff_trees, find};
 use knujia_core::paths::{is_private_key, is_secret, link_problem, path_problem, runs_by_itself};
 use knujia_core::reply::some;
-use knujia_core::time::now;
+use knujia_core::time::{self, now};
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +55,8 @@ struct Plan {
     arrival: Option<(Home, Workspace, Workspace)>,
     /// What a person's folder has until it gets that. If the answer gets lost, it goes on from there.
     seen: Option<Workspace>,
+    /// A person's edits that don't fit what they have elsewhere: work of its own, which agents hear of.
+    apart: Option<Workspace>,
 }
 
 /// Takes in what a directory holds. Whatever the hub has got meanwhile is merged with what is new,
@@ -93,7 +96,7 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     let (home, before) = find_home(view, who, desk, since)?;
     let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, is_news: tree != since };
     let mut after = before.clone();
-    let (mut collided, mut seen) = (vec![], None);
+    let (mut collided, mut seen, mut apart) = (vec![], None, None);
     if before.tree == since {
         after.tree = tree;
     } else if held.is_news {
@@ -101,14 +104,17 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
         after.tree = tree;
         collided = merged.conflicts;
         if view.is_person(who)? {
-            let has = as_seen(view, &before, since, desk.stamp).map(|w| Workspace { tree: held.tree, ..w });
+            let has = as_seen(view, &before, since, desk.stamp)?.map(|w| Workspace { tree: held.tree, ..w });
             if collided.is_empty() {
-                seen = has.ok();
-            } else {
+                seen = has;
+            } else if let Some(has) = has {
                 // They have never got what came into it since, so it goes back to what the folder has.
-                after = has?;
-                collided.clear();
+                after = has;
+            } else {
+                after.tree = taken::add(&mut draft, before.tree, [since, held.tree])?.0;
+                apart = Some(Workspace { tree: held.tree, ..on_top_of(view, who, since)? });
             }
+            collided.clear();
         }
     }
     after.conflicts.0 = merging::unsettled(&draft, after.tree, &before.conflicts, &collided)?;
@@ -117,11 +123,11 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     // What was held has to be there too, or the next request can't be compared with it.
     let mut packed = view.pack(draft.new)?;
     packed.relies_on(tree);
-    Ok(Plan { since, is_new: desk.stamp != 0 && (held.is_news || desk.turn > turn), held, packed, arrival, seen })
+    Ok(Plan { since, is_new: desk.stamp != 0 && (held.is_news || desk.turn > turn), held, packed, arrival, seen, apart })
 }
 
 fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
-    let Plan { since, is_new, mut held, packed, arrival, seen } = plan;
+    let Plan { since, is_new, mut held, packed, arrival, seen, apart } = plan;
     let (heard, _) = last_heard(tx, who, desk)?;
     if heard != since || !tx.put(&packed)? {
         return Ok(None);
@@ -136,10 +142,11 @@ fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
                 // It begins without the edits, so that there is something to go back to.
                 let mut begun = before.clone();
                 work::open(tx, &mut begun)?;
-                if work::current(tx, who)?.is_none() {
-                    work::go_to(tx, &mut begun)?;
-                } else {
-                    tell_of_strays(tx, who, desk, begun.id)?;
+                match work::current(tx, who)? {
+                    None => work::go_to(tx, &mut begun)?,
+                    // They come back to it after the review.
+                    Some(now) if tx.is_person(who)? => _ = tx.run("UPDATE workspaces SET went_to = ?1 WHERE id = ?2", (now.id, begun.id))?,
+                    Some(_) => tell_of_strays(tx, who, desk, begun.id)?,
                 }
                 (after.id, after.checkpoint) = (begun.id, begun.checkpoint);
             }
@@ -159,6 +166,9 @@ fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
             tell_new_owner(tx, who, &before, &after)?;
         }
     }
+    if let Some(mut apart) = apart {
+        work::open(tx, &mut apart)?;
+    }
     if is_new {
         tx.run("INSERT OR REPLACE INTO desks (agent, stamp, turn, tree, at) VALUES (?1, ?2, ?3, ?4, ?5)", (who, desk.stamp as i64, desk.turn as i64, held.tree, now()))?;
     }
@@ -177,7 +187,7 @@ fn last_heard(view: &View, who: &str, desk: &Desk) -> Result<(Hash, u64)> {
 
 fn find_home(view: &View, who: &str, desk: &Desk, since: Hash) -> Result<(Home, Workspace)> {
     if view.is_person(who)? {
-        return home_of_a_person(view, who, since);
+        return home_of_a_person(view, who, desk, since);
     }
     let mut id = desk.workspace;
     while let Some(on) = view.value("SELECT went_to FROM workspaces WHERE id = ?1 AND went_to IS NOT NULL", (id,))? {
@@ -209,33 +219,39 @@ fn find_home(view: &View, who: &str, desk: &Desk, since: Hash) -> Result<(Home, 
     }
 }
 
-/// A person has one work for all of their folders, whichever they edit in.
-fn home_of_a_person(view: &View, who: &str, since: Hash) -> Result<(Home, Workspace)> {
-    if let Some(now) = work::current(view, who)? {
-        return Ok((Home::Work, now));
+/// A person has one work for all of their folders, whichever they edit in. Only a review is something else:
+/// what was edited before a folder got to see it is no part of that, and what was edited in it still is.
+fn home_of_a_person(view: &View, who: &str, desk: &Desk, since: Hash) -> Result<(Home, Workspace)> {
+    if let Some(w) = view.first("WHERE id = ?1 AND agent = ?2 AND state = 'active'", (desk.workspace, who))? {
+        return Ok((Home::Work, w));
     }
-    // Without work, everything in the folder is on trunk, also if trunk was never exactly like that.
-    let on = match view.first::<Change>("WHERE tree = ?1 ORDER BY id DESC LIMIT 1", (since,))? {
-        Some(change) => Some(change.id),
-        None => view.value("SELECT base FROM checkpoints WHERE tree = ?1 AND workspace IN (SELECT id FROM workspaces WHERE agent = ?2) ORDER BY id DESC LIMIT 1", (since, who))?,
+    let home = match work::current(view, who)? {
+        Some(now) if now.review.is_some() => view.first("WHERE went_to = ?1 AND state = 'active'", (now.id,))?,
+        now => now,
     };
-    Ok((Home::New, Workspace { base: on.unwrap_or(ChangeId(1)), base_tree: since, tree: since, ..work::blank(view, who)? }))
+    home.map_or_else(|| Ok((Home::New, on_top_of(view, who, since)?)), |home| Ok((Home::Work, home)))
 }
 
-/// A person's work, as it was when a folder of theirs got `tree`. Nobody chooses between the edits of two
-/// folders, so if another one has brought some since then, this one keeps its own to itself.
-fn as_seen(view: &View, now: &Workspace, tree: Hash, stamp: u64) -> Result<Workspace> {
-    let seen: Option<Checkpoint> = view.first("WHERE workspace = ?1 AND tree = ?2 ORDER BY id DESC LIMIT 1", (now.id, tree))?;
-    let others = |seen: &Checkpoint| {
-        let sql = "WITH RECURSIVE up (id, parent, stamp) AS (SELECT id, parent, stamp FROM checkpoints WHERE id = ?1
-             UNION SELECT k.id, k.parent, k.stamp FROM checkpoints k JOIN up ON k.id = up.parent WHERE k.id > ?2)
-           SELECT 1 FROM up WHERE id > ?2 AND stamp <> ?3 LIMIT 1";
-        view.value::<i64>(sql, (now.checkpoint, seen.id, stamp as i64))
+/// New work of a person on what their folder has. All of that is on trunk, also if trunk was never exactly
+/// like that.
+fn on_top_of(view: &View, who: &str, tree: Hash) -> Result<Workspace> {
+    let on = match view.first::<Change>("WHERE tree = ?1 ORDER BY id DESC LIMIT 1", (tree,))? {
+        Some(change) => Some(change.id),
+        None => view.value("SELECT base FROM checkpoints WHERE tree = ?1 AND workspace IN (SELECT id FROM workspaces WHERE agent = ?2) ORDER BY id DESC LIMIT 1", (tree, who))?,
     };
-    match seen {
-        Some(seen) if others(&seen)?.is_none() => Ok(Workspace { base: seen.base, base_tree: seen.base_tree, conflicts: seen.conflicts, ..now.clone() }),
-        _ => Err(err!("two_folders", "You have edited the same places in another folder of this project, so the edits here stay only here.").status(409).next("Make these places the same in both folders. Then this one goes on.")),
-    }
+    Ok(Workspace { base: on.unwrap_or(ChangeId(1)), base_tree: tree, tree, ..work::blank(view, who)? })
+}
+
+/// A person's work, as it was when a folder of theirs got `tree`, if it may go back to that: nobody has edited
+/// it in another folder since. A review that is over by now had something else, and of what is older not every
+/// step is left.
+fn as_seen(view: &View, now: &Workspace, tree: Hash, stamp: u64) -> Result<Option<Workspace>> {
+    let Some(seen) = view.first::<Checkpoint>("WHERE workspace = ?1 AND tree = ?2 AND at > ?3 ORDER BY id DESC LIMIT 1", (now.id, tree, time::now() - CHECKPOINTS))? else { return Ok(None) };
+    let sql = "WITH RECURSIVE up (id, parent, stamp) AS (SELECT id, parent, stamp FROM checkpoints WHERE id = ?1
+         UNION SELECT k.id, k.parent, k.stamp FROM checkpoints k JOIN up ON k.id = up.parent WHERE k.id > ?2)
+       SELECT 1 FROM up WHERE id > ?2 AND stamp <> ?3 LIMIT 1";
+    let others: Option<i64> = view.value(sql, (now.checkpoint, seen.id, stamp as i64))?;
+    Ok(others.is_none().then(|| Workspace { base: seen.base, base_tree: seen.base_tree, conflicts: seen.conflicts, ..now.clone() }))
 }
 
 /// An agent is on something, and another directory of it has edits that don't belong to that.
@@ -327,30 +343,24 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs, is_walled: 
     }
 }
 
-/// Whether a person's folder is one that a project with a history was made of, and hasn't heard what is in
-/// that yet, as the answer to the import got lost.
-pub fn is_origin(view: &View, who: &str, desk: &Desk) -> Result<bool> {
-    if desk.tree != *EMPTY_TREE || desk.edits.is_empty() || !view.is_person(who)? {
-        return Ok(false);
-    }
-    let base = work::current(view, who)?.map_or_else(|| view.head(), |w| view.get_change(w.base))?;
-    Ok(base.kind == ChangeKind::Import)
-}
-
-/// What the directory of an agent should hold now: its work, or trunk if it has none. In the folder that
-/// the project was made of, whatever is different is what the person has done since their last commit.
-/// Nothing there is touched, and what isn't there is deleted.
-pub fn place(view: &View, who: &str, held: &Held, stays: bool, is_origin: bool) -> Result<Move> {
+/// What the directory of an agent should hold now: its work, or trunk if it has none. In the folder that the
+/// project was made of, what isn't there of its beginning was deleted, until it has heard what that is.
+pub fn place(view: &View, who: &str, held: &Held, desk: &Desk) -> Result<Move> {
     let (workspace, tree) = match work::current(view, who)? {
-        _ if stays => (held.work, held.tree),
+        _ if desk.stays => (held.work, held.tree),
         Some(w) => (Some(w.id), w.tree),
         None => (None, view.head()?.tree),
     };
     let deltas = diff_trees(view, held.tree, tree)?.into_iter().filter(|d| !held.left_out.contains_key(&d.path));
     let mut files: Edits = deltas.map(|d| (d.path, d.after)).collect();
     let mut left_out: Edits = held.left_out.keys().map(|path| Ok((path.clone(), find(view, tree, path)?))).collect::<Result<_>>()?;
-    if is_origin {
-        left_out.append(&mut files);
+    if let Some(Json((stamp, begun))) = view.value::<Json<(u64, ChangeId)>>("SELECT value FROM settings WHERE key = 'made_of'", ())?
+        && stamp == desk.stamp
+    {
+        let gone = diff_trees(view, held.tree, view.get_change(begun)?.tree)?.into_iter().filter(|d| d.before.is_none() && files.get(&d.path) == Some(&d.after));
+        for d in gone.collect::<Vec<_>>() {
+            left_out.extend(files.remove_entry(&d.path));
+        }
     }
     Ok(Move { workspace, tree, files, left_out })
 }

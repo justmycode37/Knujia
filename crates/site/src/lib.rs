@@ -1,10 +1,9 @@
-//! The website: what people see of a project, without a single line of code in it.
+//! The website: what people see of their projects.
 //!
 //! ```text
 //! lib      addresses, and what is live
-//! pages    today, goals, one goal, one outcome     team, stairs, proof    their pictures
-//!                                              trying                 the product itself
-//! page     the frame, and what pages share         marks                  the characters
+//! pages    projects, today, team, one change      proof    what shows that it is better
+//! page     the frame, and what pages share        marks    the characters of agents, people those of people
 //! ```
 
 mod assets;
@@ -12,28 +11,23 @@ mod live;
 mod marks;
 mod page;
 mod pages;
+pub mod people;
 pub mod proof;
-pub mod stairs;
-mod team;
-mod trying;
 
 use axum::body::to_bytes;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
-use knujia_core::commands::{BringIn, Call, Say, SendHome};
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::Source;
 use knujia_core::{Result, err};
 use knujia_hub::server::{Person, log};
 use knujia_hub::view::Proof;
-use knujia_hub::{Caller, Hub, Project};
+use knujia_hub::{Caller, Hub};
 use page::{At, Page, frame};
 use pages::{Place, door, projects};
-use serde::Deserialize;
-use serde_json::json;
 use std::sync::Arc;
 
 /// Everything outside of /api. The server puts a `Person` into each request, and nobody if the
@@ -42,14 +36,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/in", get(async || answer(StatusCode::OK, &pages::sign_in(), &OUTSIDE)))
-        .route("/p/{project}/say", post(say))
-        .route("/p/{project}/wish", post(wish))
-        .route("/p/{project}/bring", post(bring))
-        .route("/p/{project}/home", post(home))
         .route("/p/{project}/back", post(back))
         .route("/p/{project}/live", get(live::live))
-        .route("/p/{project}/try", get(trying))
-        .route("/p/{project}/door", get(open_door))
         .route("/p/{project}/proof/{change}/{which}", get(proof))
         .route("/p/{project}", get(show))
         .route("/p/{project}/{*place}", get(show))
@@ -63,7 +51,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
 }
 
 /// Nothing from elsewhere, and nobody else may put this site into theirs.
-const RULES: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self' http://localhost:* http://*.localhost:*; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const RULES: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 fn answer(status: StatusCode, page: &Page, at: &At) -> Response {
     let own = [(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(RULES)), (header::CACHE_CONTROL, HeaderValue::from_static("no-store")), (header::REFERRER_POLICY, HeaderValue::from_static("same-origin"))];
@@ -102,18 +90,15 @@ fn or_missing(result: Result<Response>) -> Response {
     })
 }
 
-async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Response {
+async fn index(State(hub): State<Arc<Hub>>) -> Response {
     or_missing(
         ask(move || {
             let names = hub.projects()?;
-            if let [only] = &names[..] {
-                return Ok(Redirect::to(&format!("/p/{only}")).into_response());
-            }
             // One that is damaged doesn't bother the others, but it needs somebody.
-            let glance = |name: &str| hub.project(name)?.glance(&who.name);
+            let glance = |name: &str| hub.project(name)?.glance();
             let mut all: Vec<_> = names.into_iter().map(|name| (glance(&name).ok(), name)).collect();
             all.sort_by_key(|(glance, _)| glance.as_ref().map(|g| std::cmp::Reverse(g.seen)));
-            let page = if all.is_empty() { door("waiting", "There is no project yet.", "Tell an agent what you want to have, and it begins one.") } else { projects(&all) };
+            let page = if all.is_empty() { door("waiting", "There is no project yet.", "Type knujia init in a folder, and it is one.") } else { projects(&all) };
             Ok(answer(StatusCode::OK, &page, &OUTSIDE))
         })
         .await,
@@ -143,37 +128,11 @@ async fn show(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Pa
     )
 }
 
-#[derive(Deserialize)]
-struct Moment {
-    /// A change, or an agent. Without it, it is now.
-    at: Option<String>,
-}
-
-async fn trying(State(hub): State<Arc<Hub>>, Path(name): Path<String>, Query(asked): Query<Moment>) -> Response {
-    or_missing(
-        ask(move || {
-            let project = hub.project(&name)?;
-            let moments = project.moments()?;
-            // Before anything is finished, there is only what somebody is making.
-            let first = (asked.at.is_none() && !moments.is_empty()).then_some(0);
-            let at = moments.iter().position(|m| m.at == asked.at).or(first).ok_or_else(|| err!("not_found", "There is no such moment.").status(404))?;
-            let page = trying::trying(&name, &moments, at, project.preview(moments[at].at.as_deref()).ok().as_deref());
-            Ok(answer(StatusCode::OK, &page, &At { project: &name, place: None, live: None }))
-        })
-        .await,
-    )
-}
-
-/// Where the product runs, for the script that goes through time.
-async fn open_door(State(hub): State<Arc<Hub>>, Path(name): Path<String>, Query(asked): Query<Moment>) -> Response {
-    ask(move || hub.project(&name)?.preview(asked.at.as_deref())).await.map_or_else(|e| StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR).into_response(), IntoResponse::into_response)
-}
-
 /// What agents made to show it.
 async fn proof(State(hub): State<Arc<Hub>>, Path((name, change, which)): Path<(String, i64, String)>) -> Response {
     let found = ask(move || {
         let project = hub.project(&name)?;
-        let media = match (project.outcome(ChangeId(change))?.proof, which.as_str()) {
+        let media = match (project.whole(ChangeId(change))?.change.proof, which.as_str()) {
             (Some(Proof::Scene(hash)), "now") => Some((hash, "text/html")),
             (Some(Proof::Picture(m) | Proof::Clip(m) | Proof::Pair(_, m)), "now") | (Some(Proof::Pair(m, _)), "before") => Some((m.hash, m.kind)),
             _ => None,
@@ -187,53 +146,9 @@ async fn proof(State(hub): State<Arc<Hub>>, Path((name, change, which)): Path<(S
     }
 }
 
-/// What the person writes, wherever they are.
-#[derive(Deserialize)]
-struct Words {
-    text: String,
-    #[serde(default)]
-    to: String,
-    /// What it is about: the outcome's id, which decides who hears it, and its title.
-    #[serde(default)]
-    about: String,
-    /// Where they pointed.
-    #[serde(default)]
-    spot: String,
-}
-
-async fn say(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(words): Form<Words>) -> Response {
-    let about = [words.about, words.spot].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
-    let say = Call::Say(Say { to: Some(words.to).filter(|to| !to.is_empty()), text: words.text, options: vec![] });
-    done(ask(move || command(&*hub.project(&name)?, &who, &say, &about)).await)
-}
-
-#[derive(Deserialize)]
-struct Who {
-    agent: String,
-}
-
-async fn bring(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(Who { agent }): Form<Who>) -> Response {
-    done(ask(move || command(&*hub.project(&name)?, &who, &Call::BringIn(BringIn { agent, task: None }), "")).await)
-}
-
-async fn home(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(Who { agent }): Form<Who>) -> Response {
-    done(ask(move || command(&*hub.project(&name)?, &who, &Call::SendHome(SendHome { agent }), "")).await)
-}
-
 /// The last good copy, in place of data that are damaged.
 async fn back(State(hub): State<Arc<Hub>>, Path(name): Path<String>) -> Response {
     done(ask(move || hub.go_back(&name)).await)
-}
-
-/// The first wish. It is a goal at once, in their words.
-async fn wish(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(words): Form<Words>) -> Response {
-    let (title, spec) = words.text.trim().split_once('\n').unwrap_or((words.text.trim(), ""));
-    let task = json!({ "title": title, "spec": spec.trim() });
-    done(ask(move || command(&*hub.project(&name)?, &who, &Call::read("task", task)?, "")).await)
-}
-
-fn command(project: &Project, who: &Caller, call: &Call, about: &str) -> Result<()> {
-    project.on_the_site(who, call, about).map(drop)
 }
 
 /// Only the script does something, because only it can say who the person is. What changed comes over

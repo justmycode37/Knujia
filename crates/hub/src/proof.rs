@@ -1,6 +1,6 @@
 //! What shows that work does what it should: a picture, a clip, a number, or a small page to touch.
 
-use crate::{names, preview};
+use crate::names;
 use crate::project::View;
 use crate::view::KINDS;
 use knujia_core::objects::{Source, find};
@@ -43,7 +43,7 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         Some((path, hash)) if hash.parse::<Hash>().is_ok() => (path, hash.parse().ok()),
         _ => (text, None),
     };
-    let mime = preview::kind(path).split(';').next().unwrap_or_default();
+    let mime = type_of(path);
     let kind = mime.split('/').next().unwrap_or_default();
     if !KINDS.contains(&mime) {
         // Agents take the pages of their product for proof, and the person would see a "/".
@@ -70,6 +70,25 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         touchable(path, &view.blob(hash)?)?;
     }
     Ok((kind, reply! { "blob": hash, "type": mime }))
+}
+
+/// What a browser calls a file, if it could be proof. What it shows of these says [`KINDS`].
+fn type_of(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or_default().to_lowercase().as_str() {
+        "html" | "htm" => "text/html",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        _ => "",
+    }
 }
 
 const LARGEST_SCENE: usize = 200 << 10;

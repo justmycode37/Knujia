@@ -4,7 +4,7 @@
 use crate::{Slot, sandbox};
 use knujia_core::Result;
 use parking_lot::Mutex;
-use rustix::process::{Pid, Signal, getpgid, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::io::{PipeReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -54,10 +54,6 @@ impl Group {
         Ok(Group { watcher, command, whose: whose.into(), all_heard })
     }
 
-    pub fn members(&self) -> Members {
-        Members { whose: sandbox::real_path(&self.whose), leader: Pid::from_raw(self.watcher.id() as i32) }
-    }
-
     /// How it ended, if it has.
     pub fn ended(&mut self) -> std::io::Result<Option<ExitStatus>> {
         self.command.try_wait()
@@ -90,25 +86,6 @@ impl Group {
     }
 }
 
-/// The processes of a group, also those that have left it.
-#[derive(Clone)]
-pub struct Members {
-    whose: PathBuf,
-    leader: Option<Pid>,
-}
-
-impl Members {
-    pub fn has(&self, pid: i32) -> bool {
-        // Behind a wall there are no walls to tell them apart by.
-        let is_near = || sandbox::inside() && Pid::from_raw(pid).is_some_and(|pid| self.leader == getpgid(Some(pid)).ok());
-        pid > 1 && (sandbox::belongs(pid, &self.whose) || is_near())
-    }
-
-    pub fn all(&self) -> Vec<i32> {
-        sandbox::processes().into_iter().filter(|pid| self.has(*pid)).collect()
-    }
-}
-
 impl Drop for Group {
     fn drop(&mut self) {
         self.end(Duration::ZERO);
@@ -122,9 +99,9 @@ pub struct Line {
 }
 
 impl Line {
-    pub fn start(slot: &Slot, line: &str, env: &[(&str, &str)]) -> Result<Line> {
+    pub fn start(slot: &Slot, line: &str) -> Result<Line> {
         let mut command = sandbox::command(slot)?;
-        command.args(["/bin/sh", "-c", line]).envs(env.iter().copied());
+        command.args(["/bin/sh", "-c", line]).envs([("CI", "1"), ("TZ", "UTC")]);
         let output = Arc::new(Mutex::new(Kept::default()));
         let kept = output.clone();
         let group = Group::start(command, slot.dir(), move |mut read| {
@@ -134,12 +111,6 @@ impl Line {
             }
         })?;
         Ok(Line { group, output })
-    }
-
-    /// What it has printed first, up to now.
-    pub fn first_words(&self) -> String {
-        let output = self.output.lock();
-        String::from_utf8_lossy(&output.head[..output.head.len().min(16 << 10)]).into_owned()
     }
 
     /// Ends what is still running and gives what was printed.

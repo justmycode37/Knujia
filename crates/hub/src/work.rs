@@ -570,6 +570,10 @@ pub fn bring_in(tx: &Tx, w: &mut Workspace) -> Result<Vec<Reply>> {
 /// What a reviewer has repaired in something that has landed is work of its own now.
 pub fn loosen(tx: &Tx, w: &Workspace) -> Result<()> {
     tx.run("UPDATE workspaces SET review = NULL WHERE id = ?1", (w.id,))?;
+    if tx.is_person(&w.agent)? {
+        // They are back on what they had before, if anything, and get no two versions of anything.
+        return tx.run("UPDATE agents SET workspace = ifnull((SELECT id FROM workspaces WHERE went_to = ?1 AND state = 'active'), ?1) WHERE workspace = ?1", (w.id,)).map(drop);
+    }
     bring_in(tx, &mut tx.workspace(w.id)?).map(drop)
 }
 

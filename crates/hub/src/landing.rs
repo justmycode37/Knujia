@@ -7,7 +7,6 @@
 
 use crate::checking::{self, Failure, Job, Trouble, Verdict};
 use crate::hub::{Ctx, Found};
-use crate::preview::{TO_TRY, can_try};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
@@ -109,7 +108,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
             return waiting(tx, &s).map(Some);
         }
         let change = put_on_trunk(tx, &s, tree, checking::results(tx, basis.0.tree, tree)?)?;
-        Ok(Some(reply! { "landed": change.id, "next": but(tx, &change)? }))
+        Ok(Some(reply! { "landed": change.id, "next": but(tx)? }))
     })?;
     let mut found = outcome_of(ctx, reply)?;
     let is_done = found.until.is_empty() && ["handed_in", "landed"].iter().any(|key| found.reply.get(key).is_some());
@@ -146,7 +145,7 @@ fn outcome_of(ctx: &Ctx, handed: Reply) -> Result<Found> {
         (Landing::Withdrawn, _) => handed,
         // It isn't in the directory of whoever wanted to take something out. The news say where it is.
         (_, None) if s.undoes.is_some() => return Ok(handed.into()),
-        (_, Some(change)) => ctx.project.read(|view| Ok(reply! { "landed": change, "reviews": reviews::words(view, s.id)?, "next": but(view, &view.get_change(change)?)? }))?,
+        (_, Some(change)) => ctx.project.read(|view| Ok(reply! { "landed": change, "reviews": reviews::words(view, s.id)?, "next": but(view)? }))?,
         (state, None) => reply! { "not_landed": format!("It {}.", what_happened(state, &detail)) }.and(told(state, &detail)),
     };
     if s.state != Landing::Open {
@@ -166,17 +165,13 @@ fn soon(view: &View, s: &Submission) -> Result<bool> {
 
 const A_MOMENT: Millis = 20_000;
 
-/// What landing alone doesn't tell: that a check says nothing yet, and, for the first task that lands,
-/// that nobody can see anything of it. Only once: many things are nothing to look at.
-fn but(view: &View, c: &Change) -> Result<Option<String>> {
+/// What landing alone doesn't tell: that a check says nothing yet.
+fn but(view: &View) -> Result<Option<String>> {
     let mut says = vec![];
     for check in &view.project.policy().checks {
         if checking::never_passed(view, check)? {
             says.push(format!("The check \"{}\" says nothing about it: it has never passed on this computer. It runs {}.", check.name, short(&check.run, 200)));
         }
-    }
-    if c.task.is_some() && view.value::<i64>("SELECT 1 FROM changes WHERE id < ?1 AND task IS NOT NULL LIMIT 1", (c.id,))?.is_none() && !can_try(view, None) {
-        says.push(format!("Nobody can try it yet: {TO_TRY}"));
     }
     Ok(Some(says.join("\n")).filter(|says| !says.is_empty()))
 }
@@ -886,7 +881,7 @@ fn perform(tx: &Tx, basis: &Basis, act: Act) -> Result<bool> {
                 let s = tx.submission(step.s.id)?;
                 let change = put_on_trunk(tx, &s, step.tree, detail)?;
                 let landed = format!("{} landed as {}: {}.", s.id, change.id, short(&s.summary, 80).trim_end_matches('.'));
-                let lines: Vec<String> = [landed].into_iter().chain(reviews::words(tx, s.id)?).chain(but(tx, &change)?).collect();
+                let lines: Vec<String> = [landed].into_iter().chain(reviews::words(tx, s.id)?).chain(but(tx)?).collect();
                 talk::update(tx, &[&s.agent], s.id, &lines.join("\n"), s.task)?;
             }
         }

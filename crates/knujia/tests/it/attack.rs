@@ -16,7 +16,8 @@ use std::time::Duration;
 /// A request with exactly these headers. The whole answer.
 pub fn raw(world: &World, method: &str, path: &str, headers: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(world.address.strip_prefix("http://").unwrap()).unwrap();
-    write!(stream, "{method} {path} HTTP/1.1\r\n{headers}connection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+    // In one piece, as every program sends it. Else whoever answers without reading the rest hangs up on it.
+    stream.write_all(format!("{method} {path} HTTP/1.1\r\n{headers}connection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     answer
@@ -54,19 +55,19 @@ fn nobody_can_do_anything_with_the_cookie_of_the_site() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (host, cookie, token) = signed_in(&world);
     let ours = format!("host: {host}\r\norigin: http://{host}\r\nsec-fetch-site: same-origin\r\ncontent-type: application/x-www-form-urlencoded\r\n");
-    let wish = |who: &str| raw(&world, "POST", "/p/p/wish", &format!("{ours}{who}"), "text=Hello");
+    let press = |who: &str| raw(&world, "POST", "/p/p/back", &format!("{ours}{who}"), "text=Hello");
     for who in ["", &format!("cookie: knujia={cookie}\r\n"), &format!("cookie: knujia={cookie}\r\nauthorization: Bearer {cookie}\r\n"), &format!("cookie: knujia={token}\r\n")] {
-        let answer = wish(who);
+        let answer = press(who);
         assert!(answer.starts_with("HTTP/1.1 401") && !answer.to_lowercase().contains("access-control-"), "{who}{answer}");
     }
-    let said = wish(&format!("authorization: Bearer {token}\r\n"));
-    assert!(said.starts_with("HTTP/1.1 204"), "{said}");
+    let said = press(&format!("authorization: Bearer {token}\r\n"));
+    assert!(said.starts_with("HTTP/1.1 409") && said.ends_with("This project is well."), "{said}");
     // No page tells the rest to whoever may look.
-    for page in ["/", "/p/p", "/p/p/goals", "/p/p/team", "/p/p/try", "/in"] {
+    for page in ["/", "/p/p", "/p/p/team", "/in"] {
         let answer = raw(&world, "GET", page, &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "");
         assert!(!answer.contains("kn_"), "{page}");
     }
-    assert!(raw(&world, "GET", "/p/p/goals", &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "").contains("Hello"));
+    assert!(raw(&world, "GET", "/p/p/team", &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "").starts_with("HTTP/1.1 200"));
 }
 
 #[test]

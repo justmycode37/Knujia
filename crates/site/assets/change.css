@@ -32,8 +32,7 @@
 /* Nothing to show: whoever made it says it */
 .proof > .mark { display: block; margin: 0 auto 2rem; }
 
-/* Small, on Today and on a wish: as wide as a screenshot, and only the thing itself, all of it */
-.made { position: relative; text-align: left; }
+/* Small, on Today: as wide as a screenshot, and only the thing itself, all of it */
 .card .stage { --tall: 100%; display: grid; margin: 0; aspect-ratio: 16 / 10; overflow: hidden; container-type: size; } .card iframe { pointer-events: none; }
 /* Measured in its own height, so it is the same picture at every size. */
 .card :is(.number, .race, .text) { min-height: 0; padding: 0 10cqh; gap: 4cqh; } .card .race { gap: 6cqh; }
@@ -41,13 +40,12 @@
 .card :is(.counts, .text p) { max-height: 2lh; overflow: hidden; } .card .text p { max-height: 3lh; }
 .card .counts { font-size: max(7.5cqh, .8125rem); line-height: 1.3; } .card .text { font-size: max(8.5cqh, .9375rem); line-height: 1.3; letter-spacing: -.015em; }
 .card :is(img, video, iframe) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: top; }
-.card .stage > .mark { position: absolute; inset: 0; margin: auto; } .card .stage:is(.loading, .ready) > .mark, .card:has(.stage:not(.loading, .ready) > .mark) :is(.made, .on) > .mark { display: none; }
+.card .stage > .mark { position: absolute; inset: 0; margin: auto; } .card .stage:is(.loading, .ready) > .mark { display: none; }
 
 @media (max-width: 47.99rem) {
   .proof .stage { --tall: 27rem; margin-top: 5rem; } .proof .stage:not(.shown) { margin-inline: -.375rem; }
 }
-@media (max-width: 47.99rem), (max-height: 48.99rem) { .composer { position: static; } .composer::before { display: none; } }
 @media (prefers-reduced-motion: no-preference) { .play .race i { animation: takes var(--for) linear backwards; } @keyframes takes { from { transform: scaleX(0); } } }
 
-/* Another way that was possible. It can still be had. */
-.instead { display: block; width: fit-content; max-width: 34rem; margin: 2rem auto 0; color: var(--muted); text-align: center; text-wrap: balance; transition: color .15s; } .instead:hover { color: var(--text); }
+/* What there is to know about it */
+.told { display: grid; gap: .25rem; max-width: 34rem; margin: 3.5rem auto 0; } .told dt { font-weight: 600; } .told dd { margin: 0 0 1.25rem; color: var(--muted); overflow-wrap: anywhere; white-space: pre-line; }

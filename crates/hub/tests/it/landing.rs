@@ -689,7 +689,7 @@ fn proof_is_kept_by_its_contents() {
     ann.write("a.txt", "b");
     let two = json!({ "summary": "Two", "why": "-", "people": "It is faster", "proof": ["split/order.py: only total() is faster", "All tests pass", "105 tests of landing pass", "Unit tests: 19 -> 24", "total() 1.4 s -> 2 ms", "1.4 s -> 2 ms"] });
     let id = ann.ok("land", two)["landed"].as_str().unwrap().parse().unwrap();
-    assert_eq!(world.project.outcome(id).unwrap().proof, Some(knujia_hub::view::Proof::Text { before: Some("1.4 s".into()), now: "2 ms".into() }));
+    assert_eq!(world.project.whole(id).unwrap().change.proof, Some(knujia_hub::view::Proof::Text { before: Some("1.4 s".into()), now: "2 ms".into() }));
 }
 
 #[test]
@@ -965,27 +965,6 @@ fn whoever_lands_a_step_hears_that_the_task_stays_theirs() {
     assert!(step["stays_yours"].as_str().is_some_and(|text| text.starts_with('T') && text.ends_with("land without more")), "{step:#}");
     ann.write("a.txt", "1\n2\n");
     assert!(ann.land("The rest").get("stays_yours").is_none());
-}
-
-#[test]
-fn the_first_that_lands_says_if_nobody_can_try_it_and_nothing_after_it_does() {
-    let world = World::new();
-    let wish = |title: &str| world.person("eva").ok("task", json!({ "title": title }));
-    wish("A page about chairs");
-    let mut ann = world.agent("ann");
-    ann.ok("start", json!({}));
-    let mut land = |path: &str| {
-        ann.write(path, "chairs");
-        ann.ok("land", json!({ "summary": path, "why": "-", "more": true }))["next"].as_str().unwrap_or_default().to_string()
-    };
-    assert!(land("chairs.txt").contains("Procfile"));
-    assert_eq!(land("more.txt"), "");
-    // A tool for the command line has nothing to look at, and hears that once, not for every wish.
-    ann.ok("task", json!({ "state": "done", "note": "It is there." }));
-    wish("A page about tables");
-    ann.ok("start", json!({}));
-    ann.write("tables.txt", "tables");
-    assert!(ann.land("Tables").get("next").is_none());
 }
 
 /// Nearly every landing was followed by a call of start, and that was a turn for nothing.

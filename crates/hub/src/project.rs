@@ -4,7 +4,6 @@ use crate::bell::{Bell, Topic};
 use crate::care::Care;
 use crate::crew::{Crew, Host};
 use crate::db::Db;
-use crate::preview::Previews;
 use crate::rows::*;
 use crate::show::index::Index;
 use crate::store::Cache;
@@ -25,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Everything that ever changed about the tables. New steps go to the end.
@@ -90,6 +89,7 @@ const STEPS: &[&str] = &[
      ALTER TABLE submissions ADD COLUMN taken TEXT NOT NULL DEFAULT '[]';
      CREATE INDEX workspaces_taken ON workspaces (id) WHERE taken <> '[]';
      ALTER TABLE checkpoints ADD COLUMN stamp INTEGER;",
+    "DELETE FROM settings WHERE key = 'door';",
 ];
 
 pub struct Project {
@@ -115,11 +115,8 @@ pub struct Project {
     /// What their authors last saw that their work waits for.
     pub(crate) looked_at: Mutex<HashMap<SubmissionId, Vec<String>>>,
     pub(crate) crew: Crew,
-    pub(crate) previews: Previews,
     /// Why no check can run right now.
     pub(crate) pause: Mutex<Option<checking::Pause>>,
-    /// For what goes on in a thread of its own.
-    pub(crate) me: Weak<Project>,
     pub(crate) index: Index,
 }
 
@@ -127,11 +124,9 @@ impl Project {
     pub fn open(name: &str, path: &Path, host: Option<Arc<dyn Host>>) -> Result<Arc<Project>> {
         let db = Db::open(path, STEPS)?;
         let care = Care::new(&db)?;
-        // <home>/hub/projects/<name>.db
-        let home = path.ancestors().nth(3).unwrap_or(Path::new("")).to_path_buf();
         let index = Index::open(path)?;
         let dir = path.ancestors().nth(2).unwrap_or(Path::new("")).to_path_buf();
-        let project = Arc::new_cyclic(|me| Project {
+        let project = Arc::new(Project {
             name: name.into(),
             db,
             cache: Cache::default(),
@@ -149,9 +144,7 @@ impl Project {
             looked_at: Mutex::default(),
             index,
             crew: Crew::new(host),
-            previews: Previews::new(home),
             pause: Mutex::default(),
-            me: me.clone(),
         });
         let policy = project.write(|tx| {
             if tx.value::<i64>("SELECT 1 FROM changes LIMIT 1", ())?.is_none() {

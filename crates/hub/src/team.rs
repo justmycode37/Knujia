@@ -209,7 +209,6 @@ impl Project {
         }
         work::sweep(self)?;
         answers::tick(self)?;
-        self.previews.tick();
         crate::crew::look(self)?;
         self.index.catch_up(self, Duration::from_secs(2))
     }

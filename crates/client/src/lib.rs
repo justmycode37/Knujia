@@ -4,6 +4,7 @@ mod connection;
 mod desk;
 mod keeper;
 pub mod local;
+mod other_end;
 mod program;
 mod slips;
 

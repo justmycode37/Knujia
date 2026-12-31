@@ -200,8 +200,7 @@ impl Project {
             mind::read(&ctx, &desk.read)?;
         }
         let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
-        let is_origin = matches!(call, Call::Import(_)) || desk.map(|desk| self.read(|view| desk::is_origin(view, &who.name, desk))).transpose()?.unwrap_or(false);
-        let Found { mut reply, until } = ctx.run(call).map_err(|error| match &held {
+        let Found { mut reply, until } = ctx.run(call, desk).map_err(|error| match &held {
             // Whoever hears that there is nothing to land has to know what was left out.
             Some(held) if !held.left_out.is_empty() && error.is("nothing_to_land") => error.first(format!("The hub can't take these from your directory, so see to that first: {}.", some(not_saved(held), 5))),
             _ => error,
@@ -212,9 +211,9 @@ impl Project {
             _ = near::watch(&ctx);
         }
         let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until };
-        if let Some(held) = held {
+        if let (Some(held), Some(desk)) = (held, desk) {
             let (to, blobs) = self.read(|view| {
-                let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays), is_origin)?;
+                let to = desk::place(view, &who.name, &held, desk)?;
                 let blobs = desk::contents(view, &to)?;
                 Ok((to, blobs))
             })?;
@@ -266,7 +265,7 @@ impl Project {
         let ctx = Ctx { project: self, who, id: "" };
         match call {
             Call::Say(a) => talk::send(&ctx, a, about),
-            _ => Ok(ctx.run(call)?.reply),
+            _ => Ok(ctx.run(call, None)?.reply),
         }
     }
 }
@@ -278,7 +277,7 @@ fn not_saved(held: &desk::Held) -> Vec<String> {
 }
 
 impl Ctx<'_> {
-    fn run(&self, call: &Call) -> Result<Found> {
+    fn run(&self, call: &Call, desk: Option<&Desk>) -> Result<Found> {
         Ok(match call {
             Call::Start(a) => return work::start(self, a),
             Call::Say(a) => talk::send(self, a, "")?,
@@ -293,11 +292,10 @@ impl Ctx<'_> {
                 return Ok(Found { reply: show::show(self, a)?, until });
             }
             Call::Recall(_) => mind::recall(self)?,
-            Call::Import(a) => mirror::import(self, a)?,
+            Call::Import(a) => mirror::import(self, a, desk)?,
             Call::Keep(a) => mind::moment(self, a)?,
             Call::BringIn(a) => crew::bring_in(self, a)?,
             Call::SendHome(a) => crew::send_home(self, a)?,
-            Call::Preview(a) => reply! { "address": self.project.preview(a.at.as_deref())? },
             Call::Policy(a) => {
                 checking::find(self.project)?;
                 if let Some(set) = &a.set {
