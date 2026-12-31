@@ -65,14 +65,13 @@ impl Client {
     /// or because the directory is an agent's. An agent that is new joins with its first call, and
     /// whoever gives neither name nor conversation is the person.
     pub fn find(dir: &Path, who: Who) -> Result<Client> {
-        let Some((found, config)) = local::find(dir)? else {
+        // An agent can write anything into its directory, so nothing in there says who it is.
+        let desk = desk_of(dir)?;
+        let owner = desk.as_ref().map(|(_, _, name)| name.clone());
+        let Some((project_dir, config)) = desk.map(|(project, config, _)| (project, config)).map_or_else(|| local::find(dir), |found| Ok(Some(found)))? else {
             return Err(err!("no_project", "{} is not part of a Knujia project.", dir.display()).next("knujia init makes it one."));
         };
-        let above = config.agent.as_ref().and_then(|_| project_of(&found));
-        let main = above.and_then(|above| Some((above.to_path_buf(), Config::read(above).ok()??)));
-        // On another computer, an agent's directory may stand alone.
-        let (project_dir, main) = main.unwrap_or_else(|| (found.clone(), config.clone()));
-        let client = Client { project_dir, config: main, who, me: OnceLock::new() };
+        let client = Client { project_dir, config, who, me: OnceLock::new() };
 
         let known = match (&client.who.name, &client.who.session) {
             (Some(name), _) => Some(name.clone()),
@@ -83,11 +82,13 @@ impl Client {
         let me = match known {
             Some(name) => {
                 check_name(&name)?;
-                let dir = agents_dir(&client.project_dir).join(&name);
-                Config::read(&dir)?.map(|config| Me::agent(dir, config)).transpose()?
+                Me::agent(&client.project_dir, &client.config, &name)?
             }
             None if is_helper => None,
-            None if config.agent.is_some() => Some(Me::agent(found, config)?),
+            None if let Some(name) = owner => {
+                let me = Me::agent(&client.project_dir, &client.config, &name)?;
+                Some(me.ok_or_else(|| err!("damaged", "The directory of {name} has lost its .knujia/config.json.").next("Start a new conversation: it gets a directory of its own."))?)
+            }
             None if client.who.session.is_none() => {
                 let token = person_token(&client.config.hub)?;
                 // A folder takes no link as its root, but a person may well have come through one.
@@ -199,9 +200,9 @@ impl Client {
         // Another process may have been here first. A name says more than the conversation, which
         // an agent shares with its helpers.
         if let Some(name) = name.as_ref().or(known.as_ref())
-            && let Some(config) = Config::read(&agents.join(name))?
+            && let Some(me) = Me::agent(&self.project_dir, &self.config, name)?
         {
-            return Me::agent(agents.join(name), config);
+            return Ok(me);
         }
         #[derive(Deserialize)]
         struct Joined {
@@ -219,7 +220,7 @@ impl Client {
         let Joined { agent, token } = serde_json::from_slice(&link.post("join", "", &serde_json::to_vec(&args)?, Duration::ZERO)?)?;
         check_name(&agent)?;
         let dir = agents.join(&agent);
-        let config = Config { hub: hub.clone(), project: project.clone(), agent: Some(agent.clone()), token: Some(token) };
+        let config = Config { hub: hub.clone(), project: project.clone(), agent: Some(agent.clone()), token: Some(token.clone()) };
         config.write(&dir)?;
         // The first one is most likely the main agent, and helpers with names come later.
         if let Some(session) = session
@@ -228,14 +229,17 @@ impl Client {
             local::remember_session(&self.project_dir, session, &agent)?;
         }
         keeper::remember(&self.project_dir, hub)?;
-        Me::agent(dir, config)
+        Me::new(Some(agent), dir, &self.config, &token)
     }
 }
 
 impl Me {
-    fn agent(dir: PathBuf, config: Config) -> Result<Me> {
-        let token = config.token.clone().ok_or_else(|| err!("damaged", "{} has no token.", dir.join(".knujia/config.json").display()))?;
-        Me::new(config.agent.clone(), dir, &config, &token)
+    /// An agent of this project, if it has a directory. Only its token comes from there, and with
+    /// that it can be nobody else.
+    fn agent(project_dir: &Path, project: &Config, name: &str) -> Result<Option<Me>> {
+        let dir = agents_dir(project_dir).join(name);
+        let Some(token) = local::agent_token(&dir)? else { return Ok(None) };
+        Me::new(Some(name.into()), dir, project, &token).map(Some)
     }
 
     fn new(agent: Option<String>, dir: PathBuf, config: &Config, token: &str) -> Result<Me> {
@@ -276,6 +280,23 @@ fn agents_dir(project_dir: &Path) -> PathBuf {
 /// The person's folder, if this is an agent's directory in it.
 fn project_of(dir: &Path) -> Option<&Path> {
     dir.ancestors().nth(3).filter(|above| dir.parent() == Some(&agents_dir(above)))
+}
+
+/// Whose directory this is in: the person's folder, its project, and the name of the agent. The
+/// outermost counts, because an agent can make more of them in its own.
+fn desk_of(dir: &Path) -> Result<Option<(PathBuf, Config, String)>> {
+    let real = dir.canonicalize().unwrap_or_default();
+    for dir in [dir, &real] {
+        for at in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            if let Some(above) = project_of(at)
+                && let Some(config) = Config::read(above)?
+                && let Some(name) = at.file_name().and_then(|name| name.to_str())
+            {
+                return Ok(Some((above.into(), config, name.into())));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A name becomes a directory, so it must be nothing but a name.

@@ -24,7 +24,7 @@ fn what_a_reviewer_repairs_goes_along() {
     let mut ben = world.agent("ben");
     let job = ben.ok("start", json!({}));
     assert_eq!(job["review"], "S2 by ann: One is a number now");
-    assert_eq!((job["why"].as_str(), job["changed"][0].as_str()), (Some("Because."), Some("a.txt")), "{job:#}");
+    assert_eq!((job["why"].as_str(), job["changed"][0].as_str()), (Some("Because."), Some("a.txt: +1 -1 lines")), "{job:#}");
     assert_eq!(ben.read("a.txt"), CODE.replace("one", "1"));
     ben.write("a.txt", &CODE.replace("one", "1").replace("two", "2"));
     let given = ben.ok("review", json!({ "verdict": "approve", "text": "Two was missing." }));

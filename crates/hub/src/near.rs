@@ -4,18 +4,19 @@
 use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
+use crate::show::edits::{Edit, between};
 use crate::versions::last;
 use crate::{mind, talk, work};
 use knujia_code::{Change as What, Kind, SymbolChange};
 use knujia_core::ids::*;
-use knujia_core::merge::{FileMerge, Options, merge_file, renames};
-use knujia_core::objects::{Delta, Draft, FileRef, Source, diff_trees, find};
+use knujia_core::merge::{FileMerge, Options, merge_file};
+use knujia_core::objects::{Draft, FileRef, Source, find};
 use knujia_core::reply::{short, some};
 use knujia_core::time::now;
 use knujia_core::wire::Read;
 use knujia_core::{Hash, Result};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// What some work changes, and what it has begun to call.
@@ -29,7 +30,7 @@ pub struct Touched {
     was: Option<String>,
     before: Option<FileRef>,
     after: Option<FileRef>,
-    changes: Vec<SymbolChange>,
+    pub changes: Vec<SymbolChange>,
     uses: Arc<HashMap<String, usize>>,
 }
 
@@ -46,28 +47,17 @@ pub fn footprint(view: &View, w: &Workspace) -> Result<Arc<Footprint>> {
     {
         return Ok(known.clone());
     }
-    let deltas = diff_trees(view, w.base_tree, w.tree)?;
-    let few = deltas.len() <= MANY;
-    let moved = renames(view, &deltas)?;
-    let gone: HashSet<&str> = moved.iter().map(|(old, _)| &*old.path).collect();
-    let was: HashMap<&str, &Delta> = moved.iter().map(|(old, new)| (&*new.path, *old)).collect();
-    let files = deltas.iter().filter(|d| !gone.contains(&*d.path)).map(|d| {
-        let old = was.get(&*d.path);
-        let (before, after) = (old.map_or(d.before, |old| old.before), d.after);
-        let hash = |file: Option<FileRef>| file.map(|f| f.hash);
-        let mut changes = if few { view.changes_between(&d.path, hash(before), hash(after))? } else { vec![] };
+    let edits = between(view, w.base_tree, w.tree, |_| true)?;
+    let few = edits.len() <= MANY;
+    let files = edits.into_iter().map(|Edit { path, from: was, before, after }| {
+        let hashes = (before.map(|f| f.hash), after.map(|f| f.hash));
+        let mut changes = if few { view.changes_between(&path, hashes.0, hashes.1)? } else { vec![] };
         // Half of an edit can't be read, and then functions seem to be gone that are still there.
-        if changes.iter().any(|c| c.change == What::Removed) && view.is_broken(&d.path, hash(before), hash(after))? {
+        if changes.iter().any(|c| c.change == What::Removed) && view.is_broken(&path, hashes.0, hashes.1)? {
             changes.retain(|c| c.change != What::Removed);
         }
-        Ok(Touched {
-            path: d.path.clone(),
-            was: old.map(|old| old.path.clone()),
-            changes,
-            uses: if few && after.is_some() { view.new_uses(&d.path, hash(before), hash(after))? } else { Arc::default() },
-            before,
-            after,
-        })
+        let uses = if few && after.is_some() { view.new_uses(&path, hashes.0, hashes.1)? } else { Arc::default() };
+        Ok(Touched { path, was, before, after, changes, uses })
     });
     let footprint = Arc::new(Footprint { files: files.collect::<Result<_>>()? });
     // Id 0 is work that hasn't begun.

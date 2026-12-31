@@ -1,6 +1,5 @@
 use crate::group::Group;
 use crate::output::telling;
-use crate::run::run_in;
 use crate::{Slot, Slots, Stop, run};
 use knujia_core::objects::Source;
 use knujia_core::policy::Check;
@@ -23,7 +22,7 @@ pub struct Running {
     pub port: u16,
     // Before the slot, so that the slot is only given back when nothing runs in it any more.
     group: Group,
-    slot: Slot,
+    _slot: Slot,
 }
 
 /// How long a product may take until it answers.
@@ -33,7 +32,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
     prepare(&slot, preview, stop)?;
     let port = free_port()?;
-    let mut group = Group::spawn(&slot, &preview.run, true, &[("PORT", &port.to_string())])?;
+    let mut group = Group::spawn(&slot, &preview.run, &[("PORT", &port.to_string())])?;
     let started = Instant::now();
     let here: [SocketAddr; 2] = [(Ipv4Addr::LOCALHOST, port).into(), (Ipv6Addr::LOCALHOST, port).into()];
     while !here.iter().any(|at| TcpStream::connect_timeout(at, Duration::from_millis(200)).is_ok()) {
@@ -48,7 +47,7 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
         };
         return Err(failed(problem, telling(&group.finish(), &slot.files())));
     }
-    Ok(Running { port, group, slot })
+    Ok(Running { port, group, _slot: slot })
 }
 
 /// Not one the system would give to somebody who asks for any: until the product has started, another
@@ -84,25 +83,6 @@ impl Running {
     /// Whether it still runs.
     pub fn alive(&mut self) -> bool {
         matches!(self.group.ended(), Ok(None))
-    }
-
-    /// What a person sees when they open it, as a PNG. Needs Chrome or one of its relatives.
-    pub fn picture(&self) -> Option<Vec<u8>> {
-        self.picture_with(BROWSERS.iter().find(|path| std::path::Path::new(path).exists())?)
-    }
-
-    /// The same with a certain browser, one that takes the options of Chrome.
-    pub fn picture_with(&self, browser: &str) -> Option<Vec<u8>> {
-        let file = self.slot.dir().join("tmp/picture.png");
-        _ = std::fs::remove_file(&file);
-        // It has a sandbox of its own, which can't be inside ours.
-        let line = format!(
-            "MAC_CHROMIUM_TMPDIR=\"$TMPDIR\" exec '{browser}' --headless --no-sandbox --disable-gpu --use-mock-keychain --no-first-run --hide-scrollbars --user-data-dir=\"$TMPDIR/browser\" \
-            --window-size=1280,800 --force-device-scale-factor=2 --timeout=8000 --screenshot=\"$TMPDIR/picture.png\" http://localhost:{}/",
-            self.port
-        );
-        run_in(&self.slot, &Check { timeout_s: 30, ..Check::new("picture", &line) }, &Stop::default(), false);
-        std::fs::read(file).ok()
     }
 }
 
@@ -161,14 +141,3 @@ impl Products {
         }
     }
 }
-
-const BROWSERS: [&str; 8] = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/snap/bin/chromium",
-];

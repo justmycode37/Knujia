@@ -1,7 +1,7 @@
 /* ---------- The first minute and the door: one question, and someone who waits for the answer ---------- */
 .begin { display: grid; justify-items: center; margin-block: auto; padding-bottom: 7rem; text-align: center; }
 .begin h1 { max-width: 34rem; margin-top: 2.25rem; }
-.begin .lead { margin-top: .75rem; } .begin .lead + p { margin-top: 2rem; }
+.begin .lead { margin-top: .75rem; }
 .begin .shell { width: 100%; max-width: 36rem; margin-top: 2.5rem; text-align: left; view-transition-name: none; }
 .begin .shell .primary { visibility: hidden; } .begin .shell:has(textarea:not(:placeholder-shown)) .primary { visibility: visible; }
 .digits { width: 17rem; margin-top: 2.5rem; padding: .75rem 0 .75rem .12em; border-radius: 28px; background: var(--surface); text-align: center; font-size: 2.5rem; font-weight: 600; letter-spacing: .12em; outline: 0; }
@@ -13,4 +13,3 @@
 .cast .mark { font-size: 2.5rem; transition: transform .3s var(--ease); } .projects a:hover .mark { transform: translateY(-.375rem); }
 .stage { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 1.5rem; padding: 1.375rem 1.75rem; border-radius: 26px; background: var(--surface); transition: background .15s; }
 .stage b { font-size: 1.5rem; letter-spacing: -.02em; } .stage span { color: var(--muted); } a:hover > .stage { background: var(--soft-hover); }
-.new { margin-top: -3rem; text-align: center; }

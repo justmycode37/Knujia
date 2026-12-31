@@ -157,7 +157,7 @@ impl Program {
         knujia_checks::lay_out(&home, &place.person);
         self.share_sign_in(place);
         let keychain = if cfg!(target_os = "macos") && self.name == "claude" { Some(Keychain::open("/usr/bin/security".into())?) } else { None };
-        let mut walls = place.walls.clone();
+        let mut walls = Walls { no_sockets: true, ..place.walls.clone() };
         walls.own.extend(keychain.iter().map(|keychain| keychain.dir.clone()));
         walls.open.extend(knujia_checks::tools(&place.person));
         let real = path.canonicalize()?;

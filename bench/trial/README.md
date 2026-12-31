@@ -6,6 +6,8 @@ Is Knujia really better than Git and GitHub for a team of agents? Three agents g
     ./trial.py knujia
     ./trial.py git --model claude-haiku-5-5      real agents
     ./trial.py knujia --model claude-haiku-5-5 --runs 3
+    ./trial.py git --model claude-haiku-5-5 --half      one goes on with what another left half done
+    ./spend.py LOGS                              where the tokens went (LOGS: "log" of a run with --keep)
 
 Everything happens in a temporary directory, with a hub of its own. Nothing goes to GitHub, and nothing of the person who runs it (their rules, tools, memory, accounts) reaches the agents. Real agents cost tokens.
 
@@ -38,19 +40,43 @@ Written down before the first comparison. Knujia loses if, in the middle of all 
 
 It has won only if none of that is true and it needs at least 20 % less time or tokens. Anything else is a draw, and a draw is not enough to leave Git for.
 
-## Results
+## Results so far
 
-30 December 2026, claude-haiku-5-5, three agents, on a laptop where ten others were working.
+31 December 2026, claude-haiku-5-5, three agents, nobody killed, on a laptop where fifteen others were working (load 45 to 130, so the seconds say little). Both sides took turns, three runs each. Knujia as it was at C69.
 
-| | Git, 3 runs |
-|---|---|
-| Hidden tests | 9 of 9, each time |
-| Until everything was on trunk | 178 s (152 to 189) |
-| Tokens, weighted like their price | 965,000 (887,000 to 978,000) |
-| Tool calls, and those about versions | 129, 93 |
-| Sent back by the merge queue | 4 to 6 times for conflicts, 0 to 2 times for tests |
-| Reasons the new one found | 3 of 3, each time |
+| Three runs each | Git | Knujia |
+|---|---|---|
+| Hidden tests in the end | 9 of 9, each time | 9 of 9, each time |
+| Tokens, weighted like their price | 1,004,000 · 1,174,000 · 1,557,000 | 602,000 · 980,000 · 1,147,000 |
+| Tool calls | 119 · 153 · 200 | 104 · 147 · 176 |
+| Until everything was on trunk | 204 · 219 · 702 s | 117 · 197 · 209 s |
+| Sent back for conflicts | 2 · 7 · 7 | 0 · 0 · 0 |
+| Sent back by tests | 1 · 2 · 4 | 0 · 1 · 1 |
+| Reasons the new one found | 3 of 3, each time | 3 of 3, each time |
 
-Knujia hasn't run yet. So this is what it has to beat, and it is a lot: these agents settle a conflict in a few calls, nothing broke on trunk, and their descriptions are so good that the reasons can be found later. What the killed agent hadn't committed was mostly written again: 41 of 41, 6 of 13 and 7 of 15 of its lines are on trunk.
+**In the middle Knujia needs 17 % fewer tokens and 10 % less time. By the rule above that is a draw.** Two of its three runs ended with a task that nobody could close: the undo of the rounding had opened it again.
 
-These three runs still had worktrees. They will be repeated with clones, side by side with Knujia. With scripted agents, worktrees failed several times because of locks, and once a finished task was gone from main at the end; we don't know why. With clones, 16 of 16 scripted runs were complete.
+Two things were wrong with the trial itself in this series. The hidden tests gave up after 20 seconds, and the third run of Git shows three states where one of them failed and worked again one state later. That was most likely the load, so it doesn't count against Git, but its 702 seconds may be wrong, too. The limit is 300 seconds now, and the repositories are kept.
+
+With scripted agents, which need no time to think, the tools alone take 7 to 10 s with Knujia (49 to 52 calls) and 35 to 39 s with Git (255 to 271 calls). Both are complete.
+
+### Where the tokens go
+
+`spend.py` charges each text for its whole life in a conversation. Average of a run, in thousands:
+
+| | Git | Knujia |
+|---|---|---|
+| The work itself | 443 | 449 |
+| Versions and messages | 417 | 137 |
+| Settling conflicts, repairing what came back | 147 | 34 |
+| Waiting | 25 | 3 |
+| Calls that were refused, and the next try | not counted apart | 32 |
+| What a conversation carries from its first turn | 158 | 229 |
+
+So Knujia saves two thirds of what isn't work in the calls, and gives a part of it back: a conversation begins with 10,200 tokens instead of 7,300, mostly because of its tool definitions. An agent that does one small thing alone pays that and gets little for it.
+
+### Still to come
+
+- The same with a killed agent, and with the trunk of today.
+- `--half`: one task, whose agent dies in the middle of it, and one that goes on.
+- `--agents 6`: twice as many on the same few files.

@@ -20,24 +20,35 @@ mod things;
 mod users;
 mod words;
 
+// The parts share these: `use super::*`.
 use crate::hub::{Caller, Ctx};
 use crate::project::View;
 use crate::rows::*;
 use crate::versions::Versions;
-use crate::{mind, work};
-use index::{Index, Kind};
-use knujia_code::Symbol;
+use crate::{mind, near, reviews, talk, tasks, work};
+use code::is_test;
+use edits::call;
+use index::{Index, Kind as Rows};
+use knujia_code::{Kind, Symbol};
 use knujia_core::commands::Show;
+use knujia_core::diff::is_text;
 use knujia_core::ids::*;
-use knujia_core::objects::{FileRef, Node, Source, diff_trees, find, walk};
-use knujia_core::reply::{Reply, quoted, short};
+use knujia_core::objects::{EMPTY_TREE, Node, Source, diff_trees, find};
+use knujia_core::reply::{Reply, quoted, render, short, some};
+use knujia_core::time::ago;
 use knujia_core::wire::Read;
-use knujia_core::{Error, Hash, Result, err};
+use knujia_core::{Error, Hash, Result, err, reply};
+use rayon::prelude::*;
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use things::change_line;
+
+/// The first and the last of some lines. They count from 1.
+type Lines = std::ops::RangeInclusive<usize>;
 
 /// Reading more files than this would take longer than anybody wants to wait.
 const MOST_FRESH: usize = 1000;
@@ -54,10 +65,11 @@ pub fn show(ctx: &Ctx, a: &Show) -> Result<Reply> {
     // Usually there is nothing to do, or a few files. The rest is up to `tick`.
     project.index.catch_up(project, Duration::from_millis(200))?;
     let (reply, seen) = project.read(|view| {
-        let look = Look::new(view, ctx.who, a)?;
-        let what = a.what.as_deref().or(a.path.as_deref()).unwrap_or_default().trim();
-        let mut reply = answer(&look, what).map_err(|e| if look.behind.get() { e.next(BEHIND) } else { e })?;
-        if look.behind.get() {
+        let mut look = Look::new(view, ctx.who, a)?;
+        let what = a.what.as_deref().or(a.path.as_deref()).or(a.at.as_deref()).unwrap_or_default().trim();
+        let is_behind = look.fresh.len() == MOST_FRESH;
+        let mut reply = answer(&mut look, what).map_err(|e| if is_behind { e.next(BEHIND) } else { e })?;
+        if is_behind {
             reply.put("incomplete", BEHIND);
         }
         // Whoever looks at the version of somebody else doesn't take it for their own.
@@ -77,37 +89,47 @@ struct Look<'a> {
     tree: Hash,
     /// The newest change that is in it.
     upto: ChangeId,
-    /// Whose version, in the words of the question. Nothing if it is one's own.
-    at: Option<&'a str>,
     /// Only this file or directory, or everything if it is empty.
     within: String,
-    /// Files that differ from what the index knows.
-    fresh: OnceCell<Vec<String>>,
-    /// There are too many of them to look at.
-    behind: Cell<bool>,
+    /// Files that differ from what the index knows: the edits of whose version this is, and what
+    /// landed since. Or as many as one can look at.
+    fresh: Vec<String>,
     /// What the agent gets to read of its own files.
     seen: RefCell<Vec<Read>>,
     /// How much longer the answer can get.
     room: Cell<usize>,
 }
 
+#[derive(Clone)]
 struct File {
     path: String,
-    file: FileRef,
+    hash: Hash,
     text: Arc<[u8]>,
 }
 
+impl File {
+    fn outline(&self, versions: &Versions) -> Arc<Vec<Symbol>> {
+        versions.outline(&self.path, self.hash, &self.text)
+    }
+
+    /// Nearly everything is good UTF-8, and seeing that is a lot faster than repairing it.
+    fn str(&self) -> Cow<'_, str> {
+        readable(&self.text)
+    }
+}
+
 impl<'a> Look<'a> {
-    fn new(view: &'a View<'a>, who: &'a Caller, a: &'a Show) -> Result<Look<'a>> {
-        let (tree, upto) = match a.at.as_deref() {
-            Some(at) => version(view, at)?,
-            None => version(view, &who.name)?,
-        };
-        let mut look =
-            Look { view, index: &view.project.index, versions: &view.project.versions, who, tree, upto, at: a.at.as_deref(), within: String::new(), fresh: OnceCell::new(), behind: Cell::new(false), seen: RefCell::default(), room: Cell::new(ROOM) };
+    fn new(view: &'a View<'a>, who: &'a Caller, a: &Show) -> Result<Look<'a>> {
+        let (tree, upto) = version(view, a.at.as_deref().unwrap_or(&who.name))?;
+        let (index, versions) = (&view.project.index, &view.project.versions);
+        let known = index.tree()?;
+        let differ = if view.has(known, true)? { diff_trees(view, known, tree)? } else { vec![] };
+        let fresh = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
+        let mut look = Look { view, index, versions, who, tree, upto, within: String::new(), fresh, seen: RefCell::default(), room: Cell::new(ROOM) };
         if let Some(path) = a.path.as_deref().filter(|_| a.what.is_some()) {
             let clean = path.trim().trim_start_matches("./").trim_matches('/');
-            look.within = if clean.is_empty() || look.node(clean)?.is_some() { clean.into() } else { code::named(&look, clean)?.into_iter().next().unwrap_or_else(|| clean.into()) };
+            // It may be there only for somebody else.
+            look.within = code::named(&look, clean)?.into_iter().next().unwrap_or_else(|| clean.into());
         }
         Ok(look)
     }
@@ -118,201 +140,144 @@ impl<'a> Look<'a> {
 
     /// What is at a path: a file, or a directory.
     fn node(&self, path: &str) -> Result<Option<Node>> {
-        node(self.view, self.tree, path)
-    }
-
-    fn is_there(&self, path: &str) -> Result<bool> {
-        Ok(self.node(path)?.is_some())
+        let mut at = Node::Dir(self.tree);
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            let Node::Dir(dir) = at else { return Ok(None) };
+            let Some(next) = self.view.tree(dir)?.get(part) else { return Ok(None) };
+            at = next;
+        }
+        Ok(Some(at))
     }
 
     fn file(&self, path: &str) -> Result<Option<File>> {
-        let Some(file) = find(self.view, self.tree, path)? else { return Ok(None) };
-        Ok(Some(File { path: path.into(), file, text: self.view.blob(file.hash)? }))
+        self.file_in(self.tree, path)
     }
 
-    /// The contents of files, the small ones first, until it is enough. What has a word and is huge
-    /// has every word. The second result says how many were left out.
-    fn files(&self, paths: Vec<String>) -> Result<(Vec<File>, usize)> {
-        let mut found = vec![];
-        for path in paths {
-            if let Some(file) = find(self.view, self.tree, &path)? {
-                found.push((self.view.size(file.hash)?, path, file));
+    fn file_in(&self, tree: Hash, path: &str) -> Result<Option<File>> {
+        let Some(file) = find(self.view, tree, path)? else { return Ok(None) };
+        Ok(Some(File { path: path.into(), hash: file.hash, text: self.view.blob(file.hash)? }))
+    }
+
+    /// The contents of files, until it is enough, and whether some were left out. What is huge has
+    /// every word, so it is only looked into if somebody asks for it alone.
+    fn files(&self, paths: Vec<String>) -> Result<(Vec<File>, bool)> {
+        let (mut files, mut left, mut left_out) = (vec![], MOST_BYTES, false);
+        for path in &paths {
+            let Some(file) = find(self.view, self.tree, path)? else { continue };
+            let size = self.view.size(file.hash)?;
+            if paths.len() > 1 && size > left.min(MOST_BYTES / 4) {
+                left_out = true;
+                continue;
             }
+            left = left.saturating_sub(size);
+            files.push(File { path: path.clone(), hash: file.hash, text: self.view.blob(file.hash)? });
         }
-        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let mut read = 0;
-        let fit = found.iter().enumerate().take_while(|(i, (size, ..))| { read += size; *i < 10 || read < MOST_BYTES }).count();
-        let left_out = found.len() - fit;
-        let files = found.into_iter().take(fit).map(|(_, path, file)| Ok(File { text: self.view.blob(file.hash)?, path, file }));
-        Ok((files.collect::<Result<_>>()?, left_out))
+        Ok((files, left_out))
     }
 
-    fn outline(&self, f: &File) -> Arc<Vec<Symbol>> {
-        outline(self.versions, f)
-    }
-
-    /// Files that may have all of these words: the ones the index knows, and those it knows in
-    /// another version. Whoever asks has to look into them.
+    /// Files that may have all of these words. Whoever asks has to look into them.
     fn files_with(&self, words: &[String], most: usize) -> Result<Vec<String>> {
-        if !self.within.is_empty() {
-            return self.all_within(3000);
-        }
-        let mut paths: BTreeSet<String> = BTreeSet::new();
-        for id in self.index.find(Kind::File, words, most)? {
+        self.paths(self.index.find(Rows::File, &[words, &self.place()].concat(), most)?)
+    }
+
+    /// The paths of files from the index, and before them those that it doesn't know as they are.
+    fn paths(&self, ids: Vec<i64>) -> Result<Vec<String>> {
+        let mut paths = self.fresh.clone();
+        for id in ids {
             paths.extend(self.view.value::<String>("SELECT path FROM paths WHERE id = ?1", (id,))?);
         }
-        paths.extend(self.fresh()?.iter().cloned());
-        Ok(paths.into_iter().collect())
-    }
-
-    /// Files that differ from what the index knows: the edits of whose version this is, and what
-    /// landed since.
-    fn fresh(&self) -> Result<&[String]> {
-        if self.fresh.get().is_none() {
-            let known = self.index.tree()?;
-            let differ = if self.view.has(known, true)? { diff_trees(self.view, known, self.tree)? } else { vec![] };
-            self.behind.set(differ.len() > MOST_FRESH);
-            let paths = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
-            self.fresh.get_or_init(|| paths);
-        }
-        Ok(self.fresh.get().map_or(&[], |paths| paths))
-    }
-
-    fn all_within(&self, most: usize) -> Result<Vec<String>> {
-        let dir = match self.node(&self.within)? {
-            Some(Node::File(_)) => return Ok(vec![self.within.clone()]),
-            Some(Node::Dir(dir)) => dir,
-            None => return Err(unknown(&self.within)),
-        };
-        let mut paths = vec![];
-        let prefix = if self.within.is_empty() { String::new() } else { format!("{}/", self.within) };
-        // An error is the only way to stop a walk.
-        _ = walk(self.view, dir, &mut |path, _| {
-            paths.push(format!("{prefix}{path}"));
-            if paths.len() < most { Ok(()) } else { Err(err!("enough", "")) }
-        });
+        let mut seen = HashSet::new();
+        paths.retain(|path| self.is_within(path) && seen.insert(path.clone()));
         Ok(paths)
     }
 
+    /// Where to look, as a word of the index.
+    fn place(&self) -> Vec<String> {
+        if self.within.is_empty() { vec![] } else { vec![words::path(&self.within)] }
+    }
+
     /// The agent gets to read these lines.
-    fn saw(&self, f: &File, lines: Option<(usize, usize)>) {
-        let lines = lines.map(|(from, to)| (from as u32, to as u32));
-        self.seen.borrow_mut().push(Read { path: f.path.clone(), hash: f.file.hash, lines });
+    fn saw(&self, f: &File, lines: (usize, usize)) {
+        self.seen.borrow_mut().push(Read { path: f.path.clone(), hash: f.hash, lines: Some((lines.0 as u32, lines.1 as u32)) });
     }
 
     /// As much of a list as there is room for, and at most `most`. What is left out is counted, and
     /// `more` says how to get it.
-    fn fit(&self, list: Vec<String>, most: usize, more: &str) -> Vec<String> {
-        let count = list.len();
-        let mut out = vec![];
+    fn fit(&self, list: impl IntoIterator<Item = String>, most: usize, more: &str) -> Vec<String> {
+        let (mut out, mut left) = (vec![], 0);
         for item in list {
             let size = item.len() + 4;
-            if out.len() == most || size > self.room.get() {
-                break;
+            if left > 0 || out.len() == most || size > self.room.get() {
+                left += 1;
+                continue;
             }
             self.room.set(self.room.get() - size);
             out.push(item);
         }
-        if out.len() < count {
-            let left = count - out.len();
+        if left > 0 {
             out.push(if more.is_empty() { format!("{left} more") } else { format!("{left} more: {more}") });
         }
         out
     }
 }
 
-fn outline(versions: &Versions, f: &File) -> Arc<Vec<Symbol>> {
-    versions.outline(&f.path, f.file.hash, &f.text)
-}
-
-fn node(source: &dyn Source, tree: Hash, path: &str) -> Result<Option<Node>> {
-    let mut at = Node::Dir(tree);
-    for part in path.split('/').filter(|part| !part.is_empty()) {
-        let Node::Dir(dir) = at else { return Ok(None) };
-        let Some(next) = source.tree(dir)?.get(part) else { return Ok(None) };
-        at = next;
-    }
-    Ok(Some(at))
-}
-
 /// The snapshot that somebody has, or that something is about, and the newest change in it.
 fn version(view: &View, what: &str) -> Result<(Hash, ChangeId)> {
     let what = what.trim();
-    let work = |w: Workspace| (w.tree, w.base);
-    Ok(match parse_ref(what) {
-        Some(Ref::Change(id)) => (view.get_change(id)?.tree, id),
-        Some(Ref::Submission(id)) => {
-            let s = view.submission(id)?;
-            (s.tree, s.base)
-        }
-        Some(Ref::Workspace(id)) => work(view.workspace(id)?),
-        Some(Ref::Checkpoint(id)) => {
-            let k = view.checkpoint(id)?;
-            (k.tree, k.base)
-        }
-        Some(Ref::Task(id)) => {
-            let last: Option<Workspace> = view.first("WHERE task = ?1 ORDER BY id DESC LIMIT 1", (id,))?;
-            work(last.ok_or_else(|| err!("not_found", "Nobody has worked on {id} yet.").status(404))?)
-        }
-        _ => {
-            if let Some(agent) = things::agent_named(view, what)?
-                && let Some(w) = work::current(view, &agent.name)?
-            {
-                return Ok(work(w));
-            } else if what.eq_ignore_ascii_case("trunk") || things::agent_named(view, what)?.is_some() {
-                let head = view.head()?;
-                return Ok((head.tree, head.id));
-            }
-            return Err(err!("not_found", "\"{}\" is no version of the project.", short(what, 60)).status(404).next("at takes the name of an agent, trunk, or an id such as C6, S5, K12 or T4."));
-        }
+    let work = things::agent_named(view, what)?.map(|agent| work::current(view, &agent.name)).transpose()?;
+    Ok(match (parse_ref(what), work) {
+        (_, Some(Some(w))) => (w.tree, w.base),
+        (Some(Ref::Change(id)), _) => (view.get_change(id)?.tree, id),
+        (Some(Ref::Submission(id)), _) => view.submission(id).map(|s| (s.tree, s.base))?,
+        (Some(Ref::Checkpoint(id)), _) => view.checkpoint(id).map(|k| (k.tree, k.base))?,
+        (_, work) if work.is_some() || what.eq_ignore_ascii_case("trunk") => view.head().map(|head| (head.tree, head.id))?,
+        _ => return Err(err!("not_found", "\"{}\" is no version of the project.", short(what, 60)).status(404).next("at takes the name of an agent, trunk, or an id such as C6, S5 or K12.")),
     })
 }
 
 /// Finds out what is meant. The first that fits counts, and what else has the same name is
 /// mentioned in the answer.
-fn answer(look: &Look, what: &str) -> Result<Reply> {
+fn answer(look: &mut Look, what: &str) -> Result<Reply> {
     let bare = what.trim_start_matches("./").trim_end_matches('/');
     match what {
-        "" | "." | "/" => return if let Some(at) = look.at { things::by_name(look, at)?.ok_or_else(|| unknown(at)) } else { things::glance(look) },
+        "" | "." | "/" => return things::glance(look),
         "me" => return things::agent(look, &look.who.name),
         _ if what.starts_with('"') => return search::search(look, what),
         _ => {}
     }
-    if let Some(mut found) = things::by_name(look, what)? {
-        // An agent can be called like a function.
-        found.put("also", code::places(look, bare)?);
+    if let Some(found) = things::by_name(look, what)? {
         return Ok(found);
     }
-    if let Some(found) = code::place(look, bare)? {
-        return Ok(found);
+    if look.node(bare)?.is_some() {
+        return code::place(look, bare, vec![]);
     }
-    if what.starts_with('/') {
-        // The path of the file in some directory. The project has the end of it.
-        let mut rest = bare.trim_start_matches('/');
-        while let Some((_, end)) = rest.split_once('/') {
-            if let Some(found) = code::place(look, end)? {
-                return Ok(found);
-            }
-            rest = end;
+    // `src/a.rs:40-60`, and `src/a.rs:land`, which is `land` in that file.
+    if let Some((path, rest)) = bare.split_once(':').filter(|(_, rest)| !rest.starts_with(':'))
+        && let Some(path) = code::named(look, path)?.into_iter().next()
+    {
+        if let Some(lines) = code::lines(look, &path, rest)? {
+            return Ok(lines);
         }
+        look.within = path;
+        return code::called(look, rest)?.map_or_else(|| search::search(look, rest), Ok);
     }
-    if let Some(found) = code::called(look, bare)? {
-        return Ok(found);
+    match code::called(look, bare)? {
+        Some(found) => Ok(found),
+        None if parse_ref(what).is_some() => Err(unknown(what)),
+        None => search::search(look, what),
     }
-    search::search(look, what)
 }
 
 fn unknown(what: &str) -> Error {
     err!("not_found", "There is no \"{}\".", short(what, 80)).status(404)
 }
 
-/// Nearly everything is good UTF-8, and seeing that is a lot faster than repairing it.
 fn readable(text: &[u8]) -> Cow<'_, str> {
     std::str::from_utf8(text).map_or_else(|_| String::from_utf8_lossy(text), Cow::Borrowed)
 }
 
 /// One line of something that anybody may have written. It can't pretend to be a part of the answer.
-fn one_line(text: &str, most: usize) -> String {
+pub fn one_line(text: &str, most: usize) -> String {
     let mut out = String::new();
     // Nobody needs to look at all of a line that is five megabytes long.
     for word in text[..text.floor_char_boundary(most * 8)].split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()) {

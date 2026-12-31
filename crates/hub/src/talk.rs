@@ -247,7 +247,7 @@ fn unknown_reader(view: &View, wanted: &str, mut here: Vec<String>) -> Result<Er
 }
 
 /// How many letters differ between two names.
-fn distance(a: &str, b: &str) -> usize {
+pub fn distance(a: &str, b: &str) -> usize {
     let mut row: Vec<usize> = (0..=b.chars().count()).collect();
     for (i, x) in a.chars().enumerate() {
         let mut corner = std::mem::replace(&mut row[0], i + 1);
@@ -558,7 +558,7 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
     match m.reply_to.map(|id| view.message(id)).transpose()?.filter(|original| !original.sender.is_empty() && original.state != Talk::Replaced) {
         Some(original) => {
             let whose = if original.sender == reader { "your".into() } else { format!("{}'s", original.sender) };
-            line += &format!(" to {whose} {} \"{}\"", original.id, one_line(&original.text, 60));
+            line += &format!(" to {whose} {} \"{}\"", original.id, crate::show::one_line(&original.text, 60));
             // The team went on without them, with the first option.
             if person && view.value::<i64>("SELECT 1 FROM messages WHERE reply_to = ?1 AND sender = ''", (original.id,))?.is_some() {
                 line += ", which had gone on without an answer. This one counts";
@@ -571,23 +571,19 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
         line += &format!(", {} ago", ago(m.at));
     }
     if !m.about.is_empty() {
-        line += &format!(", about {}", one_line(&m.about, 500));
+        line += &format!(", about {}", crate::show::one_line(&m.about, 500));
     }
     line += &format!(": {}", short(&m.text, most).replace('\n', "\n> "));
     if m.text.chars().nth(most).is_some() {
         line += &format!(" (all of it: show {})", m.id);
     }
     if !m.options.is_empty() {
-        line += &format!("\nTo choose from: {}", one_line(&m.options.join(" | "), 1_000));
+        line += &format!("\nTo choose from: {}", crate::show::one_line(&m.options.join(" | "), 1_000));
     }
     if person && m.state == Talk::Open && let Some(agent) = &m.agent {
         line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say with reply_to={0}, in plain words. If there is something to build, make it a goal: task with asked_in={0}.", m.id) };
     }
     Ok(line)
-}
-
-fn one_line(text: &str, most: usize) -> String {
-    short(text, most).replace('\n', " ")
 }
 
 // --- What was said before ---

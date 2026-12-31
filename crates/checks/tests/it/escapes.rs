@@ -71,3 +71,30 @@ fn a_check_cannot_make_others_act_for_it() {
     let own = format!("perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => shift, Listen => 1) or die $!; sleep 60' $TMPDIR/s & until [ -e $TMPDIR/s ]; do sleep 0.02; done; {}", connect("$TMPDIR/s").replace('\'', "\"").replace("\"in\"", "q(in)").replace("\"no: $!\"", "q(no)"));
     assert_eq!(world.says(&own), "in");
 }
+
+/// Whoever may talk to the session's bus or to Docker has others do what it can't do itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_gets_no_sockets_that_are_files_on_linux() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bus");
+    if let Some(bus) = std::env::var_os("KNUJIA_TEST_BUS") {
+        // This is the one behind the walls, started below.
+        let refused = |outcome: std::io::Result<()>| outcome.unwrap_err().kind() == std::io::ErrorKind::PermissionDenied;
+        assert!(refused(UnixStream::connect(bus).map(drop)) && refused(UnixListener::bind(&path).map(drop)));
+        UnixStream::pair().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(Command::new("true").status().unwrap().success());
+        return;
+    }
+    let _bus = UnixListener::bind(&path).unwrap();
+    for no_sockets in [false, true] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        knujia_checks::confine(&mut command, &knujia_checks::Walls { own: vec!["/tmp".into()], no_sockets, ..Default::default() });
+        command.args(["--exact", "escapes::an_agent_gets_no_sockets_that_are_files_on_linux"]).env("KNUJIA_TEST_BUS", &path);
+        let out = command.output().unwrap();
+        assert_eq!(out.status.success(), no_sockets, "{}", String::from_utf8_lossy(&out.stdout));
+    }
+}

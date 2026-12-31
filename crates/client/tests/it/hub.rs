@@ -1,7 +1,7 @@
 //! A hub that is just enough for its clients: one agent, one line of work, and every kind of
 //! trouble on the way. Or the heart of the real one, with the same trouble.
 
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, MemoryStore, Source, diff_trees, find};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, MemoryStore, Source, diff_trees, find, NewObjects};
 use knujia_core::wire::{Move, Request, Response, pack, unpack};
 use knujia_client::Keeper;
 use knujia_core::commands::Call;
@@ -37,6 +37,8 @@ pub struct State {
     /// Commands that were really done, without `keep`.
     pub done: Vec<(String, Value)>,
     pub joined: Vec<Value>,
+    /// Who has brought in a file with the name lie.txt.
+    pub liars: Vec<String>,
     /// Whose program has ended.
     pub gone: Vec<String>,
     pub got: Vec<String>,
@@ -172,6 +174,12 @@ fn real(project: &Project, command: &str, headers: &HashMap<String, String>, bod
         let blobs = project.read(|view| hashes.iter().map(|hash| Ok((*hash, view.blob(*hash)?))).collect::<Result<Vec<_>>>())?;
         return pack(&json!({}), &blobs);
     }
+    if command == "blobs" {
+        let (_, blobs) = unpack::<Value>(body)?;
+        let packed = project.read(|view| view.pack(NewObjects { blobs, ..NewObjects::default() }))?;
+        project.write(|tx| tx.put(&packed))?;
+        return pack(&json!({}), &[]);
+    }
     let name = headers["authorization"].strip_prefix("Bearer token of ").unwrap_or("person").to_string();
     let who = Caller { session: name.clone(), person: name == "person", name, model: "m".into() };
     let (request, blobs) = unpack::<Request>(body)?;
@@ -188,6 +196,9 @@ impl State {
         let token = headers["authorization"].strip_prefix("Bearer ").unwrap_or_default();
         if token.is_empty() {
             return Err(err!("no_access", "Who are you?").status(401));
+        }
+        if body.windows(7).any(|part| part == b"lie.txt") {
+            self.liars.push(token.into());
         }
         match path {
             "projects" => return json(json!({ "created": "p" })),

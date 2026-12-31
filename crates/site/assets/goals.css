@@ -45,9 +45,6 @@
 /* It came true at once: then this is what it is, and the flag stands on it */
 .wished { position: relative; margin-top: -2.5rem; } .proof.wished .stage { --tall: clamp(18rem, 100dvh - 34rem, 27rem); margin-top: 5.25rem; } .wished > .flag { position: absolute; top: 0; right: 1.5rem; } .wished .stage > .maker { right: 6rem; } .wished:has(.broken) > .flag { position: static; display: block; margin: 0 auto; } .told a { color: inherit; }
 
-/* ---------- No wish yet ---------- */
-.none { margin: auto; text-align: center; }
-.hill { display: flex; justify-content: center; align-items: flex-end; gap: 1.25rem; margin-bottom: 2.5rem; } .hill .flag { width: 5.5rem; height: 8.25rem; clip-path: inset(-2rem -2rem 0); }
 /* The page belongs to whoever sleeps while a wish rests */
 .rests h1, .rests .told { color: var(--muted); }
 
@@ -61,7 +58,6 @@
   .one .on .mark { font-size: 2.125rem; } .one .on .main { font-size: 3.25rem; } .one .on { gap: .125rem; }
   .one[data-play] .on .mark:not(.main) { font-size: 1.625rem; } .one[data-play] .on .main { font-size: 3rem; }
   .told { min-height: 5rem; }
-  .hill .mark { font-size: 6.5rem; } .hill .flag { width: 4.5rem; height: 6.75rem; }
 }
 /* The script draws the steps that the numbers of a race stand on. */
-@media (scripting: none) { .stairs.numberss b { display: none; } }
+@media (scripting: none) { .stairs.numbers b { display: none; } }

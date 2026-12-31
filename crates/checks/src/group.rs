@@ -18,8 +18,8 @@ pub struct Group {
     /// sandbox lets it send signals only to its own processes.
     watcher: Child,
     command: Child,
-    /// The slot, if nothing else runs in it: then whatever is left there belongs to the command.
-    alone_in: Option<PathBuf>,
+    /// Whatever is left there belongs to the command.
+    slot: PathBuf,
     output: Arc<Mutex<Kept>>,
     all_read: Receiver<()>,
 }
@@ -28,7 +28,7 @@ const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; kill -9 0";
 
 impl Group {
     /// Starts a line of shell in a slot. It has no input and no terminal.
-    pub fn spawn(slot: &Slot, line: &str, alone: bool, env: &[(&str, &str)]) -> Result<Group> {
+    pub fn spawn(slot: &Slot, line: &str, env: &[(&str, &str)]) -> Result<Group> {
         let mut watcher = Command::new("/bin/sh").args(["-c", WATCH]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
         let start = || -> Result<_> {
             let (mut read, write) = std::io::pipe()?;
@@ -53,7 +53,7 @@ impl Group {
             Ok((command, output, all_read))
         };
         match start() {
-            Ok((command, output, all_read)) => Ok(Group { watcher, command, alone_in: alone.then(|| slot.dir().into()), output, all_read }),
+            Ok((command, output, all_read)) => Ok(Group { watcher, command, slot: slot.dir().into(), output, all_read }),
             Err(error) => {
                 _ = watcher.kill();
                 _ = watcher.wait();
@@ -81,9 +81,7 @@ impl Group {
         }
         _ = self.command.wait();
         _ = self.watcher.wait();
-        if let Some(slot) = &self.alone_in {
-            sandbox::sweep(slot);
-        }
+        sandbox::sweep(&self.slot);
     }
 }
 

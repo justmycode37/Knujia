@@ -4,6 +4,7 @@ use crate::world::{Agent, HALF_AN_HOUR, World};
 use knujia_core::Result;
 use knujia_core::time::now;
 use knujia_hub::crew::{Host, Seat, Walls};
+use knujia_hub::view::clock;
 use knujia_hub::{Newcomer, Project};
 use parking_lot::Mutex;
 use serde_json::json;
@@ -351,7 +352,8 @@ fn when_an_account_is_used_up_somebody_else_goes_on() {
     until(&world, "another one starts", || computer.starts().len() == 2);
     let claude = seat(&world, "claude");
     assert_eq!((claude.working, claude.asleep_until), (false, Some(at * 1000)));
-    assert_eq!(claude.trouble, "What your Claude account includes is used up for now.");
+    let (hour, minute) = clock(at * 1000);
+    assert_eq!(claude.trouble, format!("Claude’s account is used up until {hour}:{minute:02}. Then it goes on by itself."));
     let other = at_work(&world, "codex");
     assert_eq!(other.read("a.txt"), "half\n", "it goes on from the last save");
     settle(&world);

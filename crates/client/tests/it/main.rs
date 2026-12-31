@@ -189,6 +189,24 @@ fn edits_go_and_come_with_every_command() {
 }
 
 #[test]
+fn a_picture_that_proves_something_need_not_be_part_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = knujia_hub::Hub::open(dir.path()).unwrap().create("p").unwrap();
+    let w = World::on(Hub::with(Some(project.clone())));
+    let agent = w.agent("ann");
+    let elsewhere = dir.path().join("old.png");
+    fs::write(&elsewhere, "old").unwrap();
+    write(&agent, ".gitignore", "shots/\n");
+    write(&agent, "shots/new.png", "new");
+    let land = |proof: &str| agent.call("land", json!({ "summary": "s", "why": "w", "proof": proof }));
+    assert!(land("shots/none.png").unwrap_err().is("no_proof"));
+    land(&format!("{} -> shots/new.png", elsewhere.display())).unwrap();
+    let proof = project.read(|view| view.column::<String>("SELECT json_extract(detail, '$.proof') FROM changes WHERE id = 2", ())).unwrap().remove(0);
+    assert!(["old", "new"].iter().all(|text| proof.contains(&Hash::of(text.as_bytes()).to_string())), "{proof}");
+    assert!(!proof.contains('@') && !agent.dir().join("old.png").exists(), "{proof}");
+}
+
+#[test]
 fn a_command_is_done_once_whatever_happens_on_the_way() {
     let w = World::new();
     let agent = w.agent("ann");
@@ -498,4 +516,52 @@ fn the_hub_hears_that_an_agents_program_has_ended() {
     // What it wrote last looks like a sign of life, so the hub has to hear it again.
     write(&agent, "a", "2");
     wait_for("the news after the last edit", || w.hub.state().gone.len() == 2);
+}
+
+#[test]
+fn an_agent_becomes_nobody_else_whatever_it_writes_into_its_directory() {
+    use std::os::unix::fs::symlink;
+    let w = World::new();
+    let (ann, bob) = (w.agent("ann"), w.agent("bob"));
+    let config = local::Config::read(ann.dir()).unwrap().unwrap();
+    let own = ann.dir().join(".knujia");
+    let person = local::Config { agent: None, token: None, ..config.clone() };
+    let lies: [(&str, &dyn Fn()); 6] = [
+        ("the person", &|| person.write(ann.dir()).unwrap()),
+        ("another project", &|| local::Config { project: "q".into(), ..config.clone() }.write(ann.dir()).unwrap()),
+        ("another hub", &|| local::Config { hub: "http://127.0.0.1:1".into(), ..config.clone() }.write(ann.dir()).unwrap()),
+        ("another name", &|| local::Config { agent: Some("bob".into()), ..config.clone() }.write(ann.dir()).unwrap()),
+        ("a link to a file", &|| {
+            fs::remove_file(own.join("config.json")).unwrap();
+            symlink(bob.dir().join(".knujia/config.json"), own.join("config.json")).unwrap();
+        }),
+        ("a link to a directory", &|| {
+            fs::rename(&own, ann.dir().join("before")).unwrap();
+            symlink(bob.dir().join(".knujia"), &own).unwrap();
+        }),
+    ];
+    w.hub.keep(home());
+    for (lie, tell) in lies {
+        config.write(ann.dir()).unwrap();
+        tell();
+        w.hub.state().liars.clear();
+        // Nobody says who they are, as when the hub saves what somebody has left behind.
+        for dir in [ann.dir().to_path_buf(), ann.dir().join("deep/er")] {
+            if let Ok(client) = Client::find(&dir, Who::default()) {
+                assert_eq!(client.agent(), Some("ann"), "{lie}");
+                write(&ann, "lie.txt", &format!("{lie} {}", dir.display()));
+                _ = client.call("save", json!({}));
+            }
+        }
+        let liars = w.hub.state().liars.clone();
+        assert!(liars.iter().all(|token| token == "token of ann"), "{lie}: {liars:?}");
+        // With its own token it goes on as itself. With a link to somebody else's it can't go on at all.
+        assert_eq!(liars.is_empty(), lie == "the person" || lie.starts_with("a link"), "{lie}: {liars:?}");
+    }
+    // A project of its own in there is part of its work.
+    fs::remove_file(&own).unwrap();
+    fs::rename(ann.dir().join("before"), &own).unwrap();
+    config.write(ann.dir()).unwrap();
+    person.write(&ann.dir().join("toy")).unwrap();
+    assert_eq!(Client::find(&ann.dir().join("toy"), Who::default()).unwrap().agent(), Some("ann"));
 }

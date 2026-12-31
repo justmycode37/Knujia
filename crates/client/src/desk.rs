@@ -90,6 +90,7 @@ impl Desk {
     /// where it should be then.
     pub fn trip(&self, command: &str, args: Value, id: &str, pace: Pace) -> Result<Answer> {
         let mut folder = self.folder.lock(if pace == Pace::Quick { at_once() / 4 } else { BUSY })?;
+        let args = if command == "land" { self.with_proof(folder.root(), args)? } else { args };
         let (mut command, mut args, mut id) = (command, args, id.to_string());
         let mut answer: Option<Answer> = None;
         let mut problem = "Files in it keep changing.".to_string();
@@ -152,6 +153,33 @@ impl Desk {
         // What the command did counts, and that must not get lost behind this.
         answer.reply.put("directory", format!("It is not up to date yet, the next command tries again. {}", problem.trim()));
         Ok(answer)
+    }
+
+    /// What proves something is often a screenshot that doesn't belong into the project. So files that
+    /// are named as proof go to the hub from wherever they are, and it knows them by their hash.
+    fn with_proof(&self, root: &Path, mut args: Value) -> Result<Value> {
+        let proof = match args.get_mut("proof") {
+            Some(Value::Array(all)) => all.iter_mut().collect(),
+            Some(one) => vec![one],
+            None => vec![],
+        };
+        for one in proof {
+            let Some(text) = one.as_str() else { continue };
+            let mut sides = vec![];
+            for side in text.split("->").map(str::trim) {
+                let file = root.join(side);
+                if side.is_empty() || !file.is_file() {
+                    sides.push(side.to_string());
+                    continue;
+                }
+                let data = std::fs::read(file)?;
+                let hash = Hash::of(&data);
+                self.post("blobs", "", &pack(&json!({}), &[(hash, data.into())])?, Duration::ZERO, Pace::Patient)?;
+                sides.push(format!("{side}@{hash}"));
+            }
+            *one = sides.join(" -> ").into();
+        }
+        Ok(args)
     }
 
     /// Sends what the directory holds, with the contents that the hub may not have.

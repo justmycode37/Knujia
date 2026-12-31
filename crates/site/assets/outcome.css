@@ -20,12 +20,12 @@
 
 /* One picture, the one before it, a clip */
 .shown :is(img, video) { display: block; max-width: 100%; max-height: var(--tall); margin: 0 auto; border-radius: inherit; } .shown::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--active); pointer-events: none; }
-.proof :is(.pair, :has(+ .again)) { --tall: clamp(18rem, 100dvh - 29rem, 27rem); } .pair .was { position: absolute; inset: 0; opacity: 0; transition: opacity .25s; } :is(.pair.before, .proof:has([value=was]:checked) .pair) .was { opacity: 1; } :is(.pair.before, .proof:has([value=was]:checked) .pair) .now { opacity: 0; }
+.proof .pair { --tall: clamp(18rem, 100dvh - 29rem, 27rem); } .pair .was { position: absolute; inset: 0; opacity: 0; transition: opacity .25s; } :is(.pair.before, .proof:has([value=was]:checked) .pair) .was { opacity: 1; } :is(.pair.before, .proof:has([value=was]:checked) .pair) .now { opacity: 0; }
 .which { display: flex; width: fit-content; margin: 1.5rem auto 0; padding: .25rem; border: 0; border-radius: 99px; background: var(--surface); }
 .which label { position: relative; padding: .375rem 1.125rem; border-radius: 99px; color: var(--muted); font-size: .9375rem; font-weight: 500; } .which label:has(:checked) { background: var(--soft-hover); color: var(--text); } .which label:has(:focus-visible) { outline: 2px solid var(--blue); }
 .which input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 
-.again { display: flex; margin: 1.5rem auto 0; }
+.proof video { cursor: pointer; }
 
 /* Nothing to show: whoever made it says it */
 .proof > .mark { display: block; margin: 0 auto 2rem; }

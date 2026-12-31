@@ -5,6 +5,7 @@
 //! (`people`), is their own wish, or is one of the few sentences in this file.
 
 use crate::answers;
+use crate::crew::{self, Candidate};
 use crate::preview::can_try;
 use crate::project::{Project, View};
 use crate::rows::*;
@@ -93,15 +94,8 @@ pub struct Question {
     pub options: Vec<(String, String)>,
     /// When the first answer counts by itself.
     pub until: Millis,
-    /// What it was answered.
-    pub answer: Option<Answer>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Answer {
-    pub text: String,
-    /// Nobody said anything, so the first one counts.
-    pub silent: bool,
+    /// What counts: what somebody answered, or the first one after a while.
+    pub answer: Option<String>,
 }
 
 /// One thing that was said: by the person, or by an agent to them.
@@ -146,8 +140,6 @@ pub struct Today {
     pub at_work: Vec<Face>,
     /// Whoever would take the next wish.
     pub next: Option<Face>,
-    /// The project says how to run what it makes.
-    pub can_try: bool,
     /// Nobody has wished for anything yet, and nothing was made.
     pub untouched: bool,
 }
@@ -169,7 +161,7 @@ pub struct Step {
     pub text: String,
     /// What was measured, if the wish is a number.
     pub value: Option<f64>,
-    /// One sentence, as a friend would tell it.
+    /// One sentence, as a friend would tell it. Nothing if the step says it all.
     pub say: String,
     pub who: Option<Face>,
     pub change: Option<ChangeId>,
@@ -200,7 +192,7 @@ pub struct Worker {
     pub does: String,
     /// `does` is what will be there in the end.
     pub is_named: bool,
-    /// What it has to say when somebody turns to it.
+    /// What it has to say when somebody turns to it, or nothing.
     pub says: String,
     /// The question it has for the person.
     pub asks: Option<MessageId>,
@@ -284,7 +276,6 @@ impl Project {
                 questions: questions(view, &people, since)?,
                 next: people.free(&workers).into_iter().next().or_else(|| workers.first().map(|w| w.face.clone())),
                 at_work: workers.into_iter().map(|w| w.face).collect(),
-                can_try: can_try(view, None),
                 untouched: is_begun == Some(0),
             })
         })
@@ -357,10 +348,24 @@ impl Project {
             let last = if found.is_empty() { people.face("", Mood::Waiting) } else { found.remove(0).who };
             found.insert(0, Moment { at: None, name: "Now".into(), who: last });
             found.reverse();
-            let making = workers(view, &people)?.into_iter().filter(|w| w.face.mood != Mood::Reading && w.is_named);
+            let making = workers(view, &people)?.into_iter().filter(|w| w.face.mood != Mood::Reading && (w.is_named || w.goal.is_some()));
             found.extend(making.take(MOMENTS / 2).map(|w| Moment { at: Some(w.face.name.clone()), name: format!("{}, not finished yet", w.does.trim_end_matches('.')), who: w.face }));
             found.retain(|m| can_try(view, m.at.as_deref()));
             Ok(found)
+        })
+    }
+
+    /// Whoever could be brought in, the way they will look: as before, if they were here already.
+    pub fn newcomers(&self) -> Result<Vec<(Candidate, Face)>> {
+        let all = self.candidates();
+        self.read(|view| {
+            let people = Faces::read(view)?;
+            let look = |c: Candidate| {
+                let mood = if c.ready { Mood::Waiting } else { Mood::Gone };
+                let face = crew::at_home(view, c.agent, "")?.map_or_else(|| Face { name: c.title.into(), n: people.all.len() as u32, mood }, |m| people.face(&m.agent, mood));
+                Ok((c, face))
+            };
+            all.into_iter().map(look).collect()
         })
     }
 
@@ -433,10 +438,10 @@ fn workers(view: &View, people: &Faces) -> Result<Vec<Worker>> {
         let mood = if asks.is_some() || handed_in { Mood::Waiting } else if stuck { Mood::Stuck } else { Mood::Writing };
         let says = match asks {
             Some((_, text)) => text.clone(),
-            None if handed_in => "I’m done. The others try to break it before you get it.".into(),
+            None if handed_in => "I’m done. It’s being tried out before you get it.".into(),
             None if stuck => "My last way didn’t hold, so I’m trying another.".into(),
-            None if tries > 0 => format!("I had to start over {}. I’m at it.", times(tries)),
-            None => "I’m at it.".into(),
+            None if tries > 0 => format!("I had to start over {}.", times(tries)),
+            None => String::new(),
         };
         let goal = task.goal();
         let does = match goal {
@@ -626,7 +631,7 @@ fn goal(
     let blank = |state, say: String| Step { state, text: String::new(), value: None, say, who: None, change: None, is_new: false };
     if reached {
         if !steps.iter().any(|s| s.state == StepState::Done) {
-            steps.push(made_elsewhere(view, people, &task, since)?.unwrap_or_else(|| blank(StepState::Done, "It is there.".into())));
+            steps.push(made_elsewhere(view, people, &task, since)?.unwrap_or_else(|| blank(StepState::Done, String::new())));
         }
         // What didn't hold on the way is over. The last thing that worked made the wish come true.
         while steps.last().is_some_and(|s| s.state != StepState::Done) {
@@ -637,11 +642,11 @@ fn goal(
             steps.push(Step { text: first_line(&t.people).into(), ..blank(StepState::Now, format!("{} is at it.", busy[&Some(t.id)])) });
         }
         for t in parts.iter().filter(|t| !t.is_over() && !t.people.is_empty() && current.is_none_or(|c| c.id != t.id)) {
-            let say = busy.get(&Some(t.id)).map_or_else(|| "Not yet.".into(), |agent| format!("{agent} is at it."));
+            let say = busy.get(&Some(t.id)).map_or_else(String::new, |agent| format!("{agent} is at it."));
             steps.push(Step { text: first_line(&t.people).into(), ..blank(StepState::Open, say) });
         }
         if !steps.iter().any(|s| matches!(s.state, StepState::Now | StepState::Open)) {
-            steps.push(blank(StepState::Open, "Not yet.".into()));
+            steps.push(blank(StepState::Open, String::new()));
         }
     }
     let is_quick = reached && measured.is_none() && steps.len() <= FEW;
@@ -653,7 +658,6 @@ fn goal(
 /// The step that a change was. If it was planned, the plan says what it is, and the change how it came.
 fn landed(people: &Faces, c: &Change, planned: &str, since: Millis) -> Step {
     let (title, say) = title_and_say(&c.people);
-    let say = if say.is_empty() { "It works.".into() } else { say };
     let (text, say) = if planned.is_empty() { (title, say) } else { (planned, title.into()) };
     Step { state: StepState::Done, text: text.into(), value: None, say, who: Some(people.face(&c.agent, Mood::Landed)), change: Some(c.id), is_new: c.at > since }
 }
@@ -735,7 +739,7 @@ fn questions(view: &View, people: &Faces, since: Millis) -> Result<Vec<Question>
         // The last word counts, but the hub's own never counts more than a person's.
         let answers: Vec<Message> = view.all("WHERE reply_to = ?1 AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) ORDER BY sender = '', id DESC", (m.id,))?;
         let options: Vec<(String, String)> = m.options.iter().map(|o| o.split_once(':').map_or((o.trim().into(), String::new()), |(a, b)| (a.trim().into(), b.trim().into()))).collect();
-        let answer = answers.first().map(|a| if a.sender.is_empty() { Answer { text: options[0].0.clone(), silent: true } } else { Answer { text: a.text.clone(), silent: false } });
+        let answer = answers.first().map(|a| if a.sender.is_empty() { options[0].0.clone() } else { a.text.clone() });
         if answers.first().is_none_or(|a| a.at > since) {
             found.push(Question { id: m.id, who: people.face(&m.sender, Mood::Waiting), text: m.text.clone(), options, until: m.at + answers::HOUR, answer });
         }

@@ -5,7 +5,7 @@
 use crate::connection::{Connection, new_id};
 use crate::desk::Pace;
 use crate::program::Program;
-use crate::{Answer, Me, agents_dir, local, person_token, wait_of};
+use crate::{Answer, Me, agents_dir, local, person_token, project_of, wait_of};
 use knujia_core::objects::Edits;
 use knujia_core::{Hash, Result, err, fail};
 use local::Config;
@@ -103,9 +103,11 @@ impl All {
         if !dirs(&self.home, &self.hub).iter().any(|known| known == dir) {
             fail!("no_keeper", "{} is not looked after here.", dir.display());
         }
-        let config = Config::read(dir)?.ok_or_else(|| err!("no_keeper", "{} is gone.", dir.display()))?;
-        let me = Arc::new(match config.agent {
-            Some(_) => Me::agent(dir.into(), config)?,
+        let above = project_of(dir);
+        let gone = || err!("no_keeper", "{} is gone.", dir.display());
+        let config = Config::read(above.unwrap_or(dir))?.ok_or_else(gone)?;
+        let me = Arc::new(match above {
+            Some(above) => Me::agent(above, &config, &dir.file_name().unwrap_or_default().to_string_lossy())?.ok_or_else(gone)?,
             None => Me::new(None, dir.into(), &config, &person_token(&config.hub)?)?,
         });
         me.desk.folder.watch();

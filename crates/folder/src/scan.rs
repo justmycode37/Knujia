@@ -8,7 +8,7 @@ use knujia_core::objects::{Kind, MAX_FILE};
 use knujia_core::paths::{fold_name, is_reserved_name, path_problem};
 use knujia_core::{Hash, Result, fail};
 use rayon::prelude::*;
-use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::fd::{AsFd, BorrowedFd};
 use rustix::io::Errno;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -50,7 +50,7 @@ enum Seen {
 }
 
 /// Looks only where `dirty` says, and what isn't looked at counts as unchanged.
-pub fn look(root: &OwnedFd, known: &Dir, dirty: &Dirty) -> Result<Found> {
+pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty) -> Result<Found> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
     let look = Look { settled: now - TICK, kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default() };
     let change = match look.dir(root.as_fd(), "", known, &Ignore::defaults(), false, dirty) {

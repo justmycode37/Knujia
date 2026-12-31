@@ -517,12 +517,14 @@ impl Line {
                 return Ok((Some(Act::GiveBack(Box::new(step), Landing::Collided, Reply::default())), vec![]));
             }
             let approved = reviews::approved(view, &s)?;
+            if let Verdict::Open(jobs) = &verdict && (!approved || repair.is_some()) {
+                // The newest first: what repairs trunk comes after what broke it.
+                later.splice(0..0, jobs.iter().cloned());
+            }
             match verdict {
-                Verdict::Failed(failure) => {
-                    // Until trunk is repaired, only those who repair it can be told anything.
-                    if failure.red && repair.is_some() && s.task != repair {
-                        continue;
-                    }
+                // Until trunk is repaired, only those who repair it can be told anything. The others
+                // stay, and maybe it takes what several of them did.
+                Verdict::Failed(failure) if !failure.red || repair.is_none() || s.task == repair => {
                     if !failure.doubts.is_empty() {
                         doubts.extend(failure.doubts);
                         continue;
@@ -532,8 +534,7 @@ impl Line {
                     let detail = checking::explain(&failure).and(checking::results(view, trunk, step.tree)?).and(reply! { "merged_with": merged_with, "tested": step.tree });
                     return Ok((Some(Act::GiveBack(Box::new(step), Landing::Failed, detail)), vec![]));
                 }
-                Verdict::Passed if approved && line.is_empty() => return Ok((Some(Act::Land(vec![step])), vec![])),
-                Verdict::Open(jobs) if !approved => later.extend(jobs),
+                Verdict::Passed if approved && (line.is_empty() || repair.is_some()) => return Ok((Some(Act::Land(vec![step])), vec![])),
                 // If it collides with something before it that may not make it, it has to wait.
                 _ if approved => {
                     let step = match line.last() {
@@ -564,9 +565,9 @@ impl Line {
         };
         match verdicts.iter().position(|v| matches!(v, Verdict::Failed(_))) {
             // Somebody in there is to blame, or it was only the check. Half of them tell where to
-            // go on looking.
-            Some(bad) => open(bad.div_ceil(2) - 1),
-            None => {
+            // go on looking. If trunk fails, they only tell that they don't repair it.
+            Some(bad) if repair.is_none() => open(bad.div_ceil(2) - 1),
+            _ => {
                 // What runs already goes on: otherwise nobody would ever land while others arrive.
                 (0..line.len()).filter(|at| running.contains(&line[*at].tree)).for_each(&mut open);
                 open(line.len().wrapping_sub(1));

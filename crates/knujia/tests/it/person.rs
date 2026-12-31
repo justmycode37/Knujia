@@ -2,6 +2,7 @@
 
 use crate::world::World;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -74,6 +75,21 @@ fn the_link_opens_the_website_once() {
     assert!(page.starts_with("HTTP/1.1 200") && page.contains("<html"), "{page}");
     assert!(!get(&world, link, "").contains("set-cookie"));
     assert_ne!(get(&world, "/p/p", "").lines().next(), page.lines().next());
+}
+
+#[test]
+fn nobody_else_can_read_the_link_on_its_way_to_the_browser() {
+    let world = World::with(&[]);
+    let browser = world.dir.with_file_name("browser");
+    std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/program.sh"), &browser).unwrap();
+    std::fs::write(world.dir.with_file_name("browser.sh"), "echo \"$@\" > \"$0.words\"; cat \"$1\" > \"$0.page\"").unwrap();
+    let out = world.command().env("BROWSER", &browser).arg("open").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let [words, page] = ["words", "page"].map(|name| std::fs::read_to_string(browser.with_extension(name)).unwrap());
+    let link = page.split_once("url=").unwrap().1.split_once('"').unwrap().0;
+    assert!(!words.contains(&world.address), "{words}");
+    assert!(get(&world, link.strip_prefix(&world.address).unwrap(), "").contains("set-cookie"), "{page}");
+    assert_eq!(std::fs::metadata(words.trim()).unwrap().permissions().mode() & 0o777, 0o600);
 }
 
 #[test]

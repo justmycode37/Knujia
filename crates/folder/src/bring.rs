@@ -32,25 +32,22 @@ pub fn files(from: &Path, to: &Path, files: &HashMap<&str, FileRef>) -> Result<H
         let mut way = Way::new(target.as_fd());
         way.make(&path)?;
         copy(&from.join(&path), &to.join(&path))?;
-        let Some((dir, name)) = way.to(&path)? else { return Ok(vec![]) };
-        let Some((what, stat)) = disk::stat(dir, name)? else { return Ok(vec![]) };
-        wanted.check(dir, path, what, stat)
+        way.to(&path)?.map_or(Ok(vec![]), |(dir, name)| wanted.check(dir, name, &path))
     }).collect::<Result<_>>()?;
     Ok(there.into_iter().flatten().collect())
 }
 
 impl Wanted<'_> {
-    /// Whether a directory holds nothing but what is wanted, so that it can be cloned as a whole.
-    /// And what in it can be cloned if not: from something with installed packages too much would
-    /// have to be removed again.
+    /// Whether a directory holds nothing but what is wanted, so that it can be cloned as a whole,
+    /// which is six times faster than one by one. And what in it can be cloned if not: from something
+    /// with installed packages too much would have to be removed again.
     fn find(&self, dir: BorrowedFd, path: &str) -> Result<(bool, Vec<String>)> {
         let found: Vec<(bool, Vec<String>)> = disk::list(dir)?.par_iter().map(|(name, what, _)| {
-            let Ok(name) = std::str::from_utf8(name) else { return Ok((false, vec![])) };
-            let path = format!("{path}{name}");
+            let path = format!("{path}{}", String::from_utf8_lossy(name));
             match what {
                 What::File(_) if self.files.contains_key(path.as_str()) => Ok((true, vec![path])),
                 What::Dir if self.dirs.contains(path.as_str()) => {
-                    let Some(inside) = disk::open_dir(dir, name)? else { return Ok((false, vec![])) };
+                    let Some(inside) = disk::open_dir(dir, std::str::from_utf8(name)?)? else { return Ok((false, vec![])) };
                     let (whole, parts) = self.find(inside.as_fd(), &format!("{path}/"))?;
                     Ok((whole, if whole { vec![path] } else { parts }))
                 }
@@ -62,26 +59,26 @@ impl Wanted<'_> {
 
     /// Leaves only what is wanted of a clone, and says what that is. Somebody works in the other
     /// directory, so it can be anything.
-    fn check(&self, dir: BorrowedFd, path: String, what: What, stat: Stat) -> Result<Vec<(String, Stat)>> {
-        let name = name_of(&path);
-        if what == What::Dir && self.dirs.contains(path.as_str())
+    fn check(&self, dir: BorrowedFd, name: &str, path: &str) -> Result<Vec<(String, Stat)>> {
+        if self.dirs.contains(path)
             && let Some(inside) = disk::open_dir(dir, name)?
         {
             disk::open_up(inside.as_fd())?;
-            let there: Vec<Vec<_>> = disk::list(inside.as_fd())?.into_par_iter().map(|(name, what, stat)| self.check(inside.as_fd(), format!("{path}/{}", String::from_utf8(name)?), what, stat)).collect::<Result<_>>()?;
+            let there: Vec<Vec<_>> = disk::list(inside.as_fd())?.into_par_iter().map(|(name, ..)| {
+                let name = String::from_utf8(name)?;
+                self.check(inside.as_fd(), &name, &format!("{path}/{name}"))
+            }).collect::<Result<_>>()?;
             return Ok(there.into_iter().flatten().collect());
         }
         let file = disk::read(dir, name).ok().flatten().map(|(file, _)| file);
-        if file.is_some() && file == self.files.get(path.as_str()).copied() {
-            return Ok(vec![(path, stat)]);
+        if file.is_some() && file == self.files.get(path).copied()
+            && let Some((_, stat)) = disk::stat(dir, name)?
+        {
+            return Ok(vec![(path.into(), stat)]);
         }
         disk::remove_all(dir, name)?;
         Ok(vec![])
     }
-}
-
-fn name_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 /// Copies what is ignored in `from` to the same places in `to`, unless something is there already.

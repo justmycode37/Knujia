@@ -30,7 +30,7 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         Some((path, hash)) if hash.parse::<Hash>().is_ok() => (path, hash.parse().ok()),
         _ => (text, None),
     };
-    let Some((kind, mime)) = kind(path) else { return Ok(("number", reply! { "text": text })) };
+    let Some((kind, mime)) = kind(path) else { return Ok(("number", reply! { "text": path })) };
     let hash = match sent {
         Some(hash) => hash,
         None => match find(view, tree, path.trim_start_matches("./"))? {

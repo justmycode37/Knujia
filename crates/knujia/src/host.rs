@@ -5,8 +5,11 @@ use knujia_client::{Keeper, Person, local};
 use knujia_core::reply::{Reply, some};
 use knujia_core::{Result, err, fail, reply};
 use knujia_hub::server::{Server, With};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::TcpListener;
-use std::process::{Command, Stdio};
+use std::os::unix::fs::OpenOptionsExt;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
 /// `knujia serve [--host address] [--port number]`: is the hub, until somebody stops it. The first
@@ -92,7 +95,27 @@ fn here() -> Result<String> {
 /// or it isn't wanted. It lets in whoever has it, but only once and for two minutes.
 pub fn open(only_print: bool) -> Result<Option<String>> {
     let link = Person::at(&here()?)?.link()?;
-    let browser = std::env::var("BROWSER").unwrap_or_else(|_| if cfg!(target_os = "macos") { "open" } else { "xdg-open" }.into());
-    let is_open = !only_print && Command::new(browser).arg(&link).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+    let is_open = !only_print && show(&link).is_ok_and(|status| status.success());
     Ok((!is_open).then_some(link))
+}
+
+/// Everybody on this computer can read with what words a program was started, and this link lets in
+/// whoever has it. So it goes another way.
+fn show(link: &str) -> Result<ExitStatus> {
+    // Some of it is what the hub said, and what it is put into would run it.
+    if link.contains(|c: char| c.is_control() || " \"'\\<>".contains(c)) {
+        fail!("bad_address", "The hub gave a link that is none.");
+    }
+    let browser = std::env::var_os("BROWSER").filter(|browser| !browser.is_empty());
+    if cfg!(target_os = "macos") && browser.is_none() {
+        // Unlike a file, it always opens in the browser and not in an editor.
+        let mut child = Command::new("/usr/bin/osascript").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        child.stdin.take().map(|mut to| write!(to, "open location \"{link}\"")).transpose()?;
+        return Ok(child.wait()?);
+    }
+    let page = local::home()?.join("open.html");
+    _ = std::fs::remove_file(&page);
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&page)?;
+    write!(file, "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url={link}\">")?;
+    Ok(Command::new(browser.unwrap_or_else(|| "xdg-open".into())).arg(page).stdout(Stdio::null()).stderr(Stdio::null()).status()?)
 }

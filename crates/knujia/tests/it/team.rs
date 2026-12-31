@@ -3,6 +3,7 @@
 use crate::world::World;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 fn begin(world: &World, session: &str, title: &str) {
@@ -345,4 +346,20 @@ fn an_agent_behind_walls_can_work_but_not_touch_what_belongs_to_others() {
         assert_eq!(std::fs::read(home.join(name)).unwrap(), before, "{name}");
     }
     assert_eq!(std::fs::read_to_string(program).unwrap(), script);
+}
+
+#[test]
+fn whoever_cannot_start_the_hub_waits_until_it_is_back() {
+    let world = World::with(&[]);
+    let (said, ok) = world.run(Some("s1"), &["show", "me"], "");
+    assert!(ok, "{said}");
+    // As behind walls.
+    let closed = world.dir.with_file_name("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o500)).unwrap();
+    world.kill();
+    let asks = world.command().env("KNUJIA_HOME", &closed).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["show", "me"]).spawn().unwrap();
+    world.serve("");
+    let out = asks.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
 }

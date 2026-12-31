@@ -56,7 +56,10 @@ impl Host for Computer {
         // <project>/.knujia/agents/<name>: the others have tokens of their own.
         let project = dir.ancestors().nth(2).filter(|above| above.ends_with(".knujia")).map(Path::to_path_buf);
         let shared = ["/tmp", if cfg!(target_os = "macos") { "/Volumes" } else { "/media" }, "/mnt"].map(PathBuf::from);
-        let closed = [self.person(), self.home.clone(), std::env::temp_dir()].into_iter().chain(project).chain(shared).collect();
-        Walls { closed, open: vec![self.home.join("bin"), me()], own: vec![dir.into()], ..Walls::default() }
+        // Says to whoever is in there which hub and project it belongs to, and so has to come from outside.
+        let config = project.iter().map(|project| project.join("config.json"));
+        let open = [self.home.join("bin"), me()].into_iter().chain(config).collect();
+        let closed = [self.person(), self.home.clone(), std::env::temp_dir()].into_iter().chain(project.clone()).chain(shared).collect();
+        Walls { closed, open, own: vec![dir.into()], ..Walls::default() }
     }
 }

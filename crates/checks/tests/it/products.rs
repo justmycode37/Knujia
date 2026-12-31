@@ -31,18 +31,6 @@ fn two_states_of_the_product_run_side_by_side() {
 }
 
 #[test]
-fn a_product_goes_on_when_a_picture_is_taken() {
-    let mut world = World::new(1);
-    // Stands for Chrome, which takes seconds.
-    let prepare = Some("echo 'echo $* > $TMPDIR/picture.png' > ~/browser && chmod +x ~/browser".into());
-    let mut product = product(&mut world, "page", &Preview { run: SERVER.into(), prepare }).unwrap();
-    let picture = String::from_utf8(product.picture_with(world.path("hub/slots/1/home/browser").to_str().unwrap()).unwrap()).unwrap();
-    assert!(picture.ends_with(&format!("http://localhost:{}/\n", product.port)), "{picture}");
-    assert!(product.alive());
-    assert_eq!(get(product.port), Some("page".into()));
-}
-
-#[test]
 fn a_product_that_does_not_start_says_why() {
     let mut world = World::new(1);
     let error = product(&mut world, "", &Preview { run: "echo no database; exit 1".into(), prepare: None }).err().unwrap();

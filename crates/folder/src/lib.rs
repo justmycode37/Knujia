@@ -304,23 +304,18 @@ impl Locked<'_> {
         if steps.is_empty() && left_out.is_empty() && is_there && self.index.edits().is_empty() {
             return Ok(Put::Done { kept: self.kept.take() });
         }
-        let done = self.mover()?.go(place, steps, left_out, content).map_err(|e| disk_error(&self.folder.root, e))?;
-        Ok(match done {
-            Put::Done { kept } => Put::Done { kept: kept.or(self.kept.take()) },
-            changed => changed,
-        })
+        self.moving(|mover| mover.go(place, steps, left_out, content))
     }
 
     fn repair(&mut self) -> Result<()> {
-        if self.index.intent.is_none() {
-            return Ok(());
-        }
-        self.kept = self.mover()?.repair().map_err(|e| disk_error(&self.folder.root, e))?;
-        Ok(())
+        if self.index.intent.is_some() { self.moving(|mover| mover.repair()) } else { Ok(()) }
     }
 
-    fn mover(&mut self) -> Result<Mover<'_>> {
-        Mover::new(&mut self.index, &self.root, &self.folder.root, &self.folder.state, self.folder.other.as_deref())
+    fn moving<T>(&mut self, run: impl FnOnce(&mut Mover) -> Result<T>) -> Result<T> {
+        let Folder { root: root_path, state, other, .. } = self.folder;
+        put::open(state).and_then(|(waiting, new)| run(&mut Mover {
+            index: &mut self.index, root: self.root.as_fd(), root_path, state, other: other.as_deref(), kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], whole: None,
+        })).map_err(|e| disk_error(root_path, e))
     }
 }
 

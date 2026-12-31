@@ -109,34 +109,24 @@ fn composer(base: &str, c: &Composer) -> Html {
     }
 }
 
-/// A question to the person: what follows from each answer, and what happens if nobody answers.
+/// A question to the person: what follows from each answer, and what happens if nobody answers. The
+/// answers stay, so another one can still be pressed.
 pub fn ask(base: &str, q: &Question) -> Html {
-    let options = html! {
-        div class="options" {
-            @for (answer, follows) in &q.options {
-                button class="option" name="text" value=(answer) { b { (answer) } @if !follows.is_empty() { span { (follows) } } }
-            }
-        }
-    };
-    let first = q.options.first().map_or("", |(answer, _)| answer);
     html! {
         form class="ask" method="post" action={ (base) "/say" } data-key={ "ask" (version(&html! { (q.text) })) } {
             input type="hidden" name="reply" value=(q.id.0);
             (mark(q.who.n, if q.answer.is_some() { "landed" } else { "waiting" }, "large", None))
             div {
                 h2 { (q.text) }
+                div class="options" {
+                    @for (answer, follows) in &q.options {
+                        button class="option" name="text" value=(answer) aria-pressed=[q.answer.as_ref().map(|a| if a == answer { "true" } else { "false" })] { b { (answer) } @if !follows.is_empty() { span { (follows) } } }
+                    }
+                }
                 @match &q.answer {
-                    None => {
-                        (options)
-                        p class="silent" { "Without an answer, it’s “" (first) "” from " (time(q.until)) "." }
-                    }
-                    Some(answer) => {
-                        @if answer.silent { p class="silent" { "You didn’t answer, so I took this." } }
-                        details {
-                            summary class="chosen" { b { (answer.text) } span class="btn soft" { "Change my mind" } }
-                            (options)
-                        }
-                    }
+                    None => p class="silent" { "Without an answer, it’s the first from " (time(q.until)) "." },
+                    Some(own) if q.options.iter().all(|(answer, _)| answer != own) => p class="silent" { "You said: “" (own) "”" },
+                    Some(_) => {}
                 }
             }
         }

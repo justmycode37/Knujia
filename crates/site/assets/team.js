@@ -169,7 +169,7 @@ document.addEventListener('toggle', (e) => {
 }, true);
 // Left and right go from one to the next
 document.addEventListener('keydown', (e) => {
-  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key], all = $$('.words [popovertarget]');
+  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key], all = $$('.words [popovertarget], .newcomers button');
   const next = step && all.includes(e.target) && all[all.indexOf(e.target) + step];
   if (next) { e.preventDefault(); next.focus(); }
 });

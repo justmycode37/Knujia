@@ -60,14 +60,9 @@ impl Stop {
 
 /// Runs one check and waits for it. Nothing that it started is left when this returns.
 pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
-    run_in(slot, check, stop, true)
-}
-
-/// Not `alone`: something else runs in the slot, and goes on.
-pub(crate) fn run_in(slot: &Slot, check: &Check, stop: &Stop, alone: bool) -> Outcome {
     let started = Instant::now();
     let end = |ended, detail: String, output, number| Outcome { ended, seconds: started.elapsed().as_secs_f64(), detail, output, number };
-    let mut group = match Group::spawn(slot, &check.run, alone, &[]) {
+    let mut group = match Group::spawn(slot, &check.run, &[]) {
         Ok(group) => group,
         Err(error) => return end(Ended::NotRun, format!("It could not be started: {error}"), String::new(), None),
     };

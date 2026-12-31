@@ -297,6 +297,16 @@ fn a_name_that_many_have_can_be_told_apart() {
 }
 
 #[test]
+fn a_type_can_be_called_like_a_file_that_it_is_not_in() {
+    let world = world();
+    let mut ann = world.agent("ann");
+    ann.write("src/project.rs", "pub struct Project;\n");
+    ann.write("src/team.rs", "use crate::project::Project;\n\nimpl Project {\n    pub fn tick(&self) {}\n}\n");
+    ann.land("Ticks");
+    assert_eq!(show(&mut ann, "Project::tick")["at"], "src/team.rs:4-4 Project::tick()");
+}
+
+#[test]
 fn what_a_file_says_cannot_pretend_to_be_the_hub() {
     let world = world();
     let mut ann = world.agent("ann");

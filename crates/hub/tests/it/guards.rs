@@ -214,6 +214,47 @@ fn bringing_back_does_not_take_a_task_from_whoever_has_begun_again() {
     assert_eq!(world.column("SELECT state || ' ' || agent FROM tasks WHERE id = 2"), ["taken ben"]);
 }
 
+#[test]
+fn what_collides_never_gets_into_files_that_are_being_settled() {
+    let (world, mut ann) = in_review(1);
+    let mut eva = world.person("eva");
+    eva.start("Eva's");
+    eva.write("b.txt", "eva\n");
+    eva.land("b");
+    ann.write("b.txt", "ann\n");
+    ann.ok("save", json!({ "merge": true }));
+    let settling = ann.read("b.txt");
+    assert!(settling.contains("<<<<<<<"));
+    eva.start("Eva's a");
+    eva.write("a.txt", "eins\n2\n3\n4\n5\n");
+    eva.land("a");
+    let _line = world.line();
+    world.settled();
+    let news = ann.news();
+    assert!(news.contains("collides with what landed"), "{news}");
+    assert_eq!((ann.read("a.txt").as_str(), ann.read("b.txt")), ("one\n2\n3\n4\n5\n", settling));
+}
+
+#[test]
+fn a_commit_is_the_origin_of_one_change_only() {
+    let world = begin();
+    let mut ann = joins(&world, "ann");
+    ann.write("a.txt", "one\n2\n3\n4\n5\n");
+    ann.land("One");
+    let _line = world.line();
+    crate::landing::push(&world, 2, "a.txt", "eins\n2\n3\n4\n5\n", "aaa");
+    world.settled();
+    let mut ben = world.agent("ben");
+    assert!(ben.ok("start", json!({}))["task"].as_str().unwrap().contains("From Git"));
+    ben.write("a.txt", "one, eins\n2\n3\n4\n5\n");
+    for step in ["1\n", "2\n"] {
+        ben.write("step", step);
+        ben.ok("land", json!({ "summary": step.trim(), "why": "-", "more": true }));
+        world.settled();
+    }
+    assert_eq!(world.column("SELECT summary FROM changes WHERE json_extract(detail, '$.origin.sha') = 'aaa'"), ["1"]);
+}
+
 // --- Whose fault it is ---
 
 #[test]
@@ -287,6 +328,41 @@ fn a_trunk_that_fails_is_noticed_when_nobody_lands_and_repaired_first() {
     let news = ben.news();
     assert!(news.contains("Trunk fails it too"), "{news}");
     assert_eq!(asked_for_repair(&world), 1);
+}
+
+/// Trunk fails, others are in line already, and then comes what repairs it.
+fn red(check: &str, hand_in_these: &[(&str, &str)]) -> (World, Vec<String>) {
+    let world = begin();
+    world.check(check);
+    world.ran(None, &[FAIL, FAIL]);
+    for (name, path) in hand_in_these {
+        hand_in(&mut joins(&world, name), path, "!\n");
+    }
+    let line = world.line();
+    world.settled();
+    drop(line);
+    let states = states(&world);
+    (world, states)
+}
+
+#[test]
+fn when_trunk_fails_everybody_waits_for_the_repair_and_lands_with_it() {
+    let (world, states) = red("test -e fixed", &[("ann", "a"), ("ben", "b"), ("cid", "c"), ("dan", "d"), ("eve", "fixed"), ("fay", "f")]);
+    assert_eq!(states, ["ann landed", "ben landed", "cid landed", "dan landed", "eve landed", "fay landed"]);
+    // Trunk twice, all of them together, and what else fits beside that.
+    assert!(runs(&world) <= 2 + 4 + 4, "{}", runs(&world));
+}
+
+#[test]
+fn a_repair_may_come_from_two_who_do_not_know_of_each_other() {
+    let (_, states) = red("test -e one && test -e two", &[("ann", "a"), ("ben", "one"), ("cid", "two")]);
+    assert_eq!(states, ["ann landed", "ben landed", "cid landed"]);
+}
+
+#[test]
+fn a_repair_lands_although_somebody_before_it_breaks_something_else() {
+    let (_, states) = red("test -e fixed && ! test -e bad", &[("ann", "bad"), ("ben", "b"), ("cid", "fixed"), ("dan", "d")]);
+    assert_eq!(states, ["ann failed", "ben landed", "cid landed", "dan landed"]);
 }
 
 #[test]
@@ -511,6 +587,31 @@ fn programs_that_name_no_conversation_are_not_the_same_agent() {
 }
 
 #[test]
+fn another_model_reviews_as_long_as_one_is_here() {
+    let (world, ann) = in_review(1);
+    let (mut twin, mut nobody) = (world.agent("twin"), world.agent("nobody"));
+    twin.who.model = ann.who.model.clone();
+    nobody.who.model.clear();
+    for who in [&mut twin, &mut nobody] {
+        assert!(who.fails("start", json!({ "take": "S2" })).is("cannot_review"));
+    }
+    // Whoever made the first files runs on another one, but is gone now.
+    world.time_out();
+    assert!(takes(&mut twin, "S2")["review"].is_string());
+}
+
+#[test]
+fn what_others_think_stays_hidden_until_it_is_decided() {
+    let (world, mut ann) = in_review(2);
+    let (mut ben, mut cid) = (world.agent("ben"), world.agent("cid"));
+    takes(&mut ben, "S2");
+    verdict(&mut ben, FINE);
+    let sees = |who: &mut Agent| who.ok("show", json!({ "what": "S2" })).to_string().contains("Says ben.");
+    assert!(sees(&mut ben) && !sees(&mut cid) && !sees(&mut ann));
+    assert!(sees(&mut world.person("eva")));
+}
+
+#[test]
 fn only_what_still_needs_this_reviewer_is_offered() {
     let (world, _ann) = in_review(2);
     let mut ben = world.agent("ben");
@@ -636,8 +737,8 @@ fn a_proposal_never_gets_into_the_way_of_what_the_author_does() {
 fn a_second_look_only_shows_what_is_new() {
     let (world, mut ann) = in_review(1);
     let mut ben = world.agent("ben");
-    assert_eq!(takes(&mut ben, "S2")["changed"], json!(["a.txt"]));
+    assert_eq!(takes(&mut ben, "S2")["changed"], json!(["a.txt: +1 -1 lines"]));
     verdict(&mut ben, "changes");
     hand_in(&mut ann, "y", "y\n");
-    assert_eq!(ben.ok("start", json!({}))["changed"], json!(["y: new"]));
+    assert_eq!(ben.ok("start", json!({}))["changed"], json!(["y: new, 1 lines"]));
 }

@@ -242,7 +242,7 @@ async fn a_look_at_the_page_gets_only_the_parts_that_changed() {
 
     // At first everything comes, in the version that the page already has.
     let first = next().await;
-    assert_eq!(first.as_object().unwrap().len(), 4);
+    assert_eq!(first.as_object().unwrap().len(), 5);
     for (_, html) in first.as_object().unwrap() {
         assert!(page.contains(html.as_str().unwrap()), "{html}");
     }
@@ -278,6 +278,61 @@ async fn the_product_runs_under_an_address_of_its_own_and_can_be_pulled_through_
 }
 
 #[tokio::test]
+async fn an_unfinished_page_can_be_tried_from_today_and_from_its_wish() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let goal = s.wish("a page about tides", 1, "open");
+    let page = s.shows("ben", "", "<h1>One</h1>");
+    s.sql("UPDATE changes SET tree = ?1 WHERE id = ?2", &[&*EMPTY_TREE, &s.made("ben", None, "", Value::Null, now())]);
+    let work = s.work("opus-1", Some(goal), None, &[]);
+    assert!(!site.get("/p/p").await.text.contains("Try it"));
+    s.sql("UPDATE workspaces SET tree = (SELECT tree FROM changes WHERE id = ?1) WHERE id = ?2", &[&page, &work]);
+    s.sql("UPDATE agents SET workspace = ?1 WHERE name = 'opus-1'", &[&work]);
+    for path in ["/p/p", "/p/p/goals"] {
+        let page = site.get(path).await.text;
+        assert!(page.contains("href=\"/p/p/try?at=opus-1\""), "{path}: {page}");
+    }
+    for path in ["/p/p/try", "/p/p/try?at=opus-1"] {
+        let page = site.get(path).await.text;
+        assert!(page.contains("<iframe") && seen(&page).contains("not finished yet"), "{path}: {}", seen(&page));
+    }
+}
+
+#[tokio::test]
+async fn a_question_comes_first_and_keeps_its_answers() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    s.wish("photos", 1, "open");
+    let asked = s.says("opus-1", "ben", "Where should they be?", json!(["Only here", "Everywhere"]), now());
+    let page = site.get("/p/p").await.text;
+    assert!(!page.contains("Nothing new yet") && page.contains("Without an answer, it’s the first from ") && !page.contains("aria-pressed"), "{}", seen(&page));
+    assert_eq!(site.post("/p/p/say", &format!("reply={}&text=Everywhere", asked.0)).await.status, StatusCode::NO_CONTENT);
+    let page = site.get("/p/p").await.text;
+    assert!(page.contains("value=\"Everywhere\" aria-pressed=\"true\"") && page.contains("value=\"Only here\" aria-pressed=\"false\""), "{page}");
+    assert!(page.find("Nothing new yet") < page.find("Where should they be?") && !page.contains("Without an answer"));
+    // Another one can still be pressed.
+    assert_eq!(site.post("/p/p/say", &format!("reply={}&text=Only+here", asked.0)).await.status, StatusCode::NO_CONTENT);
+    assert!(site.get("/p/p").await.text.contains("value=\"Only here\" aria-pressed=\"true\""));
+}
+
+#[tokio::test]
+async fn if_nobody_can_work_every_page_says_why() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["claude"]);
+    let goal = s.wish("photos", 1, "open");
+    let why = "Claude’s account is used up until 3:00. Then it goes on by itself.";
+    let pages = ["/p/p".to_string(), "/p/p/team".into(), format!("/p/p/goal/{}", goal.0)];
+    for path in &pages {
+        assert!(site.get(path).await.text.contains("Nobody is at it right now."), "{path}");
+    }
+    s.sql("INSERT INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES ('claude', 'claude', '', '/nowhere', '', ?1, 0, ?2)", &[&(now() + HOUR), &why]);
+    for path in &pages {
+        let page = site.get(path).await.text;
+        assert!(page.contains(why), "{path}: {}", seen(&page));
+    }
+}
+
+#[tokio::test]
 async fn of_many_things_that_got_better_one_sees_six_and_first_what_can_be_seen() {
     let site = Site::new();
     let s = Story::new(&site.hub, "p", &["opus-1"]);
@@ -289,13 +344,13 @@ async fn of_many_things_that_got_better_one_sees_six_and_first_what_can_be_seen(
     }
     let page = today().await;
     assert_eq!((count(&page, "class=\"card\""), count(&page, "data-key=\"line")), (1, 5));
-    assert!(!seen(&page).contains("more") && page.find("Seen") < page.find("Said"));
+    assert!(page.find("Seen") < page.find("Said"));
     for i in 2..=7 {
         s.made("opus-1", None, &format!("Seen {i}"), json!({ "text": "400 things" }), now());
     }
     let page = today().await;
     assert_eq!((count(&page, "class=\"card\""), count(&page, "data-key=\"line")), (6, 0));
-    assert!(seen(&page).contains("6 more"), "{}", seen(&page));
+    assert!(seen(&page).contains("Twelve things"), "{}", seen(&page));
 }
 
 #[tokio::test]

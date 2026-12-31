@@ -119,8 +119,10 @@ async function wash(el) {
 async function reached(el) {
   const items = $$('li', el), last = items.at(-1), before = items.at(-2), f = flags.find((x) => el.contains(x.el)), told = $('.told', el.closest('.one')), label = $('b', last);
   const hero = $('.mark', last), others = [...el.querySelectorAll('li:not(.failed) .mark')].filter((m) => m !== hero);
-  if (still) { others.forEach((m) => $('.on', last).prepend(m)); hero.dataset.state = 'landed'; return; }
-  told.style.visibility = 'hidden'; label.style.opacity = 0; last.grown = 0; draw(el);
+  if (still) { others.forEach((m) => $('.on', last).prepend(m)); if (hero) hero.dataset.state = 'landed'; return; }
+  // It came true in one step, so there is nowhere to jump from
+  if (!before || !hero) { f.gust = 3.2; if (hero) Marks.act(hero, 'hop'); await Promise.all([rise(last, 1000), wash(el)]); return; }
+  told.style.visibility = 'hidden'; if (label) label.style.opacity = 0; last.grown = 0; draw(el);
   hero.dataset.state = 'writing';
   hero.style.translate = foot(before).map((v, i) => `${v - foot(last)[i] - (i ? 0 : hero.getBoundingClientRect().x + hero.offsetWidth / 2 - foot(last)[0])}px`).join(' ');
   await pause(1100);
@@ -143,7 +145,7 @@ async function reached(el) {
     await carry(m, [...way.slice(0, -1), [x, foot(last)[1]]]);
     f.gust = Math.max(f.gust, 1.6);
   }));
-  label.style.opacity = ''; told.style.visibility = ''; told.animate([{ opacity: 0, filter: 'blur(6px)' }, {}], 400);
+  if (label) label.style.opacity = ''; told.style.visibility = ''; told.animate([{ opacity: 0, filter: 'blur(6px)' }, {}], 400);
   for (let n = 0; n < 2; n++) for (const m of on.querySelectorAll('.mark')) { Marks.act(m, 'hop'); await pause(130); }
   await up;
 }
@@ -164,11 +166,3 @@ async function news(el) {
 }
 // --- From the list into one of them, the picture grows ---
 document.addEventListener('click', (e) => { const a = e.target.closest('.goal'); if (a) { $$('.goals .stairs').forEach((s) => (s.style.viewTransitionName = '')); $('.stairs', a).style.viewTransitionName = 'stairs'; } });
-
-// --- No wish yet: the flag comes out of the ground while they write, letter by letter ---
-if ($('.none')) {
-  const f = flags[0];
-  let want = 0;
-  f.hoist = 0; if (still) wave(1.4);
-  box.addEventListener('input', () => { want = box.value ? 1 - .93 ** box.value.length : 0; const from = f.hoist, to = want; during(260, (k) => { if (want === to) f.hoist = from + (to - from) * k; if (still) wave(1.4); }); });
-}

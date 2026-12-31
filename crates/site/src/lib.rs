@@ -28,7 +28,7 @@ use knujia_core::ids::{ChangeId, MessageId};
 use knujia_core::objects::Source;
 use knujia_core::time::now;
 use knujia_core::{Result, err};
-use knujia_hub::server::Person;
+use knujia_hub::server::{Person, log};
 use knujia_hub::view::{Proof, clock};
 use knujia_hub::{Caller, Hub, Project};
 use page::{At, Page, frame};
@@ -92,7 +92,14 @@ async fn ask<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) 
 }
 
 fn or_missing(result: Result<Response>) -> Response {
-    result.unwrap_or_else(|e| if e.status == 404 { missing() } else { answer(StatusCode::INTERNAL_SERVER_ERROR, &door("stuck", "That didn’t work.", "Try it again in a moment."), &OUTSIDE) })
+    result.unwrap_or_else(|e| {
+        if e.status == 404 {
+            return missing();
+        }
+        // The person can't do anything with the reason, but whoever repairs it can.
+        log(&format!("a page didn't work: {}", e.message));
+        answer(StatusCode::INTERNAL_SERVER_ERROR, &door("stuck", "That didn’t work.", "Try it again in a moment."), &OUTSIDE)
+    })
 }
 
 async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Response {
@@ -139,8 +146,10 @@ async fn trying(State(hub): State<Arc<Hub>>, Path(name): Path<String>, Query(ask
         ask(move || {
             let project = hub.project(&name)?;
             let moments = project.moments()?;
-            let at = moments.iter().position(|m| m.at == asked.at).ok_or_else(|| err!("not_found", "There is no such moment.").status(404))?;
-            let page = trying::trying(&name, &moments, at, project.preview(asked.at.as_deref()).ok().as_deref());
+            // Before anything is finished, there is only what somebody is making.
+            let first = (asked.at.is_none() && !moments.is_empty()).then_some(0);
+            let at = moments.iter().position(|m| m.at == asked.at).or(first).ok_or_else(|| err!("not_found", "There is no such moment.").status(404))?;
+            let page = trying::trying(&name, &moments, at, project.preview(moments[at].at.as_deref()).ok().as_deref());
             Ok(answer(StatusCode::OK, &page, &At { project: &name, place: None, live: None }))
         })
         .await,

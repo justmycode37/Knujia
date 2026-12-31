@@ -34,7 +34,8 @@
   let turn = wait(500);
   live((part) => {
     const stages = $$('.stage', part).filter((stage) => !stage.known);
-    $$('.again', part).forEach((b) => { b.hidden = false; b.onclick = () => play(b.previousElementSibling); });
+    // Pressing a clip plays it again.
+    $$('.proof video', part).forEach((v) => { v.tabIndex = 0; v.setAttribute('role', 'button'); v.onclick = () => play(v.closest('.stage')); v.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); v.onclick(); } }; });
     stages.forEach((stage) => { stage.known = true; if (stage.dataset.scene) stage.ready = show(stage); });
     if (still) return $$('.stage video', part).forEach((v) => (v.currentTime = 1e6));
     const seen = new IntersectionObserver((list) => list.filter((e) => e.isIntersecting).forEach(({ target }) => { seen.unobserve(target); turn = turn.then(() => Promise.race([target.ready, wait(2000)])).then(() => play(target)); }), { threshold: .6 });

@@ -5,13 +5,14 @@
 use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::{Agent, Json, Landing, Review as Given, Submission, WorkState, Workspace};
+use crate::show::edits;
 use crate::{Topic, checking, landing, merging, talk, work};
 use knujia_core::commands::{Review, Verdict};
 use knujia_core::ids::SubmissionId;
-use knujia_core::objects::{Draft, FileRef, Source, diff_trees};
+use knujia_core::objects::{Draft, diff_trees};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
-use knujia_core::{Hash, Result, err, reply};
+use knujia_core::{Result, err, reply};
 
 fn all(view: &View, s: SubmissionId) -> Result<Vec<Given>> {
     view.all("WHERE submission = ?1 ORDER BY at", (s,))
@@ -153,7 +154,11 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         (s.workspace, s.id, &w.agent),
     )?;
     let mine = earlier.as_ref().map(|e| all(view, e.id)).transpose()?.and_then(|all| all.into_iter().find(|r| r.agent == w.agent));
-    let since = earlier.map(|e| what_changed(view, e.tree, s.tree)).transpose()?;
+    let edits = edits::between(view, earlier.map_or(s.base_tree, |e| e.tree), s.tree, |_| true)?;
+    let mut changed = edits::in_words(view, &edits[..edits.len().min(FILES)])?;
+    if edits.len() > FILES {
+        changed.push(format!("and {} more files", edits.len() - FILES));
+    }
     let known = checking::results(view, trunk, w.base_tree)?;
     let checks: Vec<String> = known.get("checks").and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| {
         Some(format!("{} {}", c.get("name")?.as_str()?, if c.get("failed").is_some() { "failed" } else { "passed" }))
@@ -169,7 +174,7 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         "people_will_notice": &s.people,
         "takes_back": undone.map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 300))),
         "your_last_review": mine.map(|r| format!("{}: {}", r.verdict, r.text)),
-        "changed": match since { Some(since) => since, None => what_changed(view, s.base_tree, s.tree)? },
+        "changed": changed,
         "checks": some(checks, 20),
         "known_here": talk::about(view, &files)?,
         "you_repaired": some(work::edited(view, w)?, 20),
@@ -177,29 +182,8 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
     })
 }
 
-/// The most lines a reviewer reads before it opens the files.
-const LINES: usize = 60;
-
-/// What differs between two snapshots, function by function.
-fn what_changed(view: &View, from: Hash, to: Hash) -> Result<Vec<String>> {
-    let outline = |path: &str, file: Option<FileRef>| file.map_or(Ok(vec![]), |f| view.blob(f.hash).map(|text| knujia_code::outline(path, &text)));
-    let mut lines = vec![];
-    let deltas = diff_trees(view, from, to)?;
-    for (i, d) in deltas.iter().enumerate() {
-        if lines.len() >= LINES {
-            lines.push(format!("and {} more files", deltas.len() - i));
-            break;
-        }
-        let changes = knujia_code::changes(&outline(&d.path, d.before)?, &outline(&d.path, d.after)?);
-        let what = match (d.before, d.after) {
-            (_, None) => "is gone".into(),
-            (None, _) if changes.is_empty() => "new".into(),
-            _ => some(changes, 12),
-        };
-        lines.push(if what.is_empty() { d.path.clone() } else { format!("{}: {what}", d.path) });
-    }
-    Ok(lines)
-}
+/// How many files a reviewer reads about before it opens them.
+const FILES: usize = 60;
 
 /// The verdicts that somebody may see. Whoever could still give one only learns that there are some.
 pub fn visible(view: &View, who: &Caller, s: &Submission) -> Result<Vec<String>> {

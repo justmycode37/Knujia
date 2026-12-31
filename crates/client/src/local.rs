@@ -94,6 +94,23 @@ impl Config {
     }
 }
 
+/// The token in the directory of an agent. The agent may be locked in there while we aren't, so no
+/// link leads out, not even `.knujia` itself: with the token of another agent it would be that one.
+pub fn agent_token(dir: &Path) -> Result<Option<String>> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = open(dir.join(".knujia"), flags | OFlags::DIRECTORY, Mode::empty()).and_then(|at| openat(at, "config.json", flags, Mode::empty()));
+    let name = dir.join(".knujia/config.json");
+    let file = match file {
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        file => File::from(file.map_err(|e| err!("damaged", "{} can't be read: {e}.", name.display()))?),
+    };
+    let mut text = vec![];
+    file.take(64 << 10).read_to_end(&mut text)?;
+    let config: Option<Config> = serde_json::from_slice(&text).ok();
+    config.and_then(|config| config.token).map(Some).ok_or_else(|| err!("damaged", "{} has no token.", name.display()))
+}
+
 /// The nearest directory that belongs to a project, looking upwards.
 pub fn find(from: &Path) -> Result<Option<(PathBuf, Config)>> {
     for dir in from.ancestors() {
@@ -195,8 +212,12 @@ pub fn ensure(hub: &str) -> Result<()> {
     }
     let home = home()?;
     let data = home.join("hub");
-    private_dir(&data)?;
-    let lock = File::create(home.join("start.lock"))?;
+    let lock = DirBuilder::new().recursive(true).mode(0o700).create(&data).and_then(|()| File::create(home.join("start.lock")));
+    let lock = match lock {
+        // Behind walls. Somebody outside starts it again, so it is only away for a moment.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),
+        lock => lock?,
+    };
     lock.lock()?;
     // Somebody else may have done it while we waited.
     if let Some(there) = about(hub) {

@@ -7,8 +7,8 @@
 //! tests do, as a check) starts its commands without: the outer one holds them. One gap is left,
 //! because there is no rule for it: a process can read the environment of others of the same person.
 //!
-//! On Linux it is Landlock, from Linux 5.13. Signals to others are only refused from 6.12, and
-//! sockets that are files, such as Docker's, are not.
+//! On Linux it is Landlock, from Linux 5.13. Signals to others are only refused from 6.12. Sockets
+//! that are files, such as Docker's, it can't refuse: a check may use them, an agent gets none at all.
 
 use crate::Slot;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,9 @@ pub struct Walls {
     pub own: Vec<PathBuf>,
     /// Can only be written: whoever may do that belongs to this.
     pub alive: Option<PathBuf>,
+    /// No sockets that are files on Linux, not even its own, because they can't be told from those
+    /// of others. Behind some of them somebody starts whatever they are asked to, without walls.
+    pub no_sockets: bool,
 }
 
 /// Puts a program behind walls. Call it before the program is added as an argument. Whoever is in a
@@ -51,6 +54,7 @@ fn walls_of(slot: &Slot) -> Walls {
         open: tools(slot.person()),
         own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into(),
         alive: Some(slot.dir().join("alive")),
+        no_sockets: false,
     }
 }
 
@@ -209,13 +213,16 @@ mod system {
     }
 
     pub fn confine(command: &mut Command, walls: &Walls) {
-        let rules = rules(walls);
+        let (rules, no_sockets) = (rules(walls), walls.no_sockets);
         // SAFETY: between fork and exec it makes system calls only, and allocates nothing.
         unsafe {
             command.pre_exec(move || {
                 if let Some(rules) = &rules {
                     check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
                     check(libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0))?;
+                }
+                if no_sockets {
+                    refuse_sockets()?;
                 }
                 Ok(())
             });
@@ -264,6 +271,46 @@ mod system {
                 each(&path);
             }
         }
+    }
+
+    const ARCHITECTURE: u32 = match () {
+        _ if cfg!(target_arch = "x86_64") => 0xc000_003e,
+        _ if cfg!(target_arch = "aarch64") => 0xc000_00b7,
+        _ if cfg!(target_arch = "riscv64") => 0xc000_00f3,
+        _ => 0,
+    };
+
+    /// From now on the kernel makes no sockets of the kind that are files. Pairs of them, with which
+    /// a program talks to those it has started, are something else.
+    fn refuse_sockets() -> Result<()> {
+        const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+        const EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+        const FROM: u32 = libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K;
+        const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
+        // The numbers after a comparison say how many steps to skip if it is so, and if not. What is
+        // looked at is the number of the call (at 0), the architecture (4) and the first argument (16).
+        let step = |code: u32, k: u32, so: u8, not: u8| libc::sock_filter { code: code as u16, jt: so, jf: not, k };
+        let mut steps = [
+            // Programs for other architectures have other numbers.
+            step(LOAD, 4, 0, 0),
+            step(EQUAL, ARCHITECTURE, 0, 7),
+            step(LOAD, 0, 0, 0),
+            step(FROM, 0x4000_0000, 5, 0),
+            // It makes sockets too, in its own way.
+            step(EQUAL, libc::SYS_io_uring_setup as u32, 4, 0),
+            step(EQUAL, libc::SYS_socket as u32, 0, 2),
+            step(LOAD, 16, 0, 0),
+            step(EQUAL, libc::AF_UNIX as u32, 1, 0),
+            step(RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
+            step(RETURN, libc::SECCOMP_RET_ERRNO | libc::EACCES as u32, 0, 0),
+        ];
+        let filter = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
+        // SAFETY: the filter points to its steps, which live until the kernel has copied them.
+        unsafe {
+            check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
+            check(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const filter).into())?;
+        }
+        Ok(())
     }
 
     /// Whatever was started in a slot has inherited its mark.

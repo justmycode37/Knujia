@@ -14,6 +14,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::team::PATIENCE;
+use crate::view::clock;
 use crate::{tasks, work};
 use ending::Ending;
 pub use knujia_checks::Walls;
@@ -416,10 +417,15 @@ fn choose(project: &Project, all: &[Member]) -> Vec<&'static Program> {
     well
 }
 
+/// Whoever was here in this program before, and would be the same one again.
+pub(crate) fn at_home(view: &View, program: &str, model: &str) -> Result<Option<Member>> {
+    let known: Vec<Member> = view.all("WHERE program = ?1 AND model = ?2 AND until = ?3 ORDER BY agent", (program, model, NEVER))?;
+    Ok(known.into_iter().find(|m| m.dir().exists()))
+}
+
 /// An agent in this program: one that was here before, or a new one.
 fn join(project: &Project, host: &Arc<dyn Host>, program: &Program, model: &str) -> Result<Member> {
-    let known: Vec<Member> = project.read(|view| view.all("WHERE program = ?1 AND model = ?2 AND until = ?3 ORDER BY agent", (program.name, model, NEVER)))?;
-    if let Some(m) = known.into_iter().find(|m| m.dir().exists()) {
+    if let Some(m) = project.read(|view| at_home(view, program.name, model))? {
         return Ok(m);
     }
     let (agent, dir) = host.seat(&project.name, program.name, model)?;
@@ -557,7 +563,11 @@ fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Res
     let mut detail = String::new();
     (m.until, m.trouble) = match ending {
         Ending::Fine => (pause, if pause == NEVER { format!("{} stops every time before anything is done.", program.title) } else { String::new() }),
-        Ending::UsedUp(until) => (until.unwrap_or(now() + 30 * MINUTE), format!("What your {} account includes is used up for now.", program.title)),
+        Ending::UsedUp(Some(until)) => {
+            let (hour, minute) = clock(until);
+            (until, format!("{}’s account is used up until {hour}:{minute:02}. Then it goes on by itself.", program.title))
+        }
+        Ending::UsedUp(None) => (now() + 30 * MINUTE, format!("{}’s account is used up for now. It goes on by itself.", program.title)),
         Ending::SignedOut => {
             project.crew.ready.lock().known.insert(program.name, Readiness::SignedOut);
             (now() + 10 * MINUTE, hindrance(program, Readiness::SignedOut).unwrap_or_default())

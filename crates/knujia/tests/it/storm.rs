@@ -174,8 +174,10 @@ impl Hand<'_> {
 /// The same agent on another computer, which has its token and an empty directory.
 fn elsewhere<'w>(world: &'w World, player: &Player<'w>) -> Player<'w> {
     let name = player.name.clone().unwrap();
-    let dir = world.dir.with_file_name(format!("{name}-elsewhere"));
+    let folder = world.dir.with_file_name(format!("{name}-elsewhere"));
+    let dir = folder.join(".knujia/agents").join(&name);
     fs::create_dir_all(dir.join(".knujia")).unwrap();
+    fs::copy(world.dir.join(".knujia/config.json"), folder.join(".knujia/config.json")).unwrap();
     fs::copy(player.dir.join(".knujia/config.json"), dir.join(".knujia/config.json")).unwrap();
     // It is known by its directory there. The name would lead to the first one.
     Player { world, name: None, dir }

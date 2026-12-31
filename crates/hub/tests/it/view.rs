@@ -89,7 +89,7 @@ fn a_wish_that_nobody_has_found_words_for_still_has_a_step() {
     ann.write("a.rs", "fast");
     ann.land("Cache parse() in a.rs");
     assert!(look().reached);
-    assert_eq!((states(&look()), look().steps[0].say.as_str()), (vec![(StepState::Done, "")], "It is there."));
+    assert_eq!((states(&look()), look().steps[0].say.as_str()), (vec![(StepState::Done, "")], ""));
 }
 
 #[test]
@@ -204,13 +204,11 @@ fn a_question_says_what_happens_without_an_answer() {
     world.project.tick().unwrap();
     let asked = ann.ok("say", json!({ "to": "ben", "text": "Where should your photos be?", "options": options }))["sent"].clone();
     let look = || world.project.today(now() - 3 * HOUR).unwrap().questions;
-    let silent = look()[0].answer.clone().unwrap();
-    assert!(silent.silent && silent.text == "Only here");
+    assert_eq!(look()[0].answer.as_deref(), Some("Only here"));
     assert_eq!(look()[1].options, [("Only here".into(), "nothing leaves your Mac".into()), ("Everywhere".into(), String::new())]);
     assert!(look()[1].answer.is_none() && look()[1].until > now());
     ben.ok("say", json!({ "reply_to": asked, "text": "Everywhere" }));
-    let answer = look()[1].answer.clone().unwrap();
-    assert!(!answer.silent && answer.text == "Everywhere");
+    assert_eq!(look()[1].answer.as_deref(), Some("Everywhere"));
     assert!(world.project.said(Place::Today(0)).unwrap().is_empty(), "an answer to a question isn't also something that was said");
 }
 
@@ -349,6 +347,19 @@ fn one_can_go_back_to_what_was_new_and_look_at_what_is_coming() {
     let names: Vec<&str> = moments.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["Step 4", "Step 5", "Step 7", "Now", "Any beach you like, not finished yet"]);
     assert_eq!((moments[0].at.as_deref(), moments[3].at.as_deref(), moments[4].at.as_deref()), (Some("C5"), None, Some("bob")));
+}
+
+#[test]
+fn what_is_being_made_can_be_tried_before_anything_is_finished() {
+    let world = World::new();
+    let (goal, _) = wish(&world, "a page about tides", &[]);
+    let mut ann = world.agent("ann");
+    ann.ok("start", json!({ "take": goal }));
+    assert!(world.project.moments().unwrap().is_empty());
+    ann.write("index.html", "<h1>High tide at 14:20</h1>");
+    ann.save();
+    let moments = world.project.moments().unwrap();
+    assert_eq!(moments.iter().map(|m| (m.at.as_deref(), m.name.as_str())).collect::<Vec<_>>(), [(Some("ann"), "“a page about tides”, not finished yet")]);
 }
 
 #[test]

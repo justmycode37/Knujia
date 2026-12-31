@@ -1,11 +1,10 @@
 // Going through time: the moments stand one behind the other, and pulling the hand lets the later ones fly past.
 // A moment only runs once somebody stops there.
 {
-  const room = $('.room'), time = $('.time'), tools = $('.tools'), when = $('.when'), [beside, point] = $$('button', tools);
+  const room = $('.room'), time = $('.time'), tools = $('.tools'), when = $('.when'), point = $('.point', tools);
   const frames = $$('.frame', room), people = $$('.who', time ?? tools), last = frames.length - 1, now = +room.dataset.now;
   let at = +room.dataset.at, to = at, open = 0, wide = 0, run = 0, rest = 0, pulling = false, before = 0;
   const near = () => Math.round(at);
-  frames[now]?.classList.add('now');
 
   // --- What runs. The hub keeps a few of them awake, so no more than those stay here. ---
   const awake = [at];
@@ -34,7 +33,7 @@
     const pos = whole + (part < .5 ? 4 * part ** 3 : 1 - (2 - 2 * part) ** 3 / 2);
     frames.forEach((f, i) => {
       const d = Math.max(-1, pos - i), back = Math.max(0, d);
-      f.classList.toggle('front', i === front); f.inert = i !== front && !(i === now && room.matches('.two'));
+      f.classList.toggle('front', i === front); f.inert = i !== front;
       f.classList.toggle('shown', i === front || (d > -1 && d < 4 && (open > .001 || d < 1 && d !== 0)));
       f.style.zIndex = i;
       f.style.setProperty('--d', back.toFixed(3));
@@ -48,8 +47,6 @@
       people.forEach((p, i) => p.classList.toggle('at', i === front));
       if (when.textContent !== frames[front].dataset.name) when.textContent = frames[front].dataset.name;
     }
-    beside.hidden = wide > 0 || front === now;
-    if (front === now) { room.classList.remove('two'); beside.setAttribute('aria-pressed', false); }
   }
   /** Goes to a moment, and opens or closes the row behind it. Everything moves in one loop. */
   function loop(t) {
@@ -62,7 +59,7 @@
     run = pulling || at !== to || open !== wide ? requestAnimationFrame(loop) : 0;
   }
   const go = () => { if (still) { at = to; open = wide; draw(); } else if (!run) { before = performance.now(); run = requestAnimationFrame(loop); } };
-  const pull = () => { quiet(); room.classList.remove('two'); beside.setAttribute('aria-pressed', false); wide = 1; clearTimeout(rest); };
+  const pull = () => { quiet(); wide = 1; clearTimeout(rest); };
   const stop = (ms) => { clearTimeout(rest); rest = setTimeout(() => { wide = 0; go(); wake(Math.round(to)); }, still ? 0 : ms); go(); };
   const range = make(`<input type="range" min="0" max="${last}" step="0.001" aria-label="Go through time">`);
   if (time) {
@@ -75,7 +72,6 @@
       e.preventDefault(); pull(); to = Math.min(last, Math.max(0, Math.round(to) + by)); stop(700);
     };
   }
-  beside.onclick = () => { quiet(); const two = room.classList.toggle('two'); beside.setAttribute('aria-pressed', two); if (two) wake(now); draw(); };
 
   // --- Saying something about it: a spot, and a sentence. It goes to whoever made that. ---
   const pin = $('.pin'), field = $('textarea', pin), shell = $('.shell', pin), veil = make('<div class="veil"></div>');
@@ -98,9 +94,9 @@
   };
   veil.onclick = (e) => {
     const all = pin.parentElement.getBoundingClientRect();
-    const frame = frames.filter((f) => f.matches('.front, .two .now')).find((f) => { const r = f.getBoundingClientRect(); return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom; });
-    if (!frame) return quiet();
-    const r = frame.getBoundingClientRect(), part = (n, of) => `${Math.round(100 * n / of)}%`;
+    const frame = frames[near()], r = frame.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return quiet();
+    const part = (n, of) => `${Math.round(100 * n / of)}%`;
     tell(frame, e.clientX - all.left, e.clientY - all.top, `${part(e.clientX - r.left, r.width)} from the left and ${part(e.clientY - r.top, r.height)} from the top of a window of ${Math.round(r.width)} by ${Math.round(r.height)}`);
   };
   pin.addEventListener('sent', () => { shell.hidden = true; ring?.remove(); veil.remove(); point.setAttribute('aria-pressed', false); setTimeout(() => { if (shell.hidden) quiet(); }, 5000); });
