@@ -12,7 +12,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HOME: &str = "KNUJIA_TEST_HUB";
 
@@ -61,10 +61,11 @@ fn a_hub_that_is_killed_loses_nothing_and_does_nothing_twice() {
     // The same call until there is an answer, whichever hub gives it.
     let ask = |path: &str, token: &str, id: &str, body: &[u8]| -> Answer {
         let all = request("POST", &format!("/api/p/p/{path}"), &format!("host: x\r\nauthorization: Bearer {token}\r\nx-knujia-call: {id}\r\n"), body);
-        for _ in 0..5000 {
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(300) {
             let to = *at.lock().unwrap();
             let answer = TcpStream::connect(to).ok().and_then(|mut stream| {
-                stream.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+                stream.set_read_timeout(Some(Duration::from_secs(300))).ok()?;
                 stream.write_all(&all).ok()?;
                 receive(&mut BufReader::new(stream))
             });

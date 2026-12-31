@@ -2,7 +2,7 @@ use crate::import::{Contents, history, message};
 use crate::objects::{self, RawCommit, Reader, diff, main_line};
 use crate::program::{check, local, run, run_far};
 use crate::write::{TRUNK, Writer};
-use crate::{Change, Commit, Incoming, Origin};
+use crate::{Change, Commit, Incoming, Origin, without_password};
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, EMPTY_TREE, NewObjects, Source};
 use knujia_core::reply::short;
@@ -296,10 +296,7 @@ impl Mirror {
 
     fn far(&self, remote: &str, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>> {
         run_far(&self.dir, args, what, limit, &self.stop).map_err(|mut error| {
-            // An address may have a password in it.
-            if let Some((secret, _)) = remote.split_once("://").and_then(|(_, rest)| rest.split_once('@')) {
-                error.message = error.message.replace(secret, "…");
-            }
+            error.message = without_password(&error.message, remote);
             error
         })
     }

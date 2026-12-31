@@ -5,7 +5,7 @@ use crate::slips::Slips;
 use crate::{Answer, project_of};
 use knujia_core::commands::PATIENCE;
 use knujia_core::objects::{EMPTY_TREE, Edits, MAX_FILE};
-use knujia_core::reply::Reply;
+use knujia_core::reply::{Reply, some};
 use knujia_core::wire::{Blobs, Move, Read, Request, Response, pack, unpack};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, err, fail};
@@ -39,6 +39,9 @@ pub struct Errand {
     pub command: String,
     pub dir: PathBuf,
     pub args: Value,
+    /// What the agent runs on, if somebody says so.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
     /// Somebody wants the answer at once or not at all.
     pub quick: bool,
     /// Nobody has asked. Edits are saved, but not if somebody has the directory: they do that too. And
@@ -109,7 +112,7 @@ impl Desk {
     /// A command that has nothing to do with the directory.
     pub fn ask(&self, errand: Errand, id: &str) -> Result<Answer> {
         let (command, wait) = (errand.command.clone(), errand.wait());
-        let (response, _) = self.send(&command, &Request { args: errand.args, desk: None }, &[], id, wait)?;
+        let (response, _) = self.send(&command, &Request { args: errand.args, desk: None, model: errand.model }, &[], id, wait)?;
         Ok(Answer { reply: response.reply.into(), id: id.into(), later: response.later })
     }
 
@@ -124,6 +127,7 @@ impl Desk {
         for _ in 0..8 {
             left_out.refused.retain(|_, at| (0..REFUSED).contains(&(now() - *at)));
             let Scan { mut edits, left_out: unfit } = folder.scan(errand.touched.take().as_deref())?;
+            let unfit: Vec<String> = unfit.into_iter().map(|(path, why)| format!("{path}: {why}")).collect();
             let untold: Vec<String> = edits.iter().filter(|(_, file)| file.is_some_and(|file| left_out.refused.contains_key(&file.hash))).map(|(path, _)| path.clone()).collect();
             untold.iter().for_each(|path| _ = edits.remove(path));
             let (response, blobs) = match self.exchange(&folder, &edits, &errand, &id) {
@@ -141,10 +145,10 @@ impl Desk {
                     problem = e.message.clone();
                     break;
                 }
+                Err(e) if !unfit.is_empty() => return Err(e.next(format!("These files can't be kept: {}.", some(unfit, 5)))),
                 other => other?,
             };
             let mut reply = Reply::from(response.reply);
-            let unfit: Vec<String> = unfit.into_iter().map(|(path, why)| format!("{path}: {why}")).collect();
             if unfit != left_out.told && errand.command != "keep" {
                 let more = reply.get("not_saved").and_then(Value::as_array).cloned().unwrap_or_default();
                 reply.put("not_saved", unfit.iter().cloned().map(Value::from).chain(more).collect::<Vec<_>>());
@@ -215,7 +219,7 @@ impl Desk {
         let before = slips.iter().filter_map(|name| serde_json::from_slice::<Vec<Read>>(&self.read.read(name)?).ok()).flatten();
         let read: BTreeSet<_> = before.chain(errand.read.iter().cloned()).map(|r| (r.path, r.hash, r.lines)).collect();
         desk.read = read.into_iter().map(|(path, hash, lines)| Read { path, hash, lines }).collect();
-        let request = Request { args: errand.args.clone(), desk: Some(desk) };
+        let request = Request { args: errand.args.clone(), desk: Some(desk), model: errand.model.clone() };
 
         let hashes: HashSet<Hash> = edits.values().flatten().map(|file| file.hash).collect();
         let mut contents = vec![];

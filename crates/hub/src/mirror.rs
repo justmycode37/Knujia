@@ -19,6 +19,19 @@ const STEP: u32 = 200;
 const ORIGIN: &str = "origin";
 
 impl Project {
+    /// What only a person can settle, so they hear it at once: what goes out is refused, or this
+    /// computer isn't known there any more. A network that is gone comes back by itself.
+    pub fn not_mirrored(&self) -> Option<String> {
+        let code = self.failing.lock().get("Git")?.1.code.clone();
+        let place = knujia_git::place(&self.policy().mirror.as_ref()?.remote);
+        Some(match &*code {
+            "git_refused" => format!("Nothing new gets to {place}: a rule there protects it. In its settings there, allow yourself to get past that rule, and it goes on by itself."),
+            "git_sign_in" => format!("Nothing new gets to {place}: this computer isn't signed in there. Sign in, and it goes on by itself."),
+            "other_history" => format!("Nothing goes to {place}: what is there has nothing to do with this project."),
+            _ => return None,
+        })
+    }
+
     /// The project's repository, as its rules want it now.
     pub fn mirror(&self) -> Result<Arc<Mirror>> {
         let rule = self.policy().mirror.clone();
@@ -106,6 +119,7 @@ fn told(view: &View, c: &Change) -> Result<knujia_git::Change> {
         tree: c.tree,
         author: c.agent.clone(),
         person: view.agent(&c.agent)?.is_none_or(|agent| agent.person),
+        on_behalf_of: view.project.policy().mirror.as_ref().and_then(|mirror| mirror.person.clone()),
         model: c.model.clone(),
         at: c.at,
         summary: c.summary.clone(),

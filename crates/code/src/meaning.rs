@@ -264,6 +264,8 @@ struct Unit<'t> {
     free: bool,
     /// Whether it stands in a list, with separators between it and its neighbours.
     element: bool,
+    /// Whether it is one of the names in an import.
+    imported: bool,
     /// Whether what is in it is free: members, imports, elements.
     opens: bool,
 }
@@ -446,22 +448,47 @@ impl<'a> Merger<'a> {
                 None => after.entry(anchor).or_default().push(place(None, None, Some(o))),
             }
         }
-        let mut out = vec![];
+        let mut out: Vec<Place> = vec![];
         let mut waiting = after.remove(&None).unwrap_or_default();
+        // Where the additions in this place begin. Those of the lead come first.
+        let mut from = 0;
         for l in 0..lead.back.len() {
-            // The lead's own additions in this place come first.
-            if lead.back[l].is_some() || !lead.units[l].free {
+            let ends = lead.back[l].is_some() || !lead.units[l].free;
+            if ends {
                 out.append(&mut waiting);
+                self.sort_imports(rows, &mut out[from..]);
             }
             match lead.back[l] {
                 // Unless the other side removed it.
                 Some(b) => out.extend(other.pairs[b].map(|o| place(Some(b), Some(l), Some(o)))),
                 None => out.push(place(None, Some(l), lead_both[l])),
             }
+            if ends {
+                from = out.len();
+            }
             waiting.append(&mut after.remove(&Some(l)).unwrap_or_default());
         }
         out.append(&mut waiting);
+        self.sort_imports(rows, &mut out[from..]);
         Some(out)
+    }
+
+    /// Imports that both added in one place are in order if those of each side were: many projects
+    /// check that.
+    fn sort_imports(&self, rows: &[Row; 3], added: &mut [Place]) {
+        let mut texts: [Vec<&[u8]>; 3] = Default::default();
+        let mut leads = HashSet::new();
+        for place in added.iter() {
+            let Some((side, unit)) = place.any(rows) else { return };
+            if self.p(side).role(unit.node) != Role::Import && !unit.imported {
+                return;
+            }
+            texts[side].push(self.p(side).text(&unit.range));
+            leads.insert(self.p(side).text(&unit.lead));
+        }
+        if leads.len() == 1 && texts.iter().all(|texts| texts.is_sorted()) {
+            added.sort_by_key(|place| place.any(rows).map(|(side, unit)| self.p(side).text(&unit.range)));
+        }
     }
 
     /// Whether both wrote the same in different places, so that it would be there twice.
@@ -800,8 +827,9 @@ fn row<'t>(p: &Parsed, node: Node<'t>, range: Range<usize>, free: bool) -> Optio
     let mut at = range.start;
     // Comments and attributes that wait for what they belong to.
     let mut waiting: Vec<(Node, Range<usize>)> = vec![];
+    let imported = ["import", "use_"].iter().any(|word| node.kind().contains(word));
     let unit = |node: Node<'t>, start: usize, end: usize, at: usize, key: Option<String>, free: bool, opens: bool| Unit {
-        range: start..end, node, separator: end..end, trail: end..end, lead: at..start, key, free, element: free, opens,
+        range: start..end, node, separator: end..end, trail: end..end, lead: at..start, key, free, element: free, imported, opens,
     };
     // Comments that belong to nothing. They are read from top to bottom, so they keep their place.
     let alone = |units: &mut Vec<Unit<'t>>, waiting: &mut Vec<(Node<'t>, Range<usize>)>, at: &mut usize| {

@@ -58,6 +58,22 @@ fn states(goal: &Goal) -> Vec<(StepState, &str)> {
 }
 
 #[test]
+fn a_part_that_landed_without_a_word_for_people_is_there_in_the_words_of_the_plan() {
+    let world = World::new();
+    let (goal, parts) = wish(&world, "A hall without paper", &["Book a course", "A map of the walls"]);
+    let mut ann = world.agent("ann");
+    ann.ok("start", json!({ "what": parts[0] }));
+    ann.write("book.rs", "fn book() {}");
+    ann.ok("land", json!({ "summary": "A step", "why": "x", "more": true }));
+    let since = now() - HOUR;
+    assert!(world.project.today(since).unwrap().better.is_empty(), "a step isn't the part");
+    ann.write("book.rs", "fn book() -> bool { true }");
+    ann.ok("land", json!({ "summary": "Add book()", "why": "x" }));
+    assert_eq!(states(&world.project.goal(goal, since).unwrap()), [(StepState::Done, "Book a course"), (StepState::Open, "A map of the walls")]);
+    assert_eq!(world.project.today(since).unwrap().better[0].title, "Book a course");
+}
+
+#[test]
 fn a_wish_shows_its_steps_in_the_words_of_people() {
     let world = World::new();
     let (goal, parts) = wish(&world, "I want to search my photos by what is on them", &["It knows what is on a photo", "You type and it finds", "It works without internet"]);

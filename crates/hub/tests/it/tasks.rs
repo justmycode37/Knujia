@@ -73,6 +73,36 @@ fn a_wish_keeps_its_words_and_its_parts() {
 }
 
 #[test]
+fn a_wish_has_not_come_true_before_its_parts_are_done() {
+    let world = World::new();
+    let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
+    let parts = |names: [&str; 2]| json!({ "tasks": names.map(|name| json!({ "title": name })) });
+    pat.ok("task", json!({ "title": "a shop" }));
+    ann.ok("start", json!({}));
+    // The first step has landed. She doesn't have to say whose parts they are.
+    ann.write("base.rs", "fn base() {}");
+    ann.ok("land", json!({ "summary": "The base", "why": "x", "more": true }));
+    let split = ann.ok("task", parts(["Shelves", "Till"]));
+    assert_eq!((&split["task"], &split["parts"][0]), (&json!("T1 a shop (waits for T2, T3)"), &json!("T2 Shelves (ready)")), "{split:#}");
+    assert_eq!(next(&mut ann), "Shelves");
+    assert_eq!(next(&mut ben), "Till");
+    done(&mut ann);
+    done(&mut ben);
+    assert_eq!(next(&mut ann), "a shop");
+    // And now she has edits of her own for it, which land while others are on the parts.
+    ann.write("sign.rs", "fn sign() {}");
+    ann.ok("task", parts(["Lights", "Music"]));
+    ann.ok("land", json!({ "summary": "A sign", "why": "x" }));
+    let state = || world.project.read(|view| view.column::<String>("SELECT state FROM tasks WHERE id = 1", ())).unwrap();
+    assert_eq!(state(), ["open"]);
+    assert_eq!(next(&mut ann), "Lights");
+    assert_eq!(next(&mut ben), "Music");
+    done(&mut ann);
+    done(&mut ben);
+    assert_eq!(next(&mut ben), "a shop");
+}
+
+#[test]
 fn a_cancelled_wish_takes_its_parts_along() {
     let world = World::new();
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));

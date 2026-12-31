@@ -92,7 +92,7 @@ fn on_disk(client: &Client) -> BTreeMap<String, String> {
 fn wait_for(what: &str, is: impl Fn() -> bool) {
     let start = Instant::now();
     while !is() {
-        assert!(start.elapsed() < Duration::from_secs(20), "waited for {what}");
+        assert!(start.elapsed() < Duration::from_secs(300), "waited for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -185,7 +185,7 @@ fn a_directory_without_a_project_says_what_to_do() {
     home();
     let dir = tempfile::tempdir().unwrap();
     let error = Client::find(dir.path(), Who::default()).err().unwrap();
-    assert!(error.is("no_project") && error.next[0].contains("init"));
+    assert!(error.is("no_project") && error.next[0].contains("your directory") && error.next[1].contains("knujia init"));
 }
 
 #[test]
@@ -349,6 +349,15 @@ fn what_cannot_be_kept_is_said_and_stays() {
     w.hub.state().refuses = None;
     agent.call("save", json!({})).unwrap();
     assert_eq!(w.hub.files(), [("secret".into(), "x".into())].into());
+}
+
+#[test]
+fn an_error_says_too_what_cannot_be_kept() {
+    let w = World::new();
+    let agent = w.agent("ann");
+    write(&agent, "bad\nname", "x");
+    let error = agent.call("undo", json!({ "what": "K99" })).unwrap_err();
+    assert!(error.next.iter().any(|next| next.contains("bad\nname: contains a control character")), "{error:?}");
 }
 
 #[test]

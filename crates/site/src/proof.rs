@@ -51,7 +51,8 @@ pub fn stage(base: &str, o: &Outcome, small: bool) -> Html {
         Proof::Clip(m) => html! { video src=(src(base, o, m)) muted playsinline preload="auto" aria-label=(o.title) {} },
         Proof::Number(text) => {
             let (n, rest) = split(text);
-            html! { div class="number" { b { (n) } @if !rest.is_empty() { p { (rest) } } } }
+            // Words are too long to be as large as a number.
+            html! { div class={ "number" @if n.chars().count() > 9 { " said" } } { b { (n) } @if !rest.is_empty() { p { (rest) } } } }
         }
         Proof::Race(a, b) => race(a, b),
     });
@@ -74,7 +75,7 @@ pub fn stage(base: &str, o: &Outcome, small: bool) -> Html {
 }
 
 /// Two values, one beside the other. Times that one can wait for take as long as they really take.
-fn race(a: &str, b: &str) -> Html {
+pub fn race(a: &str, b: &str) -> Html {
     let both = worth(a).zip(worth(b)).filter(|(a, b)| a.unit == b.unit && a.n.max(b.n) > 0.0);
     let row = |text: &str, n: Option<f64>| {
         let bar = both.as_ref().zip(n).map(|((x, y), n)| {
@@ -82,7 +83,8 @@ fn race(a: &str, b: &str) -> Html {
             let takes = if x.unit == "s" && most <= 5.0 { n } else { 1.5 * n / most };
             format!("--part:{:.4};--for:{takes:.3}s", n / most)
         });
-        html! { p { b { (text) } @if let Some(bar) = bar { i style=(bar) {} } } }
+        let (n, rest) = split(text);
+        html! { p { b { (n) @if !rest.is_empty() { " " small { (rest) } } } @if let Some(bar) = bar { i style=(bar) {} } } }
     };
     html! { div class="race" { (row(a, both.as_ref().map(|(x, _)| x.n))) (row(b, both.as_ref().map(|(_, y)| y.n))) } }
 }
@@ -102,7 +104,7 @@ fn worth(text: &str) -> Option<Worth<'_>> {
 }
 
 /// "4,000" and "crashes, nothing lost". A unit stays with its number.
-fn split(text: &str) -> (&str, &str) {
+pub fn split(text: &str) -> (&str, &str) {
     let end = text.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').unwrap_or(text.len());
     if end == 0 {
         return (text, "");
@@ -112,23 +114,4 @@ fn split(text: &str) -> (&str, &str) {
     let is_unit = ["%", "ms", "s", "min", "h", "KB", "MB", "GB", "TB"].contains(&word);
     let end = if is_unit { text.len() - rest.len() + word.len() } else { end };
     (&text[..end], text[end..].trim_start())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_unit_stays_with_its_number() {
-        for (text, n, rest) in [("4,000 crashes, nothing lost", "4,000", "crashes, nothing lost"), ("12 ms to open", "12 ms", "to open"), ("80% less", "80%", "less"), ("nothing", "nothing", ""), ("", "", ""), ("7", "7", "")] {
-            assert_eq!(split(text), (n, rest), "{text}");
-        }
-    }
-
-    #[test]
-    fn times_are_compared_whatever_their_unit() {
-        assert!(race("1.4 s", "2 ms").into_string().contains("--part:0.0014"));
-        assert!(!race("1.4 s", "2 MB").into_string().contains("--part"));
-        assert!(!race("0", "0").into_string().contains("NaN"));
-    }
 }

@@ -80,6 +80,8 @@ impl Group {
             }
         }
         signal(Signal::KILL);
+        // It may have left the group.
+        _ = self.command.kill();
         _ = self.command.wait();
         _ = self.watcher.wait();
         sandbox::sweep(&self.whose);

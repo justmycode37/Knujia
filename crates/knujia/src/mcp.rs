@@ -26,16 +26,10 @@ struct Server {
     program: Mutex<Option<String>>,
     /// Stands for the conversation if the program doesn't tell us which one it is.
     session: String,
-    clients: Mutex<HashMap<Caller, Arc<Client>>>,
+    /// One for everybody who calls through this connection, and another one when their model changes.
+    clients: Mutex<HashMap<Who, Arc<Client>>>,
     /// Calls that run, by request id, and whether the program has given up on them.
     running: Mutex<HashMap<String, bool>>,
-}
-
-/// What tells the agents of one connection apart: their name or their conversation.
-type Caller = (Option<String>, Option<String>);
-
-fn caller(who: &Who) -> Caller {
-    (who.name.clone(), who.session.clone())
 }
 
 /// A thread that panicked has told its own caller. The others go on.
@@ -171,12 +165,12 @@ impl Server {
         if command.is(Mark::Person) || command.is(Mark::Internal) {
             fail!("unknown_command", "There is no tool \"{name}\".");
         }
-        let known = lock(&self.clients).get(&caller(who)).cloned();
+        let known = lock(&self.clients).get(who).cloned();
         let client = match known {
             Some(client) => client,
             None => {
                 let client = Arc::new(Client::begin(&self.dir, who.clone())?);
-                lock(&self.clients).entry(caller(who)).or_insert(client).clone()
+                lock(&self.clients).entry(who.clone()).or_insert(client).clone()
             }
         };
         let answer = cli::call(&client, command.name, args.into())?;

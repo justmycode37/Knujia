@@ -197,7 +197,7 @@ commands! {
         /// Reason.
         why: String,
         ruled_out: Option<String>,
-        /// For a person's request (omit if internal): plain title, optional sentence, own line "Not: ..." for decisions.
+        /// For a person's request (omit if internal): plain words (no filenames/code/ids), optional "Not: ..." line.
         people: Option<String>,
         /// For a person's request (omit if internal): media/page/metric; "old -> new" for before/after.
         proof: Vec<String>,
@@ -468,10 +468,17 @@ fn clean_fields(fields: &[Field], mut map: Map<String, Value>, at: &str) -> Resu
             out.insert(name, field.kind.clean(value, &path(field.name()))?);
         }
     }
+    let is_empty = |out: &Map<String, Value>, field: &Field| out.get(field.name()).is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
+    // All of them at once: whoever hears of one at a time needs a call for each.
+    let missing: Vec<&Field> = fields.iter().filter(|field| matches!(field.missing, Missing::Fails) && is_empty(&out, field)).collect();
+    if !missing.is_empty() {
+        let names = missing.iter().map(|field| format!("\"{}\"", path(field.name()))).collect::<Vec<_>>().join(" and ");
+        let error = err!("bad_input", "{names} {} missing.", if missing.len() == 1 { "is" } else { "are" });
+        return Err(missing.iter().filter(|field| !field.about.is_empty()).fold(error, |error, field| error.next(field.about)));
+    }
     for field in fields {
-        let empty = out.get(field.name()).is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
+        let empty = is_empty(&out, field);
         match (field.missing, &field.kind) {
-            (Missing::Fails, _) if empty => return Err(err!("bad_input", "\"{}\" is missing.", path(field.name())).next(field.about)),
             (Missing::Empty, Kind::List(_)) if empty => _ = out.insert(field.name().into(), json!([])),
             (Missing::Empty, Kind::Flag) if empty => _ = out.insert(field.name().into(), json!(false)),
             _ => {}
@@ -522,6 +529,7 @@ mod tests {
     #[test]
     fn errors_name_the_field() {
         assert_eq!(error::<Land>(json!({ "summary": "a" })), "\"why\" is missing.");
+        assert_eq!(error::<Land>(json!({ "people": "a" })), "\"summary\" and \"why\" are missing.");
         assert_eq!(error::<Recall>(json!({ "x": 1 })), "There is no field \"x\". It takes none.");
         assert_eq!(error::<Undo>(json!({ "from": "K1" })), "There is no field \"from\". Fields: what, why, at.");
         assert_eq!(error::<Land>(json!({ "summary": "a", "why": "b", "more": 1 })), "more must be true or false.");

@@ -3,13 +3,12 @@
 use knujia_core::ids::{ChangeId, TaskId};
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, NewObjects, Source, Tree, walk};
 use knujia_core::Hash;
-use knujia_git::{Change, Commit, Mirror, repository};
+use knujia_git::{Change, Commit, Mirror, place, repository, shared};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn git_bytes(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
@@ -72,6 +71,7 @@ impl Project {
             tree,
             author: "opus-1".into(),
             person: false,
+            on_behalf_of: None,
             model: "claude-opus-5-6".into(),
             at: 1_700_000_000_000 + id.0 * 1000,
             summary: summary.into(),
@@ -229,6 +229,20 @@ fn a_commit_says_who_and_why_and_never_changes_its_form() {
     // If this fails, every mirror out there would no longer fit its remote.
     assert_eq!(p.head(), "a508ebf03c813ba459166948d467a0297b9b0c65");
     git(&p.dir, &["fsck", "--strict"]);
+}
+
+#[test]
+fn what_agents_make_goes_out_in_the_name_of_their_person() {
+    let dir = TempDir::new().unwrap();
+    let mut p = Project::new(dir.path().join("m"), None);
+    let tree = p.edit(&[("a.txt", Some((Kind::File, b"1\n")))]);
+    let change = p.land(tree, "Begin");
+    (change.on_behalf_of, change.model) = (Some("Pat <pat@example.org>".into()), String::new());
+    p.add();
+    assert_eq!(
+        git(&p.dir, &["log", "--format=%an <%ae> %cn <%ce>%n%B", "main"]),
+        "Pat <pat@example.org> Pat <pat@example.org>\nBegin\n\nKnujia-Change: C1\nCo-authored-by: opus-1 <opus-1@agents.knujia.invalid>"
+    );
 }
 
 #[test]
@@ -564,7 +578,7 @@ fn a_remote_that_refuses_or_hangs_holds_nothing_up() {
     p.write("a", "1");
     p.add();
     let error = p.mirror.exchange().unwrap_err();
-    assert!(error.is("git_failed") && error.message.contains("No room for you."), "{error:?}");
+    assert!(error.is("git_refused") && error.message.contains("No room for you."), "{error:?}");
     std::fs::remove_file(&hook).unwrap();
     p.mirror.exchange().unwrap();
     assert_eq!(git(&remote, &["rev-parse", "main"]), p.head());
@@ -579,9 +593,10 @@ fn a_remote_that_refuses_or_hangs_holds_nothing_up() {
         let _connection = server.accept().unwrap();
         p.write_and_time(&waiting);
         p.mirror.stop();
-        let stopped = Instant::now();
-        assert!(waiting.join().unwrap().unwrap_err().is("git_timeout"));
-        assert!(stopped.elapsed() < Duration::from_secs(20));
+        let error = waiting.join().unwrap().unwrap_err();
+        // Whoever isn't stopped goes on for a minute.
+        let seconds: u32 = error.message.split(' ').find_map(|word| word.parse().ok()).unwrap();
+        assert!(error.is("git_timeout") && seconds < 60, "{error:?}");
     });
     let secret = Mirror::open(&p.dir, "main", Some("https://ann:geheim@127.0.0.1:1/x")).unwrap().exchange().unwrap_err();
     assert!(!secret.message.contains("geheim"), "{secret:?}");
@@ -610,4 +625,44 @@ fn a_directory_says_if_it_is_a_repository() {
     assert_eq!(repository(&r.0).unwrap().branch.as_deref(), Some("trunk"));
     r.git(&["remote", "add", "origin", "https://example.org/x.git"]);
     assert_eq!(repository(&r.0).unwrap().remote.as_deref(), Some("https://example.org/x.git"));
+}
+
+#[test]
+fn a_repository_is_shared_if_its_person_can_push_what_they_have_in_front_of_them() {
+    let dir = TempDir::new().unwrap();
+    let there = bare(&dir, "there");
+    git(dir.path(), &["init", "-q", "-b", "main", "r"]);
+    let r = Person(dir.path().join("r"));
+    r.commit("a", "1", "Begin");
+    assert_eq!(shared(&r.0), None);
+    r.git(&["config", "user.name", "Pat"]);
+    r.git(&["config", "user.email", "pat@example.org"]);
+    // An address that only holds from here, and a place where nothing is yet.
+    r.git(&["remote", "add", "origin", "../there"]);
+    let found = shared(&r.0).unwrap();
+    assert_eq!((&*found.branch, found.person.as_deref()), ("main", Some("Pat <pat@example.org>")));
+    assert_eq!(Path::new(&found.remote), there.canonicalize().unwrap());
+    assert_eq!(git(&there, &["for-each-ref"]), "", "it has only asked");
+    r.git(&["push", "-q", "origin", "main"]);
+    assert_eq!(shared(&r.0), Some(found));
+    r.git(&["checkout", "-q", "-b", "half-done"]);
+    assert_eq!(shared(&r.0), None);
+    r.git(&["checkout", "-q", "main"]);
+    r.git(&["remote", "set-url", "origin", "https://127.0.0.1:1/x.git"]);
+    assert_eq!(shared(&r.0), None);
+}
+
+#[test]
+fn a_place_is_called_what_people_call_it() {
+    for (remote, name) in [
+        ("https://github.com/pat/shop.git", "GitHub"),
+        ("git@github.com:pat/shop.git", "GitHub"),
+        ("https://pat:geheim@gitlab.example.org/x", "GitLab"),
+        ("ssh://git@code.example.org:2222/x", "code.example.org"),
+        ("/tmp/x.git", "the copy in Git"),
+        ("../x.git", "the copy in Git"),
+        ("", "the copy in Git"),
+    ] {
+        assert_eq!(place(remote), name, "{remote}");
+    }
 }

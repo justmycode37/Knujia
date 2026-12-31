@@ -133,15 +133,3 @@ pub fn number(value: f64) -> String {
     }
     out + rest
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numbers_have_as_few_digits_as_say_enough() {
-        for (value, text) in [(0.0, "0"), (5.0, "5"), (2.345, "2.35"), (41.27, "41.3"), (1234.5, "1,234"), (1_234_567.0, "1,234,567"), (-1234.0, "-1,234"), (100.0, "100"), (-100.0, "-100")] {
-            assert_eq!(number(value), text);
-        }
-    }
-}

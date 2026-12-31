@@ -76,6 +76,19 @@ pub fn ask(dir: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The same for a question that goes over the network. It has seconds, and nobody to talk to: SSH
+/// would ask for a password right at the terminal.
+pub fn ask_far(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut command = Command::new(program());
+    person(&mut command);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && ask(dir, &["config", "core.sshCommand"]).is_none() {
+        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    }
+    command.arg("-C").arg(dir).args(args).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = finish(spawn(&mut command).ok()?, Some(Duration::from_secs(5)), &AtomicBool::new(false)).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// A program that ends when nobody needs it any more.
 pub struct Running(pub Child);
 
@@ -108,6 +121,18 @@ pub fn failure(what: &str, stderr: &[u8]) -> Error {
     err!("git_failed", "Git could not {what}: {}", knujia_core::reply::short(&said.join(" "), 600))
 }
 
+/// What gets well by itself, such as no network, is told from what only a person can settle.
+fn kind(stdout: &str, stderr: &str) -> &'static str {
+    let has = |parts: &[&str]| parts.iter().any(|part| stderr.contains(part));
+    if stdout.contains("[remote rejected]") {
+        "git_refused"
+    } else if has(&["Authentication failed", "could not read Username", "could not read Password", "Permission denied (", "Host key verification failed", "Repository not found", "' not found", "Permission to ", "The requested URL returned error: 403"]) {
+        "git_sign_in"
+    } else {
+        "git_failed"
+    }
+}
+
 /// Runs a command to its end and gives its output.
 pub fn run(command: &mut Command, what: &str) -> Result<Vec<u8>> {
     let out = finish(spawn(command)?, None, &AtomicBool::new(false))?;
@@ -137,11 +162,13 @@ pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, stop: &A
     if out.status.success() {
         return Ok(out.stdout);
     }
-    let error = failure(what, &std::fs::read(&said).unwrap_or_default());
-    Err(match error.is("git_failed") {
-        true => error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question."),
-        false => error,
-    })
+    let said = std::fs::read(&said).unwrap_or_default();
+    let mut error = failure(what, &said);
+    if error.is("git_failed") {
+        error = error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question.");
+        error.code = kind(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&said)).into();
+    }
+    Err(error)
 }
 
 /// Waits for a program while reading what it says. With a limit it must lead its own process group.
@@ -185,4 +212,26 @@ fn finish(mut running: Running, limit: Option<Duration>, stop: &AtomicBool) -> R
         let done = |data: thread::Result<std::io::Result<Vec<u8>>>| data.map_err(|_| err!("internal", "Reading from Git failed.").status(500))?.map_err(Error::from);
         Ok(Output { status, stdout: done(out.join())?, stderr: done(err.join())? })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_person_has_to_settle_is_told_from_a_bad_network() {
+        for (said, code) in [
+            ("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "git_sign_in"),
+            ("git@github.com: Permission denied (publickey).", "git_sign_in"),
+            ("remote: Permission to pat/shop.git denied to kim.", "git_sign_in"),
+            ("fatal: repository 'https://github.com/pat/shop.git/' not found", "git_sign_in"),
+            ("fatal: unable to access 'https://github.com/x/': Could not resolve host: github.com", "git_failed"),
+            ("ssh: connect to host github.com port 22: Operation timed out", "git_failed"),
+        ] {
+            assert_eq!(kind("", said), code, "{said}");
+        }
+        assert_eq!(kind("!\tHEAD:refs/heads/main\t[remote rejected] (protected branch hook declined)", "error: failed to push some refs"), "git_refused");
+        // Somebody else was quicker, and the next try takes that in first.
+        assert_eq!(kind("!\tHEAD:refs/heads/main\t[rejected] (fetch first)", "error: failed to push some refs"), "git_failed");
+    }
 }

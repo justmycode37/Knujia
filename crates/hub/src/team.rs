@@ -3,7 +3,7 @@
 use crate::hub::Caller;
 use crate::project::Project;
 use crate::rows::Agent;
-use crate::{answers, mind, work};
+use crate::{answers, crew, mind, models, work};
 use knujia_core::ids::parse_ref;
 use knujia_core::time::{Millis, now};
 use knujia_core::{Result, err};
@@ -95,6 +95,8 @@ impl Project {
             {
                 return Err(err!("name_taken", "{} is {}.", agent.name, if agent.person { "a person" } else { "an agent" }).status(409).next("Choose another name."));
             }
+            // Whoever doesn't say what it runs on may have said it before.
+            let model = known.as_ref().filter(|_| new.model.is_empty()).map_or(&new.model, |agent| &agent.model).clone();
             let name = match (known, &new.name) {
                 (Some(agent), _) => agent.name,
                 (None, Some(name)) => good_name(name)?.into(),
@@ -110,23 +112,34 @@ impl Project {
                     name
                 }
             };
-            let who = Caller { name, model: new.model.clone(), session: new.session.clone(), person: new.person };
+            let who = Caller { name, model, session: new.session.clone(), person: new.person };
             tx.meet(&who)?;
+            if !new.program.is_empty() {
+                // One program has several names: antigravity is agy.
+                let program = crew::programs::find(&new.program).map_or(&*new.program, |p| p.name);
+                tx.run("UPDATE agents SET program = ?1 WHERE name = ?2", (program, &who.name))?;
+            }
             tx.event("joined", &who.name, "", &who.model)?;
             Ok(who)
         })?;
         self.up_to_date.forget(&who.name);
+        let mut heard = self.presence.heard.lock();
+        let at = self.presence.last(&heard, &who.name);
+        heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: true });
         Ok(who)
     }
 
-    /// Somebody calls, or their keeper does, which goes on when they are long gone.
-    pub fn meet(&self, who: &Caller, in_person: bool) -> Result<()> {
+    /// Somebody calls, or their keeper does, which goes on when they are long gone. A model that is
+    /// named with a call counts from then on, and whoever names none still has the last one.
+    pub fn meet(&self, who: &Caller, in_person: bool) -> Result<Caller> {
         if in_person {
             self.presence.ended.lock().remove(&who.name);
         }
         let mut heard = self.presence.heard.lock();
+        let model = heard.get(&who.name).filter(|_| who.model.is_empty()).map_or(&who.model, |known| &known.who.model).clone();
+        let who = Caller { model, ..who.clone() };
         match heard.get_mut(&who.name) {
-            Some(known) if known.who == *who => {
+            Some(known) if known.who == who => {
                 if in_person {
                     (known.at, known.written) = (self.presence.clock(), false);
                 }
@@ -136,11 +149,11 @@ impl Project {
                 let at = if in_person { self.presence.clock() } else { self.presence.last(&heard, &who.name) };
                 heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person });
                 drop(heard);
-                self.write(|tx| tx.meet(who))?;
+                self.write(|tx| tx.meet(&who))?;
                 self.up_to_date.forget(&who.name);
             }
         }
-        Ok(())
+        Ok(who)
     }
 
     /// For how long an agent has been silent.
@@ -204,7 +217,7 @@ impl crate::project::Tx<'_> {
              ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session",
             (&who.name, who.person, &who.model, &who.session, now(), self.project.presence.clock().as_millis() as Millis),
         )?;
-        Ok(())
+        models::note(self, who)
     }
 }
 

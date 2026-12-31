@@ -291,6 +291,32 @@ fn what_comes_back_of_a_task_that_nobody_is_on_is_there_for_whoever_takes_it() {
 }
 
 #[test]
+fn a_step_goes_to_whoever_takes_the_task_also_if_its_edits_were_taken_back_since() {
+    for silent in [false, true] {
+        let world = World::with(&[("a.txt", CODE)]);
+        world.rules(json!({ "approvals": 1 }));
+        let [mut ann, mut ben, mut cal, mut dot] = ["ann", "ben", "cal", "dot"].map(|name| world.agent(name));
+        ann.start("Steps");
+        step(&mut ann, "a.txt", "new\n", true);
+        ann.write("a.txt", CODE);
+        ann.save();
+        if silent {
+            world.time_out();
+        } else {
+            ann.ok("task", json!({ "state": "open", "note": "Not like this." }));
+        }
+        ben.ok("start", json!({ "what": "Steps" }));
+        assert_eq!(ben.read("a.txt"), CODE);
+        review(&mut cal, "S2", "changes");
+        let news = ben.news();
+        assert!(news.contains("S2 \"a.txt\" didn't land"), "silent: {silent} {news}");
+        // It is still Ben's, so nobody else gets it.
+        assert_eq!(world.column(TASK), ["taken ben"]);
+        assert!(dot.ok("start", json!({}))["task"].is_null());
+    }
+}
+
+#[test]
 fn nobody_closes_a_task_while_edits_of_their_own_are_not_on_their_way() {
     let world = World::with(&[("a.txt", CODE)]);
     world.rules(json!({ "approvals": 1 }));

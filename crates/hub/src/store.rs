@@ -113,7 +113,7 @@ fn unpacked(hash: Hash, is_tree: bool, size: i64, data: Vec<u8>) -> Result<Vec<u
     // What didn't get smaller was stored as it is.
     let data = if data.len() == size { Ok(data) } else { zstd::bulk::decompress(&data, size) };
     let is_right = |data: &Vec<u8>| hash == if is_tree { Hash::of_parts(&[b"tree\0", data]) } else { Hash::of(data) };
-    data.ok().filter(is_right).ok_or_else(|| err!("damaged", "The stored object {} is damaged.", hash.short()).status(500).next("The disk may be failing. knujia restore brings back the last good copy."))
+    data.ok().filter(is_right).ok_or_else(|| err!("damaged", "The stored object {} is damaged.", hash.short()).status(500).next("The disk may be failing. knujia restore <project> brings back the last good copy."))
 }
 
 impl Source for View<'_> {

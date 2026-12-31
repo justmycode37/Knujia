@@ -383,7 +383,7 @@ impl Project {
 
     /// What is wrong with this computer, for the person it belongs to. Nobody else can help.
     pub fn trouble(&self) -> Option<String> {
-        self.is_damaged().then(|| "The data of this project are damaged. Its page has a button that goes back to the last good copy.".into()).or_else(|| self.no_checks()).or_else(|| self.failing(LONG))
+        self.is_damaged().then(|| "The data of this project are damaged. Its page has a button that goes back to the last good copy.".into()).or_else(|| self.no_checks()).or_else(|| self.not_mirrored()).or_else(|| self.failing(LONG))
     }
 
     /// The same, if nothing can land because of it.
@@ -402,7 +402,7 @@ impl Project {
 
 const FIRST_PAUSE: u64 = if cfg!(debug_assertions) { 50 } else { 5_000 };
 
-fn write_down(project: &Project, tree: Hash, check: &Check, outcome: &Outcome) -> Result<bool> {
+pub fn write_down(project: &Project, tree: Hash, check: &Check, outcome: &Outcome) -> Result<bool> {
     let passed = outcome.passed();
     project.write(|tx| {
         let output = [&*outcome.detail, &*outcome.output].join("\n");

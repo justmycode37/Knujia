@@ -4,7 +4,7 @@ use crate::player::wait_for;
 use crate::world::World;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Types `knujia`, and this answer to whatever it asks. No browser opens.
@@ -50,14 +50,66 @@ fn one_word_is_enough_for_a_person() {
     assert!(ok, "{said}");
 }
 
+/// A folder with a Git repository, whose `origin` is a copy that everybody gets.
+fn shared(world: &World, name: &str) -> (PathBuf, PathBuf) {
+    let (dir, there) = (world.dir.with_file_name(name), world.dir.with_file_name(format!("{name}.git")));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "One\n").unwrap();
+    git(&world.dir, &["init", "-q", "--bare", "-b", "main", there.to_str().unwrap()]);
+    for words in ["init -q -b main", "config user.name Pat", "config user.email pat@example.org", "add .", "commit -q -m Begin", &format!("remote add origin ../{name}.git"), "push -q origin main"] {
+        git(&dir, &words.split(' ').collect::<Vec<_>>());
+    }
+    (dir, there)
+}
+
+fn git(dir: &Path, words: &[&str]) -> String {
+    let out = Command::new("/usr/bin/git").current_dir(dir).env("HOME", dir).env("GIT_CONFIG_NOSYSTEM", "1").args(words).output().unwrap();
+    assert!(out.status.success(), "{words:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+#[test]
+fn what_agents_finish_gets_to_github_if_its_person_says_yes() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let (dir, there) = shared(&world, "shop");
+    let said = type_knujia(&world, &dir, "\n");
+    assert!(said.contains("Make this folder a project") && said.contains("Keep the copy in Git up to date, too?") && said.contains("in your name"), "{said}");
+    let out = world.command().current_dir(&dir).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["start", "Two"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let desk = dir.join(".knujia/agents/claude");
+    std::fs::write(desk.join("index.html"), "Two\n").unwrap();
+    let out = world.command().current_dir(&desk).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["land", "Two", "One was not enough."]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    wait_for("the copy", || git(&there, &["show", "main:index.html"]) == "Two");
+    let newest = git(&there, &["log", "-1", "--format=%an <%ae>%n%B", "main"]);
+    assert!(newest.starts_with("Pat <pat@example.org>\nTwo") && newest.contains("Co-authored-by: claude"), "{newest}");
+    // It has been asked, and answered.
+    assert!(!type_knujia(&world, &dir, "").contains("[Y/n]"));
+}
+
+#[test]
+fn whoever_keeps_github_to_themselves_is_asked_only_once() {
+    let world = World::with(&[]);
+    let (dir, there) = shared(&world, "shop");
+    let (said, ok) = world.run_in("shop", &["init", "--yes", "--hub", &world.address]);
+    assert!(ok && said.contains("nothing new gets to the copy in Git") && said.contains("type knujia"), "{said}");
+    let before = git(&there, &["for-each-ref"]);
+    let said = type_knujia(&world, &dir, "n\n");
+    assert!(said.contains("Keep the copy in Git up to date, too?") && !said.contains("in your name"), "{said}");
+    assert!(!type_knujia(&world, &dir, "\n").contains("up to date"));
+    assert_eq!(git(&there, &["for-each-ref"]), before);
+}
+
 #[test]
 fn a_program_that_comes_later_is_told_with_the_same_word() {
     let world = World::with(&[]);
     world.ok(&["disconnect"]);
     let bin = world.dir.with_file_name("bin");
     std::fs::write(bin.join("codex"), "").unwrap();
+    std::fs::write(world.dir.join("notes.txt"), "Mine.\n").unwrap();
     let said = type_knujia(&world, &world.dir, "\n");
     assert!(said.contains("Codex") && said.contains("about this project?") && said.contains("say yes"), "{said}");
+    assert!(!said.contains("land"), "a person has nothing to do with that: {said}");
     assert!(world.dir.join(".codex/config.toml").exists());
     let said = type_knujia(&world, &world.dir, "");
     assert!(said.starts_with("Your project is in the browser."), "{said}");
@@ -99,6 +151,21 @@ fn a_persons_folder_gets_what_agents_land_and_keeps_what_the_person_has_edited()
     // Nobody types anything in the folder.
     wait_for("what has landed", || read("b.txt") == "two\n");
     assert_eq!(read("a.txt"), "The person was here.\n");
+}
+
+#[test]
+fn git_sees_nothing_of_ours_also_when_it_comes_later() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    world.agent("ada").start("Look");
+    let git = |words: &str| {
+        let out = Command::new("/usr/bin/git").current_dir(&world.dir).env("HOME", &world.dir).args(words.split(' ')).output().unwrap();
+        assert!(out.status.success(), "{words}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git("init -q");
+    git("add -A");
+    let seen = git("ls-files");
+    assert!(seen.contains("a.txt") && !seen.contains(".knujia"), "{seen}");
 }
 
 #[test]

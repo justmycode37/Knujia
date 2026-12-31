@@ -5,6 +5,7 @@
 //! `Dialect::write` answers in the right one, and what happens in between knows of none.
 
 use knujia_client::{Client, Who};
+use crate::programs::quoted;
 use crate::shell::{self, resolve};
 use knujia_core::reply::{Reply, render};
 use knujia_core::wire::Read;
@@ -33,7 +34,8 @@ enum Moment {
 enum Tool {
     Read { path: PathBuf, lines: Option<(u32, u32)> },
     Edit(Vec<PathBuf>),
-    Shell(String),
+    /// A command, and what else the program was asked to do with it.
+    Shell(String, Value),
     /// One of our own, with its arguments.
     Knujia(Value),
     Other,
@@ -104,8 +106,8 @@ impl Hook {
     fn new(event: &Event) -> Result<Hook> {
         // Later the agent may only look around in the directory of another.
         let by_directory = if event.moment == Moment::Begin { Client::begin } else { Client::find };
-        let find = |session: String| by_directory(&event.cwd, Who { session: Some(session), ..Who::default() });
-        let own = find(event.session())?;
+        let find = |session: String, model: Option<String>| by_directory(&event.cwd, Who { session: Some(session), model, ..Who::default() });
+        let own = find(event.session(), event.model.clone())?;
         own.lives_in_what_started_us();
         if own.agent().is_some() || event.helper.is_none() {
             let desk = own.agent().map(|_| own.dir().to_path_buf());
@@ -113,7 +115,8 @@ impl Hook {
         }
         // A helper works in the directory of the agent that called it, but what it reads isn't in
         // the agent's head, and news for the agent would be lost on it.
-        let parent = find(event.session.clone())?;
+        // Nor does it run on the same model.
+        let parent = find(event.session.clone(), None)?;
         parent.lives_in_what_started_us();
         Ok(Hook { desk: parent.agent().map(|_| parent.dir().to_path_buf()), is_agent: false, client: parent })
     }
@@ -134,8 +137,13 @@ impl Hook {
                 }
                 _ => Ok(None),
             },
-            Moment::Before(Tool::Shell(line)) => {
-                let runs = shell::runs(line, &event.cwd);
+            Moment::Before(Tool::Shell(line, args)) => {
+                // Whatever writes there, a script too, then writes into the right files. Whoever
+                // names a copy means it from here. How Antigravity changes a command hasn't been
+                // tried.
+                let stays = event.dialect == Dialect::Antigravity || line.contains(".knujia/agents/");
+                let own = self.instead_of(&event.cwd).filter(|_| !stays);
+                let runs = shell::runs(line, own.as_ref().unwrap_or(&event.cwd));
                 let project = self.client.project_dir();
                 if let Some((_, what)) = runs.iter().filter_map(shell::git_change).find(|(dir, _)| dir.starts_with(project)) {
                     let instead = match self.desk {
@@ -146,6 +154,11 @@ impl Hook {
                 }
                 match runs.iter().flat_map(shell::files_written).find_map(|path| self.wrong_place(&path)) {
                     Some(reason) => just(Say::Stop(reason)),
+                    None if let Some(dir) = own => {
+                        let mut args = args.clone();
+                        args["command"] = format!("cd {} && {line}", quoted(&dir.to_string_lossy())).into();
+                        just(Say::Change(args))
+                    }
                     None => Ok(None),
                 }
             }
@@ -159,7 +172,7 @@ impl Hook {
                 let touched = match tool {
                     Tool::Read { .. } | Tool::Other => Some(vec![]),
                     Tool::Edit(paths) => Some(paths.iter().filter_map(|p| self.inside(p)).collect()),
-                    Tool::Shell(_) | Tool::Knujia(_) => None,
+                    Tool::Shell(..) | Tool::Knujia(_) => None,
                 };
                 self.ask(json!({ "moment": "after" }), read, touched, Say::Tell)
             }
@@ -182,6 +195,12 @@ impl Hook {
     /// A path in the caller's own directory, as the project knows it.
     fn inside(&self, path: &Path) -> Option<String> {
         path.strip_prefix(self.desk.as_ref()?).ok()?.to_str().map(str::to_string)
+    }
+
+    /// The caller's own copy of a directory in the person's folder.
+    fn instead_of(&self, dir: &Path) -> Option<PathBuf> {
+        let inside = dir.strip_prefix(self.client.project_dir()).ok().filter(|path| !path.starts_with(".knujia"))?;
+        Some(self.desk.as_ref()?.join(inside)).filter(|own| own.is_dir())
     }
 
     /// Why a file must not be edited from here, if so.
@@ -208,7 +227,7 @@ impl Hook {
     fn reads(&self, tool: &Tool, cwd: &Path) -> Vec<Read> {
         let files = match tool {
             Tool::Read { path, lines } => vec![(path.clone(), *lines)],
-            Tool::Shell(line) => shell::runs(line, cwd).iter().flat_map(shell::files_read).collect(),
+            Tool::Shell(line, _) => shell::runs(line, cwd).iter().flat_map(shell::files_read).collect(),
             _ => vec![],
         };
         let read = |(path, lines): (PathBuf, _)| Some(Read { path: self.inside(&path)?, hash: Hash::of(&std::fs::read(&path).ok()?), lines });
@@ -270,7 +289,7 @@ fn read_tool(input: &Value, cwd: &Path) -> Tool {
         ("apply_patch", _) => Tool::Edit(patched(text(&["command", "patch", "input"]).unwrap_or_default(), cwd)),
         ("Read" | "read_file", Some(path)) => Tool::Read { path, lines: lines_read(input, args) },
         ("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "edit_file", Some(path)) => Tool::Edit(vec![path]),
-        ("Bash" | "run_command", _) => Tool::Shell(text(&["command", "CommandLine"]).unwrap_or_default().into()),
+        ("Bash" | "run_command", _) if let Some(line) = text(&["command", "CommandLine"]) => Tool::Shell(line.into(), args.clone()),
         _ => Tool::Other,
     }
 }
@@ -309,7 +328,12 @@ impl Dialect {
             (Dialect::Claude | Dialect::Codex, Say::Stop(why)) => {
                 json!({ "hookSpecificOutput": { "hookEventName": event.name, "permissionDecision": "deny", "permissionDecisionReason": why } })
             }
-            (Dialect::Claude | Dialect::Codex, Say::Change(args)) => specific("updatedInput", args),
+            // In Claude Code this "allow" would be a yes in the person's name. Codex wants it, and
+            // still asks them and keeps its sandbox.
+            (Dialect::Codex, Say::Change(args)) => {
+                json!({ "hookSpecificOutput": { "hookEventName": event.name, "permissionDecision": "allow", "updatedInput": args } })
+            }
+            (Dialect::Claude, Say::Change(args)) => specific("updatedInput", args),
             (Dialect::Claude | Dialect::Codex, Say::Tell(text)) => specific("additionalContext", text.into()),
 
             (Dialect::Antigravity, Say::Stop(why)) => json!({ "decision": if ended { "continue" } else { "deny" }, "reason": why }),
@@ -363,7 +387,9 @@ mod tests {
         let patch = codex("PreToolUse", "apply_patch", "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b/c.txt\n@@\n hello\n+world\n*** Add File: /q/d\n+x\n*** End Patch");
         assert_eq!(patch.dialect, Dialect::Codex);
         assert_eq!(patch.moment, Moment::Before(Tool::Edit(vec!["/p/a.txt".into(), "/p/b/c.txt".into(), "/q/d".into()])));
-        assert_eq!(codex("PostToolUse", "Bash", "cat a.txt").moment, Moment::After(Tool::Shell("cat a.txt".into())));
+        let shell = codex("PreToolUse", "Bash", "ls");
+        assert_eq!(shell.dialect.write(&shell, Say::Change(json!({ "command": "pwd" })))["hookSpecificOutput"]["permissionDecision"], "allow");
+        assert_eq!(codex("PostToolUse", "Bash", "cat a.txt").moment, Moment::After(Tool::Shell("cat a.txt".into(), json!({ "command": "cat a.txt" }))));
     }
 
     #[test]

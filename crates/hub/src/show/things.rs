@@ -163,7 +163,8 @@ pub fn change(look: &Look, id: ChangeId) -> Result<Reply> {
     let c = look.view.get_change(id)?;
     let before: Option<Hash> = look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))?;
     let kind = if c.kind == ChangeKind::Land { String::new() } else { format!(" ({})", c.kind) };
-    let reply = reply! { "change": format!("{}{kind}", change_line(&c)) };
+    let said = if look.closely { vec![] } else { crate::talk::about_change(look.view, id)? };
+    let reply = reply! { "change": format!("{}{kind}", change_line(&c)), "said": look.fit(said, 5, "") };
     told(look, reply, c.task, [&c.why, &c.ruled_out], &c.detail, [before.unwrap_or(*EMPTY_TREE), c.tree], &id.to_string(), &ChangeId(id.0 - 1).to_string())
 }
 

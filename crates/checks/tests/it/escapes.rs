@@ -150,7 +150,7 @@ fn a_check_ends_nothing_of_anybody_else() {
         eprintln!("Not tested: Linux keeps signals behind the wall from 6.12 on.");
         return;
     }
-    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut other = Command::new("sleep").arg("600").spawn().unwrap();
     // Only ever at a process of this test. Aimed at everybody it would end all that the person has open
     // if the walls weren't there, and once they weren't.
     let said = world.says(&format!("kill -9 {}", other.id()));

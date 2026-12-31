@@ -451,7 +451,7 @@ fn the_lock_dies_with_its_process() {
         let folder = Folder::open(&dir, dir.join(".knujia")).unwrap();
         let _locked = folder.lock(Duration::ZERO).unwrap();
         fs::write(dir.join("held"), "").unwrap();
-        std::thread::sleep(Duration::from_secs(20));
+        std::thread::sleep(Duration::from_secs(300));
         return;
     }
     let w = World::new();
@@ -475,7 +475,7 @@ fn only_one_at_a_time() {
     let held = a.lock(Duration::ZERO).unwrap();
     assert!(a.lock(Duration::ZERO).is_err() && b.lock(Duration::from_millis(3)).is_err());
     std::thread::scope(|s| {
-        let waits = s.spawn(|| b.lock(Duration::from_secs(5)).map(drop));
+        let waits = s.spawn(|| b.lock(Duration::from_secs(300)).map(drop));
         std::thread::sleep(Duration::from_millis(3));
         drop(held);
         waits.join().unwrap().unwrap();

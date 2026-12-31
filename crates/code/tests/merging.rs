@@ -120,15 +120,24 @@ fn both_add_a_function_at_the_end() {
 
 #[test]
 fn both_add_an_import() {
-    becomes("a.rs", ["use a::b;\n\nfn x() {}\n", "use a::b;\nuse a::c;\n\nfn x() {}\n", "use a::b;\nuse a::d;\n\nfn x() {}\n", "use a::b;\nuse a::d;\nuse a::c;\n\nfn x() {}\n"]);
-    becomes("a.py", ["import a\n\nx = 1\n", "import a\nimport b\n\nx = 1\n", "import a\nimport c\n\nx = 1\n", "import a\nimport c\nimport b\n\nx = 1\n"]);
+    becomes("a.rs", ["use a::b;\n\nfn x() {}\n", "use a::b;\nuse a::c;\n\nfn x() {}\n", "use a::b;\nuse a::d;\n\nfn x() {}\n", "use a::b;\nuse a::c;\nuse a::d;\n\nfn x() {}\n"]);
+    becomes("a.py", ["import a\n\nx = 1\n", "import a\nimport b\n\nx = 1\n", "import a\nimport c\n\nx = 1\n", "import a\nimport b\nimport c\n\nx = 1\n"]);
+}
+
+#[test]
+fn one_name_from_two_places_is_a_conflict() {
+    conflicts("a.rs", ["use a::A;\n", "use a::A;\nuse x::Foo;\n", "use a::A;\nuse y::Foo;\n"]);
+    conflicts("a.rs", ["use a::A;\n", "use a::A;\nuse x::Foo;\n", "use a::A;\nuse x::{Bar, Foo};\n"]);
+    conflicts("a.rs", ["use ty::{self, Ty};\n", "use ty::{self, Foo as _, Ty};\n", "use ty::{self, Ty, Foo};\n"]);
+    conflicts("a.py", ["import a\n", "import a\nfrom x import foo\n", "import a\nfrom y import foo\n"]);
+    conflicts("a.ts", ["import { a } from 'a';\n", "import { a } from 'a';\nimport { foo } from 'x';\n", "import { a } from 'a';\nimport { foo } from 'y';\n"]);
 }
 
 #[test]
 fn both_add_a_name_to_the_same_import() {
-    becomes("a.rs", ["use a::{b, c};\n", "use a::{b, c, d};\n", "use a::{b, c, e};\n", "use a::{b, c, e, d};\n"]);
+    becomes("a.rs", ["use a::{b, c};\n", "use a::{b, c, d};\n", "use a::{b, c, e};\n", "use a::{b, c, d, e};\n"]);
     becomes("a.ts", ["import { a } from 'x';\n", "import { a, b } from 'x';\n", "import { c, a } from 'x';\n", "import { c, a, b } from 'x';\n"]);
-    becomes("a.py", ["from a import b\n", "from a import b, c\n", "from a import b, d\n", "from a import b, d, c\n"]);
+    becomes("a.py", ["from a import b\n", "from a import b, c\n", "from a import b, d\n", "from a import b, c, d\n"]);
 }
 
 #[test]
@@ -278,7 +287,7 @@ fn a_comment_stays_in_order_and_merges_by_lines() {
 
 #[test]
 fn a_new_first_element_has_a_space_before_it_if_another_comes_first() {
-    becomes("a.rs", ["use a::{m};\n", "use a::{x, m};\n", "use a::{y, m};\n", "use a::{y, x, m};\n"]);
+    becomes("a.rs", ["use a::{m};\n", "use a::{x, m};\n", "use a::{y, m};\n", "use a::{x, y, m};\n"]);
 }
 
 #[test]
@@ -434,4 +443,16 @@ fn a_merge_has_what_both_added_and_nothing_that_one_removed() {
     }
     println!("{merged} of {all} merged");
     assert!(merged * 10 > all * 7, "only {merged} of {all} could be merged");
+}
+
+#[test]
+fn imports_that_were_in_order_stay_in_order() {
+    let java = |add: &str| format!("package a;\n\nimport a.A;\n{add}import z.Z;\n\nclass B {{ A a; Z z; }}\n");
+    let merged = whole("a/B.java", [&java(""), &java("import m.M;\nimport p.P;\n"), &java("import b.B;\nimport n.N;\n")]).unwrap();
+    assert_eq!(merged, java("import b.B;\nimport m.M;\nimport n.N;\nimport p.P;\n"));
+    let rust = |names: &str| format!("use a::{{{names}}};\n\nfn f() {{}}\n");
+    assert_eq!(whole("a.rs", [&rust("A, Z"), &rust("A, C, Z"), &rust("A, B, Z")]).unwrap(), rust("A, B, C, Z"));
+    // Whoever had them in no order gets none.
+    let merged = whole("a/B.java", [&java(""), &java("import p.P;\nimport m.M;\n"), &java("import b.B;\n")]).unwrap();
+    assert_eq!(merged, java("import b.B;\nimport p.P;\nimport m.M;\n"));
 }

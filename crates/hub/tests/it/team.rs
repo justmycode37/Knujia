@@ -32,7 +32,7 @@ fn whoever_calls_right_now_is_here() {
     let world = World::new();
     let who = world.agent("ann").who;
     std::thread::scope(|scope| {
-        scope.spawn(|| (0..50_000).for_each(|_| world.project.meet(&who, true).unwrap()));
+        scope.spawn(|| (0..50_000).for_each(|_| drop(world.project.meet(&who, true).unwrap())));
         (0..50_000).for_each(|_| assert!(world.project.is_here("ann")));
     });
 }

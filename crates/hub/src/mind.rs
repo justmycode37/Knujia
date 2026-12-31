@@ -403,7 +403,7 @@ impl Concerns<'_> {
             return Ok(Some(Concern::Calls));
         }
         // Test-method churn only matters when editing that test file.
-        if is_test_file(self.path) && !self.mine.is_some_and(|mine| mine.has(self.path)) {
+        if crate::show::is_test(self.path, &change.name) && !self.mine.is_some_and(|mine| mine.has(self.path)) {
             return Ok(None);
         }
         Ok(why.filter(|why| has_use || *why == Concern::Read))
@@ -431,13 +431,6 @@ impl Concerns<'_> {
             _ => text,
         })
     }
-}
-
-/// Whether a path is a test file (mirroring show/code.rs without touching show.rs).
-fn is_test_file(path: &str) -> bool {
-    let is = |part: &str| matches!(part, "test" | "tests" | "spec" | "specs" | "__tests__" | "bench" | "benches" | "fixtures" | "mocks" | "tests.rs");
-    let file = path.rsplit('/').next().unwrap_or(path);
-    path.split('/').any(is) || ["test_", "mock"].iter().any(|start| file.starts_with(start)) || ["_test.", ".test.", ".spec."].iter().any(|part| file.contains(part))
 }
 
 struct Said {
@@ -486,7 +479,18 @@ pub fn moment(ctx: &Ctx, a: &Keep) -> Result<Reply> {
     if a.moment != Some(Moment::End) {
         return Ok(Reply::default());
     }
-    Ok(reply! { "before_you_stop": left_behind(ctx)?, "you_were_asked": unanswered(ctx)? })
+    let left = left_behind(ctx)?;
+    let others = if left.is_some() { in_the_making(ctx)? } else { None };
+    Ok(reply! { "before_you_stop": left, "others": others, "you_were_asked": unanswered(ctx)? })
+}
+
+/// Whoever stops in the middle often wants to ask their person for what a colleague is just making.
+fn in_the_making(ctx: &Ctx) -> Result<Option<String>> {
+    ctx.project.read(|view| {
+        let others = near::others(view, &ctx.who.name, None)?;
+        let on: Vec<String> = others.iter().filter(|w| w.task.is_some()).take(5).map(|w| Ok(format!("{} is on {}", w.agent, work::doing(view, w)?))).collect::<Result<_>>()?;
+        Ok((!on.is_empty()).then(|| format!("{}. If you miss what one of them makes, wait for it instead of asking your person: task --state open --needs <their task>, then start.", on.join(", "))))
+    })
 }
 
 /// What an agent should settle before it stops. It hears that once for each piece of work: maybe it
@@ -534,6 +538,7 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
     let who = &ctx.who.name;
     ctx.project.write(|tx| forget(tx, who))?;
     ctx.project.up_to_date.forget(who);
+    ctx.project.team_told.lock().remove(who);
     ctx.project.read(|view| {
         let mut reply = reply! { "you": who };
         match work::current(view, who)? {

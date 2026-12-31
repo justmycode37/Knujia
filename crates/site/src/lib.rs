@@ -12,8 +12,8 @@ mod live;
 mod marks;
 mod page;
 mod pages;
-mod proof;
-mod stairs;
+pub mod proof;
+pub mod stairs;
 mod team;
 mod trying;
 
@@ -26,10 +26,9 @@ use axum::{Extension, Router, middleware};
 use knujia_core::commands::{BringIn, Call, Say, SendHome};
 use knujia_core::ids::{ChangeId, MessageId};
 use knujia_core::objects::Source;
-use knujia_core::time::now;
 use knujia_core::{Result, err};
 use knujia_hub::server::{Person, log};
-use knujia_hub::view::{Proof, clock};
+use knujia_hub::view::Proof;
 use knujia_hub::{Caller, Hub, Project};
 use page::{At, Page, frame};
 use pages::{Place, door, projects};
@@ -114,7 +113,7 @@ async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -
             let glance = |name: &str| hub.project(name)?.glance(&who.name);
             let mut all: Vec<_> = names.into_iter().map(|name| (glance(&name).ok(), name)).collect();
             all.sort_by_key(|(glance, _)| glance.as_ref().map(|g| std::cmp::Reverse(g.seen)));
-            let page = if all.is_empty() { door("waiting", "There is no project yet.", "Tell an agent what you want to have, and it begins one.") } else { projects(&all, clock(now()).0) };
+            let page = if all.is_empty() { door("waiting", "There is no project yet.", "Tell an agent what you want to have, and it begins one.") } else { projects(&all) };
             Ok(answer(StatusCode::OK, &page, &OUTSIDE))
         })
         .await,

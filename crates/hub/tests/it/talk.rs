@@ -258,7 +258,7 @@ fn a_flood_begins_with_what_matters_most() {
     say(&mut world.person("pat"), "ben", "Please stop.");
     let first = news(&mut ben);
     assert_eq!(first.len(), 9);
-    assert!(first[0].contains("pat (a person): Please stop.") && first[1].contains("Which port?") && first[2].contains("Gossip 0."), "{first:?}");
+    assert!(first[0].contains("pat (your person): Please stop.") && first[1].contains("Which port?") && first[2].contains("Gossip 0."), "{first:?}");
     assert_eq!(first[8], "There is more with your next call.");
     let rest = [news(&mut ben), news(&mut ben), news(&mut ben)];
     assert_eq!(rest.each_ref().map(Vec::len), [9, 6, 0]);
@@ -290,7 +290,7 @@ fn a_persons_message_goes_to_whoever_is_free_first() {
     assert_eq!(sent["to"], "whoever is free first");
     let first = ben.ok("start", json!({}));
     let asked = first["answer_first"].as_str().unwrap();
-    assert!(asked.contains("pat (a person): Search is slow.") && asked.contains("say --reply_to M"), "{asked}");
+    assert!(asked.contains("pat (your person): Search is slow.") && asked.contains("say --reply_to M"), "{asked}");
     assert!(first.get("news").is_none(), "it isn't told twice");
     // One at a time: ann gets a task, and ben is reminded until he has answered.
     assert!(ann.ok("start", json!({}))["task"].is_string());
@@ -402,7 +402,7 @@ fn a_question_to_a_person_goes_on_without_them_after_an_hour() {
     pat.ok("say", json!({ "reply_to": asked["sent"], "text": "In the cloud" }));
     assert_eq!(world.state(&asked["sent"]), "answered");
     let heard = news(&mut ann);
-    assert!(heard[0].contains("pat (a person) to your M") && heard[0].contains("This one counts") && heard[0].ends_with(": In the cloud"), "{heard:?}");
+    assert!(heard[0].contains("pat (your person) to your M") && heard[0].contains("This one counts") && heard[0].ends_with(": In the cloud"), "{heard:?}");
     // Nobody has to answer an answer.
     assert!(ann.ok("start", json!({})).get("answer_first").is_none());
 }
@@ -496,6 +496,15 @@ fn a_persons_message_is_a_job_for_one() {
     say(&mut pat, "ann, ben", "Who is there?");
     let (ann, ben) = (news(&mut ann), news(&mut ben));
     assert!(has(&ann, "You answer them") && ben[0].ends_with("ann answers them."), "{ann:?} {ben:?}");
+}
+
+#[test]
+fn the_only_person_is_the_agents_own_and_of_two_nobody_knows() {
+    let (world, [mut ann]) = team(["ann"]);
+    say(&mut world.person("pat"), "ann", "We call it Turbo.");
+    assert!(news(&mut ann)[0].contains("from pat (your person): We call"));
+    say(&mut world.person("mia"), "ann", "Express is better.");
+    assert!(news(&mut ann)[0].contains("from mia (a person): Express"));
 }
 
 #[test]

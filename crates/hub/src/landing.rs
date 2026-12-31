@@ -115,7 +115,11 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         found.reply.put("stays_yours", task.map(|id| format!("{id}, until you land without more")));
     } else if is_done && found.reply.get("held_up").is_none() {
         // The work is in, whatever becomes of this. Without it, the agent asks for the next thing itself.
-        found.reply.put("yours_now", work::go_on(ctx).unwrap_or_default());
+        match work::go_on(ctx).unwrap_or(work::NextWork::None) {
+            work::NextWork::Work(next) => found.reply.put("yours_now", next),
+            work::NextWork::Done => found.reply.put("nothing", "Nothing is left for you. Stop."),
+            work::NextWork::None => {}
+        }
     }
     Ok(found)
 }
@@ -436,14 +440,19 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
         summary: s.summary.clone(),
         why: s.why.clone(),
         ruled_out: s.ruled_out.clone(),
-        people: reviews::for_people(tx, s)?,
+        people: for_people(tx, s)?,
         detail: Json(detail.0),
         ..Change::new(kind, tree)
     })?;
     tx.run("UPDATE submissions SET state = 'landed', change = ?1, updated = ?2 WHERE id = ?3", (change.id, now(), s.id))?;
     // The task first, as long as its work still knows it: its questions end with it.
     if let Some(task) = s.task.filter(|_| !s.more) {
-        tasks::finish(tx, task, &s.agent, &format!("{}: {}", change.id, change.summary))?;
+        if tasks::unmet(tx, task)?.is_empty() {
+            tasks::finish(tx, task, &s.agent, &format!("{}: {}", change.id, change.summary))?;
+        } else {
+            // This was only what its author did for it. Others are on the parts, and then it comes back.
+            tasks::free(tx, task)?;
+        }
     }
     work::landed(tx, s, &change)?;
     if let Some(undone) = s.undoes {
@@ -453,6 +462,14 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
     tx.event("landed", &s.agent, change.id, &change.summary)?;
     tx.ring(Topic::Landing);
     Ok(change)
+}
+
+/// What people read about it. If its author has written nothing for them, it is what the plan for
+/// their wish says about this part, or they would never hear that they have it.
+fn for_people(view: &View, s: &Submission) -> Result<String> {
+    let said = reviews::for_people(view, s)?;
+    let part = s.task.filter(|_| said.is_empty() && !s.more).map(|id| view.task(id)).transpose()?;
+    Ok(part.filter(|task| !task.fresh).map_or(said, |task| task.people))
 }
 
 /// The commit that work came from, if it came from Git. It stays with the task until something of
@@ -531,7 +548,7 @@ fn told(state: Landing, detail: &Reply) -> Reply {
         Landing::Failed => "Repair it and land again (or land unchanged to retry a flaky check).",
         _ => "Reviewer's edits are in your files (undo to revert); land when ready.",
     };
-    let hidden = ["run", "tested", "origin", "checks", "numbers", MADE_ON, reviews::WEAKER];
+    let hidden = ["tested", "origin", "checks", "numbers", MADE_ON, reviews::WEAKER];
     let detail = detail.0.iter().filter(|(key, _)| !hidden.contains(&key.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     Reply(detail).and(reply! { "next": next })
 }
@@ -547,8 +564,17 @@ pub fn came_back(view: &View, task: TaskId) -> Result<Vec<Submission>> {
 }
 
 /// How the landings went that came back. Whoever goes on with the task may be somebody else.
-pub fn outcome(view: &View, task: TaskId) -> Result<Vec<Reply>> {
-    Ok(came_back(view, task)?.into_iter().map(|s| reply! { "submission": format!("{} {}", s.id, s.state) }.and(told(s.state, &Reply(s.detail.0)))).collect())
+pub fn outcome(view: &View, w: &Workspace, task: TaskId) -> Result<Vec<Reply>> {
+    // Trunk may have all of it by now. Whoever is told to land that again goes round and round.
+    let is_over = !w.has_edits() && w.conflicts.is_empty();
+    let tell = |s: Submission| {
+        let mut reply = reply! { "submission": format!("{} {}", s.id, s.state) }.and(told(s.state, &Reply(s.detail.0)));
+        if is_over {
+            reply.put("next", "Nothing of it is left that trunk doesn't have. If the task needs no more, close it: task --state done --note <why>.");
+        }
+        reply
+    };
+    Ok(came_back(view, task)?.into_iter().map(tell).collect())
 }
 
 // --- The line ---
@@ -652,8 +678,8 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &HashSet<Hash>) 
                     let detail = why_it_failed(view, &step, trunk, &failure)?;
                     return Ok(Next::Do(Act::GiveBack(Box::new(s), Landing::Failed, detail)));
                 }
+                // Mostly it was only the check, so the others go on as if it passes the next time.
                 doubts.extend(failure.doubts);
-                continue;
             }
             Verdict::Passed if may_land && before.is_none() && (line.is_empty() || repair.is_some()) => return Ok(Next::Do(Act::Land(vec![step]))),
             // The newest first: what repairs trunk comes after what broke it.
@@ -711,11 +737,17 @@ fn in_line(line: &[Step], verdicts: Vec<Verdict>, red: bool, running: &HashSet<H
     // nobody would ever land while others arrive.
     let mut wanted: Vec<usize> = (0..line.len()).filter(|at| running.contains(&line[*at].tree)).chain(line.len().checked_sub(1)).collect();
     if let Some(bad) = verdicts.iter().position(|v| !matches!(v, Verdict::Open(_))).filter(|_| !red) {
-        // Somebody in there is to blame, or it was only the check. Half of them tell where to go on
-        // looking. If trunk itself fails, they would only tell that they don't repair it.
-        wanted = vec![bad.saturating_sub(1) / 2];
+        // Somebody in there is to blame. Half of them tell where to go on looking. If trunk itself fails,
+        // they would only tell that they don't repair it. Or it was only the check: then all of them
+        // land with whatever has them in it and passes.
+        wanted.retain(|at| *at > bad || *at + 1 == line.len());
+        wanted.insert(0, bad.saturating_sub(1) / 2);
     }
-    let jobs = |at: usize| if let Verdict::Open(jobs) = &verdicts[at] { jobs.clone() } else { vec![] };
+    let jobs = |at: usize| match &verdicts[at] {
+        Verdict::Open(jobs) => jobs.clone(),
+        Verdict::Failed(failure) => failure.doubts.clone(),
+        Verdict::Passed => vec![],
+    };
     wanted.into_iter().flat_map(jobs).collect()
 }
 
@@ -873,6 +905,9 @@ impl Drop for Ending<'_> {
         self.0.0.lock().values().for_each(|run| run.stop.stop());
     }
 }
+
+#[cfg(test)]
+mod replay;
 
 #[cfg(test)]
 mod tests {

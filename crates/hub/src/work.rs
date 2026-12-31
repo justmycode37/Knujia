@@ -236,7 +236,11 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
             return Ok(idle);
         }
         let begun = ctx.try_commit(|tx| {
-            let next = if what.is_empty() { next(tx, who, &[])? } else { wanted(tx, who, what)? };
+            let next = match if what.is_empty() { None } else { wanted(tx, who, what)? } {
+                // Somebody was quicker than the one whom the hub has started for it, who is here now.
+                None if what.is_empty() || crew::is_member(tx, &who.name)? => next(tx, who, &[])?,
+                found => found,
+            };
             let (mut w, mine) = match next {
                 None => return Ok(None),
                 Some(Next::Mine(w)) => (w, true),
@@ -258,15 +262,18 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
             // Its files are gone from the directory, and that looks like a loss: one agent did its work
             // twice, the second time in the middle of a review.
             if let Some(aside) = aside.filter(Workspace::has_edits) {
-                reply.put("put_aside", format!("{}, with your edits. start gives it back when this is done.", doing(tx, &aside)?));
+                reply.put("put_aside", format!("{}, with your edits. start restores it after this.", doing(tx, &aside)?));
             } else if let Some(id) = on_its_way {
-                reply.put("on_its_way", format!("{id}, what you did before. It isn't in these files until it has landed, so don't do it again."));
+                reply.put("on_its_way", format!("{id}, in line (not in these files yet; don't redo it)."));
             }
             // All of it is in `came_back`.
             for s in w.task.map_or(Ok(vec![]), |task| landing::came_back(tx, task))? {
                 talk::settled(tx, &who.name, s.id)?;
             }
             reply.put("you_were_asked", crate::answers::forgotten(tx, &who.name)?);
+            if talk::here(tx)?.iter().any(|name| name != &who.name) && tx.project.team_told.lock().insert(who.name.clone()) {
+                reply.put("team_rules", TEAM_RULES);
+            }
             Ok(Some(you(who).and(reply)))
         })?;
         match begun {
@@ -278,21 +285,42 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
     }
 }
 
+/// Delivered once on `start` when at least one colleague is active, so solo agents pay zero tokens for it.
+const TEAM_RULES: &str = "Team active: save with a note before long/shared edits so others see them; trust news over memory; show instead of asking; land shared interfaces early (land --more); extra work via task; traps to paths via say; editing helpers call start/land themselves.";
+
+/// What follows a landing for an agent that works through open tasks.
+pub enum NextWork {
+    Work(Reply),
+    /// Nothing is left and nobody is working on more; stop without calling `start`.
+    Done,
+    None,
+}
+
 /// What an agent has next, when its work is on the way: the reply of `start`, which it would call
 /// anyway. Only if it takes whatever is best: who was told what to do has a person who comes next.
 /// It is a step of its own, so whoever disappears before it has taken nothing from the others.
-pub fn go_on(ctx: &Ctx) -> Result<Reply> {
+pub fn go_on(ctx: &Ctx) -> Result<NextWork> {
     let who = &ctx.who.name;
     let takes_all = ctx.project.read(|view| view.value::<bool>("SELECT goes_on FROM agents WHERE name = ?1", (who,)))?;
     if takes_all != Some(true) {
-        return Ok(Reply::default());
+        return Ok(NextWork::None);
     }
     let id = if ctx.id.is_empty() { String::new() } else { format!("{}, next", ctx.id) };
     let mut next = start(&Ctx { id: &id, ..*ctx }, &Start { what: None })?.reply;
     // Whoever calls start itself may wait for something.
-    let is_idle = next.0.remove("nothing").is_some();
+    let nothing = next.0.remove("nothing");
     next.0.remove("you");
-    Ok(if is_idle { Reply::default() } else { next })
+    if let Some(why) = nothing {
+        let done = why.as_str() == Some("Nothing is left for you.") && next.get("you_were_asked").is_none();
+        return Ok(if done { NextWork::Done } else { NextWork::None });
+    }
+    if next.get("wish").and_then(serde_json::Value::as_str) == Some("person's own words") {
+        next.0.remove("wish");
+    }
+    if next.get("next").is_none() {
+        next.put("next", "Already started; edit directly without calling start.");
+    }
+    Ok(NextWork::Work(next))
 }
 
 /// Agents of one model take each other's names if nobody tells them their own.
@@ -392,7 +420,10 @@ fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace, bool)> {
         }
         (state, _) => return Err(err!("task_closed", "{} is {state}: {}", task.id, task.result).status(409).next("Call start for the next one.")),
     }
-    let left = last.filter(|w| matches!(w.state, WorkState::Closed | WorkState::Lost) && w.has_edits());
+    // Also without edits, if steps of it are on their way: they come back to whoever is on the task.
+    let last = last.filter(|w| matches!(w.state, WorkState::Closed | WorkState::Lost));
+    let steps = last.as_ref().map(|w| tx.first::<Submission>("WHERE workspace = ?1 AND state = 'open'", (w.id,))).transpose()?.flatten();
+    let left = last.filter(|w| w.has_edits() || steps.is_some());
     let loose = current(tx, who)?.filter(Workspace::is_loose);
     let mut w = match (&left, loose) {
         // Goes on where the last one stopped.
@@ -441,7 +472,7 @@ pub fn describe(view: &View, w: &Workspace, mine: bool) -> Result<Reply> {
         Some(last) => reply.put("goes_on_from", reply! { "agent": &last.agent, "note": &w.note, "edited": some(&edited, 20) }),
         None => reply.put("so_far", reply! { "note": &w.note, "edited": near::footprint(view, w)?.in_words(8) }),
     }
-    reply.put("came_back", landing::outcome(view, task.id)?);
+    reply.put("came_back", landing::outcome(view, w, task.id)?);
     reply = reply.and(mind::diary(view, w)?);
     reply.put("to_settle", w.conflicts.iter().map(Open::line).collect::<Vec<_>>());
     reply.put("known_here", talk::about(view, &about)?);
@@ -450,7 +481,7 @@ pub fn describe(view: &View, w: &Workspace, mine: bool) -> Result<Reply> {
         let mut free = free(view)?;
         free.retain(|name| *name != w.agent);
         if !free.is_empty() {
-            reply.put("free", format!("{}. If they can help, say who does what: task --tasks <the parts>, each with its files and what the others call.", some(&free, 5)));
+            reply.put("free", format!("{} (split work: task --tasks <parts>, with files and interfaces).", some(&free, 5)));
         }
     }
     Ok(reply)
@@ -872,7 +903,7 @@ fn no_edits(view: &View, w: &Workspace, path: &str, at: Option<&str>, is_work: b
     Ok(match at {
         Some(at) if is_work => err!("nothing_to_undo", "{} has changed nothing in {name}.", short(at, 40)),
         Some(at) => err!("nothing_to_undo", "There is no difference in {name} between yours and {}.", short(at, 40)),
-        None if is_known => err!("nothing_to_undo", "You have no edits in {name}.").next(format!("To get an older version of it: undo {name} --at <change>. show {name} says which changes there were.")),
+        None if is_known => err!("nothing_to_undo", "You have no edits in {name}.").next(format!("To get an older version of it: undo {0} --at <change>. show {0} says which changes there were.", if path.is_empty() { "." } else { path })),
         None => err!("not_found", "\"{}\" can't be undone. It takes a save such as K12, a change such as C12, or a path.", short(name, 60)),
     }
     .status(409))

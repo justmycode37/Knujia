@@ -18,7 +18,7 @@ pub const PROOF: &str = include_str!("proof.md").trim_ascii_end();
 pub const SECTION: &str = "\
 ## Knujia
 
-This project is versioned with Knujia instead of Git: before the first edit, call its tool `start`, with a title if your person wants something new, and `land` when it is done. \"Take that back\" is `undo`. Without these tools: `~/.knujia/bin/knujia guide`.";
+This project is versioned with Knujia instead of Git, and others may work on it right now. When your person wants something changed, first call its tool `start`, with `what`: a title. Read and edit only in the directory that it gives you. `land` it when it is done, with `people`: what your person will notice, in plain words. If something you need isn't there yet, `show` says whether somebody is making it. Then don't ask your person, wait for it: call `task` with `state`: open and `needs`: their task, then `start` again. \"Take that back\" is `undo`. Without these tools: `~/.knujia/bin/knujia guide`.";
 
 #[cfg(test)]
 mod tests {

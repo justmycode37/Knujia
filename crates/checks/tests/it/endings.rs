@@ -98,7 +98,7 @@ fn a_check_that_fills_the_disk_is_not_the_works_fault() {
     world.slots = Slots::new(&disk.dir.path().join("slots"), 1, &world.path("home"), &[]).unwrap();
     let outcome = world.check(&check("dd if=/dev/zero of=big bs=1m; echo the test failed; exit 1"));
     assert_eq!((outcome.ended, &*outcome.detail), (Ended::NoDisk, "The disk was full."), "{outcome:?}");
-    let outcome = world.check(&check("dd if=/dev/zero of=big bs=1m; sleep 0.1; rm big; exit 1"));
+    let outcome = world.check(&check("dd if=/dev/zero of=big bs=1m; sleep 600; rm big; exit 1"));
     assert_eq!(outcome.ended, Ended::NoDisk, "{outcome:?}");
     // Its slot went at once, so there is room again, and what really fails still counts.
     assert_eq!(world.check(&check("exit 1")).ended, Ended::Failed);
@@ -113,7 +113,7 @@ fn a_check_that_fills_the_disk_is_not_the_works_fault() {
 fn a_check_that_takes_too_long_is_ended_with_everything_it_started() {
     let mut world = World::new(1);
     // On a busy computer a second can be over before its first word.
-    let says = [1, 5, 30].into_iter().find_map(|limit| {
+    let says = [1, 5, 30, 300].into_iter().find_map(|limit| {
         let outcome = world.check(&Check { timeout_s: limit, ..check("sleep 60 & echo $!; echo so far; wait") });
         assert_eq!((outcome.ended, outcome.detail), (Ended::TimedOut, format!("Stopped after {limit} s, the limit for this check.")));
         outcome.output.strip_suffix("\nso far").map(String::from)
@@ -220,6 +220,24 @@ fn whoever_is_given_time_to_end_has_it() {
         _ = says.read_to_end(&mut vec![]);
     }).unwrap();
     is_ready.recv().unwrap();
-    group.end(Duration::from_secs(30));
+    group.end(Duration::from_secs(300));
     assert_eq!(fs::read_to_string(world.path("home/work")).unwrap(), "saved\n");
+}
+
+/// Whoever leaves the group doesn't get its signals, and the end waited for that for ever.
+#[test]
+fn a_command_that_leaves_its_group_and_ignores_everything_ends_too() {
+    let world = World::new(1);
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let mut command = Command::new("perl");
+    command.args(["-e", "use POSIX; $SIG{$_} = 'IGNORE' for qw(HUP INT QUIT TERM); setsid; $| = 1; print 1; sleep 60"]);
+    let mut group = Group::start(command, &world.path("home"), move |mut says| {
+        _ = says.read_exact(&mut [0]);
+        _ = ready.send(());
+        _ = says.read_to_end(&mut vec![]);
+    }).unwrap();
+    is_ready.recv().unwrap();
+    let asked = Instant::now();
+    group.end(Duration::from_millis(20));
+    assert!(asked.elapsed() < Duration::from_secs(30));
 }

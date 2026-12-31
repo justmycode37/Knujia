@@ -139,7 +139,7 @@ fn a_team_of_one_model_can_land() {
     let mut dan = world.agent("dan");
     dan.who.model = ann.who.model.clone();
     // The first files came from an agent with another model.
-    world.project.write(|tx| tx.run("UPDATE agents SET model = ?1", (&ann.who.model,))).unwrap();
+    world.project.write(|tx| tx.run("UPDATE models SET model = ?1", (&ann.who.model,))).unwrap();
     assert!(dan.ok("start", json!({}))["review"].is_string());
 }
 

@@ -189,7 +189,7 @@ exec /usr/bin/mktemp -p "${TMPDIR%/}" "$@"
 mod system {
     use super::*;
     use knujia_core::err;
-    use std::ffi::{CStr, CString, c_char, c_int};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
 
     unsafe extern "C" {
@@ -197,22 +197,16 @@ mod system {
         fn sandbox_check(pid: c_int, operation: *const c_char, kind: c_int, ...) -> c_int;
     }
 
-    /// What a question is about: a path, or the name of a service.
-    const PATH: c_int = 1;
+    /// What a question is about: the name of a service.
     const SERVICE: c_int = 2;
 
     /// Services that nobody offers. Our walls refuse the first, with a mark behind it, and never the other.
-    const REFUSED: &str = "knujia.refused";
+    pub const REFUSED: &str = "knujia.refused";
     const OPEN: &str = "knujia.open";
 
-    /// Whether these are walls like ours, and not just any sandbox: whoever is in ours can't send others a
-    /// signal, and neither read nor write where everybody leaves files.
+    /// Whether these are walls like ours, and not just any sandbox.
     pub fn inside() -> bool {
-        let me = std::process::id() as c_int;
-        // SAFETY: a question about signals takes nothing further, one about files takes a path.
-        let signals = unsafe { sandbox_check(me, c"signal".as_ptr(), 0) };
-        let files = [c"file-read-data", c"file-write-create"].map(|operation| unsafe { sandbox_check(me, operation.as_ptr(), PATH, c"/private/tmp".as_ptr()) });
-        signals == 1 && files == [1, 1]
+        marked(std::process::id() as c_int, REFUSED)
     }
 
     pub fn confine(command: &mut Command, walls: &Walls) -> Result<()> {
@@ -285,6 +279,10 @@ mod system {
     /// left its process group and its parent is gone. Files would say less: others may be allowed to
     /// write exactly there, and what vanishes between two questions is refused to everybody.
     pub fn belongs(pid: i32, whose: &Path) -> bool {
+        marked(pid, &mark(whose))
+    }
+
+    pub fn marked(pid: c_int, mark: &str) -> bool {
         let refused = |service: &str| {
             let service = CString::new(service).unwrap_or_default();
             // SAFETY: a name is what this kind of question takes, and both texts live until it is answered.
@@ -292,7 +290,7 @@ mod system {
         };
         // Other sandboxes refuse both or none. Whoever has ended is refused everything, so the last
         // answer shows that it was still there.
-        [OPEN, &mark(whose), OPEN].map(refused) == [0, 1, 0]
+        [OPEN, mark, OPEN].map(refused) == [0, 1, 0]
     }
 
     pub fn processes() -> Vec<i32> {
@@ -301,6 +299,34 @@ mod system {
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size_of_val(&*pids) as c_int) };
         pids.truncate(count.max(0) as usize);
         pids
+    }
+
+    /// A process itself, not whoever has its number: an audit token, with its number and its version,
+    /// which is another one for every program that starts.
+    #[derive(PartialEq)]
+    pub struct Process([u32; 8]);
+
+    impl Process {
+        pub fn of(pid: i32) -> Option<Process> {
+            // PROC_PIDUNIQIDENTIFIERINFO, which `libc` doesn't know. After 32 bytes comes the version.
+            let mut info = [0u32; 14];
+            // SAFETY: the kernel writes no more than the size it is given.
+            let written = unsafe { libc::proc_pidinfo(pid, 17, 0, info.as_mut_ptr().cast(), size_of_val(&info) as c_int) };
+            (written as usize == size_of_val(&info)).then(|| Process([0, 0, 0, 0, 0, pid as u32, 0, info[8]]))
+        }
+
+        pub fn kill(&self) {
+            // SAFETY: looks for a name. An old macOS doesn't have it, and if we were linked to it, we wouldn't start there.
+            let exact = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr()) };
+            let pid = self.0[5] as c_int;
+            if !exact.is_null() {
+                // SAFETY: this is how `libproc.h` declares it, and it only reads the token.
+                unsafe { std::mem::transmute::<*mut c_void, extern "C" fn(*const [u32; 8], c_int) -> c_int>(exact)(&self.0, libc::SIGKILL) };
+            } else if Process::of(pid).as_ref() == Some(self) {
+                // SAFETY: sends a signal, nothing else.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
     }
 }
 
@@ -312,6 +338,7 @@ mod system {
     use knujia_core::err;
     use rustix::fd::{AsRawFd, FromRawFd, OwnedFd};
     use rustix::fs::{Mode, OFlags};
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
     use std::io::Error;
     use std::os::unix::process::CommandExt;
 
@@ -492,6 +519,19 @@ mod system {
     pub fn processes() -> Vec<i32> {
         std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
     }
+
+    /// A process itself, not whoever has its number.
+    pub struct Process(OwnedFd);
+
+    impl Process {
+        pub fn of(pid: i32) -> Option<Process> {
+            pidfd_open(Pid::from_raw(pid)?, PidfdFlags::empty()).ok().map(Process)
+        }
+
+        pub fn kill(&self) {
+            _ = pidfd_send_signal(&self.0, Signal::KILL);
+        }
+    }
 }
 
 pub use system::inside;
@@ -504,10 +544,10 @@ pub fn sweep(whose: &Path) {
     for _ in 0..1000 {
         let mut found = false;
         for pid in processes().into_iter().filter(|pid| *pid > 1) {
-            // Asked right before the signal: whoever has the same number a moment later is somebody else.
-            if belongs(pid, whose) {
+            // Held before the question: if it ends now, the signal reaches nobody, whoever gets its number.
+            if let Some(process) = system::Process::of(pid).filter(|_| belongs(pid, whose)) {
                 found = true;
-                _ = rustix::process::Pid::from_raw(pid).map(|pid| rustix::process::kill_process(pid, rustix::process::Signal::KILL));
+                process.kill();
             }
         }
         if !found {
@@ -537,8 +577,9 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    use super::system::{REFUSED, marked};
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::process::{Child, Stdio};
 
     /// Runs until it is dropped.
@@ -546,7 +587,7 @@ mod tests {
 
     impl Sleeper {
         fn new(mut command: Command) -> Sleeper {
-            let mut child = command.args(["/bin/sh", "-c", "echo; exec sleep 60"]).stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = command.args(["/bin/sh", "-c", "echo; exec sleep 600"]).stdout(Stdio::piped()).spawn().unwrap();
             // Now it is where it was put.
             child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
             Sleeper(child)
@@ -555,12 +596,35 @@ mod tests {
         fn belongs(&self, whose: &Path) -> bool {
             belongs(self.0.id() as i32, &real_path(whose))
         }
+
+        /// What [`inside`] says in there.
+        fn is_inside(&self) -> bool {
+            marked(self.0.id() as i32, REFUSED)
+        }
     }
 
     impl Drop for Sleeper {
         fn drop(&mut self) {
             _ = self.0.kill();
             _ = self.0.wait();
+        }
+    }
+
+    /// A program that starts in the place of another one has its number, as a stranger would later on.
+    #[test]
+    fn a_signal_is_for_one_process_and_not_for_its_number() {
+        for is_for_the_first in [true, false] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "read _; exec /bin/sh -c 'echo; read _'"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            let (mut says, mut hears) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+            let process = || system::Process::of(child.id() as i32).unwrap();
+            let first = process();
+            says.write_all(b"\n").unwrap();
+            hears.read_exact(&mut [0]).unwrap();
+            if is_for_the_first { first } else { process() }.kill();
+            _ = says.write_all(b"\n");
+            assert_eq!(child.wait().unwrap().success(), is_for_the_first);
         }
     }
 
@@ -579,7 +643,7 @@ mod tests {
             Sleeper::new(command)
         };
         let anns = ours(&ann);
-        assert!(anns.belongs(&ann) && !anns.belongs(&ben) && !anns.belongs(dir.path()));
+        assert!(anns.is_inside() && anns.belongs(&ann) && !anns.belongs(&ben) && !anns.belongs(dir.path()));
         let real = real_path(&ann).display().to_string();
         let others = [
             // May write everything.
@@ -593,9 +657,11 @@ mod tests {
         for rules in others {
             let mut command = Command::new("/usr/bin/sandbox-exec");
             command.args(["-p", &format!("(version 1) {rules}")]);
-            assert!(!Sleeper::new(command).belongs(&ann), "{rules}");
+            let other = Sleeper::new(command);
+            assert!(!other.is_inside() && !other.belongs(&ann), "{rules}");
         }
-        assert!(!Sleeper::new(Command::new("/usr/bin/env")).belongs(&ann));
+        let free = Sleeper::new(Command::new("/usr/bin/env"));
+        assert!(!free.is_inside() && !free.belongs(&ann));
         // Everybody on this computer, with the real App Sandbox among them, and whoever has ended.
         let found: Vec<i32> = processes().into_iter().filter(|pid| belongs(*pid, &real_path(&ann))).collect();
         assert_eq!(found, [anns.0.id() as i32]);

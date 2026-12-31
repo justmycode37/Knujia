@@ -82,11 +82,11 @@ fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {
 /// versions themselves stand in the files.
 pub fn describe(view: &View, conflicts: &[Conflict], since: ChangeId) -> Result<Vec<Reply>> {
     // Whoever takes back something large collides with many, and often with the same ones.
-    let (mut said, mut room) = (BTreeSet::new(), 3000);
+    let (mut said, mut room) = (BTreeSet::new(), 1400);
     let mut reason = |c: Change| {
-        let why = if said.insert(c.id) { short(&c.why, room.min(400)) } else { String::new() };
+        let why = if said.insert(c.id) { short(&c.why, room.min(180)) } else { String::new() };
         room -= why.len().min(room);
-        format!("{} by {}: {}. {why}", c.id, c.agent, c.summary).trim_end().to_string()
+        format!("{} by {}: {}. {why}", c.id, c.agent, short(&c.summary, 110)).trim_end().to_string()
     };
     conflicts
         .iter()

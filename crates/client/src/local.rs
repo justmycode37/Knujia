@@ -93,6 +93,9 @@ impl Config {
     pub fn write(&self, dir: &Path) -> Result<()> {
         private_dir(dir)?;
         let own = Own::make(dir, ".knujia".as_ref())?;
+        // Git doesn't see what is in here, whether it is there already or comes later. With `*` ripgrep would find
+        // nothing for the agents either, whose directories are below.
+        own.write(".gitignore", b"/*\n")?;
         own.write("config.json", format!("{}\n", serde_json::to_string_pretty(self)?).as_bytes())?;
         Ok(own.file("config.json", OFlags::RDONLY)?.sync_all()?)
     }
@@ -230,8 +233,8 @@ pub fn let_go() {
     open.into_iter().filter(|fd| *fd > 2).for_each(|fd| _ = unsafe { libc::close(fd) });
 }
 
-/// How long a hub may take to begin, and to end.
-const SLOW: Duration = Duration::from_secs(20);
+/// How long a hub may take to begin, and to end. Tests run beside many others, and have more time.
+const SLOW: Duration = Duration::from_secs(if cfg!(debug_assertions) { 300 } else { 20 });
 
 /// Makes sure that a hub on this computer runs, and isn't older than we are.
 pub fn ensure(hub: &str) -> Result<()> {

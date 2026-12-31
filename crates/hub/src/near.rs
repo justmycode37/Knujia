@@ -305,7 +305,7 @@ pub fn first_time(tx: &Tx, w: WorkspaceId, other: WorkspaceId, what: &str) -> Re
 
 /// `T5 Faster saves: store() keeps what it has`
 fn doing(view: &View, w: &Workspace) -> Result<String> {
-    let note = short(w.note.lines().next().unwrap_or_default(), 160);
+    let note = short(w.note.lines().next().unwrap_or_default(), 100);
     let on = work::doing(view, w)?;
     Ok(if note.is_empty() { on } else { format!("{on}: {note}") })
 }

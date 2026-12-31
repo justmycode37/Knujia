@@ -5,7 +5,8 @@ use crate::crew::{self, Host};
 use crate::project::{Project, Tx, View};
 use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
-use knujia_core::reply::{Reply, short};
+use knujia_core::policy::Policy;
+use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::Millis;
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err, fail, reply};
@@ -26,14 +27,21 @@ pub struct Hub {
     goes_back: AtomicBool,
 }
 
-/// Who calls. The server knows it from their token.
+/// Who calls. The server knows it from their token, except for the model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Caller {
     pub name: String,
+    /// In a call: only if it has named one. After [`Project::meet`]: the last one that it has named.
     pub model: String,
     /// What the program it runs in calls the conversation, or nothing.
     pub session: String,
     pub person: bool,
+}
+
+impl Caller {
+    pub fn named(name: &str) -> Caller {
+        Caller { name: name.into(), ..Caller::default() }
+    }
 }
 
 /// One call of a command.
@@ -172,9 +180,9 @@ impl Project {
         if command.is(Mark::Person) && !who.person {
             return Err(err!("only_people", "Only people can use {}.", command.name).status(403));
         }
-        let ctx = Ctx { project: self, who, id };
         let keeper = matches!(call, Call::Keep(keep) if keep.moment.is_none());
-        self.meet(who, !keeper)?;
+        let who = &self.meet(who, !keeper)?;
+        let ctx = Ctx { project: self, who, id };
         let held = desk.map(|desk| desk::take(&ctx, desk, blobs)).transpose()?;
         if keeper && held.as_ref().is_some_and(|held| held.is_news) {
             // Somebody has edited something, so they are there.
@@ -187,7 +195,11 @@ impl Project {
             mind::read(&ctx, &desk.read)?;
         }
         let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
-        let Found { mut reply, until } = ctx.run(call)?;
+        let Found { mut reply, until } = ctx.run(call).map_err(|error| match &held {
+            // Whoever hears that there is nothing to land has to know what was left out.
+            Some(held) if !held.left_out.is_empty() => error.next(format!("The hub couldn't take these from your directory: {}.", some(not_saved(held), 5))),
+            _ => error,
+        })?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
         // A save may have brought in what they no longer merge with.
         if (held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_))) && reply.get("landed").is_none() {
@@ -201,7 +213,7 @@ impl Project {
                 Ok((to, blobs))
             })?;
             if !command.is(Mark::Internal) {
-                reply.put("not_saved", held.left_out.iter().map(|(path, why)| format!("{}: {why}", short(path, 300))).collect::<Vec<_>>());
+                reply.put("not_saved", not_saved(&held));
             }
             (answer.desk, answer.blobs) = (Some(to), blobs);
         }
@@ -228,13 +240,17 @@ impl Project {
     /// What a person does on the website, with what it is about. Nobody reads the reply there, so their
     /// news waits for a call that is read.
     pub fn on_the_site(&self, who: &Caller, call: &Call, about: &str) -> Result<Reply> {
-        self.meet(who, true)?;
+        let who = &self.meet(who, true)?;
         let ctx = Ctx { project: self, who, id: "" };
         match call {
             Call::Say(a) => talk::send(&ctx, a, about),
             _ => Ok(ctx.run(call)?.reply),
         }
     }
+}
+
+fn not_saved(held: &desk::Held) -> Vec<String> {
+    held.left_out.iter().map(|(path, why)| format!("{}: {why}", short(path, 300))).collect()
 }
 
 impl Ctx<'_> {
@@ -259,7 +275,11 @@ impl Ctx<'_> {
                 if let Some(set) = &a.set {
                     self.project.set_policy(self.project.policy().with(set)?)?;
                 }
-                reply! { "policy": serde_json::to_value(&*self.project.policy())? }
+                let mut policy = Policy::clone(&self.project.policy());
+                if let Some(mirror) = &mut policy.mirror {
+                    mirror.remote = knujia_git::without_password(&mirror.remote, &mirror.remote);
+                }
+                reply! { "policy": serde_json::to_value(policy)?, "trouble": self.project.not_mirrored() }
             }
         }
         .into())

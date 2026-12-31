@@ -3,6 +3,7 @@
 //! can't influence each other.
 
 use crate::hub::{Caller, Ctx};
+use crate::models::{self, Ran};
 use crate::project::{Tx, View};
 use crate::rows::{Agent, Json, Landing, MADE_ON, Review as Given, Submission, TaskState, WorkState, Workspace};
 use crate::show::edits;
@@ -12,7 +13,7 @@ use knujia_core::ids::{ChangeId, SubmissionId};
 use knujia_core::objects::{Draft, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
-use knujia_core::{Hash, Result, err, reply};
+use knujia_core::{Error, Hash, Result, err, reply};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -21,39 +22,68 @@ fn all(view: &View, s: SubmissionId) -> Result<Vec<Given>> {
     view.all("WHERE submission = ?1 ORDER BY at", (s,))
 }
 
-/// Whether this agent's word about a submission counts.
-fn may(view: &View, name: &str, model: &str, s: &Submission) -> Result<bool> {
-    let (me, author) = (view.agent(name)?, view.agent(&s.agent)?);
-    if me.as_ref().is_some_and(|me| me.person) {
-        return Ok(true);
-    }
-    // Two names in one conversation are one author.
-    let session = |agent: Option<Agent>| agent.map(|a| a.session).filter(|s| !s.is_empty());
-    if name == s.agent || session(me).is_some_and(|mine| Some(mine) == session(author)) {
-        return Ok(false);
-    }
-    Ok(differs(view, name, model, s)? || !another_model_is_here(view, s)?)
+/// Why an agent's word about a submission doesn't count.
+enum Unfit {
+    Author,
+    /// Two names in one conversation are one author.
+    SameTalk,
+    /// Somebody is here who runs on another model than the author, and nobody can say that of this one.
+    Model { mine: Ran, authors: Ran },
 }
 
-/// Whether an agent runs on another model than the author. In the crew, whoever takes the model that
-/// its program is set to doesn't say which. Then the program tells them apart.
-fn differs(view: &View, name: &str, model: &str, s: &Submission) -> Result<bool> {
-    let known = |name: &str, model: &str| match model {
-        "" => crew::program_of(view, &Caller { name: name.into(), ..Caller::default() }),
-        _ => Ok(Some(model.to_lowercase())),
-    };
-    let mine = known(name, model)?;
-    Ok(mine.is_some() && mine != known(&s.agent, &s.model)?)
+fn unfit(view: &View, who: &Caller, s: &Submission) -> Result<Option<Unfit>> {
+    let (me, author) = (view.agent(&who.name)?, view.agent(&s.agent)?);
+    if me.as_ref().is_some_and(|me| me.person) {
+        return Ok(None);
+    }
+    if who.name == s.agent {
+        return Ok(Some(Unfit::Author));
+    }
+    let session = |agent: Option<Agent>| agent.map(|a| a.session).filter(|s| !s.is_empty());
+    if session(me).is_some_and(|mine| Some(mine) == session(author)) {
+        return Ok(Some(Unfit::SameTalk));
+    }
+    let [mine, authors] = ran(view, who, s)?;
+    let is_fit = mine.differs(&authors) == Some(true) || !another_model_is_here(view, s)?;
+    Ok((!is_fit).then_some(Unfit::Model { mine, authors }))
+}
+
+/// What an agent and the author have run on since the work began.
+fn ran(view: &View, who: &Caller, s: &Submission) -> Result<[Ran; 2]> {
+    let began = view.workspace(s.workspace)?.at;
+    Ok([models::since(view, who, began)?, models::since(view, &Caller::named(&s.agent), began)?])
 }
 
 /// Another model finds other mistakes, but a team of one model still has to be able to land.
 fn another_model_is_here(view: &View, s: &Submission) -> Result<bool> {
-    for a in view.all::<Agent>("WHERE name <> ?1", (&s.agent,))? {
-        if differs(view, &a.name, &a.model, s)? && (view.project.is_here(&a.name) || crew::can_wake(view, &a.name)?) {
-            return Ok(true);
+    for a in view.all::<Agent>("WHERE NOT person AND name <> ?1", (&s.agent,))? {
+        if view.project.is_here(&a.name) || crew::can_wake(view, &a.name)? {
+            let [theirs, authors] = ran(view, &Caller::named(&a.name), s)?;
+            if theirs.differs(&authors) == Some(true) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+impl Unfit {
+    fn error(self, id: SubmissionId, who: &Caller, author: &str) -> Error {
+        let cannot = |why: String| err!("cannot_review", "You can't review {id}. {why}").status(403);
+        let wants = "this project wants another model than the author's, and one is here";
+        let error = match self {
+            Unfit::Author => cannot("It is your own work.".into()),
+            Unfit::SameTalk => cannot(format!("{author} has made it in the conversation that you are in, so it is your own work.")),
+            Unfit::Model { mine, .. } if mine.on.is_empty() => {
+                return cannot(format!("Nobody knows which model you run on, and {wants}."))
+                    .next(format!("Say it once, in a shell: knujia --as {} --model <its full name> start {id}", who.name))
+                    .next("Or call start for the next thing.");
+            }
+            Unfit::Model { authors, .. } if authors.on.is_empty() => cannot(format!("Nobody knows which model {author} runs on, so it may be yours, and {wants}.")),
+            Unfit::Model { mine, authors } => cannot(format!("Since the work on it began, you have run on {}, {author} on {}, and {wants}.", some(mine.on, 3), some(authors.on, 3))),
+        };
+        error.next("Call start for the next thing.")
+    }
 }
 
 /// How long work that makes the checks weaker waits for somebody else to come.
@@ -67,7 +97,7 @@ fn wanted(view: &View, s: &Submission) -> Result<usize> {
         return Ok(wanted);
     }
     for a in view.all::<Agent>("WHERE NOT person AND name <> ?1", (&s.agent,))? {
-        if view.project.is_here(&a.name) && may(view, &a.name, &a.model, s)? {
+        if view.project.is_here(&a.name) && unfit(view, &Caller::named(&a.name), s)?.is_none() {
             return Ok(1);
         }
     }
@@ -110,7 +140,7 @@ fn is_person(view: &View, name: &str) -> Result<bool> {
 pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
     for s in view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())? {
         let done = all(view, s.id)?.iter().any(|r| r.agent == who.name);
-        if done || approved(view, &s)? || !may(view, &who.name, &who.model, &s)? {
+        if done || approved(view, &s)? || unfit(view, who, &s)?.is_some() {
             continue;
         }
         let wanted = wanted(view, &s)?;
@@ -151,9 +181,8 @@ pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
     if s.state != Landing::Open {
         return Err(err!("not_in_review", "{id} doesn't wait for a review: it is {}.", s.state).status(409).next("Call start for the next thing."));
     }
-    if !may(tx, &who.name, &who.model, &s)? {
-        let why = if s.agent == who.name { "It is your own work." } else { "Its author is you under another name, or runs on the same model, and this project wants another one." };
-        return Err(err!("cannot_review", "You can't review {id}. {why}").status(403).next("Call start for the next thing."));
+    if let Some(unfit) = unfit(tx, who, &s)? {
+        return Err(unfit.error(id, who, &s.agent));
     }
     if let Some(w) = tx.first("WHERE review = ?1 AND agent = ?2 AND state = 'active'", (id, &who.name))? {
         return Ok(w);
@@ -364,6 +393,9 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
     ctx.commit(|tx| {
         let (w, id) = match work::current(tx, &ctx.who.name)?.map(|w| (w.review, w)) {
             Some((Some(id), w)) => (w, id),
+            _ if let Some(s) = decided_without(tx, &ctx.who.name)? => {
+                return Err(err!("not_reviewing", "{} is {} by now, so it needs no review any more.", s.id, s.state).status(409).next("Call start for the next thing."));
+            }
             _ => return Err(err!("not_reviewing", "You are on no review.").status(409).next("start <submission> is the review of a certain one, and start alone the best next thing.")),
         };
         let s = tx.submission(id)?;
@@ -446,6 +478,14 @@ fn check_repair(tx: &Tx, who: &Caller, s: &Submission, w: &Workspace) -> Result<
         Some(less) => Err(err!("weaker", "What you changed takes away something that keeps mistakes out: {less}.").status(409).next("Put it back and call review again. If it should go, call review --verdict changes: its author gets your files, and somebody else looks at them.")),
         None => Ok(()),
     }
+}
+
+/// What an agent was reviewing last, if that was decided before it has said anything.
+fn decided_without(view: &View, who: &str) -> Result<Option<Submission>> {
+    let last: Option<Workspace> = view.first("WHERE agent = ?1 AND review IS NOT NULL ORDER BY id DESC LIMIT 1", (who,))?;
+    let Some(s) = last.and_then(|w| w.review).map(|id| view.submission(id)).transpose()? else { return Ok(None) };
+    let has_said = all(view, s.id)?.iter().any(|r| r.agent == who);
+    Ok((s.state != Landing::Open && !has_said).then_some(s))
 }
 
 /// What a reviewer has repaired becomes part of the submission, which stands on the snapshot that

@@ -482,6 +482,24 @@ fn before_it_stops_an_agent_hears_once_what_it_leaves_behind() {
 }
 
 #[test]
+fn whoever_stops_because_something_is_missing_hears_who_is_making_it() {
+    let world = world();
+    let mut ann = world.agent("ann");
+    ann.ok("start", json!({ "what": "A page with all prices and the tax in them" }));
+    let mut ben = world.agent("ben");
+    ben.ok("start", json!({ "what": "Every price says how much of it is tax" }));
+    let end = ann.ok("keep", json!({ "moment": "end" }));
+    let task = ben.ok("show", json!({ "what": "me" }))["on"].as_str().unwrap().split(": ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    assert!(end["others"].as_str().unwrap().starts_with(&format!("ben is on {task} Every price says how much of it is tax. If you miss")), "{end}");
+    ann.ok("task", json!({ "state": "open", "needs": [task] }));
+    ben.write("src/tax.rs", "pub const TAX: u32 = 19;\n");
+    ben.land("Tax");
+    let begun = ann.ok("start", json!({}));
+    assert!(begun["task"].as_str().unwrap().contains("A page with all prices"), "{begun}");
+    assert!(ann.read("src/tax.rs").contains("19"));
+}
+
+#[test]
 fn a_conversation_that_begins_anew_knows_nothing() {
     let world = world();
     let mut ann = at_work(&world, "ann");

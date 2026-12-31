@@ -2,6 +2,7 @@
 
 use super::access::{Identity, bearer, text};
 use super::{Server, With, tell};
+use crate::hub::Caller;
 use crate::project::Project;
 use crate::team::Newcomer;
 use crate::{Topic, db};
@@ -36,6 +37,8 @@ const SILENCE: Duration = Duration::from_secs(30);
 const LINGER: Duration = Duration::from_secs(2);
 /// Contents in one answer. The client asks again for the rest.
 const FETCHED: usize = 8 << 20;
+/// Of the name of a model, a program or a conversation.
+const NAME: usize = 200;
 
 impl Server {
     /// `Err` only when the hub ends and somebody waits.
@@ -185,8 +188,8 @@ impl Server {
         if let Some(name) = name.as_ref().filter(|name| self.access.is_person(name)) {
             return Err(err!("name_taken", "{name} is a person.").status(409).next("Choose another name."));
         }
-        if [&model, &client, &session].iter().any(|text| text.len() > 200) {
-            fail!("bad_input", "The model, the client and the session have up to 200 letters.");
+        if [&model, &client, &session].iter().any(|text| text.len() > NAME) {
+            fail!("bad_input", "The model, the client and the session have up to {NAME} letters.");
         }
         let project = self.hub.project(&project)?;
         let who = project.join(&Newcomer { name, model, program: client, session, person: false })?;
@@ -255,6 +258,8 @@ struct Asking {
     by: Arc<Identity>,
     project: Arc<Project>,
     id: String,
+    /// What it runs on, if it says so.
+    model: String,
     call: Call,
     desk: Option<Desk>,
     blobs: Blobs,
@@ -269,14 +274,19 @@ struct Ready {
 
 impl Asking {
     fn new(by: Arc<Identity>, project: Arc<Project>, name: &str, id: String, body: &[u8]) -> Result<Asking> {
-        let (Asked { args, desk }, blobs) = unpack(body)?;
-        Ok(Asking { by, project, id, call: Call::read(name, args)?, desk, blobs })
+        let (Asked { args, desk, model }, blobs) = unpack(body)?;
+        if model.len() > NAME {
+            fail!("bad_input", "The name of a model has up to {NAME} letters.");
+        }
+        Ok(Asking { by, project, id, model, call: Call::read(name, args)?, desk, blobs })
     }
 
-    fn call(self) -> Result<(Ready, Asking)> {
+    fn call(mut self) -> Result<(Ready, Asking)> {
         // Before looking, so that nothing slips through between looking and waiting.
         let since = self.project.bell.now();
-        let answer = self.project.call(&self.by.who, &self.id, &self.call, self.desk.as_ref(), &self.blobs)?;
+        // Once is enough: while this one waits, another call may name another model.
+        let who = Caller { model: std::mem::take(&mut self.model), ..self.by.who.clone() };
+        let answer = self.project.call(&who, &self.id, &self.call, self.desk.as_ref(), &self.blobs)?;
         let body = pack(&Answered { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty() }, &answer.blobs)?;
         Ok((Ready { body, since, until: answer.until }, self))
     }

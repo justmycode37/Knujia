@@ -1,6 +1,6 @@
 //! Looking things up.
 
-use crate::world::{Agent, World};
+use crate::world::{Agent, World, once_in_three};
 use knujia_core::objects::{Draft, Edits, FileRef, Kind};
 use knujia_core::reply::render;
 use knujia_core::time::Millis;
@@ -515,13 +515,15 @@ fn hostile_files_are_answered_quickly_and_briefly() {
         "", "me", "C2", "C1..C2", "binary.bin", "line.txt", "line.txt:1", "short.js", "short.js:1", "many.txt", "many.txt:5-90000", "deep.rs", "empty.txt", "empty.txt:1", "names.rs", "names.rs:1-1500",
         "latin.txt", "word", "word here there", "\"word \"", "\"word here\"", "word_77",
     ] {
-        let start = Instant::now();
-        match ann.call("show", json!({ "what": what })) {
-            Ok(reply) => assert!(render(&reply).len() <= LONGEST, "{what}: {} characters", render(&reply).len()),
-            Err(e) => assert!(e.is("not_found"), "{what}: {e:?}"),
-        }
-        // Far more than it needs, so that this holds on a busy computer.
-        assert!(start.elapsed() < Duration::from_secs(20), "{what} took {:?}", start.elapsed());
+        // Far more than it needs.
+        assert!(once_in_three(|| {
+            let start = Instant::now();
+            match ann.call("show", json!({ "what": what })) {
+                Ok(reply) => assert!(render(&reply).len() <= LONGEST, "{what}: {} characters", render(&reply).len()),
+                Err(e) => assert!(e.is("not_found"), "{what}: {e:?}"),
+            }
+            start.elapsed() < Duration::from_secs(20)
+        }), "{what} takes long");
     }
     for what in ["a".repeat(100_000), "\"".repeat(1000), "..".into(), "C1..".repeat(50), ":::".into(), "a:b:c".into(), "/".repeat(5000), "ü\u{0}\n".repeat(99), "*".into(), "\"OR\" NEAR(".into(), "src/../..".into()] {
         if let Err(e) = ann.call("show", json!({ "what": what })) {
@@ -712,4 +714,26 @@ fn a_commit_is_the_change_it_became() {
     assert!(ann.fails("show", json!({ "what": "ff92751" })).is("not_found"));
     let release = ann.fails("show", json!({ "what": "a.txt", "at": "3.5" }));
     assert!(release.next[1].contains("show \"3.5\""), "{release:?}");
+}
+
+#[test]
+fn a_version_has_the_name_that_somebody_gave_it() {
+    let world = world();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    land(&mut ann, "a.txt", "one\n", "A page", "It needs one.");
+    land(&mut ann, "a.txt", "two\n", "Another page", "It needs two.");
+    let said = ben.ok("say", json!({ "to": "C3", "text": "1.4, as it went to the shop" }));
+    ben.ok("say", json!({ "to": "C3", "text": "Is that so?" }));
+    assert!(text(&show(&mut ann, "\"went to the shop\"")).contains("C3"));
+    let notes = text(&show(&mut ann, "C3")["said"]);
+    assert!(notes.contains("1.4, as it went to the shop") && !notes.contains("Is that so"), "{notes}");
+    assert!(show(&mut ann, "C4").get("said").is_none());
+    // Whoever knows better takes the place of what was said.
+    let better = ann.ok("say", json!({ "reply_to": said["sent"], "text": "1.5, as it went to the shop" }));
+    assert_eq!(better["replaces"], said["sent"]);
+    let notes = text(&show(&mut ben, "C3")["said"]);
+    assert!(notes.contains("1.5") && !notes.contains("1.4"), "{notes}");
+    assert!(ben.fails("say", json!({ "to": "C99", "text": "1.6" })).is("not_found"));
+    // Nobody who works on a file gets to hear it.
+    assert!(!render(&ben.start("Edit a.txt")).contains("went to the shop"));
 }

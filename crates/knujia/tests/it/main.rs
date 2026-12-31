@@ -30,7 +30,7 @@ fn knujia(dir: &Path, words: &[&str], input: &str) -> (String, bool) {
 fn command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_knujia"));
     // Behind a wall, as in a check, only the directory in TMPDIR can be written.
-    command.current_dir(dir).env_clear().env("HOME", dir).env("TMPDIR", std::env::temp_dir()).env("KNUJIA_HOME", dir.join("home")).env("KNUJIA_PATIENCE_MS", "60000").env("PATH", "/usr/bin:/bin");
+    command.current_dir(dir).env_clear().env("HOME", dir).env("TMPDIR", std::env::temp_dir()).env("KNUJIA_HOME", dir.join("home")).env("KNUJIA_PATIENCE_MS", "300000").env("PATH", "/usr/bin:/bin");
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }

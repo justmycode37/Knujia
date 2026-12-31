@@ -4,7 +4,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::show::change_line;
-use crate::{Topic, answers, crew, landing, names, near, talk, work};
+use crate::{Topic, answers, crew, landing, models, names, near, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
@@ -63,6 +63,11 @@ fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
     let Some(title) = title else {
         if a.tasks.is_empty() {
             return Err(err!("bad_input", "Give it a title, or say which one to change: task <id>."));
+        }
+        // Several at once from whoever is on a wish are its parts, and it isn't true before they are done.
+        if let Some(goal) = work::current(tx, &who.name)?.and_then(|w| w.task).map(|id| tx.task(id)).transpose()?.filter(Task::is_goal) {
+            let parts = split(tx, who, &goal, &a.tasks)?;
+            return Ok(reply! { "task": line(tx, &tx.task(goal.id)?, false)?, "parts": parts });
         }
         return Ok(reply! { "tasks": lines(tx, &add(tx, who, &a.tasks, &origin)?)? });
     };
@@ -193,10 +198,11 @@ pub fn builders(view: &View, goal: TaskId) -> Result<Vec<Agent>> {
 
 /// Whether somebody has nothing to do with what was built for a wish, and is no copy of those who have.
 pub fn is_fresh(view: &View, who: &Caller, goal: TaskId) -> Result<bool> {
-    let mine = crew::program_of(view, who)?;
+    let began = view.task(goal)?.at;
+    let mine = models::since(view, who, began)?;
     for b in builders(view, goal)? {
-        let theirs = crew::program_of(view, &Caller { name: b.name.clone(), ..Caller::default() })?;
-        if b.name == who.name || mine.is_some() && mine == theirs || !who.model.is_empty() && who.model.eq_ignore_ascii_case(&b.model) {
+        let theirs = models::since(view, &Caller::named(&b.name), began)?;
+        if b.name == who.name || mine.differs(&theirs) == Some(false) {
             return Ok(false);
         }
     }
@@ -295,7 +301,7 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
     }
     // What nobody is on belongs to everybody.
     if let Some(whose) = task.agent.as_ref().filter(|whose| !who.person && ![*whose, &task.made_by].contains(&&who.name)) {
-        return Err(err!("not_yours", "Only {whose} can say that {} is {state}.", task.id).status(403).next(format!("Tell them: say --to {}.", task.id)));
+        return Err(err!("not_yours", "{whose} is on {}, so only they, whoever made it or a person can say that it is {state}.", task.id).status(403).next(format!("Tell them: say --to {}.", task.id)));
     }
     if state == TaskWord::Done && note.is_empty() && task.state != TaskState::Done {
         return Err(err!("note_needed", "Say in \"note\" what came out of {}.", task.id).next("A task that changes files closes by itself when its work lands."));

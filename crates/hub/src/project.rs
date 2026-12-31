@@ -21,7 +21,7 @@ use parking_lot::{Mutex, RwLock};
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Params, ToSql};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -67,6 +67,12 @@ const STEPS: &[&str] = &[
        by INTEGER NOT NULL REFERENCES workspaces, file TEXT NOT NULL, handed INTEGER NOT NULL, both INTEGER NOT NULL,
        PRIMARY KEY (work, path)) WITHOUT ROWID;
      CREATE INDEX IF NOT EXISTS taken_by ON taken (by);",
+    // What each agent has run on, and from when: a row for every change. And the program it came with.
+    "CREATE TABLE models (id INTEGER PRIMARY KEY, agent TEXT NOT NULL, model TEXT NOT NULL, at INTEGER NOT NULL);
+     CREATE INDEX models_agent ON models (agent, id);
+     INSERT INTO models (agent, model, at) SELECT name, model, at FROM agents WHERE model <> '';
+     ALTER TABLE agents ADD COLUMN program TEXT NOT NULL DEFAULT '';
+     UPDATE agents SET program = ifnull((SELECT program FROM crew WHERE agent = name), '');",
 ];
 
 pub struct Project {
@@ -85,6 +91,8 @@ pub struct Project {
     pub(crate) presence: Presence,
     pub(crate) versions: Versions,
     pub(crate) up_to_date: mind::UpToDate,
+    /// Agents that have already received the one-time team rules in this hub run.
+    pub(crate) team_told: Mutex<HashSet<String>>,
     pub(crate) crew: Crew,
     pub(crate) previews: Previews,
     /// Why no check can run right now.
@@ -114,6 +122,7 @@ impl Project {
             presence: Presence::default(),
             versions: Versions::default(),
             up_to_date: mind::UpToDate::default(),
+            team_told: Mutex::default(),
             index,
             crew: Crew::new(host),
             previews: Previews::new(home),
@@ -358,4 +367,35 @@ impl Tx<'_> {
 pub fn chain(before: Option<Hash>, c: &Change) -> Result<Hash> {
     let fields = (before, c.id, c.tree, c.kind, &c.agent, &c.model, c.task, c.submission, &c.summary, &c.why, &c.ruled_out, &c.people, &c.detail.0, c.at);
     Ok(Hash::of(&serde_json::to_vec(&fields)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Our own hub stopped there. Whoever was in it still counts as what it has run on.
+    #[test]
+    fn data_from_before_models_were_kept_go_on_with_what_was_known() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("p.db");
+        let old = Db::open(&path, &STEPS[..11]).unwrap();
+        old.write(|db| {
+            db.execute_batch(
+                "INSERT INTO agents (name, person, model, session, at, seen) VALUES ('ann', 0, 'claude-opus-5-6', 's', 1, 2), ('ben', 0, '', 't', 3, 4);
+                 INSERT INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES ('ben', 'codex', '', '', '', 0, 0, '');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+        let project = Project::open("p", &path, None).unwrap();
+        project
+            .read(|view| {
+                assert_eq!(view.value::<i64>("PRAGMA user_version", ())?, Some(STEPS.len() as i64));
+                assert_eq!(view.row::<(String, String, i64)>("SELECT agent, model, at FROM models", ())?, Some(("ann".into(), "claude-opus-5-6".into(), 1)));
+                assert_eq!(view.column::<String>("SELECT program FROM agents ORDER BY id", ())?, ["", "codex"]);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

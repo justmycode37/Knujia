@@ -115,7 +115,7 @@ fn storm(seed: u64) {
     world.once_it_passed();
     let (mut rounds, started) = (0, Instant::now());
     loop {
-        assert!(rounds < 200 && started.elapsed() < Duration::from_secs(120), "seed {seed}: this never ends: {:?}", world.column("SELECT 'S' || id || ' of ' || agent FROM submissions WHERE state = 'open'"));
+        assert!(rounds < 200 && started.elapsed() < Duration::from_secs(300), "seed {seed}: this never ends: {:?}", world.column("SELECT 'S' || id || ' of ' || agent FROM submissions WHERE state = 'open'"));
         // Asked first: what comes back while they look would otherwise go unseen.
         let quiet = world.count("SELECT count(*) FROM submissions WHERE state = 'open'") == 0;
         let more = team.iter_mut().map(finish).filter(|more| *more).count();

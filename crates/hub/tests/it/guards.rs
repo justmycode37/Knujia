@@ -4,6 +4,7 @@
 use crate::world::{Agent, World};
 use knujia_checks::{Slots, Stop};
 use knujia_hub::checking::Trouble;
+use knujia_hub::team::Newcomer;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -95,11 +96,15 @@ fn what_waits_for_a_review_holds_nobody_up() {
 #[test]
 fn a_check_that_runs_goes_on_when_others_come() {
     let world = begin();
-    world.check("sleep 0.3");
+    world.check("touch ~/begun; until test -e ~/go; do sleep 0.01; done");
+    let home = world.home().join("slots/1/home");
     hand_in(&mut joins(&world, "ann"), "x", "x\n");
     let _line = world.line_with(1);
-    std::thread::sleep(Duration::from_millis(100));
+    world.wait_for("the check to begin", || home.join("begun").exists());
     hand_in(&mut joins(&world, "ben"), "y", "y\n");
+    // Time for the line to hear of it. If it takes longer, this test says less.
+    std::thread::sleep(Duration::from_millis(100));
+    std::fs::write(home.join("go"), "").unwrap();
     world.settled();
     assert_eq!(world.count("SELECT count(DISTINCT tree) FROM check_runs WHERE tree IN (SELECT tree FROM changes WHERE id > 2)"), 2);
 }
@@ -124,7 +129,7 @@ fn a_check_that_nobody_needs_any_more_ends_and_says_nothing() {
     world.wait_for("the check to begin", || begun.exists());
     let started = Instant::now();
     drop(line);
-    assert!(started.elapsed() < Duration::from_secs(60));
+    assert!(started.elapsed() < Duration::from_secs(300));
 }
 
 #[test]
@@ -600,10 +605,10 @@ fn a_check_that_is_killed_once_runs_again() {
 #[test]
 fn a_disk_that_runs_full_during_a_check_blames_nobody() {
     let world = begin();
-    world.check("sleep 0.3; exit 1");
+    world.check("touch ~/begun; sleep 600; exit 1");
     hand_in(&mut joins(&world, "ann"), "x", "x\n");
-    let line = world.line();
-    std::thread::sleep(Duration::from_millis(150));
+    let line = world.line_with(1);
+    world.wait_for("the check to begin", || world.home().join("slots/1/home/begun").exists());
     line.slots.keep_free(u64::MAX);
     world.wait_for("the trouble", || world.project.trouble().is_some());
     assert_eq!((states(&world), runs(&world)), (vec!["ann open".into()], 0));
@@ -769,6 +774,99 @@ fn another_model_reviews_as_long_as_one_is_here() {
     assert!(takes(&mut twin, "S2")["review"].is_string());
 }
 
+/// Seen with a real agent: its very first call didn't name one, and no later one could.
+#[test]
+fn a_model_that_is_named_later_counts() {
+    let (world, _ann) = in_review(1);
+    let mut neon = world.agent("neon");
+    neon.who.model.clear();
+    neon.save();
+    let error = neon.fails("start", json!({ "what": "S2" }));
+    assert!(error.message.contains("Nobody knows which model you run on") && error.next[0].ends_with("knujia --as neon --model <its full name> start S2"), "{error:?}");
+    neon.who.model = "gemini-4-neon".into();
+    assert!(takes(&mut neon, "S2")["review"].is_string());
+    // It needn't say it again, also not to a hub that has just started.
+    neon.who.model.clear();
+    verdict(&mut neon, FINE);
+    assert_eq!(world.column("SELECT model FROM reviews"), ["gemini-4-neon"]);
+    let who = neon.who.clone();
+    drop((neon, _ann));
+    let world = world.restart();
+    assert_eq!(world.project.meet(&who, true).unwrap().model, "gemini-4-neon");
+}
+
+#[test]
+fn naming_another_model_only_to_review_changes_nothing() {
+    let world = begin();
+    world.rules(json!({ "approvals": 1 }));
+    let [mut ann, mut twin, mut other] = [("ann", "claude-opus-5-6"), ("twin", "claude-opus-5-6[1m]"), ("other", "gpt-6.3-astra")].map(|(name, model)| {
+        let mut who = world.agent(name);
+        who.who.model = model.into();
+        who.save();
+        who
+    });
+    hand_in(&mut ann, "a.txt", "one\n2\n3\n4\n5\n");
+    ann.who.model = "gemini-4-neon".into();
+    assert!(ann.fails("start", json!({ "what": "S2" })).message.ends_with("It is your own work."));
+    twin.who.model = "gemini-4-neon".into();
+    let error = twin.fails("start", json!({ "what": "S2" }));
+    assert!(error.message.contains("you have run on claude-opus-5-6[1m], gemini-4-neon, ann on claude-opus-5-6"), "{error:?}");
+    assert!(takes(&mut other, "S2")["review"].is_string());
+}
+
+#[test]
+fn whoever_changes_their_model_is_somebody_else_for_what_begins_after_that() {
+    let world = begin();
+    world.rules(json!({ "approvals": 1 }));
+    let [mut ann, mut ben, mut cid] = [("ann", "opus"), ("ben", "opus"), ("cid", "astra")].map(|(name, model)| {
+        let mut who = world.agent(name);
+        who.who.model = model.into();
+        who.save();
+        who
+    });
+    let later = || {
+        let now = knujia_core::time::now();
+        world.wait_for("the next millisecond", || knujia_core::time::now() > now);
+    };
+    ben.who.model = "neon".into();
+    ben.save();
+    later();
+    hand_in(&mut ann, "a.txt", "one\n2\n3\n4\n5\n");
+    assert!(takes(&mut ben, "S2")["review"].is_string());
+    verdict(&mut ben, FINE);
+    // An author that changes in the middle has made it with both.
+    cid.ok("start", json!({ "what": "More" }));
+    cid.write("c.txt", "c\n");
+    cid.save();
+    later();
+    cid.who.model = "neon".into();
+    cid.ok("land", json!({ "summary": "More", "why": "It was missing." }));
+    assert!(ben.fails("start", json!({ "what": "S3" })).message.contains("you have run on neon, cid on astra, neon"));
+    assert!(takes(&mut ann, "S3")["review"].is_string());
+}
+
+#[test]
+fn two_agents_of_one_program_are_one_model_until_they_say_more() {
+    let world = begin();
+    world.rules(json!({ "approvals": 1 }));
+    let [mut ann, mut ben, mut cid] = [("ann", "claude"), ("ben", "claude"), ("cid", "codex")].map(|(name, program)| {
+        world.project.join(&Newcomer { name: Some(name.into()), program: program.into(), ..Newcomer::default() }).unwrap();
+        let mut who = world.agent(name);
+        who.who.model.clear();
+        who.save();
+        who
+    });
+    hand_in(&mut ann, "a.txt", "one\n2\n3\n4\n5\n");
+    assert!(ben.fails("start", json!({ "what": "S2" })).is("cannot_review"));
+    ben.who.model = "claude-sonnet-5-6".into();
+    let error = ben.fails("start", json!({ "what": "S2" }));
+    assert!(error.message.contains("Nobody knows which model ann runs on"), "{error:?}");
+    ann.who.model = "claude-opus-5-6".into();
+    ann.save();
+    assert!(takes(&mut ben, "S2")["review"].is_string());
+    assert!(cid.ok("start", json!({})).get("review").is_none(), "somebody is at it");
+}
+
 /// Seen with a real crew: a second Claude reviewed the first one, and Codex slept.
 #[test]
 fn in_the_crew_another_program_is_another_model() {
@@ -782,6 +880,7 @@ fn in_the_crew_another_program_is_another_model() {
     });
     for (name, program) in crew {
         world.project.write(|tx| tx.run("INSERT INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES (?1, ?2, '', '', '', 0, 0, '')", (name, program))).unwrap();
+        world.project.join(&Newcomer { name: Some(name.into()), program: program.into(), ..Newcomer::default() }).unwrap();
     }
     cid.save();
     world.time_out();

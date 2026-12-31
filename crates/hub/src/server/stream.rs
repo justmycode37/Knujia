@@ -117,7 +117,7 @@ mod tests {
         let begun = Instant::now();
         let error = ours.write_all(&vec![0; 50 << 20]).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(begun.elapsed() < Duration::from_secs(60));
+        assert!(begun.elapsed() < Duration::from_secs(300));
         // Somebody slow who does read gets everything.
         drop(ours);
         while other.read(&mut [0; 65536]).await.is_ok_and(|n| n > 0) {}

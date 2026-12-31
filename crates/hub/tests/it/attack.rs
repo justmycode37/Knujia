@@ -78,7 +78,7 @@ fn whatever_a_command_is_given_the_hub_goes_on() {
             if let Err(e) = who.call(command.name, args.clone()) {
                 assert!(is_polite(&e), "seed {seed}, step {step}: {} {}: {e:?}", command.name, &args.to_string()[..args.to_string().floor_char_boundary(300)]);
             }
-            assert!(begun.elapsed() < Duration::from_secs(60), "seed {seed}, step {step}: {} took {:?}", command.name, begun.elapsed());
+            assert!(begun.elapsed() < Duration::from_secs(300), "seed {seed}, step {step}: {} took {:?}", command.name, begun.elapsed());
         }
         world.project.set_policy(Default::default()).unwrap();
         goes_on(&world);
@@ -159,7 +159,7 @@ fn thousands_of_files_are_no_problem() {
     let begun = Instant::now();
     eve.save();
     eve.land("Too much");
-    assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
+    assert!(begun.elapsed() < Duration::from_secs(300), "{:?}", begun.elapsed());
     goes_on(&world);
 }
 

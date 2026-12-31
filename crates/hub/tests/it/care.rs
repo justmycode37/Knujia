@@ -211,6 +211,16 @@ fn people_hear_what_does_not_get_well_by_itself() {
     assert!(project.failing(Duration::ZERO).unwrap().contains("no copy"));
     assert_eq!(project.trouble(), None);
 
+    // What only a person can settle is said at once, but only if they want a copy elsewhere.
+    project.went("Git", &Err(err!("git_refused", "main is protected.")));
+    assert_eq!(project.trouble(), None);
+    world.rules(json!({ "mirror": { "remote": "https://pat:geheim@github.com/pat/shop" } }));
+    assert!(project.trouble().unwrap().contains("Nothing new gets to GitHub: a rule there"));
+    let said = world.person("kim").ok("policy", json!({})).to_string();
+    assert!(said.contains("Nothing new gets to GitHub") && said.contains("…@github.com") && !said.contains("geheim"), "{said}");
+    project.went("Git", &Err(err!("git_failed", "Nobody answers.")));
+    assert_eq!(project.trouble(), None);
+
     project.care(NEVER).unwrap();
     project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
     assert!(project.failing(Duration::ZERO).unwrap().contains("in Git"));

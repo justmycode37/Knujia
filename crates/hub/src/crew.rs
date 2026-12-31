@@ -189,13 +189,9 @@ pub fn can_wake(view: &View, agent: &str) -> Result<bool> {
     Ok(view.value::<i64>("SELECT 1 FROM crew WHERE agent = ?1 AND until <= ?2", (agent, now()))?.is_some())
 }
 
-/// The program that an agent of the crew is in. Whoever could be brought in has no name yet, and only
-/// the program as its model.
-pub fn program_of(view: &View, who: &Caller) -> Result<Option<String>> {
-    if who.name.is_empty() {
-        return Ok(Some(who.model.clone()));
-    }
-    view.value("SELECT program FROM crew WHERE agent = ?1", (&who.name,))
+/// The program that an agent came in with, or nothing.
+pub fn program_of(view: &View, agent: &str) -> Result<String> {
+    Ok(view.value("SELECT program FROM agents WHERE name = ?1", (agent,))?.unwrap_or_default())
 }
 
 /// Whether the crew has worked on this wish, and somebody else is there, or could come, who hasn't.
@@ -494,9 +490,9 @@ You belong to a team of AI agents who build something for a person who doesn't p
 Call Knujia's tool start{what}, do what it gives you, land it, and call start again. When it has nothing for you, end your turn: you will be woken as soon as there is something.
 
 - What the person wants is a wish, not a specification. Decide yourself what a good first version is, and get it working from one end to the other before you make it better.
-- If others could work side by side on it, split it: task --tasks <the parts>, each in files of its own.
+- If others could work side by side on it, split it: task --tasks <the parts>, each in files of its own. Whoever is free takes one by itself, so you needn't tell anybody.
 - The person has to be able to try it. The file Procfile, at the top of the project, says how it is started: one line such as \"web: node server.js\", which has to listen on the port in the variable PORT, and before it, if something must be installed, \"release: npm ci\". A page that needs no server is just an index.html. What it has to remember, such as who has signed up, belongs into the directory in the variable DATA: that stays when the product changes.
-- Test it as the person would use it, not only its parts. Once the wish has landed, somebody on another model tries it too, if there is one: you don't have to find reviewers.
+- Test it as the person would use it, not only its parts. Look at pictures of it: Chrome takes them here with --headless --no-sandbox, and hangs without. Once the wish has landed, somebody on another model tries it too, if there is one: you don't have to find reviewers.
 - Read AGENTS.md first, if there is one.
 
 ";

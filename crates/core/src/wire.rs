@@ -22,6 +22,9 @@ pub struct Request {
     pub args: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk: Option<Desk>,
+    /// What the agent runs on, if its program or it itself says so. That can change with every call.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 /// What an agent's directory holds: a snapshot, and edits on top of it.
@@ -145,7 +148,7 @@ mod tests {
         let data: Arc<[u8]> = b"hello\0world".as_slice().into();
         let hash = Hash::of(&data);
         let edits = [("a".to_string(), Some(FileRef { kind: Kind::File, hash })), ("b".to_string(), None)].into();
-        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }], stays: false }) };
+        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }], stays: false }), model: String::new() };
         let mut packed = pack(&sent, &[(hash, data.clone())]).unwrap();
         let (got, blobs) = unpack::<Request>(&packed).unwrap();
         assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(&sent).unwrap());

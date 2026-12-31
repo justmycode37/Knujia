@@ -189,6 +189,9 @@ fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) ->
         }
         Some(Ref::Message(id)) => return Err(err!("bad_reader", "{id} is a message.").next(format!("Answer it: say --reply_to {id}."))),
         Some(id) => {
+            if let Ref::Change(id) = id {
+                to.places.push(place_of(tx.get_change(id)?.id));
+            }
             if let Some(agent) = whose(tx, &id)? {
                 return Ok((name.into(), vec![agent], direct));
             }
@@ -201,7 +204,7 @@ fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) ->
     if let (Some(agent), None) = (fits.next(), fits.next()) {
         return Ok((agent.clone(), vec![agent.clone()], direct));
     }
-    let Some(path) = known_path(tx, who, name)? else { return Err(unknown_reader(tx, wanted, here)?) };
+    let Some(path) = known_path(tx, who, name)? else { return Err(unknown_reader(tx, who, wanted, here)?) };
     let mut readers = if path == "." { here } else { workers(tx, &path)? };
     if asks && readers.iter().all(|reader| *reader == who.name) {
         // Nobody is at it now, but somebody knows it.
@@ -224,13 +227,21 @@ pub fn whose(view: &View, id: &Ref) -> Result<Option<String>> {
     Ok(agent.flatten())
 }
 
-fn unknown_reader(view: &View, wanted: &str, mut here: Vec<String>) -> Result<Error> {
+fn unknown_reader(view: &View, who: &Caller, wanted: &str, mut here: Vec<String>) -> Result<Error> {
     let wanted = short(wanted, 80);
     if wanted.contains(['/', '.']) {
         let file = wanted.trim_end_matches('/').rsplit('/').next().unwrap_or_default().replace(['%', '_'], "");
         let similar: Vec<String> = view.column("SELECT path FROM paths WHERE path LIKE '%' || ?1 ORDER BY length(path) LIMIT 3", (file,))?;
         let error = err!("no_such_path", "There is no {wanted} in this project.").status(404);
-        return Ok(error.next(if similar.is_empty() { "Say it to the directory it will be in.".into() } else { format!("Perhaps you mean {}.", some(similar, 3)) }));
+        // It will be there, but what is said has to lie somewhere now.
+        let mut there = wanted.trim_end_matches('/');
+        while there != "." {
+            there = there.rsplit_once('/').map_or(".", |(above, _)| above);
+            if known_path(view, who, there)?.is_some() {
+                break;
+            }
+        }
+        return Ok(error.next(if similar.is_empty() { format!("If it is still to come, say it to what it will be in: say --to {there}.") } else { format!("Perhaps you mean {}.", some(similar, 3)) }));
     }
     let like = wanted.to_lowercase();
     here.sort_by_cached_key(|name| distance(&name.to_lowercase(), &like));
@@ -323,7 +334,7 @@ fn tell_sender(tx: &Tx, a: &Say, to: &To, asks: bool, reply: &mut Reply) -> Resu
     if readers.is_empty() {
         reply.put("next", match to.task {
             Some(task) => format!("Nobody is on {task}. Whoever takes it reads this."),
-            None if !asks && !to.places.is_empty() => "Nobody is there now; whoever works there later reads this.".into(),
+            None if !asks && !to.places.is_empty() => "Nobody is there now; whoever comes to it later reads this.".into(),
             None => "Nobody can answer now. Decide yourself and go on.".into(),
         });
     }
@@ -541,7 +552,11 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
         return Ok(m.text.clone());
     }
     let person = view.is_person(&m.sender)?;
-    let mut line = format!("{} from {}{}", m.id, m.sender, if person { " (a person)" } else { "" });
+    // An agent that talks with its person in a chat takes "a person" for somebody else, and asks
+    // whether it should do what they say.
+    let is_only_one = || Ok::<_, Error>(view.value::<i64>("SELECT count(*) FROM agents WHERE person", ())? == Some(1));
+    let whose = if !person { "" } else if is_only_one()? { " (your person)" } else { " (a person)" };
+    let mut line = format!("{} from {}{whose}", m.id, m.sender);
     // What isn't true any more is better forgotten than quoted.
     match m.reply_to.map(|id| view.message(id)).transpose()?.filter(|original| !original.sender.is_empty() && original.state != Talk::Replaced) {
         Some(original) => {
@@ -601,6 +616,22 @@ pub fn about(view: &View, paths: &[String]) -> Result<Vec<String>> {
         let (from, to) = below(path);
         said.extend(view.column("SELECT message FROM places WHERE path > ?1 AND path < ?2 LIMIT 20", (from, to))?.into_iter().map(|id| (id, usize::MAX)));
     }
+    lasting(view, said)
+}
+
+/// What was said about a change, such as the name that people have for this version.
+pub fn about_change(view: &View, id: ChangeId) -> Result<Vec<String>> {
+    let said: Vec<MessageId> = view.column("SELECT message FROM places WHERE path = ?1 ORDER BY message DESC LIMIT 20", (place_of(id),))?;
+    lasting(view, said.into_iter().map(|id| (id, 0)).collect())
+}
+
+/// Where the words about a change are kept. No path of a project begins like this.
+fn place_of(id: ChangeId) -> String {
+    format!("/{id}")
+}
+
+/// What still holds, with the longest path first.
+fn lasting(view: &View, said: Vec<(MessageId, usize)>) -> Result<Vec<String>> {
     let mut found = BTreeMap::new();
     for (id, length) in said {
         let m = view.message(id)?;

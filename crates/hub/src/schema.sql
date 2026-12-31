@@ -211,7 +211,7 @@ CREATE INDEX messages_reply_to ON messages (reply_to) WHERE reply_to IS NOT NULL
 CREATE INDEX messages_open ON messages (id) WHERE state = 'open';
 CREATE INDEX messages_due ON messages (due) WHERE due IS NOT NULL;
 
--- What was said to files and directories, for whoever works there later.
+-- What was said to files, directories and changes (/C3), for whoever comes to them later.
 CREATE TABLE places (
   path TEXT NOT NULL,                 -- ".": the whole project
   message INTEGER NOT NULL REFERENCES messages,

@@ -31,6 +31,9 @@ pub struct Change {
     /// A person's name or an agent's.
     pub author: String,
     pub person: bool,
+    /// In whose name it goes out, as in "Pat <pat@example.org>". Without one it has an address that
+    /// belongs to nobody, and services that deploy only for people they know leave it alone.
+    pub on_behalf_of: Option<String>,
     /// Empty if unknown.
     pub model: String,
     pub at: Millis,
@@ -93,6 +96,56 @@ pub struct Repository {
     pub branch: Option<String>,
     /// Where its `origin` is.
     pub remote: Option<String>,
+}
+
+/// Where a person's repository is shared with others.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shared {
+    pub remote: String,
+    pub branch: String,
+    /// Who they are in its commits.
+    pub person: Option<String>,
+}
+
+/// Where the `origin` of a repository is, if whoever sits here may push to it right now, and has in
+/// front of them what everybody gets there: its main branch, not something half done. Nothing is
+/// pushed, nobody is asked for a password, and it takes seconds at most.
+pub fn shared(dir: &Path) -> Option<Shared> {
+    let line = |args: &[&str]| program::ask(dir, args).map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
+    let Repository { branch: Some(branch), .. } = repository(dir)? else { return None };
+    let mut remote = line(&["remote", "get-url", "--push", "origin"])?;
+    if !remote.contains(':') {
+        remote = dir.join(remote).canonicalize().ok()?.to_str()?.into();
+    }
+    let head = program::ask_far(dir, &["ls-remote", "--symref", "--", &remote, "HEAD"])?;
+    let main = head.lines().find_map(|line| line.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD"));
+    if main.is_some_and(|main| main != branch) {
+        return None;
+    }
+    program::ask_far(dir, &["push", "--dry-run", "--no-verify", "--quiet", "--recurse-submodules=no", "--", &remote, "HEAD:refs/heads/knujia-may-push"])?;
+    let person = line(&["config", "user.name"]).zip(line(&["config", "user.email"])).map(|(name, address)| format!("{name} <{address}>"));
+    Some(Shared { remote, branch, person })
+}
+
+/// A text about a remote without the password that may be in its address.
+pub fn without_password(text: &str, remote: &str) -> String {
+    match remote.split_once("://").filter(|(kind, _)| kind.starts_with("http")).and_then(|(_, rest)| rest.split('/').next()?.rsplit_once('@')) {
+        Some((secret, _)) => text.replace(secret, "…"),
+        None => text.into(),
+    }
+}
+
+/// What people call the place that an address leads to.
+pub fn place(remote: &str) -> String {
+    let rest = remote.split_once("://").map_or(remote, |(_, rest)| rest);
+    let host = rest.split_once('/').map_or(rest, |(host, _)| host);
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host).split(':').next().unwrap_or_default();
+    match host.to_lowercase() {
+        host if host.contains("github") => "GitHub".into(),
+        host if host.contains("gitlab") => "GitLab".into(),
+        host if host.contains('.') && !host.starts_with('.') => host,
+        _ => "the copy in Git".into(),
+    }
 }
 
 /// Looks at a directory. `None` if it isn't the top of a Git repository with at least one commit.

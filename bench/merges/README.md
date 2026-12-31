@@ -44,6 +44,24 @@ Each of the 26 is a conflict or right now, by a rule with a test. So:
 | `[]T{{l: a}, b}`, or a test without the `@Test` that all others got | What one side did to all of a kind must be there on a new one |
 | `python` and `python>=3.10` in one list | One dependency, one entry |
 
+## Fewer rules
+
+All numbers above are from the merger with twelve rules on lines. Six are gone since then: sorted imports, names in one import, blocks that moved, new indentation, the same change in the middle of two others, and two edits on one line. `merge.rs` has 1,661 lines instead of 2,502, tests not counted. Merging by meaning does nearly all of what the first five did.
+
+What that costs was measured on another, smaller set, before and after with the same merges: cargo, clippy, junit5, pytest, prometheus, rails, symfony, bitcoin, git, numpy, jenkins and matplotlib, each since 2019. moby and webpack were too big to fetch again.
+
+| Rules | Merges | Git collides | Knujia settles | as people did, to the byte |
+|---|---:|---:|---:|---:|
+| twelve | 16,219 | 1,620 | 529 | 345 |
+| six | 16,219 | 1,620 | 498 | 326 |
+
+- 33 that were settled are conflicts now, 25 of them had come out as people did. 2 conflicts are settled: one as people did, the other without a test that one side had deleted and people kept.
+- Two edits on one line went because the rule settled 12, 10 as people did, and could be wrong unnoticed: an apostrophe hid a bracket from it.
+- "The same change, and one side did more" settled 48, 45 as people did, so it stayed. But it could bring back a line that one side had deleted. Now it wants to know what the shared change took the place of. That costs 13 of the 33.
+- Imports that were in order stay in order also when they are merged by meaning. 12 merges that had only the order wrong come out as people wrote them now.
+- In the 14,599 merges where Git sees no collision, not one comes out differently.
+- On the large set only a version on the way was measured: 919 instead of 931 settled. It lacked the rule about nearly the same block next to itself, and three merges had a block twice. So that rule stayed.
+
 ## Where Git sees no collision
 
 In 22,336 merges Git reports nothing. Knujia comes to the same bytes in all but 20 of them:

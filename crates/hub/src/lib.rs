@@ -36,6 +36,7 @@ pub mod landing;
 mod merging;
 mod mind;
 mod mirror;
+mod models;
 mod names;
 mod near;
 mod preview;

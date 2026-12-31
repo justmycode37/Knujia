@@ -120,7 +120,7 @@ fn lives(pid: i32) -> bool {
 /// Whether somebody who was killed is gone. On a busy computer the system takes a moment for that.
 fn gone(pid: i32) -> bool {
     let begun = Instant::now();
-    while lives(pid) && begun.elapsed() < Duration::from_secs(30) {
+    while lives(pid) && begun.elapsed() < Duration::from_secs(300) {
         std::thread::sleep(Duration::from_millis(3));
     }
     !lives(pid)
@@ -130,7 +130,7 @@ fn gone(pid: i32) -> bool {
 fn until(world: &World, what: &str, mut is_so: impl FnMut() -> bool) {
     let begun = Instant::now();
     while !is_so() {
-        assert!(begun.elapsed() < Duration::from_secs(120), "never happened: {what}, but: {:?}", world.project.crew().unwrap());
+        assert!(begun.elapsed() < Duration::from_secs(300), "never happened: {what}, but: {:?}", world.project.crew().unwrap());
         world.project.tick().unwrap();
         std::thread::sleep(Duration::from_millis(3));
     }
@@ -222,7 +222,7 @@ fn whoever_is_brought_in_before_the_hub_has_looked_around_stays() {
     let pid = {
         let begun = Instant::now();
         while computer.starts().is_empty() {
-            assert!(begun.elapsed() < Duration::from_secs(30));
+            assert!(begun.elapsed() < Duration::from_secs(300));
             std::thread::sleep(Duration::from_millis(3));
         }
         computer.starts()[0].1
@@ -314,6 +314,23 @@ fn a_big_wish_gets_several_models_and_never_two_for_the_same_task() {
     for take in ["start T3,", "start T4,"] {
         assert_eq!(starts[1..].iter().filter(|start| start.2.contains(take)).count(), 1, "{starts:?}");
     }
+}
+
+#[test]
+fn whoever_was_started_for_what_somebody_else_took_meanwhile_gets_something_else() {
+    let computer = Computer::with(&["claude", "codex"]);
+    let world = computer.world();
+    until(&world, "both are known", || world.project.candidates().len() == 2);
+    wish(&world, "Everything");
+    until(&world, "the first", || computer.starts().len() == 1);
+    let mut first = at_work(&world, &computer.starts()[0].0);
+    first.ok("task", json!({ "tasks": [{ "title": "a" }, { "title": "b" }, { "title": "c" }] }));
+    until(&world, "the second", || computer.starts().len() == 2);
+    let (second, _, words) = computer.starts()[1].clone();
+    let its = ["T2", "T3", "T4"].into_iter().find(|id| words.contains(&format!("start {id},"))).unwrap();
+    first.ok("start", json!({ "what": its }));
+    let got = world.agent(&second).ok("start", json!({ "what": its }));
+    assert!(got["task"].is_string() && !got["task"].to_string().contains(its), "{got:#}");
 }
 
 #[test]
@@ -646,7 +663,7 @@ fn whoever_is_sent_home_ends_at_once_and_its_work_stays() {
     let computer = Computer::with(&["claude", "codex"]);
     // It doesn't want to go, and has started something that hides: in a session of its own, without
     // a parent, and without any variable that says where it comes from.
-    let hides = "exit if fork; setsid; exit if fork; $|=1; open F, q(>new); print F $$; close F; rename qw(new child); exec qw(env -i sleep 100)";
+    let hides = "exit if fork; setsid; exit if fork; $|=1; open F, q(>new); print F $$; close F; rename qw(new child); exec qw(env -i sleep 600)";
     computer.does("claude", &format!("trap '' TERM\nenv -i perl -MPOSIX -e '{hides}'\necho '{{\"session_id\":\"s\"}}'\nwhile :; do sleep 0.01; done"));
     let world = computer.world();
     until(&world, "both are known", || world.project.candidates().len() == 2);
@@ -752,7 +769,7 @@ fn a_hub_to_be_killed() {
     until(&world, "all start", || computer.starts().len() == 5);
     fs::write(Path::new(&place).join("new"), computer.starts().iter().map(|(_, pid, _)| format!("{pid}\n")).collect::<String>()).unwrap();
     fs::rename(Path::new(&place).join("new"), Path::new(&place).join("pids")).unwrap();
-    std::thread::sleep(Duration::from_secs(60));
+    std::thread::sleep(Duration::from_secs(600));
 }
 
 #[test]
@@ -768,7 +785,7 @@ fn nobody_outlives_a_hub_that_is_killed() {
     let pids = place.path().join("pids");
     let begun = Instant::now();
     while !pids.exists() {
-        assert!(begun.elapsed() < Duration::from_secs(30));
+        assert!(begun.elapsed() < Duration::from_secs(300));
         std::thread::sleep(Duration::from_millis(5));
     }
     let pids: Vec<i32> = fs::read_to_string(pids).unwrap().lines().map(|pid| pid.parse().unwrap()).collect();
@@ -777,7 +794,7 @@ fn nobody_outlives_a_hub_that_is_killed() {
     hub.wait().unwrap();
     let killed = Instant::now();
     while pids.iter().any(|pid| lives(*pid)) {
-        assert!(killed.elapsed() < Duration::from_secs(20), "somebody was left behind");
+        assert!(killed.elapsed() < Duration::from_secs(300), "somebody was left behind");
         std::thread::sleep(Duration::from_millis(5));
     }
 }

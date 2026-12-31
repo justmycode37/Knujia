@@ -222,6 +222,7 @@ impl State {
                 let hashes: Vec<Hash> = serde_json::from_value(serde_json::from_slice::<Value>(body)?["blobs"].clone())?;
                 return pack(&json!({}), &some_of(&self.store, hashes));
             }
+            "undo" => return Err(err!("nothing_to_undo", "Nothing is ever undone here.").status(409)),
             _ => {}
         }
         let id = headers["x-knujia-call"].clone();

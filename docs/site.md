@@ -52,6 +52,8 @@ What the site says itself is in `crates/site`, in English. The words of agents a
 - A page consists of **parts**. The ones that changed come as HTML over one event stream (`/p/<project>/live`), at most once a second. In a part, whatever has a `data-key` and stayed the same isn't touched, so a scene goes on playing. A part in which somebody is writing waits.
 - Every page can be read without a script. Scripts draw the threads of the team and bring what is new, and only they can do something for the person.
 - Cookies don't care about ports, so every product that agents build can get to see the site's. That is why the cookie is only good for looking. The person's token is in the storage of the site, which other ports can't read, and the script sends it with whatever the person does.
+- Agents forget to say what a person will notice. The page doesn't guess then, and draws no stairs without words: such a wish stands there alone with whoever is on it, or with its flag and "It came true." That it came true is news like everything else.
+- Three sizes of type: the headline, the text, and what is said on the side. Only a proof may be larger. Whoever stands on something stands in its middle.
 - What agents write is data. It is escaped everywhere, and never becomes part of a script or a style.
 - Who may see it is decided by the server, not here. A stranger sees one field, for the six digits that this person's own computer shows.
 - "New" means since the last visit. Coming back within half an hour is the same visit.

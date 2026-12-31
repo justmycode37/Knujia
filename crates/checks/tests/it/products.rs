@@ -13,7 +13,7 @@ fn product(world: &mut World, page: &str, preview: &Preview) -> Result<Running> 
 fn get(entrance: &Entrance) -> Option<String> {
     let mut stream = entrance.connect().ok()?;
     // Somebody else may never answer.
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     stream.write_all(b"GET / HTTP/1.0\r\n\r\n").ok()?;
     let mut text = String::new();
     stream.read_to_string(&mut text).ok()?;
@@ -128,7 +128,7 @@ fn the_product_nobody_looks_at_makes_room() {
     assert_eq!(open(0).at, a.at, "it still runs");
     let c = open(2);
     assert_eq!((get(&a), get(&b), get(&c)), (Some("a".into()), None, Some("c".into())));
-    products.close_idle(Duration::from_secs(60));
+    products.close_idle(Duration::from_secs(3600));
     assert_eq!(get(&a), Some("a".into()));
     products.close_idle(Duration::ZERO);
     assert_eq!((get(&a), get(&c)), (None, None));

@@ -27,8 +27,8 @@ pub struct Running {
     _right: UdpSocket,
 }
 
-/// How long a product may take until it answers.
-const PATIENCE: Duration = Duration::from_secs(60);
+/// How long a product may take until it answers. Tests run beside many others, and have more time.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 300 } else { 60 });
 /// How long anybody on this computer may take to answer.
 const SOON: Duration = Duration::from_millis(200);
 /// So many of the addresses that it prints are tried.

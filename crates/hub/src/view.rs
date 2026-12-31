@@ -23,6 +23,10 @@ const VISIT: Millis = 30 * MINUTE;
 const TIRED: Millis = 30 * MINUTE;
 /// How many steps back one can go in the product.
 const MOMENTS: usize = 4;
+/// Of everything that got better, one looks at the newest at most.
+const LOOKED_AT: usize = 50;
+/// Of a long way one sees so many steps, the last ones. More of them would be a ramp.
+const STEPS: usize = 30;
 /// So few steps are no stairs.
 const FEW: usize = 2;
 
@@ -130,8 +134,12 @@ pub enum Since {
 #[derive(Debug)]
 pub struct Today {
     pub since: Since,
+    /// How many things got better, however many of them are here.
+    pub all: usize,
     /// The newest first.
     pub better: Vec<Outcome>,
+    /// Wishes that came true, and nobody said how.
+    pub came_true: Vec<Goal>,
     pub questions: Vec<Question>,
     /// Nobody has wished for anything yet, and nothing was made.
     pub untouched: bool,
@@ -176,6 +184,13 @@ pub struct Goal {
     pub reached: bool,
     /// It came true in a step or two, and this says better than stairs what it is.
     pub shown: Option<Outcome>,
+}
+
+impl Goal {
+    /// Whether anybody has found words for any of its steps. If not, there is only the wish.
+    pub fn is_told(&self) -> bool {
+        self.unit.is_some() || self.steps.iter().any(|step| !step.text.is_empty())
+    }
 }
 
 /// Somebody at work.
@@ -254,15 +269,16 @@ impl Project {
         self.read(|view| {
             let people = Faces::read(view)?;
             let gone = taken_back(view)?;
-            let changes: Vec<Change> = view.all("WHERE people <> '' AND at > ?1 ORDER BY id DESC", (since,))?;
-            let better = changes.iter().filter(|c| !gone.contains(&c.id)).map(|c| outcome(&people, c)).collect();
+            let new = better(view, &gone, since)?;
+            let came_true = came_true(&people, &gone, since)?;
+            let better = new.iter().take(LOOKED_AT).map(|id| Ok(outcome(&people, &view.get_change(*id)?))).collect::<Result<_>>()?;
             // What a project brings along from before is nothing that anybody made here.
             let is_begun = view.value::<i64>(
                 "SELECT EXISTS (SELECT 1 FROM tasks WHERE wish <> '' OR made_by NOT IN (SELECT name FROM agents WHERE person))
                  OR EXISTS (SELECT 1 FROM changes WHERE kind <> 'start' AND agent NOT IN (SELECT name FROM agents WHERE person))",
                 (),
             )?;
-            Ok(Today { since: Since::from(since, now()), better, questions: questions(&people, since)?, untouched: is_begun == Some(0) })
+            Ok(Today { since: Since::from(since, now()), all: new.len() + came_true.len(), better, came_true, questions: questions(&people, since)?, untouched: is_begun == Some(0) })
         })
     }
 
@@ -315,7 +331,7 @@ impl Project {
                     wishes.push((id, first_line(&view.task(id)?.wish).to_string()));
                 }
             }
-            let mut better: Vec<String> = view.column("SELECT agent FROM changes WHERE people <> '' AND at > ?1 ORDER BY id DESC LIMIT 6", (now() - 24 * HOUR,))?;
+            let mut better: Vec<String> = view.column("SELECT agent FROM changes WHERE people <> '' AND at > ?1 ORDER BY at DESC, id DESC LIMIT 6", (now() - 24 * HOUR,))?;
             better.reverse();
             Ok(Team { free: people.free(&at_work), better: better.iter().map(|name| people.face(name, Mood::Landed)).collect(), at_work, wishes })
         })
@@ -362,7 +378,7 @@ impl Project {
             let people = Faces::read(view)?;
             let at_work = workers(&people)?;
             let gone = taken_back(view)?;
-            let better = view.column::<ChangeId>("SELECT id FROM changes WHERE people <> '' AND at > ?1", (since,))?.iter().filter(|id| !gone.contains(id)).count();
+            let better = better(view, &gone, since)?.len() + came_true(&people, &gone, since)?.len();
             let mut team: Vec<Face> = at_work.iter().map(|w| w.face.clone()).collect();
             team.extend(people.free(&at_work));
             let seen = view.value("SELECT max(seen) FROM agents", ())?.flatten().unwrap_or(0);
@@ -490,6 +506,21 @@ pub fn taken_back(view: &View) -> Result<HashSet<ChangeId>> {
     Ok(gone)
 }
 
+/// Everything that got better since then and still is, the newest first.
+fn better(view: &View, gone: &HashSet<ChangeId>, since: Millis) -> Result<Vec<ChangeId>> {
+    let mut all: Vec<ChangeId> = view.column("SELECT id FROM changes WHERE people <> '' AND at > ?1 ORDER BY at DESC, id DESC", (since,))?;
+    all.retain(|id| !gone.contains(id));
+    Ok(all)
+}
+
+/// Agents forget to say what a person will notice. A wish that came true is news all the same.
+fn came_true(people: &Faces, gone: &HashSet<ChangeId>, since: Millis) -> Result<Vec<Goal>> {
+    let all: Vec<Task> = people.view.all("WHERE wish <> '' AND state = 'done' AND updated > ?1 ORDER BY updated DESC LIMIT 20", (since,))?;
+    let mut found = all.into_iter().map(|task| goal(people, gone, task, since)).collect::<Result<Vec<_>>>()?;
+    found.retain(|goal| !goal.is_told());
+    Ok(found)
+}
+
 fn outcome(people: &Faces, c: &Change) -> Outcome {
     let (title, say) = title_and_say(&c.people);
     Outcome {
@@ -563,6 +594,9 @@ fn goal(people: &Faces, gone: &HashSet<ChangeId>, task: Task, since: Millis) -> 
         if steps.len() == behind {
             steps.push(Step::default());
         }
+    }
+    if unit.is_none() {
+        steps.drain(..steps.len().saturating_sub(STEPS));
     }
     // The last one that can be seen, or else the last one.
     let mut shown: Option<Outcome> = None;

@@ -118,8 +118,13 @@ pub fn quote(path: &[u8]) -> String {
     out
 }
 
-/// Agents have no address, and `.invalid` belongs to nobody, so no stranger can ever be credited.
+/// A person's own name if they lend it. Otherwise agents have no address, and `.invalid` belongs to
+/// nobody, so no stranger can ever be credited.
 fn author(change: &Change) -> String {
+    change.on_behalf_of.clone().unwrap_or_else(|| itself(change))
+}
+
+fn itself(change: &Change) -> String {
     let name: String = change.author.chars().filter(|c| !c.is_control() && !"<>".contains(*c)).collect();
     let name = if name.trim().is_empty() { "unknown" } else { name.trim() };
     let address: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_ascii_lowercase() } else { '-' }).collect();
@@ -140,6 +145,9 @@ fn message(change: &Change) -> String {
         trailers.push(format!("Knujia-Model: {}", line(&change.model)));
     }
     trailers.extend(change.reviewers.iter().map(|name| format!("Reviewed-by: {}", line(name))));
+    if change.on_behalf_of.is_some() && !change.person {
+        trailers.push(format!("Co-authored-by: {}", itself(change)));
+    }
     parts.push(trailers.join("\n"));
     parts.retain(|part| !part.is_empty());
     // Git ends a message at a zero byte.

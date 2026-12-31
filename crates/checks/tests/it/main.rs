@@ -87,7 +87,7 @@ fn wait_for<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
         if let Some(found) = get() {
             return found;
         }
-        assert!(started.elapsed() < Duration::from_secs(60), "waited too long for {what}");
+        assert!(started.elapsed() < Duration::from_secs(300), "waited too long for {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }

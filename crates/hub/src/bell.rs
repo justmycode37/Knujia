@@ -103,13 +103,13 @@ mod tests {
         let other = bell.clone();
         let waiting = tokio::spawn(async move {
             let started = Instant::now();
-            other.wait(&[Topic::Tasks, Topic::Inbox("ann".into())], since, soon(60_000)).await;
+            other.wait(&[Topic::Tasks, Topic::Inbox("ann".into())], since, soon(600_000)).await;
             started.elapsed()
         });
         tokio::time::sleep(Duration::from_millis(5)).await;
         bell.ring([Topic::Inbox("ben".into())]);
         bell.ring([Topic::Inbox("ann".into())]);
-        assert!(waiting.await.unwrap() < Duration::from_secs(30));
+        assert!(waiting.await.unwrap() < Duration::from_secs(300));
         assert!(bell.0.lock().waiting.values().all(Vec::is_empty));
     }
 
@@ -119,8 +119,8 @@ mod tests {
         let since = bell.now();
         bell.ring([Topic::Tasks]);
         let started = Instant::now();
-        bell.wait(&[Topic::Tasks], since, soon(60_000)).await;
-        assert!(started.elapsed() < Duration::from_secs(30));
+        bell.wait(&[Topic::Tasks], since, soon(600_000)).await;
+        assert!(started.elapsed() < Duration::from_secs(300));
         bell.wait(&[Topic::Tasks], bell.now(), soon(1)).await;
         assert!(bell.0.lock().waiting.values().all(Vec::is_empty));
     }

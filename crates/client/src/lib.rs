@@ -87,7 +87,7 @@ impl Client {
         let desk = desk_of(dir)?;
         let owner = desk.as_ref().map(|(_, _, name)| name.clone());
         let Some((project_dir, config)) = desk.map(|(project, config, _)| (project, config)).map_or_else(|| local::find(dir), |found| Ok(Some(found)))? else {
-            return Err(err!("no_project", "{} is not part of a Knujia project.", dir.display()).next("knujia init makes it one."));
+            return Err(err!("no_project", "{} is not part of a Knujia project.", dir.display()).next("If you work in one, call this from your directory there.").next("If this shall become one: knujia init."));
         };
         // They may have come through a link, and that can go away.
         let client = Client { project_dir: project_dir.canonicalize()?, config, who, me: OnceLock::new(), visits: None, overhears: false };
@@ -110,7 +110,7 @@ impl Client {
             None if is_helper => None,
             None if let Some(name) = owner => {
                 let me = Me::agent(&client.project_dir, &client.config, &name)?;
-                Some(me.ok_or_else(|| err!("damaged", "The directory of {name} has lost its .knujia/config.json.").next("Start a new conversation: it gets a directory of its own."))?)
+                Some(me.ok_or_else(|| err!("damaged", "The directory of {name} has lost its .knujia/config.json.").next(format!("Say once who you are, and it gets a new one: knujia --as {name} save.")))?)
             }
             None if client.who.session.is_none() => {
                 let token = person_token(&client.config.hub)?;
@@ -181,7 +181,7 @@ impl Client {
     /// The whole round trip of a command: edits to the hub, the command, and the directory to where
     /// it should be then.
     pub fn call(&self, command: &str, args: Value) -> Result<Answer> {
-        let (me, errand, id) = (self.me()?, Errand::new(command, args), new_id());
+        let (me, errand, id) = (self.me()?, self.errand(command, args), new_id());
         let answer = match self.run(me, &errand, &id) {
             Err(e) if e.status == 401 && let Some(name) = &me.agent => self.run(&self.come_back(me, name)?, &errand, &id),
             answer => answer,
@@ -203,7 +203,11 @@ impl Client {
     /// edited, if that is known.
     pub fn hook(&self, args: Value, read: Vec<Read>, touched: Option<Vec<String>>) -> Result<Answer> {
         let Some(me) = self.me.get() else { fail!("not_joined", "This agent hasn't joined yet.") };
-        self.run(me, &Errand { quick: true, read, touched, ..Errand::new("keep", args) }, &new_id())
+        self.run(me, &Errand { quick: true, read, touched, ..self.errand("keep", args) }, &new_id())
+    }
+
+    fn errand(&self, command: &str, args: Value) -> Errand {
+        Errand { model: self.who.model.clone().unwrap_or_default(), ..Errand::new(command, args) }
     }
 
     /// The hub on this computer watches the directory, so it is quicker with everything than a

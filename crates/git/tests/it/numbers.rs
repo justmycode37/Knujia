@@ -45,6 +45,7 @@ fn change(id: usize, commit: &Commit, tree: Hash) -> Change {
         tree,
         author: "opus-1".into(),
         person: false,
+        on_behalf_of: None,
         model: "claude-opus-5-6".into(),
         at: commit.at,
         summary: commit.summary.clone(),

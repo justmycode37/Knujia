@@ -26,7 +26,7 @@ use crate::project::View;
 use crate::rows::*;
 use crate::versions::Versions;
 use crate::{landing, mind, names, near, reviews, talk, tasks, work};
-use code::is_test;
+pub use code::is_test;
 use edits::call;
 use index::{Index, Kind as Rows};
 use knujia_code::{Kind, Symbol};

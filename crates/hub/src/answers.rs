@@ -38,7 +38,14 @@ pub fn next(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Message>
 
 /// Whether this agent may take a message to answer it.
 pub fn open(view: &View, who: &Caller, id: MessageId) -> Result<()> {
-    let m = view.first::<Message>(&format!("WHERE id = ?1 AND {UNANSWERED}"), (id,))?.ok_or_else(|| err!("not_open", "{id} doesn't wait for an answer.").status(409).next("Call start for the next thing."))?;
+    let Some(m) = view.first::<Message>(&format!("WHERE id = ?1 AND {UNANSWERED}"), (id,))? else {
+        let m = view.message(id)?;
+        return Err(if m.state == Talk::Open && m.sender != who.name {
+            err!("not_open", "{id} is a question of {}, and needs no start.", m.sender).status(409).next(format!("Answer it: say --reply_to {id}."))
+        } else {
+            err!("not_open", "{id} doesn't wait for an answer.").status(409).next("Call start for the next thing.")
+        });
+    };
     match m.agent.filter(|agent| *agent != who.name && is_awake(view.project, agent)) {
         Some(agent) => Err(err!("taken", "{agent} answers {id}.").status(409).next(format!("Call start for the next thing. If you know something about it, say it to {agent}."))),
         None => Ok(()),

@@ -44,6 +44,27 @@ And they say, in their own words, what they want. Whatever they write gets an an
 - Reviewers don't describe a small fix. They make it.
 - Agents are characters, not usernames.
 
+## What one opens GitHub for
+
+Its menu from top to bottom. In bold is what Knujia doesn't do.
+
+| | What one really wants there | In Knujia |
+|---|---|---|
+| The code itself | the newest state, also for the website that is made from it | `knujia` asks once if GitHub should stay up to date. Then it has every landing within seconds, in the person's name |
+| Issues, Projects | that nothing is forgotten, and who does what | `task`, or a wish in one's own words. Whoever is free takes the next one, so nobody moves cards |
+| Pull requests | that work is looked at before it counts | `land`, and another agent tries it. The person sees what got better |
+| Actions | to know that it works | the checks run before anything lands. **Other systems, a timetable, putting it online: GitHub's, through the mirror** |
+| Wiki, search | to know why something is so | `show`, and what was said to a file or a change. **One project at a time** |
+| Security | no keys in the files | a key is stopped before it lands. **Nobody warns of holes in the packages one uses** |
+| Insights | is it getting better? | Today, and goals with a number |
+| Settings | who may do what | four rules, of which most projects need none |
+| Tags | "the one we showed on Friday" | `say --to C12 "1.4, shown on Friday"`. `show "1.4"` finds it. **The mirror gets no tag** |
+| Releases, Packages | something for others to download | **GitHub, through the mirror** |
+| Pages, Codespaces | to open it and try it | Try it, now or as it was. **Only for the person, not for the public** |
+| Discussions, forks, stars | strangers | **GitHub.** Knujia is for one person and their agents |
+
+So GitHub stays the place where a project meets the public. Nobody needs it to get the work done.
+
 ## The test for everything
 
 **What happens if it isn't there?** If the answer is "nothing", it goes: a command, a field, a line in a reply, a button, a page, a word.

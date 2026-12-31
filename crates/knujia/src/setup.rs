@@ -33,7 +33,6 @@ pub fn init(words: &[String]) -> Result<Reply> {
     }
     // Whatever can't be read is said before anything has happened.
     let repository = knujia_git::repository(&dir);
-    let hidden = hidden_from_git(&dir)?;
     Edit::new(&dir, "AGENTS.md")?;
     let person = Person::at(&hub.map_or_else(local::own_hub, Ok)?)?;
     let projects = person.projects()?;
@@ -52,7 +51,6 @@ pub fn init(words: &[String]) -> Result<Reply> {
     let client = Client::find(&dir, Who::default())?;
     let mut history = None;
     if repository.is_some() {
-        hidden.map(Edit::write).transpose()?;
         // The files come in without it too.
         history = Some(match client.call("import", json!({ "from": dir })) {
             Ok(_) => "from Git, which stays as it is".into(),
@@ -67,13 +65,19 @@ pub fn init(words: &[String]) -> Result<Reply> {
     let rules = client.call("policy", json!({}))?;
     let checks = rules.reply.get("policy").and_then(|policy| policy["checks"].as_array()).into_iter().flatten().filter_map(|check| check["run"].as_str());
     let mut reply = reply! { "project": name, "history": history, "checks": some(checks, 9) };
+    let mut next = vec![];
     if here.is_empty() {
-        reply.put("next", ["No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp."]);
+        next.push("No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp.".to_string());
     } else if let Some(told) = told {
+        next.extend(told.get("next").and_then(|next| next.as_array()).into_iter().flatten().filter_map(|line| line.as_str().map(String::from)));
         reply = reply.and(told);
     } else {
-        reply.put("next", [format!("knujia connect tells {} about Knujia. It writes only into this project, and knujia disconnect takes it back. Ask the person first.", some(&here, 9))]);
+        next.push(format!("knujia connect tells {} about Knujia. It writes only into this project, and knujia disconnect takes it back. Ask the person first.", some(&here, 9)));
     }
+    if let Some(remote) = repository.and_then(|repository| repository.remote) {
+        next.push(format!("From now on nothing new gets to {} by itself. If the person wants that, they type knujia in this folder: it asks them.", knujia_git::place(&remote)));
+    }
+    reply.put("next", next);
     Ok(reply)
 }
 
@@ -99,19 +103,6 @@ fn project_name(dir: &Path) -> String {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_ascii_lowercase() } else { '-' }).take(50).collect();
     Some(name.trim_matches(['-', '.', '_'])).filter(|n| !n.is_empty()).unwrap_or("project").to_string()
-}
-
-/// Git shouldn't see our files. This list of Git's isn't part of the project.
-fn hidden_from_git(dir: &Path) -> Result<Option<Edit>> {
-    let git = dir.join(".git");
-    if !git.is_dir() {
-        return Ok(None);
-    }
-    let mut edit = Edit::new(&git, "info/exclude")?;
-    if !edit.before.lines().any(|l| l == ".knujia/") {
-        edit.after += if edit.before.is_empty() || edit.before.ends_with('\n') { ".knujia/\n" } else { "\n.knujia/\n" };
-    }
-    Ok(Some(edit))
 }
 
 /// `knujia connect`: tells the agent programs on this computer about Knujia, for this project only.

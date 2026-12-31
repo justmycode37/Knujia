@@ -1,12 +1,12 @@
-//! What a person gets who types `knujia` and nothing else: at most one question, and no word about
-//! how it works.
+//! What a person gets who types `knujia` and nothing else: at most two questions, each only once, and
+//! no word about how it works.
 
 use crate::cli::say;
 use crate::programs::{self, PROGRAMS};
 use crate::{host, setup};
-use knujia_client::local;
+use knujia_client::{Client, Who, local};
 use knujia_core::{Error, Result};
-use serde_json::Value;
+use serde_json::json;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::Path;
 
@@ -37,10 +37,11 @@ fn show_project() -> Result<()> {
         Some((project, _)) => here.is_empty() || programs::is_told(&project),
     };
     if !is_told && agrees(&format!("Tell {names} about this project?"))? {
-        let told = setup::connect(&[])?;
+        // If it can't get to trunk because of what the person has edited, agents hear that and bring both.
+        setup::connect(&[])?;
         say(&talk_to(&names));
-        told.get("not_landed").and_then(Value::as_str).into_iter().for_each(say);
     }
+    keep_up_to_date(&dir)?;
     match host::open(false)? {
         None => say("Your project is in the browser."),
         Some(link) => say(&format!("Open this in your browser: {link}")),
@@ -66,6 +67,30 @@ fn make_project(dir: &Path, names: &str) -> Result<bool> {
         say(&talk_to(names));
     }
     Ok(true)
+}
+
+/// Whoever has their project on GitHub may have a website that is made from it there. It would stop
+/// changing without a word, so they are asked. It is a question of its own because others may see
+/// what is there.
+fn keep_up_to_date(dir: &Path) -> Result<()> {
+    let Some((project, config)) = local::find(dir)? else { return Ok(()) };
+    let said_no = project.join(".knujia/no-mirror");
+    // Another computer would push from there, and what works here says nothing about it.
+    if said_no.exists() || config.hub != local::own_hub()? {
+        return Ok(());
+    }
+    let client = Client::find(&project, Who::default())?;
+    if client.call("policy", json!({}))?.reply.get("policy").is_none_or(|policy| policy.get("mirror").is_some()) {
+        return Ok(());
+    }
+    let Some(there) = knujia_git::shared(&project) else { return Ok(()) };
+    let place = knujia_git::place(&there.remote);
+    if !agrees(&format!("Keep {place} up to date, too? What is in this folder now goes there, and whatever your agents finish."))? {
+        return Ok(std::fs::write(said_no, "")?);
+    }
+    client.call("policy", json!({ "set": { "mirror": { "remote": there.remote, "branch": there.branch, "as": there.person } } }))?;
+    say(&format!("From now on {place} has whatever is new, in your name. What changes there comes in here, too."));
+    Ok(())
 }
 
 fn talk_to(names: &str) -> String {

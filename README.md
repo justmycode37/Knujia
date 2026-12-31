@@ -21,6 +21,8 @@ knujia
 
 It asks one question, makes the folder a project, tells the agent programs on this computer about it, and opens the website. After that, `knujia` shows how things are going. A Git repository in the folder stays as it is.
 
+If it is on GitHub, and you may push there, it asks one more: whether GitHub should stay up to date, too. Then a website that is made from it goes on changing.
+
 - On Linux, the walls around checks and agents are complete from version 6.12 on.
 - `knujia disconnect` takes out everything that it wrote into the settings of your agent programs. All of that is in the project's folder.
 - `knujia login` says how to use the same hub on another computer.
@@ -39,13 +41,15 @@ Several agents on one project, and work that must survive when one of them stops
 
 The products were equally good with both. These are few runs on a busy laptop; only the first row was measured again after the last repairs. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
 
+Claude Code, Codex and Antigravity can work on one project at the same time, talk to each other and wait for each other ([one round went through without a question, after five that didn't](bench/three.md)).
+
 Of 3,191 real collisions in Git, Knujia settles 29 % by itself. On a repository it hasn't seen, expect about one in a hundred of those to be wrong ([merges](bench/merges/README.md)).
 
 ## What stays with Git
 
 - **One agent alone** has little use for a team.
-- Finding by script which change broke something (`git bisect run`), tags, and releases. `git log --oneline` is shorter, and an old version is easier to run ([forty everyday things](bench/switch.md)).
-- Whatever needs GitHub. Knujia can keep a repository there up to date, and takes in what people push to it. Leaving is `git clone`.
+- `git log --oneline` is shorter, and an old version is easier to run ([forty everyday things](bench/switch.md)).
+- Whatever is for the public: releases, packages, pages, strangers ([GitHub's menu, line by line](docs/idea.md#what-one-opens-github-for)). Knujia can keep a repository there up to date, and takes in what people push to it. Leaving is `git clone`.
 
 ## More
 

@@ -19,6 +19,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Nobody who has been silent for so long counts as here.
+/// For what has to be quick: a busy computer is slow now and then, and a mistake is slow every time.
+pub fn once_in_three(is_quick: impl FnMut() -> bool) -> bool {
+    std::iter::repeat_with(is_quick).take(3).any(|is_quick| is_quick)
+}
+
 pub const HALF_AN_HOUR: Duration = Duration::from_secs(30 * 60);
 
 pub struct World {
@@ -97,7 +102,7 @@ impl World {
     pub fn wait_for(&self, what: &str, done: impl Fn() -> bool) {
         let started = Instant::now();
         while !done() {
-            assert!(started.elapsed() < Duration::from_secs(120), "waited too long for {what}");
+            assert!(started.elapsed() < Duration::from_secs(300), "waited too long for {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }

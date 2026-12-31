@@ -2,7 +2,7 @@
 //! hub that somebody kills now and then. No edit and no message may get
 //! lost, or come twice.
 
-use crate::player::{Player, Said, wait_for};
+use crate::player::{PATIENCE, Player, Said, wait_for};
 use crate::truth;
 use crate::world::World;
 use serde_json::json;
@@ -150,7 +150,8 @@ impl<'w> Hand<'w> {
             self.call(&["review", verdict, "I have looked at it."]);
             return true;
         }
-        let has_edits = begun["so_far"].get("edited").is_some() || begun.get("goes_on_from").is_some() || begun.get("came_back").is_some();
+        // What came back may be on trunk by now, all of it.
+        let has_edits = begun["so_far"].get("edited").is_some() || begun.get("goes_on_from").is_some() || begun.get("to_settle").is_some();
         if let Some((task, _)) = begun["task"].as_str().and_then(|task| task.split_once(' '))
             && !strict
             && !has_edits
@@ -302,8 +303,10 @@ fn storm(seed: u64) {
         for (hand, mine) in hands.iter_mut().zip(&asked) {
             let (had, asked) = (&had, &asked);
             scope.spawn(move || {
-                for round in 0.. {
-                    assert!(round < 1000, "seed {seed}: this never ends");
+                let begun = Instant::now();
+                loop {
+                    // Everybody has the same limit: if only one gave up, the others would wait for it.
+                    assert!(begun.elapsed() < PATIENCE, "seed {seed}: this never ends");
                     let before = had.load(SeqCst);
                     if hand.finish() {
                         had.fetch_add(1, SeqCst);
