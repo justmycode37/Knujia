@@ -56,21 +56,21 @@ function carry(mark, points) {
   }, Promise.resolve());
 }
 
-// --- Flags: the wind comes and goes, reaching one makes a lot of it, and where nobody is at work there is none. ---
+// --- Flags: the wind comes and goes, and reaching one makes a lot of it. ---
 let flags = [];
-function cloth({ gust, lift, hoist, beat }, t) {
-  const wind = (.75 + .35 * Math.sin(t * .37 + beat) * Math.sin(t * .23)) * lift + gust, fast = 3.2 + gust * .9, n = 12, top = [], under = [];
+function cloth({ gust, beat }, t) {
+  const wind = (.75 + .35 * Math.sin(t * .37 + beat) * Math.sin(t * .23)) + gust, fast = 3.2 + gust * .9, n = 12, top = [], under = [];
   for (let i = 0; i <= n; i++) {
-    const u = i / n, wave = Math.sin(u * 4.6 - t * fast + beat) * 2.6 * Math.min(2, wind) * u ** .7, hang = (1 - lift) * u;
-    const x = 9 + u * (31 - 17 * (1 - lift)), y = 8 + (1 - hoist) * 68 + wave + hang * 26;
-    top.push(`${x.toFixed(1)} ${y.toFixed(1)}`); under.unshift(`${(x - hang * 5).toFixed(1)} ${(y + 24 - 2 * u + Math.sin(u * 4.6 - t * fast + beat - .5) * .6 * wind * u).toFixed(1)}`);
+    const u = i / n, wave = Math.sin(u * 4.6 - t * fast + beat) * 2.6 * Math.min(2, wind) * u ** .7;
+    const x = 9 + u * 31, y = 8 + wave;
+    top.push(`${x.toFixed(1)} ${y.toFixed(1)}`); under.unshift(`${x.toFixed(1)} ${(y + 24 - 2 * u + Math.sin(u * 4.6 - t * fast + beat - .5) * .6 * wind * u).toFixed(1)}`);
   }
   return `M${top.join('L')}L${under.join('L')}Z`;
 }
 const wave = (t) => flags.forEach((f) => { if (!f.seen) return; f.cloth.setAttribute('d', cloth(f, t)); f.gust *= .965; });
 const seen = new IntersectionObserver((list) => list.forEach((e) => { const f = flags.find((f) => f.el === e.target); if (f) f.seen = e.isIntersecting; }));
 live((part) => {
-  flags = flags.filter((f) => f.el.isConnected).concat($$('.flag', part).map((el) => ({ el, cloth: $('.cloth', el), gust: 0, lift: el.closest('.rests') ? 0 : 1, hoist: 1, seen: true, beat: Math.random() * 9 })));
+  flags = flags.filter((f) => f.el.isConnected).concat($$('.flag', part).map((el) => ({ el, cloth: $('.cloth', el), gust: 0, seen: true, beat: Math.random() * 9 })));
   flags.forEach((f) => seen.observe(f.el));
   if (still) wave(1.4);
 });

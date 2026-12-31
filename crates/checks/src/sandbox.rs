@@ -120,7 +120,7 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, alive: Option<&Path>)
     command.env("TMPPREFIX", tmp.join("zsh"));
     // Chrome doesn't look at TMPDIR, and agents try pages in it.
     command.env("MAC_CHROMIUM_TMPDIR", tmp);
-    command.envs([("TERM", "dumb"), ("NO_COLOR", "1"), ("LANG", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })]);
+    command.envs([("TERM", "dumb"), ("LANG", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })]);
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
     if !cfg!(target_os = "macos") {
         command.env("PATH", path);

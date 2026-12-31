@@ -4,7 +4,7 @@
 
 use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
-use crate::rows::{Agent, Json, Landing, Review as Given, Submission, WorkState, Workspace};
+use crate::rows::{Agent, Json, Landing, MADE_ON, Review as Given, Submission, WorkState, Workspace};
 use crate::show::edits;
 use crate::{Topic, checking, crew, landing, merging, talk, work};
 use knujia_core::commands::{Review, Verdict};
@@ -138,9 +138,9 @@ pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
     }
     let mut draft = Draft::new(&**tx);
     let head = tx.head()?;
-    let (tree, merged) = merging::merge(tx, &mut draft, &tx.workspace(s.workspace)?, s.base_tree, s.tree, head.tree)?;
+    let result = result(tx, &mut draft, &s, head.tree)?;
     let mut w = Workspace { review: Some(id), ..work::blank(tx, &who.name)? };
-    if merged.conflicts.is_empty() {
+    if let Some((_, tree)) = result {
         tx.put(&tx.pack(draft.new)?)?;
         (w.base_tree, w.tree) = (tree, tree);
     } else {
@@ -150,6 +150,15 @@ pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
     work::open(tx, &mut w)?;
     tx.event("reviewing", &who.name, id, &s.summary)?;
     Ok(w)
+}
+
+/// What a submission makes of trunk, and what it stands on there: the steps before it land first.
+/// `None` if that collides.
+fn result(view: &View, draft: &mut Draft, s: &Submission, trunk: Hash) -> Result<Option<(Hash, Hash)>> {
+    let author = view.workspace(s.workspace)?;
+    let Some(before) = landing::with_steps(view, draft, &author, s.id, trunk, |step| [step.base_tree, step.tree])? else { return Ok(None) };
+    let (tree, merged) = merging::merge(view, draft, &author, s.base_tree, s.tree, before)?;
+    Ok(merged.conflicts.is_empty().then_some((before, tree)))
 }
 
 // --- Work that makes the checks weaker ---
@@ -243,7 +252,7 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
     // Whoever looks a second time only needs what is new since the first. What others have landed
     // meanwhile isn't.
     let earlier: Option<Submission> = view.first(
-        "JOIN reviews r ON r.submission = submissions.id WHERE submissions.workspace = ?1 AND submissions.id < ?2 AND submissions.state <> 'landed' AND r.agent = ?3
+        "JOIN reviews r ON r.submission = submissions.id WHERE submissions.workspace = ?1 AND submissions.id < ?2 AND submissions.state NOT IN ('open', 'landed') AND r.agent = ?3
          ORDER BY submissions.id DESC LIMIT 1",
         (s.workspace, s.id, &w.agent),
     )?;
@@ -263,6 +272,7 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
     let read = format!("Every changed line: show {} --path <file or directory>.", s.id);
     Ok(reply! {
         "review": format!("{} by {}: {}", s.id, s.agent, s.summary),
+        "stands_on": landing::stands_on(view, &s)?.map(|before| format!("{before}, which lands before it. It is in your directory too, and has a review of its own.")),
         "checked_differently": s.detail.get(WEAKER),
         "task": task.as_ref().map(|t| format!("{} {}", t.id, t.title)),
         "wish": goal.as_ref().or(task.as_ref()).map(|t| &t.wish),
@@ -369,13 +379,12 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
 /// repaired something meanwhile.
 fn join(tx: &Tx, s: &Submission, w: &Workspace) -> Result<bool> {
     let trunk = tx.get_change(w.base)?.tree;
-    let author = tx.workspace(s.workspace)?;
     let mut draft = Draft::new(&**tx);
-    let (as_opened, _) = merging::merge(tx, &mut draft, &author, s.base_tree, s.tree, trunk)?;
-    if as_opened != w.base_tree {
-        return Ok(false);
-    }
-    tx.run("UPDATE submissions SET base = ?1, base_tree = ?2, tree = ?3, updated = ?4 WHERE id = ?5", (w.base, trunk, w.tree, now(), s.id))?;
+    let Some((before, _)) = result(tx, &mut draft, s, trunk)?.filter(|(_, as_opened)| *as_opened == w.base_tree) else { return Ok(false) };
+    tx.put(&tx.pack(draft.new)?)?;
+    let mut detail = s.detail.clone();
+    detail.entry(MADE_ON).or_insert_with(|| s.base_tree.to_string().into());
+    tx.run("UPDATE submissions SET base = ?1, base_tree = ?2, tree = ?3, detail = ?4, updated = ?5 WHERE id = ?6", (w.base, before, w.tree, detail, now(), s.id))?;
     note_weaker(tx, &mut tx.submission(s.id)?)?;
     Ok(true)
 }

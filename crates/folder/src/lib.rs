@@ -15,7 +15,7 @@ mod watch;
 #[cfg(test)]
 mod tests;
 
-pub use own::Own;
+pub use own::{Own, open_or_make};
 
 use index::{Dir, Entry, Index, Place, Step};
 use knujia_core::ids::WorkspaceId;

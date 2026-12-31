@@ -154,7 +154,7 @@ pub fn close(tx: &Tx, w: &Workspace, state: WorkState) -> Result<()> {
     tx.run("UPDATE agents SET workspace = NULL WHERE workspace = ?1", (w.id,))?;
     if state != WorkState::Landed {
         near::over(tx, w.id)?;
-        landing::withdraw(tx, w.id)?;
+        landing::withdraw(tx, w.id, SubmissionId(0))?;
     }
     Ok(())
 }
@@ -238,6 +238,10 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
             };
             let aside: Option<Workspace> = tx.first(&format!("WHERE {UNFINISHED} AND id = (SELECT workspace FROM agents WHERE name = ?1) AND id <> ?2"), (&who.name, w.id))?;
             go_to(tx, &mut w)?;
+            // Looking up where it was says nothing about how it came there.
+            if !mine || !what.is_empty() {
+                tx.run("UPDATE agents SET goes_on = ?1 WHERE name = ?2", (what.is_empty(), &who.name))?;
+            }
             let mut reply = describe(tx, &w, mine)?;
             // Its files are gone from the directory, and that looks like a loss.
             if let Some(aside) = aside.filter(Workspace::has_edits) {
@@ -255,6 +259,23 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
         }
     }
     ctx.project.read(|view| nothing(view, who, what))
+}
+
+/// What an agent has next, when its work is on the way: the reply of `start`, which it would call
+/// anyway. Only if it takes whatever is best: who was told what to do has a person who comes next.
+/// It is a step of its own, so whoever disappears before it has taken nothing from the others.
+pub fn go_on(ctx: &Ctx) -> Result<Reply> {
+    let who = &ctx.who.name;
+    let takes_all = ctx.project.read(|view| view.value::<bool>("SELECT goes_on FROM agents WHERE name = ?1", (who,)))?;
+    if takes_all != Some(true) {
+        return Ok(Reply::default());
+    }
+    let id = if ctx.id.is_empty() { String::new() } else { format!("{}, next", ctx.id) };
+    let mut next = start(&Ctx { id: &id, ..*ctx }, &Start { what: None })?.reply;
+    // Whoever calls start itself may wait for something.
+    let is_idle = next.0.remove("nothing").is_some();
+    next.0.remove("you");
+    Ok(if is_idle { Reply::default() } else { next })
 }
 
 /// Agents of one model take each other's names if nobody tells them their own.
@@ -559,7 +580,8 @@ pub fn landed(tx: &Tx, submission: &Submission, change: &Change) -> Result<()> {
     let mut draft = Draft::new(&**tx);
     // Whoever saved meanwhile has a newer trunk than what they handed in. Without it there too, the work
     // of others would count as theirs, and collide with what landed on top of it.
-    let (handed, _) = merging::merge(tx, &mut draft, &before, submission.base_tree, submission.handed, before.base_tree)?;
+    let [from, to] = submission.as_handed();
+    let (handed, _) = merging::merge(tx, &mut draft, &before, from, to, before.base_tree)?;
     let (tree, merged) = merging::merge(tx, &mut draft, &before, handed, before.tree, change.tree)?;
     let conflicts = merging::unsettled(&draft, tree, &before.conflicts, &merged.conflicts)?;
     tx.put(&tx.pack(draft.new)?)?;

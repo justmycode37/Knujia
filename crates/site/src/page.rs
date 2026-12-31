@@ -124,7 +124,7 @@ pub fn ask(base: &str, q: &Question) -> Html {
                     }
                 }
                 @match &q.answer {
-                    None => p class="silent" { "Without an answer, it’s the first from " (time(q.until)) "." },
+                    None => p class="silent" { "If you don’t answer by " (time(q.until)) ", it’s the first." },
                     Some(own) if q.options.iter().all(|(answer, _)| answer != own) => p class="silent" { "You said: “" (own) "”" },
                     Some(_) => {}
                 }
@@ -144,11 +144,11 @@ pub fn feed(said: &[Said], quiet_about: bool) -> Html {
         @if !said.is_empty() {
             section class="feed" id="said" aria-live="polite" aria-label="What you said" {
                 @for (i, s) in said.iter().enumerate() {
-                    // Whoever goes on talking doesn't say their name again.
+                    // Whoever goes on talking doesn't come again.
                     @let goes_on = i > 0 && said[i - 1].who.as_ref().map(|w| &w.name) == s.who.as_ref().map(|w| &w.name);
                     @match &s.who {
                         None => article class="mine" { div { @if !quiet_about && !s.about.is_empty() { p class="of" { (s.about) } } p class="bubble" { (s.text) } } },
-                        Some(who) => article class="say" { (mark(who.n, "writing", "", None)) div { @if !goes_on { p class="who" { b class="name" { (who.name) } } } @if !s.answers.is_empty() { p class="you" { "You said: “" (s.answers) "”" } } p class="words" { (s.text) } } },
+                        Some(who) => article class="say" { @if !goes_on { (mark(who.n, "writing", "", None)) } div { @if !goes_on { p class="who" { b class="name" { (who.name) } } } @if !s.answers.is_empty() { p class="you" { "You said: “" (s.answers) "”" } } p class="words" { (s.text) } } },
                     }
                 }
             }

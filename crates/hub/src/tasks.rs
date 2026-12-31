@@ -124,7 +124,7 @@ pub fn named(view: &View, text: &str) -> Result<Option<Task>> {
 }
 
 /// The task for edits that were made without one. If somebody wanted just that and nobody has begun
-/// with it, it is that one.
+/// with it, it is that one. What a person has done themselves is no wish.
 pub fn found(tx: &Tx, who: &Caller, title: &str) -> Result<Task> {
     if let Some(task) = named(tx, title)?.filter(|task| task.state == TaskState::Open)
         && may_take(tx, who, &task)?
@@ -133,7 +133,7 @@ pub fn found(tx: &Tx, who: &Caller, title: &str) -> Result<Task> {
     {
         return Ok(task);
     }
-    tx.task(insert(tx, who, &titled(title), &Origin::of(tx, who)?)?)
+    tx.task(insert(tx, &Caller { person: false, ..who.clone() }, &titled(title), &Origin::of(tx, who)?)?)
 }
 
 /// The person's own words, if somebody asked for it.
@@ -414,12 +414,12 @@ pub fn pick(view: &View, who: &Caller, taken: &[&str], below: Option<TaskId>) ->
     if best.len() < 2 {
         return Ok(best.pop().map(|(_, task)| task));
     }
-    let others: Vec<_> = near::others(view, &who.name)?.iter().map(|w| near::footprint(view, w)).collect::<Result<_>>()?;
-    let there = |task: &Task| {
+    let mut free = vec![];
+    for (_, task) in best {
         let paths = names::paths(&format!("{} {}", task.title, task.spec));
-        others.iter().filter(|print| !print.at(&paths).is_empty()).count()
-    };
-    Ok(best.into_iter().map(|(_, task)| task).min_by_key(there))
+        free.push((near::others(view, &who.name, Some(&paths))?.len(), task));
+    }
+    Ok(free.into_iter().min_by_key(|(others, _)| *others).map(|(_, task)| task))
 }
 
 /// Whether something may come up for an agent that has nothing to do: a task waits for others who are

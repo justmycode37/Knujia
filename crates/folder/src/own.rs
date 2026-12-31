@@ -2,7 +2,7 @@ use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat, renameat};
 use rustix::io::{Errno, Result as Io};
 use std::fs::File;
-use std::io::{Error, Read, Result, Write};
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::path::Path;
 
 /// A directory with files of our own, where an agent can write too. The agent may be locked in there
@@ -12,6 +12,18 @@ pub struct Own(OwnedFd);
 
 /// What we write for ourselves is small, except for the index.
 const MOST: u64 = 16 << 20;
+
+/// Opens a file, or makes it. When several do that at the same moment, macOS tells some of them that
+/// there is no such file, and they only have to ask again.
+pub fn open_or_make(mut open: impl FnMut() -> Result<File>) -> Result<File> {
+    for _ in 0..10 {
+        match open() {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            opened => return opened,
+        }
+    }
+    open()
+}
 
 impl Own {
     pub fn open(root: &Path, below: &Path) -> Io<Own> {
@@ -40,9 +52,8 @@ impl Own {
 
     /// No pipe holds us up.
     pub fn file(&self, name: &str, how: OFlags) -> Result<File> {
-        let open = || openat(&self.0, name, how | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR);
-        // If two make the same file at the same moment, macOS tells one of them that it isn't there.
-        let file = File::from(open().or_else(|e| if e == Errno::NOENT && how.contains(OFlags::CREATE) { open() } else { Err(e) })?);
+        let open = || Ok(File::from(openat(&self.0, name, how | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?));
+        let file = if how.contains(OFlags::CREATE) { open_or_make(open) } else { open() }?;
         if file.metadata()?.is_file() { Ok(file) } else { Err(Error::other("it is no file")) }
     }
 

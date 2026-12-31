@@ -287,7 +287,7 @@ fn nothing(look: &Look, what: &str) -> Result<Error> {
 /// Who is just writing something of this name.
 fn not_landed(look: &Look, what: &str) -> Result<Option<String>> {
     let name = what.trim_end_matches("()");
-    for w in near::others(look.view, &look.who.name)? {
+    for w in near::others(look.view, &look.who.name, None)? {
         for file in near::footprint(look.view, &w)?.files.iter().filter(|f| f.path.starts_with(&look.within)) {
             if let Some(c) = file.changes.iter().find(|c| c.name == name || last(&c.name) == name) {
                 return Ok(Some(format!("{} is writing it: show {}:{} at={}", w.agent, file.path, c.name, w.agent)));

@@ -495,8 +495,8 @@ impl Project {
 pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
     let me = &ctx.who.name;
     let wakes = match waiting {
-        // It waits for a certain answer, and not for gossip.
-        Some(Call::Say(_) | Call::Land(_)) => rank::DIRECT,
+        // It waits for how it went, and not for gossip.
+        Some(Call::Land(_)) => rank::DIRECT,
         _ => i64::MAX,
     };
     const NEW: &str = "r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2)";

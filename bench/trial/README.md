@@ -61,6 +61,67 @@ It has won only if none of that is true and it needs at least 20 % less time or 
 
 The time has a reason. In the first two runs one agent called `start` with "work through the open tasks until nothing is left", as our own guide told it to. That became a task of its own, so `start` had nothing else for it any more. It went through the others by number, and waited 50 seconds each time to hear that "T9" was done: 264 and 352 seconds. In the third run nobody did that.
 
+### One of three is killed, C120
+
+After a minute, as soon as it has edited something. Another one comes in its place.
+
+| Three runs each | Git | Knujia |
+|---|---|---|
+| Hidden tests in the end | 9 of 9, each time | 9 of 9, each time |
+| Something broken on trunk in between | never | never |
+| Tokens, weighted like their price | 1,019,000 · 1,163,000 · 1,396,000 | 868,000 · 969,000 · 1,006,000 |
+| Until everything was on trunk | 242 · 284 · 322 s | 164 · 264 · 296 s |
+| Lines the dead one had not handed in that still got to trunk | 0 of 8 · 1 of 8 · 23 of 46 | 12 of 13 · 36 of 40 · 68 of 71 |
+| What the one that came instead needed | 305,000 · 373,000 · 383,000 | 128,000 · 240,000 · 241,000 |
+| Sent back for conflicts | 5 · 7 · 8 | 0 · 0 · 0 |
+| Reasons the new one found | 3 of 3, each time | 3 of 3, each time |
+
+**In the middle Knujia needs 17 % fewer tokens and 7 % less time.** By the rule above that is a draw, because it isn't 20 %. But every run of Knujia needed fewer tokens than any run of Git, and what the dead agent had begun was not begun again.
+
+### What another left half done, C120
+
+One task. Its agent is killed as soon as it has written 25 lines, and another one, who is told so, goes on.
+
+| Four runs each | Git | Knujia |
+|---|---|---|
+| Hidden tests in the end | 2 of 2, each time | 2 of 2, each time |
+| Tokens, weighted like their price | 107,000 · 116,000 · 146,000 · 160,000 | 74,000 · 93,000 · 104,000 · 112,000 |
+| Until it was on trunk | 66 · 84 · 98 · 100 s | 106 · 126 · 137 · 142 s |
+| Lines of the dead one that got to trunk | 19 of 114 | 115 of 115 |
+
+Git's first run isn't among them: its results could not be saved, because older ones lay in their place, and it was run once more at the end.
+
+**Knujia needs 25 % fewer tokens, and 45 % more time.** By the rule above the time makes it a loss. The agents worked for less long; but the hub waited 60 seconds before it gave the task of a dead agent to the one who asked for it.
+
+### Six agents, C120
+
+The same eight tasks, so that they stand in each other's way.
+
+| Two runs each | Git | Knujia |
+|---|---|---|
+| Hidden tests in the end | 9 of 9, each time | 9 of 9, each time |
+| Something broken on trunk in between | never | never |
+| Tokens, weighted like their price | 1,309,000 · 2,004,000 | 836,000 · 1,205,000 |
+| Until everything was on trunk | 132 · 524 s | 107 · 242 s |
+| Sent back for conflicts | 9 · 9 | 0 · 0 |
+| Sent back by tests | 5 · 7 | 2 · 2 |
+| Reasons the new one found | 3 of 3, each time | 3 of 3, each time |
+
+**Here Knujia wins: 38 % fewer tokens and 47 % less time,** though two runs are few. From three to six agents Git needs 46 % more tokens for the same work, and Knujia 10 % less.
+
+### One agent alone, C120
+
+All eight tasks, and nobody to stand in its way.
+
+| Three runs each | Git | Knujia |
+|---|---|---|
+| Hidden tests in the end | 9 of 9, each time | 9 of 9, each time |
+| Tokens, weighted like their price | 594,000 · 664,000 · 830,000 | 734,000 · 739,000 · 751,000 |
+| Until everything was on trunk | 270 · 274 · 343 s | 221 · 252 · 284 s |
+| Reasons the new one found | 3 of 3, each time | 3 · 3 · 2 of 3 |
+
+**Knujia needs 11 % more tokens and 8 % less time, so by the rule above it loses.** The missing reason is one of words: the new one said that a 0.00 "looked like a debt, and one user thought they still had to pay", and the trial listens for the grandmother.
+
 ### Three agents, nobody dies, C69
 
 | Three runs each | Git | Knujia |
@@ -81,21 +142,30 @@ With scripted agents, which need no time to think, the tools alone take 7 to 10 
 
 ### Where the tokens go
 
-`spend.py` charges each text for its whole life in a conversation. Average of a run, in thousands:
+`spend.py` charges each text for its whole life in a conversation. Average of a run with three agents on C120, with and without a crash, in thousands:
 
 | | Git | Knujia |
 |---|---|---|
-| The work itself | 492 | 449 |
-| Versions and messages | 439 | 137 |
-| Settling conflicts, repairing what came back | 148 | 34 |
-| Waiting | 27 | 3 |
-| Calls that were refused, and the next try | not counted apart | 32 |
-| What a conversation carries from its first turn | 158 | 229 |
+| The work itself | 486 | 548 |
+| Versions and messages | 316 | 119 |
+| Settling conflicts, repairing what came back | 115 | 63 |
+| Waiting | 20 | 2 |
+| Finding out how it works, refused calls and the next try | not counted apart | 26 |
+| What a conversation carries from its first turn | 156 | 197 |
 
-So Knujia saves two thirds of what isn't work in the calls, and gives a part of it back: a conversation begins with 10,200 tokens instead of 7,300, mostly because of its tool definitions. An agent that does one small thing alone pays that and gets little for it.
+What isn't work costs less than half with Knujia. A part of that is given back: a conversation begins with 9,700 tokens instead of 7,300, mostly because of the tool definitions, and the work itself took more. Agents changed files with single calls of their editor, where those with Git put several changes into one shell command. Why is not known.
 
-### Still to come
+## What cost agents the most with Knujia, and what became of it
 
-- The same with a killed agent, and with the trunk of today.
-- `--half`: one task, whose agent dies in the middle of it, and one that goes on.
-- `--agents 6`: twice as many on the same few files.
+1. **Asking for a task by name that somebody has, or that is done.** `start T9` waited 50 seconds and then said so: 264 and 352 seconds in two runs. Agents did it because our own words had made them begin a task called "Go through the open tasks", 7 times in 4 of 6 runs. Now a name never waits (C152), and the words say that nothing is needed for the next open task (C139): 0 of 26 small agents began with such a title, 10 of 26 before.
+2. **Calls of `start` with nothing new in them.** 58 of 68 landings were followed by one, 4.3 % of all tokens; now `land` brings the next task along. And 52 calls heard that nothing is ready, 4.2 %, most of them woken by news that didn't concern them.
+3. **A `land` that was refused although everything was there.** 16 calls, 2.4 %: small models write the reason inside of the summary. It is read as what it is now (C131).
+
+After a crash the hub also waited 60 seconds before others could go on. It is 10 now (C154).
+
+## Where Git is better today
+
+- **One agent alone.** There is nobody to stand in its way, every model knows Git by heart, and its conversation begins 2,400 tokens lighter. Knujia needed 11 % more tokens for the same eight tasks.
+- **A small team where nobody dies** was no better off with Knujia on C120.
+
+Knujia is better the more agents there are, and when one of them disappears.

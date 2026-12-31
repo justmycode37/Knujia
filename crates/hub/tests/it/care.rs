@@ -56,7 +56,7 @@ fn what_nothing_refers_to_goes_and_everything_else_stays() {
 fn what_the_line_has_merged_outlives_the_sweep() {
     let world = World::with(&[("a.txt", "a\nb\nc\nd\ne\nf\n")]);
     let waits = "if grep -q A a.txt && grep -q F a.txt; then : > runs; until test -e go; do sleep 0.01; done; echo broken > a.txt; fi";
-    world.rules(json!({ "checks": [{ "name": "waits", "run": waits }, { "name": "reads", "run": "! grep broken a.txt" }] }));
+    world.rules(json!({ "checks": [{ "name": "waits", "run": waits }, { "name": "reads", "run": "grep broken a.txt; [ $? = 1 ]" }] }));
     for (name, from, to) in [("ann", "a\n", "A\n"), ("ben", "f\n", "F\n")] {
         let mut who = world.agent(name);
         who.start(name);

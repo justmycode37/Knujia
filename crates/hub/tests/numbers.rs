@@ -113,6 +113,14 @@ fn hooks() {
         }
     }
     show("after an edit", times);
+    let again = |(i, a): (usize, &mut Agent)| a.call(&project, "keep", after(), &[(path(50_000 + i / 5), text(50_000 + i / 5, "", "let _ = 2;"))], vec![]).1;
+    show("after an edit, when everybody else has edits too", agents.iter_mut().enumerate().map(again).collect());
+    let tasks: Vec<Value> = (0..60).map(|i| json!({ "title": format!("Better {}", path(50_000 + i)) })).collect();
+    first.call(&project, "task", json!({ "tasks": tasks }), &[], vec![]);
+    let newcomer = |i: usize| Agent { tree: first.tree, ..agent(format!("new-{i}"), 1000 + i) };
+    show("start without words, when everybody else has edits", (0..20).map(|i| newcomer(i).call(&project, "start", json!({}), &[], vec![]).1).collect());
+    let project = Hub::open(home.path()).unwrap().project("large").unwrap();
+    show("the first one after the hub has begun again", vec![newcomer(20).call(&project, "start", json!({}), &[], vec![]).1]);
     show("after a read", agents.iter_mut().enumerate().map(|(i, a)| a.call(&project, "keep", after(), &[], reads(30_000 + i, 1)).1).collect());
     show("after anything else", (0..5).flat_map(|_| agents.iter_mut().map(|a| a.call(&project, "keep", after(), &[], vec![]).1).collect::<Vec<_>>()).collect());
 

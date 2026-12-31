@@ -39,6 +39,8 @@ const STEPS: &[&str] = &[
     // How many tests its runner said it ran.
     "ALTER TABLE check_runs ADD COLUMN ran INTEGER;",
     "CREATE INDEX IF NOT EXISTS submissions_undoes ON submissions (undoes) WHERE undoes IS NOT NULL;",
+    // Whether it takes whatever is best, and not only what somebody told it to do.
+    "ALTER TABLE agents ADD COLUMN goes_on INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub struct Project {

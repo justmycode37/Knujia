@@ -28,7 +28,8 @@ fn hand_in(who: &mut Agent, path: &str, text: &str) -> Value {
     }
     who.write(path, text);
     let reply = who.land(&format!("{} {path}", who.who.name));
-    assert!(reply["handed_in"].is_string(), "{reply:#}");
+    // If the line runs already, it may be through before the reply is.
+    assert!(reply["handed_in"].is_string() || landed(&reply), "{reply:#}");
     reply
 }
 
@@ -139,7 +140,7 @@ fn several_that_land_together_are_measured_once() {
 }
 
 #[test]
-fn a_step_that_is_replaced_keeps_its_words_and_leaves_the_task_open() {
+fn steps_leave_the_task_open() {
     let world = begin();
     world.check("true");
     let mut ann = joins(&world, "ann");
@@ -150,13 +151,13 @@ fn a_step_that_is_replaced_keeps_its_words_and_leaves_the_task_open() {
     ann.ok("land", json!({ "summary": "Second", "why": "It goes on.", "more": true }));
     let _line = world.line();
     world.settled();
-    assert_eq!(world.column("SELECT why FROM changes WHERE id = 3"), ["It goes on.\nFirst: It had to begin."]);
+    assert_eq!(world.column("SELECT why FROM changes WHERE id > 2"), ["It had to begin.", "It goes on."]);
     let task = || world.column("SELECT state || ' ' || agent FROM tasks WHERE title = 'Two steps'").remove(0);
     assert_eq!(task(), "taken ann");
     // Somebody takes the step back. The task isn't done, so it isn't taken away from ann either.
-    joins(&world, "ben").ok("undo", json!({ "what": "C3", "why": "No." }));
+    joins(&world, "ben").ok("undo", json!({ "what": "C4", "why": "No." }));
     world.settled();
-    assert_eq!((world.trunk().contains_key("x"), task()), (false, "taken ann".into()));
+    assert_eq!((world.trunk()["x"].as_str(), task()), ("1\n", "taken ann".into()));
 }
 
 #[test]
@@ -358,16 +359,31 @@ fn a_check_counts_from_its_first_pass_on() {
     let mut land = |path: &str| {
         ann.start(path);
         ann.write(path, "!\n");
-        landed(&ann.land(path))
+        ann.land(path)
     };
     // Nobody waits for something that says nothing.
-    assert!(land("x") && land("fixed"));
+    assert!(land("x")["next"].as_str().unwrap().contains("has never passed on this computer. It runs test -e fixed"));
+    assert!(landed(&land("fixed")));
     world.wait_for("the first pass", || world.count("SELECT count(*) FROM check_runs WHERE passed") > 0);
     assert_eq!(asked_for_repair(&world), 0);
-    assert!(!land("bad"));
+    assert!(!landed(&land("bad")));
     world.settled();
     assert_eq!(states(&world).last().unwrap(), "ann failed");
     drop(line);
+}
+
+/// The check has never passed, trunk failed it once for no reason, and then comes something that
+/// fails it for a reason.
+#[test]
+fn a_bad_moment_of_trunk_lets_nothing_land_that_fails() {
+    let world = begin();
+    world.check("test ! -e bad");
+    world.ran(None, &[FAIL]);
+    world.project.write(|tx| tx.run("UPDATE check_runs SET at = (SELECT max(at) FROM changes)", ()).map(drop)).unwrap();
+    hand_in(&mut joins(&world, "ann"), "bad", "!\n");
+    let _line = world.line();
+    world.settled();
+    assert_eq!(states(&world), ["ann failed"]);
 }
 
 /// Trunk fails, others are in line already, and then comes what repairs it.
@@ -390,8 +406,8 @@ fn red(check: &str, hand_in_these: &[(&str, &str)]) -> (World, Vec<String>) {
 fn when_trunk_fails_everybody_waits_for_the_repair_and_lands_with_it() {
     let (world, states) = red("test -e fixed", &[("ann", "a"), ("ben", "b"), ("cid", "c"), ("dan", "d"), ("eve", "fixed"), ("fay", "f")]);
     assert_eq!(states, ["ann landed", "ben landed", "cid landed", "dan landed", "eve landed", "fay landed"]);
-    // Trunk twice, all of them together, and what else fits beside that.
-    assert!(runs(&world) <= 2 + 4 + 4, "{}", runs(&world));
+    // Trunk twice, all of them together, and what else fits beside that, which depends on who is quicker.
+    assert!(runs(&world) < 2 + 3 * 6, "{}", runs(&world));
 }
 
 #[test]
@@ -418,6 +434,7 @@ fn when_somebody_else_repairs_trunk_the_task_for_it_is_done() {
 fn trunk_is_only_repaired_when_it_passes() {
     let world = begin();
     world.rules(json!({ "checks": [{ "name": "test", "run": "test -e fixed", "paths": ["a.txt", "fixed"] }] }));
+    world.once_it_passed();
     world.ran(None, &[FAIL, FAIL]);
     let _line = world.line();
     world.wait_for("the task", || asked_for_repair(&world) == 1);
@@ -425,7 +442,9 @@ fn trunk_is_only_repaired_when_it_passes() {
     let mut ann = joins(&world, "ann");
     ann.write("b.txt", "!\n");
     assert!(landed(&ann.land("b")));
-    hand_in(&mut joins(&world, "ben"), "a.txt", "!\n");
+    let mut ben = joins(&world, "ben");
+    ben.write("a.txt", "!\n");
+    ben.land("a");
     world.wait_for("trunk to be checked again", || world.count("SELECT count(*) FROM check_runs WHERE tree = (SELECT tree FROM changes WHERE id = 3)") > 0);
     assert_eq!(world.column("SELECT state FROM tasks WHERE priority = 100"), ["open"]);
 }

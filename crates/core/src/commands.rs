@@ -213,7 +213,7 @@ commands! {
         /// ~/.knujia/bin/knujia guide proof), or a measured number. With an arrow, before and after:
         /// "old.png -> new.png", "1.4 s -> 2 ms".
         proof: Vec<String>,
-        /// This is a step, and the task stays yours.
+        /// This is a step, and the task stays yours. Go on at once: the next one lines up behind it.
         more: bool,
     }
 

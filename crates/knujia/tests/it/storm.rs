@@ -189,7 +189,7 @@ fn storm(seed: u64) {
     let steps = number("STEPS").unwrap_or(15);
     let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n"), ("src/b.txt", "1\n2\n3\n"), ("src/c.txt", "")]);
     // Every other storm has reviews too.
-    let rules = json!({ "checks": [{ "name": "whole", "run": format!("! grep -rqx {BROKEN} .") }], "approvals": seed % 2 });
+    let rules = json!({ "checks": [{ "name": "whole", "run": format!("grep -rqx {BROKEN} .; [ $? = 1 ]") }], "approvals": seed % 2 });
     world.person().ok(&["policy", "--set", &rules.to_string()]);
     let hands: Vec<Mutex<Hand>> = names
         .iter()
@@ -228,7 +228,8 @@ fn storm(seed: u64) {
                         13 => hand.settle(),
                         14..=16 => {
                             hand.settle();
-                            _ = hand.call(&["land", &word, "Because of the storm."]);
+                            let more: &[&str] = if hand.dice.roll(2) == 0 { &["--more"] } else { &[] };
+                            _ = hand.call(&[&["land", &word, "Because of the storm."], more].concat());
                         }
                         17 => _ = hand.next(true),
                         // To everybody but itself, which is also the one with two directories.

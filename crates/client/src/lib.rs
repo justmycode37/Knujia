@@ -14,6 +14,7 @@ use knujia_core::paths::check_path;
 use knujia_core::reply::Reply;
 use knujia_core::wire::Read;
 use knujia_core::{Result, err, fail};
+use knujia_folder::open_or_make;
 use local::Config;
 use program::Program;
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,19 @@ impl Client {
         Ok(client)
     }
 
+    /// For a command that somebody types. The directory they stand in says more than what their
+    /// conversation is known as: helpers share the one of their agent, and work somewhere else.
+    pub fn here(dir: &Path, who: Who) -> Result<Client> {
+        let Some((project_dir, _, name)) = desk_of(dir)?.filter(|_| who.name.is_none()) else { return Client::find(dir, who) };
+        // If it goes on from the project's folder, it isn't somebody new.
+        if let Some(session) = &who.session
+            && local::session_agent(&project_dir, session)?.is_none()
+        {
+            _ = local::remember_session(&project_dir, session, &name);
+        }
+        Client::find(dir, Who { name: Some(name), ..who })
+    }
+
     /// `None` for the person, and for somebody who hasn't joined yet.
     pub fn agent(&self) -> Option<&str> {
         self.me.get()?.agent.as_deref()
@@ -183,7 +197,7 @@ impl Client {
         // The first calls of a conversation may come at the same time, from several processes.
         let agents = agents_dir(&self.project_dir);
         std::fs::create_dir_all(&agents)?;
-        let lock = File::create(agents.join(".join"))?;
+        let lock = open_or_make(|| File::create(agents.join(".join")))?;
         lock.lock()?;
         if let Some(me) = self.me.get() {
             return Ok(me);

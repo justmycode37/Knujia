@@ -91,7 +91,7 @@ pub fn agent(look: &Look, name: &str) -> Result<Reply> {
 fn workspace(look: &Look, w: &Workspace) -> Result<Reply> {
     let state = if w.state == WorkState::Active { String::new() } else { format!(", {}", w.state) };
     let mut reply = reply! { "on": format!("{}: {}{state}", w.id, work::doing(look.view, w)?), "note": short(&w.note, 1200) };
-    let last: Option<Submission> = look.view.first("WHERE workspace = ?1 ORDER BY id DESC LIMIT 1", (w.id,))?;
+    let last = landing::last(look.view, w.id)?;
     if last.as_ref().is_some_and(|s| s.state == Landing::Open) {
         reply.put("held_up", checking::held_up(look.view, &w.agent)?);
     }
@@ -178,7 +178,7 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
         reply.put("ruled_out", short(ruled_out, 1000));
         // Somebody who asks how it went wants the failure, and not the command that found it.
         let mut detail = detail.clone();
-        detail.shift_remove("run");
+        ["run", MADE_ON].iter().for_each(|key| _ = detail.shift_remove(*key));
         let most = if detail.contains_key("output") { 3000 } else { 600 };
         reply.put("how_it_went", short(&render(&serde_json::Value::Object(detail)), most));
     }

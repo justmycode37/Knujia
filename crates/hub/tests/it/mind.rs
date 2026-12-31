@@ -314,6 +314,31 @@ fn half_an_edit_and_a_conflict_take_no_function_away() {
 }
 
 #[test]
+fn whoever_moves_a_file_away_is_near_everybody_who_looks_for_it() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    let text = ann.read("src/queue.rs");
+    ann.remove("src/queue.rs");
+    ann.write("core/line.rs", &text);
+    after(&mut ann);
+    let near = world.agent("ben").start("A limit for src/queue.rs")["near"].to_string();
+    assert!(near.contains("ann edits core/line.rs, for T2"), "{near}");
+    assert_eq!(world.agent("cid").start("A limit for docs/queue.md")["near"], json!(null));
+}
+
+#[test]
+fn the_marks_of_a_collision_are_no_functions() {
+    let world = World::with(&[("calc.py", "def add(a, b):\n    return a + b\n")]);
+    let (mut ann, mut ben) = (at_work(&world, "ann"), at_work(&world, "ben"));
+    replace(&mut ann, "calc.py", "a + b", "int(a) + b");
+    replace(&mut ben, "calc.py", "a + b", "a + int(b)");
+    ben.land("Numbers");
+    ann.save();
+    assert!(ann.read("calc.py").contains("<<<<<<<"));
+    assert_eq!(ann.ok("start", json!({}))["so_far"]["edited"], "calc.py");
+}
+
+#[test]
 fn what_collides_is_not_told_again_as_news() {
     let world = world();
     let mut ann = at_work(&world, "ann");
@@ -364,6 +389,26 @@ fn that_one_calls_what_the_other_changes_is_news_once_it_is_on_trunk() {
     cid.land("Drain takes all");
     let heard = after(&mut ann);
     assert!(heard.len() == 1 && heard[0].contains("drain(queue: Queue) -> usize, was drain(queue: &mut Queue) -> usize (you use it in src/main.rs:5)"), "{heard:?}");
+}
+
+#[test]
+fn a_variable_of_the_same_name_is_not_the_function() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    replace(&mut ann, "src/main.rs", "    start();", "    let (drain, rest) = queue::both();\n    start();");
+    after(&mut ann);
+    lands(&world, "src/queue.rs", "drain(queue: &mut Queue)", "drain(queue: Queue)");
+    assert_eq!(after(&mut ann), NONE);
+}
+
+#[test]
+fn what_is_private_is_not_used_in_another_crate() {
+    let world = World::with(&[("hub/src/queue.rs", "fn drain(queue: &mut Queue) {}\n"), ("client/src/main.rs", "fn main() {\n    start(queue);\n}\n")]);
+    let mut ann = at_work(&world, "ann");
+    replace(&mut ann, "client/src/main.rs", "start(queue)", "drain(queue)");
+    lands(&world, "hub/src/queue.rs", "queue: &mut Queue", "queue: Queue");
+    let said = ann.land("Drain");
+    assert!(said["you_use"].is_null() && said["not_landed"].is_null(), "{said:#}");
 }
 
 #[test]

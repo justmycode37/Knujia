@@ -114,7 +114,7 @@ fn edits_are_saved_without_a_word() {
 #[test]
 fn a_check_decides_what_lands() {
     let world = World::with(&[("a.txt", "a\n")]);
-    world.person().ok(&["policy", "--set", r#"{"checks":[{"name":"whole","run":"! grep -q broken a.txt"}]}"#]);
+    world.person().ok(&["policy", "--set", r#"{"checks":[{"name":"whole","run":"grep -q broken a.txt; [ $? = 1 ]"}]}"#]);
     let kim = world.agent("kim");
     kim.start("Change it");
     kim.write("a.txt", "broken\n");

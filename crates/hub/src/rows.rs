@@ -313,6 +313,17 @@ impl Task {
     }
 }
 
+/// Where a submission has the snapshot that its author made it on, if a reviewer has moved it to a newer one.
+pub const MADE_ON: &str = "made_on";
+
+impl Submission {
+    /// The edits of its author, without what reviewers have repaired: from this snapshot to that one.
+    pub fn as_handed(&self) -> [Hash; 2] {
+        let made_on = self.detail.get(MADE_ON).and_then(|hash| hash.as_str()?.parse().ok());
+        [made_on.unwrap_or(self.base_tree), self.handed]
+    }
+}
+
 impl Workspace {
     /// Edits that belong to no task yet.
     pub fn is_loose(&self) -> bool {

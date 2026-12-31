@@ -215,23 +215,25 @@ fn goals(project: &Project, base: &str, all: &[Goal]) -> Page {
         n => format!("{} wishes came true.", count(n)),
     };
     let listed: Vec<&Goal> = all.iter().filter(|g| !g.reached).chain(all.iter().filter(|g| g.reached).take(MANY)).collect();
-    // What made several wishes come true is shown with the first of them. The others say it.
-    let is_known = |i: usize, o: &Outcome| listed[..i].iter().any(|g| g.shown.as_ref().is_some_and(|before| before.id == o.id));
+    // What made several wishes come true is shown with the first of them. The others are only a line.
+    let is_known = |i: usize, g: &Goal| g.shown.as_ref().is_some_and(|o| listed[..i].iter().any(|g| g.shown.as_ref().is_some_and(|before| before.id == o.id)));
+    let (lines, large): (Vec<_>, Vec<_>) = listed.iter().copied().enumerate().partition(|(i, g)| is_known(*i, g));
     let list = html! {
         header { h1 { (title_of(all.iter().filter(|g| g.reached).count())) } }
         ol class="goals" {
-            @for (i, g) in listed.iter().enumerate() {
+            @for (i, g) in large {
                 li class=[(i == 0 && g.shown.is_none()).then_some("lead-on")] data-key={ "goal" (g.id.0) } { a class="goal" href={ (base) "/goal/" (g.id.0) } {
                     h2 { "“" (title(&g.wish)) "”" }
                     @match &g.shown {
                         Some(o) => div class="card" { div class="made" { span class="on" { (mark(o.who.n, "landed", "stands", None)) (flag()) }
-                            @if o.proof.is_none() || is_known(i, o) { div class="stage words" { p { (o.title) } } } @else { (stage(base, o, true)) }
+                            @if o.proof.is_none() { div class="stage words" { p { (o.title) } } } @else { (stage(base, o, true)) }
                         } },
                         None => (stairs(g, None)),
                     }
                 } }
             }
         }
+        @if !lines.is_empty() { ul class="lines" { @for (_, g) in lines { li data-key={ "goal" (g.id.0) } { a href={ (base) "/goal/" (g.id.0) } { @if let Some(o) = &g.shown { (mark(o.who.n, "landed", "", None)) } b { "“" (title(&g.wish)) "”" } } } } } }
     };
     Page {
         title: format!("Goals · {}", project.name),
@@ -295,7 +297,7 @@ fn outcome(project: &Project, base: &str, o: &Outcome) -> Result<Page> {
                     label { input type="radio" name="which" value="now" checked; "Now" }
                 }
             }
-            @if let Some(way) = &o.instead { (fork(way)) }
+            @if let Some(way) = &o.instead { (fork(way, o.who.n)) }
         }
     };
     Ok(Page {
@@ -317,10 +319,10 @@ fn scene(base: &str, o: &Outcome) -> Html {
 
 /// Another way was possible: theirs goes on in their colour, the other one ends. Whoever would
 /// rather have it only has to send the sentence.
-fn fork(way: &str) -> Html {
+fn fork(way: &str, who: u32) -> Html {
     let (what, because) = way.find(" because").map_or((way, ""), |at| (way[..at].trim_end_matches(','), way[at..].trim_start()));
     html! {
-        section class="fork" aria-label="Another way was possible" {
+        section class="fork" style={ "--agent:" (crate::marks::colour(who)) } aria-label="Another way was possible" {
             svg viewBox="0 0 400 96" aria-hidden="true" { path class="ended" pathLength="1" d="M200 26C200 66 300 44 300 94" {} path class="taken" pathLength="1" d="M200 26C200 66 100 44 100 94" {} path class="trunk" d="M200 0V27" {} }
             p { b { "This way" } }
             label for="say" data-write={ "I’d rather have it like this: " (what) } { b { (what) } @if !because.is_empty() { small { "Not taken, " (because) } } }
@@ -352,7 +354,7 @@ pub fn projects(all: &[(Option<Glance>, String)], hour: i32) -> Page {
         ul class="projects" {
             @for (g, name) in all {
                 li { a href={ "/p/" (name) } {
-                    @if let Some(g) = g.as_ref().filter(|g| !g.team.is_empty()) { span class="cast" { @for face in g.team.iter().take(8) { (mark(face.n, face.mood.word(), "stands", None)) } } }
+                    @if let Some(g) = g.as_ref().filter(|g| !g.team.is_empty()) { span class="cast" { @for face in g.team.iter().take(SIX) { (mark(face.n, face.mood.word(), "stands", None)) } } }
                     span class="stage" { b { (name) } @if !news(g).is_empty() { span { (news(g)) } } }
                 } }
             }

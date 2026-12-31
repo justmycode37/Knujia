@@ -15,6 +15,7 @@ mod server;
 mod mind;
 mod preview;
 mod show;
+mod steps;
 mod storm;
 mod talk;
 mod tasks;

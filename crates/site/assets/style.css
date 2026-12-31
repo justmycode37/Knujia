@@ -81,9 +81,12 @@ main header { text-align: center; }
 
 .thing { text-align: center; }
 
+/* What has nothing to show is a line */
+.lines { display: grid; justify-content: center; gap: .5rem; margin-top: 4rem; } .lines a { display: flex; align-items: center; gap: 1rem; padding: .375rem .75rem; border-radius: 16px; text-align: left; } .lines .mark { font-size: 2.25rem; } .lines b { font-size: 1.125rem; font-weight: 600; } .lines a:hover { background: var(--surface); }
+
 /* ---------- Things said ---------- */
 .feed { display: grid; gap: 1.875rem;  width: 100%; max-width: 45rem; margin-inline: auto; }
-.say { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1rem; }
+.say { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); gap: 1rem; } .say > div { grid-column: 2; }
 .who { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; color: var(--muted); font-size: .9375rem; }
 .you { color: var(--muted); font-size: .9375rem; }
 .mine { display: flex; justify-content: flex-end; }

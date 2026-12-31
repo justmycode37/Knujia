@@ -89,7 +89,7 @@ pub fn stairs(goal: &Goal, way: Option<Way>) -> Html {
         }
     };
     html! {
-        div class={ "stairs " (slope) " " (kind) @if hero.is_none() { " rests" } } {
+        div class={ "stairs " (slope) " " (kind) } {
             svg class="shape" aria-hidden="true" { path class="pale" {} path class="solid" {} path class="his" {} }
             ol { @for (i, s) in goal.steps.iter().enumerate() { (step(i, s)) } }
         }

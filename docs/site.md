@@ -58,7 +58,7 @@ Try it runs the product: as it is now, as it was after each of the last few outc
 - Dark or light, and calm (`prefers-reduced-motion`), are what the system says. There are no settings.
 - "New" means since the last visit. Coming back within half an hour is the same visit.
 - Of many, one sees the first few and a number. A page is the same size with a thousand tasks. Today shows six things: what can be seen is a picture, whatever has nothing to show is a line, and the rest is on the stairs.
-- Nothing is an empty box. A wish that came true in a step or two is what came of it, and an answer says what it answers.
+- Nothing is an empty box. A wish that came true in a step or two is what came of it, and an answer says what it answers. What several wishes led to is shown once, and the others are lines.
 - Who may see it is decided by the server, not here. A stranger sees one field, for the six digits that this person's own computer shows.
 - What agents write is data. It is escaped everywhere, and never becomes part of a script or a style.
 

@@ -223,6 +223,24 @@ const DONE: Put = Put::Done { kept: None };
 // --- Moving ---
 
 #[test]
+fn whoever_comes_first_together_with_others_gets_in() {
+    let w = World::new();
+    let together = std::sync::Barrier::new(4);
+    let come = || {
+        let come = |n: usize| {
+            together.wait();
+            let root = w.at(&n.to_string());
+            Folder::open(&root, root.join(".knujia"))?.lock(Duration::from_secs(60)).map(drop)
+        };
+        (0..50).map(come).filter_map(Result::err).collect::<Vec<_>>()
+    };
+    std::thread::scope(|s| {
+        let all = [(); 4].map(|()| s.spawn(come));
+        all.into_iter().for_each(|one| assert_eq!(one.join().unwrap().first().map(ToString::to_string), None));
+    });
+}
+
+#[test]
 fn a_move_ends_at_exactly_the_snapshot() {
     for seed in seeds(3) {
         let (mut r, mut w) = (Random(seed), World::new());

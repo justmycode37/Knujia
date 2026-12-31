@@ -305,11 +305,11 @@ async fn a_question_comes_first_and_keeps_its_answers() {
     s.wish("photos", 1, "open");
     let asked = s.says("opus-1", "ben", "Where should they be?", json!(["Only here", "Everywhere"]), now());
     let page = site.get("/p/p").await.text;
-    assert!(!page.contains("Nothing new yet") && page.contains("Without an answer, it’s the first from ") && !page.contains("aria-pressed"), "{}", seen(&page));
+    assert!(!page.contains("Nothing new yet") && page.contains("If you don’t answer by ") && !page.contains("aria-pressed"), "{}", seen(&page));
     assert_eq!(site.post("/p/p/say", &format!("reply={}&text=Everywhere", asked.0)).await.status, StatusCode::NO_CONTENT);
     let page = site.get("/p/p").await.text;
     assert!(page.contains("value=\"Everywhere\" aria-pressed=\"true\"") && page.contains("value=\"Only here\" aria-pressed=\"false\""), "{page}");
-    assert!(page.find("Nothing new yet") < page.find("Where should they be?") && !page.contains("Without an answer"));
+    assert!(page.find("Nothing new yet") < page.find("Where should they be?") && !page.contains("If you don’t answer"));
     // Another one can still be pressed.
     assert_eq!(site.post("/p/p/say", &format!("reply={}&text=Only+here", asked.0)).await.status, StatusCode::NO_CONTENT);
     assert!(site.get("/p/p").await.text.contains("value=\"Only here\" aria-pressed=\"true\""));
@@ -363,6 +363,39 @@ async fn no_wish_that_came_true_is_an_empty_block() {
     }
     let page = seen(&site.get("/p/p/goals").await.text);
     assert!(["It finds", "2 ms", "It holds"].iter().all(|what| page.contains(what)), "{page}");
+}
+
+#[tokio::test]
+async fn what_made_several_wishes_come_true_is_shown_once() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let made = s.made("opus-1", None, "Your team has faces", json!({ "text": "2 eyes" }), now());
+    for wish in ["no circles", "softer colours", "simpler shapes"] {
+        let goal = s.wish(wish, 1, "done");
+        s.sql("UPDATE tasks SET result = ?1 WHERE id = ?2", &[&made.to_string(), &goal]);
+    }
+    let page = site.get("/p/p/goals").await.text;
+    assert_eq!((page.matches("class=\"card\"").count(), page.matches("class=\"lines\"").count()), (1, 1), "{}", seen(&page));
+    assert!(["no circles", "softer colours", "simpler shapes"].iter().all(|wish| page.contains(wish)));
+}
+
+#[tokio::test]
+async fn the_way_that_was_taken_has_the_colour_of_whoever_took_it() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let made = s.made("opus-1", None, "Pull the plug\nNothing is lost.\nNot: every minute, because a minute is long", Value::Null, now());
+    assert!(site.get(&format!("/p/p/outcome/{}", made.0)).await.text.contains("class=\"fork\" style=\"--agent:"));
+}
+
+#[tokio::test]
+async fn a_number_never_takes_the_place_of_a_single_row() {
+    let site = Site::new();
+    for (project, all) in [("few", 16), ("many", 17)] {
+        let names: Vec<String> = (0..all).map(|i| format!("agent-{i}")).collect();
+        Story::new(&site.hub, project, &names.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    assert!(!site.get("/p/few/team").await.text.contains(" more"));
+    assert!(site.get("/p/many/team").await.text.contains("and 5 more"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

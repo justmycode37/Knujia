@@ -161,7 +161,7 @@ pub fn run(command: &'static Command, words: Vec<String>) -> Result<()> {
         let args = Kind::Fields(command.fields).clean(line.args.into(), "")?;
         let who = Who { name: line.name, model: line.model, ..programs::from_environment() };
         let who = if command.is(Mark::Person) { Who::default() } else { who };
-        let client = Client::find(&std::env::current_dir()?, who)?;
+        let client = Client::here(&std::env::current_dir()?, who)?;
         let answer = call(&client, command.name, args)?;
         let has_news = answer.reply.get("news").is_some();
         let reply = answer.reply.into();

@@ -6,6 +6,7 @@
 
 use crate::answers;
 use crate::crew::{self, Candidate};
+use crate::landing;
 use crate::preview::can_try;
 use crate::project::{Project, View};
 use crate::rows::*;
@@ -413,7 +414,7 @@ fn workers(people: &Faces) -> Result<Vec<Worker>> {
     let (mut found, mut tested) = (vec![], vec![]);
     for (w, task) in active.iter().filter_map(|w| Some((w, w.task?))) {
         let task = view.task(task)?;
-        let last: Option<Submission> = view.first("WHERE workspace = ?1 ORDER BY id DESC LIMIT 1", (w.id,))?;
+        let last = landing::last(view, w.id)?;
         let tries = view.value::<u32>("SELECT count(*) FROM submissions WHERE workspace = ?1 AND state IN ('failed', 'changes')", (w.id,))?.unwrap_or(0);
         let asks = asking.get(&w.agent);
         let (mood, says) = match (asks, last.as_ref().map(|s| s.state)) {

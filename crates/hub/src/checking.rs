@@ -56,18 +56,21 @@ pub fn runs(view: &View, check: &Check, tree: Hash) -> Result<Vec<CheckRun>> {
 /// **A check counts from its first pass on.** Projects come with tests that fail since years, or that
 /// need something this computer hasn't got. That says nothing about anybody's work, so it holds up
 /// nobody, and nobody has to repair it first. It gets its chance when nothing else is to be done.
-fn never_passed(view: &View, check: &Check) -> Result<bool> {
+pub fn never_passed(view: &View, check: &Check) -> Result<bool> {
     let (passed, failed) = record(view, check)?;
-    // Twice, as the first time may have been a bad moment, and on what was trunk then, or it is
-    // somebody's fault.
-    let on_trunk = "SELECT 1 FROM check_runs r WHERE name = ?1 AND run = ?2 AND tree = (SELECT tree FROM changes WHERE at <= r.at ORDER BY id DESC LIMIT 1) LIMIT 1";
-    Ok(passed == 0 && failed > 1 && view.value::<i64>(on_trunk, (&check.name, &check.run))?.is_some())
+    Ok(!passed && failed > 1)
 }
 
-/// How often a check has passed here, and how often it has failed.
-fn record(view: &View, check: &Check) -> Result<(u32, u32)> {
-    let record = view.row("SELECT coalesce(sum(passed), 0), coalesce(sum(NOT passed), 0) FROM check_runs WHERE name = ?1 AND run = ?2", (&check.name, &check.run))?;
-    Ok(record.unwrap_or_default())
+/// Whether a check has ever passed here, and if not, how often what was trunk then has failed it, up
+/// to twice: the first time may have been a bad moment. What fails elsewhere is somebody's fault.
+fn record(view: &View, check: &Check) -> Result<(bool, i64)> {
+    let of = (&check.name, &check.run);
+    if view.value::<i64>("SELECT 1 FROM check_runs WHERE name = ?1 AND run = ?2 AND passed LIMIT 1", of)?.is_some() {
+        return Ok((true, 0));
+    }
+    let on_trunk = "SELECT count(*) FROM (SELECT 1 FROM check_runs r WHERE name = ?1 AND run = ?2
+        AND tree = (SELECT tree FROM changes WHERE at <= r.at ORDER BY id DESC LIMIT 1) LIMIT 2)";
+    Ok((false, view.value(on_trunk, of)?.unwrap_or_default()))
 }
 
 /// The checks that a snapshot has to pass after another one: those that care about what differs.
@@ -158,7 +161,7 @@ pub fn untested(view: &View, trunk: Hash) -> Result<Option<Job>> {
     for check in &view.project.policy().checks {
         let (passed, failed) = record(view, check)?;
         let here = runs(view, check, trunk)?;
-        if passed == 0 && (here.is_empty() || failed < 2) || here.len() == 1 && !here[0].passed && passed > 0 {
+        if !passed && (here.is_empty() || failed < 2) || here.len() == 1 && !here[0].passed && passed {
             checks.push(check.clone());
         }
     }

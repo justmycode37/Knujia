@@ -334,7 +334,7 @@ fn whoever_saves_while_landing_collides_with_nobody() {
 }
 
 #[test]
-fn landing_again_replaces_what_was_in_line() {
+fn landing_again_replaces_what_was_in_line_unless_it_is_a_step() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("true");
     let mut ann = world.agent("ann");
@@ -342,14 +342,16 @@ fn landing_again_replaces_what_was_in_line() {
     ann.write("a.txt", "1\n");
     ann.ok("land", json!({ "summary": "A step", "why": "It is the first.", "more": true }));
     ann.write("a.txt", "1\n2\n");
+    ann.land("The rest");
+    ann.write("a.txt", "1\n2\n3\n");
     ann.land("All of it");
     // The same once more keeps its place.
-    assert_eq!(ann.land("All of it, really")["handed_in"], "S3");
+    assert_eq!(ann.land("All of it, really")["handed_in"], "S4");
     let _line = world.line();
     world.settled();
-    assert_eq!(world.column("SELECT state FROM submissions ORDER BY id"), ["landed", "withdrawn", "landed"]);
-    assert_eq!(world.column("SELECT summary FROM changes WHERE id = 3"), ["All of it, really"]);
-    assert_eq!(world.trunk()["a.txt"], "1\n2\n");
+    assert_eq!(world.column("SELECT state FROM submissions ORDER BY id"), ["landed", "landed", "withdrawn", "landed"]);
+    assert_eq!(world.column("SELECT summary FROM changes WHERE id > 2 ORDER BY id"), ["A step", "All of it, really"]);
+    assert_eq!(world.trunk()["a.txt"], "1\n2\n3\n");
 }
 
 #[test]
@@ -716,7 +718,7 @@ fn a_check_that_is_not_in_the_rules_any_more_holds_nothing_up() {
 #[test]
 fn land_answers_with_the_outcome_if_it_is_known_in_a_moment() {
     let world = World::with(&[("a.txt", CODE)]);
-    world.check("! grep -q broken a.txt");
+    world.check("grep -q broken a.txt; [ $? = 1 ]");
     let mut ann = world.agent("ann");
     ann.start("Numbers");
     let waits = |answer: &knujia_hub::Answer| answer.until == [Topic::Landing];
@@ -739,6 +741,29 @@ fn land_answers_with_the_outcome_if_it_is_known_in_a_moment() {
     assert!(back["next"].as_str().unwrap().starts_with("Repair it"), "{back:#}");
     // She knows it now, so it is no news.
     assert!(!format!("{back:#} {}", ann.news()).contains("S3"));
+}
+
+#[test]
+fn whoever_waits_for_the_outcome_wakes_up_when_it_comes_back() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    let state = |state: &str| world.project.write(|tx| tx.run("UPDATE submissions SET state = ?1 WHERE id = 2", (state,)).map(drop)).unwrap();
+    ann.start("Numbers");
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    world.rules(json!({ "approvals": 1 }));
+    ann.land("Numbers");
+    state("withdrawn");
+    world.rules(json!({ "approvals": 0 }));
+    ben.start("Roman");
+    ben.write("a.txt", &CODE.replace("one", "I"));
+    assert!(ben.land("Roman").get("landed").is_some());
+    state("open");
+    let since = world.project.bell.now();
+    let _line = world.line();
+    let clock = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let limit = std::time::Duration::from_secs(20);
+    let rang = clock.block_on(async { tokio::time::timeout(limit, world.project.bell.wait(&[Topic::Landing], since, tokio::time::Instant::now() + 2 * limit)).await });
+    assert!(rang.is_ok() && world.count("SELECT count(*) FROM submissions WHERE state = 'collided'") == 1);
 }
 
 #[test]
@@ -813,4 +838,53 @@ fn the_first_that_lands_for_a_wish_says_if_nobody_can_try_it() {
     ann.ok("start", json!({}));
     ann.write("tables.txt", "tables");
     assert!(ann.land("Tables").get("next").is_none());
+}
+
+/// Nearly every landing was followed by a call of start, and that was a turn for nothing.
+#[test]
+fn whoever_takes_what_is_best_hears_with_its_landing_what_comes_next() {
+    let world = World::new();
+    world.check("true");
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    for title in ["One", "Two", "Three"] {
+        ben.ok("task", json!({ "title": title }));
+    }
+    let land = |summary: &str| json!({ "summary": summary, "why": "-" });
+    assert_eq!(ann.ok("start", json!({}))["task"], "T1 One");
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    // A step isn't the end, and what somebody else has wasn't offered.
+    let step = ann.ok("land", json!({ "summary": "A step", "why": "-", "more": true }));
+    assert!(step["yours_now"].is_null(), "{step:#}");
+    ann.write("a.txt", &CODE.replace("one", "11"));
+    // Its answer gets lost. The same call again takes nothing more.
+    let first = ann.send("first", "land", land("One")).unwrap();
+    assert_eq!(first.reply.get("yours_now").and_then(|next| next["task"].as_str()), Some("T2 Two"));
+    assert_eq!(ann.again("first", "land", land("One"))["yours_now"]["task"], "T2 Two");
+    assert_eq!(world.column("SELECT title FROM tasks WHERE state = 'open' ORDER BY id"), ["Three"]);
+    // Whoever was told what to do has somebody who comes next, also after it has looked where it was.
+    ben.start("T3");
+    ben.ok("start", json!({}));
+    ben.write("b.txt", "3\n");
+    let last = ben.land("Three");
+    assert!(last["handed_in"].is_string() && last["yours_now"].is_null(), "{last:#}");
+    // With nothing left it is as it was.
+    ann.write("c.txt", "2\n");
+    let last = ann.land("Two");
+    assert!(last["handed_in"].is_string() && last["yours_now"].is_null(), "{last:#}");
+}
+
+#[test]
+fn whoever_disappears_between_landing_and_the_next_task_has_taken_nothing() {
+    let world = World::new();
+    let mut ann = world.agent("ann");
+    for title in ["One", "Two"] {
+        ann.ok("task", json!({ "title": title }));
+    }
+    ann.ok("start", json!({}));
+    ann.write("a.txt", "1\n");
+    // As if the hub had ended right after the landing.
+    world.project.write(|tx| tx.run("CREATE TRIGGER ends BEFORE UPDATE OF state ON tasks WHEN new.state = 'taken' BEGIN SELECT RAISE(ABORT, 'ends'); END", ()).map(drop)).unwrap();
+    let landed = ann.land("One");
+    assert!(landed["landed"].is_string() && landed["yours_now"].is_null(), "{landed:#}");
+    assert_eq!(world.column("SELECT title FROM tasks WHERE state = 'open' AND agent IS NULL"), ["Two"]);
 }

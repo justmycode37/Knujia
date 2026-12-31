@@ -22,11 +22,12 @@
 .many { gap: 2.5rem; padding: 0; } .many > li { flex: 1 1 8rem; min-width: 0; max-width: 13rem; }
 .many h2 { font-size: 1rem; text-align: center; text-wrap: balance; margin-bottom: 1.25rem; }
 .many ol { display: flex; flex-wrap: wrap-reverse; justify-content: center; gap: .375rem; }
-.many .mark, .many ol button { display: block; } .many .mark { font-size: 2.75rem; } .others { color: var(--muted); text-align: center; margin-top: .5rem; }
+.many .mark, .many ol button { display: block; } .many .mark { font-size: 2.75rem; } .others { color: var(--muted); text-align: center; } h2 + .others { margin: -1.125rem 0 1.25rem; }
 
 /* Nobody has anything to do: they are the picture */
 .words:has(> .all) { justify-content: center; } .shore.all { justify-content: center; } .all > ul .mark { font-size: 5.5rem; }
-.many + .shore { flex-direction: column; align-items: flex-start; gap: 1rem; }
+/* A heap grows upwards, so whoever else is there is on top */
+.many + .shore { flex-direction: column; align-items: flex-start; gap: 1rem; } .many + .shore > .others { order: -1; }
 .many + .shore > ul { max-width: 12rem; gap: .375rem; } .many + .shore > ul .mark { font-size: 2.5rem; }
 
 /* The picture */
@@ -62,7 +63,7 @@
   .team .mark { order: -1; } .team:not(.many) .mark { font-size: min(4.5rem, 19vw); }
   .does { max-width: none; min-height: 0; text-align: left !important; padding: 0 !important; }
   .beside.left { margin-top: -1rem !important; }
-  .many > li { max-width: none; } .many h2 { text-align: left; margin-bottom: .75rem; } .many ol { justify-content: flex-start; flex-wrap: wrap; }
+  .many > li { max-width: none; } .many h2 { text-align: left; margin-bottom: .75rem; } .many .others { text-align: left; margin-top: -.75rem; margin-bottom: .75rem; } .many ol { justify-content: flex-start; flex-wrap: wrap; }
   .words { gap: 3rem; } .many + .shore > ul { max-width: none; } .all > ul .mark { font-size: 4rem; } .shore.all.all { flex-wrap: wrap-reverse; align-items: flex-start; padding: 0 0 1px; } .shore { padding: 0 0 calc(var(--thick) / 2) 2.25rem; }
 }
 @container (max-width: 18.5rem) { .shore { flex-direction: column; align-items: flex-start; gap: 1rem; } }

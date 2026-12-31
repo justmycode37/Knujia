@@ -11,7 +11,7 @@ use crate::versions::last;
 use crate::{talk, work};
 use knujia_code::{Change as What, Kind, SymbolChange};
 use knujia_core::ids::*;
-use knujia_core::merge::{FileMerge, Options, merge_file};
+use knujia_core::merge::{FileMerge, Options, has_markers, merge_file};
 use knujia_core::objects::{Draft, FileRef, Source};
 use knujia_core::reply::{short, some};
 use knujia_core::time::now;
@@ -43,12 +43,14 @@ pub fn footprint(view: &View, w: &Workspace) -> Result<Arc<Footprint>> {
         let few = edits.len() <= MANY;
         let files = edits.into_iter().map(|Edit { path, from: was, before, after }| {
             let hashes = (before.map(|f| f.hash), after.map(|f| f.hash));
-            let mut changes = if few { view.changes_between(&path, hashes.0, hashes.1)? } else { vec![] };
+            // The marks of a collision would be functions, too.
+            let is_readable = few && !has_markers(&view.content(hashes.1)?);
+            let mut changes = if is_readable { view.changes_between(&path, hashes.0, hashes.1)? } else { vec![] };
             // Half of an edit can't be read, and then functions seem to be gone that are still there.
             if changes.iter().any(|c| c.change == What::Removed) && view.is_broken(&path, hashes.0, hashes.1)? {
                 changes.retain(|c| c.change != What::Removed);
             }
-            let uses = if few && after.is_some() { view.new_uses(&path, hashes.0, hashes.1)? } else { Arc::default() };
+            let uses = if is_readable && after.is_some() { view.new_uses(&path, hashes.0, hashes.1)? } else { Arc::default() };
             Ok(Touched { path, was, before, after, changes, uses })
         });
         Ok(Footprint { files: files.collect::<Result<_>>()? })
@@ -76,10 +78,12 @@ impl Footprint {
     }
 
     /// Where it has begun to call something that is defined in `path`. A false alarm costs more than
-    /// a missing one, so a file that has something of its own with that name doesn't count.
+    /// a missing one, so a file that has something of its own with that name doesn't count. What is
+    /// private can only be meant next to its file and below.
     pub fn calls(&self, view: &View, path: &str, c: &SymbolChange) -> Result<Option<String>> {
         let used = Used { path, kind: c.kind, whole: &c.name, name: last(&c.name), is_only: false };
-        for f in &self.files {
+        let home = &path[..path.rfind('/').map_or(0, |at| at + 1)];
+        for f in self.files.iter().filter(|f| c.public || f.path.starts_with(home)) {
             let (Some(uses), Some(after)) = (f.uses.get(used.name), f.after) else { continue };
             let text = view.blob(after.hash)?;
             let is_elsewhere = f.path != path;
@@ -138,9 +142,18 @@ pub fn names_at(view: &View, path: &str, version: Hash, (first, end): (usize, us
     Ok(here.filter(|s| !around(s)).map(|s| s.name.clone()).collect())
 }
 
-/// The work of everybody else who is here.
-pub fn others(view: &View, who: &str) -> Result<Vec<Workspace>> {
-    let mut all: Vec<Workspace> = view.all("WHERE state = 'active' AND review IS NULL AND agent <> ?1 ORDER BY id", (who,))?;
+/// The work of everybody else who is here, or only of those who edit something in these files and
+/// directories. Everything in a directory lies between two paths, because "0" comes after "/".
+pub fn others(view: &View, who: &str, paths: Option<&[String]>) -> Result<Vec<Workspace>> {
+    let paths = paths.map(serde_json::to_string).transpose()?;
+    let mut all: Vec<Workspace> = view.all(
+        "WHERE state = 'active' AND review IS NULL AND agent <> ?1 AND (?2 IS NULL OR id IN (
+           SELECT e.workspace FROM json_each(?2) named
+           CROSS JOIN paths p ON p.path = named.value OR p.path > named.value || '/' AND p.path < named.value || '0'
+           CROSS JOIN edits e ON e.path = p.id))
+         ORDER BY id",
+        (who, paths),
+    )?;
     all.retain(|w| view.project.is_here(&w.agent));
     Ok(all)
 }
@@ -177,8 +190,9 @@ fn meetings(view: &View, w: &Workspace) -> Result<Vec<(Workspace, Vec<Meeting>)>
         return Ok(vec![]);
     }
     let mine = footprint(view, w)?;
+    let paths: Vec<String> = mine.files.iter().flat_map(|f| [Some(&f.path), f.was.as_ref()]).flatten().cloned().collect();
     let mut found = vec![];
-    for other in others(view, &w.agent)?.into_iter().filter(is_readable) {
+    for other in others(view, &w.agent, Some(&paths))?.into_iter().filter(is_readable) {
         let theirs = footprint(view, &other)?;
         let mut places = vec![];
         for f in &mine.files {
@@ -342,27 +356,18 @@ pub fn is_in(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-impl Footprint {
-    /// What it changes of these files and directories.
-    pub fn at(&self, paths: &[String]) -> Vec<&Touched> {
-        self.files.iter().filter(|f| paths.iter().any(|path| is_in(&f.path, path))).collect()
-    }
-}
-
 /// Others who work on these files, and what they do there. One line for each:
 /// `ben edits store(), set() in src/work.rs, for T5 Faster saves: they skip what is there`
 pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
     let mut lines = vec![];
-    for w in others(view, who)? {
-        let print = footprint(view, &w)?;
-        let files = print.at(paths);
-        if !files.is_empty() {
-            let edits: Vec<String> = files.iter().take(3).map(|f| f.in_words()).collect();
-            lines.push(format!("{} edits {}, for {}", w.agent, edits.join("; "), doing(view, &w)?));
-        }
+    let others = others(view, who, Some(paths))?;
+    for w in others.iter().take(5) {
+        let print = footprint(view, w)?;
+        let files = print.files.iter().filter(|f| paths.iter().any(|path| is_in(&f.path, path) || f.was.as_ref().is_some_and(|was| is_in(was, path))));
+        let edits: Vec<String> = files.take(3).map(Touched::in_words).collect();
+        lines.push(format!("{} edits {}, for {}", w.agent, edits.join("; "), doing(view, w)?));
     }
-    let more = lines.len().saturating_sub(5);
-    lines.truncate(5);
+    let more = others.len().saturating_sub(5);
     if more > 0 {
         lines.push(format!("and {more} more"));
     }

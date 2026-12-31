@@ -60,7 +60,7 @@ impl Versions {
 }
 
 impl View<'_> {
-    fn content(&self, version: Option<Hash>) -> Result<Arc<[u8]>> {
+    pub fn content(&self, version: Option<Hash>) -> Result<Arc<[u8]>> {
         version.map_or_else(|| Ok(Arc::default()), |hash| self.blob(hash))
     }
 

@@ -38,6 +38,17 @@ fn the_best_task_comes_first() {
 }
 
 #[test]
+fn what_a_person_has_done_themselves_is_no_wish_that_came_true() {
+    let world = World::new();
+    let mut pat = world.person("pat");
+    pat.write("a.txt", "a\n");
+    pat.land("p as it was when it came to Knujia");
+    assert_eq!(world.count("SELECT count(*) FROM tasks WHERE wish <> ''"), 0);
+    pat.ok("task", json!({ "title": "it must never lose anything" }));
+    assert_eq!(world.column("SELECT wish FROM tasks WHERE wish <> ''"), ["it must never lose anything"]);
+}
+
+#[test]
 fn a_wish_keeps_its_words_and_its_parts() {
     let world = World::new();
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));

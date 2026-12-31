@@ -14,6 +14,11 @@ const GROUPS: usize = 5;
 /// Of a crowd one sees so many, first whoever needs an answer. The rest is a number.
 const SEEN: usize = 12;
 
+/// A number in the place of a single row would save nothing.
+fn seen(all: usize) -> usize {
+    if all <= SEEN + 4 { all } else { SEEN }
+}
+
 /// The team, and which of them the hub itself has started: only those can be sent home.
 pub fn team(base: &str, team: &Team, crew: &[Seat], newcomers: &[(Candidate, Face)], headline: &str, why: Option<&str>) -> Html {
     let all = &team.at_work;
@@ -29,21 +34,17 @@ pub fn team(base: &str, team: &Team, crew: &[Seat], newcomers: &[(Candidate, Fac
                     ol class="team" { @for w in all { (worker(base, w, true, crew)) } }
                 } @else if !all.is_empty() {
                     ol class="team many" {
-                        @for (title, them) in groups(team) { li class="group" { h2 { (title) } ol { @for w in them.iter().take(SEEN) { (worker(base, w, false, crew)) } } (others(them.len())) } }
+                        @for (title, them) in groups(team) { li class="group" { h2 { (title) } @if seen(them.len()) < them.len() { p class="others" { (them.len()) " are at it" } } ol { @for w in them.iter().take(seen(them.len())) { (worker(base, w, false, crew)) } } } }
                     }
                 }
                 div class={ "shore" @if all.is_empty() { " all" } } style={ "--thick:" (thick) "px" } data-better=(better) {
-                    ul aria-label="Free" { @for face in team.free.iter().take(SEEN) { (free(base, face, crew)) } }
-                    (others(team.free.len()))
+                    ul aria-label="Free" { @for face in team.free.iter().take(seen(team.free.len())) { (free(base, face, crew)) } }
+                    @if let more @ 1.. = team.free.len() - seen(team.free.len()) { p class="others" { "and " (more) " more" } }
                     ul class="newcomers" aria-label="Who could come" { @for (c, face) in newcomers { (newcomer(base, c, face)) } }
                 }
             }
         }
     }
-}
-
-fn others(all: usize) -> Html {
-    html! { @if all > SEEN { p class="others" { "and " (all - SEEN) " more" } } }
 }
 
 /// Many stand together by what they work for.
@@ -53,7 +54,7 @@ fn groups(team: &Team) -> Vec<(String, Vec<&Worker>)> {
         .iter()
         .map(|(id, wish)| (format!("“{}”", short(wish, 60)), team.at_work.iter().filter(|w| w.goal == Some(*id)).collect()))
         .collect();
-    groups.push(("What nobody sees".into(), team.at_work.iter().filter(|w| w.goal.is_none()).collect()));
+    groups.push(("Behind the scenes".into(), team.at_work.iter().filter(|w| w.goal.is_none()).collect()));
     groups.retain(|(_, them)| !them.is_empty());
     if groups.len() > GROUPS + 1 {
         groups.sort_by_key(|(_, them)| std::cmp::Reverse(them.len()));

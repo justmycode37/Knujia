@@ -1,0 +1,18 @@
+<style>
+  main { text-align: center; }
+  h1 { font-size: 6.5rem; font-weight: 600; line-height: 1; letter-spacing: -.04em; }
+  p { display: flex; align-items: center; gap: .875rem; width: fit-content; margin-top: 1.5rem; padding: .875rem 1.5rem .875rem 1.125rem; font-size: 1.5rem; border-radius: 99px; background: var(--paper); font-weight: 500; }
+  i { width: 1.75rem; height: 1.75rem; border-radius: 99px; background: #fbc635; }
+  .rain p { opacity: 0; translate: 0 1rem; }
+</style>
+<main><h1>6:30</h1><p><i></i>The sea is calm. Come on in.</p></main>
+<button>Let it rain</button>
+<output>On all other days it lets you sleep.</output>
+<script>
+  const [main, button] = ['main', 'button'].map((s) => document.querySelector(s));
+  button.onclick = () => {
+    const rain = main.classList.toggle('rain');
+    button.textContent = rain ? 'Let the sun out' : 'Let it rain';
+    say(rain ? 'Not a sound. Sleep on.' : 'Up you get.', rain ? 'asleep' : 'landed');
+  };
+</script>

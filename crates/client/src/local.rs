@@ -3,7 +3,7 @@
 
 use crate::connection::new_id;
 use knujia_core::{Result, VERSION, err, fail, plug};
-use knujia_folder::Own;
+use knujia_folder::{Own, open_or_make};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use rustix::fs::OFlags;
@@ -60,7 +60,7 @@ pub fn write_private(file: &Path, value: &impl Serialize) -> Result<()> {
 fn change(file: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
     let dir = file.parent().unwrap_or(Path::new("."));
     private_dir(dir)?;
-    let lock = File::create(file.with_extension("lock"))?;
+    let lock = open_or_make(|| File::create(file.with_extension("lock")))?;
     lock.lock()?;
     let mut all = read(file)?.unwrap_or_default();
     change(&mut all);
@@ -232,7 +232,7 @@ pub fn ensure(hub: &str) -> Result<()> {
         fail!("hub_down", "The hub ends.");
     }
     let data = home.join("hub");
-    let lock = DirBuilder::new().recursive(true).mode(0o700).create(&data).and_then(|()| File::create(home.join("start.lock")));
+    let lock = DirBuilder::new().recursive(true).mode(0o700).create(&data).and_then(|()| open_or_make(|| File::create(home.join("start.lock"))));
     let lock = match lock {
         // Behind walls. Somebody outside starts it again, so it is only away for a moment.
         Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),

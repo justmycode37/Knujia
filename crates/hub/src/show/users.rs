@@ -97,11 +97,14 @@ impl Used<'_> {
         whole(line, self.name).any(|at| self.is_meant(&line[..at], &line[at + self.name.len()..], family(path), || self.is_variable_in(text)))
     }
 
-    /// A variable can have the name of a function.
+    /// A variable can have the name of a function, also one of `let (edits, files) = …`.
     pub fn is_variable_in(&self, text: &str) -> bool {
         whole(text, self.name).any(|at| {
             let (before, after) = (&text[..at], text[at + self.name.len()..].trim_start_matches(' '));
-            ["let ", "let mut ", "const ", "var "].iter().any(|new| before.ends_with(new)) || after.starts_with('=') && !after.starts_with("==") && before.trim_end_matches(' ').ends_with(['\n', ';'])
+            // Such a pattern isn't long, but a line can be.
+            let near = before[before.floor_char_boundary(before.len().saturating_sub(200))..].rsplit(['=', '\n', ';']).next().unwrap_or_default();
+            let pattern = ["let ", "const ", "var "].iter().find_map(|new| near.rsplit_once(new)).map(|(_, pattern)| pattern);
+            pattern.is_some_and(|p| matches!(p, "" | "mut ") || p.contains(['(', '[', '{'])) || after.starts_with('=') && !after.starts_with("==") && before.trim_end_matches(' ').ends_with(['\n', ';'])
         })
     }
 

@@ -25,3 +25,10 @@ fn an_output_can_be_anything() {
     assert!(output.len() < 40 * 1300, "{}", output.len());
     assert_eq!(world.says("printf ' 10%%\\r 50%%\\r100%%\\n\\n\\n\\nend\\n\\n'"), "100%\n\nend");
 }
+
+/// Whoever tests colours fails if they are turned off.
+#[test]
+fn colours_are_not_turned_off_but_taken_out() {
+    let mut world = World::new(1);
+    assert_eq!(world.says("printf '\\033[31mred\\033[0m %s' ${NO_COLOR-unset}"), "red unset");
+}

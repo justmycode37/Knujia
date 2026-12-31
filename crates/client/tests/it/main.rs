@@ -129,6 +129,22 @@ fn a_new_agent_joins_with_its_first_call() {
 }
 
 #[test]
+fn a_command_comes_from_whoever_has_the_directory_it_is_typed_in() {
+    let w = World::new();
+    let conversation = |session: &str| Who { session: Some(session.into()), ..Who::default() };
+    let (agent, helper) = (w.session("s1"), w.agent("ben"));
+    agent.call("save", json!({})).unwrap();
+    // A helper types its commands in the conversation of its agent.
+    assert_eq!(Client::here(helper.dir(), conversation("s1")).unwrap().agent(), Some("ben"));
+    assert_eq!(Client::here(w.dir.path(), conversation("s1")).unwrap().agent(), agent.agent());
+    // But whoever only looks around there still hears its own news.
+    assert_eq!(Client::find(helper.dir(), conversation("s1")).unwrap().agent(), agent.agent());
+    // Another conversation goes on in there, and then in the project's folder.
+    assert_eq!(Client::here(helper.dir(), conversation("s2")).unwrap().agent(), Some("ben"));
+    assert_eq!(w.session("s2").agent(), Some("ben"));
+}
+
+#[test]
 fn many_first_calls_are_one_agent() {
     let w = World::new();
     std::thread::scope(|s| {
