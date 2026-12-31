@@ -38,10 +38,10 @@ In two runs with all of the news we read what the agents did after each line. Af
 - What is different on trunk is said before the next `save` only if your own new code calls it, or you edit it and it is gone or has another signature. Everything else can wait until it is in your directory.
 - The shorter news wasn't shorter: 1,600 to 3,100 tokens in a run. Agents write a new note with every save, and each one went to everybody they had met. Now only the first note is a message of its own, a later one comes along with other news.
 
-That last step hasn't had runs of its own. Counted in the messages of the four runs with the shorter news, it leaves out at most 18, 29, 20 and 18 % of their tokens; some of it is said later, with `save`.
+That last step hasn't had runs of its own.
 
 ## What this doesn't say
 
 - Four runs find big differences only. We decided before the runs that anything smaller isn't worth its place.
 - Everything is Python and small. Whether line numbers help for files without functions, or news across a big project, isn't answered.
-- Not in the table: four runs that were cut off after 15 minutes at load 47 to 84, one with the shorter news that couldn't be scored because the script was out of date, and seven single tries with older builds or an older version of this script. None of them shows a clear gain.
+- Not in the table: four runs that were cut off after 15 minutes, one that couldn't be scored, and seven single tries with older builds. None of them shows a clear gain.

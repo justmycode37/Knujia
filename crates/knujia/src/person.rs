@@ -4,8 +4,9 @@
 use crate::cli::say;
 use crate::programs::{self, PROGRAMS};
 use crate::{host, setup};
-use knujia_client::{Client, Who, local};
+use knujia_client::local;
 use knujia_core::{Error, Result};
+use serde_json::Value;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::Path;
 
@@ -36,8 +37,9 @@ fn show_project() -> Result<()> {
         Some((project, _)) => here.is_empty() || programs::is_told(&project),
     };
     if !is_told && agrees(&format!("Tell {names} about this project?"))? {
-        setup::introduce(&Client::find(&dir, Who::default())?)?;
+        let told = setup::connect(&[])?;
         say(&talk_to(&names));
+        told.get("not_landed").and_then(Value::as_str).into_iter().for_each(say);
     }
     match host::open(false)? {
         None => say("Your project is in the browser."),

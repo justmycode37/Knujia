@@ -73,6 +73,13 @@ fn record(view: &View, check: &Check) -> Result<(bool, i64)> {
     Ok((false, view.value(on_trunk, of)?.unwrap_or_default()))
 }
 
+/// Whether a check cares about a path.
+fn looks_at(check: &Check) -> impl Fn(&str) -> bool {
+    let patterns: Vec<Pattern> = check.paths.iter().filter_map(|p| Pattern::new(p).ok()).collect();
+    let everywhere = check.paths.is_empty();
+    move |path| everywhere || patterns.iter().any(|p| p.covers(path))
+}
+
 /// The checks that a snapshot has to pass after another one: those that care about what differs.
 pub fn needed(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Result<Vec<Check>> {
     let mut checks = view.project.policy().checks.clone();
@@ -81,8 +88,8 @@ pub fn needed(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Resu
     }
     let deltas = diff_trees(source, trunk, tree)?;
     checks.retain(|check| {
-        let mut patterns = check.paths.iter().filter_map(|p| Pattern::new(p).ok());
-        !deltas.is_empty() && (check.paths.is_empty() || patterns.any(|p| deltas.iter().any(|d| p.covers(&d.path))))
+        let cares = looks_at(check);
+        deltas.iter().any(|d| cares(&d.path))
     });
     Ok(checks)
 }
@@ -194,7 +201,7 @@ pub fn find(project: &Project) -> Result<()> {
         let mut policy = (*project.policy()).clone();
         if policy.checks.is_empty() {
             let trunk = view.head()?.tree;
-            policy.checks = guess::checks(&|path| view.text(trunk, path));
+            policy.checks = guess::checks(&|path| view.text(trunk, path), &|dir| view.names(trunk, dir));
         }
         Ok(Some(policy).filter(|policy| !policy.checks.is_empty()))
     })?;
@@ -233,7 +240,7 @@ pub fn results(view: &View, trunk: Hash, tree: Hash) -> Result<Reply> {
 /// However somebody turns a test off, with a word in front of it, by the settings of its runner or
 /// by a script that ends too soon: it shows here, in any language.
 /// If this is the work of `several`, new tests of one may stand for what another one turned off. So
-/// there have to be as many more as were written.
+/// there have to be as many more as were written where the check looks.
 pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash, several: bool) -> Result<Vec<String>> {
     let mut found = vec![];
     // Work that this stands on and that hasn't landed: its own count comes when it is tested.
@@ -250,9 +257,16 @@ pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash, several:
             continue;
         }
         let changed: Vec<String> = diff_trees(source, trunk, tree)?.into_iter().map(|d| d.path).collect();
-        let read = |tree| move |path: &str| reviews::read(source, tree, path);
-        // What went with its text is told by its text.
-        if before - here > knujia_code::tests_less(&changed.iter().map(|p| &**p).collect::<Vec<_>>(), &read(trunk), &read(tree))? {
+        let cares = looks_at(&check);
+        let (there, elsewhere): (Vec<&str>, Vec<&str>) = changed.iter().map(|p| &**p).partition(|path| cares(path));
+        let less = |paths: &[&str]| {
+            let read = |tree| move |path: &str| reviews::read(source, tree, path);
+            knujia_code::tests_less(paths, &read(trunk), &read(tree))
+        };
+        let (there, elsewhere) = (less(&there)?, less(&elsewhere)?);
+        // What went with its text is told by its text. What is new elsewhere can't show in the count, but
+        // it may be what has moved away from here.
+        if before - here > (there + elsewhere).max(there.min(0)) {
             found.push(format!("The check {} ran {here} tests. Without this work it runs {before}", check.name));
         }
     }

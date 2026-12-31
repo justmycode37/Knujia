@@ -33,4 +33,4 @@ The answers with `show` also say why it is that way, and who is changing it. Gre
 
 The index has 28 MB, the project 79 MB. With 110,000 files of real code (1.4 GB, the Rust crates of this laptop five times) it has 92 MB, a search takes 3 to 26 ms of processor time, and a function that half of the crates use 70 ms, spread over the cores: reading a file closely takes 3 ms.
 
-Tried and left out: trigrams (three times the size, for parts of words that nobody asks for), and scanning all files (seconds).
+Tried and left out: trigrams (three times the size, for parts of words that nobody asks for), and scanning all files (seconds). [speed.md](speed.md) has newer numbers for what `show` costs.

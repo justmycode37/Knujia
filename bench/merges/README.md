@@ -51,10 +51,6 @@ In 22,336 merges Git reports nothing. Knujia comes to the same bytes in all but 
 - 11 are settled. Both sides had added the same function or import in different places, and Git kept both without a word. Knujia has it once. In 7 of them people's own merge kept it twice.
 - 9 are conflicts: three times something is there twice in Git's result and people took it out, six times Git was right.
 
-## Not measured again
-
-C59 was also measured on 21,526 merges with laravel, scipy, terraform, brew, systemd and kubernetes: 406 of 1,359 collisions settled on twelve repositories, 137 of 610 on the six new ones. That was before the rules above, and "not one wrong" was the reading of whoever wrote them. Eleven were wrong on the part that was read again, so don't quote it.
-
 ## Speed
 
 `bench-merges tree-bench`: a snapshot of 100,000 files with 100 changes on each side merges in 3.2 ms (median of 20, at best 1.8 ms).

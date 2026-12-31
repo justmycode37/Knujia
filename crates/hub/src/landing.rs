@@ -711,7 +711,7 @@ fn in_line(line: &[Step], verdicts: Vec<Verdict>, red: bool, running: &HashSet<H
 fn perform(tx: &Tx, head: &Change, act: Act) -> Result<bool> {
     let holds = |s: &Submission| -> Result<bool> {
         let now = tx.submission(s.id)?;
-        Ok(now.state == Landing::Open && now.tree == s.tree)
+        Ok(now.state == Landing::Open && (now.tree, now.workspace) == (s.tree, s.workspace))
     };
     if tx.head()?.id != head.id {
         return Ok(false);
@@ -896,8 +896,14 @@ mod tests {
         let taken_back = set("UPDATE submissions SET state = 'withdrawn' WHERE id = ?1");
         let repaired = move |tx: &Tx, step: &Step| tx.run("UPDATE submissions SET tree = ?2 WHERE id = ?1", (step.s.id, other)).map(drop);
         let faster = |tx: &Tx, _: &Step| tx.add_change(Change { summary: "Faster".into(), ..Change::new(ChangeKind::Land, *EMPTY_TREE) }).map(drop);
+        // Whoever takes a task takes its steps along.
+        let taken_over = |tx: &Tx, step: &Step| {
+            let mut w = work::blank(tx, "ben")?;
+            work::open(tx, &mut w)?;
+            tx.run("UPDATE submissions SET workspace = ?2 WHERE id = ?1", (step.s.id, w.id)).map(drop)
+        };
         let nothing = |_: &Tx, _: &Step| Ok(());
-        let changes: [(&str, bool, &dyn Fn(&Tx, &Step) -> Result<()>); 4] = [("nothing", true, &nothing), ("taken back", false, &taken_back), ("repaired", false, &repaired), ("trunk", false, &faster)];
+        let changes: [(&str, bool, &dyn Fn(&Tx, &Step) -> Result<()>); 5] = [("nothing", true, &nothing), ("taken back", false, &taken_back), ("taken over", false, &taken_over), ("repaired", false, &repaired), ("trunk", false, &faster)];
         for (what, holds, change) in changes {
             for land in [true, false] {
                 let undone: Result<()> = project.write(|tx| {
