@@ -1,0 +1,374 @@
+//! What is in a file, and what changed in it.
+
+use crate::languages::{Public, Role};
+use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
+use crate::{Change, Kind, Symbol, SymbolChange, last};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use tree_sitter::Node;
+
+/// A signature is one line. What is longer has to be looked up.
+const MAX_SIGNATURE: usize = 240;
+
+pub struct Item<'t> {
+    pub symbol: Symbol,
+    node: Node<'t>,
+    body: Option<Node<'t>>,
+}
+
+pub fn items<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
+    let root = parsed.tree.root_node();
+    let mut walk = Walk { parsed, exported: exported(parsed, root), out: vec![] };
+    walk.inside(root, &Place { prefix: String::new(), level: 1, depth: 0, public: true, says: true }, None);
+    hash_all(parsed, &mut walk.out);
+    walk.out
+}
+
+struct Walk<'t, 'a> {
+    parsed: &'t Parsed<'a>,
+    exported: Option<HashSet<&'t [u8]>>,
+    out: Vec<Item<'t>>,
+}
+
+/// Names that a script exports in a line of their own. `None` if it doesn't export like that at all.
+fn exported<'t>(p: &'t Parsed, root: Node) -> Option<HashSet<&'t [u8]>> {
+    let exports: Vec<Node> = children(root).into_iter().filter(|n| n.kind() == "export_statement").collect();
+    let mut names = HashSet::new();
+    for alone in exports.iter().filter(|n| n.child_by_field_name("declaration").is_none()) {
+        leaves(*alone, |leaf, _| _ = names.insert(&p.text[leaf.byte_range()]));
+    }
+    (!exports.is_empty()).then_some(names)
+}
+
+struct Place {
+    /// What the names in here start with.
+    prefix: String,
+    /// Counts the items around, for languages whose outline has an end.
+    level: usize,
+    /// Counts the nodes around.
+    depth: usize,
+    /// Whether what is around can be used from elsewhere.
+    public: bool,
+    /// Whether what is in here has to say so itself. The variants of an enum don't.
+    says: bool,
+}
+
+impl<'t> Walk<'t, '_> {
+    /// Finds the items among the children of a node. `outer` is where the text begins that belongs
+    /// to the first of them, such as its `export`.
+    fn inside(&mut self, node: Node<'t>, place: &Place, outer: Option<(usize, usize)>) {
+        if place.depth > MAX_DEPTH {
+            return;
+        }
+        let mut outer = outer;
+        // Comments and attributes that stand right before the next item.
+        let mut before: Option<(usize, usize)> = None;
+        let deeper = Place { prefix: place.prefix.clone(), depth: place.depth + 1, ..*place };
+        for kid in children(node) {
+            let start = before.or(outer).map_or(kid.start_byte(), |(first, _)| first);
+            match self.parsed.role(kid) {
+                Role::Comment | Role::Attribute => {
+                    // A comment at the end of a line belongs to that line, and one with an empty line behind it to nothing.
+                    let text = self.parsed.text;
+                    let own_line = !text[kid.start_byte()..].starts_with(b"#!/") && text[..kid.start_byte()].iter().rev().find(|c| !matches!(c, b' ' | b'\t')).is_none_or(|c| *c == b'\n');
+                    let first = before.filter(|(_, end)| !gap(text, *end, kid.start_byte())).map_or(kid.start_byte(), |(first, _)| first);
+                    before = own_line.then(|| (first, self.parsed.range(kid).end));
+                    continue;
+                }
+                Role::Wrap => self.inside(kid, &deeper, Some((start, outer.map_or(kid.start_byte(), |(_, head)| head)))),
+                Role::Space | Role::Members => {
+                    // Its own body first, or a node further inside.
+                    self.inside(kid, &deeper, None);
+                }
+                Role::Item(kind) => {
+                    let head = outer.map_or(kid.start_byte(), |(_, head)| head);
+                    let first = before.filter(|(_, end)| !gap(self.parsed.text, *end, kid.start_byte())).map_or(outer.map_or(kid.start_byte(), |(first, _)| first), |(first, _)| first);
+                    self.item(kid, kind, first, head, place);
+                }
+                _ => {}
+            }
+            before = None;
+            if kid.is_named() {
+                outer = None;
+            }
+        }
+    }
+
+    fn item(&mut self, node: Node<'t>, kind: Kind, start: usize, head: usize, place: &Place) {
+        let p = self.parsed;
+        let kind = p.kind(node, kind);
+        if node.kind() == "assignment_expression" && kind != Kind::Function || node.kind() == "declaration" && place.level > p.language.depth {
+            return;
+        }
+        let of = node.child_by_field_name("type").filter(|_| node.kind() == "impl_item").map(|t| bare(&p.flat(t.byte_range())));
+        let Some(name) = of.or_else(|| p.name(node)).map(|name| name.replace('.', if kind == Kind::Section { "." } else { "::" })) else { return };
+        // A value has nothing to hide: what it is, is what one has to know.
+        let body = p.body(node).filter(|_| kind != Kind::Value);
+        let end = p.range(node).end;
+        let mut prefix = place.prefix.clone();
+        // Blocks that add to a type that is somewhere else.
+        let extends = node.kind() == "impl_item" || p.text[node.byte_range()].starts_with(b"extension ") || node.child(0).is_some_and(|c| c.kind() == "extension");
+        if let Some(receiver) = node.child_by_field_name("receiver") {
+            let text = p.flat(receiver.byte_range());
+            let of = text.trim_matches(['(', ')']).rsplit([' ', '*']).next().map(bare).unwrap_or_default();
+            prefix = format!("{prefix}{of}::");
+        }
+        let full = format!("{prefix}{name}");
+        let comment = head;
+        // In `type ( A int; B int )` what goes around is not about one of them.
+        let head = if p.text[head..node.start_byte()].contains(&b'(') && !p.text[head..node.start_byte()].starts_with(b"@") { node.start_byte() } else { head };
+        let signature = signature(p, node, body, head..end, kind);
+        if node.kind() == "impl_item" && node.child_by_field_name("trait").is_none() {
+            // A plain `impl Queue` says nothing that its functions don't say.
+            return self.members(node, body, Place { prefix: format!("{full}::"), ..*place });
+        }
+        let shown = if extends { signature.clone() } else { full.clone() };
+        let about = about(&p.str(start..comment.max(start))).or_else(|| docstring(p, body)).unwrap_or_default();
+        let public = self.public(node, &signature, &name, place);
+        self.out.push(Item {
+            symbol: Symbol { name: shown, public, kind, lines: p.line(start)..=p.line(end), signature, about, usage: NOTHING, inside: NOTHING },
+            node,
+            body,
+        });
+        if matches!(kind, Kind::Type | Kind::Section) && place.level < p.language.depth {
+            let says = matches!(node.kind(), "struct_item" | "union_item" | "mod_item" | "internal_module" | "module");
+            self.members(node, body, Place { prefix: format!("{full}::"), level: place.level + 1, depth: place.depth, public, says });
+        }
+    }
+
+    fn public(&self, node: Node, signature: &str, full: &str, place: &Place) -> bool {
+        let name = last(full);
+        let says = |word: &str| signature.split(name).next().unwrap_or_default().split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
+        match self.parsed.language.public {
+            Public::With(word) if place.says && !matches!(node.kind(), "impl_item" | "macro_definition") => {
+                // `exports.go = …` and `Box.prototype.go = …` add to something that is elsewhere.
+                let script = || full.contains("::") || says("declare") || self.exported.as_ref().is_none_or(|names| names.contains(name.as_bytes()));
+                says(word) || word == "export" && script()
+            }
+            Public::With(_) => place.public && !name.starts_with('#') && !says("private"),
+            Public::Without(words) => place.public && !words.iter().any(|word| says(word)),
+            Public::Capital => name.starts_with(char::is_uppercase),
+            Public::NoUnderscore => place.public && (!name.starts_with('_') || name.ends_with("__")),
+        }
+    }
+
+    fn members(&mut self, node: Node<'t>, body: Option<Node<'t>>, place: Place) {
+        let place = Place { depth: place.depth + 1, ..place };
+        // In TOML and YAML the members are not in a body of their own.
+        let holder = body.or_else(|| node.child_by_field_name("value")).unwrap_or(node);
+        self.inside(holder, &place, None);
+    }
+}
+
+fn signature(p: &Parsed, node: Node, body: Option<Node>, whole: Range<usize>, kind: Kind) -> String {
+    let start = whole.start;
+    let mut text = match body {
+        // `type Run interface {`: the word belongs to what comes before.
+        Some(body) => p.flat(start..body.child(0).filter(|c| !c.is_named() && p.text[c.start_byte()].is_ascii_alphabetic()).map_or(body.start_byte(), |c| c.end_byte()).max(start)),
+        None if kind == Kind::Section => p.str(whole).lines().next().unwrap_or_default().trim().to_string(),
+        None if kind == Kind::Function => p.str(whole).split('{').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "),
+        None => p.flat(whole),
+    };
+    while let Some(rest) = ["=>", "{", "=", ":", ";", ",", "->", " end"].iter().find_map(|end| text.strip_suffix(end)) {
+        text = rest.trim_end().to_string();
+    }
+    if node.kind() == "type_definition" && body.is_some() {
+        text += " ";
+        text += &p.name(node).unwrap_or_default();
+    }
+    text
+}
+
+/// Whether there is an empty line between two places.
+fn gap(text: &[u8], from: usize, to: usize) -> bool {
+    text[from.min(to)..to].iter().filter(|c| **c == b'\n').count() > 1
+}
+
+/// `Queue` for `&mut Queue<T>`.
+fn bare(name: &str) -> String {
+    let end = name.find(['<', '[']).unwrap_or(name.len());
+    name[..end].rsplit([' ', '&', '*', ':']).next().unwrap_or_default().to_string()
+}
+
+/// The first sentence of a comment, without what makes it a comment.
+fn about(comment: &str) -> Option<String> {
+    let mut words = String::new();
+    for line in comment.lines() {
+        let line = line.trim();
+        let line = line.trim_start_matches("<!--").trim_start_matches(['/', '*', '#', '!', '-']).trim_end_matches("*/").trim();
+        if line.starts_with(['[', '@']) || line.is_empty() {
+            if words.is_empty() { continue } else { break }
+        }
+        let line = line.trim_start_matches("<summary>").trim_end_matches("</summary>").trim();
+        words.push_str(if words.is_empty() { "" } else { " " });
+        words.push_str(line);
+        if words.len() > MAX_SIGNATURE {
+            break;
+        }
+    }
+    let end = words.match_indices(['.', '!', '?']).map(|(i, _)| i + 1).find(|i| words[*i..].starts_with(' ')).unwrap_or(words.len());
+    let sentence = cut(words[..end].trim(), MAX_SIGNATURE);
+    (!sentence.is_empty()).then_some(sentence)
+}
+
+fn docstring(p: &Parsed, body: Option<Node>) -> Option<String> {
+    let first = body?.named_child(0).filter(|n| n.kind() == "expression_statement")?;
+    let string = first.named_child(0).filter(|n| n.kind() == "string")?;
+    about(p.str(string.byte_range()).trim_matches(['"', '\'', 'r']))
+}
+
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = (0..=max).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+    format!("{}…", text[..end].trim_end())
+}
+
+pub fn outline(path: &str, text: &[u8]) -> Vec<Symbol> {
+    if is_markdown(path) {
+        return headings(text);
+    }
+    let Some(parsed) = parse(path, text) else { return vec![] };
+    items(&parsed).into_iter().map(|item| Symbol { signature: cut(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect()
+}
+
+fn is_markdown(path: &str) -> bool {
+    [".md", ".mdx", ".markdown"].iter().any(|end| path.to_lowercase().ends_with(end))
+}
+
+/// A grammar for Markdown would cost more than all of this file.
+fn headings(text: &[u8]) -> Vec<Symbol> {
+    let text = String::from_utf8_lossy(text);
+    let mut found: Vec<(usize, usize, String)> = vec![];
+    let mut fence: Option<&str> = None;
+    let mut count = 0;
+    for (n, line) in text.lines().enumerate() {
+        count = n + 1;
+        let line = line.trim_end();
+        let marker = ["```", "~~~"].into_iter().find(|m| line.trim_start().starts_with(m));
+        match (fence, marker) {
+            (None, Some(_)) => fence = marker,
+            (Some(open), Some(close)) if open == close => fence = None,
+            _ => {}
+        }
+        let level = line.bytes().take_while(|c| *c == b'#').count();
+        if fence.is_none() && (1..=6).contains(&level) && line[level..].starts_with(' ') {
+            found.push((n + 1, level, line[level..].trim().to_string()));
+        }
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    // Up to the next heading, whatever its level: what is in there, is in that.
+    let inside = |i: usize| {
+        let mut hash = NOTHING;
+        lines[found[i].0..found.get(i + 1).map_or(lines.len(), |next| next.0 - 1)].iter().flat_map(|line| line.split_whitespace()).for_each(|word| add(&mut hash, word.as_bytes()));
+        hash
+    };
+    let end = |i: usize| found[i + 1..].iter().find(|(_, level, _)| *level <= found[i].1).map_or(count, |(line, ..)| line - 1);
+    (0..found.len().min(2000))
+        .map(|i| Symbol { name: found[i].2.clone(), kind: Kind::Section, lines: found[i].0..=end(i), signature: format!("{} {}", "#".repeat(found[i].1), found[i].2), about: String::new(), public: true, usage: NOTHING, inside: inside(i) })
+        .collect()
+}
+
+/// The hash of no words.
+pub const NOTHING: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV: the standard library's hashes may change with every version of Rust.
+fn add(hash: &mut u64, word: &[u8]) {
+    word.iter().chain(&[0]).for_each(|byte| *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3));
+}
+
+/// Hashes the words of every item, without comments and without the items in it.
+fn hash_all(parsed: &Parsed, items: &mut [Item]) {
+    let mut owners: Vec<(usize, usize, usize)> = items.iter().enumerate().map(|(i, item)| (item.node.start_byte(), item.node.end_byte(), i)).collect();
+    owners.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+    let (mut next, mut open): (usize, Vec<usize>) = (0, vec![]);
+    leaves(parsed.tree.root_node(), |leaf, above| {
+        while next < owners.len() && owners[next].0 <= leaf.start_byte() {
+            open.push(next);
+            next += 1;
+        }
+        while open.last().is_some_and(|o| owners[*o].1 <= leaf.start_byte()) {
+            open.pop();
+        }
+        let Some(open) = open.last() else { return };
+        let comment = |n: Node| parsed.role(n) == Role::Comment;
+        let text = parsed.text[leaf.byte_range()].trim_ascii();
+        let item = &mut items[owners[*open].2];
+        // Separators come and go with what stands next to them.
+        if text.is_empty() || matches!(text, b"," | b";") || comment(leaf) || above.is_some_and(comment) || text == last(&item.symbol.name).as_bytes() {
+            return;
+        }
+        let inside = item.body.is_some_and(|b| leaf.start_byte() >= b.start_byte());
+        // The brackets around a body say nothing: `{}` is an empty one.
+        if matches!(text, b"{" | b"}") && item.body.is_some_and(|b| leaf.start_byte() == b.start_byte() || leaf.end_byte() == b.end_byte()) {
+            return;
+        }
+        add(if inside { &mut item.symbol.inside } else { &mut item.symbol.usage }, text);
+    });
+}
+
+/// For each symbol, the one it is in.
+fn parents(symbols: &[Symbol]) -> Vec<Option<usize>> {
+    let mut open: Vec<usize> = vec![];
+    let mut out = vec![];
+    for (i, s) in symbols.iter().enumerate() {
+        // An `impl` is called by all it says, and what is in it by the name of the type.
+        let holds = |o: &usize| {
+            let o = &symbols[*o];
+            o.lines.end() >= s.lines.end() && (o.name.contains(' ') || s.name.strip_prefix(o.name.as_str()).is_some_and(|rest| rest.starts_with("::")))
+        };
+        while open.last().is_some_and(|o| !holds(o)) {
+            open.pop();
+        }
+        out.push(open.last().copied());
+        open.push(i);
+    }
+    out
+}
+
+pub fn changes(old: &[Symbol], new: &[Symbol]) -> Vec<SymbolChange> {
+    let (old_parents, new_parents) = (parents(old), parents(new));
+    // Two things can have one name. Those that are the same are paired first, then the rest in order.
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    old.iter().enumerate().for_each(|(i, s)| by_name.entry(&s.name).or_default().push(i));
+    let mut pairs: Vec<Option<usize>> = vec![None; new.len()];
+    let same = [
+        |a: &Symbol, b: &Symbol| a.usage == b.usage && a.inside == b.inside,
+        |a: &Symbol, b: &Symbol| a.usage == b.usage,
+        |_: &Symbol, _: &Symbol| true,
+    ];
+    for same in same {
+        for (n, symbol) in new.iter().enumerate().filter(|(n, _)| pairs[*n].is_none()).collect::<Vec<_>>() {
+            if let Some(free) = by_name.get_mut(symbol.name.as_str())
+                && let Some(at) = free.iter().position(|o| same(&old[*o], symbol))
+            {
+                pairs[n] = Some(free.remove(at));
+            }
+        }
+    }
+
+    let mut out = vec![];
+    let mut report = |s: &Symbol, public, change| out.push(SymbolChange { name: s.name.clone(), kind: s.kind, public, change, lines: s.lines.clone() });
+    for (n, symbol) in new.iter().enumerate() {
+        match pairs[n].map(|o| &old[o]) {
+            // What is in a new type goes without saying.
+            None if new_parents[n].is_some_and(|p| pairs[p].is_none()) => {}
+            None => report(symbol, symbol.public, Change::Added { signature: symbol.signature.clone() }),
+            Some(old) if old.usage != symbol.usage => {
+                let (before, after) = (old.signature.clone(), symbol.signature.clone());
+                report(symbol, old.public || symbol.public, if before == after { Change::Body } else { Change::Signature { before, after } });
+            }
+            Some(old) if old.inside != symbol.inside => report(symbol, symbol.public, Change::Body),
+            Some(_) => {}
+        }
+    }
+    let mut kept = vec![false; old.len()];
+    pairs.iter().flatten().for_each(|o| kept[*o] = true);
+    for (o, symbol) in old.iter().enumerate() {
+        if !kept[o] && old_parents[o].is_none_or(|p| kept[p]) {
+            report(symbol, symbol.public, Change::Removed);
+        }
+    }
+    out
+}

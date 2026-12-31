@@ -1,0 +1,23 @@
+/* ---------- What got better: whoever made it stands on its picture ---------- */
+.better { display: flex; flex-wrap: wrap; justify-content: center; gap: 6rem 1.5rem; padding-top: 6.5rem; } .better li { width: calc((100% - 3rem) / 3); }
+.better a { display: block; }
+.made > .mark { position: absolute; bottom: 100%; left: 1.75rem; transition: transform .3s var(--ease); }
+.better li:nth-child(3n + 2) .mark { left: auto; right: 3rem; } .better li:nth-child(3n) .mark { left: 42%; }
+.better a:hover .mark { transform: translateY(-.5rem); }
+.better h2 { margin-top: 1.25rem; font-size: 1.125rem; text-align: center; text-wrap: balance; }
+
+.notice { width: fit-content; margin: 0 auto 2.5rem; padding: .625rem 1.25rem; border-radius: 1.25rem; background: var(--surface); text-align: center; text-wrap: balance; }
+
+.lines { display: grid; justify-content: center; gap: .5rem; margin-top: 4rem; } .lines a { display: flex; align-items: center; gap: 1rem; padding: .375rem .75rem; border-radius: 16px; text-align: left; } .lines .mark { font-size: 2.25rem; } .lines b { font-size: 1.125rem; font-weight: 600; } .lines a:hover { background: var(--surface); }
+.more { display: block; width: fit-content; margin: 3rem auto 0; padding: .375rem .75rem; color: var(--muted); } .more:hover { color: var(--text); }
+
+/* ---------- What needs him: on the same axis as the place to write ---------- */
+.ask, .thing { width: 100%; max-width: 45rem; margin-inline: auto; }
+.thing { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1rem; align-items: center; } main > .thing h2 { margin: 0; }
+
+@media (max-width: 47.99rem) {
+  .better { padding-top: 6rem; } .better li { width: 100%; }
+}
+
+/* ---------- Nothing new ---------- */
+.quiet { display: grid; justify-items: center; margin-block: auto; text-align: center; } .quiet h1 { margin-top: 2rem; }

@@ -1,0 +1,219 @@
+//! What Knujia knows about code, so that it can talk about functions instead of lines: what is in
+//! a file, what changed in it, whether it is whole, and how to merge it by meaning.
+//!
+//! Everything takes bytes and a path, which says the language. Text may be broken, huge or not
+//! code at all: an unknown language, or a file that is too long, gives nothing and never an error.
+
+mod languages;
+mod meaning;
+mod outline;
+mod read;
+mod tree;
+
+use knujia_core::merge::Syntax;
+use std::fmt;
+use std::ops::RangeInclusive;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Can be called: a function, a method, a macro.
+    Function,
+    /// A class, a struct, an enum, a trait, an interface, a module.
+    Type,
+    /// A constant, or a variable at the top of a file.
+    Value,
+    /// A heading, a key of a configuration file, a rule of a stylesheet.
+    Section,
+}
+
+/// Something in a file that has a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    /// With what it belongs to, always joined by "::", such as `Queue::next`.
+    pub name: String,
+    pub kind: Kind,
+    /// From its comment to its end. Lines count from 1.
+    pub lines: RangeInclusive<usize>,
+    /// Everything before its body, in one line: `pub fn next(&self) -> Option<Job>`.
+    pub signature: String,
+    /// The first sentence of its comment, or nothing.
+    pub about: String,
+    /// Whether it can be used from other files, by the rules of its language: `pub`, `export`, a
+    /// capital letter. True if that isn't known.
+    pub public: bool,
+    /// Two hashes: of what one has to know to use it, and of what is inside it, but not inside of
+    /// what has a name itself. Comments, formatting and its own name make no difference. They stay
+    /// the same between runs, so they can be stored.
+    pub usage: u64,
+    pub inside: u64,
+}
+
+/// What is in a file, in its order. What is inside a type comes after it. Nothing from inside a function.
+pub fn outline(path: &str, text: &[u8]) -> Vec<Symbol> {
+    outline::outline(path, text)
+}
+
+/// The innermost symbol at a line.
+pub fn at(outline: &[Symbol], line: usize) -> Option<&Symbol> {
+    outline.iter().filter(|s| s.lines.contains(&line)).min_by_key(|s| s.lines.end() - s.lines.start())
+}
+
+/// What became of a symbol, among those of a later version, in whichever files they are: what has its
+/// name, or else the only one that is the same but for its name. `None` if it's gone, or if several
+/// could be it.
+pub fn became<'s>(old: &Symbol, now: &'s [Symbol]) -> Option<&'s Symbol> {
+    let mut named = now.iter().filter(|s| s.name == old.name && s.kind == old.kind).peekable();
+    if named.peek().is_some() {
+        let named: Vec<&Symbol> = named.collect();
+        let same = |s: &&&Symbol| (s.usage, s.inside) == (old.usage, old.inside);
+        return named.iter().find(same).or(named.first().filter(|_| named.len() == 1)).copied();
+    }
+    let mut same = now.iter().filter(|s| outline::NOTHING != s.inside && (s.kind, s.usage, s.inside) == (old.kind, old.usage, old.inside));
+    same.next().filter(|_| same.next().is_none())
+}
+
+/// One symbol that isn't what it was. Written out, it is the shortest way to tell an agent:
+/// "new: retry(times: u8)", "go() takes wait: u64 too", "x: u16, was x: u8", "parse() is gone", "land(): body".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolChange {
+    pub name: String,
+    pub kind: Kind,
+    /// Whether it can be used from other files, or could be before.
+    pub public: bool,
+    pub change: Change,
+    /// Where it is now, or where it was if it is gone.
+    pub lines: RangeInclusive<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    Added { signature: String },
+    Removed,
+    Signature { before: String, after: String },
+    /// Only what is inside it, so whoever uses it need not care.
+    Body,
+}
+
+impl fmt::Display for SymbolChange {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let name = self.name.as_str();
+        let call = if self.kind == Kind::Function { "()" } else { "" };
+        match &self.change {
+            Change::Added { signature } => write!(f, "new: {name}{}", after_name(name, signature)),
+            Change::Removed => write!(f, "{name}{call} is gone"),
+            Change::Body => write!(f, "{name}{call}: body"),
+            Change::Signature { before, after } => match (after_name(name, before), after_name(name, after)) {
+                // It became public, or async, or is another kind of thing now.
+                (old, new) if old == new => write!(f, "{name}{call}: {after}, was {before}"),
+                (old, new) if self.kind == Kind::Function && let Some(told) = parameters(old, new) => write!(f, "{name}() takes {told}"),
+                (old, new) => write!(f, "{name}{new}, was {}{old}", last(name)),
+            },
+        }
+    }
+}
+
+fn last(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// `(a: u8) -> u8` for `pub fn next(a: u8) -> u8`: what one has to know besides the name.
+fn after_name<'a>(name: &str, signature: &'a str) -> &'a str {
+    let name = last(name);
+    let part_of_word = |c: char| c.is_alphanumeric() || c == '_';
+    let found = signature.match_indices(name).map(|(at, _)| (&signature[..at], &signature[at + name.len()..]));
+    let mut whole = found.filter(|(before, after)| !before.ends_with(part_of_word) && !after.starts_with(part_of_word));
+    whole.next().map_or("", |(_, after)| after.strip_prefix(['"', '\'']).unwrap_or(after))
+}
+
+/// Tells of new parameters behind the others, or of some that are gone, if nothing else changed.
+fn parameters(before: &str, after: &str) -> Option<String> {
+    /// What is in front of the parameters, each of them, and what is behind them.
+    fn split(signature: &str) -> Option<(&str, Vec<&str>, &str)> {
+        let open = signature.find('(')?;
+        let (mut depth, mut start, mut list, mut last) = (0, open + 1, vec![], ' ');
+        for (at, c) in signature.char_indices().skip_while(|(at, _)| *at < open) {
+            match c {
+                '(' | '[' | '{' | '<' => depth += 1,
+                '>' if matches!(last, '-' | '=') => {}
+                ')' | ']' | '}' | '>' => depth -= 1,
+                '"' | '\'' => return None,
+                _ => {}
+            }
+            if depth == 0 || depth == 1 && c == ',' {
+                list.push(signature[start..at].trim());
+                start = at + 1;
+            }
+            if depth == 0 {
+                list.retain(|p| !p.is_empty());
+                return Some((&signature[..open], list, &signature[start..]));
+            }
+            last = c;
+        }
+        None
+    }
+    let ((front, old, back), (new_front, new, new_back)) = (split(before)?, split(after)?);
+    if front != new_front || back != new_back {
+        return None;
+    }
+    if let Some(more) = new.strip_prefix(old.as_slice()) {
+        return Some(format!("{} too", more.join(", ")));
+    }
+    let mut left = new.iter().peekable();
+    let gone: Vec<&str> = old.into_iter().filter(|p| left.next_if_eq(&p).is_none()).collect();
+    left.peek().is_none().then(|| format!("no {} any more", gone.join(", ")))
+}
+
+/// What changed between two versions of a file, by their outlines, in the order of the new one, then
+/// what is gone. Comments and formatting don't count, and neither does moving something elsewhere in
+/// the file. It costs next to nothing: reading the code for the outline is what takes time, so keep
+/// those.
+pub fn changes(before: &[Symbol], after: &[Symbol]) -> Vec<SymbolChange> {
+    outline::changes(before, after)
+}
+
+/// A place where a name is called or referred to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Use {
+    /// The bare name, such as `next` for `queue.next()`. Which `next` that is, nobody knows without
+    /// compiling the program.
+    pub name: String,
+    pub line: usize,
+}
+
+/// Which names a file uses that something else could define: calls, types and imports. In its order,
+/// each name once per line.
+pub fn uses(path: &str, text: &[u8]) -> Vec<Use> {
+    read::uses(path, text)
+}
+
+/// The first place where a file can't be read as its language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broken {
+    pub line: usize,
+    /// What is wrong there, for whoever has to repair it: `missing "}"`, `can't read "fn fn"`.
+    pub what: String,
+}
+
+/// What a change broke. `None` if the file is fine, or if that can't be said: no grammar reads
+/// everything that is right (3% of real Rust files), so what couldn't be read before the change
+/// either isn't held against it. For a new file, `before` is empty.
+pub fn broken(path: &str, before: &[u8], after: &[u8]) -> Option<Broken> {
+    let broken = read::broken(path, after)?;
+    read::broken(path, before).is_none().then_some(broken)
+}
+
+/// Merges by meaning: pass it as `merge::Options::syntax`.
+///
+/// It only returns a result it is sure of: it can be read, has every line that either side added,
+/// and lacks only what one of them removed. Take it as it is.
+pub struct Meaning;
+
+impl Syntax for Meaning {
+    fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool> {
+        tree::parse(path, text).map(|parsed| !parsed.tree.root_node().has_error())
+    }
+
+    fn merge(&self, path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
+        meaning::merge(path, base, yours, trunk)
+    }
+}

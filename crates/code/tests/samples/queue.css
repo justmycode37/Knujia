@@ -1,0 +1,5 @@
+@import "x";
+:root { --a: 1px; }
+.box > a:hover, #id { color: red; & b { x: y } }
+@media (min-width: 1px) { .box { a: b } }
+@keyframes spin { from { a: b } }

@@ -1,0 +1,376 @@
+//! The system calls. Everything goes through open directories, one name at a time, so a link in the
+//! place of a directory never leads out of the folder.
+
+use knujia_core::objects::{FileRef, Kind, MAX_FILE};
+use knujia_core::{Hash, Result, fail};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
+use rustix::io::{Errno, Result as Io};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use unicode_normalization::UnicodeNormalization;
+
+/// How a file looks from outside. A file that looks the same is the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stat {
+    pub size: u64,
+    /// Nanoseconds since 1970.
+    pub mtime: i64,
+    pub ctime: i64,
+    pub inode: u64,
+}
+
+impl Stat {
+    /// The same, except that it may have been moved here.
+    pub fn moved(&self, other: &Stat) -> bool {
+        Stat { ctime: 0, ..*self } == Stat { ctime: 0, ..*other }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum What {
+    File(Kind),
+    Dir,
+    /// A socket, a pipe, a device.
+    Other,
+}
+
+const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+/// Fails for a link. Whoever could put one here would decide what gets overwritten and deleted.
+pub fn open_root(path: &Path) -> Io<OwnedFd> {
+    rustix::fs::open(path, DIR, Mode::empty())
+}
+
+/// Opens a directory. `None` if there is none under that name.
+pub fn open_dir(at: BorrowedFd, name: &str) -> Io<Option<OwnedFd>> {
+    match rustix::fs::openat(at, name, DIR, Mode::empty()) {
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
+        found => found.map(Some),
+    }
+}
+
+pub type Item = (Vec<u8>, What, Stat);
+
+#[cfg(not(target_os = "macos"))]
+mod look {
+    use super::*;
+
+    /// What is there under exactly this name.
+    pub fn stat(at: BorrowedFd, name: &str) -> Io<Option<(What, Stat)>> {
+        match rustix::fs::statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+            found => found.map(|s| Some(look_at(&s))),
+        }
+    }
+
+    /// Everything in a directory, except for itself and the one above.
+    pub fn list(dir: BorrowedFd) -> Io<Vec<Item>> {
+        let mut out = vec![];
+        for entry in rustix::fs::Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                // Gone already, as if it had never been there.
+                Err(Errno::NOENT) => {}
+                found => {
+                    let (what, stat) = look_at(&found?);
+                    out.push((name.to_bytes().to_vec(), what, stat));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One call of macOS lists a directory together with everything we want to know about the files,
+/// which is many times faster than asking for each. It also tells the true name of a file, because
+/// "readme" opens "README" there.
+#[cfg(target_os = "macos")]
+mod look {
+    use super::*;
+    use rustix::fd::AsRawFd;
+    use std::ffi::CString;
+
+    const ALL: libc::attrlist = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME | libc::ATTR_CMN_OBJTYPE | libc::ATTR_CMN_MODTIME | libc::ATTR_CMN_CHGTIME | libc::ATTR_CMN_ACCESSMASK | libc::ATTR_CMN_FILEID,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: libc::ATTR_FILE_DATALENGTH,
+        forkattr: 0,
+    };
+
+    /// What is there under exactly this name, except that the same letters may be written in
+    /// different ways ("ä" as one character or as two).
+    pub fn stat(at: BorrowedFd, name: &str) -> Io<Option<(What, Stat)>> {
+        let path = CString::new(name).map_err(|_| Errno::INVAL)?;
+        let (mut list, mut buffer) = (ALL, [0u32; 512]);
+        // SAFETY: the kernel writes at most the size of the buffer, which is aligned as it wants.
+        let result = unsafe {
+            libc::getattrlistat(at.as_raw_fd(), path.as_ptr(), (&raw mut list).cast(), buffer.as_mut_ptr().cast(), size_of_val(&buffer), libc::FSOPT_NOFOLLOW as _)
+        };
+        if result != 0 {
+            return match last_error() {
+                Errno::NOENT | Errno::NOTDIR => Ok(None),
+                e => Err(e),
+            };
+        }
+        // SAFETY: any four numbers are sixteen bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size_of_val(&buffer)) };
+        let size = u32::from_ne_bytes(bytes[..4].try_into().expect("four bytes")) as usize;
+        let (real, what, stat) = bytes.get(..size).and_then(item).ok_or(Errno::IO)?;
+        let same = real == name.as_bytes() || std::str::from_utf8(&real).is_ok_and(|real| !name.is_ascii() && real.nfc().eq(name.nfc()));
+        Ok(same.then_some((what, stat)))
+    }
+
+    /// Everything in a directory, except for itself and the one above.
+    pub fn list(dir: BorrowedFd) -> Io<Vec<Item>> {
+        // The descriptor remembers how far it was read, and this may be the second look.
+        rustix::fs::seek(dir, rustix::fs::SeekFrom::Start(0))?;
+        let (mut list, mut buffer, mut out) = (ALL, vec![0u32; 1 << 14], vec![]);
+        loop {
+            // SAFETY: the kernel writes at most the size of the buffer, which is aligned as it wants.
+            let count = unsafe { libc::getattrlistbulk(dir.as_raw_fd(), (&raw mut list).cast(), buffer.as_mut_ptr().cast(), size_of_val(&buffer[..]), 0) };
+            match count {
+                0 => return Ok(out),
+                1.. => {}
+                _ => return Err(last_error()),
+            }
+            // SAFETY: a list of numbers can be read as bytes.
+            let mut rest = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size_of_val(&buffer[..])) };
+            for _ in 0..count {
+                let size = rest.first_chunk().map_or(0, |size| u32::from_ne_bytes(*size) as usize);
+                let (entry, after) = rest.split_at_checked(size).ok_or(Errno::IO)?;
+                out.push(item(entry).ok_or(Errno::IO)?);
+                rest = after;
+            }
+        }
+    }
+
+    fn last_error() -> Errno {
+        Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO)
+    }
+
+    /// Reads one entry: its size, which attributes it has, and those attributes one after the other.
+    fn item(entry: &[u8]) -> Option<Item> {
+        let mut at = 4;
+        let mut next = |size: usize| {
+            let bytes = entry.get(at..at + size)?;
+            at += size;
+            Some((at - size, bytes))
+        };
+        let number = |bytes: &[u8]| bytes.first_chunk().map(|b| u32::from_ne_bytes(*b));
+        let long = |bytes: &[u8]| bytes.first_chunk().map(|b| i64::from_ne_bytes(*b));
+        let given = next(20)?.1;
+        let (common, file) = (number(given)?, number(&given[12..])?);
+        if common != ALL.commonattr {
+            return None;
+        }
+        let (start, name) = next(8)?;
+        let (offset, length) = (number(name)? as usize, number(&name[4..])? as usize);
+        // The length counts the zero at the end.
+        let name = entry.get(start + offset..(start + offset + length).checked_sub(1)?)?.to_vec();
+        let kind_of_object = number(next(4)?.1)?;
+        let time = next(16)?.1;
+        let mtime = nanos(long(time)?, long(&time[8..])?);
+        let time = next(16)?.1;
+        let ctime = nanos(long(time)?, long(&time[8..])?);
+        let mode = number(next(4)?.1)?;
+        let inode = long(next(8)?.1)? as u64;
+        let size = if file & libc::ATTR_FILE_DATALENGTH != 0 { long(next(8)?.1)? as u64 } else { 0 };
+        // From sys/vnode.h: a file, a directory, a link.
+        let what = match kind_of_object {
+            1 => What::File(kind(mode)),
+            2 => What::Dir,
+            5 => What::File(Kind::Link),
+            _ => What::Other,
+        };
+        Some((name, what, Stat { size, mtime, ctime, inode }))
+    }
+}
+
+pub use look::{list, stat};
+
+fn look_at(s: &rustix::fs::Stat) -> (What, Stat) {
+    let what = match FileType::from_raw_mode(s.st_mode as _) {
+        FileType::RegularFile => What::File(kind(s.st_mode as u32)),
+        FileType::Symlink => What::File(Kind::Link),
+        FileType::Directory => What::Dir,
+        _ => What::Other,
+    };
+    let stat = Stat { size: s.st_size as u64, mtime: nanos(s.st_mtime as _, s.st_mtime_nsec as _), ctime: nanos(s.st_ctime as _, s.st_ctime_nsec as _), inode: s.st_ino as _ };
+    (what, stat)
+}
+
+fn kind(mode: u32) -> Kind {
+    if mode & 0o100 != 0 { Kind::Executable } else { Kind::File }
+}
+
+fn nanos(s: i64, ns: i64) -> i64 {
+    s.saturating_mul(1_000_000_000).saturating_add(ns)
+}
+
+/// Reads a file. `None` if there is no file or link under that name.
+pub fn read(at: BorrowedFd, name: &str) -> Io<Option<(FileRef, Vec<u8>)>> {
+    let Some((What::File(kind), stat)) = stat(at, name)? else { return Ok(None) };
+    let (kind, data) = if kind == Kind::Link {
+        match rustix::fs::readlinkat(at, name, vec![]) {
+            Err(Errno::NOENT | Errno::INVAL) => return Ok(None),
+            target => (kind, target?.into_bytes()),
+        }
+    } else {
+        // Without NONBLOCK this would wait forever if a pipe had taken the file's place.
+        let file = match rustix::fs::openat(at, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+            Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
+            file => file?,
+        };
+        let mode = rustix::fs::fstat(&file)?.st_mode;
+        if FileType::from_raw_mode(mode as _) != FileType::RegularFile {
+            return Ok(None);
+        }
+        if stat.size > MAX_FILE {
+            return Err(Errno::FBIG);
+        }
+        let mut data = Vec::with_capacity(stat.size as usize + 1);
+        let mut file = File::from(file).take(MAX_FILE + 1);
+        file.read_to_end(&mut data).map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+        if data.len() as u64 > MAX_FILE {
+            return Err(Errno::FBIG);
+        }
+        (self::kind(mode as u32), data)
+    };
+    Ok(Some((FileRef { kind, hash: Hash::of(&data) }, data)))
+}
+
+/// Makes a new file. Its time of change is one that no other write can have, not even in the same
+/// moment, so an edit right after this never goes unnoticed. Says how the file looks now, but not
+/// for links.
+pub fn create(at: BorrowedFd, name: &str, kind: Kind, data: &[u8]) -> Result<Option<Stat>> {
+    if kind == Kind::Link {
+        if data.is_empty() || data.contains(&0) {
+            fail!("bad_link", "A link leads to no possible place.");
+        }
+        rustix::fs::symlinkat(data, at, name)?;
+        return Ok(None);
+    }
+    let mode = Mode::from_raw_mode(if kind == Kind::Executable { 0o777 } else { 0o666 });
+    let mut file = File::from(rustix::fs::openat(at, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC, mode)?);
+    file.write_all(data)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now = Timespec { tv_sec: now.as_secs() as _, tv_nsec: now.subsec_nanos() as _ };
+    rustix::fs::futimens(&file, &Timestamps { last_access: now, last_modification: now })?;
+    Ok(Some(look_at(&rustix::fs::fstat(&file)?).1))
+}
+
+/// Moves something to where nothing is.
+pub fn move_to(from: BorrowedFd, name: &str, to: BorrowedFd, new: &str) -> Io<()> {
+    match rustix::fs::renameat_with(from, name, to, new, RenameFlags::NOREPLACE) {
+        // Some file systems can't. Then a moment is left in which something could appear.
+        Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => match rustix::fs::statat(to, new, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => rustix::fs::renameat(from, name, to, new),
+            _ => Err(Errno::EXIST),
+        },
+        moved => moved,
+    }
+}
+
+/// Lets two files change places, so there is no moment without one. False if the file system can't.
+pub fn swap(a: BorrowedFd, name: &str, b: BorrowedFd, other: &str) -> Io<bool> {
+    match rustix::fs::renameat_with(a, name, b, other, RenameFlags::EXCHANGE) {
+        Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => Ok(false),
+        swapped => swapped.map(|()| true),
+    }
+}
+
+pub fn remove(at: BorrowedFd, name: &str) -> Io<()> {
+    match rustix::fs::unlinkat(at, name, AtFlags::empty()) {
+        Err(Errno::NOENT) => Ok(()),
+        gone => gone,
+    }
+}
+
+/// Removes a directory if nothing is in it. Says whether it is gone.
+pub fn remove_dir(at: BorrowedFd, name: &str) -> bool {
+    matches!(rustix::fs::unlinkat(at, name, AtFlags::REMOVEDIR), Ok(()) | Err(Errno::NOENT))
+}
+
+/// Removes everything that has this name, and doesn't mind if there is nothing.
+pub fn remove_all(at: BorrowedFd, name: &str) -> Io<()> {
+    let Some(dir) = open_dir(at, name)? else { return remove(at, name) };
+    open_up(dir.as_fd())?;
+    for (below, what, _) in list(dir.as_fd())? {
+        // Only what we made ourselves is removed like this, and its names are fine.
+        let below = String::from_utf8(below).map_err(|_| Errno::ILSEQ)?;
+        if what == What::Dir { remove_all(dir.as_fd(), &below)? } else { remove(dir.as_fd(), &below)? }
+    }
+    if remove_dir(at, name) { Ok(()) } else { Err(Errno::NOTEMPTY) }
+}
+
+/// Makes sure that its owner can work in a directory.
+pub fn open_up(dir: BorrowedFd) -> Io<()> {
+    let mode = Mode::from_raw_mode(rustix::fs::fstat(dir)?.st_mode);
+    if mode.contains(Mode::RWXU) { Ok(()) } else { rustix::fs::fchmod(dir, mode | Mode::RWXU) }
+}
+
+/// False if something has that name already.
+pub fn make_dir(at: BorrowedFd, name: &str) -> Io<bool> {
+    match rustix::fs::mkdirat(at, name, Mode::from_raw_mode(0o777)) {
+        Err(Errno::EXIST) => Ok(false),
+        made => made.map(|()| true),
+    }
+}
+
+/// Open directories on the way to a file. Files next to each other share them.
+pub struct Way<'a> {
+    root: BorrowedFd<'a>,
+    open: Vec<(String, OwnedFd)>,
+}
+
+impl<'a> Way<'a> {
+    pub fn new(root: BorrowedFd<'a>) -> Way<'a> {
+        Way { root, open: vec![] }
+    }
+
+    /// The directory that a path lies in, and its name there. `None` if there is no such directory.
+    pub fn to<'p>(&mut self, path: &'p str) -> Io<Option<(BorrowedFd<'_>, &'p str)>> {
+        let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parts = || above.split('/').filter(|part| !part.is_empty());
+        let same = self.open.iter().zip(parts()).take_while(|((open, _), part)| open == part).count();
+        self.open.truncate(same);
+        for part in parts().skip(same) {
+            // Asking first, because "src" would open "Src" on a Mac.
+            let Some((What::Dir, _)) = stat(self.last(), part)? else { return Ok(None) };
+            let Some(dir) = open_dir(self.last(), part)? else { return Ok(None) };
+            self.open.push((part.to_string(), dir));
+        }
+        Ok(Some((self.last(), name)))
+    }
+
+    /// Makes the directories that a path lies in.
+    pub fn make(&mut self, path: &str) -> Io<()> {
+        for (end, _) in path.match_indices('/') {
+            if self.to(&path[..=end])?.is_none()
+                && let Some((dir, name)) = self.to(&path[..end])?
+            {
+                make_dir(dir, name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn last(&self) -> BorrowedFd<'_> {
+        self.open.last().map_or(self.root, |(_, dir)| dir.as_fd())
+    }
+
+    /// Something on the way was moved.
+    pub fn forget(&mut self) {
+        self.open.clear();
+    }
+}

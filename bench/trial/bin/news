@@ -1,0 +1,19 @@
+#!/bin/sh
+# What has happened since the last time you asked, as far as it concerns you: free issues, comments,
+# and what became of your pull requests. If there is nothing, it waits for that, up to 5 minutes.
+exec python3 -B - <<'END'
+import importlib.machinery, importlib.util, os, time
+path = os.environ["TRIAL_GH"] + "/gh"
+gh = importlib.util.module_from_spec(importlib.util.spec_from_loader("gh", importlib.machinery.SourceFileLoader("gh", path)))
+gh.__loader__.exec_module(gh)
+for _ in range(600):
+    with gh.hub() as state:
+        since = state["heard"].get(gh.ME, 0)
+        mine = [n["text"] for n in state["news"][since:] if n["by"] != gh.ME and (n["to"] is None or gh.ME in n["to"])]
+        state["heard"][gh.ME] = len(state["news"])
+        is_over = not any(i["state"] == "OPEN" and i["kind"] == "issue" for i in state["items"])
+    if mine or is_over:
+        break
+    time.sleep(0.5)
+print("\n".join(mine) or ("All issues are closed." if is_over else "Nothing new."))
+END

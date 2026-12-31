@@ -1,0 +1,90 @@
+//! A person at a terminal, who types one word.
+
+use crate::world::World;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Command;
+
+/// Types `knujia`, and this answer to whatever it asks. No browser opens.
+fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
+    let program = env!("CARGO_BIN_EXE_knujia");
+    let command: Command = world.command();
+    // Lets a program believe that it is at a terminal.
+    let words: &[&str] = if cfg!(target_os = "macos") { &["-q", "/dev/null", program] } else { &["-qec", program, "/dev/null"] };
+    let known = command.get_envs().filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned()))).collect::<Vec<_>>();
+    let mut child = Command::new("/usr/bin/script").args(words).env_clear().envs(known).env("BROWSER", "/usr/bin/true").current_dir(dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let mut said = vec![];
+    let mut some = [0; 1000];
+    // It ends when there is nothing more to read, and answers only what was asked.
+    while let Ok(size @ 1..) = out.read(&mut some) {
+        said.extend(&some[..size]);
+        if some[..size].ends_with(b"[Y/n] ") {
+            child.stdin.as_mut().unwrap().write_all(answer.as_bytes()).unwrap();
+        }
+    }
+    child.wait().unwrap();
+    String::from_utf8(said).unwrap()
+}
+
+#[test]
+fn one_word_is_enough_for_a_person() {
+    let world = World::with(&[]);
+    let chairs = world.dir.with_file_name("chairs");
+    std::fs::create_dir(&chairs).unwrap();
+    std::fs::write(chairs.join("oak.txt"), "One leg is missing.\n").unwrap();
+    let said = type_knujia(&world, &chairs, "n\n");
+    assert!(said.contains("Make this folder a project") && said.contains("Nothing has changed."), "{said}");
+    assert!(!chairs.join(".knujia").exists());
+    let said = type_knujia(&world, &chairs, "\n");
+    assert!(said.contains("Done.") && said.contains("Your project is in the browser."), "{said}");
+    assert!(chairs.join("AGENTS.md").exists());
+    // The second time there is nothing left to ask.
+    let said = type_knujia(&world, &chairs, "");
+    assert_eq!(said.trim(), "Your project is in the browser.");
+}
+
+#[test]
+fn the_folder_of_everything_does_not_become_a_project() {
+    let world = World::with(&[]);
+    let home = world.dir.with_file_name("");
+    let said = type_knujia(&world, &home, "y\n");
+    assert!(said.contains("cd <folder>") && !said.contains("[Y/n]"), "{said}");
+    assert!(!home.join(".knujia").exists());
+}
+
+/// Opens a page as a browser does, with this cookie.
+fn get(world: &World, address: &str, cookie: &str) -> String {
+    let host = world.address.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(host).unwrap();
+    write!(stream, "GET {address} HTTP/1.1\r\nhost: {host}\r\ncookie: {cookie}\r\nconnection: close\r\n\r\n").unwrap();
+    let mut answer = vec![];
+    stream.read_to_end(&mut answer).unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[test]
+fn the_link_opens_the_website_once() {
+    let world = World::with(&[]);
+    let said = world.ok(&["open", "--print"]);
+    let link = said.trim().rsplit_once(&world.address).unwrap().1;
+    let answer = get(&world, link, "");
+    let cookie = answer.lines().find_map(|line| line.strip_prefix("set-cookie: ")?.split(';').next()).unwrap_or_else(|| panic!("{answer}"));
+    let page = get(&world, "/p/p", cookie);
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("<html"), "{page}");
+    assert!(!get(&world, link, "").contains("set-cookie"));
+    assert_ne!(get(&world, "/p/p", "").lines().next(), page.lines().next());
+}
+
+#[test]
+fn a_file_that_cannot_be_read_stops_everything_before_it_begins() {
+    let world = World::with(&[]);
+    let dir = world.dir.with_file_name("latin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = b"Caf\xe9 rules\n";
+    std::fs::write(dir.join("AGENTS.md"), text).unwrap();
+    let (said, ok) = world.run_in("latin", &["init", "--yes", "--hub", &world.address]);
+    assert!(!ok && said.contains("AGENTS.md") && said.contains("unreadable"), "{said}");
+    assert_eq!(std::fs::read(dir.join("AGENTS.md")).unwrap(), text);
+    assert!(!dir.join(".knujia").exists());
+}

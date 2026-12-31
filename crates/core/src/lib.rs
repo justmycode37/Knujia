@@ -1,0 +1,23 @@
+//! What every part of Knujia shares: names for things, snapshots, diffs, merges, and the one
+//! table that says which commands there are. Nothing in here touches a disk or a network.
+
+pub mod commands;
+pub mod diff;
+pub mod error;
+pub mod hash;
+pub mod ids;
+pub mod keys;
+pub mod merge;
+pub mod objects;
+pub mod paths;
+pub mod plug;
+pub mod policy;
+pub mod reply;
+pub mod time;
+pub mod wire;
+pub mod words;
+
+pub use error::{Error, Result};
+pub use hash::Hash;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

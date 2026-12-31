@@ -1,0 +1,12 @@
+# x
+name: ci
+on: [push]
+jobs:
+  test:
+    run: |
+      a
+    steps:
+      - uses: a
+"q": 1
+---
+b: 2

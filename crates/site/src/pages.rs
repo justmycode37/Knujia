@@ -1,0 +1,346 @@
+//! The pages: what a person can look at, drawn from what `view.rs` found out.
+
+use crate::marks::mark;
+use crate::page::{Composer, Page, alone, ask, count, feed};
+use crate::proof::stage;
+use crate::stairs::{flag, stairs, title, told};
+use crate::team::team;
+use knujia_core::Result;
+use knujia_core::ids::{ChangeId, TaskId};
+use knujia_core::time::Millis;
+use knujia_hub::Project;
+use knujia_hub::view::{self, Glance, Goal, Outcome, Proof, Since, Step, Today};
+use maud::{Html, html};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    Today,
+    Goals,
+    Goal(TaskId),
+    Team,
+    Outcome(ChangeId),
+}
+
+impl Place {
+    /// Reads what follows the project in an address.
+    pub fn read(path: &str) -> Option<Place> {
+        let (place, id) = path.trim_matches('/').split_once('/').map_or((path.trim_matches('/'), None), |(place, id)| (place, id.parse::<i64>().ok()));
+        match (place, id) {
+            ("", None) => Some(Place::Today),
+            ("goals", None) => Some(Place::Goals),
+            ("goal", Some(id)) => Some(Place::Goal(TaskId(id))),
+            ("team", None) => Some(Place::Team),
+            ("outcome", Some(id)) => Some(Place::Outcome(ChangeId(id))),
+            _ => None,
+        }
+    }
+
+    /// Its word in the bar, which is also the way back.
+    pub fn word(self) -> &'static str {
+        match self {
+            Place::Today | Place::Outcome(_) => "",
+            Place::Goals | Place::Goal(_) => "goals",
+            Place::Team => "team",
+        }
+    }
+}
+
+/// How many wishes that came true are more than anybody looks at.
+const MANY: usize = 9;
+/// As many things that got better are looked at one by one.
+const SIX: usize = 6;
+
+pub fn page(project: &Project, place: Place, since: Millis) -> Result<Page> {
+    let base = format!("/p/{}", project.name);
+    match place {
+        Place::Today => today(project, &base, since),
+        Place::Goals => {
+            let mut all = project.goals(since)?;
+            // With a single wish, Goals is that wish.
+            if all.len() == 1 { goal(project, &base, &all.remove(0), "What else do you want?", "") } else { Ok(goals(project, &base, &all)) }
+        }
+        Place::Goal(id) => goal(project, &base, &project.goal(id, since)?, "What should they know?", &id.to_string()),
+        Place::Team => {
+            let found = project.team()?;
+            let quiet = found.at_work.is_empty();
+            Ok(Page {
+                title: format!("Team · {}", project.name),
+                class: "wide",
+                own: &["team"],
+                parts: vec![("team", team(&base, &found, &project.crew()?, &project.candidates(), getting_ready(project)?))],
+                composer: quiet.then(|| wish("What do you want next?")),
+            })
+        }
+        Place::Outcome(id) => outcome(project, &base, &project.outcome(id)?),
+    }
+}
+
+/// A place to write for whoever is free first.
+fn wish(hint: &'static str) -> Composer {
+    Composer { hint, to: String::new(), about: String::new() }
+}
+
+// --- Today ---
+
+fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
+    let t = project.today(since)?;
+    if t.untouched {
+        return Ok(begin(project, base, &t));
+    }
+    let better = t.better.len();
+    let asks = html! { @for q in &t.questions { (ask(base, q)) } };
+    Ok(Page {
+        title: format!("Today · {}", project.name),
+        class: "wide",
+        own: &["today", "outcome"],
+        parts: vec![
+            ("news", html! {
+                // What only the owner of this computer can do something about. It goes away by itself.
+                @if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
+                (if better > 0 { news(base, &t) } else { quiet(&t, getting_ready(project)?) })
+            }),
+            ("asks", asks),
+            ("thing", html! { @if t.can_try { section class="thing" { h2 { "This is how it is now." } a class="primary" href={ (base) "/try" } { "Try it" } } } }),
+            ("said", feed(&project.said(view::Place::Today(since))?, false)),
+        ],
+        composer: Some(wish("What do you want next?")),
+    })
+}
+
+fn news(base: &str, t: &Today) -> Html {
+    let n = t.better.len();
+    // What can be seen comes first, and whatever has nothing to show is only a line.
+    let (cards, lines): (Vec<&Outcome>, Vec<&Outcome>) = t.better.iter().partition(|o| o.proof.is_some());
+    let cards = &cards[..cards.len().min(SIX)];
+    let lines = &lines[..lines.len().min(SIX - cards.len())];
+    let more = n - cards.len() - lines.len();
+    let when = match t.since {
+        Since::Night => " while you slept",
+        Since::Away => " while you were away",
+        Since::Ever => "",
+    };
+    html! {
+        header {
+            h1 { (count(n)) @if n == 1 { " thing" } @else { " things" } " got better" (when) "." }
+            @if !cards.is_empty() { ul class="better" { @for o in cards { (card(base, o)) } } }
+            @if !lines.is_empty() { ul class="lines" { @for o in lines { li data-key={ "line" (o.id.0) } { a href={ (base) "/outcome/" (o.id.0) } { (mark(o.who.n, "landed", "", None)) b { (o.title) } } } } } }
+            @if more > 0 { a class="more" href={ (base) "/goals" } { (more) " more" } }
+        }
+    }
+}
+
+/// What got better, shown and not told: whoever made it stands on it.
+fn card(base: &str, o: &Outcome) -> Html {
+    html! {
+        li class="card" data-key={ "card" (o.id.0) } {
+            a href={ (base) "/outcome/" (o.id.0) } aria-label=(o.title) {
+                div class="made" { (mark(o.who.n, "landed", "large stands", None)) (stage(base, o, true)) }
+                h2 { (o.title) }
+            }
+        }
+    }
+}
+
+/// Somebody has been started, and hasn't taken anything up yet.
+fn getting_ready(project: &Project) -> Result<Option<String>> {
+    let Some(seat) = project.crew()?.into_iter().find(|seat| seat.working) else { return Ok(None) };
+    let is_at_work = project.team()?.at_work.iter().any(|w| w.face.name == seat.agent);
+    Ok((!is_at_work).then(|| format!("{} is getting ready.", seat.agent)))
+}
+
+fn quiet(t: &Today, ready: Option<String>) -> Html {
+    let who = t.at_work.first().or(t.next.as_ref());
+    let lead = match &t.at_work[..] {
+        [] => ready.unwrap_or_else(|| "Nobody is at it right now.".into()),
+        [one] => format!("{} is still at it.", one.name),
+        [one, _] => format!("{} and another are still at it.", one.name),
+        [one, others @ ..] => format!("{} and {} others are still at it.", one.name, count(others.len()).to_lowercase()),
+    };
+    alone(who.map_or(0, |f| f.n), who.map_or("gone", |f| f.mood.word()), "Nothing new yet.", &lead)
+}
+
+/// The first minute: one field, and someone waiting for it.
+fn begin(project: &Project, base: &str, t: &Today) -> Page {
+    let n = t.next.as_ref().map_or(0, |f| f.n);
+    let field = html! {
+        form class="begin" method="post" action={ (base) "/wish" } data-then={ (base) "/goals" } {
+            (mark(n, "waiting", "huge", None))
+            h1 { label for="wish" { "What do you want to have?" } }
+            div class="shell" {
+                textarea id="wish" name="text" rows="1" required autofocus placeholder="A page that says when I can go swimming" {}
+                (crate::page::send("Start"))
+            }
+        }
+    };
+    Page { title: project.name.clone(), class: "room", own: &["first"], parts: vec![("begin", field)], composer: None }
+}
+
+// --- Wishes ---
+
+fn goals(project: &Project, base: &str, all: &[Goal]) -> Page {
+    let title_of = |came_true: usize| match came_true {
+        0 => "Your wishes".to_string(),
+        1 => "One wish came true.".into(),
+        n => format!("{} wishes came true.", count(n)),
+    };
+    let listed: Vec<&Goal> = all.iter().filter(|g| !g.reached).chain(all.iter().filter(|g| g.reached).take(MANY)).collect();
+    // What made several wishes come true is shown with the first of them. The others say it.
+    let is_known = |i: usize, o: &Outcome| listed[..i].iter().any(|g| g.shown.as_ref().is_some_and(|before| before.id == o.id));
+    let list = html! {
+        @if all.is_empty() {
+            section class="none" {
+                div class="hill" { (mark(0, "waiting", "huge stands", None)) (flag()) }
+                h1 { "What do you want to have?" }
+            }
+        } @else {
+            header { h1 { (title_of(all.iter().filter(|g| g.reached).count())) } }
+            ol class="goals" {
+                @for (i, g) in listed.iter().enumerate() {
+                    li class=[(i == 0 && g.shown.is_none()).then_some("lead-on")] data-key={ "goal" (g.id.0) } { a class="goal" href={ (base) "/goal/" (g.id.0) } {
+                        h2 { "“" (title(&g.wish)) "”" }
+                        @match &g.shown {
+                            Some(o) => div class="card" { div class="made" { span class="on" { (mark(o.who.n, "landed", "stands", None)) (flag()) }
+                                @if o.proof.is_none() || is_known(i, o) { div class="stage words" { p { (o.title) } } } @else { (stage(base, o, true)) }
+                            } },
+                            None => (stairs(g, None)),
+                        }
+                    } }
+                }
+            }
+        }
+    };
+    Page {
+        title: format!("Goals · {}", project.name),
+        class: "wide",
+        own: &["goals", "outcome"],
+        parts: vec![("goals", list)],
+        composer: Some(wish(if all.is_empty() { "I want…" } else { "What else do you want?" })),
+    }
+}
+
+fn goal(project: &Project, base: &str, g: &Goal, hint: &'static str, to: &str) -> Result<Page> {
+    let way = |step: &Step| step.change.map(|id| format!("{base}/outcome/{}", id.0));
+    // What is new plays once: the browser remembers what it has shown.
+    let new = g.steps.iter().rev().find(|s| s.is_new).and_then(|s| s.change);
+    let seen = g.shown.as_ref().filter(|o| o.proof.is_some());
+    let rest = getting_ready(project)?.unwrap_or_else(|| "Nobody is on it right now.".into());
+    let hint = if g.reached { "What do you want next?" } else { hint };
+    Ok(Page {
+        title: format!("{} · {}", title(&g.wish), project.name),
+        class: "wide",
+        own: if seen.is_some() { &["goals", "outcome"] } else { &["goals"] },
+        parts: vec![
+            ("goal", html! {
+                header { h1 class=[(g.wish.chars().count() > 80).then_some("long")] { "“" (g.wish) "”" } }
+                @if let Some(o) = seen {
+                    div class="proof wished" { (flag()) (stage(base, o, false)) p class="told" { b { a href={ (base) "/outcome/" (o.id.0) } { (o.title) } } span { (o.say) } } }
+                } @else { section class="one" data-play=[new.map(|_| if g.reached { "reached" } else { "step" })] data-new=[new.map(|id| id.0)] {
+                    (stairs(g, Some(&way)))
+                    p class="told" aria-live="polite" { b {} span { (told(g, &rest)) } }
+                } }
+            }),
+            ("said", feed(&project.said(view::Place::Goal(g.id))?, true)),
+        ],
+        composer: Some(Composer { hint, to: if g.reached { String::new() } else { to.into() }, about: String::new() }),
+    })
+}
+
+// --- One outcome ---
+
+fn outcome(project: &Project, base: &str, o: &Outcome) -> Result<Page> {
+    let is_alone = matches!(o.proof, None | Some(Proof::Scene(_)));
+    let article = html! {
+        article class="proof" {
+            @if is_alone { (mark(o.who.n, "landed", "huge", Some(&format!("{} made this", o.who.name)))) }
+            header { h1 { (o.title) } @if !o.say.is_empty() { p class="lead" { (o.say) } } }
+            @match &o.proof {
+                Some(Proof::Scene(_)) => (scene(base, o)),
+                _ => (stage(base, o, false)),
+            }
+            @if matches!(o.proof, Some(Proof::Clip(_))) { button class="btn soft again" type="button" hidden { "Again" } }
+            @if matches!(o.proof, Some(Proof::Pair(..))) {
+                fieldset class="which" {
+                    legend class="skip" { "Which one you see" }
+                    label { input type="radio" name="which" value="was"; "Before" }
+                    label { input type="radio" name="which" value="now" checked; "Now" }
+                }
+            }
+            @if let Some(way) = &o.instead { (fork(way)) }
+        }
+    };
+    Ok(Page {
+        title: format!("{} · {}", o.title, project.name),
+        class: "wide",
+        own: &["outcome"],
+        parts: vec![("outcome", article), ("said", feed(&project.said(view::Place::Outcome(o.id))?, true))],
+        composer: Some(Composer { hint: "What should be different?", to: String::new(), about: format!("{} “{}”", o.id, o.title) }),
+    })
+}
+
+fn scene(base: &str, o: &Outcome) -> Html {
+    html! {
+        div class="stage" style={ "--agent:" (crate::marks::colour(o.who.n)) } data-scene={ (base) "/proof/" (o.id.0) "/now" } data-title=(o.title) {
+            span class="maker" { (mark(o.who.n, "landed", "large stands", Some(&format!("{} made this", o.who.name)))) }
+        }
+    }
+}
+
+/// Another way was possible: theirs goes on in their colour, the other one ends. Whoever would
+/// rather have it only has to send the sentence.
+fn fork(way: &str) -> Html {
+    let (what, because) = way.find(" because").map_or((way, ""), |at| (way[..at].trim_end_matches(','), way[at..].trim_start()));
+    html! {
+        section class="fork" aria-label="Another way was possible" {
+            svg viewBox="0 0 400 96" aria-hidden="true" { path class="ended" pathLength="1" d="M200 26C200 66 300 44 300 94" {} path class="taken" pathLength="1" d="M200 26C200 66 100 44 100 94" {} path class="trunk" d="M200 0V27" {} }
+            p { b { "This way" } }
+            label for="say" data-write={ "I’d rather have it like this: " (what) } { b { (what) } @if !because.is_empty() { small { "Not taken, " (because) } } }
+        }
+    }
+}
+
+// --- Outside of a project ---
+
+/// Every project is a stage, and whoever works there stands on it.
+pub fn projects(all: &[(String, Glance)], hour: i32) -> Page {
+    let greeting = match hour {
+        4..12 => "Good morning.",
+        12..18 => "Hello.",
+        _ => "Good evening.",
+    };
+    let news = |g: &Glance| match g.better {
+        _ if g.asks => "There is a question for you".to_string(),
+        0 => String::new(),
+        1 => "One thing got better".into(),
+        n => format!("{} things got better", count(n)),
+    };
+    let list = html! {
+        header { h1 { (greeting) } }
+        ul class="projects" {
+            @for (name, g) in all {
+                li { a href={ "/p/" (name) } {
+                    @if !g.team.is_empty() { span class="cast" { @for face in g.team.iter().take(8) { (mark(face.n, face.mood.word(), "stands", None)) } } }
+                    span class="stage" { b { (name) } @if !news(g).is_empty() { span { (news(g)) } } }
+                } }
+            }
+        }
+    };
+    Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("projects", list)], composer: None }
+}
+
+/// For whoever isn't signed in, on a phone for example. The server reads the number.
+pub fn sign_in() -> Page {
+    let form = html! {
+        form class="begin" action="/in" {
+            (mark(0, "waiting", "huge", None))
+            h1 { label for="code" { "Which number does your computer show?" } }
+            p class="lead" { "Ask any of your agents there for it." }
+            input class="digits" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus;
+        }
+    };
+    Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("door", form)], composer: None }
+}
+
+/// For what isn't there.
+pub fn door(state: &str, title: &str, lead: &str) -> Page {
+    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", alone(0, state, title, lead))], composer: None }
+}

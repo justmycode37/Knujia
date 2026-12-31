@@ -1,0 +1,24 @@
+<style>
+  .screen { display: block; height: 10.5rem; }
+  .out .screen { background: #000; color: #000; }
+  svg { height: 5rem; margin: 0 auto; overflow: visible; fill: none; stroke: var(--muted); stroke-width: 6; stroke-linecap: round; }
+  .out .cord { transform: translate(-46px, 12px); }
+</style>
+<main>
+  <textarea class="screen" aria-label="Write something" spellcheck="false">Write something here. Then pull the plug, in the middle of a wo</textarea>
+  <svg viewBox="20 0 600 130" aria-hidden="true">
+    <g class="cord"><path d="M320 0v52c0 44 120 44 160 44h34M546 89h14M546 103h14"/><path d="M514 80h22a10 10 0 0 1 10 10v12a10 10 0 0 1-10 10h-22Z" fill="var(--muted)" stroke="none"/></g>
+    <path d="M562 66h26a12 12 0 0 1 12 12v36a12 12 0 0 1-12 12h-26Z" fill="var(--line)" stroke="none"/>
+  </svg>
+</main>
+<button>Pull the plug</button>
+<output>opus-2 did it 4,000 times. Nothing was ever lost.</output>
+<script>
+  const [main, screen, button] = ['main', '.screen', 'button'].map((s) => document.querySelector(s));
+  button.onclick = () => {
+    const out = screen.readOnly = main.classList.toggle('out');
+    button.textContent = out ? 'Plug it back in' : 'Pull it again';
+    if (out) say('Dark. No warning, no goodbye.', 'asleep');
+    else say('Everything is there, down to the last letter.', 'landed');
+  };
+</script>

@@ -1,0 +1,377 @@
+//! One project: its database, and what is kept in memory about it.
+
+use crate::bell::{Bell, Topic};
+use crate::care::Care;
+use crate::crew::{Crew, Host};
+use crate::db::Db;
+use crate::preview::Previews;
+use crate::rows::*;
+use crate::show::index::Index;
+use crate::store::Cache;
+use crate::team::Presence;
+use crate::versions::Versions;
+use crate::{checking, mind, near};
+use knujia_core::ids::*;
+use knujia_core::objects::{EMPTY_TREE, diff_trees};
+use knujia_core::policy::{Policy, Remote};
+use knujia_core::time::{Millis, now};
+use knujia_core::{Hash, Result, err};
+use knujia_git::Mirror;
+use parking_lot::{Mutex, RwLock};
+use rusqlite::types::FromSql;
+use rusqlite::{Connection, OptionalExtension, Params, ToSql};
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+/// Everything that ever changed about the tables. New steps go to the end.
+const STEPS: &[&str] = &[include_str!("schema.sql")];
+
+pub struct Project {
+    pub name: String,
+    pub(crate) db: Db,
+    pub(crate) cache: Cache,
+    pub(crate) care: Care,
+    /// Where the hub has the data of all projects.
+    pub(crate) dir: PathBuf,
+    /// Opened when it is needed first, with the rule that it follows.
+    pub(crate) mirror: Mutex<Option<(Option<Remote>, Arc<Mirror>)>>,
+    /// Since when Git can't be kept in step, and why.
+    pub(crate) behind: Mutex<Option<(Instant, String)>>,
+    pub bell: Bell,
+    policy: RwLock<Arc<Policy>>,
+    pub(crate) presence: Presence,
+    pub(crate) versions: Versions,
+    pub(crate) near: near::Footprints,
+    pub(crate) told: mind::Told,
+    pub(crate) crew: Crew,
+    pub(crate) previews: Previews,
+    /// Why no check can run right now.
+    pub(crate) pause: Mutex<Option<checking::Pause>>,
+    /// For what goes on in a thread of its own.
+    pub(crate) me: Weak<Project>,
+    pub(crate) index: Index,
+}
+
+impl Project {
+    pub fn open(name: &str, path: &Path, host: Option<Arc<dyn Host>>) -> Result<Arc<Project>> {
+        let db = Db::open(path, STEPS)?;
+        let newest = db.read(|db| Ok(db.query_one("SELECT coalesce(max(id), 0) FROM objects", (), |row| row.get(0))?))?;
+        // <home>/hub/projects/<name>.db
+        let home = path.ancestors().nth(3).unwrap_or(Path::new("")).to_path_buf();
+        let index = Index::open(path)?;
+        let project = Arc::new_cyclic(|me| Project {
+            name: name.into(),
+            db,
+            cache: Cache::default(),
+            care: Care::new(newest),
+            dir: path.ancestors().nth(2).unwrap_or(Path::new("")).into(),
+            mirror: Mutex::default(),
+            behind: Mutex::default(),
+            bell: Bell::default(),
+            policy: RwLock::default(),
+            presence: Presence::default(),
+            versions: Versions::default(),
+            near: near::Footprints::default(),
+            told: mind::Told::default(),
+            index,
+            crew: Crew::new(host),
+            previews: Previews::new(home),
+            pause: Mutex::default(),
+            me: me.clone(),
+        });
+        let policy = project.write(|tx| {
+            if tx.value::<i64>("SELECT 1 FROM changes LIMIT 1", ())?.is_none() {
+                tx.add_change(NewChange { kind: ChangeKind::Start, summary: format!("The beginning of {name}"), ..NewChange::default() })?;
+            }
+            tx.value::<Json<Policy>>("SELECT value FROM settings WHERE key = 'policy'", ())
+        })?;
+        *project.policy.write() = Arc::new(policy.unwrap_or_default().0);
+        Ok(project)
+    }
+
+    /// One moment of the project: whatever is read inside fits together.
+    pub fn read<T>(&self, f: impl FnOnce(&View) -> Result<T>) -> Result<T> {
+        self.db.read(|db| f(&View { project: self, db }))
+    }
+
+    /// Changes something, all or nothing. Keep it short: only one can write at a time.
+    pub fn write<T>(&self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
+        let mut rings = vec![];
+        let result = self.db.write(|db| {
+            let tx = Tx { view: View { project: self, db }, rings: RefCell::default() };
+            let result = f(&tx)?;
+            rings = tx.rings.into_inner();
+            Ok(result)
+        })?;
+        // Only now can others see what happened.
+        self.bell.ring(rings);
+        Ok(result)
+    }
+
+    /// Works something out without holding up others, then writes it. `write` first makes sure that
+    /// what was worked out still holds. If not it says `None`, and everything starts over.
+    pub fn change<P, T>(&self, work_out: impl Fn(&View) -> Result<P>, write: impl Fn(&Tx, P) -> Result<Option<T>>) -> Result<T> {
+        for _ in 0..3 {
+            let plan = self.read(&work_out)?;
+            if let Some(done) = self.write(|tx| write(tx, plan))? {
+                return Ok(done);
+            }
+        }
+        // Nobody can come between now.
+        self.write(|tx| write(tx, work_out(tx)?))?.ok_or_else(|| err!("busy", "Others kept changing the same thing.").status(503).next("Try again."))
+    }
+
+    pub fn policy(&self) -> Arc<Policy> {
+        self.policy.read().clone()
+    }
+
+    pub fn set_policy(&self, policy: Policy) -> Result<()> {
+        self.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('policy', ?1)", (Json(&policy),)).map(drop))?;
+        *self.policy.write() = Arc::new(policy);
+        // Not earlier, or whoever wakes up would still read the old one.
+        self.bell.ring([Topic::Landing]);
+        Ok(())
+    }
+}
+
+/// One moment of a project.
+pub struct View<'a> {
+    pub project: &'a Project,
+    db: &'a Connection,
+}
+
+impl View<'_> {
+    pub(crate) fn db(&self) -> &Connection {
+        self.db
+    }
+
+    /// Rows of a table: `view.all::<Task>("WHERE state = 'open' ORDER BY id", ())`.
+    pub fn all<T: Row>(&self, rest: &str, params: impl Params) -> Result<Vec<T>> {
+        let mut statement = self.db.prepare_cached(&select::<T>(rest))?;
+        let rows = statement.query_map(params, T::read)?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn first<T: Row>(&self, rest: &str, params: impl Params) -> Result<Option<T>> {
+        Ok(self.db.prepare_cached(&select::<T>(rest))?.query_row(params, T::read).optional()?)
+    }
+
+    /// The first column of every row.
+    pub fn column<T: FromSql>(&self, sql: &str, params: impl Params) -> Result<Vec<T>> {
+        let mut statement = self.db.prepare_cached(sql)?;
+        let rows = statement.query_map(params, |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Every row, one after the other, for tables that are too large to have in memory.
+    pub fn each(&self, sql: &str, mut each: impl FnMut(&rusqlite::Row) -> Result<()>) -> Result<()> {
+        let mut statement = self.db.prepare(sql)?;
+        let mut rows = statement.query(())?;
+        while let Some(row) = rows.next()? {
+            each(row)?;
+        }
+        Ok(())
+    }
+
+    /// The first column of the first row.
+    pub fn value<T: FromSql>(&self, sql: &str, params: impl Params) -> Result<Option<T>> {
+        Ok(self.db.prepare_cached(sql)?.query_row(params, |row| row.get(0)).optional()?)
+    }
+
+    /// The first row, as a tuple of its columns.
+    pub fn row<T: for<'r> TryFrom<&'r rusqlite::Row<'r>, Error = rusqlite::Error>>(&self, sql: &str, params: impl Params) -> Result<Option<T>> {
+        Ok(self.db.prepare_cached(sql)?.query_row(params, |row| T::try_from(row)).optional()?)
+    }
+
+    /// All rows, each as a tuple of its columns.
+    pub fn rows<T: for<'r> TryFrom<&'r rusqlite::Row<'r>, Error = rusqlite::Error>>(&self, sql: &str, params: impl Params) -> Result<Vec<T>> {
+        let mut statement = self.db.prepare_cached(sql)?;
+        let rows = statement.query_map(params, |row| T::try_from(row))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    fn by_id<T: Row>(&self, id: impl ToSql + Display) -> Result<T> {
+        let found = self.first("WHERE id = ?1", (&id,))?;
+        found.ok_or_else(|| err!("not_found", "There is no {id} in this project.").status(404))
+    }
+
+    pub fn task(&self, id: TaskId) -> Result<Task> {
+        self.by_id(id)
+    }
+
+    pub fn workspace(&self, id: WorkspaceId) -> Result<Workspace> {
+        self.by_id(id)
+    }
+
+    pub fn submission(&self, id: SubmissionId) -> Result<Submission> {
+        self.by_id(id)
+    }
+
+    pub fn get_change(&self, id: ChangeId) -> Result<Change> {
+        self.by_id(id)
+    }
+
+    pub fn message(&self, id: MessageId) -> Result<Message> {
+        self.by_id(id)
+    }
+
+    pub fn checkpoint(&self, id: CheckpointId) -> Result<Checkpoint> {
+        self.by_id(id)
+    }
+
+    pub fn agent(&self, name: &str) -> Result<Option<Agent>> {
+        self.first("WHERE name = ?1", (name,))
+    }
+
+    /// The newest change on trunk.
+    pub fn head(&self) -> Result<Change> {
+        self.first("ORDER BY id DESC LIMIT 1", ())?.ok_or_else(|| err!("damaged", "This project has no beginning.").status(500))
+    }
+
+    /// The newest changes that touched a path, after a certain one.
+    pub fn changes_of(&self, path: &str, after: ChangeId, limit: u32) -> Result<Vec<Change>> {
+        self.all(
+            "JOIN change_paths ON change_paths.change = changes.id JOIN paths ON paths.id = change_paths.path
+             WHERE paths.path = ?1 AND changes.id > ?2 ORDER BY changes.id DESC LIMIT ?3",
+            (path, after, limit),
+        )
+    }
+}
+
+fn select<T: Row>(rest: &str) -> String {
+    format!("SELECT {} FROM {} {rest}", T::COLUMNS, T::TABLE)
+}
+
+/// A moment in which things change.
+pub struct Tx<'a> {
+    view: View<'a>,
+    rings: RefCell<Vec<Topic>>,
+}
+
+impl<'a> Deref for Tx<'a> {
+    type Target = View<'a>;
+    fn deref(&self) -> &View<'a> {
+        &self.view
+    }
+}
+
+impl Tx<'_> {
+    /// Returns how many rows it changed.
+    pub fn run(&self, sql: &str, params: impl Params) -> Result<usize> {
+        Ok(self.db.prepare_cached(sql)?.execute(params)?)
+    }
+
+    /// Returns the id of the new row.
+    pub fn insert(&self, sql: &str, params: impl Params) -> Result<i64> {
+        Ok(self.db.prepare_cached(sql)?.insert(params)?)
+    }
+
+    /// Wakes those who wait for this, as soon as everything is written.
+    pub fn ring(&self, topic: Topic) {
+        let mut rings = self.rings.borrow_mut();
+        if !rings.contains(&topic) {
+            rings.push(topic);
+        }
+    }
+
+    /// Remembers that something happened.
+    pub fn event(&self, kind: &str, agent: &str, about: impl Display, text: &str) -> Result<()> {
+        self.run("INSERT INTO events (kind, agent, about, text, at) VALUES (?1, ?2, ?3, ?4, ?5)", (kind, agent, about.to_string(), text, now()))?;
+        self.ring(Topic::Events);
+        Ok(())
+    }
+
+    pub fn path_id(&self, path: &str) -> Result<i64> {
+        match self.value("SELECT id FROM paths WHERE path = ?1", (path,))? {
+            Some(id) => Ok(id),
+            None => self.insert("INSERT INTO paths (path) VALUES (?1)", (path,)),
+        }
+    }
+
+    /// Adds a change to the end of trunk.
+    pub fn add_change(&self, new: NewChange) -> Result<Change> {
+        let before: Option<Change> = self.first("ORDER BY id DESC LIMIT 1", ())?;
+        let (parent, old_tree) = before.as_ref().map_or((ChangeId(0), *EMPTY_TREE), |c| (c.id, c.tree));
+        let mut change = Change {
+            id: ChangeId(parent.0 + 1),
+            hash: *EMPTY_TREE,
+            tree: new.tree,
+            kind: new.kind,
+            agent: new.agent,
+            model: new.model,
+            task: new.task,
+            submission: new.submission,
+            summary: new.summary,
+            why: new.why,
+            ruled_out: new.ruled_out,
+            people: new.people,
+            detail: Json(new.detail),
+            at: new.at.unwrap_or_else(now),
+        };
+        change.hash = chain(before.as_ref().map(|c| c.hash), &change)?;
+        let c = &change;
+        self.run(
+            "INSERT INTO changes (id, hash, tree, kind, agent, model, task, submission, summary, why, ruled_out, people, detail, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            (c.id, c.hash, c.tree, c.kind, &c.agent, &c.model, c.task, c.submission, &c.summary, &c.why, &c.ruled_out, &c.people, &c.detail, c.at),
+        )?;
+        let view: &View = self;
+        let deltas = diff_trees(view, old_tree, change.tree)?;
+        let moved: HashMap<&str, &str> =
+            knujia_core::merge::renames(view, &deltas)?.into_iter().map(|(gone, new)| (&*new.path, &*gone.path)).collect();
+        for delta in &deltas {
+            let from = moved.get(&*delta.path).map(|from| self.path_id(from)).transpose()?;
+            self.run("INSERT INTO change_paths (path, change, moved_from) VALUES (?1, ?2, ?3)", (self.path_id(&delta.path)?, change.id, from))?;
+        }
+        Ok(change)
+    }
+}
+
+/// What [`Tx::add_change`] needs to know. The rest it finds out.
+#[derive(Clone, Debug)]
+pub struct NewChange {
+    pub kind: ChangeKind,
+    pub tree: Hash,
+    pub agent: String,
+    pub model: String,
+    pub task: Option<TaskId>,
+    pub submission: Option<SubmissionId>,
+    pub summary: String,
+    pub why: String,
+    pub ruled_out: String,
+    pub people: String,
+    pub detail: serde_json::Map<String, Value>,
+    /// The default is now.
+    pub at: Option<Millis>,
+}
+
+impl Default for NewChange {
+    fn default() -> NewChange {
+        NewChange {
+            kind: ChangeKind::Land,
+            tree: *EMPTY_TREE,
+            agent: String::new(),
+            model: String::new(),
+            task: None,
+            submission: None,
+            summary: String::new(),
+            why: String::new(),
+            ruled_out: String::new(),
+            people: String::new(),
+            detail: serde_json::Map::new(),
+            at: None,
+        }
+    }
+}
+
+/// The hash of a change covers the one before it, so nobody can alter the past unnoticed.
+pub fn chain(before: Option<Hash>, c: &Change) -> Result<Hash> {
+    let fields = (before, c.id, c.tree, c.kind, &c.agent, &c.model, c.task, c.submission, &c.summary, &c.why, &c.ruled_out, &c.people, &c.detail.0, c.at);
+    Ok(Hash::of(&serde_json::to_vec(&fields)?))
+}

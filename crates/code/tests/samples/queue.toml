@@ -1,0 +1,6 @@
+name = "x"
+[package]
+version = "1"
+a.b = 2
+[[bin]]
+list = [1, 2]

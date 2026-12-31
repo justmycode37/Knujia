@@ -1,0 +1,351 @@
+//! An agent's directory follows its work, whatever happens on the way.
+
+use crate::world::World;
+use knujia_core::commands::Call;
+use knujia_core::ids::TaskId;
+use knujia_core::objects::Kind;
+use knujia_hub::rows::TaskState;
+use serde_json::json;
+
+#[test]
+fn a_directory_follows_its_work() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    assert_eq!(ann.read("a.txt"), "a\n");
+    ann.write("a.txt", "one\n");
+    ann.write("new/b.txt", "b\n");
+    // Ben sees none of that before it lands, and then with his next call.
+    ben.start("Two");
+    assert_eq!(ben.read("a.txt"), "a\n");
+    ann.land("One");
+    ben.save();
+    assert_eq!((ben.read("a.txt"), ben.read("new/b.txt")), ("one\n".into(), "b\n".into()));
+    // Ann has nothing to do, so she is on trunk.
+    ben.remove("a.txt");
+    ben.land("Two");
+    ann.ok("keep", json!({}));
+    assert_eq!(ann.files.keys().collect::<Vec<_>>(), ["new/b.txt"]);
+}
+
+#[test]
+fn edits_that_belong_to_nothing_are_kept_and_go_along() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.ok("keep", json!({}));
+    ann.write("a.txt", "early\n");
+    ann.ok("keep", json!({}));
+    // Even if her directory is gone now, they are there.
+    let mut elsewhere = ann.elsewhere();
+    elsewhere.ok("keep", json!({}));
+    assert_eq!(elsewhere.read("a.txt"), "early\n");
+    // What she begins now begins with them.
+    let begun = elsewhere.start("Early");
+    assert_eq!(begun["so_far"]["edited"], "a.txt", "{begun:#}");
+    elsewhere.land("Early");
+    assert_eq!(world.trunk()["a.txt"], "early\n");
+}
+
+#[test]
+fn a_lost_answer_is_no_collision() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("a.txt", "first\n");
+    ann.lost("1", "save", json!({}));
+    ann.write("a.txt", "second\n");
+    ann.lost("2", "save", json!({}));
+    ann.write("a.txt", "third\n");
+    let saved = ann.save();
+    assert_eq!((ann.read("a.txt").as_str(), saved.get("collides")), ("third\n", None));
+    // The same when it has landed meanwhile, and somebody else came after that.
+    ann.lost("3", "land", json!({ "summary": "One", "why": "Because." }));
+    ben.start("Two");
+    ben.write("b.txt", "b\n");
+    ben.land("Two");
+    ann.write("a.txt", "fourth\n");
+    ann.land("Three");
+    assert_eq!(world.trunk(), [("a.txt".to_string(), "fourth\n".to_string()), ("b.txt".into(), "b\n".into())].into());
+}
+
+#[test]
+fn a_file_that_was_put_back_after_a_lost_answer_stays_that_way() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "wrong\n");
+    ann.write("b.txt", "wrong\n");
+    ann.lost("1", "save", json!({}));
+    ann.write("a.txt", "a\n");
+    ann.remove("b.txt");
+    ann.save();
+    assert_eq!((ann.read("a.txt").as_str(), ann.files.contains_key("b.txt")), ("a\n", false));
+}
+
+#[test]
+fn an_old_request_cannot_undo_a_newer_one() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "older\n");
+    let (old, blobs) = ann.desk();
+    ann.write("a.txt", "newer\n");
+    ann.lost("1", "save", json!({}));
+    let keep = Call::read("keep", json!({})).unwrap();
+    assert!(world.project.call(&ann.who, "", &keep, Some(&old), &blobs).err().unwrap().is("overtaken"));
+    ann.save();
+    assert_eq!(ann.read("a.txt"), "newer\n");
+}
+
+#[test]
+fn an_old_request_cannot_bring_back_what_was_taken_out() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("secret.txt", "oops\n");
+    let (old, blobs) = ann.desk();
+    ann.remove("secret.txt");
+    ann.lost("1", "save", json!({}));
+    let keep = Call::read("keep", json!({})).unwrap();
+    assert!(world.project.call(&ann.who, "", &keep, Some(&old), &blobs).err().unwrap().is("overtaken"));
+    ann.save();
+    assert!(!ann.files.contains_key("secret.txt"));
+}
+
+#[test]
+fn two_directories_of_one_agent_come_together() {
+    let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let mut elsewhere = ann.elsewhere();
+    elsewhere.save();
+    ann.write("a.txt", "here\n");
+    elsewhere.write("b.txt", "there\n");
+    ann.save();
+    elsewhere.save();
+    ann.save();
+    for dir in [&ann, &elsewhere] {
+        assert_eq!((dir.read("a.txt"), dir.read("b.txt")), ("here\n".into(), "there\n".into()));
+    }
+    // In the same line, both versions are kept.
+    ann.write("a.txt", "one\n");
+    elsewhere.write("a.txt", "two\n");
+    ann.save();
+    let saved = elsewhere.save();
+    assert_eq!(saved["to_settle"], json!(["a.txt"]));
+    assert!(elsewhere.read("a.txt").contains("one\n") && elsewhere.read("a.txt").contains("two\n"));
+}
+
+#[test]
+fn a_file_deleted_here_and_edited_there_is_something_to_settle() {
+    let world = World::with(&[("a.txt", "old\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let mut elsewhere = ann.elsewhere();
+    elsewhere.save();
+    ann.write("a.txt", "new\n");
+    ann.save();
+    elsewhere.remove("a.txt");
+    let saved = elsewhere.save();
+    assert!(saved["to_settle"][0].as_str().is_some_and(|open| open.starts_with("a.txt: ")), "{saved:#}");
+    assert_eq!(elsewhere.read("a.txt"), "new\n");
+    // Whatever she does with it now is her decision.
+    elsewhere.remove("a.txt");
+    assert_eq!(elsewhere.save().get("to_settle"), None);
+    elsewhere.land("One");
+    assert!(world.trunk().is_empty());
+}
+
+#[test]
+fn whoever_was_silent_goes_on_as_if_nothing_had_happened() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "before\n");
+    ann.save();
+    let work = ann.workspace;
+    world.time_out();
+    ann.write("a.txt", "after\n");
+    ann.save();
+    assert_eq!(ann.workspace, work);
+    ann.land("One");
+    assert_eq!(world.trunk()["a.txt"], "after\n");
+}
+
+#[test]
+fn a_directory_stays_as_it_is_until_its_agent_does_something() {
+    let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    let state = || world.project.read(|view| view.task(TaskId(2))).unwrap().state;
+    ann.start("One");
+    ann.write("a.txt", "ann\n");
+    ann.keep();
+    ben.start("Two");
+    ben.write("b.txt", "ben\n");
+    ben.land("Two");
+    world.time_out();
+    // Something may still run in there, so nothing is pulled away from under it. But nobody is there.
+    ann.keep();
+    assert_eq!((ann.read("b.txt").as_str(), state()), ("b\n", TaskState::Open));
+    // Whoever edits something is there.
+    ann.write("a.txt", "ann again\n");
+    ann.keep();
+    assert_eq!((ann.read("b.txt").as_str(), state()), ("b\n", TaskState::Taken));
+    ann.save();
+    assert_eq!(ann.read("b.txt"), "ben\n");
+    ann.land("One");
+    assert_eq!(world.trunk()["a.txt"], "ann again\n");
+}
+
+#[test]
+fn work_that_comes_back_stays_apart_from_edits_that_belong_to_nothing() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "one\n");
+    ann.save();
+    let mut elsewhere = ann.elsewhere();
+    world.time_out();
+    elsewhere.write("loose.txt", "loose\n");
+    elsewhere.save();
+    ann.write("a.txt", "one and more\n");
+    let news = ann.save()["news"].to_string();
+    assert!(news.contains("loose.txt") && news.contains("waits in W"), "{news}");
+    // Her last edits there come too late to go anywhere else.
+    elsewhere.write("loose.txt", "loose and more\n");
+    elsewhere.save();
+    assert_eq!((elsewhere.read("a.txt").as_str(), elsewhere.files.contains_key("loose.txt")), ("one and more\n", false));
+    ann.land("One");
+    assert_eq!(world.trunk(), [("a.txt".into(), "one and more\n".into())].into());
+    assert_eq!(ann.ok("start", json!({}))["edits"], json!(["loose.txt"]));
+    ann.land("The loose one");
+    assert_eq!(world.trunk()["loose.txt"], "loose and more\n");
+}
+
+#[test]
+fn nobody_can_speak_for_the_directory_of_another() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ben.start("Two");
+    ann.write("a.txt", "one\n");
+    ann.lost("1", "save", json!({}));
+    (ben.stamp, ben.turn) = (ann.stamp, ann.turn + 10);
+    ben.write("b.txt", "two\n");
+    ben.lost("2", "save", json!({}));
+    ann.write("a.txt", "one and more\n");
+    ann.save();
+    assert_eq!((ann.read("a.txt").as_str(), ann.files.len()), ("one and more\n", 1));
+}
+
+#[test]
+fn edits_for_something_that_is_over_do_not_land_with_the_next() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let mut elsewhere = ann.elsewhere();
+    elsewhere.save();
+    ann.write("a.txt", "one\n");
+    ann.land("One");
+    ann.start("Two");
+    elsewhere.write("stray.txt", "stray\n");
+    let news = elsewhere.save()["news"].to_string();
+    assert!(news.contains("don't belong to what you are on"), "{news}");
+    assert!(!elsewhere.files.contains_key("stray.txt"));
+    ann.write("a.txt", "two\n");
+    ann.land("Two");
+    assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt"]);
+    // She gets them back when she is done.
+    assert_eq!(ann.ok("start", json!({}))["edits"], json!(["stray.txt"]));
+    ann.land("The stray one");
+    assert_eq!(world.trunk()["stray.txt"], "stray\n");
+}
+
+#[test]
+fn work_that_was_taken_over_keeps_the_late_edits_of_both() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("a.txt", "ann\n");
+    ann.save();
+    let old = ann.workspace.unwrap();
+    world.time_out();
+    let taken = ben.ok("start", json!({}));
+    assert_eq!((taken["goes_on_from"]["agent"].as_str(), ben.read("a.txt").as_str()), (Some("ann"), "ann\n"), "{taken:#}");
+    // She wakes up, and had edited more.
+    ann.write("late.txt", "late\n");
+    let news = ann.save()["news"].to_string();
+    assert!(news.contains(&format!("kept in {old}")), "{news}");
+    assert!(!ann.files.contains_key("late.txt"), "her directory is on trunk now");
+    assert!(ben.save()["news"].to_string().contains("late.txt"));
+    // What she does now has nothing to do with that.
+    ann.write("next.txt", "next\n");
+    ann.land("Next");
+    ben.land("One");
+    assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt", "next.txt"]);
+}
+
+#[test]
+fn whoever_comes_back_goes_on_from_the_last_one_who_had_the_task() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("a.txt", "ann\n");
+    ann.save();
+    world.time_out();
+    ben.ok("start", json!({ "take": "T2" }));
+    ben.write("a.txt", "ben\n");
+    ben.ok("task", json!({ "task": "T2", "state": "open", "note": "That is as far as I get." }));
+    let begun = ann.ok("start", json!({}));
+    assert_eq!((begun["goes_on_from"]["agent"].as_str(), ann.read("a.txt").as_str()), (Some("ben"), "ben\n"), "{begun:#}");
+}
+
+#[test]
+fn files_that_cannot_be_stored_stay_where_they_are() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("A.TXT", "clash\n");
+    ann.write("fine.txt", "fine\n");
+    let deep = "d/".repeat(101) + "deep.txt";
+    ann.write(&deep, "deep\n");
+    for _ in 0..2 {
+        let saved = ann.save();
+        let list = saved["not_saved"].to_string();
+        for why in ["A.TXT: its name clashes", "deep.txt: its name lies in more than 100 directories"] {
+            assert!(list.contains(why), "{saved:#}");
+        }
+        assert_eq!(ann.read("A.TXT"), "clash\n");
+    }
+    ann.land("One");
+    assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt", "fine.txt"]);
+    assert_eq!(ann.read("A.TXT"), "clash\n");
+}
+
+#[test]
+fn a_directory_that_forgot_what_it_holds_loses_nothing() {
+    let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "mine\n");
+    ann.start_over();
+    ann.save();
+    assert!(ann.read("a.txt").contains("mine\n"));
+    assert_eq!(ann.read("b.txt"), "b\n");
+    // The hub may have lost it too, after a backup was restored.
+    ann.write("b.txt", "also mine\n");
+    ann.tree = knujia_core::Hash::of(b"never heard of it");
+    assert!(ann.fails("save", json!({})).is("unknown_snapshot"));
+}
+
+#[test]
+fn kinds_of_files_survive() {
+    let world = World::with(&[("run", "#!/bin/sh\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.files.get_mut("run").unwrap().0 = Kind::Executable;
+    ann.files.insert("link".into(), (Kind::Link, b"run".as_slice().into()));
+    ann.land("One");
+    ben.start("Two");
+    assert_eq!((ben.files["run"].0, ben.files["link"].0), (Kind::Executable, Kind::Link));
+}

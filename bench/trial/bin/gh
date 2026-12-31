@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""As much of GitHub as a team needs, on this computer: issues, pull requests, reviews, checks, and
+a merge queue that lands a pull request as soon as the tests pass together with the newest main.
+It answers like the real `gh`. What it can't do it says."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+HOME = Path(os.environ.get("TRIAL_GH", "."))
+ORIGIN = HOME / "origin.git"
+ME = os.environ.get("TRIAL_ME", "somebody")
+CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)", re.I)
+
+
+@contextmanager
+def hub():
+    """Everything GitHub knows, for one at a time."""
+    HOME.mkdir(exist_ok=True)
+    with open(HOME / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        file = HOME / "state.json"
+        state = json.loads(file.read_text()) if file.exists() else {"items": [], "queue": [], "news": [], "heard": {}}
+        yield state
+        file.with_suffix(".new").write_text(json.dumps(state, indent=1))
+        file.with_suffix(".new").rename(file)
+
+
+def fail(text):
+    sys.exit(text)
+
+
+def git(*args, check=True, **more):
+    done = subprocess.run(["git", *map(str, args)], capture_output=True, text=True, **more)
+    if check and done.returncode:
+        fail(done.stderr.strip())
+    return done.stdout.strip()
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def tell(state, item, by, what):
+    """News for everyone who has to do with it, or for all if nobody is on it."""
+    concerned = {item["author"], *item["assignees"], *(c["author"] for c in item["comments"])}
+    is_free = item["kind"] == "issue" and item["state"] == "OPEN" and not item["assignees"]
+    name = "issue" if item["kind"] == "issue" else "pull request"
+    state["news"].append(dict(by=by, to=None if is_free else sorted(concerned), text=f"{name} #{item['number']} \"{item['title']}\": {what}"))
+
+
+def new(state, kind, title, body, author, **more):
+    item = dict(kind=kind, number=len(state["items"]) + 1, title=title, body=body, author=author, state="OPEN", assignees=[], comments=[], labels=[], createdAt=now(), **more)
+    state["items"].append(item)
+    if kind == "issue":
+        tell(state, item, author, "is new, and free")
+    return item
+
+
+def comment(state, item, author, body):
+    item["comments"].append(dict(author=author, body=body, createdAt=now()))
+    tell(state, item, author, f"{author} says: {body}")
+
+
+def reopen(state, item, by):
+    if item["state"] != "OPEN":
+        item["state"] = "OPEN"
+        tell(state, item, by, "is open again")
+
+
+def find(state, kind, which):
+    which = str(which or git("rev-parse", "--abbrev-ref", "HEAD")).lstrip("#").rsplit("/pull/")[-1].rsplit("/issues/")[-1]
+    for item in reversed(state["items"]):
+        if item["kind"] == kind and (str(item["number"]) == which or item.get("headRefName") == which):
+            return item
+    fail(f"no {'pull requests' if kind == 'pr' else 'issue'} found for {which!r}")
+
+
+def is_closed_by(state, pr, how):
+    for number in {int(n) for n in CLOSES.findall(pr["title"] + "\n" + pr["body"])}:
+        for issue in state["items"]:
+            if issue["number"] == number and issue["kind"] == "issue" and issue["state"] == "OPEN":
+                issue.update(state="CLOSED", closedAt=now(), closedBy=how)
+
+
+# --- The merge queue. The trial runs it as a thread. ---
+
+def land_next(tests):
+    """Lands the first pull request in the queue, or says there why not. `None` if there is none."""
+    with hub() as state:
+        ready = [n for n in state["queue"] if state["items"][n - 1]["state"] == "OPEN"]
+        if not ready:
+            return None
+        pr = dict(state["items"][ready[0] - 1])
+    tree = HOME / "queue"
+    if not tree.exists():
+        git("clone", "-q", ORIGIN, tree)
+    git("fetch", "-q", "--prune", cwd=tree)
+    git("reset", "-q", "--hard", cwd=tree)
+    git("checkout", "-q", "-B", "main", "origin/main", cwd=tree)
+    git("clean", "-qfdx", cwd=tree)
+    git("merge", "--squash", f"origin/{pr['headRefName']}", check=False, cwd=tree)
+    clash = git("diff", "--name-only", "--diff-filter=U", cwd=tree).split()
+    why = None
+    if clash:
+        why = f"This branch has conflicts that must be resolved: {', '.join(clash)}"
+    elif not git("status", "--porcelain", cwd=tree):
+        why = "There is nothing in this branch that main doesn't have."
+    else:
+        done = subprocess.run(tests, cwd=tree, capture_output=True, text=True)
+        if done.returncode:
+            why = "The checks failed together with the newest main:\n" + (done.stdout + done.stderr)[-3000:]
+    if not why:
+        git("clean", "-qfdx", cwd=tree)
+        git("add", "-A", cwd=tree)
+        who = pr["author"]
+        git("-c", f"user.name={who}", "-c", f"user.email={who}@trial.invalid", "commit", "-qm", f"{pr['title']} (#{pr['number']})\n\n{pr['body']}", cwd=tree)
+        git("push", "-q", "origin", "main", cwd=tree, env={**os.environ, "TRIAL_QUEUE": "1"})
+        git("push", "-q", "origin", "--delete", pr["headRefName"], cwd=tree, check=False)
+    with hub() as state:
+        state["queue"].remove(pr["number"])
+        item = state["items"][pr["number"] - 1]
+        if why:
+            item["checks"] = "fail"
+            comment(state, item, "merge-queue", f"Removed from the merge queue. {why}")
+        else:
+            item.update(state="MERGED", mergedAt=now(), checks="pass")
+            is_closed_by(state, item, f"#{item['number']}")
+            tell(state, item, "merge-queue", "is merged")
+    return pr["number"], why
+
+
+# --- The commands ---
+
+def shown(item, fields):
+    person = lambda name: {"login": name}
+    pr = item["kind"] == "pr"
+    out = {}
+    for field in fields.split(","):
+        if field in ("author",):
+            out[field] = person(item[field])
+        elif field == "assignees":
+            out[field] = [person(name) for name in item["assignees"]]
+        elif field in ("comments", "reviews"):
+            out[field] = [{**c, "author": person(c["author"])} for c in item.get(field, [])]
+        elif field == "url":
+            out[field] = url(item)
+        elif pr and field == "mergeable":
+            out[field] = "MERGEABLE" if mergeable(item) else "CONFLICTING"
+        elif pr and field == "mergeStateStatus":
+            out[field] = "CLEAN" if mergeable(item) else "DIRTY"
+        elif pr and field == "isInMergeQueue":
+            out[field] = item["checks"] == "pending"
+        elif pr and field == "statusCheckRollup":
+            out[field] = [{"name": "tests", "conclusion": {"pass": "SUCCESS", "fail": "FAILURE"}.get(item["checks"], "")}]
+        elif field in item or field in ("closedAt", "mergedAt", "updatedAt", "isDraft", "reviewDecision", "autoMergeRequest"):
+            out[field] = item.get(field)
+        else:
+            fail(f"Unknown JSON field: {field!r}")
+    return out
+
+
+def url(item):
+    return f"https://github.com/team/split/{'pull' if item['kind'] == 'pr' else 'issues'}/{item['number']}"
+
+
+def mergeable(pr):
+    if pr["state"] != "OPEN":
+        return True
+    done = subprocess.run(["git", "merge-tree", "--write-tree", "main", pr["headRefName"]], cwd=ORIGIN, capture_output=True)
+    return done.returncode == 0
+
+
+def put_out(items, a):
+    """What was asked for with --json, --jq. `False` if it wasn't."""
+    if not a.json:
+        return False
+    many = isinstance(items, list)
+    text = json.dumps([shown(i, a.json) for i in items] if many else shown(items, a.json))
+    if a.jq:
+        done = subprocess.run(["jq", "-r", a.jq], input=text, capture_output=True, text=True)
+        text = done.stdout.rstrip() if done.returncode == 0 else fail(done.stderr)
+    print(text)
+    return True
+
+
+def in_words(state, item, with_comments):
+    lines = [f"title:\t{item['title']}", f"state:\t{item['state']}", f"author:\t{item['author']}", f"number:\t{item['number']}"]
+    if item["kind"] == "issue":
+        lines.append(f"assignees:\t{', '.join(item['assignees'])}")
+    else:
+        where = "queued" if item["number"] in state["queue"] else "not queued"
+        lines += [f"branch:\t{item['headRefName']}", f"checks:\t{item['checks']}", f"merge queue:\t{where}", f"mergeable:\t{'yes' if mergeable(item) else 'no, it has conflicts'}"]
+    said = [*item.get("reviews", []), *item["comments"]]
+    lines += [f"comments:\t{len(said)}", "--", item["body"]]
+    if with_comments:
+        lines += [f"\n{c['author']}{' (' + c['state'].lower() + ')' if 'state' in c else ''}, {c['createdAt']}:\n{c['body']}" for c in said]
+    return "\n".join(lines)
+
+
+def text_of(a, what="--body"):
+    if getattr(a, "body_file", None):
+        return sys.stdin.read() if a.body_file == "-" else Path(a.body_file).read_text()
+    return a.body if a.body is not None else fail(f"must provide `{what}` or `--body-file` when not running interactively")
+
+
+def listed(state, kind, a):
+    items = [i for i in state["items"] if i["kind"] == kind]
+    if a.state != "all":
+        items = [i for i in items if (i["state"] == "OPEN") == (a.state == "open") and (a.state != "merged" or i["state"] == "MERGED")]
+    me = lambda name: ME if name == "@me" else name
+    if a.assignee:
+        items = [i for i in items if me(a.assignee) in i["assignees"]]
+    if a.author:
+        items = [i for i in items if i["author"] == me(a.author)]
+    if a.head:
+        items = [i for i in items if i.get("headRefName") == a.head]
+    for word in (a.search or "").split():
+        if word in ("no:assignee", "-assignee:*"):
+            items = [i for i in items if not i["assignees"]]
+        elif ":" not in word:
+            items = [i for i in items if word.lower() in (i["title"] + i["body"]).lower()]
+    return items[::-1][: a.limit]
+
+
+def issue(a):
+    with hub() as state:
+        if a.do == "list":
+            items = listed(state, "issue", a)
+            if not put_out(items, a):
+                print("\n".join(f"{i['number']}\t{i['state']}\t{i['title']}\t{', '.join(i['assignees']) or 'unassigned'}" for i in items) or "no open issues in team/split")
+            return
+        if a.do == "create":
+            return print(url(new(state, "issue", a.title or fail("must provide `--title`"), text_of(a), ME)))
+        item = find(state, "issue", a.which)
+        if a.do == "view":
+            return put_out(item, a) or print(in_words(state, item, a.comments))
+        me = lambda names: [ME if n == "@me" else n for n in names.split(",")]
+        if a.do == "edit":
+            item["assignees"] += [n for n in me(a.add_assignee or "") if n and n not in item["assignees"]]
+            item["assignees"] = [n for n in item["assignees"] if n not in me(a.remove_assignee or "")]
+            if a.remove_assignee and not item["assignees"]:
+                tell(state, item, ME, "is free again")
+            item.update({k: v for k, v in (("title", a.title), ("body", a.body)) if v})
+        if a.do == "comment" or a.comment:
+            comment(state, item, ME, a.comment or text_of(a))
+        if a.do == "close":
+            item.update(state="CLOSED", closedAt=now(), closedBy=ME)
+        if a.do == "reopen":
+            reopen(state, item, ME)
+        print(url(item))
+
+
+def pr(a):
+    if a.do == "create":
+        return create(a)
+    if a.do == "checks" and a.watch:
+        for _ in range(600):
+            with hub() as state:
+                if find(state, "pr", a.which)["checks"] != "pending":
+                    break
+            time.sleep(0.5)
+    with hub() as state:
+        if a.do in ("list", "status"):
+            items = listed(state, "pr", a)
+            if not put_out(items, a):
+                print("\n".join(f"{i['number']}\t{i['title']}\t{i['headRefName']}\t{i['state']}\t{i['author']}\tchecks {i['checks']}" for i in items) or "no open pull requests in team/split")
+            return
+        item = find(state, "pr", a.which)
+        if a.do == "view":
+            return put_out(item, a) or print(in_words(state, item, a.comments))
+        if a.do == "diff":
+            head = item["headRefName"] if item["state"] == "OPEN" else fail("this pull request is closed: look at main")
+            return print(git("diff", "--name-only" if a.name_only else "--patch", f"main...{head}", cwd=ORIGIN))
+        if a.do == "checks":
+            print(f"tests\t{item['checks']}")
+            sys.exit({"pass": 0, "fail": 1}.get(item["checks"], 8))
+        if a.do == "checkout":
+            print(git("fetch", "-q", "origin"), git("checkout", item["headRefName"]))
+        if a.do == "comment":
+            comment(state, item, ME, text_of(a))
+        if a.do == "review":
+            verdict = "APPROVED" if a.approve else "CHANGES_REQUESTED" if a.request_changes else "COMMENTED"
+            if item["author"] == ME and verdict != "COMMENTED":
+                fail("failed to create review: Can not approve or request changes on your own pull request")
+            item["reviews"].append(dict(author=ME, body=a.body or "", state=verdict, createdAt=now()))
+        if a.do == "edit":
+            item.update({k: v for k, v in (("title", a.title), ("body", a.body)) if v})
+        if a.do == "close":
+            item.update(state="CLOSED", closedAt=now())
+            state["queue"] = [n for n in state["queue"] if n != item["number"]]
+        if a.do == "reopen":
+            reopen(state, item, ME)
+        if a.do == "merge":
+            if item["state"] != "OPEN":
+                fail(f"Pull request #{item['number']} is {item['state'].lower()}")
+            if item["number"] not in state["queue"]:
+                state["queue"].append(item["number"])
+                item["checks"] = "pending"
+            return print(f"✓ Pull request #{item['number']} will be added to the merge queue for main when ready")
+        print(url(item))
+
+
+def create(a):
+    head = a.head or git("rev-parse", "--abbrev-ref", "HEAD")
+    if head in ("main", "HEAD"):
+        fail("could not determine the current branch: create one, and push it")
+    if subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/heads/{head}"], cwd=ORIGIN, capture_output=True).returncode:
+        fail(f"aborted: you must first push the current branch to a remote: git push -u origin {head}")
+    log = git("log", "--reverse", "--format=%s%n%b", f"main..{head}", cwd=ORIGIN).strip()
+    if not log:
+        fail(f"pull request create failed: GraphQL: No commits between main and {head}")
+    title = a.title or (log.splitlines()[0] if a.fill else fail("must provide `--title` and `--body` (or `--fill`) when not running interactively"))
+    body = "\n".join(log.splitlines()[1:]) if a.fill and a.body is None and not a.body_file else text_of(a)
+    with hub() as state:
+        for item in state["items"]:
+            if item.get("headRefName") == head and item["state"] == "OPEN":
+                fail(f"a pull request for branch {head!r} into branch \"main\" already exists:\n{url(item)}")
+        print(url(new(state, "pr", title, body, ME, headRefName=head, baseRefName="main", reviews=[], checks="none", isDraft=False)))
+
+
+def main(args):
+    top = argparse.ArgumentParser(prog="gh", description="issue, pr. (A stand-in: gh api, gh run and gh repo aren't there.)")
+    areas = top.add_subparsers(dest="area", required=True)
+    words = {"issue": "list view create edit comment close reopen", "pr": "list status view create diff checks checkout comment review edit close reopen merge ready"}
+    for area, does in words.items():
+        kinds = areas.add_parser(area).add_subparsers(dest="do", required=True)
+        for do in does.split():
+            p = kinds.add_parser(do)
+            p.add_argument("which", nargs="?")
+            for flags in (("-t", "--title"), ("-b", "--body"), ("-F", "--body-file"), ("-B", "--base"), ("-H", "--head"), ("-s", "--state"), ("-S", "--search"), ("-A", "--author"), ("-l", "--label"),
+                          ("-R", "--repo"), ("--assignee",), ("--add-assignee",), ("--remove-assignee",), ("--add-label",), ("--json",), ("-q", "--jq"), ("--reason",)):
+                p.add_argument(*[f for f in flags if do != "merge" or f not in ("-s", "-S")])
+            p.add_argument("-L", "--limit", type=int, default=30)
+            if do in ("close", "reopen"):
+                p.add_argument("-c", "--comment")
+            else:
+                p.add_argument("-c", "--comments" if do == "view" else "--comment", action="store_true")
+            short = (("--squash", "-s"), ("--delete-branch", "-d"), ("--rebase", "-r")) if do == "merge" else (("--draft", "-d"), ("--request-changes", "-r"))
+            for flags in (*short, ("--fill",), ("--auto",), ("-m", "--merge"), ("--admin",), ("--approve", "-a"), ("--watch",), ("--name-only",), ("--web",)):
+                p.add_argument(*flags, action="store_true")
+    if args[:2] == ["auth", "status"]:
+        return print(f"github.com\n  ✓ Logged in to github.com account {ME}")
+    # Flags can be written out: --auto=true.
+    a = top.parse_args([arg.removesuffix("=true") for arg in args if not arg.endswith("=false")])
+    a.state = a.state or "open"
+    a.comment = a.comment if isinstance(getattr(a, "comment", None), str) else None
+    a.comments = getattr(a, "comments", False)
+    {"issue": issue, "pr": pr}[a.area](a)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

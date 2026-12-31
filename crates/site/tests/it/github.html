@@ -1,0 +1,29 @@
+<style>
+  svg { width: 100%; height: 13rem; border-block: .25rem solid var(--line); overflow: visible; }
+  path { fill: none; stroke-width: 5; vector-effect: non-scaling-stroke; transform-origin: top; }
+  .off svg { border-bottom-color: transparent; } .off .new { transform: scaleY(.45); }
+  .off b:last-child { opacity: .35; }
+</style>
+<main><b>Here</b><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"></svg><b>Your GitHub</b></main>
+<button>Switch GitHub off</button>
+<output>It was down last night, and everything arrived.</output>
+<script>
+  // What was made last night, from left to right: whose, when it was made, when it arrived.
+  const night = [['#f96360', 4, 4], ['#1ebac5', 18, 19], ['#fbc635', 27, 47], ['#ac82f4', 31, 49], ['#38c17a', 34, 50], ['#ac82f4', 36, 51], ['#f96360', 42, 52], ['#f77eb6', 45, 53], ['#38c17a', 58, 58], ['#f96360', 66, 66], ['#1ebac5', 73, 73]];
+  const meanwhile = ['#f96360', '#1ebac5', '#ac82f4', '#f77eb6', '#38c17a'];
+  const [main, svg, button] = ['main', 'svg', 'button'].map((s) => document.querySelector(s));
+  const thread = ([colour, from, to], cls = '') => svg.insertAdjacentHTML('beforeend', `<path class="${cls}" stroke="${colour}" d="M${from} 0C${from} 60 ${to} 35 ${to} 100"/>`);
+  night.forEach((t) => thread(t));
+  let working;
+  button.onclick = () => {
+    const off = main.classList.toggle('off');
+    button.textContent = off ? 'Switch it back on' : 'Switch GitHub off';
+    clearInterval(working);
+    if (!off) return say(`${svg.querySelectorAll('.new').length} things were made meanwhile. All there.`, 'landed');
+    svg.querySelectorAll('.new').forEach((t) => t.remove());
+    let n = 0;
+    const next = () => { thread([meanwhile[n], 82 + n * 4, 82 + n * 4], 'new'); if (++n === meanwhile.length) clearInterval(working); };
+    next(); working = setInterval(next, 350);
+    say('The team goes on.', 'writing');
+  };
+</script>
