@@ -186,7 +186,7 @@ impl Mirror {
             }
             if let Some(tip) = &tip {
                 let to = format!("{tip}:{}", self.branch);
-                self.far(remote, &["push", "--porcelain", "--no-signed", "--no-follow-tags", "--recurse-submodules=no", "--", remote, &to], "push", SENDING)?;
+                self.far(&["push", "--porcelain", "--no-signed", "--no-follow-tags", "--recurse-submodules=no", "--", remote, &to], "push", SENDING)?;
             }
         }
         self.tidy()?;
@@ -285,20 +285,17 @@ impl Mirror {
 
     /// The commit that a name stands for in another repository.
     fn ask(&self, remote: &str, name: &str) -> Result<Option<String>> {
-        let out = self.far(remote, &["ls-remote", "--", remote, name], "reach the other repository", ASKING)?;
+        let out = self.far(&["ls-remote", "--", remote, name], "reach the other repository", ASKING)?;
         Ok(String::from_utf8_lossy(&out).lines().find_map(|line| line.split_once('\t').filter(|(_, n)| *n == name).map(|(commit, _)| commit.into())))
     }
 
     fn fetch(&self, remote: &str, name: &str, to: &str) -> Result<()> {
         let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--update-shallow", "--", remote, &format!("+{name}:{to}")];
-        self.far(remote, &args, "fetch", SENDING).map(|_| ())
+        self.far(&args, "fetch", SENDING).map(|_| ())
     }
 
-    fn far(&self, remote: &str, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>> {
-        run_far(&self.dir, args, what, limit, &self.stop).map_err(|mut error| {
-            error.message = without_password(&error.message, remote);
-            error
-        })
+    fn far(&self, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>> {
+        run_far(&self.dir, args, what, limit, &self.stop)
     }
 
     fn branch_name(&self) -> &str {
@@ -313,7 +310,7 @@ impl Mirror {
 /// Addresses come from people, and Git would take one that begins with a dash for an option.
 fn check_address(address: &str) -> Result<()> {
     if address.trim().is_empty() || address.starts_with('-') || address.contains(char::is_control) {
-        fail!("bad_address", "\"{}\" is not the address of a Git repository.", short(address, 200));
+        fail!("bad_address", "\"{}\" is not the address of a Git repository.", short(&without_password(address), 200));
     }
     Ok(())
 }

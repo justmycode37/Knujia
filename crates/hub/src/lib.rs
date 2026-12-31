@@ -58,3 +58,9 @@ pub use bell::Topic;
 pub use hub::{Answer, Caller, Hub};
 pub use project::Project;
 pub use team::Newcomer;
+
+#[cfg(test)]
+extern crate self as knujia_hub;
+#[cfg(test)]
+#[path = "../tests/it/main.rs"]
+mod it;

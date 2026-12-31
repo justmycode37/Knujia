@@ -63,6 +63,13 @@ impl Keeper {
         if me.token != token {
             return Err(err!("no_access", "{} belongs to somebody else.", errand.dir.display()).status(403));
         }
+        // Whoever begins has to hear what the person has just edited, and they say "the thing I have
+        // just written". If that doesn't work, the agent begins all the same.
+        if ["start", "recall"].contains(&command)
+            && let Some(above) = project_of(&errand.dir)
+        {
+            _ = self.all.get(above).and_then(|person| person.desk.trip(Errand { quick: true, ..Errand::keep() }, &new_id()));
+        }
         Ok(serde_json::to_vec(&me.call(Errand { command: command.into(), ..errand }, id)?)?)
     }
 }
@@ -160,9 +167,15 @@ impl Kept {
             (folder.scan(None)?.edits, folder.workspace().is_some())
         };
         // Its files say where things go. This can take minutes, and the others can't wait for it.
-        if has_files && self.me.agent.is_some() && !std::mem::replace(&mut self.brought, true) {
+        if has_files
+            && let (Some(agent), Some(project)) = (&self.me.agent, project_of(&self.me.dir))
+            && !std::mem::replace(&mut self.brought, true)
+        {
+            // Whoever the person has started can read their secrets anyway. Behind walls nobody can, and
+            // from there the way to the outside is open.
+            let secrets = local::is_in_crew(project, agent).is_ok_and(|is| !is);
             let me = self.me.clone();
-            std::thread::spawn(move || me.desk.folder.bring());
+            std::thread::spawn(move || me.desk.folder.bring(secrets));
         }
         let recently = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < PAUSE);
         if edits == self.sent && (self.me.agent.is_some() || recently(self.asked)) {
@@ -210,22 +223,27 @@ fn list(dir: PathBuf) -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path())
 }
 
-/// The person's folders on this computer, and the project of this hub that is in each.
-pub fn folders(home: &Path, hub: &str) -> Vec<(PathBuf, String)> {
+/// The person's folders on this computer, and the project that is in each.
+pub fn folders(home: &Path) -> Vec<(PathBuf, Config)> {
     let folder = |place: PathBuf| {
         let dir: PathBuf = serde_json::from_slice(&std::fs::read(place).ok()?).ok()?;
         let config = Config::read(&dir).ok()??;
-        (config.hub == hub).then_some((dir, config.project))
+        Some((dir, config))
     };
     list(home.join("places")).filter_map(folder).collect()
 }
 
+/// The directories of the agents in a person's folder.
+fn agents(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    list(agents_dir(folder)).filter(|dir| dir.join(".knujia/config.json").exists())
+}
+
+/// The directories of all agents on this computer.
+pub fn desks(home: &Path) -> Vec<PathBuf> {
+    folders(home).iter().flat_map(|(dir, _)| agents(dir)).collect()
+}
+
 /// The folders of all projects of a hub, and those of their agents.
 fn dirs(home: &Path, hub: &str) -> Vec<PathBuf> {
-    let mut out = vec![];
-    for (dir, _) in folders(home, hub) {
-        out.extend(list(agents_dir(&dir)).filter(|dir| dir.join(".knujia/config.json").exists()));
-        out.push(dir);
-    }
-    out
+    folders(home).into_iter().filter(|(_, config)| config.hub == hub).flat_map(|(dir, _)| agents(&dir).chain([dir])).collect()
 }

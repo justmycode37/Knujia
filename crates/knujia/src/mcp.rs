@@ -7,7 +7,7 @@ use knujia_core::commands::{self, Mark};
 use knujia_core::reply::render;
 use knujia_core::{Result, VERSION, fail};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -28,6 +28,8 @@ struct Server {
     session: String,
     /// One for everybody who calls through this connection, and another one when their model changes.
     clients: Mutex<HashMap<Who, Arc<Client>>>,
+    /// Callers who already received their `work_in` directory in this MCP session.
+    told_dir: Mutex<HashSet<Who>>,
     /// Calls that run, by request id, and whether the program has given up on them.
     running: Mutex<HashMap<String, bool>>,
 }
@@ -42,7 +44,7 @@ pub fn serve() -> Result<()> {
     // Claude Code says where the project is. Others start us in it.
     let dir = std::env::var_os("CLAUDE_PROJECT_DIR").map_or_else(std::env::current_dir, |dir| Ok(dir.into()))?;
     let session = format!("{}-{}", std::process::id(), knujia_core::time::now());
-    let server = Server { dir, session, program: Mutex::default(), clients: Mutex::default(), running: Mutex::default() };
+    let server = Server { dir, session, program: Mutex::default(), clients: Mutex::default(), told_dir: Mutex::default(), running: Mutex::default() };
     thread::scope(|scope| {
         for line in std::io::stdin().lock().split(b'\n') {
             let Ok(line) = line else { break };
@@ -75,7 +77,14 @@ fn arrives(message: Value) -> bool {
     cli::arrives(&line.to_string())
 }
 
+/// For whoever has our files, but no project of ours: somebody's own clone.
+const ELSEWHERE: &str = "This folder isn't connected to Knujia, whatever its AGENTS.md says. Work here as if there were no Knujia: Git is fine.";
+
 impl Server {
+    fn is_elsewhere(&self) -> bool {
+        matches!(local::find(&self.dir), Ok(None))
+    }
+
     fn receive<'scope>(&'scope self, mut message: Map<String, Value>, scope: &'scope thread::Scope<'scope, '_>) {
         let params = message.remove("params").unwrap_or_default();
         let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
@@ -92,12 +101,12 @@ impl Server {
                 *lock(&self.program) = params.pointer("/clientInfo/name").and_then(Value::as_str).and_then(|name| name.split('-').next()).map(str::to_string);
                 let protocol = PROTOCOLS.iter().find(|p| params["protocolVersion"] == **p).unwrap_or(&PROTOCOLS[0]);
                 json!({
-                    "protocolVersion": protocol, "capabilities": { "tools": {} }, "instructions": GUIDE,
+                    "protocolVersion": protocol, "capabilities": { "tools": {} }, "instructions": if self.is_elsewhere() { ELSEWHERE } else { GUIDE },
                     "serverInfo": { "name": "knujia", "title": "Knujia", "version": VERSION },
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": commands::for_agents().map(tool).collect::<Vec<_>>() }),
+            "tools/list" => json!({ "tools": commands::for_agents().filter(|_| !self.is_elsewhere()).map(tool).collect::<Vec<_>>() }),
             "tools/call" => {
                 lock(&self.running).insert(id.to_string(), false);
                 scope.spawn(move || self.call(id, params));
@@ -173,7 +182,12 @@ impl Server {
                 lock(&self.clients).entry(who.clone()).or_insert(client).clone()
             }
         };
-        let answer = cli::call(&client, command.name, args.into())?;
+        let mut answer = cli::call(&client, command.name, args.into())?;
+        if command.name == "recall" {
+            lock(&self.told_dir).remove(who);
+        } else if command.name == "start" && answer.reply.get("work_in").is_some() && !lock(&self.told_dir).insert(who.clone()) {
+            answer.reply.0.shift_remove("work_in");
+        }
         client.lives_in_what_started_us();
         Ok((client, answer))
     }

@@ -1,5 +1,7 @@
 //! Runs `git`.
 
+use crate::without_passwords;
+use knujia_core::reply::short;
 use knujia_core::{Error, Result, err, fail};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -118,14 +120,25 @@ pub fn failure(what: &str, stderr: &[u8]) -> Error {
         return no_git();
     }
     let said: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("hint:")).collect();
-    err!("git_failed", "Git could not {what}: {}", knujia_core::reply::short(&said.join(" "), 600))
+    err!("git_failed", "Git could not {what}: {}", short(&without_passwords(&said.join(" ")), 600))
 }
 
 /// What gets well by itself, such as no network, is told from what only a person can settle.
 fn kind(stdout: &str, stderr: &str) -> &'static str {
     let has = |parts: &[&str]| parts.iter().any(|part| stderr.contains(part));
     if stdout.contains("[remote rejected]") {
-        "git_refused"
+        // GitHub calls a password it has found a violated rule, too, so the order counts.
+        if has(&["PUSH PROTECTION", "cannot contain secrets"]) {
+            "git_secret"
+        } else if has(&["GH001", "file size limit", "larger than the maximum"]) {
+            "git_large"
+        } else if stdout.contains("without `workflow") {
+            "git_workflow"
+        } else if has(&["rotected branch", "ule violations"]) || stdout.contains("rotected branch") {
+            "git_protected"
+        } else {
+            "git_refused"
+        }
     } else if has(&["Authentication failed", "could not read Username", "could not read Password", "Permission denied (", "Host key verification failed", "Repository not found", "' not found", "Permission to ", "The requested URL returned error: 403"]) {
         "git_sign_in"
     } else {
@@ -158,11 +171,14 @@ pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, stop: &A
     let said = repo.join("knujia.said");
     let mut command = remote(repo);
     command.args(args).process_group(0).stderr(std::fs::File::create(&said)?);
-    let out = finish(spawn(&mut command)?, Some(limit), stop)?;
+    let out = finish(spawn(&mut command)?, Some(limit), stop);
+    // It may have an address with a password in it.
+    let text = std::fs::read(&said).unwrap_or_default();
+    std::fs::remove_file(&said)?;
+    let (out, said) = (out?, text);
     if out.status.success() {
         return Ok(out.stdout);
     }
-    let said = std::fs::read(&said).unwrap_or_default();
     let mut error = failure(what, &said);
     if error.is("git_failed") {
         error = error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question.");
@@ -230,7 +246,19 @@ mod tests {
         ] {
             assert_eq!(kind("", said), code, "{said}");
         }
-        assert_eq!(kind("!\tHEAD:refs/heads/main\t[remote rejected] (protected branch hook declined)", "error: failed to push some refs"), "git_refused");
+        for (reason, said, code) in [
+            ("protected branch hook declined", "remote: error: GH006: Protected branch update failed for refs/heads/main.", "git_protected"),
+            ("push declined due to repository rule violations", "remote: error: GH013: Repository rule violations found for refs/heads/main.", "git_protected"),
+            ("pre-receive hook declined", "remote: GitLab: You are not allowed to push code to protected branches on this project.", "git_protected"),
+            ("push declined due to repository rule violations", "remote: error: GH013: Repository rule violations found for refs/heads/main.\nremote: - GITHUB PUSH PROTECTION", "git_secret"),
+            ("pre-receive hook declined", "remote: error: File a.zip is 120.00 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH001: Large files detected.", "git_large"),
+            ("refusing to allow an OAuth App to create or update workflow `.github/workflows/a.yml` without `workflow` scope", "", "git_workflow"),
+            ("pre-receive hook declined", "remote: No room for you.", "git_refused"),
+        ] {
+            assert_eq!(kind(&format!("!\tHEAD:refs/heads/main\t[remote rejected] ({reason})"), said), code, "{reason}: {said}");
+        }
+        let error = failure("push", format!("fatal: 'ftp://a:geheim@b/c' and\nssh://{}@b are gone, ask x@y", "geheim".repeat(200)).as_bytes());
+        assert_eq!(error.message, "Git could not push: fatal: 'ftp://…@b/c' and ssh://…@b are gone, ask x@y");
         // Somebody else was quicker, and the next try takes that in first.
         assert_eq!(kind("!\tHEAD:refs/heads/main\t[rejected] (fetch first)", "error: failed to push some refs"), "git_failed");
     }

@@ -65,7 +65,7 @@ pub static PROGRAMS: &[Program] = &[
         files: |launch| {
             let hooks = json!([{ "hooks": [{ "type": "command", "command": launch.hook(), "timeout": 5 }] }]);
             let mut before = hooks.clone();
-            before[0]["matcher"] = "^(Bash|Edit|Write|NotebookEdit|mcp__knujia__.*)$".into();
+            before[0]["matcher"] = "^(Bash|Read|Edit|Write|NotebookEdit|mcp__knujia__.*)$".into();
             let settings = json!({
                 "permissions": { "allow": ["mcp__knujia"] },
                 "hooks": { "SessionStart": hooks, "PreToolUse": before, "PostToolUse": hooks, "Stop": hooks, "SubagentStop": hooks },
@@ -94,7 +94,7 @@ impl Program {
 pub struct Launch(String);
 
 impl Launch {
-    pub fn new() -> Launch {
+    pub fn here() -> Launch {
         Launch(match std::env::var("KNUJIA_HOME") {
             Ok(home) => format!("KNUJIA_HOME={0} {0}/bin/knujia", quoted(&home)),
             Err(_) => "~/.knujia/bin/knujia".into(),
@@ -129,7 +129,7 @@ pub fn settings(program: &str, knujia: String) -> Vec<String> {
 
 /// Whether one of the programs knows about us already.
 pub fn is_told(project: &Path) -> bool {
-    PROGRAMS.iter().any(|p| configure(p, project, Some(&Launch::new())).is_ok_and(|edits| edits.iter().all(|edit| edit.before == edit.after)))
+    PROGRAMS.iter().any(|p| configure(p, project, Some(&Launch::here())).is_ok_and(|edits| edits.iter().all(|edit| edit.before == edit.after)))
 }
 
 // --- Files ---
@@ -393,7 +393,7 @@ mod tests {
             if text.ends_with(b"closed") {
                 std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
             }
-            for launch in [Some(&Launch::new()), None] {
+            for launch in [Some(&Launch::here()), None] {
                 if launch.is_none() && text.ends_with(b"7}") {
                     continue;
                 }

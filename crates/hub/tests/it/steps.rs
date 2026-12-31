@@ -1,6 +1,6 @@
 //! Several steps of one work on their way together: each lines up behind the one before.
 
-use crate::world::{Agent, World};
+use super::world::{Agent, World};
 use serde_json::{Value, json};
 
 const CODE: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";

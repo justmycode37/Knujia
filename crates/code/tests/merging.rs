@@ -456,3 +456,18 @@ fn imports_that_were_in_order_stay_in_order() {
     let merged = whole("a/B.java", [&java(""), &java("import p.P;\nimport m.M;\n"), &java("import b.B;\n")]).unwrap();
     assert_eq!(merged, java("import b.B;\nimport p.P;\nimport m.M;\n"));
 }
+
+#[test]
+fn what_one_side_deleted_does_not_come_back_where_the_other_moved_it() {
+    let file = |lines: &str| format!("fn f() {{\n{}}}\n", lines.split(' ').map(|line| format!("    {line}();\n")).collect::<String>());
+    let versions = [file("allow_admin a b c d e f"), file("a b c d e f"), file("a b c d e allow_admin f")];
+    for (path, note) in [("a.rs", "by meaning"), ("a.txt", "by lines")] {
+        assert_eq!(whole(path, versions.each_ref().map(String::as_str)), None, "{note}");
+    }
+    let [one, two, gone] = ["one", "two", "allow_admin"].map(|name| format!("fn {name}() {{\n    let {name} = 1;\n    go_{name}({name});\n}}\n\n"));
+    // A function has a name, so it is clear that it was only moved and that it can go.
+    let left = format!("{one}{two}");
+    for versions in [[format!("{gone}{left}"), left.clone(), format!("{left}{gone}")], [format!("{left}{gone}"), left.clone(), format!("{gone}{left}")]] {
+        assert_eq!(whole("a.rs", versions.each_ref().map(String::as_str)).as_ref(), Some(&left));
+    }
+}

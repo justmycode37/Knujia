@@ -25,6 +25,7 @@ use knujia_core::reply::{Reply, short, some};
 use knujia_core::wire::Read;
 use knujia_core::{Hash, Result, reply};
 use parking_lot::Mutex;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -217,6 +218,7 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, head: &Ch
     let mut paths: BTreeSet<String> = found.paths.iter().cloned().collect();
     // Its own edits rely on things too, also on some it hasn't read.
     let mine = w.map(|w| near::footprint(view, w)).transpose()?;
+    let calls = mine.as_deref().map(|mine| near::Calls::of(view, mine)).transpose()?;
     if base < head.id && mine.as_ref().is_some_and(|mine| !mine.files.is_empty()) {
         let changed = diff_trees(view, view.get_change(base)?.tree, head.tree)?;
         if changed.len() <= MANY {
@@ -227,7 +229,7 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, head: &Ch
     while let Some((path, seen)) = todo.pop() {
         let since = seen.iter().map(|s| s.at).chain(mine.is_some().then_some(base)).min().unwrap_or(base);
         let steps = steps(view, &path, who, since)?;
-        let concerns = Concerns { view, path: &path, seen: &seen, mine: mine.as_deref(), base, is_behind, collides: w.is_some_and(|w| w.conflicts.iter().any(|c| c.path == path)) };
+        let concerns = Concerns { view, path: &path, seen: &seen, mine: calls.as_ref(), base, is_behind, collides: w.is_some_and(|w| w.conflicts.iter().any(|c| c.path == path)) };
         // The last time, as it may have come back in between.
         if let Some(gone) = steps.iter().rev().find(|s| s.after.is_none())
             && find(view, head.tree, &path)?.is_none()
@@ -313,7 +315,7 @@ struct Concerns<'a> {
     view: &'a View<'a>,
     path: &'a str,
     seen: &'a [Seen],
-    mine: Option<&'a near::Footprint>,
+    mine: Option<&'a near::Calls<'a>>,
     base: ChangeId,
     /// Its directory doesn't have the newest trunk.
     is_behind: bool,
@@ -326,15 +328,16 @@ impl Concerns<'_> {
     fn about(&self, steps: &[Step], head: &Change) -> Result<Option<(Item, Vec<Read>)>> {
         let Some(now) = find(self.view, head.tree, self.path)?.map(|f| f.hash) else { return Ok(None) };
         // Without functions or sections a file is one thing.
-        if self.view.outline(self.path, Some(now))?.is_empty() {
+        if self.view.file(self.path, Some(now))?.outline.is_empty() {
             let new = steps.last().filter(|step| !self.is_behind && self.seen.iter().any(|s| s.at < step.change.id));
             return Ok(new.map(|step| (Item { concern: Concern::Read, text: format!("{} is different", self.path), by: step.change.clone() }, vec![])));
         }
+        let read = self.read()?;
         // For each name: the first and the last step that matters, and why.
         let mut names: BTreeMap<String, (usize, usize, Concern)> = BTreeMap::new();
         for (i, step) in steps.iter().enumerate() {
             for change in self.view.changes_between(self.path, step.before, step.after)? {
-                if let Some(concern) = self.concern(&change, step)?.filter(|c| c.wants(&change) && !(self.collides && change.change == What::Body)) {
+                if let Some(concern) = self.concern(&change, step, &read)?.filter(|c| c.wants(&change) && !(self.collides && change.change == What::Body)) {
                     let steps = names.entry(change.name).or_insert((i, i, concern));
                     (steps.1, steps.2) = (i, steps.2.min(concern));
                 }
@@ -342,15 +345,16 @@ impl Concerns<'_> {
         }
         let mut said: Vec<Said> = vec![];
         let mut by = 0;
+        // What counts is the way from what it knows to how it is now, not every step.
+        let mut since: HashMap<usize, HashMap<String, SymbolChange>> = HashMap::new();
         for (name, (first, latest, concern)) in names {
-            // What counts is the way from what it knows to how it is now, not every step.
-            let all = self.view.changes_between(self.path, steps[first].before, Some(now))?;
-            if let Some(change) = all.into_iter().find(|c| c.name == name).filter(|c| concern.wants(c)) {
-                let mut text = self.in_a_few_words(&change, steps[first].before, now)?;
-                if concern == Concern::Calls {
-                    text += &self.used_in(&change)?.map_or(String::new(), |place| format!(" (you use it in {place})"));
-                }
-                said.push(Said { concern, text, change });
+            let all = match since.entry(first) {
+                Entry::Occupied(all) => all.into_mut(),
+                // Of two with one name the first counts.
+                Entry::Vacant(new) => new.insert(self.view.changes_between(self.path, steps[first].before, Some(now))?.into_iter().rev().map(|c| (c.name.clone(), c)).collect()),
+            };
+            if let Some(change) = all.remove(&name).filter(|c| concern.wants(c)) {
+                said.push(Said { concern, text: String::new(), change, first });
                 by = by.max(latest);
             }
         }
@@ -361,22 +365,37 @@ impl Concerns<'_> {
         });
         let learned = learned.collect();
         said.sort_by_key(|s| (s.change.change == What::Body, s.concern));
+        for s in said.iter_mut().take(IN_WORDS) {
+            s.text = self.in_a_few_words(&s.change, steps[s.first].before, now)?;
+            if s.concern == Concern::Calls {
+                s.text += &self.used_in(&s.change)?.map_or(String::new(), |place| format!(" (you use it in {place})"));
+            }
+        }
         Ok(Some((Item { concern, text: format!("{}: {}", self.path, in_words(&said)), by: steps[by].change.clone() }, learned)))
     }
 
+    /// What it has read of the file: all of it, or some names.
+    fn read(&self) -> Result<Parts<'_>> {
+        let mut read = Parts::default();
+        for s in self.seen {
+            let Some(lines) = s.lines else {
+                read.all.push((s, Concern::Skimmed));
+                continue;
+            };
+            let names = near::names_at(self.view, self.path, s.hash, (lines.0 as usize, lines.1 as usize))?;
+            let concern = if names.len() <= JUST_THIS { Concern::Read } else { Concern::Skimmed };
+            names.into_iter().for_each(|name| read.names.entry(name).or_default().push((s, concern)));
+        }
+        Ok(read)
+    }
+
     /// Why a change to something in this file concerns the agent, if it does.
-    fn concern(&self, change: &SymbolChange, step: &Step) -> Result<Option<Concern>> {
+    fn concern(&self, change: &SymbolChange, step: &Step, read: &Parts) -> Result<Option<Concern>> {
         // Up to which change it knows about this, and why. That it has read the whole file says nothing
         // about a body, as those are passed over in silence.
         let body = change.change == What::Body;
         let (mut knows, mut why) = (None, None);
-        for s in self.seen {
-            let names = s.lines.map(|lines| near::names_at(self.view, self.path, s.hash, (lines.0 as usize, lines.1 as usize))).transpose()?;
-            let concern = match &names {
-                Some(names) if !names.contains(&change.name) => continue,
-                Some(names) if names.len() <= JUST_THIS => Concern::Read,
-                _ => Concern::Skimmed,
-            };
+        for &(s, concern) in read.all.iter().chain(read.names.get(&change.name).into_iter().flatten()) {
             if !body || concern == Concern::Read {
                 knows = knows.max(Some(s.at));
             }
@@ -391,19 +410,19 @@ impl Concerns<'_> {
         let mine = self.mine.filter(|_| step.change.id > self.base);
         // What is only inside comes with the next save, which says so. Before that nobody acts on it.
         let can_wait = self.is_behind && (body || change.kind == Kind::Value);
-        if !can_wait && mine.is_some_and(|mine| mine.edits(self.path, &change.name)) {
+        if !can_wait && mine.is_some_and(|mine| mine.work.edits(self.path, &change.name)) {
             return Ok(Some(Concern::Edits));
         }
         if why == Some(Concern::Read) && body {
             return Ok(why);
         }
         // Whoever leaves the file as it is has no use for its private parts.
-        let has_use = self.mine.is_some_and(|mine| mine.has(self.path)) || change.public;
+        let has_use = self.mine.is_some_and(|mine| mine.work.has(self.path)) || change.public;
         if has_use && !body && change.kind != Kind::Section && mine.is_some() && self.used_in(change)?.is_some() {
             return Ok(Some(Concern::Calls));
         }
         // Test-method churn only matters when editing that test file.
-        if crate::show::is_test(self.path, &change.name) && !self.mine.is_some_and(|mine| mine.has(self.path)) {
+        if crate::show::is_test(self.path, &change.name) && !self.mine.is_some_and(|mine| mine.work.has(self.path)) {
             return Ok(None);
         }
         Ok(why.filter(|why| has_use || *why == Concern::Read))
@@ -411,7 +430,7 @@ impl Concerns<'_> {
 
     /// Where the agent has begun to use it.
     fn used_in(&self, change: &SymbolChange) -> Result<Option<String>> {
-        self.mine.map_or(Ok(None), |mine| mine.calls(self.view, self.path, change))
+        self.mine.map_or(Ok(None), |mine| mine.find(self.path, change))
     }
 
     fn in_a_few_words(&self, change: &SymbolChange, before: Option<Hash>, now: Hash) -> Result<String> {
@@ -423,9 +442,9 @@ impl Concerns<'_> {
             // Nobody wants to compare two long lines.
             What::Signature { after, .. } if text.len() > 140 => format!("{name} is now {}", short(after, 140)),
             What::Removed => {
-                let old = self.view.outline(self.path, before)?;
-                let new = self.view.outline(self.path, Some(now))?;
-                let renamed = old.iter().find(|s| s.name == change.name).and_then(|s| knujia_code::became(s, &new));
+                let old = self.view.file(self.path, before)?;
+                let new = self.view.file(self.path, Some(now))?;
+                let renamed = old.outline.iter().find(|s| s.name == change.name).and_then(|s| knujia_code::became(s, &new.outline));
                 renamed.map_or(text, |s| format!("{name} is {} now", near::called(&s.name, s.kind)))
             }
             _ => text,
@@ -433,19 +452,30 @@ impl Concerns<'_> {
     }
 }
 
+#[derive(Default)]
+struct Parts<'a> {
+    all: Vec<(&'a Seen, Concern)>,
+    names: HashMap<String, Vec<(&'a Seen, Concern)>>,
+}
+
 struct Said {
     concern: Concern,
     change: SymbolChange,
+    /// Only of those that are said in words.
     text: String,
+    /// The step from which on it isn't what the agent knows.
+    first: usize,
 }
+
+const IN_WORDS: usize = 3;
 
 /// `land(ctx, args, proof: Vec<String>), was land(ctx, args); settle() is gone; inside store(), set()`
 fn in_words(said: &[Said]) -> String {
     let (bodies, others): (Vec<_>, Vec<_>) = said.iter().partition(|s| s.change.change == What::Body);
     let names = |list: &[&Said], max| some(list.iter().map(|s| near::called(&s.change.name, s.change.kind)), max);
-    let mut words: Vec<String> = others.iter().take(3).map(|s| s.text.clone()).collect();
-    if others.len() > 3 {
-        words.push(format!("also {}", names(&others[3..], 4)));
+    let mut words: Vec<String> = others.iter().take(IN_WORDS).map(|s| s.text.clone()).collect();
+    if others.len() > IN_WORDS {
+        words.push(format!("also {}", names(&others[IN_WORDS..], 4)));
     }
     if !bodies.is_empty() {
         words.push(format!("inside {}", names(&bodies, 3)));
@@ -545,8 +575,13 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
             Some(w) => reply = reply.and(work::describe(view, &w, true)?),
             None => {
                 let done: Vec<Change> = view.all("WHERE agent = ?1 ORDER BY id DESC LIMIT 3", (who,))?;
+                reply.put("next", if done.is_empty() {
+                    "Read, edit and test only in your own copy of the project. What you land from it goes to your person's folder."
+                } else {
+                    "You are on no task. Call start for the next one."
+                });
                 reply.put("you_landed", done.iter().map(landed).collect::<Vec<_>>());
-                reply.put("next", "You are on no task. Call start for the next one.");
+                reply.put("not_on_trunk", work::not_on_trunk(view, false)?);
             }
         }
         Ok(reply)

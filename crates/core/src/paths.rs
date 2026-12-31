@@ -26,6 +26,9 @@ pub fn is_reserved_name(name: &str) -> bool {
     matches!(fold_name(&visible).trim_end_matches(['.', ' ']), ".git" | ".knujia" | "git~1")
 }
 
+/// Everything that walks through directories calls itself for each of them.
+pub const MOST_DIRS: usize = 100;
+
 /// Why a path can't be stored, or `None` if it is fine. Hub and client both check this.
 pub fn path_problem(path: &str) -> Option<String> {
     if path.is_empty() {
@@ -35,9 +38,8 @@ pub fn path_problem(path: &str) -> Option<String> {
     if path.len() > 1000 {
         return Some("is longer than 1000 bytes".into());
     }
-    // Everything that walks through directories calls itself for each of them.
-    if path.bytes().filter(|c| *c == b'/').count() > 100 {
-        return Some("lies in more than 100 directories".into());
+    if path.bytes().filter(|c| *c == b'/').count() > MOST_DIRS {
+        return Some(format!("lies in more than {MOST_DIRS} directories"));
     }
     if path.bytes().any(|c| c < 0x20 || c == 0x7f || c == b'\\') {
         return Some("contains a control character or backslash".into());

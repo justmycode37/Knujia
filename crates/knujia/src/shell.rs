@@ -32,6 +32,13 @@ pub fn runs(line: &str, dir: &Path) -> Vec<Run> {
     out
 }
 
+/// Whether something in it may go into the background. It doesn't look at quotes, because an apostrophe
+/// in a comment would hide the "&" behind it.
+pub fn may_run_behind(line: &str) -> bool {
+    let is_escaped = ["\\&", "\\>", "\\<"].iter().any(|s| line.contains(s));
+    is_escaped || ["&&", ">&", "<&", "&>"].iter().fold(line.to_string(), |line, other| line.replace(other, " ")).contains('&')
+}
+
 /// A path as a program in `dir` would understand it, without looking at the disk.
 pub fn resolve(dir: &Path, path: &str) -> PathBuf {
     use std::path::Component;
@@ -208,6 +215,16 @@ mod tests {
         assert_eq!(written("cd src; echo a >>'b c' 2>&1; make 2>/dev/null | tee log | grep x"), ["/p/src/b c", "/dev/null", "/p/src/log"]);
         assert_eq!(written("sed -i '' s/a/b/ x.rs; mv a b; cp c d; rm -rf e"), ["/p/x.rs", "/p/a", "/p/b", "/p/d", "/p/e"]);
         assert!(written("cargo test 2>&1 | tail; sed -n 1,2p x; echo '> no'; if [ 1 ]; then ls; fi").is_empty());
+    }
+
+    #[test]
+    fn it_sees_what_may_go_into_the_background() {
+        for line in ["a & b", "a&b", "a &", "a && b & c", "a >&2 & b", "a &> x & b", "# don't\na & b", "echo \\&& b", "cat <<E &&\nx\nE\na & b", "a |& b"] {
+            assert!(may_run_behind(line), "{line}");
+        }
+        for line in ["a && b", "a; b || c", "a 2>&1 | b", "a &> x", "a >& x && b <&3", "cat <<'E'\nx\nE", ""] {
+            assert!(!may_run_behind(line), "{line}");
+        }
     }
 
     #[test]

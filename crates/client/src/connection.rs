@@ -27,6 +27,8 @@ pub struct Connection {
     /// Host and port.
     address: String,
     token: String,
+    /// It opens everything, and not only what one agent may do.
+    is_persons: bool,
     /// Open connections that nobody is using.
     idle: Mutex<Vec<BufReader<TcpStream>>>,
     /// The hub has said its version, and if it was older than we are, it has been started again.
@@ -41,6 +43,7 @@ pub fn at_once() -> Duration {
 }
 
 impl Connection {
+    /// With the token of an agent.
     pub fn new(hub: &str, token: &str) -> Result<Connection> {
         let Some(address) = hub.strip_prefix("http://").map(|rest| rest.trim_end_matches('/')) else {
             return Err(err!("bad_address", "{hub} is no address of a hub.").next("It looks like http://10.0.0.5:7420. For a hub behind https, use a tunnel such as ssh -L 7420:localhost:7420."));
@@ -50,7 +53,12 @@ impl Connection {
         }
         let has_port = address.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok());
         let address = if has_port { address.into() } else { format!("{address}:80") };
-        Ok(Connection { hub: hub.into(), address, token: token.into(), idle: Mutex::default(), is_checked: AtomicBool::new(false) })
+        Ok(Connection { hub: hub.into(), address, token: token.into(), is_persons: false, idle: Mutex::default(), is_checked: AtomicBool::new(false) })
+    }
+
+    /// With the token of the person.
+    pub fn of_person(hub: &str, token: &str) -> Result<Connection> {
+        Ok(Connection { is_persons: true, ..Connection::new(hub, token)? })
     }
 
     /// Asks until there is an answer. `wait` is how long the call itself may take to answer.
@@ -77,7 +85,7 @@ impl Connection {
             if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) && ends < ENDS {
                 (ends, until, nap) = (ends + 1, Instant::now() + AWAY, SHORT);
             }
-            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || Instant::now() > until {
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::PermissionDenied) || Instant::now() > until {
                 return Err(self.down(&error));
             }
             if local::is_local(&self.hub) {
@@ -125,12 +133,27 @@ impl Connection {
             match TcpStream::connect_timeout(&address, Duration::from_secs(5).min(patience)) {
                 Ok(stream) => {
                     stream.set_nodelay(true)?;
+                    self.make_sure(&stream)?;
                     return self.exchange(BufReader::with_capacity(64 << 10, stream), &head, body, patience);
                 }
                 Err(e) => last = e,
             }
         }
         Err(last)
+    }
+
+    /// Before a token goes to a hub on this computer, it has to be the hub.
+    fn make_sure(&self, stream: &TcpStream) -> io::Result<()> {
+        if !local::is_local(&self.hub) {
+            return Ok(());
+        }
+        match local::is_with_hub(stream) {
+            Some(true) => Ok(()),
+            Some(false) => Err(io::Error::new(ErrorKind::ConnectionRefused, "another program has its port")),
+            // Whoever is behind walls has only a token of their own there.
+            None if !self.is_persons => Ok(()),
+            None => Err(io::Error::new(ErrorKind::PermissionDenied, "from inside this sandbox nobody can tell whether it is the hub. Use Knujia's tools instead of the command line, they run outside of it")),
+        }
     }
 
     fn exchange(&self, mut stream: BufReader<TcpStream>, head: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {

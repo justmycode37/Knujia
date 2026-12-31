@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// How the project's product is started: a server that listens on the port in `PORT`, or says where.
@@ -40,6 +41,7 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
     let (port, right) = free_port()?;
     let mut line = Line::start(&slot, &preview.run, &[("PORT", &port.to_string())])?;
     let started = Instant::now();
+    let mut pause = Duration::from_millis(1);
     let members = line.group.members();
     // Whoever has answered at one of its addresses. That may be somebody else.
     let mut answered: Vec<(Entrance, TcpStream)> = vec![];
@@ -60,12 +62,15 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
             None if started.elapsed() > PATIENCE => format!("The product didn't answer on port {port} within {} s, and printed no other address where it does.", PATIENCE.as_secs()),
             None if stop.stopped() => fail!("stopped", "Nobody needs it any more."),
             None => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
                 continue;
             }
         };
         return Err(failed(problem, telling(&line.finish(), &slot.files())));
     };
+    // It is ready to be looked at, so the next one can start from here.
+    slot.warm.store(true, Ordering::Relaxed);
     Ok(Running { entrance, line, _slot: slot, _right: right })
 }
 

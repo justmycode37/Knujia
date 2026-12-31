@@ -121,8 +121,8 @@ struct File {
 }
 
 impl File {
-    fn outline(&self, versions: &Versions) -> Arc<Vec<Symbol>> {
-        versions.outline(&self.path, self.hash, &self.text)
+    fn read(&self, versions: &Versions) -> Arc<knujia_code::File> {
+        versions.read(&self.path, self.hash, &self.text)
     }
 
     /// Nearly everything is good UTF-8, and seeing that is a lot faster than repairing it.

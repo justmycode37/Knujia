@@ -5,7 +5,7 @@ The person sees what became better, never your work. `land` takes a title, a sen
 | You have | `proof` |
 |---|---|
 | something to try | `plug.html`, below |
-| a number, best with the old one | `1.4 s -> 2 ms` |
+| a number that got better for them, best with the old one, never how many tests pass | `1.4 s -> 2 ms` |
 | a picture, best with the old one, cut close | `old.png -> new.png` |
 | something that moves | `stairs.mp4` |
 | nothing to see | leave it out |

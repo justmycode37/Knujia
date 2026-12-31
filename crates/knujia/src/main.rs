@@ -1,15 +1,9 @@
 //! `knujia`, the one program: command line, MCP server, hooks and setup.
 
-mod cli;
 mod crew;
-mod guide;
-mod hook;
-mod host;
-mod mcp;
-mod person;
-mod programs;
-mod setup;
-mod shell;
+mod serve;
+
+use knujia::{cli, guide, hook, host, mcp, person, setup};
 
 use knujia_core::commands::{self, Command};
 use knujia_core::reply::render;
@@ -64,9 +58,9 @@ fn run(mut words: Vec<String>) -> Result<()> {
         }.into())),
         "login" => cli::say(&render(&host::login(&words)?.into())),
         "logout" => cli::say(&render(&host::logout()?.into())),
-        "restore" => cli::say(&render(&host::restore(&words)?.into())),
+        "restore" => cli::say(&render(&serve::restore(&words)?.into())),
         "stop" => cli::say(&render(&host::stop()?.into())),
-        "serve" => host::serve(&words)?,
+        "serve" => serve::serve(&words)?,
         "guide" => cli::say(if words.first().is_some_and(|w| w == "proof") { guide::PROOF } else { guide::GUIDE }),
         "mcp" => mcp::serve()?,
         "hook" => hook::run(),

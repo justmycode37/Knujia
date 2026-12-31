@@ -273,13 +273,13 @@ impl Ctx<'_> {
             Call::Policy(a) => {
                 checking::find(self.project)?;
                 if let Some(set) = &a.set {
-                    self.project.set_policy(self.project.policy().with(set)?)?;
+                    self.project.set_policy_by(&self.who.name, self.project.policy().with(set)?)?;
                 }
                 let mut policy = Policy::clone(&self.project.policy());
                 if let Some(mirror) = &mut policy.mirror {
-                    mirror.remote = knujia_git::without_password(&mirror.remote, &mirror.remote);
+                    mirror.remote = knujia_git::without_password(&mirror.remote);
                 }
-                reply! { "policy": serde_json::to_value(policy)?, "trouble": self.project.not_mirrored() }
+                reply! { "policy": serde_json::to_value(policy)?, "trouble": self.project.not_mirrored(), "reason": self.project.refusal() }
             }
         }
         .into())

@@ -1,9 +1,10 @@
 //! The hub as agents see it: every test makes calls, with a directory, and looks at what comes back.
 
 mod attack;
-mod crew;
-mod crash;
 mod care;
+mod client;
+mod crash;
+mod crew;
 mod desk;
 mod errors;
 mod killed;

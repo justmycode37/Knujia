@@ -73,19 +73,21 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
     }
     let asks = asks(text) || !a.options.is_empty();
     ctx.commit(|tx| {
-        let mut original = a.reply_to.map(|id| tx.message(id)).transpose()?;
+        let mut names: Vec<&str> = a.to.iter().flat_map(|to| to.split(',')).map(str::trim).filter(|name| !name.is_empty()).collect();
+        if names.len() > MOST_NAMES {
+            fail!("too_many", "More than {MOST_NAMES} readers. Say it to a task, a path or \"all\".");
+        }
+        let mut answers = names.extract_if(.., |name| matches!(parse_ref(name), Some(Ref::Message(_)))).collect::<Vec<_>>().into_iter();
+        let mut original = answers.next().map(|id| tx.message(id.parse()?)).transpose()?;
+        if answers.next().is_some() {
+            fail!("too_many", "One answer is for one message.");
+        }
         let mut to = To::default();
         let mut replaces = None;
-        match (&a.to, &original) {
-            (Some(names), _) => {
-                if names.split(',').count() > MOST_NAMES {
-                    fail!("too_many", "More than {MOST_NAMES} readers. Say it to a task, a path or \"all\".");
-                }
-                names.split(',').map(str::trim).filter(|name| !name.is_empty()).try_for_each(|name| add_readers(tx, who, name, asks, &mut to))?;
-            }
-            (None, Some(m)) => replaces = readers_of_answer(tx, who, m, asks, &mut to)?,
-            (None, None) if who.person => to.target.push("team".into()),
-            (None, None) => {}
+        match &original {
+            Some(m) if names.is_empty() => replaces = readers_of_answer(tx, who, m, asks, &mut to)?,
+            None if names.is_empty() && who.person => to.target.push("team".into()),
+            _ => names.iter().try_for_each(|name| add_readers(tx, who, name, asks, &mut to))?,
         }
         if original.is_none() && !asks && !who.person {
             original = answers::meant(tx, who, to.readers.keys())?;
@@ -94,7 +96,7 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
             return Err(err!("yourself", "You are {}.", who.name).next("Say who else it is for."));
         }
         if to.target.is_empty() {
-            return Err(err!("no_reader", "Who is it for?").next("say --to <name>, or to answer a message: say --reply_to <message>."));
+            return Err(err!("no_reader", "Who is it for?").next("say --to <name>, or to answer a message: say --to <message>."));
         }
         let by_person = original.as_ref().map_or(Ok(false), |m| tx.is_person(&m.sender))?;
         // Asking back is no answer, except to a person: they see that somebody takes care of it, and
@@ -109,7 +111,8 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
         to.readers.remove(&who.name);
         let (mut text, mut options) = (text.to_string(), a.options.clone());
         if to.person && !who.person {
-            text = names::for_people(tx, &text)?;
+            // Whoever asks how to start it needs to hear what to type.
+            text = names::for_people(tx, &if by_person { text.replace('`', "") } else { text })?;
             options = options.iter().map(|option| names::for_people(tx, option)).collect::<Result<_>>()?;
             if asks && a.options.is_empty() {
                 return Err(err!("options_needed", "A person may be asleep, so a question to them needs options.").next("Give the answers to choose from in options, first the one you go on with. One is enough: what you will do if they say nothing."));
@@ -187,7 +190,6 @@ fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) ->
             }
             return Ok((id.to_string(), readers, rank::GROUP));
         }
-        Some(Ref::Message(id)) => return Err(err!("bad_reader", "{id} is a message.").next(format!("Answer it: say --reply_to {id}."))),
         Some(id) => {
             if let Ref::Change(id) = id {
                 to.places.push(place_of(tx.get_change(id)?.id));
@@ -439,6 +441,18 @@ pub fn give(tx: &Tx, id: MessageId, name: &str, rank: i64) -> Result<()> {
     Ok(())
 }
 
+pub const FROM_PERSON_TO_ALL: &str = "target = 'all' AND sender IN (SELECT name FROM agents WHERE person)";
+
+/// Agents come and go with every conversation, so what a person has said to all today is for whoever
+/// joins after it too, once. What agents say to all is for those who are there.
+pub fn catch_up(tx: &Tx, name: &str) -> Result<()> {
+    tx.run(
+        &format!("INSERT OR IGNORE INTO receipts (agent, message, rank) SELECT ?1, id, ?2 FROM messages WHERE {FROM_PERSON_TO_ALL} AND at > ?3 AND state <> 'replaced'"),
+        (name, rank::PERSON, now() - 24 * answers::HOUR),
+    )?;
+    Ok(())
+}
+
 /// Something to know about a task: for those in it now, and for whoever takes it later.
 pub fn note(tx: &Tx, who: &Caller, task: &Task, text: &str) -> Result<()> {
     let readers = those_in(tx, task)?;
@@ -584,7 +598,7 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
         line += &format!("\nTo choose from: {}", crate::show::one_line(&m.options.join(" | "), 1_000));
     }
     if person && m.state == Talk::Open && let Some(agent) = &m.agent {
-        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say --reply_to {0} (plain words), or build: task --asked_in {0}.", m.id) };
+        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say --to {0} (plain words), or build: task --asked_in {0}.", m.id) };
     }
     Ok(line)
 }

@@ -4,12 +4,20 @@ use crate::project::View;
 use crate::rows::Task;
 use knujia_core::ids::{Ref, parse_ref};
 use knujia_core::reply::short;
-use knujia_core::{Result, err};
+use knujia_core::{Error, Result, err};
 use std::collections::HashSet;
 
 /// The words of a text, without the marks around them.
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c.is_whitespace() || "[]{}<>\"'`,;“”„«»".contains(c)).map(|word| word.trim_start_matches('(').trim_end_matches(['.', ':', '!', '?'])).filter(|word| !word.is_empty())
+}
+
+/// Whether a text says what an older one said, in the same or in better words: three of four of them are there.
+/// Two texts about different things share up to two of three.
+pub fn says(new: &str, old: &str) -> bool {
+    let new: HashSet<&str> = words(new).collect();
+    let (there, gone): (Vec<&str>, Vec<&str>) = words(old).partition(|word| new.contains(word));
+    there.len() >= 3 * gone.len()
 }
 
 /// Each only once, in their order.
@@ -85,6 +93,13 @@ pub fn for_people(view: &View, text: &str) -> Result<String> {
         (),
     )?;
     let known: HashSet<String> = said.iter().flat_map(|text| text.split_whitespace()).map(|word| bare(word).to_lowercase()).collect();
+    // Agents put ticks around code. One word may be the name of something, more are what one types.
+    let ticks: Vec<&str> = text.split('`').collect();
+    for typed in ticks[..ticks.len() - 1].iter().skip(1).step_by(2).filter(|typed| typed.trim().contains(char::is_whitespace)) {
+        if !typed.split_whitespace().all(|word| known.contains(&bare(word).to_lowercase())) {
+            return Err(not_plain(typed.trim()));
+        }
+    }
     let mut clean = String::new();
     for word in text.replace('`', "").split_inclusive(char::is_whitespace) {
         let id = bare(word);
@@ -102,13 +117,17 @@ fn bare(word: &str) -> &str {
     word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '/')
 }
 
+fn not_plain(what: &str) -> Error {
+    err!("not_plain", "A person doesn't know what \"{}\" is.", short(what, 60)).next("Say what they notice, in their words, such as \"Parcels can go express\", and not what one types for it. They read this, not the code.")
+}
+
 fn plain(text: &str, known: &HashSet<String>) -> Result<()> {
-    let refuse = |what: &str| Err(err!("not_plain", "A person doesn't know what \"{}\" is.", short(what, 60)).next("Say what they notice, in their words. They read this, not the code."));
+    let refuse = |what: &str| Err(not_plain(what));
     let length = text.chars().count();
     if length > MOST {
         return Err(err!("too_long", "Nobody reads {length} characters.").next(format!("Say what matters to them in a few sentences, at most {MOST} characters.")));
     }
-    if let Some(code) = ["`", "::", "=>", "->", "==", "&&", "()", "</", "/>", "{\"", "};"].iter().find(|code| text.contains(**code)) {
+    if let Some(code) = ["`", "::", "=>", "->", "==", "&&", "()", "</", "/>", "{\"", "};", "\": true", "\": false"].iter().find(|code| text.contains(**code)) {
         return refuse(code);
     }
     let mut before = "";
@@ -117,6 +136,10 @@ fn plain(text: &str, known: &HashSet<String>) -> Result<()> {
         let small = word.to_lowercase();
         if known.contains(&small) {
             continue;
+        }
+        // "-q" and "--yes" are options of a command.
+        if raw.starts_with('-') && raw.trim_start_matches('-').starts_with(|c: char| c.is_ascii_lowercase()) {
+            return refuse(raw);
         }
         let is_link = raw.contains("://");
         if !is_link && let Some(path) = path_in(word) {
@@ -206,8 +229,9 @@ mod tests {
         for text in [
             "Search finds everything at once.", "It works on your iPhone, iPad and Mac with an M3 chip, 24/7.", "Your GitHub stays up to date by itself.",
             "You can sign in with YouTube, PayPal or eBay and/or by mail.", "On macOS it starts 3x faster: 1.4 s, before 5 s.", "See https://example.com/src/a_b for more.",
-            "Only here: nothing leaves your Mac", "Es gibt jetzt einen dunklen Modus. Größer/kleiner geht auch!", "Done on 30/12/2026.", "It runs on Node.js", "Emergency exits and committees",
+            "Only here: nothing leaves your Mac", "Es gibt jetzt einen dunklen Modus. Größer/kleiner geht auch!", "Done on 30/12/2026.", "At -5 °C it stops - and tells you", "It runs on Node.js", "Emergency exits and committees",
             "Rapid replies, reported at once", "Meet at the T-junction in B4", "",
+            "Quotes now read: \"4.30 € (net 3.61 €, VAT 0.69 €), there in 1 day\".", "If you lose a computer, one word signs it out: knujia logout",
         ] {
             assert!(plain(text, &HashSet::new()).is_ok(), "{text}: {:?}", plain(text, &HashSet::new()));
         }
@@ -218,8 +242,8 @@ mod tests {
         for (text, word) in [
             ("The hub merges faster", "merges"), ("Nach dem Commit ist alles da", "Commit"), ("T4 is done", "T4"), ("See M77.", "M77"), ("Fixed src/hub.rs", "src/hub.rs"),
             ("Changed app/start", "app/start"), ("I changed index.html", "index.html"), ("The field wait_s is gone", "wait_s"), ("wordCount is right", "wordCount"),
-            ("No more HubError", "HubError"), ("Calls land() twice", "()"), ("Set `x`", "`"), ("Opened a pull request", "request"),
-            ("Merging is safe", "Merging"), ("Two new sub-repos", "sub-repos"), ("It is on trunk", "trunk"),
+            ("No more HubError", "HubError"), ("Calls land() twice", "()"), ("Set `x`", "`"), ("Give a parcel \"express\": true", "\": true"), ("Opened a pull request", "request"),
+            ("Merging is safe", "Merging"), ("Two new sub-repos", "sub-repos"), ("python3 -m unittest: 26 tests passed", "-m"), ("It is on trunk", "trunk"),
         ] {
             let error = plain(text, &HashSet::new()).unwrap_err();
             assert!(error.is("not_plain") && error.message.contains(&format!("\"{word}\"")) && !error.next.is_empty(), "{text}: {error:?}");

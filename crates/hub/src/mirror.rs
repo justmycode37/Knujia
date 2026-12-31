@@ -25,11 +25,20 @@ impl Project {
         let code = self.failing.lock().get("Git")?.1.code.clone();
         let place = knujia_git::place(&self.policy().mirror.as_ref()?.remote);
         Some(match &*code {
-            "git_refused" => format!("Nothing new gets to {place}: a rule there protects it. In its settings there, allow yourself to get past that rule, and it goes on by itself."),
+            "git_protected" => format!("{place} doesn't take anything new, because a rule there forbids it. Allow yourself to pass it in the settings there, and it goes on by itself."),
+            "git_secret" => format!("{place} doesn't take anything new, because it has found a password or a key in it. Make that one invalid where it is from. Then {place} lets you say that it may pass."),
+            "git_large" => format!("{place} doesn't take anything new, because a file is larger than it allows. That doesn't go away by itself, not even if the file is taken out. Ask one of your agents for help."),
+            "git_workflow" => format!("{place} doesn't take anything new, because this computer may not change what runs there by itself. Sign in to {place} on it once more, with the right to do that, and it goes on by itself."),
+            "git_refused" => format!("{place} doesn't take anything new. Ask one of your agents why: they can read its reason."),
             "git_sign_in" => format!("Nothing new gets to {place}: this computer isn't signed in there. Sign in, and it goes on by itself."),
-            "other_history" => format!("Nothing goes to {place}: what is there has nothing to do with this project."),
+            "other_history" => format!("Nothing goes to {place}: what is there is a different project."),
             _ => return None,
         })
+    }
+
+    /// The same in the words of whoever refuses it, for agents.
+    pub fn refusal(&self) -> Option<String> {
+        self.not_mirrored().and_then(|_| Some(self.failing.lock().get("Git")?.1.message.clone()))
     }
 
     /// The project's repository, as its rules want it now.
@@ -54,7 +63,8 @@ impl Project {
         loop {
             let added = self.read(|view| {
                 let changes: Vec<Change> = view.all("WHERE id > ?1 ORDER BY id LIMIT ?2", (mirror.last(), STEP))?;
-                mirror.add(&changes.iter().map(|c| told(view, c)).collect::<Result<Vec<_>>>()?, view)?;
+                let names = names(view)?;
+                mirror.add(&changes.iter().map(|c| told(view, c, &names)).collect::<Result<Vec<_>>>()?, view)?;
                 Ok(changes.len())
             })?;
             if added < STEP as usize {
@@ -110,16 +120,38 @@ impl Project {
     }
 }
 
+/// In whose name changes go out, from which on, and which person here that is: the newest last.
+type Names = Vec<(ChangeId, Option<String>, String)>;
+
+fn names(view: &View) -> Result<Names> {
+    let known: Option<Json<Names>> = view.value("SELECT value FROM settings WHERE key = 'names'", ())?;
+    // Whoever has never changed it has had the same from the beginning.
+    Ok(known.map_or_else(|| vec![(ChangeId(0), view.project.policy().mirror.as_ref().and_then(|mirror| mirror.person.clone()), String::new())], |known| known.0))
+}
+
+/// A name counts for what lands from now on. What is there has the name that it went out with, or a
+/// mirror that was lost would grow back with other commits, and fit its remote no longer.
+pub fn go_out_as(tx: &Tx, name: Option<&str>, by: &str) -> Result<()> {
+    let mut names = names(tx)?;
+    if names.last().is_none_or(|(_, now, _)| now.as_deref() != name) {
+        names.push((ChangeId(tx.head()?.id.0 + 1), name.map(String::from), by.into()));
+        tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('names', ?1)", (Json(&names),))?;
+    }
+    Ok(())
+}
+
 /// A change as Git gets to see it.
-fn told(view: &View, c: &Change) -> Result<knujia_git::Change> {
+fn told(view: &View, c: &Change, names: &Names) -> Result<knujia_git::Change> {
     let origin: Option<Origin> = c.detail.get(ORIGIN).map(|origin| serde_json::from_value(origin.clone())).transpose()?;
     let reviewers = view.column("SELECT agent FROM reviews WHERE submission = ?1 AND verdict = 'approve' ORDER BY at", (c.submission,))?;
+    let lent = names.iter().rfind(|(from, ..)| *from <= c.id).and_then(|(_, name, by)| Some((name.as_deref()?, by)));
     Ok(knujia_git::Change {
         id: c.id,
         tree: c.tree,
-        author: c.agent.clone(),
+        // Whoever lends their name is the one who has it.
+        author: lent.filter(|(_, by)| **by == c.agent).and_then(|(name, _)| name.split(" <").next()).unwrap_or(&c.agent).into(),
         person: view.agent(&c.agent)?.is_none_or(|agent| agent.person),
-        on_behalf_of: view.project.policy().mirror.as_ref().and_then(|mirror| mirror.person.clone()),
+        on_behalf_of: lent.map(|(name, _)| name.into()),
         model: c.model.clone(),
         at: c.at,
         summary: c.summary.clone(),

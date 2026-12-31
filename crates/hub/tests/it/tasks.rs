@@ -1,7 +1,10 @@
 //! Tasks, their parts, and the wishes they come from.
 
-use crate::world::{Agent, World};
+use super::crash::finish;
+use super::storm::{Dice, storms};
+use super::world::{Agent, World};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 fn task_of(reply: &Value) -> &str {
     reply["task"].as_str().unwrap_or_default().split_once(' ').unwrap_or_default().1
@@ -70,6 +73,128 @@ fn a_wish_keeps_its_words_and_its_parts() {
     ann.ok("task", json!({ "task": "T1", "state": "done", "note": "I pulled the plug 100 times." }));
     let news = pat.save()["news"].to_string();
     assert!(news.contains("I pulled the plug 100 times."), "{news}");
+}
+
+/// Pat wishes for a shop, and ann has edits for it while others can take its parts.
+fn shop() -> (World, Agent, Agent) {
+    let world = World::new();
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    pat.ok("task", json!({ "title": "a shop" }));
+    ann.ok("start", json!({ "what": "T1" }));
+    ann.write("base.rs", "fn base() {}");
+    ann.ok("task", json!({ "tasks": [{ "title": "Shelves" }, { "title": "Till" }] }));
+    (world, ann, pat)
+}
+
+const STATES: &str = "SELECT id || ' ' || state FROM tasks ORDER BY id";
+
+#[test]
+fn nobody_waits_for_what_was_cancelled() {
+    let (world, mut ann, mut pat) = shop();
+    let cancel = |id: &str| json!({ "task": id, "state": "cancelled", "note": "Nobody needs it." });
+    let mut ben = world.agent("ben");
+    ben.ok("task", json!({ "title": "Lights", "needs": ["T3"] }));
+    ann.ok("task", cancel("T2"));
+    ann.ok("task", cancel("T3"));
+    let begun = ben.ok("start", json!({}));
+    assert_eq!(task_of(&begun), "Lights");
+    let news = begun.to_string().replace("\\\"", "\"");
+    assert!(news.contains("T4 \"Lights\" doesn't wait for T3 any more, which was cancelled: Nobody needs it."), "{news}");
+    ann.land("All of it");
+    assert_eq!(world.column(STATES), ["1 done", "2 cancelled", "3 cancelled", "4 taken"]);
+    assert!(pat.save()["news"].to_string().contains("All of it"));
+}
+
+#[test]
+fn what_a_person_has_closed_stays_closed_when_the_last_of_it_lands() {
+    let (world, mut ann, mut pat) = shop();
+    world.rules(json!({ "approvals": 1 }));
+    let mut ben = world.agent("ben");
+    ben.ok("start", json!({ "what": "T3" }));
+    ann.ok("land", json!({ "summary": "The base", "why": "x" }));
+    let reply = pat.ok("task", json!({ "task": "T1", "state": "done", "note": "That is enough for me." }));
+    assert_eq!(reply["on_the_way"], "S1", "{reply:#}");
+    // Nobody has begun with the shelves, and ben goes on.
+    let now = ["1 done", "2 cancelled", "3 taken"];
+    assert_eq!(world.column(STATES), now);
+    let _line = world.line();
+    ben.ok("start", json!({ "what": "S1" }));
+    ben.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+    world.settled();
+    assert_eq!((world.column(STATES), world.trunk().contains_key("base.rs")), (now.map(String::from).to_vec(), true));
+}
+
+/// However a wish is taken apart, it ends once, and nobody is left waiting.
+#[test]
+fn every_wish_comes_true_once_or_is_given_up() {
+    storms().for_each(wishes);
+}
+
+fn wishes(seed: u64) {
+    let world = World::new();
+    let (mut dice, mut pat) = (Dice(seed), world.person("pat"));
+    let mut team: Vec<Agent> = ["ann", "ben", "cid"].iter().map(|name| world.agent(name)).collect();
+    let line = world.line();
+    let mut closed = vec![];
+    let never_open = |closed: &[String], when: &str| {
+        for id in closed {
+            assert_eq!(world.count(&format!("SELECT count(*) FROM tasks WHERE id = {id} AND state = 'open'")), 0, "seed {seed}, {when}: T{id} was closed: {:#?}", world.column("SELECT kind || ' ' || agent || ' ' || about || ' ' || text FROM events ORDER BY id"));
+        }
+    };
+    pat.ok("task", json!({ "title": "wish 0" }));
+    for step in 1..120 {
+        let all = world.count("SELECT count(*) FROM tasks") as usize;
+        let any = (dice.roll(all) + 1).to_string();
+        let at = dice.roll(team.len());
+        let who = &mut team[at];
+        let state = |state: &str| json!({ "state": state, "note": format!("said in step {step}") });
+        let of = |state: &str| json!({ "task": any, "state": state, "note": format!("said in step {step}") });
+        // Much of that is refused, such as closing what is somebody else's.
+        match dice.roll(16) {
+            0..=3 => _ = who.call("start", json!({})),
+            4 => _ = who.call("start", json!({ "what": format!("T{any}") })),
+            5..=7 => who.write(&format!("{step}.txt"), "new\n"),
+            8 | 9 => _ = who.call("land", json!({ "summary": format!("step {step}"), "why": "-", "more": dice.roll(2) == 0 })),
+            10 => {
+                let parts: Vec<Value> = (0..=dice.roll(3)).map(|n| json!({ "title": format!("part {step}.{n}") })).collect();
+                _ = who.call("task", json!({ "tasks": parts }));
+            }
+            11 => _ = who.call("task", state(["done", "open"][dice.roll(2)])),
+            12 => _ = who.call("task", of("cancelled")),
+            // Whoever changes their mind about something that is over hears of it again.
+            13 if world.count(&format!("SELECT count(*) FROM tasks WHERE id = {any} AND state IN ('open', 'taken')")) == 0 => {}
+            13 if dice.roll(3) == 0 => _ = pat.call("task", of("cancelled")),
+            13 => {
+                if pat.call("task", of("done")).is_ok() {
+                    closed.push(any.clone());
+                }
+            }
+            14 if all < 30 => _ = pat.call("task", json!({ "title": format!("wish {step}") })),
+            14 => world.time_out(),
+            _ => world.rules(json!({ "approvals": dice.roll(2) })),
+        }
+        never_open(&closed, &format!("step {step}"));
+    }
+    // What all of them have given back waits for somebody new.
+    team.push(world.agent("dan"));
+    let mut rounds = 0;
+    loop {
+        assert!(rounds < 200, "seed {seed}: this never ends: {:?}", world.column(STATES));
+        // Asked first: what lands while they look may bring something new.
+        let quiet = world.count("SELECT count(*) FROM submissions WHERE state = 'open'") == 0;
+        let more = team.iter_mut().map(finish).filter(|more| *more).count();
+        never_open(&closed, "the end");
+        if more == 0 && quiet {
+            break;
+        }
+        rounds += u32::from(quiet);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(line);
+    let story = "SELECT kind || ' ' || agent || ' ' || about || ' ' || text FROM events ORDER BY id";
+    assert_eq!(world.column("SELECT 'T' || id || ' ' || title FROM tasks WHERE state IN ('open', 'taken')"), [""; 0], "seed {seed}: {:#?}", world.column(story));
+    let told = "SELECT 'T' || id || ' ' || state FROM tasks t WHERE wish <> '' AND (SELECT count(*) FROM events WHERE kind = 'reached' AND about = 'T' || t.id) NOT IN (1, state = 'done')";
+    assert_eq!(world.column(told), [""; 0], "seed {seed}: {:#?}", world.column(story));
 }
 
 #[test]
@@ -286,6 +411,21 @@ fn what_a_person_asks_for_is_not_lost_in_a_task_that_was_there_already() {
     ann.ok("task", json!({ "title": "Export", "spec": "And for my phone" }));
     let wish = world.column("SELECT wish FROM tasks").remove(0);
     assert!(wish.starts_with(words) && wish.ends_with("And for my phone"), "{wish}");
+}
+
+#[test]
+fn an_idle_agent_who_turns_a_message_into_a_task_starts_it_at_once() {
+    let world = World::new();
+    let mut pat = world.person("pat");
+    let sent = pat.ok("say", json!({ "text": "Export as JSON instead of CSV." }))["sent"].clone();
+    let mut ann = world.agent("ann");
+    ann.ok("start", json!({}));
+    let made = ann.ok("task", json!({ "asked_in": sent, "title": "Export as JSON" }));
+    assert!(made["task"].as_str().unwrap().contains("ann is on it") && made["next"].as_str().unwrap().contains("Started"), "{made:#}");
+    ann.write("export.py", "print('[]')\n");
+    let landed = ann.land("Export as JSON");
+    assert!(landed["landed"].is_string(), "{landed:#}");
+    assert_eq!(world.column("SELECT state FROM tasks WHERE title = 'Export as JSON'"), ["done"]);
 }
 
 #[test]

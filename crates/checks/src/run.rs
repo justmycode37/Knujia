@@ -64,7 +64,7 @@ impl Stop {
 pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
     let started = Instant::now();
     let end = |ended, detail: String, output, number| Outcome { ended, seconds: started.elapsed().as_secs_f64(), detail, output, number, ran: None };
-    let mut line = match Line::start(slot, &check.run, &[]) {
+    let mut line = match Line::start(slot, &check.run, &[("CI", "1"), ("TZ", "UTC")]) {
         Ok(line) => line,
         Err(error) => return end(Ended::NotRun, format!("It could not be started: {error}"), String::new(), None),
     };
@@ -102,9 +102,7 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
     let (ended, detail) = if full { (Ended::NoDisk, FULL.into()) } else { (ended, detail) };
     let text = line.finish();
     let telling = || telling(&text, &slot.files());
-    if ended == Ended::Passed {
-        slot.warm.store(true, Ordering::Relaxed);
-    }
+    slot.warm.store(ended == Ended::Passed, Ordering::Relaxed);
     match ended {
         Ended::Passed if check.measure.is_some() => match last_number(&text) {
             Some(number) => Outcome { ran: ran(&text), ..end(ended, detail, String::new(), Some(number)) },
@@ -113,13 +111,18 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
         Ended::Passed => Outcome { ran: ran(&text), ..end(ended, detail, String::new(), None) },
         _ => {
             let output = telling();
-            // Works for the agent and not here: without a word about the sandbox that is a riddle.
-            let hint = ["not permitted", "EPERM"].iter().any(|sign| output.contains(sign));
-            let hint = if hint { " Checks can write only below their directory, HOME and TMPDIR, and can't read a person's files." } else { "" };
-            end(ended, detail + hint, output, None)
+            let hint = HINTS.iter().find(|(signs, _)| signs.iter().any(|sign| output.contains(sign)));
+            end(ended, detail + hint.map_or("", |(_, hint)| hint), output, None)
         }
     }
 }
+
+/// What works for the agent and not here is a riddle without a word about the walls.
+const HINTS: [(&[&str], &str); 3] = [
+    (&["CoreSimulator"], " There is no simulator behind the walls of a check. Let it only build for one, run that in the simulator from your own directory, and bring a picture as proof."),
+    (&["ms-playwright/webkit", "webkit.launch", "projects=webkit", "[webkit]"], " WebKit doesn't run behind the walls of a check, because the system starts its parts outside of them. Chromium and Firefox do."),
+    (&["not permitted", "EPERM"], " Checks can write only below their directory, HOME and TMPDIR, and can't read a person's files."),
+];
 
 /// The fastest disks take about 100 MB meanwhile, and [`crate::spare`] leaves room for more.
 const NAP: Duration = Duration::from_millis(20);

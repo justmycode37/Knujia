@@ -307,7 +307,7 @@ pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Res
             tries += 1;
             // Also between two checks, so that they don't depend on what the other one wrote.
             let ready = project.read(|view| match &mut slot {
-                None => slots.take(view, job.tree, stop).map(|new| slot = Some(new)),
+                None => slots.take(view, job.tree, |tree| view.was_trunk(tree), stop).map(|new| slot = Some(new)),
                 Some(slot) => slot.fill(view, job.tree),
             });
             let outcome = match (ready, &slot) {
@@ -344,7 +344,7 @@ pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Res
 /// Whether this computer can run anything at all: nothing, on trunk.
 fn can_run(project: &Project, slots: &Slots, stop: &Stop) -> Result<()> {
     let nothing = Check { timeout_s: 60, ..Check::new("", "true") };
-    let slot = project.read(|view| slots.take(view, view.head()?.tree, stop))?;
+    let slot = project.read(|view| slots.take(view, view.head()?.tree, |tree| view.was_trunk(tree), stop))?;
     let outcome = run(&slot, &nothing, stop);
     if outcome.passed() || stop.stopped() { Ok(()) } else { Err(err!("internal", "{} {}", outcome.detail, outcome.output)) }
 }
@@ -390,11 +390,11 @@ impl Project {
     pub fn no_checks(&self) -> Option<String> {
         let pause = (*self.pause.lock())?;
         let says = match pause.why {
-            Trouble::Disk => "Your disk is full. Work goes on by itself when there is more room: 2 GB are enough.",
+            Trouble::Disk => "Your disk is full. Make room, 2 GB are enough, and work goes on by itself.",
             // These often pass in a moment.
             _ if pause.tries < 3 => return None,
-            Trouble::Memory => "Your computer has no memory left. Work goes on by itself when you close something.",
-            Trouble::Other => "Your computer can't try out what the team makes at the moment. It goes on trying, and work goes on when it can.",
+            Trouble::Memory => "Too much is open on your computer. Close something, and work goes on by itself.",
+            Trouble::Other => "Your computer can't try out anything new at the moment. It keeps trying by itself.",
         };
         Some(says.into())
     }
@@ -533,7 +533,7 @@ mod tests {
             std::thread::sleep(project.paused().unwrap());
             project.pause_for(Trouble::Memory);
         }
-        assert!(project.trouble().unwrap().contains("no memory"));
+        assert!(project.trouble().unwrap().contains("Too much is open"));
         // Nothing passes by itself on a full disk.
         project.pause_for(Trouble::Disk);
         assert!(project.trouble().unwrap().contains("disk"));

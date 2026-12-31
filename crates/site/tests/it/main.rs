@@ -326,12 +326,12 @@ async fn a_question_comes_first_and_keeps_its_answers() {
     let asked = s.says("opus-1", "ben", "Where should they be?", json!(["Only here", "Everywhere"]), now());
     let page = site.get("/p/p").await.text;
     assert!(!page.contains("Nothing new yet") && page.contains("If you don’t answer by ") && !page.contains("aria-pressed"), "{}", seen(&page));
-    assert_eq!(site.post("/p/p/say", &format!("reply={}&text=Everywhere", asked.0)).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(site.post("/p/p/say", &format!("to={asked}&text=Everywhere")).await.status, StatusCode::NO_CONTENT);
     let page = site.get("/p/p").await.text;
     assert!(page.contains("value=\"Everywhere\" aria-pressed=\"true\"") && page.contains("value=\"Only here\" aria-pressed=\"false\""), "{page}");
     assert!(page.find("Nothing new yet") < page.find("Where should they be?") && !page.contains("If you don’t answer"));
     // Another one can still be pressed.
-    assert_eq!(site.post("/p/p/say", &format!("reply={}&text=Only+here", asked.0)).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(site.post("/p/p/say", &format!("to={asked}&text=Only+here")).await.status, StatusCode::NO_CONTENT);
     assert!(site.get("/p/p").await.text.contains("value=\"Only here\" aria-pressed=\"true\""));
 }
 
@@ -405,7 +405,7 @@ async fn a_way_that_was_not_taken_is_told_and_can_still_be_had() {
     let s = Story::new(&site.hub, "p", &["opus-1"]);
     let made = s.made("opus-1", None, "Pull the plug\nNothing is lost.\nNot: every minute, because a minute is long", Value::Null, now());
     let page = site.get(&format!("/p/p/outcome/{}", made.0)).await.text;
-    assert!(seen(&page).contains("Not taken: "), "{}", seen(&page));
+    assert!(seen(&page).contains("Decided against: "), "{}", seen(&page));
 }
 
 #[tokio::test]
@@ -463,7 +463,7 @@ async fn a_damaged_project_is_not_hidden_and_offers_its_copy() {
     assert!(all.contains("/p/p") && all.contains("/p/r") && seen(&all).contains("It can’t be opened"), "{all}");
     // Without a copy there is nothing to press.
     let page = site.get("/p/r").await.text;
-    assert!(seen(&page).contains("too new to have an earlier state") && !page.contains("/p/r/back"), "{page}");
+    assert!(seen(&page).contains("too new to go back to anything") && !page.contains("/p/r/back"), "{page}");
     let said = site.post("/p/r/back", "").await;
     assert_eq!((said.status, &*said.text), (StatusCode::CONFLICT, "There is no copy of r."));
 
@@ -490,7 +490,7 @@ async fn a_wish_that_nobody_said_a_word_about_is_still_a_sentence() {
     let (open, done) = (s.wish("photos of the sea", 2, "open"), s.wish("print them", 1, "done"));
     s.work("opus-1", Some(open), None, &[]);
     s.made("opus-1", Some(done), "", Value::Null, now());
-    s.sql("UPDATE tasks SET updated = ?1 WHERE id = ?2", &[&now(), &done]);
+    s.sql("UPDATE tasks SET done = ?1 WHERE id = ?2", &[&now(), &done]);
     let today = site.get("/p/p").await.text;
     assert!(today.contains("One thing got better") && today.contains(&format!("href=\"/p/p/goal/{}\"", done.0)) && !today.contains("Nothing new yet"), "{}", seen(&today));
     let goals = site.get("/p/p/goals").await.text;

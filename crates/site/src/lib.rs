@@ -24,7 +24,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
 use knujia_core::commands::{BringIn, Call, Say, SendHome};
-use knujia_core::ids::{ChangeId, MessageId};
+use knujia_core::ids::ChangeId;
 use knujia_core::objects::Source;
 use knujia_core::{Result, err};
 use knujia_hub::server::{Person, log};
@@ -193,8 +193,6 @@ struct Words {
     text: String,
     #[serde(default)]
     to: String,
-    /// The question that this answers.
-    reply: Option<i64>,
     /// What it is about: the outcome's id, which decides who hears it, and its title.
     #[serde(default)]
     about: String,
@@ -205,7 +203,7 @@ struct Words {
 
 async fn say(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(words): Form<Words>) -> Response {
     let about = [words.about, words.spot].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
-    let say = Call::Say(Say { to: Some(words.to).filter(|to| !to.is_empty()), text: words.text, reply_to: words.reply.map(MessageId), options: vec![] });
+    let say = Call::Say(Say { to: Some(words.to).filter(|to| !to.is_empty()), text: words.text, options: vec![] });
     done(ask(move || command(&*hub.project(&name)?, &who, &say, &about)).await)
 }
 

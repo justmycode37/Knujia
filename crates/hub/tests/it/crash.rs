@@ -1,8 +1,8 @@
 //! The hub is killed at any moment, checks fail, some of them for no reason, and reviewers repair
 //! things or disappear. Whatever was handed in has exactly one end, and nothing gets lost.
 
-use crate::storm::{Dice, edit, storms};
-use crate::world::{Agent, World};
+use super::storm::{Dice, edit, storms};
+use super::world::{Agent, World};
 use knujia_core::objects::{Source, files};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -18,7 +18,7 @@ fn go_on(who: &mut Agent, dice: &mut Dice) {
 }
 
 /// Repairs and lands everything that somebody still has. `false` if there is nothing.
-fn finish(who: &mut Agent) -> bool {
+pub fn finish(who: &mut Agent) -> bool {
     let begun = who.ok("start", json!({}));
     if begun.get("review").is_some() {
         // It may have been decided since.

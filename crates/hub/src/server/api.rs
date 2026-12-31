@@ -47,7 +47,8 @@ impl Server {
         let answer = self.route(&head, &mut body, with).await;
         if answer.is_err() {
             // Closing the connection while they still send would take the answer from them.
-            _ = timeout(LINGER, async { while let Some(Ok(_)) = body.frame().await {} }).await;
+            let until = Instant::now() + LINGER;
+            while let Ok(Some(Ok(_))) = tokio::time::timeout_at(until, body.frame()).await {}
         }
         let (status, body) = match answer {
             Ok(Some(body)) => (200, body),
@@ -168,7 +169,11 @@ impl Server {
         }
         match read::<Args>(body)?.create {
             None => json(json!({ "projects": self.hub.projects()? })),
-            Some(name) => json(json!({ "created": self.hub.create(&name)?.name })),
+            Some(name) => {
+                let created = self.hub.create(&name)?;
+                self.wake.notify_one();
+                json(json!({ "created": created.name }))
+            }
         }
     }
 

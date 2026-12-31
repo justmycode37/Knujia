@@ -146,34 +146,6 @@ fn without_markers<'a>(versions: [&[&'a [u8]]; 3]) -> [Vec<&'a [u8]>; 3] {
     })
 }
 
-/// Two versions that are the same without markers. A collision that both have in the same place, maybe
-/// under other names, nobody has settled. If only one has it, the other has settled it.
-fn with_common_markers<'a>([mine, theirs]: [&[&'a [u8]]; 2]) -> Vec<&'a [u8]> {
-    // Each block with the lines it is without markers.
-    let places = |lines: &[&[u8]]| {
-        let mut gone = 0;
-        marker_blocks(lines).into_iter().map(|b| {
-            let start = b.open - gone;
-            gone += b.split - b.base + 3;
-            (start..b.close + 1 - gone, b)
-        }).collect::<Vec<_>>()
-    };
-    let (mut left, mut done) = (vec![], 0);
-    let there = places(theirs);
-    let mut there = there.iter().peekable();
-    for (at, b) in places(mine) {
-        while there.next_if(|(other, _)| other.end <= at.start).is_some() {}
-        if there.peek().is_none_or(|(other, _)| other.start >= at.end) {
-            left.extend_from_slice(&mine[done..b.open]);
-            left.extend_from_slice(&mine[b.open + 1..b.base]);
-            left.extend_from_slice(&mine[b.split + 1..b.close]);
-            done = b.close + 1;
-        }
-    }
-    left.extend_from_slice(&mine[done..]);
-    left
-}
-
 fn push_unique(list: &mut Vec<String>, note: &str) {
     if !list.iter().any(|s| s == note) {
         list.push(note.to_string());
@@ -243,21 +215,22 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
         }
     }
     out.extend(&base[done..]);
-    if moved_apart([&base, &y.lines, &t.lines], &out.text) {
+    if comes_back([&base, &y.lines, &t.lines], &out.text) {
         return whole_conflict(&base.concat(), yours, trunk, labels);
     }
     TextMerge { text: out.text, regions, resolved }
 }
 
-/// Whether both sides moved the same line, but to different places: every version has it once, and the
-/// result twice. What is between markers is looked at anyway.
-fn moved_apart(versions: [&[&[u8]]; 3], merged: &[u8]) -> bool {
-    let mut twice = count(&lines(merged), |line| !line.trim_ascii().is_empty());
-    twice.retain(|_, count| *count == 2);
-    !twice.is_empty() && {
-        let counts = versions.map(|version| count(version, |line| twice.contains_key(line)));
-        twice.keys().any(|line| counts.iter().all(|count| count.get(line) == Some(&1)))
-    }
+/// Whether a line that was there once has come back: one side deleted it and the other moved it, or both
+/// moved it to different places. No lines collide then. Whoever settles what is between markers sees the
+/// line there, but not that it is twice elsewhere.
+fn comes_back(versions: [&[&[u8]]; 3], merged: &[u8]) -> bool {
+    let [base, yours, trunk] = versions.map(|lines| count(lines).0);
+    let (now, inside) = count(&lines(merged));
+    base.into_iter().filter(|(_, was)| *was == 1).any(|(line, _)| {
+        let [yours, trunk] = [&yours, &trunk].map(|side| side.get(line).copied().unwrap_or(0));
+        yours.max(trunk) < 2 && now.get(line).is_some_and(|now| *now > yours.min(trunk).max(inside.contains(line).into()))
+    })
 }
 
 /// Whether two changes add the same block, or nearly. Lines without a word are in every block.
@@ -279,19 +252,19 @@ fn new_lines<'a>(old: &[&'a [u8]], now: &[&'a [u8]]) -> HashMap<&'a [u8], usize>
     count
 }
 
-/// How often each of the lines asked for is there outside of markers. Only between them counts as once.
-fn count<'a>(lines: &[&'a [u8]], wanted: impl Fn(&[u8]) -> bool) -> HashMap<&'a [u8], usize> {
-    let mut count = HashMap::new();
-    let blocks = marker_blocks(lines);
+/// How often each line with a word in it is there, and which are between markers. Those count as once.
+fn count<'a>(lines: &[&'a [u8]]) -> (HashMap<&'a [u8], usize>, HashSet<&'a [u8]>) {
+    let says = |line: &&'a [u8]| Some(line.trim_ascii()).filter(|line| line.iter().any(u8::is_ascii_alphanumeric));
+    let (mut count, mut inside) = (HashMap::new(), HashSet::new());
     let mut from = 0;
-    for (open, next) in blocks.iter().map(|b| (b.open, b.close + 1)).chain([(lines.len(), 0)]) {
-        lines[from..open].iter().filter(|line| wanted(line)).for_each(|line| *count.entry(*line).or_insert(0) += 1);
-        from = next;
+    for b in marker_blocks(lines) {
+        lines[from..b.open].iter().filter_map(says).for_each(|line| *count.entry(line).or_default() += 1);
+        inside.extend(lines[b.open + 1..b.close].iter().filter_map(says));
+        from = b.close + 1;
     }
-    for line in blocks.iter().flat_map(|b| &lines[b.open..b.close]).filter(|line| wanted(line)) {
-        count.entry(*line).or_insert(1);
-    }
-    count
+    lines[from..].iter().filter_map(says).for_each(|line| *count.entry(line).or_default() += 1);
+    inside.iter().for_each(|line| _ = count.entry(line).or_insert(1));
+    (count, inside)
 }
 
 /// Emits a conflict minimizing its scope zealously: lines common to both sides at the edges OR
@@ -309,7 +282,9 @@ fn emit_conflict_zealous(
     let marked = [mine, theirs];
     let [old, mine, theirs] = &without_markers([old, mine, theirs]);
     if mine == theirs {
-        return out.extend(&with_common_markers(marked));
+        // An older collision that one side has settled is settled. If both still have one here, it stays.
+        let is_open = marked.iter().all(|side| !marker_blocks(side).is_empty());
+        return out.extend(if is_open { marked[0] } else { mine });
     }
     let head = mine.iter().zip(theirs).take_while(|(a, b)| a == b).count();
     let tail = mine[head..].iter().rev().zip(theirs[head..].iter().rev()).take_while(|(a, b)| a == b).count();
@@ -933,27 +908,6 @@ fn resolve_doc<'a>(base: &[&'a [u8]], at: Range<usize>, sides: [(&[&'a [u8]], Ra
             }
         }
     }
-    // 7. Adjacent disjoint line edits in documentation prose: one side left the leading line(s)
-    // of `old` untouched and edited only the rest, while the other left the trailing line(s) of
-    // `old` untouched and edited only the start (never renaming headings or deleting content).
-    if old.len() >= 2 && fences_balanced(old) && fences_balanced(mine) && fences_balanced(theirs) {
-        let has_heading = |ls: &[&[u8]]| ls.iter().any(|l| doc_heading_level(l).is_some());
-        if !has_heading(old) && !has_heading(mine) && !has_heading(theirs) {
-            for (head_side, tail_side) in [(mine, theirs), (theirs, mine)] {
-                for split in 1..old.len() {
-                    let (o_head, o_tail) = old.split_at(split);
-                    if let (Some(new_tail), Some(new_head)) = (head_side.strip_prefix(o_head), tail_side.strip_suffix(o_tail))
-                        && !new_head.is_empty()
-                        && !new_tail.is_empty()
-                        && new_head != o_head
-                        && new_tail != o_tail
-                    {
-                        return Some(([new_head, new_tail].concat(), "adjacent prose lines merged"));
-                    }
-                }
-            }
-        }
-    }
     None
 }
 
@@ -1072,7 +1026,8 @@ fn with_syntax(
             return None;
         }
         let text = syntax.merge(path, base, yours, trunk)?;
-        (!has_markers(&text)).then_some(TextMerge {
+        let comes_back = || comes_back([base, yours, trunk].map(lines).each_ref().map(Vec::as_slice), &text);
+        (!has_markers(&text) && !comes_back()).then_some(TextMerge {
             text,
             regions: vec![],
             resolved: vec!["merged by syntax".into()],
@@ -1820,10 +1775,12 @@ mod tests {
             let mut next = random(seed);
             // Which of several equal lines is meant nobody can know. Then only who is who may not matter.
             let brackets = next(2) == 0;
-            let base: Vec<String> = (0..2 + next(6)).map(|i| if brackets && next(5) == 0 { "}\n".into() } else { format!("line {i}\n") }).collect();
+            // In some, each side also moves a block, near or far, and maybe further in. It does little else then.
+            let moves = next(3) == 0;
+            let base: Vec<String> = (0..2 + next(9)).map(|i| if brackets && next(5) == 0 { "}\n".into() } else { format!("line {i}\n") }).collect();
             // What a side does to a line, and what it writes behind it. Often both do the same.
             let mut work = |line: &String| {
-                let mut one = || (if line == "}\n" { 0 } else { [0, 0, 1, 2, 3][next(5)] }, if next(4) == 0 { 1 + next(2) } else { 0 });
+                let mut one = || (if line == "}\n" || moves && next(4) > 0 { 0 } else { [0, 0, 1, 2, 3][next(5)] }, if next(4) == 0 { 1 + next(2) } else { 0 });
                 let (yours, trunk) = (one(), one());
                 [yours, if next(3) == 0 { yours } else { trunk }]
             };
@@ -1835,12 +1792,28 @@ mod tests {
                 };
                 base.iter().zip(all).enumerate().map(line).collect()
             };
-            let of = |side: usize| text(&work.iter().map(|sides| sides[side]).collect::<Vec<_>>());
+            let mut moved = |text: String| {
+                let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+                if moves && !lines.is_empty() {
+                    let from = next(lines.len());
+                    let indent = ["", "    "][next(2)];
+                    let block: Vec<String> = lines.drain(from..(from + 1 + next(3)).min(lines.len())).map(|line| format!("{indent}{line}")).collect();
+                    let to = next(lines.len() + 1);
+                    lines.splice(to..to, block);
+                }
+                lines.concat()
+            };
+            let [yours, trunk] = [0, 1].map(|side| moved(text(&work.iter().map(|sides| sides[side]).collect::<Vec<_>>())));
             let both = |a: usize, b: usize| if a == b || b == 0 { Some(a) } else { (a == 0).then_some(b) };
             let all: Option<Vec<_>> = work.iter().map(|[y, t]| Some((both(y.0, t.0)?, both(y.1, t.1)?))).collect();
-            let (one, two) = (merge(&base.concat(), &of(0), &of(1)), merge(&base.concat(), &of(1), &of(0)));
-            assert_eq!(one.1, two.1, "seed {seed}: {base:?} {work:?}\n{}\n{}", one.0, two.0);
+            let (one, two) = (merge(&base.concat(), &yours, &trunk), merge(&base.concat(), &trunk, &yours));
+            assert_eq!(one.1 == 0, two.1 == 0, "seed {seed}: {base:?}\n{yours}\n{trunk}\n{}\n{}", one.0, two.0);
             if one.1 == 0 && !brackets {
+                let times = |text: &str, line: &String| text.lines().filter(|l| l.trim() == line.trim()).count();
+                let back = base.iter().find(|line| times(&one.0, line) > times(&yours, line).min(times(&trunk, line)));
+                assert_eq!(back, None, "seed {seed}: it came back\n{}\nyours\n{yours}\ntrunk\n{trunk}\nmerged\n{}", base.concat(), one.0);
+            }
+            if one.1 == 0 && !brackets && !moves {
                 let all = all.unwrap_or_else(|| panic!("seed {seed}: they disagree, and nobody hears of it: {base:?} {work:?}\n{}", one.0));
                 assert_eq!((&one.0, &two.0), (&text(&all), &one.0), "seed {seed}: {base:?} {work:?}");
             }
@@ -1849,11 +1822,15 @@ mod tests {
 
     #[test]
     fn a_line_that_both_moved_does_not_hide_behind_another_conflict() {
-        let m = merge_text(b"A\nB\nC\nD\nE\nF\nG\nH\nI\nJ\n", b"A\nD\nB\nC\nE\nF\nG\nH\nI\nX\n", b"A\nB\nC\nE\nF\nD\nG\nH\nI\nY\n", &Labels::default());
-        let text = String::from_utf8(m.text).unwrap();
-        let merged: Vec<&[u8]> = lines(text.as_bytes());
-        let inside = |i: usize| marker_blocks(&merged).iter().any(|b| b.open < i && i < b.close);
-        assert!((0..merged.len()).filter(|i| merged[*i] == b"D\n" && !inside(*i)).count() < 2, "{text}");
+        let far = ["A\nB\nC\nD\nE\nF\nG\nH\nI\nJ\n", "A\nD\nB\nC\nE\nF\nG\nH\nI\nX\n", "A\nB\nC\nE\nF\nD\nG\nH\nI\nY\n"];
+        // The other one is about the same line.
+        let near = ["D\n2\n9\n", "2\n9\nD\n", "18\n23\n2\nD\n11\n9\n"];
+        for [base, yours, trunk] in [far, near] {
+            let text = merge(base, yours, trunk).0;
+            let merged: Vec<&[u8]> = lines(text.as_bytes());
+            let inside = |i: usize| marker_blocks(&merged).iter().any(|b| b.open < i && i < b.close);
+            assert!((0..merged.len()).filter(|i| merged[*i] == b"D\n" && !inside(*i)).count() < 2, "{text}");
+        }
     }
 
     #[test]
@@ -1881,10 +1858,28 @@ mod tests {
             };
             let [yours, trunk] = [0, 1].map(|_| (0..count).map(|_| next(2) == 0).collect::<Vec<_>>());
             let left: Vec<bool> = yours.iter().zip(&trunk).map(|(y, t)| *y && *t).collect();
-            for base in ["a\nb\nc\n".to_string(), text(&vec![true; count])] {
-                assert_eq!(merge(&base, &text(&yours), &text(&trunk)), (text(&left), 0, vec![]), "seed {seed}");
-            }
+            assert_eq!(merge(&text(&vec![true; count]), &text(&yours), &text(&trunk)), (text(&left), 0, vec![]), "seed {seed}");
+            // As one change it stays open as long as both have something open in it.
+            let left = if yours.contains(&true) && trunk.contains(&true) { yours.clone() } else { vec![false; count] };
+            assert_eq!(merge("a\nb\nc\n", &text(&yours), &text(&trunk)), (text(&left), 0, vec![]), "seed {seed}");
         }
+    }
+
+    #[test]
+    fn a_collision_that_nobody_has_settled_stays_even_with_nothing_on_both_sides() {
+        let text = |name: &str| format!("a\n{OPEN}{name}\n{BASE}\ngone\n{SPLIT}\n{CLOSE}{name}\nb\n");
+        for base in ["a\ngone\nb\n", "a\nb\n", &text("one")] {
+            assert_eq!(merge(base, &text("two"), &text("three")).0, text("two"));
+        }
+    }
+
+    #[test]
+    fn a_long_document_that_one_side_wrote_anew_does_not_make_it_slow() {
+        let text = |word: &str, last: &str| (0..40_000).map(|i| format!("{word} {i}\n")).collect::<String>() + last + "\n";
+        let begun = std::time::Instant::now();
+        let merged = merge_one(Some(&text("old", "end")), &text("new", "end"), &text("old", "The end."), "a.md", &Options::default());
+        assert!(!merged.regions.is_empty());
+        assert!(begun.elapsed().as_secs() < 10, "{:?}", begun.elapsed());
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! Everybody lands at the same moment. Whatever was worked out before somebody else was faster
 //! must not count any more.
 
-use crate::crash::check;
-use crate::world::{Agent, World};
+use super::crash::check;
+use super::world::{Agent, World};
 use knujia_core::commands::Call;
 use knujia_core::wire::Blobs;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Barrier, Mutex};
+use std::time::Duration;
 
 /// Four agents at once, each of whom does something again and again.
 fn at_once(world: &World, times: usize, turn: impl Fn(&mut Agent, usize) + Sync) {
@@ -74,7 +75,7 @@ fn nobody_is_told_to_stop_while_something_comes_back() {
             // Several times, so that one of them falls right between.
             for _ in 0..4 {
                 let answer = Value::from(world.project.call(&ann.who, "", &Call::read("start", json!({})).unwrap(), None, &Blobs::new()).unwrap().reply);
-                assert!(answer["next"] != "Stop.", "{i}: {answer}");
+                assert!(answer["next"] != super::world::DONE, "{i}: {answer}");
             }
         });
     }
@@ -100,4 +101,25 @@ fn whoever_asks_at_the_same_moment_gets_another_task() {
     let got = got.into_inner().unwrap();
     let tasks: BTreeSet<_> = got.iter().map(|(task, _)| task).collect();
     assert_eq!((got.len(), tasks.len()), (32, 32), "{got:#?}");
+}
+
+/// Whoever has worked out that nothing is left to check doesn't know yet of a check that comes now.
+#[test]
+fn nothing_lands_without_a_check_that_was_there_before() {
+    let world = World::with(&[("a.txt", "0\n")]);
+    let mut ann = world.agent("ann");
+    let newest = || world.count("SELECT max(id) FROM changes");
+    for i in 0..60 {
+        world.rules(json!({ "checks": [] }));
+        ann.write(&format!("{i}.txt"), "new\n");
+        let begin = Barrier::new(2);
+        let before = std::thread::scope(|threads| {
+            threads.spawn(|| { begin.wait(); ann.land("Counted") });
+            begin.wait();
+            std::thread::sleep(Duration::from_micros(i % 20 * 100));
+            world.rules(json!({ "checks": [{ "name": "no", "run": "false" }] }));
+            newest()
+        });
+        assert_eq!(newest(), before, "round {i}");
+    }
 }

@@ -1,6 +1,6 @@
 //! What must be said is said once, and what doesn't matter is never said.
 
-use crate::world::{Agent, World};
+use super::world::{Agent, World};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -630,4 +630,46 @@ fn what_an_agent_believes_is_true_after_every_hook() {
             }
         }
     }
+}
+
+#[test]
+fn whoever_uses_thousands_of_functions_that_change_is_told_at_once_and_briefly() {
+    const MANY: usize = 2000;
+    let names = |args: &str| (0..MANY).map(|i| format!("pub fn name{i}({args}) {{}}\n")).collect::<String>();
+    let world = World::with(&[("src/names.rs", &names("a: u8")), ("src/user.rs", "use crate::names;\n")]);
+    let mut ann = at_work(&world, "ann");
+    ann.write("src/user.rs", &format!("use crate::names;\n\nfn all() {{\n{}}}\n", (0..MANY).map(|i| format!("    names::name{i}(1);\n")).collect::<String>()));
+    after(&mut ann);
+    let mut ben = at_work(&world, "ben");
+    ben.write("src/names.rs", &names("a: u8, b: u8"));
+    ben.land("Names take b too");
+    let started = std::time::Instant::now();
+    let heard = after(&mut ann);
+    let back = ann.land("Use all names");
+    assert_eq!(
+        heard,
+        [format!("{TRUNK}, C3 by ben: src/names.rs: name0() takes b: u8 too (you use it in src/user.rs:4); name1() takes b: u8 too (you use it in src/user.rs:5); name10() takes b: u8 too (you use it in src/user.rs:14); also name100(), name1000(), name1001(), name1002() and 1993 more")]
+    );
+    let used = back["you_use"].as_array().unwrap();
+    assert_eq!((used.len(), &used[0], &used[12]), (13, &json!("src/user.rs:4: name0() takes b: u8 too (src/names.rs)"), &json!("and 1988 more from src/names.rs")));
+    // It has heard of all of them.
+    assert_eq!(after(&mut ann), NONE);
+    // It takes one. When each name was looked for anew it took six minutes.
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}
+
+#[test]
+fn whoever_collides_in_many_files_reads_of_ten() {
+    let files: Vec<(String, String)> = (0..30).map(|i| (format!("src/f{i:02}.txt"), "a\n".into())).collect();
+    let world = World::with(&files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>());
+    let (mut ann, mut ben) = (at_work(&world, "ann"), at_work(&world, "ben"));
+    files.iter().for_each(|(path, _)| ann.write(path, "ann\n"));
+    ann.save();
+    files.iter().for_each(|(path, _)| ben.write(path, "ben\n"));
+    ben.land("Ben everywhere");
+    let saved = ann.save();
+    let collides = saved["collides"].as_array().unwrap();
+    assert_eq!((collides.len(), &collides[10]["path"]), (11, &json!("and 20 more files: start lists them all")), "{saved:#}");
+    // Which ones, it hears all the same.
+    assert_eq!(ann.call("start", json!({})).unwrap()["to_settle"].as_array().unwrap().len(), 30);
 }

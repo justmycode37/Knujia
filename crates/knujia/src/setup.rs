@@ -117,7 +117,7 @@ pub fn connect(words: &[String]) -> Result<Reply> {
 fn connect_in(project: &Path) -> Result<Reply> {
     install()?;
     let here = PROGRAMS.iter().filter(|p| p.is_here()).collect::<Vec<_>>();
-    let mut reply = reply! { "connected": some(here.iter().map(|p| p.title), 9) }.and(tell(project, &here, Some(&Launch::new()))?);
+    let mut reply = reply! { "connected": some(here.iter().map(|p| p.title), 9) }.and(tell(project, &here, Some(&Launch::here()))?);
     reply.put("next", here.iter().filter_map(|p| p.ask).collect::<Vec<_>>());
     Ok(reply)
 }

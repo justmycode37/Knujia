@@ -8,9 +8,9 @@
 use crate::disk::{self, Stat, Way, What};
 use crate::index::{Dir, Entry, Index, Intent, Now, Place, Step};
 use crate::watch::Dirty;
-use crate::{Own, Put, bring, scan};
+use crate::{Own, Put, bring, private, scan};
 use knujia_core::objects::{FileRef, missing};
-use knujia_core::paths::fold_name;
+use knujia_core::paths::{MOST_DIRS, fold_name};
 use knujia_core::wire::Blobs;
 use knujia_core::{Hash, Result, err, fail};
 use rayon::prelude::*;
@@ -72,7 +72,7 @@ impl Mover<'_> {
         }
         // Something that was left behind must not go along with a new directory.
         self.clean_up()?;
-        self.write(&steps, content).inspect_err(|_| _ = self.clean_up())?;
+        self.write(&steps, content).and_then(|()| self.keep_private(&steps)).inspect_err(|_| _ = self.clean_up())?;
         let intent = Intent { place, steps, left_out: left_out.to_vec() };
         if !intent.steps.is_empty() {
             self.index.commit(self.index.place, Some(intent.clone()), &Dir::default()).inspect_err(|_| _ = self.clean_up())?;
@@ -104,7 +104,7 @@ impl Mover<'_> {
         if self.index.files().is_empty() && disk::list(self.root)?.iter().all(|(name, ..)| name == b".knujia") {
             return Ok(false);
         }
-        let mut way = Way::new(self.root);
+        let (mut way, private) = (Way::new(self.root), private::listed(self.own)?);
         for Step { path, after } in steps {
             let now = self.index.files().get(path).now;
             let Some((dir, name)) = way.to(path)? else {
@@ -113,7 +113,7 @@ impl Mover<'_> {
             let same = match (disk::stat(dir, name)?, now) {
                 (Some((What::File(kind), stat)), Some(now)) => kind == now.file.kind && now.stat == Some(stat) || !disk::is_strange(dir, name, &[Some(now.file)])?,
                 // What would never be sent anyway may go: it is ignored, or can't be stored.
-                (Some((What::File(_), _)), None) => scan::is_ignored(self.root, path) || disk::read(dir, name).map_or(true, |found| found.map(|(file, _)| file) == *after),
+                (Some((What::File(_), _)), None) => scan::is_ignored(self.root, path, &private) || disk::read(dir, name).map_or(true, |found| found.map(|(file, _)| file) == *after),
                 // A directory in the place of a file that doesn't exist yet: its files are looked
                 // at when it has to go.
                 (_, now) => now.is_none(),
@@ -123,6 +123,15 @@ impl Mover<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// Before another `.gitignore` comes, or one goes.
+    fn keep_private(&self, steps: &[Step]) -> Result<()> {
+        let rules = steps.iter().filter_map(|step| {
+            let (above, name) = step.path.split_at(step.path.rfind('/').map_or(0, |i| i + 1));
+            (fold_name(name) == ".gitignore").then_some((above, step.after.is_some()))
+        });
+        Ok(private::add(self.own, &private::uncovered(self.root, self.new, &rules.collect())?)?)
     }
 
     /// Makes all new files, in the place where they wait.
@@ -377,14 +386,14 @@ impl Mover<'_> {
                 rustix::fs::renameat(dir, &*real, dir, name)?;
                 return Ok(true);
             }
-            if remove_empty_below(dir, name)? {
+            if remove_empty_below(dir, name, 0)? {
                 return Ok(true);
             }
         }
         let there = format!("{}{real}", path.strip_suffix(name).unwrap_or_default());
         let mut dirty = Dirty::default();
         dirty.add(&there, true);
-        let unsent = scan::look(self.root, self.index.files(), &dirty)?.change.edits();
+        let unsent = scan::look(self.root, self.index.files(), &dirty, private::listed(self.own)?)?.change.edits();
         if unsent.iter().any(|(edit, now)| now.is_some() && edit.strip_prefix(&there).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))) {
             return Ok(false);
         }
@@ -443,12 +452,13 @@ fn read_at(way: &mut Way, path: &str) -> Result<Option<FileRef>> {
     Ok(disk::read(dir, name)?.map(|(file, _)| file))
 }
 
-/// Removes a directory that holds nothing but empty directories. Says whether it is gone.
-fn remove_empty_below(dir: BorrowedFd, name: &str) -> Result<bool> {
+/// Removes a directory that holds nothing but empty directories. Says whether it is gone. With too many
+/// in each other it stays, like one with files.
+fn remove_empty_below(dir: BorrowedFd, name: &str, depth: usize) -> Result<bool> {
     let Some(inside) = disk::open_dir(dir, name)? else { return Ok(true) };
     for (below, what, _) in disk::list(inside.as_fd())? {
         let Ok(below) = String::from_utf8(below) else { return Ok(false) };
-        if what != What::Dir || !remove_empty_below(inside.as_fd(), &below)? {
+        if what != What::Dir || depth == MOST_DIRS || !remove_empty_below(inside.as_fd(), &below, depth + 1)? {
             return Ok(false);
         }
     }

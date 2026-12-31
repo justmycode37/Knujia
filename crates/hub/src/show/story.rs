@@ -140,17 +140,17 @@ fn earlier(look: &Look, (before, after): (Hash, Hash), path: &str, touched: Vec<
     }
     let Some(Symbol { name, .. }) = &part.symbol else { return Ok(None) };
     let found = |f: &File, s: &Symbol| Some(Part::new(f, Some(s), &s.lines));
-    if let Some(f) = &here && let Some(s) = f.outline(look.versions).iter().find(|s| s.name == *name) {
+    if let Some(f) = &here && let Some(s) = f.read(look.versions).outline.iter().find(|s| s.name == *name) {
         return Ok(found(f, s));
     }
     let elsewhere = touched.iter().filter(|p| *p != path).filter_map(|p| look.file_in(before, p).transpose()).collect::<Result<Vec<_>>>()?;
     let old: Vec<File> = here.into_iter().chain(elsewhere).collect();
     let mut now: Vec<Symbol> = vec![];
     for path in [&part.path].into_iter().chain(old.iter().map(|f| &f.path).filter(|p| **p != part.path)) {
-        now.extend(look.file_in(after, path)?.map_or(vec![], |f| f.outline(look.versions).to_vec()));
+        now.extend(look.file_in(after, path)?.map_or(vec![], |f| f.read(look.versions).outline.clone()));
     }
     let Some(this) = now.iter().find(|s| s.name == *name) else { return Ok(None) };
-    Ok(old.iter().find_map(|f| f.outline(look.versions).iter().find(|s| became(s, &now).is_some_and(|s| std::ptr::eq(s, this))).and_then(|s| found(f, s))))
+    Ok(old.iter().find_map(|f| f.read(look.versions).outline.iter().find(|s| became(s, &now).is_some_and(|s| std::ptr::eq(s, this))).and_then(|s| found(f, s))))
 }
 
 /// These lines of a text. They count from 1.

@@ -140,7 +140,7 @@ pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::objects::Kind;
+    use crate::objects::{Entry, Kind, Node, Tree};
     use serde_json::json;
 
     #[test]
@@ -156,6 +156,36 @@ mod tests {
         *packed.last_mut().unwrap() ^= 1;
         assert!(unpack::<Request>(&packed).unwrap_err().is("damaged"));
         assert!(unpack::<Request>(&packed[..packed.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn whatever_arrives_is_a_message_or_an_error() {
+        let data: Arc<[u8]> = b"hello".as_slice().into();
+        let hash = Hash::of(&data);
+        let edits = [("a/b".to_string(), Some(FileRef { kind: Kind::File, hash }))].into();
+        let desk = Desk { workspace: None, tree: hash, stamp: 1, turn: 2, edits, read: vec![], stays: false };
+        let message = pack(&Request { args: json!({ "note": "x" }), desk: Some(desk), model: String::new() }, &[(hash, data)]).unwrap();
+        let tree = Tree::new(["a", "ä"].map(|name| Entry { name: name.into(), node: Node::Dir(hash) }).into()).encode();
+        let mut seed = 5u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..3000 {
+            for (whole, is_message) in [(&message, true), (&tree, false)] {
+                let mut bytes = whole.clone();
+                for _ in 0..1 + below(3) {
+                    let at = below(bytes.len());
+                    match below(4) {
+                        0 => bytes.truncate(at.max(1)),
+                        1 => bytes[at] ^= 1 << below(8),
+                        2 => bytes[at..].iter_mut().take(4).for_each(|byte| *byte = 0xff),
+                        _ => bytes.splice(at..at, b"[{\"a\":".repeat(1 + below(2000))).for_each(drop),
+                    }
+                }
+                if is_message { _ = unpack::<Request>(&bytes) } else { _ = Tree::decode(&bytes) }
+            }
+        }
     }
 
     #[test]

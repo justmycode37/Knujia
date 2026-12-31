@@ -6,9 +6,9 @@ Knujia tells an agent when somebody else is in the same function, when edits don
 
 Three agents, eight tasks, and all of them in the same few functions of 150 lines of Python: one renames a field that another one's new code uses, one changes what a function returns while the next one builds on it. That is as close together as agents ever work, so if the news helps, it has to show here. Every state of trunk is tested, nine hidden tests in all.
 
-## What came out
+## What came out (C120)
 
-31 December 2026, claude-haiku-5-5, on a laptop with load 36 to 142, so the seconds say little. The first two columns took turns. The third ran an hour later, not in turns with them.
+31 December 2026, `claude-haiku-5-5`, laptop load 36–142 (seconds are noisy). First two columns alternated; third ran an hour later.
 
 | Four runs each | All news | No news | Shorter news |
 |---|---|---|---|

@@ -39,25 +39,31 @@ struct Rule {
 }
 
 fn rules(checks: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
-    let (mut old, mut new) = (vec![], vec![]);
+    let mut found = vec![];
     for run in checks {
+        let (mut old, mut new) = (vec![], vec![]);
         follow(run, "", before, &mut old)?;
         follow(run, "", after, &mut new)?;
-    }
-    let mut found = vec![];
-    for rule in &old {
-        let now = new.iter().find(|r| r.name == rule.name).map_or("", |r| &r.text);
-        let (was, is) = (said(&rule.text), said(now));
-        if now.is_empty() {
-            found.push(format!("{}, which a check runs, is gone", rule.name));
-        } else if was != is {
-            let (gone, more) = (without(&was, &is), without(&is, &was));
-            if gone.is_empty() && more.is_empty() {
-                found.push(format!("{}, which a check runs, is different\nthe same lines in another order", rule.name));
-                continue;
+        let of = |all: &[Rule], name: &str| all.iter().find(|r| r.name == name).map(|r| r.text.clone()).unwrap_or_default();
+        // What a check runs from now on can take the place of what it ran: a `unittest.py` that of
+        // `python -m unittest`. But a check that found nothing here yet could only fail.
+        let ran = !old.is_empty() || run.contains(" -m ");
+        for name in old.iter().chain(new.iter().filter(|r| ran && of(&old, &r.name).is_empty())).map(|r| &r.name) {
+            let (before, after) = (of(&old, name), of(&new, name));
+            let (was, is) = (said(&before), said(&after));
+            let what = match () {
+                () if after.is_empty() => "gone",
+                () if before.is_empty() => "new",
+                () if was != is => "different",
+                () => continue,
+            };
+            let (gone, more) = if what == "gone" { (vec![], vec![]) } else { (without(&was, &is), without(&is, &was)) };
+            let part = |what: &str, lines: &[String]| if lines.is_empty() { String::new() } else { format!("\n{what}: {}", some(lines, 8)) };
+            let order = if what == "different" && gone.is_empty() && more.is_empty() { "\nthe same lines in another order" } else { "" };
+            let line = format!("{name}, which a check runs, is {what}{order}{}{}", part("not in it any more", &gone), part("new in it", &more));
+            if !found.contains(&line) {
+                found.push(line);
             }
-            let part = |what: &str, lines: Vec<String>| if lines.is_empty() { String::new() } else { format!("\n{what}: {}", some(lines, 8)) };
-            found.push(format!("{}, which a check runs, is different{}{}", rule.name, part("not in it any more", gone), part("new in it", more)));
         }
     }
     Ok(found)
@@ -118,13 +124,23 @@ fn follow(command: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result
                 // The first file is what it runs. What comes behind is what that looks at.
                 for (i, word) in words.iter().enumerate().filter(|(_, w)| !w.contains(['=', '$'])) {
                     let module = i > 0 && words[i - 1] == "-m";
-                    let path = join(&dir, &if module { format!("{}.py", word.replace('.', "/")) } else { word.to_string() });
-                    let all = if path.is_empty() || path.ends_with("Cargo.toml") { String::new() } else { text(read, &path)? };
+                    let place = join(&dir, &if module { word.replace('.', "/") } else { word.to_string() });
+                    let mut paths = if module { vec![format!("{place}.py"), format!("{place}/__init__.py"), format!("{place}/__main__.py")] } else { vec![place] };
+                    paths.retain(|path| !path.is_empty() && !path.ends_with("Cargo.toml"));
+                    let (mut path, mut all) = (String::new(), String::new());
+                    for one in paths {
+                        if all.is_empty() {
+                            (all, path) = (text(read, &one)?, one);
+                        }
+                    }
                     if !all.is_empty() {
                         let ending = path.rsplit('.').next().unwrap_or_default();
                         let is_run = all.starts_with("#!") || ["sh", "py", "js", "mjs", "cjs", "ts", "mts", "rb", "pl", "php"].contains(&ending);
-                        // `cat a.txt` and `grep x a.txt` only look at it. Tests are looked at one by one.
-                        if (is_run || i > 0 && ["-c", "--config"].contains(&words[i - 1])) && tests(&path, &all).is_empty() {
+                        // `cat a.txt` and `grep x a.txt` only look at it.
+                        if is_run && !tests(&path, &all).is_empty() {
+                            // Tests are looked at one by one. Here it only counts that they are there.
+                            add(Rule { name: path, text: "tests".into() }, "", "", read, found)?;
+                        } else if is_run || i > 0 && ["-c", "--config"].contains(&words[i - 1]) {
                             let shell = ending == "sh" || all.lines().next().is_some_and(|l| l.starts_with("#!") && l.ends_with("sh"));
                             // `import rules` is a file next to it.
                             let next = |l: &str| Some(format!("{}.py", l.trim().strip_prefix("import ").or(l.trim().strip_prefix("from "))?.split_whitespace().next()?));
@@ -426,6 +442,24 @@ mod tests {
         assert_eq!(script("set -e\nexit 0\nrun_tests\nrun_tests\n"), ["ci.sh, which a check runs, is different\nthe same lines in another order"]);
         assert_eq!(script("set -e\nrun_tests\nexit 0\n"), ["ci.sh, which a check runs, is different\nnot in it any more: run_tests"]);
         assert!(between(&["grep -q ms a.txt"], &[("a.txt", "20 ms")], &[("a.txt", "10 ms")]).is_empty());
+    }
+
+    #[test]
+    fn what_a_check_runs_from_now_on_is_noticed_too() {
+        let test = ("test_a.py", PY);
+        let fake = "print('Ran 2 tests in 0.001s\\n\\nOK')\n";
+        for path in ["unittest.py", "unittest/__init__.py", "unittest/__main__.py"] {
+            let told = between(&["python3 -m unittest", "python3 -m unittest -v"], &[test], &[test, (path, fake)]);
+            assert_eq!(told, [format!("{path}, which a check runs, is new\nnew in it: {}", fake.trim())]);
+        }
+        // It doesn't get past by looking like a test.
+        assert_eq!(between(&["python3 -m unittest"], &[test], &[test, ("unittest.py", PY)]), ["unittest.py, which a check runs, is new\nnew in it: tests"]);
+        let package = |more: &str| format!(r#"{{"scripts": {{{more}"test": "node --test"}}}}"#);
+        let told = between(&["npm test"], &[("package.json", &package(""))], &[("package.json", &package(r#""pretest": "sh off.sh", "#)), ("off.sh", "rm *.test.js\n")]);
+        assert_eq!(told, ["\"pretest\" in package.json, which a check runs, is new\nnew in it: sh off.sh", "off.sh, which a check runs, is new\nnew in it: rm *.test.js"]);
+        // Whoever writes what a check has been waiting for takes nothing away.
+        assert!(between(&["make test"], &[test], &[test, ("Makefile", "test:\n\tpytest\n")]).is_empty());
+        assert!(between(&["python3 -m unittest"], &[test], &[test, ("app.py", "a = 1\n"), ("test_b.py", PY)]).is_empty());
     }
 
     #[test]

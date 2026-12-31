@@ -10,6 +10,7 @@ use super::Host;
 use super::signin::{self, Pass};
 use knujia_checks::{Group, Walls};
 use knujia_core::Result;
+use knujia_folder::Own;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,6 +76,15 @@ pub fn find(name: &str) -> Option<&'static Program> {
     PROGRAMS.iter().find(|p| p.name == name || p.title.to_lowercase() == name || p.also.contains(&&*name))
 }
 
+/// Clears away the temporary files of an agent. Every look at a page with Chrome leaves 50 MB there.
+pub fn tidy_up(dir: &Path) {
+    if let Some((at, name)) = TMP.rsplit_once('/')
+        && let Ok(own) = Own::open(dir, at.as_ref())
+    {
+        own.remove_all(name);
+    }
+}
+
 fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|word| word.to_string()).collect()
 }
@@ -131,7 +141,7 @@ impl Program {
         if let ("codex", [settings]) = (self.name, launch.settings) {
             let effort = &launch.model.effort;
             let effort = if effort.is_empty() { String::new() } else { format!("model_reasoning_effort = \"{effort}\"\n") };
-            signin::put(dir, &Path::new(HOME).join(".codex/config.toml"), &format!("project_root_markers = []\n{effort}{settings}"))?;
+            signin::put(dir, &format!("{HOME}/.codex/config.toml"), &format!("project_root_markers = []\n{effort}{settings}"))?;
         }
         Ok(command)
     }
@@ -196,10 +206,14 @@ impl Program {
         command.args(self.signed_in);
         let mut asked = Group::start(command, dir, |mut read| _ = std::io::copy(&mut read, &mut std::io::sink())).ok()?;
         let begun = Instant::now();
+        let mut pause = Duration::from_millis(1);
         while begun.elapsed() < Duration::from_secs(20) {
             match asked.ended() {
                 Ok(Some(status)) => return Some(status.success()),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(20));
+                }
                 Err(_) => break,
             }
         }

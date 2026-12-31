@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use stream::{Patient, UntilTheEnd};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 
 /// How many commands run at the same time. The others wait for their turn.
@@ -66,6 +66,7 @@ pub struct Server {
     /// Memory for what is on its way in, in kilobytes.
     room: Semaphore,
     ends: watch::Sender<bool>,
+    wake: Notify,
     /// What the log knows already.
     trouble: Mutex<HashMap<String, String>>,
     dir: PathBuf,
@@ -99,6 +100,9 @@ impl Server {
         let dir = home.join("hub");
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let pid = Pid::take(dir.join("hub.pid"))?;
+        // Before anybody can ask us: what is left of a check may be waiting at our port.
+        let below = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
+        ["slots", "previews"].into_iter().flat_map(|name| below(dir.join(name))).flat_map(below).for_each(|dir| knujia_checks::sweep(&dir));
         Ok(Server {
             hub: Arc::new(Hub::open(home)?),
             access: Access::open_or_mend(&dir.join("hub.db"), &dir.join("backups/hub.db"))?,
@@ -107,6 +111,7 @@ impl Server {
             beside: Arc::new(Semaphore::new(BESIDE)),
             room: Semaphore::new(api::ROOM_KB),
             ends: watch::Sender::new(false),
+            wake: Notify::new(),
             trouble: Mutex::default(),
             dir,
             pid,
@@ -125,29 +130,43 @@ impl Server {
 
     /// Serves until it is told to stop. Then what is running comes to its end, and whoever waits is
     /// sent away without an answer: they ask the next hub.
-    pub fn run(self: Arc<Self>, listener: TcpListener, with: With) -> Result<()> {
+    pub fn run(self: Arc<Self>, listeners: Vec<TcpListener>, with: With) -> Result<()> {
         let most = more_files();
-        listener.set_nonblocking(true)?;
+        listeners.iter().try_for_each(|listener| listener.set_nonblocking(true))?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(AT_ONCE + HERE + BESIDE).enable_all().build()?;
         log(&format!("hub {} begins, process {}", knujia_core::VERSION, std::process::id()));
-        let result = runtime.block_on(self.clone().serve(listener, Arc::new(with), most));
+        let result = runtime.block_on(self.clone().serve(listeners, Arc::new(with), most));
         self.end();
         runtime.shutdown_timeout(LAST_CALL);
         log("hub ends");
         result
     }
 
-    async fn serve(self: Arc<Self>, listener: TcpListener, with: Arc<With>, most: usize) -> Result<()> {
-        let listener = tokio::net::TcpListener::from_std(listener)?;
+    async fn serve(self: Arc<Self>, listeners: Vec<TcpListener>, with: Arc<With>, most: usize) -> Result<()> {
         let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
         let mut ends = self.ends.subscribe();
         let beside = tokio::spawn(self.clone().look_after());
         let open = Arc::new(Semaphore::new(most));
+        for listener in listeners {
+            tokio::spawn(self.clone().listen(tokio::net::TcpListener::from_std(listener)?, with.clone(), open.clone()));
+        }
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = ends.wait_for(|ends| *ends) => {}
+        }
+        self.end();
+        self.hub.stop();
+        // All places are free again when the last connection is gone.
+        _ = tokio::time::timeout(LAST_CALL, async { tokio::join!(open.acquire_many(most as u32), beside) }).await;
+        Ok(())
+    }
+
+    async fn listen(self: Arc<Self>, listener: tokio::net::TcpListener, with: Arc<With>, open: Arc<Semaphore>) {
+        let mut ends = self.ends.subscribe();
         loop {
             let accepted = tokio::select! {
-                _ = term.recv() => break,
-                _ = int.recv() => break,
-                _ = ends.wait_for(|ends| *ends) => break,
+                _ = ends.wait_for(|ends| *ends) => return,
                 accepted = listener.accept() => accepted,
             };
             let stream = match accepted {
@@ -168,12 +187,6 @@ impl Server {
                 drop(place);
             });
         }
-        drop(listener);
-        self.end();
-        self.hub.stop();
-        // All places are free again when the last connection is gone.
-        _ = tokio::time::timeout(LAST_CALL, async { tokio::join!(open.acquire_many(most as u32), beside) }).await;
-        Ok(())
     }
 
     async fn connection(self: Arc<Self>, stream: tokio::net::TcpStream, with: Arc<With>) {
@@ -271,6 +284,7 @@ impl Server {
             }
             tokio::select! {
                 () = tokio::time::sleep(TICK) => {}
+                () = self.wake.notified() => {}
                 _ = ends.wait_for(|ends| *ends) => break,
             }
         }
@@ -326,11 +340,12 @@ impl Server {
         let mut wait = first;
         let mut since = project.bell.now();
         loop {
+            let debounce = if failed > 0 { wait / 20 } else { (wait / 20).min(Duration::from_millis(50)) };
             tokio::select! {
                 () = async {
                     // Not at once again, so that many landings in a row are one piece of work.
-                    tokio::time::sleep(wait / 20).await;
-                    project.bell.wait(&topics, since, tokio::time::Instant::now() + wait * 19 / 20).await;
+                    tokio::time::sleep(debounce).await;
+                    project.bell.wait(&topics, since, tokio::time::Instant::now() + wait.saturating_sub(debounce)).await;
                 } => {}
                 _ = ends.wait_for(|ends| *ends) => return,
             }

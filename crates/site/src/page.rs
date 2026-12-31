@@ -66,7 +66,7 @@ pub fn frame(page: &Page, at: &At) -> Html {
                 main id="main" class=(page.class) {
                     @for (name, html) in &page.parts { (part(name, html)) }
                     @if let Some(c) = &page.composer { (composer(&base, c)) }
-                    noscript { p class="silent" { "To say something here, this page needs its script." } }
+                    noscript { p class="silent" { "To say something here, turn on JavaScript in your browser." } }
                 }
             }
         }
@@ -114,7 +114,7 @@ fn composer(base: &str, c: &Composer) -> Html {
 pub fn ask(base: &str, q: &Question) -> Html {
     html! {
         form class="ask" method="post" action={ (base) "/say" } data-key={ "ask" (version(&html! { (q.text) })) } {
-            input type="hidden" name="reply" value=(q.id.0);
+            input type="hidden" name="to" value=(q.id);
             (mark(q.who.n, if q.answer.is_some() { "landed" } else { "waiting" }, "large", None))
             div {
                 h2 { (q.text) }

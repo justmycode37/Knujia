@@ -45,13 +45,13 @@ fn hooks_keep_agents_in_their_own_directory() {
     let world = World::with(&[("a.txt", "one\n")]);
     let edit = |session: &str, path: &std::path::Path| world.hook(session, "PreToolUse", "Edit", json!({ "file_path": path, "old_string": "one", "new_string": "two" }));
     let theirs = world.dir.join("a.txt");
-    // Before the agent has joined.
-    assert!(reason(&edit("s1", &theirs)).contains("Call Knujia's tool start first"));
+    // That is its first look into the project, so it has its own directory then.
+    assert!(reason(&edit("s1", &theirs)).starts_with("This is the person's folder. Yours has the same file:"));
     begin(&world, "s1", "One");
     begin(&world, "s2", "Two");
-    let (own, other) = (world.desk("claude"), world.desk("claude-2"));
+    let (own, other) = (world.desk("opus"), world.desk("claude"));
     assert!(reason(&edit("s1", &theirs)).ends_with(&format!("Yours has the same file: {}", own.join("a.txt").display())));
-    assert!(reason(&edit("s1", &other.join("a.txt"))).starts_with("This is the directory of claude-2."));
+    assert!(reason(&edit("s1", &other.join("a.txt"))).starts_with("This is the directory of claude."));
     assert_eq!(edit("s1", &own.join("a.txt")), Value::Null);
     assert_eq!(edit("s1", std::path::Path::new("/tmp/elsewhere.txt")), Value::Null);
     let shell = |line: &str| world.hook("s1", "PreToolUse", "Bash", json!({ "command": line }));
@@ -66,10 +66,11 @@ fn a_command_in_the_persons_folder_runs_in_the_agents_own_copy() {
     let theirs = world.dir.join("it's");
     let line = "# A script, which nobody looks into.\nsh <<'E'\necho two > a.txt\nE\nfalse";
     let shell = |dir: &std::path::Path| world.hook_at(dir, "s1", "PreToolUse", "Bash", json!({ "command": line, "timeout": 7 }));
-    assert_eq!(shell(&theirs), Value::Null, "it has no copy yet");
-    begin(&world, "s1", "One");
-    let own = world.desk("claude").join("it's");
-    let input = shell(&theirs)["hookSpecificOutput"]["updatedInput"].clone();
+    let said = &shell(&theirs)["hookSpecificOutput"];
+    let own = world.desk("opus").join("it's");
+    assert!(said["additionalContext"].as_str().unwrap().contains(&format!("work in: {}", world.desk("opus").display())), "{said}");
+    let input = said["updatedInput"].clone();
+    assert_eq!(shell(&theirs)["hookSpecificOutput"]["additionalContext"], Value::Null, "once is enough");
     assert_eq!(input["timeout"], 7);
     let done = std::process::Command::new("/bin/sh").args(["-c", input["command"].as_str().unwrap()]).current_dir(&theirs).status().unwrap();
     assert_eq!(done.code(), Some(1), "what the command says stays");
@@ -77,11 +78,105 @@ fn a_command_in_the_persons_folder_runs_in_the_agents_own_copy() {
     assert_eq!((read(&theirs).as_str(), read(&own).as_str()), ("one\n", "two\n"));
     assert_eq!(shell(&own), Value::Null);
     assert_eq!(world.hook("s1", "PreToolUse", "Bash", json!(7)), Value::Null);
-    let named = json!({ "command": "cat .knujia/agents/claude/a.txt" });
+    let named = json!({ "command": "cat .knujia/agents/opus/a.txt" });
     assert_eq!(world.hook("s1", "PreToolUse", "Bash", named), Value::Null, "that is no path in the copy");
     // What isn't in the copy is only there.
     std::fs::create_dir(world.dir.join("new")).unwrap();
     assert_eq!(shell(&world.dir.join("new")), Value::Null);
+}
+
+/// `cd <own> && npm run dev & npm test` takes only the server there: the shell puts the `cd` into the
+/// background with it, and the rest wrote into the person's files.
+#[test]
+fn no_command_writes_into_the_persons_folder_whatever_it_does_in_the_background() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let lines = [
+        "true & sh <<'E'\necho two > a.txt\nE",
+        "sleep 0.01 & echo two > a.txt",
+        "# It doesn't wait.\ntrue & echo two > a.txt",
+        "\ntrue & (echo two > a.txt)",
+        "false || true 2>&1 & { echo two > a.txt; }",
+        "echo two \\&& echo two > a.txt",
+        "true &\necho two > a.txt",
+        "echo two > a.txt &",
+        "(true & echo two > a.txt)",
+        "set -e; true; echo two > a.txt",
+        "false && true || echo two > a.txt; true",
+        "(cd /; true); ! false; echo two > a.txt # done",
+        "true && cat <<'E' > a.txt\ntwo\nE",
+    ];
+    let hook = |line: &str| world.hook("s1", "PreToolUse", "Bash", json!({ "command": line }))["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap().to_string();
+    let read = |dir: &std::path::Path| std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    for line in lines {
+        let command = hook(line);
+        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"].into_iter().filter(|shell| std::path::Path::new(shell).exists()) {
+            std::fs::write(world.desk("opus").join("a.txt"), "one\n").unwrap();
+            // It waits for what is in the background, too: that has the same output.
+            std::process::Command::new(shell).args(["-c", &command]).current_dir(&world.dir).output().unwrap();
+            assert_eq!((read(&world.dir).as_str(), read(&world.desk("opus")).as_str()), ("one\n", "two\n"), "{shell}: {command}");
+        }
+    }
+    // Claude Code asks the person about every command that it can't follow.
+    assert!(hook("npm test 2>&1 | tail").ends_with("' && npm test 2>&1 | tail"));
+}
+
+/// Codex stays in the person's folder for good. When its patch was refused there, it believed that it
+/// may not write into its own directory either.
+#[test]
+fn a_patch_for_the_persons_folder_changes_the_agents_own_copy() {
+    let world = World::with(&[("src/a.txt", "one\n")]);
+    let patch = |cwd: &std::path::Path, patch: &str| {
+        let event = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "turn_id": "t", "cwd": cwd, "model": "opus", "tool_name": "apply_patch", "tool_input": { "command": patch } });
+        let said: Value = serde_json::from_str(&world.run(Some("s1"), &["hook"], &event.to_string()).0).unwrap_or_default();
+        said["hookSpecificOutput"].clone()
+    };
+    let theirs = world.dir.join("src");
+    let said = patch(&theirs, &format!("*** Update File: a.txt\n@@\n-one\n+two\n*** Add File: {}\n+new", world.dir.join("new/b.txt").display()));
+    let own = world.desk("opus");
+    assert_eq!(said["updatedInput"]["command"], format!("*** Update File: {0}/src/a.txt\n@@\n-one\n+two\n*** Add File: {0}/new/b.txt\n+new", own.display()));
+    assert!(said["additionalContext"].as_str().unwrap().contains("work in: "), "{said}");
+    assert_eq!(patch(&theirs, &format!("*** Delete File: {}/src/a.txt", own.display())), Value::Null);
+    assert_eq!(patch(&theirs, "*** Add File: /tmp/elsewhere.txt\n+x"), Value::Null);
+    let other = patch(&theirs, "*** Update File: a.txt\n*** Update File: ../.knujia/agents/ben/a.txt");
+    assert!(other["permissionDecisionReason"].as_str().unwrap().contains("the directory of ben"), "{other}");
+}
+
+#[test]
+fn a_worktree_of_git_is_another_door_to_the_project() {
+    let world = World::with(&[("src/a.txt", "one\n")]);
+    for tree in [world.dir.with_file_name("tree"), world.dir.join(".claude/worktrees/tree")] {
+        let git = world.dir.join(".git/worktrees").join(if tree.starts_with(&world.dir) { "inner" } else { "outer" });
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("src/a.txt"), "old\n").unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+        let session = git.file_name().unwrap().to_str().unwrap();
+        let shell = |line: &str| world.hook_at(&tree.join("src"), session, "PreToolUse", "Bash", json!({ "command": line }));
+        // Git has it in its list, too. A file that only says so may come from anybody.
+        if session == "outer" {
+            assert_eq!(shell("cat a.txt"), Value::Null);
+        }
+        std::fs::write(git.join("gitdir"), format!("{}\n", tree.join(".git").display())).unwrap();
+        let said = shell("cat a.txt")["hookSpecificOutput"]["updatedInput"]["command"].to_string();
+        assert!(said.contains(".knujia/agents/opus") && said.contains("/src' && cat a.txt"), "{said}");
+        assert!(reason(&shell("git commit -am x")).contains("No git commit here"));
+        let edit = world.hook_at(&tree, session, "PreToolUse", "Edit", json!({ "file_path": tree.join("src/a.txt") }));
+        assert!(reason(&edit).starts_with("This is a worktree of Git") && reason(&edit).contains("/src/a.txt"), "{edit}");
+    }
+}
+
+#[test]
+fn whoever_begins_hears_what_the_person_has_just_edited() {
+    let world = World::with(&[("shop.py", "def total():\n    return 1\n"), ("a.txt", "one\n")]);
+    std::fs::write(world.dir.join("shop.py"), "def total():\n    return 2\n").unwrap();
+    let (said, ok) = world.tool("s1", "start", json!({ "what": "Make the rest fit" }));
+    assert!(ok && said.contains("not on trunk") && said.contains("total() in shop.py"), "{said}");
+    let (said, _) = world.tool("s3", "start", json!({}));
+    assert!(said.contains("total() in shop.py"), "{said}");
+    std::fs::write(world.dir.join("a.txt"), "two\n").unwrap();
+    let said = world.hook("s2", "PreToolUse", "Read", json!({ "file_path": world.dir.join("a.txt") }));
+    let said = said["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(said.contains("a.txt") && said.contains("undo . --at"), "{said}");
 }
 
 #[test]
@@ -601,7 +696,8 @@ fn whoever_cannot_start_the_hub_waits_until_it_is_back() {
     assert!(ok, "{said}");
     // As behind walls.
     let closed = world.dir.with_file_name("closed");
-    std::fs::create_dir(&closed).unwrap();
+    std::fs::create_dir_all(closed.join("hub")).unwrap();
+    std::fs::set_permissions(closed.join("hub"), std::fs::Permissions::from_mode(0o000)).unwrap();
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o500)).unwrap();
     world.kill();
     let asks = world.command().env("KNUJIA_HOME", &closed).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["show", "me"]).spawn().unwrap();

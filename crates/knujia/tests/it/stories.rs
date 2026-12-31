@@ -169,8 +169,10 @@ fn a_check_decides_what_lands() {
     let kim = world.agent("kim");
     kim.start("Change it");
     kim.write("a.txt", "broken\n");
-    kim.land("Broke it");
-    wait_for("the check", || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
+    let said = kim.land("Broke it");
+    if !said["not_landed"].as_str().is_some_and(|s| s.contains("fails the check \"whole\"")) {
+        wait_for("the check", || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
+    }
     assert_eq!(world.trunk()["a.txt"], "a\n");
     // It is known by now that the check takes a moment, so land says how it went. On a busy computer it may
     // take longer than that, but not every time.
@@ -217,8 +219,10 @@ fn a_hub_that_an_agent_has_started_keeps_none_of_its_tools() {
     let path = format!("{}:/usr/bin:/bin", guard.display());
     assert!(kim.command(&["save"]).env("PATH", path).output().unwrap().status.success());
     kim.write("a.txt", "b\n");
-    kim.land("Changed it");
-    wait_for("the landing", || world.trunk()["a.txt"] == "b\n" || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
+    let said = kim.land("Changed it");
+    if said.get("not_landed").is_none() {
+        wait_for("the landing", || world.trunk()["a.txt"] == "b\n" || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
+    }
     assert_eq!(world.trunk()["a.txt"], "b\n");
 }
 

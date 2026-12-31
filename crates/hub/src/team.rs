@@ -3,7 +3,7 @@
 use crate::hub::Caller;
 use crate::project::Project;
 use crate::rows::Agent;
-use crate::{answers, crew, mind, models, work};
+use crate::{answers, crew, mind, models, talk, work};
 use knujia_core::ids::parse_ref;
 use knujia_core::time::{Millis, now};
 use knujia_core::{Result, err};
@@ -97,6 +97,12 @@ impl Project {
             }
             // Whoever doesn't say what it runs on may have said it before.
             let model = known.as_ref().filter(|_| new.model.is_empty()).map_or(&new.model, |agent| &agent.model).clone();
+            // An agent keeps such a name only until its conversation is over.
+            if let (Some(agent), false) = (&known, new.person)
+                && agent.session != new.session
+            {
+                good_name(&agent.name)?;
+            }
             let name = match (known, &new.name) {
                 (Some(agent), _) => agent.name,
                 (None, Some(name)) => good_name(name)?.into(),
@@ -208,7 +214,8 @@ impl Project {
 impl crate::project::Tx<'_> {
     fn meet(&self, who: &Caller) -> Result<()> {
         let session: Option<String> = self.value("SELECT session FROM agents WHERE name = ?1", (&who.name,))?;
-        if session.is_some_and(|session| session != who.session) {
+        let joins = session.as_ref() != Some(&who.session);
+        if joins && session.is_some() {
             // Another conversation, so nothing of what it has read is in its head any more.
             mind::forget(self, &who.name)?;
         }
@@ -217,12 +224,15 @@ impl crate::project::Tx<'_> {
              ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session",
             (&who.name, who.person, &who.model, &who.session, now(), self.project.presence.clock().as_millis() as Millis),
         )?;
+        if joins && !who.person {
+            talk::catch_up(self, &who.name)?;
+        }
         models::note(self, who)
     }
 }
 
 /// These mean something else wherever a name can stand.
-const NOT_NAMES: &[&str] = &["all", "everyone", "hub", "knujia", "me", "nobody", "person", "somebody", "trunk"];
+const NOT_NAMES: &[&str] = &["agents", "all", "everyone", "hub", "human", "knujia", "me", "nobody", "person", "somebody", "system", "team", "trunk", "user", "you"];
 
 fn good_name(name: &str) -> Result<&str> {
     let letters = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
@@ -290,7 +300,7 @@ mod tests {
 
     #[test]
     fn names_that_mean_something_else_are_refused() {
-        for name in ["", "T4", "all", "Person", "a/b", "-a", "a b", &"a".repeat(41)] {
+        for name in ["", "T4", "all", "Person", "user", "Human", "system", "you", "team", "agents", "a/b", "-a", "a b", &"a".repeat(41)] {
             assert!(good_name(name).unwrap_err().is("bad_name"), "{name}");
         }
         assert!(good_name("opus-2.b_c").is_ok());

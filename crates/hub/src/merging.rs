@@ -88,8 +88,11 @@ pub fn describe(view: &View, conflicts: &[Conflict], since: ChangeId) -> Result<
         room -= why.len().min(room);
         format!("{} by {}: {}. {why}", c.id, c.agent, short(&c.summary, 110)).trim_end().to_string()
     };
+    let more = conflicts.len().saturating_sub(MOST_TOLD);
+    let rest = (more > 0).then(|| Ok(reply! { "path": format!("and {more} more files: start lists them all") }));
     conflicts
         .iter()
+        .take(MOST_TOLD)
         .map(|c| {
             // Both versions of a file whose name clashed are there, one of them with this ending.
             let theirs = c.path.trim_end_matches(".yours");
@@ -101,5 +104,9 @@ pub fn describe(view: &View, conflicts: &[Conflict], since: ChangeId) -> Result<
                 "trunk_side": reasons,
             })
         })
+        .chain(rest)
         .collect()
 }
+
+/// Of a formatter that ran over everything, the first files say enough.
+const MOST_TOLD: usize = 10;

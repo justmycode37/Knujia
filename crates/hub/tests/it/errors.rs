@@ -1,7 +1,7 @@
 //! An error is true in every case that leads to it, and what it says to do next works right there. So
 //! whoever runs into one here does what it says.
 
-use crate::world::World;
+use super::world::World;
 use serde_json::json;
 
 #[test]
@@ -55,8 +55,8 @@ fn a_question_of_an_agent_is_answered_and_not_started() {
     ben.save();
     let sent = ann.ok("say", json!({ "to": "ben", "text": "Which port do you use?" }))["sent"].as_str().unwrap().to_string();
     let error = ben.fails("start", json!({ "what": sent }));
-    assert_eq!(error.next, [format!("Answer it: say --reply_to {sent}.")]);
-    ben.ok("say", json!({ "reply_to": sent, "text": "7421." }));
+    assert_eq!(error.next, [format!("Answer it: say --to {sent}.")]);
+    ben.ok("say", json!({ "to": sent, "text": "7421." }));
     assert!(ben.fails("start", json!({ "what": sent })).message.ends_with("doesn't wait for an answer."));
 }
 

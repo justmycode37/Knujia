@@ -1,6 +1,6 @@
 # Would you go back to Git?
 
-Forty things that agents do with Git and GitHub in a week, each done both ways on a real project: Python-Markdown, 1,742 commits, 474 files. Several agents worked on it at once. Tokens are the characters of the commands and of what came back, divided by four. A script checked every answer from Knujia but the plain save: in the last run all are right.
+Forty everyday Git/GitHub tasks measured both ways on Python-Markdown (1,742 commits, 474 files; C155, updated C226 for version tags). Tokens = command + reply chars / 4. A script checked every Knujia answer except plain `save`; all passed.
 
 **No, except for releases and whatever else is for the public.** For those there is the mirror on GitHub.
 

@@ -3,6 +3,7 @@
 
 use crate::disk::{self, Stat, Way, What};
 use crate::ignore::Ignore;
+use crate::{Own, private};
 use knujia_core::objects::FileRef;
 use knujia_core::paths::is_reserved_name;
 use knujia_core::Result;
@@ -88,19 +89,26 @@ impl Wanted<'_> {
 /// Each thing appears in one step, so nobody finds half of a `node_modules`. It is first made in
 /// `own`, on the same disk.
 ///
-/// That includes files with secrets, such as `.env`: it is the same person on the same computer, and
-/// without them the product doesn't start here. They are ignored here too, so no hub ever gets them.
-pub fn bring(from: &Path, to: &Path, own: BorrowedFd) -> Result<()> {
+/// With `secrets` that includes files such as `.env`: it is the same person on the same computer, and
+/// without them the product doesn't start here. Nothing that came like this ever goes to a hub, also
+/// if whoever works here changes what is ignored.
+pub fn bring(from: &Path, to: &Path, own: &Own, secrets: bool) -> Result<()> {
     let (source, target) = (disk::open_root(from)?, disk::open_root(to)?);
-    let done = below(source.as_fd(), target.as_fd(), "", &Ignore::defaults(), own, 0);
-    _ = disk::remove_all(own, NEXT);
+    let done = below(source.as_fd(), target.as_fd(), "", &Ignore::defaults(), &To { own, secrets }, 0);
+    _ = disk::remove_all(own.as_fd(), NEXT);
     done
+}
+
+struct To<'a> {
+    own: &'a Own,
+    secrets: bool,
 }
 
 /// What is about to appear.
 const NEXT: &str = "bringing";
 
-fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore>, own: BorrowedFd, depth: usize) -> Result<()> {
+fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore>, to: &To, depth: usize) -> Result<()> {
+    let own = to.own.as_fd();
     let rules = disk::read(source, ".gitignore").ok().flatten();
     let ignore = rules.map_or_else(|| ignore.clone(), |(_, text)| ignore.with(path, &text));
     for (name, what, _) in disk::list(source)? {
@@ -118,7 +126,8 @@ fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore
             }
             _ = disk::remove_all(own, NEXT);
             // Only a head start. Whoever needs it can still make it.
-            if copy(source, &name, own, NEXT).is_ok() {
+            if copy(source, &name, own, NEXT).is_ok() && (to.secrets || !private::is_secret(source, &name) && private::take_out(own, NEXT).is_ok()) {
+                private::add(to.own, &[path])?;
                 match disk::move_to(own, NEXT, target, &name) {
                     Err(Errno::EXIST | Errno::NOTEMPTY) => {}
                     moved => moved?,
@@ -128,7 +137,7 @@ fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore
             && depth < 100
             && let (Some(source), Some(target)) = (disk::open_dir(source, &name)?, disk::open_dir(target, &name)?)
         {
-            below(source.as_fd(), target.as_fd(), &format!("{path}/"), &ignore, own, depth + 1)?;
+            below(source.as_fd(), target.as_fd(), &format!("{path}/"), &ignore, to, depth + 1)?;
         }
     }
     Ok(())

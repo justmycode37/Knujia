@@ -1,8 +1,8 @@
 //! An agent that means harm, or a program that has gone mad. Whatever it sends, it gets an answer it
 //! can read, the hub goes on, and nobody else is hurt.
 
-use crate::storm::Dice;
-use crate::world::World;
+use super::storm::Dice;
+use super::world::World;
 use knujia_core::commands::{COMMANDS, Field, Kind as Takes, Mark};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{EMPTY_TREE, Kind};
@@ -59,7 +59,7 @@ fn args(fields: &[Field], dice: &mut Dice) -> Value {
 
 #[test]
 fn whatever_a_command_is_given_the_hub_goes_on() {
-    for seed in crate::storm::storms() {
+    for seed in super::storm::storms() {
         let world = World::with(&[("a.txt", "1\n2\n3\n"), ("src/a.rs", "fn a() {}\n")]);
         let mut dice = Dice(seed);
         let mut team = [world.agent("eve"), world.agent("ann"), world.person("you")];

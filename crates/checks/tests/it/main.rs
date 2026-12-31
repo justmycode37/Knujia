@@ -40,9 +40,17 @@ impl World {
         tree
     }
 
+    /// This program among the person's tools, where a check can start it: ours lies wherever whoever
+    /// builds it has it.
+    fn me(&self) -> String {
+        let me = self.path("home/.nvm/me");
+        fs::copy(std::env::current_exe().unwrap(), &me).unwrap();
+        me.display().to_string()
+    }
+
     fn check(&mut self, check: &Check) -> Outcome {
         let tree = self.tree(&[("a.txt", "one\n")]);
-        let slot = self.slots.take(&self.store, tree, &Stop::default()).unwrap();
+        let slot = self.slots.take(&self.store, tree, |_| false, &Stop::default()).unwrap();
         run(&slot, check, &Stop::default())
     }
 

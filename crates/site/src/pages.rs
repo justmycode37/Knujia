@@ -317,7 +317,7 @@ fn outcome(project: &Project, base: &str, o: &Outcome) -> Result<Page> {
                 }
             }
             // Whoever would rather have it only has to press on it and send the sentence.
-            @if let Some(way) = &o.instead { label class="instead" for="say" data-write={ "I’d rather have it like this: " (way.split(" because").next().unwrap_or(way).trim_end_matches(',')) } { "Not taken: " (way.trim_end_matches('.')) "." } }
+            @if let Some(way) = &o.instead { label class="instead" for="say" data-write={ "I’d rather have it like this: " (way.split(" because").next().unwrap_or(way).trim_end_matches(',')) } { "Decided against: " (way.trim_end_matches('.')) "." } }
         }
     };
     Ok(Page {
@@ -379,7 +379,7 @@ pub fn sign_in() -> Page {
 
 /// The hub begins again for it. The script waits for that, and then loads the page.
 fn go_back(name: &str, copied: Option<Millis>) -> Html {
-    let Some(at) = copied else { return html! { p { "It is too new to have an earlier state. Your agents still have their files: ask one of them to begin it again." } } };
+    let Some(at) = copied else { return html! { p { "It is too new to go back to anything. But your agents still have what they made: ask one of them to begin it again." } } };
     let ago = match (now() - at) / 3_600_000 {
         ..1 => "less than an hour ago".to_string(),
         1 => "an hour ago".into(),

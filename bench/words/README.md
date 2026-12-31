@@ -1,10 +1,10 @@
 # How short can Knujia's words get?
 
-Every turn of every conversation carries Knujia's eight tool definitions and its guide. At C145 that was 9,408 characters. Now it is **5,927**, and small models call Knujia no worse than before.
+Every turn carries Knujia's eight tool definitions and guide. At C145 that was 9,408 characters; C197 cut it to **5,927** without hurting small-model accuracy. Since then C256 (solo-first guide) and C266 (removing `say.reply_to`) brought compact MCP definitions + guide below 5,350 characters.
 
 ## How it is measured
 
-60 situations from real life ([`cases.json`](cases.json)): all eight tools with all 30 fields, and four in which nothing should be called. Every answer goes through Knujia's real parser. The models are claude-haiku-5-5 and gpt-6-luna, without tools of their own, in an empty directory. Gemini was not signed in, so it is missing. 1,496 calls in all, 240 of them thrown away because Codex still had a tool of its own.
+60 real situations ([`cases.json`](cases.json)): all eight tools (30 fields at C197; 29 since C266 removed `say.reply_to`) plus four no-call cases, checked by Knujia's parser (`parse_call`). Models: `claude-haiku-5-5` and `gpt-6-luna`, toolless, in an empty directory (Gemini wasn't signed in). 1,496 calls total (240 discarded because Codex still had a built-in tool).
 
 ```sh
 cargo build -p knujia-core --example parse_call -p knujia --bin knujia
@@ -19,29 +19,29 @@ cargo build -p knujia-core --example parse_call -p knujia --bin knujia
 | first cut | 6,203 | 107 of 120 | 101 of 120 | 2,714 |
 | nearly no words | 3,819 | 37 of 60 | 32 of 60 | 1,950 |
 | last full run | 5,621 | 112 of 120 | 100 of 120 | 2,552 |
-| **as merged**, only the 14 hardest cases | **5,927** | 14 of 14 | 10 of 14 | 2,651 |
+| **C197 merged** (14 hardest cases only) | **5,927** | 14 of 14 | 10 of 14 | 2,651 |
 
-Some calls ran out of time on a slow network and count as wrong here: 1 at C145, 5 in the first cut, 6 (Haiku) and 2 (GPT) in the last full run. The version that was merged had no full run of its own.
+Network timeouts count as wrong: 1 at C145, 5 in first cut, 6 (Haiku) and 2 (GPT) in last full run. C197 had no full run of its own.
 
-About 1,000 tokens less in every turn. Three tests keep it that way: `mcp.rs`, `commands.rs` and `guide.rs` fail if it grows.
+About 1,000 fewer tokens per turn. Three tests guard the budget: `crates/knujia/tests/it/mcp.rs` (≤5,350 compact chars), `crates/core/src/commands.rs` (≤3,367), and `crates/knujia/src/guide.rs` (≤640).
 
-**The goal was 3,000, and that can't be reached:** the structure of the eight tools, without a single word in it, has 3,076.
+**The 3,000-char goal can't be reached:** the bare JSON Schema structure of the eight tools is 3,076 characters.
 
-In [the trial](../trial/README.md) three agents with the short words needed 19 % fewer tokens in the middle, and everything was right. They told each other less beforehand (`save` 12 times instead of 41), so the guide now asks for it once more.
+In [the trial](../trial/README.md) (C186), three agents with the shorter words used 19 % fewer tokens with equal accuracy, though they called `save` less often beforehand (12 vs 41 times). That reminder now arrives once on `start` only when a colleague is active (`work::TEAM_RULES`, since C256), keeping the solo guide short.
 
 ## What to know before changing a word
 
-- **Eleven fields need no description**, their name says it: `summary` and `ruled_out` of `land`, `title`, `spec`, `first`, `needs` and `note` of `task`, `verdict` and `text` of `review`, `text` of `say`, `why` of `undo`.
-- **`land.more` needs one.** Without it a Haiku set it on every finished landing.
-- **An example is taken literally.** "Omit: glance." made both models send `what="glance"`, and "agent/S5" became `at="agent/opus-code"`.
-- **Say what to do, not when not to.** "Only if a person asked" made GPT leave `people` out always; "For a person's request" didn't.
-- **Without a word about it, `proof` becomes "All tests pass"** and `people` "Internal task".
-- **`undo.about` has to say that it can also get a path from somebody else**, or nobody thinks of it (1 of 8 before).
-- **`(everyone on it)` in `say.to`** keeps a message for a task from going to all.
-- **Name the form of an id** (`M7`, `T4`), or small models invent one: `task: "current"`.
-- **Absolute paths** that the guide asks for leak into Knujia's own arguments, unless it says "relative in Knujia tools".
-- "Tell them whether it has landed" made Haiku send the person a message with an id in it. "Stop and reply in chat" works.
-- Still wrong now and then: `show.what`, `at` and `path` mixed up, and `undo.why` filled in where nobody needs it.
+- **Eleven fields need no description**: `land.{summary,ruled_out}`, `task.{title,spec,first,needs,note}`, `review.{verdict,text}`, `say.text`, `undo.why`.
+- **`land.more` needs one** (without it Haiku set it on finished landings).
+- **Examples are taken literally**: `"Omit: glance."` produced `what="glance"`, `"agent/S5"` produced `at="agent/opus-code"`.
+- **Say when to use, not when to omit**: `"Only if a person asked"` made GPT omit `people` always; `"For a person's request"` worked.
+- **Without guidance**, `proof` becomes `"All tests pass"` and `people` becomes `"Internal task"`.
+- **`undo`'s description must mention pulling a path from another agent** (1/8 before).
+- **`(everyone on it)` on `say.to`** stops task messages going to `"all"`.
+- **Show id prefixes (`M7`, `T4`)** or small models pass `task: "current"`.
+- **Say "relative in Knujia tools"** or absolute workspace paths leak into Knujia calls.
+- **"Stop and reply in chat"** works; `"Tell them whether it has landed"` made Haiku message the person with an id.
+- Remaining errors: mixing up `show.{what,at,path}` and filling `undo.why` unnecessarily.
 
 # How short can Knujia's replies get?
 
@@ -94,5 +94,5 @@ Per-command averages from C197 → C217: `show` `1,320 → 828` (-37%), `start` 
 ## What did not work and where the floor is
 
 - **50% across all replies is not reachable without losing code or reasons:** in C217, `code` + `outline` + `file_diff` + `spec` + `why` + `wished_for` + active `news` already make up ~68% of all reply characters. Cutting `file_diff` context or `why` hurts review quality and `knows_why`.
-- **Removing `Traceback (most recent call last):`** caused GPT to guess the wrong file on an `AttributeError` test failure, so `telling()` only drops pure separator rules (`===`/`---`).
-- **One cut left for later:** deduplicating `work_in` after the first `start` in an MCP session (`crates/knujia/src/mcp.rs`) saves ~3% (~1,000 chars/run), deferred to avoid colliding with `opus-talk`'s active `T124` refactor of `mcp.rs`.
+- **Removing `Traceback (most recent call last):`** caused GPT to guess the wrong file on an `AttributeError`, so `telling()` only drops separator lines (`===`/`---`).
+- **MCP `work_in` dedup** (omitting `work_in` after the first `start` in an MCP session) subsequently landed in C256 (`crates/knujia/src/mcp.rs`).

@@ -9,13 +9,12 @@ use super::ending::{Ending, Said};
 use super::programs::Program;
 use knujia_core::Result;
 use knujia_core::time::{Millis, now};
+use knujia_folder::Own;
 use parking_lot::Mutex;
-use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, renameat, unlinkat};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -114,8 +113,9 @@ fn expires(token: &str) -> Option<Millis> {
 /// the directory of its agent.
 pub fn hand_over(command: &mut Command, dir: &Path, home: &str, pass: Option<&Pass>) -> Result<()> {
     for name in FILES {
-        if let Ok((at, name)) = below(dir, &Path::new(home).join(name), false) {
-            _ = unlinkat(at, &*name, AtFlags::empty());
+        let (at, name) = name.rsplit_once('/').unwrap_or_default();
+        if let Ok(own) = Own::open(dir, &Path::new(home).join(at)) {
+            own.remove(name);
         }
     }
     let Some(pass) = pass else { return Ok(()) };
@@ -123,31 +123,13 @@ pub fn hand_over(command: &mut Command, dir: &Path, home: &str, pass: Option<&Pa
         command.env("CLAUDE_CODE_OAUTH_TOKEN", &pass.text);
         return Ok(());
     };
-    put(dir, &Path::new(home).join(file), &pass.text)
+    put(dir, &format!("{home}/{file}"), &pass.text)
 }
 
 /// Writes a file into the directory of an agent, in one step.
-pub fn put(dir: &Path, name: &Path, text: &str) -> Result<()> {
-    let (at, name) = below(dir, name, true)?;
-    let new = format!(".{}.knujia", name.display());
-    _ = unlinkat(&at, &*new, AtFlags::empty());
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    File::from(openat(&at, &*new, flags, Mode::RUSR | Mode::WUSR)?).write_all(text.as_bytes())?;
-    Ok(renameat(&at, &*new, &at, &*name)?)
-}
-
-/// Opens the directory that a file is in without following any link: the agent could have made one
-/// that leads out of its directory.
-fn below(dir: &Path, name: &Path, make: bool) -> Result<(OwnedFd, PathBuf)> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut at = openat(CWD, dir, flags, Mode::empty())?;
-    for part in name.parent().into_iter().flatten() {
-        if make {
-            _ = rustix::fs::mkdirat(&at, part, Mode::RWXU);
-        }
-        at = openat(&at, part, flags, Mode::empty())?;
-    }
-    Ok((at, name.file_name().unwrap_or_default().into()))
+pub fn put(dir: &Path, name: &str, text: &str) -> Result<()> {
+    let (at, name) = name.rsplit_once('/').unwrap_or_default();
+    Ok(Own::make(dir, at.as_ref())?.write(name, text.as_bytes())?)
 }
 
 /// Whether a program can start.
@@ -235,7 +217,7 @@ fn renew(program: &Program, path: &Path) -> Ending {
     let mut command = Command::new(path);
     command.args(program.question).current_dir(&dir);
     let answer = ask(command, Duration::from_secs(120));
-    _ = std::fs::remove_dir_all(dir);
+    knujia_checks::remove_all(&dir);
     let Some((went_well, said)) = answer else { return Ending::Unreachable };
     let mut all = Said::default();
     said.lines().for_each(|line| all.hear(line));

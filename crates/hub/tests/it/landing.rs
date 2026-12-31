@@ -1,6 +1,6 @@
 //! The way to trunk: merged, checked, and told how it went.
 
-use crate::world::{Agent, World};
+use super::world::{ASKS, Agent, World};
 use knujia_core::objects::EMPTY_TREE;
 use knujia_hub::project::chain;
 use knujia_hub::rows::Change;
@@ -227,14 +227,13 @@ fn nobody_is_blamed_for_a_trunk_that_fails_itself() {
 #[test]
 fn a_flaky_check_blames_nobody() {
     let world = World::with(&[("a.txt", CODE)]);
-    // Fails the first time it sees a certain file.
-    world.check("[ -f $HOME/seen ] || { touch $HOME/seen; echo the moon is full; exit 1; }");
+    world.check(ASKS);
     let mut ann = world.agent("ann");
     ann.start("One");
     ann.write("a.txt", "1\n");
     ann.land("One");
     let _line = world.line_with(1);
-    world.settled();
+    world.settled_with(&["echo the moon is full; exit 1", "true"]);
     assert!(ann.news().contains("S2 landed as C3"));
     let spec = world.column("SELECT spec FROM tasks WHERE title = 'The check \"test\" is flaky'");
     assert!(spec.len() == 1 && spec[0].contains("the moon is full"), "{spec:?}");
@@ -312,7 +311,7 @@ fn what_came_back_and_is_on_trunk_by_now_can_be_closed_and_not_landed() {
     assert!(back.contains("task --state done") && !back.contains("land"), "{back}");
     assert!(ben.fails("land", json!({ "summary": "Italian", "why": "-" })).is("nothing_to_land"));
     ben.ok("task", json!({ "state": "done", "note": "Digits are fine." }));
-    assert_eq!(ben.ok("start", json!({}))["next"], "Stop.");
+    assert_eq!(ben.ok("start", json!({}))["nothing"], "Nothing is left for you.");
 }
 
 #[test]
@@ -373,6 +372,21 @@ fn whoever_lands_again_and_only_says_what_is_new_loses_nothing_of_what_was_said_
     let _line = world.line();
     world.settled();
     assert_eq!(world.column("SELECT summary || ' / ' || why || ' / ' || ruled_out FROM changes WHERE id > 2"), ["Two lines / One was missing.\nCounts from one: Zero looked like a debt. / A dash."]);
+}
+
+#[test]
+fn what_was_said_before_and_is_said_again_in_better_words_is_told_once() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.ok("land", json!({ "summary": "One", "why": "Zero looked like a debt to all who read it.", "ruled_out": "A dash, for 3 of 9 took it for a minus." }));
+    ann.write("a.txt", "1\n2\n");
+    ann.ok("land", json!({ "summary": "One", "why": "Zero looked like a debt to nearly all who read it.", "ruled_out": "A dash, for 3 of 9 people took it for a minus. A dot." }));
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.column("SELECT why || ' / ' || ruled_out FROM changes WHERE id > 2"), ["Zero looked like a debt to nearly all who read it. / A dash, for 3 of 9 people took it for a minus. A dot."]);
 }
 
 #[test]
@@ -486,7 +500,7 @@ fn what_nobody_wants_is_not_built_again() {
     ben.ok("undo", json!({ "what": "C4", "why": "No digits, as the boss says." }));
     assert_eq!(states(), ["cancelled", "open"]);
     ben.ok("task", json!({ "task": "T3", "state": "cancelled", "note": "No digits." }));
-    assert_eq!(ann.ok("start", json!({}))["next"], "Stop.");
+    assert_eq!(ann.ok("start", json!({}))["next"], super::world::DONE);
     // Whoever changes their mind gets it back.
     boss.ok("undo", json!({ "what": "C5", "why": "They look good after all." }));
     assert_eq!(states(), ["done", "cancelled"]);
@@ -638,6 +652,7 @@ fn proof_is_kept_by_its_contents() {
     ann.write("net.html", "<main><img src='https://example.com/a.png'></main>");
     let land = |proof: &str| json!({ "summary": "One", "why": "-", "proof": [proof, "1.4 s -> 2 ms"] });
     assert!(ann.fails("land", land("gone.png")).is("no_proof"));
+    assert!(ann.fails("land", land("/timetable")).next[0].contains("a picture"));
     assert!(ann.fails("land", land("net.html")).is("bad_proof"));
     // What the website wouldn't show is refused while somebody can still give something else.
     for unseen in ["new.svg", "new.mov", "new.avif"] {
@@ -652,7 +667,7 @@ fn proof_is_kept_by_its_contents() {
     assert_eq!(proof[1], json!({ "text": "2 ms", "before": { "text": "1.4 s" } }));
     // People see the first that says something to them. A sentence about code or tests doesn't.
     ann.write("a.txt", "b");
-    let two = json!({ "summary": "Two", "why": "-", "people": "It is faster", "proof": ["split/order.py: only total() is faster", "All tests pass", "total() 1.4 s -> 2 ms", "1.4 s -> 2 ms"] });
+    let two = json!({ "summary": "Two", "why": "-", "people": "It is faster", "proof": ["split/order.py: only total() is faster", "All tests pass", "105 tests of landing pass", "Unit tests: 19 -> 24", "total() 1.4 s -> 2 ms", "1.4 s -> 2 ms"] });
     let id = ann.ok("land", two)["landed"].as_str().unwrap().parse().unwrap();
     assert_eq!(world.project.outcome(id).unwrap().proof, Some(knujia_hub::view::Proof::Race("1.4 s".into(), "2 ms".into())));
 }

@@ -257,7 +257,7 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
             }
             let mut reply = describe(tx, &w, mine)?;
             if !mine && (!what.is_empty() || w.task.map(|id| tx.task(id)).transpose()?.is_some_and(|task| task.goal().is_some())) {
-                reply.put("not_on_trunk", edited_by_people(tx)?);
+                reply.put("not_on_trunk", not_on_trunk(tx, false)?);
             }
             // Its files are gone from the directory, and that looks like a loss: one agent did its work
             // twice, the second time in the middle of a review.
@@ -406,7 +406,7 @@ fn next(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Next>> {
 }
 
 /// Gives a task to an agent. `true` if it had it already.
-fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace, bool)> {
+pub(crate) fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace, bool)> {
     if !tasks::may_take(tx, caller, task)? {
         return Err(err!("not_for_you", "{} is for somebody who hasn't built it: another agent, on another model.", task.id).status(403).next("Call start for the next thing."));
     }
@@ -505,14 +505,17 @@ fn nothing(view: &View, who: &Caller, what: &str) -> Result<Found> {
         // Whoever names something wants to know at once that it isn't free.
         Some(task) => (tasks::line(view, &task, false)?, "Call start without anything for what is ready."),
         None if tasks::more_may_come(view, who)? => ("Nothing is ready yet.".into(), WAIT),
-        None => ("Nothing is left for you.".into(), "Stop."),
+        None => ("Nothing is left for you.".into(), DONE),
     };
     // Whoever has an answer to give doesn't wait for something else to do.
     let until = if asked.is_empty() && next == WAIT { vec![Topic::Tasks, Topic::Landing, Topic::Inbox(who.name.clone())] } else { vec![] };
-    Ok(Found { reply: you(who).and(reply! { "nothing": why, "next": next, "you_were_asked": asked }), until })
+    let theirs = if next == DONE { not_on_trunk(view, false)? } else { vec![] };
+    Ok(Found { reply: you(who).and(reply! { "nothing": why, "next": next, "not_on_trunk": theirs, "you_were_asked": asked }), until })
 }
 
 const WAIT: &str = "Call start again to wait.";
+/// Whoever has a person often asks for what is open first, and then has to do what they said.
+const DONE: &str = "If your person has just asked for something, do it in your directory and land it. Else stop.";
 
 // --- save ---
 
@@ -641,23 +644,40 @@ pub fn follow(ctx: &Ctx) -> Result<()> {
     })
 }
 
-/// What people have edited in their own folders. Whoever does something for them has to know, because
-/// they may be talking about it, and nobody else brings it to trunk.
-fn edited_by_people(view: &View) -> Result<Vec<String>> {
-    let all: Vec<Workspace> = view.all("WHERE state = 'active' AND agent IN (SELECT name FROM agents WHERE person)", ())?;
-    let mut lines = vec![];
-    for w in all.iter().filter(|w| w.is_loose() && w.has_edits()) {
-        let (person, taken) = (&w.agent, taken_along(view, w.id, WorkspaceId(0))?);
+/// Edits that nobody brings to trunk: people's in their own folders, and what an agent left that went
+/// without landing it and was on no task, which others would get. Whoever works here has to know,
+/// because their person may be talking about it. `stuck`: only what keeps a person's folder from
+/// getting what lands.
+pub fn not_on_trunk(view: &View, stuck: bool) -> Result<Vec<String>> {
+    // What went unnoticed for long is hardly what somebody means.
+    const LEFT: usize = 3;
+    let all: Vec<Workspace> = view.all("WHERE state = 'active' AND task IS NULL AND review IS NULL AND tree <> base_tree ORDER BY id DESC", ())?;
+    let (mut lines, mut left) = (vec![], 0);
+    for w in &all {
+        let (who, person) = (&w.agent, view.is_person(&w.agent)?);
+        if !person {
+            if stuck || left == LEFT || !is_left(view, w)? {
+                continue;
+            }
+            left += 1;
+        }
+        let taken = taken_along(view, w.id, WorkspaceId(0))?;
         let edits = near::footprint(view, w)?.in_words_of(5, |path| !taken.contains_key(path));
         let news = renew(view, w)?;
-        let collides = !news.merged.conflicts.is_empty();
-        if edits.is_empty() || !collides && !news.w.has_edits() {
+        let collides = person && !news.merged.conflicts.is_empty();
+        if edits.is_empty() || !collides && (stuck || !news.w.has_edits()) {
             continue;
         }
-        let what = if collides { "It collides with trunk, so nothing new gets there. Settle that too" } else { "If that belongs to this, take it along" };
-        lines.push(format!("{person} has edited this in the project's own folder: {edits}. {what}: undo . --at {person}"));
+        let what = if person { "has edited this in the project's own folder" } else { "stopped before landing this" };
+        let then = if collides { "It collides with trunk, so nothing new gets there. Settle that too" } else { "If your person means that, take it along before you edit" };
+        lines.push(format!("{who} {what}: {edits}. {then}: undo . --at {who}"));
     }
     Ok(lines)
+}
+
+/// Whether nobody will bring these edits to trunk unless somebody takes them along.
+fn is_left(view: &View, w: &Workspace) -> Result<bool> {
+    Ok(w.is_loose() && (view.is_person(&w.agent)? || view.project.seems_gone(&w.agent) || !view.project.is_here(&w.agent)))
 }
 
 /// What others than `me` are bringing to trunk of a person's edits, and who.
@@ -832,9 +852,9 @@ fn undo_path(ctx: &Ctx, path: &str, at: Option<&str>) -> Result<Reply> {
             None => (w.tree, w.base_tree),
         };
         let mut draft = Draft::new(&**tx);
-        // What a person has edited has to get to trunk, and by one alone, or it would be there twice.
+        // What nobody else brings to trunk has to get there, and by one alone, or it would be there twice.
         let person = from.as_ref().and_then(|from| from.work).map(|work| tx.workspace(work)).transpose()?;
-        let person = person.filter(|w| tx.is_person(&w.agent).unwrap_or_default());
+        let person = person.filter(|w| is_left(tx, w).unwrap_or_default());
         let mut others = BTreeMap::new();
         if let Some(person) = &person {
             others = taken_along(tx, person.id, w.id)?;
@@ -886,6 +906,7 @@ fn undo_path(ctx: &Ctx, path: &str, at: Option<&str>) -> Result<Reply> {
             "changed": some(edits.keys(), 10),
             "to_settle": w.conflicts.iter().map(Open::line).collect::<Vec<_>>(),
             "to_go_back": before.checkpoint.map(|k| format!("undo {k}")),
+            "next": person.map(|w| format!("Edit it as you like: with your landing, the folder of {} has it your way.", w.agent)),
         })
     })
 }

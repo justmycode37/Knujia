@@ -37,7 +37,7 @@ pub fn hunks<T: Eq + std::hash::Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
     };
     let (a, b) = (number(a), number(b));
     let mut differ = Differ { a: &a, b: &b, hunks: vec![], at: (0, 0) };
-    differ.walk(0..a.len(), 0..b.len());
+    differ.walk(0..a.len(), 0..b.len(), DEEPEST);
     differ.same(a.len(), b.len(), 0);
     let shift = |r: Range<usize>| r.start + head..r.end + head;
     let mut out: Vec<Hunk> = differ.hunks.into_iter().map(|h| Hunk { a: shift(h.a), b: shift(h.b) }).collect();
@@ -98,6 +98,10 @@ struct Differ<'a> {
 /// Past this many edits Myers gives up, and the range counts as replaced.
 const MAX_EDITS: usize = 1500;
 
+/// How often a range between two anchors is searched for more of them. A text can be written so that every
+/// range has just one, and a stack that is full ends the whole process.
+const DEEPEST: usize = 50;
+
 impl Differ<'_> {
     /// Notes that `len` lines from here on are the same. Comes in order.
     fn same(&mut self, a: usize, b: usize, len: usize) {
@@ -107,7 +111,7 @@ impl Differ<'_> {
         self.at = (a + len, b + len);
     }
 
-    fn walk(&mut self, a: Range<usize>, b: Range<usize>) {
+    fn walk(&mut self, a: Range<usize>, b: Range<usize>, deeper: usize) {
         let head = self.a[a.clone()].iter().zip(&self.b[b.clone()]).take_while(|(x, y)| x == y).count();
         if head > 0 {
             self.same(a.start, b.start, head);
@@ -116,7 +120,7 @@ impl Differ<'_> {
         let tail = self.a[a.clone()].iter().rev().zip(self.b[b.clone()].iter().rev()).take_while(|(x, y)| x == y).count();
         let (a, b) = (a.start..a.end - tail, b.start..b.end - tail);
         if !a.is_empty() && !b.is_empty() {
-            let anchors = self.anchors(a.clone(), b.clone());
+            let anchors = if deeper > 0 { self.anchors(a.clone(), b.clone()) } else { vec![] };
             if anchors.is_empty() {
                 for (x, y) in self.myers(a.clone(), b.clone()) {
                     self.same(x, y, 1);
@@ -124,7 +128,7 @@ impl Differ<'_> {
             } else {
                 let (mut from_a, mut from_b) = (a.start, b.start);
                 for (x, y) in anchors.into_iter().chain([(a.end, b.end)]) {
-                    self.walk(from_a..x, from_b..y);
+                    self.walk(from_a..x, from_b..y, deeper - 1);
                     if x < a.end {
                         self.same(x, y, 1);
                     }
@@ -283,6 +287,15 @@ pub(crate) mod tests {
         let h1 = check(base, p1);
         let h2 = check(base, p2);
         assert_eq!(h1.last().unwrap().a, h2.last().unwrap().a, "hunk position must not shift across closing braces");
+    }
+
+    #[test]
+    fn a_text_with_one_anchor_inside_the_other_fits_on_a_small_stack() {
+        let stairs = |last: &str| (1..=2000).rev().map(|k| format!("{}\n{k}\n{last}\n", k - 1)).collect::<String>() + last;
+        let (a, b) = (stairs("a"), stairs("b"));
+        let begun = std::time::Instant::now();
+        std::thread::Builder::new().stack_size(256 << 10).spawn(move || check(a.as_bytes(), b.as_bytes())).unwrap().join().unwrap();
+        assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
     }
 
     #[test]

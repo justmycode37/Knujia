@@ -73,6 +73,10 @@ const STEPS: &[&str] = &[
      INSERT INTO models (agent, model, at) SELECT name, model, at FROM agents WHERE model <> '';
      ALTER TABLE agents ADD COLUMN program TEXT NOT NULL DEFAULT '';
      UPDATE agents SET program = ifnull((SELECT program FROM crew WHERE agent = name), '');",
+    // When it was done, whatever somebody changes about it later.
+    "ALTER TABLE tasks ADD COLUMN done INTEGER;
+     UPDATE tasks SET done = updated WHERE state = 'done';
+     CREATE INDEX tasks_came_true ON tasks (done) WHERE wish <> '' AND state = 'done';",
 ];
 
 pub struct Project {
@@ -177,8 +181,23 @@ impl Project {
     }
 
     pub fn set_policy(&self, policy: Policy) -> Result<()> {
-        self.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('policy', ?1)", (Json(&policy),)).map(drop))?;
-        *self.policy.write() = Arc::new(policy);
+        self.set_policy_by("", policy)
+    }
+
+    /// The same, if it matters which person has said so.
+    pub fn set_policy_by(&self, person: &str, policy: Policy) -> Result<()> {
+        let before = self.policy();
+        // While nobody else can write, so that nothing lands by the old rules once these are there.
+        let done = self.write(|tx| {
+            crate::mirror::go_out_as(tx, policy.mirror.as_ref().and_then(|mirror| mirror.person.as_deref()), person)?;
+            tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('policy', ?1)", (Json(&policy),))?;
+            *self.policy.write() = Arc::new(policy);
+            Ok(())
+        });
+        if done.is_err() {
+            *self.policy.write() = before;
+        }
+        done?;
         // Not earlier, or whoever wakes up would still read the old one.
         self.bell.ring([Topic::Landing]);
         Ok(())
@@ -277,6 +296,11 @@ impl View<'_> {
     /// The newest change on trunk.
     pub fn head(&self) -> Result<Change> {
         self.first("ORDER BY id DESC LIMIT 1", ())?.ok_or_else(|| err!("damaged", "This project has no beginning.").status(500))
+    }
+
+    /// Whether a snapshot is trunk, or was.
+    pub fn was_trunk(&self, tree: Hash) -> bool {
+        self.value::<i64>("SELECT 1 FROM changes WHERE tree = ?1 ORDER BY id DESC LIMIT 1", (tree,)).is_ok_and(|found| found.is_some())
     }
 
     /// The newest changes that touched a path, after a certain one.

@@ -3,6 +3,7 @@
 use crate::disk::{self, Stat, Way, What};
 use crate::ignore::Ignore;
 use crate::index::{Dir, Entry, Now};
+use crate::private;
 use crate::watch::{Dirty, EVERYTHING};
 use knujia_core::objects::{Kind, MAX_FILE};
 use knujia_core::paths::{is_reserved_name, path_problem};
@@ -35,6 +36,8 @@ struct Look {
     kept: AtomicU64,
     contents: Mutex<Contents>,
     left_out: Mutex<Vec<(String, String)>>,
+    /// What stays here, though no `.gitignore` says so any more.
+    private: HashSet<String>,
 }
 
 /// What became of one name in a directory.
@@ -46,8 +49,8 @@ enum Seen {
 }
 
 /// Looks only where `dirty` says, and what isn't looked at counts as unchanged.
-pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty) -> Result<Found> {
-    let look = Look { settled: disk::settled(), kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default() };
+pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: HashSet<String>) -> Result<Found> {
+    let look = Look { settled: disk::settled(), kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default(), private };
     let change = match look.dir(root.as_fd(), "", known, &Ignore::defaults(), false, dirty) {
         Ok(change) => change,
         Err(e) => fail!("unreadable", "The directory can't be read: {e}."),
@@ -59,7 +62,7 @@ pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty) -> Result<Found> {
 }
 
 /// Whether a scan would pass over a new file.
-pub fn is_ignored(root: BorrowedFd, path: &str) -> bool {
+pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashSet<String>) -> bool {
     let mut way = Way::new(root);
     let mut ignore = Ignore::defaults();
     let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
@@ -70,7 +73,12 @@ pub fn is_ignored(root: BorrowedFd, path: &str) -> bool {
         {
             ignore = ignore.with(&path[..start], &rules);
         }
-        if ignore.ignores(&path[..end], end < path.len()) {
+        if ignore.ignores(&path[..end], end < path.len()) || private::is_listed(private, &path[..end]) {
+            return true;
+        }
+        if let Ok(Some((dir, name))) = way.to(&path[..end])
+            && private::is_secret(dir, name)
+        {
             return true;
         }
         start = end + 1;
@@ -107,7 +115,21 @@ impl Look {
                 Err(_) => return Err(Errno::ACCESS),
             }
         }
-        let ignores = |name: &str, is_dir| ignored || is_reserved_name(name) || ignore.ignores(&format!("{path}{name}"), is_dir);
+        let ignores = |name: &str, is_dir| {
+            let path = format!("{path}{name}");
+            if ignored || is_reserved_name(name) || ignore.ignores(&path, is_dir) {
+                return true;
+            }
+            let why = if private::is_secret(dir, name) {
+                "looks like a secret, so it stays on this computer"
+            } else if private::is_listed(&self.private, &path) {
+                "was ignored until the .gitignore changed, so it stays on this computer; to share it, delete its line in .knujia/desk/private"
+            } else {
+                return false;
+            };
+            self.leave_out(&path, why);
+            true
+        };
         // Which directories to look into, and where in them. A new one can hold anything.
         let enter = |name, inside| {
             let name = known_name(name, &known.dirs);

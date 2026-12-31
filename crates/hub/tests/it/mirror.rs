@@ -1,7 +1,7 @@
 //! A project comes from Git, and goes there.
 
-use crate::server::{Running, soon};
-use crate::world::World;
+use super::server::{Running, soon};
+use super::world::World;
 use serde_json::json;
 use std::path::Path;
 use std::process::Command;
@@ -76,11 +76,59 @@ fn what_lands_is_soon_where_the_person_wants_it() {
     assert_eq!(rules["policy"]["mirror"]["branch"], "main");
     assert_eq!(hub.call(&hub.person, "policy", json!({ "set": { "checks": 5 } })).code().1, "bad_policy");
     let project = hub.project();
-    let mut world = crate::world::Agent::of(&project, "ann");
+    let mut world = super::world::Agent::of(&project, "ann");
     world.write("a.txt", "1\n");
     world.land("The first");
     soon("the commit", || Command::new("git").current_dir(there.path()).args(["show", "main:a.txt"]).output().unwrap().stdout == b"1\n");
     assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
+}
+
+#[test]
+fn a_lost_mirror_grows_back_with_the_names_that_went_out() {
+    let world = World::new();
+    let mut ann = world.agent("ann");
+    let copy = world.home().join("hub/git/test.git");
+    let mirror = |name: Option<&str>, there: &str| world.rules(json!({ "mirror": { "remote": world.home().join(there), "as": name } }));
+    let mut land = |text: &str| {
+        ann.start(text);
+        ann.write("a.txt", text);
+        ann.land(text);
+    };
+    land("one");
+    mirror(Some("Pat <pat@example.org>"), "a");
+    land("two");
+    mirror(Some("Kim <kim@example.org>"), "a");
+    // The rules change once more before anything lands.
+    mirror(Some("Pat <pat@example.org>"), "a");
+    mirror(Some("Kim <kim@example.org>"), "a");
+    land("three");
+    mirror(None, "a");
+    land("four");
+    // There is nothing at that address, so only the copy here gets them.
+    let log = || {
+        world.project.reflect().unwrap_err();
+        git(&copy, &["log", "--reverse", "--format=%H %ae", "main"])
+    };
+    let before = log();
+    let names: Vec<&str> = before.lines().map(|line| line.split_once(' ').unwrap().1).collect();
+    assert_eq!(names, ["ann@agents.knujia.invalid", "pat@example.org", "kim@example.org", "ann@agents.knujia.invalid"]);
+    std::fs::remove_dir_all(&copy).unwrap();
+    mirror(None, "b");
+    assert_eq!(log(), before);
+}
+
+#[test]
+fn every_person_stays_in_what_goes_out_in_the_name_of_one() {
+    let world = World::new();
+    let (mut pat, mut kim) = (world.person("pat"), world.person("kim"));
+    pat.ok("policy", json!({ "set": { "mirror": { "remote": world.home().join("nowhere"), "as": "Pat Doe <pat@example.org>" } } }));
+    pat.write("a.txt", "1\n");
+    pat.ok("land", json!({ "summary": "Pat's", "why": "-" }));
+    kim.write("b.txt", "1\n");
+    kim.ok("land", json!({ "summary": "Kim's", "why": "-" }));
+    world.project.reflect().unwrap_err();
+    let log = git(&world.home().join("hub/git/test.git"), &["log", "--reverse", "--format=%an: %(trailers:key=Co-authored-by,valueonly,separator=%x2C)", "main"]);
+    assert_eq!(log, "Pat Doe: \nPat Doe: kim <kim@people.knujia.invalid>");
 }
 
 /// A project that has a repository somewhere else, and Kim's clone of it.

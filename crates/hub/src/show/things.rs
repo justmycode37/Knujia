@@ -40,20 +40,29 @@ pub fn glance(look: &Look) -> Result<Reply> {
     // What isn't shown is only counted, so nothing has to be worked out for it.
     const TEAM: usize = 20;
     const OPEN: usize = 10;
-    let (mut team, mut free) = (vec![], vec![]);
+    let (mut working, mut free, mut overflow) = (vec![], vec![], 0);
     for a in agents.iter().filter(|a| view.project.is_here(&a.name)) {
         let name = if a.name == look.who.name { format!("{} (you)", a.name) } else { a.name.clone() };
         let Some(w) = work::current(view, &a.name)? else {
             free.push(name);
             continue;
         };
-        if team.len() >= TEAM {
-            team.push(String::new());
+        if working.len() >= TEAM {
+            overflow += 1;
             continue;
         }
-        let edits = near::footprint(view, &w)?.in_words(3);
-        team.push(format!("{name}: {}{}", work::doing(view, &w)?, if edits.is_empty() { String::new() } else { format!(". Edits {}", one_line(&edits, 300)) }));
+        working.push((name, w));
     }
+    let ws: Vec<&Workspace> = working.iter().map(|(_, w)| w).collect();
+    let summaries = near::glance_edits(view, &ws, 3)?;
+    let mut team: Vec<String> = working
+        .iter()
+        .zip(summaries)
+        .map(|((name, w), edits)| {
+            Ok(format!("{name}: {}{}", work::doing(view, w)?, if edits.is_empty() { String::new() } else { format!(". Edits {}", one_line(&edits, 300)) }))
+        })
+        .collect::<Result<_>>()?;
+    team.extend(std::iter::repeat_n(String::new(), overflow));
     if !free.is_empty() {
         team.push(format!("free: {}", some(&free, 10)));
     }
@@ -67,6 +76,7 @@ pub fn glance(look: &Look) -> Result<Reply> {
         "not_answered": look.fit(asked.iter().map(|m| said(m, |text| one_line(text, 160))), 6, ""),
         "open": look.fit(open.iter().enumerate().map(|(i, t)| if i < OPEN { tasks::line(view, t, false) } else { Ok(String::new()) }).collect::<Result<Vec<_>>>()?, OPEN, ""),
         "trunk": look.fit(last.iter().map(change_line), 5, "show C1.."),
+        "not_on_trunk": if look.who.person { vec![] } else { work::not_on_trunk(view, false)? },
         // The longest comes last, so that it takes no room from what waits for somebody.
         "team": look.fit(team, TEAM, ""),
     })

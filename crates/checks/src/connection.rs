@@ -60,6 +60,11 @@ pub fn taker(stream: &TcpStream, among: impl IntoIterator<Item = i32>) -> Option
     among.into_iter().find(|pid| end.is_held_by(*pid))
 }
 
+/// Whether we may see what a process has open. Behind walls that may be forbidden.
+pub fn can_look(pid: i32) -> bool {
+    system::can_look(pid)
+}
+
 #[cfg(target_os = "macos")]
 mod system {
     use libc::{c_int, c_void};
@@ -99,6 +104,11 @@ mod system {
         }
     }
 
+    pub fn can_look(pid: i32) -> bool {
+        // SAFETY: without a place to write to, it only says how much there may be.
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) > 0 }
+    }
+
     fn sockets(pid: i32) -> impl Iterator<Item = Socket> {
         const ONE: usize = size_of::<libc::proc_fdinfo>();
         // SAFETY: without a place to write to, it only says how much there may be.
@@ -121,6 +131,10 @@ mod system {
 #[cfg(target_os = "linux")]
 mod system {
     use std::net::SocketAddr;
+
+    pub fn can_look(pid: i32) -> bool {
+        std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok()
+    }
 
     /// What links to it look like in `/proc/<pid>/fd`.
     pub struct End(String);
@@ -180,6 +194,8 @@ mod tests {
             drop(taken);
             assert_eq!(taker(&stream, [me]), None, "{listens}: it has closed its end");
         }
+        // The first process of all belongs to the system.
+        assert!(can_look(me) && !can_look(1));
     }
 
     #[test]

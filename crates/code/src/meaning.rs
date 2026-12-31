@@ -9,7 +9,7 @@
 //! Units carry the space in front of them, so what comes out looks like what somebody wrote.
 
 use crate::languages::Role;
-use crate::outline::items;
+use crate::outline::{items, walk};
 use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
 use crate::{Kind, last};
 use knujia_core::diff::{hunks, lines};
@@ -60,7 +60,7 @@ type Definition<'a> = (String, &'a [u8]);
 
 fn definitions<'a>(p: &Parsed<'a>, by_name: bool) -> HashMap<Definition<'a>, usize> {
     let mut count = HashMap::new();
-    for item in items(p) {
+    for item in walk(p) {
         let text: &[u8] = if by_name { b"" } else { p.text[item.node.byte_range()].trim_ascii() };
         if by_name || text.contains(&b'\n') {
             *count.entry((item.symbol.name, text)).or_default() += 1;

@@ -4,7 +4,7 @@
 //!
 //! ```ignore
 //! let slots = Slots::new(&hub.join("slots/shop"), 4, &std::env::home_dir()?, &[&knujia_home])?;
-//! let slot = slots.take(&store, tree, &stop)?;           // waits for a free one
+//! let slot = slots.take(&store, tree, was_trunk, &stop)?;  // waits for a free one
 //! let outcome = run(&slot, &policy.checks[0], &stop);    // never fails: see `Ended`
 //! let product = start(slot, &preview, &stop)?;           // `product.entrance.connect()` leads there
 //! ```
@@ -19,9 +19,16 @@ mod run;
 mod sandbox;
 mod slots;
 
-pub use connection::Entrance;
+pub use connection::{Entrance, can_look, taker};
 pub use product::{Preview, Products, Running, start};
 pub use run::{Ended, Outcome, Stop, run};
 pub use group::Group;
 pub use sandbox::{Walls, confine, inside, sweep, tools};
 pub use slots::{Slot, Slots, lay_out, spare};
+pub use knujia_folder::remove_all;
+
+#[cfg(test)]
+extern crate self as knujia_checks;
+#[cfg(test)]
+#[path = "../tests/it/main.rs"]
+mod it;

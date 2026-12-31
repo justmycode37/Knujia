@@ -2,8 +2,12 @@
 //!
 //! Every state gets a door, which is a port of its own that stays. The product behind it runs only
 //! as long as somebody looks, and starts again when somebody comes back. The address has another
-//! host name than the site, because cookies don't care about ports. Whoever writes a product can still
-//! get to see the site's, so that is only good for looking (server/access.rs).
+//! host name than the site and than every other project's product, because cookies don't care about
+//! ports. Whoever writes a product can still get to see the site's, so that is only good for looking
+//! (server/access.rs).
+//!
+//! The door answers under this name only. Otherwise a website could give itself a name that leads to
+//! this computer, and would read what the person has in their product.
 
 use crate::project::{Project, View};
 use crate::work;
@@ -15,7 +19,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use knujia_checks::{Preview, Products, Slots, Stop, guess};
+use knujia_checks::{Preview, Products, Slots, Stop, guess, remove_all};
 use knujia_core::ids::{Ref, parse_ref};
 use knujia_core::objects::{Source, find};
 use knujia_core::reply::short;
@@ -31,6 +35,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, join};
 use tokio::time::timeout;
 
 pub struct Previews {
@@ -72,6 +77,8 @@ const AT_ONCE: usize = 3;
 const DOORS: usize = 20;
 /// How long a visitor may take to say what they want.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How much they may say before what they want is clear.
+const HEAD: usize = 64 << 10;
 /// How long a product runs on when nobody looks any more.
 const IDLE: Duration = Duration::from_secs(600);
 /// How long nobody is offered what didn't start. The computer may only have been busy.
@@ -134,8 +141,7 @@ impl Project {
         if tree.is_none() && before != Some(port) {
             self.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('door', ?1)", (port.to_string(),)))?;
         }
-        let host: String = at.unwrap_or("now").to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
-        let address = format!("http://{}.localhost:{port}/", host.trim_matches('-'));
+        let address = format!("http://{}:{port}/", host(at, &self.name));
         let data = tree.map_or_else(|| self.previews.data(&self.name), |tree| self.previews.copy(&self.name, tree));
         let door = Arc::new(Door {
             tree,
@@ -158,6 +164,15 @@ impl Project {
         }
         Ok(address)
     }
+}
+
+/// Browsers keep cookies by host, whatever the port is. So every project has hosts of its own, also if
+/// another one's name differs only in what no host may have. All of it is one label, because the
+/// servers of some frameworks (Rails) don't answer under a longer name.
+fn host(at: Option<&str>, project: &str) -> String {
+    let whole = format!("{}-{}-{project}", at.unwrap_or("now"), &Hash::of(project.as_bytes()).to_string()[..8]);
+    let label: String = whole.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(63).collect();
+    format!("{}.localhost", label.trim_matches('-'))
 }
 
 /// What has to be there so that something can be tried.
@@ -210,6 +225,43 @@ impl Drop for Previews {
     }
 }
 
+/// Somebody at the door, with the beginning of what they have said.
+struct Visitor {
+    stream: TcpStream,
+    said: Vec<u8>,
+}
+
+impl Visitor {
+    /// Listens until the head of the first request is there. A browser says nothing to anybody else on
+    /// the same connection, and opens a new one for a WebSocket, so nobody has to look at the next ones.
+    fn hear(mut stream: TcpStream) -> Option<Visitor> {
+        let (until, mut said, mut data) = (Instant::now() + PATIENCE, vec![], [0; 4 << 10]);
+        loop {
+            stream.set_read_timeout(Some(until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?)).ok()?;
+            let new = said.len().saturating_sub(3);
+            let Ok(n @ 1..) = stream.read(&mut data) else { return None };
+            said.extend_from_slice(&data[..n]);
+            if said[new..].windows(4).any(|end| end == b"\r\n\r\n") {
+                stream.set_read_timeout(None).ok()?;
+                return Some(Visitor { stream, said });
+            }
+            if said.len() > HEAD {
+                return None;
+            }
+        }
+    }
+
+    /// Whether they mean this address. Any website may open a WebSocket to it, and read what comes back,
+    /// so there it also counts who asks.
+    fn is_welcome(&self, address: &str) -> bool {
+        let head = String::from_utf8_lossy(&self.said);
+        let says = |name: &str| head.lines().skip(1).take_while(|line| !line.is_empty()).filter_map(|line| line.split_once(':')).find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim());
+        let origin = address.trim_end_matches('/');
+        says("host").is_some_and(|host| origin.strip_prefix("http://").is_some_and(|ours| ours.eq_ignore_ascii_case(host)))
+            && (says("upgrade").is_none() || says("origin").is_none_or(|from| from.eq_ignore_ascii_case(origin)))
+    }
+}
+
 fn attend(listener: &TcpListener, door: &Arc<Door>, project: &Weak<Project>) {
     for visitor in listener.incoming() {
         if door.closed.load(Ordering::Relaxed) {
@@ -222,6 +274,11 @@ fn attend(listener: &TcpListener, door: &Arc<Door>, project: &Weak<Project>) {
         };
         let (door, project) = (door.clone(), project.clone());
         std::thread::spawn(move || {
+            let Some(visitor) = Visitor::hear(visitor) else { return };
+            if !visitor.is_welcome(&door.address) {
+                _ = answer(visitor, |_| (403, "text/plain; charset=utf-8", b"This has another address. Open it from Knujia.".as_slice().into()));
+                return;
+            }
             door.busy.store(true, Ordering::Relaxed);
             let found = project.upgrade().map(|project| {
                 project.read(|view| {
@@ -242,7 +299,7 @@ fn attend(listener: &TcpListener, door: &Arc<Door>, project: &Weak<Project>) {
     }
 }
 
-fn product(visitor: TcpStream, preview: &Preview, tree: Hash, door: &Arc<Door>, project: &Weak<Project>) -> Result<()> {
+fn product(visitor: Visitor, preview: &Preview, tree: Hash, door: &Arc<Door>, project: &Weak<Project>) -> Result<()> {
     let entrance = {
         let Some(project) = project.upgrade() else { return Ok(()) };
         let products = project.previews.products(&project.name)?;
@@ -253,7 +310,7 @@ fn product(visitor: TcpStream, preview: &Preview, tree: Hash, door: &Arc<Door>, 
         drop(copied);
         *door.shown.lock() = Some(tree);
         // Only filling the slot needs the database. Starting may take minutes.
-        let take = |slots: &Slots| project.read(|view| slots.take(view, tree, &Stop::default()));
+        let take = |slots: &Slots| project.read(|view| slots.take(view, tree, |tree| view.was_trunk(tree), &Stop::default()));
         products.open(tree, preview, Some(&door.data), &Stop::default(), take, |running| running.entrance.clone())
     };
     if let Some(project) = project.upgrade() {
@@ -265,16 +322,17 @@ fn product(visitor: TcpStream, preview: &Preview, tree: Hash, door: &Arc<Door>, 
         Ok(product) => product,
         Err(error) => return not_now(visitor, &error),
     };
-    let (to, from) = (product.try_clone()?, visitor.try_clone()?);
+    let (mut to, from) = (product.try_clone()?, visitor.stream.try_clone()?);
+    to.write_all(&visitor.said)?;
     let door_in = door.clone();
     std::thread::spawn(move || pass_on(from, to, &door_in));
-    pass_on(product, visitor, door);
+    pass_on(product, visitor.stream, door);
     Ok(())
 }
 
 /// Without a copy it begins empty, which is good enough for trying.
 fn copy(from: &Path, to: &Path) {
-    _ = std::fs::remove_dir_all(to);
+    remove_all(to);
     if from.exists() {
         // A clone, where the disk can do that.
         let how: &[&str] = if cfg!(target_os = "macos") { &["-cR"] } else { &["-a", "--reflink=auto"] };
@@ -283,7 +341,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// The person gets a sentence, and an agent who looks at the source the reason.
-fn not_now(visitor: TcpStream, error: &Error) -> Result<()> {
+fn not_now(visitor: Visitor, error: &Error) -> Result<()> {
     let why = format!("{} {}", error.message, error.data.get("output").and_then(Value::as_str).unwrap_or_default()).replace("--", "- -");
     let text = format!("<!doctype html><meta charset=utf-8><title>Not now</title><body style=\"font:17px system-ui;display:grid;place-items:center;height:90vh\"><p>This doesn't start right now.</p><!-- {why} -->");
     answer(visitor, |_| (503, "text/html; charset=utf-8", text.as_bytes().into()))
@@ -301,8 +359,8 @@ fn pass_on(mut from: TcpStream, mut to: TcpStream, door: &Door) {
 }
 
 /// Answers one request without a program: `page` knows what is at a path.
-fn answer(visitor: TcpStream, page: impl Fn(&str) -> (u16, &'static str, Arc<[u8]>)) -> Result<()> {
-    visitor.set_nonblocking(true)?;
+fn answer(visitor: Visitor, page: impl Fn(&str) -> (u16, &'static str, Arc<[u8]>)) -> Result<()> {
+    visitor.stream.set_nonblocking(true)?;
     let answer = service_fn(|request: Request<Incoming>| {
         let (status, kind, body) = page(&percent_decode_str(request.uri().path()).decode_utf8_lossy());
         async move {
@@ -312,7 +370,8 @@ fn answer(visitor: TcpStream, page: impl Fn(&str) -> (u16, &'static str, Arc<[u8
         }
     });
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let visitor = TokioIo::new(tokio::net::TcpStream::from_std(visitor)?);
+        let (more, to) = tokio::net::TcpStream::from_std(visitor.stream)?.into_split();
+        let visitor = TokioIo::new(join(AsyncReadExt::chain(&*visitor.said, more), to));
         // What goes wrong here is on the other side.
         _ = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(PATIENCE).keep_alive(false).serve_connection(visitor, answer).await;
         Ok(())
@@ -362,6 +421,22 @@ pub fn kind(path: &str) -> &'static str {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn no_two_projects_have_the_same_host_whatever_they_are_called() {
+        let long = "x".repeat(59);
+        let names = ["bank", "a-b", "a.b", "a_b", "a--b", "b", "a-b-", "xn--a", "9", "0_", &format!("{long}1"), &format!("{long}2")];
+        let agents = [None, Some("ann"), Some("ann-a"), Some("Xn"), Some("C12"), Some("a_very.long-name-that-has-forty-letters_")];
+        for at in agents {
+            let hosts: std::collections::HashSet<String> = names.iter().map(|name| host(at, name)).collect();
+            assert_eq!(hosts.len(), names.len(), "{hosts:?}");
+            for host in hosts {
+                let label = host.strip_suffix(".localhost").unwrap();
+                assert!((1..=63).contains(&label.len()) && !label.starts_with("xn--") && label.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'), "{host}");
+                assert!(!label.starts_with('-') && !label.ends_with('-'), "{host}");
+            }
+        }
+    }
 
     #[test]
     fn the_first_visitors_leave_each_other_what_they_have_begun() {

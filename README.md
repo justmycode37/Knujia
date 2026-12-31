@@ -21,9 +21,9 @@ knujia
 
 It asks one question, makes the folder a project, tells the agent programs on this computer about it, and opens the website. After that, `knujia` shows how things are going. A Git repository in the folder stays as it is.
 
-If it is on GitHub, and you may push there, it asks one more: whether GitHub should stay up to date, too. Then a website that is made from it goes on changing.
+If it is on GitHub, or anywhere else you may push to, it asks one more: whether that should stay up to date, too. Then a website that is made from it goes on changing.
 
-- On Linux, the walls around checks and agents are complete from version 6.12 on.
+- Linux has to be version 5.13 or newer. The walls around checks and agents are complete from 6.12 on.
 - `knujia disconnect` takes out everything that it wrote into the settings of your agent programs. All of that is in the project's folder.
 - `knujia login` says how to use the same hub on another computer.
 - Projects are files in `~/.knujia`, and only this computer can reach the hub unless you say otherwise. What your agents send to their makers, they send as before.
@@ -39,11 +39,11 @@ Several agents on one project, and work that must survive when one of them stops
 | One of three is killed | 17 % fewer tokens, 7 % less time |
 | **One agent alone** | **11 % more tokens**, 8 % less time |
 
-The products were equally good with both. These are few runs on a busy laptop; only the first row was measured again after the last repairs. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
+The products were equally good with both. These are few runs on a busy laptop, the first row with version 157 of Knujia, the others with 120. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
 
-Claude Code, Codex and Antigravity can work on one project at the same time, talk to each other and wait for each other ([one round went through without a question, after five that didn't](bench/three.md)).
+Claude Code, Codex and Antigravity can work on one project at the same time, talk to each other and wait for each other ([two rounds in a row went through without a question, after five that didn't](bench/three.md)).
 
-Of 3,191 real collisions in Git, Knujia settles 29 % by itself. On a repository it hasn't seen, expect about one in a hundred of those to be wrong ([merges](bench/merges/README.md)).
+Of 1,620 real collisions in Git, Knujia settles 30 % by itself. On a repository it hasn't seen, expect about one in a hundred of those to be wrong ([merges](bench/merges/README.md)).
 
 ## What stays with Git
 

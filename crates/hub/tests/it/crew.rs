@@ -1,6 +1,6 @@
 //! Programs that are small scripts, and behave like those that agents run in.
 
-use crate::world::{Agent, HALF_AN_HOUR, World};
+use super::world::{Agent, HALF_AN_HOUR, World};
 use knujia_core::Result;
 use knujia_core::time::now;
 use knujia_hub::crew::{Host, Seat, Walls};
@@ -173,7 +173,7 @@ fn a_wish_brings_somebody_in() {
     until(&world, "somebody starts", || computer.starts().len() == 1);
     let (agent, _, words) = &computer.starts()[0];
     assert_eq!(agent, "claude");
-    crate::hints::check_text(words);
+    super::hints::check_text(words);
     for part in ["Call Knujia's tool start T1, ", "THE GUIDE", "--permission-prompts none", "--mcp-config {\"servers\":0} --settings {\"hooks\":0}"] {
         assert!(words.contains(part), "{part} isn't in {words}");
     }
@@ -277,7 +277,7 @@ fn a_question_of_a_person_wakes_one_agent_and_it_still_knows_what_it_said() {
     let mut answering = world.agent(&agent);
     let asked = answering.ok("start", json!({ "what": "M1" }));
     assert!(asked["answer_first"].as_str().unwrap().contains("Can it send mail?"), "{asked}");
-    answering.ok("say", json!({ "reply_to": "M1", "text": "Yes, as soon as you tell me the address." }));
+    answering.ok("say", json!({ "to": "M1", "text": "Yes, as soon as you tell me the address." }));
     assert_eq!(answering.fails("start", json!({ "what": "M1" })).code, "not_open");
     computer.tell_to_end(&agent);
     until(&world, "it sleeps", || !seat(&world, &agent).working);
@@ -286,7 +286,7 @@ fn a_question_of_a_person_wakes_one_agent_and_it_still_knows_what_it_said() {
 
     // Much later. Nobody else knows what "that" is.
     world.project.let_pass(HALF_AN_HOUR);
-    ann.ok("say", json!({ "reply_to": "M2", "text": "Do that with the one of the club." }));
+    ann.ok("say", json!({ "to": "M2", "text": "Do that with the one of the club." }));
     until(&world, "it is asked again", || computer.starts().len() == 2);
     let (again, _, words) = computer.starts().remove(1);
     assert!(again == agent && words.contains(&format!("talk-of-{agent}")), "{again}: {words}");
@@ -331,6 +331,52 @@ fn whoever_was_started_for_what_somebody_else_took_meanwhile_gets_something_else
     first.ok("start", json!({ "what": its }));
     let got = world.agent(&second).ok("start", json!({ "what": its }));
     assert!(got["task"].is_string() && !got["task"].to_string().contains(its), "{got:#}");
+}
+
+#[test]
+fn what_two_models_have_built_is_tried_by_the_one_who_has_built_less_of_it() {
+    let computer = Computer::with(&["claude", "codex"]);
+    let world = computer.world();
+    until(&world, "both are known", || world.project.candidates().len() == 2);
+    wish(&world, "Everything");
+    until(&world, "the first", || computer.starts().len() == 1);
+    let mut most = at_work(&world, "claude");
+    most.ok("task", json!({ "tasks": [{ "title": "a" }, { "title": "b" }] }));
+    until(&world, "the second", || computer.starts().len() == 2);
+    let mut less = world.agent("codex");
+    let build = |agent: &mut Agent, task: &str| {
+        agent.ok("start", json!({ "what": task }));
+        agent.write(task, "done\n");
+        agent.land("Done");
+    };
+    build(&mut most, "T2");
+    build(&mut less, "T3");
+    build(&mut most, "T1");
+    assert_eq!(world.column("SELECT state FROM tasks ORDER BY id"), ["done", "done", "done", "open"]);
+    assert!(most.fails("start", json!({ "what": "T4" })).is("not_for_you"));
+    assert_eq!(less.ok("start", json!({}))["task"], "T4 Try T1 as the person would");
+}
+
+#[test]
+fn nobody_leaves_temporary_files_behind_when_their_work_is_done() {
+    let computer = Computer::with(&["claude"]);
+    let world = computer.world();
+    wish(&world, "One");
+    until(&world, "it works", || computer.starts().len() == 1);
+    let mut agent = at_work(&world, "claude");
+    let tmp = computer.desk("claude").join(".knujia/tmp");
+    fs::create_dir_all(tmp.join("profile/deep")).unwrap();
+    fs::write(tmp.join("profile/deep/file"), "").unwrap();
+    std::os::unix::fs::symlink(computer.desk("claude"), tmp.join("profile/link")).unwrap();
+    // It goes on with the same task, and may need them.
+    computer.tell_to_end("claude");
+    until(&world, "it goes on", || computer.starts().len() == 2);
+    assert!(tmp.join("profile/deep/file").exists());
+    agent.write("a.txt", "one\n");
+    agent.land("One");
+    computer.tell_to_end("claude");
+    until(&world, "it ends", || !seat(&world, "claude").working);
+    assert!(!tmp.exists() && computer.desk("claude").join(".knujia").exists());
 }
 
 #[test]
@@ -400,10 +446,10 @@ fn when_an_account_is_used_up_somebody_else_goes_on() {
 
 #[test]
 fn a_program_that_never_gets_anywhere_is_given_up() {
-    for (script, trouble) in [
-        ("echo 'dyld: Library not loaded /usr/lib/x'; exit 134", "Claude stops as soon as it starts. An update of Claude Code may help."),
-        ("echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"I am done.\"}'", "Claude stops every time before anything is done."),
-        ("echo 'No conversation found with session ID: x'; exit 1", "Claude can't begin a new conversation."),
+    for script in [
+        "echo 'dyld: Library not loaded /usr/lib/x'; exit 134",
+        "echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"I am done.\"}'",
+        "echo 'No conversation found with session ID: x'; exit 1",
     ] {
         let computer = Computer::with(&["claude"]);
         computer.does("", script);
@@ -417,7 +463,7 @@ fn a_program_that_never_gets_anywhere_is_given_up() {
         settle(&world);
         assert_eq!(computer.starts().len(), 4);
         let seat = seat(&world, "claude");
-        assert_eq!((seat.trouble.as_str(), seat.asleep_until), (trouble, None));
+        assert_eq!((seat.trouble.as_str(), seat.asleep_until), ("Claude stops as soon as it starts. An update of Claude Code may help.", None));
         // Whoever wants it can try again.
         computer.does("", WORKS);
         world.person("ann").ok("bring_in", json!({ "agent": "claude" }));
@@ -776,7 +822,7 @@ fn a_hub_to_be_killed() {
 fn nobody_outlives_a_hub_that_is_killed() {
     let place = tempfile::tempdir().unwrap();
     let mut hub = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "crew::a_hub_to_be_killed", "--ignored"])
+        .args(["--exact", "it::crew::a_hub_to_be_killed", "--ignored"])
         .env("KNUJIA_TEST_PLACE", place.path())
         .env("TMPDIR", place.path())
         .stdout(std::process::Stdio::null())
@@ -900,9 +946,9 @@ fn work_that_makes_the_checks_weaker_brings_somebody_in_who_looks_at_it() {
     until(&world, "the first one starts", || computer.starts().len() == 1);
     let first = computer.starts()[0].0.clone();
     let mut agent = at_work(&world, &first);
-    agent.write("test_a.py", "def test_adds():\n    assert add(1) == 2\n");
+    agent.write("a.rs", "#[test]\nfn adds() {\n    assert_eq!(add(1), 2);\n}\n");
     agent.ok("land", json!({ "summary": "Adds", "why": "Wished for.", "more": true }));
-    agent.remove("test_a.py");
+    agent.remove("a.rs");
     let handed = agent.land("Nothing slow any more");
     assert!(handed["checked_differently"].is_array(), "{handed:#}");
     until(&world, "somebody else starts", || computer.starts().len() == 2);
@@ -913,5 +959,5 @@ fn work_that_makes_the_checks_weaker_brings_somebody_in_who_looks_at_it() {
     world.project.write(|tx| tx.run("UPDATE submissions SET at = 0", ()).map(drop)).unwrap();
     let _line = world.line();
     world.settled();
-    assert!(!world.trunk().contains_key("test_a.py"));
+    assert!(!world.trunk().contains_key("a.rs"));
 }

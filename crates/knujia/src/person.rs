@@ -85,8 +85,11 @@ fn keep_up_to_date(dir: &Path) -> Result<()> {
     }
     let Some(there) = knujia_git::shared(&project) else { return Ok(()) };
     let place = knujia_git::place(&there.remote);
-    if !agrees(&format!("Keep {place} up to date, too? What is in this folder now goes there, and whatever your agents finish."))? {
-        return Ok(std::fs::write(said_no, "")?);
+    match answer(&format!("Keep {place} up to date, too? What is in this folder now goes there, and whatever your agents finish."))? {
+        Some(true) => {}
+        // It is never asked again.
+        Some(false) => return Ok(std::fs::write(said_no, "")?),
+        None => return Ok(()),
     }
     client.call("policy", json!({ "set": { "mirror": { "remote": there.remote, "branch": there.branch, "as": there.person } } }))?;
     say(&format!("From now on {place} has whatever is new, in your name. What changes there comes in here, too."));
@@ -107,11 +110,20 @@ fn and(names: &[&str]) -> String {
 }
 
 fn agrees(question: &str) -> Result<bool> {
+    Ok(answer(question)? == Some(true))
+}
+
+/// `None` if it is neither a yes nor a no.
+fn answer(question: &str) -> Result<Option<bool>> {
     eprint!("{question} [Y/n] ");
     let mut answer = String::new();
     // Nothing at all, not even a line's end, is somebody who has left.
     let is_there = stdin().read_line(&mut answer)? > 0;
-    Ok(is_there && matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes" | "j" | "ja"))
+    Ok(match answer.trim().to_lowercase().as_str() {
+        "" | "y" | "yes" | "j" | "ja" if is_there => Some(true),
+        "n" | "no" | "nein" => Some(false),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

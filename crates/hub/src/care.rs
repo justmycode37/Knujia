@@ -128,8 +128,10 @@ impl Project {
     pub fn failing(&self, long: Duration) -> Option<String> {
         let failing = self.failing.lock();
         let for_long = |what| Some(failing.get(what)?.0.elapsed()).filter(|time| *time >= long).map(|time| span(time.as_millis() as Millis));
-        let no_copy = for_long("housekeeping").map(|time| format!("For {time} no copy of this project could be made, in case something happens to it."));
-        no_copy.or_else(|| for_long("Git").map(|time| format!("For {time} the copy in Git has got nothing new. Everything here goes on.")))
+        let no_copy = for_long("housekeeping").map(|time| format!("This project has had no safety copy for {time}. Ask one of your agents to look into it."));
+        // Without another place, only our own repository is behind, and nobody misses anything.
+        let elsewhere = || Some((for_long("Git")?, knujia_git::place(&self.policy().mirror.as_ref()?.remote)));
+        no_copy.or_else(|| elsewhere().map(|(time, place)| format!("For {time}, nothing new has reached {place}. It keeps trying by itself.")))
     }
 
     /// Does what is due, once a day: as old as the copy is. `stopped` says that there is no more

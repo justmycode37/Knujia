@@ -115,7 +115,8 @@ fn in_code(look: &Look, wanted: &Wanted) -> Result<(Vec<Hit>, bool)> {
 
 /// The best line of a file, and what is called like that or said to be that, which says more.
 fn in_best(versions: &Versions, f: &File, wanted: &Wanted, score: f64, lines: &[usize]) -> Vec<Hit> {
-    let symbols = f.outline(versions);
+    let file = f.read(versions);
+    let symbols = &file.outline;
     // Neither tests nor imports are where something is done.
     let aside = |is: bool| if is { 0.6 } else { 1.0 };
     let in_path = weight(&f.path, wanted) * 0.4;
@@ -128,7 +129,7 @@ fn in_best(versions: &Versions, f: &File, wanted: &Wanted, score: f64, lines: &[
     let mut hits: Vec<Hit> = if wanted.exact.is_none() { symbols.iter().filter_map(thing).collect() } else { vec![] };
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     hits.truncate(3);
-    let name = knujia_code::at(&symbols, lines[0]).map_or(String::new(), |s| format!(" {}", call(s)));
+    let name = knujia_code::at(symbols, lines[0]).map_or(String::new(), |s| format!(" {}", call(s)));
     let text = f.str();
     let line = text.lines().nth(lines[0] - 1).unwrap_or_default();
     let others = if lines.len() > 1 { format!(" (also {})", some(&lines[1..], 6)) } else { String::new() };

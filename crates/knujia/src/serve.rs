@@ -1,0 +1,97 @@
+//! Running and restoring the hub on this computer.
+
+use crate::crew::Computer;
+use knujia_client::{Keeper, desks, local};
+use knujia_core::reply::Reply;
+use knujia_core::{Result, err, fail};
+use knujia_hub::server::{Server, With, log};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::sync::Arc;
+
+/// `knujia serve [--host address] [--port number]`: is the hub, until somebody stops it. The first
+/// command that needs a hub on this computer starts it, so nobody has to.
+pub fn serve(words: &[String]) -> Result<()> {
+    local::let_go();
+    let (mut host, mut port) = ("127.0.0.1", 7420);
+    for pair in words.chunks(2) {
+        match pair {
+            [name, value] if name == "--host" => host = value,
+            [name, value] if name == "--port" => port = value.parse()?,
+            _ => fail!("bad_input", "serve takes --host <address> and --port <number>."),
+        }
+    }
+    let home = local::home()?;
+    local::private_dir(&home.join("hub"))?;
+    // First the home, then the port: whoever finds the port taken knows by then whose hub that is.
+    let server = Arc::new(Server::open(&home)?);
+    // Nor does it belong to an agent's program that the last hub has left behind.
+    desks(&home).iter().for_each(|dir| knujia_checks::sweep(dir));
+    let listeners = listen(host, port)?;
+    let port = listeners[0].local_addr()?.port().to_string();
+    let address = format!("http://127.0.0.1:{port}");
+    server.hub.host(Arc::new(Computer { home: home.clone(), hub: address.clone() }));
+    let before = local::person_token(&address)?;
+    let token = server.person(&user(), before.as_deref())?;
+    if before.as_ref() != Some(&token) {
+        local::save_token(&address, &token)?;
+    }
+    // Whoever started it may have closed its ears since.
+    _ = writeln!(std::io::stdout(), "The hub is at {address}");
+    let keeper = Keeper::start(home, address);
+    let site = knujia_site::router(server.hub.clone());
+    server.clone().run(listeners, With { site, here: Some(Box::new(move |command, token, id, body| keeper.answer(command, token, id, body))) })?;
+    if server.hub.goes_back() {
+        drop(server);
+        // The same process, so that whoever looks after it doesn't notice. If it can't, the next
+        // command starts a hub.
+        return Err(Command::new(std::env::current_exe()?).args(["serve", "--host", host, "--port", &port]).exec().into());
+    }
+    // The home is ours until this process is gone. A thread may still be closing its data, and whoever has
+    // stopped us copies them next.
+    std::mem::forget(server);
+    Ok(())
+}
+
+/// Listens at this address, and at both that mean this computer, whatever it is: anybody else there would get what
+/// is meant for the hub.
+fn listen(host: &str, port: u16) -> Result<Vec<TcpListener>> {
+    let taken = |e: std::io::Error| err!("no_port", "Port {port} can't be used: {e}.").next("Choose another with --port.");
+    let first = TcpListener::bind((host, port)).map_err(taken)?;
+    let own = first.local_addr()?;
+    let mut all = vec![first];
+    for here in [IpAddr::from(Ipv4Addr::LOCALHOST), Ipv6Addr::LOCALHOST.into()].into_iter().filter(|here| *here != own.ip()) {
+        match TcpListener::bind((here, own.port())) {
+            Ok(listener) => all.push(listener),
+            // On Linux "every address" is taken by ourselves.
+            Err(_) if cfg!(target_os = "linux") && own.ip().is_unspecified() => {}
+            Err(e) if here.is_ipv4() => return Err(taken(e)),
+            // Programs ask at the other one, and not every computer has this.
+            Err(e) => log(&format!("nobody gets to the hub at {here}: {e}")),
+        }
+    }
+    Ok(all)
+}
+
+/// What others call the person who owns this hub.
+fn user() -> String {
+    let name: String = std::env::var("USER").unwrap_or_default().chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+    if name.is_empty() { "owner".into() } else { name.to_lowercase() }
+}
+
+/// `knujia restore <project>`: the last good copy of a project, in place of one that is damaged.
+pub fn restore(words: &[String]) -> Result<Reply> {
+    let [project] = words else { fail!("bad_input", "It is knujia restore <project>.") };
+    let home = local::home()?;
+    // Agents that are at work start the hub again right after it has stopped.
+    for _ in 0..20 {
+        local::stop()?;
+        match knujia_hub::server::restore(&home, project) {
+            Err(e) if e.is("already_running") => {}
+            done => return done,
+        }
+    }
+    fail!("busy", "The hub starts again and again, because agents are at work.")
+}

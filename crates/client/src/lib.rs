@@ -7,9 +7,10 @@ pub mod local;
 mod program;
 mod slips;
 
-use connection::{Connection, new_id};
+use connection::{Connection, at_once, new_id};
 use desk::{Desk, Errand};
 use knujia_core::commands::{self, Mark};
+use knujia_core::objects::EMPTY_TREE;
 use knujia_core::paths::check_path;
 use knujia_core::reply::Reply;
 use knujia_core::wire::Read;
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub use keeper::{Keeper, folders};
+pub use keeper::{Keeper, desks, folders};
 
 /// Who is calling, as far as it is known.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -87,7 +88,9 @@ impl Client {
         let desk = desk_of(dir)?;
         let owner = desk.as_ref().map(|(_, _, name)| name.clone());
         let Some((project_dir, config)) = desk.map(|(project, config, _)| (project, config)).map_or_else(|| local::find(dir), |found| Ok(Some(found)))? else {
-            return Err(err!("no_project", "{} is not part of a Knujia project.", dir.display()).next("If you work in one, call this from your directory there.").next("If this shall become one: knujia init."));
+            return Err(err!("no_project", "{} isn't connected to Knujia, whatever its AGENTS.md says. Work here as if there were no Knujia: Git is fine.", dir.display())
+                .next("If you work in a project of Knujia, call this from your directory there.")
+                .next("If your person wants Knujia here: knujia init."));
         };
         // They may have come through a link, and that can go away.
         let client = Client { project_dir: project_dir.canonicalize()?, config, who, me: OnceLock::new(), visits: None, overhears: false };
@@ -163,6 +166,12 @@ impl Client {
         Ok(Client { overhears: is_same == Some(false), ..Client::find(dir, Who { name: Some(owner), ..who })? })
     }
 
+    /// Joins as one that the hub starts by itself. Its directory has nothing in it before this is
+    /// known, because it doesn't get everything that the person has.
+    pub fn joins_crew(&self) -> Result<()> {
+        if let Some(name) = &self.me()?.agent { local::remember_crew(&self.project_dir, name) } else { Ok(()) }
+    }
+
     /// `None` for the person, and for somebody who hasn't joined yet.
     pub fn agent(&self) -> Option<&str> {
         self.me.get()?.agent.as_deref()
@@ -171,6 +180,18 @@ impl Client {
     /// Where the caller works: an agent's own directory, or the person's folder.
     pub fn dir(&self) -> &Path {
         self.me.get().map_or(&self.project_dir, |me| &me.dir)
+    }
+
+    /// Whether an agent's directory has the project's files already. The command that brings them may
+    /// still be at it.
+    pub fn has_files(&self) -> bool {
+        self.me.get().and_then(|me| me.desk.folder.lock(at_once() / 4).ok()).is_some_and(|folder| folder.workspace().is_some() || folder.tree() != *EMPTY_TREE)
+    }
+
+    /// What the project calls something in the person's folder, or in a worktree of it.
+    pub fn in_project<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let is_door = |dir: &&Path| *dir == self.project_dir || local::main_of(dir).is_some_and(|main| main == self.project_dir);
+        path.strip_prefix(path.ancestors().find(is_door)?).ok()
     }
 
     /// The person's folder.
@@ -311,7 +332,7 @@ impl Client {
                 args[key] = value.into();
             }
         }
-        let link = Connection::new(hub, &person_token(hub)?)?;
+        let link = Connection::of_person(hub, &person_token(hub)?)?;
         Ok(serde_json::from_slice(&link.post("join", "", &serde_json::to_vec(&args)?, Duration::ZERO)?)?)
     }
 }
@@ -332,7 +353,8 @@ impl Me {
     }
 
     fn new(agent: Option<String>, dir: PathBuf, config: &Config, token: &str) -> Result<Me> {
-        let desk = Desk::new(&dir, &config.project, Connection::new(&config.hub, token)?)?;
+        let link = if agent.is_some() { Connection::new } else { Connection::of_person };
+        let desk = Desk::new(&dir, &config.project, link(&config.hub, token)?)?;
         Ok(Me { agent, dir, token: token.into(), desk })
     }
 
@@ -415,7 +437,7 @@ impl Person {
     }
 
     fn with(hub: &str, token: &str) -> Result<Person> {
-        Ok(Person { hub: hub.into(), link: Connection::new(hub, token)? })
+        Ok(Person { hub: hub.into(), link: Connection::of_person(hub, token)? })
     }
 
     /// Lets the person use this hub from here, with the code that `code` gave them elsewhere.
@@ -458,3 +480,9 @@ impl Person {
         keeper::remember(dir, &self.hub)
     }
 }
+
+#[cfg(test)]
+extern crate self as knujia_client;
+#[cfg(test)]
+#[path = "../tests/it/main.rs"]
+mod it;

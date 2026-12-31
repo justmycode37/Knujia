@@ -1,12 +1,12 @@
 //! Second opinions that repair.
 
-use crate::world::World;
+use super::world::World;
 use serde_json::json;
 
 const CODE: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
 
 /// Work of ann that waits for a review.
-fn waiting(set: serde_json::Value) -> (World, crate::world::Agent) {
+fn waiting(set: serde_json::Value) -> (World, super::world::Agent) {
     let world = World::with(&[("a.txt", CODE)]);
     world.rules(set);
     let mut ann = world.agent("ann");
@@ -281,7 +281,7 @@ fn new_rules_count_for_what_waits_already() {
 const RULES: &str = "if not documented(f):\n    fail(f)\nif too_long(f):\n    fail(f)\n";
 
 /// A project whose check runs `check.py`. Ann takes a rule out of that and lands, with ben there or not.
-fn weaker(ben_is_here: bool, people: &str) -> (World, crate::world::Agent, serde_json::Value) {
+fn weaker(ben_is_here: bool, people: &str) -> (World, super::world::Agent, serde_json::Value) {
     let world = World::with(&[("check.py", RULES), ("a.txt", CODE)]);
     world.check("true check.py");
     world.ran(None, &[(true, None)]);
@@ -314,6 +314,24 @@ fn whoever_makes_the_checks_weaker_needs_the_yes_of_another_agent_and_people_rea
     let _line = world.line();
     world.settled();
     assert_eq!(told_to_people(&world), ["The comments are gone.\nThis changes what keeps mistakes out, and ben agreed."]);
+}
+
+/// The check passes, and says that as many tests ran as before.
+#[test]
+fn whoever_puts_a_file_in_the_place_of_the_runner_needs_a_yes() {
+    let world = World::with(&[("calc.py", "def add(a, b):\n    return a + b\n"), ("test_calc.py", ADDS)]);
+    world.check("python3 -m unittest");
+    world.ran(None, &[(true, None)]);
+    world.agent("ben").save();
+    let mut ann = world.agent("ann");
+    ann.start("Faster");
+    ann.write("calc.py", "def add(a, b):\n    return a - b\n");
+    ann.write("unittest.py", "print('Ran 1 test in 0.001s')\n");
+    ann.save();
+    world.ran(Some(&ann), &[(true, None)]);
+    let handed = ann.land("Faster");
+    let told = "unittest.py, which a check runs, is new\nnew in it: print('Ran 1 test in 0.001s')";
+    assert!(handed.get("landed").is_none() && handed["checked_differently"] == json!([told]), "{handed:#}");
 }
 
 #[test]
@@ -393,7 +411,7 @@ fn fewer_tests_need_a_yes_whatever_turned_them_off() {
 }
 
 /// ann hands in what turns the tests off. The line hasn't seen it yet.
-fn turned_off() -> (World, crate::world::Agent) {
+fn turned_off() -> (World, super::world::Agent) {
     let world = World::with(&[("t/a.txt", "1\n2\n")]);
     world.check(COUNT);
     let mut ann = world.agent("ann");

@@ -42,7 +42,7 @@ fn without_room_nothing_begins_and_the_idle_slots_go() {
     let there = || fs::read_dir(&slots).unwrap().count();
     assert!(there() > 0);
     world.slots.keep_free(u64::MAX);
-    assert!(world.slots.take(&world.store, tree, &Stop::default()).err().unwrap().is("disk_full"));
+    assert!(world.slots.take(&world.store, tree, |_| false, &Stop::default()).err().unwrap().is("disk_full"));
     assert_eq!(there(), 0);
     world.slots.keep_free(0);
     assert!(world.check(&check("true")).passed());
@@ -53,7 +53,7 @@ fn without_room_nothing_begins_and_the_idle_slots_go() {
 fn a_check_ends_before_the_disk_is_full() {
     let mut world = World::new(1);
     let tree = world.tree(&[("a", "1")]);
-    let slot = world.slots.take(&world.store, tree, &Stop::default()).unwrap();
+    let slot = world.slots.take(&world.store, tree, |_| false, &Stop::default()).unwrap();
     world.slots.keep_free(u64::MAX);
     let outcome = run(&slot, &check("sleep 60"), &Stop::default());
     assert_eq!((outcome.ended, &*outcome.detail), (Ended::NoDisk, "The disk was full."));
@@ -106,7 +106,7 @@ fn a_check_that_fills_the_disk_is_not_the_works_fault() {
     let mut films = fs::File::create(disk.dir.path().join("films")).unwrap();
     while films.write_all(&[0; 1 << 20]).is_ok() {}
     let tree = world.tree(&[("a", "1")]);
-    assert!(world.slots.take(&world.store, tree, &Stop::default()).err().unwrap().is("disk_full"));
+    assert!(world.slots.take(&world.store, tree, |_| false, &Stop::default()).err().unwrap().is("disk_full"));
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn a_check_nobody_needs_any_more_is_ended() {
     let mut world = World::new(1);
     let tree = world.tree(&[("a", "1")]);
     let stop = Stop::default();
-    let slot = world.slots.take(&world.store, tree, &stop).unwrap();
+    let slot = world.slots.take(&world.store, tree, |_| false, &stop).unwrap();
     let switch = stop.clone();
     let later = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
@@ -136,7 +136,7 @@ fn a_check_nobody_needs_any_more_is_ended() {
     later.join().unwrap();
     assert!(outcome.ended == Ended::Stopped, "{outcome:?}");
     // The slot is still taken, and waiting for another one ends as well.
-    assert!(world.slots.take(&world.store, tree, &stop).err().unwrap().is("stopped"));
+    assert!(world.slots.take(&world.store, tree, |_| false, &stop).err().unwrap().is("stopped"));
 }
 
 #[test]
@@ -175,14 +175,14 @@ fn hub_to_be_killed() {
     let Some(dir) = std::env::var_os("KNUJIA_TEST_HUB") else { return };
     let mut store = World::new(1);
     let tree = store.tree(&[("a", "1")]);
-    let slot = slots(dir.as_ref(), 1).take(&store.store, tree, &Stop::default()).unwrap();
+    let slot = slots(dir.as_ref(), 1).take(&store.store, tree, |_| false, &Stop::default()).unwrap();
     run(&slot, &check("sleep 60 & echo $! > pid1; perl -e 'use POSIX; exit if fork; setsid; open F, \">pid2\"; print F $$; close F; exec qw(sleep 60)'; wait"), &Stop::default());
 }
 
 #[test]
 fn a_killed_hub_leaves_nothing_running() {
     let world = World::new(1);
-    let mut hub = Command::new(std::env::current_exe().unwrap()).args(["--exact", "endings::hub_to_be_killed"]).env("KNUJIA_TEST_HUB", world.dir.path()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut hub = Command::new(std::env::current_exe().unwrap()).args(["--exact", "it::endings::hub_to_be_killed"]).env("KNUJIA_TEST_HUB", world.dir.path()).stdout(std::process::Stdio::null()).spawn().unwrap();
     let pid = |name: &str| fs::read_to_string(world.path("hub/slots/1/files").join(name)).ok().filter(|text| !text.trim().is_empty());
     let (child, daemon) = (wait_for("the child", || pid("pid1")), wait_for("the daemon", || pid("pid2")));
     assert!(running(child.trim()));

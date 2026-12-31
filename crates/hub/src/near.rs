@@ -9,14 +9,17 @@ use crate::show::edits::{Edit, between};
 use crate::show::users::{Used, family, is_import};
 use crate::versions::last;
 use crate::{talk, work};
-use knujia_code::{Change as What, Kind, SymbolChange};
+use knujia_code::{Change as What, File, Kind, SymbolChange};
 use knujia_core::ids::*;
 use knujia_core::merge::{FileMerge, Options, has_markers, merge_file};
 use knujia_core::objects::{Draft, FileRef, Source};
 use knujia_core::reply::{short, some};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::{Range, RangeInclusive};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// What some work changes, and what it has begun to call.
@@ -33,8 +36,8 @@ pub struct Touched {
     was: Option<String>,
     before: Option<FileRef>,
     after: Option<FileRef>,
+    readable: bool,
     pub changes: Vec<SymbolChange>,
-    uses: Arc<HashMap<String, Vec<usize>>>,
 }
 
 /// Work with more files than this moves things around. Function by function it says nothing.
@@ -44,26 +47,66 @@ pub fn footprint(view: &View, w: &Workspace) -> Result<Arc<Footprint>> {
     view.project.versions.footprints.get("", &[Some(w.base_tree), Some(w.tree)], || {
         let edits = between(view, w.base_tree, w.tree, |_| true)?;
         let few = edits.len() <= MANY;
-        let files = edits.into_iter().map(|Edit { path, from: was, before, after }| {
-            let hashes = (before.map(|f| f.hash), after.map(|f| f.hash));
-            // The marks of a collision would be functions, too.
-            let is_readable = few && !has_markers(&view.content(hashes.1)?);
-            let mut changes = if is_readable { view.changes_between(&path, hashes.0, hashes.1)? } else { vec![] };
-            // Half of an edit can't be read, and then functions seem to be gone that are still there.
-            if changes.iter().any(|c| c.change == What::Removed) && view.is_broken(&path, hashes.0, hashes.1)? {
-                changes.retain(|c| c.change != What::Removed);
+        let mut readable = vec![false; edits.len()];
+        if few {
+            let mut wanted = vec![];
+            for (i, e) in edits.iter().enumerate() {
+                let after = e.after.map(|f| f.hash);
+                // The marks of a collision would be functions, too.
+                if !has_markers(&view.content(after)?) {
+                    readable[i] = true;
+                    wanted.extend(e.before.map(|f| (e.path.as_str(), f.hash)));
+                    wanted.extend(after.map(|h| (e.path.as_str(), h)));
+                }
             }
-            let uses = if is_readable && after.is_some() { view.new_uses(&path, hashes.0, hashes.1)? } else { Arc::default() };
-            Ok(Touched { path, was, before, after, changes, uses })
+            view.warm_files(wanted)?;
+        }
+        let files = edits.into_iter().zip(readable).map(|(Edit { path, from: was, before, after }, readable)| {
+            let changes = if readable { view.readable_changes(&path, before.map(|f| f.hash), after.map(|f| f.hash))? } else { vec![] };
+            Ok(Touched { path, was, before, after, readable, changes })
         });
         Ok(Footprint::new(files.collect::<Result<_>>()?))
     })
 }
 
+/// Short edit summaries for `show`: parses only the first `max` files per uncached workspace, in one parallel batch.
+pub fn glance_edits(view: &View, workspaces: &[&Workspace], max: usize) -> Result<Vec<String>> {
+    let key = max.to_string();
+    let mut out = vec![String::new(); workspaces.len()];
+    let mut todo = vec![];
+    for (i, w) in workspaces.iter().enumerate() {
+        let trees = [Some(w.base_tree), Some(w.tree)];
+        if let Some(cached) = view.project.versions.glances.peek(&key, &trees) {
+            out[i] = (*cached).clone();
+            continue;
+        }
+        if let Some(fp) = view.project.versions.footprints.peek("", &trees) {
+            out[i] = fp.in_words(max);
+            continue;
+        }
+        let edits = between(view, w.base_tree, w.tree, |_| true)?;
+        let (few, more) = (edits.len() <= MANY, edits.len().saturating_sub(max));
+        let shown: Vec<(bool, Edit)> = edits.into_iter().take(max).map(|e| Ok((few && !has_markers(&view.content(e.after.map(|f| f.hash))?), e))).collect::<Result<_>>()?;
+        todo.push((i, trees, shown, more));
+    }
+    view.warm_files(todo.iter().flat_map(|(_, _, shown, _)| shown).filter(|(ok, _)| *ok).flat_map(|(_, e)| e.before.into_iter().chain(e.after).map(|f| (e.path.as_str(), f.hash))))?;
+    for (i, trees, shown, more) in todo {
+        let list: Vec<String> = shown.into_iter().map(|(ok, e)| Ok(file_in_words(&e.path, &if ok { view.readable_changes(&e.path, e.before.map(|f| f.hash), e.after.map(|f| f.hash))? } else { vec![] }))).collect::<Result<_>>()?;
+        let text = if more > 0 { format!("{}; and {more} more files", list.join("; ")) } else { list.join("; ") };
+        view.project.versions.glances.insert(&key, &trees, text.clone());
+        out[i] = text;
+    }
+    Ok(out)
+}
+
+fn file_in_words(path: &str, changes: &[SymbolChange]) -> String {
+    if changes.is_empty() { path.to_string() } else { format!("{} in {path}", some(changes.iter().map(|c| called(&c.name, c.kind)), 4)) }
+}
+
 impl Touched {
     /// `store(), set() in src/work.rs`
     fn in_words(&self) -> String {
-        if self.changes.is_empty() { self.path.clone() } else { format!("{} in {}", some(self.changes.iter().map(|c| called(&c.name, c.kind)), 4), self.path) }
+        file_in_words(&self.path, &self.changes)
     }
 }
 
@@ -86,32 +129,6 @@ impl Footprint {
         self.file(path).is_some_and(|f| f.changes.iter().any(|c| c.name == name && !matches!(c.change, What::Added { .. })))
     }
 
-    /// Where it has begun to call something that is defined in `path`. A false alarm costs more than
-    /// a missing one, so a file that has something of its own with that name doesn't count. What is
-    /// private can only be meant next to its file and below.
-    pub fn calls(&self, view: &View, path: &str, c: &SymbolChange) -> Result<Option<String>> {
-        let used = Used { path, kind: c.kind, whole: &c.name, name: last(&c.name), is_only: false };
-        let home = &path[..path.rfind('/').map_or(0, |at| at + 1)];
-        for f in self.files.iter().filter(|f| c.public || f.path.starts_with(home)) {
-            let (Some(uses), Some(after)) = (f.uses.get(used.name), f.after) else { continue };
-            let text = view.blob(after.hash)?;
-            let is_elsewhere = f.path != path;
-            if is_elsewhere && (!refers(&f.path, &text, path, &c.name) || view.outline(&f.path, Some(after.hash))?.iter().any(|s| last(&s.name) == used.name)) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&text);
-            if is_elsewhere && used.is_variable_in(&text) {
-                continue;
-            }
-            let lines: Vec<&str> = text.lines().collect();
-            let is_meant = |at: &&usize| lines.get(**at - 1).is_some_and(|line| is_import(line) || used.is_on(line, &f.path, &text));
-            if let Some(at) = uses.iter().take(20).find(is_meant) {
-                return Ok(Some(format!("{}:{at}", f.path)));
-            }
-        }
-        Ok(None)
-    }
-
     /// `store(), set() in src/work.rs; src/a.txt`
     pub fn in_words(&self, max: usize) -> String {
         self.in_words_of(max, |_| true)
@@ -126,6 +143,86 @@ impl Footprint {
     }
 }
 
+/// What some work has begun to call. A landing can change thousands of names, so each file is read
+/// once and not for each of them.
+pub struct Calls<'a> {
+    view: &'a View<'a>,
+    pub work: &'a Footprint,
+    files: Vec<(&'a Touched, Hash, Arc<File>)>,
+    /// Of those files that were looked into, by their place in `files`.
+    texts: RefCell<HashMap<usize, Rc<Text>>>,
+}
+
+struct Text {
+    text: String,
+    lines: Vec<Range<usize>>,
+    /// The lines that this work has written.
+    new: Vec<RangeInclusive<usize>>,
+    /// What it says anywhere: words, and the parts of longer ones.
+    words: HashSet<Vec<u8>>,
+    /// What it has of its own.
+    own: HashSet<String>,
+}
+
+impl<'a> Calls<'a> {
+    pub fn of(view: &'a View<'a>, work: &'a Footprint) -> Result<Calls<'a>> {
+        let readable = work.files.iter().filter(|f| f.readable).filter_map(|f| Some((f, f.after?.hash)));
+        let files = readable.map(|(f, hash)| Ok((f, hash, view.file(&f.path, Some(hash))?))).collect::<Result<_>>()?;
+        Ok(Calls { view, work, files, texts: RefCell::default() })
+    }
+
+    fn text(&self, i: usize) -> Result<Rc<Text>> {
+        if let Some(text) = self.texts.borrow().get(&i) {
+            return Ok(text.clone());
+        }
+        let (f, hash, file) = &self.files[i];
+        let blob = self.view.blob(*hash)?;
+        let text = String::from_utf8_lossy(&blob).into_owned();
+        let mut lines = vec![];
+        for line in text.split_inclusive('\n') {
+            let at = lines.last().map_or(0, |last: &Range<usize>| last.end);
+            lines.push(at..at + line.len());
+        }
+        let text = Rc::new(Text {
+            text,
+            lines,
+            new: self.view.new_lines(f.before.map(|b| b.hash), *hash)?,
+            words: mentioned(&blob).map(<[u8]>::to_vec).collect(),
+            own: file.outline.iter().map(|s| last(&s.name).to_string()).collect(),
+        });
+        self.texts.borrow_mut().insert(i, text.clone());
+        Ok(text)
+    }
+
+    /// Where it has begun to call something that is defined in `path`. A false alarm costs more than
+    /// a missing one, so a file that has something of its own with that name doesn't count. What is
+    /// private can only be meant next to its file and below.
+    pub fn find(&self, path: &str, c: &SymbolChange) -> Result<Option<String>> {
+        let used = Used { path, kind: c.kind, whole: &c.name, name: last(&c.name), is_only: false };
+        let home = &path[..path.rfind('/').map_or(0, |at| at + 1)];
+        for (i, (f, _, file)) in self.files.iter().enumerate().filter(|(_, (f, ..))| c.public || f.path.starts_with(home)) {
+            let Some(uses) = file.uses.get(used.name) else { continue };
+            let is_elsewhere = f.path != path;
+            if is_elsewhere && family(&f.path) != family(path) {
+                continue;
+            }
+            let t = self.text(i)?;
+            if is_elsewhere && (!owner(path, &c.name).is_some_and(|owner| t.words.contains(owner.as_bytes())) || t.own.contains(used.name) || used.is_variable_in(&t.text)) {
+                continue;
+            }
+            let is_new = |at: &&usize| t.new.get(t.new.partition_point(|new| new.end() < *at)).is_some_and(|new| new.contains(*at));
+            let is_meant = |at: &&usize| {
+                let line = t.lines.get(**at - 1).map(|line| t.text[line.clone()].trim_end_matches(['\n', '\r']));
+                line.is_some_and(|line| is_import(line) || used.is_on(line, &f.path, &t.text))
+            };
+            if let Some(at) = uses.iter().filter(is_new).take(20).find(is_meant) {
+                return Ok(Some(format!("{}:{at}", f.path)));
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub fn called(name: &str, kind: Kind) -> String {
     if kind == Kind::Function { format!("{name}()") } else { name.into() }
 }
@@ -134,14 +231,19 @@ pub fn called(name: &str, kind: Kind) -> String {
 /// are many functions called `new`, so it also has to mention the type, or the file: `near` for
 /// `hub/src/near.rs`, `code` for `code/src/lib.rs`.
 pub fn refers(user: &str, text: &[u8], path: &str, name: &str) -> bool {
-    if family(user) != family(path) {
-        return false;
-    }
+    family(user) == family(path) && owner(path, name).is_some_and(|owner| mentioned(text).any(|word| word == owner.as_bytes()))
+}
+
+fn owner<'a>(path: &'a str, name: &'a str) -> Option<&'a str> {
     const SAY_NOTHING: [&str; 7] = ["src", "lib", "mod", "index", "main", "init", "__init__"];
-    let from = name.rsplit("::").nth(1).or_else(|| path.rsplit('/').map(|part| part.split('.').next().unwrap_or_default()).find(|part| !part.is_empty() && !SAY_NOTHING.contains(part)));
-    let Some(from) = from.map(str::as_bytes) else { return false };
-    let is_in_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-' || !c.is_ascii();
-    text.split(|c| !is_in_word(c)).any(|word| word == from || word.split(|c| *c == b'_' || *c == b'-').any(|part| part == from))
+    name.rsplit("::").nth(1).or_else(|| path.rsplit('/').map(|part| part.split('.').next().unwrap_or_default()).find(|part| !part.is_empty() && !SAY_NOTHING.contains(part)))
+}
+
+/// The words of a text, and the parts of those with a line in them.
+fn mentioned(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let is_line = |c: &u8| *c == b'_' || *c == b'-';
+    let words = text.split(move |c| !(c.is_ascii_alphanumeric() || is_line(c) || !c.is_ascii())).filter(|word| !word.is_empty());
+    words.flat_map(move |word| std::iter::once(word).chain(word.split(is_line).filter(|part| part.len() < word.len())))
 }
 
 /// What stands on these lines: functions, and types only where nothing smaller is meant.
@@ -150,7 +252,8 @@ pub fn names_at(view: &View, path: &str, version: Hash, (first, end): (usize, us
     if !view.has(version, false)? {
         return Ok(BTreeSet::new());
     }
-    let outline = view.outline(path, Some(version))?;
+    let file = view.file(path, Some(version))?;
+    let outline = &file.outline;
     let here = outline.iter().filter(|s| *s.lines.start() <= end && *s.lines.end() >= first);
     // Inside a type is not the type: whoever reads one method hasn't read them all.
     let around = |s: &&knujia_code::Symbol| *s.lines.start() < first && matches!(s.kind, Kind::Type | Kind::Section) && outline.iter().any(|i| i.name.len() > s.name.len() && i.name.starts_with(&format!("{}::", s.name)));
@@ -200,6 +303,16 @@ fn is_readable(w: &Workspace) -> bool {
     w.has_edits() && !w.conflicts.iter().any(|c| c.marked)
 }
 
+/// What somebody has taken along of a person's edits, as it was then. The person has it still, and
+/// that is in nobody's way.
+fn taken(view: &View, from: &Workspace, by: &str) -> Result<HashMap<String, Option<FileRef>>> {
+    let rows: Vec<(String, Json<Option<FileRef>>)> = view.rows(
+        "SELECT p.path, t.file FROM taken t JOIN paths p ON p.id = t.path JOIN workspaces b ON b.id = t.by WHERE t.work = ?1 AND b.agent = ?2 AND b.state = 'active'",
+        (from.id, by),
+    )?;
+    Ok(rows.into_iter().map(|(path, file)| (path, file.0)).collect())
+}
+
 fn meetings(view: &View, w: &Workspace) -> Result<Vec<(Workspace, Vec<Meeting>)>> {
     if w.review.is_some() || !is_readable(w) {
         return Ok(vec![]);
@@ -214,9 +327,10 @@ fn meetings(view: &View, w: &Workspace) -> Result<Vec<(Workspace, Vec<Meeting>)>
     let mut found = vec![];
     for other in near.into_iter().filter(|w| view.project.is_here(&w.agent) && is_readable(w)) {
         let theirs = footprint(view, &other)?;
+        let taken = taken(view, &other, &w.agent)?;
         let mut places = vec![];
         for f in &mine.files {
-            let Some(g) = theirs.file(&f.path).or_else(|| theirs.file(f.was.as_deref()?)) else { continue };
+            let Some(g) = theirs.file(&f.path).or_else(|| theirs.file(f.was.as_deref()?)).filter(|g| taken.get(&g.path) != Some(&g.after)) else { continue };
             let path = || f.path.clone();
             if f.after.is_some() != g.after.is_some() {
                 places.push(Meeting { place: format!("one of you deletes {}", f.path), path: path(), merges: false });
@@ -245,19 +359,36 @@ pub fn outdated_calls(view: &View, w: &Workspace, trunk: Hash) -> Result<Vec<Str
     }
     let landed = footprint(view, &Workspace { id: WorkspaceId(0), tree: trunk, ..w.clone() })?;
     let mine = footprint(view, w)?;
-    let mut found = vec![];
+    let calls = Calls::of(view, &mine)?;
+    let mut new: HashMap<&str, &str> = HashMap::new();
+    for (path, c) in landed.files.iter().flat_map(|f| f.changes.iter().map(|c| (&f.path, c))) {
+        if matches!(c.change, What::Added { .. }) {
+            new.entry(&c.name).or_insert(path);
+        }
+    }
+    let (mut found, mut more, mut from) = (vec![], 0, BTreeSet::new());
     for g in &landed.files {
         for c in g.changes.iter().filter(|c| matches!(c.kind, Kind::Function | Kind::Type) && matches!(c.change, What::Signature { .. } | What::Removed)) {
-            let Some(place) = mine.calls(view, &g.path, c)? else { continue };
-            let moved = landed.files.iter().find(|f| f.changes.iter().any(|new| new.name == c.name && matches!(new.change, What::Added { .. })));
-            found.push(match moved.filter(|_| c.change == What::Removed) {
-                Some(to) => format!("{place}: {} is in {} now, not in {}", called(&c.name, c.kind), to.path, g.path),
+            let Some(place) = calls.find(&g.path, c)? else { continue };
+            if found.len() == ENOUGH {
+                more += 1;
+                from.insert(&g.path);
+                continue;
+            }
+            found.push(match new.get(c.name.as_str()).filter(|_| c.change == What::Removed) {
+                Some(to) => format!("{place}: {} is in {to} now, not in {}", called(&c.name, c.kind), g.path),
                 None => format!("{place}: {c} ({})", g.path),
             });
         }
     }
+    if more > 0 {
+        found.push(format!("and {more} more from {}", some(from, 4)));
+    }
     Ok(found)
 }
+
+/// Whoever has more to repair than this looks at the whole file.
+const ENOUGH: usize = 12;
 
 /// Where the edits of two agents to one file don't merge, if so.
 fn collision(view: &View, w: &Workspace, f: &Touched, other: &Workspace, g: &Touched) -> Result<Option<String>> {
@@ -286,9 +417,10 @@ fn collision(view: &View, w: &Workspace, f: &Touched, other: &Workspace, g: &Tou
         Ok(match merge_file(&draft, &f.path, base_b, a, b, &options)? {
             FileMerge::Same(_) => None,
             FileMerge::Binary => Some(f.path.clone()),
+            FileMerge::Text(_, merged) if merged.regions.is_empty() => None,
             FileMerge::Text(_, merged) => {
-                let outline = knujia_code::outline(&f.path, &draft.blob(a.hash)?);
-                let at = |line: usize| knujia_code::at(&outline, line).map_or_else(|| format!("line {line}"), |s| called(&s.name, s.kind));
+                let file = view.project.versions.read(&f.path, a.hash, &draft.blob(a.hash)?);
+                let at = |line: usize| knujia_code::at(&file.outline, line).map_or_else(|| format!("line {line}"), |s| called(&s.name, s.kind));
                 let mut places: Vec<String> = merged.regions.iter().map(|r| at(r.your_line)).collect();
                 places.dedup();
                 (!places.is_empty()).then(|| format!("{} in {}", some(places, 4), f.path))
@@ -391,9 +523,12 @@ pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
     let mut lines = vec![];
     let others = others(view, who, Some(paths))?;
     for w in others.iter().take(5) {
-        let print = footprint(view, w)?;
-        let files = print.files.iter().filter(|f| paths.iter().any(|path| is_in(&f.path, path) || f.was.as_ref().is_some_and(|was| is_in(was, path))));
+        let (print, taken) = (footprint(view, w)?, taken(view, w, who)?);
+        let files = print.files.iter().filter(|f| taken.get(&f.path) != Some(&f.after)).filter(|f| paths.iter().any(|path| is_in(&f.path, path) || f.was.as_ref().is_some_and(|was| is_in(was, path))));
         let edits: Vec<String> = files.take(3).map(Touched::in_words).collect();
+        if edits.is_empty() {
+            continue;
+        }
         lines.push(format!("{} edits {}, for {}", w.agent, edits.join("; "), doing(view, w)?));
     }
     let more = others.len().saturating_sub(5);
@@ -410,7 +545,7 @@ mod tests {
     #[test]
     fn two_who_edit_the_same_hundred_thousand_files_find_each_other_at_once() {
         let print = || {
-            Footprint::new((100_000..200_000).map(|i| Touched { path: format!("src/new/{i}.rs"), was: (i % 2 == 0).then(|| format!("src/old/{i}.rs")), before: None, after: None, changes: vec![], uses: Arc::default() }).collect())
+            Footprint::new((100_000..200_000).map(|i| Touched { path: format!("src/new/{i}.rs"), was: (i % 2 == 0).then(|| format!("src/old/{i}.rs")), before: None, after: None, readable: false, changes: vec![] }).collect())
         };
         let (mine, theirs) = (print(), print());
         let started = std::time::Instant::now();

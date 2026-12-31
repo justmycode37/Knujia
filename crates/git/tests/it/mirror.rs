@@ -3,7 +3,7 @@
 use knujia_core::ids::{ChangeId, TaskId};
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, NewObjects, Source, Tree, walk};
 use knujia_core::Hash;
-use knujia_git::{Change, Commit, Mirror, place, repository, shared};
+use knujia_git::{Change, Commit, Mirror, place, repository, shared, without_password};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -599,7 +599,7 @@ fn a_remote_that_refuses_or_hangs_holds_nothing_up() {
         assert!(error.is("git_timeout") && seconds < 60, "{error:?}");
     });
     let secret = Mirror::open(&p.dir, "main", Some("https://ann:geheim@127.0.0.1:1/x")).unwrap().exchange().unwrap_err();
-    assert!(!secret.message.contains("geheim"), "{secret:?}");
+    assert!(!secret.message.contains("geheim") && !p.dir.join("knujia.said").exists(), "{secret:?}");
 }
 
 impl Project {
@@ -653,15 +653,34 @@ fn a_repository_is_shared_if_its_person_can_push_what_they_have_in_front_of_them
 }
 
 #[test]
+fn no_kind_of_address_shows_its_password() {
+    for (address, without) in [
+        ("ssh://pat:geheim@example.org/shop", "ssh://…@example.org/shop"),
+        ("HTTPS://geheim@example.org/shop", "HTTPS://…@example.org/shop"),
+        ("https://pat:ge/h?e i#m@example.org/x", "https://…@example.org/x"),
+        ("https://@example.org/x", "https://…@example.org/x"),
+        ("https://example.org/x", "https://example.org/x"),
+        ("git@example.org:pat/shop.git", "git@example.org:pat/shop.git"),
+        ("", ""),
+    ] {
+        assert_eq!(without_password(address), without);
+    }
+    // Also where only a part of a long text is shown.
+    let long = format!("ssh://pat:{}@example.org/shop\n", "geheim".repeat(200));
+    let error = Mirror::open(TempDir::new().unwrap().path(), "main", Some(&long)).err().unwrap();
+    assert!(error.is("bad_address") && !error.message.contains("geheim"), "{error:?}");
+}
+
+#[test]
 fn a_place_is_called_what_people_call_it() {
     for (remote, name) in [
         ("https://github.com/pat/shop.git", "GitHub"),
         ("git@github.com:pat/shop.git", "GitHub"),
         ("https://pat:geheim@gitlab.example.org/x", "GitLab"),
         ("ssh://git@code.example.org:2222/x", "code.example.org"),
-        ("/tmp/x.git", "the copy in Git"),
-        ("../x.git", "the copy in Git"),
-        ("", "the copy in Git"),
+        ("/tmp/x.git", "your other copy"),
+        ("../x.git", "your other copy"),
+        ("", "your other copy"),
     ] {
         assert_eq!(place(remote), name, "{remote}");
     }

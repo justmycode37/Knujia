@@ -1,6 +1,6 @@
 //! Housekeeping: what is needed stays, whatever happens at the same time.
 
-use crate::world::{Agent, World};
+use super::world::{Agent, World};
 use knujia_core::{Hash, err};
 use knujia_core::objects::{self, NewObjects, Source};
 use knujia_core::time::now;
@@ -205,25 +205,25 @@ fn people_hear_what_does_not_get_well_by_itself() {
     let full = || Err(err!("disk_full", "The disk is full."));
     assert_eq!(project.failing(Duration::ZERO), None);
     project.went("Git", &Err(err!("git", "Nobody answers.")));
-    assert!(project.failing(Duration::ZERO).unwrap().contains("in Git"));
+    assert_eq!(project.failing(Duration::ZERO), None);
     // The copy here counts more than the one elsewhere, but not even that is worth a word at once.
     project.went("housekeeping", &full());
-    assert!(project.failing(Duration::ZERO).unwrap().contains("no copy"));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("no safety copy"));
     assert_eq!(project.trouble(), None);
 
     // What only a person can settle is said at once, but only if they want a copy elsewhere.
-    project.went("Git", &Err(err!("git_refused", "main is protected.")));
+    project.went("Git", &Err(err!("git_protected", "GH006: main is protected.")));
     assert_eq!(project.trouble(), None);
-    world.rules(json!({ "mirror": { "remote": "https://pat:geheim@github.com/pat/shop" } }));
-    assert!(project.trouble().unwrap().contains("Nothing new gets to GitHub: a rule there"));
+    world.rules(json!({ "mirror": { "remote": "ssh://pat:geheim@github.com/pat/shop" } }));
+    assert!(project.trouble().unwrap().contains("GitHub doesn't take anything new, because a rule"));
     let said = world.person("kim").ok("policy", json!({})).to_string();
-    assert!(said.contains("Nothing new gets to GitHub") && said.contains("…@github.com") && !said.contains("geheim"), "{said}");
+    assert!(said.contains("because a rule") && said.contains("GH006") && said.contains("…@github.com") && !said.contains("geheim"), "{said}");
     project.went("Git", &Err(err!("git_failed", "Nobody answers.")));
     assert_eq!(project.trouble(), None);
 
     project.care(NEVER).unwrap();
     project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
-    assert!(project.failing(Duration::ZERO).unwrap().contains("in Git"));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("nothing new has reached GitHub"));
     Connection::open(file(&world)).unwrap().execute("DELETE FROM objects", ()).unwrap();
     project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
     let said = project.trouble().unwrap();

@@ -7,7 +7,7 @@ const SERVER: &str = "perl -MIO::Socket::INET -e '$SIG{PIPE} = q(IGNORE); $s = I
 
 fn product(world: &mut World, page: &str, preview: &Preview) -> Result<Running> {
     let tree = world.tree(&[("page", page)]);
-    start(world.slots.take(&world.store, tree, &Stop::default())?, preview, &Stop::default())
+    start(world.slots.take(&world.store, tree, |_| false, &Stop::default())?, preview, &Stop::default())
 }
 
 fn get(entrance: &Entrance) -> Option<String> {
@@ -39,6 +39,17 @@ fn a_product_with_a_port_of_its_own_is_found_by_the_address_it_prints() {
     let own = SERVER.replace("$ENV{PORT}", "0").replace("or die $!;", "or die $!; $| = 1; print q(Local: http://localhost:), $s->sockport, qq(/\\n);");
     let running = product(&mut world, "mine", &Preview { run: own, prepare: None }).unwrap();
     assert_eq!(get(&running.entrance), Some("mine".into()));
+}
+
+/// A check comes out the same everywhere. But a shop closes when the clock on its person's wall says so.
+#[test]
+fn a_product_has_the_time_of_its_person() {
+    let mut world = World::new(2);
+    let own = format!("echo $(date +%z) ${{CI:-no check}} > page; {SERVER}");
+    let running = product(&mut world, "", &Preview { run: own, prepare: None }).unwrap();
+    let here = Command::new("date").env_remove("TZ").arg("+%z").output().unwrap();
+    assert_eq!(get(&running.entrance).unwrap().trim(), format!("{} no check", String::from_utf8_lossy(&here.stdout).trim()));
+    assert_eq!(world.says("echo $(date +%z) $CI"), "+0000 1");
 }
 
 /// Such as one that isn't ready yet, or a starter that gives its port to the real server.
@@ -123,7 +134,7 @@ fn the_product_nobody_looks_at_makes_room() {
     let trees = ["a", "b", "c"].map(|page| world.tree(&[("page", page)]));
     let products = Products::new(world.slots.clone());
     let preview = Preview { run: SERVER.into(), prepare: None };
-    let open = |i: usize| products.open(trees[i], &preview, None, &Stop::default(), |slots| slots.take(&world.store, trees[i], &Stop::default()), |running| running.entrance.clone()).unwrap();
+    let open = |i: usize| products.open(trees[i], &preview, None, &Stop::default(), |slots| slots.take(&world.store, trees[i], |_| false, &Stop::default()), |running| running.entrance.clone()).unwrap();
     let (a, b) = (open(0), open(1));
     assert_eq!(open(0).at, a.at, "it still runs");
     let c = open(2);
@@ -142,7 +153,7 @@ fn what_a_product_remembers_is_there_for_its_next_version() {
     let data = world.path("data");
     // Every start is one more line, and the page says how many there are.
     let preview = Preview { run: format!("echo x >> $DATA/log; wc -l < $DATA/log | tr -d ' \\n' > page; {SERVER}"), prepare: None };
-    let open = |i: usize, data: &std::path::Path| products.open(trees[i], &preview, Some(data), &Stop::default(), |slots| slots.take(&world.store, trees[i], &Stop::default()), |running| running.entrance.clone()).unwrap();
+    let open = |i: usize, data: &std::path::Path| products.open(trees[i], &preview, Some(data), &Stop::default(), |slots| slots.take(&world.store, trees[i], |_| false, &Stop::default()), |running| running.entrance.clone()).unwrap();
     let old = open(0, &data);
     assert_eq!(get(&old), Some("1".into()));
     assert_eq!(open(0, &data).at, old.at, "it still runs");

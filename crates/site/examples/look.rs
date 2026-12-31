@@ -1,4 +1,4 @@
-//! The website with a night's work in it: `cargo run -p knujia-site --example look -- <port>`.
+//! The website with a night's work in it: `cargo run -p knujia-site --features look --example look -- <port>`.
 
 #[path = "../tests/it/story.rs"]
 #[allow(dead_code)]

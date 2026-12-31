@@ -32,7 +32,7 @@ fn defined(look: &Look, name: &str) -> Result<Vec<(File, Symbol)>> {
     let in_file = |f: File| {
         // `mod queue;` only says that there is a file.
         let is_mod = |s: &Symbol| s.signature.split_whitespace().rev().nth(1) == Some("mod");
-        let symbols: Vec<Symbol> = f.outline(versions).iter().filter(|s| fits(&f.path, &s.name, &small) && !is_mod(s)).cloned().collect();
+        let symbols: Vec<Symbol> = f.read(versions).outline.iter().filter(|s| fits(&f.path, &s.name, &small) && !is_mod(s)).cloned().collect();
         symbols.into_iter().map(move |s| (f.clone(), s))
     };
     let has = |f: &File| is_text(&f.text) && f.str().to_lowercase().contains(&small[small.len() - 1]);
@@ -110,8 +110,9 @@ pub fn lines(look: &Look, path: &str, which: &str) -> Result<Option<Reply>> {
 /// Some lines, which may be those of a function or a type that was asked for, and all that one has
 /// to know before changing them.
 fn part(look: &Look, f: &File, lines: &Lines, asked: Option<&Symbol>, also: Vec<String>) -> Result<Reply> {
-    let symbols = f.outline(look.versions);
-    let around = asked.or_else(|| knujia_code::at(&symbols, *lines.start()).filter(|s| s.lines.contains(lines.end()) && s.kind != Kind::Section));
+    let file = f.read(look.versions);
+    let symbols = &file.outline;
+    let around = asked.or_else(|| knujia_code::at(symbols, *lines.start()).filter(|s| s.lines.contains(lines.end()) && s.kind != Kind::Section));
     let name = around.map_or(String::new(), |s| format!(" {}{}", if asked.is_some() { "" } else { "in " }, call(s)));
     let mut reply = reply! { "at": format!("{}:{}-{}{name}", f.path, lines.start(), lines.end()), "also": also };
     // Of a type it is these lines that one wants to know about, of a function all of it.
@@ -217,7 +218,7 @@ pub fn place(look: &Look, path: &str, also: Vec<String>) -> Result<Reply> {
     };
     match (node, text) {
         (Some(Node::Dir(dir)), _) => reply.put("has", directory(look, path, dir)?),
-        (_, Some(f)) if f.text.len() < 1500 || f.outline(look.versions).is_empty() => code(look, f, &(1..=count.max(1)), &mut reply),
+        (_, Some(f)) if f.text.len() < 1500 || f.read(look.versions).outline.is_empty() => code(look, f, &(1..=count.max(1)), &mut reply),
         (_, Some(f)) => contents(look, f, &mut reply),
         (None, _) => return Err(unknown(path)),
         _ => {}
@@ -227,7 +228,8 @@ pub fn place(look: &Look, path: &str, also: Vec<String>) -> Result<Reply> {
 
 /// The outline of a file. If not all of it fits, the details go first.
 fn contents(look: &Look, f: &File, reply: &mut Reply) {
-    let symbols = f.outline(look.versions);
+    let file = f.read(look.versions);
+    let symbols = &file.outline;
     let line = |s: &Symbol| {
         let about = if s.about.is_empty() || s.kind == Kind::Section { String::new() } else { format!("  // {}", one_line(&s.about, 60)) };
         format!("{}{} {}{about}", "  ".repeat(s.name.matches("::").count().min(4)), s.lines.start(), one_line(&s.signature, 120))

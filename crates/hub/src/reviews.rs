@@ -43,28 +43,49 @@ fn unfit(view: &View, who: &Caller, s: &Submission) -> Result<Option<Unfit>> {
     if session(me).is_some_and(|mine| Some(mine) == session(author)) {
         return Ok(Some(Unfit::SameTalk));
     }
-    let [mine, authors] = ran(view, who, s)?;
-    let is_fit = mine.differs(&authors) == Some(true) || !another_model_is_here(view, s)?;
+    let (mine, authors) = (ran(view, &who.name, &who.model, s)?, ran(view, &s.agent, "", s)?);
+    let others = others(view, s)?;
+    let is_fit = if can_judge(&others, &authors) { can_judge([&mine], &authors) } else {
+        // Whoever names many models must not get rid of everybody that way: each still needs another one.
+        let mut each = authors.each().filter(|one| can_judge(&others, one)).peekable();
+        each.peek().is_none() || each.any(|one| can_judge([&mine], &one))
+    };
     Ok((!is_fit).then_some(Unfit::Model { mine, authors }))
 }
 
-/// What an agent and the author have run on since the work began.
-fn ran(view: &View, who: &Caller, s: &Submission) -> Result<[Ran; 2]> {
-    let began = view.workspace(s.workspace)?.at;
-    Ok([models::since(view, who, began)?, models::since(view, &Caller::named(&s.agent), began)?])
+/// Another model finds other mistakes.
+fn can_judge<'a>(who: impl IntoIterator<Item = &'a Ran>, authors: &Ran) -> bool {
+    who.into_iter().any(|ran| ran.differs(authors) == Some(true))
 }
 
-/// Another model finds other mistakes, but a team of one model still has to be able to land.
-fn another_model_is_here(view: &View, s: &Submission) -> Result<bool> {
+/// What an agent has run on since the work began.
+fn ran(view: &View, name: &str, model: &str, s: &Submission) -> Result<Ran> {
+    models::since(view, &Caller { model: model.into(), ..Caller::named(name) }, view.workspace(s.workspace)?.at)
+}
+
+/// The same of everybody who is here besides the author. A team of one model still has to be able to
+/// land, so only what these are can be asked for.
+fn others(view: &View, s: &Submission) -> Result<Vec<Ran>> {
+    let mut others = vec![];
     for a in view.all::<Agent>("WHERE NOT person AND name <> ?1", (&s.agent,))? {
         if view.project.is_here(&a.name) || crew::can_wake(view, &a.name)? {
-            let [theirs, authors] = ran(view, &Caller::named(&a.name), s)?;
-            if theirs.differs(&authors) == Some(true) {
-                return Ok(true);
-            }
+            others.push(ran(view, &a.name, "", s)?);
         }
     }
-    Ok(false)
+    Ok(others)
+}
+
+/// The models of the author that none of these reviewers could judge from another one, though somebody
+/// here can. Whoever was let in when nobody could has judged them all.
+fn unjudged(view: &View, s: &Submission, reviewers: &[String]) -> Result<Vec<Ran>> {
+    let authors = ran(view, &s.agent, "", s)?;
+    if authors.on.len() < 2 {
+        return Ok(vec![]);
+    }
+    let others = others(view, s)?;
+    let reviewers = reviewers.iter().map(|name| ran(view, name, "", s)).collect::<Result<Vec<_>>>()?;
+    let has_judged = |one: &Ran| reviewers.iter().any(|r| can_judge([r], one) || !authors.each().any(|one| can_judge([r], &one)));
+    Ok(authors.each().filter(|one| can_judge(&others, one) && !has_judged(one)).collect())
 }
 
 impl Unfit {
@@ -111,20 +132,21 @@ pub fn approved(view: &View, s: &Submission) -> Result<bool> {
     if wanted == 0 || by_person(view, s)? {
         return Ok(true);
     }
-    Ok(approvals(view, s)?.is_none_or(|given| given >= wanted))
+    let Some(given) = approvals(view, s)? else { return Ok(true) };
+    Ok(given.len() >= wanted && unjudged(view, s, &given)?.is_empty())
 }
 
-/// How many approvals there are. `None` if a person is among them. Whoever gave one was allowed to,
-/// and that stays so whoever joins the team later.
-fn approvals(view: &View, s: &Submission) -> Result<Option<usize>> {
-    let mut count = 0;
+/// Who has approved it. `None` if a person is among them. Whoever gave one was allowed to, and that
+/// stays so whoever joins the team later.
+fn approvals(view: &View, s: &Submission) -> Result<Option<Vec<String>>> {
+    let mut given = vec![];
     for r in all(view, s.id)?.iter().filter(|r| r.verdict == Verdict::Approve) {
         if is_person(view, &r.agent)? {
             return Ok(None);
         }
-        count += 1;
+        given.push(r.agent.clone());
     }
-    Ok(Some(count))
+    Ok(Some(given))
 }
 
 /// Anybody can write any name into a commit.
@@ -143,11 +165,11 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
         if done || approved(view, &s)? || unfit(view, who, &s)?.is_some() {
             continue;
         }
-        let wanted = wanted(view, &s)?;
-        let given = approvals(view, &s)?.unwrap_or(wanted);
+        let mut reviewers = approvals(view, &s)?.unwrap_or_default();
         // Whoever has gone silent, or does something else, isn't at it any more.
-        let at_it: i64 = view.value("SELECT count(*) FROM workspaces WHERE review = ?1 AND id IN (SELECT workspace FROM agents)", (s.id,))?.unwrap_or(0);
-        if given + (at_it as usize) < wanted {
+        reviewers.extend(view.column::<String>("SELECT agent FROM workspaces WHERE review = ?1 AND id IN (SELECT workspace FROM agents)", (s.id,))?);
+        let mine = ran(view, &who.name, &who.model, &s)?;
+        if reviewers.len() < wanted(view, &s)? || unjudged(view, &s, &reviewers)?.iter().any(|one| can_judge([&mine], one)) {
             return Ok(Some(s.id));
         }
     }

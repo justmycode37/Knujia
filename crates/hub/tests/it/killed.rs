@@ -1,7 +1,7 @@
 //! The hub is killed in the middle of its work, again and again. Whatever it said it has, it has,
 //! and a call that is made again after that counts once.
 
-use crate::server::{Answer, Running, receive, request, soon};
+use super::server::{Answer, Running, receive, request, soon};
 use knujia_core::Hash;
 use knujia_core::objects::Source;
 use knujia_core::wire::pack;
@@ -24,7 +24,7 @@ fn hub() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = Arc::new(Server::open(home.as_ref()).unwrap());
     println!("\nat {}", listener.local_addr().unwrap());
-    server.run(listener, With::default()).unwrap();
+    server.run(vec![listener], With::default()).unwrap();
 }
 
 /// Killed when dropped.
@@ -34,7 +34,7 @@ impl Victim {
     fn new(home: &std::path::Path) -> Victim {
         let log = home.join("log");
         let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args(["--exact", "killed::hub", "--ignored", "--nocapture"]).env(HOME, home).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(std::fs::File::create(&log).unwrap());
+        command.args(["--exact", "it::killed::hub", "--ignored", "--nocapture"]).env(HOME, home).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(std::fs::File::create(&log).unwrap());
         let mut child = command.spawn().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let at = out.lines().map_while(Result::ok).find_map(|line| line.strip_prefix("at ")?.parse().ok()).unwrap_or_else(|| panic!("the hub doesn't start: {}", std::fs::read_to_string(&log).unwrap()));

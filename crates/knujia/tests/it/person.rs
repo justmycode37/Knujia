@@ -73,7 +73,7 @@ fn what_agents_finish_gets_to_github_if_its_person_says_yes() {
     let world = World::on(&[("claude", "exit 1")], &[]);
     let (dir, there) = shared(&world, "shop");
     let said = type_knujia(&world, &dir, "\n");
-    assert!(said.contains("Make this folder a project") && said.contains("Keep the copy in Git up to date, too?") && said.contains("in your name"), "{said}");
+    assert!(said.contains("Make this folder a project") && said.contains("Keep your other copy up to date, too?") && said.contains("in your name"), "{said}");
     let out = world.command().current_dir(&dir).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["start", "Two"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let desk = dir.join(".knujia/agents/claude");
@@ -92,10 +92,15 @@ fn whoever_keeps_github_to_themselves_is_asked_only_once() {
     let world = World::with(&[]);
     let (dir, there) = shared(&world, "shop");
     let (said, ok) = world.run_in("shop", &["init", "--yes", "--hub", &world.address]);
-    assert!(ok && said.contains("nothing new gets to the copy in Git") && said.contains("type knujia"), "{said}");
+    assert!(ok && said.contains("nothing new gets to your other copy") && said.contains("type knujia"), "{said}");
     let before = git(&there, &["for-each-ref"]);
+    // A slip and somebody who leaves are no answer. The second is what Ctrl-D sends.
+    for answer in ["ok\n", "\u{4}"] {
+        let said = type_knujia(&world, &dir, answer);
+        assert!(said.contains("up to date, too?") && !said.contains("in your name"), "{said}");
+    }
     let said = type_knujia(&world, &dir, "n\n");
-    assert!(said.contains("Keep the copy in Git up to date, too?") && !said.contains("in your name"), "{said}");
+    assert!(said.contains("Keep your other copy up to date, too?") && !said.contains("in your name"), "{said}");
     assert!(!type_knujia(&world, &dir, "\n").contains("up to date"));
     assert_eq!(git(&there, &["for-each-ref"]), before);
 }

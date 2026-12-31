@@ -7,6 +7,7 @@
 use knujia_client::{Client, Who};
 use crate::programs::quoted;
 use crate::shell::{self, resolve};
+use knujia_core::objects::MAX_FILE;
 use knujia_core::reply::{Reply, render};
 use knujia_core::wire::Read;
 use knujia_core::{Hash, Result};
@@ -33,7 +34,9 @@ enum Moment {
 #[derive(Debug, PartialEq)]
 enum Tool {
     Read { path: PathBuf, lines: Option<(u32, u32)> },
-    Edit(Vec<PathBuf>),
+    Edit(PathBuf),
+    /// Codex edits with patches, and names many files in one.
+    Patch(String),
     /// A command, and what else the program was asked to do with it.
     Shell(String, Value),
     /// One of our own, with its arguments.
@@ -61,8 +64,8 @@ enum Say {
     Tell(String),
     /// Don't do that, for this reason.
     Stop(String),
-    /// Do it with these arguments.
-    Change(Value),
+    /// Do it with these arguments, and know this.
+    Change(Value, Option<String>),
 }
 
 /// Never in the way: whatever goes wrong in here, the agent goes on as if we weren't there.
@@ -121,7 +124,20 @@ impl Hook {
         Ok(Hook { desk: parent.agent().map(|_| parent.dir().to_path_buf()), is_agent: false, client: parent })
     }
 
-    fn decide(self, event: &Event) -> Result<Option<Said>> {
+    /// An agent gets its copy of the project with its first look into it, or it reads everything in
+    /// the person's folder and then once more in its own. Nobody gets one for a chat.
+    fn first_look(&mut self, event: &Event) -> Result<Option<String>> {
+        let looks = matches!(event.moment, Moment::Before(Tool::Shell(..) | Tool::Read { .. } | Tool::Edit(_) | Tool::Patch(_)));
+        if !looks || self.desk.is_some() || event.helper.is_some() || event.dialect == Dialect::Antigravity || self.client.dir() != self.client.project_dir() {
+            return Ok(None);
+        }
+        let answer = crate::cli::call(&self.client, "recall", json!({}))?;
+        (self.desk, self.is_agent) = (self.client.agent().map(|_| self.client.dir().to_path_buf()), true);
+        Ok(Some(render(&answer.reply.into())))
+    }
+
+    fn decide(mut self, event: &Event) -> Result<Option<Said>> {
+        let news = self.first_look(event)?;
         match &event.moment {
             Moment::Begin if self.is_agent => {
                 let answer = self.client.call("recall", json!({}))?;
@@ -133,7 +149,7 @@ impl Hook {
                     let mut args = args.clone();
                     args.insert("_session".into(), event.session().into());
                     args.extend(event.model.clone().map(|model| ("_model".into(), model.into())));
-                    just(Say::Change(args.into()))
+                    just(Say::Change(args.into(), None))
                 }
                 _ => Ok(None),
             },
@@ -142,10 +158,9 @@ impl Hook {
                 // names a copy means it from here. How Antigravity changes a command hasn't been
                 // tried.
                 let stays = event.dialect == Dialect::Antigravity || line.contains(".knujia/agents/");
-                let own = self.instead_of(&event.cwd).filter(|_| !stays);
+                let own = self.own_file(&event.cwd).filter(|own| !stays && own.is_dir());
                 let runs = shell::runs(line, own.as_ref().unwrap_or(&event.cwd));
-                let project = self.client.project_dir();
-                if let Some((_, what)) = runs.iter().filter_map(shell::git_change).find(|(dir, _)| dir.starts_with(project)) {
+                if let Some((_, what)) = runs.iter().filter_map(shell::git_change).find(|(dir, _)| self.client.in_project(dir).is_some()) {
                     let instead = match self.desk {
                         Some(_) => "Every edit is saved by itself, save brings in what others did, land puts your work on trunk.",
                         None => "Call Knujia's tool start first: it gives you a directory of your own, and land puts what you do there on trunk.",
@@ -156,22 +171,34 @@ impl Hook {
                     Some(reason) => just(Say::Stop(reason)),
                     None if let Some(dir) = own => {
                         let mut args = args.clone();
-                        args["command"] = format!("cd {} && {line}", quoted(&dir.to_string_lossy())).into();
-                        just(Say::Change(args))
+                        // What stands in front of "&" goes into the background as one, with the cd, and
+                        // the rest would run in the person's folder. Claude Code knows where a command
+                        // runs only behind "&&", and asks the person about every other one.
+                        let then = if shell::may_run_behind(line) { " || exit\n" } else { " && " };
+                        args["command"] = format!("cd {}{then}{line}", quoted(&dir.to_string_lossy())).into();
+                        just(Say::Change(args, news))
                     }
-                    None => Ok(None),
+                    None => news.map_or(Ok(None), |news| just(Say::Tell(news))),
                 }
             }
-            Moment::Before(Tool::Edit(paths)) => match paths.iter().find_map(|path| self.wrong_place(path)) {
-                Some(reason) => just(Say::Stop(reason)),
-                None => Ok(None),
-            },
+            Moment::Before(Tool::Edit(path)) => self.wrong_place(path).map_or(Ok(None), |reason| just(Say::Stop(reason))),
+            // Like a command: Codex names files from where it stands, and that never changes.
+            Moment::Before(Tool::Patch(patch)) => {
+                let (files, own) = patched(patch, &event.cwd, |path| self.own_file(&path));
+                match files.iter().find_map(|path| self.wrong_place(path)) {
+                    Some(reason) => just(Say::Stop(reason)),
+                    None if own != *patch => just(Say::Change(json!({ "command": own }), news)),
+                    None => news.map_or(Ok(None), |news| just(Say::Tell(news))),
+                }
+            }
+            Moment::Before(Tool::Read { .. }) => news.map_or(Ok(None), |news| just(Say::Tell(news))),
             Moment::After(Tool::Knujia(_)) if self.is_agent => Ok(None),
             Moment::After(tool) if self.is_agent => {
                 let read = self.reads(tool, &event.cwd);
                 let touched = match tool {
                     Tool::Read { .. } | Tool::Other => Some(vec![]),
-                    Tool::Edit(paths) => Some(paths.iter().filter_map(|p| self.inside(p)).collect()),
+                    Tool::Edit(path) => Some(self.inside(path).into_iter().collect()),
+                    Tool::Patch(patch) => Some(patched(patch, &event.cwd, |path| self.own_file(&path)).0.iter().filter_map(|p| self.inside(p)).collect()),
                     Tool::Shell(..) | Tool::Knujia(_) => None,
                 };
                 self.ask(json!({ "moment": "after" }), read, touched, Say::Tell)
@@ -197,16 +224,16 @@ impl Hook {
         path.strip_prefix(self.desk.as_ref()?).ok()?.to_str().map(str::to_string)
     }
 
-    /// The caller's own copy of a directory in the person's folder.
-    fn instead_of(&self, dir: &Path) -> Option<PathBuf> {
-        let inside = dir.strip_prefix(self.client.project_dir()).ok().filter(|path| !path.starts_with(".knujia"))?;
-        Some(self.desk.as_ref()?.join(inside)).filter(|own| own.is_dir())
+    /// The caller's own copy of what is in the person's folder, or in a worktree of it. Those are as
+    /// old as their commit, and nothing lands from there.
+    fn own_file(&self, path: &Path) -> Option<PathBuf> {
+        let inside = self.client.in_project(path).filter(|path| !path.starts_with(".knujia"))?;
+        self.client.has_files().then_some(self.desk.as_ref()?.join(inside))
     }
 
     /// Why a file must not be edited from here, if so.
     fn wrong_place(&self, path: &Path) -> Option<String> {
-        let project = self.client.project_dir();
-        let inside = path.strip_prefix(project).ok()?;
+        let inside = self.client.in_project(path)?;
         if self.inside(path).is_some() {
             return None;
         }
@@ -217,7 +244,11 @@ impl Hook {
             None if inside.starts_with(".knujia") => return None,
             None => inside,
         };
-        let whose = other.map_or("the person's folder".to_string(), |name| format!("the directory of {}", name.as_os_str().display()));
+        let whose = match other {
+            Some(name) => format!("the directory of {}", name.as_os_str().display()),
+            None if self.client.project_dir().join(inside) == path => "the person's folder".into(),
+            None => "a worktree of Git, and nothing lands from there".into(),
+        };
         Some(match &self.desk {
             Some(desk) => format!("This is {whose}. Yours has the same file: {}", desk.join(same).display()),
             None => format!("This is {whose}. Call Knujia's tool start first: it gives you a directory of your own."),
@@ -230,7 +261,12 @@ impl Hook {
             Tool::Shell(line, _) => shell::runs(line, cwd).iter().flat_map(shell::files_read).collect(),
             _ => vec![],
         };
-        let read = |(path, lines): (PathBuf, _)| Some(Read { path: self.inside(&path)?, hash: Hash::of(&std::fs::read(&path).ok()?), lines });
+        let read = |(path, lines): (PathBuf, _)| {
+            let inside = self.inside(&path)?;
+            // Of a pipe there is no end.
+            path.metadata().ok().filter(|meta| meta.is_file() && meta.len() <= MAX_FILE)?;
+            Some(Read { path: inside, hash: Hash::of(&std::fs::read(&path).ok()?), lines })
+        };
         files.into_iter().filter_map(read).collect()
     }
 }
@@ -286,18 +322,27 @@ fn read_tool(input: &Value, cwd: &Path) -> Tool {
         // Antigravity calls them all through one tool.
         ("call_mcp_tool", _) if args["ServerName"] == "knujia" => Tool::Knujia(args["Arguments"].clone()),
         (name, _) if name.starts_with("mcp__knujia__") => Tool::Knujia(args.clone()),
-        ("apply_patch", _) => Tool::Edit(patched(text(&["command", "patch", "input"]).unwrap_or_default(), cwd)),
+        ("apply_patch", _) => Tool::Patch(text(&["command"]).unwrap_or_default().into()),
         ("Read" | "read_file", Some(path)) => Tool::Read { path, lines: lines_read(input, args) },
-        ("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "edit_file", Some(path)) => Tool::Edit(vec![path]),
+        ("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "edit_file", Some(path)) => Tool::Edit(path),
         ("Bash" | "run_command", _) if let Some(line) = text(&["command", "CommandLine"]) => Tool::Shell(line.into(), args.clone()),
         _ => Tool::Other,
     }
 }
 
-/// Which files a patch in Codex's format touches.
-fn patched(patch: &str, cwd: &Path) -> Vec<PathBuf> {
-    let file = |line: &str| ["Update File: ", "Add File: ", "Delete File: ", "Move to: "].iter().find_map(|what| Some(resolve(cwd, line.strip_prefix("*** ")?.strip_prefix(what)?.trim())));
-    patch.lines().filter_map(file).collect()
+/// Which files a patch in Codex's format touches if it touches those that are meant `instead`, and
+/// that patch. Its other lines stay as they are, with whatever ends them.
+fn patched(patch: &str, cwd: &Path, instead: impl Fn(PathBuf) -> Option<PathBuf>) -> (Vec<PathBuf>, String) {
+    const WHAT: [&str; 4] = ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "];
+    let mut files = vec![];
+    let mut change = |line: &str| {
+        let (what, path) = WHAT.iter().find_map(|what| Some((what, resolve(cwd, line.strip_prefix(what)?.trim()))))?;
+        let other = instead(path.clone());
+        files.push(other.clone().unwrap_or(path));
+        Some(format!("{what}{}", other?.display()))
+    };
+    let lines: Vec<String> = patch.split('\n').map(|line| change(line).unwrap_or_else(|| line.into())).collect();
+    (files, lines.join("\n"))
 }
 
 /// Which lines were read, or `None` for the whole file.
@@ -330,14 +375,21 @@ impl Dialect {
             }
             // In Claude Code this "allow" would be a yes in the person's name. Codex wants it, and
             // still asks them and keeps its sandbox.
-            (Dialect::Codex, Say::Change(args)) => {
-                json!({ "hookSpecificOutput": { "hookEventName": event.name, "permissionDecision": "allow", "updatedInput": args } })
+            (Dialect::Claude | Dialect::Codex, Say::Change(args, more)) => {
+                let mut said = specific("updatedInput", args);
+                let to = &mut said["hookSpecificOutput"];
+                if self == Dialect::Codex {
+                    to["permissionDecision"] = "allow".into();
+                }
+                if let Some(more) = more {
+                    to["additionalContext"] = more.into();
+                }
+                said
             }
-            (Dialect::Claude, Say::Change(args)) => specific("updatedInput", args),
             (Dialect::Claude | Dialect::Codex, Say::Tell(text)) => specific("additionalContext", text.into()),
 
             (Dialect::Antigravity, Say::Stop(why)) => json!({ "decision": if ended { "continue" } else { "deny" }, "reason": why }),
-            (Dialect::Antigravity, Say::Change(args)) => json!({ "overwrite": { "Arguments": args } }),
+            (Dialect::Antigravity, Say::Change(args, _)) => json!({ "overwrite": { "Arguments": args } }),
             // After a tool it ignores new steps, but the result can be written anew.
             (Dialect::Antigravity, Say::Tell(text)) => match &event.result {
                 Some(result) => json!({ "overwriteResult": format!("{result}\n\n{text}") }),
@@ -375,7 +427,7 @@ mod tests {
         assert_eq!(read(json!({ "file_path": "/p/a.txt", "offset": 10, "limit": 5 }), Value::Null), Some((10, 14)));
 
         let edit = claude("PreToolUse", json!({ "tool_name": "Edit", "tool_input": { "file_path": "/p/a.txt", "old_string": "x", "new_string": "y" } }));
-        assert_eq!(edit.moment, Moment::Before(Tool::Edit(vec!["/p/a.txt".into()])));
+        assert_eq!(edit.moment, Moment::Before(Tool::Edit("/p/a.txt".into())));
         let helper = claude("PreToolUse", json!({ "agent_id": "a91", "tool_name": "mcp__knujia__start", "tool_input": { "title": "x" } }));
         assert_eq!((helper.session().as_str(), helper.dialect, helper.moment), ("b246/a91", Dialect::Claude, Moment::Before(Tool::Knujia(json!({ "title": "x" })))));
         assert_eq!(claude("Stop", json!({ "stop_hook_active": true })).moment, Moment::End { again: true });
@@ -384,11 +436,16 @@ mod tests {
     #[test]
     fn codex_is_understood() {
         let codex = |name: &str, tool: &str, command: &str| event(json!({ "session_id": "01a2", "turn_id": "01a3", "cwd": "/p", "model": "gpt-6.3-astra", "hook_event_name": name, "tool_name": tool, "tool_input": { "command": command } }));
-        let patch = codex("PreToolUse", "apply_patch", "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b/c.txt\n@@\n hello\n+world\n*** Add File: /q/d\n+x\n*** End Patch");
+        let text = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b/c.txt\n@@\n hello\r\n+*** Add File: no\n*** Add File: /q/d\n+x\n*** End Patch\n";
+        let patch = codex("PreToolUse", "apply_patch", text);
         assert_eq!(patch.dialect, Dialect::Codex);
-        assert_eq!(patch.moment, Moment::Before(Tool::Edit(vec!["/p/a.txt".into(), "/p/b/c.txt".into(), "/q/d".into()])));
+        assert_eq!(patch.moment, Moment::Before(Tool::Patch(text.into())));
+        assert_eq!(patched(text, &patch.cwd, |_| None), (vec!["/p/a.txt".into(), "/p/b/c.txt".into(), "/q/d".into()], text.into()));
+        let (files, own) = patched(text, &patch.cwd, |path| Some(Path::new("/own").join(path.strip_prefix("/p").ok()?)));
+        assert_eq!(files, [Path::new("/own/a.txt"), Path::new("/own/b/c.txt"), Path::new("/q/d")]);
+        assert_eq!(own, text.replace("File: a.txt", "File: /own/a.txt").replace("b/c.txt", "/own/b/c.txt"));
         let shell = codex("PreToolUse", "Bash", "ls");
-        assert_eq!(shell.dialect.write(&shell, Say::Change(json!({ "command": "pwd" })))["hookSpecificOutput"]["permissionDecision"], "allow");
+        assert_eq!(shell.dialect.write(&shell, Say::Change(json!({ "command": "pwd" }), None))["hookSpecificOutput"]["permissionDecision"], "allow");
         assert_eq!(codex("PostToolUse", "Bash", "cat a.txt").moment, Moment::After(Tool::Shell("cat a.txt".into(), json!({ "command": "cat a.txt" }))));
     }
 

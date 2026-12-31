@@ -20,8 +20,8 @@ pub enum Topic {
     Events,
 }
 
-#[derive(Default)]
-pub struct Bell(Mutex<State>);
+#[derive(Clone, Default)]
+pub struct Bell(Arc<Mutex<State>>);
 
 #[derive(Default)]
 struct State {
@@ -49,6 +49,11 @@ impl Bell {
             }
             state.rung.insert(topic, count);
         }
+    }
+
+    #[cfg(test)]
+    pub fn waits(&self, topic: &Topic) -> bool {
+        self.0.lock().waiting.get(topic).is_some_and(|waiting| !waiting.is_empty())
     }
 
     /// Waits until one of the topics rings, counted from `since`, or the time is up. Costs nothing

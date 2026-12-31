@@ -11,12 +11,18 @@ use serde_json::Value;
 /// Reads what an agent gave as proof: `old.png -> new.png`, or `1.4 s -> 2 ms`. The files are in
 /// its snapshot, or the client has uploaded them: then their hash stands behind an @.
 pub fn read(view: &View, tree: Hash, proof: &[String]) -> Result<Vec<Value>> {
-    let all: Vec<Value> = proof.iter().filter(|p| !p.trim().is_empty()).map(|p| one(view, tree, p.trim())).collect::<Result<_>>()?;
-    // Many give a sentence about what they did to a file, or that the tests pass. The page would put
-    // that above what the person notices, and refusing it would only make them write another one.
-    let is_plain = |text: &Value| text.as_str().is_none_or(|text| names::for_people(view, text).is_ok());
-    let shows = |p: &Value| p["text"].as_str().is_none_or(|text| p.get("before").is_some() || text.contains(|c: char| c.is_ascii_digit()));
-    Ok(all.into_iter().filter(|p| shows(p) && is_plain(&p["text"]) && is_plain(&p["before"]["text"])).collect())
+    proof.iter().filter(|p| !p.trim().is_empty()).map(|p| one(view, tree, p.trim())).collect()
+}
+
+/// Whether it says something to a person: a picture does, and a number or a before and after that
+/// tells what got better. Many give a sentence about a file, or how many tests pass, which goes
+/// without saying. The page would put that above everything, and refusing it when it lands would only
+/// make them write another one.
+pub fn is_for_people(view: &View, proof: &Value) -> bool {
+    let is_test = |word: &str| ["test", "tests"].iter().any(|test| word.eq_ignore_ascii_case(test));
+    let is_plain = |text: &Value| text.as_str().is_none_or(|text| !text.split(|c: char| !c.is_alphanumeric()).any(is_test) && names::for_people(view, text).is_ok());
+    let shows = proof["text"].as_str().is_none_or(|text| proof.get("before").is_some() || text.contains(|c: char| c.is_ascii_digit()));
+    shows && is_plain(&proof["text"]) && is_plain(&proof["before"]["text"])
 }
 
 fn one(view: &View, tree: Hash, proof: &str) -> Result<Value> {
@@ -40,6 +46,10 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
     let mime = preview::kind(path).split(';').next().unwrap_or_default();
     let kind = mime.split('/').next().unwrap_or_default();
     if !KINDS.contains(&mime) {
+        // Agents take the pages of their product for proof, and the person would see a "/".
+        if path.starts_with('/') {
+            return Err(err!("no_proof", "{} is no picture, clip, page or number.", short(path, 80)).next("If it is an address of the product, give a picture of what is there."));
+        }
         // Words and numbers have dots too.
         if !["image", "video", "audio"].contains(&kind) {
             return Ok(("", reply! { "text": path }));

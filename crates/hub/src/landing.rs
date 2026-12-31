@@ -11,26 +11,27 @@ use crate::preview::{TO_TRY, can_try};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
-use crate::{Topic, merging, near, proof, reviews, talk, tasks, work};
+use crate::{Topic, merging, names, near, proof, reviews, talk, tasks, work};
 use knujia_checks::{Slots, Stop};
 use knujia_core::commands::Land;
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
 use knujia_core::objects::{Draft, diff_trees, files};
-use knujia_core::policy::Check;
+use knujia_core::policy::{Check, Policy};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{Millis, now, span};
 use knujia_core::{Hash, Result, err, fail, reply};
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // --- Handing in ---
 
 struct Handed {
     w: Workspace,
-    head: Change,
+    basis: Basis,
     tree: Hash,
     merged: Merged,
     packed: Packed,
@@ -43,6 +44,7 @@ struct Handed {
 pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
     let people = ctx.project.read(|view| crate::names::for_people(view, a.people.as_deref().unwrap_or_default()))?;
     let work_out = |view: &View| {
+        let rules = view.project.policy();
         let w = work::current(view, &ctx.who.name)?;
         let next = if w.as_ref().is_some_and(|w| w.task.is_some()) { "If done without edits: task --state done --note <why>." } else { "No active task. Call start." };
         let nothing = || err!("nothing_to_land", "No edits to land.").status(409).next(next);
@@ -59,11 +61,11 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         let (tree, merged) = merging::merge(view, &mut draft, &w, w.base_tree, w.tree, head.tree)?;
         let ready = matches!(checking::judge(view, &draft, head.tree, tree)?, Verdict::Passed) && !somebody_waits(view, &w)? && checking::fewer(view, &draft, head.tree, tree, false)?.is_empty();
         let outdated = near::outdated_calls(view, &w, head.tree)?;
-        Ok(Handed { w, tree, merged, outdated, ready, head, packed: view.pack(draft.new)? })
+        Ok(Handed { w, tree, merged, outdated, ready, basis: (head, rules), packed: view.pack(draft.new)? })
     };
     let reply = ctx.settle(work_out, |tx, plan| {
-        let Handed { mut w, head, tree, merged, packed, outdated, ready } = plan;
-        if work::current(tx, &ctx.who.name)?.as_ref() != Some(&w) || tx.head()?.id != head.id || !tx.put(&packed)? {
+        let Handed { mut w, basis, tree, merged, packed, outdated, ready } = plan;
+        if work::current(tx, &ctx.who.name)?.as_ref() != Some(&w) || !still_holds(tx, &basis)? || !tx.put(&packed)? {
             return Ok(None);
         }
         if !merged.conflicts.is_empty() {
@@ -101,7 +103,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         if !ready || s.tree != w.tree || stands_on(tx, &s)?.is_some() || !reviews::approved(tx, &s)? {
             return waiting(tx, &s).map(Some);
         }
-        let change = put_on_trunk(tx, &s, tree, checking::results(tx, head.tree, tree)?)?;
+        let change = put_on_trunk(tx, &s, tree, checking::results(tx, basis.0.tree, tree)?)?;
         Ok(Some(reply! { "landed": change.id, "next": but(tx, &change)? }))
     })?;
     let mut found = match reply.get("handed_in").and_then(Value::as_str).and_then(|id| id.parse().ok()) {
@@ -109,6 +111,9 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         None => reply.into(),
     };
     let is_done = found.until.is_empty() && ["handed_in", "landed"].iter().any(|key| found.reply.get(key).is_some());
+    if is_done {
+        found.reply.put("not_on_trunk", ctx.project.read(|view| work::not_on_trunk(view, true))?);
+    }
     if is_done && a.more {
         // Whoever took "more" for more tasks hears here why start gives them the same one again.
         let task = ctx.project.read(|view| Ok(work::current(view, &ctx.who.name)?.and_then(|w| w.task)))?;
@@ -191,13 +196,13 @@ struct Words {
 }
 
 impl Words {
-    /// What was said about the same work before still holds. Many say all of it again.
+    /// What was said about the same work before still holds. Many say all of it again, a bit better.
     fn keep(&mut self, old: &Submission) {
-        if !self.why.contains(&old.why) {
+        if !names::says(&self.why, &old.why) {
             self.why += &format!("\n{}: {}", old.summary, old.why);
         }
         for (new, old) in [(&mut self.ruled_out, &old.ruled_out), (&mut self.people, &old.people)] {
-            if !new.contains(old) {
+            if !names::says(new, old) {
                 *new = [&**new, old].join("\n").trim().into();
             }
         }
@@ -430,6 +435,7 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
 /// Every submission ends in here or in [`give_back`], once.
 fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Change> {
     let origin = origin(tx, s)?;
+    let ended = tasks::ended_by(tx, s)?;
     let detail = detail.and(reply! { "reviews": reviews::given(tx, s)?, "proof": &*s.proof, "origin": &origin, "undoes": s.undoes, "weaker": s.detail.get(reviews::WEAKER) });
     let kind = if s.undoes.is_some() { ChangeKind::Undo } else if s.detail.contains_key("origin") { ChangeKind::Import } else { ChangeKind::Land };
     let change = tx.add_change(Change {
@@ -440,19 +446,17 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
         summary: s.summary.clone(),
         why: s.why.clone(),
         ruled_out: s.ruled_out.clone(),
-        people: for_people(tx, s)?,
+        people: for_people(tx, s, ended.as_ref())?,
         detail: Json(detail.0),
         ..Change::new(kind, tree)
     })?;
     tx.run("UPDATE submissions SET state = 'landed', change = ?1, updated = ?2 WHERE id = ?3", (change.id, now(), s.id))?;
     // The task first, as long as its work still knows it: its questions end with it.
-    if let Some(task) = s.task.filter(|_| !s.more) {
-        if tasks::unmet(tx, task)?.is_empty() {
-            tasks::finish(tx, task, &s.agent, &format!("{}: {}", change.id, change.summary))?;
-        } else {
-            // This was only what its author did for it. Others are on the parts, and then it comes back.
-            tasks::free(tx, task)?;
-        }
+    match (ended, s.task.filter(|_| !s.more)) {
+        (Some(task), _) => tasks::finish(tx, task.id, &s.agent, &format!("{}: {}", change.id, change.summary))?,
+        // It comes back when its parts are done.
+        (None, Some(task)) => tasks::free(tx, task)?,
+        (None, None) => {}
     }
     work::landed(tx, s, &change)?;
     if let Some(undone) = s.undoes {
@@ -465,11 +469,10 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
 }
 
 /// What people read about it. If its author has written nothing for them, it is what the plan for
-/// their wish says about this part, or they would never hear that they have it.
-fn for_people(view: &View, s: &Submission) -> Result<String> {
+/// their wish says about the part that is done now, or they would never hear that they have it.
+fn for_people(view: &View, s: &Submission, ended: Option<&Task>) -> Result<String> {
     let said = reviews::for_people(view, s)?;
-    let part = s.task.filter(|_| said.is_empty() && !s.more).map(|id| view.task(id)).transpose()?;
-    Ok(part.filter(|task| !task.fresh).map_or(said, |task| task.people))
+    Ok(ended.filter(|task| said.is_empty() && !task.fresh).map_or(said, |task| task.people.clone()))
 }
 
 /// The commit that work came from, if it came from Git. It stays with the task until something of
@@ -579,6 +582,14 @@ pub fn outcome(view: &View, w: &Workspace, task: TaskId) -> Result<Vec<Reply>> {
 
 // --- The line ---
 
+/// What every plan rests on: trunk, and the rules for what comes onto it.
+type Basis = (Change, Arc<Policy>);
+
+/// Whether both are as they were. New rules are always another `Arc`, also if they say the same.
+fn still_holds(tx: &Tx, (head, rules): &Basis) -> Result<bool> {
+    Ok(tx.head()?.id == head.id && Arc::ptr_eq(rules, &tx.project.policy()))
+}
+
 /// One submission merged onto trunk, or onto what is before it in line.
 struct Step {
     s: Submission,
@@ -610,14 +621,14 @@ fn advance(project: &Project, running: &HashSet<Hash>) -> Result<Vec<Job>> {
         checking::find(project)?;
     }
     loop {
-        let (head, packed, next) = project.read(|view| {
-            let (head, mut draft) = (view.head()?, Draft::new(view));
-            let next = look(view, &mut draft, &head, running)?;
-            Ok((head, view.pack(draft.new)?, next))
+        let (basis, packed, next) = project.read(|view| {
+            let (basis, mut draft) = ((view.head()?, project.policy()), Draft::new(view));
+            let next = look(view, &mut draft, &basis.0, running)?;
+            Ok((basis, view.pack(draft.new)?, next))
         })?;
         // Also if somebody was faster, the next look is at what is there then.
         match next {
-            Next::Do(act) => _ = project.write(|tx| Ok(tx.put(&packed)? && perform(tx, &head, act)?))?,
+            Next::Do(act) => _ = project.write(|tx| Ok(tx.put(&packed)? && perform(tx, &basis, act)?))?,
             Next::Find(jobs) if project.write(|tx| tx.put(&packed))? => return Ok(jobs),
             Next::Find(_) => {}
         }
@@ -752,12 +763,13 @@ fn in_line(line: &[Step], verdicts: Vec<Verdict>, red: bool, running: &HashSet<H
 }
 
 /// Does what a plan says. `false` if something it relied on is different by now: then nothing.
-fn perform(tx: &Tx, head: &Change, act: Act) -> Result<bool> {
+fn perform(tx: &Tx, basis: &Basis, act: Act) -> Result<bool> {
+    let head = &basis.0;
     let holds = |s: &Submission| -> Result<bool> {
         let now = tx.submission(s.id)?;
         Ok(now.state == Landing::Open && (now.tree, now.workspace) == (s.tree, s.workspace))
     };
-    if tx.head()?.id != head.id {
+    if !still_holds(tx, basis)? {
         return Ok(false);
     }
     match act {
@@ -823,15 +835,12 @@ impl Runs {
     /// Ends what nobody needs any more, and returns what can begin now.
     fn choose(&self, jobs: Vec<Job>, limit: usize) -> Vec<(Job, Stop)> {
         let mut runs = self.0.lock();
-        runs.iter().filter(|(tree, _)| !jobs.iter().any(|job| job.tree == **tree)).for_each(|(_, run)| run.stop.stop());
+        // What else somebody wants to know about the same snapshot has its turn afterwards.
+        let is_wanted = |tree: &Hash, run: &Run| jobs.iter().any(|job| job.tree == *tree && job.checks.iter().any(|check| run.checks.contains(check)));
+        runs.iter().filter(|(tree, run)| !is_wanted(tree, run)).for_each(|(_, run)| run.stop.stop());
         let mut chosen = vec![];
         for job in jobs {
-            if let Some(run) = runs.get(&job.tree) {
-                // The rules have changed since it began. When it has ended, the right ones begin.
-                if job.checks.iter().any(|check| !run.checks.contains(check)) {
-                    run.stop.stop();
-                }
-            } else if runs.len() < limit {
+            if !runs.contains_key(&job.tree) && runs.len() < limit {
                 let stop = Stop::default();
                 runs.insert(job.tree, Run { stop: stop.clone(), checks: job.checks.clone() });
                 chosen.push((job, stop));
@@ -864,6 +873,7 @@ impl Project {
         std::thread::scope(|threads| {
             // Also if this ends in an error or a panic, nobody waits for a check of an hour.
             let end = Ending(&runs);
+            let mut settled = None;
             while !stop.stopped() {
                 let since = self.bell.now();
                 let running = runs.0.lock().keys().copied().collect();
@@ -875,6 +885,10 @@ impl Project {
                     }
                     jobs => jobs?,
                 };
+                let head = self.read(|view| view.head())?.id;
+                if settled.replace(head) != Some(head) {
+                    threads.spawn(|| slots.settle(|tree| self.read(|view| Ok(view.was_trunk(tree))).unwrap_or(false)));
+                }
                 let pause = self.paused().filter(|wait| !wait.is_zero());
                 if pause.is_none() && jobs.is_empty() {
                     // Nobody waits, so nothing is held up.
@@ -933,7 +947,7 @@ mod tests {
     fn a_plan_that_no_longer_holds_does_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
-        let head = project.read(|view| view.head()).unwrap();
+        let basis = (project.read(|view| view.head()).unwrap(), project.policy());
         let other = Hash::of(b"other");
         let begin = |tx: &Tx| {
             let id = import(tx, "ann", *EMPTY_TREE, *EMPTY_TREE, "One", "-", Map::new())?;
@@ -957,14 +971,19 @@ mod tests {
                     let step = begin(tx)?;
                     change(tx, &step)?;
                     let act = if land { Act::Land(vec![step]) } else { Act::GiveBack(Box::new(step.s), Landing::Failed, Reply::default()) };
-                    assert_eq!(perform(tx, &head, act)?, holds, "{what}, {land}");
+                    assert_eq!(perform(tx, &basis, act)?, holds, "{what}, {land}");
                     Err(err!("undone", "The next one begins where this one did."))
                 });
                 assert!(undone.unwrap_err().is("undone"), "{what}, {land}");
             }
         }
-        project.set_policy(project.policy().with(serde_json::json!({ "approvals": 1 }).as_object().unwrap()).unwrap()).unwrap();
-        let done = project.write(|tx| { let step = begin(tx)?; perform(tx, &head, Act::Land(vec![step])) }).unwrap();
-        assert!(!done);
+        // New rules came, whatever they say. By those of now, it still lacks a review.
+        for (rules, wanted) in [(serde_json::json!({ "checks": [{ "name": "new", "run": "true" }] }), 0), (serde_json::json!({ "checks": [], "approvals": 1 }), 1)] {
+            project.set_policy(project.policy().with(rules.as_object().unwrap()).unwrap()).unwrap();
+            let now = (basis.0.clone(), project.policy());
+            for basis in [&basis, &now].into_iter().take(1 + wanted) {
+                assert!(!project.write(|tx| { let step = begin(tx)?; perform(tx, basis, Act::Land(vec![step])) }).unwrap(), "{rules}");
+            }
+        }
     }
 }

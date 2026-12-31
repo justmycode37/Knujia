@@ -1,6 +1,6 @@
 //! Who is who, and who is here.
 
-use crate::world::World;
+use super::world::World;
 use knujia_hub::Newcomer;
 use serde_json::json;
 
@@ -25,6 +25,16 @@ fn everybody_gets_a_name_that_says_what_they_are() {
     assert!(named("T4", false).unwrap_err().is("bad_name"));
     assert_eq!(named("pat", true).unwrap(), "pat");
     assert!(named("pat", false).unwrap_err().is("name_taken"));
+}
+
+#[test]
+fn whoever_is_called_like_somebody_else_keeps_that_only_until_the_conversation_is_over() {
+    let world = World::new();
+    // It got its name before that was forbidden.
+    world.agent("user").start("Paint it blue");
+    let join = |session: &str| world.project.join(&Newcomer { name: Some("user".into()), ..new("m", session) });
+    assert_eq!(join("talk-user").unwrap().name, "user");
+    assert!(join("another").unwrap_err().is("bad_name"));
 }
 
 #[test]

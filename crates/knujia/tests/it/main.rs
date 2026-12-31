@@ -57,14 +57,14 @@ fn mistakes_say_what_to_do() {
     let dir = tempfile::tempdir().unwrap();
     let run = |words: &[&str]| knujia(dir.path(), words, "");
     assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\nnext:\n- knujia help\n".into(), false));
-    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\nnext:\n- Reason.\n".into(), false));
+    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\nnext:\n- why: Reason.\n".into(), false));
     for words in [["land", "a", "--json"], ["--json", "land", "a"]] {
         let (json, ok) = run(&words);
         assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");
     }
     assert!(run(&["--as", "ann", "bring-inn"]).0.contains("no command \"bring-inn\""));
-    assert!(run(&["--as", "ann"]).0.contains("is not part of a Knujia project"));
-    assert!(run(&["show"]).0.contains("is not part of a Knujia project"));
+    assert!(run(&["--as", "ann"]).0.contains("isn't connected to Knujia"));
+    assert!(run(&["show"]).0.contains("isn't connected to Knujia"));
 }
 
 #[test]

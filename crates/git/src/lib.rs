@@ -32,7 +32,8 @@ pub struct Change {
     pub author: String,
     pub person: bool,
     /// In whose name it goes out, as in "Pat <pat@example.org>". Without one it has an address that
-    /// belongs to nobody, and services that deploy only for people they know leave it alone.
+    /// belongs to nobody, and services that deploy only for people they know leave it alone. An author
+    /// with another name is named, too.
     pub on_behalf_of: Option<String>,
     /// Empty if unknown.
     pub model: String,
@@ -127,12 +128,18 @@ pub fn shared(dir: &Path) -> Option<Shared> {
     Some(Shared { remote, branch, person })
 }
 
-/// A text about a remote without the password that may be in its address.
-pub fn without_password(text: &str, remote: &str) -> String {
-    match remote.split_once("://").filter(|(kind, _)| kind.starts_with("http")).and_then(|(_, rest)| rest.split('/').next()?.rsplit_once('@')) {
-        Some((secret, _)) => text.replace(secret, "…"),
-        None => text.into(),
+/// An address without what stands before the @, for that may be a password. In one can be every
+/// character that would end it elsewhere, so it rather hides too much.
+pub fn without_password(address: &str) -> String {
+    match address.split_once("://").and_then(|(kind, rest)| Some((kind, rest.rsplit_once('@')?.1))) {
+        Some((kind, rest)) => format!("{kind}://…@{rest}"),
+        None => address.into(),
     }
+}
+
+/// The same for every address in a text.
+fn without_passwords(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace).map(without_password).collect()
 }
 
 /// What people call the place that an address leads to.
@@ -144,7 +151,7 @@ pub fn place(remote: &str) -> String {
         host if host.contains("github") => "GitHub".into(),
         host if host.contains("gitlab") => "GitLab".into(),
         host if host.contains('.') && !host.starts_with('.') => host,
-        _ => "the copy in Git".into(),
+        _ => "your other copy".into(),
     }
 }
 
@@ -158,3 +165,9 @@ pub fn repository(dir: &Path) -> Option<Repository> {
         Repository { branch: line(&["symbolic-ref", "--short", "HEAD"]), remote: line(&["remote", "get-url", "origin"]) }
     })
 }
+
+#[cfg(test)]
+extern crate self as knujia_git;
+#[cfg(test)]
+#[path = "../tests/it/main.rs"]
+mod it;

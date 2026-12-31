@@ -1,6 +1,7 @@
 //! Knowing where to look. The system tells which directories something happened in, so a look at a
 //! hundred thousand files takes as long as one at ten. Without it everything is looked at.
 
+use knujia_core::paths::MOST_DIRS;
 use std::collections::BTreeMap;
 
 /// Where something may have changed: a tree of directories, with only those in it that matter.
@@ -28,10 +29,10 @@ impl Dirty {
         }
     }
 
-    /// Something happened to the file or directory `path`.
+    /// Something happened to the file or directory `path`. Nothing is kept from below [`MOST_DIRS`].
     pub fn add(&mut self, path: &str, is_dir: bool) {
         let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let dir = above.split('/').filter(|part| !part.is_empty()).fold(&mut *self, |dir, name| dir.below.entry(name.into()).or_default());
+        let dir = above.split('/').filter(|part| !part.is_empty()).take(MOST_DIRS + 1).fold(&mut *self, |dir, name| dir.below.entry(name.into()).or_default());
         dir.here = true;
         // Another directory may have taken its place. And other rules count for everything below.
         if is_dir {

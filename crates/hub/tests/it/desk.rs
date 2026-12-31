@@ -1,6 +1,6 @@
 //! An agent's directory follows its work, whatever happens on the way.
 
-use crate::world::World;
+use super::world::World;
 use knujia_core::commands::Call;
 use knujia_core::ids::TaskId;
 use knujia_core::objects::Kind;
@@ -436,9 +436,12 @@ fn a_person_gets_what_an_agent_has_made_out_of_their_edits() {
     eva.ok("keep", json!({}));
     let begun = ann.start("Make the headline blue, and put the cheese at the end");
     assert!(begun["not_on_trunk"][0].as_str().unwrap().starts_with("eva has edited this in the project's own folder: page.html"), "{begun:#}");
-    ann.ok("undo", json!({ "what": ".", "at": "eva" }));
+    let taken = ann.ok("undo", json!({ "what": ".", "at": "eva" }));
+    assert!(taken["next"].as_str().unwrap().contains("the folder of eva"), "{taken}");
     assert_eq!((ann.read("page.html"), ann.read("photo.txt")), (eva.read("page.html"), eva.read("photo.txt")));
     ann.write("page.html", "<h1 class=\"blue\">Eva's shop</h1>\n<p>Bread</p>\n<p>Milk</p>\n<p>Cheese from the Alps</p>\n");
+    let (news, seen) = (ann.news(), ann.ok("show", json!({ "what": "page.html" })).to_string());
+    assert!(!news.contains("eva") && !seen.contains("eva"), "that is hers already: {news} {seen}");
     // She goes on meanwhile, with something else.
     eva.write("ideas.txt", "Wine\n");
     eva.ok("keep", json!({}));
@@ -447,6 +450,31 @@ fn a_person_gets_what_an_agent_has_made_out_of_their_edits() {
     assert_eq!((eva.read("page.html"), eva.read("ideas.txt")), (world.trunk()["page.html"].clone(), "Wine\n".into()));
     let begun = ann.start("Something else");
     assert!(begun["not_on_trunk"].to_string().contains("folder: ideas.txt"), "{begun:#}");
+}
+
+/// An agent whose computer went off had begun without a title. The next one was told that there was
+/// nothing, made it all again, and left out half.
+#[test]
+fn what_an_agent_left_without_a_task_goes_to_whoever_takes_it_along() {
+    let world = World::with(&[("todo.py", "add\nlist\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.save();
+    ann.write("todo.py", "add\ndue dates\nlist\n");
+    ann.save();
+    let line = "ann stopped before landing this: todo.py";
+    assert!(!ben.ok("show", json!({})).to_string().contains(line), "ann is still at it");
+    world.time_out();
+    for asked in [ben.ok("show", json!({})), ben.ok("start", json!({})), ben.start("Finish the due dates")] {
+        assert!(asked["not_on_trunk"].to_string().contains(line), "{asked:#}");
+    }
+    ben.ok("undo", json!({ "what": ".", "at": "ann" }));
+    assert_eq!(ben.read("todo.py"), "add\ndue dates\nlist\n");
+    ben.write("todo.py", "add\ndue dates\nlist, the first due first\n");
+    ben.land("Due dates");
+    assert!(ben.start("Something else").get("not_on_trunk").is_none());
+    // Its computer is on again, and there is nothing to do twice.
+    ann.save();
+    assert_eq!(ann.read("todo.py"), world.trunk()["todo.py"]);
 }
 
 #[test]
@@ -462,7 +490,8 @@ fn an_agent_settles_what_a_person_has_edited_at_the_same_place() {
     let news = ann.news();
     assert!(news.contains("those of eva don't merge") && news.contains("undo page.html --at eva") && !news.contains("without a task"), "{news}");
     // She doesn't listen, so the folder can't follow. Nothing of eva's is gone or full of marks.
-    ann.land("The best shop");
+    let landed = ann.land("The best shop");
+    assert!(landed["not_on_trunk"].to_string().contains("nothing new gets there"), "{landed:#}");
     let before = eva.files.clone();
     eva.ok("keep", json!({}));
     assert_eq!(eva.files, before);

@@ -98,7 +98,7 @@ fn value(field: &Field, word: &str) -> Value {
         (Kind::Word(words), _) => words[0].into(),
         (Kind::List(Kind::Fields(_)), _) => json!([{ "title": "x" }]),
         (_, "task") => "T1".into(),
-        (_, "reply_to" | "asked_in") => "M1".into(),
+        (_, "asked_in") => "M1".into(),
         _ => "x".into(),
     }
 }
@@ -151,11 +151,11 @@ fn without_code(text: &str) -> String {
 fn a_call_that_does_not_work_is_found() {
     for good in [
         "show S5 --path src/a.rs:100-", "40 more: show C1..", "Tell them: say --to T5.", "Close it: task T4 --state done --note <why not>. Or go on.", "Call start for the next thing.", "The review of S5 is done.",
-        "undo <change>. show <name> says which.", "land --more", "say --reply_to M7, in plain words.", "Work you don't do is a task.", "```\nsay to=x\n```", "ask them: say --to person --options, and go on.", "task --tasks <the parts>, each alone",
+        "undo <change>. show <name> says which.", "land --more", "say --to M7, in plain words.", "Work you don't do is a task.", "```\nsay to=x\n```", "ask them: say --to person --options, and go on.", "task --tasks <the parts>, each alone",
     ] {
         assert_eq!(wrong(good), Ok(()), "{good}");
     }
-    for bad in ["say with to=T5", "show S5 path=src/a.rs", "See it with show S5 --file a.rs.", "Close it with task T4 --state finished.", "task with tasks", "say --reply_to T7.", "land --reason <why>", "undo with what=C12"] {
+    for bad in ["say with to=T5", "show S5 path=src/a.rs", "See it with show S5 --file a.rs.", "Close it with task T4 --state finished.", "task with tasks", "task --asked_in T7.", "land --reason <why>", "undo with what=C12"] {
         assert!(wrong(bad).is_err(), "{bad}");
     }
 }

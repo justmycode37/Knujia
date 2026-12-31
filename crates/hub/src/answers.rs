@@ -41,7 +41,7 @@ pub fn open(view: &View, who: &Caller, id: MessageId) -> Result<()> {
     let Some(m) = view.first::<Message>(&format!("WHERE id = ?1 AND {UNANSWERED}"), (id,))? else {
         let m = view.message(id)?;
         return Err(if m.state == Talk::Open && m.sender != who.name {
-            err!("not_open", "{id} is a question of {}, and needs no start.", m.sender).status(409).next(format!("Answer it: say --reply_to {id}."))
+            err!("not_open", "{id} is a question of {}, and needs no start.", m.sender).status(409).next(format!("Answer it: say --to {id}."))
         } else {
             err!("not_open", "{id} doesn't wait for an answer.").status(409).next("Call start for the next thing.")
         });
@@ -106,10 +106,15 @@ pub fn behind(view: &View, text: &str) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// A question has its answer. Whoever hasn't heard it yet needn't any more.
+/// A question has its answer. Whoever hasn't heard it yet needn't any more, unless a person has said
+/// it to all: one "Got it" doesn't tell the others.
 pub fn close(tx: &Tx, id: MessageId) -> Result<()> {
     tx.run("UPDATE messages SET state = 'answered', due = NULL WHERE id = ?1", (id,))?;
-    tx.run("UPDATE receipts SET read = ?1 WHERE message = ?2 AND read IS NULL AND agent IN (SELECT name FROM agents)", (now(), id))?;
+    let to_all = talk::FROM_PERSON_TO_ALL;
+    tx.run(
+        &format!("UPDATE receipts SET read = ?1 WHERE message = ?2 AND read IS NULL AND agent IN (SELECT name FROM agents) AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?2 AND {to_all})"),
+        (now(), id),
+    )?;
     Ok(())
 }
 

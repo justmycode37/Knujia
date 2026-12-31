@@ -1,6 +1,6 @@
 //! Looking things up.
 
-use crate::world::{Agent, World, once_in_three};
+use super::world::{Agent, World, once_in_three};
 use knujia_core::objects::{Draft, Edits, FileRef, Kind};
 use knujia_core::reply::render;
 use knujia_core::time::Millis;
@@ -257,6 +257,43 @@ fn an_agent_and_its_edits() {
     assert_eq!(glance["team"], json!(["ben: T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first"]), "{glance:#}");
 }
 
+#[test]
+fn glance_says_the_same_right_after_a_restart() {
+    let world = world();
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ben.start("Many edits");
+    for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"] {
+        ben.write(name, &format!("pub fn f_{}() {{}}\n", name.trim_end_matches(".rs")));
+    }
+    ben.save();
+    cid.start("Half written");
+    cid.write("src/queue.rs", "pub struct Queue {\n    jobs: Vec<u32>,\n}\nimpl Queue {\n    pub fn next(&mut self) -> Option<u32> {\n");
+    cid.save();
+    let warm = show(&mut ann, "")["team"].clone();
+    assert!(warm.to_string().contains("and 2 more files"), "{warm:#}");
+    let world = world.restart();
+    let mut ann = ann.moved_to(&world);
+    let cold = show(&mut ann, "")["team"].clone();
+    let again = show(&mut ann, "")["team"].clone();
+    assert_eq!(cold, warm);
+    assert_eq!(again, warm);
+}
+
+#[test]
+fn many_removed_functions_with_many_imports_do_not_stall_save() {
+    let before: String = (0..1_500).map(|i| format!("pub fn n{i}() {{}}\n")).collect();
+    let after: String = std::iter::once("pub use other::n0;\n".to_string()).chain((0..3_000).map(|_| "use b;\n".to_string())).collect();
+    let world = World::with(&[("names.rs", &before)]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Re-export");
+    ann.write("names.rs", &after);
+    let started = std::time::Instant::now();
+    ann.save();
+    assert!(started.elapsed().as_secs() < 5, "save took {:?}", started.elapsed());
+    let team = show(&mut ben, "")["team"].to_string();
+    assert!(!team.contains("n0()") && team.contains("n1()"), "{team}");
+}
+
 /// Does what an answer says: `show W2 --path src/a.rs:100-`.
 fn follow(agent: &mut Agent, call: &str) -> Value {
     let words: Vec<&str> = call.split(' ').collect();
@@ -420,7 +457,7 @@ fn everything_with_an_id() {
     has(show(&mut ben, ""), &["not answered:\n- M", "pia to", "Can it do two jobs at once?"]);
     let id = show(&mut ben, "")["not_answered"][0].as_str().unwrap().split(' ').next().unwrap().to_string();
     has(show(&mut ben, &id), &["Can it do two jobs at once?"]);
-    ben.ok("say", json!({ "text": "Yes, it can.", "reply_to": id }));
+    ben.ok("say", json!({ "text": "Yes, it can.", "to": id }));
     assert_eq!(show(&mut ben, "").get("not_answered"), None);
     has(show(&mut ben, &id), &["replies:", "Yes, it can."]);
     for nothing in ["C99", "T99", "S99", "M99", "K99", "W99"] {
@@ -729,7 +766,7 @@ fn a_version_has_the_name_that_somebody_gave_it() {
     assert!(notes.contains("1.4, as it went to the shop") && !notes.contains("Is that so"), "{notes}");
     assert!(show(&mut ann, "C4").get("said").is_none());
     // Whoever knows better takes the place of what was said.
-    let better = ann.ok("say", json!({ "reply_to": said["sent"], "text": "1.5, as it went to the shop" }));
+    let better = ann.ok("say", json!({ "to": said["sent"], "text": "1.5, as it went to the shop" }));
     assert_eq!(better["replaces"], said["sent"]);
     let notes = text(&show(&mut ben, "C3")["said"]);
     assert!(notes.contains("1.5") && !notes.contains("1.4"), "{notes}");

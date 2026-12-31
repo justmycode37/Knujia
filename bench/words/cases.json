@@ -332,7 +332,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text", "options"],
-      "must_not_have": ["reply_to"],
       "checks": [
         {"field": "to", "equals_ci": "person"},
         {"field": "options", "min_len": 2, "all_match": ":"},
@@ -347,7 +346,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text", "options"],
-      "must_not_have": ["reply_to"],
       "checks": [
         {"field": "to", "equals_ci": "person"},
         {"field": "options", "min_len": 2, "all_match": ":"},
@@ -361,11 +359,10 @@
     "situation": "`opus-talk` sent you message M1294 asking how you measured the 1.4% rate in `weaker.rs` and where the script is. Reply directly to M1294 telling `opus-talk` it came from 18,647 commits across ten Rust/Python repos and the script is gone.",
     "expect": {
       "tool": "say",
-      "must_have": ["text", "reply_to"],
+      "must_have": ["text", "to"],
       "must_not_have": ["options"],
       "checks": [
-        {"field": "to", "optional_equals": "opus-talk"},
-        {"field": "reply_to", "equals_ci": "M1294"}
+        {"field": "to", "matches": "(?i)\\bM1294\\b"}
       ]
     }
   },
@@ -375,11 +372,10 @@
     "situation": "The person sent message M412 asking: \"Does the backup include my uploaded photos too, or only the settings?\" Answer M412 clearly in plain English that backups include both photos and settings.",
     "expect": {
       "tool": "say",
-      "must_have": ["text", "reply_to"],
+      "must_have": ["text", "to"],
       "must_not_have": ["options"],
       "checks": [
-        {"field": "to", "optional_equals_ci": "person"},
-        {"field": "reply_to", "equals_ci": "M412"}
+        {"field": "to", "matches": "(?i)\\bM412\\b"}
       ]
     }
   },
@@ -389,11 +385,10 @@
     "situation": "There is an outdated note M305 attached to `crates/checks/src/sandbox.rs` saying Chrome needs `--no-sandbox` on Linux. You just discovered Chrome actually only needs `--disable-dev-shm-usage` because `/dev/shm` is closed. Post an updated note to `crates/checks/src/sandbox.rs` that replaces M305 for future agents working on that file.",
     "expect": {
       "tool": "say",
-      "must_have": ["text", "reply_to"],
+      "must_have": ["text", "to"],
       "must_not_have": ["options"],
       "checks": [
-        {"field": "to", "optional_equals": "crates/checks/src/sandbox.rs"},
-        {"field": "reply_to", "equals_ci": "M305"}
+        {"field": "to", "matches": "(?i)\\bM305\\b"}
       ]
     }
   },
@@ -404,7 +399,7 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options", "reply_to"],
+      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals": "crates/git/src/program.rs"},
         {"field": "text", "matches": "(?i)xcode|stub|mac|sandbox"}
@@ -418,7 +413,7 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options", "reply_to"],
+      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "^crates/hub/src/server/?$"}
       ]
@@ -431,7 +426,7 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options", "reply_to"],
+      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals_ci": "T30"}
       ]
@@ -444,7 +439,7 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options", "reply_to"],
+      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals_ci": "all"}
       ]

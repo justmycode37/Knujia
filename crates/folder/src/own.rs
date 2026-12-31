@@ -11,7 +11,7 @@ use std::path::Path;
 pub struct Own(OwnedFd);
 
 /// What we write for ourselves is small, except for the index.
-const MOST: u64 = 16 << 20;
+const MOST: u64 = 1 << 20;
 
 /// Opens a file, or makes it. When several do that at the same moment, macOS tells some of them that
 /// there is no such file, and they only have to ask again.
@@ -83,6 +83,11 @@ impl Own {
 
     pub fn remove(&self, name: &str) {
         _ = crate::disk::remove(self.as_fd(), name);
+    }
+
+    /// Also a directory with everything in it, but nothing that a link in there leads to.
+    pub fn remove_all(&self, name: &str) {
+        _ = crate::disk::remove_all(self.as_fd(), name);
     }
 }
 

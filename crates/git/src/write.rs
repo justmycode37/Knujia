@@ -145,7 +145,7 @@ fn message(change: &Change) -> String {
         trailers.push(format!("Knujia-Model: {}", line(&change.model)));
     }
     trailers.extend(change.reviewers.iter().map(|name| format!("Reviewed-by: {}", line(name))));
-    if change.on_behalf_of.is_some() && !change.person {
+    if change.on_behalf_of.as_ref().is_some_and(|name| name.split(" <").next() != Some(&change.author)) {
         trailers.push(format!("Co-authored-by: {}", itself(change)));
     }
     parts.push(trailers.join("\n"));

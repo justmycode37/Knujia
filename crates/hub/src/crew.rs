@@ -95,6 +95,7 @@ impl Running {
 #[derive(Default)]
 struct Ready {
     known: HashMap<&'static str, Readiness>,
+    asking: HashSet<&'static str>,
     asked: Option<Instant>,
 }
 
@@ -269,7 +270,7 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
         }
     }
     if running.runs.len() >= host.room() {
-        return Err(err!("full", "This computer has no room for another one at work.").status(409).next("Send somebody home first."));
+        return Err(err!("full", "This computer has no room for another one, until somebody goes home.").status(409).next("Send somebody home first."));
     }
     let m = join(project, host, program, model.trim())?;
     let (takes, reply) = project.write(|tx| {
@@ -297,7 +298,7 @@ fn readiness(host: &Arc<dyn Host>, program: &Program, path: &Path) -> Readiness 
     let lobby = std::env::temp_dir().join(format!("knujia-{}-{}-{}", program.name, std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     _ = std::fs::create_dir_all(&lobby);
     let answer = program.readiness(path, &**host, &lobby);
-    _ = std::fs::remove_dir_all(lobby);
+    knujia_checks::remove_all(&lobby);
     answer
 }
 
@@ -306,7 +307,7 @@ fn hindrance(program: &Program, readiness: Readiness) -> Option<String> {
     match readiness {
         Readiness::Ready => None,
         Readiness::SignedOut => Some(format!("Nobody is signed in to {}: open it on this computer and sign in.", program.product)),
-        Readiness::Silent => Some(format!("{} doesn't answer. This computer may be very busy.", program.product)),
+        Readiness::Silent => Some(format!("{} doesn't answer. This computer may be very busy: try again later.", program.product)),
         Readiness::Exposed => Some(format!("{} only works here if it can also read your passwords, so it stays out.", program.title)),
     }
 }
@@ -351,7 +352,7 @@ pub fn look(project: &Project) -> Result<()> {
     // Whoever has it is bringing somebody in. The next look is soon enough.
     let Some(mut running) = project.crew.running.try_lock() else { return Ok(()) };
     let running = &mut *running;
-    project.crew.ask_around(host, READY);
+    project.crew.ask_around(project, host, READY);
     running.clean_up(project)?;
     for m in project.read(members)? {
         if let Some(run) = running.runs.get_mut(&m.agent)
@@ -421,7 +422,7 @@ fn grow(project: &Project, host: &Arc<dyn Host>, running: &mut Running) -> Resul
     }
     if waiting_for(Caller { model: "anybody".into(), ..Caller::default() })?.is_some() {
         // Somebody may have signed in by now, or was only slow to answer.
-        project.crew.ask_around(host, host.soon());
+        project.crew.ask_around(project, host, host.soon());
     }
     Ok(())
 }
@@ -492,7 +493,9 @@ Call Knujia's tool start{what}, do what it gives you, land it, and call start ag
 - What the person wants is a wish, not a specification. Decide yourself what a good first version is, and get it working from one end to the other before you make it better.
 - If others could work side by side on it, split it: task --tasks <the parts>, each in files of its own. Whoever is free takes one by itself, so you needn't tell anybody.
 - The person has to be able to try it. The file Procfile, at the top of the project, says how it is started: one line such as \"web: node server.js\", which has to listen on the port in the variable PORT, and before it, if something must be installed, \"release: npm ci\". A page that needs no server is just an index.html. What it has to remember, such as who has signed up, belongs into the directory in the variable DATA: that stays when the product changes.
-- Test it as the person would use it, not only its parts. Look at pictures of it: Chrome takes them here with --headless --no-sandbox, and hangs without. Once the wish has landed, somebody on another model tries it too, if there is one: you don't have to find reviewers.
+- Write tests for what must not break, as is usual in its language (for Node: node:test, in files named *.test.js). Then they run by themselves before anything lands.
+- Use it as the person would, not only its parts. Look at pictures of it: Chrome takes them here with --headless --no-sandbox, and hangs without. Once the wish has landed, somebody on another model tries it too, if there is one: you don't have to find reviewers.
+- You get no copy of the person's secrets: no .env and no keys. If the product needs one, build it so that it works without until then, and say to the person what you need and what for (say --to person).
 - Read AGENTS.md first, if there is one.
 
 ";
@@ -575,14 +578,18 @@ fn has_done(view: &View, agent: &str, since: Millis) -> Result<bool> {
 /// What follows from the end of a program.
 fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Result<()> {
     let program = m.program()?;
-    let (done, idle) = project.read(|view| {
+    let (done, next) = project.read(|view| {
         // What it has told while it ran is newer than what was read before.
         m.session = view.value("SELECT session FROM crew WHERE agent = ?1", (&m.agent,))?.unwrap_or_default();
-        Ok((has_done(view, &m.agent, began)?, work::waiting(view, &caller(view, &m)?, &[])?.is_none()))
+        Ok((has_done(view, &m.agent, began)?, work::waiting(view, &caller(view, &m)?, &[])?))
     })?;
+    // Whoever goes on with something may still need them.
+    if !next.as_ref().is_some_and(|next| next.mine) {
+        programs::tidy_up(m.dir());
+    }
     // An account that is used up every evening, or a night without a net, isn't its fault.
     let own_fault = !matches!(ending, Ending::UsedUp(_) | Ending::SignedOut | Ending::Refused | Ending::Unreachable);
-    if done || idle && ending == Ending::Fine {
+    if done || next.is_none() && ending == Ending::Fine {
         m.strikes = 0;
     } else if own_fault {
         m.strikes += 1;
@@ -590,8 +597,9 @@ fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Res
     let again = !m.trouble.is_empty();
     let pause = PAUSES.get(m.strikes as usize).map_or(NEVER, |pause| now() + pause);
     let mut detail = String::new();
+    let stops = || format!("{} stops as soon as it starts. An update of {} may help.", program.title, program.product);
     (m.until, m.trouble) = match ending {
-        Ending::Fine => (pause, if pause == NEVER { format!("{} stops every time before anything is done.", program.title) } else { String::new() }),
+        Ending::Fine => (pause, if pause == NEVER { stops() } else { String::new() }),
         Ending::UsedUp(Some(until)) => {
             let (hour, minute) = clock(until);
             (until, format!("{}’s account is used up until {hour}:{minute:02}. Then it goes on by itself.", program.title))
@@ -606,11 +614,11 @@ fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Res
         Ending::Unreachable => (now() + MINUTE, format!("{} can't be reached. Is this computer online?", program.title)),
         Ending::Forgot => {
             m.session.clear();
-            (pause, if pause == NEVER { format!("{} can't begin a new conversation.", program.title) } else { String::new() })
+            (pause, if pause == NEVER { stops() } else { String::new() })
         }
         Ending::Broken(words) | Ending::NoModel(words) => {
             detail = words;
-            (pause, format!("{} stops as soon as it starts. An update of {} may help.", program.title, program.product))
+            (pause, stops())
         }
     };
     if !detail.is_empty() {
@@ -636,7 +644,7 @@ impl Crew {
     }
 
     /// Finds out who could be brought in. Programs take their time to answer, so nobody waits for it.
-    fn ask_around(&self, host: &Arc<dyn Host>, again: Duration) {
+    fn ask_around(&self, project: &Project, host: &Arc<dyn Host>, again: Duration) {
         let mut ready = self.ready.lock();
         if ready.asked.is_some_and(|at| at.elapsed() < again) {
             return;
@@ -645,13 +653,22 @@ impl Crew {
         // Those who were ready show it when they are started.
         let known = ready.known.clone();
         for program in PROGRAMS.iter().filter(|p| again == READY || known.get(p.name) != Some(&Readiness::Ready)) {
-            let (host, ready) = (host.clone(), self.ready.clone());
+            let Some(path) = host.find(program.name) else {
+                ready.known.remove(program.name);
+                continue;
+            };
+            if !ready.asking.insert(program.name) {
+                continue;
+            }
+            let (host, ready, bell) = (host.clone(), self.ready.clone(), project.bell.clone());
             std::thread::spawn(move || {
-                let readiness = host.find(program.name).map(|path| readiness(&host, program, &path));
-                let known = &mut ready.lock().known;
-                match readiness {
-                    Some(readiness) => known.insert(program.name, readiness),
-                    None => known.remove(program.name),
+                let status = readiness(&host, program, &path);
+                let mut ready = ready.lock();
+                ready.asking.remove(program.name);
+                let prev = ready.known.insert(program.name, status);
+                drop(ready);
+                if prev != Some(status) {
+                    bell.ring([crate::Topic::Tasks]);
                 }
             });
         }

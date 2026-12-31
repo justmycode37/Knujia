@@ -9,6 +9,13 @@ publish.workspace = true
 test = false
 doctest = false
 
+[features]
+look = []
+
+[[example]]
+name = "look"
+required-features = ["look"]
+
 [lints]
 workspace = true
 

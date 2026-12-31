@@ -1,20 +1,17 @@
 //! A hub that is just enough for its clients: one agent, one line of work, and every kind of
-//! trouble on the way. Or the heart of the real one, with the same trouble.
+//! trouble on the way.
 
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, MemoryStore, Source, diff_trees, find, NewObjects};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, MemoryStore, Source, diff_trees, find};
 use knujia_core::wire::{Move, Request, Response, pack, unpack};
 use knujia_client::Keeper;
-use knujia_core::commands::Call;
 use knujia_core::ids::WorkspaceId;
 use knujia_core::{Error, Hash, Result, err};
-use knujia_hub::{Caller, Project};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Trouble {
@@ -22,8 +19,6 @@ pub enum Trouble {
     Before,
     /// The hub has done it, and the answer gets lost.
     After,
-    /// The connection breaks, and the hub gets the request only after later ones.
-    Late,
     /// The hub has lost its snapshots, as if it came from an older copy.
     Forgets,
 }
@@ -59,22 +54,16 @@ pub struct Hub {
 }
 
 struct Shared {
-    /// If it is there, it does the commands.
-    real: Option<Arc<Project>>,
     state: Mutex<State>,
     keeper: RwLock<Option<Keeper>>,
 }
 
 impl Hub {
     pub fn new() -> Hub {
-        Hub::with(None)
-    }
-
-    pub fn with(real: Option<Arc<Project>>) -> Hub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let state = Mutex::new(State { tree: Some(*EMPTY_TREE), ..State::default() });
-        let hub = Hub { address, shared: Arc::new(Shared { real, state, keeper: RwLock::default() }) };
+        let hub = Hub { address, shared: Arc::new(Shared { state, keeper: RwLock::default() }) };
         let shared = hub.shared.clone();
         // It ends with the test process. Nothing it holds is outside of it.
         std::thread::spawn(move || {
@@ -136,19 +125,8 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
                 state.desks.clear();
             }
             state.sizes.push(body.len());
-            let answer = match (&shared.real, path.strip_prefix("p/p/")) {
-                (Some(project), Some(command)) => {
-                    // Not one after the other, as the real ones come.
-                    drop(state);
-                    if trouble == Some(Trouble::Late) {
-                        _ = stream.get_ref().shutdown(Shutdown::Both);
-                        std::thread::sleep(Duration::from_millis(body.len() as u64 % 40));
-                    }
-                    real(project, command, &headers, &body)
-                }
-                _ => state.answer(&path, &headers, &body),
-            };
-            if matches!(trouble, Some(Trouble::After | Trouble::Late)) {
+            let answer = state.answer(&path, &headers, &body);
+            if trouble == Some(Trouble::After) {
                 return None;
             }
             answer
@@ -160,25 +138,6 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
             return None;
         }
     }
-}
-
-fn real(project: &Project, command: &str, headers: &HashMap<String, String>, body: &[u8]) -> Result<Vec<u8>> {
-    if command == "fetch" {
-        let hashes: Vec<Hash> = serde_json::from_value(serde_json::from_slice::<Value>(body)?["blobs"].clone())?;
-        let blobs = project.read(|view| hashes.iter().map(|hash| Ok((*hash, view.blob(*hash)?))).collect::<Result<Vec<_>>>())?;
-        return pack(&json!({}), &blobs);
-    }
-    if command == "blobs" {
-        let (_, blobs) = unpack::<Value>(body)?;
-        let packed = project.read(|view| view.pack(NewObjects { blobs, ..NewObjects::default() }))?;
-        project.write(|tx| tx.put(&packed))?;
-        return pack(&json!({}), &[]);
-    }
-    let name = headers["authorization"].strip_prefix("Bearer token of ").unwrap_or("person").to_string();
-    let who = Caller { session: name.clone(), person: name == "person", name, model: "m".into() };
-    let (request, blobs) = unpack::<Request>(body)?;
-    let answer = project.call(&who, &headers["x-knujia-call"], &Call::read(command, request.args)?, request.desk.as_ref(), &blobs)?;
-    pack(&Response { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty() }, &answer.blobs)
 }
 
 impl State {

@@ -1,7 +1,7 @@
 //! What the hub needs of this computer to bring in agents of its own.
 
-use crate::guide::GUIDE;
-use crate::programs::{quoted, settings};
+use knujia::guide::GUIDE;
+use knujia::programs::{quoted, settings};
 use knujia_client::{Client, Who, folders};
 use knujia_core::{Result, err};
 use knujia_hub::crew::{Host, Walls};
@@ -20,12 +20,13 @@ fn me() -> PathBuf {
 
 impl Host for Computer {
     fn seat(&self, project: &str, program: &str, model: &str) -> Result<(String, PathBuf)> {
-        let folder = folders(&self.home, &self.hub).into_iter().find(|(_, name)| name == project);
+        let folder = folders(&self.home).into_iter().find(|(_, config)| config.hub == self.hub && config.project == project);
         let (folder, _) = folder.ok_or_else(|| err!("no_folder", "The project {project} has no folder on this computer.").status(409).next(format!("In an empty directory, run knujia init {project}.")))?;
         // Its program has no conversation yet. The directory will tell who it is.
         let session = Some(format!("{project}-{}", knujia_core::time::now()));
         let model = Some(model).filter(|model| !model.is_empty()).map(String::from);
         let client = Client::find(&folder, Who { model, client: Some(program.into()), session, name: None })?;
+        client.joins_crew()?;
         client.call("keep", json!({}))?;
         let name = client.agent().ok_or_else(|| err!("internal", "The new agent has no name.").status(500))?;
         Ok((name.into(), client.dir().into()))

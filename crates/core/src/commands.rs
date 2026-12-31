@@ -181,7 +181,7 @@ object! {
 commands! {
     /// Start work and get your workspace.
     start [Desk] Start {
-        /// Omit for next open task; T4/S5/M7; or title for a new person request.
+        /// Title for a new person request; T4/S5/M7; or omit for next open task.
         what: Option<String>,
     }
 
@@ -199,7 +199,7 @@ commands! {
         ruled_out: Option<String>,
         /// For a person's request (omit if internal): plain words (no filenames/code/ids), optional "Not: ..." line.
         people: Option<String>,
-        /// For a person's request (omit if internal): media/page/metric; "old -> new" for before/after.
+        /// For a person's request (omit if internal): media file/metric; "old -> new" for before/after.
         proof: Vec<String>,
         /// Only a step: the task stays yours.
         more: bool,
@@ -216,11 +216,9 @@ commands! {
 
     /// Message someone, or attach a persistent note to a path.
     say Say {
-        /// Agent, T4 (everyone on it), relative path, "person", or "all".
+        /// Agent, T4 (everyone on it), relative path, "person", "all", or M7 to answer it (replaces a path's note).
         to: Option<String>,
         text: String,
-        /// Message ID (M7) to answer; replaces path note.
-        reply_to: Option<MessageId>,
         /// For a question: choices, default first, "Choice: consequence".
         options: Vec<String>,
     }
@@ -474,7 +472,7 @@ fn clean_fields(fields: &[Field], mut map: Map<String, Value>, at: &str) -> Resu
     if !missing.is_empty() {
         let names = missing.iter().map(|field| format!("\"{}\"", path(field.name()))).collect::<Vec<_>>().join(" and ");
         let error = err!("bad_input", "{names} {} missing.", if missing.len() == 1 { "is" } else { "are" });
-        return Err(missing.iter().filter(|field| !field.about.is_empty()).fold(error, |error, field| error.next(field.about)));
+        return Err(missing.iter().filter(|field| !field.about.is_empty()).fold(error, |error, field| error.next(format!("{}: {}", field.name(), field.about))));
     }
     for field in fields {
         let empty = is_empty(&out, field);

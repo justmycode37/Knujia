@@ -8,8 +8,10 @@
 
   // --- What runs. The hub keeps a few of them awake, so no more than those stay here. ---
   const awake = [at];
+  // Such a Safari doesn't know that names below localhost lead here, and doesn't say that it failed. It has the same name as one that does.
+  const safari = /Macintosh.*Version.*Safari/.test(navigator.userAgent);
   /** Until the product is there, whoever made it stands there. The browser knows what has come already. */
-  const starts = (page) => { if (performance.getEntriesByName(page.src).length) return; page.classList.add('starts'); const wait = make('<p class="told late">The first time takes a minute.</p>'); page.before(wait); page.onload = () => { page.classList.remove('starts'); wait.remove(); }; };
+  const starts = (page) => { if (performance.getEntriesByName(page.src).length) return; page.classList.add('starts'); const wait = make('<p class="told late">The first time takes a minute.</p>'); page.before(wait); setTimeout(() => { if (safari) wait.textContent = 'Safari can’t open this before macOS 26. Chrome and Firefox can.'; }, 20000); page.onload = () => { page.classList.remove('starts'); wait.remove(); }; };
   $$('iframe', room).forEach(starts);
   async function wake(i) {
     const frame = frames[i], known = awake.indexOf(i);

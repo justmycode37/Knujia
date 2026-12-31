@@ -40,6 +40,11 @@ pub fn since(view: &View, who: &Caller, at: Millis) -> Result<Ran> {
 }
 
 impl Ran {
+    /// As if it had run on only one of its models, for each of them.
+    pub fn each(&self) -> impl Iterator<Item = Ran> {
+        self.on.iter().map(|one| Ran { on: vec![one.clone()], program: self.program.clone() })
+    }
+
     /// Whether these are different models. `None` if nobody can tell.
     pub fn differs(&self, other: &Ran) -> Option<bool> {
         if !self.on.is_empty() && !other.on.is_empty() {

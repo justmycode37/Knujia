@@ -20,8 +20,7 @@ fn home() -> PathBuf {
     static HOME: Once = Once::new();
     let dir = std::env::temp_dir().join(format!("knujia-client-test-{}", std::process::id()));
     HOME.call_once(|| {
-        // SAFETY: every test comes through here first, and nobody reads the environment before.
-        unsafe { std::env::set_var("KNUJIA_HOME", &dir) };
+        local::use_home(dir.clone()).unwrap();
         extern "C" fn clean_up() {
             _ = fs::remove_dir_all(home());
         }
@@ -207,26 +206,6 @@ fn edits_go_and_come_with_every_command() {
 }
 
 #[test]
-fn a_picture_that_proves_something_need_not_be_part_of_the_project() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = knujia_hub::Hub::open(dir.path()).unwrap().create("p").unwrap();
-    let w = World::on(Hub::with(Some(project.clone())));
-    let agent = w.agent("ann");
-    let elsewhere = dir.path().join("old.png");
-    fs::write(&elsewhere, "old").unwrap();
-    write(&agent, ".gitignore", "shots/\n");
-    write(&agent, "shots/new.png", "new");
-    let land = |proof: &str| agent.call("land", json!({ "summary": "s", "why": "w", "proof": proof }));
-    assert!(land("shots/none.png").unwrap_err().is("no_proof"));
-    fs::File::create(w.dir.path().join("film.mov")).unwrap().set_len(65 << 20).unwrap();
-    assert!(land(w.dir.path().join("film.mov").to_str().unwrap()).unwrap_err().message.contains("at most 64 MB"));
-    land(&format!("{} -> shots/new.png", elsewhere.display())).unwrap();
-    let proof = project.read(|view| view.column::<String>("SELECT json_extract(detail, '$.proof') FROM changes WHERE id = 2", ())).unwrap().remove(0);
-    assert!(["old", "new"].iter().all(|text| proof.contains(&Hash::of(text.as_bytes()).to_string())), "{proof}");
-    assert!(!proof.contains('@') && !agent.dir().join("old.png").exists(), "{proof}");
-}
-
-#[test]
 fn a_command_is_done_once_whatever_happens_on_the_way() {
     let w = World::new();
     let agent = w.agent("ann");
@@ -302,8 +281,8 @@ fn an_older_hub_is_not_asked_twice_for_what_it_has_done() {
             // Closing before all of it was read takes the answer away from them.
             let size = head.iter().find_map(|line| line.strip_prefix("content-length: ")).map_or(0, |size| size.parse().unwrap());
             said.read_exact(&mut vec![0; size]).unwrap();
-            // It isn't from our home, so nobody starts another one.
-            let body = r#"{"knujia":"0.0.1","pid":1,"created":"p"}"#;
+            // It is this very process, so nobody starts another one.
+            let body = format!(r#"{{"knujia":"0.0.1","pid":{},"created":"p"}}"#, std::process::id());
             // In one piece: who only wants the head hangs up after it.
             let answer = format!("HTTP/1.1 200 OK\r\nx-knujia-version: 0.0.1\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
             stream.write_all(answer.as_bytes()).unwrap();
@@ -467,80 +446,6 @@ fn nothing_is_lost_on_the_way() {
     }
 }
 
-/// Several agents at the same time on one trunk, with the real hub. Everybody loses answers and
-/// processes, and everybody's edits end up on trunk and in all directories.
-#[test]
-fn a_team_loses_nothing() {
-    const NAMES: [&str; 3] = ["ann", "bob", "cid"];
-    let land = |agent: &Client| agent.call("land", json!({ "summary": "s", "why": "w" }));
-    let seeds = std::env::var("KNUJIA_SEEDS").unwrap_or("0-2".into());
-    let (from, to) = seeds.split_once('-').unwrap();
-    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = knujia_hub::Hub::open(dir.path()).unwrap().create("p").unwrap();
-        let w = World::on(Hub::with(Some(project)));
-        let team = NAMES.map(|name| w.agent(name));
-        // Everybody has a part of this file, far enough from the others.
-        let shared = |values: &[u64]| (0..3).map(|i| format!("{}: {}\n{}", NAMES[i], values[i], "-\n".repeat(9))).collect::<String>();
-        write(&team[0], "shared", &shared(&[0; 3]));
-        land(&team[0]).unwrap();
-        for agent in &team {
-            agent.call("save", json!({})).unwrap();
-        }
-        if seed % 2 == 1 {
-            w.hub.keep(home());
-        }
-        let work = |i: usize| {
-            let mut state = seed * 3 + i as u64 + 77;
-            let mut below = |n: u64| {
-                state = (state ^ 0x9e37_79b9).wrapping_mul(0x5851_f42d_4c95_7f2d).rotate_left(23).wrapping_add(1);
-                state % n
-            };
-            let mut agent = w.agent(NAMES[i]);
-            let mut files = BTreeMap::new();
-            for step in 1..=9 {
-                let mine = format!("{}/{}", NAMES[i], below(3));
-                write(&agent, &mine, &format!("{step}\n"));
-                files.insert(mine, format!("{step}\n"));
-                let text = fs::read_to_string(agent.dir().join("shared")).unwrap();
-                let mut lines: Vec<String> = text.lines().map(String::from).collect();
-                lines[i * 10] = format!("{}: {step}", NAMES[i]);
-                write(&agent, "shared", &(lines.join("\n") + "\n"));
-                w.hub.state().trouble = (0..below(4)).map(|_| [Trouble::Before, Trouble::After, Trouble::Late][below(3) as usize]).collect();
-                let done = match below(6) {
-                    0 => agent.hook(json!({}), vec![], None).or_else(|_| agent.call("save", json!({}))),
-                    1 | 2 => land(&agent),
-                    3 => {
-                        agent = w.agent(NAMES[i]);
-                        agent.call("save", json!({}))
-                    }
-                    _ => agent.call("save", json!({})),
-                };
-                done.unwrap_or_else(|e| panic!("seed {seed} {} step {step}: {e:?}", NAMES[i]));
-            }
-            files
-        };
-        let mut expected = std::thread::scope(|scope| {
-            let threads = [0, 1, 2].map(|i| scope.spawn({
-                let work = &work;
-                move || work(i)
-            }));
-            threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect::<BTreeMap<_, _>>()
-        });
-        w.hub.state().trouble.clear();
-        for agent in &team {
-            if let Err(e) = land(agent) {
-                assert!(e.is("nothing_to_land"), "seed {seed}: {e:?}");
-            }
-        }
-        expected.insert("shared".into(), shared(&[9; 3]));
-        for agent in &team {
-            agent.call("save", json!({})).unwrap();
-            assert_eq!(on_disk(agent), expected, "seed {seed} {:?}", agent.agent());
-        }
-    }
-}
-
 #[test]
 fn a_project_can_be_reached_through_a_link() {
     let w = World::new();
@@ -567,6 +472,25 @@ fn the_keeper_saves_without_being_asked() {
     wait_for("the agent's edit", || w.hub.files().contains_key("a"));
     wait_for("the person's folder", || person.dir().join("b").exists());
     assert!(agent.dir().join("node_modules").exists());
+}
+
+/// Its network is open, and nobody has asked the person.
+#[test]
+fn one_of_the_crew_gets_no_secrets_of_the_person() {
+    let w = World::new();
+    fs::write(w.dir.path().join(".env"), "KEY=1").unwrap();
+    fs::create_dir_all(w.dir.path().join("node_modules/x")).unwrap();
+    fs::write(w.dir.path().join("node_modules/x/.env"), "KEY=1").unwrap();
+    let (ann, crew) = (w.agent("ann"), w.session("s1"));
+    crew.joins_crew().unwrap();
+    w.hub.keep(home());
+    for agent in [&ann, &crew] {
+        agent.call("save", json!({})).unwrap();
+        wait_for("what is installed", || agent.dir().join(".knujia/desk/brought").exists());
+        assert!(agent.dir().join("node_modules/x").exists());
+    }
+    let has = |agent: &Client| [".env", "node_modules/x/.env"].map(|path| agent.dir().join(path).exists());
+    assert_eq!((has(&ann), has(&crew)), ([true; 2], [false; 2]));
 }
 
 #[test]

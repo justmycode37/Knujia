@@ -1,6 +1,6 @@
 //! A real hub without a server, and agents whose directories are in memory.
 
-use crate::hints;
+use super::hints;
 use knujia_core::commands::{Call, Mark, find};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::merge::has_markers;
@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// What `start` says when there is nothing to do and nothing to wait for.
+pub const DONE: &str = "If your person has just asked for something, do it in your directory and land it. Else stop.";
+
 /// Nobody who has been silent for so long counts as here.
 /// For what has to be quick: a busy computer is slow now and then, and a mistake is slow every time.
 pub fn once_in_three(is_quick: impl FnMut() -> bool) -> bool {
@@ -32,6 +35,9 @@ pub struct World {
     pub home: tempfile::TempDir,
     host: Option<Arc<dyn Host>>,
 }
+
+/// A check that does what the test says, as a run can't leave a mark for the next one.
+pub const ASKS: &str = "touch ~/asks; until mv ~/says ~/said 2> /dev/null; do sleep 0.01; done; . ~/said";
 
 impl World {
     pub fn new() -> World {
@@ -97,6 +103,22 @@ impl World {
     /// Waits until nothing is in line any more.
     pub fn settled(&self) {
         self.wait_for("the line", || self.count("SELECT count(*) FROM submissions WHERE state = 'open'") == 0);
+    }
+
+    /// The same, in a line with one place, while the check is [`ASKS`]: its first run does the first
+    /// of these, and so on, and the last one is for all that come after.
+    pub fn settled_with(&self, says: &[&str]) {
+        let home = self.home().join("slots/1/home");
+        let asked = std::cell::Cell::new(0);
+        self.wait_for("the line", || {
+            if std::fs::remove_file(home.join("asks")).is_ok() {
+                // In one step, so that nobody reads half of it.
+                std::fs::write(home.join("new"), says[asked.get().min(says.len() - 1)]).unwrap();
+                std::fs::rename(home.join("new"), home.join("says")).unwrap();
+                asked.set(asked.get() + 1);
+            }
+            self.count("SELECT count(*) FROM submissions WHERE state = 'open'") == 0
+        });
     }
 
     pub fn wait_for(&self, what: &str, done: impl Fn() -> bool) {

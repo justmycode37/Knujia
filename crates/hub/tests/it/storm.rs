@@ -1,6 +1,6 @@
 //! Everything at once, in any order: no edit may get lost.
 
-use crate::world::{Agent, World};
+use super::world::{Agent, World};
 use knujia_core::objects::{Source, files};
 use serde_json::json;
 use std::collections::BTreeSet;
