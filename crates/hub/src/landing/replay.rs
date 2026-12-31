@@ -42,7 +42,7 @@ struct Told {
 /// `by_chance` says which runs fail for no reason. `bad` of a hundred submissions fail every time.
 fn replay(seed: u64, arrivals: &[(u32, usize)], by_chance: &dyn Fn(&mut Dice, usize) -> bool, bad: usize, places: usize) -> Told {
     let dir = tempfile::tempdir().unwrap();
-    let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+    let project = Project::open("test", &dir.path().join("test.db")).unwrap();
     let check = Check::new("test", "true");
     project.set_policy(project.policy().with(serde_json::json!({ "checks": [&check] }).as_object().unwrap()).unwrap()).unwrap();
     let ends = |tree: Hash, passed: bool| {

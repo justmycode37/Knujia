@@ -7,15 +7,13 @@ use serde_json::{Map, Value};
 /// The rules of a project. Only people change them. Whatever a hub can find out by itself is none:
 /// how long an agent may be silent, how many checks this computer can run at once, and that a
 /// reviewer with another model sees more.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     /// Commands that must pass on the merged result before anything lands.
     pub checks: Vec<Check>,
     /// Approvals needed from agents other than the author.
     pub approvals: u32,
-    /// How many agents the hub keeps at work by itself, as long as there is something to do. None: 0.
-    pub agents: u32,
     /// A Git repository that always has the newest trunk, such as one on GitHub.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror: Option<Remote>,
@@ -84,12 +82,6 @@ impl Check {
     }
 }
 
-impl Default for Policy {
-    fn default() -> Policy {
-        Policy { checks: vec![], approvals: 0, agents: 3, mirror: None }
-    }
-}
-
 impl Policy {
     /// The policy with some settings changed.
     pub fn with(&self, patch: &Map<String, Value>) -> Result<Policy> {
@@ -106,10 +98,8 @@ impl Policy {
     }
 
     fn check(&self) -> Result<()> {
-        for (name, value, max) in [("approvals", self.approvals, 10), ("agents", self.agents, 50)] {
-            if value > max {
-                fail!("bad_input", "{name} must be from 0 to {max}.");
-            }
+        if self.approvals > 10 {
+            fail!("bad_input", "approvals must be from 0 to 10.");
         }
         if let Some(person) = self.mirror.as_ref().and_then(|mirror| mirror.person.as_ref()).filter(|person| !is_person(person)) {
             fail!("bad_input", "\"{person}\" is no name for a commit. It looks like this: Pat <pat@example.org>.");

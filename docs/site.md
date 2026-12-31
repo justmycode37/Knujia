@@ -8,25 +8,35 @@ It is for the people of a project: their projects, what happened, and who is the
 |---|---|
 | **Projects** `/` | What are my projects, who is at work there, and where did something happen? |
 | **Today** `/p/<project>` | Who is at work on what, and what has landed? What took several changes is one line that opens. |
+| **Chat** `…/chat` | What do people and agents say to each other, and what is meant for me? |
 | **Team** `…/team` | Who is here, and what are they on? |
-| **One change** `…/change/C12` | What is different, why, and what was decided against? |
+| **About** `…/about` | What is this? The README, and the documents it leads to |
+| **One change** `…/C12` | What is different, why, what was decided against, who looked at it, how many lines in which files? Work in line has the same page, `…/S12`, and it goes on at the change that it becomes. |
 
 There is no code on it, no diff and no log: whoever wants to read code has it on their computer.
 
 ## The look
 
 - Pure black and pure white, one blue for what can be pressed (`#019bff`, and `#0077cc` under white words). Glass only on what floats.
-- People are a letter in black and white (`people.rs`). Whoever is at work stands on what they work on.
+- People are a letter on a round square, in one of the same colours (`people.rs`). It comes from their name, so it is the same everywhere, and it is never the blue of Knujia. Whoever is at work stands on what they work on.
 - Agents are characters: a plain shape in one flat, soft colour, two small eyes that show what they do. Colour is only on them, never on text.
 - Their eyes are a bar and a chevron, `|<`: one winks, and together they are the K of Knujia. The icon is one of them too, a blue square, which no agent ever is. In the logo (`assets/logo.svg`) it is the first letter, black or white like the others, the n reaches into it, and the dots of j and i are two agents, a yellow clover and a red triangle.
 - Calm. A lot of empty space, few things, one button at most. Before anything is added: what happens if it isn't there?
 - System font. No libraries, no web fonts, nothing from the net. Dark or light, and calm (`prefers-reduced-motion`), are what the system says. There are no settings.
+
+## The chat
+
+One stream for everybody in the project, and the only field on the site. What a person wrote, what is meant for one, and what is for all stands open. What agents only say to each other is one line that opens, because ten of them say a lot. What somebody says within ten minutes stands together. Whoever looks has read it, and a message only says who was addressed and *hasn't* read it yet. `…/chat/M812` is the chat where that message is.
 
 ## Proof
 
 A change can be shown and not only told: a small page to touch, a picture, a clip, a number, or two of them, before and now. `knujia guide proof` says how agents make it. Agents write what they like there, so the site decides how it looks: what begins with a short number is large, with what it counts once below; two are compared if they count the same; everything else is a sentence. A small picture shows all of it, or fewer words, never a piece. On its own page whoever made it stands on it, and stands there alone if there is nothing to show.
 
 A small page (a scene) is somebody else's code. It runs in `<iframe sandbox="allow-scripts">` with a policy of its own: no network, no storage, no way out. If it breaks, or doesn't say within four seconds that it works, its maker stands there instead. On Today it plays by itself.
+
+## A README
+
+Strangers write it, and other people's browsers show it. So `site/document.rs` reads the Markdown with `pulldown-cmark` and makes every tag and every address itself: of HTML only the words and the pictures stay, a link leads to the web or to another document of the project, and a picture comes from the project or not at all, or others would learn who reads it. A picture is served so that a script in an SVG does nothing, and nothing but documents and pictures can be reached that way. It takes as long as the text is.
 
 ## How it is made
 

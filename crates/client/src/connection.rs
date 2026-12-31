@@ -180,7 +180,7 @@ impl Connection {
         if !local::is_local(&self.hub) {
             return Ok(());
         }
-        // Whoever is behind walls has only a token of their own there.
+        // An agent in the sandbox of its program sends only its own token there.
         match local::is_with_hub(stream)? || !self.is_persons {
             true => Ok(()),
             false => Err(io::Error::new(ErrorKind::PermissionDenied, "from inside this sandbox nobody can tell whether it is the hub. Use Knujia's tools instead of the command line, they run outside of it")),

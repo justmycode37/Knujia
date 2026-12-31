@@ -214,13 +214,11 @@ commands! {
         at: Option<String>,
     }
 
-    /// Message someone, or attach a persistent note to a path.
+    /// Write in the project's chat, which all its agents and people can read.
     say Say {
-        /// Agent, T4 (everyone on it), relative path, "person", "all", or M7 to answer it (replaces a path's note).
+        /// An agent or person (or write @name in text), M7 to answer it (replaces a path's note), or what it is about: T4, S12, C12, a path (stays there as a note). Omit: for all.
         to: Option<String>,
         text: String,
-        /// For a question: choices, default first, "Choice: consequence".
-        options: Vec<String>,
     }
 
     /// Add, split, or update tasks.
@@ -258,24 +256,10 @@ commands! {
         path: Option<String>,
     }
 
-    /// See or change the project's rules: checks, approvals, agents, mirror.
+    /// See or change the project's rules: checks, approvals, mirror.
     policy [Person] Policy {
         /// Settings to change.
         set: Option<Map<String, Value>>,
-    }
-
-    /// Bring an agent into the team. The hub starts it on this computer, with the account of whoever
-    /// is signed in to that program.
-    bring_in [Person] BringIn {
-        /// The program and, if you like, its model: "claude", "codex gpt-6.3-astra", "gemini".
-        agent: String,
-        /// What it should do. The default is the best next thing.
-        task: Option<String>,
-    }
-
-    /// Stop an agent that the hub started. Its work is saved, and its task goes back to the team.
-    send_home [Person] SendHome {
-        agent: String,
     }
 
     /// Saves a directory while its agent works, and says nothing, unless a hook asks. A person's
@@ -293,6 +277,8 @@ commands! {
     import [Internal Person Desk] Import {
         /// Its address, or its path on the computer that the hub runs on.
         from: String,
+        /// Files whose line endings Git changes on their way into the folder. Everybody else has them without.
+        other_ends: Vec<String>,
     }
 }
 

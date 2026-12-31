@@ -7,7 +7,7 @@ use crate::models::{self, Past, Ran};
 use crate::project::{Tx, View};
 use crate::rows::{Agent, Json, Landing, MADE_ON, Review as Given, Submission, TaskState, WorkState, Workspace};
 use crate::show::edits;
-use crate::{Topic, checking, crew, landing, merging, taken, talk, tasks, work};
+use crate::{Topic, chat, checking, landing, merging, taken, talk, tasks, work};
 use knujia_core::commands::{Review, Verdict};
 use knujia_core::ids::{ChangeId, SubmissionId};
 use knujia_core::objects::{Draft, Source, diff_trees, find};
@@ -109,11 +109,11 @@ impl Judges {
     }
 }
 
-/// The agents who are here, or can be woken.
+/// The agents who are here.
 fn here(view: &View) -> Result<Vec<(Agent, Past)>> {
     let mut team = vec![];
     for a in view.all::<Agent>("WHERE NOT person", ())? {
-        if view.project.is_here(&a.name) || crew::can_wake(view, &a.name)? {
+        if view.project.is_here(&a.name) {
             let past = Past::of(view, &a.name)?;
             team.push((a, past));
         }
@@ -162,21 +162,14 @@ impl Unfit {
     }
 }
 
-/// How long work that makes the checks weaker waits for somebody else to come.
-const FOR_SOMEBODY: i64 = 10 * 60_000;
-
 /// How many approvals it needs. Whoever makes the checks weaker needs one in any project, if there
 /// is anybody who could give it.
-fn wanted(view: &View, s: &Submission, judges: &Judges) -> Result<usize> {
+fn wanted(view: &View, s: &Submission, judges: &Judges) -> usize {
     let wanted = view.project.policy().approvals as usize;
     if wanted > 0 || !s.detail.contains_key(WEAKER) {
-        return Ok(wanted);
+        return wanted;
     }
-    if judges.here.iter().any(|(name, ran)| view.project.is_here(name) && judges.can_judge(ran)) {
-        return Ok(1);
-    }
-    // The hub brings somebody in for it, unless that takes too long.
-    Ok((now() - s.at < FOR_SOMEBODY && crew::can_grow(view)?) as usize)
+    judges.here.iter().any(|(_, ran)| judges.can_judge(ran)) as usize
 }
 
 /// Whether it has all the approvals that it needs. The word of a person is enough.
@@ -189,7 +182,7 @@ fn needs_none(view: &View, s: &Submission) -> Result<bool> {
 }
 
 fn approved_by(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
-    let wanted = wanted(view, s, judges)?;
+    let wanted = wanted(view, s, judges);
     let Some(given) = approvals(view, s, judges)? else { return Ok(true) };
     // Where only weaker checks need a yes, nobody waits for somebody who isn't there.
     let is_seen = |by: &String| {
@@ -202,7 +195,7 @@ fn approved_by(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
 /// Whether only the author's yes to what a reviewer has changed is missing. As long as it needs another
 /// review anyway, that one is for all of it.
 fn is_for_author(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
-    let wanted = wanted(view, s, judges)?;
+    let wanted = wanted(view, s, judges);
     Ok(judges.unseen.is_some() && judges.author_is_here && approvals(view, s, judges)?.is_none_or(|given| given.len() >= wanted))
 }
 
@@ -265,7 +258,7 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
             return Ok(Some(s.id));
         }
         let mine = models::since(view, who, judges.began)?;
-        if reviewers.len() < wanted(view, &s, &judges)? || judges.unjudged(&reviewers).iter().any(|one| differ(&mine, one)) {
+        if reviewers.len() < wanted(view, &s, &judges) || judges.unjudged(&reviewers).iter().any(|one| differ(&mine, one)) {
             return Ok(Some(s.id));
         }
     }
@@ -465,7 +458,7 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         "your_last_review": mine.map(|r| format!("{}: {}", r.verdict, r.text)),
         "changed": changed,
         "checks": some(checks, 20),
-        "known_here": talk::about(view, &files)?,
+        "known_here": chat::about_paths(view, &files, &w.agent)?,
         "you_repaired": some(work::edited(view, w)?, 20),
         "next": if s.detail.contains_key(WEAKER) {
             format!("Weakens checks (see checked_differently): approve only if nothing is lost or requested; else restore it. {read}")

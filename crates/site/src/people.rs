@@ -1,15 +1,31 @@
-//! People's marks: a letter in black and white, on a shape that no agent has. So everybody sees at once
+//! People's marks: a letter on a shape that no agent has, in a colour of their own. So everybody sees at once
 //! who is a person. The letters are drawn with the pen of the agents' eyes, one line with round ends.
 
+use crate::marks::{self, COLOURS, mark};
+use knujia_hub::view::Face;
 use maud::{Html, html};
+
+/// Somebody, and what they are doing.
+pub fn look(who: &Face, class: &str, label: Option<&str>) -> Html {
+    face(&who.name, who.n, who.mood.word(), class, label)
+}
+
+/// Whoever it is: `n` says which character an agent has, and a person has none.
+pub fn face(name: &str, n: Option<u32>, state: &str, class: &str, label: Option<&str>) -> Html {
+    match n {
+        Some(n) => mark(n, state, class, label),
+        None => me(name, class, label),
+    }
+}
 
 /// `class` can be a size. Without a `label` screen readers skip it.
 pub fn me(name: &str, class: &str, label: Option<&str>) -> Html {
     let first = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_default();
     let plain = ACCENTS.iter().find(|(with, _)| !first.is_empty() && with.contains(&first)).map_or(&*first, |(_, plain)| plain);
     let line = LETTERS.iter().find(|(letter, _)| *letter == plain);
+    let (body, ink) = colour(name);
     html! {
-        i class={ "me" @if !class.is_empty() { " " (class) } } role=[label.map(|_| "img")] aria-label=[label] aria-hidden=[label.is_none().then_some("true")] {
+        i class={ "me" @if !class.is_empty() { " " (class) } } style={ "--agent:" (body) ";--agent-eye:" (ink) } role=[label.map(|_| "img")] aria-label=[label] aria-hidden=[label.is_none().then_some("true")] {
             svg viewBox="0 0 24 24" {
                 path d=(CURVE) {}
                 @if let Some((_, line)) = line { path class="letter" d=(line) transform="translate(12 12)scale(.92)" stroke-width="2.6" {} }
@@ -18,6 +34,20 @@ pub fn me(name: &str, class: &str, label: Option<&str>) -> Html {
         }
     }
 }
+
+/// The colour of what somebody made.
+pub fn thread(name: &str, n: Option<u32>) -> &'static str {
+    n.map_or_else(|| colour(name).0, marks::colour)
+}
+
+/// It comes from the name alone, so somebody has the same one in every project and on every hub.
+/// Nobody is blue, because a blue square is Knujia itself.
+fn colour(name: &str) -> (&'static str, &'static str) {
+    let sum = name.to_lowercase().bytes().fold(0u32, |sum, c| sum.wrapping_mul(31).wrapping_add(c.into()));
+    COLOURS[(BLUE + 1 + sum as usize % (COLOURS.len() - 1)) % COLOURS.len()]
+}
+
+const BLUE: usize = 7;
 
 const CURVE: &str = "M12 1.8C19.04 1.8 22.2 4.96 22.2 12C22.2 19.04 19.04 22.2 12 22.2C4.96 22.2 1.8 19.04 1.8 12C1.8 4.96 4.96 1.8 12 1.8Z";
 

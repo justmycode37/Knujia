@@ -1,0 +1,27 @@
+/* A project's own words: one column to read, with room around the pictures. */
+.document { width: 100%; max-width: 42rem; margin-inline: auto; line-height: 1.6; }
+.document > * + * { margin-top: 1.25rem; }
+.document > h1:first-child { font-size: 3.5rem; letter-spacing: -.04em; line-height: 1.05; } .document > h1:first-child + p:not(.shown) { margin-top: 1.25rem; font-size: 1.375rem; line-height: 1.45; letter-spacing: -.01em; color: var(--muted); }
+.document h2 { margin-top: 3.75rem; font-size: 1.75rem; line-height: 1.2; letter-spacing: -.025em; } .document h3 { margin: 2.5rem 0 0; font-size: 1.1875rem; font-weight: 600; line-height: 1.3; letter-spacing: -.015em; }
+.document :is(h2, h3) + * { margin-top: .75rem; }
+.document p { overflow-wrap: anywhere; } .document em { font-style: italic; } .document s { color: var(--muted); }
+.document a { color: var(--said); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .18em; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); } .document a:hover { text-decoration-color: currentColor; }
+@media (prefers-color-scheme: dark) { .document a { color: #5cbcff; } }
+
+.document :is(ul, ol) { display: grid; gap: .5rem; padding-left: 1.5rem; } .document ul > li { list-style: disc; } .document ol > li { list-style: decimal; } .document li::marker { color: var(--muted); }
+.document li > :is(ul, ol) { margin-top: .5rem; } .document li > * + p { margin-top: .75rem; }
+.document blockquote { margin: 0; padding: 1.25rem 1.5rem; border-radius: 22px; background: var(--surface); } .document > blockquote { margin-top: 1.75rem; } .document blockquote > * + * { margin-top: .5rem; }
+.document hr { width: 4rem; height: .375rem; margin: 3.5rem auto; border: 0; border-radius: 99px; background: var(--active); }
+
+/* What one types or copies */
+.document code { font: .875em/1.6 ui-monospace, "SF Mono", Menlo, monospace; } .document :not(pre) > code { padding: .1em .4em; border-radius: .4em; background: var(--surface); overflow-wrap: anywhere; }
+.document pre { margin: 1.5rem 0 0; padding: 1.25rem 1.5rem; border-radius: 22px; background: var(--surface); overflow-x: auto; }
+
+/* Numbers and what they are about: rows on the same ground as everything else */
+.document .scrolls { margin-top: 1.75rem; overflow-x: auto; } .document table { width: 100%; border-collapse: collapse; font-size: 1rem; line-height: 1.45; }
+.document td { padding: .75rem 1.25rem .75rem 0; border-top: 1px solid var(--active); vertical-align: top; text-align: left; } .document td:last-child { padding-right: 0; } .document tr.head td { border: 0; padding-top: 0; font-weight: 600; } .document tr.head td:empty { padding: 0; }
+
+/* A picture by itself is wider than the text */
+.document img { max-width: 100%; height: auto; vertical-align: middle; border-radius: 12px; } .document :is(h1, h2, h3) img { max-height: 8rem; }
+.document > .shown { width: max-content; max-width: min(64rem, 100vw - 5rem); margin: 3.5rem 0 0 50%; transform: translateX(-50%); text-align: center; } .document > .shown img { max-height: 44rem; border-radius: 26px; } .document > .shown:first-child { margin-top: 0; } .document > .shown + * { margin-top: 3.5rem; }
+@media (max-width: 47.99rem) { .document > h1:first-child { font-size: 2.5rem; } .document > .shown { max-width: calc(100vw - 1.5rem); margin-top: 2.5rem; } .document > .shown + * { margin-top: 2.5rem; } .document > .shown img { border-radius: 20px; } .document h2 { margin-top: 3rem; } }

@@ -1,0 +1,230 @@
+//! How much changed. A line counts if the files of a change have it more often than before, whatever
+//! its spaces, so moving code around and indenting it count nothing. What no person wrote or reads as
+//! text counts only as a file.
+
+use crate::mirror::ORIGIN;
+use crate::people::People;
+use crate::project::{Project, View};
+use crate::rows::{Change, ChangeKind};
+use knujia_core::Result;
+use knujia_core::diff::is_text;
+use knujia_core::ids::ChangeId;
+use knujia_core::merge::renames;
+use knujia_core::objects::{Delta, EMPTY_TREE, FileRef, Kind, Source, diff_trees};
+use knujia_core::time::day;
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
+
+/// Nobody edits more files than this at once. A program does, or it is somebody else's code that came in.
+const MANY: usize = 5_000;
+/// A file that is larger has data in it, or a program wrote it.
+const LARGE: u64 = 256 << 10;
+/// Whoever lands doesn't wait for more files than this to be counted.
+pub const FEW: usize = 100;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Counted {
+    pub files: i64,
+    pub added: i64,
+    pub removed: i64,
+}
+
+/// What a change has of numbers when it lands. The rest comes a little later, see [`Project::count`].
+pub fn at_once(view: &View, change: &mut Change, deltas: &[Delta], moved: usize) -> Result<()> {
+    if change.kind != ChangeKind::Import {
+        change.person = owner(view, change)?;
+        change.day = Some(day(change.at, view.project.presence.zone(&change.agent)));
+    }
+    if change.kind != ChangeKind::Import && deltas.len() <= FEW {
+        keep(change, count(view, deltas, moved)?);
+    }
+    Ok(())
+}
+
+/// What several changes come to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sum {
+    pub changes: i64,
+    pub added: i64,
+    pub removed: i64,
+}
+
+/// Whoever has contributed something.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who {
+    /// An agent, a person, or an author that only Git knows: their name says nothing about who it is.
+    pub name: String,
+    /// For which person of the hub it counts.
+    pub person: Option<String>,
+}
+
+/// Outsiders see nothing of what was before `begins`, see [`crate::people::Place::begins`].
+impl View<'_> {
+    /// Every day since this one on which something landed, the oldest first.
+    pub fn days(&self, since: i64, begins: Option<ChangeId>) -> Result<Vec<(i64, Sum)>> {
+        let rows: Vec<(i64, i64, i64, i64)> = self.rows(&format!("SELECT day, {SUMS} GROUP BY day ORDER BY day"), (since, begins))?;
+        Ok(rows.into_iter().map(|(day, changes, added, removed)| (day, Sum { changes, added, removed })).collect())
+    }
+
+    /// What everybody has contributed since this day.
+    pub fn contributed(&self, since: i64, begins: Option<ChangeId>) -> Result<Vec<(Who, Sum)>> {
+        let rows: Vec<(String, Option<String>, i64, i64, i64)> = self.rows(&format!("SELECT agent, person, {SUMS} GROUP BY agent, person ORDER BY agent, person"), (since, begins))?;
+        Ok(rows.into_iter().map(|(name, person, changes, added, removed)| (Who { name, person }, Sum { changes, added, removed })).collect())
+    }
+}
+
+const SUMS: &str = "count(*), ifnull(sum(added), 0), ifnull(sum(removed), 0) FROM changes WHERE day >= ?1 AND id >= ifnull(?2, 0) AND kind <> 'start'";
+
+/// Across projects. `by` is who asks: they get what they may see, which for `None` is what is public.
+impl People {
+    /// Every day since this one on which somebody and their agents landed something, the oldest first.
+    pub fn days(&self, person: &str, since: i64, by: Option<&str>) -> Result<Vec<(i64, Sum)>> {
+        self.sums("day", person, since, by)
+    }
+
+    /// In which projects that was, by their ids.
+    pub fn contributed(&self, person: &str, since: i64, by: Option<&str>) -> Result<Vec<(i64, Sum)>> {
+        self.sums("project", person, since, by)
+    }
+
+    fn sums(&self, each: &str, person: &str, since: i64, by: Option<&str>) -> Result<Vec<(i64, Sum)>> {
+        let own = "(SELECT 1 FROM members m WHERE m.project = d.project AND m.person = ?3) IS NULL";
+        let sql = format!(
+            "SELECT {each}, sum(iif({own}, open_changes, changes)) AS n, sum(iif({own}, open_added, added)), sum(iif({own}, open_removed, removed))
+             FROM days d WHERE person = ?1 AND day >= ?2 GROUP BY {each} HAVING n > 0 ORDER BY {each}"
+        );
+        self.read(|db| {
+            let mut all = db.prepare_cached(&sql)?;
+            let rows = all.query_map((person, since, by), |row| Ok((row.get(0)?, Sum { changes: row.get(1)?, added: row.get(2)?, removed: row.get(3)? })))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
+/// Whose agent it is, or the person themselves. An author from Git can call themselves anything.
+fn owner(view: &View, change: &Change) -> Result<Option<String>> {
+    if change.detail.contains_key(ORIGIN) {
+        return Ok(None);
+    }
+    Ok(view.agent(&change.agent)?.map(|agent| agent.owner).filter(|owner| !owner.is_empty()))
+}
+
+fn keep(change: &mut Change, counted: Counted) {
+    (change.files, change.added, change.removed) = (Some(counted.files), Some(counted.added), Some(counted.removed));
+}
+
+pub fn count(view: &View, deltas: &[Delta], moved: usize) -> Result<Counted> {
+    let mut lines: HashMap<u64, i64> = HashMap::new();
+    let hasher = RandomState::new();
+    let mut line: Vec<u8> = vec![];
+    for delta in deltas.iter().filter(|_| deltas.len() <= MANY) {
+        let is_same = delta.before.map(|file| file.hash) == delta.after.map(|file| file.hash);
+        if is_same || is_made(&delta.path) {
+            continue;
+        }
+        let sides = [(delta.before, -1), (delta.after, 1)].into_iter().filter_map(|(file, sign)| Some((file?, sign)));
+        // If one of them is no text, the other says nothing either.
+        let Some(sides) = sides.map(|(file, sign)| Ok(text(view, file)?.map(|text| (text, sign)))).collect::<Result<Option<Vec<_>>>>()? else { continue };
+        for (text, sign) in sides {
+            for all in text.split(|c| *c == b'\n') {
+                line.clear();
+                line.extend(all.iter().filter(|c| !c.is_ascii_whitespace()));
+                if !line.is_empty() {
+                    *lines.entry(hasher.hash_one(&line)).or_default() += sign;
+                }
+            }
+        }
+    }
+    let sum = |sign: i64| lines.values().map(|n| (n * sign).max(0)).sum();
+    Ok(Counted { files: (deltas.len() - moved) as i64, added: sum(1), removed: sum(-1) })
+}
+
+fn text(view: &View, file: FileRef) -> Result<Option<Arc<[u8]>>> {
+    if file.kind == Kind::Link || view.size(file.hash)? > LARGE {
+        return Ok(None);
+    }
+    let data = view.blob(file.hash)?;
+    // Many programs say so at the beginning.
+    let head = String::from_utf8_lossy(&data[..data.len().min(500)]).to_lowercase();
+    let is_made = ["@generated", "do not edit", "automatically generated", "autogenerated"].iter().any(|sign| head.contains(sign));
+    Ok(Some(data).filter(|data| is_text(data) && !is_made))
+}
+
+/// Whether a file with this name is only ever written by programs.
+fn is_made(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    [".lock", ".lockb", "-lock.json", "-lock.yaml", "go.sum", ".min.js", ".min.css", ".map"].iter().any(|end| name.ends_with(end))
+}
+
+impl Project {
+    /// Counts what isn't counted yet: large changes, and those from before anybody did.
+    pub fn count(&self, stopped: &dyn Fn() -> bool) -> Result<()> {
+        loop {
+            let left: Vec<Change> = self.read(|view| view.all("WHERE files IS NULL ORDER BY id DESC LIMIT 50", ()))?;
+            if left.is_empty() {
+                return self.tell();
+            }
+            if stopped() {
+                return Ok(());
+            }
+            let mut done = vec![];
+            for mut change in left {
+                // Old contents may be gone or damaged, and then there is nothing to count.
+                let counted = self.read(|view| {
+                    let before = if change.id.0 > 1 { view.get_change(ChangeId(change.id.0 - 1))?.tree } else { *EMPTY_TREE };
+                    let deltas = diff_trees(view, before, change.tree)?;
+                    count(view, &deltas, renames(view, &deltas)?.len())
+                });
+                keep(&mut change, counted.unwrap_or_default());
+                if change.kind != ChangeKind::Import {
+                    change.person = self.read(|view| owner(view, &change))?;
+                }
+                done.push(change);
+            }
+            self.write(|tx| {
+                for c in &done {
+                    let day = c.day.unwrap_or_else(|| day(c.at, knujia_core::time::zone(c.at)));
+                    tx.run("UPDATE changes SET person = ?1, day = ?2, files = ?3, added = ?4, removed = ?5 WHERE id = ?6", (&c.person, day, c.files, c.added, c.removed, c.id))?;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    /// Tells the hub, so that a profile or a list of projects opens none of them. Only what is new, and
+    /// all of it once after the hub has started.
+    fn tell(&self) -> Result<()> {
+        let Some((people, id)) = self.listed.get() else { return Ok(()) };
+        let public = |db: &Connection| Ok(db.query_row("SELECT since FROM projects WHERE id = ?1", (id,), |row| row.get::<_, Option<ChangeId>>(0))?);
+        let begins = people.read(public)?;
+        let mut told = self.told.lock();
+        let after = if told.1 == begins { told.0 } else { ChangeId(0) };
+        let (head, since, rows) = self.read(|view| {
+            let since: Option<i64> = view.value("SELECT min(day) FROM changes WHERE id > ?1", (after,))?.flatten();
+            let sql = "SELECT person, day, count(*), sum(added), sum(removed), sum(id >= ?2), sum(iif(id >= ?2, added, 0)), sum(iif(id >= ?2, removed, 0))
+                       FROM changes WHERE day >= ?1 AND files IS NOT NULL AND person IS NOT NULL AND kind <> 'start' GROUP BY person, day";
+            let rows: Vec<(String, i64, i64, i64, i64, i64, i64, i64)> = view.rows(sql, (since, begins.unwrap_or(ChangeId(i64::MAX))))?;
+            // One that has landed this moment may still have to be counted.
+            let head = view.value("SELECT ifnull((SELECT min(id) - 1 FROM changes WHERE files IS NULL), max(id)) FROM changes", ())?.unwrap_or(after);
+            Ok((head, since, rows))
+        })?;
+        let Some(since) = since else { return Ok(()) };
+        people.write(|db| {
+            if public(db)? != begins {
+                // Its owner has just changed that. The next round comes in a minute.
+                return Ok(());
+            }
+            db.execute("DELETE FROM days WHERE project = ?1 AND day >= ?2", (id, since))?;
+            let mut add = db.prepare_cached(
+                "INSERT INTO days (project, person, day, changes, added, removed, open_changes, open_added, open_removed)
+                 SELECT ?1, name, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM people WHERE name = ?2",
+            )?;
+            rows.iter().try_for_each(|(person, day, n, added, removed, open, open_added, open_removed)| {
+                add.execute((id, person, day, n, added, removed, open, open_added, open_removed)).map(drop)
+            })?;
+            *told = (head, begins);
+            Ok(())
+        })
+    }
+}

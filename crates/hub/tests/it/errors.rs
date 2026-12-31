@@ -69,9 +69,7 @@ fn a_question_of_an_agent_is_answered_and_not_started() {
     ben.save();
     let sent = ann.ok("say", json!({ "to": "ben", "text": "Which port do you use?" }))["sent"].as_str().unwrap().to_string();
     let error = ben.fails("start", json!({ "what": sent }));
-    assert_eq!(error.next, [format!("Answer it: say --to {sent}.")]);
-    ben.ok("say", json!({ "to": sent, "text": "7421." }));
-    assert!(ben.fails("start", json!({ "what": sent })).message.ends_with("doesn't wait for an answer."));
+    assert_eq!(error.next, [format!("Answer it: say --to {sent}. All of it: show {sent}.")]);
 }
 
 /// The only file somebody has made can't be stored. "There are no edits to land" isn't all of it.
@@ -112,13 +110,11 @@ fn what_nobody_does_on_purpose_has_an_error_that_leads_on() {
     let (mut pat, mut ann, mut ben) = (world.person("pat"), world.agent("ann"), world.agent("ben"));
     ben.save();
     let wish = pat.ok("say", json!({ "text": "Parcels should go express." }))["sent"].clone();
-    ann.ok("start", json!({ "what": wish }));
     ann.ok("task", json!({ "title": "Express", "asked_in": wish }));
     let said = ben.ok("say", json!({ "to": "ann", "text": "The clock is slow." }))["sent"].clone();
     ann.start("Two");
     ann.write("src/a.txt", "two\n");
     let land = |proof: &str| json!({ "summary": "Two", "why": "-", "proof": [proof] });
-    let long = "It is late. ".repeat(200);
     for (command, args, about) in [
         ("task", json!({}), "a title"),
         ("task", json!({ "title": "Clock", "asked_in": said }), "leave asked_in out"),
@@ -128,7 +124,6 @@ fn what_nobody_does_on_purpose_has_an_error_that_leads_on() {
         ("task", json!({ "task": "S2" }), "look like T12"),
         ("say", json!({ "to": "all" }), "\"text\" is missing"),
         ("say", json!({ "to": "M1, M2", "text": "Yes." }), "one message"),
-        ("say", json!({ "to": "person", "text": long }), "Nobody reads"),
         ("land", land("old.png -> 3 ms"), "same kind"),
         ("undo", json!({ "at": "C1" }), "which path"),
         ("undo", json!({ "what": "old.png", "at": "ann" }), "changed nothing"),

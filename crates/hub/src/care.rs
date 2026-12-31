@@ -117,7 +117,7 @@ impl Project {
 
     /// When the last good copy was made.
     pub fn copied(&self) -> Option<Millis> {
-        copied(&self.dir, &self.name)
+        copied(&self.dir, &self.file)
     }
 
     /// Whether something has found the data damaged since the hub began.
@@ -144,7 +144,7 @@ impl Project {
         }
         self.forget(now(), stopped)?;
         self.sweep(FRESH, stopped)?;
-        self.back_up(&backup(&self.dir, &self.name), stopped)
+        self.back_up(&backup(&self.dir, &self.file), stopped)
     }
 
     /// Deletes rows that have done what they were for.

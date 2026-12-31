@@ -28,6 +28,8 @@ libc = "0.2"
 maud = { version = "0.28", features = ["axum"] }
 memchr = "2"
 parking_lot = "0.13"
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
 rayon = "1"
 ring = "0.17"
 rusqlite = { version = "0.44", features = ["bundled"] }

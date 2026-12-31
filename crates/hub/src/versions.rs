@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn what_nobody_reads_is_not_even_loaded() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+        let project = Project::open("test", &dir.path().join("test.db")).unwrap();
         let (code, large) = (b"fn a() {}\n".to_vec(), vec![b' '; knujia_code::MAX_TEXT + 1]);
         let [small, too_large] = [&code, &large].map(|text| Hash::of(text));
         let mut new = NewObjects::default();

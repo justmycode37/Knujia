@@ -358,7 +358,7 @@ fn a_goal_and_its_parts_are_one_call() {
     let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
     let asked = pat.ok("say", json!({ "text": "I want a shop.\nFor my bread." }))["sent"].clone();
     let added = ann.ok("task", json!({ "asked_in": asked, "tasks": [{ "title": "Shelves" }, { "title": "Till" }] }));
-    assert_eq!(added, json!({ "task": "T1 I want a shop. (waits for T2, T3)", "parts": ["T2 Shelves (ready)", "T3 Till (ready)"] }));
+    assert_eq!((&added["task"], &added["parts"]), (&json!("T1 I want a shop. (waits for T2, T3)"), &json!(["T2 Shelves (ready)", "T3 Till (ready)"])));
     let part = ann.ok("start", json!({}));
     assert_eq!((task_of(&part), &part["wish"]), ("Shelves", &json!("T1 I want a shop.\nFor my bread.")));
 }
@@ -495,46 +495,6 @@ fn a_wish_ends_with_the_word_of_its_person_whoever_passes_it_on() {
     }
     ann.ok("task", json!({ "task": "T2", "state": "cancelled", "note": "They took it back in T4." }));
     ann.ok("task", json!({ "task": "T4", "state": "done", "note": "C4" }));
-    // The same goes for a question to them, once it has its answer.
-    assert_eq!(next(&mut ben), "Show a total");
-    let asked = ben.ok("say", json!({ "to": "person", "text": "Is a total still useful without rounding?", "options": ["No", "Yes"] }))["sent"].clone();
-    let give_up = json!({ "task": "T3", "state": "cancelled", "note": asked });
-    assert!(ben.fails("task", give_up.clone()).is("not_yours"));
-    ben.ok("task", json!({ "state": "open", "note": "It waits for an answer." }));
-    // Until then nobody is sent there.
-    assert_eq!((next(&mut ann), next(&mut ben)), ("".into(), "".into()));
-    pat.ok("say", json!({ "to": asked, "text": "No" }));
-    assert_eq!(ann.ok("start", json!({ "what": "T3" }))["goes_on_from"]["note"], "It waits for an answer.");
-    ann.ok("task", give_up);
-    assert_eq!(world.column("SELECT state FROM tasks ORDER BY id"), ["done", "cancelled", "cancelled", "done"]);
-}
-
-/// Somebody could make a new wish of old words, or ask at night and take silence for a yes.
-#[test]
-fn neither_old_words_nor_silence_end_a_wish() {
-    let world = World::new();
-    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
-    let before = pat.ok("say", json!({ "text": "Make it blue." }))["sent"].clone();
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    pat.ok("task", json!({ "title": "Make it green" }));
-    ann.ok("task", json!({ "title": "Blue", "asked_in": before }));
-    let give_up = |ann: &mut Agent, note: &Value| ann.fails("task", json!({ "task": "T1", "state": "cancelled", "note": note })).is("not_yours");
-    assert!(give_up(&mut ann, &json!("T2")));
-    ann.ok("task", json!({ "state": "done", "note": "It is blue." }));
-    assert_eq!(next(&mut ann), "Make it green");
-    let asked = ann.ok("say", json!({ "to": "person", "text": "Is green still right?", "options": ["No", "Yes"] }))["sent"].clone();
-    ann.ok("task", json!({ "state": "open", "note": "It waits for an answer." }));
-    assert_eq!(next(&mut ann), "");
-    // Nobody says anything for an hour. She can go on with it then, but it is still wished for.
-    world.project.write(|tx| tx.run("UPDATE messages SET due = 0 WHERE due IS NOT NULL", ()).map(drop)).unwrap();
-    world.project.tick().unwrap();
-    assert!(give_up(&mut ann, &asked));
-    assert_eq!(next(&mut ann), "Make it green");
-    ann.ok("task", json!({ "state": "open", "note": "It still does." }));
-    assert_eq!(next(&mut ann), "");
-    pat.ok("say", json!({ "to": asked, "text": "No" }));
-    assert_eq!(next(&mut ann), "Make it green");
-    ann.ok("task", json!({ "task": "T1", "state": "cancelled", "note": asked }));
 }
 
 /// It took ten: the files still had it, nobody said what becomes of the two wishes, and what comes

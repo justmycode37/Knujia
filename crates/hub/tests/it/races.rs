@@ -139,14 +139,14 @@ fn rules_in_memory_are_those_committed_last_and_none_gets_lost() {
             // All of them know the old rules before the first one can write.
             world.project.write(|_| {
                 threads.spawn(|| says(json!({ "checks": [{ "name": &check, "run": "true" }] })).unwrap());
-                threads.spawn(|| says(json!({ "agents": i })).unwrap());
+                threads.spawn(|| says(json!({ "approvals": i })).unwrap());
                 threads.spawn(|| says(json!({ "approvals": 7 })).unwrap_err());
                 std::thread::sleep(Duration::from_millis(20));
                 Ok(())
             }).unwrap();
         });
         let rules = world.project.policy();
-        assert_eq!((&*rules.checks[0].name, rules.agents, rules.approvals), (&*check, i, 0), "round {i}");
+        assert_eq!((&*rules.checks[0].name, rules.approvals), (&*check, i), "round {i}");
         let stored = world.column("SELECT value FROM settings WHERE key = 'policy'").remove(0);
         assert_eq!(serde_json::from_str::<Policy>(&stored).unwrap(), *rules, "round {i}");
     }

@@ -859,6 +859,19 @@ fn a_directory_with_ignored_files_can_get_other_capitals() {
     assert!(edits(&w).is_empty(), "{:?}", edits(&w));
 }
 
+/// Where both can exist, which one is met first is up to the disk, so there are several of them.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_directory_with_other_capitals_is_left_alone_where_it_is_another_one() {
+    let mut w = World::new();
+    w.go(&files(&[(".gitignore", "*.log\nsrc\n"), ("a", "x")]));
+    w.write("src", "a file that nobody knows");
+    ["Src", "sRc", "srC", "SRC"].iter().for_each(|dir| w.write(&format!("{dir}/x.log"), dir));
+    w.go(&files(&[(".gitignore", "*.log\nsrc\n"), ("a", "x"), ("src/a", "x")]));
+    ["Src", "sRc", "srC", "SRC"].iter().for_each(|dir| assert_eq!(fs::read_to_string(w.at(dir).join("x.log")).unwrap(), *dir));
+    assert_eq!(fs::read_to_string(w.at("src/a")).unwrap(), "x");
+}
+
 #[test]
 fn ignored_files_are_not_seen_unless_they_are_known() {
     let mut w = World::new();
@@ -1250,7 +1263,7 @@ fn a_new_directory_gets_what_was_installed() {
     symlink("x/index.js", main.at("node_modules/link")).unwrap();
     new.go(&all);
     new.write("web/dist/z", "mine");
-    new.folder().beside(main.dir.path()).bring(true).unwrap();
+    new.folder().beside(main.dir.path()).bring().unwrap();
     let is = show(&new.on_disk());
     assert_eq!(is, [".gitignore File /target\n.venv\n", "node_modules/link Link x/index.js", "node_modules/x/index.js File main", "target/debug/app File main", "web/.gitignore File dist/\n", "web/a File 1", "web/dist/z File mine", "web/node_modules/y File main"]);
     assert!(edits(&new).is_empty());
@@ -1474,16 +1487,14 @@ fn what_an_agent_got_from_the_person_is_never_sent() {
     for path in [".env", "secrets.json", "conf/.env.local", "conf/port", "node_modules/x/.env", "node_modules/x/y"] {
         main.write(path, "main");
     }
-    for (single, expected) in [(true, vec![".env", "conf/.env.local", "conf/port", "node_modules/x/.env", "node_modules/x/y", "secrets.json"]), (false, vec!["conf/port", "node_modules/x/y"])] {
-        let mut new = World::new();
-        new.go(&all);
-        new.folder().beside(main.dir.path()).bring(single).unwrap();
-        let mut is = new.on_disk();
-        is.remove(".gitignore");
-        assert_eq!(is.into_keys().collect::<Vec<_>>(), expected);
-        new.write(".gitignore", "!.env\n");
-        assert_eq!(edits(&new), [".gitignore f"]);
-    }
+    let mut new = World::new();
+    new.go(&all);
+    new.folder().beside(main.dir.path()).bring().unwrap();
+    let mut is = new.on_disk();
+    is.remove(".gitignore");
+    assert_eq!(is.into_keys().collect::<Vec<_>>(), [".env", "conf/.env.local", "conf/port", "node_modules/x/.env", "node_modules/x/y", "secrets.json"]);
+    new.write(".gitignore", "!.env\n");
+    assert_eq!(edits(&new), [".gitignore f"]);
 }
 
 /// Whatever is in the other directory, the new one holds the snapshot, and nobody's edits.

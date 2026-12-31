@@ -4,6 +4,7 @@ use super::world::World;
 use knujia_core::commands::Call;
 use knujia_core::ids::TaskId;
 use knujia_core::objects::Kind;
+use knujia_core::sealed::Keys;
 use knujia_hub::rows::TaskState;
 use serde_json::json;
 
@@ -120,7 +121,7 @@ fn the_hub_takes_no_secret_that_the_project_does_not_have() {
     let world = World::with(&[("a.txt", "a\n")]);
     let mut ann = world.agent("ann");
     ann.start("One");
-    let secrets = [(".env", "A=1"), ("web/.ENV.local", "A=1"), ("tls/a.pem", key), ("signing.p8", key), (".env.key", "x"), ("id_ed25519", "x"), (".env/x", "x")];
+    let secrets = [(".env", "A=1"), ("web/.ENV.local", "A=1"), ("tls/a.pem", key), ("signing.p8", key), (".env.key", "x"), (".env~", "x"), ("prod.env", "x"), ("id_ed25519", "x"), (".env/x", "x")];
     for (path, text) in secrets {
         ann.write(path, text);
         let reply = ann.ok("save", json!({}));
@@ -133,6 +134,30 @@ fn the_hub_takes_no_secret_that_the_project_does_not_have() {
     ann.land("Some of it");
     let names: Vec<String> = world.trunk().into_keys().collect();
     assert_eq!(names, [".env.example", "a.txt", "tls/ca.pem"]);
+}
+
+#[test]
+fn the_hub_takes_a_secret_only_if_nobody_can_read_it() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let seal = |is_env, plain: &str, before: &[u8]| Keys::new(&[[1; 32]]).seal(is_env, plain.as_bytes(), before).unwrap();
+    let mixed = seal(true, "PORT=1\n# public: PORT\nKEY=hunter2\n", b"");
+    for (path, kind, data, is_taken) in [
+        ("b.pem", Kind::Sealed, b"-----BEGIN PRIVATE KEY-----\n".to_vec(), false), ("b.pem", Kind::Sealed, seal(false, "x", b""), true),
+        (".env", Kind::Sealed, b"PORT=1\nKEY=hunter2\n".to_vec(), false), (".env", Kind::Sealed, mixed, true), (".env", Kind::File, b"PORT=1\nKEY=hunter2\n".to_vec(), false),
+    ] {
+        let was = ann.files.insert(path.into(), (kind, data.into()));
+        let reply = ann.ok("save", json!({}));
+        assert_eq!(!reply["not_saved"].to_string().contains(path), is_taken, "{path}: {reply}");
+        if !is_taken {
+            ann.files.remove(path);
+            ann.files.extend(was.map(|was| (path.into(), was)));
+        }
+    }
+    ann.land("Two secrets");
+    let trunk = format!("{:?}", world.trunk());
+    assert!(trunk.contains("PORT=1") && trunk.contains("KEY=sealed:") && !trunk.contains("hunter2"), "{trunk}");
 }
 
 #[test]

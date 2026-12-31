@@ -489,7 +489,7 @@ pub fn watch(ctx: &Ctx) -> Result<()> {
                 for meeting in places.iter().filter(|meeting| me.id == w.id || !meeting.is_known) {
                     if is_new(&meeting.key())? {
                         // A person's folder stays as it is until somebody does that.
-                        let settle = if by_a_person && !meeting.merges { format!(". Only you can settle that: undo {} --at {}", meeting.path, them.agent) } else { String::new() };
+                        let settle = if by_a_person && !meeting.merges { format!(". Only you can settle that: undo {} --at {}", meeting.path, them.id) } else { String::new() };
                         news.push(meeting.in_words(&them.agent) + &settle);
                     }
                 }

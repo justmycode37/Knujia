@@ -14,9 +14,10 @@ use crate::{Topic, care, db};
 use access::Access;
 use axum::Router;
 use axum::body::Body;
+use axum::response::Response;
 use hyper::Request;
 use hyper::body::Incoming;
-use hyper::header::CONTENT_TYPE;
+use hyper::header::{CONTENT_TYPE, HOST, HeaderMap, HeaderValue, STRICT_TRANSPORT_SECURITY};
 use hyper::server::conn::http1;
 use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -24,20 +25,21 @@ use hyper_util::service::TowerToHyperService;
 use knujia_checks::{Slots, Stop};
 use knujia_core::reply::Reply;
 use knujia_core::time::{ago, now};
-use knujia_core::{Error, Result, err, reply};
+use knujia_core::{Error, Hash, Result, err, reply};
 use parking_lot::Mutex;
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::net::{IpAddr, TcpListener};
+use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use stream::{Patient, UntilTheEnd};
+use stream::{Coming, Patient, UntilTheEnd};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
@@ -53,8 +55,14 @@ const BESIDE: usize = 16;
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How often the projects are looked after.
 const TICK: Duration = Duration::from_secs(3);
+/// How long somebody without a token may take, on a hub for others: until it is clear what they want, and until
+/// all of it is there.
+const HEAD_OF_A_STRANGER: Duration = Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 5 });
+const BODY_OF_A_STRANGER: Duration = Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 10 });
 const MINUTE: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 3600);
+/// The header with the secret of what stands in front of a hub for others.
+const FRONT: &str = "knujia-front";
 const LOG: u64 = 8 << 20;
 /// How long a call that goes on to a hub elsewhere gets to finish when this one ends.
 const HERE_LASTS: Duration = Duration::from_secs(1);
@@ -64,6 +72,8 @@ const LAST_CALL: Duration = Duration::from_secs(10);
 pub struct Server {
     pub hub: Arc<Hub>,
     access: Access,
+    /// What proves that a request comes through what stands in front of a hub for others.
+    front: OnceLock<Hash>,
     turns: Arc<Semaphore>,
     here: Arc<Semaphore>,
     beside: Arc<Semaphore>,
@@ -85,7 +95,7 @@ pub type Here = Box<dyn Fn(&str, &str, &str, &[u8]) -> Result<Vec<u8>> + Send + 
 pub struct With {
     /// Gets every request outside of /api, with a [`Person`] as an extension.
     pub site: Router,
-    /// Works with the directories on this computer.
+    /// Works with the directories on this computer. A hub for others has none.
     pub here: Option<Here>,
 }
 
@@ -107,13 +117,11 @@ impl Server {
         // Before anybody can ask us: what is left of a check may be waiting at our port.
         let below = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
         below(dir.join("slots")).flat_map(below).for_each(|dir| knujia_checks::sweep(&dir));
-        // The same goes for programs that the last hub was asking something, and for what let them in.
-        let lobby = dir.join("lobby");
-        below(lobby.clone()).for_each(|dir| knujia_checks::sweep(&dir));
-        knujia_checks::remove_all(&lobby);
+        let hub = Arc::new(Hub::open(home)?);
         Ok(Server {
-            hub: Arc::new(Hub::open(home)?),
-            access: Access::open_or_mend(&dir.join("hub.db"), &dir.join("backups/hub.db"))?,
+            access: Access::new(hub.people.clone()),
+            hub,
+            front: OnceLock::new(),
             turns: Arc::new(Semaphore::new(AT_ONCE)),
             here: Arc::new(Semaphore::new(HERE)),
             beside: Arc::new(Semaphore::new(BESIDE)),
@@ -128,7 +136,40 @@ impl Server {
 
     /// A token for the person whose computer this is. The one they have stays if it is still good.
     pub fn person(&self, name: &str, known: Option<&str>) -> Result<String> {
-        self.access.own(name, known)
+        let token = self.hub.people.own(name, known)?;
+        // Before anybody asks for one: data that came without a word belong to this person.
+        self.hub.projects()?.iter().try_for_each(|file| self.hub.people.of_file(file).map(drop))?;
+        Ok(token)
+    }
+
+    /// Makes this a hub for others, who find it at `origin`. Something stands there in front of it, such as a proxy that
+    /// speaks HTTPS, and sends the secret along with every request. Nobody else gets a page or is let in.
+    pub fn publish(&self, origin: &str, front: &str) -> Result<()> {
+        let name = origin.strip_prefix("https://").or(origin.strip_prefix("http://").filter(|name| name.split(':').next() == Some("localhost")));
+        // It becomes part of pages and scripts.
+        if !name.is_some_and(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-:".contains(&c))) {
+            return Err(err!("bad_address", "{origin} can't be the address of a hub for others.").next("It looks like https://hub.example.org, with nothing behind the name."));
+        }
+        if front.len() < 32 {
+            return Err(err!("bad_input", "The secret of what stands in front of the hub has {} characters, and needs 32.", front.len()).next("openssl rand -hex 32 makes one."));
+        }
+        self.hub.set_origin(origin);
+        _ = self.front.set(Hash::of(front.as_bytes()));
+        Ok(())
+    }
+
+    /// Whether a request came the way that people come. To a hub for others that is through what stands in front of it.
+    /// One's own is only reached from the same computer, but a website can give itself a name that leads there, and then
+    /// a browser takes its pages for ours. Any other way a token still opens what it opens.
+    fn is_through(&self, headers: &HeaderMap) -> bool {
+        match self.front.get() {
+            Some(front) => Hash::of(access::text(headers, FRONT).as_bytes()) == *front,
+            None => access::is_here(access::text(headers, HOST)),
+        }
+    }
+
+    fn is_https(&self) -> bool {
+        self.hub.origin().is_some_and(|origin| origin.starts_with("https:"))
     }
 
     /// Ends [`Server::run`], as a signal does.
@@ -149,7 +190,6 @@ impl Server {
         // Whoever only waits for a hub elsewhere asks again, and is no reason to stay.
         let is_done = self.turns.available_permits() == AT_ONCE && self.beside.available_permits() == BESIDE;
         runtime.shutdown_timeout(if is_done { Duration::ZERO } else { LAST_CALL });
-        self.hub.end();
         log("hub ends");
         result
     }
@@ -193,25 +233,37 @@ impl Server {
             // One more than there is room for finds the door closed, and tries again.
             let Ok(place) = open.clone().try_acquire_owned() else { continue };
             _ = stream.set_nodelay(true);
-            let near = stream.peer_addr().is_ok_and(|from| is_near(from.ip()));
             let (server, with) = (self.clone(), with.clone());
             tokio::spawn(async move {
-                server.connection(stream, with, near).await;
+                server.connection(stream, with).await;
                 drop(place);
             });
         }
     }
 
-    async fn connection(self: Arc<Self>, stream: tokio::net::TcpStream, with: Arc<With>, near: bool) {
+    async fn connection(self: Arc<Self>, stream: tokio::net::TcpStream, with: Arc<With>) {
         let mut ends = self.ends.subscribe();
-        let service = service_fn(|request: Request<Incoming>| {
-            let (server, with) = (self.clone(), with.clone());
+        let is_known = Arc::new(AtomicBool::new(self.hub.origin().is_none()));
+        let stranger = {
+            let is_known = is_known.clone();
             async move {
-                let request = request.map(Body::new);
-                if request.uri().path().strip_prefix("/api").is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
-                    return server.api(request, &with, near).await;
+                tokio::time::sleep(HEAD_OF_A_STRANGER).await;
+                if is_known.load(Ordering::Relaxed) {
+                    std::future::pending().await
                 }
-                Ok(server.site(request, &with).await)
+            }
+        };
+        let service = service_fn(|request: Request<Incoming>| {
+            let (server, with, is_known) = (self.clone(), with.clone(), is_known.clone());
+            async move {
+                let is_through = server.is_through(request.headers());
+                let has_token = server.caller(request.headers()).is_ok();
+                is_known.fetch_or(is_through || has_token, Ordering::Relaxed);
+                let (head, body) = request.into_parts();
+                let body = Coming::new(body, (server.hub.origin().is_some() && !has_token).then_some(BODY_OF_A_STRANGER));
+                let answer = server.answer(Request::from_parts(head, Body::new(body.clone())), &with, is_through).await;
+                body.read_on().await;
+                answer
             }
         });
         let connection = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(PATIENCE).max_buf_size(64 << 10).serve_connection(TokioIo::new(Patient::new(stream, PATIENCE)), service);
@@ -219,20 +271,35 @@ impl Server {
         tokio::select! {
             // What goes wrong here is on the other side: they hung up, or don't speak HTTP.
             _ = connection.as_mut() => return,
+            () = stranger => return,
             _ = ends.wait_for(|ends| *ends) => {}
         }
         connection.as_mut().graceful_shutdown();
         _ = tokio::time::timeout(LAST_CALL, connection).await;
     }
 
-    async fn site(&self, request: Request<Body>, with: &With) -> axum::response::Response {
+    async fn answer(self: Arc<Self>, request: Request<Body>, with: &Arc<With>, is_through: bool) -> io::Result<Response> {
+        if request.uri().path().strip_prefix("/api").is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+            return self.api(request, with, is_through).await;
+        }
+        if !is_through {
+            return Ok(Response::builder().status(421).body(Body::from("There is nothing here.\n")).expect("this is fine"));
+        }
+        let mut answer = self.site(request, with).await;
+        if self.is_https() {
+            answer.headers_mut().insert(STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+        }
+        Ok(answer)
+    }
+
+    async fn site(&self, request: Request<Body>, with: &With) -> Response {
         let (head, body) = request.into_parts();
         if let Some(answer) = self.sign_in(&head).await {
             return answer;
         }
         let mut request = Request::from_parts(head, body);
         // Before it is asked who this is, so that nobody who is signed out meanwhile stays.
-        let out = self.access.out.subscribe();
+        let out = self.hub.people.out.subscribe();
         let who = self.visitor(&request);
         request.extensions_mut().insert(Person(who));
         let answer = TowerToHyperService::new(with.site.clone()).call(request).await.unwrap_or_else(|never| match never {});
@@ -276,7 +343,7 @@ impl Server {
                 server.trim_log()?;
                 // Once an hour is enough.
                 if round % 1200 == 10 {
-                    server.access.back_up()?;
+                    server.hub.people.back_up()?;
                 }
                 server.hub.projects()
             });
@@ -309,6 +376,8 @@ impl Server {
     /// if it breaks.
     async fn line(self: Arc<Self>, project: Arc<Project>) {
         let mut ends = self.ends.subscribe();
+        // Their checks are programs of strangers, and here are the data of all projects.
+        let is_for_others = self.hub.origin().is_some();
         while !*ends.borrow() {
             let stop = Stop::default();
             let (says, mut said_so) = oneshot::channel();
@@ -316,7 +385,10 @@ impl Server {
             std::thread::spawn(move || {
                 let run = || {
                     let person = std::env::home_dir().unwrap_or_else(|| home.clone());
-                    let slots = Slots::new(&home.join("slots").join(&this.name), at_once(), &person, &[home.parent().unwrap_or(&home)])?;
+                    if is_for_others {
+                        return this.run_line(None, &until);
+                    }
+                    let slots = Slots::new(&home.join("slots").join(&this.file), at_once(), &person, &[home.parent().unwrap_or(&home)])?;
                     slots.renew_after(DAY);
                     this.run_line(&slots, &until)
                 };
@@ -342,6 +414,7 @@ impl Server {
         let again = |what, topics, first, pause, f| _ = tokio::spawn(self.clone().again(project.clone(), what, topics, first, pause, f));
         again("team", vec![Topic::Tasks], Duration::ZERO, TICK, |project, _| project.tick());
         again("Git", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, _| project.reflect());
+        again("numbers", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, stopped| project.count(stopped));
         again("housekeeping", vec![], MINUTE, 10 * MINUTE, |project, stopped| project.care(stopped));
     }
 
@@ -393,11 +466,6 @@ impl Server {
         }
         Ok(())
     }
-}
-
-/// Whether whoever has this address is on this computer.
-fn is_near(address: IpAddr) -> bool {
-    address.to_canonical().is_loopback()
 }
 
 /// Something done for a project. The function says whether the hub ends.
@@ -486,17 +554,5 @@ impl Drop for Pid {
     /// A program that is being started right now has this file open too, for a moment, and would keep the lock.
     fn drop(&mut self) {
         _ = flock(&self.0, FlockOperation::Unlock);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_this_computer_is_near() {
-        for (address, near) in [("127.0.0.1", true), ("::1", true), ("::ffff:127.0.0.1", true), ("10.0.0.5", false), ("::ffff:10.0.0.5", false), ("fe80::1", false)] {
-            assert_eq!(is_near(address.parse().unwrap()), near, "{address}");
-        }
     }
 }

@@ -106,10 +106,9 @@ fn no_word_of_an_agent_looks_like_a_line_of_ours() {
     has(ann("save", json!({})), "trunk side");
     write("claude", "a.rs", &theirs_now);
     // Everything that can be said.
-    for to in ["claude", "a.rs", "all", &mine, "person"] {
+    for to in ["claude", "a.rs", "all", &mine, "C3"] {
         eve(&["say", "--to", to, evil]);
         eve(&["say", "--to", to, fenced]);
-        eve(&["say", "--to", to, evil, "--options", evil, "--options", evil]);
         hook("PostToolUse");
     }
     // What somebody else has landed is taken out again, and what they are on is cancelled.

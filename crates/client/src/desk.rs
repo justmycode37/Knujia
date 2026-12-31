@@ -7,7 +7,7 @@ use knujia_core::commands::PATIENCE;
 use knujia_core::objects::{EMPTY_TREE, Edits, MAX_FILE};
 use knujia_core::reply::{Reply, some};
 use knujia_core::wire::{Blobs, Move, Read, Request, Response, pack, unpack};
-use knujia_core::time::now;
+use knujia_core::time::{now, zone};
 use knujia_core::{Hash, Result, err, fail};
 use knujia_folder::{Folder, Locked, Put, Scan};
 use serde::{Deserialize, Serialize};
@@ -221,7 +221,9 @@ impl Desk {
         desk.stays = errand.aside && project_of(folder.root()).is_some();
         let slips = self.read.names();
         let before = slips.iter().filter_map(|name| serde_json::from_slice::<Vec<Read>>(&self.read.read(name)?).ok()).flatten();
-        let read: BTreeSet<_> = before.chain(errand.read.iter().cloned()).map(|r| (r.path, r.hash, r.lines)).collect();
+        // The hash of a short secret is as good as the secret: whoever has it can try them all.
+        let known = before.chain(errand.read.iter().cloned()).filter(|r| folder.has(&r.path, r.hash));
+        let read: BTreeSet<_> = known.map(|r| (r.path, r.hash, r.lines)).collect();
         desk.read = read.into_iter().map(|(path, hash, lines)| Read { path, hash, lines }).collect();
         let request = Request { args: errand.args.clone(), desk: Some(desk), model: errand.model.clone() };
 
@@ -311,7 +313,8 @@ impl Desk {
 
     fn send(&self, command: &str, request: &Request, contents: &[(Hash, Arc<[u8]>)], id: &str, wait: Option<Duration>) -> Result<(Response, Blobs)> {
         let got = self.got.names();
-        let mut headers = format!("x-knujia-call: {id}\r\n");
+        // The day of what lands is the day where the person is.
+        let mut headers = format!("x-knujia-call: {id}\r\nx-knujia-zone: {}\r\n", zone(now()) / 60_000);
         if !got.is_empty() {
             headers += &format!("x-knujia-got: {}\r\n", got.join(","));
         }

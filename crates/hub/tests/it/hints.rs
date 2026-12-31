@@ -78,7 +78,7 @@ fn call(command: &Command, mut words: &[(String, Option<char>)], is_sure: bool) 
             said.insert(name.into(), true.into());
             continue;
         }
-        // "--options, and go on" only names it.
+        // "--tasks, and go on" only names it.
         let Some((word, ends)) = words.first() else { continue };
         args.insert(name.into(), value(field, word));
         said.insert(name.into(), word.trim_matches('"').into());
@@ -158,7 +158,7 @@ fn without_code(text: &str) -> String {
 fn a_call_that_does_not_work_is_found() {
     for good in [
         "show S5 --path src/a.rs:100-", "40 more: show C1..", "Tell them: say --to T5.", "Close it: task T4 --state done --note <why not>. Or go on.", "Call start for the next thing.", "The review of S5 is done.",
-        "undo <change>. show <name> says which.", "land --more", "say --to M7, in plain words.", "Work you don't do is a task.", "```\nsay to=x\n```", "ask them: say --to person --options, and go on.", "task --tasks <the parts>, each alone",
+        "undo <change>. show <name> says which.", "land --more", "say --to M7, in plain words.", "Work you don't do is a task.", "```\nsay to=x\n```", "add them: task --tasks, and go on.", "task --tasks <the parts>, each alone",
     ] {
         assert!(calls(good).is_ok(), "{good}: {:?}", calls(good));
     }

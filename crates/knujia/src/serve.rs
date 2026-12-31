@@ -1,69 +1,78 @@
 //! Running and restoring the hub on this computer.
 
-use crate::crew::{Computer, Keys};
-use knujia_client::{Keeper, desks, local};
+use knujia_checks::PASSED_ON;
+use knujia_client::{Keeper, local};
 use knujia_core::reply::Reply;
 use knujia_core::{Result, err, fail};
-use knujia_hub::crew::{PASSED_ON, programs::PROGRAMS};
-use knujia_hub::server::{Server, With, log};
-use std::io::{Read, Write};
+use knujia_hub::server::{Here, Server, With, log};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::Arc;
 
-/// Says that the hub finds the person's keys in what it reads first.
-const KEYS: &str = "KNUJIA_KEYS";
+/// Says that the environment has nothing in it but this and what the hub needs.
+const CLEAN: &str = "KNUJIA_CLEAN";
 
-/// What the hub keeps of its environment, besides what goes on to checks and what is Knujia's own. For Git, and
-/// for the person's programs when they renew their sign-in.
-const KEPT: [&str; 22] = [
+/// What the hub keeps of its environment, besides what goes on to checks and what is Knujia's own. For Git.
+const KEPT: [&str; 21] = [
     "PATH", "HOME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "SSH_AUTH_SOCK", "GIT_SSH", "GIT_SSH_COMMAND",
-    "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_BASE_URL",
+    "GIT_SSL_CAINFO", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
 ];
+
+/// A hub for others keeps no more than this, because nothing of whoever runs it is theirs.
+const NEEDED: [&str; 8] = ["PATH", "HOME", "TMPDIR", "TZ", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO"];
+
+fn is_public(words: &[String]) -> bool {
+    words.iter().step_by(2).any(|word| word == "--public")
+}
+
+fn is_kept(name: &str, is_public: bool) -> bool {
+    name.starts_with("KNUJIA_") || if is_public { NEEDED.contains(&name) } else { KEPT.contains(&name) || PASSED_ON.contains(&name) }
+}
 
 /// Becomes the hub, in the same process. People keep passwords in their environment, and as long as a program
 /// runs, everybody on this computer can read what it was started with, also a check behind its walls. So the
-/// hub gets only what it needs, and the keys in a pipe.
-fn begin(words: &[String], keys: &Keys) -> Result<()> {
-    let (read, mut write) = std::io::pipe()?;
-    write.write_all(&serde_json::to_vec(keys)?)?;
-    drop(write);
-    let is_kept = |name: &str| name.starts_with("KNUJIA_") || KEPT.contains(&name) || PASSED_ON.contains(&name);
-    let kept = std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_kept));
-    Err(Command::new(std::env::current_exe()?).arg("serve").args(words).env_clear().envs(kept).env(KEYS, "stdin").stdin(read).exec().into())
+/// hub gets only what it needs.
+fn begin(words: &[String]) -> Result<()> {
+    let kept = std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(|name| is_kept(name, is_public(words))));
+    Err(Command::new(std::env::current_exe()?).arg("serve").args(words).env_clear().envs(kept).env(CLEAN, "1").exec().into())
 }
 
-/// The keys in our environment. None is as long as this, and all of them have to fit into a pipe.
-fn own_keys() -> Keys {
-    let names = PROGRAMS.iter().flat_map(|program| program.keys);
-    names.filter_map(|name| Some((name.to_string(), std::env::var(name).ok().filter(|key| !key.is_empty() && key.len() < 8 << 10)?))).collect()
-}
-
-/// `knujia serve [--host address] [--port number]`: is the hub, until somebody stops it. The first
-/// command that needs a hub on this computer starts it, so nobody has to.
+/// `knujia serve [--port number]`: is the hub, until somebody stops it. The first command that needs a hub on this
+/// computer starts it, so nobody has to. Nobody else reaches it.
+///
+/// With `--public <address> --front <file>` it is a hub for others, who find it at that address: see
+/// [`Server::publish`]. Nobody is let in there because of the computer that it runs on.
 pub fn serve(words: &[String]) -> Result<()> {
     local::let_go();
-    if std::env::var_os(KEYS).is_none() {
-        return begin(words, &own_keys());
+    if std::env::var_os(CLEAN).is_none() {
+        return begin(words);
     }
-    let mut keys = vec![];
-    std::io::stdin().read_to_end(&mut keys)?;
-    let keys: Keys = serde_json::from_slice(&keys).unwrap_or_default();
-    let (mut host, mut port) = ("127.0.0.1", None);
+    let (mut host, mut port, mut public, mut front) = ("127.0.0.1", None, None, None);
     for pair in words.chunks(2) {
         match pair {
             [name, value] if name == "--host" => host = value,
             [name, value] if name == "--port" && let Ok(number) = value.parse() => port = Some(number),
-            _ => fail!("bad_input", "serve takes --host <address> and --port <number>."),
+            [name, value] if name == "--public" => public = Some(value),
+            [name, value] if name == "--front" => front = Some(std::fs::read_to_string(value).map_err(|e| err!("bad_input", "{value} can't be read: {e}."))?),
+            _ => fail!("bad_input", "serve takes --port <number>. A hub for others also takes --public <address>, --front <file with a secret> and --host <address>."),
         }
     }
+    let public = match (public, front) {
+        (Some(public), Some(front)) => Some((public, front)),
+        (None, None) if host == "127.0.0.1" => None,
+        _ => return Err(err!("bad_input", "A hub that others reach needs --public and --front.").next("knujia serve --public https://hub.example.org --front <file>. The file has a long secret in it, and a proxy that speaks HTTPS sends that along as the header knujia-front. For only one other computer of yours, knujia login says how.")),
+    };
     let home = local::home()?;
     local::private_dir(&home.join("hub"))?;
     // First the home, then the port: whoever finds the port taken knows by then whose hub that is.
     let server = Arc::new(Server::open(&home)?);
-    // Nor does it belong to an agent's program that the last hub has left behind.
-    desks(&home).iter().for_each(|dir| knujia_checks::sweep(dir));
+    if let Some((origin, front)) = &public {
+        server.publish(origin, front.trim())?;
+        // Whatever stands in front of it has to find it.
+        port = port.or(Some(7420));
+    }
     // Without a number it is where it was the last time.
     let port = port.or(local::known_hub()?.and_then(|hub| hub.rsplit_once(':')?.1.parse().ok()));
     let listeners = match port {
@@ -73,22 +82,25 @@ pub fn serve(words: &[String]) -> Result<()> {
     };
     let port = listeners[0].local_addr()?.port().to_string();
     let address = format!("http://127.0.0.1:{port}");
-    server.hub.host(Arc::new(Computer { home: home.clone(), hub: address.clone(), keys: keys.clone() }));
-    let before = local::person_token(&address)?;
-    let token = server.person(&user(), before.as_deref())?;
-    if before.as_ref() != Some(&token) {
-        local::save_token(&address, &token)?;
+    let mut here = None;
+    if public.is_none() {
+        let before = local::person_token(&address)?;
+        let token = server.person(&user(), before.as_deref())?;
+        if before.as_ref() != Some(&token) {
+            local::save_token(&address, &token)?;
+        }
+        let keeper = Keeper::start(home);
+        here = Some(Box::new(move |command: &str, token: &str, id: &str, body: &[u8]| keeper.answer(command, token, id, body)) as Here);
     }
     // Whoever started it may have closed its ears since.
     _ = writeln!(std::io::stdout(), "The hub is at {address}");
-    let keeper = Keeper::start(home);
     let site = knujia_site::router(server.hub.clone());
-    server.clone().run(listeners, With { site, here: Some(Box::new(move |command, token, id, body| keeper.answer(command, token, id, body))) })?;
+    server.clone().run(listeners, With { site, here })?;
     if server.hub.goes_back() {
         drop(server);
         // The same process, so that whoever looks after it doesn't notice. If it can't, the next
         // command starts a hub.
-        return begin(&["--host", host, "--port", &port].map(String::from), &keys);
+        return begin(&[words, &["--port".into(), port]].concat());
     }
     // The home is ours until this process is gone. A thread may still be closing its data, and whoever has
     // stopped us copies them next.
@@ -135,4 +147,21 @@ pub fn restore(words: &[String]) -> Result<Reply> {
         }
     }
     fail!("busy", "The hub starts again and again, because agents are at work.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hub_for_others_takes_nothing_of_whoever_runs_it_along() {
+        let words = |all: &[&str]| all.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+        assert!(is_public(&words(&["--port", "1", "--public", "https://hub.example"])) && !is_public(&words(&["--front", "--public"])));
+        for (name, own, for_others) in [
+            ("PATH", true, true), ("KNUJIA_HOME", true, true), ("SSH_AUTH_SOCK", true, false), ("GIT_SSH_COMMAND", true, false), ("ANTHROPIC_BASE_URL", false, false),
+            ("HTTPS_PROXY", true, false), ("ANTHROPIC_API_KEY", false, false), ("VERCEL_OIDC_TOKEN", false, false),
+        ] {
+            assert_eq!((is_kept(name, false), is_kept(name, true)), (own, for_others), "{name}");
+        }
+    }
 }

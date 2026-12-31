@@ -4,7 +4,6 @@
 use crate::connection::new_id;
 use knujia_core::{Result, VERSION, err, fail, plug};
 use crate::other_end::{can_look, has_taken, is_over};
-use knujia_checks::inside;
 use knujia_folder::{Own, open_or_make};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -174,14 +173,9 @@ pub fn save_token(hub: &str, token: &str) -> Result<()> {
     change(&home()?.join("credentials.json"), |all| _ = all.insert(hub.into(), token.into()))
 }
 
-/// Which agent each conversation is. Those behind walls must not read that, and are known by the
-/// directory they are in.
+/// Which agent each conversation is.
 fn sessions(project_dir: &Path) -> Result<Map<String, Value>> {
-    let file = project_dir.join(".knujia/sessions.json");
-    if File::open(&file).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
-        return Ok(Map::new());
-    }
-    Ok(read(&file)?.unwrap_or_default())
+    Ok(read(&project_dir.join(".knujia/sessions.json"))?.unwrap_or_default())
 }
 
 /// Which agent a conversation is. Conversations outlive processes: a resumed one is the same agent.
@@ -207,19 +201,6 @@ pub fn remember_session(project_dir: &Path, session: &str, agent: &str) -> Resul
         let too_many = all.len().saturating_sub(SESSIONS);
         *all = std::mem::take(all).into_iter().skip(too_many).collect();
     })
-}
-
-fn crew(project_dir: &Path) -> PathBuf {
-    project_dir.join(".knujia/crew.json")
-}
-
-/// The hub starts this agent by itself, behind walls. That is written down where it can't write.
-pub fn remember_crew(project_dir: &Path, agent: &str) -> Result<()> {
-    change(&crew(project_dir), |all| _ = all.insert(agent.into(), true.into()))
-}
-
-pub fn is_in_crew(project_dir: &Path, agent: &str) -> Result<bool> {
-    Ok(read::<Map<String, Value>>(&crew(project_dir))?.is_some_and(|all| all.contains_key(agent)))
 }
 
 // --- The hub on this computer ---
@@ -258,16 +239,11 @@ const ACCEPTS: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } e
 
 /// Whether this home's hub has taken a connection. Anybody can listen on a port that the hub has left, say that they
 /// are the hub, and wait for a token. But only the hub has its file locked, and nobody behind walls can write that.
-/// `false` if we can't know, because we are behind walls ourselves. Who has it instead isn't looked for: while somebody
+/// `false` if we can't know, because an agent's program has us in its sandbox. Who has it instead isn't looked for: while somebody
 /// looks through the sockets of a program, macOS can end a connection that this program shares with another one.
 pub fn is_with_hub(stream: &TcpStream) -> io::Result<bool> {
     let home = home().map_err(|e| io::Error::other(e.to_string()))?;
-    let hidden = match File::open(home.join("hub/hub.pid")) {
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => true,
-        // An agent that the hub has started has a home of its own, which never had a hub.
-        Err(_) => inside(),
-        Ok(_) => false,
-    };
+    let hidden = File::open(home.join("hub/hub.pid")).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
     if hidden || std::env::var_os("CODEX_SANDBOX").is_some() {
         return Ok(false);
     }
@@ -316,8 +292,7 @@ pub fn is_there(hub: &str) -> bool {
     about(hub).is_some()
 }
 
-/// Set in the shells of agents. The hub isn't part of anyone's conversation, and neither are the
-/// agents it starts.
+/// Set in the shells of agents. The hub isn't part of anyone's conversation.
 const CONVERSATION: [&str; 12] = [
     "AI_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_TASK_LIST_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
@@ -366,7 +341,7 @@ fn begin(hub: Option<&str>) -> Result<String> {
     let data = home.join("hub");
     let lock = DirBuilder::new().recursive(true).mode(0o700).create(&data).and_then(|()| open_or_make(|| File::create(home.join("start.lock"))));
     let lock = match lock {
-        // Behind walls. Somebody outside starts it again, so it is only away for a moment.
+        // In a sandbox. Somebody outside starts it again, so it is only away for a moment.
         Err(e) if e.kind() == ErrorKind::PermissionDenied && hub.is_some() => return Ok(hub.unwrap_or_default().into()),
         lock => lock?,
     };
@@ -505,9 +480,6 @@ mod tests {
             assert_eq!(session_agent(dir.path(), &format!("s{n}")).unwrap(), Some(format!("a{n}")));
         }
         assert_eq!(session_agent(dir.path(), "x").unwrap(), None);
-        // As behind the walls of an agent that the hub has started.
-        fs::set_permissions(dir.path().join(".knujia/sessions.json"), std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
-        assert_eq!(session_agent(dir.path(), "s1").unwrap(), None);
     }
 
     #[test]

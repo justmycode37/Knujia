@@ -67,7 +67,7 @@ impl Edit {
     /// The changed lines among those that are wanted, each part under the name of the function it is
     /// in. If there is no room for all of them, also the line where the rest begins. Lines count as in
     /// the new file, and what is gone belongs to the line behind it. `before` is the version that
-    /// still has it.
+    /// still has it, or nothing for those who can't get to it.
     pub fn lines(&self, source: &dyn Source, wanted: &Lines, most: usize, before: &str) -> Result<(String, Option<usize>)> {
         let [old, new] = self.texts(source)?.map(Option::unwrap_or_default);
         if !is_text(&old) || !is_text(&new) {
@@ -98,7 +98,8 @@ impl Edit {
             for i in gone.clone() {
                 // However much is gone at once, it goes on behind it.
                 if !has_change && part.len() > most {
-                    part += &format!("… {} more lines are gone here: show {}:{}-{} --at {before}\n", gone.end - i, self.from.as_ref().unwrap_or(&self.path), i + 1, gone.end);
+                    let how = if before.is_empty() { String::new() } else { format!(": show {}:{}-{} --at {before}", self.from.as_ref().unwrap_or(&self.path), i + 1, gone.end) };
+                    part += &format!("… {} more lines are gone here{how}\n", gone.end - i);
                     break;
                 }
                 write(&mut part, '-', a[i]);

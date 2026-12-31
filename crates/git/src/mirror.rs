@@ -257,12 +257,10 @@ impl Mirror {
     ///
     /// Contents that only the past has stay in Git: `store` gets their names, for [`crate::Past::content`].
     /// If this fails, nothing may refer to it, and [`Mirror::forget`] clears up.
-    ///
-    /// Gives the paths that Knujia can't hold. They stay in the mirror.
-    pub fn import<S: Source>(&self, from: &str, store: &mut S, keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Vec<String>> {
+    pub fn import<S: Source>(&self, from: &str, store: &mut S, keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<()> {
         let _talking = lock(&self.talking);
         check_address(from)?;
-        let Some(head) = self.ask(from, "HEAD")? else { return Ok(vec![]) };
+        let Some(head) = self.ask(from, "HEAD")? else { return Ok(()) };
         // Somebody may have been here before and been interrupted.
         self.forget()?;
         make(&self.past)?;
@@ -270,9 +268,8 @@ impl Mirror {
             take(&objects, &self.past.join("objects"), !cfg!(target_os = "macos"))?;
         }
         self.fetch(&self.past, from, "HEAD", "refs/knujia/import")?;
-        let left_out = history(&self.past, &head, store, keep)?;
-        begin_with(&self.past, &self.dir)?;
-        Ok(left_out)
+        history(&self.past, &head, store, keep)?;
+        begin_with(&self.past, &self.dir)
     }
 
     /// Deletes what the project came with.

@@ -33,7 +33,7 @@ fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
 #[test]
 fn one_word_is_enough_for_a_person() {
     // On some computers there is none, and then nobody has to be told anything.
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let chairs = world.dir.with_file_name("chairs");
     std::fs::create_dir(&chairs).unwrap();
     std::fs::write(chairs.join("oak.txt"), "One leg is missing.\n").unwrap();
@@ -53,7 +53,7 @@ fn one_word_is_enough_for_a_person() {
 
 #[test]
 fn a_project_that_was_only_half_made_is_finished_with_the_same_word() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let config = |dir: &Path| dir.join(".knujia/config.json");
     // Interrupted before the hub knew of it, before the folder did, before its history came, and after.
     for (n, name) in ["one", "two", "three", "four"].into_iter().enumerate() {
@@ -103,7 +103,7 @@ fn git(dir: &Path, words: &[&str]) -> String {
 
 #[test]
 fn what_agents_finish_gets_to_github_if_its_person_says_yes() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let (dir, there) = shared(&world, "shop");
     let said = type_knujia(&world, &dir, "\n");
     assert!(said.contains("Make this folder a project") && said.contains("Keep your other copy up to date, too?") && said.contains("in your name"), "{said}");
@@ -118,6 +118,29 @@ fn what_agents_finish_gets_to_github_if_its_person_says_yes() {
     assert!(newest.starts_with("Pat <pat@example.org>\nTwo") && newest.contains("Co-authored-by: claude"), "{newest}");
     // It has been asked, and answered.
     assert!(!type_knujia(&world, &dir, "").contains("[Y/n]"));
+}
+
+#[test]
+fn whose_git_changes_line_endings_changes_no_line_for_the_others() {
+    let world = World::on(&["claude"], &[]);
+    let (dir, there) = shared(&world, "shop");
+    let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+    write(".gitattributes", "*.bat text eol=crlf\n*.raw -text\n");
+    write("run.bat", "one\r\ntwo\r\n");
+    write("edited.bat", "one\r\ntwo\r\n");
+    write("as-it-is.raw", "one\r\ntwo\r\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "For Windows"]);
+    git(&dir, &["push", "-q", "origin", "main"]);
+    let before = git(&there, &["rev-parse", "main"]);
+    write("edited.bat", "one\r\nthree\r\n");
+    write("new.bat", "one\r\n");
+    let said = type_knujia(&world, &dir, "\n");
+    assert!(said.contains("up to date, too?"), "{said}");
+    wait_for("the copy", || git(&there, &["rev-parse", "main"]) != before);
+    assert_eq!(git(&there, &["diff", "--numstat", &before, "main", "--", "*.bat", "*.raw"]), "1\t1\tedited.bat\n1\t0\tnew.bat");
+    assert_eq!(git(&dir, &["diff", "--numstat", "--", "run.bat", "as-it-is.raw"]), "");
+    assert_eq!(std::fs::read(dir.join("as-it-is.raw")).unwrap(), b"one\r\ntwo\r\n");
 }
 
 #[test]
@@ -377,7 +400,7 @@ const KEY: &str = "-----BEGIN PRIVATE KEY-----\n";
 
 #[test]
 fn a_folder_that_becomes_a_project_stays_as_it_was() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let names = ["a.txt", "gone.js", "web/gone.css", "all/one", "all/two", "file", "dir/a", "dir/b", "old.txt", "MM", "cached", "run.sh", ".env", ".env.local", "server.pem", "conf/local.json", "conf/gone.json", "grows"];
     let mut files = names.map(|name| (name, "committed\n")).to_vec();
     files.extend([(".gitignore", "conf/\n*.log\n"), ("server.pem", KEY)]);
@@ -417,7 +440,7 @@ fn a_folder_that_becomes_a_project_stays_as_it_was() {
 
 #[test]
 fn a_merge_that_is_half_done_stays_half_done() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let dir = committed(&world, "merging", &[("a.txt", "one\n"), ("b.txt", "one\n"), ("c.txt", "one\n")]);
     for (branch, text) in [("feature", "two\n"), ("main", "three\n")] {
         git(&dir, &["checkout", "-q", "-B", branch]);
@@ -437,7 +460,7 @@ fn a_merge_that_is_half_done_stays_half_done() {
 
 #[test]
 fn a_folder_on_no_branch_stays_there() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let dir = committed(&world, "detached", &[("a.txt", "one\n"), ("b.txt", "one\n")]);
     write(&dir, "a.txt", "two\n");
     commit(&dir, "Two");
@@ -450,7 +473,7 @@ fn a_folder_on_no_branch_stays_there() {
 /// Few names, so that files, directories, links, secrets and what is ignored swap places.
 #[test]
 fn whatever_the_person_did_before_is_still_there() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
     let range = std::env::var("KNUJIA_SEEDS").ok().map(|seeds| seeds.split('-').map(|seed| seed.parse().unwrap()).collect::<Vec<u64>>());
     let seeds = range.map_or(from..from + 2, |range| range[0]..range[1]);
@@ -531,7 +554,7 @@ fn nothing_lands_over_a_file_that_only_the_person_has() {
 
 #[test]
 fn a_folder_without_git_stays_as_it_was_also_when_programs_are_told_and_untold() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let dir = world.dir.with_file_name("plain");
     for (path, text) in [(".env", "mine\n"), ("conf/server.pem", KEY), (".gitignore", "*.log\n"), ("x.log", "mine\n"), ("a/b/c", "mine\n"), ("node_modules/x/y", "mine\n")] {
         write(&dir, path, text);
@@ -552,7 +575,7 @@ fn a_folder_without_git_stays_as_it_was_also_when_programs_are_told_and_untold()
 
 #[test]
 fn what_git_left_out_on_purpose_is_not_taken_for_deleted() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let from = committed(&world, "whole", &[("a.txt", "one\n"), ("web/b.txt", "one\n"), ("app/c.txt", "one\n")]);
     write(&from, "a.txt", "two\n");
     commit(&from, "Two");
@@ -576,8 +599,19 @@ fn what_git_left_out_on_purpose_is_not_taken_for_deleted() {
 }
 
 #[test]
+fn whoever_makes_a_project_hears_which_files_it_cannot_hold() {
+    let world = World::on(&["claude"], &[]);
+    committed(&world, "from-git", &[("a.txt", "1\n"), ("back\\slash", "2\n")]);
+    write(&world.dir.with_file_name("without"), "back\\slash", "2\n");
+    for name in ["from-git", "without"] {
+        let (said, ok) = world.run_in(name, &["init", "--yes", "--hub", &world.address]);
+        assert!(ok && said.matches("back\\slash: contains a control character or backslash").count() == 1, "{name}: {said}");
+    }
+}
+
+#[test]
 fn what_git_has_instead_of_a_file_is_never_replaced_elsewhere() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let lib = committed(&world, "lib", &[("lib.c", "int x;\n")]);
     for name in ["submodule", "filter"] {
         let (dir, there) = shared(&world, name);

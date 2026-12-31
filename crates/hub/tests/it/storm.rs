@@ -212,8 +212,34 @@ fn rework(who: &mut Agent, dice: &mut Dice, trunk: &[String]) -> Option<String> 
     None
 }
 
-/// A person edits in their own folder, and now and then lands that, while agents take it along, rework it,
-/// give it back, disappear with it, go back and forward, and go on with what others have begun.
+/// Where eva has something that isn't on trunk, as whoever begins something reads it.
+fn told_to_take(begun: &str) -> Option<&str> {
+    begun.split("eva has edited").nth(1)?.split("undo . --at ").nth(1)?.split(['"', '.']).next()
+}
+
+/// What `git stash` does for one look, and `git stash pop` after it. If trunk has brought something meanwhile,
+/// she leaves it at that. Returns what is gone then.
+fn stash(world: &World, eva: &mut Agent) -> Vec<String> {
+    eva.ok("keep", json!({}));
+    let clean: Vec<Hash> = world.project.read(|view| view.column("SELECT base_tree FROM workspaces WHERE state = 'active' AND id = (SELECT workspace FROM agents WHERE name = 'eva')", ())).unwrap();
+    let Some(clean) = clean.first().map(|tree| world.files_of(*tree)) else { return vec![] };
+    let had = eva.files.clone();
+    eva.files.clear();
+    clean.iter().for_each(|(path, text)| eva.write(path, text));
+    let away = eva.files.clone();
+    eva.ok("keep", json!({}));
+    if eva.files != away {
+        let has = places(eva);
+        return had.values().flat_map(|(_, text)| words_in([String::from_utf8_lossy(text).into_owned()].iter()).into_iter().map(String::from).collect::<Vec<_>>()).filter(|word| !has.contains_key(word)).collect();
+    }
+    eva.files = had;
+    eva.ok("keep", json!({}));
+    vec![]
+}
+
+/// A person edits in their own folder, puts that away for a moment, reviews, and now and then lands
+/// something, while agents take it along, also from each other, rework it, give it back, disappear with it,
+/// go back and forward, and go on with what others have begun.
 fn beside_a_person(seed: u64, renames: bool) {
     // Of a tiny file nobody can tell whether it has moved.
     let more = if renames { ", and enough more to know this line again" } else { "" };
@@ -232,6 +258,9 @@ fn beside_a_person(seed: u64, renames: bool) {
     let mut eva = world.person("eva");
     let mut team = ["ann", "ben"].map(|name| world.agent(name));
     let (mut words, mut decided, mut undone, mut twice) = (vec![], BTreeSet::new(), [vec![], vec![]], BTreeSet::new());
+    // What the agents have written.
+    let mut theirs = vec![];
+    let mut reviews = false;
     let log = var("LOG").is_ok();
     let show = |who: &Agent, world: &World| if log {
         let all = world.column("SELECT 'W' || w.id || ' ' || w.agent || ' ' || w.state || ' ' || w.taken || ifnull(' T' || t.id || ' ' || t.state, '') FROM workspaces w LEFT JOIN tasks t ON t.id = w.task WHERE w.state = 'active' OR w.taken <> '[]'
@@ -243,11 +272,13 @@ fn beside_a_person(seed: u64, renames: bool) {
         let at = dice.roll(2);
         let who = &mut team[at];
         let name = who.who.name.clone();
-        let what = dice.roll(28);
+        let what = dice.roll(34);
         if log {
             println!("{step}: {what} by {name}");
         }
         match what {
+            // Her folder has what she reviews, and not her edits.
+            0..=3 | 7 | 24..=26 | 28 | 29 if reviews => {}
             0..=3 | 24..=26 => {
                 let word = format!("eva-{step}{more}");
                 edit(&mut eva, &mut dice, &word);
@@ -256,14 +287,20 @@ fn beside_a_person(seed: u64, renames: bool) {
             4 | 5 => _ = eva.ok("keep", json!({})),
             6 => _ = eva.lost("", "keep", json!({})),
             7 => _ = eva.call("land", json!({ "summary": format!("Eva's {step}"), "why": "-" })),
-            8 if renames => rename(if dice.roll(2) == 0 { who } else { &mut eva }, &mut dice, &step.to_string()),
+            8 if renames => rename(if reviews || dice.roll(2) == 0 { who } else { &mut eva }, &mut dice, &step.to_string()),
             8 | 9 => {
                 settle_well(who, &mut twice);
-                edit(who, &mut dice, &format!("{name}-{step}{more}"));
+                let word = format!("{name}-{step}{more}");
+                edit(who, &mut dice, &word);
+                theirs.push(word);
             }
             10..=12 => {
-                _ = who.start(&format!("{name}'s {step}"));
-                _ = who.call("undo", json!({ "what": if dice.roll(3) == 0 { "src" } else { "." }, "at": "eva" }));
+                // Now and then it has nothing to do with a task.
+                let begun = if dice.roll(3) == 0 { Value::Null } else { who.start(&format!("{name}'s {step}")) }.to_string();
+                let told = told_to_take(&begun);
+                let what = if dice.roll(3) == 0 { "src" } else { "." };
+                let said = who.call("undo", json!({ "what": what, "at": told.unwrap_or("eva") }));
+                assert!(told.is_none() || what != "." || !said.as_ref().is_err_and(|e| e.is("nothing_to_undo")), "seed {seed}, step {step}: that was the advice: {said:?}");
             }
             13 | 14 => {
                 settle_well(who, &mut twice);
@@ -303,19 +340,58 @@ fn beside_a_person(seed: u64, renames: bool) {
             20 => _ = who.call("start", json!({})),
             21 => _ = who.lost("", ["save", "keep"][dice.roll(2)], json!({})),
             22 if dice.roll(2) == 0 => world.time_out(),
+            28 | 29 => decided.extend(stash(&world, &mut eva)),
+            30 | 31 => {
+                // Whoever has gone without a task leaves what they have to the next one, also what they have from her.
+                let other = ["ben", "ann"][at];
+                world.time_out();
+                who.save();
+                if world.count(&format!("SELECT count(*) FROM workspaces w JOIN agents a ON a.workspace = w.id WHERE a.name = '{other}' AND w.state = 'active' AND w.task IS NULL AND w.review IS NULL AND w.tree <> w.base_tree")) > 0 {
+                    settle_well(who, &mut twice);
+                    let what = [".", ".", "src", "a.txt"][dice.roll(4)];
+                    _ = who.call("undo", json!({ "what": what, "at": other }));
+                }
+            }
+            32 => {
+                // Edits without a task go along to one that somebody has begun already.
+                let open = world.column("SELECT 'T' || id FROM tasks WHERE state = 'open' ORDER BY id");
+                if let Some(task) = open.get(dice.roll(open.len().max(1))) {
+                    _ = who.call("start", json!({ "what": task }));
+                }
+            }
+            33 if reviews => {
+                _ = eva.call("review", json!({ "verdict": "approve", "text": "Fine." }));
+                reviews = world.count("SELECT count(*) FROM workspaces w JOIN agents a ON a.workspace = w.id WHERE a.name = 'eva' AND w.review IS NOT NULL") > 0;
+            }
+            33 => {
+                let open = world.column("SELECT 'S' || id FROM submissions WHERE state = 'open' AND agent <> 'eva' ORDER BY id DESC LIMIT 1");
+                reviews = open.first().is_some_and(|s| eva.call("start", json!({ "what": s })).is_ok());
+            }
             _ => go_on(),
         }
         show(&eva, &world);
         show(&team[at], &world);
         let (has, trunk) = (texts(&eva), world.trunk());
+        let landed = words_in(trunk.values());
+        // Whoever has nothing left to land has what trunk has.
+        if matches!(what, 4 | 5) && !reviews && !renames && words_in(has.iter()).iter().all(|word| landed.contains(word)) {
+            let missing: Vec<&&str> = landed.iter().filter(|word| !words_in(has.iter()).contains(word)).collect();
+            let same = eva.files.len() == trunk.len() && eva.files.keys().all(|path| trunk.get(path) == Some(&eva.read(path)));
+            assert!(same, "seed {seed}, step {step}: her folder doesn't follow, although all of hers is on trunk. It lacks {missing:?}");
+        }
         assert!(!has.iter().any(|text| text.contains("<<<<<<<")), "seed {seed}, step {step}: nobody writes both versions into a person's files");
-        for (whose, all) in [("her folder", words_in(has.iter())), ("trunk", words_in(trunk.values()))] {
-            let twice = are_twice(&all, &words).find(|word| !decided.contains(*word));
+        for (whose, all) in [("her folder", words_in(has.iter())), ("trunk", landed)] {
+            let twice = are_twice(&all, &words).chain(are_twice(&all, &theirs)).find(|word| !decided.contains(*word));
             assert!(renames || twice.is_none(), "seed {seed}, step {step}: {twice:?} is in {whose} twice");
         }
     }
     // Everybody finishes what they have, and what others have left behind. Whatever eva still has is
     // brought by the next one who does something for her.
+    if reviews {
+        _ = eva.call("review", json!({ "verdict": "approve", "text": "Fine." }));
+    }
+    // A task isn't offered to those who have given it back.
+    let mut team: Vec<Agent> = team.into_iter().chain([world.agent("cid")]).collect();
     for round in 0.. {
         assert!(round < 60, "seed {seed}: this never ends");
         go_on();
@@ -340,10 +416,9 @@ fn beside_a_person(seed: u64, renames: bool) {
         }
         if !more {
             let begun = team[0].start(&format!("The rest {round}"));
-            if begun.get("not_on_trunk").is_none() {
-                break;
-            }
-            team[0].ok("undo", json!({ "what": ".", "at": "eva" }));
+            let begun = begun["not_on_trunk"].to_string();
+            let Some(at) = told_to_take(&begun) else { break };
+            team[0].ok("undo", json!({ "what": ".", "at": at }));
         }
     }
     if log {
@@ -383,7 +458,10 @@ fn two_folders(seed: u64, from: &Path) {
     let mut kim = [world.person("kim"), world.person("kim").elsewhere()];
     let [mut ann, mut ben] = ["ann", "ben"].map(|name| world.agent(name));
     // Which file each word was written into, and what she has deleted.
-    let (mut words, mut deleted) = (BTreeMap::new(), BTreeSet::new());
+    let (mut words, mut deleted, mut thrown_out) = (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
+    // What she has written in no review, and has not handed in.
+    let mut private = BTreeSet::new();
+    let is_in_review = |who: &Agent| who.workspace.is_some_and(|w| world.count(&format!("SELECT count(*) FROM workspaces WHERE 'W' || id = '{w}' AND state = 'active' AND review IS NOT NULL")) > 0);
     let mut paths: BTreeSet<String> = BEGINNING.iter().map(|(path, _)| path.to_string()).collect();
     BEGINNING.iter().for_each(|(path, text)| kim[0].write(path, text));
     for path in ["gone.txt", "src/c.txt"] {
@@ -408,7 +486,7 @@ fn two_folders(seed: u64, from: &Path) {
     let log = var("LOG").is_ok();
     for step in 0..80 {
         let at = dice.roll(2);
-        let what = dice.roll(24);
+        let what = dice.roll(27);
         let who = &mut kim[at];
         if log {
             println!("{step}: {what} in {at}");
@@ -420,6 +498,7 @@ fn two_folders(seed: u64, from: &Path) {
                 let word = format!("kim-{step}");
                 edit(who, &mut dice, &word);
                 words.insert(word.clone(), places(who)[&word].clone());
+                private.extend((!is_in_review(who)).then_some(word));
             }
             6 if step % 3 == 0 && !who.files.is_empty() => {
                 let path = who.files.keys().nth(dice.roll(who.files.len())).unwrap().clone();
@@ -429,16 +508,19 @@ fn two_folders(seed: u64, from: &Path) {
             6 => _ = who.lost("", "keep", json!({})),
             7..=11 => {
                 _ = who.ok("keep", json!({}));
-                let is_review = world.count("SELECT count(*) FROM workspaces WHERE agent = 'kim' AND state = 'active' AND review IS NOT NULL") > 0;
-                for path in stays_gone.take_if(|_| at == 0).into_iter().flatten().filter(|_| !is_review) {
+                for path in stays_gone.take_if(|_| at == 0).into_iter().flatten() {
                     let is_back = who.files.contains_key(&path) && BEGINNING.contains(&(&path, &who.read(&path)));
                     assert!(!is_back, "seed {seed}, step {step}: {path} is back");
                 }
             }
-            12 => _ = who.call("land", json!({ "summary": format!("Kim's {step}"), "why": "-" })),
-            13 | 14 => if let Some(id) = one {
-                let args = json!({ "what": id });
-                if what == 13 { _ = who.call("start", args) } else { _ = who.send("", "start", args) }
+            12 => {
+                _ = who.call("land", json!({ "summary": format!("Kim's {step}"), "why": "-" }));
+                private.clear();
+            }
+            // One after the other, without an answer to any of them.
+            13 => open.iter().for_each(|id| _ = who.call("start", json!({ "what": id }))),
+            14 => if let Some(id) = one {
+                _ = who.send("", "start", json!({ "what": id }));
             },
             15..=17 => {
                 let word = format!("ann-{step}");
@@ -454,7 +536,33 @@ fn two_folders(seed: u64, from: &Path) {
                 _ = ann.call("task", json!({ "task": task, "state": "cancelled", "note": "No." }));
             },
             22 => world.time_out(),
-            _ => world.weeks_pass(),
+            23 => world.weeks_pass(),
+            // Both write into the same line, and one of them something else too.
+            24 => for (at, who) in kim.iter_mut().enumerate() {
+                let line = format!("kim-{step}-{at}");
+                private.extend((!is_in_review(who)).then(|| [line.clone(), format!("{line}-too")]).into_iter().flatten());
+                if who.files.contains_key("a.txt") {
+                    who.write("a.txt", &format!("{line}\n{}", who.read("a.txt")));
+                    words.insert(line.clone(), "a.txt".into());
+                }
+                who.write(&format!("docs/{line}.txt"), &format!("{line}-too\n"));
+                words.insert(format!("{line}-too"), format!("docs/{line}.txt"));
+                _ = who.ok("keep", json!({}));
+            },
+            // Something that fitted, and that nobody but her has seen, is no longer wanted.
+            _ => {
+                [1 - at, at].iter().for_each(|at| _ = kim[*at].ok("keep", json!({})));
+                let who = &mut kim[at];
+                let fitted = who.files.keys().find(|path| path.starts_with("docs/kim-") && private.contains(who.read(path).trim_end())).cloned();
+                if let Some(path) = fitted.filter(|_| !is_in_review(who)) {
+                    thrown_out.insert(who.read(&path).trim_end().to_string());
+                    if log {
+                        println!("   {at} throws out {path}");
+                    }
+                    who.remove(&path);
+                    [at, 1 - at].iter().for_each(|at| _ = kim[*at].ok("keep", json!({})));
+                }
+            }
         }
         for (at, who) in kim.iter().enumerate() {
             if log {
@@ -466,7 +574,13 @@ fn two_folders(seed: u64, from: &Path) {
             println!("   ROWS {:?}", world.column("SELECT 'W' || w.id || ifnull(' review S' || review, '') || ' ' || state || iif(w.id = (SELECT workspace FROM agents WHERE name = 'kim'), ' NOW', '') || (SELECT group_concat(' K' || k.id || '^' || ifnull(parent, 0) || ' C' || base || ' ' || substr(hex(k.tree), 1, 4) || ifnull(' by ' || stamp, ''), ';') FROM checkpoints k WHERE k.workspace = w.id) FROM workspaces w WHERE agent = 'kim'"));
             println!("   HAS {:?}", kim.iter().map(|who| (who.tree.to_string()[..4].to_string(), who.workspace, who.stamp)).collect::<Vec<_>>());
         }
+        if world.count("SELECT count(*) FROM workspaces WHERE agent = 'kim' AND state = 'active' AND review IS NOT NULL") > 0 {
+            stays_gone = None;
+        }
         let trunk = world.trunk();
+        let told = texts(&ann);
+        let told: Vec<_> = words_in(told.iter().chain(trunk.values())).into_iter().filter(|word| private.contains(*word)).collect();
+        assert!(told.is_empty(), "seed {seed}, step {step}: {told:?} were only hers");
         for (path, text) in &trunk {
             words.extend(words_in([text].into_iter()).into_iter().map(|word| (word.to_string(), path.clone())));
         }
@@ -505,11 +619,14 @@ fn two_folders(seed: u64, from: &Path) {
     }
     let gone: Vec<_> = paths.iter().filter(|path| !trunk.contains_key(*path) && !deleted.contains(*path)).collect();
     assert!(gone.is_empty(), "seed {seed}: {gone:?} are gone, and nobody has deleted them");
+    let on_trunk = words_in(trunk.values());
+    let back: Vec<_> = thrown_out.iter().filter(|word| on_trunk.contains(&&***word)).collect();
+    assert!(back.is_empty(), "seed {seed}: {back:?} are back");
     // What she wrote into somebody else's work during a review stays with that.
     let trees: Vec<Hash> = world.project.read(|view| view.column("SELECT tree FROM workspaces UNION SELECT tree FROM changes WHERE id = (SELECT max(id) FROM changes)", ())).unwrap();
     let kept: BTreeSet<String> = trees.into_iter().flat_map(|tree| words_in(world.files_of(tree).values()).into_iter().map(String::from).collect::<Vec<_>>()).collect();
     for (word, path) in &words {
-        assert!(kept.contains(word) || deleted.contains(path), "seed {seed}: {word} in {path} is gone");
+        assert!(kept.contains(word) || thrown_out.contains(word) || deleted.contains(path), "seed {seed}: {word} in {path} is gone");
     }
 }
 

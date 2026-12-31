@@ -951,23 +951,19 @@ fn two_agents_of_one_program_are_one_model_until_they_say_more() {
     assert!(cid.ok("start", json!({})).get("review").is_none(), "somebody is at it");
 }
 
-/// Seen with a real crew: a second Claude reviewed the first one, and Codex slept.
+/// Seen with real programs: a second Claude reviewed the first one, and Codex slept.
 #[test]
-fn in_the_crew_another_program_is_another_model() {
+fn whoever_names_no_model_counts_as_their_program() {
     let world = begin();
     world.rules(json!({ "approvals": 1 }));
-    let crew = [("ann", "claude"), ("ben", "claude"), ("cid", "codex")];
-    let [mut ann, mut ben, mut cid] = crew.map(|(name, _)| {
+    world.time_out();
+    let [mut ann, mut ben, mut cid] = [("ann", "claude"), ("ben", "claude"), ("cid", "codex")].map(|(name, program)| {
+        world.project.join(&Newcomer { name: Some(name.into()), program: program.into(), ..Newcomer::default() }).unwrap();
         let mut who = world.agent(name);
         who.who.model.clear();
+        who.save();
         who
     });
-    for (name, program) in crew {
-        world.project.write(|tx| tx.run("INSERT INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES (?1, ?2, '', '', '', 0, 0, '')", (name, program))).unwrap();
-        world.project.join(&Newcomer { name: Some(name.into()), program: program.into(), ..Newcomer::default() }).unwrap();
-    }
-    cid.save();
-    world.time_out();
     hand_in(&mut ann, "a.txt", "one\n2\n3\n4\n5\n");
     assert!(ben.fails("start", json!({ "what": "S2" })).is("cannot_review"));
     assert!(takes(&mut cid, "S2")["review"].is_string());

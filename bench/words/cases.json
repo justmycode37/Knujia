@@ -326,30 +326,26 @@
     }
   },
   {
-    "id": "say_person_options_storage",
-    "source": "docs/idea.md",
-    "situation": "You are implementing photo indexing for the person and hit a genuine product decision only they can make: either index photos only locally on their Mac (nothing leaves the device, slightly slower first scan) or use a remote indexing service (faster, but uploads thumbnails). You recommend local-only and will proceed with it if they don't reply. Ask the person now with clear choices.",
+    "id": "say_to_all",
+    "source": "hub/talk.rs",
+    "situation": "You just learned that port 7421 on this computer is taken by another project, so nobody's tests should use it. Nobody in particular has to know it first: tell everybody in the project's chat.",
     "expect": {
       "tool": "say",
-      "must_have": ["to", "text", "options"],
+      "must_have": ["text"],
       "checks": [
-        {"field": "to", "equals_ci": "person"},
-        {"field": "options", "min_len": 2, "all_match": ":"},
-        {"field": "options", "first_matches": "(?i)local|mac|here|device|only"}
+        {"field": "text", "matches": "7421"}
       ]
     }
   },
   {
-    "id": "say_person_options_format",
-    "source": "trial/CHANGED_MIND",
-    "situation": "The person asked for an expense export that works with their accountant's software, without specifying whether dates should use ISO format (YYYY-MM-DD, works with most tools) or German format (DD.MM.YYYY, matches their bank statements). You want to proceed with ISO format unless they choose otherwise. Ask the person with choices and what each choice entails.",
+    "id": "say_about_a_change_to_somebody",
+    "source": "hub/talk.rs",
+    "situation": "Change C12 by `mia-codex` removed the lock in `queue.rs`. Ask `mia-codex` in the project's chat why, so that your question stands next to C12 for whoever looks at that change later.",
     "expect": {
       "tool": "say",
-      "must_have": ["to", "text", "options"],
+      "must_have": ["text", "to"],
       "checks": [
-        {"field": "to", "equals_ci": "person"},
-        {"field": "options", "min_len": 2, "all_match": ":"},
-        {"field": "options", "first_matches": "(?i)iso|yyyy"}
+        {"field": "to", "matches": "C12"}
       ]
     }
   },
@@ -360,7 +356,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["text", "to"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "(?i)\\bM1294\\b"}
       ]
@@ -373,7 +368,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["text", "to"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "(?i)\\bM412\\b"}
       ]
@@ -386,7 +380,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["text", "to"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "(?i)\\bM305\\b"}
       ]
@@ -399,7 +392,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals": "crates/git/src/program.rs"},
         {"field": "text", "matches": "(?i)xcode|stub|mac|sandbox"}
@@ -413,7 +405,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "^crates/hub/src/server/?$"}
       ]
@@ -426,7 +417,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals_ci": "T30"}
       ]
@@ -439,7 +429,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals_ci": "all"}
       ]

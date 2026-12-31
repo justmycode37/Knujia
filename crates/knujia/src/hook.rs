@@ -288,12 +288,12 @@ impl Hook {
 
 /// Whose copy something in a project is in, at any depth, and what it is there.
 fn in_a_copy(inside: &Path) -> Option<(String, &Path)> {
-    let agents = inside.ancestors().find(|at| at.ends_with(".knujia/agents")).filter(|_| !is_of_the_copy(inside))?;
+    let agents = inside.ancestors().find(|at| at.ends_with(".knujia/agents"))?;
     let mut parts = inside.strip_prefix(agents).ok()?.components();
     Some((parts.next()?.as_os_str().display().to_string(), parts.as_path()))
 }
 
-/// What a directory has in its own `.knujia`, such as the home and the temporary files of the crew.
+/// What a directory has in its own `.knujia`, such as the list of what stays private.
 fn is_of_the_copy(inside: &Path) -> bool {
     inside.starts_with(".knujia") && !inside.starts_with(".knujia/agents")
 }

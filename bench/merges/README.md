@@ -97,6 +97,8 @@ In 22,336 merges Git reports nothing. Knujia comes to the same bytes in all but 
 
 That was before two guards: a name defined twice in one place, and a new use of something that the other side did away with. On the 17,983 of today's twelve repositories where Git sees no collision, they make 5 more into conflicts, and none is a false alarm. Three times in symfony new tests called a helper that was gone, and people rewrote them. In matplotlib and numpy people merged it as Git did, and the file uses a name that it doesn't define any more. The first guard has no case among them, only a test.
 
+A third guard asks when an edit of one function would come into another one. Many functions look alike, and a diff can take the end of one for the end of the next, or a function for its new copy. In random edits of small files of such functions 527 of 300,000 merges were silently wrong; now it is 1 in 100,000. In 34,068 real merges it makes 13 more into conflicts, all where Git sees none. One of them was wrong (git, `core.commentString` had got an edit of `core.commentChar`, and people took it out). In 12 people have the same as Git: the edit had gone along to a new function, while the old one was still there. Lines take a fifth longer.
+
 ## Speed (C59)
 
 `bench-merges tree-bench`: 100,000 files with 100 changes on each side merges in 3.2 ms (median of 20, min 1.8 ms).

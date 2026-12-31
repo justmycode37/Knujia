@@ -14,11 +14,9 @@ workspace = true
 
 [dependencies]
 getrandom.workspace = true
-knujia-checks.workspace = true
 knujia-core.workspace = true
 knujia-folder.workspace = true
 libc.workspace = true
-rayon.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

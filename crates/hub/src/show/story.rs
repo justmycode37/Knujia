@@ -96,9 +96,16 @@ fn go_back(before: &File, after: &File, lines: &mut Vec<usize>) -> bool {
 /// The story of these lines, which may be a symbol, as of the newest change in the version that
 /// is looked at. The newest step comes first.
 pub fn story(look: &Look, f: &File, symbol: Option<&Symbol>, lines: &Lines) -> Result<Vec<Step>> {
-    if symbol.is_none() {
-        return of_lines(look, f, lines);
+    let mut story = if symbol.is_none() { of_lines(look, f, lines)? } else { of_symbol(look, f, symbol, lines)? };
+    // What came before that is one first change for those who aren't in the project.
+    if look.since().0 > 0 && let Some(at) = story.iter().position(|step| step.change.id <= look.since()) {
+        story.truncate(at);
+        story.push(Step { change: look.known(look.view.get_change(look.since())?), was: None });
     }
+    Ok(story)
+}
+
+fn of_symbol(look: &Look, f: &File, symbol: Option<&Symbol>, lines: &Lines) -> Result<Vec<Step>> {
     let mut story = vec![];
     let mut part = Part::new(f, symbol, lines);
     // The agent's own edits aren't on trunk yet, so the story begins with what they were made from.

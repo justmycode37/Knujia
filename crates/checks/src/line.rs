@@ -5,36 +5,40 @@ use crate::{Slot, sandbox};
 use knujia_core::Result;
 use parking_lot::Mutex;
 use rustix::process::{Pid, Signal, kill_process_group};
-use std::io::{PipeReader, Read};
+use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-pub struct Group {
+/// A line of shell in a slot.
+pub struct Line {
     /// Leads the process group. It reads from a pipe that only the hub holds, so when the hub is
     /// gone, whatever the reason, it takes the group with it: first politely, because programs know
     /// best what they have started. The command can't touch it: the sandbox lets it send signals
     /// only to its own processes.
     watcher: Child,
     command: Child,
-    whose: PathBuf,
+    /// Of the slot. What has left the group is found by it.
+    dir: PathBuf,
+    said: Arc<Mutex<Kept>>,
     all_heard: Receiver<()>,
 }
 
 /// Its arguments are files that go too.
 const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; rm -f \"$@\"; kill -TERM 0; sleep 1; kill -9 0";
 
-impl Group {
-    /// Starts a command that was put behind walls for this directory ([`Walls::whose`](crate::Walls::whose)),
-    /// without any input. `hears` reads what it prints, in a thread of its own.
-    pub fn start(mut command: Command, whose: &Path, hears: impl FnOnce(PipeReader) + Send + 'static) -> Result<Group> {
+impl Line {
+    /// Without any input.
+    pub fn start(slot: &Slot, line: &str) -> Result<Line> {
+        let mut command = sandbox::command(slot)?;
+        command.args(["/bin/sh", "-c", line]).envs([("CI", "1"), ("TZ", "UTC")]);
         let mut watcher = Command::new("/bin/sh");
         [&mut watcher, &mut command].into_iter().for_each(sandbox::only_its_own);
         sandbox::give_up_rights(&mut command);
-        let mut watcher = watcher.args(["-c", WATCH, "sh"]).args(sandbox::temporary_links(whose)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+        let mut watcher = watcher.args(["-c", WATCH, "sh"]).args(sandbox::temporary_links(slot.dir())).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
         let mut start = || -> Result<_> {
             let (read, write) = std::io::pipe()?;
             Ok((read, command.stdin(Stdio::null()).stdout(write.try_clone()?).stderr(write).process_group(watcher.id() as i32).spawn()?))
@@ -42,16 +46,21 @@ impl Group {
         let started = start();
         // It holds the other end of the pipe.
         drop(command);
-        let (read, command) = started.inspect_err(|_| {
+        let (mut read, command) = started.inspect_err(|_| {
             _ = watcher.kill();
             _ = watcher.wait();
         })?;
+        let said = Arc::new(Mutex::new(Kept::default()));
         let (done, all_heard) = channel();
+        let kept = said.clone();
         std::thread::spawn(move || {
-            hears(read);
+            let mut buffer = [0; 16 << 10];
+            while let Ok(n @ 1..) = read.read(&mut buffer) {
+                kept.lock().add(&buffer[..n]);
+            }
             _ = done.send(());
         });
-        Ok(Group { watcher, command, whose: whose.into(), all_heard })
+        Ok(Line { watcher, command, dir: slot.dir().into(), said, all_heard })
     }
 
     /// How it ended, if it has.
@@ -59,64 +68,31 @@ impl Group {
         self.command.try_wait()
     }
 
-    /// Ends whatever still runs of it, and waits until all it has printed was heard. It is asked to
-    /// end first, if it has this long to do so.
-    pub fn end(&mut self, patience: Duration) {
+    /// Ends whatever still runs of it, and gives what was printed.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.end();
+        std::mem::take(&mut *self.said.lock()).join()
+    }
+
+    fn end(&mut self) {
         // Held until the watcher has ended. If it noticed, it would begin to clean up as well, and
         // could take away what the next command in this place has just got.
         let Some(_held) = self.watcher.stdin.take() else { return };
         // As long as the watcher isn't waited for, its number can't belong to anyone else.
-        let group = Pid::from_raw(self.watcher.id() as i32);
-        let signal = |signal| _ = group.map(|group| kill_process_group(group, signal));
-        if !patience.is_zero() {
-            signal(Signal::TERM);
-            let asked = Instant::now();
-            while asked.elapsed() < patience && matches!(self.ended(), Ok(None)) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        signal(Signal::KILL);
+        _ = Pid::from_raw(self.watcher.id() as i32).map(|group| kill_process_group(group, Signal::KILL));
         // It may have left the group.
         _ = self.command.kill();
         _ = self.command.wait();
         _ = self.watcher.wait();
-        sandbox::sweep(&self.whose);
+        sandbox::sweep(&self.dir);
         // With everybody gone the pipe is closed. The limit is for a process that got away.
         _ = self.all_heard.recv_timeout(Duration::from_secs(2));
     }
 }
 
-impl Drop for Group {
+impl Drop for Line {
     fn drop(&mut self) {
-        self.end(Duration::ZERO);
-    }
-}
-
-/// A line of shell in a slot, and what it prints.
-pub struct Line {
-    pub group: Group,
-    output: Arc<Mutex<Kept>>,
-}
-
-impl Line {
-    pub fn start(slot: &Slot, line: &str) -> Result<Line> {
-        let mut command = sandbox::command(slot)?;
-        command.args(["/bin/sh", "-c", line]).envs([("CI", "1"), ("TZ", "UTC")]);
-        let output = Arc::new(Mutex::new(Kept::default()));
-        let kept = output.clone();
-        let group = Group::start(command, slot.dir(), move |mut read| {
-            let mut buffer = [0; 16 << 10];
-            while let Ok(n @ 1..) = read.read(&mut buffer) {
-                kept.lock().add(&buffer[..n]);
-            }
-        })?;
-        Ok(Line { group, output })
-    }
-
-    /// Ends what is still running and gives what was printed.
-    pub fn finish(mut self) -> Vec<u8> {
-        self.group.end(Duration::ZERO);
-        std::mem::take(&mut *self.output.lock()).join()
+        self.end();
     }
 }
 

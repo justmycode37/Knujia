@@ -3,8 +3,8 @@
 
 use crate::diff::{Hunk, hunks, is_text, lines};
 use crate::objects::{Delta, Draft, Edits, FileRef, Kind, Node, Source, diff_trees};
-use crate::paths::{fold_name, runs_by_itself};
-use crate::{Hash, Result, words};
+use crate::paths::fold_name;
+use crate::{Hash, Result, sealed, words};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -80,6 +80,11 @@ const OLD_CLOSE: &str = ">>>>>>> trunk: ";
 
 fn closes(line: &[u8]) -> bool {
     [CLOSE, OLD_CLOSE].iter().any(|close| line.starts_with(close.as_bytes()))
+}
+
+/// Whether a line belongs to a collision, and not to the file.
+pub fn is_marker(line: &[u8]) -> bool {
+    line.starts_with(OPEN.as_bytes()) || closes(line) || [BASE, SPLIT].iter().any(|marker| line.trim_ascii_end() == marker.as_bytes())
 }
 
 pub fn has_markers(text: &[u8]) -> bool {
@@ -171,6 +176,7 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
         side.keep_whole(&marker_blocks(&side.lines), |h| Hunk { a: h.b, b: h.a });
         side.keep_whole(&blocks, |h| h);
     }
+    let [places, y_places, t_places] = [&base, &y.lines, &t.lines].map(|lines| Places::new(lines.clone()));
     let mut out = Out::default();
     let mut regions = vec![];
     let mut resolved = vec![];
@@ -196,6 +202,12 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
         let (y_lines, t_lines) = (y_start..y.position(end), t_start..t.position(end));
         let old = &base[start..end];
         let (mine, theirs) = (&y.lines[y_lines.clone()], &t.lines[t_lines.clone()]);
+        if y_changed != t_changed {
+            let (new, there, at) = if y_changed { (mine, &t_places, t_start) } else { (theirs, &y_places, y_start) };
+            if new.iter().chain(old).find_map(|line| indent(line)).is_some_and(|within| places.is_elsewhere(start, there, at, within)) {
+                return whole_conflict(&base.concat(), yours, trunk, labels);
+            }
+        }
         // Both may have added the same block, one before a blank line and one after it.
         let here = (y_changed != t_changed).then(|| (y_changed, new_lines(old, if y_changed { mine } else { theirs })));
         if let (Some((yours_was, was)), Some((yours_is, is))) = (&last, &here)
@@ -241,11 +253,79 @@ fn comes_back(versions: [&[&[u8]]; 3], merged: &[u8]) -> bool {
     })
 }
 
-/// Whether two changes add the same block, or nearly. Lines without a word are in every block.
+/// How far in a line begins, if it says anything.
+fn indent(line: &[u8]) -> Option<usize> {
+    line.iter().position(|c| !c.is_ascii_whitespace())
+}
+
+/// How many lines around another one are looked at.
+const DEEP: usize = 50;
+
+/// What the lines of a text are in: the function, the class around it.
+struct Places<'a> {
+    lines: Vec<&'a [u8]>,
+    /// For each line the last one before it that is further out, and is one that something can be in.
+    around: Vec<Option<usize>>,
+    times: OnceCell<HashMap<&'a [u8], usize>>,
+}
+
+impl<'a> Places<'a> {
+    fn new(lines: Vec<&'a [u8]>) -> Places<'a> {
+        let mut places = Places { around: Vec::with_capacity(lines.len()), lines, times: OnceCell::new() };
+        for at in 0..places.lines.len() {
+            let around = match (indent(places.lines[at]), at.checked_sub(1)) {
+                (Some(within), _) => places.further_out(at, within),
+                // Many blank lines are one step, or each edit among them would walk past all of them.
+                (None, Some(before)) if indent(places.lines[before]).is_none() => places.around[before],
+                (None, before) => before,
+            };
+            places.around.push(around);
+        }
+        places
+    }
+
+    /// The last line before `at` that begins further out than `within`. What only closes something, or
+    /// is for a preprocessor, holds nothing.
+    fn further_out(&self, at: usize, within: usize) -> Option<usize> {
+        let mut now = at.checked_sub(1);
+        while let Some(at) = now.filter(|at| {
+            let line = self.lines[*at];
+            line.starts_with(b"#") || !line.iter().any(in_word) || indent(line).is_none_or(|here| here >= within)
+        }) {
+            now = self.around[at];
+        }
+        now
+    }
+
+    /// The lines that something is in that begins `within` and comes before the line `at`.
+    fn around(&self, at: usize, within: usize) -> Vec<&'a [u8]> {
+        std::iter::successors(self.further_out(at, within), |at| self.around[*at]).take(DEEP).map(|at| self.lines[at].trim_ascii()).collect()
+    }
+
+    /// Whether this line is there, and only once. Of two equal ones nobody knows which is which.
+    fn has_one(&self, line: &[u8]) -> bool {
+        let count = || self.lines.iter().fold(HashMap::new(), |mut times, line| {
+            *times.entry(line.trim_ascii()).or_default() += 1;
+            times
+        });
+        self.times.get_or_init(count).get(line) == Some(&1)
+    }
+
+    /// Whether an edit made here comes into something else there. Many functions look alike, so the lines
+    /// around an edit can fit to another one. What only has another name now is still the same: then the old
+    /// one is gone, and the new one wasn't there.
+    fn is_elsewhere(&self, at: usize, there: &Places, at_there: usize, within: usize) -> bool {
+        let (before, now) = (self.around(at, within), there.around(at_there, within));
+        let new: Vec<_> = now.iter().filter(|line| !before.contains(line)).collect();
+        before.iter().filter(|line| !now.contains(line)).any(|old| new.iter().any(|new| self.has_one(old) && there.has_one(old) || self.has_one(new) && there.has_one(new)))
+    }
+}
+
+/// Whether two changes add the same, or nearly the same block. Lines without a word are in every block.
 fn is_same_block(a: &HashMap<&[u8], usize>, b: &HashMap<&[u8], usize>) -> bool {
     let shared: usize = a.iter().map(|(line, count)| b.get(line).unwrap_or(&0).min(count)).sum();
     let smaller = a.values().sum::<usize>().min(b.values().sum());
-    smaller >= 4 && shared * 2 >= smaller
+    smaller > 0 && a == b || smaller >= 4 && shared * 2 >= smaller
 }
 
 /// Whether this is part of a word, in whatever language: what isn't ASCII has no other meaning in code.
@@ -282,8 +362,7 @@ fn count<'a>(lines: &[&'a [u8]]) -> (HashMap<&'a [u8], usize>, HashSet<&'a [u8]>
 }
 
 /// Emits a conflict minimizing its scope zealously: lines common to both sides at the edges OR
-/// between two real differences are emitted outside the conflict markers, including with an empty
-/// base. Runs in linear/O(N log N) time and is symmetric in `mine` and `theirs`.
+/// between two real differences are emitted outside the conflict markers. Runs in linear/O(N log N) time and is symmetric in `mine` and `theirs`.
 fn emit_conflict_zealous(
     old: &[&[u8]],
     mine: &[&[u8]],
@@ -318,57 +397,36 @@ fn emit_conflict_zealous(
     let (first, swapped) = if m <= t { (m, false) } else { (t, true) };
     let second = if swapped { m } else { t };
     let raw = hunks(first, second);
-    let pairs: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = if swapped {
+    let pairs: Vec<(Range<usize>, Range<usize>)> = if swapped {
         raw.into_iter().map(|h| (h.b, h.a)).collect()
     } else {
         raw.into_iter().map(|h| (h.a, h.b)).collect()
     };
 
-    // Align `o` against `first` once (linear) so middle common runs that also existed in `o` split
-    // `o` cleanly across the resulting sub-conflicts.
+    // What both have in the middle parts a collision in two, if it's clear what was there before in each:
+    // if nothing was, or if the same lines were there too.
     let o_hunks = if !o.is_empty() && pairs.len() >= 2 { hunks(o, first) } else { vec![] };
-    let mut oh_idx = 0usize;
-    let mut o_pos = 0usize;
-
+    let in_old = |both: Range<usize>| {
+        let after = o_hunks.partition_point(|h| h.b.end <= both.start);
+        let free = o_hunks.get(after).is_none_or(|h| h.b.start >= both.end);
+        free.then(|| after.checked_sub(1).map_or(both.start, |before| both.start - o_hunks[before].b.end + o_hunks[before].a.end))
+    };
+    let (mut from, mut o_from) = ((0, 0), 0);
     for (i, (mr, tr)) in pairs.iter().enumerate() {
-        let sub_o = if i + 1 == pairs.len() {
-            let s = &o[o_pos..];
-            o_pos = o.len();
-            s
-        } else if o.is_empty() {
-            &[]
-        } else {
-            let (c_start, c_end) = if swapped {
-                (tr.end, pairs[i + 1].1.start)
-            } else {
-                (mr.end, pairs[i + 1].0.start)
-            };
-            while oh_idx < o_hunks.len() && o_hunks[oh_idx].b.end <= c_start {
-                oh_idx += 1;
-            }
-            let covered = o_hunks.get(oh_idx).is_some_and(|h| h.b.start < c_end);
-            if !covered {
-                let shift_o = match oh_idx.checked_sub(1).map(|k| &o_hunks[k]) {
-                    Some(h) => c_start - h.b.end + h.a.end,
-                    None => c_start,
-                };
-                let c_len = c_end - c_start;
-                if shift_o >= o_pos && shift_o + c_len <= o.len() && o[shift_o..shift_o + c_len] == first[c_start..c_end] {
-                    let s = &o[o_pos..shift_o];
-                    o_pos = shift_o + c_len;
-                    s
-                } else {
-                    &[]
-                }
-            } else {
-                &[]
-            }
+        let next = pairs.get(i + 1);
+        let len = next.map_or(0, |next| next.0.start - mr.end);
+        let o_to = match next {
+            None => o.len(),
+            Some(_) if o.is_empty() => 0,
+            Some(_) => match in_old(if swapped { tr.end..tr.end + len } else { mr.end..mr.end + len }) {
+                Some(to) => to,
+                None => continue,
+            },
         };
-        let sub_m = &m[mr.clone()];
-        let sub_t = &t[tr.clone()];
+        let (sub_o, sub_m, sub_t) = (&o[o_from..o_to], &m[from.0..mr.end], &t[from.1..tr.end]);
         regions.push(Region {
             line: out.count + 1,
-            your_line: y_start + head + mr.start + 1,
+            your_line: y_start + head + from.0 + 1,
             base: text(sub_o),
             yours: text(sub_m),
             trunk: text(sub_t),
@@ -380,9 +438,8 @@ fn emit_conflict_zealous(
         out.marker(SPLIT, "");
         out.extend(sub_t);
         out.marker(CLOSE, &labels.trunk);
-        if i + 1 < pairs.len() {
-            out.extend(&m[mr.end..pairs[i + 1].0.start]);
-        }
+        out.extend(&m[mr.end..mr.end + len]);
+        (from, o_from) = ((mr.end + len, tr.end + len), if o.is_empty() { 0 } else { o_to + len });
     }
     out.extend(&mine[mine.len() - tail..]);
 }
@@ -805,7 +862,23 @@ pub fn merge_file(source: &dyn Source, path: &str, base: Option<FileRef>, yours:
     if ![&b, &y, &t].iter().all(|data| is_text(data)) {
         return Ok(FileMerge::Binary);
     }
-    let labels = options.labels.map(|labels| labels(path)).unwrap_or_default();
+    let mut labels = options.labels.map(|labels| labels(path)).unwrap_or_default();
+    // Once a file is sealed, it stays that way, and nobody needs to read in a reply what they can't.
+    if [yours, trunk].iter().any(|file| file.kind == Kind::Sealed) {
+        if let Some(text) = sealed::merge(&b, &y, &t) {
+            return Ok(FileMerge::Text(Kind::Sealed, TextMerge { text, ..TextMerge::default() }));
+        }
+        if [&b, &y, &t].iter().any(|text| sealed::as_whole(text)) {
+            return Ok(FileMerge::Binary);
+        }
+        // What stands there can be read by everybody, so it can't look like a value.
+        [&mut labels.yours, &mut labels.trunk].into_iter().for_each(|label| *label = label.replace('=', "-"));
+        let mut merged = whole_conflict(&b, &y, &t, &labels);
+        for part in merged.regions.iter_mut().flat_map(|region| [&mut region.base, &mut region.yours, &mut region.trunk]) {
+            *part = String::from_utf8_lossy(&sealed::names(part.as_bytes())).into_owned();
+        }
+        return Ok(FileMerge::Text(Kind::Sealed, merged));
+    }
     let doc = base.is_some() && is_doc_path(path);
     let mut merged = merge_text_inner(&b, &y, &t, &labels, doc);
     if let Some(syntax) = options.syntax
@@ -951,8 +1024,10 @@ impl Merger<'_> {
             return Ok(());
         }
         let Some(theirs) = self.theirs.get(path).copied() else {
-            // If you added a file into a directory that trunk renamed whole, follow the directory.
+            // If you added a file into a directory that trunk renamed whole, follow the directory. A file
+            // that you moved there has its own story, and would be in both.
             if mine.before.is_none()
+                && self.i_moved.from(draft, path)?.is_none()
                 && let Some(file) = mine.after
                 && let Some(moved) = self.they_moved.relocate(draft, self.trunk, path)?
                 && !self.mine.contains_key(moved.as_str())
@@ -974,14 +1049,20 @@ impl Merger<'_> {
         };
         match (mine.after, theirs.after) {
             (Some(y), Some(t)) if y == t => {}
-            (None, None) => {
-                // If both sides moved it, but to different places, there would be two copies.
-                if let (Some(here), Some(there)) = (self.i_moved.to(draft, path)?, self.they_moved.to(draft, path)?)
-                    && here.path != there.path
-                {
+            (None, None) => match (self.i_moved.to(draft, path)?, self.they_moved.to(draft, path)?) {
+                // There would be two copies.
+                (Some(here), Some(there)) if here.path != there.path => {
                     self.conflict(&here.path, Clash::BothRenamed, format!("You moved {path} here, and trunk moved it to {}. Both copies are in place. Keep one.", there.path), vec![]);
                 }
-            }
+                // To move something is to go on with it, so this is a change against a deletion.
+                (Some(here), None) if !self.theirs.contains_key(here.path.as_str()) => {
+                    self.conflict(&here.path, Clash::TrunkDeleted, format!("You moved {path} here, and trunk deleted it. Your file is in place. Delete it if it should go."), vec![]);
+                }
+                (None, Some(there)) if !self.mine.contains_key(there.path.as_str()) => {
+                    self.conflict(&there.path, Clash::YouDeleted, format!("Trunk moved {path} here, and you deleted it. Trunk's file is in place. Delete it again if it should still go."), vec![]);
+                }
+                _ => {}
+            },
             (Some(y), Some(t)) => {
                 // Both may have moved the same file to here.
                 let before = match (mine.before, self.i_moved.from(draft, path)?, self.they_moved.from(draft, path)?) {
@@ -1022,6 +1103,9 @@ impl Merger<'_> {
                 continue;
             }
             let Some(file) = delta.after else { continue };
+            if self.they_moved.from(draft, &delta.path)?.is_some() {
+                continue;
+            }
             let Some(moved) = self.i_moved.relocate(draft, self.yours, &delta.path)? else { continue };
             if self.theirs.contains_key(moved.as_str()) {
                 continue;
@@ -1146,9 +1230,7 @@ impl<'a> Moves<'a> {
 
     fn found(&self, source: &dyn Source) -> Result<&(HashMap<&'a str, &'a Delta>, HashMap<&'a str, &'a str>)> {
         if self.found.get().is_none() {
-            let mut pairs = renames(source, self.deltas)?;
-            // Nobody's edit gets to where programs run it by themselves only because of what others move.
-            pairs.retain(|(from, to)| runs_by_itself(&from.path) || !runs_by_itself(&to.path));
+            let pairs = renames(source, self.deltas)?;
             let to = pairs.iter().map(|(from, to)| (from.path.as_str(), *to)).collect();
             let from = pairs.iter().map(|(from, to)| (to.path.as_str(), from.path.as_str())).collect();
             _ = self.found.set((to, from));
@@ -1207,8 +1289,7 @@ impl<'a> Moves<'a> {
         Ok(self.dirs.get().expect("it was just set"))
     }
 
-    /// If an ancestor directory of `path` was wholly renamed by this side, returns its new path. What runs
-    /// by itself stays, and nothing becomes that.
+    /// If an ancestor directory of `path` was wholly renamed by this side, returns its new path.
     fn relocate(&self, source: &dyn Source, tree: Hash, path: &str) -> Result<Option<String>> {
         if !path.contains('/') {
             return Ok(None);
@@ -1222,7 +1303,7 @@ impl<'a> Moves<'a> {
             if let Some(target) = dirs.get(dir) {
                 let tail = &path[dir.len() + 1..];
                 let moved = if target.is_empty() { tail.to_string() } else { format!("{target}/{tail}") };
-                return Ok((!runs_by_itself(path) && !runs_by_itself(&moved)).then_some(moved));
+                return Ok(Some(moved));
             }
             dir = parent(dir);
         }
@@ -1538,11 +1619,13 @@ mod tests {
         assert_eq!(m2.regions.len(), 2);
         assert_eq!((m2.regions[0].base.as_str(), m2.regions[1].base.as_str()), ("o1\n", "o2\n"));
 
-        // Non-empty base where middle common line was added by both sides still stays outside.
+        // If the old line may have become any of them, both sides are told whole, with what was there.
         let m3 = merge_text(b"orig\n", b"y1\nshared\ny2\n", b"t1\nshared\nt2\n", &Labels::default());
-        assert_eq!(m3.regions.len(), 2);
-        let out3 = String::from_utf8(m3.text).unwrap();
-        assert!(out3.contains(">>>>>>> theirs: landed\nshared\n<<<<<<< yours: your work\n"));
+        assert_eq!(m3.regions, [Region { line: 1, your_line: 1, base: "orig\n".into(), yours: "y1\nshared\ny2\n".into(), trunk: "t1\nshared\nt2\n".into() }]);
+        // Only where that isn't clear.
+        let m3 = merge_text(b"o1\no2\nmid\no3\n", b"y1\nnew\ny2\nmid\ny3\n", b"t1\nnew\nt2\nmid\nt3\n", &Labels::default());
+        let bases: Vec<_> = m3.regions.iter().map(|r| (r.your_line, r.base.as_str(), r.trunk.as_str())).collect();
+        assert_eq!(bases, [(1, "o1\no2\n", "t1\nnew\nt2\n"), (5, "o3\n", "t3\n")]);
 
         // Edge lines that also matched base are trimmed from `base` too.
         let m4 = merge_text(b"a\nb\n", b"a\nx\n", b"a\ny\n", &Labels::default());
@@ -1597,6 +1680,37 @@ mod tests {
             let merged = merge("a\nold\nb\n", yours, trunk);
             assert_eq!((merged.0.as_str(), merged.1), ("a\nx\ny\nb\n", 0));
         }
+    }
+
+    #[test]
+    fn an_edit_does_not_get_into_another_function() {
+        let f = |name: &str, body: &[&str]| format!("fn {name}() {{\n{}}}\n\n", body.iter().map(|line| format!("    {line}\n")).collect::<String>());
+        let (one, two) = (f("one", &["log();"]), f("two", &["log();", "end();"]));
+        let edited = f("two", &["log();", "log();", "more();", "end();"]);
+        // What is left of both is as if one had got the end of two.
+        let left = f("one", &["log();", "end();"]);
+        assert!(merge(&(one.clone() + &two), &(one + &edited), &left).1 > 0);
+        // A copy with another name comes before it, and then it is another one itself.
+        let changed = f("two", &["other();"]);
+        assert!(merge(&two, &edited, &(f("three", &["log();", "end();"]) + &changed)).1 > 0);
+        // With only another name it's still the same.
+        assert_eq!(merge(&two, &edited, &two.replace("two", "three")), (edited.replace("two", "three"), 0, vec![]));
+    }
+
+    #[test]
+    fn edits_among_many_blank_lines_do_not_make_it_slow() {
+        // No two of them are equal. If each edit walked past those before it, this would take a minute.
+        let blank = |i: usize| (0..20).map(|bit| if i >> bit & 1 == 0 { ' ' } else { '\t' }).collect::<String>() + "\n";
+        let base: String = (0..30_000).map(blank).collect();
+        let yours: String = (0..30_000).map(|i| blank(i) + if i % 3 == 0 { "  x\n" } else { "" }).collect();
+        let m = merge_text(base.as_bytes(), yours.as_bytes(), format!("{base}end\n").as_bytes(), &Labels::default());
+        assert!(m.regions.is_empty() && m.text == format!("{yours}end\n").as_bytes());
+        assert!(worked().as_secs() < 10, "{:?}", worked());
+    }
+
+    #[test]
+    fn a_line_that_both_added_around_a_blank_line_is_a_conflict() {
+        assert!(merge("a\n\nb\n", "a\nnew\n\nb\n", "a\n\nnew\nb\n").1 > 0);
     }
 
     #[test]
@@ -1908,6 +2022,73 @@ mod tests {
             let [y, t] = [y, t].map(|f| side(f.map(|f| &*f.clone().leak())));
             let (files, conflicts) = trees(&[("a", &body())], &y, &t);
             assert_eq!((files, conflicts[0].kind), (map(&[("a", &edited)]), kind));
+        }
+    }
+
+    #[test]
+    fn a_file_that_one_side_moved_and_the_other_deleted_stays_and_somebody_hears_of_it() {
+        let (old, edited) = (body(), format!("{}more\n", body()));
+        for new in [&old, &edited] {
+            for (y, t, kind) in [(Some(new), None, Clash::TrunkDeleted), (None, Some(new), Clash::YouDeleted)] {
+                let [y, t] = [y, t].map(|file| file.map(|text| ("new/x", text.as_str())).into_iter().collect::<Vec<_>>());
+                let (files, conflicts) = trees(&[("old/x", &old)], &y, &t);
+                assert_eq!(files, map(&[("new/x", new)]));
+                assert_eq!(conflicts.iter().map(|c| (c.path.as_str(), c.kind)).collect::<Vec<_>>(), [("new/x", kind)]);
+            }
+        }
+        // Who deletes it and has something else there has both hear of it already.
+        let (_, conflicts) = trees(&[("old/x", &old)], &[("new/x", &old)], &[("new/x", "else\n")]);
+        assert_eq!(conflicts.iter().map(|c| c.kind).collect::<Vec<_>>(), [Clash::BothAdded]);
+        assert_eq!(trees(&[("old/x", &old)], &[], &[]), (map(&[]), vec![]));
+    }
+
+    #[test]
+    fn whatever_becomes_of_files_both_have_it_or_hear_of_it() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct One {
+            path: Option<String>,
+            edits: [bool; 2],
+        }
+        let write = |all: &[One]| -> Vec<(String, String)> {
+            let line = |file: usize, at: usize, edits: [bool; 2]| match at {
+                2 if edits[0] => format!("yours {file}\n"),
+                9 if edits[1] => format!("trunk {file}\n"),
+                _ => format!("line {at} of {file}\n"),
+            };
+            all.iter().enumerate().filter_map(|(file, one)| Some((one.path.clone()?, (0..12).map(|at| line(file, at, one.edits)).collect()))).collect()
+        };
+        for seed in 1..1500 {
+            let mut next = random(seed);
+            let base: Vec<One> = (0..1 + next(6)).map(|file| One { path: Some(format!("{}/{file}", ["a", "b", "a/c"][next(3)])), edits: [false; 2] }).collect();
+            let [yours, trunk] = [0, 1].map(|side| {
+                base.iter().enumerate().map(|(file, one)| {
+                    let mut one = one.clone();
+                    one.edits[side] = next(3) == 0;
+                    match next(5) {
+                        0 => one = One { path: None, edits: [false; 2] },
+                        1 => one.path = Some(format!("{}/{file}", ["a", "b", "a/c", "d"][next(4)])),
+                        _ => {}
+                    }
+                    one
+                }).collect::<Vec<_>>()
+            });
+            // What both want, if they don't disagree about a file.
+            let both = |((was, y), t): ((&One, &One), &One)| {
+                let path = if y.path == t.path || t.path == was.path { &y.path } else { &t.path };
+                let agree = y.path == t.path || t == was || y == was || y.path.is_some() && t.path.is_some() && (y.path == was.path || t.path == was.path);
+                agree.then(|| One { path: path.clone(), edits: [y.edits[0] && path.is_some(), t.edits[1] && path.is_some()] })
+            };
+            let all: Option<Vec<One>> = base.iter().zip(&yours).zip(&trunk).map(both).collect();
+            let [b, y, t] = [&base, &yours, &trunk].map(|all| write(all));
+            let [b, y, t] = [&b, &y, &t].map(|files| files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>());
+            let (files, conflicts) = trees(&b, &y, &t);
+            match all {
+                Some(all) => {
+                    let want = write(&all).into_iter().collect::<BTreeMap<_, _>>();
+                    assert!(files == want && conflicts.is_empty(), "seed {seed}: {base:?}\n{yours:?}\n{trunk:?}\n{conflicts:?}\n{:?}\n{:?}", files.keys(), want.keys());
+                }
+                None => assert!(!conflicts.is_empty(), "seed {seed}: they disagree, and nobody hears of it: {base:?}\n{yours:?}\n{trunk:?}\n{:?}", files.keys()),
+            }
         }
     }
 

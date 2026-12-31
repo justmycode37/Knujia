@@ -4,13 +4,14 @@
 use crate::page::{part, version};
 use crate::pages::{Place, page};
 use crate::{StatusCode, ask, header};
+use axum::Extension;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
 use knujia_core::Result;
 use knujia_core::time::Millis;
-use knujia_hub::{Hub, Topic};
+use knujia_hub::{Caller, Hub, Topic};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -33,17 +34,17 @@ pub struct Asked {
     since: Millis,
 }
 
-pub async fn live(State(hub): State<Arc<Hub>>, Path(name): Path<String>, Query(asked): Query<Asked>) -> Response {
+pub async fn live(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Query(asked): Query<Asked>) -> Response {
     let Some(place) = Place::read(&asked.place) else { return StatusCode::NOT_FOUND.into_response() };
     let Ok(project) = ask(move || hub.project(&name)).await else { return StatusCode::NOT_FOUND.into_response() };
-    let topics = [Topic::Events, Topic::Tasks, Topic::Landing];
+    let topics = [Topic::Events, Topic::Tasks, Topic::Landing, Topic::Chat];
     let (tx, rx) = channel(1);
     tokio::spawn(async move {
         let mut known: HashMap<&str, String> = HashMap::new();
         loop {
             let bell = project.bell.now();
-            let this = project.clone();
-            let found = ask(move || page(&this, place, asked.since).map(|page| page.parts)).await;
+            let (this, place, me) = (project.clone(), place.clone(), who.name.clone());
+            let found = ask(move || page(&this, &place, &me, asked.since).map(|page| page.parts)).await;
             // An event without news keeps the stream open.
             let news = found.and_then(|parts| {
                 let is_new = |(name, html): &(&'static str, _)| {

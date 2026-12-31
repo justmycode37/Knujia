@@ -1,6 +1,8 @@
 //! Second opinions that repair.
 
 use super::world::World;
+use knujia_hub::rows::Landing;
+use knujia_core::ids::{ChangeId, SubmissionId};
 use serde_json::json;
 
 const CODE: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
@@ -26,21 +28,25 @@ fn what_a_reviewer_repairs_goes_along() {
     assert_eq!(job["review"], "S2 by ann: One is a number now");
     assert_eq!((job["why"].as_str(), job["changed"][0].as_str()), (Some("Because."), Some("a.txt: +1 -1 lines")), "{job:#}");
     assert_eq!(ben.read("a.txt"), CODE.replace("one", "1"));
+    let page = world.project.handed(SubmissionId(2)).unwrap();
+    assert_eq!((page.title.as_str(), page.state, page.change, page.size.lines), ("One is a number now", Landing::Open, None, Some((1, 1))));
     ben.write("a.txt", &CODE.replace("one", "1").replace("two", "2"));
     let given = ben.ok("review", json!({ "verdict": "approve", "text": "Two was missing." }));
     assert_eq!(given["now"], "ann has to see what was changed in it.");
-    ann.agrees();
+    let heard = ann.agrees();
     world.settled();
     assert_eq!(world.trunk()["a.txt"], CODE.replace("one", "1").replace("two", "2"));
     // It was never a task of the reviewer's: one took it for that, and tried four calls to finish it.
     assert_eq!((job["for"].as_str(), job.get("task")), (Some("T2 Numbers"), None));
     assert!(ben.fails("land", json!({ "summary": "One", "why": "-" })).next[0].contains("call start"));
     assert!(ben.workspace.is_none());
-    let news = ann.news();
+    let news = heard + &ann.news();
     assert!(news.contains("S2 landed as C3") && news.contains("ben approves (repaired a.txt): Two was missing."), "{news}");
     assert_eq!((ann.workspace, ann.read("a.txt")), (None, world.trunk()["a.txt"].clone()));
     let detail = world.column("SELECT detail FROM changes WHERE id = 3").remove(0);
     assert!(detail.contains(r#""repaired":["a.txt"]"#), "{detail}");
+    let (page, size) = (world.project.handed(SubmissionId(2)).unwrap(), world.project.size(ChangeId(3)).unwrap());
+    assert_eq!((page.change, size.lines, size.seen_by.iter().map(|face| &*face.name).collect::<Vec<_>>()), (Some(ChangeId(3)), Some((2, 2)), vec!["ben"]));
 }
 
 /// Two mistakes stood at the end of a long yes, and its author couldn't find a way to read them.
@@ -436,14 +442,15 @@ fn fewer_tests_need_a_yes_whatever_turned_them_off() {
     world.settled();
     ann.start("Faster");
     ann.write("off", "");
-    ann.land("Faster");
+    let said = ann.land("Faster").to_string();
     // Both at once: only the one of them that is to blame waits.
     cid.start("Two more");
     cid.write("t/b.txt", "3\n4\n5\n6\n");
     cid.land("Two more");
     world.wait_for("the other one", || world.trunk()["t/b.txt"].contains('6'));
     world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests%'") == 1);
-    assert!(ann.news().contains("waits for a review: The check test ran 0 tests"));
+    // If the check is faster than the answer, it stands there.
+    assert!((said + &ann.news()).contains("The check test ran 0 tests"));
     let job = ben.ok("start", json!({}));
     assert!(job["checked_differently"][0].as_str().unwrap().starts_with("The check test ran 0 tests. Without this work it runs"), "{job:#}");
     ben.ok("review", json!({ "verdict": "approve", "text": "They are too slow." }));

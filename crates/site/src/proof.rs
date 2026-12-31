@@ -1,7 +1,7 @@
 //! What shows that something is better: a small page to touch, a picture, a clip, a number, a sentence.
 
 use crate::assets::{SCENE_CSS, SCENE_JS};
-use crate::marks::{colour, mark};
+use crate::people::{look, thread};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::HeaderName;
 use axum::response::{IntoResponse, Response};
@@ -63,10 +63,10 @@ pub fn stage(base: &str, c: &Landed, small: bool) -> Html {
     let scene = matches!(c.proof, Some(Proof::Scene(_))).then(|| format!("{base}/proof/{}/now", c.id.0));
     html! {
         @if small || inside.is_some() {
-            div class=(class) style={ "--agent:" (colour(c.who.n)) } data-scene=[&scene] data-title=[scene.as_ref().map(|_| &c.title)] {
+            div class=(class) style={ "--agent:" (thread(&c.who.name, c.who.n)) } data-scene=[&scene] data-title=[scene.as_ref().map(|_| &c.title)] {
                 // Until a scene says that it works, and if there is nothing to show, its maker stands there.
-                @if small && (scene.is_some() || inside.is_none()) { (mark(c.who.n, "landed", "large", None)) }
-                @if !small { span class="maker" { (mark(c.who.n, "landed", "large stands", Some(&format!("{} made this", c.who.name)))) } }
+                @if small && (scene.is_some() || inside.is_none()) { (look(&c.who, "large", None)) }
+                @if !small { span class="maker" { (look(&c.who, "large stands", Some(&format!("{} made this", c.who.name)))) } }
                 @if let Some(inside) = inside { (inside) }
             }
         }

@@ -4,9 +4,13 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::routing::get;
 use super::world::{Agent, once_in_three};
+use knujia_checks::{Ended, Slots, Stop, run};
 use knujia_core::Hash;
 use knujia_core::ids::TaskId;
+use knujia_core::objects::{EMPTY_TREE, MemoryStore};
+use knujia_core::policy::Check;
 use knujia_core::wire::{Response, pack, unpack};
+use knujia_hub::people::{add_person, put_in};
 use knujia_hub::{Project, Topic};
 use knujia_hub::server::{Person, Server, With, restore};
 use serde_json::{Value, json};
@@ -157,6 +161,7 @@ fn an_agent_joins_and_works() {
     let ann = hub.agent("ann");
     assert_eq!(hub.post("/api/projects", &hub.person, &json!({})).json(), json!({ "projects": ["p"] }));
     assert_eq!(hub.call(&ann, "start", json!({ "what": "Paint it" })).reply()["task"], "T1 Paint it");
+    assert!(hub.post("/api/p/kim/p/show", &ann, &json!({ "args": {} })).reply().to_string().contains("ann (you)"), "that is its whole address");
     assert_eq!(hub.project().read(|view| view.task(TaskId(1))).unwrap().agent.as_deref(), Some("ann"));
 }
 
@@ -180,7 +185,7 @@ fn a_token_opens_only_its_own_door() {
     for (path, token, code) in [
         ("/api/p/p/show", "kn_nobody", (401, "no_access")), ("/api/p/q/show", &ann, (401, "no_access")), ("/api/projects", &ann, (403, "only_people")),
         ("/api/join", &ann, (403, "only_people")), ("/api/link", &ann, (403, "only_people")), ("/api/p/p/policy", &ann, (403, "only_people")),
-        ("/api/p/r/show", &hub.person, (404, "no_project")), ("/api/p/..%2fhub/show", &hub.person, (404, "no_project")),
+        ("/api/p/r/show", &hub.person, (404, "no_project")), ("/api/p/kim/r/show", &hub.person, (404, "no_project")), ("/api/p/ben/p/show", &ann, (404, "no_project")), ("/api/p/..%2fhub/show", &hub.person, (404, "no_project")),
         ("/api/p/p/dance", &ann, (404, "unknown_command")), ("/api/dance", &hub.person, (404, "not_found")), ("/api/here/save", &ann, (404, "no_keeper")),
     ] {
         assert_eq!(hub.post(path, token, &json!({})).code(), (code.0, code.1.to_string()), "{path}");
@@ -191,6 +196,34 @@ fn a_token_opens_only_its_own_door() {
     assert_eq!(hub.send("POST", "/api/here/save", "", b"{}").code().0, 401);
     // An agent can't be the person.
     assert_eq!(hub.post("/api/join", &hub.person, &json!({ "project": "p", "name": "Kim" })).code(), (409, "name_taken".into()));
+}
+
+#[test]
+fn two_people_work_in_one_project_until_one_of_them_is_sent_away() {
+    let hub = Running::new();
+    let ann = hub.agent("ann");
+    let people = &hub.server.hub.people;
+    people.write(|db| add_person(db, "ben")).unwrap();
+    let ben = people.let_in_person("ben", None, "").unwrap();
+    let join = |project: &str, name: Value| hub.post("/api/join", &ben, &json!({ "project": project, "name": name, "session": "s" })).json();
+    // Until somebody puts him into it, there is no such project for him.
+    assert_eq!(join("kim/p", Value::Null)["code"], "no_project");
+    assert_eq!(hub.post("/api/projects", &ben, &json!({ "create": "p" })).json()["created"], "p", "everybody can have one of this name");
+    let place = people.find("kim/p", Some("kim")).unwrap();
+    people.write(|db| put_in(db, place.id, "ben")).unwrap();
+    assert_eq!(hub.post("/api/projects", &ben, &json!({})).json()["projects"], json!(["p", "kim/p"]));
+    assert_eq!(join("kim/p", json!("ann"))["code"], "name_taken", "she is Kim's");
+    let bob = join("kim/p", json!("bob"))["token"].as_str().unwrap().to_string();
+    let show = |token: &str, project: &str| hub.post(&format!("/api/p/{project}/show"), token, &json!({ "args": {} }));
+    assert!(show(&bob, "kim/p").reply().to_string().contains("bob (you)"));
+    assert_eq!([show(&bob, "p"), show(&bob, "ben/p"), show(&ann, "ben/p")].map(|answer| answer.code().1), ["no_access", "no_access", "no_project"]);
+    let owners = hub.project().read(|view| view.column::<String>("SELECT owner FROM agents WHERE name IN ('ann', 'bob') ORDER BY name", ())).unwrap();
+    assert_eq!((owners, hub.project().people().unwrap()), (vec!["kim".into(), "ben".into()], vec!["kim".into(), "ben".into()]));
+    people.send_away(&place, "ben").unwrap();
+    assert_eq!(show(&bob, "kim/p").code(), (401, "no_access".into()));
+    assert_eq!([join("kim/p", json!("bob"))["code"].clone(), show(&ben, "kim/p").json()["code"].clone()], ["no_project", "no_project"]);
+    assert_eq!(show(&ben, "p").status, 200);
+    assert_eq!(show(&ann, "p").status, 200);
 }
 
 #[test]
@@ -311,16 +344,6 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
 }
 
-#[test]
-fn what_let_a_program_in_does_not_outlive_the_hub_that_was_asking_it() {
-    let home = tempfile::tempdir().unwrap();
-    let key = home.path().join("hub/lobby/7/.knujia/home/.claude/key");
-    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
-    std::fs::write(&key, "KEY").unwrap();
-    let _hub = Server::open(home.path()).unwrap();
-    assert!(!home.path().join("hub/lobby").exists());
-}
-
 /// Whoever finds the file locked ends the process in it.
 #[test]
 fn a_number_from_before_a_crash_is_never_in_a_file_that_is_locked() {
@@ -387,7 +410,105 @@ fn whoever_has_only_the_cookie_can_look_and_nothing_else() {
     assert_eq!(hub.send("POST", "/", &format!("authorization: Bearer {token}\r\n"), b"").body, b"kim");
     // A name that leads to this computer for a moment.
     let elsewhere = hub.raw(&request("GET", "/", &format!("host: evil.example\r\n{cookie}"), b"")).unwrap();
-    assert_eq!(elsewhere.body, b"nobody");
+    assert_eq!(elsewhere.status, 421);
+}
+
+/// What stands in front of a hub for others sends this along.
+const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn a_hub_for_others_runs_nobodys_checks() {
+    let hub = Running::new();
+    hub.server.publish("https://hub.example", SECRET).unwrap();
+    hub.agent("ann");
+    let project = hub.project();
+    let (mark, elsewhere) = (hub.home.as_ref().unwrap().path().join("mark"), tempfile::tempdir().unwrap());
+    let rules = json!({ "checks": [{ "name": "test", "run": format!("touch '{0}' '{1}/mark'", mark.display(), elsewhere.path().display()) }] });
+    project.set_policy(project.policy().with(rules.as_object().unwrap()).unwrap()).unwrap();
+    let mut ann = Agent::new(&project, knujia_hub::Caller { name: "ann".into(), ..Default::default() });
+    ann.write("a.txt", "a\n");
+    ann.land("Something");
+    soon("somebody says why it waits", || project.trouble().is_some_and(|says| says.contains("runs no checks")));
+    // Also after it has tried again.
+    std::thread::sleep(Duration::from_millis(300));
+    let said = ann.land("Something")["held_up"].to_string();
+    assert!(said.contains("What needs one waits"), "{said}");
+    assert!(!mark.exists() && !elsewhere.path().join("mark").exists() && !hub.home.as_ref().unwrap().path().join("hub/slots").exists());
+}
+
+#[test]
+fn a_stranger_holds_no_place_for_long_and_who_has_a_token_does() {
+    let hub = Running::new();
+    hub.server.publish("https://hub.example", SECRET).unwrap();
+    let ann = hub.agent("ann");
+    let ours = request("POST", "/api/p/p/show", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}");
+    let mut agent = BufReader::new(hub.connect());
+    agent.get_mut().write_all(&ours).unwrap();
+    assert_eq!(receive(&mut agent).unwrap().status, 200);
+    let half = |text: String| {
+        let mut stream = hub.connect();
+        stream.write_all(text.as_bytes()).unwrap();
+        let begun = Instant::now();
+        // It is over, and not only this read.
+        _ = std::io::copy(&mut stream, &mut std::io::sink());
+        begun.elapsed()
+    };
+    let login = |head: &str| format!("POST /api/login HTTP/1.1\r\nhost: x\r\n{head}content-length: 100\r\n\r\n{{");
+    std::thread::scope(|s| {
+        let all = ["GET / HTTP/1.1\r\nhost: x\r\n".to_string(), login(""), login(&format!("knujia-front: {SECRET}\r\n"))];
+        for held in all.map(|text| s.spawn(|| half(text))) {
+            assert!(held.join().unwrap() < Duration::from_secs(20), "for others a minute is too long");
+        }
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    agent.get_mut().write_all(&ours).unwrap();
+    assert_eq!(receive(&mut agent).unwrap().status, 200);
+}
+
+#[test]
+fn whoever_gets_an_answer_before_all_is_read_still_hears_it() {
+    let hub = Running::with(With { site: names(), here: None });
+    let large = vec![b'x'; 3 << 20];
+    std::thread::scope(|s| {
+        for path in ["/", "/nowhere", "/api/p/p/show"] {
+            let (hub, large) = (&hub, &large);
+            s.spawn(move || (0..10).for_each(|_| assert!([200, 401, 404].contains(&hub.send("POST", path, "", large).status), "{path}")));
+        }
+    });
+}
+
+#[test]
+fn a_hub_for_others_opens_only_to_what_stands_in_front_of_it() {
+    let hub = Running::with(With { site: names(), here: None });
+    for (origin, front) in [("http://hub.example", SECRET), ("https://hub.example/", SECRET), ("https://", SECRET), ("https://a\"b", SECRET), ("https://hub.example", "short")] {
+        assert!(hub.server.publish(origin, front).is_err(), "{origin} {front}");
+    }
+    assert_eq!(hub.server.hub.origin(), None);
+    hub.server.publish("https://hub.example", SECRET).unwrap();
+    assert_eq!(hub.server.hub.origin(), Some("https://hub.example"));
+
+    let ann = hub.agent("ann");
+    let digits = || hub.post("/api/code", &hub.person, &json!({})).json()["code"].clone();
+    let link = || hub.post("/api/link", &hub.person, &json!({})).json()["url"].as_str().unwrap().to_string();
+    let front = format!("knujia-front: {SECRET}\r\n");
+    assert_eq!(hub.send("GET", "/api", &front, b"").json(), json!({ "knujia": knujia_core::VERSION }));
+    // Without the secret only a token opens something, and nothing says that somebody is near or that it is ours.
+    for past in ["", "knujia-front: \r\n", "knujia-front: 1123456789abcdef0123456789abcdef\r\n", "x-forwarded-host: hub.example\r\nx-forwarded-for: 127.0.0.1\r\n"] {
+        assert_eq!(["/", &link(), "/api"].map(|path| hub.send("GET", path, past, b"").status), [421, 421, 401], "{past}");
+        assert_eq!(hub.send("POST", "/api/login", past, json!({ "code": digits() }).to_string().as_bytes()).status, 401);
+        let with_token = format!("{past}authorization: Bearer {ann}\r\n");
+        assert_eq!(hub.send("POST", "/api/here/save", &with_token, b"{}").status, 403);
+        assert_eq!(hub.send("GET", "/", &with_token, b"").status, 421);
+        assert_eq!(hub.send("POST", "/api/p/p/show", &with_token, b"{}").status, 200);
+    }
+    let answer = hub.send("GET", &link(), &front, b"");
+    assert!(answer.headers.contains("strict-transport-security: max-age=31536000"), "{}", answer.headers);
+    assert!(answer.headers.contains("set-cookie: __Host-knujia=") && answer.headers.contains("; Secure"), "{}", answer.headers);
+    let (cookie, _) = signed_in(&answer);
+    assert_eq!(hub.send("GET", "/", &format!("{front}{cookie}"), b"").body, b"kim");
+    // One that another website with the same ending could have set.
+    assert_eq!(hub.send("GET", "/", &format!("{front}{}", cookie.replace("__Host-", "")), b"").body, b"nobody");
+    assert_eq!(hub.send("POST", "/api/login", &front, json!({ "code": digits() }).to_string().as_bytes()).status, 200);
 }
 
 #[test]
@@ -495,10 +616,6 @@ fn what_is_no_proper_request_is_refused() {
     });
     for body in [&b"{nope"[..], b"\0\0\0", b"\xff\xff\xff\xff{}", b"[1]", b"{\"args\":5}", br#"{"desk":{"tree":"x"}}"#] {
         assert_eq!(hub.send("POST", "/api/p/p/show", &token, body).code().0, 400, "{body:?}");
-    }
-    // Whoever is refused in the middle of sending still hears why.
-    for _ in 0..20 {
-        assert_eq!(hub.send("POST", "/api/p/p/show", "", &[b'x'; 3 << 20]).code().0, 401);
     }
     for noise in [&b"\0\0\0\0\r\n\r\n"[..], b"GET\r\n\r\n", &[b'x'; 200_000]] {
         assert!(hub.raw(noise).is_none_or(|answer| answer.status >= 400));
@@ -636,7 +753,7 @@ fn a_page_that_stays_open_does_not_hold_up_the_end() {
     }
     let hub = Running::with(With { site: Router::new().route("/news", get(news)), here: None });
     let mut page = BufReader::new(hub.connect());
-    page.get_mut().write_all(&request("GET", "/news", "host: x\r\n", b"")).unwrap();
+    page.get_mut().write_all(&request("GET", "/news", "host: localhost\r\n", b"")).unwrap();
     assert_eq!(receive(&mut page).unwrap().status, 200);
     let begun = Instant::now();
     hub.stop();
@@ -739,15 +856,22 @@ fn what_is_left_of_a_check_ends_before_the_hub_can_be_asked() {
         return;
     }
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join("hub/slots/p/1");
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut command = std::process::Command::new("/bin/sleep");
-    command.arg("600");
-    let walls = knujia_checks::Walls { own: vec![dir.clone()], whose: Some(dir.clone()), ..Default::default() };
-    knujia_checks::confine(&mut command, &walls, &dir, "home", "tmp").unwrap();
-    let mut left = command.spawn().unwrap();
-    let server = Server::open(home.path()).unwrap();
-    // Nobody else ends it.
-    assert!(!left.wait().unwrap().success());
-    drop(server);
+    let dir = home.path().join("hub/slots/p");
+    let is_up = dir.join("1/home/up");
+    std::thread::scope(|threads| {
+        let check = threads.spawn(|| {
+            let slots = Slots::new(&dir, 1, &std::env::home_dir().unwrap(), &[]).unwrap();
+            slots.keep_free(0);
+            let slot = slots.take(&MemoryStore::default(), *EMPTY_TREE, |_| false, &Stop::default()).unwrap();
+            run(&slot, &Check::new("sleeps", "touch ~/up; exec sleep 600"), &Stop::default())
+        });
+        let begun = Instant::now();
+        while !is_up.exists() {
+            assert!(begun.elapsed() < Duration::from_secs(300) && !check.is_finished(), "it never began");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _server = Server::open(home.path()).unwrap();
+        // Nobody else ends it.
+        assert_eq!(check.join().unwrap().ended, Ended::NotRun);
+    });
 }

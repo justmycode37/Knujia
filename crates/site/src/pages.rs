@@ -1,20 +1,31 @@
 //! The pages: what a person can look at, drawn from what `view.rs` found out.
 
+use crate::about::about;
+use crate::change::{change, handed};
+use crate::chat;
+use crate::days;
 use crate::marks::mark;
 use crate::page::{Page, alone, count, day, many, time};
+use crate::people::look;
 use crate::proof::stage;
 use knujia_core::Result;
-use knujia_core::ids::ChangeId;
-use knujia_core::time::{Millis, now};
+use knujia_core::ids::{ChangeId, MessageId, Ref, SubmissionId, parse_ref};
+use knujia_core::time::{Millis, now, zone};
 use knujia_hub::Project;
-use knujia_hub::view::{Done, Face, Glance, Landed, Mood, Proof, Since, Team, Today};
+use knujia_hub::view::{Done, Face, Glance, Landed, Since, Team, Today};
 use maud::{Html, html};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Place {
     Today,
+    /// The newest, or where one message is.
+    Chat(Option<MessageId>),
     Team,
+    /// One of its documents. Nothing is the README.
+    About(String),
     Change(ChangeId),
+    /// What waits in line.
+    Handed(SubmissionId),
 }
 
 impl Place {
@@ -22,16 +33,26 @@ impl Place {
     pub fn read(path: &str) -> Option<Place> {
         match path.trim_matches('/') {
             "" => Some(Place::Today),
+            "chat" => Some(Place::Chat(None)),
             "team" => Some(Place::Team),
-            path => path.strip_prefix("change/")?.parse().ok().map(Place::Change),
+            "about" => Some(Place::About(String::new())),
+            path if path.starts_with("about/") => Some(Place::About(path["about/".len()..].into())),
+            path => match parse_ref(path.strip_prefix("change/").or(path.strip_prefix("chat/")).unwrap_or(path))? {
+                Ref::Change(id) => Some(Place::Change(id)),
+                Ref::Submission(id) => Some(Place::Handed(id)),
+                Ref::Message(id) => Some(Place::Chat(Some(id))),
+                _ => None,
+            },
         }
     }
 
     /// Its word in the bar, which is also the way back.
-    pub fn word(self) -> &'static str {
+    pub fn word(&self) -> &'static str {
         match self {
-            Place::Today | Place::Change(_) => "",
+            Place::Today | Place::Change(_) | Place::Handed(_) => "",
+            Place::Chat(_) => "chat",
             Place::Team => "team",
+            Place::About(_) => "about",
         }
     }
 }
@@ -43,18 +64,21 @@ fn seen(all: usize) -> usize {
     if all == 41 { 41 } else { 40 }
 }
 
-pub fn page(project: &Project, place: Place, since: Millis) -> Result<Page> {
+pub fn page(project: &Project, place: &Place, who: &str, since: Millis) -> Result<Page> {
     let base = format!("/p/{}", project.name);
     match place {
         Place::Today => today(project, &base, since),
-        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &[], parts: vec![("team", team(&project.team()?))] }),
-        Place::Change(id) => change(project, &base, id),
+        Place::Chat(at) => chat::page(project, &base, who, *at),
+        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &[], parts: vec![("team", team(&project.team()?))], foot: None }),
+        Place::About(path) => about(project, &base, path),
+        Place::Change(id) => change(project, &base, *id),
+        Place::Handed(id) => handed(project, &base, *id),
     }
 }
 
 /// Somebody, and what there is to say about them.
 fn row(face: &Face, does: &str) -> Html {
-    html! { li data-key=(face.name) { (mark(face.n, face.mood.word(), "", None)) p { b { (face.name) } small { (does) } } } }
+    html! { li data-key=(face.name) { (look(face, "", None)) p { b { (face.name) } @if !does.is_empty() { small { (does) } } } } }
 }
 
 // --- Today ---
@@ -64,26 +88,34 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
     Ok(Page {
         title: format!("Today · {}", project.name),
         class: "wide",
-        own: &["today", "change"],
+        own: &["today", "change", "days", "numbers"],
         parts: vec![
             ("trouble", html! {
                 // What only the owner of this computer can do something about. It goes away by itself.
                 @if project.is_damaged() { div class="notice" { p { "Something in " (project.name) " is damaged." } (go_back(&project.name, project.copied())) } }
                 @else if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
             }),
+            ("pace", days::pace(base, &project.pace(now(), zone(now()))?)),
             ("work", at_work(&team)),
             ("news", if t.done.is_empty() { quiet(&team) } else { news(base, &t) }),
         ],
+        foot: None,
     })
 }
 
+/// However many there are, what has landed stays on the first screen.
 fn at_work(team: &Team) -> Html {
+    let newest: Vec<_> = team.at_work.iter().rev().collect();
+    let few = if newest.len() == SIX + 1 { SIX + 1 } else { SIX };
     html! {
         @if !team.at_work.is_empty() {
             section {
                 h2 { "At work" }
-                ul class="rows two" { @for w in team.at_work.iter().take(seen(team.at_work.len())) { (row(&w.face, &w.does)) } }
-                (rest(team.at_work.len()))
+                ul class="rows two" { @for w in newest.iter().take(few) { (row(&w.face, &w.does)) } }
+                @if newest.len() > few { details class="rest" data-key="rest" {
+                    summary { (count(newest.len() - few)) " more" }
+                    ul class="rows two" { @for w in newest.iter().skip(few).take(seen(newest.len())) { (row(&w.face, &w.does)) } }
+                } }
             }
         }
     }
@@ -119,7 +151,7 @@ fn done(base: &str, d: &Done, shown: &[ChangeId]) -> Html {
     let card = d.changes.iter().find(|c| shown.contains(&c.id));
     html! {
         li data-key=(newest.id) {
-            (mark(newest.who.n, "landed", "", None))
+            (look(&newest.who, "", None))
             div {
                 @if d.all == 1 { a href=(link(newest)) { b { (d.title) } small { (newest.who.name) " · " (time(newest.at)) } } }
                 @else { details {
@@ -133,17 +165,17 @@ fn done(base: &str, d: &Done, shown: &[ChangeId]) -> Html {
 }
 
 /// "ann", "ann and bob", "ann, bob and 3 others".
-fn some(names: &[&str]) -> String {
+pub fn some(names: &[impl AsRef<str>]) -> String {
     match names {
-        [a, b, _, others @ ..] => format!("{a}, {b} and {}", many(others.len() + 1, "other")),
-        names => names.join(" and "),
+        [a, b, _, others @ ..] => format!("{}, {} and {}", a.as_ref(), b.as_ref(), many(others.len() + 1, "other")),
+        names => names.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" and "),
     }
 }
 
 /// The first day of a project.
 fn quiet(team: &Team) -> Html {
     let who = team.at_work.first().map(|w| &w.face).or(team.free.first());
-    let figure = mark(who.map_or(0, |f| f.n), who.map_or("waiting", |f| f.mood.word()), "huge", None);
+    let figure = mark(who.and_then(|f| f.n).unwrap_or(0), who.map_or("waiting", |f| f.mood.word()), "huge", None);
     let lead = if !team.at_work.is_empty() { "What your agents finish will be here." } else { "Open its folder in Claude Code, Codex or Antigravity and say what you want. Your agent finds its way in by itself." };
     alone(&figure, &html! { h1 { "Nothing has landed yet." } }, lead)
 }
@@ -152,40 +184,13 @@ fn quiet(team: &Team) -> Html {
 
 fn team(team: &Team) -> Html {
     let at_work = team.at_work.iter().map(|w| (&w.face, &*w.does));
-    let free = team.free.iter().map(|face| (face, if face.mood == Mood::Asleep { "is asleep" } else { "has nothing to do" }));
+    let free = team.free.iter().map(|face| (face, ""));
     let all = team.at_work.len() + team.free.len();
     html! {
         h1 class="unseen" { "Team" }
         ul class="rows two" { @for (face, does) in at_work.chain(free).take(seen(all)) { (row(face, does)) } }
         (rest(all))
     }
-}
-
-// --- One change ---
-
-fn change(project: &Project, base: &str, id: ChangeId) -> Result<Page> {
-    let whole = project.whole(id)?;
-    let c = &whole.change;
-    let is_alone = matches!(c.proof, None | Some(Proof::Scene(_)));
-    let article = html! {
-        article class="proof" {
-            @if is_alone { (mark(c.who.n, "landed", "huge", Some(&format!("{} made this", c.who.name)))) }
-            header { h1 { (c.title) } @if whole.is_gone { p class="lead" { "This was taken back." } } @else if !c.say.is_empty() { p class="lead" { (c.say) } } }
-            (stage(base, c, false))
-            @if matches!(c.proof, Some(Proof::Pair(..))) {
-                fieldset class="which" {
-                    legend class="skip" { "Which one you see" }
-                    label { input type="radio" name="which" value="was"; "Before" }
-                    label { input type="radio" name="which" value="now" checked; "Now" }
-                }
-            }
-            @if !whole.why.is_empty() || !whole.ruled_out.is_empty() { dl class="told" {
-                @if !whole.why.is_empty() { dt { "Why" } dd { (whole.why) } }
-                @if !whole.ruled_out.is_empty() { dt { "Decided against" } dd { (whole.ruled_out) } }
-            } }
-        }
-    };
-    Ok(Page { title: format!("{} · {}", c.title, project.name), class: "wide", own: &["change"], parts: vec![("change", article)] })
 }
 
 // --- Outside of a project ---
@@ -196,14 +201,14 @@ pub fn projects(all: &[(Option<Glance>, String)]) -> Page {
         h1 class="unseen" { "Your projects" }
         ul class="projects" { @for (glance, name) in all { li { (project(glance.as_ref(), name)) } } }
     };
-    Page { title: "Knujia".into(), class: "wide", own: &["first"], parts: vec![("projects", list)] }
+    Page { title: "Knujia".into(), class: "wide", own: &["first"], parts: vec![("projects", list)], foot: None }
 }
 
 fn project(glance: Option<&Glance>, name: &str) -> Html {
     let at_work = glance.map_or(&[][..], |g| &g.at_work);
     html! {
         a class="project" href={ "/p/" (name) } {
-            @if !at_work.is_empty() { span class="cast" { @for face in at_work.iter().take(SIX) { (mark(face.n, face.mood.word(), "stands", None)) } } }
+            @if !at_work.is_empty() { span class="cast" { @for face in at_work.iter().take(SIX) { (look(face, "stands", None)) } } }
             h2 { (name) }
             footer {
                 span {
@@ -227,7 +232,7 @@ pub fn sign_in() -> Page {
             input class="digits" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus;
         }
     };
-    Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("door", form)] }
+    Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("door", form)], foot: None }
 }
 
 /// The hub begins again for it. The script waits for that, and then loads the page.
@@ -248,10 +253,10 @@ fn go_back(name: &str, copied: Option<Millis>) -> Html {
 /// For a project that can't be opened any more.
 pub fn damaged(name: &str, copied: Option<Millis>) -> Page {
     let door = html! { section class="quiet" { (mark(0, "stuck", "huge", None)) h1 { (name) " can’t be opened." } div class="lead" { (go_back(name, copied)) } } };
-    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", door)] }
+    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", door)], foot: None }
 }
 
 /// For what isn't there.
 pub fn door(state: &str, title: &str, lead: &str) -> Page {
-    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", alone(&mark(0, state, "huge", None), &html! { h1 { (title) } }, lead))] }
+    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", alone(&mark(0, state, "huge", None), &html! { h1 { (title) } }, lead))], foot: None }
 }

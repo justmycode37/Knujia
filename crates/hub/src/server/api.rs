@@ -1,8 +1,9 @@
 //! Everything under /api. Bodies are packets (core/wire.rs), errors are JSON with their status.
 
-use super::access::{Identity, bearer, stranger, text};
+use super::access::{bearer, text};
 use super::{HERE_LASTS, Server, With, tell};
 use crate::hub::Caller;
+use crate::people::{Identity, Need, stranger};
 use crate::project::Project;
 use crate::team::Newcomer;
 use crate::{Topic, db};
@@ -32,8 +33,6 @@ const FILES: usize = MAX_FILE as usize + (1 << 20);
 const LARGE: usize = 64 << 10;
 /// How long nothing at all may come in the middle of a body.
 const SILENCE: Duration = Duration::from_secs(30);
-/// How long somebody who is refused may go on sending.
-const LINGER: Duration = Duration::from_secs(2);
 /// Contents in one answer. The client asks again for the rest.
 const FETCHED: usize = 8 << 20;
 /// Of the name of a model, a program or a conversation.
@@ -41,15 +40,10 @@ const NAME: usize = 200;
 
 impl Server {
     /// `Err` only when the hub ends and somebody waits.
-    /// `near`: it comes from this computer.
-    pub(super) async fn api(self: Arc<Self>, request: Request<Body>, with: &Arc<With>, near: bool) -> io::Result<Response> {
+    /// `is_through`: it came the way that people come. Any other way only a token opens something.
+    pub(super) async fn api(self: Arc<Self>, request: Request<Body>, with: &Arc<With>, is_through: bool) -> io::Result<Response> {
         let (head, mut body) = request.into_parts();
-        let answer = self.route(&head, &mut body, with, near).await;
-        if answer.is_err() {
-            // Closing the connection while they still send would take the answer from them.
-            let until = Instant::now() + LINGER;
-            while let Ok(Some(Ok(_))) = tokio::time::timeout_at(until, body.frame()).await {}
-        }
+        let answer = self.route(&head, &mut body, with, is_through).await;
         let (status, body) = match answer {
             Ok(Some(body)) => (200, body),
             // The caller hangs up without an answer. The client asks again then, and finds the next hub.
@@ -64,13 +58,17 @@ impl Server {
         Ok(answer.expect("these headers are fine"))
     }
 
-    async fn route(self: Arc<Self>, head: &Parts, body: &mut Body, with: &Arc<With>, near: bool) -> Result<Option<Vec<u8>>> {
+    async fn route(self: Arc<Self>, head: &Parts, body: &mut Body, with: &Arc<With>, is_through: bool) -> Result<Option<Vec<u8>>> {
         let path = head.uri.path();
         let path: Vec<&str> = path.split('/').skip(2).collect();
-        if head.method == Method::GET && matches!(path[..], [] | [""]) {
-            return json(json!({ "knujia": VERSION, "pid": std::process::id() }));
+        if is_through && head.method == Method::GET && matches!(path[..], [] | [""]) {
+            // Only somebody on the same computer can do something with the process.
+            return json(match self.hub.origin() {
+                Some(_) => json!({ "knujia": VERSION }),
+                None => json!({ "knujia": VERSION, "pid": std::process::id() }),
+            });
         }
-        if path[..] == ["login"] && head.method == Method::POST {
+        if is_through && path[..] == ["login"] && head.method == Method::POST {
             // Only browsers say this. A website may not guess the digits, or use them up.
             if head.headers.contains_key("sec-fetch-site") {
                 return Err(err!("no_access", "A website can't use this hub.").status(403));
@@ -80,7 +78,7 @@ impl Server {
         }
         // Their hub may be another one, so we needn't know them. The keeper looks whose the directory is.
         if let (["here", command], &Method::POST) = (&path[..], &head.method) {
-            if !near || head.headers.contains_key("sec-fetch-site") {
+            if !is_through || head.headers.contains_key("sec-fetch-site") {
                 return Err(err!("no_access", "This is only for programs on the same computer.").status(403));
             }
             return self.at_home(command, head, body, with).await;
@@ -92,12 +90,8 @@ impl Server {
             return Err(nothing_here());
         }
         match path[..] {
-            ["p", project, what] => {
-                if by.project.as_deref().is_some_and(|own| own != project) {
-                    return Err(stranger());
-                }
-                self.in_project(by, project, what, head, body).await
-            }
+            ["p", project, what] => self.in_project(by, project, what, head, body).await,
+            ["p", owner, project, what] => self.in_project(by, &format!("{owner}/{project}"), what, head, body).await,
             _ if !by.who.person => Err(err!("only_people", "This needs the token of a person.").status(403)),
             ["link"] => {
                 let code = self.access.link(&by.who.name, token)?;
@@ -109,11 +103,11 @@ impl Server {
             }
             ["projects"] => {
                 let body = self.receive(head, body, BODY).await?;
-                self.turn(move |server| server.projects(&body)).await
+                self.turn(move |server| server.projects(&by.who.name, &body)).await
             }
             ["join"] => {
                 let body = self.receive(head, body, BODY).await?;
-                self.turn(move |server| server.join(&body, token)).await
+                self.turn(move |server| server.join(&by.who.name, &body, token)).await
             }
             _ => Err(nothing_here()),
         }
@@ -173,25 +167,29 @@ impl Server {
         }
         let Args { code } = read(body)?;
         let invited = self.access.digits(&code).await.ok_or_else(|| err!("wrong_code", "This code is wrong, or it is too old.").status(403).next("Get a new one with knujia login on the computer that has access. It is good for two minutes."))?;
-        self.turn(move |server| json(json!({ "token": server.access.let_in_invited(&invited)? }))).await
+        self.turn(move |server| json(json!({ "token": server.access.let_in(&invited)? }))).await
     }
 
-    fn projects(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn projects(&self, person: &str, body: &[u8]) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Args {
             create: Option<String>,
         }
         match read::<Args>(body)?.create {
-            None => json(json!({ "projects": self.hub.projects()? })),
+            None => {
+                let all = self.hub.people.projects_of(person)?;
+                // One's own go by their name alone.
+                json(json!({ "projects": all.iter().map(|place| if place.owner == person { place.name.clone() } else { place.address() }).collect::<Vec<_>>() }))
+            }
             Some(name) => {
-                let created = self.hub.create(&name)?;
+                let created = self.hub.begin(person, &name)?;
                 self.wake.notify_one();
                 json(json!({ "created": created.name }))
             }
         }
     }
 
-    fn join(&self, body: &[u8], by: Hash) -> Result<Option<Vec<u8>>> {
+    fn join(&self, person: &str, body: &[u8], by: Hash) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Args {
             project: String,
@@ -204,15 +202,13 @@ impl Server {
             session: String,
         }
         let Args { project, name, model, client, session } = read(body)?;
-        if let Some(name) = name.as_ref().filter(|name| self.access.is_person(name)) {
-            return Err(err!("name_taken", "{name} is a person.").status(409).next("Choose another name."));
-        }
         if [&model, &client, &session].iter().any(|text| text.len() > NAME) {
             fail!("bad_input", "The model, the client and the session have up to {NAME} letters.");
         }
-        let project = self.hub.project(&project)?;
-        let who = project.join(&Newcomer { name, model, program: client, session, person: false })?;
-        let token = self.access.let_in(Some(&project.name), &who, Some(by))?;
+        let place = self.hub.people.find(&project, Some(person))?;
+        place.allow(Need::Work)?;
+        let who = self.hub.enter(&place)?.join(&Newcomer { name, model, program: client, session, owner: person.into(), person: false })?;
+        let token = self.hub.people.let_in(place.id, &who, by)?;
         json(json!({ "agent": who.name, "model": who.model, "token": token }))
     }
 
@@ -221,15 +217,27 @@ impl Server {
         if id.len() > 100 {
             fail!("bad_input", "The id of a call has up to 100 letters.");
         }
-        let (name, what) = (project.to_string(), what.to_string());
-        let project = match self.hub.is_open(project) {
+        let place = self.hub.people.find(project, Some(&by.who.owner))?;
+        if by.project.is_some_and(|own| own != place.id) {
+            // Its person can find that one, so they can let it in there.
+            return Err(stranger());
+        }
+        place.allow(Need::Work)?;
+        let what = what.to_string();
+        let project = match self.hub.is_open(&place.file) {
             Some(project) => project,
-            None => self.turn(move |server| server.hub.project(&name)).await?,
+            None => self.turn(move |server| server.hub.enter(&place)).await?,
         };
         let body = self.receive(head, body, FILES).await?;
+        if let Ok(minutes) = text(&head.headers, "x-knujia-zone").parse() {
+            project.presence.is_in(&by.who.name, minutes);
+        }
         match what.as_str() {
             "blobs" => self.turn(move |_| keep(&project, &body)).await,
-            "gone" => self.turn(move |_| project.has_ended(&by.who).and_then(|()| json(json!({})))).await,
+            "gone" => self.turn(move |_| {
+                project.has_ended(&by.who);
+                json(json!({}))
+            }).await,
             "fetch" => self.turn(move |_| fetch(&project, &body)).await,
             _ => {
                 let got = text(&head.headers, "x-knujia-got").to_string();

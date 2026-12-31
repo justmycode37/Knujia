@@ -16,6 +16,8 @@ pub enum Topic {
     Tasks,
     /// A submission may be reviewed, or go on.
     Landing,
+    /// Somebody has said something in the chat.
+    Chat,
     /// Anything at all.
     Events,
 }

@@ -414,7 +414,7 @@ fn a_check_reaches_no_service_of_the_system_and_no_socket_that_is_a_file() {
 
 /// Whoever is there instead of the hub is sent tokens. A check that reaches it could read all projects.
 #[test]
-fn nobody_takes_the_place_of_the_hub_and_only_agents_reach_it() {
+fn nobody_reaches_the_hub_or_takes_its_place() {
     if inside() {
         return;
     }
@@ -425,50 +425,17 @@ fn nobody_takes_the_place_of_the_hub_and_only_agents_reach_it() {
     let perl = |how: &str| format!("perl -MIO::Socket::IP -e 'print IO::Socket::IP->new({how}) ? 1 : 0'");
     let connect = |port: u16| perl(&format!("PeerHost => q(127.0.0.1), PeerPort => {port}"));
     let listen = |host: &str, port: u16| perl(&format!("LocalHost => q({host}), LocalPort => {port}, Listen => 1, ReuseAddr => 1"));
-    let agent = |line: &str| {
-        let dir = tempfile::tempdir().unwrap();
-        let mut command = Command::new("/usr/bin/env");
-        knujia_checks::confine(&mut command, &knujia_checks::Walls { own: vec![dir.path().into()], asks_hub: true, ..Default::default() }, dir.path(), "home", "tmp").unwrap();
-        String::from_utf8(command.args(["/bin/sh", "-c", line]).current_dir(dir.path()).output().unwrap().stdout).unwrap()
-    };
-    let lines = format!("{}; {}", connect(port), connect(free));
-    assert_eq!((world.says(&lines), agent(&lines)), ("01".into(), "11".into()));
+    assert_eq!(world.says(&format!("{}; {}", connect(port), connect(free))), "01");
     // Also while the hub is away.
     drop((hub, other));
-    let lines = format!("{}; {}; {}; {}", listen("127.0.0.1", port), listen("0.0.0.0", port), listen("::", port), listen("127.0.0.1", free));
-    assert_eq!((world.says(&lines), agent(&lines)), ("0001".into(), "0001".into()));
+    assert_eq!(world.says(&format!("{}; {}; {}; {}", listen("127.0.0.1", port), listen("0.0.0.0", port), listen("::", port), listen("127.0.0.1", free))), "0001");
 }
 
-/// Codex asked the keychain, got no answer, and ended before its first word.
+/// Whatever is written in Rust asks the keychain, and gets no answer.
 #[cfg(target_os = "macos")]
 #[test]
 fn good_certificates_are_known_without_the_keychain() {
     assert_eq!(World::new(1).says("grep -q 'BEGIN CERTIFICATE' \"$SSL_CERT_FILE\" && echo known"), "known");
-}
-
-/// Whoever may talk to the session's bus or to Docker has others do what it can't do itself.
-#[cfg(target_os = "linux")]
-#[test]
-fn an_agent_gets_no_sockets_that_are_files_on_linux() {
-    use std::os::unix::net::{UnixListener, UnixStream};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("bus");
-    if let Some(bus) = std::env::var_os("KNUJIA_TEST_BUS") {
-        // This is the one behind the walls, started below.
-        let refused = |outcome: std::io::Result<()>| outcome.unwrap_err().kind() == std::io::ErrorKind::PermissionDenied;
-        assert!(refused(UnixStream::connect(bus).map(drop)) && refused(UnixListener::bind(&path).map(drop)));
-        UnixStream::pair().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert!(Command::new("true").status().unwrap().success());
-        return;
-    }
-    let _bus = UnixListener::bind(&path).unwrap();
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    knujia_checks::confine(&mut command, &knujia_checks::Walls { own: vec!["/tmp".into()], no_sockets: true, ..Default::default() }, dir.path(), "home", "tmp").unwrap();
-    command.args(["--exact", "it::escapes::an_agent_gets_no_sockets_that_are_files_on_linux"]).env("KNUJIA_TEST_BUS", &path);
-    let out = command.output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
 }
 
 /// Better no check than one that may do everything.

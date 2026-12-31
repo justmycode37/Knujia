@@ -1,9 +1,9 @@
-use knujia_checks::{Ended, Group, Outcome, Slots, Stop, guard, inside, run};
+use knujia_checks::{Ended, Outcome, Slots, Stop, guard, inside, run};
 use knujia_core::objects::{Draft, FileRef, Kind, MemoryStore, EMPTY_TREE};
 use knujia_core::policy::{Check, Measure};
 use knujia_core::Hash;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};

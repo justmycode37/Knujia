@@ -1030,14 +1030,17 @@ fn pair(b_p: &Parsed, b: &Row, s_p: &Parsed, s: &Row) -> Vec<Option<usize>> {
         }
     }
     // What stands in the same place as before, and is the same kind of thing, is what it became.
-    for hunk in all.iter().filter(|h| h.a.len() == h.b.len()) {
+    for hunk in &all {
         let same = |(i, j): (usize, usize)| {
             let (old, new) = (&b.units[i], &s.units[j]);
             pairs[i].is_none() && !taken[j] && old.node.kind_id() == new.node.kind_id()
                 && old.key.is_none() && new.key.is_none()
         };
-        if hunk.a.clone().zip(hunk.b.clone()).all(same) {
-            hunk.a.clone().zip(hunk.b.clone()).for_each(|(i, j)| pairs[i] = Some(j));
+        // If there are more or fewer now, only a comment at the top still is one: the one about the file.
+        let is_top = |(i, j): &(usize, usize)| *i == 0 && *j == 0 && b_p.role(b.units[0].node) == Role::Comment;
+        let all: Vec<_> = hunk.a.clone().zip(hunk.b.clone()).filter(|at| hunk.a.len() == hunk.b.len() || is_top(at)).collect();
+        if all.iter().copied().all(same) {
+            all.into_iter().for_each(|(i, j)| pairs[i] = Some(j));
         }
     }
     pairs

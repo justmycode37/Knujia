@@ -96,15 +96,14 @@ impl Folder {
     }
 
     /// Copies what is ignored in the other directory, such as `node_modules`, if this one doesn't have
-    /// it, once. That can take a while, and doesn't keep anybody from working. Single
-    /// files, and secrets anywhere, only come along if `files` says so.
-    pub fn bring(&self, files: bool) -> Result<()> {
+    /// it, once. That can take a while, and doesn't keep anybody from working.
+    pub fn bring(&self) -> Result<()> {
         let Some(other) = &self.other else { return Ok(()) };
         let own = self.own()?;
         if disk::stat(own.as_fd(), "brought").map_err(|e| disk_error(&self.state, e.into()))?.is_some() {
             return Ok(());
         }
-        let done = bring::bring(other, &self.root, &own, files).map_err(|e| disk_error(&self.root, e));
+        let done = bring::bring(other, &self.root, &own).map_err(|e| disk_error(&self.root, e));
         _ = disk::create(own.as_fd(), "brought", objects::Kind::File, b"");
         done
     }
@@ -205,6 +204,12 @@ impl Locked<'_> {
     pub fn desk(&self, edits: Edits) -> Desk {
         let Place { tree, workspace, stamp, turn } = self.index.place;
         Desk { workspace, tree, stamp, turn, edits, read: vec![], stays: false }
+    }
+
+    /// Whether the hub knows this version of a file, or gets it with the next edits.
+    pub fn has(&self, path: &str, hash: Hash) -> bool {
+        let entry = self.index.files().get(path);
+        entry.base.into_iter().chain(entry.now.map(|now| now.file)).any(|file| file.hash == hash)
     }
 
     /// For a hub that says it has heard something later from here.

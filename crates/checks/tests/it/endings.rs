@@ -206,38 +206,11 @@ fn a_check_gets_a_clean_environment() {
     assert!(!names.iter().any(|name| name.starts_with("CARGO") || name.starts_with("CLAUDE")), "{names:?}");
 }
 
-/// Its watcher would give it a second only, and remove what the next one in its place has just got. So
-/// it must not notice that the end has come.
-#[test]
-fn whoever_is_given_time_to_end_has_it() {
-    let world = World::new(1);
-    let (ready, is_ready) = std::sync::mpsc::channel();
-    let mut command = Command::new("/bin/sh");
-    command.args(["-c", "trap 'sleep 1.3; echo saved > work; exit' TERM; echo; while :; do sleep 0.01; done"]).current_dir(world.path("home"));
-    let mut group = Group::start(command, &world.path("home"), move |mut says| {
-        _ = says.read_exact(&mut [0]);
-        _ = ready.send(());
-        _ = says.read_to_end(&mut vec![]);
-    }).unwrap();
-    is_ready.recv().unwrap();
-    group.end(Duration::from_secs(300));
-    assert_eq!(fs::read_to_string(world.path("home/work")).unwrap(), "saved\n");
-}
-
 /// Whoever leaves the group doesn't get its signals, and the end waited for that for ever.
 #[test]
 fn a_command_that_leaves_its_group_and_ignores_everything_ends_too() {
-    let world = World::new(1);
-    let (ready, is_ready) = std::sync::mpsc::channel();
-    let mut command = Command::new("perl");
-    command.args(["-e", "use POSIX; $SIG{$_} = 'IGNORE' for qw(HUP INT QUIT TERM); setsid; $| = 1; print 1; sleep 60"]);
-    let mut group = Group::start(command, &world.path("home"), move |mut says| {
-        _ = says.read_exact(&mut [0]);
-        _ = ready.send(());
-        _ = says.read_to_end(&mut vec![]);
-    }).unwrap();
-    is_ready.recv().unwrap();
-    let asked = Instant::now();
-    group.end(Duration::from_millis(20));
-    assert!(asked.elapsed() < Duration::from_secs(30));
+    let line = "exec perl -e 'use POSIX; $SIG{$_} = \"IGNORE\" for qw(HUP INT QUIT TERM); setsid; sleep 600'";
+    let begun = Instant::now();
+    assert_eq!(World::new(1).check(&Check { timeout_s: 1, ..check(line) }).ended, Ended::TimedOut);
+    assert!(begun.elapsed() < Duration::from_secs(100));
 }

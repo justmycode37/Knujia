@@ -229,7 +229,7 @@ fn setup(dir: &Path, bin: &Path) -> Result<()> {
             model: "gemini-4-neon".into(),
             program: "claude".into(),
             session: format!("sess-{i}"),
-            person: false,
+            ..Newcomer::default()
         })?;
         callers.push(who);
     }
@@ -695,7 +695,7 @@ fn run_profile(dir: &Path, bin: &Path, runs: usize) -> Result<()> {
     // 3. Direct in-process Hub calls (no exec, no HTTP, no FSEvents!)
     let hub = Hub::open(&home)?;
     let project = hub.project("big")?;
-    let who = knujia_hub::Caller { name: "agent-0".into(), model: "gemini-4-neon".into(), session: "sess-0".into(), person: false };
+    let who = knujia_hub::Caller { name: "agent-0".into(), model: "gemini-4-neon".into(), session: "sess-0".into(), ..Default::default() };
     let (mut tree, mut ws, mut stamp) = {
         let locked = folder.lock(Duration::from_secs(5))?;
         (locked.tree(), locked.workspace(), 900_000u64)

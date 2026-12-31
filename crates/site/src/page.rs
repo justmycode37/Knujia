@@ -1,6 +1,6 @@
 //! The frame around every page, and what several of them have in common.
 
-use crate::assets::asset;
+use crate::assets::{LOGO, asset};
 use crate::marks::favicon;
 use knujia_core::Hash;
 use knujia_core::time::{Millis, now};
@@ -16,6 +16,8 @@ pub struct Page {
     pub own: &'static [&'static str],
     /// What can change while somebody looks at it, by name. Each is replaced on its own.
     pub parts: Vec<(&'static str, Html)>,
+    /// What stays below them.
+    pub foot: Option<Html>,
 }
 
 /// Where in a project a page is.
@@ -45,13 +47,14 @@ pub fn frame(page: &Page, at: &At) -> Html {
             body data-live=[&at.live] {
                 a class="skip" href="#main" { "Skip to the page" }
                 div class="home" {
-                    a href="/" aria-label="Your projects" { (Html::from_already_escaped(favicon().into())) }
+                    // Where a project's name stands beside it, the icon is enough.
+                    a href="/" aria-label="Your projects" { (Html::from_already_escaped(if at.project.is_empty() { LOGO } else { favicon() }.into())) }
                     @if !at.project.is_empty() { a class="name" href=(base) { (at.project) } }
                 }
                 @if let Some(place) = at.place {
                     header class="top" {
                         nav class="glass places" aria-label="Places" {
-                            @for (to, word) in [("", "Today"), ("team", "Team")] {
+                            @for (to, word) in [("", "Today"), ("chat", "Chat"), ("team", "Team"), ("about", "About")] {
                                 a href={ (base) @if !to.is_empty() { "/" (to) } } aria-current=[(place == to).then_some("page")] { (word) }
                             }
                         }
@@ -60,6 +63,7 @@ pub fn frame(page: &Page, at: &At) -> Html {
                 main id="main" class=(page.class) {
                     @for (name, html) in &page.parts { (part(name, html)) }
                 }
+                @if let Some(foot) = &page.foot { (foot) }
             }
         }
     }
@@ -84,6 +88,18 @@ pub fn count(n: usize) -> String {
     let digits = n.to_string();
     let groups: Vec<&str> = digits.as_bytes().rchunks(3).rev().map(|group| std::str::from_utf8(group).unwrap_or_default()).collect();
     groups.join(",")
+}
+
+/// "+1,234 −56", in their colours. A sign says it too.
+pub fn lines(added: i64, removed: i64) -> Html {
+    let count = |n: i64| count(usize::try_from(n).unwrap_or_default());
+    html! {
+        span class="lines" {
+            @if added > 0 { span class="added" { "+" (count(added)) } }
+            @if added > 0 && removed > 0 { " " }
+            @if removed > 0 { span class="removed" { "−" (count(removed)) } }
+        }
+    }
 }
 
 /// "1 change", "1,234 changes".

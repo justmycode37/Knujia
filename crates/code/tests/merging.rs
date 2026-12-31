@@ -78,6 +78,16 @@ fn one_name_is_not_defined_twice_in_one_place() {
 }
 
 #[test]
+fn what_is_new_does_not_come_before_the_comment_at_the_top() {
+    let file = |about: &str, new: &str, uses: &str| format!("//! What people see.\n//!\n//! {about}\n\n{new}{uses}use crate::c;\nuse crate::d;\n\nconst A: u8 = 1;\n");
+    let old = "use crate::a;\nuse crate::b::{self, B};\n";
+    let new = "pub mod about;\npub mod pace;\n\n";
+    let (before, after) = ("Nothing in here ever holds a path, code, a log or an id as text.", "Nothing in here ever holds a path.");
+    let merged = whole("a.rs", [&file(before, "", old), &file(before, new, old), &file(after, "", "")]);
+    assert!(merged.as_ref().is_none_or(|text| *text == file(after, new, "")), "{}", merged.unwrap());
+}
+
+#[test]
 fn a_new_use_of_what_the_other_side_did_away_with_is_a_conflict() {
     // The definition, something after it, and the use.
     let cases = [

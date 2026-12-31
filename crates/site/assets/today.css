@@ -1,8 +1,12 @@
 /* ---------- What has landed: a line, and below it what can be seen of it ---------- */
 .rows .card { display: block; width: min(100%, 26rem); margin-top: .75rem; border-radius: 26px; }
-summary { list-style: none; cursor: pointer; border-radius: 8px; } summary::-webkit-details-marker { display: none; } summary b::after { content: ""; display: inline-block; width: .4em; height: .4em; margin: 0 .3em .15em .5em; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg); transition: transform .15s; } [open] > summary b::after { transform: rotate(45deg); margin-bottom: .25em; }
+summary { list-style: none; cursor: pointer; border-radius: 8px; } summary::-webkit-details-marker { display: none; }
+:is(summary small, .rest > summary)::after { content: ""; display: inline-block; width: .4em; height: .4em; margin: 0 .2em .15em .5em; border: solid; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform .15s; } [open] > summary :is(small)::after, .rest[open] > summary::after { transform: rotate(45deg); margin-bottom: .25em; }
 .rows ol { display: grid; gap: .375rem; margin: .625rem 0 .25rem; color: var(--muted); font-size: 1rem; } .rows ol a:hover { color: var(--text); }
 .quiet .lead { max-width: 34rem; }
+details.rest > summary { width: fit-content; font-size: .9375rem; } details.rest > summary:hover { color: var(--text); } details.rest .rows { color: var(--text); }
+/* A long title ends where the line does, and on a phone after two. */
+.rows :is(a, summary) > b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; } @media (max-width: 47.99rem) { .rows :is(a, summary) > b { -webkit-line-clamp: 2; } }
 
 .lead > .plain { margin-top: 1.75rem; } .notice > .plain { margin: .75rem 0 .375rem; }
 .notice { width: fit-content; margin: 0 auto; padding: .625rem 1.25rem; border-radius: 1.25rem; background: var(--surface); text-align: center; text-wrap: balance; }

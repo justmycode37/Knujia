@@ -7,10 +7,11 @@ use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
 use crate::care::CHECKPOINTS;
-use crate::{crew, merging, taken, talk, work};
+use crate::{merging, taken, talk, work};
 use knujia_core::ids::{ChangeId, WorkspaceId};
-use knujia_core::objects::{Draft, Edits, FileRef, Kind, MAX_FILE, Source, diff_trees, find};
-use knujia_core::paths::{is_private_key, is_secret, link_problem, path_problem, runs_by_itself};
+use knujia_core::objects::{Draft, Edits, Kind, MAX_FILE, Source, diff_trees, find};
+use knujia_core::paths::{is_private_key, is_secret, link_problem, path_problem};
+use knujia_core::sealed::is_sealed;
 use knujia_core::reply::some;
 use knujia_core::time::{self, now};
 use knujia_core::wire::{Blobs, Desk, Move};
@@ -83,16 +84,7 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
         return Err(unknown());
     }
     let mut draft = Draft::new(view);
-    let is_walled = crew::is_member(view, who)?;
-    let (tree, left_out) = apply(view, &mut draft, desk, blobs, is_walled)?;
-    if is_walled && desk.tree != since {
-        // It can't change by naming another snapshot what it can't edit.
-        for d in diff_trees(&draft, since, tree)? {
-            if gets_out(view, &d.path, d.after)? {
-                return Err(unknown());
-            }
-        }
-    }
+    let (tree, left_out) = apply(view, &mut draft, desk, blobs)?;
     let (home, before) = find_home(view, who, desk, since)?;
     let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, is_news: tree != since };
     let mut after = before.clone();
@@ -112,7 +104,9 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
                 after = has;
             } else {
                 after.tree = taken::add(&mut draft, before.tree, [since, held.tree])?.0;
-                apart = Some(Workspace { tree: held.tree, ..on_top_of(view, who, since)? });
+                // What fits is in there now, so it is taken out of what doesn't.
+                let tree = taken::add(&mut draft, held.tree, [after.tree, before.tree])?.0;
+                apart = Some(Workspace { tree, ..on_top_of(view, who, since)? });
             }
             collided.clear();
         }
@@ -273,27 +267,14 @@ fn tell_new_owner(tx: &Tx, who: &str, before: &Workspace, after: &Workspace) -> 
     Ok(())
 }
 
-/// Whether an edit from behind the walls would do something outside of them. Such a file becomes only
-/// what it is on trunk. Undo and taking over still bring what somebody outside has written.
-fn gets_out(view: &View, path: &str, file: Option<FileRef>) -> Result<bool> {
-    let on_trunk = find(view, view.head()?.tree, path)?;
-    // A link stands for a directory.
-    let is_link = [file, on_trunk].iter().flatten().any(|file| file.kind == Kind::Link);
-    Ok(file != on_trunk && (runs_by_itself(path) || is_link && runs_by_itself(&format!("{path}/"))))
-}
-
 /// Puts the edits on top of the snapshot, except those that can't be stored.
-fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs, is_walled: bool) -> Result<(Hash, BTreeMap<String, String>)> {
+fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(Hash, BTreeMap<String, String>)> {
     let mut left_out = BTreeMap::new();
     let mut missing = vec![];
     let mut edits = Edits::new();
     for (path, file) in &desk.edits {
         if let Some(problem) = path_problem(path) {
             left_out.insert(path.clone(), format!("its name {problem}"));
-            continue;
-        }
-        if is_walled && gets_out(view, path, *file)? {
-            left_out.insert(path.clone(), "programs outside of your walls may run this by themselves, so only an agent that the person talks to can change it. If it is needed, tell them in plain words what to ask that agent for: say --to person".into());
             continue;
         }
         if let Some(file) = file {
@@ -319,8 +300,14 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs, is_walled: 
                 left_out.insert(path.clone(), format!("a link that {problem}"));
                 continue;
             }
-            let is_key = |data: &Arc<[u8]>| is_private_key(path, data);
-            if (is_secret(path) || sent.map_or_else(|| view.blob(file.hash).map(|data| is_key(&data)), |data| Ok(is_key(data)))?) && find(view, desk.tree, path)?.is_none() && find(view, view.head()?.tree, path)?.is_none() {
+            let (data, was) = (sent.cloned().map_or_else(|| view.blob(file.hash), Ok)?, find(view, desk.tree, path)?);
+            let known = was.map_or_else(|| find(view, view.head()?.tree, path), |was| Ok(Some(was)))?;
+            let can_be_read = match (file.kind, known) {
+                (Kind::Sealed, _) => !is_sealed(&data, &was.map(|was| view.blob(was.hash)).transpose()?.unwrap_or_default()),
+                (_, Some(known)) => known.kind == Kind::Sealed,
+                (_, None) => is_secret(path) || is_private_key(path, &data),
+            };
+            if can_be_read {
                 left_out.insert(path.clone(), "looks like a secret, and those never go to the hub. Whoever needs it has to get it from the person".into());
                 continue;
             }

@@ -71,7 +71,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         if !merged.conflicts.is_empty() {
             if ctx.who.person {
                 let files = some(merged.conflicts.iter().map(|c| &c.path), 5);
-                return Ok(Some(reply! { "not_landed": format!("Trunk and you changed the same places: {files}."), "next": settle(&w.agent) }));
+                return Ok(Some(reply! { "not_landed": format!("Trunk and you changed the same places: {files}."), "next": settle(&w) }));
             }
             let collides = work::bring_in(tx, &mut w)?;
             return Ok(Some(not_landed("Trunk and you changed the same places.", &w).and(reply! { "collides": collides })));
@@ -177,8 +177,8 @@ fn but(view: &View) -> Result<Option<String>> {
 }
 
 /// A person's folder never gets two versions of something.
-fn settle(person: &str) -> String {
-    format!("Your files stay as they are. An agent settles that and lands it: undo . --at {person}.")
+fn settle(w: &Workspace) -> String {
+    format!("Your files stay as they are. An agent settles that and lands it: undo . --at {}.", w.id)
 }
 
 fn not_landed(why: &str, w: &Workspace) -> Reply {
@@ -591,7 +591,7 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
     let there = work::current(tx, &w.agent)?.is_some_and(|now| now.id == w.id);
     let rest = match (there, w.task) {
         _ if let Some(Task { id, state, .. }) = over => format!("{id} is {state}, so nobody goes on with it. If it is still wanted: task {id} --state open, then start {id}."),
-        (true, _) if stays && state == Landing::Collided => settle(&w.agent),
+        (true, _) if stays && state == Landing::Collided => settle(&w),
         (true, _) => knujia_core::reply::render(&told(state, &detail).and(reply! { "collides": collides }).into()),
         (false, Some(task)) if w.state != WorkState::Active => format!("Nobody is on it. Whoever takes it with start {task} goes on from there."),
         (false, Some(task)) => format!("Return with start {task} (or after your current task)."),
@@ -936,7 +936,9 @@ impl Drop for Place<'_> {
 impl Project {
     /// Brings work onto trunk until `stop`, which should ring [`Topic::Landing`] too. It needs a
     /// thread of its own. If it fails, start it again: everything that counts is in the database.
-    pub fn run_line(&self, slots: &Slots, stop: &Stop) -> Result<()> {
+    /// Without slots it runs no checks, and what needs one waits.
+    pub fn run_line<'a>(&self, slots: impl Into<Option<&'a Slots>>, stop: &Stop) -> Result<()> {
+        let slots = slots.into();
         let clock = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         let runs = Runs::default();
         std::thread::scope(|threads| {
@@ -960,14 +962,18 @@ impl Project {
                 };
                 let head = self.read(|view| view.head())?.id;
                 if settled.replace(head) != Some(head) {
-                    threads.spawn(|| slots.settle(|tree| self.read(|view| Ok(view.was_trunk(tree))).unwrap_or(false)));
+                    slots.map(|slots| threads.spawn(|| slots.settle(|tree| self.read(|view| Ok(view.was_trunk(tree))).unwrap_or(false))));
+                }
+                if slots.is_none() && !jobs.is_empty() {
+                    self.pause_for(Trouble::Others);
                 }
                 let pause = self.paused().filter(|wait| !wait.is_zero());
                 if pause.is_none() && jobs.is_empty() {
                     // Nobody waits, so nothing is held up.
                     self.pause.lock().take();
                 }
-                for (job, stop) in runs.choose(jobs, if pause.is_some() { 0 } else { slots.count() }) {
+                for (job, stop) in runs.choose(jobs, if pause.is_some() { 0 } else { slots.map_or(0, Slots::count) }) {
+                    let Some(slots) = slots else { break };
                     let place = Place { project: self, runs: &runs, tree: job.tree };
                     threads.spawn(move || {
                         let _place = place;
@@ -1019,7 +1025,7 @@ mod tests {
     #[test]
     fn a_plan_that_no_longer_holds_does_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+        let project = Project::open("test", &dir.path().join("test.db")).unwrap();
         let basis = (project.read(|view| view.head()).unwrap(), project.policy());
         let other = Hash::of(b"other");
         let begin = |tx: &Tx| {

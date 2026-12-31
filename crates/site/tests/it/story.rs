@@ -1,7 +1,8 @@
 //! A hub with a night's work in it, as a team would have left it.
 
+use knujia_core::commands::Call;
 use knujia_core::ids::*;
-use knujia_core::objects::{EMPTY_TREE, Entry, FileRef, Kind, NewObjects, Node, Tree};
+use knujia_core::objects::{Draft, EMPTY_TREE, Entry, FileRef, Kind, NewObjects, Node, Tree};
 use knujia_core::time::{Millis, now};
 use knujia_core::Hash;
 use knujia_hub::{Caller, Hub, Project};
@@ -53,6 +54,22 @@ impl Story {
         root
     }
 
+    /// A project with these files in it, by path.
+    pub fn holds(&self, files: &[(&str, &[u8])]) -> ChangeId {
+        let id = self.made("opus-1", "It has files", Value::Null, now());
+        self.project
+            .write(|tx| {
+                let mut draft = Draft::new(&**tx);
+                let edits = files.iter().map(|(path, data)| (path.to_string(), Some(FileRef { kind: Kind::File, hash: draft.put_blob(*data) }))).collect();
+                let tree = draft.apply(*EMPTY_TREE, &edits)?.tree;
+                let new = draft.new;
+                tx.put(&tx.pack(new)?)?;
+                tx.run("UPDATE changes SET tree = ?1, files = NULL WHERE id = ?2", (tree, id))
+            })
+            .unwrap();
+        id
+    }
+
     /// `says` is its title, and what else there is to say in the next lines.
     pub fn made(&self, who: &str, says: &str, proof: Value, at: Millis) -> ChangeId {
         let detail = json!({ "proof": if proof.is_null() { json!([]) } else { json!([proof]) } }).as_object().cloned().unwrap();
@@ -62,6 +79,12 @@ impl Story {
 
     pub fn task(&self, title: &str) -> TaskId {
         TaskId(self.sql("INSERT INTO tasks (title, spec, priority, state, made_by, wish, result, at, updated) VALUES (?1, '', 1, 'open', 'ben', '', '', ?2, ?2)", &[&title, &(now() - 20 * HOUR)]))
+    }
+
+    /// Somebody says it in the chat. `to` is a name, a message, or nothing.
+    pub fn say(&self, who: &str, to: &str, text: &str) {
+        let who = if who == "ben" { ben() } else { Caller { name: who.into(), model: "m".into(), ..Caller::default() } };
+        self.project.on_the_site(&who, &Call::read("say", json!({ "to": to, "text": text })).unwrap()).unwrap();
     }
 
     /// Somebody is on it.

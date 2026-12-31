@@ -19,6 +19,8 @@ function swap(name, html) {
   const key = active && active.closest('[data-key]')?.dataset.key;
   remember(fresh);
   old.after(fresh);
+  // What somebody has opened stays open.
+  $$('[data-key]:has(> * > details[open], > details[open])', old).forEach((k) => $(`[data-key="${CSS.escape(k.dataset.key)}"] details`, fresh)?.setAttribute('open', ''));
   // What stayed the same isn't touched: a scene goes on playing.
   for (const el of $$('[data-key]', fresh)) {
     const same = $(`[data-key="${CSS.escape(el.dataset.key)}"]`, old);
@@ -72,12 +74,12 @@ document.addEventListener('submit', async (e) => {
   e.preventDefault();
   $('.trouble', form)?.remove();
   if (e.submitter) e.submitter.disabled = true;   // once is enough
-  const answer = await fetch(form.action, { method: 'POST', headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
+  const answer = await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form)), headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
   if (e.submitter) e.submitter.disabled = false;
-  if (answer?.ok) return back(form);
+  if (answer?.ok) return form.action.endsWith('/back') ? back(form) : form.dispatchEvent(new Event('done'));
   const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Try it again.</p>');
   if (answer?.status === 401) trouble.innerHTML = '<a href="/in">Sign in</a> again, then try it.';
-  if (answer?.status === 409) trouble.textContent = await answer.text();
+  if ([400, 404, 409, 413].includes(answer?.status)) trouble.textContent = await answer.text();
   form.prepend(trouble);
 });
 

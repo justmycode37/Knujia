@@ -119,12 +119,14 @@ fn part(look: &Look, f: &File, lines: &Lines, asked: Option<&Symbol>, also: Vec<
     // Of a type it is these lines that one wants to know about, of a function all of it.
     let whole = around.filter(|s| asked.is_some() || s.kind == Kind::Function);
     why(look, f, whole, whole.map_or(lines, |s| &s.lines), &mut reply)?;
-    reply.put("changing_now", around.map(|s| changing(look, &f.path, &s.name)).transpose()?);
-    reply.put("notes", look.fit(talk::about(look.view, std::slice::from_ref(&f.path))?, 3, ""));
+    if look.is_inside() {
+        reply.put("changing_now", around.map(|s| changing(look, &f.path, &s.name)).transpose()?);
+        reply.put("notes", look.fit(chat::about_paths(look.view, std::slice::from_ref(&f.path), &look.who.name)?, 3, ""));
+    }
     if let Some(s) = asked {
         users::users(look, f, s, &mut reply)?;
         let is_inner = |m: &&Symbol| m.kind == Kind::Function && m.name.starts_with(&format!("{}::", s.name)) && !s.lines.contains(m.lines.start());
-        reply.put("has", look.fit(symbols.iter().filter(is_inner).map(|m| one_line(&m.signature, 160)), 20, &format!("show {}", f.path)));
+        reply.put("has", look.fit(symbols.iter().filter(is_inner).map(|m| one_line(&m.signature, 160)), 20, &look.how(&f.path)));
     }
     code(look, f, lines, &mut reply);
     Ok(reply)
@@ -147,7 +149,7 @@ fn code(look: &Look, f: &File, lines: &Lines, reply: &mut Reply) {
         next += 1;
     }
     if next <= to {
-        reply.put("cut", format!("{} more lines: show {}:{next}-{to}{}", to + 1 - next, f.path, look.at));
+        reply.put("cut", format!("{} more lines: {}", to + 1 - next, look.how(&format!("{}:{next}-{to}", f.path))));
     }
     look.saw(f, (from, next - 1));
     reply.put("code", quoted(&text));
@@ -174,7 +176,9 @@ fn why(look: &Look, f: &File, s: Option<&Symbol>, lines: &Lines, reply: &mut Rep
     }
     reply.put("why", look.fit(list, 4, ""));
     // The words of the person are what all of it is for.
-    reply.put("wished_for", things::wish(look.view, story.first().and_then(|s| s.change.task))?);
+    if look.is_inside() {
+        reply.put("wished_for", things::wish(look.view, story.first().and_then(|s| s.change.task))?);
+    }
     Ok(())
 }
 
@@ -209,14 +213,23 @@ pub fn place(look: &Look, path: &str, also: Vec<String>) -> Result<Reply> {
         Some(_) => format!("{path}, {count} lines"),
     };
     let paths = [path.to_string()];
+    let mut changes = things::changes_in(look.view, path, look.since(), look.upto, 3)?;
+    if look.since().0 > 0 && changes.len() < 3 {
+        let first = look.view.get_change(look.since())?;
+        if look.node_in(first.tree, path)?.is_some() {
+            changes.push(look.known(first));
+        }
+    }
     let mut reply = reply! {
         "at": at,
         "also": also,
         "about": text.map(headline),
-        "changes": look.fit(things::changes_in(look.view, path, ChangeId(0), look.upto, 3)?.iter().map(change_line), 3, ""),
-        "near": near::around(look.view, &look.who.name, &paths)?,
-        "notes": look.fit(talk::about(look.view, &paths)?, 4, ""),
+        "changes": look.fit(changes.iter().map(change_line), 3, ""),
     };
+    if look.is_inside() {
+        reply.put("near", near::around(look.view, &look.who.name, &paths)?);
+        reply.put("notes", look.fit(chat::about_paths(look.view, &paths, &look.who.name)?, 4, ""));
+    }
     match (node, text) {
         (Some(Node::Dir(dir)), _) => reply.put("has", directory(look, path, dir)?),
         (_, Some(f)) if f.text.len() < 1500 || f.read(look.versions).outline.is_empty() => code(look, f, &(1..=count.max(1)), &mut reply),
@@ -239,7 +252,7 @@ fn contents(look: &Look, f: &File, reply: &mut Reply) {
     if list.iter().map(|line| line.len() + 4).sum::<usize>() > look.room.get() {
         let main = symbols.iter().filter(|s| s.kind != Kind::Value && !is_test(&f.path, &s.name));
         list = main.map(|s| format!("{} {}", s.lines.start(), call(s))).collect();
-        reply.put("left_out", format!("fields, tests and signatures. For anything in it: show {}:<name>", f.path));
+        reply.put("left_out", format!("fields, tests and signatures. For anything in it: {}", look.how(&format!("{}:<name>", f.path))));
     }
     reply.put("outline", quoted(&look.fit(list, usize::MAX, "").join("\n")));
 }
@@ -263,11 +276,11 @@ fn headline(f: &File) -> String {
 const FRONT: [&str; 6] = ["src/lib.rs", "lib.rs", "src/main.rs", "index.ts", "__init__.py", "README.md"];
 
 /// What is in a directory, and what each part is for.
-fn directory(look: &Look, path: &str, dir: Hash) -> Result<Vec<String>> {
+pub fn directory(look: &Look, path: &str, dir: Hash) -> Result<Vec<String>> {
     let entries = look.view.tree(dir)?;
     let mut list = vec![];
     for e in entries.entries().iter().take(80) {
-        let inner = format!("{path}/{}", e.name);
+        let inner = if path.is_empty() { e.name.to_string() } else { format!("{path}/{}", e.name) };
         let name = leading(&one_line(&e.name, 100));
         let (name, about) = match e.node {
             Node::File(_) => (name, look.file(&inner)?.map(|f| headline(&f)).unwrap_or_default()),
@@ -283,5 +296,5 @@ fn directory(look: &Look, path: &str, dir: Hash) -> Result<Vec<String>> {
     if entries.entries().len() > list.len() {
         list.push(format!("{} more", entries.entries().len() - list.len()));
     }
-    Ok(look.fit(list, usize::MAX, "show one of the directories"))
+    Ok(look.fit(list, usize::MAX, "look into one of the directories"))
 }

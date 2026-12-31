@@ -8,8 +8,6 @@ use knujia_core::objects::{self, EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::time::now;
 use knujia_core::wire::{Blobs, Desk, Move, Read};
 use knujia_core::{Error, Hash, Result};
-use knujia_hub::answers::HOUR;
-use knujia_hub::crew::Host;
 use knujia_checks::{Slots, Stop};
 use knujia_hub::{Answer, Caller, Hub, Project, Topic};
 use serde_json::{Value, json};
@@ -20,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub const HOUR: i64 = 3_600_000;
 /// What `start` says when there is nothing to do and nothing to wait for.
 pub const DONE: &str = "If your person has just asked for something, do it in your directory and land it. Else stop.";
 
@@ -35,7 +34,6 @@ pub struct World {
     pub hub: Hub,
     pub project: Arc<Project>,
     pub home: tempfile::TempDir,
-    host: Option<Arc<dyn Host>>,
 }
 
 /// A check that does what the test says, as a run can't leave a mark for the next one.
@@ -48,16 +46,10 @@ impl World {
 
     /// A project that begins with some files.
     pub fn with(files: &[(&str, &str)]) -> World {
-        World::on(None, files)
-    }
-
-    /// The same on a computer with programs that the hub can start.
-    pub fn on(host: Option<Arc<dyn Host>>, files: &[(&str, &str)]) -> World {
         let home = tempfile::tempdir().unwrap();
         let hub = Hub::open(home.path()).unwrap();
-        host.iter().for_each(|host| hub.host(host.clone()));
         let project = hub.create("test").unwrap();
-        let world = World { hub, project, home, host };
+        let world = World { hub, project, home };
         if !files.is_empty() {
             let mut first = world.agent("first");
             files.iter().for_each(|(path, text)| first.write(path, text));
@@ -156,7 +148,7 @@ impl World {
         let home = copy(&self.project);
         let hub = Hub::open(home.path()).unwrap();
         let project = hub.project("test").unwrap();
-        World { hub, project, home, host: None }
+        World { hub, project, home }
     }
 
     /// The hub stops and starts again.
@@ -166,18 +158,17 @@ impl World {
 
     /// The hub stops, something happens to its files, and it starts again.
     pub fn restart_after(self, change: impl FnOnce(&Path)) -> World {
-        let World { hub, project, home, host } = self;
+        let World { hub, project, home } = self;
         drop((hub, project));
         change(home.path());
         let hub = Hub::open(home.path()).unwrap();
-        host.iter().for_each(|host| hub.host(host.clone()));
         let project = hub.project("test").unwrap();
-        World { hub, project, home, host }
+        World { hub, project, home }
     }
 
     /// An agent with an empty directory.
     pub fn agent(&self, name: &str) -> Agent {
-        Agent::new(&self.project, Caller { name: name.into(), model: format!("model-{name}"), session: format!("talk-{name}"), person: false })
+        Agent::new(&self.project, Caller { name: name.into(), model: format!("model-{name}"), session: format!("talk-{name}"), person: false, ..Caller::default() })
     }
 
     pub fn person(&self, name: &str) -> Agent {
@@ -270,6 +261,10 @@ fn texts(source: &dyn objects::Source, tree: Hash) -> Result<BTreeMap<String, St
     objects::files(source, tree)?.into_iter().map(|(path, file)| Ok((path, String::from_utf8_lossy(&source.blob(file.hash)?).into_owned()))).collect()
 }
 
+fn news_in(reply: &Value) -> String {
+    reply["news"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
+}
+
 /// Whoever has a directory: an agent, or a person.
 #[derive(Clone)]
 pub struct Agent {
@@ -298,7 +293,7 @@ fn count() -> u64 {
 }
 
 impl Agent {
-    fn new(project: &Arc<Project>, who: Caller) -> Agent {
+    pub fn new(project: &Arc<Project>, who: Caller) -> Agent {
         Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, seen: None, has_read: vec![], got: vec![] }
     }
 
@@ -463,7 +458,7 @@ impl Agent {
     /// with a place that they have to choose.
     pub fn obey(&self, command: &str, args: &Value, error: &Error) {
         let home = copy(&self.project);
-        let project = Project::open("test", &home.path().join("hub/projects/test.db"), None).unwrap();
+        let project = Project::open("test", &home.path().join("hub/projects/test.db")).unwrap();
         let mut me = Agent { project, ..self.clone() };
         let mut heard = vec![error.clone()];
         loop {
@@ -517,14 +512,16 @@ impl Agent {
 
     /// What the hub tells it with its next call.
     pub fn news(&mut self) -> String {
-        let news = self.ok("save", json!({}));
-        news["news"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
+        news_in(&self.ok("save", json!({})))
     }
 
     /// Hears that a reviewer has changed something in its work, and says yes to that.
-    pub fn agrees(&mut self) {
+    /// Returns what it hears with the answer: it may have landed by then.
+    pub fn agrees(&mut self) -> String {
         assert!(self.news().contains("has changed something in it"));
-        assert_eq!(self.ok("review", json!({ "verdict": "approve", "text": "Fine." }))["now"], "It goes on to trunk.");
+        let said = self.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+        assert_eq!(said["now"], "It goes on to trunk.");
+        news_in(&said)
     }
 
     pub fn land(&mut self, summary: &str) -> Value {

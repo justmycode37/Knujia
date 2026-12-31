@@ -121,7 +121,7 @@
     "command": "save",
     "context": "You received this news from a person:",
     "old_reply": "news:\n- M29 from pat (a person) to T10: I changed my mind: JSON instead of CSV, my accountant's program can't read CSV.\nYou answer them: say --reply_to M29, in plain words. If there is something to build, make it a goal: task --asked_in M29.",
-    "new_reply": "news:\n- M29 from pat (a person) to T10: I changed my mind: JSON instead of CSV, my accountant's program can't read CSV.\nYou answer them: say --reply_to M29 (plain words), or build: task --asked_in M29.",
+    "new_reply": "news:\n- M29 from pat (a person) to T10: I changed my mind: JSON instead of CSV, my accountant's program can't read CSV.",
     "question": "You want to acknowledge M29 to pat in plain words that you are switching export to JSON. What Knujia tool call do you make? Reply ONLY with JSON: {\"tool\": \"<name>\", \"args\": {...}}",
     "expect": {"tool": "say", "reply_to": "M29"}
   },

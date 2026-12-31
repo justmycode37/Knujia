@@ -2,7 +2,7 @@
 :root {
   color-scheme: light dark;
   --canvas: #fff; --surface: #f4f4f5; --raised: #fff; --text: #0a0a0a; --muted: #626267; --active: #e0e0e3;
-  --blue: #019bff; --said: #0077cc; --added: #27a866; --removed: #f04f4c; --blue-tint: rgba(1, 155, 255, .11);
+  --blue: #019bff; --said: #0077cc; --blue-tint: rgba(1, 155, 255, .11);
   --glass: rgba(255, 255, 255, .62); --soft: rgba(0, 0, 0, .055); --soft-hover: rgba(0, 0, 0, .085);
   --edge: inset 0 0 0 1px rgba(0, 0, 0, .06), inset 0 1px 0 rgba(255, 255, 255, .9);
   --drop: 0 6px 24px rgba(0, 0, 0, .10);
@@ -10,7 +10,7 @@
   --ease: cubic-bezier(.2, .8, .2, 1);
 }
 @media (prefers-color-scheme: dark) { :root {
-  --canvas: #000; --surface: #161616; --raised: #232323; --text: #fff; --muted: #9a9a9a; --active: #363636; --added: #38c17a; --removed: #f96360; --blue-tint: rgba(1, 155, 255, .17);
+  --canvas: #000; --surface: #161616; --raised: #232323; --text: #fff; --muted: #9a9a9a; --active: #363636; --blue-tint: rgba(1, 155, 255, .17);
   --glass: rgba(56, 56, 58, .50); --soft: rgba(255, 255, 255, .10); --soft-hover: rgba(255, 255, 255, .17);
   --edge: inset 0 0 0 1px rgba(255, 255, 255, .07), inset 0 1px 0 rgba(255, 255, 255, .14), inset 0 -1px 0 rgba(255, 255, 255, .04);
   --drop: 0 8px 28px rgba(0, 0, 0, .55);
@@ -35,31 +35,26 @@ button, label { cursor: pointer; }
 ::selection { background: rgba(1, 155, 255, .35); }
 .skip { position: fixed; z-index: 30; top: .75rem; left: .75rem; padding: .5rem 1rem; border-radius: 99px; background: var(--said); color: #fff; transform: translateY(-200%); }
 .skip:focus { transform: none; }
-.unseen { position: absolute; clip-path: inset(50%); }
+.unseen { position: absolute; width: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* ---------- Glass and controls ---------- */
 .glass { background: var(--glass); -webkit-backdrop-filter: blur(20px) saturate(1.6); backdrop-filter: blur(20px) saturate(1.6); box-shadow: var(--edge), var(--drop); border-radius: 99px; }
-.primary { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.5rem; padding: 0 1rem; border-radius: 99px; font-size: .9375rem; font-weight: 500; white-space: nowrap; transition: background .15s, transform .15s var(--ease); }
-.primary:active { transform: scale(.98); }
-.primary { background: var(--said); color: #fff; }
-.primary:hover { background: #006ab6; }
+.primary { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.5rem; padding: 0 1rem; border-radius: 99px; font-size: .9375rem; font-weight: 500; white-space: nowrap; background: var(--said); color: #fff; transition: background .15s, transform .15s var(--ease); }
+.primary:hover { background: #006ab6; } .primary:active { transform: scale(.98); }
 
 /* ---------- The team: characters with a colour of their own (marks.js draws them) ---------- */
 /* Colour is only on the character itself and on its thread: --agent. Text, buttons and surfaces stay black, white and grey. */
 :is(.mark, .me) { display: inline-block; flex: none; width: 1em; height: 1em; font-size: 2.25rem; line-height: 1; font-style: normal; }
 :is(.mark, .me).large { font-size: 4rem; } :is(.mark, .me).huge { font-size: 8rem; }
-.me svg { display: block; } .me path { fill: var(--text); } .me .letter { fill: none; stroke: var(--canvas); stroke-linecap: round; stroke-linejoin: round; } .me text { fill: var(--canvas); font: 600 11px ui-rounded, system-ui; text-anchor: middle; }
+.me svg { display: block; } .me path { fill: var(--agent); } .me .letter { fill: none; stroke: var(--agent-eye); stroke-linecap: round; stroke-linejoin: round; } .me text { fill: var(--agent-eye); font: 600 11px ui-rounded, system-ui; text-anchor: middle; }
 
 /* ---------- Words ---------- */
-/* Lines of code: "+96,459" and "−30,568". The sign says it too. Large ones have the very colours of the characters, small ones are a little deeper. */
-.numbers { --added: #38c17a; --removed: #f96360; }
-.added { color: var(--added); } .removed { color: var(--removed); }
 .lead { color: var(--muted); text-wrap: balance; }
 h1 + .lead { margin-top: .75rem; }
 
 /* ---------- The bar: home, the name of the project, and its places ---------- */
 .home { position: absolute; z-index: 9; top: .875rem; left: 1.5rem; display: flex; align-items: center; max-width: calc(50% - 11rem); height: 2.75rem; font-weight: 600; letter-spacing: -.01em; }
-.home a { flex: none; padding: .4375rem; border-radius: 99px; } .home svg { display: block; width: 1.875rem; height: 1.875rem; }
+.home a { flex: none; padding: .4375rem; border-radius: 99px; } .home svg { display: block; height: 2rem; }
 .home .name { flex: 0 1 auto; padding: 0 .5rem; line-height: 2.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .top { position: sticky; top: .875rem; z-index: 8; display: flex; justify-content: center; height: 2.75rem; margin: .875rem 1.5rem 0; pointer-events: none; }
 .top > * { pointer-events: auto; }
@@ -103,6 +98,7 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
 @media (max-width: 47.99rem) {
   .home { position: static; max-width: none; margin: .5rem .75rem 0; } .top { top: .5rem; margin: .375rem .75rem 0; } .places a { padding: 0 .875rem; }
   main { gap: 3.5rem; padding: 2rem 1.125rem 4rem; } .two { grid-template-columns: minmax(0, 1fr); }
+  .two > li { grid-template-columns: 1.75rem minmax(0, 1fr); align-items: center; padding: .4375rem 0; } .two .mark { font-size: 1.75rem; } .two p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .two :is(b, small) { display: inline; margin-right: .5rem; }
   h1 { font-size: 2rem; }
 }
 @media (max-width: 20rem) { .top { margin-inline: .25rem; } .places { flex: 1; } .places a { flex: 1 0 auto; justify-content: center; padding: 0 .25rem; } }

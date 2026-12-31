@@ -1,6 +1,5 @@
 //! `knujia`, the one program: command line, MCP server, hooks and setup.
 
-mod crew;
 mod serve;
 
 use knujia::{cli, guide, hook, host, mcp, person, setup};
@@ -19,7 +18,7 @@ const SETUP: &[(&str, &str)] = &[
     ("guide", "What agents need to know. knujia guide proof: how to show a person what became better."),
     ("login", "Use the same hub on another computer. It says how."),
     ("logout", "Sign out every other computer and browser of this person, when one is lost."),
-    ("serve", "Be the hub. Needed only for one that others reach: --host 0.0.0.0."),
+    ("serve", "Be the hub. Needed only for one that others reach: --public https://<name> --front <file>."),
     ("restore", "Go back to the last good copy of a project, when its data is damaged."),
     ("stop", "Stop the hub on this computer. It starts again when somebody needs it."),
 ];

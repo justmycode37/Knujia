@@ -32,17 +32,11 @@ impl World {
         World::on(&[], files)
     }
 
-    /// The same on a computer with these programs, each a shell script.
-    pub fn on(programs: &[(&str, &str)], files: &[(&str, &str)]) -> World {
+    /// On a computer with these programs.
+    pub fn on(programs: &[&str], files: &[(&str, &str)]) -> World {
         let root = tempfile::tempdir().unwrap();
-        // Nobody ever asks for the real keys of whoever runs this.
-        for (name, script) in [("security", "exit 44")].iter().chain(programs) {
-            let file = root.path().join("bin").join(name);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            // Not a new program, because macOS examines every one of those, which takes long.
-            std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/program.sh"), &file).unwrap();
-            std::fs::write(file.with_extension("sh"), script).unwrap();
-        }
+        std::fs::create_dir(root.path().join("bin")).unwrap();
+        programs.iter().for_each(|name| std::fs::write(root.path().join("bin").join(name), "").unwrap());
         let dir = root.path().canonicalize().unwrap().join("p");
         for (path, text) in files {
             let file = dir.join(path);
@@ -180,7 +174,7 @@ impl World {
     /// A request as anybody could send it.
     pub fn post(&self, token: &str, path: &str, body: &str) -> (u16, Value) {
         let mut stream = TcpStream::connect(self.address.strip_prefix("http://").unwrap()).unwrap();
-        write!(stream, "POST /api/{path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len()).unwrap();
+        write!(stream, "POST /api/{path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len()).unwrap();
         // Some of it comes later, as from a computer far away.
         std::thread::sleep(self.lag);
         stream.write_all(body.as_bytes()).unwrap();
@@ -319,8 +313,7 @@ impl Drop for Tunnel {
 
 /// If it doesn't start, it says why.
 fn hub(root: &std::path::Path, port: &str, plug: &str) -> Result<(Child, String), String> {
-    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
-    let mut child = command(root).env("USER", "Ann").env("PATH", path).env("KNUJIA_PLUG", plug).args(["serve", "--port", port]).spawn().unwrap();
+    let mut child = command(root).env("USER", "Ann").env("KNUJIA_PLUG", plug).args(["serve", "--port", port]).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let Some(address) = line.trim().strip_prefix("The hub is at ") else {

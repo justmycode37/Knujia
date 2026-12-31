@@ -1,6 +1,15 @@
 //! What people see: plain structs, in words for people. The site only draws them.
 //!
-//! Nothing in here ever holds a path, code or a log.
+//! The hub itself puts no path, code or log into it. Titles, reasons and what is said are the words of whoever
+//! wrote them, and can hold anything.
+
+mod chat;
+
+pub use chat::{About, Line, Part, Somebody, Talk};
+
+pub mod about;
+pub mod change;
+pub mod pace;
 
 use crate::landing;
 use crate::project::{Project, View};
@@ -33,12 +42,12 @@ words! {
     }
 }
 
-/// An agent as people know it.
+/// An agent or a person, as people know them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
     pub name: String,
-    /// How many joined before it. That decides what it looks like.
-    pub n: u32,
+    /// How many agents joined before it. That decides what it looks like. A person has none.
+    pub n: Option<u32>,
     pub mood: Mood,
 }
 
@@ -179,7 +188,7 @@ impl Project {
             let done = |(task, ids): (Option<TaskId>, Vec<ChangeId>)| {
                 let changes: Vec<Landed> = ids.iter().take(LOOKED_AT).map(|id| Ok(change(&people, &view.get_change(*id)?))).collect::<Result<_>>()?;
                 let title = match task.filter(|_| ids.len() > 1) {
-                    Some(task) => first_line(&view.task(task)?.title).into(),
+                    Some(task) => sentence(&view.task(task)?),
                     None => changes[0].title.clone(),
                 };
                 Ok(Done { title, all: ids.len(), changes })
@@ -215,7 +224,7 @@ impl Project {
 
 // --- Who ---
 
-/// Everybody who was ever here, by name.
+/// Every agent that was ever here, by name.
 struct Faces<'a> {
     view: &'a View<'a>,
     all: HashMap<String, (u32, Agent)>,
@@ -227,8 +236,12 @@ impl Faces<'_> {
         Ok(Faces { view, all: agents.into_iter().enumerate().map(|(n, agent)| (agent.name.clone(), (n as u32, agent))).collect() })
     }
 
+    fn n(&self, name: &str) -> Option<u32> {
+        self.all.get(name).map(|(n, _)| *n)
+    }
+
     fn face(&self, name: &str, mood: Mood) -> Face {
-        Face { name: name.into(), n: self.all.get(name).map_or(0, |(n, _)| *n), mood }
+        Face { name: name.into(), n: self.n(name), mood }
     }
 
     /// Who is here and has nothing to do. Everybody keeps their place; whoever sleeps stands last.
@@ -253,7 +266,7 @@ fn workers(people: &Faces) -> Result<Vec<Worker>> {
                     Some(Landing::Failed | Landing::Collided | Landing::Changes) => Mood::Stuck,
                     _ => Mood::Writing,
                 };
-                (mood, short(first_line(&view.task(task)?.title), 80))
+                (mood, sentence(&view.task(task)?))
             }
             (_, Some(review)) => (Mood::Reading, format!("looks at what {} made", view.submission(review)?.agent)),
             _ => continue,
@@ -331,6 +344,12 @@ fn title_and_say(people: &str) -> (&str, String) {
     let mut lines = people.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with(INSTEAD));
     let title = lines.next().unwrap_or_default().trim_end_matches('.');
     (title, lines.collect::<Vec<_>>().join(" "))
+}
+
+/// What a task is about. A title that the hub has made out of a long text ends in the middle, but the
+/// text begins with all of it.
+fn sentence(task: &Task) -> String {
+    short(first_line(if task.title.ends_with('…') { &task.spec } else { &task.title }), 200)
 }
 
 fn first_line(text: &str) -> &str {

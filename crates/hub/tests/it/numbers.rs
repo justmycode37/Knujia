@@ -82,7 +82,7 @@ fn hooks() {
     let home = tempfile::tempdir().unwrap();
     let hub = Hub::open(home.path()).unwrap();
     let project = hub.create("large").unwrap();
-    let agent = |name: String, i: usize| Agent { who: Caller { name, model: "m".into(), session: format!("s{i}"), person: false }, tree: *EMPTY_TREE, workspace: None, stamp: i as u64 + 1 };
+    let agent = |name: String, i: usize| Agent { who: Caller { name, model: "m".into(), session: format!("s{i}"), person: false, ..Caller::default() }, tree: *EMPTY_TREE, workspace: None, stamp: i as u64 + 1 };
     let mut first = agent("first".into(), 900);
     let all: Vec<(String, String)> = (0..FILES).map(|i| (path(i), text(i, "", "let _ = 1;"))).collect();
     let land = json!({ "summary": "All", "why": "-" });
@@ -190,7 +190,7 @@ fn lookups() {
 fn together() {
     let home = tempfile::tempdir().unwrap();
     let project = Hub::open(home.path()).unwrap().create("large").unwrap();
-    let agent = |name: &str, i: u64| Agent { who: Caller { name: name.into(), model: "m".into(), session: name.into(), person: false }, tree: *EMPTY_TREE, workspace: None, stamp: i };
+    let agent = |name: &str, i: u64| Agent { who: Caller { name: name.into(), model: "m".into(), session: name.into(), person: false, ..Caller::default() }, tree: *EMPTY_TREE, workspace: None, stamp: i };
     let all = |body: &str| (0..FILES).map(|i| (path(i), text(i, "", body))).collect::<Vec<_>>();
     let (mut ann, mut ben) = (agent("ann", 1), agent("ben", 2));
     ann.call(&project, "land", json!({ "summary": "All", "why": "-" }), &all("let _ = 1;"), vec![]);

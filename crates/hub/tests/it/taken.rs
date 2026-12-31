@@ -1,8 +1,7 @@
 //! A person's own folder, and what agents take along of the edits in it.
 
-use super::world::{Agent, World};
+use super::world::{Agent, HOUR, World};
 use knujia_core::time::now;
-use knujia_hub::answers::HOUR;
 use serde_json::{Value, json};
 
 const A: &str = "1\n2\n3\n4\n5\n6\n7\n8\n";
@@ -146,7 +145,7 @@ fn an_agent_settles_what_a_person_has_edited_at_the_same_place() {
     ann.write("page.html", "<h1>The best shop</h1>\n<p>Bread</p>\n");
     ann.write("b.txt", "bee\n");
     let news = ann.news();
-    assert!(news.contains("those of eva don't merge") && news.contains("undo page.html --at eva") && !news.contains("without a task"), "{news}");
+    assert!(news.contains("those of eva don't merge") && news.contains("undo page.html --at W") && !news.contains("without a task"), "{news}");
     // She doesn't listen, so the folder can't follow. Nothing of eva's is gone or full of marks.
     let landed = ann.land("The best shop");
     assert!(landed["not_on_trunk"].to_string().contains("nothing new gets there"), "{landed:#}");
@@ -375,7 +374,7 @@ fn a_persons_landing_that_collides_leaves_their_folder_alone() {
             lands(&mut ann, "b.txt", "ann\n");
             eva.write("b.txt", "eva\n");
             let said = eva.land("E");
-            assert!(said["next"].as_str().unwrap().contains("undo . --at eva"), "{said:#}");
+            assert!(said["next"].as_str().unwrap().contains("undo . --at W"), "{said:#}");
         }
         keep(&mut eva);
         assert_eq!(eva.read("b.txt"), "eva\n");
@@ -511,6 +510,132 @@ fn two_folders_of_a_person_never_overwrite_each_other() {
     is_offered(&mut ben, "y");
 }
 
+/// Eva has written "x" and "new.txt" in one folder, and "y" and "more.txt" in another one.
+fn in_two_folders() -> (World, Agent, Agent) {
+    let (world, mut eva, _, ben) = with_edits(A);
+    let mut there = eva.elsewhere();
+    keep(&mut there);
+    for (who, text, new) in [(&mut eva, "x\n", "new.txt"), (&mut there, "y\n", "more.txt")] {
+        who.write("a.txt", text);
+        who.write(new, "new\n");
+        keep(who);
+    }
+    keep(&mut eva);
+    assert!(eva.files.contains_key("more.txt"));
+    (world, eva, ben)
+}
+
+#[test]
+fn of_what_a_person_writes_in_two_folders_only_what_collides_is_set_apart() {
+    let (world, mut eva, mut ben) = in_two_folders();
+    eva.remove("more.txt");
+    {
+        let _line = world.line();
+        eva.ok("land", json!({ "summary": "Mine", "why": "-" }));
+        world.settled();
+    }
+    is_offered(&mut ben, "y");
+    assert!(ben.files.contains_key("new.txt") && !ben.files.contains_key("more.txt"));
+}
+
+#[test]
+fn a_file_of_which_one_part_fits_is_set_apart_as_a_whole_and_kept_once() {
+    let (world, mut eva, mut ann, mut ben) = with_edits(A);
+    let mut there = eva.elsewhere();
+    keep(&mut there);
+    eva.write("a.txt", CHEESE);
+    keep(&mut eva);
+    there.write("a.txt", &(A.replace("1\n", "1\nwater\n") + "salt\n"));
+    there.write("new.txt", "new\n");
+    keep(&mut there);
+    keep(&mut eva);
+    assert_eq!((&*eva.read("a.txt"), &*eva.read("new.txt")), (CHEESE, "new\n"));
+    is_offered(&mut ben, "water");
+    assert!(!ben.files.contains_key("new.txt"));
+    assert!(ben.read("a.txt").contains("salt"));
+    ben.land("Water and salt");
+    take(&mut ann, "Cheese");
+    ann.write("a.txt", &(CHEESE.replace("cheese\n", "cheese\nwater\n") + "salt\n"));
+    ann.write("new.txt", "better\n");
+    ann.land("Cheese");
+    is_trunk(&world, &mut eva);
+    is_trunk(&world, &mut there);
+    assert_eq!(eva.read("new.txt"), "better\n");
+}
+
+#[test]
+fn what_was_set_apart_is_offered_to_nobody_after_somebody_has_thrown_it_out() {
+    for state in ["done", "cancelled"] {
+        let (world, mut eva, mut ben) = in_two_folders();
+        is_offered(&mut ben, "y");
+        ben.ok("undo", json!({ "what": "." }));
+        assert!(!ben.read("a.txt").contains('y'));
+        ben.ok("task", json!({ "task": world.column("SELECT 'T' || max(id) FROM tasks")[0], "state": state, "note": "Not wanted." }));
+        let begun = ben.start("Else")["not_on_trunk"].to_string();
+        assert!(begun.contains("a.txt") && !begun.contains("didn't fit"), "{state}: {begun}");
+        keep(&mut eva);
+        // It is still there for whoever wants it after all.
+        let work = world.column("SELECT 'W' || max(id) FROM workspaces WHERE agent = 'eva'").remove(0);
+        ben.ok("undo", json!({ "what": ".", "at": work }));
+        assert!(ben.read("a.txt").contains('y'));
+    }
+}
+
+#[test]
+fn somebody_who_took_only_a_part_of_what_was_set_apart_decides_nothing_about_the_rest() {
+    let (world, mut eva, _, mut ben) = with_edits(A);
+    let mut there = eva.elsewhere();
+    keep(&mut there);
+    for (who, text) in [(&mut eva, "x\n"), (&mut there, "y\n")] {
+        ["a.txt", "b.txt"].iter().for_each(|path| who.write(path, text));
+        keep(who);
+    }
+    let work = world.column("SELECT 'W' || max(id) FROM workspaces WHERE agent = 'eva'").remove(0);
+    ben.start("A part");
+    ben.ok("undo", json!({ "what": "a.txt", "at": work }));
+    ben.write("a.txt", "z\n");
+    ben.land("A part");
+    let begun = ben.start("Else")["not_on_trunk"].to_string();
+    assert!(begun.contains("b.txt") && begun.contains("didn't fit"), "{begun}");
+}
+
+#[test]
+fn of_what_was_set_apart_only_the_newest_three_are_told() {
+    let (_world, mut eva, _, mut ben) = with_edits(A);
+    let mut there = eva.elsewhere();
+    for i in 0..5 {
+        keep(&mut there);
+        keep(&mut eva);
+        for (who, text) in [(&mut eva, "x"), (&mut there, "y")] {
+            who.write("a.txt", &format!("{text}{i}\n"));
+            keep(who);
+        }
+    }
+    let begun = ben.start("Else")["not_on_trunk"].clone();
+    assert_eq!(begun.as_array().unwrap().iter().filter(|line| line.to_string().contains("didn't fit")).count(), 3, "{begun}");
+}
+
+#[test]
+fn what_was_set_apart_is_over_once_somebody_has_landed_it() {
+    let (world, mut eva, mut ben) = in_two_folders();
+    let active = || world.count("SELECT count(*) FROM workspaces WHERE agent = 'eva' AND state = 'active'");
+    is_offered(&mut ben, "y");
+    ben.write("a.txt", "y\n");
+    keep(&mut eva);
+    assert_eq!(active(), 2, "ben may still give it back");
+    ben.land("What eva wrote");
+    keep(&mut eva);
+    assert_eq!(active(), 1);
+}
+
+#[test]
+fn what_was_set_apart_is_over_if_trunk_has_it_anyway() {
+    let (world, mut eva, mut ben) = in_two_folders();
+    lands(&mut ben, "a.txt", "y\n");
+    keep(&mut eva);
+    assert_eq!(world.count("SELECT count(*) FROM workspaces WHERE agent = 'eva' AND state = 'active'"), 1);
+}
+
 #[test]
 fn a_person_comes_back_from_a_review_to_their_edits() {
     let (world, mut eva, mut ann, mut ben) = with_edits(CHEESE);
@@ -633,6 +758,47 @@ fn a_person_comes_back_to_their_edits_also_if_what_they_repaired_has_landed() {
     is_offered(&mut ann, "water");
 }
 
+/// Eva begins a second review without having finished the first one, of a file that is there in neither.
+fn in_the_next_review(text: &str) -> (World, Agent, Agent, Agent, [Value; 2]) {
+    let (world, mut eva, mut ann, mut ben) = with_edits(text);
+    world.rules(json!({ "approvals": 1 }));
+    let ids = [(&mut ann, "one.txt"), (&mut ben, "two.txt")].map(|(who, path)| {
+        who.start(path);
+        who.write(path, "1\n");
+        who.land(path)["handed_in"].clone()
+    });
+    ids.iter().for_each(|id| _ = eva.ok("start", json!({ "what": id })));
+    (world, eva, ann, ben, ids)
+}
+
+#[test]
+fn what_a_person_writes_in_another_folder_is_never_a_part_of_an_earlier_review() {
+    let (world, mut eva, mut ann, mut ben, [one, _]) = in_the_next_review(A);
+    let mut there = eva.elsewhere();
+    there.write("mine.txt", "mine\n");
+    keep(&mut there);
+    ben.ok("start", json!({ "what": one }));
+    ben.ok("review", json!({ "verdict": "changes", "text": "No." }));
+    ann.ok("start", json!({}));
+    assert!(!ann.files.contains_key("mine.txt"));
+    world.time_out();
+    for who in [&mut eva, &mut there] {
+        keep(who);
+        assert!(who.files.contains_key("mine.txt"));
+    }
+}
+
+#[test]
+fn edits_that_wait_for_the_second_review_in_a_row_are_not_called_lost() {
+    let (_world, mut eva, mut ann, ..) = in_the_next_review(CHEESE);
+    let begun = ann.start("Else")["not_on_trunk"].to_string();
+    assert!(begun.contains("a.txt") && !begun.contains("didn't fit"), "{begun}");
+    assert!(eva.files.contains_key("two.txt"));
+    eva.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+    keep(&mut eva);
+    assert_eq!(eva.read("a.txt"), CHEESE);
+}
+
 #[test]
 fn what_a_person_wrote_before_they_got_a_review_is_no_part_of_it() {
     let (world, mut eva, _, _, id) = in_a_review();
@@ -714,4 +880,178 @@ fn whoever_has_landed_a_first_step_still_has_the_files_of_the_other() {
     ben.write("b.txt", &CHEESE.replace("cheese", "old cheese"));
     let heard = [ben.save().to_string(), ben.news()];
     assert!(!heard.iter().any(|heard| heard.contains("ann")), "{heard:?}");
+}
+
+#[test]
+fn an_edit_that_is_in_a_stash_for_a_moment_is_still_the_same_one() {
+    let (world, mut eva, mut ann, mut ben) = with_edits(CHEESE);
+    take(&mut ann, "Take");
+    eva.write("a.txt", A);
+    keep(&mut eva);
+    eva.write("a.txt", CHEESE);
+    keep(&mut eva);
+    ben.start("Take it too");
+    assert!(ben.fails("undo", json!({ "what": ".", "at": "eva" })).is("taken"));
+    ann.write("a.txt", MOVED);
+    ann.land("Moved");
+    is_trunk(&world, &mut eva);
+}
+
+#[test]
+fn an_edit_that_has_landed_while_it_was_in_a_stash_is_not_taken_back() {
+    let (world, mut eva, mut ann, _) = with_edits(CHEESE);
+    take(&mut ann, "Take");
+    ann.write("a.txt", MOVED);
+    ann.land("Moved");
+    eva.write("a.txt", A);
+    is_trunk(&world, &mut eva);
+}
+
+#[test]
+fn whoever_took_back_what_somebody_has_landed_since_does_not_stay_behind_unnoticed() {
+    let (world, mut eva, mut ann, mut ben) = with_edits(CHEESE);
+    eva.write("more.txt", "more\n");
+    keep(&mut eva);
+    take(&mut ann, "Take");
+    eva.write("a.txt", A);
+    keep(&mut eva);
+    ann.write("a.txt", "1\ncheese and wine\n2\n3\n4\n5\n6\n7\n8\n");
+    ann.land("With wine");
+    keep(&mut eva);
+    let told = ben.start("Look")["not_on_trunk"].to_string();
+    assert!(told.contains("a.txt") && told.contains("nothing new gets there"), "{told}");
+    ben.ok("undo", json!({ "what": ".", "at": "eva" }));
+    ben.write("a.txt", A);
+    ben.land("Without");
+    is_trunk(&world, &mut eva);
+}
+
+#[test]
+fn loose_edits_that_go_into_another_task_are_still_the_same_ones() {
+    let world = World::with(&[("a.txt", A), ("b.txt", "b\n")]);
+    let [mut ann, mut ben, mut cal] = ["ann", "ben", "cal"].map(|name| world.agent(name));
+    cal.start("Begun");
+    cal.write("b.txt", "bee\n");
+    cal.ok("task", json!({ "state": "open", "note": "Somebody else." }));
+    ann.save();
+    ann.write("a.txt", CHEESE);
+    ann.save();
+    world.time_out();
+    ben.start("Take");
+    ben.ok("undo", json!({ "what": ".", "at": "ann" }));
+    ann.ok("start", json!({ "what": "T2" }));
+    assert_eq!((ann.read("a.txt"), ann.read("b.txt")), (CHEESE.into(), "bee\n".into()));
+    ben.write("a.txt", MOVED);
+    ben.land("Moved");
+    ann.land("Finished");
+    assert_eq!((&*world.trunk()["a.txt"], &*world.trunk()["b.txt"]), (MOVED, "bee\n"));
+}
+
+/// Of two edits, one collides with trunk and has been settled. Whichever goes back to eva, the other lands.
+#[test]
+fn a_part_of_what_somebody_took_along_can_go_back_also_after_a_collision() {
+    for (back, lands_too, own) in [("a.txt", "b.txt", "eva\n"), ("b.txt", "a.txt", "also\n")] {
+        let (world, mut eva, mut ann, mut ben) = with_edits("eva\n");
+        eva.write("b.txt", "also\n");
+        keep(&mut eva);
+        lands(&mut ben, lands_too, "ben\n");
+        take(&mut ann, "Take");
+        ann.write(lands_too, "settled\n");
+        ann.save();
+        ann.ok("undo", json!({ "what": back }));
+        ann.land("Settled");
+        keep(&mut eva);
+        assert_eq!(world.trunk()[lands_too], "settled\n");
+        assert_eq!((eva.read(lands_too), eva.read(back)), ("settled\n".into(), own.into()));
+    }
+}
+
+#[test]
+fn whoever_takes_one_file_along_has_nothing_of_another_that_collides() {
+    let (world, mut eva, mut ann, mut ben) = with_edits(CHEESE);
+    eva.write("b.txt", "eva\n");
+    keep(&mut eva);
+    lands(&mut ben, "b.txt", "ben\n");
+    ann.save();
+    ann.ok("undo", json!({ "what": ".", "at": "eva" }));
+    world.time_out();
+    ben.start("Only the cheese");
+    ben.ok("undo", json!({ "what": "a.txt", "at": "ann" }));
+    ben.land("Cheese");
+    keep(&mut eva);
+    assert_eq!((&*world.trunk()["a.txt"], &*world.trunk()["b.txt"]), (CHEESE, "ben\n"));
+    assert_eq!(eva.read("b.txt"), "eva\n");
+}
+
+#[test]
+fn what_goes_from_one_agent_to_the_next_is_still_the_same_edit_of_a_person() {
+    let (world, mut eva, mut ann, mut ben) = with_edits(CHEESE);
+    ann.save();
+    ann.ok("undo", json!({ "what": ".", "at": "eva" }));
+    world.time_out();
+    ben.start("Finish it");
+    ben.ok("undo", json!({ "what": ".", "at": "ann" }));
+    ben.write("a.txt", MOVED);
+    ben.land("Moved");
+    is_trunk(&world, &mut eva);
+}
+
+#[test]
+fn what_a_person_has_edited_can_be_taken_along_while_they_review() {
+    let (world, mut eva, mut ann, mut ben) = with_edits(CHEESE);
+    world.rules(json!({ "approvals": 1 }));
+    ann.start("New");
+    ann.write("new.txt", "new\n");
+    let id = ann.land("New")["handed_in"].clone();
+    eva.ok("start", json!({ "what": id }));
+    let told = ben.start("Take")["not_on_trunk"].to_string();
+    let work = told.split("undo . --at ").nth(1).and_then(|at| at.split('"').next()).unwrap();
+    ben.ok("undo", json!({ "what": ".", "at": work }));
+    assert_eq!(ben.read("a.txt"), CHEESE);
+}
+
+#[test]
+fn nobody_gets_what_somebody_else_has_not_settled_yet() {
+    let (_world, mut eva, mut ann, mut ben) = with_edits(A);
+    ann.start("Edit");
+    ann.write("a.txt", "ann\n");
+    ann.write("new.txt", "new\n");
+    ann.save();
+    lands(&mut ben, "a.txt", "ben\n");
+    ann.save();
+    assert!(ann.read("a.txt").contains("<<<<<<<"));
+    for who in [&mut eva, &mut ben] {
+        let said = who.fails("undo", json!({ "what": ".", "at": "ann" }));
+        assert!(said.is("unsettled") && said.message.contains("ann hasn't settled a.txt"), "{said:?}");
+        who.ok("undo", json!({ "what": "new.txt", "at": "ann" }));
+        assert!(who.files.contains_key("new.txt") && !who.read("a.txt").contains("<<<<<<<"));
+    }
+}
+
+#[test]
+fn whoever_follows_the_advice_too_late_gets_nothing_a_second_time() {
+    let (world, mut eva, mut ann, mut ben) = with_edits(CHEESE);
+    let told = ben.start("Take")["not_on_trunk"].to_string();
+    let work = told.split("undo . --at ").nth(1).and_then(|at| at.split('"').next()).unwrap();
+    take(&mut ann, "Take too");
+    ann.write("a.txt", MOVED);
+    ann.land("Moved");
+    is_trunk(&world, &mut eva);
+    ben.save();
+    ben.write("b.txt", "bee\n");
+    for at in [work, "eva"] {
+        assert!(ben.fails("undo", json!({ "what": ".", "at": at })).is("nothing_to_undo"));
+    }
+    assert_eq!((ben.read("a.txt"), ben.read("b.txt")), (MOVED.into(), "bee\n".into()));
+}
+
+#[test]
+fn whoever_has_thrown_out_what_they_took_along_keeps_nobody_from_it() {
+    let (_world, _eva, mut ann, mut ben) = with_edits(CHEESE);
+    ann.save();
+    ann.ok("undo", json!({ "what": ".", "at": "eva" }));
+    ann.write("a.txt", A);
+    ann.save();
+    take(&mut ben, "Take");
+    assert_eq!(ben.read("a.txt"), CHEESE);
 }

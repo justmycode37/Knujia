@@ -9,8 +9,10 @@
 //! things  the project, an agent, everything that has an id
 //! search  anything else
 //! index   where to look        words   what is found by what
+//! address the same for whoever comes by address
 //! ```
 
+mod address;
 mod code;
 pub mod edits;
 pub mod index;
@@ -25,7 +27,8 @@ use crate::hub::{Caller, Ctx};
 use crate::project::View;
 use crate::rows::*;
 use crate::versions::Versions;
-use crate::{landing, mind, names, near, reviews, talk, tasks, work};
+use crate::{chat, landing, mind, names, near, reviews, talk, tasks, work};
+pub use address::Visit;
 pub use code::is_test;
 use edits::call;
 use index::{Index, Kind as Rows};
@@ -67,11 +70,11 @@ pub fn show(ctx: &Ctx, a: &Show) -> Result<Reply> {
     let a = if a.path.is_some() && a.what.as_deref() == Some("trunk") { &on_trunk } else { a };
     let what = a.what.as_deref().or(a.path.as_deref()).or(a.at.as_deref()).unwrap_or_default().trim();
     // Glance and `show me` never read the search index.
-    if !matches!(what, "" | "." | "/" | "me") {
+    if !matches!(what, "" | "." | "/" | "me" | "chat") {
         // Usually there is nothing to do, or a few files. The rest is up to `tick`.
         project.index.catch_up(project, Duration::from_millis(200))?;
     }
-    let (reply, seen) = project.read(|view| {
+    let (reply, seen, heard) = project.read(|view| {
         let mut look = Look::new(view, ctx.who, a)?;
         let is_behind = look.fresh.len() == MOST_FRESH;
         let mut reply = answer(&mut look, what).map_err(|e| if is_behind { e.next(BEHIND) } else { e })?;
@@ -79,9 +82,12 @@ pub fn show(ctx: &Ctx, a: &Show) -> Result<Reply> {
             reply.put("incomplete", BEHIND);
         }
         // Whoever looks at the version of somebody else doesn't take it for their own.
-        Ok((reply, if a.at.is_none() { look.seen.into_inner() } else { vec![] }))
+        Ok((reply, if a.at.is_none() { look.seen.into_inner() } else { vec![] }, look.heard.get()))
     })?;
     mind::read(ctx, &seen)?;
+    if let Some((first, last)) = heard {
+        project.saw(&ctx.who.name, first, last)?;
+    }
     Ok(reply)
 }
 
@@ -109,8 +115,12 @@ struct Look<'a> {
     fresh: Vec<String>,
     /// What the agent gets to read of its own files.
     seen: RefCell<Vec<Read>>,
+    /// The first and the last of the messages it gets to read.
+    heard: Cell<Option<(MessageId, MessageId)>>,
     /// How much longer the answer can get.
     room: Cell<usize>,
+    /// If they come by address.
+    visit: Option<Visit<'a>>,
 }
 
 #[derive(Clone)]
@@ -138,7 +148,7 @@ impl<'a> Look<'a> {
         let known = index.tree()?;
         let differ = if view.has(known, true)? { diff_trees(view, known, tree)? } else { vec![] };
         let fresh = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
-        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, closely: false, fresh, seen: RefCell::default(), room: Cell::new(ROOM) };
+        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, closely: false, fresh, seen: RefCell::default(), heard: Cell::default(), room: Cell::new(ROOM), visit: None };
         if let Some(path) = a.path.as_deref().filter(|_| a.what.is_some()) {
             let mut clean = path.trim().trim_start_matches("./").trim_matches('/');
             if let Some((path, lines)) = clean.split_once(':').and_then(|(path, which)| Some((path, code::range(which)?))) {
@@ -161,7 +171,11 @@ impl<'a> Look<'a> {
 
     /// What is at a path: a file, or a directory.
     fn node(&self, path: &str) -> Result<Option<Node>> {
-        let mut at = Node::Dir(self.tree);
+        self.node_in(self.tree, path)
+    }
+
+    fn node_in(&self, tree: Hash, path: &str) -> Result<Option<Node>> {
+        let mut at = Node::Dir(tree);
         for part in path.split('/').filter(|part| !part.is_empty()) {
             let Node::Dir(dir) = at else { return Ok(None) };
             let Some(next) = self.view.tree(dir)?.get(part) else { return Ok(None) };
@@ -279,7 +293,8 @@ pub fn version(view: &View, what: &str) -> Result<Version> {
                         .next(format!("If it is a release, show \"{}\" finds the change that made it.", short(what, 60)))
                 })?,
             };
-            Version { tree: change.tree, upto: change.id, since: None, work: None, taken: vec![] }
+            // Somebody without work has edited nothing.
+            Version { tree: change.tree, upto: change.id, since: work.is_some().then_some(change.tree), work: None, taken: vec![] }
         }
     })
 }
@@ -291,6 +306,8 @@ fn answer(look: &mut Look, what: &str) -> Result<Reply> {
     match what {
         "" | "." | "/" => return things::glance(look),
         "me" => return things::agent(look, &look.who.name),
+        "chat" => return things::chat(look, None),
+        _ if let Some(before) = what.strip_prefix("chat:").and_then(|id| id.parse().ok()) => return things::chat(look, Some(before)),
         _ if what.starts_with('"') => return search::search(look, what),
         _ => {}
     }

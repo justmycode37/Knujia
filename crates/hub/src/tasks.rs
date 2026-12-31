@@ -4,7 +4,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::show::change_line;
-use crate::{Topic, answers, crew, landing, models, names, near, taken, talk, work};
+use crate::{Topic, chat, landing, models, names, near, taken, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
@@ -49,16 +49,9 @@ impl Origin {
 
 fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
     let asked = a.asked_in.map(|id| tx.message(id)).transpose()?;
-    let mut spec = [a.spec.as_deref(), a.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n");
-    if let Some(m) = &asked {
-        if !tx.is_person(&m.sender)? {
-            fail!("bad_input", "{} is not from a person, so leave asked_in out.", m.id);
-        }
-        answers::close(tx, m.id)?;
-        if !m.about.is_empty() {
-            // Whoever takes it has to know what they were looking at.
-            spec = format!("{spec}\n{} was about {}.", m.id, m.about).trim().into();
-        }
+    let spec = [a.spec.as_deref(), a.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+    if let Some(m) = &asked && !tx.is_person(&m.sender)? {
+        fail!("bad_input", "{} is not from a person, so leave asked_in out.", m.id);
     }
     let title = a.title.clone().or_else(|| asked.as_ref().map(|m| title_of(&m.text)));
     let origin = match asked {
@@ -129,11 +122,6 @@ pub fn begin(tx: &Tx, who: &Caller, words: &str) -> Result<Task> {
     Ok(task)
 }
 
-/// What a person wants, in their words.
-pub fn wish(tx: &Tx, who: &Caller, words: &str) -> Result<Task> {
-    Ok(add(tx, who, &[titled(&title_of(words))], &Origin { wish: words.trim().into(), goal: None })?.remove(0).0)
-}
-
 fn title_of(words: &str) -> String {
     short(words.trim().lines().next().unwrap_or_default(), 80)
 }
@@ -200,27 +188,14 @@ fn insert(tx: &Tx, who: &Caller, new: &NewTask, origin: &Origin) -> Result<TaskI
     Ok(id)
 }
 
-/// Somebody who hasn't built most of it tries what a person has wished for. The person has it by then.
-fn second_look(tx: &Tx, goal: &Task) -> Result<()> {
-    let spec = format!(
-        "{}\n\nThat is what the person wished for, in their words, and it is on trunk. Others have built most of it, so you see what they don't see any more. \
-         Start it and use it as the person would, from one end to the other, not only its parts. Repair what is wrong and land it. \
-         If nothing is, close this task: state done, with a note that says what you have tried.",
-        goal.wish
-    );
-    let new = NewTask { spec: Some(spec), people: Some("Somebody else tries it out".into()), ..titled(&format!("Try {} as the person would", goal.id)) };
-    let id = insert(tx, &Caller::default(), &new, &Origin { goal: Some(goal.id), ..Origin::default() })?;
-    tx.run("UPDATE tasks SET fresh = 1 WHERE id = ?1", (id,)).map(drop)
-}
-
 /// Who has landed something for a wish.
-pub fn builders(view: &View, goal: TaskId) -> Result<Vec<Agent>> {
+fn builders(view: &View, goal: TaskId) -> Result<Vec<Agent>> {
     view.all("WHERE NOT person AND name IN (SELECT c.agent FROM changes c JOIN tasks t ON t.id = c.task WHERE t.id = ?1 OR t.goal = ?1)", (goal,))
 }
 
 /// Whether most of what was built for a wish is by others, who are no copies of somebody. In a team of
 /// two models both have built some of it.
-pub fn is_fresh(view: &View, who: &Caller, goal: TaskId) -> Result<bool> {
+fn is_fresh(view: &View, who: &Caller, goal: TaskId) -> Result<bool> {
     let began = view.task(goal)?.at;
     let mine = models::since(view, who, began)?;
     let (mut own, mut all) = (0, 0);
@@ -321,7 +296,7 @@ fn change(tx: &Tx, who: &Caller, task: &Task, a: &Args) -> Result<Reply> {
 fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str) -> Result<Reply> {
     if state == TaskWord::Cancelled && task.is_goal() && !who.person && !is_their_word(tx, task, note)? {
         return Err(err!("not_yours", "{} is what a person wishes for, and only a person gives that up. As long as they say nothing, it counts.", task.id).status(403)
-            .next(format!("Tell them why, and what you would do instead: say --to person,{} --options <what you would do>.", task.id))
+            .next(format!("Tell them why, and what you would do instead, in your conversation, or in the chat: say --to {}.", task.id))
             .next(format!("If they have said so since, name the task or the message where they did: task {} --state cancelled --note <T11, or M7>.", task.id)));
     }
     // What nobody is on belongs to everybody.
@@ -364,7 +339,7 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
         let goes_on = last.is_some_and(|last| last.workspace == w.id);
         if !goes_on {
             work::close(tx, &w, WorkState::Closed)?;
-            if state == TaskWord::Done && !w.has_edits() {
+            if state != TaskWord::Open && !w.has_edits() {
                 taken::left_alone(tx, &w)?;
             }
         }
@@ -442,11 +417,7 @@ pub fn open(tx: &Tx, task: TaskId) -> Result<()> {
 pub fn finish(tx: &Tx, id: TaskId, agent: &str, result: &str) -> Result<()> {
     let task = tx.task(id)?;
     tx.run("UPDATE tasks SET done = CASE state WHEN 'done' THEN done ELSE ?3 END, state = 'done', agent = ?1, result = ?2, updated = ?3 WHERE id = ?4", (agent, result, now(), id))?;
-    answers::over(tx, id)?;
-    // What a person has ended, nobody goes on with.
-    if task.is_goal() && !tx.is_person(agent)? && crew::has_fresh_eyes(tx, id)? {
-        second_look(tx, &task)?;
-    }
+    talk::over(tx, id)?;
     tx.event(if task.is_goal() { "reached" } else { "done" }, agent, id, result)?;
     // What the hub itself has added interests nobody any more.
     if task.made_by != agent && !task.made_by.is_empty() {
@@ -459,7 +430,7 @@ pub fn finish(tx: &Tx, id: TaskId, agent: &str, result: &str) -> Result<()> {
 /// Nobody wants it any more, nor what of it is on its way: that is taken back, and returned.
 pub fn cancel(tx: &Tx, by: &str, task: &Task, why: &str) -> Result<Vec<SubmissionId>> {
     tx.run("UPDATE tasks SET state = 'cancelled', agent = NULL, result = ?1, updated = ?2 WHERE id = ?3", (why, now(), task.id))?;
-    answers::over(tx, task.id)?;
+    talk::over(tx, task.id)?;
     tx.event("cancelled", by, task.id, why)?;
     let mut back = vec![];
     for w in tx.column("SELECT DISTINCT workspace FROM submissions WHERE task = ?1 AND state = 'open'", (task.id,))? {
@@ -505,19 +476,16 @@ pub fn is_urgent(tx: &Tx, task: TaskId) -> Result<()> {
 const CHOICE: usize = 30;
 
 /// The best task to begin: what people wish for comes first, then what is urgent, then what is far
-/// from everyone else's edits. Nothing of `taken`, and only what belongs to `below` if that is given.
+/// from everyone else's edits. Only what belongs to `below` if that is given.
 /// One that this agent has given back only comes up again when something has happened to it since,
-/// such as its parts being done. And if whoever gave it back has asked a person about it, nobody is
-/// sent there before there is an answer.
-pub fn pick(view: &View, who: &Caller, taken: &[&str], below: Option<TaskId>) -> Result<Option<Task>> {
+/// such as its parts being done.
+pub fn pick(view: &View, who: &Caller, below: Option<TaskId>) -> Result<Option<Task>> {
     let ready: Vec<TaskId> = view.column(
         &format!("SELECT tasks.id FROM tasks LEFT JOIN tasks goal ON goal.id = tasks.goal
          WHERE tasks.state = 'open'
            AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.{TO_DO})
            AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
              AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
-           AND tasks.id NOT IN (SELECT w.task FROM messages m JOIN workspaces w ON w.id = m.workspace
-             WHERE m.due IS NOT NULL AND m.state = 'open' AND w.state = 'closed' AND w.task IS NOT NULL)
            AND (?2 IS NULL OR tasks.id IN (
              WITH RECURSIVE below(id) AS (SELECT needs FROM task_needs WHERE task = ?2 UNION SELECT n.needs FROM task_needs n JOIN below ON n.task = below.id) SELECT id FROM below))
          ORDER BY tasks.priority >= 100 DESC, tasks.wish <> '' OR goal.id IS NOT NULL DESC, coalesce(goal.priority, tasks.priority) DESC, tasks.priority DESC, tasks.id"),
@@ -526,7 +494,7 @@ pub fn pick(view: &View, who: &Caller, taken: &[&str], below: Option<TaskId>) ->
     let mut best = vec![];
     for id in ready {
         let task = view.task(id)?;
-        if taken.contains(&&*id.to_string()) || !may_take(view, who, &task)? {
+        if !may_take(view, who, &task)? {
             continue;
         }
         let rank = (task.goal().map(|id| view.task(id)).transpose()?.map(|goal| goal.priority), task.priority);
@@ -592,7 +560,7 @@ pub fn wished(view: &View, task: &Task) -> Result<String> {
 }
 
 /// Everything about a task, for someone who is about to work on it.
-pub fn describe(view: &View, task: &Task) -> Result<Reply> {
+pub fn describe(view: &View, task: &Task, reader: &str) -> Result<Reply> {
     let builds_on: Vec<Change> = view.all("JOIN task_needs n ON n.needs = changes.task WHERE n.task = ?1 ORDER BY changes.id DESC LIMIT 10", (task.id,))?;
     Ok(reply! {
         "task": format!("{} {}", task.id, task.title),
@@ -601,7 +569,7 @@ pub fn describe(view: &View, task: &Task) -> Result<Reply> {
         "result": &task.result,
         // Of many, what they did is enough. Why is in each.
         "builds_on": builds_on.iter().map(|c| if builds_on.len() > 3 { change_line(c) } else { format!("{}. {}", change_line(c), short(&c.why, 300)) }).collect::<Vec<_>>(),
-        "messages": talk::thread(view, task.id)?,
+        "messages": chat::about_task(view, task.id, reader)?,
     })
 }
 

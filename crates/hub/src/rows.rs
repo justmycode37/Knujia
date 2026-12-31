@@ -43,6 +43,8 @@ macro_rules! rows {
 rows! {
     Agent in agents {
         name: String,
+        /// The username of whoever it belongs to. A person belongs to themselves.
+        owner: String,
         person: bool,
         model: String,
         session: String,
@@ -67,6 +69,14 @@ rows! {
         people: String,
         detail: Json<Map<String, Value>>,
         at: Millis,
+        /// For which person of the hub it counts. In a history that came in: only what they have committed.
+        person: Option<String>,
+        /// The day where its author was, counted from 1970.
+        day: Option<i64>,
+        /// See [`crate::counts`]. None of them is there before all of them are.
+        files: Option<i64>,
+        added: Option<i64>,
+        removed: Option<i64>,
     }
 
     Task in tasks {
@@ -185,24 +195,8 @@ rows! {
         text: String,
         task: Option<TaskId>,
         reply_to: Option<MessageId>,
-        options: Json<Vec<String>>,
-        about: String,
         state: Talk,
-        agent: Option<String>,
-        due: Option<Millis>,
         at: Millis,
-    }
-
-    /// An agent whose program the hub starts.
-    Member in crew {
-        agent: String,
-        program: String,
-        model: String,
-        dir: String,
-        session: String,
-        until: Millis,
-        strikes: u32,
-        trouble: String,
     }
 }
 
@@ -255,8 +249,6 @@ words! {
         /// It waits for one.
         Open = "open",
         Answered = "answered",
-        /// No person has answered, so the first option counts until one does.
-        Decided = "decided",
         /// It was said to a file or directory, and something else is true there now.
         Replaced = "replaced",
     }
@@ -317,7 +309,7 @@ impl Change {
     /// By nobody, and it says nothing yet. `Tx::add_change` gives it its id and its hash.
     pub fn new(kind: ChangeKind, tree: Hash) -> Change {
         let [agent, model, summary, why, ruled_out, people] = [const { String::new() }; 6];
-        Change { id: ChangeId(0), hash: tree, tree, kind, agent, model, task: None, submission: None, summary, why, ruled_out, people, detail: Json::default(), at: now() }
+        Change { id: ChangeId(0), hash: tree, tree, kind, agent, model, task: None, submission: None, summary, why, ruled_out, people, detail: Json::default(), at: now(), person: None, day: None, files: None, added: None, removed: None }
     }
 }
 

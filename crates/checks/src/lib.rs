@@ -8,8 +8,8 @@
 //! let outcome = run(&slot, &policy.checks[0], &stop);    // never fails: see `Ended`
 //! ```
 
-mod group;
 pub mod guess;
+mod line;
 mod load;
 mod output;
 mod run;
@@ -17,8 +17,7 @@ mod sandbox;
 mod slots;
 
 pub use run::{Ended, Outcome, Stop, run};
-pub use group::Group;
-pub use sandbox::{PASSED_ON, Walls, confine, guard, inside, is_blind_in, sweep, tools};
+pub use sandbox::{PASSED_ON, guard, inside, sweep};
 pub use slots::{Slot, Slots, lay_out, spare};
 pub use knujia_folder::remove_all;
 

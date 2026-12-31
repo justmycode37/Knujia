@@ -215,9 +215,10 @@ fn nobody_is_blamed_for_a_trunk_that_fails_itself() {
     assert!(repair["task"].as_str().unwrap().contains("Trunk fails the check \"test\""), "{repair:#}");
     // Whoever repairs it hears it if that wasn't enough.
     ben.write("b.txt", "almost\n");
-    ben.land("Repairs b.txt");
+    // The line runs, so it may be faster than the answer: then that says it.
+    let said = ben.land("Repairs b.txt").to_string();
     world.wait_for("the answer", || world.count("SELECT count(*) FROM submissions WHERE state = 'failed'") == 1);
-    assert!(ben.news().contains("Trunk fails it too."));
+    assert!((said + &ben.news()).contains("Trunk fails it too."));
     assert_eq!(line(&mut ben), "S3 came back (failed), start says why");
     ben.write("b.txt", "repaired\n");
     ben.land("Repairs b.txt");
@@ -252,13 +253,13 @@ fn landing_the_same_again_gives_the_check_another_try() {
     let mut ann = world.agent("ann");
     ann.start("One");
     ann.write("a.txt", "1\n");
-    ann.land("One");
+    let said = ann.land("One").to_string();
     world.settled();
-    assert!(ann.news().contains("fails the check"));
+    assert!((said + &ann.news()).contains("fails the check"));
     std::os::unix::fs::symlink("anywhere", &flag).unwrap();
     ann.land("One");
     world.settled();
-    assert!(ann.news().contains("S3 landed"));
+    assert_eq!(world.trunk()["a.txt"], "1\n");
 }
 
 #[test]

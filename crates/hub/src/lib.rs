@@ -9,25 +9,26 @@
 //! tasks      tasks, and the wishes of people that they come from
 //! landing    the way to trunk        reviews    second opinions that repair
 //! checking   what checks found out   proof      what shows that work does what it should
-//! crew       agents that the hub itself brings in and keeps going
-//! talk       messages and news       answers    who answers a person, or that nobody did
+//! talk       what is said, who hears it and when       chat       reading it
 //! near       who is in whose way
 //! mind       what each agent has read, and what of it is no longer true
 //! show       looking things up       names      names in texts
 //! merging    merges with names, reasons and a list of what is left to settle
 //! view       what people see
 //! versions   what differs between two versions of a file
+//! people     who somebody is, whose a project is, and who is in it
 //! project    reading and writing     db, store, rows, bell    what that stands on
+//! counts     how much changed
 //! care       keeps a project small, and a good copy of it
 //! mirror     where it came from in Git, and where it goes
 //! server     the hub as a process, and over HTTP
 //! ```
 
-mod answers;
 pub mod bell;
 pub mod care;
+pub mod chat;
 pub mod checking;
-pub mod crew;
+pub mod counts;
 mod db;
 mod desk;
 pub mod hub;
@@ -38,12 +39,13 @@ mod mirror;
 mod models;
 mod names;
 mod near;
+pub mod people;
 pub mod project;
 mod proof;
 mod reviews;
 pub mod rows;
 pub mod server;
-mod show;
+pub mod show;
 mod store;
 mod taken;
 mod talk;

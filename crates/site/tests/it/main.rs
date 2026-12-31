@@ -6,6 +6,8 @@ mod story;
 #[allow(dead_code)]
 #[path = "../../src/marks.rs"]
 mod marks;
+mod about;
+mod days;
 
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
@@ -19,6 +21,7 @@ use knujia_hub::{Caller, Hub, Topic};
 use knujia_hub::server::Person;
 use knujia_site::router;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -116,7 +119,9 @@ async fn what_agents_and_people_write_is_never_part_of_the_page() {
     s.sql("UPDATE changes SET why = ?1, ruled_out = ?1 WHERE id = ?2", &[&evil, &made]);
     s.made("opus-1", &format!("{evil} 2"), s.blob(b"x", "image/png"), now() - HOUR);
     s.work("opus-2", Some(s.task(evil)), None);
-    for path in ["", "/team", &format!("/change/{made}")] {
+    s.say("opus-1", "ben", evil);
+    s.say("opus-2", "M1", evil);
+    for path in ["", "/chat", "/team", &format!("/change/{made}")] {
         let page = site.get(&format!("/p/evil{path}")).await.text;
         assert!(page.contains("&lt;script&gt;"), "{path} shows nothing of it");
         assert!(!page.contains("<script>") && !page.contains("<img src=x") && !page.contains("\"'>"), "{path}");
@@ -133,7 +138,9 @@ async fn today_shows_what_landed_and_says_how_much_of_it_is_new() {
     }
     let made = s.made("opus-1", "It is fast\nFor everybody.", json!({ "text": "2 ms", "before": { "text": "1.4 s" } }), now());
     let page = site.get("/p/p").await.text;
-    assert!(page.contains("Thing 80 works") && !page.contains("Thing 40 works"), "{}", seen(&page));
+    // The squares above of it name what they stand for.
+    let page = page.split_once(">Landed<").unwrap().1;
+    assert!(page.contains("Thing 80 works") && !page.contains("Thing 40 works"), "{}", seen(page));
     assert!(page.contains("class=\"card\"") && page.contains("2 ms"));
     let page = seen(&site.get(&format!("/p/p/change/{made}")).await.text);
     assert!(["It is fast", "For everybody.", "1.4 s", "They asked for it."].iter().all(|what| page.contains(what)), "{page}");
@@ -141,6 +148,25 @@ async fn today_shows_what_landed_and_says_how_much_of_it_is_new() {
     assert!(!seen(&site.get("/p/p").await.text).contains("since you were here"));
     s.sql("UPDATE looks SET since = ?1, at = ?2", &[&1, &now()]);
     assert!(seen(&site.get("/p/p").await.text).contains("81 since you were here"));
+}
+
+#[tokio::test]
+async fn what_is_in_line_has_a_page_that_goes_on_at_its_change() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1", "opus-2"]);
+    let files: Vec<(String, Vec<u8>)> = (0..12).map(|i| (format!("src/{i:02}.rs"), format!("{i}\n").into())).collect();
+    let made = s.holds(&files.iter().map(|(path, data)| (&**path, &**data)).collect::<Vec<_>>());
+    let task = s.task("Files");
+    let handed = s.handed_in("opus-1", s.work("opus-1", Some(task), None), task, "open");
+    s.sql("INSERT INTO reviews VALUES (?1, 'opus-2', 'm', 'approve', 'Fine.', '[]', 1)", &[&handed]);
+    let page = seen(&site.get(&format!("/p/p/{handed}")).await.text);
+    assert!(page.contains("It is in line") && page.contains("Looked at by") && page.contains("opus-2"), "{page}");
+    s.sql("UPDATE submissions SET state = 'landed', change = ?1 WHERE id = ?2", &[&made, &handed]);
+    s.project.count(&|| false).unwrap();
+    for path in [handed.to_string(), made.to_string()] {
+        let page = seen(&site.get(&format!("/p/p/{path}")).await.text);
+        assert!(["It has files", "+12", "They asked for it.", "src/ 00.rs", "and 4 more", "src/ 11.rs"].iter().all(|what| page.contains(what)) && !page.contains("in line") && !page.contains("−"), "{path}: {page}");
+    }
 }
 
 #[tokio::test]
@@ -153,7 +179,7 @@ async fn a_long_task_is_one_line_that_opens() {
         s.sql("UPDATE changes SET task = ?1 WHERE id = ?2", &[&task, &made]);
     }
     let page = site.get("/p/p").await.text;
-    let (line, inside) = page.split_once("</summary>").unwrap();
+    let (line, inside) = page.split_once(">Landed<").unwrap().1.split_once("</summary>").unwrap();
     assert!(line.ends_with("</small>") && line.contains("Search finds everything") && line.contains("opus-4, opus-3 and 2 others · 4 changes"), "{line}");
     assert!(!line.contains("It finds words") && inside.contains("It finds words") && inside.contains("It is faster"), "{inside}");
 }
@@ -161,10 +187,43 @@ async fn a_long_task_is_one_line_that_opens() {
 #[test]
 fn a_person_is_a_letter_that_is_drawn() {
     let me = |name| knujia_site::people::me(name, "", None).into_string();
-    assert_eq!(me("ben"), me("Bob"));
-    assert_eq!(me("ürsula"), me("ute"));
+    let letter = |name| me(name).split_once("class=\"letter\"").unwrap().1.to_string();
+    assert_eq!(letter("ben"), letter("Bob"));
+    assert_eq!(letter("ürsula"), letter("ute"));
     assert!(me("-7up").contains("letter") && !me("-7up").contains("<text"));
     assert!(me("语").contains("<text") && me("").contains("<svg") && me("<").contains("<svg"));
+}
+
+#[test]
+fn a_person_has_one_colour_everywhere_and_never_the_blue_of_knujia() {
+    let me = |name: &str| knujia_site::people::me(name, "", None).into_string();
+    let colour = |name: &str| me(name).split('"').find(|part| part.starts_with("--agent:")).unwrap().to_string();
+    assert_eq!(me("Ben"), me("ben"));
+    let all: std::collections::HashSet<_> = (0..500).map(|n| colour(&format!("b{n}"))).collect();
+    assert_eq!(all.len(), 13, "{all:?}");
+    assert!(all.iter().all(|colour| !colour.contains("#5f71ed")), "{all:?}");
+}
+
+#[tokio::test]
+async fn in_the_chat_people_and_agents_stand_side_by_side() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1", "opus-2"]);
+    assert!(seen(&site.get("/p/p/chat").await.text).contains("Nobody has said anything yet."));
+    s.say("opus-1", "ben", "Shall it be blue?");
+    s.say("opus-1", "opus-2", "It may be blue.");
+    s.say("opus-2", "opus-1", "I know.");
+    let said = site.post("/p/p/say", "to=M1&text=Yes%2C+%40opus-1").await;
+    assert_eq!(said.status, StatusCode::NO_CONTENT, "{}", said.text);
+    let page = site.get("/p/p/chat").await.text;
+    for what in ["Shall it be blue?", "class=\"line mine\"", "1 more", "opus-1: @ben Shall it be blue?", "Reply<span class=\"unseen\"> to opus-2</span>", "class=\"shell glass\"", "data-name=\"opus-2\"", "opus-1 hasn’t read it yet"] {
+        assert!(page.contains(what), "{what}: {page}");
+    }
+    // Only what is between agents is folded, and nobody is told whose they are as long as there is one person.
+    assert!(page.matches("<details").count() == 1 && !page.contains("ben’s"), "{page}");
+    assert!(site.get("/p/p/chat/M2").await.text.contains("id=\"M2\""));
+    // What the hub can't deliver, it says in words.
+    let said = site.post("/p/p/say", "text=").await;
+    assert!(said.status.is_client_error() && !said.text.is_empty(), "{}", said.text);
 }
 
 #[tokio::test]
@@ -172,7 +231,7 @@ async fn the_team_says_who_is_on_what() {
     let site = Site::new();
     story::night(&site.hub, "knujia");
     let page = seen(&site.get("/p/knujia/team").await.text);
-    assert!(["neon-fast", "A backup, every night", "looks at what opus-3 made", "has nothing to do"].iter().all(|what| page.to_lowercase().contains(&what.to_lowercase())), "{page}");
+    assert!(["neon-fast", "A backup, every night", "looks at what opus-3 made"].iter().all(|what| page.to_lowercase().contains(&what.to_lowercase())), "{page}");
 }
 
 #[tokio::test]
@@ -183,6 +242,19 @@ async fn a_number_never_takes_the_place_of_a_single_row() {
         let page = site.get(&format!("/p/c{agents}/team")).await.text;
         assert_eq!((page.matches("<li data-key").count(), page.contains(" more<")), (rows, more.is_some()), "{agents}");
         assert!(more.is_none_or(|more| page.contains(more)), "{agents}");
+    }
+}
+
+#[tokio::test]
+async fn whoever_is_at_work_leaves_room_for_what_has_landed() {
+    let site = Site::new();
+    for (agents, more) in [(6, None), (9, None), (10, Some("2 more")), (41, Some("26 more"))] {
+        story::crowd(&site.hub, &format!("c{agents}"), agents, 1);
+        let page = site.get(&format!("/p/c{agents}")).await.text;
+        // One in five has nothing to do.
+        let (first, rest) = page.split_once("<details class=\"rest\"").unwrap_or((&page, ""));
+        assert_eq!((first.matches("data-key=\"agent-").count(), rest.is_empty()), (if more.is_some() { 6 } else { agents - agents.div_ceil(5) }, more.is_none()), "{agents}");
+        assert!(more.is_none_or(|more| rest.contains(more)), "{agents}: {}", seen(rest));
     }
 }
 
@@ -223,7 +295,7 @@ async fn a_full_disk_is_said_once() {
 async fn a_page_is_small_and_quick_and_stays_so_with_a_thousand_tasks() {
     let site = Site::new();
     story::night(&site.hub, "knujia");
-    for path in ["", "/team", "/change/C8"] {
+    for path in ["", "/chat", "/team", "/change/C8"] {
         let page = site.get(&format!("/p/knujia{path}")).await;
         assert!(page.status == 200 && page.text.len() < 20_000, "{path}: {} {}", page.status, page.text.len());
     }
@@ -275,7 +347,9 @@ async fn only_a_person_gets_in() {
             assert!(page.status == 401 && !page.text.contains("Pull the plug"), "{path}: {}", page.status);
             assert!(page.text.contains("action=\"/in\""), "{path} has no door");
         }
-        assert_eq!(site.post("/p/knujia/back", "").await.status, 401);
+        for path in ["/p/knujia/back", "/p/knujia/say"] {
+            assert_eq!(site.post(path, "text=Hello").await.status, 401);
+        }
     }
 }
 
@@ -309,7 +383,7 @@ async fn a_look_at_the_page_gets_only_the_parts_that_changed() {
 
     // At first everything comes, in the version that the page already has.
     let first = next().await;
-    assert_eq!(first.as_object().unwrap().len(), 3);
+    assert_eq!(first.as_object().unwrap().len(), 4);
     for (_, html) in first.as_object().unwrap() {
         assert!(page.contains(html.as_str().unwrap()), "{html}");
     }
@@ -319,7 +393,7 @@ async fn a_look_at_the_page_gets_only_the_parts_that_changed() {
         s.made("opus-1", &format!("The {thing} thing works"), Value::Null, now());
         s.project.bell.ring([Topic::Events]);
         let more = next().await;
-        assert_eq!(more.as_object().unwrap().keys().collect::<Vec<_>>(), ["news"]);
+        assert_eq!(more.as_object().unwrap().keys().map(|part| &**part).collect::<HashSet<_>>(), HashSet::from(["news", "pace"]));
         assert!(more["news"].as_str().unwrap().contains(&format!("The {thing} thing works")));
         if begun.elapsed() < Duration::from_secs(20) {
             return;

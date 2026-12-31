@@ -47,7 +47,7 @@ Nobody has to read code for any of this. It lies in the project's folder for tho
 
 ## What one opens GitHub for
 
-Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet.
+Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet. **Still being built: the chat, joining with one link and one touch, public projects, profiles, hearts, and the numbers.**
 
 | | What one really wants there | In Knujia |
 |---|---|---|

@@ -113,13 +113,18 @@ pub struct Shared {
 /// Where the `origin` of a repository is, if whoever sits here may push to it right now, and has in
 /// front of them what everybody gets there: its main branch, not something half done. Trunk holds what is
 /// in the folder, so where Git has something else for that, a submodule or what a filter makes of a file
-/// (Git LFS, git-crypt), it would be replaced there, and what is encrypted could be read by everybody.
+/// (Git LFS, git-crypt, another encoding), it would be replaced there, and what is encrypted could be read by everybody.
 /// Nothing is pushed, nobody is asked for a password, and it takes seconds at most.
 pub fn shared(dir: &Path) -> Option<Shared> {
     let line = |args: &[&str]| program::ask(dir, args).map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
     let Repository { branch: Some(branch), .. } = repository(dir)? else { return None };
-    let filtered = program::ask(dir, &["ls-files", "--", ":(exclude,attr:!filter)", ":(exclude,attr:-filter)"])?;
-    if !filtered.is_empty() || program::ask(dir, &["ls-files", "--stage"])?.lines().any(|line| line.starts_with("160000 ")) {
+    for makes in ["filter", "ident", "working-tree-encoding"] {
+        let made = program::ask(dir, &["ls-files", "--", &format!(":(exclude,attr:!{makes})"), &format!(":(exclude,attr:-{makes})")])?;
+        if !made.is_empty() {
+            return None;
+        }
+    }
+    if !with_other_ends(dir).is_empty() || program::ask(dir, &["ls-files", "--stage"])?.lines().any(|line| line.starts_with("160000 ")) {
         return None;
     }
     let mut remote = line(&["remote", "get-url", "--push", "origin"])?;
@@ -134,6 +139,21 @@ pub fn shared(dir: &Path) -> Option<Shared> {
     program::ask_far(dir, &["push", "--dry-run", "--no-verify", "--quiet", "--recurse-submodules=no", "--", &remote, "HEAD:refs/heads/knujia-may-push"])?;
     let person = line(&["config", "user.name"]).zip(line(&["config", "user.email"])).map(|(name, address)| format!("{name} <{address}>"));
     Some(Shared { remote, branch, person })
+}
+
+/// Files that have other line endings in the folder than Git keeps for everybody, because its settings
+/// say so (`eol=crlf`, `core.autocrlf`): Git takes the "\r" before a "\n" out of them.
+pub fn with_other_ends(dir: &Path) -> Vec<String> {
+    let always = program::ask(dir, &["config", "core.autocrlf"]).is_some_and(|set| ["true", "input"].contains(&set.trim()));
+    let files = program::ask(dir, &["ls-files", "--eol", "-z", "--cached", "--others", "--exclude-standard"]).unwrap_or_default();
+    let differs = |line: &str| {
+        // "i/lf    w/crlf  attr/text eol=crlf      \trun.bat"
+        let (info, path) = line.split_once('\t')?;
+        let (kept, here, says) = (info.split_ascii_whitespace().next()?, info.split_ascii_whitespace().nth(1)?, info.split_once("attr/")?.1);
+        let is_changed = says.starts_with("text") || says.trim().is_empty() && always;
+        (is_changed && !["i/crlf", "i/mixed"].contains(&kept) && ["w/crlf", "w/mixed"].contains(&here)).then(|| path.to_string())
+    };
+    files.split_terminator('\0').filter_map(differs).collect()
 }
 
 /// An address without what stands before the @, for that may be a password. In one can be every

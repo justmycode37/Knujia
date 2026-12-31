@@ -1,6 +1,6 @@
 //! What Knujia says about code in every language.
 
-use knujia_code::{at, became, breaks, changes, outline, uses};
+use knujia_code::{Colour, at, became, breaks, changes, colours, outline, uses};
 use knujia_core::time::worked;
 
 fn sample(file: &str) -> Vec<u8> {
@@ -28,6 +28,30 @@ fn every_language_has_an_outline() {
         std::fs::write(&known, &out).unwrap();
     }
     assert_eq!(out, std::fs::read_to_string(known).unwrap());
+}
+
+/// What has a colour, with the first letter of it: `w:fn n:next`.
+fn coloured(path: &str, text: &str) -> String {
+    let letter = |colour| match colour { Colour::Comment => 'c', Colour::Value => 'v', Colour::Word => 'w', Colour::Name => 'n' };
+    colours(path, text.as_bytes()).into_iter().map(|(at, colour)| format!("{}:{}", letter(colour), &text[at])).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn code_has_colours_in_every_language() {
+    assert_eq!(coloured("a.rs", "/// Next.\npub fn next(a: &str) -> u8 {\n    // One.\n    go(\"a \\n b\", 12)\n}\n"), "c:/// Next. w:pub fn n:next c:// One. v:\"a \\n b\" v:12".replace("c:/// Next.", "c:/// Next.\n"));
+    assert_eq!(coloured("a.ts", "export const a = `x ${next(1)} y`;"), "w:export const n:a v:`x  v:1 v: y`");
+    assert_eq!(coloured("a.py", "def go():\n    return 'a'  # why\n"), "w:def n:go w:return v:'a' c:# why");
+    assert_eq!(coloured("a.ts", "let a: string;"), "w:let n:a w:string");
+    assert_eq!(coloured("a.yaml", "on: push # x\na: 'b'\n"), "c:# x v:'b'");
+    assert_eq!(coloured("a.txt", "def go():"), "");
+    let dir = format!("{}/tests/samples", env!("CARGO_MANIFEST_DIR"));
+    for file in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|f| f.starts_with("queue.") && f != "queue.md") {
+        let text = sample(&file);
+        let all = colours(&file, &text);
+        assert!(all.windows(2).all(|two| two[0].0.end <= two[1].0.start), "{file}: they stand in their order");
+        let has = |colour| all.iter().any(|(_, other)| *other == colour);
+        assert!(has(Colour::Value) || has(Colour::Comment), "{file}: {all:?}");
+    }
 }
 
 #[track_caller]

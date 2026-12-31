@@ -6,6 +6,7 @@ use knujia_core::time::{Millis, now, worked};
 use knujia_core::{Hash, objects::EMPTY_TREE};
 use knujia_hub::rows::{Change, ChangeKind, Json};
 use knujia_hub::view::*;
+use knujia_hub::view::change::How;
 use serde_json::{Value, json};
 
 const HOUR: Millis = 3_600_000;
@@ -38,6 +39,17 @@ fn today_tells_what_is_new_since_the_last_visit() {
 }
 
 #[test]
+fn what_a_person_landed_has_no_agents_face() {
+    let world = World::new();
+    world.agent("ann").save();
+    world.person("pat").save();
+    let [by_ann, by_pat] = ["Hers", "Theirs"].map(|says| made(&world, says, "", json!({}), now()));
+    sql(&world, &format!("UPDATE changes SET agent = 'pat' WHERE id = {}", by_pat.0));
+    let n = |id| world.project.whole(id).unwrap().change.who.n;
+    assert_eq!((n(by_ann), n(by_pat)), (Some(0), None));
+}
+
+#[test]
 fn what_landed_for_one_task_is_one_thing() {
     let world = World::new();
     let task = world.agent("ann").start("Search finds everything");
@@ -46,6 +58,10 @@ fn what_landed_for_one_task_is_one_thing() {
     sql(&world, &format!("UPDATE changes SET task = {task} WHERE id IN ({}, {})", a.0, c.0));
     let done = || world.project.today(0).unwrap().done.into_iter().map(|d| (d.title, d.all, d.changes.iter().map(|c| c.id).collect::<Vec<_>>())).collect::<Vec<_>>();
     assert_eq!(done(), [("Faster".into(), 1, vec![d]), ("Search finds everything".into(), 2, vec![c, a]), ("Tidier".into(), 1, vec![b])]);
+    // A title that was cut has its end in the text.
+    sql(&world, &format!("UPDATE tasks SET title = 'Search finds every…', spec = 'Search finds everything, also names' || char(10) || 'More.' WHERE id = {task}"));
+    assert_eq!(done()[1].0, "Search finds everything, also names");
+    sql(&world, &format!("UPDATE tasks SET title = 'Search finds everything' WHERE id = {task}"));
     // One alone says itself what it is.
     sql(&world, &format!("UPDATE changes SET task = NULL WHERE id = {}", a.0));
     assert_eq!(done()[1], ("It finds names".into(), 1, vec![c]));
@@ -143,4 +159,100 @@ fn a_long_sentence_keeps_its_beginning_and_never_says_the_opposite() {
     assert_eq!(short("a better place, which is for agents", 15), "a better place…");
     assert_eq!(short("Search", 60), "Search");
     assert_eq!(short(&"🦊".repeat(200), 60), "🦊".repeat(60) + "…");
+}
+
+#[test]
+fn what_landed_lately_stands_in_hours_or_in_days_if_there_is_little() {
+    let world = World::new();
+    // 10:30 on the clock of somebody who is two hours ahead.
+    let (noon, zone) = (20_000 * 24 * HOUR + 8 * HOUR + HOUR / 2, 2 * HOUR);
+    let young = World::new();
+    made(&young, "Slower", "", json!({}), noon - 48 * HOUR);
+    assert_eq!(young.project.pace(noon, zone).unwrap().columns.iter().map(Vec::len).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 0, 0]);
+    let made = |hours: i64| made(&world, "Faster.\nMuch.", "", json!({}), noon - hours * HOUR);
+    let old = [made(24 * 40), made(24 * 3), made(11), made(10)];
+    let pace = world.project.pace(noon, zone).unwrap();
+    let day = |from_the_end: usize| pace.columns[29 - from_the_end].iter().map(|square| square.id).collect::<Vec<_>>();
+    assert_eq!((pace.each, pace.columns.len(), pace.count()), (24 * HOUR, 30, 3));
+    // Eleven hours ago it was yesterday there, and not in Greenwich.
+    assert_eq!((day(3), day(1), day(0)), (vec![old[1]], vec![old[2]], vec![old[3]]));
+    for _ in 0..8 {
+        made(0);
+    }
+    let pace = world.project.pace(noon, zone).unwrap();
+    assert_eq!((pace.each, pace.columns.len(), pace.count()), (HOUR, 24, 10));
+    assert_eq!((pace.columns[23].len(), pace.columns[13].len(), pace.columns[12].len()), (8, 1, 1));
+    assert_eq!((pace.begins.rem_euclid(24 * HOUR), pace.columns[23][0].title.as_str()), (11 * HOUR, "Faster"));
+}
+
+#[test]
+fn a_change_names_its_files_and_what_became_of_them() {
+    let world = World::with(&[("a/old.txt", "One sees where a file has gone,\nif there is enough in it to know it again.\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let _line = world.line();
+    let mut ann = world.agent("ann");
+    ann.start("Tidy up");
+    let text = ann.read("a/old.txt");
+    ann.remove("a/old.txt");
+    ann.write("a/new.txt", &text);
+    ann.remove("b.txt");
+    ann.write("c.txt", "c\nd\n");
+    ann.write("d.txt", "d\n");
+    ann.land("It is tidy");
+    world.settled();
+    let size = world.project.size(ChangeId(3)).unwrap();
+    let touched: Vec<_> = size.touched.iter().map(|file| (&*file.path, &file.how)).collect();
+    assert_eq!(touched, [("a/new.txt", &How::Moved("a/old.txt".into())), ("b.txt", &How::Gone), ("c.txt", &How::Changed), ("d.txt", &How::New)]);
+    assert_eq!((size.files, size.lines), (4, Some((2, 1))));
+    let all: Vec<(String, String)> = (0..1_000).map(|i| (format!("{i:04}.txt"), "x\n".into())).collect();
+    let large = World::with(&all.iter().map(|(path, text)| (&**path, &**text)).collect::<Vec<_>>());
+    let size = large.project.size(ChangeId(2)).unwrap();
+    assert_eq!((size.files, size.touched.len()), (1_000, 200));
+}
+
+#[test]
+fn what_is_for_people_stands_open_in_the_chat_and_the_rest_is_folded() {
+    let world = World::new();
+    let [mut ann, mut ben, mut pat] = [world.agent("ann"), world.agent("opus-talk"), world.person("pat")];
+    ann.save();
+    ben.save();
+    pat.save();
+    let mut say = |who: usize, to: &str, text: &str| [&mut ann, &mut ben, &mut pat][who].ok("say", json!({ "to": to, "text": text }));
+    say(0, "", "I am here, @talk.");
+    say(1, "ann", "So am I.");
+    say(0, "pat", "Red or blue?");
+    say(0, "", "Look at a.txt, @all.");
+    say(2, "M3", "Blue.");
+    say(1, "", "Everybody, it is blue.");
+    say(2, "M6", "Good.");
+    let talk = |me: &str| world.project.talk(me, None).unwrap();
+    let drawn = |talk: &Talk| -> Vec<String> {
+        let words = |lines: &[Line]| lines.iter().map(|l| format!("{}: {}", l.by.name, l.text)).collect::<Vec<_>>().join(" / ");
+        talk.parts.iter().map(|part| match part { Part::Open(lines) => words(lines), Part::Between(lines) => format!("({})", words(lines)) }).collect()
+    };
+    let first = talk("pat");
+    assert_eq!(drawn(&first), ["(ann: I am here, @talk. / opus-talk: @ann So am I.)", "ann: @pat Red or blue? / ann: Look at a.txt, @all.", "pat: Blue.", "opus-talk: Everybody, it is blue.", "pat: Good."]);
+    let (Part::Between(among), Part::Open(asked), Part::Open(answered)) = (&first.parts[0], &first.parts[1], &first.parts[2]) else { panic!("{first:?}") };
+    // Whom an "@talk" means, and who hasn't read it.
+    assert_eq!((among[0].names[0].0.as_str(), among[0].names[0].1.name.as_str(), &among[0].waits_for), ("talk", "opus-talk", &vec![]));
+    assert!(asked[0].is_for_me && !among[0].is_for_me && asked[0].waits_for == ["pat"], "{asked:?}");
+    assert_eq!(answered[0].answers.as_ref().map(|(_, who, text)| (who.as_str(), text.as_str())), Some(("ann", "@pat Red or blue?")));
+    // What stands right above isn't quoted.
+    assert!(matches!(&first.parts[4], Part::Open(lines) if lines[0].answers.is_none()));
+    assert!(answered[0].by.n.is_none() && asked[0].by.n.is_some() && asked[0].by.owner.is_none());
+    // Whoever has looked has read it.
+    let Part::Open(asked) = &talk("ann").parts[1] else { panic!() };
+    assert!(asked[0].waits_for.is_empty() && !asked[0].is_for_me);
+}
+
+#[test]
+fn a_long_chat_goes_on_to_the_past() {
+    let world = World::new();
+    let mut pat = world.person("pat");
+    for i in 0..120 {
+        pat.ok("say", json!({ "text": format!("Word {i}") }));
+    }
+    let count = |talk: &Talk| talk.parts.iter().map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines.len() }).sum::<usize>();
+    let newest = world.project.talk("pat", None).unwrap();
+    let older = world.project.talk("pat", newest.older).unwrap();
+    assert_eq!((count(&newest), count(&older), older.older), (100, 20, None));
 }

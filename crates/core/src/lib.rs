@@ -13,6 +13,7 @@ pub mod paths;
 pub mod plug;
 pub mod policy;
 pub mod reply;
+pub mod sealed;
 pub mod time;
 pub mod wire;
 pub mod words;
@@ -24,6 +25,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 extern crate self as knujia_core;
+#[cfg(test)]
+#[path = "../tests/blocks.rs"]
+mod blocks;
 #[cfg(test)]
 #[path = "../tests/same_place.rs"]
 mod same_place;

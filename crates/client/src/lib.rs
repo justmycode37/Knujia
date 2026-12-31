@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub use keeper::{Keeper, camp, desks, folders};
+pub use keeper::Keeper;
 
 /// Who is calling, as far as it is known.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -66,7 +66,7 @@ pub struct Client {
 /// A conversation that nobody knows yet is this agent's, also when it goes on from the project's folder.
 fn goes_on_as(project_dir: &Path, session: &str, agent: &str) -> Result<()> {
     if local::session_agent(project_dir, session)?.is_none() {
-        // Behind walls that can't be written, and there the directory is enough.
+        // In a sandbox that can't be written, and there the directory is enough.
         _ = local::remember_session(project_dir, session, agent);
     }
     Ok(())
@@ -171,12 +171,6 @@ impl Client {
         Ok(Client { overhears: is_same == Some(false), ..Client::find(dir, Who { name: Some(owner), ..who })? })
     }
 
-    /// Joins as one that the hub starts by itself. Its directory has nothing in it before this is
-    /// known, because it doesn't get everything that the person has.
-    pub fn joins_crew(&self) -> Result<()> {
-        if let Some(name) = &self.me()?.agent { local::remember_crew(&self.project_dir, name) } else { Ok(()) }
-    }
-
     /// `None` for the person, and for somebody who hasn't joined yet.
     pub fn agent(&self) -> Option<&str> {
         self.me.get()?.agent.as_deref()
@@ -247,7 +241,7 @@ impl Client {
         let errand = &me.desk.with_proof(&me.dir, errand.clone())?;
         if commands::find(&errand.command)?.is(Mark::Desk) {
             match keeper::ask(me.own(&self.config.hub)?, &me.dir, errand, id) {
-                // Behind walls it can't be written down. Somebody outside of them does.
+                // In a sandbox it can't be written down. Somebody outside of it does.
                 Err(e) if e.is("no_keeper") => _ = keeper::remember(&self.project_dir),
                 answer => return answer,
             }
