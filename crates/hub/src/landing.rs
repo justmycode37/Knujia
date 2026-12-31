@@ -13,7 +13,7 @@ use crate::rows::*;
 use crate::store::Packed;
 use crate::{Topic, merging, names, near, proof, reviews, taken, talk, tasks, work};
 use knujia_checks::{Slots, Stop};
-use knujia_core::commands::{Land, Show};
+use knujia_core::commands::{Land, Save, Show};
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
 use knujia_core::objects::{Draft, diff_trees, files};
@@ -111,10 +111,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         let change = put_on_trunk(tx, &s, tree, checking::results(tx, basis.0.tree, tree)?)?;
         Ok(Some(reply! { "landed": change.id, "next": but(tx, &change)? }))
     })?;
-    let mut found = match reply.get("handed_in").and_then(Value::as_str).and_then(|id| id.parse().ok()) {
-        Some(id) => outcome_of(ctx, id, reply)?,
-        None => reply.into(),
-    };
+    let mut found = outcome_of(ctx, reply)?;
     let is_done = found.until.is_empty() && ["handed_in", "landed"].iter().any(|key| found.reply.get(key).is_some());
     if is_done {
         found.reply.put("not_on_trunk", ctx.project.read(|view| crate::taken::not_on_trunk(view, true))?);
@@ -125,18 +122,15 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         found.reply.put("stays_yours", task.map(|id| format!("{id}, until you land without more")));
     } else if is_done && found.reply.get("held_up").is_none() {
         // The work is in, whatever becomes of this. Without it, the agent asks for the next thing itself.
-        match work::go_on(ctx).unwrap_or(work::NextWork::None) {
-            work::NextWork::Work(next) => found.reply.put("yours_now", next),
-            work::NextWork::Done => found.reply.put("nothing", "Nothing is left for you. Stop."),
-            work::NextWork::None => {}
-        }
+        found.reply = found.reply.and(work::go_on(ctx).unwrap_or_default());
     }
     Ok(found)
 }
 
 /// If it is known by now how it went, that is the answer. If it will be in a moment, it is worth
 /// waiting for: the same call finds it then.
-fn outcome_of(ctx: &Ctx, id: SubmissionId, handed: Reply) -> Result<Found> {
+fn outcome_of(ctx: &Ctx, handed: Reply) -> Result<Found> {
+    let Some(id) = handed.get("handed_in").and_then(Value::as_str).and_then(|id| id.parse().ok()) else { return Ok(handed.into()) };
     let (s, soon) = ctx.project.read(|view| {
         let s = view.submission(id)?;
         let soon = s.state == Landing::Open && soon(view, &s)?;
@@ -144,7 +138,14 @@ fn outcome_of(ctx: &Ctx, id: SubmissionId, handed: Reply) -> Result<Found> {
     })?;
     let detail = Reply(s.detail.0.clone());
     let reply = match (s.state, s.change) {
-        (Landing::Open | Landing::Withdrawn, _) => handed,
+        (Landing::Open, _) => handed,
+        // Two wanted the same to be taken back, and only the first one gets news of it.
+        (state, None) if s.agent != ctx.who.name => {
+            return Ok(reply! { "not_landed": format!("{} of {} {}.", s.id, s.agent, what_happened(state, &detail)), "next": format!("If {} doesn't settle it, call undo again.", s.agent) }.into());
+        }
+        (Landing::Withdrawn, _) => handed,
+        // It isn't in the directory of whoever wanted to take something out. The news say where it is.
+        (_, None) if s.undoes.is_some() => return Ok(handed.into()),
         (_, Some(change)) => ctx.project.read(|view| Ok(reply! { "landed": change, "reviews": reviews::words(view, s.id)?, "next": but(view, &view.get_change(change)?)? }))?,
         (state, None) => reply! { "not_landed": format!("It {}.", what_happened(state, &detail)) }.and(told(state, &detail)),
     };
@@ -381,8 +382,25 @@ const TAKES: &str = "Takes back ";
 const BRINGS: &str = "Brings back ";
 
 /// Takes a change back out of trunk, and keeps what came after it. That is work like any other: it
-/// is checked, and where later changes stand on it, whoever wants it undone settles that.
-pub fn take_back(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
+/// is checked, and where later changes stand on it, whoever wants it undone settles that. Once it has
+/// landed, it is gone from their files, too.
+pub fn take_back(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Found> {
+    let mut found = outcome_of(ctx, out_of_trunk(ctx, id, why)?)?;
+    let Some(change) = found.reply.get("landed").cloned().filter(|_| !ctx.who.person) else { return Ok(found) };
+    let Some(w) = ctx.project.read(|view| work::current(view, &ctx.who.name))? else { return Ok(found) };
+    let mut news = ctx.step("save", |ctx| work::save(ctx, &Save { note: None }))?;
+    news.0.remove("saved");
+    // The files of whoever reviews something stay as they are.
+    let moved = news.0.remove("new_on_trunk").is_some();
+    found.reply.put("your_files", moved.then(|| format!("without {id} now")));
+    if let Some(task) = w.task.filter(|_| !w.has_edits()) {
+        found.reply.put("next", format!("If that was all of {task}: task --state done --note {}.", change.as_str().unwrap_or_default()));
+    }
+    found.reply = found.reply.and(news);
+    Ok(found)
+}
+
+fn out_of_trunk(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
     ctx.commit(|tx| {
         let c = tx.get_change(id)?;
         if c.kind == ChangeKind::Start {
@@ -457,8 +475,16 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
     let Some(task) = task else { return Ok(()) };
     tasks::open(tx, task.id)?;
     tx.run("UPDATE tasks SET updated = ?1 WHERE id = ?2", (now(), task.id))?;
-    let unwanted = if task.is_goal() { "If your person has taken it back themselves, name the task or message where they did" } else { "Close if unwanted" };
-    let text = format!("{text}\n{id} is open again. {unwanted}: task {id} --state cancelled --note <why>.", id = task.id);
+    // Mostly a person wishes for something, and later for the opposite. What they wish for after that is
+    // something else.
+    let on = work::current(tx, &s.agent)?.and_then(|w| w.task).map(|id| tx.task(id)).transpose()?.and_then(|on| on.goal());
+    let on = on.map(|goal| tx.task(goal)).transpose()?.filter(|goal| goal.id.0 > task.id.0 && goal.at <= s.at);
+    let (when, note) = match on {
+        _ if !task.is_goal() => ("Close if unwanted".into(), "<why>".into()),
+        Some(wish) => (format!("If {} asks for that", wish.id), wish.id.to_string()),
+        None => ("If your person has taken it back themselves, name the task or message where they did".into(), "<T11, or M7>".into()),
+    };
+    let text = format!("{text}\n{id} is open again. {when}: task {id} --state cancelled --note {note}.", id = task.id);
     talk::tell(tx, &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))?;
     Ok(())
 }
@@ -584,6 +610,7 @@ fn what_happened(state: Landing, detail: &Reply) -> String {
     match state {
         Landing::Collided => "collides with what landed meanwhile".into(),
         Landing::Failed => detail.get("check").and_then(Value::as_str).map_or("can't be read any more".into(), |check| format!("fails the check \"{check}\"")),
+        Landing::Withdrawn => "was withdrawn".into(),
         _ => "needs something".into(),
     }
 }

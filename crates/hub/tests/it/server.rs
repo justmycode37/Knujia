@@ -311,6 +311,16 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
 }
 
+#[test]
+fn what_let_a_program_in_does_not_outlive_the_hub_that_was_asking_it() {
+    let home = tempfile::tempdir().unwrap();
+    let key = home.path().join("hub/lobby/7/.knujia/home/.claude/key");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, "KEY").unwrap();
+    let _hub = Server::open(home.path()).unwrap();
+    assert!(!home.path().join("hub/lobby").exists());
+}
+
 /// Whoever finds the file locked ends the process in it.
 #[test]
 fn a_number_from_before_a_crash_is_never_in_a_file_that_is_locked() {

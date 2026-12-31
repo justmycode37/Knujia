@@ -1366,7 +1366,7 @@ fn what_could_not_be_put_in_place_of_an_unreadable_file_is_no_edit() {
 /// What the hub hasn't got from here stays where a person has it, whatever lands in its place.
 #[test]
 fn in_a_persons_folder_nothing_goes_that_only_they_have() {
-    let ignore = (".gitignore", "*.log\n/out\nLocal\n");
+    let ignore = (".gitignore", "*.log\n/out\nLocal\nCache\n");
     let mut w = World::new();
     let go = |w: &mut World, all: &Files| {
         let to = w.snapshot(all);
@@ -1381,7 +1381,7 @@ fn in_a_persons_folder_nothing_goes_that_only_they_have() {
     let unread = |w: &World, mode| fs::set_permissions(w.at("unread"), fs::Permissions::from_mode(mode)).unwrap();
     let mut all = files(&[ignore, ("known", "1"), ("web/a", "1")]);
     go(&mut w, &all);
-    for path in ["x.log", "out/deep/er", "y.log", ".env", "same.log", "Local", "web/z.log"] {
+    for path in ["x.log", "out/deep/er", "y.log", ".env", "same.log", "Local", "Cache/own", "web/z.log"] {
         w.write(path, "mine");
     }
     w.write("unread", "mine");
@@ -1399,12 +1399,12 @@ fn in_a_persons_folder_nothing_goes_that_only_they_have() {
         is.into_keys().collect::<Vec<_>>()
     };
     let before = mine(&w);
-    assert_eq!(before, [".env", "Local", "known", "out/deep/er", "same.log", "unread", "web/z.log", "x.log", "y.log"]);
+    assert_eq!(before, [".env", "Cache/own", "Local", "known", "out/deep/er", "same.log", "unread", "web/z.log", "x.log", "y.log"]);
     // Files where they have files and directories, a directory where they have a file, and one that is the same.
     for text in ["theirs", "theirs again"] {
         all.extend(files(&[("x.log", text), ("out", text), ("y.log/a", text), (".env", text), ("same.log", "mine"), ("unread", text), ("known", text), ("web/a", text), ("web/new", text)]));
         if cfg!(target_os = "macos") {
-            all.insert("local".into(), file(text));
+            all.extend(files(&[("local", text), ("cache", text)]));
         }
         go(&mut w, &all);
         assert_eq!(mine(&w), before);

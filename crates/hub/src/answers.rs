@@ -109,12 +109,20 @@ pub fn behind(view: &View, text: &str) -> Result<Vec<String>> {
 /// A question has its answer. Whoever hasn't heard it yet needn't any more, unless a person has said
 /// it to all: one "Got it" doesn't tell the others.
 pub fn close(tx: &Tx, id: MessageId) -> Result<()> {
-    tx.run("UPDATE messages SET state = 'answered', due = NULL WHERE id = ?1", (id,))?;
+    settle(tx, id, Talk::Answered)?;
     let to_all = talk::FROM_PERSON_TO_ALL;
     tx.run(
         &format!("UPDATE receipts SET read = ?1 WHERE message = ?2 AND read IS NULL AND agent IN (SELECT name FROM agents) AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?2 AND {to_all})"),
         (now(), id),
     )?;
+    Ok(())
+}
+
+/// It waits for nobody any more. Whoever has given a task back until then can go on with it.
+fn settle(tx: &Tx, id: MessageId, state: Talk) -> Result<()> {
+    tx.run("UPDATE messages SET state = ?2, due = NULL WHERE id = ?1", (id, state))?;
+    tx.run("UPDATE tasks SET updated = ?2 WHERE state = 'open' AND id = (SELECT w.task FROM messages m JOIN workspaces w ON w.id = m.workspace WHERE m.id = ?1)", (id, now()))?;
+    tx.ring(Topic::Tasks);
     Ok(())
 }
 
@@ -195,7 +203,7 @@ fn pass_on(tx: &Tx, m: &Message) -> Result<()> {
 /// No person has answered, and the team goes on.
 fn decide(tx: &Tx, m: &Message) -> Result<()> {
     let choice = m.options.first().cloned().unwrap_or_default();
-    tx.run("UPDATE messages SET state = 'decided', due = NULL WHERE id = ?1", (m.id,))?;
+    settle(tx, m.id, Talk::Decided)?;
     let asker = talk::asker(tx, m)?;
     let readers: Vec<_> = asker.iter().map(|name| (name.as_str(), talk::rank::ANSWER)).collect();
     let text = format!("Nobody answered {} \"{}\", so your first option counts: \"{choice}\". Go on with it. If a person decides otherwise later, you will hear.", m.id, short(&m.text, 100));

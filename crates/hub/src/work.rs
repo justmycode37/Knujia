@@ -110,8 +110,11 @@ fn give_back_untouched(tx: &Tx, left: &Workspace, next: &Workspace) -> Result<()
     }
     // Not lost: edits that another directory of this agent still brings are loose, and not somebody else's.
     close(tx, left, WorkState::Closed)?;
-    if task.priority == 0 { tasks::cancel(tx, &left.agent, &task, "It was left before anything was done.").map(drop) } else { tasks::free(tx, task.id) }
+    if task.priority == 0 { tasks::cancel(tx, &left.agent, &task, LEFT).map(drop) } else { tasks::free(tx, task.id) }
 }
+
+/// Whoever names such a task begins it after all.
+const LEFT: &str = "It was left before anything was done.";
 
 /// Writes the new state of work, and a checkpoint to come back to. `by_hand` if somebody wanted it.
 pub fn store(tx: &Tx, before: Option<&Workspace>, w: &mut Workspace, note: &str, by_hand: bool) -> Result<()> {
@@ -313,31 +316,22 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
 /// For everybody once, as soon as somebody else is here. Who is alone pays nothing for it.
 pub const TEAM_RULES: &str = "Team active: save with a note before long/shared edits so others see them; trust news over memory; show instead of asking; land shared interfaces early (land --more); extra work via task; traps to paths via say; editing helpers call start/land themselves.";
 
-/// What follows a landing for an agent that works through open tasks.
-pub enum NextWork {
-    Work(Reply),
-    /// Nothing is left and nobody is working on more; stop without calling `start`.
-    Done,
-    None,
-}
-
-/// What an agent has next, when its work is on the way: the reply of `start`, which it would call
-/// anyway. Only if it takes whatever is best: who was told what to do has a person who comes next.
+/// What an agent has next, when its work is over or on the way: the reply of `start`, which it would
+/// call anyway. Only if it takes whatever is best: who was told what to do has a person who comes next.
 /// It is a step of its own, so whoever disappears before it has taken nothing from the others.
-pub fn go_on(ctx: &Ctx) -> Result<NextWork> {
+pub fn go_on(ctx: &Ctx) -> Result<Reply> {
     let who = &ctx.who.name;
     let takes_all = ctx.project.read(|view| view.value::<bool>("SELECT goes_on FROM agents WHERE name = ?1", (who,)))?;
     if takes_all != Some(true) {
-        return Ok(NextWork::None);
+        return Ok(Reply::default());
     }
-    let id = if ctx.id.is_empty() { String::new() } else { format!("{}, next", ctx.id) };
-    let mut next = start(&Ctx { id: &id, ..*ctx }, &Start { what: None })?.reply;
+    let mut next = ctx.step("next", |ctx| start(ctx, &Start { what: None }))?.reply;
     // Whoever calls start itself may wait for something.
     let nothing = next.0.remove("nothing");
     next.0.remove("you");
     if let Some(why) = nothing {
-        let done = why.as_str() == Some("Nothing is left for you.") && next.get("you_were_asked").is_none();
-        return Ok(if done { NextWork::Done } else { NextWork::None });
+        let is_all = why.as_str() == Some("Nothing is left for you.") && next.get("you_were_asked").is_none();
+        return Ok(reply! { "nothing": is_all.then_some("Nothing is left for you. Stop.") });
     }
     if next.get("wish").and_then(serde_json::Value::as_str) == Some("person's own words") {
         next.0.remove("wish");
@@ -345,7 +339,7 @@ pub fn go_on(ctx: &Ctx) -> Result<NextWork> {
     if next.get("next").is_none() {
         next.put("next", "Already started; edit directly without calling start.");
     }
-    Ok(NextWork::Work(next))
+    Ok(reply! { "yours_now": next })
 }
 
 /// Agents of one model take each other's names if nobody tells them their own.
@@ -443,6 +437,7 @@ pub(crate) fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace,
             let own: Option<Workspace> = tx.first("WHERE task = ?1 AND agent = ?2 AND state = 'active' ORDER BY id DESC LIMIT 1", (task.id, who))?;
             return Ok((own.ok_or_else(|| err!("damaged", "{} is taken, but nobody works on it.", task.id).status(500))?, true));
         }
+        (TaskState::Cancelled, _) if task.result == LEFT => tasks::open(tx, task.id)?,
         (state, _) => return Err(err!("over", "{} is {state}: {}", task.id, task.result).status(409).next("Call start for the next one.")),
     }
     // Also without edits, if steps of it are on their way: they come back to whoever is on the task.
@@ -677,16 +672,16 @@ pub fn landed(tx: &Tx, submission: &Submission, change: &Change) -> Result<()> {
 
 // --- undo ---
 
-pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Reply> {
+pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Found> {
     let why = a.why.as_deref().unwrap_or_default();
     let to = match (a.what.as_deref().map(|what| (what, parse_ref(what))), a.at.as_deref()) {
         (None, None) => None,
         (None, Some(at)) => return Err(err!("bad_input", "Say in \"what\" which path it is about.").next(format!("All of them: undo . --at {at}"))),
         (Some((_, Some(Ref::Checkpoint(id)))), None) => Some(id),
         (Some((_, Some(Ref::Change(id)))), None) => return landing::take_back(ctx, id, why),
-        (Some((path, _)), at) => return undo_path(ctx, path, at),
+        (Some((path, _)), at) => return undo_path(ctx, path, at).map(Found::from),
     };
-    ctx.commit(|tx| {
+    let reply = ctx.commit(|tx| {
         // Mostly somebody wants to take back what was done before, by others too.
         let landed: Option<ChangeId> = tx.value::<Option<ChangeId>>("SELECT max(id) FROM changes WHERE agent = ?1", (&ctx.who.name,))?.flatten();
         let landed = landed.map_or("<change>".into(), |id| id.to_string());
@@ -719,7 +714,8 @@ pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Reply> {
             "to_go_forward_again": before.checkpoint.filter(|_| before.tree != w.tree).map(|k| format!("undo {k}")),
             "other_saves": saves.iter().map(name).collect::<Vec<_>>(),
         })
-    })
+    })?;
+    Ok(reply.into())
 }
 
 /// One file or directory, without touching the rest: as it was before the agent's edits, as it was in

@@ -66,8 +66,8 @@ fn a_wish_keeps_its_words_and_its_parts() {
     // What comes up on the way belongs to it too.
     ann.ok("task", json!({ "title": "Also flush it" }));
     done(&mut ann);
-    assert_eq!(next(&mut ben), "Read it again");
-    done(&mut ben);
+    assert_eq!((next(&mut ann), next(&mut ben)), ("Read it again".into(), "Also flush it".into()));
+    done(&mut ann);
     // All parts are done, so somebody makes sure that the wish has come true, also the one who split it.
     assert_eq!(next(&mut ann), "it must never lose anything");
     ann.ok("task", json!({ "task": "T1", "state": "done", "note": "I pulled the plug 100 times." }));
@@ -286,8 +286,8 @@ fn a_wish_has_not_come_true_before_its_parts_are_done() {
     assert_eq!((&split["task"], &split["parts"][0]), (&json!("T1 a shop (waits for T2, T3)"), &json!("T2 Shelves (ready)")), "{split:#}");
     assert_eq!(next(&mut ann), "Shelves");
     assert_eq!(next(&mut ben), "Till");
-    done(&mut ann);
     done(&mut ben);
+    done(&mut ann);
     assert_eq!(next(&mut ann), "a shop");
     // And now she has edits of her own for it, which land while others are on the parts.
     ann.write("sign.rs", "fn sign() {}");
@@ -340,8 +340,8 @@ fn whoever_wants_what_somebody_has_gets_a_part_of_it() {
     // She has split nothing yet.
     assert_eq!(ben.ok("start", json!({ "what": "T1" }))["nothing"], "T1 a shop (ann is on it)");
     ann.ok("task", json!({ "task": "T1", "tasks": [{ "title": "Shelves" }, { "title": "Till", "needs": ["Shelves"] }] }));
-    assert_eq!(next(&mut ann), "Shelves");
     let text = |who: &mut Agent, what: &str| who.ok("start", json!({ "what": what }));
+    assert_eq!(task_of(&text(&mut ann, "Shelves")), "Shelves");
     assert_eq!(text(&mut ben, "T1")["nothing"], "T1 a shop (waits for T2, T3)");
     done(&mut ann);
     assert_eq!(task_of(&text(&mut ben, "T1 a shop")), "Till");
@@ -486,8 +486,9 @@ fn a_wish_ends_with_the_word_of_its_person_whoever_passes_it_on() {
     std::thread::sleep(std::time::Duration::from_millis(2));
     pat.ok("task", json!({ "title": "Take the rounding back" }));
     ann.start("T4");
-    let news = ann.ok("undo", json!({ "what": "C3", "why": "The numbers were wrong." })).to_string();
-    assert!(news.contains("T2 is open again. If your person has taken it back themselves"), "{news}");
+    ben.ok("undo", json!({ "what": "C3", "why": "The numbers were wrong." }));
+    let news = ann.news();
+    assert!(news.contains("T2 is open again. If your person has taken it back themselves, name the task or message where they did"), "{news}");
     // An agent's own opinion isn't enough, nor what was said before, nor what another agent says.
     for note in ["Nobody needs it.", "T1 is over.", "T2", hint.as_str().unwrap(), "M99, T99"] {
         assert!(ann.fails("task", json!({ "task": "T2", "state": "cancelled", "note": note })).is("not_yours"), "{note}");
@@ -506,6 +507,84 @@ fn a_wish_ends_with_the_word_of_its_person_whoever_passes_it_on() {
     assert_eq!(ann.ok("start", json!({ "what": "T3" }))["goes_on_from"]["note"], "It waits for an answer.");
     ann.ok("task", give_up);
     assert_eq!(world.column("SELECT state FROM tasks ORDER BY id"), ["done", "cancelled", "cancelled", "done"]);
+}
+
+/// Somebody could make a new wish of old words, or ask at night and take silence for a yes.
+#[test]
+fn neither_old_words_nor_silence_end_a_wish() {
+    let world = World::new();
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    let before = pat.ok("say", json!({ "text": "Make it blue." }))["sent"].clone();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    pat.ok("task", json!({ "title": "Make it green" }));
+    ann.ok("task", json!({ "title": "Blue", "asked_in": before }));
+    let give_up = |ann: &mut Agent, note: &Value| ann.fails("task", json!({ "task": "T1", "state": "cancelled", "note": note })).is("not_yours");
+    assert!(give_up(&mut ann, &json!("T2")));
+    ann.ok("task", json!({ "state": "done", "note": "It is blue." }));
+    assert_eq!(next(&mut ann), "Make it green");
+    let asked = ann.ok("say", json!({ "to": "person", "text": "Is green still right?", "options": ["No", "Yes"] }))["sent"].clone();
+    ann.ok("task", json!({ "state": "open", "note": "It waits for an answer." }));
+    assert_eq!(next(&mut ann), "");
+    // Nobody says anything for an hour. She can go on with it then, but it is still wished for.
+    world.project.write(|tx| tx.run("UPDATE messages SET due = 0 WHERE due IS NOT NULL", ()).map(drop)).unwrap();
+    world.project.tick().unwrap();
+    assert!(give_up(&mut ann, &asked));
+    assert_eq!(next(&mut ann), "Make it green");
+    ann.ok("task", json!({ "state": "open", "note": "It still does." }));
+    assert_eq!(next(&mut ann), "");
+    pat.ok("say", json!({ "to": asked, "text": "No" }));
+    assert_eq!(next(&mut ann), "Make it green");
+    ann.ok("task", json!({ "task": "T1", "state": "cancelled", "note": asked }));
+}
+
+/// It took ten: the files still had it, nobody said what becomes of the two wishes, and what comes
+/// next had to be asked for.
+#[test]
+fn taking_back_what_somebody_wished_for_takes_three_calls() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    for title in ["Round it", "Take the rounding back", "Show a total"] {
+        pat.ok("task", json!({ "title": title }));
+    }
+    assert_eq!(next(&mut ann), "Round it");
+    ann.write("a.txt", "rounded\n");
+    assert_eq!(task_of(&ann.land("Rounded")["yours_now"]), "Take the rounding back");
+    let undone = ann.ok("undo", json!({ "what": "C3", "why": "The numbers were wrong." }));
+    assert_eq!((&undone["landed"], &undone["your_files"], ann.read("a.txt")), (&json!("C4"), &json!("without C3 now"), "a\n".into()));
+    assert_eq!(undone["next"], "If that was all of T3: task --state done --note C4.");
+    assert!(undone["news"].to_string().contains("T2 is open again. If T3 asks for that: task T2 --state cancelled --note T3."), "{undone:#}");
+    ann.ok("task", json!({ "task": "T2", "state": "cancelled", "note": "T3" }));
+    // Also if the answer gets lost on its way.
+    let done = json!({ "state": "done", "note": "C4" });
+    let lost = ann.lost("c1", "task", done.clone())["yours_now"].clone();
+    assert_eq!((task_of(&lost), &ann.again("c1", "task", done)["yours_now"]), ("Show a total", &lost));
+}
+
+#[test]
+fn a_wish_that_came_after_an_undo_did_not_ask_for_it() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    pat.ok("task", json!({ "title": "Round it" }));
+    assert_eq!(next(&mut ann), "Round it");
+    ann.write("a.txt", "rounded\n");
+    ann.land("Rounded");
+    world.check("true");
+    ann.ok("undo", json!({ "what": "C3", "why": "The numbers were wrong." }));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    pat.ok("task", json!({ "title": "Paint the door" }));
+    assert_eq!(next(&mut ann), "Paint the door");
+    let _line = world.line();
+    world.settled();
+    let news = ann.news();
+    assert!(news.contains("T2 is open again. If your person has taken it back themselves"), "{news}");
+}
+
+#[test]
+fn a_task_that_was_left_before_anything_was_done_can_be_begun_after_all() {
+    let world = World::new();
+    let mut ann = world.agent("ann");
+    ["Paint", "Lamp", "T1"].into_iter().for_each(|what| _ = ann.start(what));
+    assert_eq!(world.column("SELECT state || ' ' || result FROM tasks ORDER BY id"), ["taken ", "cancelled It was left before anything was done."]);
 }
 
 #[test]

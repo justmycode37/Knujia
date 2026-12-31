@@ -42,7 +42,7 @@ It has won only if none of that is true and it needs at least 20 % less time or 
 
 ## Results
 
-31 December 2026, claude-haiku-5-5, on a laptop where fifteen other agents were working (load 30 to 185, so seconds are to be read with care). Both sides took turns. Each series was run once and is shown whole: nothing was added until it looked better.
+31 December 2026, claude-haiku-5-5 unless a row says otherwise, on a laptop where fifteen other agents were working (load 20 to 185, so seconds are to be read with care). Both sides took turns. Each series was run once and is shown whole: nothing was added until it looked better.
 
 In every run on both sides all hidden tests passed in the end. With several agents on C120 and C157 nothing that worked ever broke on trunk; for C69 see below. Three reasons of three were found each time, except for two runs with Knujia, marked *: there the new one gave a reason in other words than the trial listens for.
 
@@ -62,6 +62,10 @@ In every run on both sides all hidden tests passed in the end. With several agen
 | seconds | 188 · 222 · 224 · 235 · 238 · 241 · 272 · 282 · 971 | 165 · 183 · 187 · 193 · 199 · 218 · 220 · 222 · 236 | 16 % less | |
 | **One agent alone**, C120, tokens | 594 · 664 · 830 | 734 · 739 · 751* | 11 % more | **lost** |
 | seconds | 270 · 274 · 343 | 221 · 252 · 284 | 8 % less | |
+| **One agent alone, claude-opus-5-6**, C333 and C337, six runs, tokens | 187 · 193 · 195 · 204 · 207 · 209 | 188 · 192 · 196 · 202 · 203 · 211 | the same | draw |
+| seconds | 142 · 144 · 152 · 160 · 168 · 454 | 136 · 140 · 147 · 154 · 156 · 161 | 4 % less | |
+| **One agent alone, claude-opus-5-6**, C320, two runs, tokens | 182 · 257 | 683 · 685 | three times as many | **lost** |
+| seconds | 148 · 199 | 139 · 155 | 15 % less | |
 | **What another left half done**, C157, tokens | 127 · 128 · 130 | 105 · 107 · 121 | 16 % less | draw |
 | seconds | 80 · 84 · 150 | 63 · 73 · 78 | 13 % less | |
 | **What another left half done**, C120, four runs, tokens | 107 · 116 · 146 · 160 | 74 · 93 · 104 · 112 | 25 % less | **lost** |
@@ -82,6 +86,7 @@ What a dead agent had begun and not handed in got to trunk with Knujia nearly al
 - Only the two sides of one series can be compared: in C157 Git needed 10 % fewer tokens than in C120, although nothing had changed for it.
 - Six agents and the crash were not measured again after C120.
 - **C291 and C296**, one agent alone: both sides got shorter instructions than before, about 600 characters each, without rules for a team. The runs of each side differ by more than the two sides do. In seven of the nine pairs Knujia needed fewer tokens, in one as many, in one 29 % more. The four pairs with C291 were 8 % apart, the five with C296 17 %, and nothing that changed in between explains it. In its slowest run Git's agent waited for 658 seconds.
+- **C320, C333 and C337**, a large model alone: both sides ran at the same moment. On C320 everything was on trunk after 139 and 155 seconds, but the agent went on for four minutes about a wish that was over, and one task stayed open. In one run Git's agent waited 313 seconds for news.
 - **C157** was begun twice. The first time the trial called `knujia connect` in a way that no longer exists, after one run of Git was through (1,325,000 tokens, 192 s). That run isn't counted. In two of the three runs with work half done the trial had to call another agent: the first was told that nothing is left while the dead one still held the task.
 - **C120**, half done: the results of Git's first run could not be saved, and it was run once more at the end.
 - **C69**: the hidden tests gave up after 20 seconds, and in Git's third run one failed in three states and worked again one state later. That was most likely the load, so it doesn't count against Git, but its 702 seconds may be wrong, too. The limit is 300 seconds now.
@@ -127,10 +132,12 @@ All of it is repaired, and what it cost was seen before that:
 3. **A `land` that was refused although everything was there**, because small models write the reason inside of the summary. It is read as what it is now.
 4. **Waiting 60 seconds for a dead agent.** It is 10 now.
 5. **Being sent home in the seconds after a crash**, although the task of the dead one came back a moment later. Now they hear that nothing is ready yet.
+6. **A wish that its own person had taken back came again and again**, and no agent was allowed to close it: 195 calls instead of 38 with the large model on C320. Now whoever names the newer words of that person closes it.
+7. **Ten calls to take one change back**: a message ended the waiting for the checks, and the agent had to find out by itself what became of it, what its files are, and what is left of the task. Since C341 the news come with the outcome. That isn't measured yet.
 
 ## Where Git is better
 
-- **One agent alone** has nobody in its way, and every model knows Git by heart. It was worse off with Knujia on C120, and since C291 a little better off, by less than what we call a win.
+- **One agent alone** has nobody in its way, and every model knows Git by heart. A small one was worse off with Knujia on C120, and since C291 a little better off, by less than what we call a win. For a large one it makes no difference: with Git it edits, tests, commits and pushes in one command, and `land` is a step of its own.
 - **A small team where nobody dies** was worse off with Knujia on C120, and is better off only just on C157.
 
 Knujia is better the more agents there are, and when one of them disappears.

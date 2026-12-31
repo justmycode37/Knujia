@@ -46,6 +46,8 @@ pub trait Host: Send + Sync {
     fn bin(&self) -> PathBuf;
     /// The home of the person.
     fn person(&self) -> PathBuf;
+    /// Where programs are asked something before they work anywhere. It is cleared when a hub begins.
+    fn lobby(&self) -> PathBuf;
     /// What the person has given the hub under this name to sign a program in ([`Program::keys`]).
     fn key(&self, _name: &str) -> Option<&str> {
         None
@@ -318,7 +320,7 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
 
 /// Whether a program can work here. It is asked in an empty directory, behind the walls it would have.
 fn readiness(host: &Arc<dyn Host>, program: &Program, path: &Path) -> Readiness {
-    Lobby::new().map_or(Readiness::Silent, |lobby| program.readiness(path, &**host, &lobby.0))
+    Lobby::new(&**host).map_or(Readiness::Silent, |lobby| program.readiness(path, &**host, &lobby.0))
 }
 
 /// Why a program can't be used here, in one sentence for people.

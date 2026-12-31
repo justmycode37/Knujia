@@ -12,7 +12,7 @@ use knujia_core::time::now;
 use knujia_core::{Result, err, fail, reply};
 
 pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
-    ctx.commit(|tx| {
+    let reply = ctx.commit(|tx| {
         let id = match a.task {
             Some(id) => id,
             None if a.state.is_none() => return add_new(tx, ctx.who, a),
@@ -20,7 +20,12 @@ pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
             None => work::current(tx, &ctx.who.name)?.and_then(|w| w.task).ok_or_else(|| err!("bad_input", "You are on no task, so say which one: task <id>."))?,
         };
         change(tx, ctx.who, &tx.task(id)?, a)
-    })
+    })?;
+    // As after landing: whoever has done something asks for the next thing. If the answer got lost, they
+    // are on that already.
+    let is_free = |view: &View| Ok(work::current(view, &ctx.who.name)?.is_none() || ctx.step("next", |ctx| ctx.known(view))?.is_some());
+    let goes_on = a.state == Some(TaskWord::Done) && ctx.project.read(is_free)?;
+    Ok(if goes_on { reply.and(work::go_on(ctx).unwrap_or_default()) } else { reply })
 }
 
 // --- Adding ---
@@ -315,7 +320,7 @@ fn change(tx: &Tx, who: &Caller, task: &Task, a: &Args) -> Result<Reply> {
 /// What of it is on its way to trunk still lands, unless nobody wants it any more. The reply says so.
 fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str) -> Result<Reply> {
     if state == TaskWord::Cancelled && task.is_goal() && !who.person && !is_their_word(tx, task, note)? {
-        return Err(err!("not_yours", "{} is what a person wishes for, and only a person gives that up.", task.id).status(403)
+        return Err(err!("not_yours", "{} is what a person wishes for, and only a person gives that up. As long as they say nothing, it counts.", task.id).status(403)
             .next(format!("Tell them why, and what you would do instead: say --to person,{} --options <what you would do>.", task.id))
             .next(format!("If they have said so since, name the task or the message where they did: task {} --state cancelled --note <T11, or M7>.", task.id)));
     }
@@ -390,17 +395,18 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
     Ok(reply! { "on_the_way": some(&ids, 10), "next": ends })
 }
 
-/// Whether this names something that a person has said since they wished for the task: another wish,
-/// a message, or a question that has its answer. What it means, only the reader can tell.
+/// Whether this names something that a person has said since they wished for the task: another wish, but not
+/// one that somebody has made of older words, a message, or a question that they have answered. What it
+/// means, only the reader can tell.
 pub fn is_their_word(view: &View, task: &Task, text: &str) -> Result<bool> {
     for id in names::refs(text) {
         let found: Option<i64> = match id {
-            Ref::Task(id) => view.value("SELECT 1 FROM tasks WHERE id = ?1 AND id > ?2 AND wish <> ''", (id, task.id))?,
-            Ref::Message(id) => view.value(
-                "SELECT 1 FROM messages m WHERE m.id = ?1 AND m.at > ?2
-                   AND (m.state = 'decided' OR EXISTS (SELECT 1 FROM messages said JOIN agents ON name = said.sender AND person WHERE m.id IN (said.id, said.reply_to)))",
-                (id, task.at),
+            Ref::Task(id) => view.value(
+                "SELECT 1 FROM tasks WHERE id = ?1 AND id > ?2 AND wish <> ''
+                   AND NOT EXISTS (SELECT 1 FROM messages m JOIN agents ON name = m.sender AND person WHERE m.text = wish AND m.at <= ?3)",
+                (id, task.id, task.at),
             )?,
+            Ref::Message(id) => view.value("SELECT 1 FROM messages m JOIN agents ON name = m.sender AND person WHERE (m.id = ?1 OR m.reply_to = ?1) AND m.at > ?2 LIMIT 1", (id, task.at))?,
             _ => None,
         };
         if found.is_some() {

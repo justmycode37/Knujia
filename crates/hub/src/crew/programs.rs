@@ -16,6 +16,7 @@ use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct Program {
@@ -207,7 +208,8 @@ impl Program {
 
     /// None if it says nothing, as on a computer that is too busy. That isn't a no.
     fn answers(&self, mut command: Command, dir: &Path) -> Option<bool> {
-        command.args(self.signed_in);
+        // Never where the hub was started: a project there may have settings that run something.
+        command.args(self.signed_in).current_dir(dir);
         let mut asked = Group::start(command, dir, |mut read| _ = std::io::copy(&mut read, &mut std::io::sink())).ok()?;
         let begun = Instant::now();
         let mut pause = Duration::from_millis(1);
@@ -235,18 +237,15 @@ pub enum Readiness {
     Exposed,
 }
 
-/// An empty directory to ask a program something in, until it is dropped. On Linux all users of a
-/// computer share the place it lies in, so they can neither know its name before nor look into it. Below
-/// the hub's home, a socket in there could get a path that is too long.
+/// An empty directory to ask a program something in, until it is dropped. A hub that is killed leaves it
+/// behind, with what let the program in, and the next one clears them all when it begins.
 pub struct Lobby(pub PathBuf);
 
 impl Lobby {
-    pub fn new() -> Result<Lobby> {
-        let mut name = [0; 16];
-        getrandom::fill(&mut name).map_err(std::io::Error::other)?;
-        let dir = std::env::temp_dir().join(format!("knujia-{:032x}", u128::from_ne_bytes(name)));
-        // Fails if there is anything.
-        DirBuilder::new().mode(0o700).create(&dir)?;
+    pub fn new(host: &dyn Host) -> Result<Lobby> {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let dir = host.lobby().join(COUNT.fetch_add(1, Ordering::Relaxed).to_string());
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         Ok(Lobby(dir))
     }
 }
@@ -281,21 +280,6 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nobody_else_knows_or_reads_the_place_where_a_program_is_asked() {
-        use std::os::unix::fs::PermissionsExt;
-        let [one, two] = [(); 2].map(|()| Lobby::new().unwrap());
-        assert_eq!(std::fs::metadata(&one.0).unwrap().permissions().mode() & 0o777, 0o700);
-        let name = |lobby: &Lobby| lobby.0.file_name().unwrap().to_str().unwrap()["knujia-".len()..].to_string();
-        // Neither says anything about the other.
-        let same = name(&one).bytes().zip(name(&two).bytes()).filter(|(a, b)| a == b).count();
-        assert!(name(&one).len() == 32 && same < 16, "{:?} {:?}", one.0, two.0);
-        let dir = one.0.clone();
-        std::fs::write(dir.join("left"), "x").unwrap();
-        drop(one);
-        assert!(!dir.exists());
-    }
 
     #[test]
     fn of_a_file_in_toml_only_the_top_counts() {

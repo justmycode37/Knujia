@@ -250,6 +250,15 @@ impl Project {
         Ok(answer)
     }
 
+    /// Somebody has waited as long as they can, and it isn't known yet how it went. What was held back
+    /// so that it doesn't end the waiting comes now.
+    pub fn waited(&self, who: &Caller, id: &str, answer: &mut Answer) -> Result<()> {
+        if !answer.until.is_empty() {
+            answer.reply.put("news", talk::news(&Ctx { project: self, who, id }, None)?);
+        }
+        Ok(())
+    }
+
     /// What a person does on the website, with what it is about. Nobody reads the reply there, so their
     /// news waits for a call that is read.
     pub fn on_the_site(&self, who: &Caller, call: &Call, about: &str) -> Result<Reply> {
@@ -274,8 +283,8 @@ impl Ctx<'_> {
             Call::Start(a) => return work::start(self, a),
             Call::Say(a) => talk::send(self, a, "")?,
             Call::Land(a) => return landing::land(self, a),
+            Call::Undo(a) => return work::undo(self, a),
             Call::Save(a) => work::save(self, a)?,
-            Call::Undo(a) => work::undo(self, a)?,
             Call::Task(a) => tasks::task(self, a)?,
             Call::Review(a) => reviews::review(self, a)?,
             Call::Show(a) => {
@@ -302,6 +311,12 @@ impl Ctx<'_> {
             }
         }
         .into())
+    }
+
+    /// Something else that the same call does, and also only once.
+    pub fn step<T>(&self, name: &str, f: impl FnOnce(&Ctx) -> Result<T>) -> Result<T> {
+        let id = if self.id.is_empty() { String::new() } else { format!("{}, {name}", self.id) };
+        f(&Ctx { id: &id, ..*self })
     }
 
     /// The transaction that does what a command is for. If the same call did it before and only its

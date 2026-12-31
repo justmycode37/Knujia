@@ -106,6 +106,10 @@ impl Server {
         // Before anybody can ask us: what is left of a check may be waiting at our port.
         let below = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
         ["slots", "previews"].into_iter().flat_map(|name| below(dir.join(name))).flat_map(below).for_each(|dir| knujia_checks::sweep(&dir));
+        // The same goes for programs that the last hub was asking something, and for what let them in.
+        let lobby = dir.join("lobby");
+        below(lobby.clone()).for_each(|dir| knujia_checks::sweep(&dir));
+        knujia_checks::remove_all(&lobby);
         Ok(Server {
             hub: Arc::new(Hub::open(home)?),
             access: Access::open_or_mend(&dir.join("hub.db"), &dir.join("backups/hub.db"))?,

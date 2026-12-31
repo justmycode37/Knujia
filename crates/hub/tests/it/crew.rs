@@ -62,6 +62,9 @@ impl Host for Computer {
     fn person(&self) -> PathBuf {
         self.secrets.path().into()
     }
+    fn lobby(&self) -> PathBuf {
+        self.root.join("lobby")
+    }
     fn walls(&self, dir: &Path) -> Walls {
         Walls { closed: vec![self.person()], open: vec![self.root.clone()], own: vec![dir.into(), self.root.join("log")], ..Walls::default() }
     }
@@ -789,9 +792,12 @@ fn a_sign_in_that_cannot_be_renewed_is_said_and_starts_nobody() {
 #[test]
 fn nobody_is_brought_in_who_is_not_signed_in() {
     let computer = Computer::with(&["claude", "codex"]);
-    fs::write(computer.root.join("asked-claude"), "exit 1").unwrap();
+    fs::write(computer.root.join("asked-claude"), "ls -ld . >> \"$root/log/places\"; exit 1").unwrap();
     let world = computer.world();
     until(&world, "both are known", || world.project.candidates().len() == 2);
+    // Where a program is asked lies what lets it in.
+    let places = fs::read_to_string(computer.root.join("log/places")).unwrap();
+    assert!(places.lines().all(|place| place.starts_with("drwx------")), "{places}");
     let why = "Nobody is signed in to Claude Code: open it on this computer and sign in.";
     assert_eq!(world.project.candidates().iter().map(|c| (c.title, c.ready, &*c.trouble)).collect::<Vec<_>>(), [("Claude", false, why), ("GPT", true, "")]);
     let mut ann = world.person("ann");

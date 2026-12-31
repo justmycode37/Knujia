@@ -101,9 +101,11 @@ fn what_is_kept_is_made_anew_after_a_while() {
         assert!(world.runs(good, PLANT, &[good]).passed());
         world.slots.settle(|tree| tree == good);
         fs::write(world.path("hub/slots/1.kept/state/since"), "7").unwrap();
-        assert_eq!(world.runs(other, FIND, &[good]).output, "nothing");
+        let fresh = world.runs(other, FIND, &[good]);
+        assert!(fresh.output == "nothing" && fresh.detail.contains("began with nothing"), "{fresh:?}");
         // It has failed. That may be due to what is missing, so the next one has it again.
-        assert!(world.runs(other, FIND, &[good]).output.ends_with("/verdict"));
+        let next = world.runs(other, FIND, &[good]);
+        assert!(next.output.ends_with("/verdict") && !next.detail.contains("began with nothing"), "{next:?}");
     });
 }
 

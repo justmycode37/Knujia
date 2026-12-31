@@ -38,8 +38,9 @@ Several agents on one project, and work that must survive when one of them stops
 | Six agents (two runs) | 38 % fewer tokens, 47 % less time |
 | One of three is killed | 17 % fewer tokens, 7 % less time |
 | One agent alone (nine runs) | 8 % fewer tokens, 16 % less time. An earlier version lost this one: 11 % more tokens |
+| The same with a large model (six runs) | As many tokens, 4 % less time. An earlier version lost this one: three times as many tokens |
 
-The products were equally good with both. These are few runs on a busy laptop, the first row with version 157 of Knujia, the last with 291 and 296, the others with 120. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
+The products were equally good with both. These are few runs on a busy laptop, the first row with version 157 of Knujia, the last two with 291 to 337, the others with 120. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
 
 Claude Code, Codex and Antigravity can work on one project at the same time, talk to each other and wait for each other ([two rounds in a row went through without a question, after five that didn't](bench/three.md)).
 

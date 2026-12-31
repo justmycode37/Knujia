@@ -249,11 +249,12 @@ impl Server {
         let (mut answer, mut asking) = self.turn(first).await?;
         let until = Instant::now() + PATIENCE;
         let mut ends = self.ends.subscribe();
-        while asking.desk.is_none() && !answer.until.is_empty() && Instant::now() < until {
+        while asking.desk.is_none() && !answer.until.is_empty() && !asking.is_last {
             tokio::select! {
                 () = asking.project.bell.wait(&answer.until, answer.since, until) => {}
                 _ = ends.wait_for(|ends| *ends) => return Ok(None),
             }
+            asking.is_last = Instant::now() >= until;
             (answer, asking) = self.turn(move |_| asking.call()).await?;
         }
         Ok(Some(answer.body))
@@ -278,6 +279,8 @@ struct Asking {
     call: Call,
     desk: Option<Desk>,
     blobs: Blobs,
+    /// Nobody waits any longer after this one.
+    is_last: bool,
 }
 
 struct Ready {
@@ -293,7 +296,7 @@ impl Asking {
         if model.len() > NAME {
             fail!("bad_input", "The name of a model has up to {NAME} letters.");
         }
-        Ok(Asking { by, project, id, model, call: Call::read(name, args)?, desk, blobs })
+        Ok(Asking { by, project, id, model, call: Call::read(name, args)?, desk, blobs, is_last: false })
     }
 
     fn call(mut self) -> Result<(Ready, Asking)> {
@@ -301,7 +304,10 @@ impl Asking {
         let since = self.project.bell.now();
         // Once is enough: while this one waits, another call may name another model.
         let who = Caller { model: std::mem::take(&mut self.model), ..self.by.who.clone() };
-        let answer = self.project.call(&who, &self.id, &self.call, self.desk.as_ref(), &self.blobs)?;
+        let mut answer = self.project.call(&who, &self.id, &self.call, self.desk.as_ref(), &self.blobs)?;
+        if self.is_last {
+            self.project.waited(&who, &self.id, &mut answer)?;
+        }
         let body = pack(&Answered { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty() }, &answer.blobs)?;
         Ok((Ready { body, since, until: answer.until }, self))
     }

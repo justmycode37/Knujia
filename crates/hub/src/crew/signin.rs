@@ -206,7 +206,7 @@ pub fn access(program: &'static Program, path: &Path, host: &Arc<dyn Host>) -> A
         let (path, host, ran_out) = (path.to_path_buf(), host.clone(), pass.until <= now() + TOO_SHORT);
         std::thread::spawn(move || {
             let begun = Instant::now();
-            let ending = renew(program, &path);
+            let ending = renew(program, &path, &*host);
             let new = read(program, &*host);
             self::known(host.person(), program, |known| {
                 known.is_renewed = false;
@@ -244,8 +244,8 @@ pub fn refuse(program: &Program, host: &dyn Host, pass: &Pass) -> bool {
 }
 
 /// Has the person's own program renew its sign-in.
-fn renew(program: &Program, path: &Path) -> Ending {
-    let Ok(lobby) = Lobby::new() else { return Ending::Unreachable };
+fn renew(program: &Program, path: &Path, host: &dyn Host) -> Ending {
+    let Ok(lobby) = Lobby::new(host) else { return Ending::Unreachable };
     let mut command = Command::new(path);
     command.args(program.question).current_dir(&lobby.0);
     let Some((went_well, said)) = ask(command, Duration::from_secs(120)) else { return Ending::Unreachable };

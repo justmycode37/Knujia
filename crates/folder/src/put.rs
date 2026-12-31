@@ -398,7 +398,7 @@ impl Mover<'_> {
         let there = disk::list(dir)?.into_iter().filter_map(|(there, what, _)| Some((String::from_utf8(there).ok()?, what)));
         let Some((real, what)) = there.into_iter().find(|(there, _)| fold_name(there) == fold_name(name)) else { return Ok(Cleared::Yes) };
         if what == What::Dir {
-            if real != name {
+            if real != name && path != new {
                 // The same directory, renamed.
                 crate::step()?;
                 rustix::fs::renameat(dir, &*real, dir, name)?;

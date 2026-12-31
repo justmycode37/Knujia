@@ -37,6 +37,21 @@ fn a_check_does_not_hear_which_closed_files_change() {
     // But it finds out where it is, and whether there are such places.
     let output = world.says(&format!("stat -f there '{}' /tmp/ && cd ~ && realpath . > /dev/null && echo here", home.display()));
     assert_eq!(output, "there\nthere\nhere");
+    // Where macOS asks the person first, it doesn't even hear whether there is something.
+    let output = world.says("ls /Users/nobody-here/Documents/letter");
+    assert!(output.contains(REFUSED), "{output}");
+}
+
+#[test]
+fn a_check_does_not_read_what_the_system_writes_down() {
+    let mut world = World::new(1);
+    if inside() {
+        return;
+    }
+    for place in ["/var/log", "/Library/Logs", "/var/db/diagnostics"].into_iter().filter(|place| Path::new(place).exists()) {
+        let output = world.says(&format!("ls {place}/"));
+        assert!(output.contains(REFUSED), "{output}");
+    }
 }
 
 /// `claude` in ~/.local/bin is a link to ~/.local/share/claude/versions.

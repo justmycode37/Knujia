@@ -524,12 +524,14 @@ impl Project {
 }
 
 /// What an agent hasn't heard yet: messages, outcomes of its landings, what is no longer true. A
-/// call that waits (`waiting`) only gets it if there is something it should stop waiting for.
+/// call that waits (`waiting`) only gets it if there is something it should stop waiting for: in a moment
+/// it is known how a landing went, and then the rest comes with that.
 pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
     let me = &ctx.who.name;
     let wakes = match waiting {
+        Some(Call::Land(_) | Call::Undo(_)) => return Ok(vec![]),
         // It waits for how it went, and not for gossip.
-        Some(Call::Land(_) | Call::Show(_)) => rank::DIRECT,
+        Some(Call::Show(_)) => rank::DIRECT,
         _ => i64::MAX,
     };
     const NEW: &str = "r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2)";

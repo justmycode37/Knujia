@@ -62,6 +62,10 @@ impl Host for Computer {
         std::env::home_dir().and_then(|home| home.canonicalize().ok()).unwrap_or_else(|| "/nowhere".into())
     }
 
+    fn lobby(&self) -> PathBuf {
+        self.home.join("hub/lobby")
+    }
+
     fn walls(&self, dir: &Path) -> Walls {
         // <project>/.knujia/agents/<name>: the others have tokens of their own.
         let project = dir.ancestors().nth(2).filter(|above| above.ends_with(".knujia")).map(Path::to_path_buf);

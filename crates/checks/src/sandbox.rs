@@ -30,8 +30,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Passed on from the hub's environment. Nothing else is, because it may hold secrets.
-pub const PASSED_ON: [&str; 10] =
-    ["USER", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JAVA_HOME", "DEVELOPER_DIR", "SDKROOT"];
+pub const PASSED_ON: [&str; 13] = [
+    "USER", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "JAVA_HOME", "DEVELOPER_DIR", "SDKROOT",
+];
 
 /// Where tools live in a person's home. Commands see them in theirs, but can't change them. Named
 /// closely, because some keep sign-ins next to them.
@@ -103,12 +104,18 @@ pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp
 /// starts others without end would leave them none to stop it with.
 fn leave_processes(command: &mut Command) {
     let Some(most) = getrlimit(Resource::Nproc).current.filter(|_| !inside()) else { return };
-    let running = system::running() as u64;
-    let limit = Some(running + most.saturating_sub(running) / 2);
+    let Some(limit) = leaves_half(most, system::running() as u64) else { return };
+    let limit = Some(limit);
     // SAFETY: it makes a single system call.
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(command, move || Ok(setrlimit(Resource::Nproc, Rlimit { current: limit, maximum: limit })?));
     }
+}
+
+/// What runs is counted for everybody on the computer, so it can be more than one person may have. Then nothing
+/// is known, and a limit above their own would be refused.
+fn leaves_half(most: u64, running: u64) -> Option<u64> {
+    most.checked_sub(running).map(|free| running + free / 2)
 }
 
 /// Keeps what the hub has open from a program that it starts: one that runs for long would hold the output
@@ -150,11 +157,12 @@ fn itself(path: &Path) -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
-/// Where everybody leaves files for a while, and other disks. Nobody knows what others have there.
+/// Where everybody leaves files for a while, and other disks: nobody knows what others have there. And what
+/// the system writes down about everything that happens, which whoever may administer the computer can read.
 fn shared() -> Vec<PathBuf> {
-    let others: &[&str] = if cfg!(target_os = "macos") { &["/Volumes"] } else { &["/media", "/mnt"] };
+    let others: &[&str] = if cfg!(target_os = "macos") { &["/Volumes", "/Library/Logs", "/var/db/diagnostics"] } else { &["/media", "/mnt"] };
     let temporary = [std::env::temp_dir()].into_iter().chain(system::temporary());
-    ["/tmp", "/var/tmp"].iter().chain(others).map(PathBuf::from).chain(temporary).collect()
+    ["/tmp", "/var/tmp", "/var/log"].iter().chain(others).map(PathBuf::from).chain(temporary).collect()
 }
 
 fn walls_of(slot: &Slot) -> Walls {
@@ -350,8 +358,9 @@ mod system {
         let mark = walls.whose.iter().map(|whose| format!("(global-name \"{}\")", mark(whose))).collect::<String>();
         let roots = walls.own.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
         let roots = if roots.is_empty() { roots } else { format!("(deny file-write-unlink file-write-create {roots})") };
-        // The walls refuse first, so with that closed the person isn't asked for anything.
-        let asked_for = format!(r#"(deny file-read* (regex #"^/Users/[^/]+/({})(/|$)"))"#, ASKED_FOR.join("|"));
+        // The walls refuse first, so with that closed the person isn't asked for anything. Not even names are
+        // told in there: each file has a number, and the system gives its path to whoever tries them all.
+        let asked_for = format!(r#"(deny file-read* file-test-existence (regex #"^/Users/[^/]+/({})(/|$)"))"#, ASKED_FOR.join("|"));
         let has_windows = disclaim().is_some() && !walls.own.iter().chain(&walls.open).any(|path| is_asked_for(path));
         let (windows, asked_for): (&[&str], _) = if has_windows { (&WINDOWS, asked_for) } else { (&[], String::new()) };
         let hubs = if walls.asks_hub { "(deny network-bind (local ip \"*:PORT\"))" } else { "(deny network-bind (local ip \"*:PORT\")) (deny network-outbound (remote ip \"*:PORT\"))" };
@@ -831,6 +840,11 @@ mod tests {
         }
     }
 
+    #[test]
+    fn half_of_what_is_free_stays_with_the_person() {
+        assert_eq!([(1000, 600), (1000, 1000), (1000, 1001)].map(|(most, running)| leaves_half(most, running)), [Some(800), Some(1000), None]);
+    }
+
     /// Whoever is taken for ours gets killed, so this only asks.
     #[test]
     fn nobody_in_a_sandbox_of_somebody_else_is_ever_ours() {
@@ -876,5 +890,6 @@ mod tests {
         let number = anns.0.id() as i32;
         drop(anns);
         assert!(!belongs(number, &real_path(&ann)));
+        temporary_links(&ann).iter().for_each(|link| _ = fs::remove_file(link));
     }
 }

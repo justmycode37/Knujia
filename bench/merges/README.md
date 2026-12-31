@@ -4,6 +4,8 @@ Real merges from public repositories: every file that both parents changed, with
 
 `./bench/merges/run.sh [scratch_dir]` does the first row again. For another repository, add its name to the list in there.
 
+`bench-merges edits <corpus_dir> <first seed> <count>` merges random edits of the same files and prints a line for each. Do it with the merger before a change and after it, and `diff` tells what became another: it found mistakes that no real merge had. One seed alone prints all of its texts.
+
 ## The numbers (twelve-rule merger, C59–C208)
 
 | Repositories | Merges | Git collides | Knujia settles | as people did, to the byte |
@@ -49,7 +51,9 @@ For each of the 26 there is a rule and a test since then. So:
 
 A convenience that settles a handful of collisions goes. A guard that stops a wrong merge stays, also if none of these merges needed it: a collision costs an agent a minute, a wrong merge costs somebody their work.
 
-On 20,370 merges of today's twelve repositories (cargo, clippy, junit5, pytest, prometheus, rails, symfony, bitcoin, git, numpy, jenkins, matplotlib) with 2,388 collisions, Knujia settles 833, 463 as people did. Before the last conveniences went it was 848 and 470. Nothing that was a collision then is settled now, and of 209,000 random edits of real files, the 35 that are were read and are right.
+On 20,370 merges of today's twelve repositories (cargo, clippy, junit5, pytest, prometheus, rails, symfony, bitcoin, git, numpy, jenkins, matplotlib) with 2,388 collisions, Knujia settles 833, 463 as people did. Before the last conveniences went it was 848 and 470. The conveniences that went: includes of AsciiDoc, rows of Markdown tables, edited items and sections of documents, an item next to a section, a renamed function with a new body, two new imports from one place made into one, one element per line, and names of their own for `impl` blocks.
+
+Nothing that was a collision before they went is settled now, and of 209,000 random edits of real files, the 35 that are were read and are right.
 
 Each rule switched off alone, on 16,219 of these merges with 1,620 collisions, of which 498 were settled (C243):
 
@@ -78,8 +82,9 @@ Each rule switched off alone, on 16,219 of these merges with 1,620 collisions, o
 | Guard: a word is gone on one side and used anew on the other | 5 more wrong, 3 more right |
 | Guard: the result has all that is new on both sides | 3 more wrong, 21 more right |
 | Guard: a call of what has another signature now | 2 more wrong |
+| Guard: what one side did away with is used anew by the other | 5 more wrong where Git sees no collision, see below |
 | Guards: the same block twice, a text twice, a missing import, a `match` out of order, a new one without what all others got, half an entry | 1 more wrong each |
-| Guards: broken code, an import of everything that is gone, two entries about one issue, a name given away, a comment twice or in the way, "did more" that has the old line again | none here; each has a test with a merge that was silently wrong without it |
+| Guards: broken code, an import of everything that is gone, two entries about one issue, a name given away, a comment twice or in the way, two different functions or types of one name in one place, "did more" that has the old line again | none here; each has a test with a merge that was silently wrong without it |
 | Guard: a deleted line comes back | 4 fewer questions where Git sees no collision |
 | Lines go first, then meaning | of 14 that differ, 12 were better by lines |
 
@@ -89,6 +94,8 @@ In 22,336 merges Git reports nothing. Knujia comes to the same bytes in all but 
 
 - 11 are settled. Both sides had added the same function or import in different places, and Git kept both without a word. Knujia has it once. In 7 of them people's own merge kept it twice.
 - 9 are conflicts: three times something is there twice in Git's result and people took it out, six times Git was right.
+
+That was before two guards: a name defined twice in one place, and a new use of something that the other side did away with. On the 17,983 of today's twelve repositories where Git sees no collision, they make 5 more into conflicts, and none is a false alarm. Three times in symfony new tests called a helper that was gone, and people rewrote them. In matplotlib and numpy people merged it as Git did, and the file uses a name that it doesn't define any more. The first guard has no case among them, only a test.
 
 ## Speed (C59)
 

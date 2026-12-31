@@ -53,6 +53,54 @@ fn what_both_added_in_different_places_does_not_come_twice() {
 }
 
 #[test]
+fn one_name_is_not_defined_twice_in_one_place() {
+    // Each side has it at another place and on one line. What is the same may be there once.
+    let cases = [
+        ("a.rs", "fn a() {\n    1;\n}\n", "fn n() {}\n", "fn n() -> u8 { 1 }\n"),
+        ("a.py", "def a():\n    return 1\n", "def n(): pass\n", "def n(): return 1\n"),
+        ("a.ts", "function a() {\n  one();\n}\n", "export function n() {}\n", "function n() { return 1 }\n"),
+        ("a.go", "func a() {\n\tone()\n}\n", "func n() {}\n", "func n() int { return 1 }\n"),
+        ("a.c", "int a(void) {\n    return 1;\n}\n", "void n(void) {}\n", "int n(void) { return 1; }\n"),
+        ("a.rb", "def a\n  1\nend\n", "class N; end\n", "class N; X = 1; end\n"),
+    ];
+    for (path, a, one, other) in cases {
+        let b = a.replacen('a', "b", 1).replacen(" a", " b", 1).replace("def b\n", "def bb\n");
+        let base = format!("{a}\n{b}");
+        assert!(whole(path, [&base, &format!("{one}\n{base}"), &format!("{base}\n")]).is_some(), "{path}");
+        let merged = |other: &str| whole(path, [&base, &format!("{one}\n{base}"), &format!("{base}\n{other}")]);
+        assert_eq!(merged(other), None, "{path}");
+        assert!(merged(one).is_none_or(|text| text.matches(one).count() == 1), "{path}");
+    }
+    // The same name in two places is two things.
+    let rust = |one: &str, two: &str| format!("struct A;\nstruct B;\n\nimpl A {{\n    fn a() {{}}\n{one}}}\n\nimpl B {{\n    fn b() {{}}\n{two}}}\n");
+    let new = "    fn new() {}\n";
+    assert_eq!(whole("a.rs", [&rust("", ""), &rust(new, ""), &rust("", new)]), Some(rust(new, new)));
+}
+
+#[test]
+fn a_new_use_of_what_the_other_side_did_away_with_is_a_conflict() {
+    // The definition, something after it, and the use.
+    let cases = [
+        ("a.ts", "function old() {\n  return 1;\n}\n", "function a() {\n  return 2;\n}\n", "function b() {\n  return old();\n}\n"),
+        ("a.rs", "const OLD: u8 = 1;\n", "fn a() -> u8 {\n    2\n}\n", "fn b() -> u8 {\n    OLD\n}\n"),
+        ("a.py", "class Old:\n    pass\n", "def a():\n    return 2\n", "def b():\n    return Old()\n"),
+        ("a.go", "type Old struct{}\n", "func a() int {\n\treturn 2\n}\n", "func b() Old {\n\treturn Old{}\n}\n"),
+        ("A.java", "class Old {\n}\n", "class A {\n    int a;\n}\n", "class B extends Old {\n}\n"),
+        ("a.c", "static int old(void) {\n    return 1;\n}\n", "int a(void) {\n    return 2;\n}\n", "int b(void) {\n    return old();\n}\n"),
+    ];
+    for (path, old, a, new) in cases {
+        let [base, without, with] = [format!("{old}\n{a}"), a.to_string(), format!("{old}\n{a}\n{new}")];
+        assert_eq!(whole(path, [&base, &without, &with]), None, "{path}");
+        assert!(whole(path, [&base, &format!("\n{base}"), &with]).is_some(), "{path}");
+    }
+    // Something else that only has the same name isn't a use of it.
+    let file = |old: &str, new: &str| format!("<?php\n\n{old}function a()\n{{\n    return 2;\n}}\n{new}");
+    let old = "class Old\n{\n    function read()\n    {\n    }\n}\n\n";
+    let new = "\nfunction b()\n{\n    return new class {\n        function read()\n        {\n        }\n    };\n}\n";
+    assert_eq!(whole("a.php", [&file(old, ""), &file("", ""), &file(old, new)]), Some(file("", new)));
+}
+
+#[test]
 fn an_import_that_one_side_still_needs_is_not_missing() {
     let file = |imports: &str, a: &str, b: &str| format!("{imports}\n\ndef a():\n{a}\n\ndef b():\n    return 1\n{b}");
     let base = file("import os\nimport sys", "    return os.path.join(1)\n", "");

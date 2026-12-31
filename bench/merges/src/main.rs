@@ -1,3 +1,5 @@
+mod edits;
+
 use knujia_code::Meaning;
 use knujia_core::diff::{hunks, is_text, lines};
 use knujia_core::merge::{FileMerge, Labels, Options, has_markers, merge_file, merge_text, merge_trees};
@@ -49,11 +51,17 @@ fn main() {
             let conflicts_only = args.iter().any(|a| a == "--conflicts-only");
             eval(&corpus, use_syntax, conflicts_only);
         }
+        Some("edits") => {
+            let number = |i: usize| args.get(i).and_then(|s| s.parse().ok()).expect("usage: edits <corpus_dir> <first seed> <count>");
+            let (blobs, cases) = corpus(Path::new(&args[2]));
+            edits::run(&cases, &blobs, number(3), number(4));
+        }
         Some("tree-bench") => tree_bench(),
         _ => {
             eprintln!("Usage:");
             eprintln!("  bench-merges extract <repos_dir> <corpus_dir> [max_per_repo]");
             eprintln!("  bench-merges eval <corpus_dir> [--no-syntax] [--conflicts-only]");
+            eprintln!("  bench-merges edits <corpus_dir> <first seed> <count>");
             eprintln!("  bench-merges tree-bench");
             std::process::exit(1);
         }
@@ -873,15 +881,28 @@ fn delimiters_balanced(data: &[u8]) -> bool {
     stack.is_empty()
 }
 
+fn corpus(dir: &Path) -> (Vec<u8>, Vec<Case>) {
+    let cases = fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    (fs::read(dir.join("blobs.bin")).unwrap(), cases.lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect())
+}
+
+/// As the hub does it: whether anything collides, the text, and the rules that settled something.
+fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> (bool, Vec<u8>, Vec<String>) {
+    let mut store = MemoryStore::default();
+    let mut draft = Draft::new(&store);
+    let [base, yours, trunk] = [base, yours, trunk].map(|text| FileRef { kind: Kind::File, hash: draft.put_blob(text) });
+    let new = draft.new;
+    store.keep(new);
+    match merge_file(&store, path, Some(base), yours, trunk, &Options { syntax: Some(&Meaning), ..Options::default() }).unwrap() {
+        FileMerge::Same(f) => (false, store.blob(f.hash).unwrap().to_vec(), vec![]),
+        FileMerge::Text(_, m) => (!m.regions.is_empty(), m.text, m.resolved),
+        FileMerge::Binary => (true, vec![], vec![]),
+    }
+}
+
 fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool) {
-    let blobs = fs::read(corpus_dir.join("blobs.bin")).unwrap();
-    let cases_text = fs::read_to_string(corpus_dir.join("cases.jsonl")).unwrap();
-    let cases: Vec<Case> = cases_text
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| serde_json::from_str::<Case>(l).unwrap())
-        .filter(|c| !conflicts_only || c.git_mf_conflict)
-        .collect();
+    let (blobs, mut cases) = corpus(corpus_dir);
+    cases.retain(|c| !conflicts_only || c.git_mf_conflict);
 
     let slice = |s: &BlobSpan| &blobs[s.offset as usize..s.offset as usize + s.len as usize];
     let t0 = Instant::now();
@@ -916,19 +937,7 @@ fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool) {
             };
 
             let (is_conflict, out_text, resolved_by) = if use_syntax {
-                let mut store = MemoryStore::default();
-                let mut draft = Draft::new(&store);
-                let bh = FileRef { kind: Kind::File, hash: draft.put_blob(b) };
-                let y = FileRef { kind: Kind::File, hash: draft.put_blob(p1) };
-                let t = FileRef { kind: Kind::File, hash: draft.put_blob(p2) };
-                let new = draft.new;
-                store.keep(new);
-                let opts = Options { syntax: Some(&Meaning), ..Options::default() };
-                match merge_file(&store, &c.path, Some(bh), y, t, &opts).unwrap() {
-                    FileMerge::Same(f) => (false, store.blob(f.hash).unwrap().to_vec(), vec![]),
-                    FileMerge::Text(_, m) => (!m.regions.is_empty(), m.text, m.resolved),
-                    FileMerge::Binary => (true, vec![], vec![]),
-                }
+                merge(&c.path, b, p1, p2)
             } else {
                 let m = merge_text(b, p1, p2, &Labels::default());
                 (!m.regions.is_empty(), m.text, m.resolved)

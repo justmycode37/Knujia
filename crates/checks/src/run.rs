@@ -111,12 +111,14 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
         _ => {
             let output = telling();
             let hint = HINTS.iter().find(|(signs, _)| signs.iter().any(|sign| output.contains(sign)));
-            end(ended, detail + hint.map_or("", |(_, hint)| hint), output, None)
+            end(ended, detail + if slot.is_fresh { FRESH } else { "" } + hint.map_or("", |(_, hint)| hint), output, None)
         }
     };
     slot.warm.store(outcome.passed(), Ordering::Relaxed);
     outcome
 }
+
+const FRESH: &str = " It began with nothing that earlier ones have installed or built, as one does every day. So it takes longer, and what is missing below, a fresh copy of the project lacks too.";
 
 /// What works for the agent and not here is a riddle without a word about the walls.
 const HINTS: [(&[&str], &str); 5] = [

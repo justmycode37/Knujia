@@ -535,6 +535,23 @@ fn whoever_undoes_settles_what_stands_on_it() {
     assert!(ann.ok("start", json!({}))["to_settle"][0] == "a.txt");
 }
 
+#[test]
+fn whoever_wants_the_same_taken_back_hears_how_it_went_for_the_first() {
+    let world = World::with(&[("a.txt", "1\n")]);
+    let [mut ann, mut ben, mut cid] = ["ann", "ben", "cid"].map(|name| world.agent(name));
+    ann.start("Two");
+    ann.write("a.txt", "2\n");
+    ann.land("Two");
+    world.check("grep -q 2 a.txt");
+    let undo = json!({ "what": "C3", "why": "One was better." });
+    ben.ok("undo", undo.clone());
+    assert_eq!(cid.lost("c1", "undo", undo.clone())["next"], "ben takes C3 back already.");
+    let _line = world.line();
+    world.settled();
+    assert_eq!(cid.again("c1", "undo", undo)["not_landed"], "S3 of ben fails the check \"test\".");
+    assert!(ben.news().contains("fails the check"));
+}
+
 /// Something is wrong with the computer until `well` puts it right.
 fn trouble_with_the_computer(run: &str, sick: impl Fn(&World, &knujia_checks::Slots), says: &str, well: impl Fn(&World, &knujia_checks::Slots)) {
     let world = World::with(&[("a.txt", CODE)]);
@@ -820,6 +837,46 @@ fn land_answers_with_the_outcome_if_it_is_known_in_a_moment() {
     assert!(back["next"].as_str().unwrap().starts_with("Repair it"), "{back:#}");
     // She knows it now, so it is no news.
     assert!(!format!("{back:#} {}", ann.news()).contains("S3"));
+}
+
+/// "Handed in" helped nobody: they had to find out by themselves how it went.
+#[test]
+fn what_is_said_meanwhile_comes_with_the_outcome() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    world.ran(None, &[(false, None)]);
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    ann.start("Numbers");
+    ann.write("a.txt", "1\n");
+    for (command, args) in [("land", json!({ "summary": "One", "why": "-" })), ("undo", json!({ "what": "C3", "why": "-" }))] {
+        world.project.write(|tx| tx.run("UPDATE check_runs SET ms = 1", ()).map(drop)).unwrap();
+        let waits = |ann: &mut Agent| ann.send(command, command, args.clone()).unwrap().until == [Topic::Landing];
+        assert!(waits(&mut ann));
+        pat.ok("say", json!({ "to": "ann", "text": format!("Is {command} done?") }));
+        assert!(waits(&mut ann));
+        let line = world.line();
+        world.settled();
+        drop(line);
+        let back = ann.again(command, command, args.clone());
+        assert!(back["landed"].is_string() && back["news"].to_string().contains(&format!("Is {command} done?")), "{back:#}");
+    }
+}
+
+#[test]
+fn what_is_said_meanwhile_comes_also_if_the_waiting_ends_without_an_outcome() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    world.ran(None, &[(false, None)]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Numbers");
+    ann.write("a.txt", "1\n");
+    let land = json!({ "summary": "One", "why": "-" });
+    assert_eq!(ann.send("first", "land", land.clone()).unwrap().until, [Topic::Landing]);
+    ben.ok("say", json!({ "to": "ann", "text": "Is it done?" }));
+    let mut answer = ann.send("first", "land", land).unwrap();
+    assert!(answer.reply.get("news").is_none());
+    world.project.waited(&ann.who, "first", &mut answer).unwrap();
+    assert!(answer.reply.get("news").unwrap().to_string().contains("Is it done?") && !answer.until.is_empty());
 }
 
 #[test]

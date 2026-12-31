@@ -429,7 +429,7 @@ fn flaky(tx: &Tx, check: &Check, output: &str) -> Result<()> {
     let title = is_flaky(check);
     // If the team said that it doesn't matter, it doesn't come up again.
     if tx.value::<i64>("SELECT 1 FROM tasks WHERE made_by = '' AND title = ?1 AND state <> 'done'", (&title,))?.is_none() {
-        let spec = format!("`{}` failed and passed on the very same files. Nothing was held up by it, but everybody waits longer. Once a day it begins with nothing that was installed or built before. If something is missing below, a fresh copy of the project lacks it too. This is how it failed:\n\n{output}", check.run);
+        let spec = format!("`{}` failed and passed on the very same files. Nothing was held up by it, but everybody waits longer. This is how it failed:\n\n{output}", check.run);
         tasks::add_one(tx, &hub(), &title, &spec)?;
     }
     Ok(())

@@ -28,28 +28,79 @@ pub fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<
     // that nothing got worse.
     let result = parse(path, &out)?;
     let whole = errors(&result) <= errors(&b).min(errors(&y)).min(errors(&t));
-    (whole && merger.keeps_all(&out) && !Twice::of(&result, true).is_new([&b, &y, &t]) && has_all_it_needs([&b, &y, &t], &result)).then_some(out)
+    (whole && merger.keeps_all(&out) && !Twice::of(&result, true).is_new([&b, &y, &t]) && !needs_what_is_gone(&gone(&b, &result), [&b, &y, &t]) && has_all_it_needs([&b, &y, &t], &result)).then_some(out)
 }
 
 /// Whether a merge says nothing twice, and has all it needs if anything `collided`. `true` if nobody
 /// here can read it.
 pub fn is_sound(path: &str, [base, yours, trunk]: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
-    let Some(merged) = parse(path, merged) else { return true };
-    let twice = Twice::of(&merged, collided);
-    if !collided && twice.is_nothing() {
+    let (Some(merged), Some(b)) = (parse(path, merged), parse(path, base)) else { return true };
+    let (twice, gone) = (Twice::of(&merged, collided), gone(&b, &merged));
+    if !collided && twice.is_nothing() && gone.is_empty() {
         return true;
     }
-    let (Some(b), Some(y), Some(t)) = (parse(path, base), parse(path, yours), parse(path, trunk)) else { return true };
-    !twice.is_new([&b, &y, &t]) && (!collided || has_all_it_needs([&b, &y, &t], &merged))
+    let (Some(y), Some(t)) = (parse(path, yours), parse(path, trunk)) else { return true };
+    let sides = [&b, &y, &t];
+    !twice.is_new(sides) && !needs_what_is_gone(&gone, sides) && (!collided || has_all_it_needs(sides, &merged))
 }
 
 fn has_all_it_needs([b, y, t]: [&Parsed; 3], merged: &Parsed) -> bool {
     !calls_what_changed([b, y, t]) && !misses_an_import([b, y, t], merged) && !misses_a_wildcard(b, y, t) && !misses_a_wildcard(b, t, y)
 }
 
+/// The names of functions, types and values that a merge has no more.
+fn gone(base: &Parsed, merged: &Parsed) -> HashSet<String> {
+    &names(base) - &names(merged)
+}
+
+fn names(p: &Parsed) -> HashSet<String> {
+    walk(p).iter().filter(|item| item.symbol.kind != Kind::Section).map(|item| last(&item.symbol.name).to_string()).collect()
+}
+
+/// Whether the word itself is gone on one side, and the other, which still has what it names, uses
+/// it in a new place.
+fn needs_what_is_gone(gone: &HashSet<String>, [b, y, t]: [&Parsed; 3]) -> bool {
+    if gone.is_empty() {
+        return false;
+    }
+    // Where something gets this name, inside of a function too, it isn't used.
+    let uses = |p: &Parsed| {
+        let mut uses: HashMap<Vec<u8>, usize> = HashMap::new();
+        leaves(p.tree.root_node(), |leaf, above| {
+            let defines = above.is_some_and(|above| matches!(p.role(above), Role::Item(_)) && above.child_by_field_name("name") == Some(leaf));
+            *uses.entry(p.text[leaf.byte_range()].to_vec()).or_default() += usize::from(!defines);
+        });
+        uses
+    };
+    let before = uses(b);
+    [(y, t), (t, y)].into_iter().any(|(without, with)| {
+        let (without, still, with) = (uses(without), names(with), uses(with));
+        let count = |uses: &HashMap<Vec<u8>, usize>, name: &str| uses.get(name.as_bytes()).copied();
+        gone.intersection(&still).any(|name| count(&without, name).is_none() && count(&with, name) > count(&before, name))
+    })
+}
+
+/// Functions and types that are there twice in one place. A value can be set again.
+fn defined_twice(p: &Parsed) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut twice = HashSet::new();
+    for item in walk(p).into_iter().filter(|item| matches!(item.symbol.kind, Kind::Function | Kind::Type)) {
+        let mut place = item.node.parent();
+        while let Some(wrap) = place.filter(|node| p.role(*node) == Role::Wrap) {
+            place = wrap.parent();
+        }
+        let one = (place.map(|node| node.id()), item.symbol.name);
+        if !seen.insert(one.clone()) {
+            twice.insert(one.1);
+        }
+    }
+    twice
+}
+
 /// What is there more than once: names that are imported, and how often something is defined.
 struct Twice<'a> {
     imports: HashSet<&'a [u8]>,
+    names: HashSet<String>,
     defined: HashMap<Definition<'a>, usize>,
     by_name: bool,
 }
@@ -73,11 +124,11 @@ impl<'a> Twice<'a> {
     fn of(p: &Parsed<'a>, by_name: bool) -> Twice<'a> {
         let mut defined = definitions(p, by_name);
         defined.retain(|_, count| *count > 1);
-        Twice { imports: imported_twice(p), defined, by_name }
+        Twice { imports: imported_twice(p), names: defined_twice(p), defined, by_name }
     }
 
     fn is_nothing(&self) -> bool {
-        self.imports.is_empty() && self.defined.is_empty()
+        self.imports.is_empty() && self.names.is_empty() && self.defined.is_empty()
     }
 
     /// Whether both sides added the same, and now it is there from each.
@@ -90,6 +141,7 @@ impl<'a> Twice<'a> {
             move |one: &Definition<'_>| count.get(one).copied().unwrap_or(0)
         });
         !self.imports.is_subset(&(&imported_twice(versions[1]) | &imported_twice(versions[2])))
+            || !self.names.is_subset(&(&defined_twice(versions[1]) | &defined_twice(versions[2])))
             || self.defined.iter().any(|(one, now)| y(one) > b(one) && t(one) > b(one) && *now > y(one).max(t(one)))
     }
 }

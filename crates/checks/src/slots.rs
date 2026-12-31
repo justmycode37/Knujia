@@ -83,6 +83,8 @@ pub struct Slot {
     tree: Hash,
     /// The last command here has passed, so what it leaves is worth keeping if the snapshot lands.
     pub(crate) warm: AtomicBool,
+    /// It was time to begin with nothing.
+    pub(crate) is_fresh: bool,
 }
 
 impl Slots {
@@ -128,7 +130,8 @@ impl Slots {
         self.0.renew.store(time.as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// Whether it is time to find out if it works without what is kept. Asked again, it has just been.
+    /// Whether it is time to find out if it works without what is kept. Asked again, it has just been, whatever
+    /// came of it: where work waits for somebody's review, all would begin with nothing otherwise.
     fn is_too_old(&self, kept: &Path) -> bool {
         let since = kept.join(SINCE);
         let made: Option<u64> = fs::read_to_string(&since).ok().and_then(|at| at.parse().ok());
@@ -260,10 +263,11 @@ impl Slots {
         state.takes += 1;
         let take = state.takes;
         state.busy.insert(number, take);
-        let slot = Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), data: None, tree: *EMPTY_TREE, warm: AtomicBool::new(false) };
         // Never what another place has kept: installs know where they are, and lead back there.
         let kept = self.path(number, "kept");
-        if !self.is_too_old(&kept) {
+        let is_fresh = self.is_too_old(&kept);
+        let slot = Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), data: None, tree: *EMPTY_TREE, warm: AtomicBool::new(false), is_fresh };
+        if !is_fresh {
             _ = self.0.clones.load(Ordering::Relaxed) && clone(&kept, &slot.dir) || fs::rename(&kept, &slot.dir).is_ok();
         }
         Ok(slot)
