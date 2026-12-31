@@ -31,9 +31,6 @@ pub struct Running {
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How long anybody on this computer may take to answer.
 const SOON: Duration = Duration::from_millis(200);
-/// How long a connection may wait for the product to take it. Then another one is made, because
-/// somebody else may have taken this one who had the port before.
-const KEPT: Duration = Duration::from_secs(5);
 /// So many of the addresses that it prints are tried.
 const PLACES: usize = 20;
 
@@ -45,18 +42,17 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
     let started = Instant::now();
     let members = line.group.members();
     // Whoever has answered at one of its addresses. That may be somebody else.
-    let mut answered: Vec<(Entrance, TcpStream, Instant)> = vec![];
+    let mut answered: Vec<(Entrance, TcpStream)> = vec![];
     let entrance = loop {
-        // Also a product may close its first connections, before it is known whose they were. Somebody
-        // else who closes all of them isn't asked at every turn.
-        answered.retain(|(_, stream, since)| since.elapsed() < if closed(stream) { SOON } else { KEPT });
+        // Whoever has closed it may have had the port only before the product, or wasn't ready yet.
+        answered.retain(|(_, stream)| !closed(stream));
         // Many have a port of their own, and all of those print an address to click on.
         for at in [port].into_iter().chain(addresses(&line.first_words())).take(PLACES).flat_map(here) {
-            if !answered.iter().any(|(entrance, ..)| entrance.at == at) {
-                answered.extend(TcpStream::connect_timeout(&at, SOON).ok().map(|stream| (Entrance::new(at, members.clone()), stream, Instant::now())));
+            if !answered.iter().any(|(entrance, _)| entrance.at == at) {
+                answered.extend(TcpStream::connect_timeout(&at, SOON).ok().map(|stream| (Entrance::new(at, members.clone()), stream)));
             }
         }
-        if let Some((entrance, ..)) = answered.iter().find(|(entrance, stream, _)| entrance.has_taken(stream)) {
+        if let Some((entrance, _)) = answered.iter().find(|(entrance, stream)| entrance.has_taken(stream)) {
             break entrance.clone();
         }
         let problem = match line.group.ended()? {

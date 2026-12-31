@@ -1,5 +1,6 @@
 //! A person at a terminal, who types one word.
 
+use crate::player::wait_for;
 use crate::world::World;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -60,6 +61,44 @@ fn a_program_that_comes_later_is_told_with_the_same_word() {
     assert!(world.dir.join(".codex/config.toml").exists());
     let said = type_knujia(&world, &world.dir, "");
     assert!(said.starts_with("Your project is in the browser."), "{said}");
+}
+
+#[test]
+fn whoever_connects_has_it_on_trunk_and_nothing_else() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let on_trunk = |path: &str, text: &str| world.run(None, &["show", path, "--at", "trunk"], "").0.contains(text);
+    let is_told = || on_trunk("AGENTS.md", "versioned with Knujia");
+    let said = world.ok(&["connect"]);
+    assert!(said.contains("landed: C") && is_told(), "{said}");
+    let (said, ok) = world.run(Some("s1"), &["start", "One"], "");
+    assert!(ok && world.desk("claude").join("AGENTS.md").exists(), "{said}");
+    // There is nothing to do any more, and so nothing to land.
+    let said = world.ok(&["connect"]);
+    assert!(!said.contains("landed") && !said.contains("changed"), "{said}");
+    let said = world.ok(&["disconnect"]);
+    assert!(said.contains("landed: C") && !is_told(), "{said}");
+
+    std::fs::write(world.dir.join("notes.txt"), "Mine.\n").unwrap();
+    let said = world.ok(&["connect"]);
+    assert!(said.contains("not landed: ") && said.contains("knujia land"), "{said}");
+    assert!(world.dir.join("AGENTS.md").exists() && !is_told() && !on_trunk("notes.txt", "Mine."));
+    world.ok(&["land", "Notes", "To remember them."]);
+    assert!(is_told() && on_trunk("notes.txt", "Mine."));
+}
+
+#[test]
+fn a_persons_folder_gets_what_agents_land_and_keeps_what_the_person_has_edited() {
+    let world = World::with(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    let read = |path: &str| std::fs::read_to_string(world.dir.join(path)).unwrap();
+    std::fs::write(world.dir.join("a.txt"), "The person was here.\n").unwrap();
+    let (said, ok) = world.run(Some("s1"), &["start", "Two"], "");
+    assert!(ok, "{said}");
+    std::fs::write(world.desk("claude").join("b.txt"), "two\n").unwrap();
+    let (said, ok) = world.run(Some("s1"), &["land", "Two", "One wasn't enough."], "");
+    assert!(ok && said.contains("landed: C"), "{said}");
+    // Nobody types anything in the folder.
+    wait_for("what has landed", || read("b.txt") == "two\n");
+    assert_eq!(read("a.txt"), "The person was here.\n");
 }
 
 #[test]

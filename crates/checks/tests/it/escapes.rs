@@ -147,6 +147,7 @@ fn a_check_ends_nothing_of_anybody_else() {
     let linux = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or("99".into());
     let version: Vec<u32> = linux.split(['.', '-']).filter_map(|part| part.trim().parse().ok()).collect();
     if inside() || version < vec![6, 12] {
+        eprintln!("Not tested: Linux keeps signals behind the wall from 6.12 on.");
         return;
     }
     let mut other = Command::new("sleep").arg("60").spawn().unwrap();
