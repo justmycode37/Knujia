@@ -38,10 +38,13 @@ fn help_names_every_word() {
     let dir = tempfile::tempdir().unwrap();
     let (help, ok) = knujia(dir.path(), &["help"], "");
     assert!(ok);
-    for word in ["start", "save", "land", "undo", "say", "task", "review", "show", "connect"] {
+    for word in ["start", "save", "land", "undo", "say", "task", "review", "show"] {
         assert!(help.contains(&format!("\n  {word} ")), "{word}");
     }
     assert!(!help.contains("recall") && !help.contains("  keep"));
+    // What nobody needs by heart is only named, and tells about itself when asked.
+    assert!(help.contains(" bring-in, ") && help.contains(" connect, ") && help.lines().count() < 20, "{help}");
+    assert!(knujia(dir.path(), &["help", "connect"], "").0.starts_with("knujia connect\n\nTell "));
     let (land, _) = knujia(dir.path(), &["help", "land"], "");
     assert!(land.starts_with("knujia land <summary> <why>\n") && land.contains("--ruled-out"), "{land}");
     assert_eq!(knujia(dir.path(), &["land", "--help"], ""), (land, true));

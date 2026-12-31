@@ -202,16 +202,18 @@ pub fn render_error(error: &Error) -> String {
 }
 
 pub fn help(setup: &[(&str, &str)]) -> String {
-    let line = |name: &str, about: &str| format!("  {:<11} {}", spoken(name), first_sentence(about));
-    let part = |person: bool| commands::visible().filter(move |c| c.is(Mark::Person) == person).map(|c| line(c.name, c.about));
-    let mut out = vec!["Knujia: version control and a place to work together, for agents.\n".to_string()];
-    out.push("For people it is knujia, and nothing behind it: it makes this folder a project, or shows the project in the browser.\n\nFor agents:".into());
-    out.extend(part(false));
-    out.push("\nWhat a person can have done for them, or do in a script:".into());
-    out.extend(part(true));
-    out.extend(setup.iter().map(|(name, about)| line(name, about)));
-    out.push("\nknujia help land: its options. --json: replies as JSON. --as ann: which agent you are.".into());
-    out.join("\n")
+    let (rare, words): (Vec<_>, Vec<_>) = commands::visible().partition(|c| c.is(Mark::Person));
+    let rare: Vec<String> = rare.iter().map(|c| c.name).chain(setup.iter().map(|(name, _)| *name)).map(spoken).collect();
+    let words: Vec<String> = words.iter().map(|c| format!("  {:<8} {}", c.name, first_sentence(c.about))).collect();
+    format!(
+        "Knujia: version control and a place to work together, for agents.\n\n\
+         For people it is knujia, and nothing behind it: it makes this folder a project, or shows the project in the browser.\n\n\
+         For agents:\n{}\n\n\
+         For scripts, and for rare days: {}.\n\n\
+         knujia help land: what it does, and its options. --json: replies as JSON. --as ann: which agent you are.",
+        words.join("\n"),
+        rare.join(", ")
+    )
 }
 
 fn first_sentence(text: &str) -> &str {

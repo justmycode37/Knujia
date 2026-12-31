@@ -64,8 +64,8 @@ fn a_program_that_comes_later_is_told_with_the_same_word() {
 #[test]
 fn whoever_asks_for_help_gets_it_and_starts_nothing() {
     let world = World::with(&[]);
-    for word in ["mcp", "serve", "hook", "stop"] {
-        assert!(world.ok(&[word, "--help"]).starts_with("Knujia: "), "{word}");
+    for (word, begins) in [("mcp", "Knujia: "), ("hook", "Knujia: "), ("serve", "knujia serve\n"), ("stop", "knujia stop\n")] {
+        assert!(world.ok(&[word, "--help"]).starts_with(begins), "{word}");
     }
     assert_eq!(world.has_ended(), None);
 }

@@ -8,6 +8,9 @@
 //!
 //! As long as its directory still has the old version, only what its own edits rely on is said. What
 //! it has merely read may change again before it matters, so that comes with the new version.
+//!
+//! The words: it has *seen* a version of a file, either read it or only *heard* what is new in it. It
+//! knows about everything up to the change `at`. What it learns from an answer is `learned`.
 
 use crate::hub::Ctx;
 use crate::project::{Tx, View};
@@ -34,10 +37,10 @@ pub fn read(ctx: &Ctx, read: &[Read]) -> Result<()> {
     if read.is_empty() || ctx.who.person {
         return Ok(());
     }
-    let known = ctx.project.read(|view| {
+    let new = ctx.project.read(|view| {
         let head = view.head()?;
         let w = work::current(view, &ctx.who.name)?;
-        let mut known = vec![];
+        let mut new = vec![];
         for r in read.iter().take(MANY) {
             let at = if find(view, head.tree, &r.path)?.is_some_and(|file| file.hash == r.hash) {
                 head.id
@@ -55,15 +58,15 @@ pub fn read(ctx: &Ctx, read: &[Read]) -> Result<()> {
                 (&ctx.who.name, &r.path, first, last, r.hash, at),
             )?;
             if same.is_none() {
-                known.push((r, at));
+                new.push((r, at));
             }
         }
-        Ok(known)
+        Ok(new)
     })?;
-    if known.is_empty() {
+    if new.is_empty() {
         return Ok(());
     }
-    ctx.project.write(|tx| known.iter().try_for_each(|(r, at)| remember(tx, &ctx.who.name, r, *at, false)))?;
+    ctx.project.write(|tx| new.iter().try_for_each(|(r, at)| remember(tx, &ctx.who.name, r, *at, false)))?;
     ctx.project.up_to_date.forget(&ctx.who.name);
     Ok(())
 }
@@ -168,13 +171,13 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>, answer: &Reply) -> Result<()>
     if ctx.who.person {
         return Ok(());
     }
-    let told = ctx.project.up_to_date.of(who);
-    let mut told = told.lock();
+    let up_to_date = ctx.project.up_to_date.of(who);
+    let mut up_to_date = up_to_date.lock();
     let found = ctx.project.read(|view| {
         let head = view.head()?;
         let w = work::current(view, who)?;
         let now = (head.id, w.as_ref().map_or(head.tree, |w| w.tree));
-        if *told == Some(now) {
+        if *up_to_date == Some(now) {
             return Ok(None);
         }
         // With what has just come into its directory, it gets the summaries anyway.
@@ -198,7 +201,7 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>, answer: &Reply) -> Result<()>
             Ok(())
         })?;
     }
-    *told = Some(now);
+    *up_to_date = Some(now);
     Ok(())
 }
 
@@ -259,9 +262,9 @@ fn look(view: &View, who: &str, base: ChangeId, head: &Change, collides: &[&str]
             found.learned.extend(gone.before.map(|hash| Read { path, hash, lines: None }));
             continue;
         }
-        if let Some((item, known)) = concerns.about(&steps, head)? {
+        if let Some((item, learned)) = concerns.about(&steps, head)? {
             found.items.push(item);
-            found.learned.extend(known);
+            found.learned.extend(learned);
         }
     }
     if is_behind {
@@ -333,7 +336,7 @@ struct Concerns<'a> {
 }
 
 impl Concerns<'_> {
-    /// What has to be said about the file, and what the agent knows then.
+    /// What has to be said about the file, and what the agent learns from it.
     fn about(&self, steps: &[Step], head: &Change) -> Result<Option<(Item, Vec<Read>)>> {
         let Some(now) = find(self.view, head.tree, self.path)?.map(|f| f.hash) else { return Ok(None) };
         // For each name: the first and the last step that matters, and why.
@@ -343,8 +346,8 @@ impl Concerns<'_> {
             let changes = self.view.changes_between(self.path, step.before, step.after)?;
             for change in changes.iter() {
                 if let Some(concern) = self.concern(change, step)?.filter(|c| c.wants(change) && !(self.collides && change.change == What::Body)) {
-                    let known = names.entry(change.name.clone()).or_insert((i, i, concern));
-                    (known.1, known.2) = (i, known.2.min(concern));
+                    let steps = names.entry(change.name.clone()).or_insert((i, i, concern));
+                    (steps.1, steps.2) = (i, steps.2.min(concern));
                 }
             }
             if changes.is_empty()
@@ -379,21 +382,21 @@ impl Concerns<'_> {
             }
         }
         let Some(concern) = said.iter().map(|s| s.concern).min() else { return Ok(None) };
-        let known = said.iter().map(|Said { change, .. }| {
+        let learned = said.iter().map(|Said { change, .. }| {
             let hash = if change.change == What::Removed { steps.iter().rev().find_map(|s| s.before).unwrap_or(now) } else { now };
             Read { path: self.path.into(), hash, lines: Some((*change.lines.start() as u32, *change.lines.end() as u32)) }
         });
-        let known = known.collect();
+        let learned = learned.collect();
         said.sort_by_key(|s| (s.change.change == What::Body, s.concern));
-        Ok(Some((Item { concern, text: format!("{}: {}", self.path, in_words(&said)), by: steps[by].change.clone() }, known)))
+        Ok(Some((Item { concern, text: format!("{}: {}", self.path, in_words(&said)), by: steps[by].change.clone() }, learned)))
     }
 
     /// Why a change to something in this file concerns the agent, if it does.
     fn concern(&self, change: &SymbolChange, step: &Step) -> Result<Option<Concern>> {
-        // Up to when it knows about this, and why. That it has read the whole file says nothing
+        // Up to which change it knows about this, and why. That it has read the whole file says nothing
         // about a body, as those are passed over in silence.
         let body = change.change == What::Body;
-        let (mut known, mut why) = (None, None);
+        let (mut knows, mut why) = (None, None);
         for s in self.seen {
             let names = s.lines.map(|lines| near::names_at(self.view, self.path, s.hash, lines)).transpose()?;
             let concern = match &names {
@@ -402,13 +405,13 @@ impl Concerns<'_> {
                 _ => Concern::Skimmed,
             };
             if !body || concern == Concern::Read {
-                known = known.max(Some(s.at));
+                knows = knows.max(Some(s.at));
             }
             if !s.heard {
                 why = Some(why.map_or(concern, |why: Concern| why.min(concern)));
             }
         }
-        if known.is_some_and(|known| known >= step.change.id) {
+        if knows.is_some_and(|at| at >= step.change.id) {
             return Ok(None);
         }
         let why = why.filter(|_| !self.is_behind);
