@@ -1,7 +1,6 @@
 //! What a project seems to need, from the files at its top and its first tests. `file` reads one of
 //! them, if it is there.
 
-use crate::Preview;
 use knujia_core::policy::Check;
 use serde_json::Value;
 
@@ -9,11 +8,6 @@ use serde_json::Value;
 /// `names` lists the files right in a directory, such as "" or "src/".
 pub fn checks(file: &dyn Fn(&str) -> Option<String>, names: &dyn Fn(&str) -> Vec<String>) -> Vec<Check> {
     guess_checks(&Look { file, on_path: &on_path }, names)
-}
-
-/// How the product is started. What the project says itself, in a Procfile, comes first.
-pub fn preview(file: &dyn Fn(&str) -> Option<String>) -> Option<Preview> {
-    guess_preview(&Look { file, on_path: &on_path })
 }
 
 /// The files of a project, and the programs of this computer.
@@ -91,33 +85,11 @@ fn is_test(name: &str) -> bool {
     ["py", "rb", "php", "js", "mjs", "cjs"].contains(&end) && (stem.starts_with("test") || ["test", "Test", "spec"].iter().any(|word| stem.ends_with(word)))
 }
 
-fn guess_preview(look: &Look) -> Option<Preview> {
-    let procfile = look.read("Procfile");
-    let line = |name: &str| procfile.lines().find_map(|line| Some(line.trim().strip_prefix(name)?.trim_start().strip_prefix(':')?.trim().to_string())).filter(|line| !line.is_empty());
-    if let Some(run) = line("web") {
-        let release = line("release");
-        return Some(match python(look, &[]) {
-            Some(install) => in_python(&install, release, &run),
-            None => Preview { run, prepare: release },
-        });
-    }
-    if look.any(&["manage.py"]) {
-        return Some(in_python(&python(look, &["django"])?, Some("python manage.py migrate".into()), "python manage.py runserver $PORT"));
-    }
-    if let Some(package) = Package::read(look)
-        && let Some(name) = ["dev", "start"].into_iter().find(|name| package.script(name).is_some())
-    {
-        return Some(Preview { run: format!("{} run {name}", package.manager), prepare: package.needs_any.then_some(package.install) });
-    }
-    python_app(look)
-}
-
 /// A `package.json`, and what belongs to it.
 struct Package {
     json: Value,
     manager: &'static str,
     install: String,
-    needs_any: bool,
 }
 
 /// Each lock file, the program that wrote it, what gets that one where it isn't installed, and what
@@ -129,6 +101,22 @@ const MANAGERS: [(&str, &str, &str, &str); 5] = [
     ("bun.lock", "bun", "npx -y bun", "install"),
     ("bun.lockb", "bun", "npx -y bun", "install"),
 ];
+
+/// What brings the packages of a directory up to date with its lock file, if that is one. Cargo, Go
+/// and others see to it themselves.
+pub fn install(lock: &str) -> Option<String> {
+    let other = match lock {
+        "uv.lock" => "uv sync",
+        "poetry.lock" => "poetry install",
+        "Pipfile.lock" => "pipenv sync",
+        "requirements.txt" => "pip install -r requirements.txt",
+        "Gemfile.lock" => "bundle install",
+        "composer.lock" => "composer install",
+        "Podfile.lock" => "pod install",
+        _ => return MANAGERS.iter().find(|(name, ..)| *name == lock).map(|(_, program, ..)| format!("{program} install")),
+    };
+    Some(other.into())
+}
 
 impl Package {
     fn read(look: &Look) -> Option<Package> {
@@ -145,8 +133,7 @@ impl Package {
         }
         let (_, program, elsewhere, install) = locked.iter().find(|(_, program, ..)| (look.on_path)(program)).or(locked.first()).copied().unwrap_or(&MANAGERS[0]);
         let manager = if (look.on_path)(program) { program } else { elsewhere };
-        let needs_any = !needs.is_empty() || json["workspaces"].is_array() || json["workspaces"].is_object();
-        Some(Package { manager, install: format!("{manager} {install}"), needs_any, json })
+        Some(Package { manager, install: format!("{manager} {install}"), json })
     }
 
     fn script(&self, name: &str) -> Option<&str> {
@@ -241,25 +228,6 @@ fn php_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
     Some(format!("composer install --quiet --no-interaction && {run}"))
 }
 
-fn in_python(install: &str, release: Option<String>, run: &str) -> Preview {
-    let release = release.map(|line| format!(" && export {PATH} && {line}")).unwrap_or_default();
-    Preview { run: format!("export {PATH}; {run}"), prepare: Some(format!("{install}{release}")) }
-}
-
-/// A page made by one file, with one of the libraries that most are made with.
-fn python_app(look: &Look) -> Option<Preview> {
-    ["app", "main", "streamlit_app", "server", "wsgi"].into_iter().find_map(|name| {
-        let text = look.read(&format!("{name}.py"));
-        let (needs, run) = match () {
-            () if text.contains("import streamlit") => ("streamlit", format!("streamlit run {name}.py --server.port $PORT --server.headless true")),
-            () if text.contains("FastAPI(") => ("uvicorn", format!("uvicorn {name}:app --port $PORT")),
-            () if text.contains("Flask(") || text.contains("import create_app") => ("flask", format!("flask --app {name} run --port $PORT")),
-            () => return None,
-        };
-        Some(in_python(&python(look, &[needs])?, None, &run))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,10 +242,6 @@ mod tests {
     fn checked(here: &[&str], files: Files) -> Vec<String> {
         let names = |dir: &str| files.iter().filter_map(|(path, _)| path.strip_prefix(dir)).filter(|name| !name.contains('/')).map(String::from).collect();
         guess_checks(&Look { file: &read(files), on_path: &|name| here.contains(&name) }, &names).into_iter().map(|check| check.run).collect()
-    }
-
-    fn started(here: &[&str], files: Files) -> Option<(String, String)> {
-        guess_preview(&Look { file: &read(files), on_path: &|name| here.contains(&name) }).map(|preview| (preview.run, preview.prepare.unwrap_or_default()))
     }
 
     const VITE: &str = r#"{ "scripts": { "test": "vitest", "lint": "eslint", "dev": "vite --host" }, "devDependencies": { "vite": "1" } }"#;
@@ -350,29 +314,5 @@ mod tests {
             assert_eq!(run(&[(file, "")]), way);
         }
         assert_eq!(run(&[("build.gradle", ""), ("gradlew", "")]), "sh gradlew test");
-    }
-
-    #[test]
-    fn a_product_starts_the_way_its_project_says() {
-        let run = |run: &str, prepare: &str| Some((run.to_string(), prepare.to_string()));
-        assert_eq!(started(NODE, &[("package.json", VITE), ("bun.lockb", "")]), run("bun run dev", "bun install"));
-        assert_eq!(started(NODE, &[("package.json", VITE), ("Procfile", "worker: ./work\nweb: ./serve $PORT\n")]), run("./serve $PORT", ""));
-        assert_eq!(started(NODE, &[("package.json", r#"{ "scripts": { "start": "node server.js", "dev": 1 } }"#)]), run("npm run start", ""));
-        assert_eq!(started(NODE, &[("package.json", "[]"), ("Procfile", "web:")]), None);
-    }
-
-    #[test]
-    fn a_product_in_python_has_its_packages() {
-        fn run(files: Files) -> (String, String) {
-            started(&["uv"], files).unwrap()
-        }
-        let install = "for v in 3.12 3.10; do uv venv -q --clear -p $v ~/venv && uv pip install -q -p ~/venv -r requirements.txt && break; done";
-        let needs = ("requirements.txt", "flask");
-        assert_eq!(run(&[needs, ("Procfile", "web: gunicorn app:app\nrelease: ./migrate")]), ("export PATH=~/venv/bin:$PATH; gunicorn app:app".into(), format!("{install} && export PATH=~/venv/bin:$PATH && ./migrate")));
-        assert!(run(&[needs, ("manage.py", "")]).0.ends_with("; python manage.py runserver $PORT"));
-        for (text, start) in [("app = Flask(__name__)", "flask --app app run"), ("app = FastAPI()", "uvicorn app:app"), ("import streamlit as st", "streamlit run app.py")] {
-            assert!(run(&[needs, ("app.py", text)]).0.contains(start), "{start}");
-        }
-        assert_eq!(started(&["uv"], &[needs, ("app.py", "print(1)")]), None);
     }
 }

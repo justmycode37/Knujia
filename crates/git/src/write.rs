@@ -97,7 +97,7 @@ impl Writer {
 
 fn mode(kind: Kind) -> &'static str {
     match kind {
-        Kind::File => "100644",
+        Kind::File | Kind::Sealed => "100644",
         Kind::Executable => "100755",
         Kind::Link => "120000",
     }

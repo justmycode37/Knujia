@@ -1,15 +1,17 @@
-/* ---------- The first minute and the door: one question, and someone who waits for the answer ---------- */
+/* ---------- The door: one question, and someone who waits for the answer ---------- */
 .begin { display: grid; justify-items: center; margin-block: auto; padding-bottom: 7rem; text-align: center; }
 .begin h1 { max-width: 34rem; margin-top: 2rem; }
 .begin .lead { margin-top: .75rem; }
-.begin .shell { width: 100%; max-width: 36rem; margin-top: 2.5rem; text-align: left; view-transition-name: none; }
-.begin .shell .primary { visibility: hidden; } .begin .shell:has(textarea:not(:placeholder-shown)) .primary { visibility: visible; }
 .digits { width: 17rem; margin-top: 2.5rem; padding: .75rem 0 .75rem .12em; border-radius: 28px; background: var(--surface); text-align: center; font-size: 2.5rem; font-weight: 600; letter-spacing: .12em; outline: 0; }
 .digits:focus { box-shadow: 0 0 0 2px var(--blue); }
 
-/* ---------- The projects ---------- */
-.projects { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3rem; } main:has(.projects) { padding-top: 5.5rem; }
-.cast { display: flex; align-items: flex-end; gap: .25rem; height: 2.5rem; padding-left: 1.75rem; }
-.cast .mark { font-size: 2.5rem; transition: transform .3s var(--ease); } .projects a:hover .mark { transform: translateY(-.375rem); }
-.stage { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 1.5rem; padding: 1.5rem 1.75rem; border-radius: 26px; background: var(--surface); transition: background .15s; }
-.stage span { color: var(--muted); } a:hover > .stage { background: var(--soft-hover); }
+/* ---------- The projects: whoever is at work stands on what they work on ---------- */
+.projects { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4.25rem 1.25rem; padding-top: 6rem; }
+.projects:has(> :only-child) { grid-template-columns: minmax(0, 40rem); justify-content: center; }
+.project { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 10rem; padding: 1.5rem 1.625rem 1.375rem; border-radius: 28px; background: var(--surface); transition: background .15s; }
+.project:hover { background: var(--soft-hover); }
+.project h2 { font-size: 1.375rem; line-height: 1.25; letter-spacing: -.02em; }
+.project footer { display: flex; justify-content: space-between; gap: 1rem; margin-top: auto; padding-top: 1.25rem; font-size: .9375rem; color: var(--muted); } .project footer b { color: var(--text); }
+.cast { position: absolute; right: 1.75rem; bottom: 100%; display: flex; gap: .375rem; }
+.cast .mark { font-size: 2.5rem; transition: transform .3s var(--ease); } .project:hover .mark { transform: translateY(-.375rem); }
+@media (max-width: 47.99rem) { .projects { grid-template-columns: minmax(0, 1fr); padding-top: 2.5rem; } }

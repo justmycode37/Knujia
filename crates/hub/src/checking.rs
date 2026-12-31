@@ -282,6 +282,8 @@ const TRIES: u32 = 3;
 pub enum Trouble {
     Disk,
     Memory,
+    /// The hub is for others, and runs nobody's checks.
+    Others,
     Other,
 }
 
@@ -390,6 +392,7 @@ impl Project {
         let pause = (*self.pause.lock())?;
         let says = match pause.why {
             Trouble::Disk => "Your disk is full. Make room, 2 GB are enough, and work goes on by itself.",
+            Trouble::Others => "This hub runs no checks, because they are programs of whoever wrote them. What needs one waits.",
             // These often pass in a moment.
             _ if pause.tries < 3 => return None,
             Trouble::Memory => "Too much is open on your computer. Close something, and work goes on by itself.",
@@ -524,7 +527,7 @@ mod tests {
     #[test]
     fn a_person_hears_of_trouble_that_stays() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+        let project = Project::open("test", &dir.path().join("test.db")).unwrap();
         // Four checks at once meet the same trouble. That is one try.
         (0..4).for_each(|_| project.pause_for(Trouble::Memory));
         assert_eq!(project.trouble(), None);

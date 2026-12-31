@@ -29,15 +29,19 @@ maud = { version = "0.28", features = ["axum"] }
 memchr = "2"
 parking_lot = "0.13"
 percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
 rayon = "1"
-rusqlite = { version = "0.44", features = ["bundled"] }
-rustix = { version = "1", features = ["fs", "process", "time"] }
+ring = "0.17"
+rusqlite = { version = "0.44", features = ["bundled", "functions"] }
+rustix = { version = "1", features = ["fs", "net", "process", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros"] }
 unicode-normalization = "0.1"
+webpki-roots = "1"
 zstd = "0.14"
 
 [workspace.lints.clippy]

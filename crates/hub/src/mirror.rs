@@ -9,7 +9,8 @@ use knujia_core::commands::Import;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, Edits, NewObjects, Source, Tree, files};
 use knujia_core::paths::fold_name;
-use knujia_core::reply::{Reply, some};
+use knujia_core::reply::Reply;
+use knujia_core::wire::Desk;
 use knujia_core::{Hash, Result, err, reply};
 use knujia_git::{Commit, Incoming, Mirror, Origin};
 use std::collections::HashMap;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 /// So many changes go to Git at once.
 const STEP: u32 = 200;
 /// Under this name a change remembers the commit it came from.
-const ORIGIN: &str = "origin";
+pub const ORIGIN: &str = "origin";
 
 /// Where a project's repository is, in the hub's data.
 pub fn place(dir: &Path, project: &str) -> PathBuf {
@@ -58,8 +59,8 @@ impl Project {
         {
             return Ok(mirror.clone());
         }
-        let dir = place(&self.dir, &self.name);
-        let mirror = Arc::new(Mirror::open(&dir, rule.as_ref().map_or("main", |r| &r.branch), rule.as_ref().map(|r| &*r.remote))?);
+        let dir = place(&self.dir, &self.file);
+        let mirror = Arc::new(Mirror::open_for(self.is_for_others(), &dir, rule.as_ref().map_or("main", |r| &r.branch), rule.as_ref().map(|r| &*r.remote))?);
         *open = Some((rule, mirror.clone()));
         Ok(mirror)
     }
@@ -186,8 +187,9 @@ impl Source for Inside<'_> {
     }
 }
 
-/// The history of a Git repository becomes the beginning of a project: all of it, or nothing.
-pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
+/// The history of a Git repository becomes the beginning of a project: all of it, or nothing. `desk` is the
+/// folder it is made of.
+pub fn import(ctx: &Ctx, a: &Import, desk: Option<&Desk>) -> Result<Reply> {
     let mirror = ctx.project.mirror()?;
     let done = ctx.commit(|tx| {
         if tx.head()?.id != ChangeId(1) {
@@ -202,12 +204,15 @@ pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
             }
             Ok(())
         };
-        let left_out = mirror.import(&a.from, &mut Inside(tx), keep)?;
-        go_on_from(tx, &ctx.who.name)?;
+        mirror.import(&a.from, &mut Inside(tx), keep)?;
+        go_on_from(tx, &ctx.who.name, &a.other_ends)?;
         let head = tx.head()?;
+        if let Some(desk) = desk {
+            tx.run("INSERT INTO settings (key, value) VALUES ('made_of', ?1)", (Json((desk.stamp, head.id)),))?;
+        }
         tx.event("imported", &ctx.who.name, head.id, "")?;
         tx.ring(crate::Topic::Landing);
-        Ok(reply! { "changes": head.id.0 - 1, "newest": head.summary, "left_out": some(left_out, 20) })
+        Ok(reply! { "changes": head.id.0 - 1, "newest": head.summary })
     });
     if done.is_err() {
         // In a transaction, as somebody else may be at it already.
@@ -218,9 +223,14 @@ pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
     done
 }
 
+/// A text with "\n" wherever it had "\r\n".
+fn with_short_ends(text: &[u8]) -> Vec<u8> {
+    (0..text.len()).filter(|i| text[*i] != b'\r' || text.get(i + 1) != Some(&b'\n')).map(|i| text[i]).collect()
+}
+
 /// What lies in the folder is this history with whatever wasn't committed yet. Seen as something
 /// that began empty, every edited file would collide with its own past.
-fn go_on_from(tx: &Tx, who: &str) -> Result<()> {
+fn go_on_from(tx: &Tx, who: &str, other_ends: &[String]) -> Result<()> {
     let Some(before) = work::current(tx, who)? else { return Ok(()) };
     let (view, head): (&View, _) = (tx, tx.head()?);
     let mut held: Edits = files(view, before.tree)?.into_iter().map(|(path, file)| (path, Some(file))).collect();
@@ -236,6 +246,12 @@ fn go_on_from(tx: &Tx, who: &str) -> Result<()> {
         }
     }
     let mut draft = Draft::new(view);
+    for path in other_ends {
+        // Otherwise all of their lines would be new, here and for everybody who gets them from Git.
+        if let Some(Some(file)) = held.get_mut(path) {
+            file.hash = draft.put_blob(with_short_ends(&view.blob(file.hash)?));
+        }
+    }
     let on_top = draft.apply(head.tree, &held)?;
     tx.put(&view.pack(draft.new)?)?;
     let mut w = Workspace { base: head.id, base_tree: head.tree, tree: on_top.tree, ..before.clone() };

@@ -7,7 +7,7 @@ use crate::desk::Errand;
 use crate::program::Program;
 use crate::{Answer, Me, agents_dir, local, known_token, project_of};
 use knujia_core::objects::Edits;
-use knujia_core::{Hash, Result, err, fail};
+use knujia_core::{Result, err, fail};
 use local::Config;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,7 @@ impl Keeper {
         let (stop, stopped) = channel();
         let all = Arc::new(All { home, open: Mutex::default() });
         let shared = all.clone();
+        local::is_a_hub();
         let thread = std::thread::spawn(move || run(&shared, &stopped));
         Keeper { all, stop: Some(stop), thread: Some(thread) }
     }
@@ -71,9 +72,9 @@ impl Keeper {
         // Whoever begins has to hear what the person has just edited, and they say "the thing I have
         // just written". If that doesn't work, the agent begins all the same.
         if ["start", "recall"].contains(&command)
-            && let Some(folder) = project_of(&errand.dir).and_then(|above| self.all.folder_of(above))
+            && let Some(folder) = project_of(&errand.dir)
         {
-            _ = self.all.get(&folder).and_then(|person| person.desk.trip(Errand { quick: true, ..Errand::keep() }, &new_id()));
+            _ = self.all.get(folder).and_then(|person| person.desk.trip(Errand { quick: true, ..Errand::keep() }, &new_id()));
         }
         Ok(serde_json::to_vec(&me.call(Errand { command: command.into(), ..errand }, id)?)?)
     }
@@ -99,11 +100,6 @@ impl All {
         self.open.lock().unwrap_or_else(PoisonError::into_inner).remove(dir);
     }
 
-    /// The person's folder whose agents work below `above`.
-    fn folder_of(&self, above: &Path) -> Option<PathBuf> {
-        folders(&self.home).into_iter().find(|(folder, config)| folder == above || camp_of(&self.home, config) == above).map(|(folder, _)| folder)
-    }
-
     fn get(&self, dir: &Path) -> Result<Arc<Me>> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let above = project_of(dir);
@@ -113,17 +109,11 @@ impl All {
         if let Some(me) = open.get(dir).filter(|me| me.config == config) {
             return Ok(me.clone());
         }
-        // A camp isn't the person's folder, though it looks like one.
-        let Some(folder) = self.folder_of(above.unwrap_or(dir)).filter(|folder| above.is_some() || folder == dir) else {
+        if !folders(&self.home).iter().any(|(folder, _)| folder == above.unwrap_or(dir)) {
             fail!("no_keeper", "{} is not looked after here.", dir.display());
-        };
+        }
         let me = Arc::new(match above {
-            Some(above) => {
-                let mut me = Me::agent(above, &config, &dir.file_name().unwrap_or_default().to_string_lossy())?.ok_or_else(gone)?;
-                // A camp has nothing to begin with.
-                me.desk.folder = me.desk.folder.beside(&folder);
-                me
-            }
+            Some(above) => Me::agent(above, &config, &dir.file_name().unwrap_or_default().to_string_lossy())?.ok_or_else(gone)?,
             None => Me::new(None, dir.into(), &config, &known_token(&config.hub)?)?,
         });
         me.desk.folder.watch();
@@ -155,7 +145,7 @@ fn run(all: &Arc<All>, stopped: &Receiver<()>) {
     while stopped.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
         let mut there: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for (dir, config) in folders(&all.home) {
-            let agents = agents(&all.home, &dir, &config);
+            let agents = agents(&dir);
             there.entry(config.hub).or_default().extend(agents.chain([dir]));
         }
         all.open.lock().unwrap_or_else(PoisonError::into_inner).retain(|dir, _| there.values().any(|dirs| dirs.contains(dir)));
@@ -235,14 +225,11 @@ impl Kept {
         };
         // Its files say where things go. This can take minutes, and the others can't wait for it.
         if has_files
-            && let (Some(agent), Some(project)) = (&self.me.agent, project_of(&self.me.dir))
+            && self.me.agent.is_some()
             && !std::mem::replace(&mut self.brought, true)
         {
-            // Whoever the person has started can read their secrets anyway. Behind walls nobody can, and
-            // from there the way to the outside is open.
-            let files = local::is_in_crew(project, agent).is_ok_and(|is| !is);
             let me = self.me.clone();
-            std::thread::spawn(move || me.desk.folder.bring(files));
+            std::thread::spawn(move || me.desk.folder.bring());
         }
         let recently = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < PAUSE);
         if edits == self.sent && (self.me.agent.is_some() || recently(self.asked)) {
@@ -278,11 +265,7 @@ impl Kept {
 
 /// Writes down where a project is, for the keeper on this computer.
 pub fn remember(project_dir: &Path) -> Result<()> {
-    let home = local::home()?;
-    if project_dir.starts_with(camps(&home)) {
-        return Ok(());
-    }
-    let file = home.join("places").join(&Hash::of(project_dir.as_os_str().as_encoded_bytes()).to_string()[..16]);
+    let file = local::note("places", project_dir)?;
     if file.exists() { Ok(()) } else { local::write_private(&file, &project_dir) }
 }
 
@@ -292,42 +275,10 @@ fn list(dir: PathBuf) -> impl Iterator<Item = PathBuf> {
 
 /// The person's folders on this computer, and the project that is in each.
 pub fn folders(home: &Path) -> Vec<(PathBuf, Config)> {
-    let folder = |place: PathBuf| {
-        let dir: PathBuf = serde_json::from_slice(&std::fs::read(place).ok()?).ok()?;
-        let config = Config::read(&dir).ok()??;
-        Some((dir, config))
-    };
-    list(home.join("places")).filter_map(folder).collect()
-}
-
-/// By its real name, because everybody comes with the real name of their directory.
-fn camps(home: &Path) -> PathBuf {
-    home.canonicalize().unwrap_or_else(|_| home.into()).join("crew")
-}
-
-fn camp_of(home: &Path, config: &Config) -> PathBuf {
-    camps(home).join(&Hash::of(format!("{}\n{}", config.hub, config.project).as_bytes()).to_string()[..16])
-}
-
-/// Where agents behind walls work for a person's folder. That is the folder, unless it lies where macOS
-/// asks the person before anybody gets in, such as in their Documents. Whoever may go there gets no window
-/// server, and without one no browser starts. So they work elsewhere, in a place that looks the same.
-pub fn camp(home: &Path, folder: &Path, config: &Config) -> Result<PathBuf> {
-    if !knujia_checks::is_blind_in(folder) {
-        return Ok(folder.into());
-    }
-    let camp = camp_of(home, config);
-    config.write(&camp)?;
-    Ok(camp)
+    local::places(home).into_iter().filter_map(|dir| Config::read(&dir).ok()?.map(|config| (dir, config))).collect()
 }
 
 /// The directories of the agents of a person's folder.
-fn agents(home: &Path, folder: &Path, config: &Config) -> impl Iterator<Item = PathBuf> + use<> {
-    list(agents_dir(folder)).chain(list(agents_dir(&camp_of(home, config)))).filter(|dir| dir.join(".knujia/config.json").exists())
+fn agents(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    list(agents_dir(folder)).filter(|dir| dir.join(".knujia/config.json").exists())
 }
-
-/// The directories of all agents on this computer.
-pub fn desks(home: &Path) -> Vec<PathBuf> {
-    folders(home).iter().flat_map(|(dir, config)| agents(home, dir, config)).collect()
-}
-

@@ -49,14 +49,15 @@ pub(super) fn users(look: &Look, f: &File, s: &Symbol, reply: &mut Reply) -> Res
         list.into_iter().map(|(_, line)| line).collect::<Vec<_>>()
     };
     let (code, tests) = (list(false, 8), list(true, 3));
-    let how = format!("show \"{name}\"");
+    // Nothing is searched for by address.
+    let how = if look.visit.is_some() { String::new() } else { format!("show \"{name}\"") };
     if !code.is_empty() {
         reply.put("used_by", look.fit(code, 8, &how));
     } else if s.kind == Kind::Function && unread == 0 && !is_cut && !is_test(&f.path, &s.name) {
         reply.put("used_by", if tests.is_empty() { "nobody, as far as names tell" } else { "only tests" });
     }
     if is_cut || unread > 0 {
-        reply.put("and", format!("{} more files have this word: {how}", if is_cut { "many".into() } else { unread.to_string() }));
+        reply.put("and", format!("{} more files have this word: {how}", if is_cut { "many".into() } else { unread.to_string() }).trim_end_matches(": "));
     }
     reply.put("tests", look.fit(tests, 3, &how));
     Ok(())

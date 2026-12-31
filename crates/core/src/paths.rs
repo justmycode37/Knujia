@@ -45,12 +45,32 @@ pub fn leading(path: &str) -> String {
 pub fn is_secret(path: &str) -> bool {
     path.split('/').any(|name| {
         let name = name.to_ascii_lowercase();
-        match name.strip_prefix(".env") {
-            Some("") => true,
-            Some(more) if more.starts_with('.') => ![".example", ".sample", ".template"].iter().any(|end| more.ends_with(end)),
-            _ => name.ends_with(".p12") || name.ends_with(".pfx") || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].contains(&&*name),
-        }
+        is_env_name(&name) || name.ends_with(".p12") || name.ends_with(".pfx") || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].contains(&&*name)
     })
+}
+
+/// Also the copies that people make: `.env.production`, `.env-old`, `.env copy`, `.env~`, `prod.env`. But
+/// `.envrc` is a script.
+fn is_env_name(name: &str) -> bool {
+    let is_example = has_word(name, &["example", "sample", "template", "dist"]) && !has_word(name, &["local"]);
+    !is_example && (name.ends_with(".env") || name.strip_prefix(".env").is_some_and(|more| !more.starts_with(|c: char| c.is_alphanumeric())))
+}
+
+fn has_word(name: &str, words: &[&str]) -> bool {
+    name.split(|c: char| !c.is_alphanumeric()).any(|word| words.contains(&word))
+}
+
+/// Whether a file with secrets is only for one person, such as `.env.local` and `.env.test.local`, as
+/// frameworks read them.
+pub fn is_mine(path: &str) -> bool {
+    has_word(&path[path.rfind('/').map_or(0, |i| i + 1)..].to_ascii_lowercase(), &["local"])
+}
+
+/// Whether a file is a `.env` that belongs to all people of a project. What is called like that and is a
+/// directory is a Python environment.
+pub fn is_env(path: &str) -> bool {
+    let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+    is_env_name(&name.to_ascii_lowercase()) && !is_mine(name) && !is_secret(above)
 }
 
 /// Directories with a dot whose programs wait until somebody runs them.
@@ -348,6 +368,19 @@ mod tests {
             "public/.well-known/security.txt", ".storybook/main.ts", "workflows/ci.yml", "docs/mise.md", "mise/src/a.rs", "src/lefthook/a.rs", ".nvmrc", "data-pipelines.yml", "",
         ] {
             assert!(!runs_by_itself(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_copy_of_an_env_is_as_secret_and_what_is_only_mine_is_not_the_teams() {
+        for path in [".env", "web/.ENV", ".env.production", ".env-old", ".env copy", ".env~", ".env_1", "deploy/prod.env", "distribution.env"] {
+            assert!(is_secret(path) && is_env(path), "{path}");
+        }
+        for path in [".env.local", ".env.test.local", ".env.local~", ".env.local copy", ".env.example.local", ".env/pyvenv.cfg", ".env/.env", "id_rsa"] {
+            assert!(is_secret(path) && !is_env(path), "{path}");
+        }
+        for path in [".envrc", ".env.example", ".env.sample.txt", "example.env", "env.ts", ".environment", "environment"] {
+            assert!(!is_secret(path) && !is_env(path), "{path}");
         }
     }
 

@@ -1,4 +1,5 @@
 use crate::knujia;
+use knujia_core::Hash;
 use serde_json::{Value, json};
 
 /// Sends these messages and gives the answers in the order they came.
@@ -6,6 +7,11 @@ fn talk(messages: &[Value]) -> Vec<Value> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".knujia")).unwrap();
     std::fs::write(dir.path().join(".knujia/config.json"), json!({ "hub": "http://127.0.0.1:9", "project": "p" }).to_string()).unwrap();
+    // As if it had been connected before there were marks.
+    let folder = dir.path().canonicalize().unwrap();
+    let place = dir.path().join("home/places").join(&Hash::of(folder.as_os_str().as_encoded_bytes()).to_string()[..16]);
+    std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+    std::fs::write(place, json!(folder).to_string()).unwrap();
     talk_in(dir.path(), messages)
 }
 

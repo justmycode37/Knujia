@@ -6,3 +6,5 @@ node_modules/
 !.env.example
 /tmp/
 /target
+/bench/*/target
+/bench/*/Cargo.lock

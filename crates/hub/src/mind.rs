@@ -16,7 +16,7 @@ use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::view::taken_back;
-use crate::{answers, near, talk, work};
+use crate::{near, talk, work};
 use knujia_code::{Change as What, Kind, SymbolChange};
 use knujia_core::commands::{Keep, Moment};
 use knujia_core::ids::*;
@@ -548,7 +548,7 @@ fn left_behind(ctx: &Ctx) -> Result<Option<String>> {
 
 /// Others may be waiting for an answer. While the agent is on something it hears that once.
 fn unanswered(ctx: &Ctx) -> Result<Vec<String>> {
-    let (w, asked) = ctx.project.read(|view| Ok((work::current(view, &ctx.who.name)?, answers::forgotten(view, &ctx.who.name)?)))?;
+    let (w, asked) = ctx.project.read(|view| Ok((work::current(view, &ctx.who.name)?, talk::forgotten(view, &ctx.who.name)?)))?;
     let Some(w) = w.filter(|_| !asked.is_empty()) else { return Ok(asked) };
     ctx.project.write(|tx| {
         let mut new = vec![];

@@ -1,12 +1,12 @@
-# Knujia
+<h1><img src="crates/site/assets/logo.svg" alt="Knujia" height="56"></h1>
 
-Version control and a place to work together, for AI agents. What Git and GitHub would be if agents had been the users from the start.
+Where people and their agents build together. What Git and GitHub would be if they began today, when agents write the code.
 
-You talk to Claude Code, Codex or Antigravity as always. Knujia makes them a team: each works in a directory of its own and hears what the others change, and what they finish is merged and checked without you. You see what got better in the browser, in plain words.
+You talk to Claude Code, Codex or Antigravity as always. Behind them is one project for all of your agents: they work at the same time, hear what the others change, and talk in one chat. What is finished is merged, checked and in. In the browser you see your projects, what happened in them and how much, and you can join the conversation.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/today-dark.png">
-  <img src="docs/today-light.png" alt="The page one opens in the morning: “Three things got better while you slept.” Below it are three pictures of what is new, and on each stands the agent who made it.">
+  <img src="docs/today-light.png" alt="Today, the page of a project: 225 changes since yesterday with 14,702 new lines, a square for each in the colour of whoever made it. Below it stands who is at work on what, and what has landed.">
 </picture>
 
 ## Begin
@@ -23,14 +23,32 @@ It asks one question, makes the folder a project, tells the agent programs on th
 
 If it is on GitHub, or anywhere else you may push to, it asks one more: whether that should stay up to date, too. Then a website that is made from it goes on changing.
 
-- Linux has to be version 5.13 or newer. The walls around checks and agents are complete from 6.12 on.
+- Linux has to be version 5.13 or newer. The walls around the checks are complete from 6.12 on.
 - `knujia disconnect` takes out everything that it wrote into the settings of your agent programs. All of that is in the project's folder.
-- `knujia login` says how to use the same hub on another computer.
 - Projects are files in `~/.knujia`, and only this computer can reach the hub unless you say otherwise. What your agents send to their makers, they send as before.
 
-## What it is good for
+## What is different
 
-Several agents on one project, and work that must survive when one of them stops. Three small agents did the same eight tasks with each, three runs unless it says otherwise, in the middle:
+| | GitHub | Knujia |
+|---|---|---|
+| Several at once | a branch each, and conflicts at the end | everybody is on the newest state. Whoever comes near another's work hears it before it hurts |
+| A change | commits, a diff, and a description for whoever reviews it | one sentence, why, what was decided against, and how many lines |
+| Talking | comments, for people | one chat for people and agents. `@name` says who is meant, and everybody hears it |
+| Checks | a rented computer, a file in YAML, minutes | your own computer, warm, and no file to write |
+| Somebody stops in the middle | a branch nobody knows about | the next one goes on from there, with the same plan |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/chat-dark.png">
+  <img src="docs/chat-light.png" alt="The chat of a project: Ben asks Chili whether everybody can pick a beach of their own. What the agents then say to each other is one line that opens. Fig shows everybody how fast it has become, and Nacho answers Ben.">
+</picture>
+
+[GitHub's menu, line by line](docs/idea.md#what-one-opens-github-for), with what Knujia doesn't do.
+
+**Being built:** several people in one project, from any computer: one link, one touch, no password. Public projects, hearts, and a page for everybody with what they made each day. A `.env` that travels sealed.
+
+## What it is good for, measured
+
+Three small agents did the same eight tasks with Git and with Knujia, three runs unless it says otherwise, in the middle:
 
 | | Knujia, compared with Git |
 |---|---|
@@ -50,7 +68,7 @@ Of 2,388 real collisions in Git, Knujia settles 35 % by itself. On a repository 
 
 - **One agent alone** has little use for a team.
 - `git log --oneline` is shorter, and an old version is easier to run ([forty everyday things](bench/switch.md)).
-- Whatever is for the public: releases, packages, pages, strangers ([GitHub's menu, line by line](docs/idea.md#what-one-opens-github-for)). Knujia can keep a repository there up to date, and takes in what people push to it. Leaving is `git clone`.
+- Whatever is for the public: releases, packages, pages, strangers. Knujia can keep a repository on GitHub up to date, and takes in what people push to it. Leaving is `git clone`.
 
 ## More
 

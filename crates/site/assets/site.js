@@ -7,25 +7,20 @@ const make = (html) => { const t = document.createElement('template'); t.innerHT
 
 /** What gives life to a part of the page: runs now, and again for each part that is replaced. */
 const lives = [], live = (f) => { lives.push(f); f(document); };
-/** By the name of a part: gets the old one, and returns what to do when the new one is there. */
-const moves = {};
 
 // --- What changed comes as HTML, and replaces its part of the page ---
 const born = new WeakMap(), remember = (el) => $$('[data-key]', el).forEach((k) => born.set(k, k.outerHTML));
 remember(document);
-/** Somebody is in the middle of something there. */
-const busy = (el) => $(':popover-open', el) || $$('input[name=text], textarea', el).some((field) => field.value || field === document.activeElement);
-const later = new Map();
 function swap(name, html) {
   const old = document.getElementById(name), fresh = make(html);
   if (!old) return location.reload();   // the page is another one now
-  later.delete(name);
   if (old.dataset.v === fresh.dataset.v) return;
-  if (busy(old)) return later.set(name, html);
-  const active = old.contains(document.activeElement) && document.activeElement, after = moves[name]?.(old);
-  const spot = active && active.closest('[data-key], [data-who]')?.dataset, key = spot && (spot.who ? `[data-who="${CSS.escape(spot.who)}"]` : `[data-key="${CSS.escape(spot.key)}"]`);
+  const active = old.contains(document.activeElement) && document.activeElement;
+  const key = active && active.closest('[data-key]')?.dataset.key;
   remember(fresh);
   old.after(fresh);
+  // What somebody has opened stays open.
+  $$('[data-key]:has(> * > details[open], > details[open])', old).forEach((k) => $(`[data-key="${CSS.escape(k.dataset.key)}"] details`, fresh)?.setAttribute('open', ''));
   // What stayed the same isn't touched: a scene goes on playing.
   for (const el of $$('[data-key]', fresh)) {
     const same = $(`[data-key="${CSS.escape(el.dataset.key)}"]`, old);
@@ -35,13 +30,17 @@ function swap(name, html) {
     el.remove();
   }
   old.remove();
-  if (key) $(key, fresh)?.querySelector('a, button')?.focus({ preventScroll: true });
+  if (key) $(`[data-key="${CSS.escape(key)}"] :is(a, button)`, fresh)?.focus({ preventScroll: true });
   lives.forEach((f) => f(fresh));
-  after?.(fresh);
 }
-const settle_later = () => setTimeout(() => later.forEach((html, name) => swap(name, html)), 150);
-['focusout', 'toggle'].forEach((type) => document.addEventListener(type, settle_later, true));
-
+// How long ago something was: it goes on by itself, and is right wherever on earth it is read.
+const words = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }), SPANS = [['day', 86400], ['hour', 3600], ['minute', 60]];
+const ago = (el = document) => $$('time[data-at]', el).forEach((t) => {
+  const at = +t.dataset.at, s = (Date.now() - at) / 1000, [unit, size] = SPANS.find(([, size]) => s >= size) ?? [];
+  t.textContent = unit ? words.format(-Math.floor(s / size), unit) : 'just now';
+  t.title = new Date(at).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
+});
+live(ago); setInterval(() => ago(), 3e4);
 let stream, away = 0;
 function connect() {
   stream?.close();
@@ -52,7 +51,7 @@ function connect() {
 // Nobody looks: nothing has to come. After a while it is another visit, with other news.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { away = Date.now(); return stream?.close(); }
-  if (Date.now() - away > 18e5 && !busy(document)) location.reload(); else connect();
+  if (Date.now() - away > 18e5) location.reload(); else connect();
 });
 addEventListener('pageshow', connect);
 addEventListener('pagehide', () => stream?.close());
@@ -61,60 +60,29 @@ addEventListener('pagehide', () => stream?.close());
 async function back(form) {
   stream?.close();
   form.parentElement.innerHTML = '<p role="status">It’s coming back. This takes a few seconds.</p>';
-  for (let tries = 0, page = ''; tries < 40 && (!page || page.includes(' data-again=""')); tries++) {
+  for (let tries = 0, page = ''; tries < 40 && (!page || page.includes('/back"')); tries++) {
     await new Promise((done) => setTimeout(done, 1000));
     page = await fetch(location.href).then((answer) => answer.text(), () => '');
   }
   location.reload();
 }
 
-// --- Writing ---
-const composer = $('.composer'), box = $('.composer textarea');
+// --- Doing something ---
 document.addEventListener('submit', async (e) => {
-  const form = e.target, field = $('[name=text]:not(button)', form);
-  if (field && !field.value.trim()) { e.preventDefault(); return field.focus(); }
+  const form = e.target;
   if (form.method === 'get') return;
   e.preventDefault();
+  if (form.isUnderWay) return;   // once is enough
+  form.isUnderWay = true;
   $('.trouble', form)?.remove();
-  if (form.dataset.then) stream?.close();   // what comes of it is on another page
-  const words = new URLSearchParams(new FormData(form, e.submitter)), text = field?.value.trim();
-  if (e.submitter) e.submitter.disabled = true;   // once is enough
-  const answer = await fetch(form.action, { method: 'POST', body: words, headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
-  if (e.submitter) e.submitter.disabled = false;
-  if (answer?.ok && form.dataset.then) return location.assign(form.dataset.then);
-  if (answer?.ok && 'again' in form.dataset) return back(form);
-  if (!answer?.ok) {
-    const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Send it again.</p>');
-    if (answer?.status === 401) trouble.innerHTML = '<a href="/in">Sign in</a> again, then send it.';
-    // Where one only presses a button, the reason is one that a person can do something about.
-    if (answer?.status === 409 && form.matches('.plain')) trouble.textContent = await answer.text();
-    return form.prepend(trouble);
-  }
-  if (form.matches('.plain')) form.closest('[popover]')?.hidePopover();
-  if (field) { field.value = ''; field.dispatchEvent(new Event('input', { bubbles: true })); }
-  if (field && (form.matches('.pin') || form.closest('.with'))) {
-    const said = make('<p class="bubble fresh"></p>');
-    said.textContent = text; (form.matches('.pin') ? form.firstElementChild : form).before(said, make('<p class="fresh" role="status">Got it.</p>'));
-    form.dispatchEvent(new Event('sent'));
-  }
-  if (form === composer) to_end = true;
-  document.activeElement?.matches('.option') && document.activeElement.blur();
-  connect();
-});
-let to_end = false;
-moves.said = () => (fresh) => { $('article:last-child', fresh)?.classList.add('fresh'); if (to_end) scrollTo({ top: document.documentElement.scrollHeight, behavior: still ? 'auto' : 'smooth' }); to_end = false; };
-document.addEventListener('keydown', (e) => {
-  const typing = e.target.matches('input, textarea');
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target.matches('textarea')) { e.preventDefault(); e.target.form.requestSubmit(); }
-  if (e.key === 'Escape' && typing && !e.target.closest('[popover]')) e.target.blur();
-  if (e.key === '/' && !typing && box) { e.preventDefault(); box.focus(); }
-});
-if (!CSS.supports('field-sizing', 'content')) document.addEventListener('input', ({ target }) => { if (target.matches('textarea')) { target.style.height = 'auto'; target.style.height = `${target.scrollHeight}px`; } });
-// A sentence that somebody could say is there already
-document.addEventListener('click', (e) => {
-  const from = e.target.closest('[data-write]');
-  if (!from) return;
-  e.preventDefault(); box.value = from.dataset.write; box.focus();
+  const sent = new FormData(form);
+  const answer = await fetch(form.action, { method: 'POST', body: new URLSearchParams(sent), headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
+  form.isUnderWay = false;
+  if (answer?.ok) return form.action.endsWith('/back') ? back(form) : form.dispatchEvent(new CustomEvent('done', { detail: sent }));
+  const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Try it again.</p>');
+  if (answer?.status === 401) trouble.innerHTML = '<a href="/in">Sign in</a> again, then try it.';
+  if ([400, 404, 409, 413].includes(answer?.status)) trouble.textContent = await answer.text();
+  form.prepend(trouble);
 });
 
 // The door opens by itself with the last digit.

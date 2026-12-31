@@ -1,8 +1,9 @@
 //! SQLite: one connection writes, any number read at the same time.
 
 use knujia_core::reply::some;
-use knujia_core::{Error, Result, err, plug};
+use knujia_core::{Error, Hash, Result, err, plug};
 use parking_lot::Mutex;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ impl Db {
         if done > steps.len() {
             return Err(err!("newer_data", "{} was written by a newer version of Knujia.", path.file_name().unwrap_or_default().display()).status(500).next("Use the newer version. This one would damage it."));
         }
+        // For steps that make old hashes into what is kept today: see `people::kept`.
+        writer.create_scalar_function("again", 1, FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8, |given| Ok(given.get::<Option<Hash>>(0)?.map(|hash| Hash::of(&hash.0))))?;
         for (i, step) in steps.iter().enumerate().skip(done) {
             let tx = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
             tx.execute_batch(step)?;
@@ -136,9 +139,11 @@ fn connect(path: &Path) -> Result<Connection> {
     // Checkpoints go all the way to the disk (macOS doesn't do that otherwise), so losing power can
     // cost the last moment but never damages what was there before. That takes a tenth of a second
     // and more, and somebody waits for it: so not after every 30 landings, but after 250.
-    db.execute_batch(
-        "PRAGMA page_size = 8192; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA checkpoint_fullfsync = 1;
+    // In our tests nobody pulls the plug, and hundreds of them at once would only wait for the disk.
+    let safe = if cfg!(test) { "PRAGMA synchronous = OFF;" } else { "PRAGMA synchronous = FULL; PRAGMA checkpoint_fullfsync = 1;" };
+    db.execute_batch(&format!(
+        "PRAGMA page_size = 8192; PRAGMA journal_mode = WAL; {safe}
          PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 8000;",
-    )?;
+    ))?;
     Ok(db)
 }

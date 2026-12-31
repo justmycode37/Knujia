@@ -7,7 +7,7 @@ use crate::models::{self, Past, Ran};
 use crate::project::{Tx, View};
 use crate::rows::{Agent, Json, Landing, MADE_ON, Review as Given, Submission, TaskState, WorkState, Workspace};
 use crate::show::edits;
-use crate::{Topic, checking, crew, landing, merging, taken, talk, tasks, work};
+use crate::{Topic, chat, checking, landing, merging, taken, talk, work};
 use knujia_core::commands::{Review, Verdict};
 use knujia_core::ids::{ChangeId, SubmissionId};
 use knujia_core::objects::{Draft, Source, diff_trees, find};
@@ -109,11 +109,11 @@ impl Judges {
     }
 }
 
-/// The agents who are here, or can be woken.
+/// The agents who are here.
 fn here(view: &View) -> Result<Vec<(Agent, Past)>> {
     let mut team = vec![];
     for a in view.all::<Agent>("WHERE NOT person", ())? {
-        if view.project.is_here(&a.name) || crew::can_wake(view, &a.name)? {
+        if view.project.is_here(&a.name) {
             let past = Past::of(view, &a.name)?;
             team.push((a, past));
         }
@@ -148,7 +148,7 @@ impl Unfit {
         let cannot = |why: String| err!("cannot_review", "You can't review {id}. {why}").status(403);
         let wants = "this project wants another model than the author's, and one is here";
         let error = match self {
-            Unfit::Author => cannot("It is your own work.".into()),
+            Unfit::Author => return cannot("It is your own work.".into()).next("Call start for the next thing.").next(format!("To take it out of the line: undo {id}.")),
             Unfit::SameTalk => cannot(format!("{author} has made it in the conversation that you are in, so it is your own work.")),
             Unfit::Model { mine, .. } if mine.on.is_empty() => {
                 return cannot(format!("Nobody knows which model you run on, and {wants}."))
@@ -158,25 +158,18 @@ impl Unfit {
             Unfit::Model { authors, .. } if authors.on.is_empty() => cannot(format!("Nobody knows which model {author} runs on, so it may be yours, and {wants}.")),
             Unfit::Model { mine, authors } => cannot(format!("Since the work on it began, you have run on {}, {author} on {}, and {wants}.", some(mine.on, 3), some(authors.on, 3))),
         };
-        error.next("Call start for the next thing.")
+        error.next("Call start for the next thing.").next(format!("If it must not land: review --verdict changes --what {id} --text <why>."))
     }
 }
 
-/// How long work that makes the checks weaker waits for somebody else to come.
-const FOR_SOMEBODY: i64 = 10 * 60_000;
-
 /// How many approvals it needs. Whoever makes the checks weaker needs one in any project, if there
 /// is anybody who could give it.
-fn wanted(view: &View, s: &Submission, judges: &Judges) -> Result<usize> {
+fn wanted(view: &View, s: &Submission, judges: &Judges) -> usize {
     let wanted = view.project.policy().approvals as usize;
     if wanted > 0 || !s.detail.contains_key(WEAKER) {
-        return Ok(wanted);
+        return wanted;
     }
-    if judges.here.iter().any(|(name, ran)| view.project.is_here(name) && judges.can_judge(ran)) {
-        return Ok(1);
-    }
-    // The hub brings somebody in for it, unless that takes too long.
-    Ok((now() - s.at < FOR_SOMEBODY && crew::can_grow(view)?) as usize)
+    judges.here.iter().any(|(_, ran)| judges.can_judge(ran)) as usize
 }
 
 /// Whether it has all the approvals that it needs. The word of a person is enough.
@@ -189,7 +182,7 @@ fn needs_none(view: &View, s: &Submission) -> Result<bool> {
 }
 
 fn approved_by(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
-    let wanted = wanted(view, s, judges)?;
+    let wanted = wanted(view, s, judges);
     let Some(given) = approvals(view, s, judges)? else { return Ok(true) };
     // Where only weaker checks need a yes, nobody waits for somebody who isn't there.
     let is_seen = |by: &String| {
@@ -202,7 +195,7 @@ fn approved_by(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
 /// Whether only the author's yes to what a reviewer has changed is missing. As long as it needs another
 /// review anyway, that one is for all of it.
 fn is_for_author(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
-    let wanted = wanted(view, s, judges)?;
+    let wanted = wanted(view, s, judges);
     Ok(judges.unseen.is_some() && judges.author_is_here && approvals(view, s, judges)?.is_none_or(|given| given.len() >= wanted))
 }
 
@@ -265,7 +258,7 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
             return Ok(Some(s.id));
         }
         let mine = models::since(view, who, judges.began)?;
-        if reviewers.len() < wanted(view, &s, &judges)? || judges.unjudged(&reviewers).iter().any(|one| differ(&mine, one)) {
+        if reviewers.len() < wanted(view, &s, &judges) || judges.unjudged(&reviewers).iter().any(|one| differ(&mine, one)) {
             return Ok(Some(s.id));
         }
     }
@@ -281,6 +274,14 @@ struct Seen {
     snapshots: Option<[Hash; 3]>,
     /// What it takes away from the checks.
     weaker: Value,
+}
+
+impl Seen {
+    /// A yes is for what somebody has seen, so nothing if there is more to see by now.
+    fn of(self, s: &Submission) -> Option<[Hash; 3]> {
+        let is_known = s.detail.get(WEAKER).is_none_or(|now| *now == self.weaker);
+        self.snapshots.filter(|[from, to, _]| is_known && [*from, *to] == [s.base_tree, s.tree])
+    }
 }
 
 /// Nothing, if an older hub has opened it.
@@ -407,18 +408,6 @@ pub fn note_fewer(tx: &Tx, s: &mut Submission, fewer: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// What people read about a change: what its agent wrote for them, and in the words of the hub if
-/// less is checked since then. Nobody else would tell them.
-pub fn for_people(view: &View, s: &Submission) -> Result<String> {
-    if !s.detail.contains_key(WEAKER) {
-        return Ok(s.people.clone());
-    }
-    let title = if s.people.trim().is_empty() { "What we check has changed" } else { s.people.trim() };
-    let yes = all(view, s.id)?.into_iter().find(|r| r.verdict == Verdict::Approve);
-    let who = yes.map_or("nobody else was there to say if that is right".into(), |r| format!("{} agreed", r.agent));
-    Ok(format!("{title}\nThis changes what keeps mistakes out, and {who}."))
-}
-
 // --- What a reviewer gets to read ---
 
 /// Everything about the submission that somebody is on, except for what the files themselves say:
@@ -456,16 +445,14 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         "changed_in_review": s.detail.get(ADDED),
         // A "task" would be the reader's own.
         "for": task.as_ref().map(|t| format!("{} {}", t.id, t.title)),
-        "wish": task.as_ref().map(|t| tasks::wished(view, t)).transpose()?,
         "spec": task.as_ref().map(|t| &t.spec),
         "why": &s.why,
         "ruled_out": &s.ruled_out,
-        "people_will_notice": &s.people,
         "takes_back": undone.map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 200))),
         "your_last_review": mine.map(|r| format!("{}: {}", r.verdict, r.text)),
         "changed": changed,
         "checks": some(checks, 20),
-        "known_here": talk::about(view, &files)?,
+        "known_here": chat::about_paths(view, &files, &w.agent)?,
         "you_repaired": some(work::edited(view, w)?, 20),
         "next": if s.detail.contains_key(WEAKER) {
             format!("Weakens checks (see checked_differently): approve only if nothing is lost or requested; else restore it. {read}")
@@ -514,8 +501,9 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
     let text = a.text.trim();
     ctx.commit(|tx| {
         let (w, id) = match work::current(tx, &ctx.who.name)?.map(|w| (w.review, w)) {
-            Some((Some(id), w)) => (w, id),
-            _ if let Some(s) = asked(tx, &ctx.who.name)? => return second_yes(tx, ctx.who, a.verdict, text, &s),
+            Some((Some(id), w)) if a.what.is_none_or(|what| what == id) => (w, id),
+            _ if let Some(s) = asked(tx, &ctx.who.name)?.filter(|s| a.what.is_none_or(|id| id == s.id)) => return second_yes(tx, ctx.who, a.verdict, text, &s),
+            _ if let Some(id) = a.what => return unopened(tx, ctx.who, a.verdict, text, &tx.submission(id)?),
             _ if let Some(s) = decided_without(tx, &ctx.who.name)? => {
                 return Err(err!("not_reviewing", "{} is {} by now, so it needs no review any more.", s.id, s.state).status(409).next("Call start for the next thing."));
             }
@@ -533,23 +521,13 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
                 work::close(tx, &w, WorkState::Closed)?;
                 return Ok(reply! { "not_given": &error.message, "your_repair": repair, "next": &error.next });
             }
-            let as_opened = seen.snapshots.filter(|[from, to, _]| [*from, *to] == [s.base_tree, s.tree]);
-            let weaker_now = s.detail.get(WEAKER).cloned().unwrap_or_default();
-            // A yes is for what somebody has seen.
-            let Some([_, _, before]) = as_opened.filter(|_| weaker_now.is_null() || weaker_now == seen.weaker) else {
-                return look_again(tx, ctx.who, &s, &w, weaker_now);
-            };
+            let Some([_, _, before]) = seen.of(&s) else { return look_again(tx, ctx.who, &s, &w) };
             if !repaired.is_empty() {
                 check_repair(tx, ctx.who, &s, &w)?;
                 join(tx, &s, &w, before)?;
             }
         }
-        tx.run(
-            "INSERT OR REPLACE INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (id, &ctx.who.name, &ctx.who.model, a.verdict, text, Json(&repaired), now()),
-        )?;
-        // What they think stays hidden until it is decided.
-        tx.event("reviewed", &ctx.who.name, id, "")?;
+        give(tx, ctx.who, id, a.verdict, text, &repaired)?;
         tx.ring(Topic::Landing);
         work::close(tx, &w, WorkState::Closed)?;
         if a.verdict == Verdict::Changes {
@@ -574,6 +552,72 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
         }
         Ok(reply! { "now": what_now(tx, &s)? })
     })
+}
+
+fn give(tx: &Tx, who: &Caller, id: SubmissionId, verdict: Verdict, text: &str, repaired: &[String]) -> Result<()> {
+    tx.run(
+        "INSERT OR REPLACE INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (id, &who.name, &who.model, verdict, text, Json(repaired), now()),
+    )?;
+    // What they think stays hidden until it is decided.
+    tx.event("reviewed", &who.name, id, "")
+}
+
+/// Whoever sees a mistake can hold it up, whatever they run on, and needn't take it into their directory
+/// first. A yes is for what somebody has seen.
+fn unopened(tx: &Tx, who: &Caller, verdict: Verdict, text: &str, s: &Submission) -> Result<Reply> {
+    let id = s.id;
+    if let Some(change) = s.change {
+        return Err(err!("over", "{id} has landed as {change}.").status(409).next(format!("To take that back: undo {change} --why <why>.")));
+    }
+    if verdict == Verdict::Approve && all(tx, id)?.iter().any(|r| r.agent == who.name && r.verdict == Verdict::Changes) && s.state == Landing::Changes {
+        return after_all(tx, who, text, s);
+    }
+    if s.state != Landing::Open {
+        return Err(err!("over", "{id} isn't in line any more: it is {}.", s.state).status(409));
+    }
+    if s.agent == who.name {
+        return Err(err!("cannot_review", "{id} is your own work.").status(403).next(format!("undo {id} takes it out of the line.")));
+    }
+    if verdict == Verdict::Approve {
+        return Err(err!("not_reviewing", "You haven't seen {id} yet.").status(409).next(format!("start {id} gives it to you.")));
+    }
+    give(tx, who, id, verdict, text, &[])?;
+    landing::give_back(tx, s, Landing::Changes, reply! { "by": &who.name, "text": text })?;
+    Ok(reply! { "now": format!("{} gets it back, with your words.", s.agent) })
+}
+
+/// The first word needn't be the last: whoever wanted changes says yes after all, and it goes on where it
+/// stood in the line. Their yes counts like any other. But only as long as it is all that its author has:
+/// what they have done since, or what it stood on, would be left behind.
+fn after_all(tx: &Tx, who: &Caller, text: &str, s: &Submission) -> Result<Reply> {
+    let id = s.id;
+    let is_last = landing::last(tx, s.workspace)?.is_some_and(|last| last.id == id);
+    let mut detail = s.detail.0.clone();
+    ["by", "text", "proposal", "see", "also_back"].iter().for_each(|key| _ = detail.shift_remove(*key));
+    tx.run("UPDATE submissions SET state = 'open', detail = ?1, updated = ?2 WHERE id = ?3", (Json(&detail), now(), id))?;
+    let w = tx.workspace(s.workspace)?;
+    if !is_last || w.state != WorkState::Active || landing::handed(tx, &mut Draft::new(&**tx), &w)? != Some(w.tree) {
+        let task = s.task.map(|id| tx.task(id)).transpose()?;
+        let on_it = task.and_then(|task| task.agent.map(|agent| format!("{agent} has gone on with {} since", task.id)));
+        return Err(err!("over", "{id} can't land as it is any more: {}.", on_it.unwrap_or("nobody is on it".into())).status(409).next("Call start for the next thing."));
+    }
+    tx.run("DELETE FROM reviews WHERE submission = ?1 AND agent = ?2", (id, &who.name))?;
+    let s = tx.submission(id)?;
+    let has_seen = tx.first::<Workspace>("WHERE review = ?1 AND agent = ?2 ORDER BY id DESC LIMIT 1", (id, &who.name))?.map(|w| seen(tx, &w)).transpose()?;
+    let has_seen = has_seen.and_then(|seen| seen.of(&s)).is_some();
+    let is_fit = Judges::of(tx, &s)?.unfit(tx, who)?.is_none();
+    if is_fit && has_seen {
+        give(tx, who, id, Verdict::Approve, text, &[])?;
+    }
+    talk::update(tx, &[&s.agent], id, &format!("{id} \"{}\" is in line again, where it was. {}: {text}", short(&s.summary, 80), who.name), s.task)?;
+    tx.ring(Topic::Landing);
+    let missing = match approved(tx, &s)? {
+        false if !is_fit => " For a yes it needs another model than the author's.".into(),
+        false if !has_seen => format!(" For your yes you have to see it: start {id}."),
+        _ => String::new(),
+    };
+    Ok(reply! { "now": format!("{id} is in line again. {}{missing}", what_now(tx, &s)?) })
 }
 
 fn what_now(view: &View, s: &Submission) -> Result<String> {
@@ -604,18 +648,15 @@ fn second_yes(tx: &Tx, who: &Caller, verdict: Verdict, text: &str, s: &Submissio
         landing::give_back(tx, s, Landing::Changes, reply! { "by": &who.name, "text": text })?;
         return Ok(reply! { "now": format!("{} is yours again.", s.id) });
     }
-    tx.run(
-        "INSERT OR REPLACE INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6)",
-        (s.id, &who.name, &who.model, verdict, text, now()),
-    )?;
-    tx.event("reviewed", &who.name, s.id, "")?;
+    give(tx, who, s.id, verdict, text, &[])?;
     tx.ring(Topic::Landing);
     Ok(reply! { "now": what_now(tx, s)? })
 }
 
 /// It isn't what this reviewer has opened any more: somebody else has repaired something, or the checks
 /// have found something out. So it is opened once more as it is now, with their own repair in it.
-fn look_again(tx: &Tx, who: &Caller, s: &Submission, w: &Workspace, weaker_now: Value) -> Result<Reply> {
+fn look_again(tx: &Tx, who: &Caller, s: &Submission, w: &Workspace) -> Result<Reply> {
+    let weaker_now = s.detail.get(WEAKER);
     work::close(tx, w, WorkState::Closed)?;
     let mut now = open(tx, who, s.id)?;
     let mut draft = Draft::new(&**tx);
@@ -634,9 +675,9 @@ fn look_again(tx: &Tx, who: &Caller, s: &Submission, w: &Workspace, weaker_now: 
     Ok(reply! {
         "not_given": format!("{} isn't what you have opened any more. Your directory has it as it is now.", s.id),
         "repaired_since": some(&others, 20),
-        "checked_differently": &weaker_now,
+        "checked_differently": weaker_now,
         "your_repair": (!fits).then(|| format!("It doesn't fit to that any more, so {} gets it as a proposal.", s.agent)),
-        "next": if weaker_now.is_null() { "Look at what is new, and call review again." } else { "It changes what keeps mistakes out. Say yes only if nothing is lost, or if whoever wished for this wants that. Call review again." },
+        "next": if weaker_now.is_none() { "Look at what is new, and call review again." } else { "It changes what keeps mistakes out. Say yes only if nothing is lost, or if the task asks for that. Call review again." },
     })
 }
 
@@ -736,7 +777,10 @@ pub fn over(tx: &Tx, s: &Submission, how: &str) -> Result<()> {
             String::new()
         } else if landed {
             work::loosen(tx, &w)?;
-            " What you have repaired is your own work now: land it.".into()
+            match work::waits_elsewhere(tx, &tx.workspace(w.id)?)? {
+                Some(waits) => format!(" What you have repaired is your own work now, {waits}"),
+                None => " What you have repaired is your own work now: land it.".into(),
+            }
         } else {
             format!(" {}", goes_back(tx, s, &w)?)
         };

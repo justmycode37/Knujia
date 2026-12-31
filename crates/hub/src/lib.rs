@@ -3,34 +3,37 @@
 //!
 //! ```text
 //! hub        a call: edits in, the command, what the directory should hold
-//! team       who belongs to the team, and who is here
+//! team       who belongs to the team, and who is here       called     what they are called
 //! desk       an agent's directory follows its work
 //! work       who is on what: start, save, undo
-//! tasks      tasks, and the wishes of people that they come from
+//! tasks      what is to do, and who is on it
 //! landing    the way to trunk        reviews    second opinions that repair
 //! checking   what checks found out   proof      what shows that work does what it should
-//! crew       agents that the hub itself brings in and keeps going
-//! preview    the product itself, to try it
-//! talk       messages and news       answers    who answers a person, or that nobody did
+//! talk       what is said, who hears it and when       chat       reading it
 //! near       who is in whose way
 //! mind       what each agent has read, and what of it is no longer true
 //! show       looking things up       names      names in texts
 //! merging    merges with names, reasons and a list of what is left to settle
 //! view       what people see
 //! versions   what differs between two versions of a file
+//! doors      every address, and what somebody needs there
+//! people     who somebody is, whose a project is, and who is in it
 //! project    reading and writing     db, store, rows, bell    what that stands on
+//! counts     how much changed
 //! care       keeps a project small, and a good copy of it
 //! mirror     where it came from in Git, and where it goes
 //! server     the hub as a process, and over HTTP
 //! ```
 
-mod answers;
 pub mod bell;
+mod called;
 pub mod care;
+pub mod chat;
 pub mod checking;
-pub mod crew;
+pub mod counts;
 mod db;
 mod desk;
+pub mod doors;
 pub mod hub;
 pub mod landing;
 mod merging;
@@ -39,13 +42,15 @@ mod mirror;
 mod models;
 mod names;
 mod near;
-mod preview;
+pub mod people;
 pub mod project;
+pub mod profile;
 mod proof;
 mod reviews;
 pub mod rows;
+mod running;
 pub mod server;
-mod show;
+pub mod show;
 mod store;
 mod taken;
 mod talk;

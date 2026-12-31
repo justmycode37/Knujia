@@ -7,23 +7,27 @@ use crate::programs::{self, Edit, Launch, PROGRAMS, Program};
 use knujia_core::reply::{Reply, some};
 use knujia_core::{Result, err, fail, reply};
 use serde_json::json;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 const BEGIN: &str = "<!-- knujia: written by \"knujia connect\", removed by \"knujia disconnect\" -->\n";
 const END: &str = "<!-- end of knujia -->\n";
 
-/// Has the name of the project while it is being made. If that was interrupted, the next one goes on.
-const UNFINISHED: &str = ".knujia/unfinished";
+/// Has the name of the project while this folder becomes one. If that was interrupted, the next one goes on.
+fn unfinished(dir: &Path) -> Result<PathBuf> {
+    local::note("unfinished", dir)
+}
 
 pub fn is_unfinished(dir: &Path) -> bool {
-    dir.join(UNFINISHED).exists()
+    unfinished(dir).is_ok_and(|file| file.exists())
 }
 
 /// `knujia init [name] [--hub address] [--yes]`: makes a project of this directory, with the
 /// history it has in Git.
 pub fn init(words: &[String]) -> Result<Reply> {
     let dir = std::env::current_dir()?;
-    let begun = std::fs::read_to_string(dir.join(UNFINISHED)).ok();
+    let unfinished = unfinished(&dir)?;
+    let begun = std::fs::read_to_string(&unfinished).ok();
     let found = local::find(&dir)?;
     if let Some((there, _)) = found.as_ref().filter(|_| begun.is_none()) {
         return Err(err!("already_set_up", "This already is a Knujia project, in {}.", there.display()).next("knujia connect tells the agent programs about it."));
@@ -59,32 +63,37 @@ pub fn init(words: &[String]) -> Result<Reply> {
             std::iter::once(name.clone()).chain(more).find(|name| !projects.contains(name)).unwrap_or(name)
         }
     };
-    std::fs::create_dir_all(dir.join(".knujia"))?;
-    std::fs::write(dir.join(UNFINISHED), &name)?;
+    local::private_dir(unfinished.parent().unwrap_or(&dir))?;
+    std::fs::write(&unfinished, &name)?;
     if !projects.contains(&name) {
         person.create_project(&name)?;
     }
     person.settle_in(&name, &dir)?;
     let client = Client::find(&dir, Who::default())?;
-    let mut history = None;
+    let (mut history, mut not_saved) = (None, BTreeSet::new());
+    // Either of the two answers may be the only one that says it.
+    let mut hear = |reply: &Reply| not_saved.extend(reply.get("not_saved").and_then(|list| list.as_array()).into_iter().flatten().filter_map(|line| line.as_str().map(String::from)));
     if repository.is_some() {
-        history = Some(match client.call("import", json!({ "from": dir })) {
+        history = Some(match client.call("import", json!({ "from": dir, "other_ends": knujia_git::with_other_ends(&dir) })) {
             // The files come in without it too. But if it's no fault of Git's, the next try may bring it.
             Err(error) if error.code.contains("git") => format!("Git's history isn't here: {}", error.message),
             // Nobody has waited for the end of the last try, but the hub got there.
             Err(error) if !error.is("not_empty") => return Err(error),
-            _ => "from Git, which stays as it is".into(),
+            answer => {
+                _ = answer.map(|answer| hear(&answer.reply));
+                "from Git, which stays as it is".into()
+            }
         });
     }
     let here = PROGRAMS.iter().filter(|p| p.is_here()).map(|p| p.title).collect::<Vec<_>>();
     let told = if yes && !here.is_empty() { Some(connect_in(&dir)?) } else { None };
     // What isn't in Git yet, or everything if there is no Git. In one step, as the hub finds out by
     // itself how the project is tested from then on, and the next one would have to wait for that.
-    land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet, and what tells the agent programs about Knujia.")?;
-    std::fs::remove_file(dir.join(UNFINISHED))?;
+    hear(&land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet, and what tells the agent programs about Knujia.")?);
+    std::fs::remove_file(unfinished)?;
     let rules = client.call("policy", json!({}))?;
     let checks = rules.reply.get("policy").and_then(|policy| policy["checks"].as_array()).into_iter().flatten().filter_map(|check| check["run"].as_str());
-    let mut reply = reply! { "project": name, "history": history, "checks": some(checks, 9) };
+    let mut reply = reply! { "project": name, "history": history, "checks": some(checks, 9), "not_saved": not_saved.into_iter().collect::<Vec<_>>() };
     let mut next = vec![];
     if here.is_empty() {
         next.push("No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp.".to_string());

@@ -10,7 +10,7 @@ use knujia_core::objects::{Source, portion};
 use knujia_core::{Hash, Result};
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -62,6 +62,8 @@ pub struct Versions {
     pub collisions: Known<Option<String>>,
     pub footprints: Known<Footprint, 1000>,
     pub glances: Known<String, 1000>,
+    /// How much of each language is in a directory (view/made.rs).
+    pub weights: Known<BTreeMap<usize, u64>, 50_000>,
 }
 
 impl Versions {
@@ -158,7 +160,7 @@ mod tests {
     #[test]
     fn what_nobody_reads_is_not_even_loaded() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+        let project = Project::open("test", &dir.path().join("test.db")).unwrap();
         let (code, large) = (b"fn a() {}\n".to_vec(), vec![b' '; knujia_code::MAX_TEXT + 1]);
         let [small, too_large] = [&code, &large].map(|text| Hash::of(text));
         let mut new = NewObjects::default();

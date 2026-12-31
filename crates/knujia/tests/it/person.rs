@@ -1,10 +1,13 @@
 //! A person at a terminal, who types one word.
 
+use crate::knujia;
 use crate::player::wait_for;
 use crate::world::World;
+use knujia_core::Hash;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -33,7 +36,7 @@ fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
 #[test]
 fn one_word_is_enough_for_a_person() {
     // On some computers there is none, and then nobody has to be told anything.
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let chairs = world.dir.with_file_name("chairs");
     std::fs::create_dir(&chairs).unwrap();
     std::fs::write(chairs.join("oak.txt"), "One leg is missing.\n").unwrap();
@@ -53,8 +56,10 @@ fn one_word_is_enough_for_a_person() {
 
 #[test]
 fn a_project_that_was_only_half_made_is_finished_with_the_same_word() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let config = |dir: &Path| dir.join(".knujia/config.json");
+    let unfinished = |dir: &Path| world.home().join("unfinished").join(&Hash::of(dir.as_os_str().as_encoded_bytes()).to_string()[..16]);
+    std::fs::create_dir_all(world.home().join("unfinished")).unwrap();
     // Interrupted before the hub knew of it, before the folder did, before its history came, and after.
     for (n, name) in ["one", "two", "three", "four"].into_iter().enumerate() {
         let (dir, _) = shared(&world, name);
@@ -70,17 +75,78 @@ fn a_project_that_was_only_half_made_is_finished_with_the_same_word() {
             let settings = std::fs::read_to_string(config(&dir)).unwrap().replace("\"three\"", "\"three-b\"");
             std::fs::write(config(&dir), settings).unwrap();
         }
-        std::fs::create_dir_all(dir.join(".knujia")).unwrap();
-        std::fs::write(dir.join(".knujia/unfinished"), if n == 2 { "three-b" } else { name }).unwrap();
+        std::fs::write(unfinished(&dir), if n == 2 { "three-b" } else { name }).unwrap();
         let said = type_knujia(&world, &dir, "n\n");
         assert!(!said.contains("Make this folder a project") && said.contains("Your project is in the browser."), "{name}: {said}");
-        assert!(!dir.join(".knujia/unfinished").exists(), "{name}");
+        assert!(!unfinished(&dir).exists(), "{name}");
         for (change, what) in [("C2", "Begin"), ("C3", "as it was when it came")] {
             let (said, _) = world.run_in(name, &["show", change]);
             assert!(said.contains(what), "{name}: {said}");
         }
         assert!(!type_knujia(&world, &dir, "n\n").contains("[Y/n]"), "{name}");
     }
+}
+
+/// Whoever clones a repository gets all that is in it, also a .knujia that says it is their folder of a project of theirs.
+#[test]
+fn a_folder_that_somebody_else_has_made_belongs_to_no_project() {
+    let world = World::with(&[("a.txt", "mine\n")]);
+    let says = |own: &Path, mark: Value| std::fs::write(own.join("config.json"), json!({ "hub": world.address, "project": "p", "mark": mark }).to_string()).unwrap();
+    let theirs: [(&str, &dyn Fn(&Path)); 5] = [
+        ("without-a-mark", &|own| says(own, "".into())),
+        ("with-another", &|own| says(own, "0".repeat(64).into())),
+        ("half-made", &|own| { says(own, "".into()); std::fs::write(own.join("unfinished"), "p").unwrap() }),
+        ("with-a-link", &|own| symlink("../../p/.knujia/config.json", own.join("config.json")).unwrap()),
+        ("which-is-one", &|own| { std::fs::remove_dir(own).unwrap(); symlink("../p/.knujia", own).unwrap() }),
+    ];
+    for (name, make) in theirs {
+        let dir = world.dir.with_file_name(name);
+        std::fs::create_dir_all(dir.join(".knujia")).unwrap();
+        std::fs::write(dir.join("a.txt"), "theirs\n").unwrap();
+        make(&dir.join(".knujia"));
+        // Also on a computer that has never connected any.
+        for (said, ok) in [world.run_in(name, &["show"]), knujia(&dir, &["show"], "")] {
+            assert!(!ok && said.contains("isn't connected to Knujia"), "{name}: {said}");
+        }
+        let said = type_knujia(&world, &dir, "n\n");
+        assert!(said.contains("Make this folder a project") && said.contains("Nothing has changed."), "{name}: {said}");
+        if name != "which-is-one" {
+            // Nor does what says that it is the directory of an agent.
+            let eves = dir.join(".knujia/agents/eve");
+            std::fs::create_dir_all(eves.join(".knujia")).unwrap();
+            make(&eves.join(".knujia"));
+            let (said, ok) = world.run_in(&format!("{name}/.knujia/agents/eve"), &["save"]);
+            assert!(!ok && said.contains("isn't connected to Knujia"), "{name}: {said}");
+        }
+    }
+    // This computer looks after none of them.
+    assert_eq!(std::fs::read_dir(world.home().join("places")).unwrap().count(), 1);
+    let (said, ok) = world.run_in("half-made", &["init", "--hub", &world.address]);
+    assert!(ok && said.contains("project: half-made"), "{said}");
+    assert_eq!(world.trunk()["a.txt"], "mine\n");
+}
+
+#[test]
+fn a_folder_is_still_ones_own_after_a_move_and_if_it_is_from_before_there_were_marks() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (file, moved) = (world.dir.join(".knujia/config.json"), world.dir.with_file_name("moved"));
+    let config = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    world.kill();
+    std::fs::remove_file(world.home().join("mark.json")).unwrap();
+    let mut old = config();
+    old.as_object_mut().unwrap().remove("mark").unwrap();
+    std::fs::write(&file, old.to_string()).unwrap();
+    let never_used = world.dir.with_file_name("never-used");
+    std::fs::create_dir_all(never_used.join(".knujia")).unwrap();
+    std::fs::copy(&file, never_used.join(".knujia/config.json")).unwrap();
+    world.serve("");
+    world.ok(&["show"]);
+    assert!(config()["mark"].is_string());
+    assert!(!world.run_in("never-used", &["show"]).1);
+    std::fs::rename(&world.dir, &moved).unwrap();
+    let (said, ok) = world.run_in("moved", &["show"]);
+    std::fs::rename(&moved, &world.dir).unwrap();
+    assert!(ok, "{said}");
 }
 
 /// A folder with a Git repository, whose `origin` is a copy that everybody gets.
@@ -103,21 +169,44 @@ fn git(dir: &Path, words: &[&str]) -> String {
 
 #[test]
 fn what_agents_finish_gets_to_github_if_its_person_says_yes() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let (dir, there) = shared(&world, "shop");
     let said = type_knujia(&world, &dir, "\n");
     assert!(said.contains("Make this folder a project") && said.contains("Keep your other copy up to date, too?") && said.contains("in your name"), "{said}");
     let out = world.command().current_dir(&dir).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["start", "Two"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    let desk = dir.join(".knujia/agents/claude");
+    let desk = dir.join(".knujia/agents/Chili");
     std::fs::write(desk.join("index.html"), "Two\n").unwrap();
     let out = world.command().current_dir(&desk).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["land", "Two", "One was not enough."]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     wait_for("the copy", || git(&there, &["show", "main:index.html"]) == "Two");
     let newest = git(&there, &["log", "-1", "--format=%an <%ae>%n%B", "main"]);
-    assert!(newest.starts_with("Pat <pat@example.org>\nTwo") && newest.contains("Co-authored-by: claude"), "{newest}");
+    assert!(newest.starts_with("Pat <pat@example.org>\nTwo") && newest.contains("Co-authored-by: Chili"), "{newest}");
     // It has been asked, and answered.
     assert!(!type_knujia(&world, &dir, "").contains("[Y/n]"));
+}
+
+#[test]
+fn whose_git_changes_line_endings_changes_no_line_for_the_others() {
+    let world = World::on(&["claude"], &[]);
+    let (dir, there) = shared(&world, "shop");
+    let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+    write(".gitattributes", "*.bat text eol=crlf\n*.raw -text\n");
+    write("run.bat", "one\r\ntwo\r\n");
+    write("edited.bat", "one\r\ntwo\r\n");
+    write("as-it-is.raw", "one\r\ntwo\r\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "For Windows"]);
+    git(&dir, &["push", "-q", "origin", "main"]);
+    let before = git(&there, &["rev-parse", "main"]);
+    write("edited.bat", "one\r\nthree\r\n");
+    write("new.bat", "one\r\n");
+    let said = type_knujia(&world, &dir, "\n");
+    assert!(said.contains("up to date, too?"), "{said}");
+    wait_for("the copy", || git(&there, &["rev-parse", "main"]) != before);
+    assert_eq!(git(&there, &["diff", "--numstat", &before, "main", "--", "*.bat", "*.raw"]), "1\t1\tedited.bat\n1\t0\tnew.bat");
+    assert_eq!(git(&dir, &["diff", "--numstat", "--", "run.bat", "as-it-is.raw"]), "");
+    assert_eq!(std::fs::read(dir.join("as-it-is.raw")).unwrap(), b"one\r\ntwo\r\n");
 }
 
 #[test]
@@ -160,10 +249,10 @@ fn agents_md_shows_how_to_land_without_our_tools() {
     let text = std::fs::read_to_string(world.dir.join("AGENTS.md")).unwrap();
     let line = text.split('`').find(|code| code.starts_with("land \"")).expect("the whole command");
     let words: Vec<&str> = line.split('"').map(str::trim).filter(|word| !word.is_empty()).collect();
-    assert!(words.contains(&"--people"), "{line}");
+    assert_eq!(words.len(), 3, "{line}");
     let (said, ok) = world.run(Some("s1"), &["start", "Two"], "");
     assert!(ok, "{said}");
-    std::fs::write(world.desk("claude").join("a.txt"), "two\n").unwrap();
+    std::fs::write(world.desk("Chili").join("a.txt"), "two\n").unwrap();
     let (said, ok) = world.run(Some("s1"), &words, "");
     assert!(ok && said.contains("landed: C"), "{said}");
 }
@@ -176,7 +265,7 @@ fn whoever_connects_has_it_on_trunk_and_nothing_else() {
     let said = world.ok(&["connect"]);
     assert!(said.contains("landed: C") && is_told(), "{said}");
     let (said, ok) = world.run(Some("s1"), &["start", "One"], "");
-    assert!(ok && world.desk("claude").join("AGENTS.md").exists(), "{said}");
+    assert!(ok && world.desk("Chili").join("AGENTS.md").exists(), "{said}");
     // There is nothing to do any more, and so nothing to land.
     let said = world.ok(&["connect"]);
     assert!(!said.contains("landed") && !said.contains("changed"), "{said}");
@@ -198,7 +287,7 @@ fn a_persons_folder_gets_what_agents_land_and_keeps_what_the_person_has_edited()
     std::fs::write(world.dir.join("a.txt"), "The person was here.\n").unwrap();
     let (said, ok) = world.run(Some("s1"), &["start", "Two"], "");
     assert!(ok, "{said}");
-    std::fs::write(world.desk("claude").join("b.txt"), "two\n").unwrap();
+    std::fs::write(world.desk("Chili").join("b.txt"), "two\n").unwrap();
     let (said, ok) = world.run(Some("s1"), &["land", "Two", "One wasn't enough."], "");
     assert!(ok && said.contains("landed: C"), "{said}");
     // Nobody types anything in the folder.
@@ -256,10 +345,10 @@ fn the_link_opens_the_website_once() {
     let link = said.trim().rsplit_once(&world.address).unwrap().1;
     let answer = get(&world, link, "");
     let cookie = answer.lines().find_map(|line| line.strip_prefix("set-cookie: ")?.split(';').next()).unwrap_or_else(|| panic!("{answer}"));
-    let page = get(&world, "/p/p", cookie);
+    let page = get(&world, "/ann/p", cookie);
     assert!(page.starts_with("HTTP/1.1 200") && page.contains("<html"), "{page}");
     assert!(!get(&world, link, "").contains("set-cookie"));
-    assert_ne!(get(&world, "/p/p", "").lines().next(), page.lines().next());
+    assert_ne!(get(&world, "/ann/p", "").lines().next(), page.lines().next());
 }
 
 #[test]
@@ -345,7 +434,7 @@ fn stays_as_it_was(world: &World, dir: &Path, about: &str) {
         assert!(out.status.success(), "{about}: {out:?}");
     };
     session(&["start", "Something new"]);
-    let desk = dir.join(".knujia/agents/claude");
+    let desk = dir.join(".knujia/agents/Chili");
     std::fs::write(desk.join("from-an-agent"), "new").unwrap();
     session(&["land", "Something new", "To see what the folder does."]);
     wait_for("what has landed", || dir.join("from-an-agent").exists());
@@ -377,7 +466,7 @@ const KEY: &str = "-----BEGIN PRIVATE KEY-----\n";
 
 #[test]
 fn a_folder_that_becomes_a_project_stays_as_it_was() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let names = ["a.txt", "gone.js", "web/gone.css", "all/one", "all/two", "file", "dir/a", "dir/b", "old.txt", "MM", "cached", "run.sh", ".env", ".env.local", "server.pem", "conf/local.json", "conf/gone.json", "grows"];
     let mut files = names.map(|name| (name, "committed\n")).to_vec();
     files.extend([(".gitignore", "conf/\n*.log\n"), ("server.pem", KEY)]);
@@ -417,7 +506,7 @@ fn a_folder_that_becomes_a_project_stays_as_it_was() {
 
 #[test]
 fn a_merge_that_is_half_done_stays_half_done() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let dir = committed(&world, "merging", &[("a.txt", "one\n"), ("b.txt", "one\n"), ("c.txt", "one\n")]);
     for (branch, text) in [("feature", "two\n"), ("main", "three\n")] {
         git(&dir, &["checkout", "-q", "-B", branch]);
@@ -437,7 +526,7 @@ fn a_merge_that_is_half_done_stays_half_done() {
 
 #[test]
 fn a_folder_on_no_branch_stays_there() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let dir = committed(&world, "detached", &[("a.txt", "one\n"), ("b.txt", "one\n")]);
     write(&dir, "a.txt", "two\n");
     commit(&dir, "Two");
@@ -450,7 +539,7 @@ fn a_folder_on_no_branch_stays_there() {
 /// Few names, so that files, directories, links, secrets and what is ignored swap places.
 #[test]
 fn whatever_the_person_did_before_is_still_there() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
     let range = std::env::var("KNUJIA_SEEDS").ok().map(|seeds| seeds.split('-').map(|seed| seed.parse().unwrap()).collect::<Vec<u64>>());
     let seeds = range.map_or(from..from + 2, |range| range[0]..range[1]);
@@ -510,7 +599,7 @@ fn nothing_lands_over_a_file_that_only_the_person_has() {
     let mut said = String::new();
     for text in ["theirs\n", "theirs again\n"] {
         agent(&["start", "Share it"]);
-        let desk = world.desk("claude");
+        let desk = world.desk("Chili");
         // They may have a copy of the person's.
         _ = std::fs::remove_dir_all(desk.join("build"));
         [(".gitignore", ""), ("local.txt", text), ("build", text), ("a.txt", text)].iter().for_each(|(path, text)| std::fs::write(desk.join(path), text).unwrap());
@@ -531,7 +620,7 @@ fn nothing_lands_over_a_file_that_only_the_person_has() {
 
 #[test]
 fn a_folder_without_git_stays_as_it_was_also_when_programs_are_told_and_untold() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let dir = world.dir.with_file_name("plain");
     for (path, text) in [(".env", "mine\n"), ("conf/server.pem", KEY), (".gitignore", "*.log\n"), ("x.log", "mine\n"), ("a/b/c", "mine\n"), ("node_modules/x/y", "mine\n")] {
         write(&dir, path, text);
@@ -552,7 +641,7 @@ fn a_folder_without_git_stays_as_it_was_also_when_programs_are_told_and_untold()
 
 #[test]
 fn what_git_left_out_on_purpose_is_not_taken_for_deleted() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let from = committed(&world, "whole", &[("a.txt", "one\n"), ("web/b.txt", "one\n"), ("app/c.txt", "one\n")]);
     write(&from, "a.txt", "two\n");
     commit(&from, "Two");
@@ -576,8 +665,23 @@ fn what_git_left_out_on_purpose_is_not_taken_for_deleted() {
 }
 
 #[test]
+fn whoever_makes_a_project_hears_which_files_it_cannot_hold() {
+    let world = World::on(&["claude"], &[]);
+    for name in ["from-git", "all-in-git"] {
+        committed(&world, name, &[("a.txt", "1\n"), ("back\\slash", "2\n")]);
+    }
+    write(&world.dir.with_file_name("without"), "back\\slash", "2\n");
+    // Without --yes there is nothing to land after the import.
+    for (name, yes) in [("from-git", true), ("all-in-git", false), ("without", true)] {
+        let words = [&["init", "--hub", &world.address][..], if yes { &["--yes"] } else { &[] }].concat();
+        let (said, ok) = world.run_in(name, &words);
+        assert!(ok && said.matches("back\\slash: contains a control character or backslash").count() == 1, "{name}: {said}");
+    }
+}
+
+#[test]
 fn what_git_has_instead_of_a_file_is_never_replaced_elsewhere() {
-    let world = World::on(&[("claude", "exit 1")], &[]);
+    let world = World::on(&["claude"], &[]);
     let lib = committed(&world, "lib", &[("lib.c", "int x;\n")]);
     for name in ["submodule", "filter"] {
         let (dir, there) = shared(&world, name);

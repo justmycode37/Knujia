@@ -64,6 +64,12 @@ pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: &HashMap<Strin
     Ok(Found { change, left_out, contents: look.contents.into_inner().unwrap_or_default() })
 }
 
+/// Whether a program says of this directory that it can make everything in it again, as cargo, pytest,
+/// ruff and many others do: https://bford.info/cachedir
+fn is_cache(dir: BorrowedFd) -> bool {
+    disk::read(dir, "CACHEDIR.TAG").is_ok_and(|tag| tag.is_some_and(|(_, text)| text.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")))
+}
+
 /// Whether a scan would pass over a new file.
 pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashMap<String, String>) -> bool {
     let mut way = Way::new(root);
@@ -75,6 +81,9 @@ pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashMap<String, String
             && let Ok(Some((_, rules))) = disk::read(dir, ".gitignore")
         {
             ignore = ignore.with(&path[..start], &rules);
+        }
+        if start > 0 && way.to(&path[..end]).is_ok_and(|to| to.is_some_and(|(dir, _)| is_cache(dir))) {
+            return true;
         }
         if ignore.ignores(&path[..end], end < path.len()) || private::is_listed(private, &path[..end]) {
             return true;
@@ -106,6 +115,7 @@ impl Look<'_> {
     fn dir_once(&self, dir: BorrowedFd, path: &str, known: &Dir, ignore: &Arc<Ignore>, ignored: bool, dirty: &Dirty) -> Result<Option<Dir>, Errno> {
         let inside = |name: &str| if dirty.all { Some(&EVERYTHING) } else { dirty.below.get(&*fold_name(name)) };
         let list = disk::list(dir)?;
+        let ignored = ignored || !path.is_empty() && list.iter().any(|(name, ..)| name == b"CACHEDIR.TAG") && is_cache(dir);
         let mut ignore = Cow::Borrowed(ignore);
         if !ignored && list.iter().any(|(name, what, _)| name == b".gitignore" && matches!(what, What::File(kind) if *kind != Kind::Link)) {
             match disk::read(dir, ".gitignore") {

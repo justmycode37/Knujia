@@ -41,7 +41,7 @@ const IDS: i64 = 1 << 48;
 const TEXTS: [(Kind, &str); 3] = [
     (Kind::Change, "SELECT 0, id, agent || ' ' || summary || ' ' || why || ' ' || ruled_out || ' ' || people FROM changes WHERE ?1 = 0 AND id > ?2 ORDER BY id LIMIT 1000"),
     (Kind::Message, "SELECT 0, id, sender || ' ' || text FROM messages WHERE ?1 = 0 AND id > ?2 ORDER BY id LIMIT 1000"),
-    (Kind::Task, "SELECT updated, id, title || ' ' || spec || ' ' || wish || ' ' || result FROM tasks WHERE (updated, id) > (?1, ?2) ORDER BY updated, id LIMIT 1000"),
+    (Kind::Task, "SELECT updated, id, title || ' ' || spec || ' ' || result FROM tasks WHERE (updated, id) > (?1, ?2) ORDER BY updated, id LIMIT 1000"),
 ];
 
 /// How far the index has come. If it was written by a hub that had another one, it is made anew.

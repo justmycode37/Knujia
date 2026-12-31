@@ -186,7 +186,7 @@ fn setup(dir: &Path, bin: &Path) -> Result<()> {
         eprintln!("[setup] reusing existing {existing_changes} changes");
     }
 
-    // 3. Seed 10,000 tasks (goals first so foreign keys hold).
+    // 3. Seed 10,000 tasks.
     let existing_tasks: i64 = project.read(|view| Ok(view.value("SELECT count(*) FROM tasks", ())?.unwrap_or(0)))?;
     if existing_tasks < TASKS as i64 {
         let t = Instant::now();
@@ -195,19 +195,15 @@ fn setup(dir: &Path, bin: &Path) -> Result<()> {
             for i in 1..=TASKS {
                 let state = if i <= 20 || i > 7_500 { "open" } else { "done" };
                 let priority = (i % 10) as i64 + 1;
-                let wish = if i <= 20 { format!("Goal {i}: keep Knujia fast") } else { String::new() };
-                let goal: Option<i64> = if i > 9_900 { Some(1 + (i as i64 % 20)) } else { None };
                 tx.run(
-                    "INSERT INTO tasks (title, spec, priority, state, agent, made_by, wish, goal, people, result, at, updated)
-                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, '', '', ?8, ?8)",
+                    "INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, '', ?6, ?6)",
                     (
                         format!("Task {i}: work on src/p{:02}/a{:02}/f{:06}.rs", i % 40, (i / 40) % 25, i),
                         format!("Details for task {i} touching take_{i}"),
                         priority,
                         state,
                         format!("agent-{}", i % AGENTS),
-                        wish,
-                        goal,
                         ts - ((TASKS - i) as i64 * 100),
                     ),
                 )?;
@@ -229,7 +225,7 @@ fn setup(dir: &Path, bin: &Path) -> Result<()> {
             model: "gemini-4-neon".into(),
             program: "claude".into(),
             session: format!("sess-{i}"),
-            person: false,
+            ..Newcomer::default()
         })?;
         callers.push(who);
     }
@@ -695,7 +691,7 @@ fn run_profile(dir: &Path, bin: &Path, runs: usize) -> Result<()> {
     // 3. Direct in-process Hub calls (no exec, no HTTP, no FSEvents!)
     let hub = Hub::open(&home)?;
     let project = hub.project("big")?;
-    let who = knujia_hub::Caller { name: "agent-0".into(), model: "gemini-4-neon".into(), session: "sess-0".into(), person: false };
+    let who = knujia_hub::Caller { name: "agent-0".into(), model: "gemini-4-neon".into(), session: "sess-0".into(), ..Default::default() };
     let (mut tree, mut ws, mut stamp) = {
         let locked = folder.lock(Duration::from_secs(5))?;
         (locked.tree(), locked.workspace(), 900_000u64)

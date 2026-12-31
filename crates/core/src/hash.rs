@@ -28,14 +28,24 @@ impl Hash {
     }
 }
 
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]).map(|digit| b"0123456789abcdef"[digit as usize] as char).collect()
+}
+
+/// Reads what [`hex`] wrote, and nothing else: two texts never mean the same.
+pub fn unhex(text: &[u8]) -> Option<Vec<u8>> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, rest) = text.as_chunks::<2>();
+    pairs.iter().map(|[high, low]| Some(digit(*high)? << 4 | digit(*low)?)).collect::<Option<_>>().filter(|_| rest.is_empty())
+}
+
 impl fmt::Display for Hash {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut hex = [0u8; 64];
-        for (i, byte) in self.0.iter().enumerate() {
-            hex[2 * i] = b"0123456789abcdef"[(byte >> 4) as usize];
-            hex[2 * i + 1] = b"0123456789abcdef"[(byte & 15) as usize];
-        }
-        f.write_str(std::str::from_utf8(&hex).expect("hex is ASCII"))
+        f.write_str(&hex(&self.0))
     }
 }
 
@@ -48,21 +58,10 @@ impl fmt::Debug for Hash {
 impl FromStr for Hash {
     type Err = Error;
     fn from_str(text: &str) -> Result<Hash> {
-        let digit = |c: u8| match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            _ => None,
-        };
-        let bytes = text.as_bytes();
-        if bytes.len() != 64 {
-            fail!("bad_input", "That is not a hash.");
+        match unhex(text.as_bytes()).and_then(|bytes| bytes.try_into().ok()) {
+            Some(bytes) => Ok(Hash(bytes)),
+            None => fail!("bad_input", "That is not a hash."),
         }
-        let mut out = [0u8; 32];
-        for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            let (Some(high), Some(low)) = (digit(pair[0]), digit(pair[1])) else { fail!("bad_input", "That is not a hash.") };
-            out[i] = high << 4 | low;
-        }
-        Ok(Hash(out))
     }
 }
 

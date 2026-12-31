@@ -1,9 +1,10 @@
 //! An agent's directory follows its work, whatever happens on the way.
 
-use super::world::World;
+use super::world::{Agent, World};
 use knujia_core::commands::Call;
 use knujia_core::ids::TaskId;
 use knujia_core::objects::Kind;
+use knujia_core::sealed::Keys;
 use knujia_hub::rows::TaskState;
 use serde_json::json;
 
@@ -120,7 +121,7 @@ fn the_hub_takes_no_secret_that_the_project_does_not_have() {
     let world = World::with(&[("a.txt", "a\n")]);
     let mut ann = world.agent("ann");
     ann.start("One");
-    let secrets = [(".env", "A=1"), ("web/.ENV.local", "A=1"), ("tls/a.pem", key), ("signing.p8", key), (".env.key", "x"), ("id_ed25519", "x"), (".env/x", "x")];
+    let secrets = [(".env", "A=1"), ("web/.ENV.local", "A=1"), ("tls/a.pem", key), ("signing.p8", key), (".env.key", "x"), (".env~", "x"), ("prod.env", "x"), ("id_ed25519", "x"), (".env/x", "x")];
     for (path, text) in secrets {
         ann.write(path, text);
         let reply = ann.ok("save", json!({}));
@@ -133,6 +134,30 @@ fn the_hub_takes_no_secret_that_the_project_does_not_have() {
     ann.land("Some of it");
     let names: Vec<String> = world.trunk().into_keys().collect();
     assert_eq!(names, [".env.example", "a.txt", "tls/ca.pem"]);
+}
+
+#[test]
+fn the_hub_takes_a_secret_only_if_nobody_can_read_it() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let seal = |is_env, plain: &str, before: &[u8]| Keys::new(&[[1; 32]]).seal(is_env, plain.as_bytes(), before).unwrap();
+    let mixed = seal(true, "PORT=1\n# public: PORT\nKEY=hunter2\n", b"");
+    for (path, kind, data, is_taken) in [
+        ("b.pem", Kind::Sealed, b"-----BEGIN PRIVATE KEY-----\n".to_vec(), false), ("b.pem", Kind::Sealed, seal(false, "x", b""), true),
+        (".env", Kind::Sealed, b"PORT=1\nKEY=hunter2\n".to_vec(), false), (".env", Kind::Sealed, mixed, true), (".env", Kind::File, b"PORT=1\nKEY=hunter2\n".to_vec(), false),
+    ] {
+        let was = ann.files.insert(path.into(), (kind, data.into()));
+        let reply = ann.ok("save", json!({}));
+        assert_eq!(!reply["not_saved"].to_string().contains(path), is_taken, "{path}: {reply}");
+        if !is_taken {
+            ann.files.remove(path);
+            ann.files.extend(was.map(|was| (path.into(), was)));
+        }
+    }
+    ann.land("Two secrets");
+    let trunk = format!("{:?}", world.trunk());
+    assert!(trunk.contains("PORT=1") && trunk.contains("KEY=sealed:") && !trunk.contains("hunter2"), "{trunk}");
 }
 
 #[test]
@@ -416,4 +441,54 @@ fn kinds_of_files_survive() {
     ann.land("One");
     ben.start("Two");
     assert_eq!((ben.files["run"].0, ben.files["link"].0), (Kind::Executable, Kind::Link));
+}
+
+#[test]
+fn whoever_gets_another_lock_file_hears_what_to_run() {
+    let world = World::with(&[("web/package-lock.json", "{}\n"), ("Cargo.lock", "1\n"), ("a.txt", "a\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    let mut kim = world.agent("kim");
+    kim.save();
+    ben.start("Two");
+    let begun = ann.start("One");
+    assert!(!begun.to_string().contains("npm"), "a new directory has nothing installed yet: {begun:#}");
+    ann.write("web/package-lock.json", "{\"zod\": 1}\n");
+    ann.write("Cargo.lock", "2\n");
+    let landed = ann.land("Zod");
+    assert!(!landed.to_string().contains("npm") && !ann.news().contains("npm"), "{landed:#}");
+    // Kim does nothing, so a keeper brings the files before anything is said.
+    kim.ok("keep", json!({}));
+    assert_eq!(kim.read("Cargo.lock"), "2\n");
+    for agent in [&mut ben, &mut kim] {
+        let news = agent.news();
+        assert!(news.contains(" by ann brings another web/package-lock.json: run npm install in web before"), "{news}");
+        assert!(!news.contains("Cargo"), "{news}");
+        assert!(!agent.news().contains("npm"));
+    }
+}
+
+#[test]
+fn a_new_directory_full_of_files_is_said_once() {
+    let many: Vec<_> = (0..200).map(|n| (format!("lib/{n}.txt"), format!("{n}\n"))).collect();
+    let files: Vec<_> = many.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    let world = World::with(&files);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    // Only moved.
+    for (path, text) in &many {
+        ann.remove(path);
+        ann.write(&path.replace("lib/", "src/lib/"), text);
+    }
+    assert!(!ann.save().to_string().contains(" is new in your directory"));
+    // A program makes them one after the other, while a keeper looks.
+    let made = |ann: &mut Agent, all: std::ops::Range<u32>| all.for_each(|n| ann.write(&format!("web/out/{n}.js"), &format!("made {n}\n")));
+    made(&mut ann, 0..199);
+    ann.keep();
+    assert!(!ann.news().contains(" is new in your directory"));
+    made(&mut ann, 199..300);
+    ann.keep();
+    let news = ann.news();
+    assert!(news.contains("web/ is new in your directory, and its 300 files (1 MB)"), "{news}");
+    made(&mut ann, 300..400);
+    assert!(!ann.save().to_string().contains(" is new in your directory"));
 }

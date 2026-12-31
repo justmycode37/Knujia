@@ -2,19 +2,18 @@
 
 use crate::bell::{Bell, Topic};
 use crate::care::Care;
-use crate::crew::{Crew, Host};
 use crate::db::Db;
-use crate::preview::Previews;
+use crate::people::{self, People};
 use crate::rows::*;
 use crate::show::index::Index;
 use crate::store::Cache;
 use crate::team::Presence;
 use crate::versions::Versions;
-use crate::{checking, mind, mirror};
+use crate::{checking, counts, mind, mirror};
 use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, diff_trees};
 use knujia_core::policy::{Policy, Remote};
-use knujia_core::time::now;
+use knujia_core::time::{Millis, now};
 use knujia_core::{Error, Hash, Result, err};
 use knujia_git::{Mirror, Past};
 use parking_lot::{Mutex, RwLock};
@@ -25,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// Everything that ever changed about the tables. New steps go to the end.
@@ -90,10 +89,54 @@ const STEPS: &[&str] = &[
      ALTER TABLE submissions ADD COLUMN taken TEXT NOT NULL DEFAULT '[]';
      CREATE INDEX workspaces_taken ON workspaces (id) WHERE taken <> '[]';
      ALTER TABLE checkpoints ADD COLUMN stamp INTEGER;",
+    "DELETE FROM settings WHERE key = 'door';",
+    // How much changed, on which day where its author was, and for which person of the hub that counts.
+    // Counted in the background for old ones.
+    "ALTER TABLE changes ADD COLUMN person TEXT;
+     ALTER TABLE changes ADD COLUMN day INTEGER;
+     ALTER TABLE changes ADD COLUMN files INTEGER;
+     ALTER TABLE changes ADD COLUMN added INTEGER;
+     ALTER TABLE changes ADD COLUMN removed INTEGER;
+     CREATE INDEX changes_days ON changes (day, person, agent, kind, files, added, removed);
+     CREATE INDEX changes_uncounted ON changes (id) WHERE files IS NULL;",
+    // The username of whoever an agent belongs to. The hub fills it in for those from before.
+    "ALTER TABLE agents ADD COLUMN owner TEXT NOT NULL DEFAULT '';
+     UPDATE agents SET owner = name WHERE person;",
+    // Counted once more, because now it is known for whom.
+    "UPDATE changes SET files = NULL;",
+    // One chat. A message says in its text whom it is for, and `target` is only what it is about. Nobody
+    // waits for a person any more, and no person for one agent.
+    "UPDATE messages SET state = 'said' WHERE state = 'open' AND (due IS NOT NULL OR sender IN (SELECT name FROM agents WHERE person));
+     UPDATE messages SET state = 'answered' WHERE state = 'decided';
+     UPDATE messages SET text = '@' || target || ' ' || text, target = '' WHERE sender <> '' AND target IN (SELECT name FROM agents);
+     UPDATE messages SET target = 'all' WHERE sender <> '' AND target IN ('team', 'person');
+     UPDATE messages SET text = text || ' (about ' || about || ')' WHERE about <> '';
+     UPDATE receipts SET rank = 2 WHERE rank = 0;
+     DROP INDEX messages_due;
+     ALTER TABLE messages DROP COLUMN options;
+     ALTER TABLE messages DROP COLUMN about;
+     ALTER TABLE messages DROP COLUMN agent;
+     ALTER TABLE messages DROP COLUMN due;",
+    // The hub starts no agents any more. Antigravity had another name for whoever it started.
+    "DROP TABLE crew;
+     UPDATE agents SET program = 'antigravity' WHERE program = 'agy';
+     UPDATE settings SET value = json_remove(value, '$.agents') WHERE key = 'policy';",
+    // A task is a task, whoever made it. What a person had wished for is in the title and the spec, and
+    // the second looks at it that nobody has begun are over.
+    "UPDATE tasks SET state = 'cancelled', result = 'Nobody looks at things twice any more.' WHERE fresh AND state = 'open';
+     UPDATE tasks SET spec = trim(wish || char(10) || spec, char(10)) WHERE wish <> '' AND instr(title || char(10) || spec, wish) = 0;
+     UPDATE settings SET value = json_set(value, '$.checks', json((SELECT json_group_array(json_remove(c.value, '$.measure.wish')) FROM json_each(settings.value, '$.checks') c))) WHERE key = 'policy' AND json_array_length(value, '$.checks') > 0;
+     DROP INDEX tasks_wish; DROP INDEX tasks_came_true; DROP INDEX tasks_goal;
+     ALTER TABLE tasks DROP COLUMN wish; ALTER TABLE tasks DROP COLUMN goal; ALTER TABLE tasks DROP COLUMN fresh; ALTER TABLE tasks DROP COLUMN people; ALTER TABLE tasks DROP COLUMN done;
+     ALTER TABLE submissions DROP COLUMN people;",
 ];
 
 pub struct Project {
     pub name: String,
+    /// What its data are called on the disk.
+    pub(crate) file: String,
+    /// Which one it is in the hub, and where that is written. Nothing for one that is opened alone.
+    pub(crate) listed: OnceLock<(Arc<People>, i64)>,
     pub(crate) db: Db,
     pub(crate) cache: Cache,
     pub(crate) care: Care,
@@ -112,31 +155,32 @@ pub struct Project {
     pub(crate) up_to_date: mind::UpToDate,
     /// The call with which an agent has heard the rules of a team, since this hub runs.
     pub(crate) team_told: Mutex<HashMap<String, String>>,
+    /// When an agent last heard what is for all.
+    pub(crate) told_all: Mutex<HashMap<String, Millis>>,
     /// What their authors last saw that their work waits for.
     pub(crate) looked_at: Mutex<HashMap<SubmissionId, Vec<String>>>,
-    pub(crate) crew: Crew,
-    pub(crate) previews: Previews,
     /// Why no check can run right now.
     pub(crate) pause: Mutex<Option<checking::Pause>>,
-    /// For what goes on in a thread of its own.
-    pub(crate) me: Weak<Project>,
     pub(crate) index: Index,
+    /// Up to which change the hub knows the numbers, and from which on it takes them for public.
+    pub(crate) told: Mutex<(ChangeId, Option<ChangeId>)>,
 }
 
 impl Project {
-    pub fn open(name: &str, path: &Path, host: Option<Arc<dyn Host>>) -> Result<Arc<Project>> {
+    pub fn open(name: &str, path: &Path) -> Result<Arc<Project>> {
         let db = Db::open(path, STEPS)?;
         let care = Care::new(&db)?;
-        // <home>/hub/projects/<name>.db
-        let home = path.ancestors().nth(3).unwrap_or(Path::new("")).to_path_buf();
         let index = Index::open(path)?;
+        let file = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let dir = path.ancestors().nth(2).unwrap_or(Path::new("")).to_path_buf();
-        let project = Arc::new_cyclic(|me| Project {
+        let project = Arc::new(Project {
             name: name.into(),
+            listed: OnceLock::new(),
             db,
             cache: Cache::default(),
             care,
-            past: Past::of(&mirror::place(&dir, name)),
+            past: Past::of(&mirror::place(&dir, &file)),
+            file,
             dir,
             mirror: Mutex::default(),
             failing: Mutex::default(),
@@ -146,12 +190,11 @@ impl Project {
             versions: Versions::default(),
             up_to_date: mind::UpToDate::default(),
             team_told: Mutex::default(),
+            told_all: Mutex::default(),
             looked_at: Mutex::default(),
             index,
-            crew: Crew::new(host),
-            previews: Previews::new(home),
             pause: Mutex::default(),
-            me: me.clone(),
+            told: Mutex::new((ChangeId(0), None)),
         });
         let policy = project.write(|tx| {
             if tx.value::<i64>("SELECT 1 FROM changes LIMIT 1", ())?.is_none() {
@@ -162,6 +205,43 @@ impl Project {
         project.presence.goes_on(project.read(|view| view.all("", ()))?);
         *project.policy.write() = Arc::new(policy.unwrap_or_default().0);
         Ok(project)
+    }
+
+    /// From now on it knows which one it is. Agents from before they had owners belong to whoever has the
+    /// project, and so do those whose person the hub doesn't know any more: `hub.db` was lost.
+    pub(crate) fn list(&self, people: &Arc<People>, id: i64, owner: &str) -> Result<()> {
+        if self.listed.set((people.clone(), id)).is_err() {
+            return Ok(());
+        }
+        let agents = |view: &View| view.all::<Agent>("WHERE NOT person", ());
+        let mut all = self.read(agents)?;
+        let lost = people.unknown(all.iter().map(|agent| &*agent.owner).collect())?;
+        if !lost.is_empty() {
+            self.write(|tx| lost.iter().try_for_each(|lost| tx.run("UPDATE agents SET owner = ?1 WHERE owner = ?2 AND NOT person", (owner, lost)).map(drop)))?;
+            all = self.read(agents)?;
+        }
+        self.presence.goes_on(self.read(|view| view.all("", ()))?);
+        people.note_agents(id, &all.into_iter().map(|agent| (agent.name, agent.owner)).collect::<Vec<_>>())
+    }
+
+    /// The people who are in it, whoever made it first.
+    pub fn people(&self) -> Result<Vec<String>> {
+        self.listed.get().map_or(Ok(vec![]), |(people, id)| people.team(*id))
+    }
+
+    /// Whether people from elsewhere use it: see [`crate::Hub::origin`].
+    pub(crate) fn is_for_others(&self) -> bool {
+        self.listed.get().is_some_and(|(people, _)| people.origin.get().is_some())
+    }
+
+    /// Whether somebody with an account has this name.
+    /// What belongs to nobody is the hub's own, or from before that was written down.
+    pub(crate) fn has_in_it(&self, person: &str) -> Result<bool> {
+        self.listed.get().filter(|_| !person.is_empty()).map_or(Ok(true), |(people, id)| people.has_in(*id, person))
+    }
+
+    pub(crate) fn is_person(&self, name: &str) -> Result<bool> {
+        self.listed.get().map_or(Ok(false), |(people, _)| people.read(|db| people::is_person(db, name)))
     }
 
     /// One moment of the project: whatever is read inside fits together.
@@ -389,16 +469,17 @@ impl Tx<'_> {
         let (parent, old_tree) = before.as_ref().map_or((ChangeId(0), *EMPTY_TREE), |c| (c.id, c.tree));
         change.id = ChangeId(parent.0 + 1);
         change.hash = chain(before.as_ref().map(|c| c.hash), &change)?;
-        let c = &change;
-        self.run(
-            "INSERT INTO changes (id, hash, tree, kind, agent, model, task, submission, summary, why, ruled_out, people, detail, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            (c.id, c.hash, c.tree, c.kind, &c.agent, &c.model, c.task, c.submission, &c.summary, &c.why, &c.ruled_out, &c.people, &c.detail, c.at),
-        )?;
         let view: &View = self;
         let deltas = diff_trees(view, old_tree, change.tree)?;
         let moved: HashMap<&str, &str> =
             knujia_core::merge::renames(view, &deltas)?.into_iter().map(|(gone, new)| (&*new.path, &*gone.path)).collect();
+        counts::at_once(view, &mut change, &deltas, moved.len())?;
+        let c = &change;
+        self.run(
+            "INSERT INTO changes (id, hash, tree, kind, agent, model, task, submission, summary, why, ruled_out, people, detail, at, person, day, files, added, removed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            rusqlite::params![c.id, c.hash, c.tree, c.kind, c.agent, c.model, c.task, c.submission, c.summary, c.why, c.ruled_out, c.people, c.detail, c.at, c.person, c.day, c.files, c.added, c.removed],
+        )?;
         for delta in &deltas {
             let from = moved.get(&*delta.path).map(|from| self.path_id(from)).transpose()?;
             self.run("INSERT INTO change_paths (path, change, moved_from) VALUES (?1, ?2, ?3)", (self.path_id(&delta.path)?, change.id, from))?;
@@ -417,27 +498,95 @@ pub fn chain(before: Option<Hash>, c: &Change) -> Result<Hash> {
 mod tests {
     use super::*;
 
-    /// Our own hub stopped there. Whoever was in it still counts as what it has run on.
     #[test]
-    fn data_from_before_models_were_kept_go_on_with_what_was_known() {
+    fn what_was_said_before_there_was_one_chat_is_in_it() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("p.db");
+        let before = STEPS.iter().position(|step| step.contains("messages DROP COLUMN options")).unwrap();
+        Db::open(&path, &STEPS[..before])
+            .unwrap()
+            .write(|db| {
+                db.execute_batch(
+                    "INSERT INTO agents (name, person, model, session, at, seen) VALUES ('ann', 0, '', 's', 1, 2), ('pat', 1, '', 't', 3, 4);
+                     INSERT INTO messages (sender, target, text, options, about, state, agent, due, at) VALUES
+                       ('pat', 'team', 'Search is slow.', '[]', 'the search field', 'open', 'ann', 5, 1), ('ann', 'person', 'Red or blue?', '[\"Red\"]', '', 'decided', NULL, NULL, 2),
+                       ('pat', 'ann', 'Red.', '[]', '', 'said', NULL, NULL, 3), ('ann', 'src/a.rs, T1', 'It is generated.', '[]', '', 'said', NULL, NULL, 4), ('', '', 'C1 is there.', '[]', '', 'said', NULL, NULL, 5);
+                     INSERT INTO receipts (agent, message, rank) VALUES ('ann', 1, 0);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let project = Project::open("p", &path).unwrap();
+        let all: Vec<(String, String, String)> = project.read(|view| view.rows("SELECT target, text, state FROM messages ORDER BY id", ())).unwrap();
+        let all: Vec<_> = all.iter().map(|(target, text, state)| (target.as_str(), text.as_str(), state.as_str())).collect();
+        assert_eq!(all, [
+            ("all", "Search is slow. (about the search field)", "said"), ("all", "Red or blue?", "answered"), ("", "@ann Red.", "said"),
+            ("src/a.rs, T1", "It is generated.", "said"), ("", "C1 is there.", "said"),
+        ]);
+        assert_eq!(project.read(|view| view.value::<i64>("SELECT rank FROM receipts", ())).unwrap(), Some(2));
+    }
+
+    /// Whoever was in it still counts as what it has run on, and a rule that is gone doesn't lose the others.
+    #[test]
+    fn an_old_project_goes_on_with_what_was_known() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("p.db");
         let old = Db::open(&path, &STEPS[..11]).unwrap();
         old.write(|db| {
             db.execute_batch(
-                "INSERT INTO agents (name, person, model, session, at, seen) VALUES ('ann', 0, 'claude-opus-5-6', 's', 1, 2), ('ben', 0, '', 't', 3, 4);
-                 INSERT INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES ('ben', 'codex', '', '', '', 0, 0, '');",
+                "INSERT INTO agents (name, person, model, session, at, seen) VALUES ('ann', 0, 'claude-opus-5-6', 's', 1, 2), ('ben', 0, '', 't', 3, 4), ('cid', 0, '', 'u', 5, 6);
+                 INSERT INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES ('ben', 'codex', '', '', '', 0, 0, ''), ('cid', 'agy', '', '', '', 0, 0, '');
+                 INSERT INTO settings (key, value) VALUES ('policy', '{\"checks\":[],\"approvals\":2,\"agents\":3}');",
             )?;
             Ok(())
         })
         .unwrap();
         drop(old);
-        let project = Project::open("p", &path, None).unwrap();
+        let project = Project::open("p", &path).unwrap();
+        assert_eq!(*project.policy(), Policy { approvals: 2, ..Policy::default() });
         project
             .read(|view| {
                 assert_eq!(view.value::<i64>("PRAGMA user_version", ())?, Some(STEPS.len() as i64));
                 assert_eq!(view.row::<(String, String, i64)>("SELECT agent, model, at FROM models", ())?, Some(("ann".into(), "claude-opus-5-6".into(), 1)));
-                assert_eq!(view.column::<String>("SELECT program FROM agents ORDER BY id", ())?, ["", "codex"]);
+                assert_eq!(view.column::<String>("SELECT program FROM agents ORDER BY id", ())?, ["", "codex", "antigravity"]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// What people had wished for goes on as plain tasks, in their words. What they would notice of a task
+    /// is only kept with what has landed.
+    #[test]
+    fn data_from_before_a_task_was_a_task_go_on_with_all_words() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("p.db");
+        let old = Db::open(&path, &STEPS[..17]).unwrap();
+        old.write(|db| {
+            db.execute_batch(
+                r#"INSERT INTO tasks (title, spec, priority, state, made_by, wish, goal, fresh, people, result, at, updated) VALUES
+                     ('A shop', '', 1, 'open', 'pat', 'A shop for hats, open at night', NULL, 0, '', '', 1, 1),
+                     ('Shelves', 'Of wood.', 1, 'taken', 'ann', '', 1, 0, 'Hats have a place', '', 1, 1),
+                     ('Faster', 'In src/a.rs.', 1, 'done', 'pat', 'Faster', NULL, 0, '', 'C1', 1, 1),
+                     ('Try it', '', 1, 'open', 'hub', '', 3, 1, '', '', 1, 1);
+                   INSERT INTO task_needs (task, needs) VALUES (1, 2);
+                   INSERT INTO settings VALUES ('policy', '{"checks":[{"name":"test","run":"true"},{"name":"fast","run":"time","measure":{"unit":"ms","goal":5.0,"wish":3}}],"approvals":1}');"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+        let project = Project::open("p", &path).unwrap();
+        assert_eq!(project.policy().approvals, 1);
+        assert_eq!(project.policy().checks.iter().map(|check| check.measure.as_ref().map(|m| m.goal)).collect::<Vec<_>>(), [None, Some(5.0)]);
+        project
+            .read(|view| {
+                let all: Vec<Task> = view.all("ORDER BY id", ())?;
+                let all: Vec<_> = all.iter().map(|t| (t.title.as_str(), t.spec.as_str(), t.state)).collect();
+                assert_eq!(all[0], ("A shop", "A shop for hats, open at night", TaskState::Open));
+                assert_eq!(all[1], ("Shelves", "Of wood.", TaskState::Taken));
+                assert_eq!(all[2], ("Faster", "In src/a.rs.", TaskState::Done));
+                assert_eq!(all[3].2, TaskState::Cancelled);
+                assert_eq!(crate::tasks::unmet(view, TaskId(1))?.len(), 1);
                 Ok(())
             })
             .unwrap();

@@ -1,6 +1,7 @@
 use crate::import::{Contents, history, message};
 use crate::objects::{self, RawCommit, Reader, diff, main_line};
 use crate::program::{check, local, run, run_far};
+use crate::public;
 use crate::past::{dir_of, objects_of, take};
 use crate::write::{TRUNK, Writer};
 use crate::{Change, Commit, Incoming, Origin, without_password};
@@ -18,6 +19,8 @@ use std::time::Duration;
 const ASKING: Duration = Duration::from_secs(60);
 /// The first push of a large project takes a while.
 const SENDING: Duration = Duration::from_secs(3600);
+/// The same where others say what the remote is: they share the places for it.
+const SENDING_FOR_OTHERS: Duration = Duration::from_secs(600);
 /// With more of them than this, Git gets slower.
 const MANY_PACKS: usize = 50;
 
@@ -31,6 +34,8 @@ pub struct Mirror {
     past: PathBuf,
     branch: String,
     remote: Option<String>,
+    /// Whoever names an address may have nothing to do with this computer: see [`crate::public`].
+    is_for_others: bool,
     tip: Mutex<Tip>,
     talking: Mutex<()>,
     stop: AtomicBool,
@@ -57,6 +62,11 @@ impl Mirror {
     /// Whoever takes trunk back to an older state, such as a backup, removes the directory first. It
     /// grows back, and what the remote had more comes in as news.
     pub fn open(dir: &Path, branch: &str, remote: Option<&str>) -> Result<Mirror> {
+        Mirror::open_for(false, dir, branch, remote)
+    }
+
+    /// `is_for_others`: people from elsewhere say what the remote is, and what to import.
+    pub fn open_for(is_for_others: bool, dir: &Path, branch: &str, remote: Option<&str>) -> Result<Mirror> {
         remote.map(check_address).transpose()?;
         if check(local(dir).args(["check-ref-format", "--branch", branch]), "read the name of the branch").ok().flatten().is_none() {
             // Without Git this fails too, and says so.
@@ -75,6 +85,7 @@ impl Mirror {
             past,
             branch: format!("refs/heads/{branch}"),
             remote: remote.map(String::from),
+            is_for_others,
             tip: Mutex::new(Tip { change: ChangeId(0), tree: *EMPTY_TREE, commit: None }),
             talking: Mutex::new(()),
             stop: AtomicBool::new(false),
@@ -193,7 +204,7 @@ impl Mirror {
             }
             if let Some(tip) = &tip {
                 let to = format!("{tip}:{}", self.branch);
-                self.far(&["push", "--porcelain", "--no-signed", "--no-follow-tags", "--recurse-submodules=no", "--", remote, &to], "push", SENDING)?;
+                self.far(&self.dir, remote, &["push", "--porcelain", "--no-signed", "--no-follow-tags", "--recurse-submodules=no", "--", remote, &to], "push", SENDING)?;
             }
         }
         self.tidy()?;
@@ -257,12 +268,10 @@ impl Mirror {
     ///
     /// Contents that only the past has stay in Git: `store` gets their names, for [`crate::Past::content`].
     /// If this fails, nothing may refer to it, and [`Mirror::forget`] clears up.
-    ///
-    /// Gives the paths that Knujia can't hold. They stay in the mirror.
-    pub fn import<S: Source>(&self, from: &str, store: &mut S, keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Vec<String>> {
+    pub fn import<S: Source>(&self, from: &str, store: &mut S, keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<()> {
         let _talking = lock(&self.talking);
         check_address(from)?;
-        let Some(head) = self.ask(from, "HEAD")? else { return Ok(vec![]) };
+        let Some(head) = self.ask(from, "HEAD")? else { return Ok(()) };
         // Somebody may have been here before and been interrupted.
         self.forget()?;
         make(&self.past)?;
@@ -270,9 +279,8 @@ impl Mirror {
             take(&objects, &self.past.join("objects"), !cfg!(target_os = "macos"))?;
         }
         self.fetch(&self.past, from, "HEAD", "refs/knujia/import")?;
-        let left_out = history(&self.past, &head, store, keep)?;
-        begin_with(&self.past, &self.dir)?;
-        Ok(left_out)
+        history(&self.past, &head, store, keep)?;
+        begin_with(&self.past, &self.dir)
     }
 
     /// Deletes what the project came with.
@@ -314,17 +322,19 @@ impl Mirror {
 
     /// The commit that a name stands for in another repository.
     fn ask(&self, remote: &str, name: &str) -> Result<Option<String>> {
-        let out = self.far(&["ls-remote", "--", remote, name], "reach the other repository", ASKING)?;
+        let out = self.far(&self.dir, remote, &["ls-remote", "--", remote, name], "reach the other repository", ASKING)?;
         Ok(String::from_utf8_lossy(&out).lines().find_map(|line| line.split_once('\t').filter(|(_, n)| *n == name).map(|(commit, _)| commit.into())))
     }
 
     fn fetch(&self, repo: &Path, remote: &str, name: &str, to: &str) -> Result<()> {
         let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--update-shallow", "--", remote, &format!("+{name}:{to}")];
-        run_far(repo, &args, "fetch", SENDING, &self.stop).map(drop)
+        self.far(repo, remote, &args, "fetch", SENDING).map(drop)
     }
 
-    fn far(&self, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>> {
-        run_far(&self.dir, args, what, limit, &self.stop)
+    fn far(&self, repo: &Path, remote: &str, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>> {
+        let only = self.is_for_others.then(|| public::settings(remote)).transpose()?;
+        let limit = if self.is_for_others { limit.min(SENDING_FOR_OTHERS) } else { limit };
+        run_far(repo, only.as_deref(), args, what, limit, &self.stop)
     }
 
     fn branch_name(&self) -> &str {

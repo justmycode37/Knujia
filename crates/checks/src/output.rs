@@ -76,7 +76,7 @@ pub fn telling(output: &[u8], dir: &Path) -> String {
 }
 
 /// A line as it would look on a terminal in the end, without colours.
-pub fn plain(line: &str) -> String {
+fn plain(line: &str) -> String {
     let line = line.trim_end();
     let line = line.rsplit('\r').next().unwrap_or(line);
     let mut out = String::new();

@@ -1,9 +1,9 @@
-use knujia_checks::{Ended, Entrance, Group, Outcome, Preview, Products, Running, Slots, Stop, guard, inside, run, start};
+use knujia_checks::{Ended, Outcome, Slots, Stop, guard, inside, run};
 use knujia_core::objects::{Draft, FileRef, Kind, MemoryStore, EMPTY_TREE};
 use knujia_core::policy::{Check, Measure};
-use knujia_core::{Hash, Result};
+use knujia_core::Hash;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -103,5 +103,4 @@ fn wait_for<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
 mod endings;
 mod escapes;
 mod output;
-mod products;
 mod warm;

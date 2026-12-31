@@ -1,20 +1,29 @@
 //! HTTP to one hub, as little of it as is needed. Whatever breaks on the way is tried again: every
 //! call has an id, and the hub answers a call that it has seen before with its first answer.
 
+use crate::line::{Address, Line};
 use crate::local;
 use knujia_core::{Error, Result, VERSION, err, plug};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long a hub may be away before we give up. It takes a second or two to start again.
 const AWAY: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 15_000 });
 /// The same for one that we can't start.
 const FAR: Duration = Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 5000 });
+/// The same for one that isn't there yet, while something in front of it answers.
+const BEGINS: Duration = Duration::from_millis(if cfg!(test) { 2000 } else { 45_000 });
+/// How long a line to a hub elsewhere is good for when nobody uses it. After that, something on the way may have
+/// forgotten it without a word, such as when this computer was asleep.
+const FRESH: Duration = Duration::from_secs(20);
+/// How long a hub elsewhere is where it was, if nobody has asked it anything. Later, somebody else may be there.
+const STAYS: Duration = Duration::from_secs(300);
 /// How often it may end while it has our call. More than that, and our call may be the reason.
 const ENDS: u32 = 20;
 /// How long the hub may think about something, on top of what the call wants to wait.
@@ -26,13 +35,14 @@ const LINE: u64 = 64 << 10;
 
 pub struct Connection {
     hub: String,
-    /// Host and port.
-    address: String,
+    address: Address,
+    /// Where a hub elsewhere is at the moment, and when it last answered there. It may move when it begins again.
+    now_at: Mutex<Option<(Address, SystemTime)>>,
     token: String,
     /// It opens everything, and not only what one agent may do.
     is_persons: bool,
-    /// Open connections that nobody is using.
-    idle: Mutex<Vec<BufReader<TcpStream>>>,
+    /// Open lines that nobody is using: where they lead, and since when.
+    idle: Mutex<Vec<(Address, SystemTime, BufReader<Line>)>>,
     /// The hub has said its version, and if it was older than we are, it has been started again.
     is_checked: AtomicBool,
     /// What the hub said last.
@@ -49,13 +59,13 @@ pub fn at_once() -> Duration {
 impl Connection {
     /// With the token of an agent.
     pub fn new(hub: &str, token: &str) -> Result<Connection> {
-        let address = hub.strip_prefix("http://").map(|rest| rest.trim_end_matches('/'));
-        let Some(address) = address.filter(|address| !address.is_empty() && !token.contains(['\r', '\n']) && !address.contains(['/', ' ', '\r', '\n'])) else {
-            return Err(err!("bad_address", "{hub} is no address of a hub.").next("It looks like http://10.0.0.5:7420. For a hub behind https, use a tunnel such as ssh -L 7420:localhost:7420."));
-        };
-        let has_port = address.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok());
-        let address = if has_port { address.into() } else { format!("{address}:80") };
-        Ok(Connection { hub: hub.into(), address, token: token.into(), is_persons: false, idle: Mutex::default(), is_checked: AtomicBool::new(false), version: Mutex::default() })
+        if token.contains(['\r', '\n']) {
+            return Err(err!("bad_address", "This is no token."));
+        }
+        Ok(Connection {
+            hub: hub.into(), address: Address::of(hub)?, now_at: Mutex::default(), token: token.into(), is_persons: false, idle: Mutex::default(),
+            is_checked: AtomicBool::new(false), version: Mutex::default(),
+        })
     }
 
     /// With the token of the person.
@@ -70,6 +80,7 @@ impl Connection {
         let mut until = Instant::now() + away;
         let mut nap = SHORT;
         let mut ends = 0;
+        let mut begins = false;
         loop {
             let error = match self.send(path, headers, body, wait + THINK) {
                 Ok((status, answer, version)) => {
@@ -88,6 +99,9 @@ impl Connection {
             // It was there, perhaps for as long as the call wanted to wait, so the next one gets time too.
             if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) && ends < ENDS {
                 (ends, until, nap) = (ends + 1, Instant::now() + away, SHORT);
+            }
+            if error.kind() == ErrorKind::NotConnected && !begins {
+                (begins, until) = (true, Instant::now() + BEGINS);
             }
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::PermissionDenied) || Instant::now() > until {
                 return Err(self.down(&error));
@@ -118,10 +132,10 @@ impl Connection {
     fn down(&self, error: &io::Error) -> Error {
         let next = if local::is_local(&self.hub) {
             "Try again. Your files are safe, and nothing is done twice."
-        } else if self.address.starts_with("localhost:") {
+        } else if !self.address.is_safe {
             "It is behind a tunnel: ask the person to open that again. What you edit meanwhile is safe, and gets there by itself."
         } else {
-            "Ask the person whether both computers are on and online. What you edit meanwhile is safe, and gets there by itself."
+            "Ask the person whether this computer is online. What you edit meanwhile is safe, and gets there by itself."
         };
         err!("hub_down", "The hub at {} does not answer: {error}.", self.hub).status(503).next(next)
     }
@@ -149,30 +163,53 @@ impl Connection {
     }
 
     fn send(&self, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
-        let head = format!(
-            "POST /api/{path} HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {}\r\ncontent-type: application/octet-stream\r\n{headers}content-length: {}\r\n\r\n",
-            self.address, self.token, body.len()
-        );
-        // A connection that was idle may be closed on the other side. Then a new one is worth a try
-        // at once.
-        let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
-        if let Some(stream) = idle
-            && let Ok(answer) = self.exchange(stream, &head, body, patience)
+        if !self.address.is_safe {
+            return self.send_to(&self.address, "POST", path, headers, body, patience);
+        }
+        // What stands in front of it lets people in. The rest goes the short way.
+        let is_short = path.starts_with("p/");
+        let to = if is_short { self.place()? } else { self.address.clone() };
+        let answer = self.send_to(&to, "POST", path, headers, body, patience).and_then(is_from_hub);
+        if is_short {
+            *self.now_at.lock().unwrap_or_else(PoisonError::into_inner) = answer.is_ok().then(|| (to, SystemTime::now()));
+        }
+        answer
+    }
+
+    /// Where the hub is now. Its own address says so, and starts it if it sleeps, and only what that says gets the token.
+    fn place(&self) -> io::Result<Address> {
+        let mut now_at = self.now_at.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, _)) = now_at.as_ref().filter(|(_, since)| since.elapsed().is_ok_and(|since| since < STAYS)) {
+            return Ok(at.clone());
+        }
+        #[derive(Deserialize)]
+        struct About {
+            at: Option<String>,
+        }
+        let (_, answer, _) = self.send_to(&self.address, "GET", "", "", b"", BEGINS).and_then(is_from_hub)?;
+        let about: About = serde_json::from_slice(&answer).map_err(|_| no_hub())?;
+        let at = about.at.map_or(Ok(self.address.clone()), |at| Address::of(&at).ok().filter(|at| at.is_safe).ok_or_else(no_hub))?;
+        Ok(now_at.insert((at, SystemTime::now())).0.clone())
+    }
+
+    fn send_to(&self, to: &Address, method: &str, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
+        // Whoever asks where the hub is needn't say who they are.
+        let token = if method == "GET" { String::new() } else { format!("authorization: Bearer {}\r\n", self.token) };
+        let head = format!("{method} /api/{path} HTTP/1.1\r\nhost: {}\r\n{token}content-type: application/octet-stream\r\n{headers}content-length: {}\r\n\r\n", to.host(), body.len());
+        let idle = {
+            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            idle.retain(|(at, since, _)| !at.is_safe || since.elapsed().is_ok_and(|since| since < FRESH));
+            idle.iter().rposition(|(at, ..)| at == to).map(|i| idle.swap_remove(i).2)
+        };
+        // One that was idle may be closed on the other side. Then a new one is worth a try at once.
+        if let Some(line) = idle
+            && let Ok(answer) = self.exchange(to, line, &head, body, patience)
         {
             return Ok(answer);
         }
-        let mut last = io::Error::new(ErrorKind::NotFound, "there is no such address");
-        for address in self.address.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&address, Duration::from_secs(5).min(patience)) {
-                Ok(stream) => {
-                    stream.set_nodelay(true)?;
-                    self.make_sure(&stream)?;
-                    return self.exchange(BufReader::with_capacity(64 << 10, stream), &head, body, patience);
-                }
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
+        let line = Line::open(to, Duration::from_secs(5).min(patience))?;
+        self.make_sure(line.socket())?;
+        self.exchange(to, BufReader::with_capacity(64 << 10, line), &head, body, patience)
     }
 
     /// Before a token goes to a hub on this computer, it has to be the hub.
@@ -180,19 +217,19 @@ impl Connection {
         if !local::is_local(&self.hub) {
             return Ok(());
         }
-        // Whoever is behind walls has only a token of their own there.
+        // An agent in the sandbox of its program sends only its own token there.
         match local::is_with_hub(stream)? || !self.is_persons {
             true => Ok(()),
             false => Err(io::Error::new(ErrorKind::PermissionDenied, "from inside this sandbox nobody can tell whether it is the hub. Use Knujia's tools instead of the command line, they run outside of it")),
         }
     }
 
-    fn exchange(&self, mut stream: BufReader<TcpStream>, head: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
-        stream.get_ref().set_read_timeout(Some(patience))?;
-        stream.get_ref().set_write_timeout(Some(patience))?;
+    fn exchange(&self, to: &Address, mut stream: BufReader<Line>, head: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
+        stream.get_ref().socket().set_read_timeout(Some(patience))?;
+        stream.get_ref().socket().set_write_timeout(Some(patience))?;
         let out = stream.get_mut();
         // The hub may refuse a body before it has all of it. Then its answer says why.
-        let sent = out.write_all(head.as_bytes()).and_then(|()| out.write_all(body));
+        let sent = out.write_all(head.as_bytes()).and_then(|()| out.write_all(body)).and_then(|()| out.flush());
         plug::moment();
         let (status, answer, stays_open, version) = match receive(&mut stream) {
             Err(e) => return Err(sent.err().unwrap_or(e)),
@@ -200,10 +237,19 @@ impl Connection {
         };
         plug::moment();
         if sent.is_ok() && stays_open {
-            self.idle.lock().unwrap_or_else(PoisonError::into_inner).push(stream);
+            self.idle.lock().unwrap_or_else(PoisonError::into_inner).push((to.clone(), SystemTime::now(), stream));
         }
         Ok((status, answer, version))
     }
+}
+
+fn no_hub() -> io::Error {
+    io::Error::new(ErrorKind::NotConnected, "something else answers there")
+}
+
+/// What stands in front of a hub elsewhere answers itself as long as the hub isn't there.
+fn is_from_hub(answer: (u16, Vec<u8>, Option<String>)) -> io::Result<(u16, Vec<u8>, Option<String>)> {
+    if answer.2.is_some() { Ok(answer) } else { Err(no_hub()) }
 }
 
 /// Nobody here has a token that the hub knows. One on this computer lets its person in when it starts.
@@ -304,10 +350,15 @@ mod tests {
     }
 
     #[test]
+    fn nothing_but_a_token_gets_into_a_request() {
+        assert!(Connection::new("https://a", "t\r\nx: y").is_err_and(|e| e.is("bad_address")));
+    }
+
+    #[test]
     fn a_hub_that_ends_while_we_wait_is_asked_again() {
         let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        // The name of another computer, or a real hub would be started.
-        let link = Connection { hub: "http://10.0.0.5:7420".into(), address: hub.local_addr().unwrap().to_string(), ..Connection::new("http://10.0.0.5:7420", "t").unwrap() };
+        // The end of a tunnel, or a real hub would be started.
+        let link = Connection::new(&format!("http://localhost:{}", hub.local_addr().unwrap().port()), "t").unwrap();
         let ends = std::thread::spawn(move || {
             let heard = |stream: &TcpStream| BufReader::new(stream).lines().map_while(io::Result::ok).take_while(|line| !line.is_empty()).count();
             let (first, _) = hub.accept().unwrap();
@@ -320,15 +371,5 @@ mod tests {
         });
         assert_eq!(link.post("p/x/start", "", b"", Duration::from_secs(50)).unwrap(), b"hi");
         ends.join().unwrap();
-    }
-
-    #[test]
-    fn an_address_is_checked() {
-        for hub in ["https://a", "a:1", "http://", "http://a/b", "http://a\r\nx: y"] {
-            assert!(Connection::new(hub, "t").is_err_and(|e| e.is("bad_address")), "{hub}");
-        }
-        assert_eq!(Connection::new("http://a/", "t").unwrap().address, "a:80");
-        assert_eq!(Connection::new("http://[::1]:7420", "t").unwrap().address, "[::1]:7420");
-        assert!(Connection::new("http://a", "t\r\nx: y").is_err());
     }
 }

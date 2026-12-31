@@ -16,11 +16,8 @@ The project is an invented parcel shop, 49 files with tests, connected as a pers
 | What stopped them | Now |
 |---|---|
 | Antigravity asked the person for a tax rate and a discount that the other two were writing at that moment. When it looked for them first, it asked whether it should wait. | AGENTS.md says to look in `show`, and how to wait. Whoever stops in the middle hears who is on what. |
-| The site said "Nothing new yet" after two wishes had come true. | AGENTS.md asks for the words for the person, and all who landed since gave them. |
-| "fernpost/order.py: only postage is discounted" and "Knujia tests pass" stood above what was new. | The page shows no sentence about code or without a number, and never how many tests pass. |
 | Claude Code took "pat (a person)" for somebody else than its own person, and asked which of the two was right. | If there is only one, it is "your person". |
 | `start` was called with a field that doesn't exist, `land` three times until all fields were there. | AGENTS.md names the field, and all that is missing is said at once. |
 | What the person said to all missed those who joined after it, and those who hadn't heard it yet when somebody answered. | It reaches all who are there. What a person has said to all in the last day is the first thing a newcomer hears, once. In the fifth round both who came later got it with `start`. |
-| The words for the person had code in them: "a \"express\": true flag", "`quote 1200 north turbo` gives 10.05 €". | More than one word between backticks, `": true` and options such as `-q` are refused, with an example of what is meant. Of 57 texts from our trials and our own project that hits the two with code. In the fifth round Claude Code was refused once and wrote two seconds later: "Customers can now ask for Turbo when asking what a parcel costs." |
 
-**Not solved.** Wishes that somebody tells their own program are on Today when they come true, but never under Goals. Code without any mark still gets through: "fernpost quote 1200 north turbo" in quotation marks looks like something a person says.
+These rounds are older than the chat and the site as they are now.

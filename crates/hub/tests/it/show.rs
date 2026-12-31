@@ -206,9 +206,6 @@ fn lines_files_and_directories() {
 fn however_many_are_at_work_what_waits_is_seen() {
     let world = world();
     let mut ann = world.agent("ann");
-    for port in 0..4 {
-        ann.ok("say", json!({ "to": "all", "text": format!("Which is better, {port}{}?", " or another one".repeat(9)) }));
-    }
     for i in 0..20 {
         let mut agent = world.agent(&format!("agent-{i}"));
         agent.start(&format!("{i} {}", "a long title ".repeat(7)));
@@ -216,7 +213,7 @@ fn however_many_are_at_work_what_waits_is_seen() {
         agent.save();
     }
     let glance = show(&mut ann, "");
-    assert!(text(&glance["not_answered"]).contains("better, 3") && text(&glance["trunk"]).contains("C1"), "{glance:#}");
+    assert!(text(&glance["trunk"]).contains("C1"), "{glance:#}");
     assert!(text(&glance["team"]).contains("agent-"), "{glance:#}");
 }
 
@@ -243,7 +240,7 @@ fn an_agent_and_its_edits() {
     ben.write("src/queue.rs", &QUEUE.replace("next(&mut self)", "next(&mut self, wait: u32)").replace("push(job)", "insert(0, job)"));
     ben.write("notes.txt", "one\ntwo\n");
     ben.ok("save", json!({ "note": "Queue::next gets a wait." }));
-    for (reply, who) in [(show(&mut ann, "ben"), Some("ben")), (show(&mut ben, "me"), None)] {
+    for (reply, who) in [(show(&mut ann, "ben"), Some("ben (model)")), (show(&mut ben, "me"), None)] {
         assert_eq!((reply["agent"].as_str(), reply["on"].as_str(), reply["note"].as_str()), (who, Some("W2: T2 A queue that waits"), Some("Queue::next gets a wait.")), "{reply:#}");
         let edits = text(&reply["edits"]);
         assert!(edits.contains("src/queue.rs: Queue::next() takes wait: u32 too; body of Queue::push()"), "{edits}");
@@ -254,7 +251,7 @@ fn an_agent_and_its_edits() {
     let diff = text(&lines["diff"]["src/queue.rs"]);
     assert!(diff.contains("\n@@ 8 Queue::next()\n") && diff.contains("\n-    pub fn next(&mut self) -> Option<u32> {\n+    pub fn next(&mut self, wait: u32) -> Option<u32> {\n"), "{diff}");
     let glance = show(&mut ann, "");
-    assert_eq!(glance["team"], json!(["ben: T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first"]), "{glance:#}");
+    assert_eq!(glance["team"], json!(["ben (model): T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first (model)"]), "{glance:#}");
 }
 
 #[test]
@@ -443,7 +440,7 @@ fn everything_with_an_id() {
     for id in ["C3", "S2", "W2"] {
         let look = |ben: &mut Agent, path: &str| ben.ok("show", json!({ "what": id, "path": path }));
         let one = look(&mut ben, "src/queue.rs");
-        assert!(one["diff"].get("src/queue.rs").is_some() && one.get("why").is_none() && one.get("wished_for").is_none(), "{one:#}");
+        assert!(one["diff"].get("src/queue.rs").is_some() && one.get("why").is_none(), "{one:#}");
         // A dot is everything.
         let all = look(&mut ben, ".");
         assert_eq!(all["diff"]["src/queue.rs"], one["diff"]["src/queue.rs"]);
@@ -454,14 +451,13 @@ fn everything_with_an_id() {
     has(show(&mut ben, &save), &["of ann (W2)", "src/worker.rs: body of work()"]);
     has(show(&mut ben, "C1..C3"), &["C3 by ann", "C2 by first", "src/queue.rs: new"]);
     has(show(&mut ben, "C2.."), &["C3 by ann", "src/queue.rs: body of Queue::next()"]);
-    has(show(&mut ben, "next"), &["wished for", "T2"]);
+    has(show(&mut ben, "next"), &["C3 by ann"]);
     person.ok("say", json!({ "text": "Can it do two jobs at once?" }));
-    has(show(&mut ben, ""), &["not answered:\n- M", "pia to", "Can it do two jobs at once?"]);
-    let id = show(&mut ben, "")["not_answered"][0].as_str().unwrap().split(' ').next().unwrap().to_string();
-    has(show(&mut ben, &id), &["Can it do two jobs at once?"]);
+    has(show(&mut ben, "chat"), &["M2 from pia (your person) to all: Can it do two jobs at once?"]);
+    let id = "M2";
+    has(show(&mut ben, id), &["Can it do two jobs at once?"]);
     ben.ok("say", json!({ "text": "Yes, it can.", "to": id }));
-    assert_eq!(show(&mut ben, "").get("not_answered"), None);
-    has(show(&mut ben, &id), &["replies:", "Yes, it can."]);
+    has(show(&mut ben, id), &["replies:", "Yes, it can."]);
     for nothing in ["C99", "T99", "S99", "M99", "K99", "W99"] {
         assert!(ben.fails("show", json!({ "what": nothing })).is("not_found"));
     }
@@ -741,7 +737,7 @@ fn what_somebody_is_just_writing_says_whose_it_is() {
     bob.save();
     for what in ["record", "record()"] {
         let error = ann.fails("show", json!({ "what": what }));
-        assert!(error.is("not_found") && error.next == ["bob is writing it: show src/ledger.py:record --at bob"], "{error:?}");
+        assert!(error.is("not_found") && error.next == ["bob is writing it: show src/ledger.py:record --at W2"], "{error:?}");
     }
     assert!(text(&ann.ok("show", json!({ "what": "src/ledger.py:record", "at": "bob" }))["code"]).contains("def record"));
 }
@@ -772,13 +768,11 @@ fn a_version_has_the_name_that_somebody_gave_it() {
     ben.ok("say", json!({ "to": "C3", "text": "Is that so?" }));
     assert!(text(&show(&mut ann, "\"went to the shop\"")).contains("C3"));
     let notes = text(&show(&mut ann, "C3")["said"]);
-    assert!(notes.contains("1.4, as it went to the shop") && !notes.contains("Is that so"), "{notes}");
+    assert!(notes.contains("1.4, as it went to the shop") && notes.contains("Is that so"), "{notes}");
     assert!(show(&mut ann, "C4").get("said").is_none());
-    // Whoever knows better takes the place of what was said.
-    let better = ann.ok("say", json!({ "to": said["sent"], "text": "1.5, as it went to the shop" }));
-    assert_eq!(better["replaces"], said["sent"]);
-    let notes = text(&show(&mut ben, "C3")["said"]);
-    assert!(notes.contains("1.5") && !notes.contains("1.4"), "{notes}");
+    // Whoever knows better stands below it.
+    ann.ok("say", json!({ "to": said["sent"], "text": "1.5, as it went to the shop" }));
+    assert!(show(&mut ben, "C3")["said"][2].as_str().unwrap().ends_with("1.5, as it went to the shop"));
     assert!(ben.fails("say", json!({ "to": "C99", "text": "1.6" })).is("not_found"));
     // Nobody who works on a file gets to hear it.
     assert!(!render(&ben.start("Edit a.txt")).contains("went to the shop"));

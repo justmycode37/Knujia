@@ -65,14 +65,14 @@ fn landing_again_while_the_line_moves_replaces_or_follows() {
 fn nobody_is_told_to_stop_while_something_comes_back() {
     let world = World::new();
     let (ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    world.person("eve").ok("task", json!({ "title": "Build it" }));
+    world.person("eve").ok("task", json!({ "tasks": ["Build it", { "title": "Paint it", "needs": "T1" }] }));
     ben.ok("start", json!({ "what": "T1" }));
     let turn = |all: &[&str]| world.project.write(|tx| all.iter().try_for_each(|sql| tx.run(sql, ()).map(drop))).unwrap();
     for i in 0..60 {
         std::thread::scope(|threads| {
             threads.spawn(|| match i % 2 {
-                0 => turn(&["UPDATE tasks SET state = 'open', agent = NULL"]),
-                _ => turn(&["UPDATE workspaces SET state = 'lost' WHERE agent = 'ann'", "UPDATE tasks SET state = 'taken', agent = 'ben'"]),
+                0 => turn(&["UPDATE tasks SET state = 'open', agent = NULL WHERE id = 1"]),
+                _ => turn(&["UPDATE workspaces SET state = 'lost' WHERE agent = 'ann'", "UPDATE tasks SET state = 'taken', agent = 'ben' WHERE id = 1"]),
             });
             // Several times, so that one of them falls right between.
             for _ in 0..4 {
@@ -139,14 +139,14 @@ fn rules_in_memory_are_those_committed_last_and_none_gets_lost() {
             // All of them know the old rules before the first one can write.
             world.project.write(|_| {
                 threads.spawn(|| says(json!({ "checks": [{ "name": &check, "run": "true" }] })).unwrap());
-                threads.spawn(|| says(json!({ "agents": i })).unwrap());
+                threads.spawn(|| says(json!({ "approvals": i })).unwrap());
                 threads.spawn(|| says(json!({ "approvals": 7 })).unwrap_err());
                 std::thread::sleep(Duration::from_millis(20));
                 Ok(())
             }).unwrap();
         });
         let rules = world.project.policy();
-        assert_eq!((&*rules.checks[0].name, rules.agents, rules.approvals), (&*check, i, 0), "round {i}");
+        assert_eq!((&*rules.checks[0].name, rules.approvals), (&*check, i), "round {i}");
         let stored = world.column("SELECT value FROM settings WHERE key = 'policy'").remove(0);
         assert_eq!(serde_json::from_str::<Policy>(&stored).unwrap(), *rules, "round {i}");
     }

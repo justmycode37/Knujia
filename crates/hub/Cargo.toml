@@ -21,21 +21,21 @@ hyper-util.workspace = true
 knujia-checks.workspace = true
 knujia-code.workspace = true
 knujia-core.workspace = true
-knujia-folder.workspace = true
 knujia-git.workspace = true
-libc.workspace = true
 memchr.workspace = true
 parking_lot.workspace = true
-percent-encoding.workspace = true
 rayon.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
 http-body-util = { workspace = true, features = ["channel"] }
 knujia-client.workspace = true
+libc.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util"] }

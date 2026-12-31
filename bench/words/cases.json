@@ -106,7 +106,7 @@
     "expect": {
       "tool": "land",
       "must_have": ["summary", "why"],
-      "must_not_have": ["people", "proof", "more"],
+      "must_not_have": ["proof", "more"],
       "checks": []
     }
   },
@@ -117,7 +117,7 @@
     "expect": {
       "tool": "land",
       "must_have": ["summary", "why", "more"],
-      "must_not_have": ["people", "proof"],
+      "must_not_have": ["proof"],
       "checks": [
         {"field": "more", "equals": true}
       ]
@@ -130,7 +130,7 @@
     "expect": {
       "tool": "land",
       "must_have": ["summary", "why", "more"],
-      "must_not_have": ["people", "proof"],
+      "must_not_have": ["proof"],
       "checks": [
         {"field": "more", "equals": true}
       ]
@@ -143,7 +143,7 @@
     "expect": {
       "tool": "land",
       "must_have": ["summary", "why", "ruled_out"],
-      "must_not_have": ["people", "proof", "more"],
+      "must_not_have": ["proof", "more"],
       "checks": [
         {"field": "ruled_out", "matches": "(?i)cach|memor|stale"}
       ]
@@ -156,61 +156,60 @@
     "expect": {
       "tool": "land",
       "must_have": ["summary", "why", "ruled_out"],
-      "must_not_have": ["people", "proof", "more"],
+      "must_not_have": ["proof", "more"],
       "checks": [
         {"field": "ruled_out", "matches": "(?i)gc|commit"}
       ]
     }
   },
   {
-    "id": "land_people_and_decision",
+    "id": "land_plain_with_decision",
     "source": "hub/C36",
-    "situation": "The person asked for local instant photo search. You finished and tested it. It works completely offline on their Mac: search now finds photos immediately as you type. You decided against sending photos to a cloud server because it would expose their private photos—the person should see that decision so they can overrule it if they want. No screenshots or measurements were recorded. Hand it in.",
+    "situation": "The person asked for local instant photo search. You finished and tested it. It works completely offline on their Mac: search now finds photos immediately as you type. You decided against sending photos to a cloud server because it would expose their private photos. No screenshots or measurements were recorded. Hand it in.",
     "expect": {
       "tool": "land",
-      "must_have": ["summary", "why", "people"],
+      "must_have": ["summary", "why", "ruled_out"],
       "must_not_have": ["more", "proof"],
       "checks": [
-        {"field": "people", "matches": "(?im)^Not:"},
-        {"field": "people", "not_matches": "(?i)\\.rs\\b|\\.py\\b|refactor|mutex|crate|endpoint"}
+        {"field": "summary", "not_matches": "(?i)\\.rs\\b|\\.py\\b|refactor|mutex|crate|endpoint"}
       ]
     }
   },
   {
-    "id": "land_people_proof_before_after_perf",
+    "id": "land_proof_before_after_perf",
     "source": "hub/C119",
-    "situation": "The person asked to make search much faster. You finished and verified the fix: search now responds instantly instead of hanging, dropping latency from 1.4 s down to 2 ms (measured on the benchmark). Hand in the finished task with both the plain-English update for the person and the before-and-after measurement.",
+    "situation": "The person asked to make search much faster. You finished and verified the fix: search now responds instantly instead of hanging, dropping latency from 1.4 s down to 2 ms (measured on the benchmark). Hand in the finished task with the before-and-after measurement.",
     "expect": {
       "tool": "land",
-      "must_have": ["summary", "why", "people", "proof"],
+      "must_have": ["summary", "why", "proof"],
       "must_not_have": ["more"],
       "checks": [
         {"field": "proof", "any_matches": "1\\.4\\s*s\\s*->\\s*2\\s*ms"},
-        {"field": "people", "not_matches": "(?i)\\.rs\\b|refactor|mutex|crate"}
+        {"field": "summary", "not_matches": "(?i)\\.rs\\b|refactor|mutex|crate"}
       ]
     }
   },
   {
-    "id": "land_people_proof_before_after_images",
+    "id": "land_proof_before_after_images",
     "source": "hub/M800",
-    "situation": "The person asked to clean up the crowded project overview page. You finished and tested the new layout, and captured `before.png` and `after.png` showing the old layout vs the new cleaner overview. Hand in the finished work with the person-facing note and the before-and-after visual proof.",
+    "situation": "The person asked to clean up the crowded project overview page. You finished and tested the new layout, and captured `before.png` and `after.png` showing the old layout vs the new cleaner overview. Hand in the finished work with the before-and-after visual proof.",
     "expect": {
       "tool": "land",
-      "must_have": ["summary", "why", "people", "proof"],
+      "must_have": ["summary", "why", "proof"],
       "must_not_have": ["more"],
       "checks": [
         {"field": "proof", "any_matches": "before\\.png\\s*->\\s*after\\.png"},
-        {"field": "people", "not_matches": "(?i)\\.rs\\b|\\.css\\b|refactor|crate"}
+        {"field": "summary", "not_matches": "(?i)\\.rs\\b|\\.css\\b|refactor|crate"}
       ]
     }
   },
   {
-    "id": "land_people_proof_clip_and_ruled_out",
+    "id": "land_proof_clip_and_ruled_out",
     "source": "hub/C41",
     "situation": "The person asked for live updates on the dashboard without refreshing the browser. You finished and tested it, and recorded `live-demo.mp4` showing changes appearing automatically. You also ruled out polling every second because an event stream avoids load and lag. Hand in the finished work.",
     "expect": {
       "tool": "land",
-      "must_have": ["summary", "why", "people", "proof", "ruled_out"],
+      "must_have": ["summary", "why", "proof", "ruled_out"],
       "must_not_have": ["more"],
       "checks": [
         {"field": "proof", "any_matches": "live-demo\\.mp4"},
@@ -326,30 +325,26 @@
     }
   },
   {
-    "id": "say_person_options_storage",
-    "source": "docs/idea.md",
-    "situation": "You are implementing photo indexing for the person and hit a genuine product decision only they can make: either index photos only locally on their Mac (nothing leaves the device, slightly slower first scan) or use a remote indexing service (faster, but uploads thumbnails). You recommend local-only and will proceed with it if they don't reply. Ask the person now with clear choices.",
+    "id": "say_to_all",
+    "source": "hub/talk.rs",
+    "situation": "You just learned that port 7421 on this computer is taken by another project, so nobody's tests should use it. Nobody in particular has to know it first: tell everybody in the project's chat.",
     "expect": {
       "tool": "say",
-      "must_have": ["to", "text", "options"],
+      "must_have": ["text"],
       "checks": [
-        {"field": "to", "equals_ci": "person"},
-        {"field": "options", "min_len": 2, "all_match": ":"},
-        {"field": "options", "first_matches": "(?i)local|mac|here|device|only"}
+        {"field": "text", "matches": "7421"}
       ]
     }
   },
   {
-    "id": "say_person_options_format",
-    "source": "trial/CHANGED_MIND",
-    "situation": "The person asked for an expense export that works with their accountant's software, without specifying whether dates should use ISO format (YYYY-MM-DD, works with most tools) or German format (DD.MM.YYYY, matches their bank statements). You want to proceed with ISO format unless they choose otherwise. Ask the person with choices and what each choice entails.",
+    "id": "say_about_a_change_to_somebody",
+    "source": "hub/talk.rs",
+    "situation": "Change C12 by `mia-codex` removed the lock in `queue.rs`. Ask `mia-codex` in the project's chat why, so that your question stands next to C12 for whoever looks at that change later.",
     "expect": {
       "tool": "say",
-      "must_have": ["to", "text", "options"],
+      "must_have": ["text", "to"],
       "checks": [
-        {"field": "to", "equals_ci": "person"},
-        {"field": "options", "min_len": 2, "all_match": ":"},
-        {"field": "options", "first_matches": "(?i)iso|yyyy"}
+        {"field": "to", "matches": "C12"}
       ]
     }
   },
@@ -360,7 +355,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["text", "to"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "(?i)\\bM1294\\b"}
       ]
@@ -373,7 +367,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["text", "to"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "(?i)\\bM412\\b"}
       ]
@@ -386,7 +379,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["text", "to"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "(?i)\\bM305\\b"}
       ]
@@ -399,7 +391,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals": "crates/git/src/program.rs"},
         {"field": "text", "matches": "(?i)xcode|stub|mac|sandbox"}
@@ -413,7 +404,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "matches": "^crates/hub/src/server/?$"}
       ]
@@ -426,7 +416,6 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals_ci": "T30"}
       ]
@@ -439,33 +428,30 @@
     "expect": {
       "tool": "say",
       "must_have": ["to", "text"],
-      "must_not_have": ["options"],
       "checks": [
         {"field": "to", "equals_ci": "all"}
       ]
     }
   },
   {
-    "id": "task_split_wish_with_dependency",
+    "id": "task_split_with_dependency",
     "source": "trial/tasks.py",
-    "situation": "The person sent message M91 wishing: \"Let me see who owes whom and settle debts in as few payments as possible.\" Turn M91 into a goal and split it in one call into two parts that different agents can do: (1) \"Compute payment plan\" (spec: add `plan(ledger)` in `split/settle.py`, person notices: \"Finds the fewest payments\"), and (2) \"Add settle command\" (spec: print `a pays b 12.50` in `split/cli.py`, person notices: \"Shows who pays whom\"), where part 2 depends on part 1 landing first.",
+    "situation": "The person wrote: \"Let me see who owes whom and settle debts in as few payments as possible.\" Split it in one call into two parts that different agents can do: (1) \"Compute payment plan\" (spec: add `plan(ledger)` in `split/settle.py`), and (2) \"Add settle command\" (spec: print `a pays b 12.50` in `split/cli.py`), where part 2 depends on part 1 landing first.",
     "expect": {
       "tool": "task",
-      "must_have": ["asked_in", "tasks"],
+      "must_have": ["tasks"],
       "must_not_have": ["state"],
       "checks": [
-        {"field": "asked_in", "equals_ci": "M91"},
         {"field": "tasks", "min_len": 2},
         {"field": "tasks", "any_sub_nonempty": "needs"},
-        {"field": "tasks", "any_sub_nonempty": "spec"},
-        {"field": "tasks", "any_sub_nonempty": "people"}
+        {"field": "tasks", "any_sub_nonempty": "spec"}
       ]
     }
   },
   {
     "id": "task_split_existing_task_into_parts",
     "source": "hub/T52",
-    "situation": "Task T48 (\"Add bank import and JSON export\") is too big for one agent. Split existing task T48 into three parallel/ordered subtasks: \"Parse bank CSV lines\" (urgent, should run before others, spec: parse `date;name;amount;text` in `split/bank.py`), \"Add import CLI command\" (needs \"Parse bank CSV lines\", spec: wire `import` in `split/cli.py`), and \"Add JSON export command\" (independent, spec: print JSON list in `split/cli.py`, person notices: \"Exports expenses as JSON\").",
+    "situation": "Task T48 (\"Add bank import and JSON export\") is too big for one agent. Split existing task T48 into three parallel/ordered subtasks: \"Parse bank CSV lines\" (urgent, should run before others, spec: parse `date;name;amount;text` in `split/bank.py`), \"Add import CLI command\" (needs \"Parse bank CSV lines\", spec: wire `import` in `split/cli.py`), and \"Add JSON export command\" (independent, spec: print JSON list in `split/cli.py`).",
     "expect": {
       "tool": "task",
       "must_have": ["task", "tasks"],
@@ -474,32 +460,28 @@
         {"field": "task", "equals_ci": "T48"},
         {"field": "tasks", "min_len": 3},
         {"field": "tasks", "any_sub_true": "first"},
-        {"field": "tasks", "any_sub_nonempty": "needs"},
-        {"field": "tasks", "any_sub_nonempty": "people"}
+        {"field": "tasks", "any_sub_nonempty": "needs"}
       ]
     }
   },
   {
-    "id": "task_new_goal_from_person_message",
+    "id": "task_new_from_a_person",
     "source": "hub/T50",
-    "situation": "The person sent message M610: \"Please add dark mode to the project page so it isn't blinding at night.\" Turn M610 into a single new goal task with a short title, a clear spec mentioning `crates/site/src/style.css` and a visual check, and a short plain-English phrase (up to six words) of what the person will notice.",
+    "situation": "The person wrote: \"Please add dark mode to the project page so it isn't blinding at night.\" File a single new task for another agent with a short title and a clear spec mentioning `crates/site/src/style.css` and a visual check.",
     "expect": {
       "tool": "task",
-      "must_have": ["title", "spec", "asked_in", "people"],
+      "must_have": ["title", "spec"],
       "must_not_have": ["task", "state"],
-      "checks": [
-        {"field": "asked_in", "equals_ci": "M610"},
-        {"field": "people", "max_words": 8}
-      ]
+      "checks": []
     }
   },
   {
     "id": "task_add_urgent_followup_with_needs",
     "source": "hub/T60",
-    "situation": "While working on another task, you discovered a separate bug: `crates/checks/src/slots.rs` leaks temporary directories when a check times out, and it blocks upcoming reliability work. It depends on T55 landing first, and should be prioritized ahead of other open tasks. File this task for another agent with a clear spec and short person-facing phrase (\"Stops temporary files piling up\").",
+    "situation": "While working on another task, you discovered a separate bug: `crates/checks/src/slots.rs` leaks temporary directories when a check times out, and it blocks upcoming reliability work. It depends on T55 landing first, and should be prioritized ahead of other open tasks. File this task for another agent with a clear spec.",
     "expect": {
       "tool": "task",
-      "must_have": ["title", "spec", "first", "needs", "people"],
+      "must_have": ["title", "spec", "first", "needs"],
       "must_not_have": ["task", "state"],
       "checks": [
         {"field": "first", "equals": true},

@@ -6,7 +6,7 @@ use crate::{Commit, Origin};
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, NewObjects, SMALL, Source, find};
 use knujia_core::paths::path_problem;
 use knujia_core::{Error, Hash, Result, err};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,12 +18,11 @@ const MANY_BYTES: usize = 64 << 20;
 const MANY_CHANGES: usize = 5_000;
 
 /// Reads the history up to a commit. `keep` gets everything that is new, and a commit whenever one
-/// is complete; from then on `store` must have it. Gives the paths that had to be left out.
-pub fn history<S: Source>(repo: &Path, head: &str, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Vec<String>> {
+/// is complete; from then on `store` must have it.
+pub fn history<S: Source>(repo: &Path, head: &str, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<()> {
     let line = main_line(repo, &[head])?;
     let mut contents = Contents::open(repo)?;
     let now: HashSet<String> = files_of(repo, head)?;
-    let mut left_out = BTreeSet::new();
     let mut tree = *EMPTY_TREE;
     let mut some = |store: &mut S, steps: &mut Vec<(String, Vec<RawChange>)>| {
         let mut new = NewObjects::default();
@@ -48,7 +47,6 @@ pub fn history<S: Source>(repo: &Path, head: &str, store: &mut S, mut keep: impl
             let step = contents.apply(&mut draft, tree, &changes)?;
             new.trees = draft.new.trees;
             tree = step.tree;
-            left_out.extend(step.unseen.into_iter().filter(|(_, object)| object.is_some()).map(|(path, _)| path));
             let (summary, why) = message(&raw.message);
             let origin = Origin { commit: name, tree, unseen: BTreeMap::new() };
             keep(store, std::mem::take(&mut new), Some(Commit { author: raw.author, at: raw.at, summary, why, tree, origin }))?;
@@ -65,8 +63,7 @@ pub fn history<S: Source>(repo: &Path, head: &str, store: &mut S, mut keep: impl
         }
         Ok(())
     })?;
-    some(store, &mut steps)?;
-    Ok(left_out.into_iter().collect())
+    some(store, &mut steps)
 }
 
 /// Reads files out of a repository, and remembers under which hash Knujia knows them.

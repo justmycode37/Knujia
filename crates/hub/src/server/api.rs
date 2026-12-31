@@ -1,8 +1,10 @@
 //! Everything under /api. Bodies are packets (core/wire.rs), errors are JSON with their status.
 
-use super::access::{Identity, bearer, stranger, text};
+use super::access::{bearer, text};
 use super::{HERE_LASTS, Server, With, tell};
 use crate::hub::Caller;
+use crate::doors::{self, need, nothing_here};
+use crate::people::{Identity, Need, Place, stranger};
 use crate::project::Project;
 use crate::team::Newcomer;
 use crate::{Topic, db};
@@ -11,7 +13,7 @@ use axum::response::Response;
 use http_body_util::BodyExt;
 use hyper::http::request::Parts;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use hyper::{Method, Request};
+use hyper::Request;
 use knujia_core::commands::{Call, PATIENCE};
 use knujia_core::objects::{MAX_FILE, NewObjects, Source};
 use knujia_core::wire::{Blobs, Desk, Request as Asked, Response as Answered, pack, read, unpack};
@@ -26,14 +28,12 @@ use tokio::time::{Instant, timeout};
 /// Memory for all bodies that are on their way in. One that doesn't fit now waits.
 pub const ROOM_KB: usize = 1 << 20;
 /// What a request can have at most, if it brings no files. With them there is room for the largest one.
-const BODY: usize = 16 << 20;
+pub(super) const BODY: usize = 16 << 20;
 const FILES: usize = MAX_FILE as usize + (1 << 20);
 /// From here on a body may only come in if the disk has room. What is small may tidy up.
 const LARGE: usize = 64 << 10;
 /// How long nothing at all may come in the middle of a body.
 const SILENCE: Duration = Duration::from_secs(30);
-/// How long somebody who is refused may go on sending.
-const LINGER: Duration = Duration::from_secs(2);
 /// Contents in one answer. The client asks again for the rest.
 const FETCHED: usize = 8 << 20;
 /// Of the name of a model, a program or a conversation.
@@ -41,15 +41,10 @@ const NAME: usize = 200;
 
 impl Server {
     /// `Err` only when the hub ends and somebody waits.
-    /// `near`: it comes from this computer.
-    pub(super) async fn api(self: Arc<Self>, request: Request<Body>, with: &Arc<With>, near: bool) -> io::Result<Response> {
+    /// `is_through`: it came the way that people come. Any other way only a token opens something.
+    pub(super) async fn api(self: Arc<Self>, request: Request<Body>, with: &Arc<With>, is_through: bool) -> io::Result<Response> {
         let (head, mut body) = request.into_parts();
-        let answer = self.route(&head, &mut body, with, near).await;
-        if answer.is_err() {
-            // Closing the connection while they still send would take the answer from them.
-            let until = Instant::now() + LINGER;
-            while let Ok(Some(Ok(_))) = tokio::time::timeout_at(until, body.frame()).await {}
-        }
+        let answer = self.route(&head, &mut body, with, is_through).await;
         let (status, body) = match answer {
             Ok(Some(body)) => (200, body),
             // The caller hangs up without an answer. The client asks again then, and finds the next hub.
@@ -64,13 +59,18 @@ impl Server {
         Ok(answer.expect("these headers are fine"))
     }
 
-    async fn route(self: Arc<Self>, head: &Parts, body: &mut Body, with: &Arc<With>, near: bool) -> Result<Option<Vec<u8>>> {
-        let path = head.uri.path();
-        let path: Vec<&str> = path.split('/').skip(2).collect();
-        if head.method == Method::GET && matches!(path[..], [] | [""]) {
-            return json(json!({ "knujia": VERSION, "pid": std::process::id() }));
+    async fn route(self: Arc<Self>, head: &Parts, body: &mut Body, with: &Arc<With>, is_through: bool) -> Result<Option<Vec<u8>>> {
+        let by = bearer(&head.headers).and_then(|token| self.hub.people.who(token));
+        let place = doors::enter(&self.hub.people, head.method.as_str(), head.uri.path(), by.as_ref().map(|by| &by.who), by.as_ref().and_then(|by| by.project))?;
+        let path: Vec<&str> = head.uri.path().split('/').skip(2).collect();
+        if is_through && path.is_empty() {
+            // Only somebody on the same computer can do something with the process.
+            return json(match self.hub.origin() {
+                Some(_) => json!({ "knujia": VERSION }),
+                None => json!({ "knujia": VERSION, "pid": std::process::id() }),
+            });
         }
-        if path[..] == ["login"] && head.method == Method::POST {
+        if is_through && path[..] == ["login"] {
             // Only browsers say this. A website may not guess the digits, or use them up.
             if head.headers.contains_key("sec-fetch-site") {
                 return Err(err!("no_access", "A website can't use this hub.").status(403));
@@ -79,41 +79,34 @@ impl Server {
             return self.login(&body).await;
         }
         // Their hub may be another one, so we needn't know them. The keeper looks whose the directory is.
-        if let (["here", command], &Method::POST) = (&path[..], &head.method) {
-            if !near || head.headers.contains_key("sec-fetch-site") {
+        if let ["here", command] = path[..] {
+            if !is_through || head.headers.contains_key("sec-fetch-site") {
                 return Err(err!("no_access", "This is only for programs on the same computer.").status(403));
             }
             return self.at_home(command, head, body, with).await;
         }
-        let by = self.caller(&head.headers)?;
+        let by = by.ok_or_else(stranger)?;
         let token = Hash::of(bearer(&head.headers).unwrap_or_default().as_bytes());
         let _place = by.places.clone().try_acquire_owned().map_err(|_| err!("too_many", "{} asks for too much at the same time.", by.who.name).status(429).next("Wait for some of the answers first."))?;
-        if head.method != Method::POST {
-            return Err(nothing_here());
+        if let Some(place) = place {
+            return self.in_project(by, token, place, path[path.len() - 1], head, body).await;
         }
         match path[..] {
-            ["p", project, what] => {
-                if by.project.as_deref().is_some_and(|own| own != project) {
-                    return Err(stranger());
-                }
-                self.in_project(by, project, what, head, body).await
-            }
-            _ if !by.who.person => Err(err!("only_people", "This needs the token of a person.").status(403)),
             ["link"] => {
                 let code = self.access.link(&by.who.name, token)?;
                 json(json!({ "url": format!("/in/{code}") }))
             }
             ["code"] => json(json!({ "code": self.access.code(&by.who.name, token)? })),
             ["logout"] => {
-                self.turn(move |server| json(json!({ "signed_out": server.access.sign_out(&by.who.name, token)? }))).await
+                self.turn_of(token, move |server| json(json!({ "signed_out": server.access.sign_out(&by.who.name, token)? }))).await
             }
             ["projects"] => {
                 let body = self.receive(head, body, BODY).await?;
-                self.turn(move |server| server.projects(&body)).await
+                self.turn_of(token, move |server| server.projects(&by.who.name, &body)).await
             }
             ["join"] => {
                 let body = self.receive(head, body, BODY).await?;
-                self.turn(move |server| server.join(&body, token)).await
+                self.turn_of(token, move |server| server.join(&by.who.name, &body, token)).await
             }
             _ => Err(nothing_here()),
         }
@@ -125,8 +118,14 @@ impl Server {
         self.work(&self.turns, move || f(&server)).await
     }
 
+    /// The same for somebody who may have been signed out since they came in: while the rest of what they say was on
+    /// its way, which they decide, or while they waited for their turn.
+    async fn turn_of<T: Send + 'static>(self: &Arc<Self>, token: Hash, f: impl FnOnce(&Server) -> Result<T> + Send + 'static) -> Result<T> {
+        self.turn(move |server| server.hub.people.by_hash(token).ok_or_else(stranger).and_then(|_| f(server))).await
+    }
+
     /// Reads a body, but not more of all of them together than there is memory for.
-    async fn receive(&self, head: &Parts, body: &mut Body, limit: usize) -> Result<Vec<u8>> {
+    pub(super) async fn receive(&self, head: &Parts, body: &mut Body, limit: usize) -> Result<Vec<u8>> {
         let size = text(&head.headers, CONTENT_LENGTH).parse::<usize>().map_err(|_| err!("bad_input", "The request has to say how long it is.").status(411))?;
         if size > limit {
             return Err(err!("too_large", "The request has {} MB, and at most {} are possible.", size >> 20, limit >> 20).status(413));
@@ -173,25 +172,29 @@ impl Server {
         }
         let Args { code } = read(body)?;
         let invited = self.access.digits(&code).await.ok_or_else(|| err!("wrong_code", "This code is wrong, or it is too old.").status(403).next("Get a new one with knujia login on the computer that has access. It is good for two minutes."))?;
-        self.turn(move |server| json(json!({ "token": server.access.let_in_invited(&invited)? }))).await
+        self.turn(move |server| json(json!({ "token": server.access.let_in(&invited)? }))).await
     }
 
-    fn projects(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn projects(&self, person: &str, body: &[u8]) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Args {
             create: Option<String>,
         }
         match read::<Args>(body)?.create {
-            None => json(json!({ "projects": self.hub.projects()? })),
+            None => {
+                let all = self.hub.people.projects_of(person)?;
+                // One's own go by their name alone.
+                json(json!({ "projects": all.iter().map(|place| if place.owner == person { place.name.clone() } else { place.address() }).collect::<Vec<_>>() }))
+            }
             Some(name) => {
-                let created = self.hub.create(&name)?;
+                let created = self.hub.begin(person, &name)?;
                 self.wake.notify_one();
                 json(json!({ "created": created.name }))
             }
         }
     }
 
-    fn join(&self, body: &[u8], by: Hash) -> Result<Option<Vec<u8>>> {
+    fn join(&self, person: &str, body: &[u8], by: Hash) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Args {
             project: String,
@@ -204,65 +207,84 @@ impl Server {
             session: String,
         }
         let Args { project, name, model, client, session } = read(body)?;
-        if let Some(name) = name.as_ref().filter(|name| self.access.is_person(name)) {
-            return Err(err!("name_taken", "{name} is a person.").status(409).next("Choose another name."));
-        }
         if [&model, &client, &session].iter().any(|text| text.len() > NAME) {
             fail!("bad_input", "The model, the client and the session have up to {NAME} letters.");
         }
-        let project = self.hub.project(&project)?;
-        let who = project.join(&Newcomer { name, model, program: client, session, person: false })?;
-        let token = self.access.let_in(Some(&project.name), &who, Some(by))?;
+        let place = self.hub.people.find(&project, Some(person))?;
+        place.allow(Need::Work)?;
+        let who = self.hub.enter(&place)?.join(&Newcomer { name, model, program: client, session, owner: person.into(), person: false })?;
+        let token = self.hub.people.let_in(place.id, &who, by)?;
         json(json!({ "agent": who.name, "model": who.model, "token": token }))
     }
 
-    async fn in_project(self: Arc<Self>, by: Arc<Identity>, project: &str, what: &str, head: &Parts, body: &mut Body) -> Result<Option<Vec<u8>>> {
+    async fn in_project(self: Arc<Self>, by: Arc<Identity>, token: Hash, place: Place, what: &str, head: &Parts, body: &mut Body) -> Result<Option<Vec<u8>>> {
         let id = text(&head.headers, "x-knujia-call").to_string();
         if id.len() > 100 {
             fail!("bad_input", "The id of a call has up to 100 letters.");
         }
-        let (name, what) = (project.to_string(), what.to_string());
-        let project = match self.hub.is_open(project) {
+        let this = place.clone();
+        let what = what.to_string();
+        let project = match self.hub.is_open(&place.file) {
             Some(project) => project,
-            None => self.turn(move |server| server.hub.project(&name)).await?,
+            None => self.turn(move |server| server.hub.enter(&this)).await?,
         };
         let body = self.receive(head, body, FILES).await?;
+        if let Ok(minutes) = text(&head.headers, "x-knujia-zone").parse() {
+            project.presence.is_in(&by.who.name, minutes);
+        }
+        // It took a while until all was said, and it takes a while until it is their turn. So whether they are still in
+        // is asked at the last moment.
+        let inside = place.id;
         match what.as_str() {
-            "blobs" => self.turn(move |_| keep(&project, &body)).await,
-            "gone" => self.turn(move |_| project.has_ended(&by.who).and_then(|()| json(json!({})))).await,
-            "fetch" => self.turn(move |_| fetch(&project, &body)).await,
+            "blobs" => self.turn(move |server| server.hub.people.is_still_in(token, inside).and_then(|()| keep(&project, &body))).await,
+            "gone" => self.turn(move |_| {
+                project.has_ended(&by.who);
+                json(json!({}))
+            }).await,
+            "fetch" => self.turn(move |server| server.hub.people.is_still_in(token, inside).and_then(|()| fetch(&project, &body))).await,
             _ => {
                 let got = text(&head.headers, "x-knujia-got").to_string();
-                self.command(by, project, what, id, got, body).await
+                self.command(by, token, place, project, what, id, got, body).await
             }
         }
     }
 
     /// Whoever asks without a directory has time. No thread waits with them: the call is made again when
     /// something has happened.
-    async fn command(self: Arc<Self>, by: Arc<Identity>, project: Arc<Project>, name: String, id: String, got: String, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        let first = move |_: &Server| {
+    async fn command(self: Arc<Self>, by: Arc<Identity>, token: Hash, place: Place, project: Arc<Project>, name: String, id: String, got: String, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        let (inside, mut out) = (place.id, self.hub.people.out.subscribe());
+        // What it waits for is somewhere else, so it takes no turn from the others.
+        let far = (name == "import" && self.hub.origin().is_some()).then(|| place.owner.clone());
+        let first = move |server: &Server| {
+            server.hub.people.is_still_in(token, inside)?;
             let calls: Vec<&str> = got.split(',').map(str::trim).filter(|id| !id.is_empty()).take(200).collect();
             project.heard(&by.who.name, &calls)?;
-            Asking::new(by, project, &name, id, &body)?.call()
+            Asking::new(by, &place, project, &name, id, &body)?.call()
         };
-        let (mut answer, mut asking) = self.turn(first).await?;
+        let (mut answer, mut asking) = match far {
+            None => self.turn(first).await?,
+            Some(owner) => {
+                let server = self.clone();
+                self.far(owner, move || first(&server)).await?
+            }
+        };
         let until = Instant::now() + PATIENCE;
         let mut ends = self.ends.subscribe();
         while asking.desk.is_none() && !answer.until.is_empty() && !asking.is_last {
             tokio::select! {
                 () = asking.project.bell.wait(&answer.until, answer.since, until) => {}
+                // Somebody is out. Whoever isn't goes on waiting.
+                _ = out.changed() => {
+                    self.hub.people.is_still_in(token, inside)?;
+                    continue;
+                }
                 _ = ends.wait_for(|ends| *ends) => return Ok(None),
             }
             asking.is_last = Instant::now() >= until;
-            (answer, asking) = self.turn(move |_| asking.call()).await?;
+            (answer, asking) = self.turn(move |server| server.hub.people.is_still_in(token, inside).and_then(|()| asking.call())).await?;
         }
         Ok(Some(answer.body))
     }
-}
-
-fn nothing_here() -> knujia_core::Error {
-    err!("not_found", "There is nothing at this address.").status(404)
 }
 
 fn json(value: Value) -> Result<Option<Vec<u8>>> {
@@ -291,12 +313,14 @@ struct Ready {
 }
 
 impl Asking {
-    fn new(by: Arc<Identity>, project: Arc<Project>, name: &str, id: String, body: &[u8]) -> Result<Asking> {
+    fn new(by: Arc<Identity>, place: &Place, project: Arc<Project>, name: &str, id: String, body: &[u8]) -> Result<Asking> {
         let (Asked { args, desk, model }, blobs) = unpack(body)?;
         if model.len() > NAME {
             fail!("bad_input", "The name of a model has up to {NAME} letters.");
         }
-        Ok(Asking { by, project, id, model, call: Call::read(name, args)?, desk, blobs, is_last: false })
+        let call = Call::read(name, args)?;
+        place.allow(need(&call))?;
+        Ok(Asking { by, project, id, model, call, desk, blobs, is_last: false })
     }
 
     fn call(mut self) -> Result<(Ready, Asking)> {

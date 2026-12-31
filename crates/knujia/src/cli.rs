@@ -1,4 +1,4 @@
-use knujia_client::{Answer, Client, Who};
+use knujia_client::{Answer, Client, Who, ports};
 use crate::programs;
 use knujia_core::commands::{self, Command, Field, Kind, Mark, Missing};
 use knujia_core::ids::parse_ref;
@@ -135,6 +135,9 @@ pub fn call(client: &Client, command: &str, args: Value) -> Result<Answer> {
     let mut answer = client.call(command, args)?;
     if ["start", "recall"].contains(&command) && client.agent().is_some() {
         answer.reply.put("work_in", client.dir());
+        // Whatever goes wrong with that, the task has begun.
+        let ports = ports::of(client.dir()).ok().flatten();
+        answer.reply.put("ports", ports.map(|port| format!("{port} to {} are yours alone on this computer. Start servers there, such as with PORT={port}.", port + ports::EACH - 1)));
     }
     Ok(answer)
 }
@@ -267,7 +270,9 @@ mod tests {
             (&["task", "Fix it"], json!({ "title": "Fix it" })),
             (&["task", "t4", "--state", "done"], json!({ "task": "t4", "state": "done" })),
             (&["review", "approve", "fine"], json!({ "verdict": "approve", "text": "fine" })),
+            (&["review", "changes", "S5", "it fails"], json!({ "verdict": "changes", "what": "S5", "text": "it fails" })),
             (&["undo", "K3"], json!({ "what": "K3" })),
+            (&["undo", "S5", "not yet"], json!({ "what": "S5", "why": "not yet" })),
             (&["show"], json!({})),
         ] {
             let got = parse(line).unwrap();

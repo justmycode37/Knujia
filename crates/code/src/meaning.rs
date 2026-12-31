@@ -478,15 +478,27 @@ impl<'a> Merger<'a> {
         if [(&lead, &lead_both), (&other, &other_both)].iter().any(|(side, both)| side.runs.iter().any(|run| any(&gone, run.span(len)) && new(both, run))) {
             return None;
         }
+        // What is new stands between two others. If those have changed places, and something that depends
+        // on its place is there too, such as `private`, nobody knows on which side of it that belongs.
+        for (side, both, across) in [(&lead, &lead_both, &other), (&other, &other_both, &lead)] {
+            let fixed = counts(across.units.iter().map(|unit| !unit.free));
+            let to = |b: Option<usize>| b.and_then(|b| across.pairs[b]);
+            if side.runs.iter().filter(|run| new(both, run)).any(|run| to(run.before).zip(to(run.after)).is_some_and(|(before, after)| any(&fixed, after..before + 1))) {
+                return None;
+            }
+        }
         // A statement depends on what is before and after it, so the other side must have left that alone.
+        // If it took the place of something, nothing at all may be new there: that stood before or after
+        // what is gone.
         for (side, both, across) in [(&lead, &lead_both, &other), (&other, &other_both, &lead)] {
             let gone = counts(across.pairs.iter().map(Option::is_none));
-            let added = counts((0..across.back.len()).map(|n| across.back[n].is_none() && !across.units[n].free));
+            let replaced = counts(side.pairs.iter().map(Option::is_none));
+            let [added, fixed] = [true, false].map(|free| counts((0..across.back.len()).map(|n| across.back[n].is_none() && (free || !across.units[n].free))));
             for run in side.runs.iter().filter(|run| run.units.clone().any(|n| both[n].is_none() && !side.units[n].free)) {
                 let around = run.span(len);
                 let from = run.before.and_then(|b| across.pairs[b]).map_or(0, |n| n + 1);
                 let to = run.after.and_then(|b| across.pairs[b]).unwrap_or(across.back.len());
-                if around.start > around.end || any(&gone, around) || any(&added, from..to) {
+                if around.start > around.end || any(&gone, around.clone()) || any(if any(&replaced, around) { &added } else { &fixed }, from..to) {
                     return None;
                 }
             }
@@ -494,7 +506,9 @@ impl<'a> Merger<'a> {
 
         // The units of the leading side, and after each of them what the other side added there.
         let mut after: HashMap<Option<usize>, Vec<Place>> = HashMap::new();
-        let mut anchor = None;
+        let new_top = |side: &Side| side.back.first() == Some(&None) && side.p.role(side.units[0].node) == Role::Comment;
+        // Nothing comes before a comment that is new at the top.
+        let mut anchor = new_top(&lead).then_some(0);
         for o in 0..other.back.len() {
             match other.back[o] {
                 Some(b) => anchor = lead.pairs[b].or(anchor),
@@ -502,10 +516,10 @@ impl<'a> Merger<'a> {
                 None => after.entry(anchor).or_default().push(place(None, None, Some(o))),
             }
         }
-        let mut out: Vec<Place> = vec![];
         let mut waiting = after.remove(&None).unwrap_or_default();
+        let mut out: Vec<Place> = waiting.drain(..usize::from(new_top(&other) && !waiting.is_empty())).collect();
         // Where the additions in this place begin. Those of the lead come first.
-        let mut from = 0;
+        let mut from = out.len();
         for l in 0..lead.back.len() {
             let ends = lead.back[l].is_some() || !lead.units[l].free;
             if ends {
@@ -621,6 +635,9 @@ impl<'a> Merger<'a> {
         let last_has = |side: usize| rows[side].units.iter().rfind(|u| u.is_element()).is_some_and(|u| !u.separator.is_empty());
         let trailing = pick([0, 1, 2].map(last_has)).unwrap_or(last_has(1));
         let element = |from: &Place| from.any(rows).is_some_and(|(_, u)| u.is_element());
+        let last = order.iter().rposition(element);
+        // One thing in brackets is only a tuple with a comma.
+        let is_tuple = |unit: &Unit| order.iter().filter(|from| element(from)).count() == 1 && unit.node.parent().is_some_and(|list| list.kind().contains("tuple"));
         let mut comment_before = false;
         for (i, from) in order.iter().enumerate() {
             let (side, unit) = from.any(rows)?;
@@ -643,6 +660,8 @@ impl<'a> Merger<'a> {
             };
             match comma.filter(|_| element(from)) {
                 Some(comma) if needs(comma) => out.push(comma),
+                // What was in the middle can be the last now.
+                Some(b',') if last == Some(i) && !trailing && !is_tuple(unit) => {}
                 _ => out.extend_from_slice(own),
             }
             let trail = self.pick(rows, from, |u| u.trail.clone())?;
@@ -884,11 +903,22 @@ fn row<'t>(p: &Parsed, node: Node<'t>, range: Range<usize>, free: bool) -> Optio
         if between.iter().filter(|c| **c == b'\n').count() > 1 && waiting.iter().all(|(n, _)| p.role(*n) == Role::Comment) {
             alone(&mut units, &mut waiting, &mut at);
         }
+        // At the top of a file they are about the file, except the comment of a function or a type.
+        if units.is_empty() && node.parent().is_none() {
+            let is_item = matches!(role, Role::Item(_) | Role::Wrap);
+            let about = |(n, r): &(Node, Range<usize>)| text[r.clone()].starts_with(b"#!") || text[r.clone()].starts_with(b"//!") || !is_item && p.role(*n) == Role::Comment;
+            let rest = waiting.split_off(waiting.iter().take_while(|one| about(one)).count());
+            alone(&mut units, &mut waiting, &mut at);
+            waiting = rest;
+        }
         let start = waiting.first().map_or(range.start, |(_, r)| r.start);
         waiting.clear();
+        // The text that says what a file is for is the same one, whatever it says.
+        let is_about = free && kid.kind() == "expression_statement" && kid.named_child(0).is_some_and(|n| n.kind() == "string" && n.byte_range() == kid.byte_range())
+            && units.iter().all(|unit| p.role(unit.node) == Role::Comment);
         let in_list = matches!(p.role(node), Role::List | Role::Import);
-        let key = if free { key(p, kid, in_list) } else { field.map(|f| format!("field {f}")) };
-        let kid_free = free && key.is_some();
+        let key = if is_about { Some("about".to_string()) } else if free { key(p, kid, in_list) } else { field.map(|f| format!("field {f}")) };
+        let kid_free = free && key.is_some() && !is_about;
         units.push(unit(kid, start, range.end, at, key, kid_free, body == Some(kid) || opens(p, kid)));
         at = range.end;
     }
@@ -1030,14 +1060,17 @@ fn pair(b_p: &Parsed, b: &Row, s_p: &Parsed, s: &Row) -> Vec<Option<usize>> {
         }
     }
     // What stands in the same place as before, and is the same kind of thing, is what it became.
-    for hunk in all.iter().filter(|h| h.a.len() == h.b.len()) {
+    for hunk in &all {
         let same = |(i, j): (usize, usize)| {
             let (old, new) = (&b.units[i], &s.units[j]);
             pairs[i].is_none() && !taken[j] && old.node.kind_id() == new.node.kind_id()
                 && old.key.is_none() && new.key.is_none()
         };
-        if hunk.a.clone().zip(hunk.b.clone()).all(same) {
-            hunk.a.clone().zip(hunk.b.clone()).for_each(|(i, j)| pairs[i] = Some(j));
+        // If there are more or fewer now, only a comment at the top still is one: the one about the file.
+        let is_top = |(i, j): &(usize, usize)| *i == 0 && *j == 0 && b_p.role(b.units[0].node) == Role::Comment;
+        let all: Vec<_> = hunk.a.clone().zip(hunk.b.clone()).filter(|at| hunk.a.len() == hunk.b.len() || is_top(at)).collect();
+        if all.iter().copied().all(same) {
+            all.into_iter().for_each(|(i, j)| pairs[i] = Some(j));
         }
     }
     pairs

@@ -78,6 +78,64 @@ fn one_name_is_not_defined_twice_in_one_place() {
 }
 
 #[test]
+fn what_is_new_does_not_come_before_the_comment_at_the_top() {
+    let file = |about: &str, new: &str, uses: &str| format!("//! What people see.\n//!\n//! {about}\n\n{new}{uses}use crate::c;\nuse crate::d;\n\nconst A: u8 = 1;\n");
+    let old = "use crate::a;\nuse crate::b::{self, B};\n";
+    let new = "pub mod about;\npub mod pace;\n\n";
+    let (before, after) = ("Nothing in here ever holds a path, code, a log or an id as text.", "Nothing in here ever holds a path.");
+    let merged = whole("a.rs", [&file(before, "", old), &file(before, new, old), &file(after, "", "")]);
+    assert!(merged.as_ref().is_none_or(|text| *text == file(after, new, "")), "{}", merged.unwrap());
+}
+
+#[test]
+fn a_new_import_stays_below_what_has_to_be_at_the_top() {
+    // What is at the top, what trunk makes of it, and what follows. You add `new` before the rest.
+    let cases = [
+        // An empty line comes between the license and the package.
+        ("A.java", "/* License */\npackage a;\n\n", "/* License */\n\npackage a;\n\n", "import a.New;\n", "import a.Old;\n\nclass A {\n}\n"),
+        ("a.py", "\"\"\"What it is for.\"\"\"\n", "\"\"\"What it's for.\"\"\"\n", "from . import new\n", "__all__ = [\"a\"]\n"),
+        ("a.py", "# coding: utf-8\n\"\"\"What it is for.\"\"\"\nfrom __future__ import division\n", "\"\"\"What it is for.\"\"\"\n", "import new\n", "import old\n\nold.a()\n"),
+        ("a.py", "import a\npath(1)\n", "import a\npath(2)\npath(3)\n", "import new\n", "import old\n\nold.a()\n"),
+        ("a.py", "", "# mypy: allow-untyped-defs\n", "import new\n", "import old\n\nold.a()\n"),
+        ("a.rs", "#![no_std]\nuse a::A;\n", "#![no_std]\n", "use b::B;\n", "use c::C;\n\nfn a() {}\n"),
+    ];
+    for (path, top, now, new, rest) in cases {
+        let also = if path == "a.py" { "import io\nimport re\n" } else { "" };
+        let versions = [format!("{top}{rest}"), format!("{top}{new}{rest}"), format!("{now}{also}{rest}")];
+        for [yours, trunk] in [[1, 2], [2, 1]] {
+            let merged = whole(path, [&versions[0], &versions[yours], &versions[trunk]]);
+            assert!(merged.as_ref().is_none_or(|text| text.starts_with(now)), "{path}:\n{}", merged.unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_comment_about_the_file_does_not_go_down_with_an_import() {
+    let file = |future: &str, new: &str| format!("# mypy: allow-untyped-defs\n{future}{new}import pytest\n\npytest.a()\n");
+    let future = "from __future__ import annotations\n\n";
+    let merged = whole("a.py", [&file(future, ""), &file("", ""), &file(future, "import new\n")]).unwrap();
+    assert_eq!(merged.replace("\n\n", "\n"), file("", "import new\n").replace("\n\n", "\n"));
+}
+
+#[test]
+fn a_public_method_does_not_become_private_because_its_neighbour_did() {
+    let [new, old] = ["new", "old"].map(|name| format!("  def {name}\n    {name}er\n  end\n\n"));
+    let class = |public: &str, private: &str| format!("class A\n  def a\n    1\n  end\n\n{public}  private\n\n{private}  def b\n    2\n  end\nend\n");
+    for [yours, trunk] in [[class("", &old), class(&(old.clone() + &new), "")], [class(&(old.clone() + &new), ""), class("", &old)]] {
+        let merged = whole("a.rb", [&class(&old, ""), &yours, &trunk]);
+        assert!(merged.as_ref().is_none_or(|text| *text == class(&new, &old)), "{}", merged.unwrap());
+    }
+}
+
+#[test]
+fn the_last_name_of_a_list_has_a_comma_only_if_it_had_one() {
+    becomes("a.py", ["from a import b, c, d\n", "from a import b, new, c, d\n", "from a import b\n", "from a import b, new\n"]);
+    becomes("a.py", ["x = [a, b, c]\n", "x = [a, c]\n", "x = [a, b]\n", "x = [a]\n"]);
+    // One thing in brackets is only a tuple with a comma.
+    becomes("a.py", ["x = (a, b, c)\n", "x = (a, c)\n", "x = (a, b)\n", "x = (a,)\n"]);
+}
+
+#[test]
 fn a_new_use_of_what_the_other_side_did_away_with_is_a_conflict() {
     // The definition, something after it, and the use.
     let cases = [

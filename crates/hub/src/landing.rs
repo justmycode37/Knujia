@@ -7,7 +7,6 @@
 
 use crate::checking::{self, Failure, Job, Trouble, Verdict};
 use crate::hub::{Ctx, Found};
-use crate::preview::{TO_TRY, can_try};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
@@ -42,18 +41,31 @@ struct Handed {
 }
 
 pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
-    let people = ctx.project.read(|view| crate::names::for_people(view, a.people.as_deref().unwrap_or_default()))?;
     let work_out = |view: &View| {
         let rules = view.project.policy();
         let w = work::current(view, &ctx.who.name)?;
         let next = if w.as_ref().is_some_and(|w| w.task.is_some()) { "If it is done without edits: task --state done --note <why>." } else { "You are on no task: call start." };
-        let nothing = || err!("nothing_to_land", "No edits to land.").status(409).next(next);
+        // Whoever has edited something and is told that there is nothing would do it twice, or call it done.
+        let elsewhere = if ctx.who.person { vec![] } else { work::waiting_elsewhere(view, &ctx.who.name)? };
+        let nothing = || match elsewhere.first() {
+            None => err!("nothing_to_land", "No edits to land.").status(409).next(next),
+            Some((w, _)) => {
+                let says = elsewhere.iter().take(5).map(|(_, says)| format!("\n{says}")).collect::<String>();
+                let error = err!("nothing_to_land", "No edits to land here. These wait elsewhere:{says}").status(409);
+                match w.task { Some(task) => error.next(format!("start {task} brings the first of them back.")).next(next), None => error.next(next) }
+            }
+        };
         let w = w.ok_or_else(nothing)?;
         if let Some(submission) = w.review {
             return Err(err!("in_review", "You are reviewing {submission}.").status(409).next("Call review (your repairs go with it)."));
         }
         if !w.has_edits() {
-            return Err(nothing());
+            // A step may be to take out what the one before has brought.
+            match last(view, w.id)?.filter(|last| last.state == Landing::Open) {
+                None => return Err(nothing()),
+                Some(last) if last.more => {}
+                Some(last) => return Err(err!("nothing_to_land", "All that {} brings is taken out again here.", last.id).status(409).next(format!("undo {} takes it out of the line.", last.id))),
+            }
         }
         merging::check_settled(view, &w)?;
         let head = view.head()?;
@@ -72,7 +84,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         if !merged.conflicts.is_empty() {
             if ctx.who.person {
                 let files = some(merged.conflicts.iter().map(|c| &c.path), 5);
-                return Ok(Some(reply! { "not_landed": format!("Trunk and you changed the same places: {files}."), "next": settle(&w.agent) }));
+                return Ok(Some(reply! { "not_landed": format!("Trunk and you changed the same places: {files}."), "next": settle(&w) }));
             }
             let collides = work::bring_in(tx, &mut w)?;
             return Ok(Some(not_landed("Trunk and you changed the same places.", &w).and(reply! { "collides": collides })));
@@ -100,7 +112,6 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
             summary: a.summary.trim().into(),
             why: a.why.trim().into(),
             ruled_out: a.ruled_out.clone().unwrap_or_default(),
-            people: people.clone(),
             proof: proof::read(tx, w.tree, &a.proof)?,
         };
         let s = hand_in(tx, &w, &ctx.who.model, words, a.more, Map::new())?;
@@ -109,7 +120,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
             return waiting(tx, &s).map(Some);
         }
         let change = put_on_trunk(tx, &s, tree, checking::results(tx, basis.0.tree, tree)?)?;
-        Ok(Some(reply! { "landed": change.id, "next": but(tx, &change)? }))
+        Ok(Some(reply! { "landed": change.id, "next": but(tx)? }))
     })?;
     let mut found = outcome_of(ctx, reply)?;
     let is_done = found.until.is_empty() && ["handed_in", "landed"].iter().any(|key| found.reply.get(key).is_some());
@@ -146,7 +157,7 @@ fn outcome_of(ctx: &Ctx, handed: Reply) -> Result<Found> {
         (Landing::Withdrawn, _) => handed,
         // It isn't in the directory of whoever wanted to take something out. The news say where it is.
         (_, None) if s.undoes.is_some() => return Ok(handed.into()),
-        (_, Some(change)) => ctx.project.read(|view| Ok(reply! { "landed": change, "reviews": reviews::words(view, s.id)?, "next": but(view, &view.get_change(change)?)? }))?,
+        (_, Some(change)) => ctx.project.read(|view| Ok(reply! { "landed": change, "reviews": reviews::words(view, s.id)?, "next": but(view)? }))?,
         (state, None) => reply! { "not_landed": format!("It {}.", what_happened(state, &detail)) }.and(told(state, &detail)),
     };
     if s.state != Landing::Open {
@@ -166,24 +177,20 @@ fn soon(view: &View, s: &Submission) -> Result<bool> {
 
 const A_MOMENT: Millis = 20_000;
 
-/// What landing alone doesn't tell: that a check says nothing yet, and, for the first task that lands,
-/// that nobody can see anything of it. Only once: many things are nothing to look at.
-fn but(view: &View, c: &Change) -> Result<Option<String>> {
+/// What landing alone doesn't tell: that a check says nothing yet.
+fn but(view: &View) -> Result<Option<String>> {
     let mut says = vec![];
     for check in &view.project.policy().checks {
         if checking::never_passed(view, check)? {
             says.push(format!("The check \"{}\" says nothing about it: it has never passed on this computer. It runs {}.", check.name, short(&check.run, 200)));
         }
     }
-    if c.task.is_some() && view.value::<i64>("SELECT 1 FROM changes WHERE id < ?1 AND task IS NOT NULL LIMIT 1", (c.id,))?.is_none() && !can_try(view, None) {
-        says.push(format!("Nobody can try it yet: {TO_TRY}"));
-    }
     Ok(Some(says.join("\n")).filter(|says| !says.is_empty()))
 }
 
 /// A person's folder never gets two versions of something.
-fn settle(person: &str) -> String {
-    format!("Your files stay as they are. An agent settles that and lands it: undo . --at {person}.")
+fn settle(w: &Workspace) -> String {
+    format!("Your files stay as they are. An agent settles that and lands it: undo . --at {}.", w.id)
 }
 
 fn not_landed(why: &str, w: &Workspace) -> Reply {
@@ -202,7 +209,6 @@ struct Words {
     summary: String,
     why: String,
     ruled_out: String,
-    people: String,
     proof: Vec<Value>,
 }
 
@@ -212,10 +218,8 @@ impl Words {
         if !names::says(&self.why, &old.why) {
             self.why += &format!("\n{}: {}", old.summary, old.why);
         }
-        for (new, old) in [(&mut self.ruled_out, &old.ruled_out), (&mut self.people, &old.people)] {
-            if !names::says(new, old) {
-                *new = [&**new, old].join("\n").trim().into();
-            }
+        if !names::says(&self.ruled_out, &old.ruled_out) {
+            self.ruled_out = [&*self.ruled_out, &old.ruled_out].join("\n").trim().into();
         }
         for proof in old.proof.iter() {
             if !self.proof.contains(proof) {
@@ -250,6 +254,17 @@ pub fn with_steps(view: &View, draft: &mut Draft, w: &Workspace, until: Submissi
     Ok(Some(tree))
 }
 
+/// The last of a task, if it was handed in and hasn't landed yet.
+pub fn last_step(view: &View, w: WorkspaceId) -> Result<Option<SubmissionId>> {
+    view.value("SELECT id FROM submissions WHERE workspace = ?1 AND state = 'open' AND NOT more ORDER BY id DESC LIMIT 1", (w,))
+}
+
+/// Some work without what was edited since the last of it was handed in. `None` if that doesn't fit together.
+pub fn handed(view: &View, draft: &mut Draft, w: &Workspace) -> Result<Option<Hash>> {
+    let from = taken::basis(view, draft, w)?;
+    with_steps(view, draft, w, SubmissionId(i64::MAX), from, Submission::as_handed)
+}
+
 /// The files with edits that aren't on their way to trunk.
 pub fn not_handed_in(view: &View, w: &Workspace) -> Result<Vec<String>> {
     let mut draft = Draft::new(view);
@@ -262,12 +277,8 @@ pub fn not_handed_in(view: &View, w: &Workspace) -> Result<Vec<String>> {
 /// behind it, with only what is new since then. Anything else that is on its way is replaced, but
 /// what was said about it stays: whoever lands again may only say what is new.
 fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, detail: Map<String, Value>) -> Result<Submission> {
-    let on_steps = |draft: &mut Draft, w: &Workspace| {
-        let from = taken::basis(tx, draft, w)?;
-        with_steps(tx, draft, w, SubmissionId(i64::MAX), from, Submission::as_handed)
-    };
     let mut draft = Draft::new(&**tx);
-    let mut before = on_steps(&mut draft, w)?;
+    let mut before = handed(tx, &mut draft, w)?;
     // As it is now, also if a reviewer's repair of the one before comes into it.
     let mut w = w.clone();
     let mut replaced = vec![];
@@ -277,15 +288,15 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
         Some(same) if same.state == Landing::Open && before == Some(w.tree) => {
             words.keep(&same);
             tx.run(
-                "UPDATE submissions SET summary = ?2, why = ?3, ruled_out = ?4, people = ?5, proof = ?6, more = ?7, updated = ?8 WHERE id = ?1",
-                (same.id, words.summary, words.why, words.ruled_out, words.people, Json(words.proof), more, now()),
+                "UPDATE submissions SET summary = ?2, why = ?3, ruled_out = ?4, proof = ?5, more = ?6, updated = ?7 WHERE id = ?1",
+                (same.id, words.summary, words.why, words.ruled_out, Json(words.proof), more, now()),
             )?;
             return tx.submission(same.id);
         }
         Some(last) if last.state == Landing::Open && !last.more => {
             replaced = withdraw(tx, w.id, last.id)?;
             w = tx.workspace(w.id)?;
-            before = on_steps(&mut draft, &w)?;
+            before = handed(tx, &mut draft, &w)?;
         }
         // It failed. If it comes again without a change, whoever says so gets another try.
         Some(last) if last.state == Landing::Failed => {
@@ -299,7 +310,7 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
         // A step doesn't fit on the trunk that is in here, so it can't land by itself any more.
         replaced.splice(0..0, withdraw(tx, w.id, SubmissionId(0))?);
         w = tx.workspace(w.id)?;
-        before = on_steps(&mut draft, &w)?;
+        before = handed(tx, &mut draft, &w)?;
     }
     w.base_tree = before.unwrap_or(w.base_tree);
     tx.put(&tx.pack(draft.new)?)?;
@@ -307,9 +318,9 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
         words.keep(old);
     }
     let id = SubmissionId(tx.insert(
-        "INSERT INTO submissions (workspace, agent, model, task, undoes, handed, base, base_tree, tree, summary, why, ruled_out, people, proof, taken, more, state, detail, at, updated)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'open', ?16, ?17, ?17)",
-        rusqlite::params![w.id, w.agent, model, w.task, w.undoes, w.tree, w.base, w.base_tree, words.summary, words.why, words.ruled_out, words.people, Json(words.proof), Json(taken::lands_with(tx, &w)?), more, Json(detail), now()],
+        "INSERT INTO submissions (workspace, agent, model, task, undoes, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10, ?11, ?12, ?13, ?14, 'open', ?15, ?16, ?16)",
+        rusqlite::params![w.id, w.agent, model, w.task, w.undoes, w.tree, w.base, w.base_tree, words.summary, words.why, words.ruled_out, Json(words.proof), Json(taken::lands_with(tx, &w)?), more, Json(detail), now()],
     )?);
     let mut s = tx.submission(id)?;
     reviews::note_weaker(tx, &mut s)?;
@@ -325,7 +336,7 @@ pub fn import(tx: &Tx, author: &str, base: Hash, tree: Hash, summary: &str, why:
     let mut w = work::blank(tx, author)?;
     (w.base, w.base_tree, w.tree) = (from.map_or(w.base, |c| c.id), base, tree);
     work::open(tx, &mut w)?;
-    let words = Words { summary: summary.into(), why: why.into(), ruled_out: String::new(), people: String::new(), proof: vec![] };
+    let words = Words { summary: summary.into(), why: why.into(), ruled_out: String::new(), proof: vec![] };
     Ok(hand_in(tx, &w, "", words, false, detail)?.id)
 }
 
@@ -371,6 +382,7 @@ pub fn withdraw(tx: &Tx, w: WorkspaceId, first: SubmissionId) -> Result<Vec<Subm
     for s in &open {
         tx.run("UPDATE submissions SET state = 'withdrawn', updated = ?1 WHERE id = ?2", (now(), s.id))?;
         reviews::over(tx, s, "was withdrawn")?;
+        tell_the_others(tx, s, &format!("{} \"{}\" is out of the line again. If you still want it, call undo again.", s.id, short(&s.summary, 80)))?;
         tx.ring(Topic::Landing);
     }
     Ok(open)
@@ -380,6 +392,57 @@ pub fn withdraw(tx: &Tx, w: WorkspaceId, first: SubmissionId) -> Result<Vec<Subm
 
 const TAKES: &str = "Takes back ";
 const BRINGS: &str = "Brings back ";
+/// Who else has asked for the same to be taken back.
+const ALSO_WANTED: &str = "also_wanted_by";
+
+fn tell_the_others(tx: &Tx, s: &Submission, text: &str) -> Result<()> {
+    let also: Vec<&str> = s.detail.get(ALSO_WANTED).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    talk::update(tx, &also, s.id, text, None)
+}
+
+/// Takes something out of the line again, with all that stands on it. It stays what it was: edits of its
+/// author, for a task that goes on.
+pub fn out_of_line(ctx: &Ctx, id: SubmissionId, why: &str) -> Result<Reply> {
+    ctx.commit(|tx| {
+        let s = tx.submission(id)?;
+        let (who, is_mine) = (&ctx.who.name, s.agent == ctx.who.name);
+        if let Some(change) = s.change {
+            return Err(err!("over", "{id} has landed as {change}.").status(409).next(format!("To take that back: undo {change} --why <why>.")));
+        }
+        if s.state != Landing::Open {
+            return Err(err!("over", "{id} isn't in line any more: it is {}.", s.state).status(409));
+        }
+        if !is_mine && why.trim().is_empty() {
+            fail!("bad_input", "Say in \"why\" what is wrong with {id}. {} gets to read it.", s.agent);
+        }
+        let back = some(withdraw(tx, s.workspace, id)?.iter().map(|s| s.id), 10);
+        tx.event("withdrawn", who, id, why)?;
+        let mut w = tx.workspace(s.workspace)?;
+        // Whoever pushed it with Git isn't here, and would lose it there too if nobody went on with it.
+        let is_pushed = s.detail.contains_key("origin");
+        if is_pushed {
+            name_task(tx, &mut w, &s)?;
+            work::close(tx, &w, WorkState::Lost)?;
+        }
+        match w.task {
+            // It only was there to take something back.
+            None => work::close(tx, &w, WorkState::Closed)?,
+            Some(task) if is_pushed || w.state != WorkState::Active => tasks::free(tx, task)?,
+            Some(_) => {}
+        }
+        if !is_mine {
+            let text = format!("{who} has taken {back} \"{}\" out of the line: {}\nYour edits are as they were.", short(&s.summary, 80), why.trim());
+            talk::update(tx, &[&s.agent], id, &text, s.task)?;
+        }
+        let is_here = work::current(tx, who)?.is_some_and(|now| now.id == w.id);
+        let next = w.task.filter(|_| is_pushed || is_mine && w.state == WorkState::Active).map(|task| match is_here {
+            _ if is_pushed => format!("It is {task} now, for whoever takes it. If nobody wants it: task {task} --state cancelled takes it back in Git, too."),
+            true => format!("{task} goes on, with all edits. Land when it is right."),
+            false => format!("{task} goes on. Its edits aren't in these files: start {task} brings them back."),
+        });
+        Ok(reply! { "taken_back": back, "next": next })
+    })
+}
 
 /// Takes a change back out of trunk, and keeps what came after it. That is work like any other: it
 /// is checked, and where later changes stand on it, whoever wants it undone settles that. Once it has
@@ -400,6 +463,31 @@ pub fn take_back(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Found> {
     Ok(found)
 }
 
+const STOOD_ON: &str = "Newer work stands on it";
+
+/// Why a change doesn't go by itself, and whom a person asks: whoever made it, if they are here.
+fn needs_an_agent(view: &View, c: &Change, because: &str) -> Result<String> {
+    let is_here = view.project.is_here(&c.agent) && !view.is_person(&c.agent)?;
+    Ok(format!("{because}, so it doesn't go by itself. Ask {} in the chat to take back {}.", if is_here { &c.agent } else { "an agent" }, c.id))
+}
+
+/// What has become of taking a change back: `None` if nobody does, nothing if somebody is on it, and otherwise
+/// a sentence for people on why it didn't go.
+pub fn on_its_way_out(view: &View, c: &Change) -> Result<Option<String>> {
+    if view.value::<i64>("SELECT 1 FROM workspaces WHERE undoes = ?1 AND state = 'active' AND agent NOT IN (SELECT name FROM agents WHERE person)", (c.id,))?.is_some() {
+        return Ok(Some(String::new()));
+    }
+    let last: Option<Submission> = view.first("WHERE undoes = ?1 ORDER BY id DESC LIMIT 1", (c.id,))?;
+    let because = match last.map(|s| s.state) {
+        Some(Landing::Open) => return Ok(Some(String::new())),
+        Some(Landing::Collided) => STOOD_ON,
+        Some(Landing::Failed) => "Without it a check fails",
+        Some(Landing::Changes) => "Somebody who looked at that wants it to stay",
+        Some(Landing::Landed | Landing::Withdrawn) | None => return Ok(None),
+    };
+    needs_an_agent(view, c, because).map(Some)
+}
+
 fn out_of_trunk(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
     ctx.commit(|tx| {
         let c = tx.get_change(id)?;
@@ -410,6 +498,11 @@ fn out_of_trunk(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
             fail!("bad_input", "Say in \"why\" what is wrong with {id}. Whoever comes after gets to read it.");
         }
         if let Some(s) = tx.first::<Submission>("WHERE undoes = ?1 AND state = 'open'", (id,))? {
+            let mut also: BTreeSet<String> = s.detail.get(ALSO_WANTED).and_then(|all| serde_json::from_value(all.clone()).ok()).unwrap_or_default();
+            if s.agent != ctx.who.name && also.insert(ctx.who.name.clone()) {
+                let detail = Reply(s.detail.0.clone()).and(reply! { "also_wanted_by": also });
+                tx.run("UPDATE submissions SET detail = ?1 WHERE id = ?2", (Json(&detail), s.id))?;
+            }
             return Ok(reply! { "handed_in": s.id, "next": format!("{} takes {id} back already.", s.agent) });
         }
         let before = tx.get_change(ChangeId(id.0 - 1))?;
@@ -426,20 +519,18 @@ fn out_of_trunk(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
             _ => format!("{TAKES}{id}: {}", c.summary),
         };
         if !collides.is_empty() {
+            if ctx.who.person {
+                return Err(err!("collides", "{}", needs_an_agent(tx, &c, STOOD_ON)?).status(409).next(format!("An agent settles that: undo {id} --why <why>.")));
+            }
             let task = tasks::found(tx, ctx.who, &short(&summary, 80))?;
             work::adopt(tx, &mut w, &task)?;
-            if ctx.who.person {
-                // Whoever in the team is free settles it.
-                work::close(tx, &w, WorkState::Lost)?;
-                tasks::free(tx, task.id)?;
-                tasks::is_urgent(tx, task.id)?;
-                return Ok(reply! { "task": task.id, "next": format!("Later changes stand on it, so the team takes it out by hand: {}.", task.id) });
-            }
+            let left = work::current(tx, &w.agent)?;
             tx.run("UPDATE agents SET workspace = ?1 WHERE name = ?2", (w.id, &w.agent))?;
-            return Ok(not_landed(&format!("Later changes touch the same places as {id}."), &w).and(reply! { "task": format!("{} {}", task.id, task.title), "collides": collides }));
+            let waits = left.map(|left| work::waits(tx, &left)).transpose()?.flatten();
+            return Ok(not_landed(&format!("Later changes touch the same places as {id}."), &w).and(reply! { "task": format!("{} {}", task.id, task.title), "put_aside": waits, "collides": collides }));
         }
         let head = tx.head()?;
-        let words = Words { summary, why: why.trim().into(), ruled_out: String::new(), people: String::new(), proof: vec![] };
+        let words = Words { summary, why: why.trim().into(), ruled_out: String::new(), proof: vec![] };
         let s = hand_in(tx, &w, &ctx.who.model, words, false, Map::new())?;
         // If it is known to be fine, it doesn't stand in line: trunk is broken until then.
         let ready = matches!(checking::judge(tx, &**tx, head.tree, s.tree)?, Verdict::Passed) && checking::fewer(tx, &**tx, head.tree, s.tree, false)?.is_empty();
@@ -462,31 +553,22 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
         }
         return Ok(());
     }
-    let text = format!("{} has taken {undone} out of trunk again ({}): {}", s.agent, by.id, s.why);
     let task = c.task.map(|id| tx.task(id)).transpose()?.filter(|t| t.state == TaskState::Done);
-    if tx.agent(&s.agent)?.is_some_and(|agent| agent.person) {
-        // They don't want it, so nobody should build it once more.
+    if tx.is_person(&s.agent)? {
+        // They don't want it, so nobody builds it once more. If more of the task is on trunk, that stays done.
         let more = tx.value::<i64>("SELECT 1 FROM changes WHERE task = ?1 AND kind = 'land' AND id <> ?2", (c.task, c.id))?;
         if let Some(task) = task.filter(|_| more.is_none()) {
-            tasks::cancel(tx, &s.agent, &task, &s.why)?;
+            tasks::cancel(tx, &s.agent, &task, &format!("Taken back by {}: {}", s.agent, s.why))?;
         }
-        return talk::tell(tx, &[&c.agent], &text, c.task);
+        return talk::tell(tx, &[&c.agent], &format!("{} has taken {undone} out of trunk again ({}): {}", s.agent, by.id, s.why), c.task);
     }
     let Some(task) = task else { return Ok(()) };
     tasks::open(tx, task.id)?;
-    tx.run("UPDATE tasks SET updated = ?1 WHERE id = ?2", (now(), task.id))?;
-    // Mostly a person wishes for something, and later for the opposite. What they wish for after that is
-    // something else.
-    let on = work::current(tx, &s.agent)?.and_then(|w| w.task).map(|id| tx.task(id)).transpose()?.and_then(|on| on.goal());
-    let on = on.map(|goal| tx.task(goal)).transpose()?.filter(|goal| goal.id.0 > task.id.0 && goal.at <= s.at);
-    let (when, note) = match on {
-        _ if !task.is_goal() => ("Close if unwanted".into(), "<why>".into()),
-        Some(wish) => (format!("If {} asks for that", wish.id), wish.id.to_string()),
-        None => ("If your person has taken it back themselves, name the task or message where they did".into(), "<T11, or M7>".into()),
-    };
-    let text = format!("{text}\n{id} is open again. {when}: task {id} --state cancelled --note {note}.", id = task.id);
-    talk::tell(tx, &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))?;
-    Ok(())
+    let text = format!(
+        "{} has taken {undone} out of trunk again ({}): {}\n{id} is open again. If nobody wants it any more: task {id} --state cancelled --note <why>.",
+        s.agent, by.id, s.why, id = task.id
+    );
+    talk::tell(tx, &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))
 }
 
 // --- How it ends ---
@@ -505,7 +587,6 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
         summary: s.summary.clone(),
         why: s.why.clone(),
         ruled_out: s.ruled_out.clone(),
-        people: for_people(tx, s, ended.as_ref())?,
         detail: Json(detail.0),
         ..Change::new(kind, tree)
     })?;
@@ -527,13 +608,6 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
     Ok(change)
 }
 
-/// What people read about it. If its author has written nothing for them, it is what the plan for
-/// their wish says about the part that is done now, or they would never hear that they have it.
-fn for_people(view: &View, s: &Submission, ended: Option<&Task>) -> Result<String> {
-    let said = reviews::for_people(view, s)?;
-    Ok(ended.filter(|task| said.is_empty() && !task.fresh).map_or(said, |task| task.people.clone()))
-}
-
 /// The commit that work came from, if it came from Git. It stays with the task until something of
 /// it lands, whoever finishes it.
 fn origin(view: &View, s: &Submission) -> Result<Option<Value>> {
@@ -543,6 +617,17 @@ fn origin(view: &View, s: &Submission) -> Result<Option<Value>> {
         (s.id, s.task),
     )?;
     Ok(known.map(|json| json.0))
+}
+
+/// What has come from Git, or takes something back, is for no task until somebody has to go on with it.
+fn name_task(tx: &Tx, w: &mut Workspace, s: &Submission) -> Result<()> {
+    if w.task.is_none() {
+        let from = crate::Caller { name: s.agent.clone(), ..Default::default() };
+        let task = tasks::found(tx, &from, &short(&s.summary, 80))?;
+        work::adopt(tx, w, &task)?;
+        tx.run("UPDATE submissions SET task = ?1 WHERE id = ?2", (task.id, s.id))?;
+    }
+    Ok(())
 }
 
 /// It can't land as it is, so it goes back to its author, with everything there is to know, and
@@ -555,12 +640,7 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
     reviews::over(tx, s, "goes back to its author")?;
     tx.event(state.word(), &s.agent, s.id, &s.summary)?;
     let mut w = tx.workspace(s.workspace)?;
-    if w.task.is_none() {
-        let from = crate::Caller { name: s.agent.clone(), ..Default::default() };
-        let task = tasks::found(tx, &from, &short(&s.summary, 80))?;
-        work::adopt(tx, &mut w, &task)?;
-        tx.run("UPDATE submissions SET task = ?1 WHERE id = ?2", (task.id, s.id))?;
-    }
+    name_task(tx, &mut w, s)?;
     let mut collides = vec![];
     let stays = tx.is_person(&w.agent)?;
     if state == Landing::Collided && !stays && !w.conflicts.iter().any(|c| c.marked) {
@@ -583,26 +663,21 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
         tasks::free(tx, task)?;
     }
     let over = w.task.map(|id| tx.task(id)).transpose()?.filter(|task| task.is_over() && w.state != WorkState::Active);
-    if let Some(Task { id, title, agent: Some(by), .. }) = &over
-        && *by != w.agent
-        && tx.is_person(by)?
-    {
-        // They were told that it is on its way.
-        talk::update(tx, &[by], s.id, &format!("You closed {id} \"{title}\", and the last of it didn't work, so it isn't there: {}. If you still want it: task {id} --state open.", short(&s.summary, 80)), Some(*id))?;
-    }
+    let said = format!("{} \"{}\" didn't land. It {}.", s.id, short(&s.summary, 80), what_happened(state, &detail));
+    tell_the_others(tx, s, &format!("{said} If {} doesn't settle it, call undo again.", s.agent))?;
     if author.is_none() {
         return Ok(());
     }
     let there = work::current(tx, &w.agent)?.is_some_and(|now| now.id == w.id);
     let rest = match (there, w.task) {
         _ if let Some(Task { id, state, .. }) = over => format!("{id} is {state}, so nobody goes on with it. If it is still wanted: task {id} --state open, then start {id}."),
-        (true, _) if stays && state == Landing::Collided => settle(&w.agent),
+        (true, _) if stays && state == Landing::Collided => settle(&w),
         (true, _) => knujia_core::reply::render(&told(state, &detail).and(reply! { "collides": collides }).into()),
         (false, Some(task)) if w.state != WorkState::Active => format!("Nobody is on it. Whoever takes it with start {task} goes on from there."),
         (false, Some(task)) => format!("Return with start {task} (or after your current task)."),
         (false, None) => String::new(),
     };
-    talk::update(tx, &[&w.agent], s.id, &format!("{} \"{}\" didn't land. It {}.\n{rest}", s.id, short(&s.summary, 80), what_happened(state, &detail)), w.task)?;
+    talk::update(tx, &[&w.agent], s.id, &format!("{said}\n{rest}"), w.task)?;
     Ok(())
 }
 
@@ -622,7 +697,7 @@ fn told(state: Landing, detail: &Reply) -> Reply {
         Landing::Failed => "Repair it and land again (or land unchanged to retry a flaky check).",
         _ => "Reviewer's edits are in your files (undo to revert); land when ready.",
     };
-    let hidden = ["tested", "origin", "checks", "numbers", MADE_ON, reviews::WEAKER];
+    let hidden = [ALSO_WANTED, "tested", "origin", "checks", "numbers", MADE_ON, reviews::WEAKER];
     let detail = detail.0.iter().filter(|(key, _)| !hidden.contains(&key.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     Reply(detail).and(reply! { "next": next })
 }
@@ -886,7 +961,7 @@ fn perform(tx: &Tx, basis: &Basis, act: Act) -> Result<bool> {
                 let s = tx.submission(step.s.id)?;
                 let change = put_on_trunk(tx, &s, step.tree, detail)?;
                 let landed = format!("{} landed as {}: {}.", s.id, change.id, short(&s.summary, 80).trim_end_matches('.'));
-                let lines: Vec<String> = [landed].into_iter().chain(reviews::words(tx, s.id)?).chain(but(tx, &change)?).collect();
+                let lines: Vec<String> = [landed].into_iter().chain(reviews::words(tx, s.id)?).chain(but(tx)?).collect();
                 talk::update(tx, &[&s.agent], s.id, &lines.join("\n"), s.task)?;
             }
         }
@@ -941,7 +1016,9 @@ impl Drop for Place<'_> {
 impl Project {
     /// Brings work onto trunk until `stop`, which should ring [`Topic::Landing`] too. It needs a
     /// thread of its own. If it fails, start it again: everything that counts is in the database.
-    pub fn run_line(&self, slots: &Slots, stop: &Stop) -> Result<()> {
+    /// Without slots it runs no checks, and what needs one waits.
+    pub fn run_line<'a>(&self, slots: impl Into<Option<&'a Slots>>, stop: &Stop) -> Result<()> {
+        let slots = slots.into();
         let clock = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         let runs = Runs::default();
         std::thread::scope(|threads| {
@@ -965,14 +1042,18 @@ impl Project {
                 };
                 let head = self.read(|view| view.head())?.id;
                 if settled.replace(head) != Some(head) {
-                    threads.spawn(|| slots.settle(|tree| self.read(|view| Ok(view.was_trunk(tree))).unwrap_or(false)));
+                    slots.map(|slots| threads.spawn(|| slots.settle(|tree| self.read(|view| Ok(view.was_trunk(tree))).unwrap_or(false))));
+                }
+                if slots.is_none() && !jobs.is_empty() {
+                    self.pause_for(Trouble::Others);
                 }
                 let pause = self.paused().filter(|wait| !wait.is_zero());
                 if pause.is_none() && jobs.is_empty() {
                     // Nobody waits, so nothing is held up.
                     self.pause.lock().take();
                 }
-                for (job, stop) in runs.choose(jobs, if pause.is_some() { 0 } else { slots.count() }) {
+                for (job, stop) in runs.choose(jobs, if pause.is_some() { 0 } else { slots.map_or(0, Slots::count) }) {
+                    let Some(slots) = slots else { break };
                     let place = Place { project: self, runs: &runs, tree: job.tree };
                     threads.spawn(move || {
                         let _place = place;
@@ -1024,7 +1105,7 @@ mod tests {
     #[test]
     fn a_plan_that_no_longer_holds_does_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+        let project = Project::open("test", &dir.path().join("test.db")).unwrap();
         let basis = (project.read(|view| view.head()).unwrap(), project.policy());
         let other = Hash::of(b"other");
         let begin = |tx: &Tx| {

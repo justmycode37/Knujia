@@ -2,7 +2,6 @@
 //! an agent counts as every model that it has run on since the work in question began: naming another
 //! one can only take rights away from it, never give it any.
 
-use crate::crew;
 use crate::hub::Caller;
 use crate::project::{Tx, View};
 use knujia_core::Result;
@@ -34,13 +33,9 @@ pub fn note(tx: &Tx, who: &Caller) -> Result<()> {
     ).map(drop)
 }
 
-/// What an agent has run on since then, with what it was on at that time. Whoever could be brought in
-/// has no name yet, and only the program as its model.
+/// What an agent has run on since then, with what it was on at that time.
 pub fn since(view: &View, who: &Caller, from: Millis) -> Result<Ran> {
-    match who.name.is_empty() {
-        true => Ok(Ran { program: who.model.clone(), ..Ran::default() }),
-        false => between(view, &who.name, from, Millis::MAX),
-    }
+    between(view, &who.name, from, Millis::MAX)
 }
 
 /// The same up to some time.
@@ -57,7 +52,7 @@ pub struct Past {
 impl Past {
     pub fn of(view: &View, agent: &str) -> Result<Past> {
         let named: Vec<(String, Millis)> = view.rows("SELECT model, at FROM models WHERE agent = ?1 ORDER BY id", (agent,))?;
-        Ok(Past { named: named.into_iter().map(|(name, at)| (Model::new(name), at)).collect(), program: crew::program_of(view, agent)? })
+        Ok(Past { named: named.into_iter().map(|(name, at)| (Model::new(name), at)).collect(), program: view.value("SELECT program FROM agents WHERE name = ?1", (agent,))?.unwrap_or_default() })
     }
 
     /// If nobody knew it yet at the end, the first one that was named after that counts.

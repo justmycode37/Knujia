@@ -1,11 +1,12 @@
 //! Who belongs to the team, and who is here right now.
 
 use crate::hub::Caller;
+use crate::people::name_taken;
 use crate::project::{Project, Tx};
 use crate::rows::Agent;
-use crate::{answers, crew, mind, models, talk, work};
-use knujia_core::ids::parse_ref;
-use knujia_core::time::{Millis, now};
+use crate::{called, landing, mind, models, talk, work};
+use knujia_core::ids::{SubmissionId, WorkspaceId, parse_ref};
+use knujia_core::time::{Millis, now, zone};
 use knujia_core::{Result, err};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -24,6 +25,8 @@ pub struct Presence {
     /// Time that only a test says has passed.
     skipped: Mutex<Duration>,
     heard: Mutex<HashMap<String, Heard>>,
+    /// How far the clock of whoever has called is ahead of the one in Greenwich.
+    zones: Mutex<HashMap<String, Millis>>,
     /// Since when an agent's program is known to have ended, on the same clock.
     ended: Mutex<HashMap<String, Duration>>,
 }
@@ -41,7 +44,7 @@ struct Heard {
 
 impl Default for Presence {
     fn default() -> Presence {
-        Presence { started: Instant::now(), start: Mutex::default(), skipped: Mutex::default(), heard: Mutex::default(), ended: Mutex::default() }
+        Presence { started: Instant::now(), start: Mutex::default(), skipped: Mutex::default(), heard: Mutex::default(), zones: Mutex::default(), ended: Mutex::default() }
     }
 }
 
@@ -56,10 +59,22 @@ impl Presence {
     pub fn goes_on(&self, agents: Vec<Agent>) {
         let time = |heard: Millis| Duration::from_millis(heard.max(0) as u64);
         *self.start.lock() = agents.iter().map(|a| time(a.heard)).max().unwrap_or_default();
-        self.heard.lock().extend(agents.into_iter().map(|Agent { name, person, model, session, heard, .. }| {
+        self.heard.lock().extend(agents.into_iter().map(|Agent { name, owner, person, model, session, heard, .. }| {
             let at = time(heard);
-            (name.clone(), Heard { who: Caller { name, model, session, person }, at, written: true })
+            (name.clone(), Heard { who: Caller { name, owner, model, session, person }, at, written: true })
         }));
+    }
+
+    /// Where somebody is, by their clock. If nobody has said it, they are where the hub is.
+    pub fn zone(&self, who: &str) -> Millis {
+        self.zones.lock().get(who).copied().unwrap_or_else(|| zone(now()))
+    }
+
+    pub fn is_in(&self, who: &str, minutes: i64) {
+        // From Baker Island to Kiritimati.
+        if (-12 * 60..=14 * 60).contains(&minutes) {
+            self.zones.lock().insert(who.into(), minutes * 60_000);
+        }
     }
 
     /// When an agent was last heard from. Whoever is new gets some time to say something.
@@ -71,12 +86,14 @@ impl Presence {
 /// Somebody who wants in.
 #[derive(Clone, Debug, Default)]
 pub struct Newcomer {
-    /// Whoever doesn't say one gets a name that tells what they are, such as "opus-2".
+    /// Whoever doesn't say one gets a thing to eat.
     pub name: Option<String>,
     pub model: String,
     /// The program it runs in, such as "claude".
     pub program: String,
     pub session: String,
+    /// Whose agent it is.
+    pub owner: String,
     pub person: bool,
 }
 
@@ -88,12 +105,15 @@ impl Project {
             let known: Option<Agent> = match &new.name {
                 Some(name) => tx.first("WHERE lower(name) = lower(?1)", (name,))?,
                 None if new.session.is_empty() => None,
-                None => tx.first("WHERE session = ?1 ORDER BY id DESC LIMIT 1", (&new.session,))?,
+                None => tx.first("WHERE session = ?1 AND owner IN ('', ?2) ORDER BY id DESC LIMIT 1", (&new.session, &new.owner))?,
             };
             if let Some(agent) = &known
                 && agent.person != new.person
             {
                 return Err(err!("name_taken", "{} is {}.", agent.name, if agent.person { "a person" } else { "an agent" }).status(409).next("Choose another name."));
+            }
+            if let Some(agent) = known.as_ref().filter(|agent| !agent.owner.is_empty() && agent.owner != new.owner) {
+                return Err(name_taken(&agent.name));
             }
             // Whoever doesn't say what it runs on may have said it before.
             let model = known.as_ref().filter(|_| new.model.is_empty()).map_or(&new.model, |agent| &agent.model).clone();
@@ -105,25 +125,17 @@ impl Project {
             }
             let name = match (known, &new.name) {
                 (Some(agent), _) => agent.name,
+                (None, Some(name)) if !new.person && self.is_person(name)? => return Err(name_taken(name)),
                 (None, Some(name)) => good_name(name)?.into(),
                 (None, None) => {
-                    let stem = nickname(&new.model).or_else(|| nickname(&new.program)).unwrap_or_else(|| "agent".into());
-                    let is_free = |name: &String| Ok::<_, knujia_core::Error>(tx.value::<i64>("SELECT 1 FROM agents WHERE lower(name) = ?1", (name,))?.is_none());
-                    let mut name = stem.clone();
-                    let mut n = 1;
-                    while !is_free(&name)? {
-                        n += 1;
-                        name = format!("{stem}-{n}");
-                    }
-                    name
+                    let others: i64 = tx.value("SELECT count(*) FROM agents WHERE NOT person", ())?.unwrap_or_default();
+                    called::new_name(others as usize, |name| Ok(tx.value::<i64>("SELECT 1 FROM agents WHERE name = ?1 COLLATE NOCASE", (name,))?.is_none() && !self.is_person(name)?))?
                 }
             };
-            let who = Caller { name, model, session: new.session.clone(), person: new.person };
+            let who = Caller { name, owner: new.owner.clone(), model, session: new.session.clone(), person: new.person };
             tx.meet(&who)?;
             if !new.program.is_empty() {
-                // One program has several names: antigravity is agy.
-                let program = crew::programs::find(&new.program).map_or(&*new.program, |p| p.name);
-                tx.run("UPDATE agents SET program = ?1 WHERE name = ?2", (program, &who.name))?;
+                tx.run("UPDATE agents SET program = ?1 WHERE name = ?2", (&new.program, &who.name))?;
             }
             tx.event("joined", &who.name, "", &who.model)?;
             Ok(who)
@@ -145,8 +157,14 @@ impl Project {
             self.presence.ended.lock().remove(&who.name);
         }
         let mut heard = self.presence.heard.lock();
-        let model = heard.get(&who.name).filter(|_| who.model.is_empty()).map_or(&who.model, |known| &known.who.model).clone();
-        let who = Caller { model, ..who.clone() };
+        let mut who = who.clone();
+        if let Some(Heard { who: known, .. }) = heard.get(&who.name) {
+            for (new, old) in [(&mut who.model, &known.model), (&mut who.owner, &known.owner)] {
+                if new.is_empty() {
+                    new.clone_from(old);
+                }
+            }
+        }
         match heard.get_mut(&who.name) {
             Some(known) if known.who == who => {
                 if in_person {
@@ -170,12 +188,22 @@ impl Project {
         self.presence.clock().saturating_sub(self.presence.last(&self.presence.heard.lock(), agent))
     }
 
-    /// The keeper of its directory has seen that an agent's program has ended. The crew's agents
-    /// end after every turn, and are woken again.
-    pub fn has_ended(&self, who: &Caller) -> Result<()> {
-        if !who.person && !self.read(|view| crate::crew::is_member(view, &who.name))? {
+    /// The keeper of its directory has seen that an agent's program has ended.
+    pub fn has_ended(&self, who: &Caller) {
+        if !who.person {
             self.presence.ended.lock().entry(who.name.clone()).or_insert_with(|| self.presence.clock());
         }
+    }
+
+    /// Somebody isn't in the project any more. What they have in line stays off trunk, and what they were
+    /// on is for others.
+    pub(crate) fn let_go(&self, person: &str) -> Result<()> {
+        let theirs: Vec<Agent> = self.write(|tx| {
+            let works: Vec<WorkspaceId> = tx.column("SELECT DISTINCT workspace FROM submissions WHERE state = 'open' AND agent IN (SELECT name FROM agents WHERE owner = ?1)", (person,))?;
+            works.into_iter().try_for_each(|w| landing::withdraw(tx, w, SubmissionId(0)).map(drop))?;
+            tx.all("WHERE owner = ?1", (person,))
+        })?;
+        theirs.into_iter().for_each(|Agent { name, person, .. }| self.has_ended(&Caller { name, person, ..Caller::default() }));
         Ok(())
     }
 
@@ -208,9 +236,6 @@ impl Project {
             news.iter().for_each(|(name, _, at)| _ = heard.get_mut(name).filter(|heard| heard.at == *at).map(|heard| heard.written = true));
         }
         work::sweep(self)?;
-        answers::tick(self)?;
-        self.previews.tick();
-        crate::crew::look(self)?;
         self.index.catch_up(self, Duration::from_secs(2))
     }
 }
@@ -224,9 +249,9 @@ impl crate::project::Tx<'_> {
             mind::forget(self, &who.name)?;
         }
         self.run(
-            "INSERT INTO agents (name, person, model, session, at, seen, heard) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
-             ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session",
-            (&who.name, who.person, &who.model, &who.session, now(), self.project.presence.clock().as_millis() as Millis),
+            "INSERT INTO agents (name, person, model, session, at, seen, heard, owner) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
+             ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session, owner = excluded.owner",
+            (&who.name, who.person, &who.model, &who.session, now(), self.project.presence.clock().as_millis() as Millis, &who.owner),
         )?;
         if joins && !who.person {
             talk::catch_up(self, &who.name)?;
@@ -236,23 +261,14 @@ impl crate::project::Tx<'_> {
 }
 
 /// These mean something else wherever a name can stand.
-const NOT_NAMES: &[&str] = &["admin", "agents", "all", "everyone", "hub", "human", "knujia", "me", "nobody", "owner", "person", "root", "somebody", "system", "team", "trunk", "user", "you"];
+const NOT_NAMES: &[&str] = &["admin", "agents", "all", "chat", "everyone", "hub", "human", "knujia", "me", "nobody", "owner", "person", "root", "somebody", "system", "team", "trunk", "user", "you"];
 
-fn good_name(name: &str) -> Result<&str> {
+pub(crate) fn good_name(name: &str) -> Result<&str> {
     let letters = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
     if !letters || !(1..=40).contains(&name.len()) || !name.as_bytes()[0].is_ascii_alphanumeric() || parse_ref(name).is_some() || NOT_NAMES.contains(&name.to_lowercase().as_str()) {
-        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as opus-2."));
+        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as Kiwi."));
     }
     Ok(name)
-}
-
-/// What people call a model: "claude-opus-5-6" is opus, "gpt-6.3-astra" is astra.
-fn nickname(model: &str) -> Option<String> {
-    let makers = ["anthropic", "claude", "google", "gemini", "openai", "gpt", "models"];
-    let model = model.to_lowercase();
-    let words = || model.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()) && !w[1..].bytes().all(|c| c.is_ascii_digit()));
-    let word = words().find(|w| !makers.contains(w)).or_else(|| words().next_back())?;
-    good_name(word).ok().map(String::from)
 }
 
 #[cfg(test)]
@@ -260,19 +276,6 @@ mod tests {
     use super::*;
     use knujia_core::commands::Call;
     use serde_json::{Value, json};
-
-    #[test]
-    fn models_have_nicknames() {
-        for (model, name) in [
-            ("claude-opus-5-6", "opus"), ("anthropic/claude-haiku-5-5-20251001", "haiku"), ("gpt-6.3-astra", "astra"), ("gemini-4-neon", "neon"),
-            ("gpt-6", "gpt"), ("gemini 4", "gemini"), ("deepseek-v3", "deepseek"), ("Qwen3-Coder", "qwen3"), ("claude", "claude"),
-        ] {
-            assert_eq!(nickname(model).as_deref(), Some(name), "{model}");
-        }
-        for model in ["", "5.6", "ünï", "all"] {
-            assert_eq!(nickname(model), None, "{model}");
-        }
-    }
 
     #[test]
     fn an_agent_whose_program_has_ended_is_gone_unless_it_comes_right_back() {
@@ -286,7 +289,7 @@ mod tests {
             project.let_pass(COMES_BACK);
             project.tick().unwrap();
         };
-        project.has_ended(&ann).unwrap();
+        project.has_ended(&ann);
         project.tick().unwrap();
         assert!(project.is_here("ann"), "she may come back");
         let wait = call(&bob, "start", json!({}));
@@ -295,7 +298,7 @@ mod tests {
         soon_after();
         assert!(project.is_here("ann"), "she has come back");
         assert_eq!(call(&bob, "start", json!({}))["nothing"], "Nothing is left for you.");
-        project.has_ended(&ann).unwrap();
+        project.has_ended(&ann);
         soon_after();
         assert!(!project.is_here("ann") && project.is_here("bob"));
         let next = call(&bob, "start", json!({}));

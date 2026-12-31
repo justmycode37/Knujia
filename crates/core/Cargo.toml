@@ -13,7 +13,9 @@ doctest = false
 workspace = true
 
 [dependencies]
+ring.workspace = true
 rusqlite.workspace = true
+libc.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -180,7 +180,7 @@ fn a_copy_is_made_when_all_is_well() {
     ann.land("Two");
     world.project.back_up(&copy, NEVER).unwrap();
     assert_ne!(made(), first);
-    let copied = knujia_hub::Project::open("copy", &copy, None).unwrap();
+    let copied = knujia_hub::Project::open("copy", &copy).unwrap();
     assert_eq!(copied.read(|view| objects::files(view, view.head()?.tree)).unwrap().len(), 1);
     drop(copied);
     let good = made();
@@ -238,7 +238,7 @@ fn a_copy_has_whatever_was_written_last() {
     world.project.back_up(&copy, NEVER).unwrap();
     world.rules(json!({ "approvals": 3 }));
     world.project.back_up(&copy, NEVER).unwrap();
-    assert_eq!(knujia_hub::Project::open("copy", &copy, None).unwrap().policy().approvals, 3);
+    assert_eq!(knujia_hub::Project::open("copy", &copy).unwrap().policy().approvals, 3);
 }
 
 #[test]

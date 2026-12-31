@@ -343,3 +343,118 @@ fn whoever_begins_something_else_hears_that_what_they_handed_in_is_not_lost() {
     let refused = ann.fails("task", json!({ "task": "T3", "state": "done", "note": "Done." }));
     assert!(refused.is("not_landed") && refused.next[0].contains("start T3 brings them back"), "{refused:?}");
 }
+
+/// It left the directory without a word, and the next land said that there was nothing.
+#[test]
+fn what_was_edited_after_handing_in_goes_along_to_what_comes_next() {
+    let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "one\n");
+    ann.land("One");
+    ann.write("b.txt", "two\n");
+    let next = ann.start("Two");
+    assert_eq!((ann.read("a.txt"), ann.read("b.txt"), next.get("put_aside")), ("a\n".into(), "two\n".into(), None), "{next:#}");
+    assert_eq!(ann.land("Two")["handed_in"], "S3");
+    assert_eq!(world.column("SELECT count(*) || '' FROM edits GROUP BY workspace"), ["1", "1"], "each has its own");
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.trunk(), [("a.txt", "one\n"), ("b.txt", "two\n")].map(|(path, text)| (path.into(), text.into())).into());
+    assert_eq!(ann.ok("start", json!({}))["next"], super::world::DONE);
+}
+
+/// A trunk without what is in line can't say that something was taken out of that again, so nothing was left
+/// of it: the secret landed, and nobody had heard a word.
+#[test]
+fn what_was_taken_out_after_handing_in_is_not_forgotten() {
+    let world = World::with(&[("b.txt", "1\n2\n3\n")]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("secret.txt", "key\n");
+    ann.write("b.txt", "1\nbad\n2\n3\n");
+    ann.land("One");
+    ann.remove("secret.txt");
+    ann.write("b.txt", "1\n2\n3\n");
+    let begun = ann.start("Two");
+    let says = "T2 One, with what you edited after S2 and what only fits on top of it: b.txt, secret.txt. start T2 brings it back.";
+    assert!(begun.to_string().contains(says), "{begun:#}");
+    let _line = world.line();
+    world.settled();
+    let news = ann.news();
+    assert!(news.contains("b.txt, secret.txt"), "{news}");
+    ann.ok("task", json!({ "state": "open", "note": "Later." }));
+    ann.ok("start", json!({}));
+    ann.land("Without the secret");
+    world.settled();
+    assert_eq!(world.trunk(), std::collections::BTreeMap::from([("b.txt".to_string(), "1\n2\n3\n".to_string())]));
+}
+
+#[test]
+fn whoever_takes_out_all_that_is_in_line_is_never_stuck() {
+    for more in [false, true] {
+        let world = World::with(&[("b.txt", "b\n")]);
+        world.check("true");
+        let mut ann = world.agent("ann");
+        ann.start("One");
+        ann.write("secret.txt", "key\n");
+        ann.ok("land", json!({ "summary": "One", "why": "-", "more": more }));
+        ann.start("Two");
+        ann.start("T2");
+        ann.remove("secret.txt");
+        if more {
+            ann.land("Without the secret");
+        } else {
+            let error = ann.fails("land", json!({ "summary": "Nothing", "why": "-" }));
+            assert!(error.is("nothing_to_land") && error.message.contains("All that S2 brings"), "{error:?}");
+            ann.ok("undo", json!({ "what": "S2" }));
+            ann.ok("task", json!({ "state": "done", "note": "Nothing is left." }));
+        }
+        let _line = world.line();
+        world.settled();
+        assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["b.txt"], "{more}");
+    }
+}
+
+#[test]
+fn what_stands_on_something_in_line_waits_for_it_and_everybody_is_told_where() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "one\n");
+    ann.land("One");
+    ann.write("a.txt", "one and a half\n");
+    let next = ann.start("Two");
+    let says = "T2 One, with what you edited after S2 and what only fits on top of it: a.txt. start T2 brings it back.";
+    assert_eq!((next["put_aside"].as_str(), ann.read("a.txt")), (Some(says), "a\n".into()));
+    let error = ann.fails("land", json!({ "summary": "Two", "why": "-" }));
+    assert!(error.is("nothing_to_land") && error.message.contains(says) && error.next[0].starts_with("start T2 brings"), "{error:?}");
+    // Nothing else is left, so that is what comes next.
+    ann.ok("task", json!({ "state": "done", "note": "Nothing to do." }));
+    assert_eq!(ann.ok("start", json!({}))["not_handed_in"], "a.txt");
+    assert_eq!(ann.read("a.txt"), "one and a half\n");
+    let _line = world.line();
+    world.settled();
+    ann.land("One and a half");
+    world.settled();
+    assert_eq!(world.trunk()["a.txt"], "one and a half\n");
+}
+
+#[test]
+fn edits_without_a_task_wait_for_the_end_of_a_review_and_are_named() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.rules(json!({ "approvals": 1 }));
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ben.start("Two");
+    ben.write("a.txt", "theirs\n");
+    ben.land("Two");
+    ann.write("a.txt", "mine\n");
+    assert_eq!(ann.start("S2")["put_aside"], "edits without a task: a.txt. start brings them back after this.");
+    ann.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+    let error = ann.fails("land", json!({ "summary": "Mine", "why": "-" }));
+    assert!(error.message.contains("edits without a task: a.txt."), "{error:?}");
+    ann.ok("start", json!({}));
+    assert!(ann.read("a.txt").contains("mine\n"));
+}

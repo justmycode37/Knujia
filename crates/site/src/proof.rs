@@ -1,11 +1,11 @@
 //! What shows that something is better: a small page to touch, a picture, a clip, a number, a sentence.
 
 use crate::assets::{SCENE_CSS, SCENE_JS};
-use crate::marks::{colour, mark};
+use crate::people::{look, thread};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::HeaderName;
 use axum::response::{IntoResponse, Response};
-use knujia_hub::view::{Media, Outcome, Proof, short};
+use knujia_hub::view::{Landed, Media, Proof, short};
 use maud::{Html, html};
 use std::sync::Arc;
 
@@ -37,36 +37,36 @@ fn raw(html: &str) -> Html {
     Html::from_already_escaped(html.into())
 }
 
-fn src(base: &str, o: &Outcome, media: &Media) -> String {
-    let which = if matches!(&o.proof, Some(Proof::Pair(before, _)) if before == media) { "before" } else { "now" };
-    format!("{base}/proof/{}/{which}", o.id.0)
+fn src(base: &str, c: &Landed, media: &Media) -> String {
+    let which = if matches!(&c.proof, Some(Proof::Pair(before, _)) if before == media) { "before" } else { "now" };
+    format!("{base}/proof/{}/{which}", c.id.0)
 }
 
 /// So many letters of a sentence can be read on a small picture. All of it stands on its page.
 const FEW: usize = 80;
 
 /// The proof with its maker on it. `small` is how it stands on Today: only the thing itself.
-pub fn stage(base: &str, o: &Outcome, small: bool) -> Html {
-    let inside = o.proof.as_ref().map(|proof| match proof {
+pub fn stage(base: &str, c: &Landed, small: bool) -> Html {
+    let inside = c.proof.as_ref().map(|proof| match proof {
         Proof::Scene(_) => html! {},
-        Proof::Picture(m) => html! { img src=(src(base, o, m)) alt=(o.title); },
-        Proof::Pair(a, b) => html! { img class="was" src=(src(base, o, a)) alt={ "Before: " (o.title) }; img class="now" src=(src(base, o, b)) alt=(o.title); },
-        Proof::Clip(m) => html! { video src=(src(base, o, m)) muted playsinline preload="auto" aria-label=(o.title) {} },
+        Proof::Picture(m) => html! { img src=(src(base, c, m)) alt=(c.title); },
+        Proof::Pair(a, b) => html! { img class="was" src=(src(base, c, a)) alt={ "Before: " (c.title) }; img class="now" src=(src(base, c, b)) alt=(c.title); },
+        Proof::Clip(m) => html! { video src=(src(base, c, m)) muted playsinline preload="auto" aria-label=(c.title) {} },
         Proof::Text { before, now } if small => text(before.as_ref().map(|before| short(before, FEW)).as_deref(), &short(now, FEW)),
         Proof::Text { before, now } => text(before.as_deref(), now),
     });
-    let class = match o.proof {
+    let class = match c.proof {
         Some(Proof::Picture(_) | Proof::Clip(_)) => "stage shown",
         Some(Proof::Pair(..)) => "stage shown pair",
         _ => "stage",
     };
-    let scene = matches!(o.proof, Some(Proof::Scene(_))).then(|| format!("{base}/proof/{}/now", o.id.0));
+    let scene = matches!(c.proof, Some(Proof::Scene(_))).then(|| format!("{base}/proof/{}/now", c.id.0));
     html! {
         @if small || inside.is_some() {
-            div class=(class) style={ "--agent:" (colour(o.who.n)) } data-scene=[&scene] data-title=[scene.as_ref().map(|_| &o.title)] {
+            div class=(class) style={ "--agent:" (thread(&c.who.name, c.who.n)) } data-scene=[&scene] data-title=[scene.as_ref().map(|_| &c.title)] {
                 // Until a scene says that it works, and if there is nothing to show, its maker stands there.
-                @if small && (scene.is_some() || inside.is_none()) { (mark(o.who.n, "landed", "large", None)) }
-                @if !small { span class="maker" { (mark(o.who.n, "landed", "large stands", Some(&format!("{} made this", o.who.name)))) } }
+                @if small && (scene.is_some() || inside.is_none()) { (look(&c.who, "large", None)) }
+                @if !small { span class="maker" { (look(&c.who, "large stands", Some(&format!("{} made this", c.who.name)))) } }
                 @if let Some(inside) = inside { (inside) }
             }
         }

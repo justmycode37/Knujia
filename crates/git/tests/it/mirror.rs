@@ -3,7 +3,7 @@
 use knujia_core::ids::{ChangeId, TaskId};
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, NewObjects, Source, Tree, walk};
 use knujia_core::Hash;
-use knujia_git::{Change, Commit, Mirror, Past, place, repository, shared, without_password};
+use knujia_git::{Change, Commit, Mirror, Past, place, repository, shared, with_other_ends, without_password};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -96,10 +96,9 @@ impl Project {
         change.origin = Some(commit.origin);
     }
 
-    fn import(&mut self, from: &Path) -> Vec<String> {
+    fn import(&mut self, from: &Path) {
         let (mut commits, mut in_git) = (vec![], vec![]);
-        let left_out = self
-            .mirror
+        self.mirror
             .import(from.to_str().unwrap(), &mut self.store, |store: &mut MemoryStore, mut new: NewObjects, commit| {
                 in_git.extend(std::mem::take(&mut new.in_git));
                 store.keep(new);
@@ -113,7 +112,6 @@ impl Project {
             self.store.0.blobs.insert(hash, data.into());
         }
         commits.into_iter().for_each(|c| self.land_commit(c.tree, c));
-        left_out
     }
 
     fn add(&self) {
@@ -163,7 +161,7 @@ impl Project {
         let mut out = BTreeMap::new();
         walk(&self.store, tree, &mut |path, file| {
             let mode = match file.kind {
-                Kind::File => "100644",
+                Kind::File | Kind::Sealed => "100644",
                 Kind::Executable => "100755",
                 Kind::Link => "120000",
             };
@@ -343,7 +341,7 @@ fn random_histories_go_out_and_come_back_the_same() {
         git(&p.dir, &["fsck", "--strict"]);
 
         let mut q = Project::new(dir.path().join("q"), None);
-        assert!(q.import(&p.dir).is_empty());
+        q.import(&p.dir);
         q.add();
         assert_eq!(q.head(), p.head(), "seed {seed}");
         // Changes before the first file have no commit.
@@ -376,8 +374,7 @@ fn a_history_comes_in_and_goes_on() {
     let repo = odd_repository(&dir);
     let original = git(&repo, &["rev-parse", "main"]);
     let mut p = Project::new(dir.path().join("m"), None);
-    let left_out = p.import(&repo);
-    assert_eq!(left_out, [r#""A.txt""#, r#""a.txt""#, r#""back\\slash""#, r#""file""#, r#""lib""#, r#""not\377utf8""#]);
+    p.import(&repo);
     let view: Vec<_> = p.trunk.iter().map(|c| (c.author.as_str(), c.summary.as_str(), c.why.as_str(), c.at)).collect();
     assert_eq!(view, [("Zoë", "Begin", "", 1_600_000_000_000), ("Zoë", "Empty", "", 1_600_000_000_000), ("Zoë", "Merge", "All of it.", 1_600_000_000_000)]);
     let names = |p: &Project, i: usize| p.in_knujia(p.trunk[i].tree).into_keys().collect::<Vec<_>>();
@@ -439,7 +436,7 @@ fn a_history_comes_in_however_git_keeps_it() {
         // What an import that was interrupted has left behind.
         std::fs::create_dir_all(at(&format!("{name}.past/objects/pack"))).unwrap();
         std::fs::write(at(&format!("{name}.past/HEAD")), "ref: ").unwrap();
-        assert!(p.import(&at(name)).is_empty(), "{name}");
+        p.import(&at(name));
         assert_eq!(p.trunk.len(), count, "{name}");
         let first = if name == "short" { 3 } else { 1 };
         assert_eq!(p.in_knujia(p.trunk[0].tree)["f0"].1, long(first * 1000).as_bytes(), "{name}");
@@ -460,7 +457,7 @@ fn an_empty_repository_has_no_history() {
     let dir = TempDir::new().unwrap();
     let repo = bare(&dir, "r");
     let mut p = Project::new(dir.path().join("m"), None);
-    assert!(p.import(&repo).is_empty());
+    p.import(&repo);
     assert!(p.trunk.is_empty());
     let nowhere = p.mirror.import("/does/not/exist", &mut p.store, |_: &mut MemoryStore, _, _| Ok(())).unwrap_err();
     assert!(nowhere.is("git_failed"), "{nowhere:?}");
@@ -740,6 +737,15 @@ fn a_repository_is_shared_if_its_person_can_push_what_they_have_in_front_of_them
     r.git(&["checkout", "-q", "-b", "half-done"]);
     assert_eq!(shared(&r.0), None);
     r.git(&["checkout", "-q", "main"]);
+    // What Git makes of a file on its way into the folder isn't what the others have.
+    for says in ["a filter=x", "a ident", "a working-tree-encoding=ISO-8859-1"] {
+        r.commit(".gitattributes", says, "Made");
+        assert_eq!(shared(&r.0), None, "{says}");
+    }
+    r.commit(".gitattributes", "a text eol=crlf", "Made");
+    assert!(shared(&r.0).is_some());
+    std::fs::write(r.0.join("a"), "1\r\n").unwrap();
+    assert_eq!((with_other_ends(&r.0), shared(&r.0)), (vec!["a".to_string()], None));
     r.git(&["remote", "set-url", "origin", "https://127.0.0.1:1/x.git"]);
     assert_eq!(shared(&r.0), None);
 }

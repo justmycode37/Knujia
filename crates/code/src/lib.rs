@@ -4,6 +4,7 @@
 //! Everything takes bytes and a path, which says the language. Text may be broken, huge or not
 //! code at all: an unknown language, or a file that is too long, gives nothing and never an error.
 
+mod colours;
 mod languages;
 mod meaning;
 mod outline;
@@ -11,6 +12,7 @@ mod read;
 mod tree;
 mod weaker;
 
+pub use colours::{Colour, colours};
 pub use weaker::{tests_less, weaker};
 
 pub use outline::{changes, outline};

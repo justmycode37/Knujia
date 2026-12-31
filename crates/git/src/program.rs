@@ -215,9 +215,15 @@ fn apart(word: &str) -> (String, Option<String>) {
 ///
 /// What it complains about goes to a file: an SSH connection that is kept for later would hold a
 /// pipe open, and we would wait for it.
-pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, stop: &AtomicBool) -> Result<Vec<u8>> {
+///
+/// With `only`, which is for a hub for others, these settings count, and nothing that belongs to whoever runs it.
+pub fn run_far(repo: &Path, only: Option<&[String]>, args: &[&str], what: &str, limit: Duration, stop: &AtomicBool) -> Result<Vec<u8>> {
     let said = repo.join("knujia.said");
-    let mut command = remote(repo);
+    let mut command = if only.is_some() { local(repo) } else { remote(repo) };
+    if let Some(only) = only {
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        only.iter().for_each(|setting| _ = command.args(["-c", setting]));
+    }
     let _login = add_words(&mut command, args, repo.join("knujia.login"))?;
     command.process_group(0).stderr(std::fs::File::create(&said)?);
     let out = finish(spawn(&mut command)?, Some(limit), stop);
@@ -230,7 +236,10 @@ pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, stop: &A
     }
     let mut error = failure(what, &said);
     if error.is("git_failed") {
-        error = error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question, and without a password in a variable.");
+        error = error.next(match only {
+            None => "Try it in a terminal, as the person who runs the hub: it needs to work there without a question, and without a password in a variable.",
+            Some(_) => "Look whether the address is right. If not everybody may use it, it needs a name and a token in it: https://name:token@example.org/ann/site.git.",
+        });
         error.code = kind(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&said)).into();
     }
     Err(error)

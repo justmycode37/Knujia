@@ -78,13 +78,19 @@ impl View<'_> {
 
     /// The files right in a directory of a snapshot, such as "" or "src/". None if it isn't there.
     pub fn names(&self, tree: Hash, dir: &str) -> Vec<String> {
-        let mut below = dir.split_terminator('/');
-        let found = below.try_fold(tree, |at, name| match self.tree(at).ok()?.get(name)? {
+        let tree = self.dir(tree, dir).and_then(|hash| self.tree(hash).ok());
+        tree.iter().flat_map(|tree| tree.entries()).filter(|e| matches!(e.node, Node::File(_))).map(|e| e.name.to_string()).collect()
+    }
+
+    fn dir(&self, tree: Hash, dir: &str) -> Option<Hash> {
+        dir.split_terminator('/').try_fold(tree, |at, name| match self.tree(at).ok()?.get(name)? {
             Node::Dir(hash) => Some(hash),
             Node::File(_) => None,
-        });
-        let tree = found.and_then(|hash| self.tree(hash).ok());
-        tree.iter().flat_map(|tree| tree.entries()).filter(|e| matches!(e.node, Node::File(_))).map(|e| e.name.to_string()).collect()
+        })
+    }
+
+    pub fn has_dir(&self, tree: Hash, dir: &str) -> bool {
+        self.dir(tree, dir).is_some()
     }
 
     pub fn has(&self, hash: Hash, is_tree: bool) -> Result<bool> {

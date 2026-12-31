@@ -46,6 +46,11 @@ For each of the 26 there is a rule and a test since then. So:
 | A call of something that the other side removed or gave another signature; an import gone that new code needs | Conflict |
 | `[]T{{l: a}, b}`, or a test without the `@Test` that all others got | What one side did to all of a kind must be there on a new one |
 | `python` and `python>=3.10` in one list | One dependency, one entry |
+| A new import above `package`, the license or the docstring, because the other side had touched those too | What stands at the top of a file is known as such, whatever it says |
+| A public method below `private`, where its neighbour had moved | What is new between two that changed places, with something between them that depends on its place, is a conflict |
+| `from a import b, c,` | The last element has a comma only if the list had one |
+
+The last three were clean, and came from another question than how people merged: 22,901 times, one real change of a file in six of these repositories was taken back while a later version was there.
 
 ## What each rule is worth
 
@@ -54,6 +59,8 @@ A convenience that settles a handful of collisions goes. A guard that stops a wr
 On 20,370 merges of today's twelve repositories (cargo, clippy, junit5, pytest, prometheus, rails, symfony, bitcoin, git, numpy, jenkins, matplotlib) with 2,388 collisions, Knujia settles 833, 463 as people did. Before the last conveniences went it was 848 and 470. The conveniences that went: includes of AsciiDoc, rows of Markdown tables, edited items and sections of documents, an item next to a section, a renamed function with a new body, two new imports from one place made into one, one element per line, and names of their own for `impl` blocks.
 
 Nothing that was a collision before they went is settled now, and of 209,000 random edits of real files, the 35 that are were read and are right.
+
+An empty line parts two paragraphs of a document, so a new one beside a changed one is no collision. That settles only three of these merges, but three of the first five collisions in documents that agents had here: they write a paragraph as one long line. Merging such a line by sentences settles none of the 114 collisions of one line in these merges and one of ours, so it isn't there.
 
 Each rule switched off alone, on 16,219 of these merges with 1,620 collisions, of which 498 were settled (C243):
 
@@ -96,6 +103,8 @@ In 22,336 merges Git reports nothing. Knujia comes to the same bytes in all but 
 - 9 are conflicts: three times something is there twice in Git's result and people took it out, six times Git was right.
 
 That was before two guards: a name defined twice in one place, and a new use of something that the other side did away with. On the 17,983 of today's twelve repositories where Git sees no collision, they make 5 more into conflicts, and none is a false alarm. Three times in symfony new tests called a helper that was gone, and people rewrote them. In matplotlib and numpy people merged it as Git did, and the file uses a name that it doesn't define any more. The first guard has no case among them, only a test.
+
+A third guard asks when an edit of one function would come into another one. Many functions look alike, and a diff can take the end of one for the end of the next, or a function for its new copy. In random edits of small files of such functions 527 of 300,000 merges were silently wrong; now it is 1 in 100,000. In 34,068 real merges it makes 13 more into conflicts, all where Git sees none. One of them was wrong (git, `core.commentString` had got an edit of `core.commentChar`, and people took it out). In 12 people have the same as Git: the edit had gone along to a new function, while the old one was still there. Lines take a fifth longer.
 
 ## Speed (C59)
 

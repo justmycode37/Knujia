@@ -1,16 +1,19 @@
 //! What a connection may do to us: nothing for ever.
 
 use axum::body::{Body, Bytes};
-use hyper::body::{Frame, SizeHint};
+use http_body_util::BodyExt;
+use hyper::body::{Frame, Incoming, SizeHint};
+use parking_lot::Mutex;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::{Sleep, sleep};
+use tokio::time::{Sleep, sleep, timeout};
 
 /// A connection that ends if the other side doesn't take what we send. Otherwise somebody who asks
 /// for a lot and never reads it would keep it in our memory.
@@ -65,6 +68,46 @@ impl AsyncWrite for Patient {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// How long somebody who has their answer may go on sending.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// What comes in with a request, within a time if there is one.
+#[derive(Clone)]
+pub struct Coming(Arc<Mutex<(Incoming, Option<Pin<Box<Sleep>>>)>>);
+
+impl Coming {
+    pub fn new(body: Incoming, within: Option<Duration>) -> Coming {
+        Coming(Arc::new(Mutex::new((body, within.map(|within| Box::pin(sleep(within)))))))
+    }
+
+    /// For whoever was answered before all of it was read. Closing the connection while they still send would take the
+    /// answer from them.
+    pub async fn read_on(mut self) {
+        _ = timeout(LINGER, async { while let Some(Ok(_)) = self.frame().await {} }).await;
+    }
+}
+
+impl hyper::body::Body for Coming {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let (body, until) = &mut *self.0.lock();
+        if until.as_mut().is_some_and(|until| until.as_mut().poll(cx).is_ready()) {
+            return Poll::Ready(Some(Err(axum::Error::new(io::Error::from(io::ErrorKind::TimedOut)))));
+        }
+        Pin::new(body).poll_frame(cx).map_err(axum::Error::new)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.lock().0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.lock().0.size_hint()
     }
 }
 

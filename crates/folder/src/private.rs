@@ -112,19 +112,3 @@ impl Walk<'_> {
         Ok(())
     }
 }
-
-/// Takes the secrets out of a directory that was copied as a whole.
-pub fn take_out(dir: BorrowedFd, name: &str) -> rustix::io::Result<()> {
-    if paths::is_secret(name) || paths::can_hold_keys(name) && is_secret(dir, name) {
-        return disk::remove_all(dir, name);
-    }
-    let Some(inside) = disk::open_dir(dir, name)? else { return Ok(()) };
-    for (name, ..) in disk::list(inside.as_fd())? {
-        // Without a name that can be read, nobody knows what it is.
-        match std::str::from_utf8(&name) {
-            Ok(name) => take_out(inside.as_fd(), name)?,
-            Err(_) => disk::remove_all(inside.as_fd(), &*name)?,
-        }
-    }
-    Ok(())
-}

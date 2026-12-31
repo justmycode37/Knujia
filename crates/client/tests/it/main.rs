@@ -1,5 +1,6 @@
 //! Agents and their directories, against a hub that makes trouble.
 
+pub mod elsewhere;
 mod hub;
 
 use hub::{Hub, Trouble};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// One home for all tests in this process, so none of them can see the real one.
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     static HOME: Once = Once::new();
     let dir = std::env::temp_dir().join(format!("knujia-client-test-{}", std::process::id()));
     HOME.call_once(|| {
@@ -303,8 +304,12 @@ fn an_older_hub_is_not_asked_twice_for_what_it_has_done() {
 fn what_was_handed_over_and_read_goes_along_once() {
     let w = World::new();
     let agent = w.agent("ann");
+    write(&agent, "a", "1");
     let answer = agent.call("save", json!({})).unwrap();
-    agent.has_read(&[Read { path: "a".into(), hash: Hash::of(b""), lines: None }]);
+    // Also what nobody else may know, not even by its hash.
+    write(&agent, ".env", "PIN=1234");
+    let read = |path: &str, text: &str| Read { path: path.into(), hash: Hash::of(text.as_bytes()), lines: None };
+    agent.has_read(&[read("a", "1"), read(".env", "PIN=1234"), read("a", "PIN=1234")]);
     agent.handed_over(&answer.id);
     // Also from another process.
     let agent = w.agent("ann");
@@ -491,29 +496,6 @@ fn a_connection_that_ended_with_the_last_hub_is_not_waited_for() {
         assert_eq!(local::is_with_hub(&stream).unwrap_err().kind(), ErrorKind::ConnectionReset);
         assert!(begun.elapsed() < Duration::from_secs(10), "{is_taken}: {:?}", begun.elapsed());
     }
-}
-
-/// Its network is open, and nobody has asked the person.
-#[test]
-fn one_of_the_crew_gets_no_secrets_of_the_person() {
-    let w = World::new();
-    fs::write(w.dir.path().join(".gitignore"), "config.json\n").unwrap();
-    w.hub.edit(".gitignore", Some("config.json\n"));
-    for name in [".env", "config.json"] {
-        fs::write(w.dir.path().join(name), "KEY=1").unwrap();
-    }
-    fs::create_dir_all(w.dir.path().join("node_modules/x")).unwrap();
-    fs::write(w.dir.path().join("node_modules/x/.env"), "KEY=1").unwrap();
-    let (ann, crew) = (w.agent("ann"), w.session("s1"));
-    crew.joins_crew().unwrap();
-    w.hub.keep(w.dir.path());
-    for agent in [&ann, &crew] {
-        agent.call("save", json!({})).unwrap();
-        wait_for("what is installed", || agent.dir().join(".knujia/desk/brought").exists());
-        assert!(agent.dir().join("node_modules/x").exists());
-    }
-    let has = |agent: &Client| [".env", "config.json", "node_modules/x/.env"].map(|path| agent.dir().join(path).exists());
-    assert_eq!((has(&ann), has(&crew)), ([true; 3], [false; 3]));
 }
 
 #[test]

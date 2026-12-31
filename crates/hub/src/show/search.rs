@@ -211,7 +211,7 @@ fn in_texts(look: &Look, wanted: &Wanted) -> Result<Vec<Hit>> {
     }
     for id in candidates(look, Rows::Task, wanted, str::to_string)? {
         let t = look.view.task(TaskId(id))?;
-        add(1.0, format!("{} ({}): ", t.id, t.state), &t.title, format!("{} {} {}", t.wish, t.spec, t.result));
+        add(1.0, format!("{} ({}): ", t.id, t.state), &t.title, format!("{} {}", t.spec, t.result));
     }
     for id in candidates(look, Rows::Message, wanted, str::to_string)? {
         let m = look.view.message(MessageId(id))?;
@@ -292,7 +292,7 @@ fn not_landed(look: &Look, what: &str) -> Result<Option<String>> {
     for w in near::others(look.view, &look.who.name, None)? {
         for file in near::footprint(look.view, &w)?.files.iter().filter(|f| f.path.starts_with(&look.within)) {
             if let Some(c) = file.changes.iter().find(|c| c.name == name || last(&c.name) == name) {
-                return Ok(Some(format!("{} is writing it: show {}:{} --at {}", w.agent, file.path, c.name, w.agent)));
+                return Ok(Some(format!("{} is writing it: show {}:{} --at {}", w.agent, file.path, c.name, w.id)));
             }
         }
     }

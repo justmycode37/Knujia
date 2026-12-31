@@ -1,29 +1,28 @@
 //! Every call goes through here: the edits come in, the command does its work, and the directory
 //! gets what it should hold.
 
-use crate::crew::{self, Host};
+use crate::people::{Need, People, Place, no_project, stranger};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, show, taken, talk, tasks, work};
+use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, running, show, taken, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
 use knujia_core::policy::Policy;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::Millis;
 use knujia_core::wire::{Blobs, Desk, Move};
-use knujia_core::{Error, Hash, Result, err, fail, reply};
+use knujia_core::{Error, Hash, Result, err, reply};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 pub struct Hub {
     dir: PathBuf,
+    pub people: Arc<People>,
     /// The projects that somebody has used since the hub started. One that is damaged doesn't
     /// bother the others.
     open: Mutex<BTreeMap<String, Arc<Project>>>,
-    /// What the crew needs. Without it, nobody is started.
-    host: OnceLock<Arc<dyn Host>>,
     goes_back: AtomicBool,
 }
 
@@ -31,6 +30,8 @@ pub struct Hub {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Caller {
     pub name: String,
+    /// The username of whoever it belongs to. A person belongs to themselves.
+    pub owner: String,
     /// In a call: only if it has named one. After [`Project::meet`]: the last one that it has named.
     pub model: String,
     /// What the program it runs in calls the conversation, or nothing.
@@ -78,27 +79,44 @@ impl Hub {
         let dir = home.join("hub/projects");
         std::fs::create_dir_all(&dir)?;
         care::change_places(&home.join("hub"))?;
-        Ok(Hub { dir, open: Mutex::default(), host: OnceLock::new(), goes_back: AtomicBool::new(false) })
+        let people = Arc::new(People::open_or_mend(&home.join("hub/hub.db"), &home.join("hub/backups/hub.db"))?);
+        Ok(Hub { dir, people, open: Mutex::default(), goes_back: AtomicBool::new(false) })
     }
 
-    /// From now on the hub can start agents. Before the first project is used.
-    pub fn host(&self, host: Arc<dyn Host>) {
-        _ = self.host.set(host);
+    /// Where people and programs find a hub that is for others, such as `https://knujia.com`. One on somebody's own
+    /// computer has none.
+    pub fn origin(&self) -> Option<&str> {
+        self.people.origin.get().map(String::as_str)
+    }
+
+    pub(crate) fn set_origin(&self, origin: &str) {
+        _ = self.people.origin.set(origin.into());
     }
 
     fn file(&self, name: &str) -> PathBuf {
         self.dir.join(format!("{name}.db"))
     }
 
+    /// A new project of whoever has this computer.
     pub fn create(&self, name: &str) -> Result<Arc<Project>> {
-        let ok = (1..=60).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c)) && name.as_bytes()[0].is_ascii_alphanumeric();
-        if !ok {
-            fail!("bad_name", "A project's name has up to 60 small letters, digits, dots, dashes and underscores.");
+        self.begin(&self.people.home("")?, name)
+    }
+
+    pub fn begin(&self, owner: &str, name: &str) -> Result<Arc<Project>> {
+        let place = self.people.begin(owner, name, |file| self.file(file).exists())?;
+        self.load(&place)
+    }
+
+    /// Opens a project for somebody who has found it. What they may do in it is for [`Place::allow`].
+    pub fn enter(&self, place: &Place) -> Result<Arc<Project>> {
+        if let Some(project) = self.is_open(&place.file) {
+            return Ok(project);
         }
-        if self.file(name).exists() {
-            return Err(err!("exists", "There is a project \"{name}\" already.").status(409));
+        // Without its file, an empty one would take its place.
+        if !self.file(&place.file).exists() {
+            return Err(no_project(&place.name));
         }
-        self.load(name)
+        self.load(place)
     }
 
     pub fn project(&self, name: &str) -> Result<Arc<Project>> {
@@ -106,14 +124,31 @@ impl Hub {
             return Ok(project.clone());
         }
         if !self.projects()?.iter().any(|p| p == name) {
-            return Err(err!("no_project", "The hub has no project \"{name}\".").status(404).next("If it is gone for good, the person can delete .knujia/config.json in its folder, and knujia init makes a new one from what is there."));
+            return Err(no_project(name));
         }
-        self.load(name)
+        self.load(&self.people.of_file(name)?)
     }
 
     /// The project, if somebody has used it since the hub started. Doesn't touch the disk.
     pub fn is_open(&self, name: &str) -> Option<Arc<Project>> {
         self.open.lock().get(name).cloned()
+    }
+
+    /// Takes somebody out of a project: its owner whomever they want, everybody else only themselves.
+    /// Their agents are out that second, what they were on is free, and what has landed stays.
+    pub fn send_away(&self, place: &Place, by: &Caller, person: &str) -> Result<()> {
+        if person != by.name {
+            place.allow(Need::Own)?;
+        }
+        let project = self.enter(place)?;
+        if person != place.owner {
+            // First, and also if they are out already: if something is in the way, they can still ask again, also
+            // whoever leaves by themselves. Outside nobody could.
+            project.let_go(person)?;
+        }
+        self.people.send_away(place, person)?;
+        // And what came in between. Nothing comes after it: see `Ctx::once`.
+        project.let_go(person)
     }
 
     /// Whatever is talking to other computers right now stops.
@@ -122,32 +157,27 @@ impl Hub {
         open.iter().filter_map(|project| project.mirror.lock().clone()).for_each(|(_, mirror)| mirror.stop());
     }
 
-    /// The last thing before the process ends.
-    pub fn end(&self) {
-        self.open.lock().values().for_each(|project| project.crew.end());
-    }
-
     /// Whether an error comes from damaged data. A page may be the first that comes across them, so
     /// the project knows it from then on.
-    pub fn is_damage(&self, name: &str, error: &Error) -> bool {
+    pub fn is_damage(&self, place: &Place, error: &Error) -> bool {
         let is_damaged = db::is_damaged(error);
-        if is_damaged && let Some(project) = self.is_open(name) {
+        if is_damaged && let Some(project) = self.is_open(&place.file) {
             project.went("reading", &Err(error.clone()));
         }
         is_damaged
     }
 
     /// When the last good copy of a project was made.
-    pub fn copied(&self, name: &str) -> Option<Millis> {
-        care::copied(self.dir.parent()?, name)
+    pub fn copied(&self, place: &Place) -> Option<Millis> {
+        care::copied(self.dir.parent()?, &place.file)
     }
 
     /// A person wants the last good copy of a damaged project, and the hub begins again for it.
-    pub fn go_back(&self, name: &str) -> Result<()> {
-        match self.project(name) {
+    pub fn go_back(&self, place: &Place) -> Result<()> {
+        match self.enter(place) {
             Ok(project) if !project.is_damaged() => return Err(err!("not_damaged", "This project is well.").status(409)),
             Err(e) if !db::is_damaged(&e) => return Err(e),
-            _ => care::go_back(self.dir.parent().unwrap_or(&self.dir), name)?,
+            _ => care::go_back(self.dir.parent().unwrap_or(&self.dir), &place.file)?,
         }
         self.goes_back.store(true, Ordering::Relaxed);
         Ok(())
@@ -157,16 +187,23 @@ impl Hub {
         self.goes_back.load(Ordering::Relaxed)
     }
 
-    fn load(&self, name: &str) -> Result<Arc<Project>> {
+    fn load(&self, place: &Place) -> Result<Arc<Project>> {
         let mut open = self.open.lock();
-        if let Some(project) = open.get(name) {
+        if let Some(project) = open.get(&place.file) {
             return Ok(project.clone());
         }
-        let project = Project::open(name, &self.file(name), self.host.get().cloned())?;
-        open.insert(name.into(), project.clone());
+        let project = Project::open(&place.name, &self.file(&place.file))?;
+        project.list(&self.people, place.id, &place.owner)?;
+        open.insert(place.file.clone(), project.clone());
         Ok(project)
     }
 
+    /// Data that are there without a word about whose they are belong to whoever has this computer.
+    pub fn adopt(&self) -> Result<()> {
+        self.projects()?.iter().try_for_each(|file| self.people.of_file(file).map(drop))
+    }
+
+    /// What the data of all projects are called.
     pub fn projects(&self) -> Result<Vec<String>> {
         let mut names = vec![];
         for entry in std::fs::read_dir(&self.dir)? {
@@ -189,7 +226,7 @@ impl Project {
         let who = &self.meet(who, !keeper)?;
         let ctx = Ctx { project: self, who, id };
         let held = desk.map(|desk| desk::take(&ctx, desk, blobs)).transpose()?;
-        if keeper && held.as_ref().is_some_and(|held| held.is_news) {
+        if keeper && held.as_ref().is_some_and(|held| held.is_news()) {
             // Somebody has edited something, so they are there.
             self.meet(who, true)?;
         }
@@ -200,27 +237,28 @@ impl Project {
             mind::read(&ctx, &desk.read)?;
         }
         let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
-        let is_origin = matches!(call, Call::Import(_)) || desk.map(|desk| self.read(|view| desk::is_origin(view, &who.name, desk))).transpose()?.unwrap_or(false);
-        let Found { mut reply, until } = ctx.run(call).map_err(|error| match &held {
+        let Found { mut reply, until } = ctx.run(call, desk).map_err(|error| match &held {
             // Whoever hears that there is nothing to land has to know what was left out.
             Some(held) if !held.left_out.is_empty() && error.is("nothing_to_land") => error.first(format!("The hub can't take these from your directory, so see to that first: {}.", some(not_saved(held), 5))),
             _ => error,
         })?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
         // A save may have brought in what they no longer merge with.
-        if (held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_))) && reply.get("landed").is_none() {
+        if (held.as_ref().is_some_and(|held| held.is_news()) || matches!(call, Call::Save(_))) && reply.get("landed").is_none() {
             _ = near::watch(&ctx);
         }
         let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until };
-        if let Some(held) = held {
+        if let (Some(held), Some(desk)) = (held, desk) {
             let (to, blobs) = self.read(|view| {
-                let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays), is_origin)?;
+                let to = desk::place(view, &who.name, &held, desk)?;
                 let blobs = desk::contents(view, &to)?;
                 Ok((to, blobs))
             })?;
-            if !command.is(Mark::Internal) {
+            // Nobody reads what a hook gets, but `init` says what the import had to leave out.
+            if !matches!(call, Call::Keep(_)) {
                 reply.put("not_saved", not_saved(&held));
             }
+            _ = running::hints(&ctx, &held, &to);
             (answer.desk, answer.blobs) = (Some(to), blobs);
         }
         // A keeper has no head, and nobody reads what it is told.
@@ -259,14 +297,14 @@ impl Project {
         Ok(())
     }
 
-    /// What a person does on the website, with what it is about. Nobody reads the reply there, so their
+    /// What a person does on the website. Nobody reads the reply there, so their
     /// news waits for a call that is read.
-    pub fn on_the_site(&self, who: &Caller, call: &Call, about: &str) -> Result<Reply> {
+    pub fn on_the_site(&self, who: &Caller, call: &Call) -> Result<Reply> {
         let who = &self.meet(who, true)?;
         let ctx = Ctx { project: self, who, id: "" };
         match call {
-            Call::Say(a) => talk::send(&ctx, a, about),
-            _ => Ok(ctx.run(call)?.reply),
+            Call::Say(a) => talk::send(&ctx, a),
+            _ => Ok(ctx.run(call, None)?.reply),
         }
     }
 }
@@ -278,10 +316,10 @@ fn not_saved(held: &desk::Held) -> Vec<String> {
 }
 
 impl Ctx<'_> {
-    fn run(&self, call: &Call) -> Result<Found> {
+    fn run(&self, call: &Call, desk: Option<&Desk>) -> Result<Found> {
         Ok(match call {
             Call::Start(a) => return work::start(self, a),
-            Call::Say(a) => talk::send(self, a, "")?,
+            Call::Say(a) => talk::send(self, a)?,
             Call::Land(a) => return landing::land(self, a),
             Call::Undo(a) => return work::undo(self, a),
             Call::Save(a) => work::save(self, a)?,
@@ -293,15 +331,19 @@ impl Ctx<'_> {
                 return Ok(Found { reply: show::show(self, a)?, until });
             }
             Call::Recall(_) => mind::recall(self)?,
-            Call::Import(a) => mirror::import(self, a)?,
+            Call::Import(a) => mirror::import(self, a, desk)?,
             Call::Keep(a) => mind::moment(self, a)?,
-            Call::BringIn(a) => crew::bring_in(self, a)?,
-            Call::SendHome(a) => crew::send_home(self, a)?,
-            Call::Preview(a) => reply! { "address": self.project.preview(a.at.as_deref())? },
             Call::Policy(a) => {
                 checking::find(self.project)?;
                 if let Some(set) = &a.set {
-                    self.project.change_policy(&self.who.name, |policy| policy.with(set))?;
+                    let is_for_others = self.project.is_for_others();
+                    self.project.change_policy(&self.who.name, |policy| {
+                        let policy = policy.with(set)?;
+                        if let Some(mirror) = policy.mirror.as_ref().filter(|_| is_for_others) {
+                            knujia_git::public_host(&mirror.remote)?;
+                        }
+                        Ok(policy)
+                    })?;
                 }
                 let mut policy = Policy::clone(&self.project.policy());
                 if let Some(mirror) = &mut policy.mirror {
@@ -349,7 +391,12 @@ impl Ctx<'_> {
         known.map(|known| Ok(serde_json::from_str::<Value>(&known)?.into())).transpose()
     }
 
+    /// Every command writes in here. It may have waited for that while somebody was sent away, and since then others
+    /// have what was theirs.
     pub fn once(&self, tx: &Tx, f: impl FnOnce(&Tx) -> Result<Option<Reply>>) -> Result<Option<Reply>> {
+        if !self.project.has_in_it(&self.who.owner)? {
+            return Err(stranger());
+        }
         if let Some(known) = self.known(tx)? {
             return Ok(Some(known));
         }

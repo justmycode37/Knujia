@@ -394,9 +394,9 @@ impl Mover<'_> {
     fn clear(&mut self, way: &mut Way, path: &str, new: &str) -> Result<Cleared> {
         way.forget();
         let Some((dir, name)) = way.to(path)? else { return Ok(Cleared::Edited) };
-        // On a Mac it may be there under a name with other capitals.
+        // On a Mac it may be there under a name with other capitals. Elsewhere that is another one.
         let there = disk::list(dir)?.into_iter().filter_map(|(there, what, _)| Some((String::from_utf8(there).ok()?, what)));
-        let Some((real, what)) = there.into_iter().find(|(there, _)| fold_name(there) == fold_name(name)) else { return Ok(Cleared::Yes) };
+        let Some((real, what)) = there.filter(|(there, _)| fold_name(there) == fold_name(name)).max_by_key(|(there, _)| there == name) else { return Ok(Cleared::Yes) };
         if what == What::Dir {
             if real != name && path != new {
                 // The same directory, renamed.

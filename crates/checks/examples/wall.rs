@@ -2,7 +2,7 @@
 //! tests skip the wall when they run as a check, so whoever changes it tries them this way. What they
 //! need from here has to be on the PATH, everything else in a home is closed:
 //!
-//! `PATH=$PWD/target/debug:$PWD/crates/hub/tests/it:$PATH target/debug/examples/wall "./it-* crew::" target/debug/build/knujia-hub/…/out/it-…`
+//! `PATH=$PWD/target/debug:$PATH target/debug/examples/wall "./it-* preview::" target/debug/build/knujia-hub/…/out/it-…`
 
 use knujia_checks::{Slots, Stop, run};
 use knujia_core::objects::{EMPTY_TREE, MemoryStore};

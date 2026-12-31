@@ -14,6 +14,8 @@ words! {
         Executable = "x",
         /// Its content is where it points to.
         Link = "l",
+        /// Only the people of the project can read it. Its content is what `sealed.rs` makes of the file.
+        Sealed = "s",
     }
 }
 
@@ -115,6 +117,7 @@ impl Tree {
                 b'f' => file(Kind::File),
                 b'x' => file(Kind::Executable),
                 b'l' => file(Kind::Link),
+                b's' => file(Kind::Sealed),
                 _ => return Err(broken()),
             };
             entries.push(Entry { name: name.into(), node });

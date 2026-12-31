@@ -1,5 +1,5 @@
 use crate::{Stop, sandbox};
-use knujia_core::objects::{EMPTY_TREE, Node, Source, Tree};
+use knujia_core::objects::{EMPTY_TREE, Source, Tree};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, fail};
 use knujia_folder::{Folder, remove_all};
@@ -76,10 +76,6 @@ pub struct Slot {
     pub(crate) slots: Slots,
     number: usize,
     dir: PathBuf,
-    /// The files at the top of the snapshot. When they are the same, so are the dependencies.
-    pub(crate) top: String,
-    /// A directory outside of the slot that the product keeps its data in.
-    pub data: Option<PathBuf>,
     tree: Hash,
     /// The last command here has passed, so what it leaves is worth keeping if the snapshot lands.
     pub(crate) warm: AtomicBool,
@@ -234,9 +230,7 @@ impl Slots {
             state.idle.clear();
             for entry in fs::read_dir(&self.0.dir).into_iter().flatten().flatten() {
                 let name = entry.file_name().into_string().unwrap_or_default();
-                let number = name.split('.').next().and_then(|number| number.parse().ok());
-                // Next to them others keep what they need, such as the data of a preview that runs.
-                if name == "trash" || number.is_some_and(|number| name.contains('.') || !state.busy.contains_key(&number)) {
+                if !name.parse().is_ok_and(|number| state.busy.contains_key(&number)) {
                     remove_all(&entry.path());
                 }
             }
@@ -266,7 +260,7 @@ impl Slots {
         // Never what another place has kept: installs know where they are, and lead back there.
         let kept = self.path(number, "kept");
         let is_fresh = self.is_too_old(&kept);
-        let slot = Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), data: None, tree: *EMPTY_TREE, warm: AtomicBool::new(false), is_fresh };
+        let slot = Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), tree: *EMPTY_TREE, warm: AtomicBool::new(false), is_fresh };
         if !is_fresh {
             _ = self.0.clones.load(Ordering::Relaxed) && clone(&kept, &slot.dir) || fs::rename(&kept, &slot.dir).is_ok();
         }
@@ -312,7 +306,6 @@ impl Slot {
         }
         // It comes first in the PATH.
         remove_all(&self.dir.join("home/bin"));
-        self.top = top.entries().iter().filter(|e| matches!(e.node, Node::File(_))).map(|e| format!("{e:?}\n")).collect();
         Folder::open(self.files(), self.dir.join("state"))?.lock(Duration::from_secs(10))?.fill(source, tree)
     }
 

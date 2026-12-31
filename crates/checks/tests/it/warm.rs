@@ -115,7 +115,7 @@ fn what_a_measurement_leaves_that_printed_no_number_is_not_kept() {
     let mut world = World::new(1);
     let [good, _] = world.trees();
     let slot = world.slots.take(&world.store, good, |_| true, &Stop::default()).unwrap();
-    let measure = Check { measure: Some(Measure { unit: "ms".into(), goal: 5.0, more: false, wish: None }), ..check(PLANT) };
+    let measure = Check { measure: Some(Measure { unit: "ms".into(), goal: 5.0, more: false }), ..check(PLANT) };
     assert_eq!(run(&slot, &measure, &Stop::default()).ended, Ended::Failed);
     drop(slot);
     assert_eq!(world.runs(good, FIND, &[good]).output, "nothing");
@@ -177,21 +177,6 @@ fn landing_and_passing_at_the_same_time_loses_neither() {
         });
     });
     assert!(world.path("hub/slots/1.kept").exists());
-}
-
-/// Such as the data of a preview that somebody looks at.
-#[test]
-fn when_the_disk_is_full_only_what_checks_have_left_goes() {
-    let mut world = World::new(2);
-    let [good, _] = world.trees();
-    assert!(world.runs(good, "true", &[good]).passed());
-    world.slots.settle(|_| true);
-    let (kept, theirs) = (world.path("hub/slots/1.kept"), world.path("hub/slots/data-1a2b"));
-    assert!(kept.exists());
-    fs::create_dir(&theirs).unwrap();
-    world.slots.keep_free(u64::MAX);
-    assert!(world.slots.take(&world.store, good, |_| true, &Stop::default()).err().unwrap().is("disk_full"));
-    assert!(!kept.exists() && theirs.exists());
 }
 
 #[cfg(target_os = "macos")]

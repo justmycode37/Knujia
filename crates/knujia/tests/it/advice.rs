@@ -46,8 +46,8 @@ fn an_error_of_the_program_says_what_to_type() {
     }
     assert!(world.run_in("chairs", &["show"]).0.contains("oak as it was"));
     // No address is no question of access.
-    let (said, _) = world.run_in("p", &["login", "https://hub.example"]);
-    assert!(said.contains("is no address") && world.run_in("lamps", &["init", "--hub", "https://hub.example"]).0.contains(&said), "{said}");
+    let (said, _) = world.run_in("p", &["login", "http://hub.example"]);
+    assert!(said.contains("is no address") && world.run_in("lamps", &["init", "--hub", "http://hub.example"]).0.contains(&said), "{said}");
 }
 
 #[test]
@@ -58,6 +58,8 @@ fn a_folder_whose_project_is_gone_can_begin_again() {
     world.ok(&["show"]);
     assert!(world.run(Some("s1"), &["start", "Two"], "").1);
     fs::write(&file, fs::read_to_string(&file).unwrap().replace("\"p\"", "\"gone\"")).unwrap();
+    // Without the key it is a folder from before there were marks, and not from somewhere else.
+    fs::remove_file(world.home().join("mark.json")).unwrap();
     let (said, ok) = world.run_in("p", &["show"]);
     assert!(!ok && said.contains("no project \"gone\"") && said.contains("delete .knujia/config.json"), "{said}");
     fs::remove_file(&file).unwrap();
@@ -73,9 +75,9 @@ fn an_agent_whose_directory_lost_its_token_goes_on_as_itself() {
     let world = World::with(&[("a.txt", "one\n")]);
     let (said, ok) = world.run(Some("s1"), &["start", "Two"], "");
     assert!(ok, "{said}");
-    fs::write(world.desk("claude").join("a.txt"), "two\n").unwrap();
+    fs::write(world.desk("Chili").join("a.txt"), "two\n").unwrap();
     for damaged in ["{", "{}"] {
-        fs::write(world.desk("claude").join(".knujia/config.json"), damaged).unwrap();
+        fs::write(world.desk("Chili").join(".knujia/config.json"), damaged).unwrap();
         let (said, ok) = world.run(Some("s1"), &["show", "me"], "");
         assert!(ok && said.contains("Two") && said.contains("a.txt"), "{said}");
     }

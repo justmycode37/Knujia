@@ -1,4 +1,4 @@
-use crate::group::Line;
+use crate::line::Line;
 use crate::output::{last_number, ran, telling};
 use crate::{Slot, load};
 use knujia_core::policy::Check;
@@ -64,14 +64,14 @@ impl Stop {
 pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
     let started = Instant::now();
     let end = |ended, detail: String, output, number| Outcome { ended, seconds: started.elapsed().as_secs_f64(), detail, output, number, ran: None };
-    let mut line = match Line::start(slot, &check.run, &[("CI", "1"), ("TZ", "UTC")]) {
+    let mut line = match Line::start(slot, &check.run) {
         Ok(line) => line,
         Err(error) => return end(Ended::NotRun, format!("It could not be started: {error}"), String::new(), None),
     };
     let limit = Duration::from_secs(check.timeout_s.into());
     let mut short_of_memory = 0;
     let (ended, detail) = loop {
-        match line.group.ended() {
+        match line.ended() {
             Ok(Some(status)) if status.success() => break (Ended::Passed, String::new()),
             // The kernel does that when there is no memory, and a shell passes it on as 137.
             Ok(Some(status)) if status.signal() == Some(9) || status.code() == Some(137) => break (Ended::NotRun, "Something killed it.".into()),

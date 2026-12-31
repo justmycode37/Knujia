@@ -2,213 +2,84 @@
 
 use super::world::World;
 use knujia_core::ids::*;
-use knujia_core::policy::{Check, Measure, Policy};
 use knujia_core::time::{Millis, now, worked};
 use knujia_core::{Hash, objects::EMPTY_TREE};
 use knujia_hub::rows::{Change, ChangeKind, Json};
 use knujia_hub::view::*;
+use knujia_hub::view::change::How;
 use serde_json::{Value, json};
 
 const HOUR: Millis = 3_600_000;
 
-/// Something that has landed for a task.
-fn made(world: &World, agent: &str, task: Option<TaskId>, people: &str, detail: Value) -> ChangeId {
-    made_at(world, agent, task, people, detail, now(), *EMPTY_TREE)
-}
-
-fn made_at(world: &World, agent: &str, task: Option<TaskId>, people: &str, detail: Value, at: Millis, tree: Hash) -> ChangeId {
+fn made(world: &World, summary: &str, people: &str, detail: Value, at: Millis) -> ChangeId {
     let detail = detail.as_object().cloned().unwrap_or_default();
-    world.project.write(|tx| Ok(tx.add_change(Change { agent: agent.into(), task, people: people.into(), detail: Json(detail), at, ..Change::new(ChangeKind::Land, tree) })?.id)).unwrap()
+    world.project.write(|tx| Ok(tx.add_change(Change { agent: "ann".into(), summary: summary.into(), people: people.into(), detail: Json(detail), at, ..Change::new(ChangeKind::Land, *EMPTY_TREE) })?.id)).unwrap()
 }
 
 fn sql(world: &World, sql: &str) {
     world.project.write(|tx| tx.run(sql, ())).unwrap();
 }
 
-fn says(world: &World, from: &str, to: &str, text: &str, options: Value, reply_to: Option<MessageId>, at: Millis) -> MessageId {
-    let row = (from, to, text, options.to_string(), reply_to, at);
-    MessageId(world.project.write(|tx| tx.insert("INSERT INTO messages (sender, target, text, options, reply_to, at, about, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'said')", row)).unwrap())
-}
-
-/// What somebody says about an outcome, as the website hands it on.
-fn points(world: &World, who: &str, about: &str, text: &str) -> MessageId {
-    let id = says(world, who, "", text, json!([]), None, now());
-    world.project.write(|tx| tx.run("UPDATE messages SET about = ?1 WHERE id = ?2", (about, id))).unwrap();
-    id
-}
-
-/// A person's wish, and its parts.
-fn wish(world: &World, words: &str, parts: &[&str]) -> (TaskId, Vec<TaskId>) {
-    let reply = world.person("ben").ok("task", json!({ "title": words }));
-    let goal: TaskId = first_id(&reply).parse().unwrap();
-    if parts.is_empty() {
-        return (goal, vec![]);
-    }
-    let list: Vec<Value> = parts.iter().map(|p| json!({ "title": format!("part {p}"), "people": p })).collect();
-    world.agent("planner").ok("task", json!({ "task": goal, "tasks": list }));
-    (goal, world.project.read(|view| view.column("SELECT id FROM tasks WHERE goal = ?1 ORDER BY id", (goal,))).unwrap())
-}
-
-fn first_id(reply: &Value) -> &str {
-    reply["task"].as_str().and_then(|line| line.split_whitespace().next()).unwrap_or_else(|| panic!("no task in {reply}"))
-}
-
-fn states(goal: &Goal) -> Vec<(StepState, &str)> {
-    goal.steps.iter().map(|s| (s.state, s.text.as_str())).collect()
-}
-
-#[test]
-fn a_part_that_landed_without_a_word_for_people_is_there_in_the_words_of_the_plan() {
-    let world = World::new();
-    let (goal, parts) = wish(&world, "A hall without paper", &["Book a course", "A map of the walls"]);
-    let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "what": parts[0] }));
-    ann.write("book.rs", "fn book() {}");
-    ann.ok("land", json!({ "summary": "A step", "why": "x", "more": true }));
-    let since = now() - HOUR;
-    assert!(world.project.today(since).unwrap().better.is_empty(), "a step isn't the part");
-    ann.write("book.rs", "fn book() -> bool { true }");
-    ann.ok("land", json!({ "summary": "Add book()", "why": "x" }));
-    assert_eq!(states(&world.project.goal(goal, since).unwrap()), [(StepState::Done, "Book a course"), (StepState::Open, "A map of the walls")]);
-    assert_eq!(world.project.today(since).unwrap().better[0].title, "Book a course");
-}
-
-#[test]
-fn nobody_reads_that_something_is_there_while_parts_of_it_are_missing() {
-    let world = World::new();
-    let (_, parts) = wish(&world, "A hall without paper", &["Dark mode works"]);
-    let (mut ann, mut bob) = (world.agent("ann"), world.agent("bob"));
-    let titles = || world.project.today(now() - HOUR).unwrap().better.iter().map(|outcome| outcome.title.clone()).collect::<Vec<_>>();
-    ann.ok("start", json!({ "what": parts[0] }));
-    ann.write("dark.rs", "fn dark() {}");
-    let split = ann.ok("task", json!({ "task": parts[0], "tasks": [{ "title": "Choose the colours" }] }));
-    ann.ok("land", json!({ "summary": "Add dark()", "why": "x" }));
-    assert!(titles().is_empty(), "{split:#}");
-    bob.ok("start", json!({ "what": "Choose the colours" }));
-    bob.write("colours.rs", "fn colours() {}");
-    bob.ok("land", json!({ "summary": "Add colours()", "why": "x" }));
-    assert!(titles().is_empty());
-    ann.ok("start", json!({ "what": parts[0] }));
-    ann.write("dark.rs", "fn dark() { colours() }");
-    ann.ok("land", json!({ "summary": "Use them", "why": "x" }));
-    assert_eq!(titles(), ["Dark mode works"]);
-}
-
-#[test]
-fn a_wish_shows_its_steps_in_the_words_of_people() {
-    let world = World::new();
-    let (goal, parts) = wish(&world, "I want to search my photos by what is on them", &["It knows what is on a photo", "You type and it finds", "It works without internet"]);
-    let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "what": parts[0] }));
-    ann.write("eyes.rs", "fn see() {}");
-    ann.ok("land", json!({ "summary": "Add see() to eyes.rs", "why": "x", "people": "It recognises 400 things.\nEven a dog behind a fence." }));
-    world.agent("bob").ok("start", json!({ "what": parts[1] }));
-
-    let found = world.project.goal(goal, now() - HOUR).unwrap();
-    assert_eq!(found.wish, "I want to search my photos by what is on them");
-    assert_eq!(states(&found), [(StepState::Done, "It knows what is on a photo"), (StepState::Now, "You type and it finds"), (StepState::Open, "It works without internet")]);
-    assert_eq!(found.steps[0].say, "It recognises 400 things");
-    assert!(found.steps[0].is_new && !world.project.goal(goal, now() + HOUR).unwrap().steps[0].is_new);
-    assert_eq!(found.who.as_ref().unwrap().name, "bob");
-    assert_eq!(world.project.goals(0).unwrap()[0].steps.len(), 3);
-}
-
-#[test]
-fn a_wish_that_nobody_has_found_words_for_still_has_a_step() {
-    let world = World::new();
-    let (goal, _) = wish(&world, "Make it faster", &[]);
-    let look = || world.project.goal(goal, 0).unwrap();
-    assert_eq!(states(&look()), [(StepState::Open, "")]);
-    let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "what": goal }));
-    assert_eq!((states(&look()), look().steps[0].say.as_str()), (vec![(StepState::Now, "")], "ann is at it."));
-    ann.write("a.rs", "fast");
-    ann.land("Cache parse() in a.rs");
-    assert!(look().reached);
-    assert_eq!((states(&look()), look().steps[0].say.as_str()), (vec![(StepState::Done, "")], ""));
-}
-
-#[test]
-fn a_wish_that_came_true_along_with_another_shows_what_made_it_true() {
-    let world = World::new();
-    let id = made(&world, "ann", None, "Your team has faces\nEveryone has their own.", json!({}));
-    let (goal, _) = wish(&world, "I don't like the circles", &[]);
-    let finish = |result: &str| world.project.write(|tx| tx.run("UPDATE tasks SET state = 'done', result = ?1", (result,))).unwrap();
-    let step = || world.project.goal(goal, 0).unwrap().steps.remove(0);
-    for (result, shown) in [(format!("{id}: the marks"), Some(id)), (format!("{id}"), Some(id)), ("C99".into(), None), ("Cool".into(), None), ("C’est ça".into(), None), (String::new(), None)] {
-        finish(&result);
-        assert_eq!(step().change, shown, "{result}");
-    }
-    finish(&id.to_string());
-    assert_eq!((step().text.as_str(), step().say.as_str(), step().who.unwrap().name.as_str()), ("Your team has faces", "Everyone has their own.", "ann"));
-}
-
-#[test]
-fn what_did_not_hold_is_one_hole_until_it_works() {
-    let world = World::new();
-    let (goal, parts) = wish(&world, "Undo everywhere", &["Undo in the list"]);
-    let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "what": parts[0] }));
-    ann.write("undo.rs", "1");
-    ann.ok("land", json!({ "summary": "s", "why": "w", "more": true }));
-    sql(&world, "UPDATE submissions SET state = 'failed', people = 'Undo works in the list'");
-    let found = world.project.goal(goal, 0).unwrap();
-    assert_eq!(states(&found)[0], (StepState::Failed, "Undo works in the list"));
-    assert_eq!(found.steps[0].say, "ann tried it, but it didn’t work yet.");
-    made_at(&world, "ann", Some(parts[0]), "Undo works in the list", json!({}), now() + 5, *EMPTY_TREE);
-    let found = world.project.goal(goal, 0).unwrap();
-    assert_eq!(states(&found)[0].0, StepState::Done);
-    assert!(!found.steps.iter().any(|s| s.state == StepState::Failed));
-}
-
-#[test]
-fn a_number_climbs_with_every_change_that_anybody_would_notice() {
-    let world = World::new();
-    let (goal, _) = wish(&world, "Opening it should take less than 100 ms", &[]);
-    let measure = Some(Measure { unit: "ms".into(), goal: 100.0, more: false, wish: Some(goal) });
-    let check = Check { measure, ..Check::new("open", "./open") };
-    world.project.set_policy(Policy { checks: vec![check], ..Policy::default() }).unwrap();
-    let mut trees = vec![];
-    for (i, (number, people)) in [(900.0, ""), (880.0, ""), (400.0, "Pictures load later"), (398.0, "Nobody notices this"), (120.0, "")].into_iter().enumerate() {
-        let tree = Hash::of(&[i as u8]);
-        world.project.write(|tx| tx.run("INSERT INTO check_runs (tree, name, run, passed, number, output, ms, at) VALUES (?1, 'open', '', 1, ?2, '', 1, 0)", (tree, number))).unwrap();
-        let id = made_at(&world, "ann", None, people, json!({}), now() + if i < 2 { -HOUR } else { i as i64 + 1 }, *EMPTY_TREE);
-        trees.push((tree, id));
-    }
-    for (tree, id) in trees {
-        world.project.write(|tx| tx.run("UPDATE changes SET tree = ?1 WHERE id = ?2", (tree, id))).unwrap();
-    }
-    let found = world.project.goal(goal, 0).unwrap();
-    assert_eq!(found.steps.iter().map(|s| s.value.unwrap()).collect::<Vec<_>>(), [880.0, 400.0, 120.0, 100.0]);
-    assert_eq!(found.steps.iter().map(|s| s.say.as_str()).collect::<Vec<_>>(), ["That is where it was when you asked.", "Pictures load later", "A little better.", "That is where you want it."]);
-    assert_eq!(found.steps[3].state, StepState::Open);
-}
-
 #[test]
 fn today_tells_what_is_new_since_the_last_visit() {
     let world = World::new();
     let yesterday = now() - 10 * HOUR;
-    made_at(&world, "ann", None, "Old news", json!({}), yesterday, *EMPTY_TREE);
+    let old = made(&world, "Old news", "", json!({}), yesterday);
     assert_eq!(world.project.look("ben").unwrap(), 0);
     sql(&world, &format!("UPDATE looks SET at = {}", yesterday + HOUR));
-    let c = made(&world, "ann", None, "Search finds everything\nIt even forgives typos.\nNot: Ask a server, because it would see your photos", json!({ "proof": [{ "kind": "scene", "blob": Hash::of(b"x"), "type": "text/html" }] }));
-    made(&world, "ann", None, "", json!({}));
+    let new = made(&world, "Search forgives typos.\nIt even finds Müller.", "", json!({}), now());
     let since = world.project.look("ben").unwrap();
     assert_eq!(since, yesterday + HOUR);
     assert_eq!(world.project.look("ben").unwrap(), since, "a visit doesn't end by looking again");
     let today = world.project.today(since).unwrap();
-    assert_eq!(today.better.len(), 1);
-    let new = &today.better[0];
-    assert_eq!((new.id, new.title.as_str(), new.say.as_str()), (c, "Search finds everything", "It even forgives typos."));
-    assert_eq!(new.instead.as_deref(), Some("Ask a server, because it would see your photos"));
-    assert_eq!(new.proof, Some(Proof::Scene(Hash::of(b"x"))));
-    assert!(!today.untouched);
-    // What a person brings along from before is no beginning either.
-    let fresh = World::new();
-    fresh.project.meet(&fresh.person("ben").who, true).unwrap();
-    made(&fresh, "ben", None, "", json!({}));
-    sql(&fresh, "INSERT INTO tasks (title, spec, priority, state, made_by, wish, people, result, at, updated) VALUES ('As it was', '', 1, 'done', 'ben', '', '', '', 1, 1)");
-    assert!(fresh.project.today(0).unwrap().untouched);
+    assert_eq!((today.new, today.done.iter().map(|d| d.changes[0].id).collect::<Vec<_>>()), (1, vec![new, old]));
+    assert_eq!((today.done[0].changes[0].title.as_str(), today.done[0].changes[0].say.as_str(), today.done[0].changes[0].who.name.as_str()), ("Search forgives typos", "It even finds Müller.", "ann"));
+    let glance = world.project.glance().unwrap();
+    assert_eq!((glance.changes, glance.last), (2, Some(today.done[0].changes[0].at)));
+}
+
+#[test]
+fn what_a_person_landed_has_no_agents_face() {
+    let world = World::new();
+    world.agent("ann").save();
+    world.person("pat").save();
+    let [by_ann, by_pat] = ["Hers", "Theirs"].map(|says| made(&world, says, "", json!({}), now()));
+    sql(&world, &format!("UPDATE changes SET agent = 'pat' WHERE id = {}", by_pat.0));
+    let n = |id| world.project.whole(id).unwrap().change.who.n;
+    assert_eq!((n(by_ann), n(by_pat)), (Some(0), None));
+}
+
+#[test]
+fn what_landed_for_one_task_is_one_thing() {
+    let world = World::new();
+    let task = world.agent("ann").start("Search finds everything");
+    let task: i64 = task["task"].as_str().unwrap().split(' ').next().unwrap().trim_start_matches('T').parse().unwrap();
+    let [a, b, c, d] = ["It finds words", "Tidier", "It finds names", "Faster"].map(|says| made(&world, says, "", json!({}), now()));
+    sql(&world, &format!("UPDATE changes SET task = {task} WHERE id IN ({}, {})", a.0, c.0));
+    let done = || world.project.today(0).unwrap().done.into_iter().map(|d| (d.title, d.all, d.changes.iter().map(|c| c.id).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(done(), [("Faster".into(), 1, vec![d]), ("Search finds everything".into(), 2, vec![c, a]), ("Tidier".into(), 1, vec![b])]);
+    // A title that was cut has its end in the text.
+    sql(&world, &format!("UPDATE tasks SET title = 'Search finds every…', spec = 'Search finds everything, also names' || char(10) || 'More.' WHERE id = {task}"));
+    assert_eq!(done()[1].0, "Search finds everything, also names");
+    sql(&world, &format!("UPDATE tasks SET title = 'Search finds everything' WHERE id = {task}"));
+    // One alone says itself what it is.
+    sql(&world, &format!("UPDATE changes SET task = NULL WHERE id = {}", a.0));
+    assert_eq!(done()[1], ("It finds names".into(), 1, vec![c]));
+    // Of very many, all are counted, and a task that has no place any more doesn't come in through the back.
+    for i in 0..60 {
+        made(&world, &format!("More {i}"), "", json!({}), now());
+    }
+    sql(&world, &format!("UPDATE changes SET task = {task} WHERE summary LIKE 'More 5%'"));
+    let all = done();
+    assert!(all.len() == 20 && all[0].1 == 12 && all.iter().filter(|d| d.0 == "Search finds everything").count() == 1, "{all:?}");
+}
+
+#[test]
+fn an_old_change_keeps_the_words_it_had_for_people() {
+    let world = World::new();
+    let id = made(&world, "Add find() to a.rs", "Search finds everything\nEven typos.\nNot: Ask a server, because it would see your photos", json!({}), now());
+    let found = world.project.whole(id).unwrap().change;
+    assert_eq!((found.title.as_str(), found.say.as_str()), ("Search finds everything", "Even typos."));
 }
 
 #[test]
@@ -217,170 +88,98 @@ fn what_was_taken_back_and_brought_back_is_there_again() {
     let mut ann = world.agent("ann");
     ann.start("Faster");
     ann.write("a.txt", "two\n");
-    ann.ok("land", json!({ "summary": "Two", "why": "Because.", "people": "Search is faster\nTwice as fast." }));
-    let better = || world.project.today(0).unwrap().better.into_iter().map(|o| o.id).collect::<Vec<_>>();
-    let id = better()[0];
-    let said = || world.project.outcome(id).unwrap().say;
+    ann.ok("land", json!({ "summary": "Two", "why": "Because.", "ruled_out": "Three" }));
+    let landed = || world.project.today(0).unwrap().done.into_iter().flat_map(|d| d.changes).map(|c| c.id).collect::<Vec<_>>();
+    let id = landed()[0];
+    let whole = world.project.whole(id).unwrap();
+    assert_eq!((whole.why.as_str(), whole.ruled_out.as_str()), ("Because.", "Three"));
     let mut last = id.to_string();
     for is_there in [false, true, false] {
         ann.ok("undo", json!({ "what": last, "why": "Not like this." }));
         last = world.project.read(|view| view.head()).unwrap().id.to_string();
-        assert_eq!((better().contains(&id), said().as_str()), (is_there, if is_there { "Twice as fast." } else { "This was taken back." }), "after {last}");
+        assert_eq!((landed().contains(&id), world.project.whole(id).unwrap().still), (is_there, if is_there { Still::Here } else { Still::Gone }), "after {last}");
     }
 }
 
+/// From a phone, with nobody else there.
 #[test]
-fn a_question_says_what_happens_without_an_answer() {
-    let world = World::new();
-    let (mut ann, mut ben) = (world.agent("ann"), world.person("ben"));
-    world.project.meet(&ben.who, true).unwrap();
-    let options = json!(["Only here: nothing leaves your Mac", "Everywhere"]);
-    ann.ok("say", json!({ "to": "person", "text": "And the old ones?", "options": options }));
-    sql(&world, "UPDATE messages SET at = at - 7200000, due = due - 7200000");
-    world.project.tick().unwrap();
-    let asked = ann.ok("say", json!({ "to": "ben", "text": "Where should your photos be?", "options": options }))["sent"].clone();
-    let look = || world.project.today(now() - 3 * HOUR).unwrap().questions;
-    assert_eq!(look()[0].answer.as_deref(), Some("Only here"));
-    assert_eq!(look()[1].options, [("Only here".into(), "nothing leaves your Mac".into()), ("Everywhere".into(), String::new())]);
-    assert!(look()[1].answer.is_none() && look()[1].until > now());
-    ben.ok("say", json!({ "to": asked, "text": "Everywhere" }));
-    assert_eq!(look()[1].answer.as_deref(), Some("Everywhere"));
-    assert!(world.project.said(Place::Today(0)).unwrap().is_empty(), "an answer to a question isn't also something that was said");
-}
-
-#[test]
-fn what_was_said_about_an_outcome_stands_next_to_it() {
-    let world = World::new();
-    world.agent("ann").save();
-    world.project.meet(&world.person("ben").who, true).unwrap();
-    let mine = points(&world, "ben", "C4 “Search finds everything”", "Not my old ones");
-    points(&world, "ben", "C41 “Search finds everything”", "Another one of the same name");
-    says(&world, "ann", "ben", "They come next.", json!([]), Some(mine), now());
-    says(&world, "ben", "", "Is anybody here?", json!([]), None, now());
-    says(&world, "ann", "bob", "Between the two of us", json!([]), None, now());
-    let texts = |place| world.project.said(place).unwrap().into_iter().map(|s| (s.who.map(|f| f.name).unwrap_or_default(), s.text)).collect::<Vec<_>>();
-    let one = [(String::new(), "Not my old ones".to_string()), ("ann".into(), "They come next.".into())];
-    assert_eq!(texts(Place::Outcome(ChangeId(4))), one);
-    assert_eq!(texts(Place::Today(0)).len(), 4);
-}
-
-#[test]
-fn an_answer_says_what_it_answers_unless_that_stands_right_above() {
-    let world = World::new();
-    let (goal, parts) = wish(&world, "write it in rust\nor something really solid", &["It is fast"]);
-    let first = says(&world, "ben", "", "Make the title blue", json!([]), None, now());
-    let second = points(&world, "ben", "C4 “Tides”", "Bigger please");
-    says(&world, "planner", "ben", "It is bigger.", json!([]), Some(second), now());
-    let blue = says(&world, "planner", "ben", "It is blue.", json!([]), Some(first), now());
-    says(&world, "planner", "ben", "Is it blue enough?", json!([]), Some(blue), now());
-    says(&world, "planner", "ben", "All of it.", json!([]), None, now());
-    world.project.write(|tx| tx.run("UPDATE messages SET task = ?1 WHERE text = 'All of it.'", (parts[0],))).unwrap();
-    let said = world.project.said(Place::Today(0)).unwrap();
-    let answers: Vec<_> = said.iter().filter(|s| s.who.is_some()).map(|s| (s.text.as_str(), s.answers.as_str())).collect();
-    assert_eq!(answers, [("It is bigger.", ""), ("It is blue.", "Make the title blue"), ("Is it blue enough?", ""), ("All of it.", "write it in rust")]);
-    world.project.write(|tx| tx.run("UPDATE messages SET task = ?1 WHERE text = 'All of it.'", (goal,))).unwrap();
-    assert_eq!(world.project.said(Place::Goal(goal)).unwrap()[0].answers, "");
-}
-
-#[test]
-fn a_wish_that_came_true_at_once_is_what_came_of_it() {
-    let world = World::new();
-    let shown = |parts: usize, proof: &[Value]| {
-        let (goal, _) = wish(&world, "Search", &vec!["It finds"; parts]);
-        for (i, proof) in proof.iter().enumerate() {
-            made(&world, "ann", Some(goal), &format!("Result {i}"), json!({ "proof": [proof] }));
-        }
-        world.project.write(|tx| tx.run("UPDATE tasks SET state = 'done' WHERE id = ?1", (goal,))).unwrap();
-        world.project.goal(goal, 0).unwrap().shown.map(|o| (o.title, o.proof.is_some()))
-    };
-    let number = json!({ "text": "400 things" });
-    // The last one that can be seen, or else the last one.
-    assert_eq!(shown(0, &[number.clone(), json!(null)]), Some(("Result 0".into(), true)));
-    assert_eq!(shown(0, &[json!(null), json!(null)]), Some(("Result 1".into(), false)));
-    assert_eq!(shown(0, &[number.clone(), number.clone(), number]), None);
-}
-
-/// Rows for `n` tasks, numbered from 1 as `i`.
-fn many(world: &World, n: usize, insert: &str) {
-    sql(world, &format!("WITH RECURSIVE all_of(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM all_of WHERE i < {n}) {insert}"));
-}
-
-#[test]
-fn every_wish_that_came_true_without_a_word_is_news_once() {
-    let world = World::new();
-    let came_true = |since| (world.project.today(since).unwrap().all, world.project.glance("ben").unwrap().better);
-    let done = |world: &World, words: &str| {
-        let (id, _) = wish(world, words, &[]);
-        world.person("ben").ok("task", json!({ "task": id, "state": "done", "note": "It is there." }));
-        id
-    };
-    let first = done(&world, "A page about tides");
-    let since = now();
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    // What was told already doesn't hide what nobody has heard of.
-    for i in 0..21 {
-        done(&world, &format!("Wish {i}"));
-    }
-    assert_eq!((came_true(0), came_true(since)), ((22, 22), (21, 22)));
-    assert!(world.project.today(0).unwrap().came_true.len() < 22, "nobody looks at all of them");
-    for i in 0..21 {
-        let told = done(&world, &format!("Told {i}"));
-        made(&world, "ann", Some(told), "It says when to swim", json!({}));
-    }
-    assert_eq!(came_true(0), (43, 43));
-    // Whoever gives an old wish another name, or says once more that it is done, doesn't make it come true again.
-    let ben = &mut world.person("ben");
-    ben.ok("task", json!({ "task": first, "title": "Tides" }));
-    ben.ok("task", json!({ "task": first, "state": "done", "note": "It is there, really." }));
-    assert_eq!(came_true(since), (42, 43));
-    ben.ok("task", json!({ "task": first, "state": "open" }));
-    ben.ok("task", json!({ "task": first, "state": "done", "note": "Now with the moon." }));
-    assert_eq!(came_true(since), (43, 43));
-}
-
-#[test]
-fn words_that_did_not_land_are_no_news_of_a_wish_that_came_true() {
+fn a_person_takes_a_change_back_on_its_page() {
     let world = World::with(&[("a.txt", "one\n")]);
-    world.check("true");
-    let (id, _) = wish(&world, "A page about tides", &[]);
-    let mut ann = world.agent("ann");
-    ann.start(&id.to_string());
+    let (mut ann, pat) = (world.agent("ann"), world.person("pat"));
+    ann.start("Faster");
     ann.write("a.txt", "two\n");
-    ann.ok("land", json!({ "summary": "Two", "why": "It is two.", "people": "It shows the tides" }));
-    sql(&world, "UPDATE submissions SET state = 'failed'");
-    world.person("ben").ok("task", json!({ "task": id, "state": "done", "note": "It was there already." }));
-    assert_eq!(world.project.today(0).unwrap().all, 1);
+    ann.land("Two");
+    let id = world.project.read(|view| view.head()).unwrap().id;
+    let still = || world.project.whole(id).unwrap().still;
+    world.check("true");
+    world.project.take_back(&pat.who, id, "I liked it more before.").unwrap();
+    assert_eq!(still(), Still::Going);
+    let line = world.line();
+    world.settled();
+    drop(line);
+    let undone = world.project.read(|view| view.head()).unwrap();
+    assert_eq!((still(), undone.agent.as_str(), undone.why.as_str(), &*world.trunk()["a.txt"]), (Still::Gone, "pat", "I liked it more before.", "one\n"));
+    assert!(ann.news().contains("I liked it more before."));
+    let again = world.project.take_back(&pat.who, id, "").unwrap_err();
+    assert!(again.message.contains("on trunk any more"), "{again:?}");
 }
 
 #[test]
-fn a_wish_with_very_many_parts_is_there_at_once() {
-    // Each part with each change would take 2.5 s, and this takes 0.1 s.
+fn what_does_not_go_by_itself_says_why_and_whom_to_ask() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let (mut ann, pat) = (world.agent("ann"), world.person("pat"));
+    let ids = ["two\n", "three\n"].map(|text| {
+        ann.start(text.trim());
+        ann.write("a.txt", text);
+        ann.land(text.trim());
+        world.project.read(|view| view.head()).unwrap().id
+    });
+    let still = |id| world.project.whole(id).unwrap().still;
+    let says = |because: &str, id: ChangeId, who: &str| format!("{because}, so it doesn't go by itself. Ask {who} in the chat to take back {id}.");
+    let error = world.project.take_back(&pat.who, ids[0], "").unwrap_err();
+    assert_eq!((error.message.clone(), still(ids[0])), (says("Newer work stands on it", ids[0], "ann"), Still::Here));
+    // It is in line, and then a check needs what it takes away.
+    world.check("grep -q three a.txt");
+    world.project.take_back(&pat.who, ids[1], "").unwrap();
+    let line = world.line();
+    world.settled();
+    drop(line);
+    assert_eq!(still(ids[1]), Still::Stuck(says("Without it a check fails", ids[1], "ann")));
+    world.time_out();
+    assert_eq!(still(ids[1]), Still::Stuck(says("Without it a check fails", ids[1], "an agent")));
+    // An agent that settles it by hand is on it.
+    assert!(ann.ok("undo", json!({ "what": ids[0], "why": "Pat asked." }))["not_landed"].is_string());
+    assert_eq!(still(ids[0]), Still::Going);
+}
+
+#[test]
+fn what_nobody_has_begun_stands_there_with_who_wants_it() {
+    let world = World::new();
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    pat.ok("task", json!({ "title": "Search finds names" }));
+    ann.ok("task", json!({ "tasks": [{ "title": "Tidy the shelves" }, { "title": "Hats", "spec": "Of felt." }] }));
+    let waiting = || world.project.today(0).unwrap().waiting.into_iter().map(|t| (t.title, t.who.name, t.who.n)).collect::<Vec<_>>();
+    let [names, shelves, hats] = [("Search finds names", "pat", None), ("Tidy the shelves", "ann", Some(0)), ("Hats", "ann", Some(0))].map(|(title, who, n)| (title.to_string(), who.to_string(), n));
+    assert_eq!(waiting(), [names.clone(), shelves, hats.clone()]);
+    ann.ok("start", json!({ "what": "T2" }));
+    assert_eq!(waiting(), [names, hats]);
+}
+
+#[test]
+fn a_history_of_very_many_changes_is_there_at_once() {
     const N: usize = 10_000;
     let world = World::new();
-    let (goal, _) = wish(&world, "Everything", &[]);
-    made(&world, "ann", None, "", json!({}));
-    let columns = "c.hash, c.tree, c.kind, c.agent, c.model, c.submission, c.summary, c.why, c.ruled_out, c.detail";
-    many(&world, N, &format!("INSERT INTO tasks (title, spec, priority, state, made_by, wish, goal, people, result, at, updated) SELECT 't', '', 1, 'done', 'ann', '', {}, 'Part ' || i, '', i, i FROM all_of", goal.0));
-    sql(&world, &format!("INSERT INTO changes (id, task, people, at, {}) SELECT 1000000 + t.id, t.id, 'It works', t.at, {columns} FROM tasks t JOIN changes c ON c.id = (SELECT max(id) FROM changes) WHERE t.goal = {}", columns.replace("c.", ""), goal.0));
-    let took = |look: &dyn Fn()| (0..3).map(|_| { let before = worked(); look(); worked() - before }).min().unwrap();
-    let open = took(&|| assert!(world.project.goal(goal, 0).unwrap().steps.iter().any(|s| s.text == format!("Part {N}"))));
-    world.person("ben").ok("task", json!({ "task": goal, "state": "done", "note": "All of it." }));
-    let today = took(&|| assert_eq!(world.project.today(0).unwrap().all, N));
-    assert!(open.max(today) < std::time::Duration::from_secs(1), "{open:?} and {today:?}");
-}
-
-#[test]
-fn what_is_said_about_a_wish_comes_with_the_wish() {
-    let world = World::new();
-    let (goal, _) = wish(&world, "please, softer colours", &[]);
-    world.agent("ann").save();
-    let first = says(&world, "ann", "ben", "They are softer now.", json!([]), None, now());
-    let sure = says(&world, "ben", "", "Are you sure?", json!([]), Some(first), now());
-    says(&world, "ann", "ben", "Look yourself.", json!([]), Some(sure), now());
-    sql(&world, &format!("UPDATE messages SET task = {}", goal.0));
-    let abouts = |place| world.project.said(place).unwrap().into_iter().map(|s| s.about + &s.answers).collect::<Vec<_>>();
-    // Once is enough: who answers is still talking about the same.
-    assert_eq!(abouts(Place::Today(0)), ["please, softer colours", "", ""]);
+    made(&world, "It works", "", json!({}), now());
+    let columns = "tree, kind, agent, model, summary, why, ruled_out, people, detail, at";
+    sql(&world, &format!("WITH RECURSIVE all_of(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM all_of WHERE i < {N}) INSERT INTO changes (id, hash, {columns}) SELECT 1000 + i, randomblob(32), {columns} FROM all_of, (SELECT * FROM changes ORDER BY id DESC LIMIT 1)"));
+    let look = || {
+        let before = worked();
+        let today = world.project.today(0).unwrap();
+        assert!(today.new == N + 1 && today.done.len() < 100);
+        worked() - before
+    };
+    let fastest = (0..3).map(|_| look()).min().unwrap();
+    assert!(fastest < std::time::Duration::from_secs(1), "{fastest:?}");
 }
 
 #[test]
@@ -388,8 +187,8 @@ fn proof_is_only_what_a_browser_can_show_safely() {
     let world = World::new();
     let blob = Hash::of(b"x");
     let proof = |value: Value| {
-        let id = made(&world, "ann", None, "Better", json!({ "proof": [value] }));
-        world.project.outcome(id).unwrap().proof
+        let id = made(&world, "Better", "", json!({ "proof": [value] }), now());
+        world.project.whole(id).unwrap().change.proof
     };
     assert_eq!(proof(json!({ "kind": "number", "text": "2 ms", "before": { "text": "1.4 s" } })), Some(Proof::Text { before: Some("1.4 s".into()), now: "2 ms".into() }));
     assert_eq!(proof(json!({ "kind": "number", "text": "400 things" })), Some(Proof::Text { before: None, now: "400 things".into() }));
@@ -403,28 +202,20 @@ fn proof_is_only_what_a_browser_can_show_safely() {
 
 #[test]
 fn the_team_stands_next_to_what_it_works_on() {
-    let world = World::new();
-    let (goal, parts) = wish(&world, "Search", &["It sees", "It finds"]);
-    let (mut ann, mut bob, mut cat) = (world.agent("ann"), world.agent("bob"), world.agent("cat"));
-    ann.ok("start", json!({ "what": parts[0] }));
-    bob.ok("start", json!({ "what": parts[1] }));
-    cat.start("Tidy up");
+    let world = World::with(&[("a.txt", "one\n")]);
+    let (mut ann, mut bob) = (world.agent("ann"), world.agent("bob"));
+    ann.start("Tidy up");
+    bob.start("Search finds everything");
     world.agent("dan").save();
-    for agent in [&mut ann, &mut cat] {
-        agent.write("same.rs", &agent.who.name.clone());
-        agent.save();
-    }
-    let team = world.project.team().unwrap();
-    let names: Vec<_> = team.at_work.iter().map(|w| (w.face.name.as_str(), w.side)).collect();
-    assert_eq!(names, [("ann", Some(Side::Right)), ("cat", Some(Side::Left)), ("bob", None)]);
-    assert_eq!((team.at_work[0].does.as_str(), team.at_work[0].goal), ("It sees", Some(goal)));
-    assert_eq!(team.at_work[1].does, "");
-    assert_eq!(team.free.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["planner", "dan"]);
-    assert_eq!(team.wishes, [(goal, "Search".to_string())]);
+    let (team, glance) = (world.project.team().unwrap(), world.project.glance().unwrap());
+    assert_eq!(glance.at_work.iter().map(|face| face.name.as_str()).collect::<Vec<_>>(), ["ann", "bob"]);
+    assert_eq!(team.at_work.iter().map(|w| (w.face.name.as_str(), w.does.as_str(), w.face.mood)).collect::<Vec<_>>(), [("ann", "Tidy up", Mood::Writing), ("bob", "Search finds everything", Mood::Writing)]);
+    assert!(team.free.iter().any(|face| face.name == "dan" && face.mood == Mood::Waiting));
+    assert!(!team.free.iter().any(|face| ["ann", "bob"].contains(&face.name.as_str())));
 }
 
 #[test]
-fn a_long_wish_keeps_its_beginning_and_never_says_the_opposite() {
+fn a_long_sentence_keeps_its_beginning_and_never_says_the_opposite() {
     assert_eq!(short("a better place to work, which is for agents, and not just lousy humans", 48), "a better place to work, which is for agents…");
     assert_eq!(short("Rethink all of it, why am I shown code? Rethink everything", 45), "Rethink all of it, why am I shown code?…");
     // A single word at the beginning is no thought yet, and the dot in a number ends none.
@@ -435,48 +226,173 @@ fn a_long_wish_keeps_its_beginning_and_never_says_the_opposite() {
 }
 
 #[test]
-fn one_can_go_back_to_what_was_new_and_look_at_what_is_coming() {
+fn what_landed_lately_stands_in_hours_or_in_days_if_there_is_little() {
     let world = World::new();
-    assert!(world.project.moments().unwrap().is_empty());
-    let (_, parts) = wish(&world, "a page about tides", &["Any beach you like"]);
-    let mut ann = world.agent("ann");
-    ann.start("Tides");
-    ann.write("index.html", "<h1>High tide at 14:20</h1>");
-    ann.save();
-    let page: Hash = world.project.read(|view| view.value("SELECT tree FROM workspaces WHERE agent = 'ann'", ())).unwrap().unwrap();
-    // Step 6 was nothing that anybody could try, and what nobody notices is no moment either.
-    for i in 1..=9 {
-        let (people, tree) = (if i == 9 { String::new() } else { format!("Step {i}\nIt works.") }, if i == 6 { *EMPTY_TREE } else { page });
-        made_at(&world, "ann", None, &people, json!({}), now(), tree);
+    // 10:30 on the clock of somebody who is two hours ahead.
+    let (noon, zone) = (20_000 * 24 * HOUR + 8 * HOUR + HOUR / 2, 2 * HOUR);
+    let young = World::new();
+    made(&young, "Slower", "", json!({}), noon - 48 * HOUR);
+    assert_eq!(young.project.pace(noon, zone).unwrap().columns.iter().map(Vec::len).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 0, 0]);
+    let made = |hours: i64| made(&world, "Faster.\nMuch.", "", json!({}), noon - hours * HOUR);
+    let old = [made(24 * 40), made(24 * 3), made(11), made(10)];
+    let pace = world.project.pace(noon, zone).unwrap();
+    let day = |from_the_end: usize| pace.columns[29 - from_the_end].iter().map(|square| square.id).collect::<Vec<_>>();
+    assert_eq!((pace.each, pace.columns.len(), pace.count()), (24 * HOUR, 30, 3));
+    // Eleven hours ago it was yesterday there, and not in Greenwich.
+    assert_eq!((day(3), day(1), day(0)), (vec![old[1]], vec![old[2]], vec![old[3]]));
+    for _ in 0..8 {
+        made(0);
     }
-    let mut ben = world.agent("bob");
-    ben.ok("start", json!({ "what": parts[0] }));
-    let moments = world.project.moments().unwrap();
-    let names: Vec<&str> = moments.iter().map(|m| m.name.as_str()).collect();
-    assert_eq!(names, ["Step 4", "Step 5", "Step 7", "Now", "Any beach you like, not finished yet"]);
-    assert_eq!((moments[0].at.as_deref(), moments[3].at.as_deref(), moments[4].at.as_deref()), (Some("C5"), None, Some("bob")));
+    let pace = world.project.pace(noon, zone).unwrap();
+    assert_eq!((pace.each, pace.columns.len(), pace.count()), (HOUR, 24, 10));
+    assert_eq!((pace.columns[23].len(), pace.columns[13].len(), pace.columns[12].len()), (8, 1, 1));
+    assert_eq!((pace.begins.rem_euclid(24 * HOUR), pace.columns[23][0].title.as_str()), (11 * HOUR, "Faster"));
 }
 
 #[test]
-fn what_is_being_made_can_be_tried_before_anything_is_finished() {
-    let world = World::new();
-    let (goal, _) = wish(&world, "a page about tides", &[]);
+fn a_change_names_its_files_and_what_became_of_them() {
+    let world = World::with(&[("a/old.txt", "One sees where a file has gone,\nif there is enough in it to know it again.\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let _line = world.line();
     let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "what": goal }));
-    assert!(world.project.moments().unwrap().is_empty());
-    ann.write("index.html", "<h1>High tide at 14:20</h1>");
-    ann.save();
-    let moments = world.project.moments().unwrap();
-    assert_eq!(moments.iter().map(|m| (m.at.as_deref(), m.name.as_str())).collect::<Vec<_>>(), [(Some("ann"), "“a page about tides”, not finished yet")]);
+    ann.start("Tidy up");
+    let text = ann.read("a/old.txt");
+    ann.remove("a/old.txt");
+    ann.write("a/new.txt", &text);
+    ann.remove("b.txt");
+    ann.write("c.txt", "c\nd\n");
+    ann.write("d.txt", "d\n");
+    ann.land("It is tidy");
+    world.settled();
+    let size = world.project.size(ChangeId(3)).unwrap();
+    let touched: Vec<_> = size.touched.iter().map(|file| (&*file.path, &file.how)).collect();
+    assert_eq!(touched, [("a/new.txt", &How::Moved("a/old.txt".into())), ("b.txt", &How::Gone), ("c.txt", &How::Changed), ("d.txt", &How::New)]);
+    assert_eq!((size.files, size.lines), (4, Some((2, 1))));
+    let all: Vec<(String, String)> = (0..1_000).map(|i| (format!("{i:04}.txt"), "x\n".into())).collect();
+    let large = World::with(&all.iter().map(|(path, text)| (&**path, &**text)).collect::<Vec<_>>());
+    let size = large.project.size(ChangeId(2)).unwrap();
+    assert_eq!((size.files, size.touched.len()), (1_000, 200));
 }
 
 #[test]
-fn a_spot_is_for_agents_and_people_see_only_their_words() {
+fn what_is_for_people_stands_open_in_the_chat_and_the_rest_is_folded() {
     let world = World::new();
-    wish(&world, "a page about tides", &[]);
-    for (title, about, text) in [("Tides", "C4 “Tides”, 10% from the left", "Bigger: much"), ("Now", "“Now”", "And”, blue: please"), ("A “b” c", "C4 “A “b” c”", "x"), ("", "nonsense”“", "y")] {
-        points(&world, "ben", about, text);
-        let said = world.project.said(Place::Today(0)).unwrap().pop().unwrap();
-        assert_eq!((said.about.as_str(), said.text.as_str()), (title, text));
+    let [mut ann, mut ben, mut pat] = [world.agent("ann"), world.agent("opus-talk"), world.person("pat")];
+    ann.save();
+    ben.save();
+    pat.save();
+    let mut say = |who: usize, to: &str, text: &str| [&mut ann, &mut ben, &mut pat][who].ok("say", json!({ "to": to, "text": text }));
+    say(0, "", "I am here, @talk, and \"@ada\" is nobody.");
+    say(1, "ann", "So am I.");
+    say(0, "pat", "Red or blue?");
+    say(0, "", "Look at a.txt, @all.");
+    say(2, "M3", "Blue.");
+    say(1, "", "Everybody, it is blue.");
+    say(2, "M6", "Good.");
+    let talk = |me: &str| world.project.talk(me, None).unwrap();
+    let drawn = |talk: &Talk| -> Vec<String> {
+        let words = |lines: &[Line]| lines.iter().map(|l| format!("{}: {}", l.by.name, l.text)).collect::<Vec<_>>().join(" / ");
+        talk.parts.iter().map(|part| match part { Part::Open(lines) => words(lines), Part::Between(lines) => format!("({})", words(lines)) }).collect()
+    };
+    let first = talk("pat");
+    assert_eq!(drawn(&first), ["(ann: I am here, @opus-talk, and \"@ada\" is nobody. / opus-talk: @ann So am I.)", "ann: @pat Red or blue? / ann: Look at a.txt, @all.", "pat: Blue.", "opus-talk: Everybody, it is blue.", "pat: Good."]);
+    let (Part::Between(among), Part::Open(asked), Part::Open(answered)) = (&first.parts[0], &first.parts[1], &first.parts[2]) else { panic!("{first:?}") };
+    // An "@talk" says whom it means, and who hasn't read it.
+    assert_eq!((among[0].names[0].0.as_str(), among[0].names[0].1.name.as_str(), &among[0].waits_for), ("opus-talk", "opus-talk", &vec![]));
+    assert!(asked[0].is_for_me && !among[0].is_for_me && asked[0].waits_for == ["pat"], "{asked:?}");
+    assert_eq!(answered[0].answers.as_ref().map(|(_, who, text)| (who.as_str(), text.as_str())), Some(("ann", "@pat Red or blue?")));
+    // What stands right above isn't quoted.
+    assert!(matches!(&first.parts[4], Part::Open(lines) if lines[0].answers.is_none()));
+    assert!(answered[0].by.n.is_none() && asked[0].by.n.is_some() && asked[0].by.owner.is_none());
+    // Whoever has looked has read it.
+    let Part::Open(asked) = &talk("ann").parts[1] else { panic!() };
+    assert!(asked[0].waits_for.is_empty() && !asked[0].is_for_me);
+}
+
+#[test]
+fn what_was_said_about_a_change_stands_below_it_and_only_that_is_read_there() {
+    let world = World::new();
+    let [mut ann, mut pat] = [world.agent("ann"), world.person("pat")];
+    ann.save();
+    pat.save();
+    for text in ["It is about C1.", "@pat, is it cold outside?", "And this is about it too, @pat."] {
+        ann.ok("say", json!({ "to": if text.contains("cold") { "" } else { "C1" }, "text": text }));
     }
+    pat.ok("say", json!({ "to": "M3", "text": "Fine." }));
+    let parts = world.project.said_about("pat", &Ref::Change(ChangeId(1))).unwrap();
+    let lines: Vec<&Line> = parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).collect();
+    assert_eq!(lines.iter().map(|l| l.id.0).collect::<Vec<_>>(), [1, 3, 4], "{lines:?}");
+    assert!(lines.iter().all(|l| l.about.is_empty()), "it says about itself what it is about");
+    let read = |id: i64| world.project.read(|view| view.value::<i64>("SELECT 1 FROM receipts WHERE agent = 'pat' AND message = ?1 AND read IS NOT NULL", (id,))).unwrap().is_some();
+    assert_eq!([1, 2, 3].map(read), [true, false, true]);
+}
+
+#[test]
+fn a_long_chat_goes_on_to_the_past() {
+    let world = World::new();
+    let mut pat = world.person("pat");
+    for i in 0..120 {
+        pat.ok("say", json!({ "text": format!("Word {i}") }));
+    }
+    let count = |talk: &Talk| talk.parts.iter().map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines.len() }).sum::<usize>();
+    let newest = world.project.talk("pat", None).unwrap();
+    let older = world.project.talk("pat", newest.older).unwrap();
+    assert_eq!((count(&newest), count(&older), older.older), (100, 20, None));
+}
+
+#[test]
+fn a_team_is_its_people_each_with_their_agents_and_what_they_made() {
+    let world = World::new();
+    world.takes_in(&["pat", "mia"]);
+    world.person("pat").save();
+    world.person("mia").save();
+    let own = |name: &str, owner: &str| {
+        let mut agent = world.agent(name);
+        agent.who.owner = owner.into();
+        agent.save();
+        agent
+    };
+    let [_ann, mut bob, _cam] = [own("ann", "pat"), own("bob", "pat"), own("cam", "mia")];
+    bob.start("Tidy up");
+    let made = |by: &str, person: &str, added: i64| {
+        let id = made(&world, "Something", "", json!({}), now());
+        sql(&world, &format!("UPDATE changes SET agent = '{by}', person = nullif('{person}', ''), day = 1, added = {added}, removed = 1 WHERE id = {}", id.0));
+    };
+    made("ann", "pat", 5);
+    made("gone", "pat", 7);
+    made("cam", "mia", 3);
+    made("mia", "", 1);
+    made("mia", "mia", 1);
+    made("Somebody in Git", "", 100);
+    let members = world.project.members().unwrap();
+    let drawn: Vec<_> = members.iter().map(|m| (m.person.as_ref().unwrap().name.as_str(), m.sum.changes, m.sum.added, m.agents.iter().map(|a| (a.face.name.as_str(), a.does.as_str(), a.changes)).collect::<Vec<_>>())).collect();
+    // Whoever is at work stands before whoever has made more.
+    assert_eq!(drawn, [("mia", 3, 5, vec![("cam", "", 1)]), ("pat", 2, 12, vec![("bob", "Tidy up", 0), ("ann", "", 1)])]);
+    assert!(members.iter().all(|m| m.person.as_ref().unwrap().n.is_none()));
+}
+
+#[test]
+fn whatever_a_message_is_about_the_chat_can_be_read() {
+    let world = World::with(&[("S9/a.txt", "a\n"), ("C99", "b\n")]);
+    let mut ann = world.agent("ann");
+    ann.ok("say", json!({ "to": "S9", "text": "Slow." }));
+    ann.ok("say", json!({ "to": "C99", "text": "Slow too." }));
+    let talk = world.project.talk("pat", None).unwrap();
+    let about: Vec<_> = talk.parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).flat_map(|l| &l.about).map(|a| (a.word.as_str(), a.title.as_str(), a.change)).collect();
+    assert_eq!(about, [("S9", "", None), ("C99", "", None)]);
+}
+
+#[test]
+fn a_hundred_messages_full_of_names_are_there_at_once() {
+    let world = World::new();
+    for i in 0..100 {
+        world.agent(&format!("opus-{i}")).save();
+    }
+    let mut pat = world.person("pat");
+    for i in 0..100 {
+        let names: String = (0..100).map(|n| format!("@nobody-{i}-{n} ")).collect();
+        pat.ok("say", json!({ "text": names }));
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(world.project.talk("pat", None).unwrap().parts.len(), 1);
+    assert!(started.elapsed().as_secs_f32() < 2.0, "{:?}", started.elapsed());
 }

@@ -22,7 +22,7 @@ const DAY: Millis = 24 * HOUR;
 /// How long a call may be made again and still get its first answer.
 const CALLS: Millis = DAY;
 /// How long every little state of some work is kept, and not only those that somebody wanted.
-const CHECKPOINTS: Millis = 14 * DAY;
+pub const CHECKPOINTS: Millis = 14 * DAY;
 /// How long a directory may come back whose last answer got lost. The last one of an agent always may.
 const DESKS: Millis = 7 * DAY;
 /// What an agent or a check is just about to use isn't in the tables yet. So nothing is deleted that
@@ -117,7 +117,7 @@ impl Project {
 
     /// When the last good copy was made.
     pub fn copied(&self) -> Option<Millis> {
-        copied(&self.dir, &self.name)
+        copied(&self.dir, &self.file)
     }
 
     /// Whether something has found the data damaged since the hub began.
@@ -144,7 +144,7 @@ impl Project {
         }
         self.forget(now(), stopped)?;
         self.sweep(FRESH, stopped)?;
-        self.back_up(&backup(&self.dir, &self.name), stopped)
+        self.back_up(&backup(&self.dir, &self.file), stopped)
     }
 
     /// Deletes rows that have done what they were for.

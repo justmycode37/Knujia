@@ -1,7 +1,7 @@
 //! What a command may touch. It can read the system and the tools it needs, write only to what is its
 //! own, such as its slot, and reach the network. Closed to it: the person's home with all that is in
 //! it, the hub's data, other slots, agents' directories, other processes, terminals, disks, and ways to
-//! have others act for it. The programs of the agents that the hub starts get the same walls.
+//! have others act for it.
 //!
 //! None can be put inside another one. A hub that runs in one of ours (our own tests do, as a check)
 //! starts its commands without: the outer one holds them. In a sandbox of somebody else, who may allow
@@ -13,7 +13,7 @@
 //!
 //! On Linux it is Landlock, from Linux 5.13. Without it nothing runs. Signals to others are only
 //! refused from 6.12, and the hub's port only from 6.7. Sockets that are files, such as Docker's, it can
-//! only refuse from its version 9: before that a check may use them, and an agent gets none at all.
+//! only refuse from its version 9.
 //! The person's terminals lie where new ones would, so nobody gets any. Nothing refuses to change the
 //! mode, the owner or the times of the person's files: Landlock doesn't know these calls, and builds
 //! need them for files of their own.
@@ -42,27 +42,21 @@ pub const TOOLS: [&str; 25] = [
 ];
 
 /// Everything else can be read, but not written. What is named more exactly counts.
-#[derive(Clone, Debug, Default)]
-pub struct Walls {
+struct Walls {
     /// Can't be read.
-    pub closed: Vec<PathBuf>,
+    closed: Vec<PathBuf>,
     /// Lies in what is closed, and can be read.
-    pub open: Vec<PathBuf>,
+    open: Vec<PathBuf>,
     /// Directories that can be read and written, but not removed or replaced: the next one to work
     /// there would follow whatever stands in their place.
-    pub own: Vec<PathBuf>,
+    own: Vec<PathBuf>,
     /// The directory that all of this is for. The walls are marked with it, and that is how [`sweep`]
     /// finds whoever is behind them.
-    pub whose: Option<PathBuf>,
-    /// No sockets that are files on Linux, not even its own, because they can't be told from those
-    /// of others. Behind some of them somebody starts whatever they are asked to, without walls.
-    pub no_sockets: bool,
-    /// May ask the hub, as agents do. For everybody else its address is closed: a product would read
-    /// all projects with what the browser of whoever looks at it sends along.
-    pub asks_hub: bool,
+    whose: PathBuf,
 }
 
-/// The ports of the hubs in this process.
+/// The ports of the hubs in this process. Nobody behind walls gets there: a product would read all projects
+/// with what the browser of whoever looks at it sends along.
 static HUBS: Mutex<Vec<u16>> = Mutex::new(vec![]);
 
 /// Until it is dropped, nobody who is put behind walls can take the place of the hub on this port,
@@ -83,21 +77,21 @@ impl Drop for Guarded {
     }
 }
 
-/// Puts a program behind walls, with a home and a place for temporary files below `dir`, which are
-/// made if they aren't there. Call it before the program is added as an argument.
-pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp: &str) -> Result<()> {
+/// Puts a program behind walls, with a home and a place for temporary files in the directory that they are for,
+/// which are made if they aren't there. Call it before the program is added as an argument.
+fn confine(command: &mut Command, walls: &Walls) -> Result<()> {
     // Both systems know only real paths.
     let real = |paths: &[PathBuf]| paths.iter().map(|path| path.canonicalize().unwrap_or_else(|_| path.clone())).collect();
     // On Linux, .NET keeps private keys next to its programs.
     let keys: Vec<_> = walls.open.iter().filter(|path| path.ends_with(".dotnet")).map(|path| path.join("corefx")).collect();
     let closed = [&walls.closed[..], &shared(), &keys].concat();
     let own = walls.own.iter().map(|path| itself(path)).collect::<Result<_>>()?;
-    let whose = walls.whose.as_deref().map(real_path);
-    system::confine(command, &Walls { closed: real(&closed), open: real(&walls.open), own, whose: whose.clone(), ..walls.clone() })?;
+    let dir = &walls.whose;
+    system::confine(command, &Walls { closed: real(&closed), open: real(&walls.open), own, whose: real_path(dir) })?;
     leave_processes(command);
-    make_dir(dir, home)?;
-    make_dir(dir, tmp)?;
-    live_in(command, &dir.join(home), &dir.join(tmp), whose.as_deref())
+    make_dir(dir, "home")?;
+    make_dir(dir, "tmp")?;
+    live_in(command, dir)
 }
 
 /// A person may only have so many processes. Of those that are still free, half stay theirs, or whoever
@@ -144,7 +138,7 @@ pub fn only_its_own(#[cfg_attr(not(target_os = "macos"), expect(unused_variables
 }
 
 /// The real path of something that may not be there any more.
-pub(crate) fn real_path(path: &Path) -> PathBuf {
+fn real_path(path: &Path) -> PathBuf {
     path.parent().and_then(|dir| dir.canonicalize().ok()).map_or_else(|| path.into(), |dir| dir.join(path.file_name().unwrap_or_default()))
 }
 
@@ -169,9 +163,8 @@ fn walls_of(slot: &Slot) -> Walls {
     Walls {
         closed: [&[slot.person().into(), slot.dir().into()], slot.closed()].concat(),
         open: tools(slot.person()),
-        own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into_iter().chain(slot.data.clone()).collect(),
-        whose: Some(slot.dir().into()),
-        ..Walls::default()
+        own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into(),
+        whose: slot.dir().into(),
     }
 }
 
@@ -181,16 +174,16 @@ pub fn command(slot: &Slot) -> Result<Command> {
     // directory of its own on macOS.
     let mut command = Command::new(if cfg!(target_os = "macos") { "/usr/bin/nice" } else { "nice" });
     command.args(["-n", "10"]);
-    confine(&mut command, &walls_of(slot), slot.dir(), "home", "tmp")?;
+    confine(&mut command, &walls_of(slot))?;
     command.current_dir(slot.files());
-    command.envs(slot.data.iter().map(|data| ("DATA", data)));
     Ok(command)
 }
 
 /// Gives a program a home that isn't the person's, and of the hub's variables only the harmless ones.
-fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>) -> Result<()> {
+fn live_in(command: &mut Command, whose: &Path) -> Result<()> {
+    let (home, tmp) = (&whose.join("home"), &whose.join("tmp"));
     command.env_clear();
-    // Codex, and whatever else is written in Rust, asks the keychain which certificates are good. That
+    // Cargo, and whatever else is written in Rust, asks the keychain which certificates are good. That
     // is closed, because it has the person's passwords too. macOS keeps the same ones in a file.
     if cfg!(target_os = "macos") {
         command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
@@ -201,7 +194,7 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
     command.env("HOME", home).env("CFFIXED_USER_HOME", home).env("xcrun_db", home.join(".xcrun_db")).env("TMPDIR", tmp).env("SHELL", "/bin/sh");
     // Without it, zsh has no here-documents.
     command.env("TMPPREFIX", tmp.join("zsh"));
-    // Chrome doesn't look at TMPDIR, and agents try pages in it.
+    // Chrome doesn't look at TMPDIR.
     command.env("MAC_CHROMIUM_TMPDIR", tmp);
     // Firefox puts its pages in a sandbox, and there is none inside of another one.
     command.env("MOZ_DISABLE_CONTENT_SANDBOX", "1");
@@ -213,7 +206,7 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
     }
     make_dir(home, "bin")?;
     let bin = home.join("bin");
-    // Shells that people log in with, and Codex uses, put the system's directories first again.
+    // Shells that people log in with put the system's directories first again.
     let first = "PATH=\"$HOME/bin:$PATH\"\n";
     for (name, text) in [("bin/mktemp", MKTEMP), (".zprofile", first), (".profile", first)] {
         let path = home.join(name);
@@ -226,7 +219,7 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
     // Whoever is in a sandbox already can't, and may not know it: a hub drops most variables.
     let outer = std::env::var_os(SUFFIX);
     make_dir(home, "Library/Caches")?;
-    let links = whose.map(temporary_links).unwrap_or_default();
+    let links = temporary_links(whose);
     links.iter().for_each(|link| _ = fs::remove_file(link));
     let made = outer.is_none() && links.iter().zip([tmp, &home.join("Library/Caches")]).all(|(link, place)| std::os::unix::fs::symlink(place, link).is_ok());
     let link = links.first().filter(|_| made);
@@ -234,8 +227,8 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
         command.env(SUFFIX, name);
     }
     if let Some(link) = link {
-        // Also much shorter: a socket's path may have 104 letters, and the directory of an agent can
-        // take most of them. With a slash, because that of the system has one, and for `find`.
+        // Also much shorter: a socket's path may have 104 letters, and the directory can take most
+        // of them. With a slash, because that of the system has one, and for `find`.
         // Chrome wants to be told apart from all others.
         ["TMPDIR", "MAC_CHROMIUM_TMPDIR"].iter().for_each(|name| _ = command.env(name, link.join("")));
     }
@@ -243,7 +236,7 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
 }
 
 /// Lead Apple's libraries to the TMPDIR of whoever works for this directory, and to their caches.
-pub fn temporary_links(whose: &Path) -> Vec<PathBuf> {
+pub(crate) fn temporary_links(whose: &Path) -> Vec<PathBuf> {
     let name = format!("kn-{}", &Hash::of(real_path(whose).as_os_str().as_encoded_bytes()).to_string()[..8]);
     system::temporary().iter().map(|place| place.join(&name)).collect()
 }
@@ -355,16 +348,14 @@ mod system {
         let ways = walls.own.iter().chain(&walls.open).flat_map(|path| path.ancestors().skip(1));
         let ways: BTreeSet<_> = ways.chain(walls.closed.iter().map(PathBuf::as_path)).collect();
         let ways = ways.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
-        let mark = walls.whose.iter().map(|whose| format!("(global-name \"{}\")", mark(whose))).collect::<String>();
+        let mark = mark(&walls.whose);
         let roots = walls.own.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
-        let roots = if roots.is_empty() { roots } else { format!("(deny file-write-unlink file-write-create {roots})") };
         // The walls refuse first, so with that closed the person isn't asked for anything. Not even names are
         // told in there: each file has a number, and the system gives its path to whoever tries them all.
         let asked_for = format!(r#"(deny file-read* file-test-existence (regex #"^/Users/[^/]+/({})(/|$)"))"#, ASKED_FOR.join("|"));
         let has_windows = disclaim().is_some() && !walls.own.iter().chain(&walls.open).any(|path| is_asked_for(path));
         let (windows, asked_for): (&[&str], _) = if has_windows { (&WINDOWS, asked_for) } else { (&[], String::new()) };
-        let hubs = if walls.asks_hub { "(deny network-bind (local ip \"*:PORT\"))" } else { "(deny network-bind (local ip \"*:PORT\")) (deny network-outbound (remote ip \"*:PORT\"))" };
-        let hubs = HUBS.lock().iter().map(|port| hubs.replace("PORT", &port.to_string())).collect::<String>();
+        let hubs = HUBS.lock().iter().map(|port| format!("(deny network-bind (local ip \"*:{port}\")) (deny network-outbound (remote ip \"*:{port}\"))")).collect::<String>();
         let services = SERVICES.iter().chain(windows).map(|name| format!("(global-name \"{name}\")")).collect::<String>();
         // What isn't named is closed, above all what others would do for whoever asks: settings, disks,
         // links and files that open an app, the keychain, the clipboard. In /dev are also terminals,
@@ -384,16 +375,16 @@ mod system {
             (allow file-read* (regex #"^/dev/u?random$"))
             (allow file-read* file-write* (regex #"^/dev/(null|zero|ptmx|dtracehelper|fd(/.*)?|std(in|out|err))$") (regex #"^/private/tmp/diff\.[A-Za-z0-9]+$") {own}
                 (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
-            {roots}
+            (deny file-write-unlink file-write-create {roots})
             (allow process-exec (with no-sandbox) (literal "/bin/ps"))
-            (allow mach-lookup (global-name "{WALLS}") {mark} {services})
+            (allow mach-lookup (global-name "{WALLS}") (global-name "{mark}") {services})
             (allow mach-lookup mach-register (global-name-regex #"{OWN}"))
             (deny network-outbound (subpath "/")) (allow network-outbound (literal "/private/var/run/mDNSResponder") {own}) {hubs}"#
         )
     }
 
     /// Before a program gets in there, macOS asks the person, unless the app that started it may already.
-    pub fn is_asked_for(path: &Path) -> bool {
+    fn is_asked_for(path: &Path) -> bool {
         let of_somebody = path.strip_prefix("/Users").ok().and_then(|rest| rest.strip_prefix(rest.iter().next()?).ok());
         let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
         let own = home.as_ref().and_then(|home| path.strip_prefix(home).ok());
@@ -555,16 +546,14 @@ mod system {
         let rules = rules(walls).map_err(|error| {
             err!("no_walls", "This Linux can't keep programs in their place: {error}").next("It takes Linux 5.13 or newer, with Landlock turned on: \"landlock\" has to be in /sys/kernel/security/lsm. Until then nothing runs here.")
         })?;
-        let mut steps = filter(walls.no_sockets);
-        let mark = walls.whose.as_deref().map(mark);
+        let mut steps = filter();
+        let mark = mark(&walls.whose);
         // SAFETY: between fork and exec it makes system calls only, and allocates nothing.
         unsafe {
             command.pre_exec(move || {
-                if let Some(mark) = mark {
-                    let limit = libc::rlimit { rlim_cur: mark, rlim_max: mark };
-                    // It can't be more than an administrator allows. Then only the process group ends.
-                    libc::setrlimit(libc::RLIMIT_LOCKS, &raw const limit);
-                }
+                let limit = libc::rlimit { rlim_cur: mark, rlim_max: mark };
+                // It can't be more than an administrator allows. Then only the process group ends.
+                libc::setrlimit(libc::RLIMIT_LOCKS, &raw const limit);
                 check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
                 check(libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0))?;
                 let filter = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
@@ -599,7 +588,7 @@ mod system {
         };
         let hubs = HUBS.lock().clone();
         // Listening (1) and connecting (2) with TCP.
-        let network = if version < 4 || hubs.is_empty() { 0 } else if walls.asks_hub { 1 } else { 3 };
+        let network = if version < 4 || hubs.is_empty() { 0 } else { 3 };
         let rules = Rules { files: known, network, scoped: if version >= 6 { 3 } else { 0 } };
         let size = match version {
             ..=3 => size_of::<u64>(),
@@ -651,9 +640,8 @@ mod system {
     };
 
     /// What the kernel refuses from now on: calls of other architectures, which have other numbers,
-    /// changing the mark ([`mark`]), or the limits of others, and if so, sockets that are files. Pairs
-    /// of them, with which a program talks to those it has started, are something else.
-    fn filter(no_sockets: bool) -> Vec<libc::sock_filter> {
+    /// changing the mark ([`mark`]), or the limits of others.
+    fn filter() -> Vec<libc::sock_filter> {
         // Where the number of the call is, the architecture, and the lower half of each argument.
         const CALL: u32 = 0;
         const KIND: u32 = 4;
@@ -685,11 +673,6 @@ mod system {
             refuse(&[call(libc::SYS_prlimit64), (SECOND, mark, true), (THIRD + 4, 0, false)]);
             // It reaches the ports of TCP too, and Landlock doesn't ask about it.
             refuse(&[call(libc::SYS_socket), (THIRD, libc::IPPROTO_MPTCP as u32, true)]);
-            if no_sockets {
-                refuse(&[call(libc::SYS_socket), (FIRST, libc::AF_UNIX as u32, true)]);
-                // It makes sockets too, in its own way.
-                refuse(&[call(libc::SYS_io_uring_setup)]);
-            }
         }
         steps.push(step(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0));
         steps
@@ -734,8 +717,8 @@ mod system {
 }
 
 pub use system::inside;
-pub(crate) use system::{belongs, give_up_rights};
-pub use system::processes;
+pub(crate) use system::give_up_rights;
+use system::{belongs, processes};
 
 /// Ends everything that runs for a directory ([`Walls::whose`]), also what has left its process group.
 pub fn sweep(whose: &Path) {
@@ -758,16 +741,8 @@ pub fn sweep(whose: &Path) {
     temporary_links(whose).iter().for_each(|link| _ = fs::remove_file(link));
 }
 
-/// Whether whoever works in there gets no window server, and so no browser. See [`system::give_up_rights`].
-pub fn is_blind_in(#[cfg_attr(not(target_os = "macos"), expect(unused_variables))] dir: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    return system::is_asked_for(dir);
-    #[cfg(not(target_os = "macos"))]
-    false
-}
-
 /// What a command may read in the person's home: tools, and what is on the PATH.
-pub fn tools(home: &Path) -> Vec<PathBuf> {
+fn tools(home: &Path) -> Vec<PathBuf> {
     let on_path = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default();
     let mut out = vec![];
     for dir in on_path.into_iter().filter_map(|dir| dir.canonicalize().ok()) {
@@ -856,7 +831,7 @@ mod tests {
         [&ann, &ben].into_iter().for_each(|dir| fs::create_dir(dir).unwrap());
         let ours = |whose: &Path| {
             let mut command = Command::new("/usr/bin/env");
-            confine(&mut command, &Walls { own: vec![whose.into()], whose: Some(whose.into()), ..Walls::default() }, whose, "home", "tmp").unwrap();
+            confine(&mut command, &Walls { closed: vec![], open: vec![], own: vec![whose.into()], whose: whose.into() }).unwrap();
             Sleeper::new(command)
         };
         let anns = ours(&ann);

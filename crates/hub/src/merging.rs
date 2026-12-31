@@ -74,7 +74,7 @@ pub fn check_settled(view: &View, w: &Workspace) -> Result<()> {
     Ok(())
 }
 
-fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {
+pub fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {
     file.map_or(Ok(false), |hash| Ok(has_markers(&source.blob(hash)?)))
 }
 

@@ -123,7 +123,7 @@ fn real(project: &Project, command: &str, headers: &HashMap<String, String>, bod
         return pack(&json!({}), &[]);
     }
     let name = headers["authorization"].strip_prefix("Bearer token of ").unwrap_or("person").to_string();
-    let who = Caller { session: name.clone(), person: name == "person", name, model: "m".into() };
+    let who = Caller { session: name.clone(), person: name == "person", name, model: "m".into(), ..Caller::default() };
     let (request, blobs) = unpack::<Request>(body)?;
     let answer = project.call(&who, &headers["x-knujia-call"], &Call::read(command, request.args)?, request.desk.as_ref(), &blobs)?;
     pack(&Response { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty() }, &answer.blobs)

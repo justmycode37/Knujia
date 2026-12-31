@@ -1,6 +1,5 @@
 //! What shows that work does what it should: a picture, a clip, a number, or a small page to touch.
 
-use crate::{names, preview};
 use crate::project::View;
 use crate::view::KINDS;
 use knujia_core::objects::{Source, find};
@@ -18,9 +17,9 @@ pub fn read(view: &View, tree: Hash, proof: &[String]) -> Result<Vec<Value>> {
 /// tells what got better. Many give a sentence about a file, or how many tests pass, which goes
 /// without saying. The page would put that above everything, and refusing it when it lands would only
 /// make them write another one.
-pub fn is_for_people(view: &View, proof: &Value) -> bool {
+pub fn is_for_people(proof: &Value) -> bool {
     let is_test = |word: &str| ["test", "tests"].iter().any(|test| word.eq_ignore_ascii_case(test));
-    let is_plain = |text: &Value| text.as_str().is_none_or(|text| !text.split(|c: char| !c.is_alphanumeric()).any(is_test) && names::for_people(view, text).is_ok());
+    let is_plain = |text: &Value| text.as_str().is_none_or(|text| !text.split(|c: char| !c.is_alphanumeric()).any(is_test));
     let shows = proof["text"].as_str().is_none_or(|text| proof.get("before").is_some() || text.contains(|c: char| c.is_ascii_digit()));
     shows && is_plain(&proof["text"]) && is_plain(&proof["before"]["text"])
 }
@@ -43,7 +42,7 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         Some((path, hash)) if hash.parse::<Hash>().is_ok() => (path, hash.parse().ok()),
         _ => (text, None),
     };
-    let mime = preview::kind(path).split(';').next().unwrap_or_default();
+    let mime = type_of(path);
     let kind = mime.split('/').next().unwrap_or_default();
     if !KINDS.contains(&mime) {
         // Agents take the pages of their product for proof, and the person would see a "/".
@@ -70,6 +69,25 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         touchable(path, &view.blob(hash)?)?;
     }
     Ok((kind, reply! { "blob": hash, "type": mime }))
+}
+
+/// What a browser calls a file, if it could be proof. What it shows of these says [`KINDS`].
+fn type_of(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or_default().to_lowercase().as_str() {
+        "html" | "htm" => "text/html",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        _ => "",
+    }
 }
 
 const LARGEST_SCENE: usize = 200 << 10;
