@@ -75,7 +75,7 @@ pub fn glance(look: &Look) -> Result<Reply> {
 /// `C12 by ann, 3h ago: Search finds messages`
 pub fn change_line(c: &Change) -> String {
     let by = if c.agent.is_empty() { String::new() } else { format!(" by {}", c.agent) };
-    format!("{}{by}, {} ago: {}", c.id, ago(c.at), one_line(&c.summary, 160))
+    format!("{}{by}, {} ago: {}", c.id, ago(c.at), one_line(&c.summary, 100))
 }
 
 pub fn agent(look: &Look, name: &str) -> Result<Reply> {
@@ -170,10 +170,10 @@ pub fn change(look: &Look, id: ChangeId) -> Result<Reply> {
 fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
     let s = look.view.submission(id)?;
     let reply = reply! {
-        "submission": format!("{id} by {}, {} ago: {}", s.agent, ago(s.at), one_line(&s.summary, 160)),
+        "submission": format!("{id} by {}, {} ago: {}", s.agent, ago(s.at), one_line(&s.summary, 100)),
         "state": s.change.map_or_else(|| s.state.to_string(), |c| format!("{} as {c}", s.state)),
         "waits_for": if s.state == Landing::Open { landing::gates(look.view, &s)? } else { vec![] },
-        "reviews": reviews::visible(look.view, look.who, &s)?.iter().filter(|_| !look.closely).map(|r| short(r, 600)).collect::<Vec<_>>(),
+        "reviews": reviews::visible(look.view, look.who, &s)?.iter().filter(|_| !look.closely).map(|r| short(r, 400)).collect::<Vec<_>>(),
     };
     told(look, reply, s.task, [&s.why, &s.ruled_out], &s.detail, [s.base_tree, s.tree], &id.to_string(), &format!("before:{id}"))
 }
@@ -182,14 +182,17 @@ fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
 fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [&str; 2], detail: &serde_json::Map<String, serde_json::Value>, trees: [Hash; 2], id: &str, before: &str) -> Result<Reply> {
     if !look.closely {
         // A wish says itself what it is.
-        reply.put("for", task.map(|t| look.view.task(t)).transpose()?.filter(|t| !t.is_goal()).map(|t| format!("{} {}", t.id, one_line(&t.title, 160))));
+        reply.put("for", task.map(|t| look.view.task(t)).transpose()?.filter(|t| !t.is_goal()).map(|t| format!("{} {}", t.id, one_line(&t.title, 120))));
         reply.put("wished_for", wish(look.view, task)?);
-        reply.put("why", short(why, 1500));
-        reply.put("ruled_out", short(ruled_out, 1000));
-        // Somebody who asks how it went wants the failure, and not the command that found it.
+        reply.put("why", short(why, 800));
+        reply.put("ruled_out", short(ruled_out, 400));
+        // Passing checks and proof are noise on a landed change; failures keep their output.
         let mut detail = detail.clone();
         ["run", MADE_ON].iter().for_each(|key| _ = detail.shift_remove(*key));
-        let most = if detail.contains_key("output") { 3000 } else { 600 };
+        if !detail.contains_key("output") {
+            ["checks", "proof", "numbers"].iter().for_each(|key| _ = detail.shift_remove(*key));
+        }
+        let most = if detail.contains_key("output") { 2400 } else { 500 };
         reply.put("how_it_went", short(&render(&serde_json::Value::Object(detail)), most));
     }
     look.room.set(look.room.get().saturating_sub(render(&reply.clone().into()).len()));
@@ -200,7 +203,7 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
 /// The words of the person who wanted what a task is for.
 pub fn wish(view: &View, task: Option<TaskId>) -> Result<Option<String>> {
     let Some(goal) = task.map(|t| view.task(t)).transpose()?.and_then(|t| t.goal()) else { return Ok(None) };
-    Ok(Some(format!("{goal} {}", one_line(&view.task(goal)?.wish, 600))))
+    Ok(Some(format!("{goal} {}", one_line(&view.task(goal)?.wish, 200))))
 }
 
 /// The last changes to a file or a directory, after one and up to another.
@@ -263,7 +266,7 @@ fn message(look: &Look, id: MessageId) -> Result<Reply> {
 fn checkpoint(look: &Look, id: CheckpointId) -> Result<Reply> {
     let k = look.view.checkpoint(id)?;
     let w = look.view.workspace(k.workspace)?;
-    let mut reply = reply! { "save": format!("{id} of {} ({}), {} ago. The edits are those since then.", w.agent, w.id, ago(k.at)), "note": short(&k.note, 1200) };
+    let mut reply = reply! { "save": format!("{id} of {} ({}), {} ago. Edits since then:", w.agent, w.id, ago(k.at)), "note": short(&k.note, 800) };
     edits(look, [k.tree, w.tree], &id.to_string(), &id.to_string(), &mut reply)?;
     Ok(reply)
 }

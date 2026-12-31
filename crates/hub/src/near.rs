@@ -316,6 +316,12 @@ pub fn over(tx: &Tx, w: WorkspaceId) -> Result<()> {
     Ok(())
 }
 
+/// From here on the workspace is other work. Whoever has met its agent there meets them for the first
+/// time now, and both sides hear it.
+pub fn begin_anew(tx: &Tx, w: WorkspaceId) -> Result<()> {
+    tx.run("DELETE FROM told WHERE workspace = ?1 OR other = ?1 AND workspace IN (SELECT id FROM workspaces WHERE state = 'active')", (w,)).map(drop)
+}
+
 /// Whether this is with the hub as it is. Then it is for the others to get along with it.
 fn is_handed_in(view: &View, w: &Workspace) -> Result<bool> {
     Ok(view.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 AND state = 'open' AND handed = ?2", (w.id, w.tree))?.is_some())

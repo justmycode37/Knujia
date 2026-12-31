@@ -297,10 +297,10 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         Some(format!("{} {}", c.get("name")?.as_str()?, if c.get("failed").is_some() { "failed" } else { "passed" }))
     }).collect();
     let undone = s.undoes.map(|id| view.get_change(id)).transpose()?;
-    let read = format!("show {} --path . has every changed line.", s.id);
+    let read = format!("Diff: show {} --path .", s.id);
     Ok(reply! {
         "review": format!("{} by {}: {}", s.id, s.agent, s.summary),
-        "stands_on": landing::stands_on(view, &s)?.map(|before| format!("{before}, which lands before it. It is in your directory too, and has a review of its own.")),
+        "stands_on": landing::stands_on(view, &s)?.map(|before| format!("{before}, lands first (also in your dir, reviewed separately).")),
         "checked_differently": s.detail.get(WEAKER),
         // A "task" would be the reader's own.
         "for": task.as_ref().map(|t| format!("{} {}", t.id, t.title)),
@@ -309,16 +309,16 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         "why": &s.why,
         "ruled_out": &s.ruled_out,
         "people_will_notice": &s.people,
-        "takes_back": undone.map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 300))),
+        "takes_back": undone.map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 200))),
         "your_last_review": mine.map(|r| format!("{}: {}", r.verdict, r.text)),
         "changed": changed,
         "checks": some(checks, 20),
         "known_here": talk::about(view, &files)?,
         "you_repaired": some(work::edited(view, w)?, 20),
         "next": if s.detail.contains_key(WEAKER) {
-            format!("It changes what keeps mistakes out: see checked_differently. Say yes only if nothing is lost, or if whoever wished for this wants that. If not, put it back right there. Then look at the rest, and call review. {read}")
+            format!("Weakens checks (see checked_differently): approve only if nothing is lost or requested; else restore it. {read}")
         } else {
-            format!("Your directory holds the result. Run it and try to break it. What you can repair, repair right there. Then call review. {read}")
+            format!("Test and try to break it in your dir (repair what you can), then call review. {read}")
         },
     })
 }

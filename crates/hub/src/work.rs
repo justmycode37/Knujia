@@ -602,6 +602,7 @@ pub fn landed(tx: &Tx, submission: &Submission, change: &Change) -> Result<()> {
     // In new work, what both have would be there twice.
     w = Workspace { task: None, review: None, undoes: None, checkpoint: None, note: String::new(), ..w };
     tx.run("UPDATE workspaces SET task = NULL, review = NULL, undoes = NULL WHERE id = ?1", (w.id,))?;
+    near::begin_anew(tx, w.id)?;
     store(tx, Some(&before), &mut w, "", true)
 }
 

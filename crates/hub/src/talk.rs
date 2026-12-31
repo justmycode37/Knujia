@@ -317,14 +317,14 @@ fn tell_sender(tx: &Tx, a: &Say, to: &To, asks: bool, reply: &mut Reply) -> Resu
             Some((task, agent)) => format!("{agent} goes on with their {task}"),
             None => format!("Here now: {}", some(here(tx)?, 5)),
         };
-        away.push(format!("{name} was last here {} ago. {instead}.", ago(last)));
+        away.push(format!("{name} (last here {} ago; {instead}).", ago(last)));
     }
     reply.put("away", away);
     if readers.is_empty() {
         reply.put("next", match to.task {
-            Some(task) => format!("Nobody is on {task}. Whoever takes it will read this."),
-            None if !asks && !to.places.is_empty() => "Nobody is there now. Whoever works there later gets this.".into(),
-            None => "Nobody is there who could answer. Decide yourself, and go on.".into(),
+            Some(task) => format!("Nobody is on {task}. Whoever takes it reads this."),
+            None if !asks && !to.places.is_empty() => "Nobody is there now; whoever works there later reads this.".into(),
+            None => "Nobody can answer now. Decide yourself and go on.".into(),
         });
     }
     Ok(())
@@ -569,7 +569,7 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
         line += &format!("\nTo choose from: {}", crate::show::one_line(&m.options.join(" | "), 1_000));
     }
     if person && m.state == Talk::Open && let Some(agent) = &m.agent {
-        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say --reply_to {0}, in plain words. If there is something to build, make it a goal: task --asked_in {0}.", m.id) };
+        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say --reply_to {0} (plain words), or build: task --asked_in {0}.", m.id) };
     }
     Ok(line)
 }

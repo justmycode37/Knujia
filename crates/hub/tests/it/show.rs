@@ -663,12 +663,12 @@ fn a_directory_has_the_same_story_however_much_is_in_it() {
     let mut ann = world.agent("ann");
     land(&mut ann, "src/a.rs", "pub fn a() -> u32 { 1 }\n", "One", "-");
     land(&mut ann, "b.txt", "2\n", "Two", "-");
-    let ask = |ann: &mut Agent| [show(ann, "src")["changes"].clone(), ann.ok("show", json!({ "what": "C1..C4", "path": "src" }))["changes"].clone()];
-    let few = ask(&mut ann);
-    assert!(text(&few[0]).contains("C3 by ann") && !text(&few[0]).contains("C4") && text(&few[1]).contains("C2"), "{few:?}");
+    let ids = |reply: Value| -> Vec<String> { reply["changes"].as_array().unwrap().iter().map(|line| text(line).split(' ').next().unwrap().into()).collect() };
+    let ask = |ann: &mut Agent| [ids(show(ann, "src")), ids(ann.ok("show", json!({ "what": "C1..C4", "path": "src" })))];
+    assert_eq!(ask(&mut ann), [["C3", "C2"], ["C3", "C2"]]);
     let many = "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10001) INSERT INTO paths (path) SELECT 'src/' || i FROM n";
     world.project.write(|tx| tx.run(many, ()).map(drop)).unwrap();
-    assert_eq!(ask(&mut ann), few);
+    assert_eq!(ask(&mut ann), [["C3", "C2"], ["C3", "C2"]]);
 }
 
 #[test]

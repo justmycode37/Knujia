@@ -86,11 +86,12 @@ fn whatever_a_check_leaves_the_next_one_finds_the_snapshot() {
     });
 }
 
+// Only where a copy costs nothing.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_python_project_can_get_another_python_than_the_person_has() {
     let mut world = World::new(1);
-    // Only where a copy costs nothing.
-    if inside() || !cfg!(target_os = "macos") {
+    if inside() {
         return;
     }
     let tree = world.tree(&[("requirements.txt", "flask")]);

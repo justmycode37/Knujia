@@ -402,6 +402,10 @@ impl Concerns<'_> {
         if has_use && !body && change.kind != Kind::Section && mine.is_some() && self.used_in(change)?.is_some() {
             return Ok(Some(Concern::Calls));
         }
+        // Test-method churn only matters when editing that test file.
+        if is_test_file(self.path) && !self.mine.is_some_and(|mine| mine.has(self.path)) {
+            return Ok(None);
+        }
         Ok(why.filter(|why| has_use || *why == Concern::Read))
     }
 
@@ -415,9 +419,9 @@ impl Concerns<'_> {
         let name = near::called(&change.name, change.kind);
         Ok(match &change.change {
             // The text of a constant. Whoever needs it reads it.
-            What::Signature { .. } if change.kind == Kind::Value && text.len() > 100 => format!("{name} is another one"),
+            What::Signature { .. } if change.kind == Kind::Value && text.len() > 80 => format!("{name} changed"),
             // Nobody wants to compare two long lines.
-            What::Signature { after, .. } if text.len() > 160 => format!("{name} is now {}", short(after, 200)),
+            What::Signature { after, .. } if text.len() > 140 => format!("{name} is now {}", short(after, 140)),
             What::Removed => {
                 let old = self.view.outline(self.path, before)?;
                 let new = self.view.outline(self.path, Some(now))?;
@@ -427,6 +431,13 @@ impl Concerns<'_> {
             _ => text,
         })
     }
+}
+
+/// Whether a path is a test file (mirroring show/code.rs without touching show.rs).
+fn is_test_file(path: &str) -> bool {
+    let is = |part: &str| matches!(part, "test" | "tests" | "spec" | "specs" | "__tests__" | "bench" | "benches" | "fixtures" | "mocks" | "tests.rs");
+    let file = path.rsplit('/').next().unwrap_or(path);
+    path.split('/').any(is) || ["test_", "mock"].iter().any(|start| file.starts_with(start)) || ["_test.", ".test.", ".spec."].iter().any(|part| file.contains(part))
 }
 
 struct Said {
@@ -452,9 +463,9 @@ fn in_words(said: &[Said]) -> String {
 /// More than this isn't read any more.
 const LINES: usize = 6;
 
-/// `Not as you know it any more, C41 by opus-land: src/land.rs: land() …`
+/// `Changed, C41 by opus-land: src/land.rs: land() …`
 fn say(found: &Found) -> String {
-    let how = if found.is_behind { "Changed on trunk (save brings it in)" } else { "Not as you know it any more" };
+    let how = if found.is_behind { "Trunk (save to pull)" } else { "Changed" };
     let (first, more) = found.items.split_at(found.items.len().min(LINES));
     let mut changes: BTreeMap<ChangeId, (&str, Vec<&str>)> = BTreeMap::new();
     for item in first {
@@ -489,11 +500,11 @@ fn left_behind(ctx: &Ctx) -> Result<Option<String>> {
         }
         let edited = near::footprint(view, &w)?.in_words(3);
         let text = match (w.review, w.task) {
-            (Some(review), _) => format!("{review} waits for your review. Give it with review."),
-            (_, Some(task)) if edited.is_empty() => format!("{task} is still yours, and nothing is done. Give it back: task {task} --state open. Or go on."),
-            (_, Some(task)) => format!("{task} hasn't landed: {edited}. Land it. If you can't, say what is left, so that the next one can go on: save --note <what is left>."),
+            (Some(review), _) => format!("{review} waits for your review. Call review."),
+            (_, Some(task)) if edited.is_empty() => format!("{task} is still yours with no edits. Return it: task {task} --state open. Or continue."),
+            (_, Some(task)) => format!("{task} unlanded ({edited}). Land it, or leave a note: save --note <what is left>."),
             _ if edited.is_empty() => return Ok(None),
-            _ => format!("These edits belong to nothing yet: {edited}. Land them, or say what they are: save --note <what they are>."),
+            _ => format!("Unlanded edits ({edited}). Land them, or note them: save --note <what they are>."),
         };
         Ok(Some((w.id, text)))
     })?;
