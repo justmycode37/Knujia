@@ -82,7 +82,7 @@ pub fn only_its_own(command: &mut Command) {
 }
 
 /// The real path of a file that may not be there yet.
-fn real_file(path: &Path) -> PathBuf {
+pub(crate) fn real_file(path: &Path) -> PathBuf {
     path.parent().and_then(|dir| dir.canonicalize().ok()).map_or_else(|| path.into(), |dir| dir.join(path.file_name().unwrap_or_default()))
 }
 
@@ -489,7 +489,7 @@ mod system {
 }
 
 pub use system::inside;
-use system::{belongs, processes};
+pub(crate) use system::{belongs, processes};
 
 /// Ends everything that belongs to a file ([`Walls::alive`]), also what has left its process group.
 pub fn sweep(alive: &Path) {

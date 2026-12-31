@@ -21,7 +21,10 @@ use std::sync::Arc;
 
 /// What some work changes, and what it has begun to call.
 pub struct Footprint {
+    /// Sorted by path.
     pub files: Vec<Touched>,
+    /// Where those that moved stand in `files`, by the path they had before.
+    moved: HashMap<String, usize>,
 }
 
 pub struct Touched {
@@ -53,7 +56,7 @@ pub fn footprint(view: &View, w: &Workspace) -> Result<Arc<Footprint>> {
             let uses = if is_readable && after.is_some() { view.new_uses(&path, hashes.0, hashes.1)? } else { Arc::default() };
             Ok(Touched { path, was, before, after, changes, uses })
         });
-        Ok(Footprint { files: files.collect::<Result<_>>()? })
+        Ok(Footprint::new(files.collect::<Result<_>>()?))
     })
 }
 
@@ -65,8 +68,14 @@ impl Touched {
 }
 
 impl Footprint {
+    fn new(files: Vec<Touched>) -> Footprint {
+        let moved = files.iter().enumerate().filter_map(|(i, f)| Some((f.was.clone()?, i))).collect();
+        Footprint { files, moved }
+    }
+
     fn file(&self, path: &str) -> Option<&Touched> {
-        self.files.iter().find(|f| f.path == path || f.was.as_deref() == Some(path))
+        let at = self.files.binary_search_by(|f| f.path.as_str().cmp(path)).ok();
+        at.or_else(|| self.moved.get(path).copied()).map(|at| &self.files[at])
     }
 
     pub fn has(&self, path: &str) -> bool {
@@ -190,23 +199,28 @@ fn meetings(view: &View, w: &Workspace) -> Result<Vec<(Workspace, Vec<Meeting>)>
         return Ok(vec![]);
     }
     let mine = footprint(view, w)?;
-    let paths: Vec<String> = mine.files.iter().flat_map(|f| [Some(&f.path), f.was.as_ref()]).flatten().cloned().collect();
+    let near: Vec<Workspace> = view.all(
+        "WHERE state = 'active' AND review IS NULL AND agent <> ?1
+           AND id IN (SELECT e.workspace FROM edits mine CROSS JOIN edits e ON e.path = mine.path AND e.workspace <> ?2 WHERE mine.workspace = ?2)
+         ORDER BY id",
+        (&w.agent, w.id),
+    )?;
     let mut found = vec![];
-    for other in others(view, &w.agent, Some(&paths))?.into_iter().filter(is_readable) {
+    for other in near.into_iter().filter(|w| view.project.is_here(&w.agent) && is_readable(w)) {
         let theirs = footprint(view, &other)?;
         let mut places = vec![];
         for f in &mine.files {
             let Some(g) = theirs.file(&f.path).or_else(|| theirs.file(f.was.as_deref()?)) else { continue };
-            let path = f.path.clone();
+            let path = || f.path.clone();
             if f.after.is_some() != g.after.is_some() {
-                places.push(Meeting { place: format!("one of you deletes {path}"), path, merges: false });
+                places.push(Meeting { place: format!("one of you deletes {}", f.path), path: path(), merges: false });
             } else if let Some(place) = collision(view, w, f, &other, g)? {
-                places.push(Meeting { place, path, merges: false });
+                places.push(Meeting { place, path: path(), merges: false });
             } else {
                 let both = f.changes.iter().filter(|c| c.kind == Kind::Function && g.changes.iter().any(|d| (&d.name, d.kind) == (&c.name, c.kind)));
                 let both = some(both.map(|c| called(&c.name, c.kind)), 4);
                 if !both.is_empty() {
-                    places.push(Meeting { place: format!("{both} in {path}"), path, merges: true });
+                    places.push(Meeting { place: format!("{both} in {}", f.path), path: path(), merges: true });
                 }
             }
         }
@@ -372,4 +386,25 @@ pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
         lines.push(format!("and {more} more"));
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_who_edit_the_same_hundred_thousand_files_find_each_other_at_once() {
+        let print = || {
+            Footprint::new((100_000..200_000).map(|i| Touched { path: format!("src/new/{i}.rs"), was: (i % 2 == 0).then(|| format!("src/old/{i}.rs")), before: None, after: None, changes: vec![], uses: Arc::default() }).collect())
+        };
+        let (mine, theirs) = (print(), print());
+        let started = std::time::Instant::now();
+        for f in &mine.files {
+            assert_eq!(theirs.file(&f.path).unwrap().path, f.path);
+            assert!(f.was.as_ref().is_none_or(|was| theirs.file(was).unwrap().path == f.path));
+        }
+        assert!(!theirs.has("src/old/100001.rs"));
+        // It takes a hundredth of that. Comparing each with each takes minutes.
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
 }

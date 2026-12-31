@@ -297,9 +297,22 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
     assert!(receive(&mut BufReader::new(waiting)).is_none());
     assert_eq!(BufReader::new(idle).read(&mut [0]).unwrap_or(0), 0);
-    assert_eq!(std::fs::read_to_string(home.path().join("hub/hub.pid")).unwrap(), "");
     let hub = Running::at(home, With::default());
     assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
+}
+
+/// Whoever finds the file locked ends the process in it.
+#[test]
+fn a_number_from_before_a_crash_is_never_in_a_file_that_is_locked() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("hub/hub.pid");
+    std::fs::create_dir(home.path().join("hub")).unwrap();
+    std::fs::write(&path, "1\n").unwrap();
+    let old = std::fs::File::open(&path).unwrap();
+    let _hub = Server::open(home.path()).unwrap();
+    old.try_lock().unwrap();
+    assert!(std::fs::File::open(&path).unwrap().try_lock().is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), std::process::id().to_string());
 }
 
 /// What somebody gets who opens a link that signs in: the cookie, and the token.

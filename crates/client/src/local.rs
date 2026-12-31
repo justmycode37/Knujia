@@ -10,12 +10,12 @@ use rustix::fs::OFlags;
 use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, PipeReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Where everything is that belongs to this person and not to a project.
@@ -268,45 +268,59 @@ pub fn ensure(hub: &str) -> Result<()> {
         stop()?;
     }
     let mut log = OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(data.join("hub.log"))?;
-    let begin = log.seek(SeekFrom::End(0))?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
-    CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
-    command.envs(path_of_a_person().map(|path| ("PATH", path)));
-    // A group of its own, so that it doesn't end with the shell of whoever needed it first.
-    command.current_dir(&home).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).process_group(0);
-    let mut child: Option<Child> = None;
+    let (mut begin, mut begins, mut tries) = (0, None, 0);
     let until = Instant::now() + SLOW;
-    let mut ended = String::new();
     while Instant::now() < until {
         if about(hub).is_some() {
-            // If it ends before we do, somebody has to take note, or it seems to be there still.
-            child.map(|mut child| std::thread::spawn(move || child.wait()));
             return Ok(());
         }
-        match child.as_mut().map(Child::try_wait).transpose()? {
-            Some(None) => {}
-            // On a busy computer one can be there, and take long to begin or to answer. Another one would only fail.
-            status => match (running(&home), status.flatten()) {
-                (Some(pid), _) => ended = format!(": process {pid} is the hub of this home, but doesn't answer at {hub}"),
-                // Somebody stopped it before it could answer. That says nothing about the next one.
-                (None, Some(status)) if !matches!(status.signal(), Some(9 | 15)) => {
-                    ended = format!(" ({status})");
-                    break;
-                }
-                _ => child = Some(command.spawn()?),
-            },
+        match begins.as_mut().map(|says: &mut PipeReader| says.read(&mut [0])) {
+            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => {}
+            // It has ended, and says why. If it doesn't, somebody has stopped it, which says nothing about the next one.
+            Some(Ok(0)) if running(&home).is_none() && log.metadata()?.len() > begin => break,
+            Some(_) => begins = None,
+            // On a busy computer one can be there, and take long to answer. Another one would only fail.
+            None if running(&home).is_some() => {}
+            None if tries == 3 => break,
+            None => {
+                (begin, tries) = (log.metadata()?.len(), tries + 1);
+                begins = Some(start(&home, hub, &log)?);
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let ended = running(&home).map_or(String::new(), |pid| format!(": process {pid} is the hub of this home, but doesn't answer at {hub}"));
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);
     Err(err!("hub_down", "The hub on this computer did not start{ended}. {}", said.trim()).status(503).next(format!("See {}.", data.join("hub.log").display())))
 }
 
-/// The process of this home's hub. It keeps its file locked as long as it lives. If nobody does, the
-/// number in it is from before a crash, and may belong to any program by now.
+/// Starts the hub as nobody's child. The programs of agents end what their conversations have started, with all
+/// that comes from it, and the hub is there for everybody. What it says comes to its end without a word if it
+/// ends before it is there.
+fn start(home: &Path, hub: &str, log: &File) -> Result<PipeReader> {
+    let (hears, says) = std::io::pipe()?;
+    rustix::io::ioctl_fionbio(&hears, true)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
+    CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
+    command.envs(path_of_a_person().map(|path| ("PATH", path)));
+    command.current_dir(home).stdin(Stdio::null()).stdout(says).stderr(log.try_clone()?).process_group(0);
+    // SAFETY: between fork and exec it makes system calls only.
+    unsafe {
+        command.pre_exec(|| match libc::fork() {
+            0 => Ok(()),
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => libc::_exit(0),
+        });
+    }
+    command.spawn()?.wait()?;
+    Ok(hears)
+}
+
+/// The process of this home's hub. It keeps its file locked as long as it lives, and only then is the number in
+/// it surely its own. After a crash it may belong to any program.
 fn running(home: &Path) -> Option<u32> {
     use rustix::fs::{FlockOperation, flock};
     let mut file = File::open(home.join("hub/hub.pid")).ok()?;

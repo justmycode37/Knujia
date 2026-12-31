@@ -513,6 +513,33 @@ fn whoever_turns_tests_off_does_not_slip_through_with_others() {
     world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests. Without this work it runs 2%'") == 1);
 }
 
+/// All together run as many as before.
+#[test]
+fn tests_turned_off_do_not_hide_behind_those_that_others_add() {
+    for together in [false, true] {
+        let world = World::with(&[("test_a.py", ADDS)]);
+        world.rules(json!({ "checks": [{ "name": "test", "run": "echo $(($(cat test_*.py | grep -c 'def test') - $(cat off | grep -c .))) passed", "paths": ["*.py", "off"] }] }));
+        world.ran(None, &[(true, None)]);
+        world.project.write(|tx| tx.run("UPDATE check_runs SET ran = 1", ()).map(drop)).unwrap();
+        let (mut ann, mut cid) = (world.agent("ann"), world.agent("cid"));
+        world.agent("ben").save();
+        ann.start("Another test");
+        ann.write("test_b.py", LESS);
+        ann.ok("land", json!({ "summary": "Another test", "why": "It was missing.", "more": together }));
+        let who = if together { &mut ann } else { &mut cid };
+        if together {
+            who.write("README.md", "Hello\n");
+            who.ok("land", json!({ "summary": "Read me", "why": "It was missing.", "more": true }));
+        }
+        who.write("off", "test_adds\n");
+        who.land("Faster");
+        let _line = world.line();
+        world.wait_for("the others", || world.trunk().contains_key("test_b.py"));
+        world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE detail LIKE '%ran 1 tests. Without this work it runs 2%'") == 1);
+        assert!(!world.trunk().contains_key("off"));
+    }
+}
+
 /// It ended the thread that lands everybody's work.
 #[test]
 fn a_check_may_print_any_number() {

@@ -57,6 +57,50 @@ fn stopping_the_hub_never_ends_a_program_of_somebody_else() {
     assert!(ended.is_none() && said.contains("wasn't running"), "{ended:?} {said}");
 }
 
+/// A program that ends what its conversation has started finds it by who started whom.
+#[test]
+fn the_hub_is_nobodys_child_also_while_the_one_who_started_it_goes_on() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.kill();
+    let mut mcp = Mcp::new(&world, "claude-code");
+    mcp.ask("tools/call", json!({ "name": "start", "arguments": { "what": "One" } }));
+    let hub = world.hub_process().unwrap().to_string();
+    let out = std::process::Command::new("/bin/ps").args(["-o", "ppid=", "-p", &hub]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+}
+
+/// Whoever copies its data does that next.
+#[test]
+fn a_hub_that_was_stopped_changes_nothing_any_more() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let files = || {
+        let list = ["hub", "hub/projects"].into_iter().flat_map(|dir| fs::read_dir(world.home().join(dir)).unwrap()).map(Result::unwrap);
+        list.map(|file| (file.path(), file.metadata().unwrap().modified().unwrap())).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    for _ in 0..5 {
+        world.ok(&["show"]);
+        world.ok(&["stop"]);
+        let before = files();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(files(), before);
+    }
+}
+
+#[test]
+fn a_hub_that_cannot_begin_says_why_at_once() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.kill();
+    let hub = world.home().join("hub");
+    fs::write(hub.join("hub.log"), "").unwrap();
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o500)).unwrap();
+    let begun = std::time::Instant::now();
+    let (said, ok) = world.run(None, &["save"], "");
+    let took = begun.elapsed();
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!ok && said.contains("did not start") && said.contains("denied"), "{said}");
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
+
 /// Somebody deletes the home to start over.
 #[test]
 fn a_hub_whose_home_is_gone_ends_and_the_next_one_has_the_new_home_for_itself() {

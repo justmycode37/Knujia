@@ -4,7 +4,7 @@
 use crate::{Slot, sandbox};
 use knujia_core::Result;
 use parking_lot::Mutex;
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, getpgid, kill_process_group};
 use std::io::{PipeReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,10 @@ impl Group {
         Ok(Group { watcher, command, alive: alive.into(), all_heard })
     }
 
+    pub fn members(&self) -> Members {
+        Members { alive: sandbox::real_file(&self.alive), leader: Pid::from_raw(self.watcher.id() as i32) }
+    }
+
     /// How it ended, if it has.
     pub fn ended(&mut self) -> std::io::Result<Option<ExitStatus>> {
         self.command.try_wait()
@@ -81,6 +85,25 @@ impl Group {
         sandbox::sweep(&self.alive);
         // With everybody gone the pipe is closed. The limit is for a process that got away.
         _ = self.all_heard.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+/// The processes of a group, also those that have left it.
+#[derive(Clone)]
+pub struct Members {
+    alive: PathBuf,
+    leader: Option<Pid>,
+}
+
+impl Members {
+    pub fn has(&self, pid: i32) -> bool {
+        // Behind a wall there are no walls to tell them apart by.
+        let is_near = || sandbox::inside() && Pid::from_raw(pid).is_some_and(|pid| self.leader == getpgid(Some(pid)).ok());
+        pid > 1 && (sandbox::belongs(pid, &self.alive) || is_near())
+    }
+
+    pub fn all(&self) -> Vec<i32> {
+        sandbox::processes().into_iter().filter(|pid| self.has(*pid)).collect()
     }
 }
 

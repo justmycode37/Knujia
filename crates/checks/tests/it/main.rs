@@ -1,4 +1,4 @@
-use knujia_checks::{Ended, Group, Outcome, Preview, Products, Running, Slots, Stop, inside, run, start};
+use knujia_checks::{Ended, Entrance, Group, Outcome, Preview, Products, Running, Slots, Stop, inside, run, start};
 use knujia_core::objects::{Draft, FileRef, Kind, MemoryStore, EMPTY_TREE};
 use knujia_core::policy::{Check, Measure};
 use knujia_core::{Hash, Result};

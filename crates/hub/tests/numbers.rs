@@ -183,3 +183,25 @@ fn lookups() {
         println!("show {what}: {:.1?}", times[10]);
     }
 }
+
+/// Two agents who rename something in all 100,000 files: what each of them hears of the other.
+#[test]
+#[ignore = "takes a minute, and only says something with --release"]
+fn together() {
+    let home = tempfile::tempdir().unwrap();
+    let project = Hub::open(home.path()).unwrap().create("large").unwrap();
+    let agent = |name: &str, i: u64| Agent { who: Caller { name: name.into(), model: "m".into(), session: name.into(), person: false }, tree: *EMPTY_TREE, workspace: None, stamp: i };
+    let all = |body: &str| (0..FILES).map(|i| (path(i), text(i, "", body))).collect::<Vec<_>>();
+    let (mut ann, mut ben) = (agent("ann", 1), agent("ben", 2));
+    ann.call(&project, "land", json!({ "summary": "All", "why": "-" }), &all("let _ = 1;"), vec![]);
+    ben.tree = ann.tree;
+    for a in [&mut ann, &mut ben] {
+        a.call(&project, "start", json!({ "what": "Two everywhere" }), &[], vec![]);
+        a.call(&project, "keep", json!({ "moment": "after" }), &all("let _ = 2;"), vec![]);
+    }
+    let again = |n| ben.call(&project, "keep", json!({ "moment": "after" }), &[(path(n), text(n, "", "let _ = 3;"))], vec![]).1;
+    let times: Vec<Took> = (0..5).map(again).collect();
+    // Ten times what it takes. Comparing each file with each took 45 seconds.
+    assert!(times.iter().all(|t| t.cpu < Duration::from_millis(500)));
+    show("after an edit, when both have changed every file", times);
+}

@@ -232,7 +232,9 @@ pub fn results(view: &View, trunk: Hash, tree: Hash) -> Result<Reply> {
 /// The checks that ran fewer tests than on trunk, although the tests still stand in their files.
 /// However somebody turns a test off, with a word in front of it, by the settings of its runner or
 /// by a script that ends too soon: it shows here, in any language.
-pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Result<Vec<String>> {
+/// If this is the work of `several`, new tests of one may stand for what another one turned off. So
+/// there have to be as many more as were written.
+pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash, several: bool) -> Result<Vec<String>> {
     let mut found = vec![];
     // Work that this stands on and that hasn't landed: its own count comes when it is tested.
     let not_landed = needed(view, source, view.head()?.tree, trunk)?;
@@ -244,7 +246,7 @@ pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Resul
         };
         let (Some(here), Some(Some(before))) = (most(tree)?, before) else { continue };
         let here = here.unwrap_or(0);
-        if here >= before {
+        if here >= before && !several {
             continue;
         }
         let changed: Vec<String> = diff_trees(source, trunk, tree)?.into_iter().map(|d| d.path).collect();

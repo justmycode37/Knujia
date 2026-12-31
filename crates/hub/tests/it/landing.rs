@@ -334,6 +334,21 @@ fn whoever_saves_while_landing_collides_with_nobody() {
 }
 
 #[test]
+fn whoever_lands_again_and_only_says_what_is_new_loses_nothing_of_what_was_said_before() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.ok("land", json!({ "summary": "Counts from one", "why": "Zero looked like a debt.", "ruled_out": "A dash." }));
+    ann.write("a.txt", "1\n2\n");
+    ann.ok("land", json!({ "summary": "Two lines", "why": "One was missing.", "ruled_out": "A dash." }));
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.column("SELECT summary || ' / ' || why || ' / ' || ruled_out FROM changes WHERE id > 2"), ["Two lines / One was missing.\nCounts from one: Zero looked like a debt. / A dash."]);
+}
+
+#[test]
 fn landing_again_replaces_what_was_in_line_unless_it_is_a_step() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("true");
@@ -816,6 +831,19 @@ fn a_project_that_begins_empty_gets_its_check_with_the_first_trunk_that_has_one(
     ann.land("Something else");
     world.settled();
     assert_eq!(world.person("eva").ok("policy", json!({}))["policy"]["checks"], json!([]));
+}
+
+/// An agent landed all it had with "more", and got the same task again from start, four times in one run.
+#[test]
+fn whoever_lands_a_step_hears_that_the_task_stays_theirs() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    let step = ann.ok("land", json!({ "summary": "A step", "why": "-", "more": true }));
+    assert!(step["stays_yours"].as_str().is_some_and(|text| text.starts_with('T') && text.ends_with("land without more")), "{step:#}");
+    ann.write("a.txt", "1\n2\n");
+    assert!(ann.land("The rest").get("stays_yours").is_none());
 }
 
 #[test]

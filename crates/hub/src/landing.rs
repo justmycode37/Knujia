@@ -57,7 +57,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         let head = view.head()?;
         let mut draft = Draft::new(view);
         let (tree, merged) = merging::merge(view, &mut draft, &w, w.base_tree, w.tree, head.tree)?;
-        let ready = matches!(checking::judge(view, &draft, head.tree, tree)?, Verdict::Passed) && !somebody_waits(view, &w)? && checking::fewer(view, &draft, head.tree, tree)?.is_empty();
+        let ready = matches!(checking::judge(view, &draft, head.tree, tree)?, Verdict::Passed) && !somebody_waits(view, &w)? && checking::fewer(view, &draft, head.tree, tree, false)?.is_empty();
         let outdated = near::outdated_calls(view, &w, head.tree)?;
         Ok(Handed { w, tree, merged, outdated, ready, head, packed: view.pack(draft.new)? })
     };
@@ -109,7 +109,11 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         None => reply.into(),
     };
     let is_done = found.until.is_empty() && ["handed_in", "landed"].iter().any(|key| found.reply.get(key).is_some());
-    if is_done && !a.more && found.reply.get("held_up").is_none() {
+    if is_done && a.more {
+        // Whoever took "more" for more tasks hears here why start gives them the same one again.
+        let task = ctx.project.read(|view| Ok(work::current(view, &ctx.who.name)?.and_then(|w| w.task)))?;
+        found.reply.put("stays_yours", task.map(|id| format!("{id}, until you land without more")));
+    } else if is_done && found.reply.get("held_up").is_none() {
         // The work is in, whatever becomes of this. Without it, the agent asks for the next thing itself.
         found.reply.put("yours_now", work::go_on(ctx).unwrap_or_default());
     }
@@ -214,13 +218,15 @@ pub fn not_handed_in(view: &View, w: &Workspace) -> Result<Vec<String>> {
 }
 
 /// From here on the work is on its way, whatever happens to its agent. After a step it lines up
-/// behind it, with only what is new since then. Anything else that is on its way is replaced.
+/// behind it, with only what is new since then. Anything else that is on its way is replaced, but
+/// what was said about it stays: whoever lands again may only say what is new.
 fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, detail: Map<String, Value>) -> Result<Submission> {
     let on_steps = |draft: &mut Draft, w: &Workspace| with_steps(tx, draft, w, SubmissionId(i64::MAX), w.base_tree, Submission::as_handed);
     let mut draft = Draft::new(&**tx);
     let mut before = on_steps(&mut draft, w)?;
     // As it is now, also if a reviewer's repair of the one before comes into it.
     let mut w = w.clone();
+    let mut replaced = vec![];
     match last(tx, w.id)? {
         // Landing the same change again changes nothing but the words, and it keeps its place and its
         // reviews. The same files on a newer trunk may be another one.
@@ -232,7 +238,7 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
             return tx.submission(same.id);
         }
         Some(last) if last.state == Landing::Open && !last.more => {
-            withdraw(tx, w.id, last.id)?;
+            replaced = withdraw(tx, w.id, last.id)?;
             w = tx.workspace(w.id)?;
             before = on_steps(&mut draft, &w)?;
         }
@@ -249,14 +255,20 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
         w.base_tree = before;
     } else {
         // A step doesn't fit on the trunk that is in here, so it can't land by itself any more.
-        for old in withdraw(tx, w.id, SubmissionId(0))?.into_iter().rev() {
+        replaced.splice(0..0, withdraw(tx, w.id, SubmissionId(0))?);
+        w = tx.workspace(w.id)?;
+    }
+    for old in replaced.into_iter().rev() {
+        // Many say all of it again.
+        if !words.why.contains(&old.why) {
             words.why += &format!("\n{}: {}", old.summary, old.why);
-            for (new, old) in [(&mut words.ruled_out, old.ruled_out), (&mut words.people, old.people)] {
+        }
+        for (new, old) in [(&mut words.ruled_out, old.ruled_out), (&mut words.people, old.people)] {
+            if !new.contains(&old) {
                 *new = [&**new, &*old].join("\n").trim().into();
             }
-            words.proof.extend(old.proof.0);
         }
-        w = tx.workspace(w.id)?;
+        words.proof.extend(old.proof.0);
     }
     let id = SubmissionId(tx.insert(
         "INSERT INTO submissions (workspace, agent, model, task, undoes, handed, base, base_tree, tree, summary, why, ruled_out, people, proof, more, state, detail, at, updated)
@@ -360,7 +372,7 @@ pub fn take_back(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
         let words = Words { summary, why: why.trim().into(), ruled_out: String::new(), people: String::new(), proof: vec![] };
         let s = hand_in(tx, &w, &ctx.who.model, words, false, Map::new())?;
         // If it is known to be fine, it doesn't stand in line: trunk is broken until then.
-        let ready = matches!(checking::judge(tx, &**tx, head.tree, s.tree)?, Verdict::Passed) && checking::fewer(tx, &**tx, head.tree, s.tree)?.is_empty();
+        let ready = matches!(checking::judge(tx, &**tx, head.tree, s.tree)?, Verdict::Passed) && checking::fewer(tx, &**tx, head.tree, s.tree, false)?.is_empty();
         if !ready || !reviews::approved(tx, &s)? {
             return waiting(tx, &s);
         }
@@ -611,7 +623,7 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &HashSet<Hash>) 
             Err(e) => return Err(e),
         };
         if matches!(verdict, Verdict::Passed) {
-            let fewer = checking::fewer(view, draft, before.map_or(trunk, |b| b.1), step.tree)?;
+            let fewer = checking::fewer(view, draft, before.map_or(trunk, |b| b.1), step.tree, false)?;
             if reviews::is_new(view, &s, &fewer)? {
                 return Ok(Next::Do(Act::Fewer(Box::new(s), fewer)));
             }
@@ -648,7 +660,7 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &HashSet<Hash>) 
     for last in (0..line.len()).rev().filter(|at| matches!(verdicts[*at], Verdict::Passed)) {
         // Together they may run fewer tests. Only of the first one it is clear that it isn't new, so
         // the others wait until it has landed, also if it is one that may do so.
-        if last == 0 || checking::fewer(view, draft, trunk, line[last].tree)?.is_empty() {
+        if last == 0 || checking::fewer(view, draft, trunk, line[last].tree, true)?.is_empty() {
             line.truncate(last + 1);
             return Ok(Next::Do(Act::Land(line)));
         }

@@ -1,3 +1,4 @@
+use crate::connection::Entrance;
 use crate::group::Line;
 use crate::output::{plain, telling};
 use crate::{Slot, Slots, Stop, run};
@@ -19,7 +20,7 @@ pub struct Preview {
 
 /// The product, running on this computer. It ends when this is dropped.
 pub struct Running {
-    pub port: u16,
+    pub entrance: Entrance,
     // Before the slot, so that the slot is only given back when nothing runs in it any more.
     line: Line,
     _slot: Slot,
@@ -28,6 +29,10 @@ pub struct Running {
 
 /// How long a product may take until it answers.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How long anybody on this computer may take to answer.
+const SOON: Duration = Duration::from_millis(200);
+/// So many of the addresses that it prints are tried.
+const PLACES: usize = 20;
 
 /// Starts the product in a slot and waits until it answers.
 pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
@@ -35,16 +40,22 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
     let (port, right) = free_port()?;
     let mut line = Line::start(&slot, &preview.run, &[("PORT", &port.to_string())])?;
     let started = Instant::now();
-    // Many have a port of their own, and all of those print an address to click on.
-    let mut port = port;
-    while !answers(port) {
-        if let Some(other) = addresses(&line.first_words()).into_iter().find(|port| answers(*port)) {
-            port = other;
-            break;
+    let members = line.group.members();
+    // Whoever has answered at one of its addresses. That may be somebody else.
+    let mut answered: Vec<(Entrance, TcpStream)> = vec![];
+    let entrance = loop {
+        // Many have a port of their own, and all of those print an address to click on.
+        for at in [port].into_iter().chain(addresses(&line.first_words())).take(PLACES).flat_map(here) {
+            if !answered.iter().any(|(entrance, _)| entrance.at == at) {
+                answered.extend(TcpStream::connect_timeout(&at, SOON).ok().map(|stream| (Entrance::new(at, members.clone()), stream)));
+            }
+        }
+        if let Some((entrance, _)) = answered.iter().find(|(entrance, stream)| entrance.has_taken(stream)) {
+            break entrance.clone();
         }
         let problem = match line.group.ended()? {
             Some(_) => "The product ended before it answered.".to_string(),
-            None if started.elapsed() > PATIENCE => format!("The product didn't answer on port {port} within {} s, and printed no other address.", PATIENCE.as_secs()),
+            None if started.elapsed() > PATIENCE => format!("The product didn't answer on port {port} within {} s, and printed no other address where it does.", PATIENCE.as_secs()),
             None if stop.stopped() => fail!("stopped", "Nobody needs it any more."),
             None => {
                 std::thread::sleep(Duration::from_millis(20));
@@ -52,8 +63,8 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
             }
         };
         return Err(failed(problem, telling(&line.finish(), &slot.files())));
-    }
-    Ok(Running { port, line, _slot: slot, _right: right })
+    };
+    Ok(Running { entrance, line, _slot: slot, _right: right })
 }
 
 /// The ports of this computer in what a server prints, such as "Local: http://localhost:5173/".
@@ -66,10 +77,13 @@ fn addresses(output: &str) -> Vec<u16> {
     text.iter().flat_map(|line| line.split("http://").skip(1)).filter_map(port).collect()
 }
 
-/// Whether anybody does on this port. Some programs take only one of the two addresses.
+/// Some programs take only one of the two addresses.
+fn here(port: u16) -> [SocketAddr; 2] {
+    [(Ipv4Addr::LOCALHOST, port).into(), (Ipv6Addr::LOCALHOST, port).into()]
+}
+
 fn answers(port: u16) -> bool {
-    let here: [SocketAddr; 2] = [(Ipv4Addr::LOCALHOST, port).into(), (Ipv6Addr::LOCALHOST, port).into()];
-    here.iter().any(|at| TcpStream::connect_timeout(at, Duration::from_millis(200)).is_ok())
+    here(port).iter().any(|at| TcpStream::connect_timeout(at, SOON).is_ok())
 }
 
 /// A port and the right to it: whoever has its number for UDP, too, has it alone among all hubs on

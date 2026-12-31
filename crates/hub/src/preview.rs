@@ -243,7 +243,7 @@ fn attend(listener: &TcpListener, door: &Arc<Door>, project: &Weak<Project>) {
 }
 
 fn product(visitor: TcpStream, preview: &Preview, tree: Hash, door: &Arc<Door>, project: &Weak<Project>) -> Result<()> {
-    let port = {
+    let entrance = {
         let Some(project) = project.upgrade() else { return Ok(()) };
         let products = project.previews.products(&project.name)?;
         let mut copied = door.copied.lock();
@@ -254,15 +254,14 @@ fn product(visitor: TcpStream, preview: &Preview, tree: Hash, door: &Arc<Door>, 
         *door.shown.lock() = Some(tree);
         // Only filling the slot needs the database. Starting may take minutes.
         let take = |slots: &Slots| project.read(|view| slots.take(view, tree, &Stop::default()));
-        products.open(tree, preview, Some(&door.data), &Stop::default(), take, |running| running.port)
+        products.open(tree, preview, Some(&door.data), &Stop::default(), take, |running| running.entrance.clone())
     };
     if let Some(project) = project.upgrade() {
         let mut broken = project.previews.broken.lock();
         // Somebody may have repaired it on their side, such as with a program that was missing.
-        if port.is_ok() { broken.remove(&tree) } else { broken.insert(tree, Instant::now()) };
+        if entrance.is_ok() { broken.remove(&tree) } else { broken.insert(tree, Instant::now()) };
     }
-    let product = port.and_then(|port| Ok(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).or_else(|_| TcpStream::connect((Ipv6Addr::LOCALHOST, port)))?));
-    let product = match product {
+    let product = match entrance.and_then(|entrance| entrance.connect()) {
         Ok(product) => product,
         Err(error) => return not_now(visitor, &error),
     };

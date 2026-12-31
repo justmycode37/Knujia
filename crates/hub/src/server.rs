@@ -29,7 +29,7 @@ use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -133,7 +133,6 @@ impl Server {
         let result = runtime.block_on(self.clone().serve(listener, Arc::new(with), most));
         self.end();
         runtime.shutdown_timeout(LAST_CALL);
-        self.pid.clear();
         log("hub ends");
         result
     }
@@ -414,22 +413,27 @@ fn tell(error: Error) -> Error {
     err!("internal", "Something broke in the hub (error {number} in its log).").status(500).next("Try again. If it stays, tell the person.")
 }
 
-/// `hub.pid`: whoever has it locked is the hub. So a number that is left over after a crash, and
-/// belongs to somebody else by now, means nothing.
+/// `hub.pid`: whoever has it locked is the hub. A number that is left over after a crash may belong to
+/// somebody else by now, and `knujia stop` ends whoever is in a locked one. So the old file is never locked
+/// again: a new one takes its place, which is locked and has our number by then.
 struct Pid(File);
 
 impl Pid {
     fn take(path: PathBuf) -> Result<Pid> {
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
+        // One after the other.
+        let turn = File::open(path.parent().unwrap_or(Path::new(".")))?;
+        turn.lock()?;
+        let is_taken = || File::open(&path).is_ok_and(|file| flock(&file, FlockOperation::NonBlockingLockShared).is_err());
         // A program that the last hub was just starting holds it too, for some milliseconds.
-        let mut taken = (0..50).map(|_| flock(&file, FlockOperation::NonBlockingLockExclusive).inspect_err(|_| std::thread::sleep(Duration::from_millis(10))));
-        if !taken.any(|result| result.is_ok()) {
-            let mut pid = String::new();
-            file.read_to_string(&mut pid)?;
+        if (0..50).all(|_| is_taken() && { std::thread::sleep(Duration::from_millis(10)); true }) {
+            let pid = std::fs::read_to_string(&path)?;
             return Err(err!("already_running", "Another hub has these data already (process {}).", pid.trim()).status(409).next("knujia stop ends it."));
         }
-        file.set_len(0)?;
-        file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+        let new = path.with_extension("new");
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+        flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        writeln!(file, "{}", std::process::id())?;
+        std::fs::rename(new, path)?;
         Ok(Pid(file))
     }
 
@@ -442,16 +446,11 @@ impl Pid {
             _ => false,
         }
     }
-
-    fn clear(&self) {
-        _ = self.0.set_len(0);
-    }
 }
 
 impl Drop for Pid {
     /// A program that is being started right now has this file open too, for a moment, and would keep the lock.
     fn drop(&mut self) {
-        self.clear();
         _ = flock(&self.0, FlockOperation::Unlock);
     }
 }

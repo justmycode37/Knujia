@@ -42,13 +42,16 @@ pub fn serve(words: &[String]) -> Result<()> {
     _ = writeln!(std::io::stdout(), "The hub is at {address}");
     let keeper = Keeper::start(home, address);
     let site = knujia_site::router(server.hub.clone());
-    let hub = server.hub.clone();
-    server.run(listener, With { site, here: Some(Box::new(move |command, token, id, body| keeper.answer(command, token, id, body))) })?;
-    if hub.goes_back() {
+    server.clone().run(listener, With { site, here: Some(Box::new(move |command, token, id, body| keeper.answer(command, token, id, body))) })?;
+    if server.hub.goes_back() {
+        drop(server);
         // The same process, so that whoever looks after it doesn't notice. If it can't, the next
         // command starts a hub.
         return Err(Command::new(std::env::current_exe()?).args(["serve", "--host", host, "--port", &port]).exec().into());
     }
+    // The home is ours until this process is gone. A thread may still be closing its data, and whoever has
+    // stopped us copies them next.
+    std::mem::forget(server);
     Ok(())
 }
 
