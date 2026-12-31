@@ -42,8 +42,8 @@ fn news(reply: &Value) -> Vec<String> {
 }
 
 const NONE: [&str; 0] = [];
-const TRUNK: &str = "Changed on trunk (save brings it in)";
-const NOW: &str = "Not as you know it any more";
+const TRUNK: &str = "Trunk (save to pull)";
+const NOW: &str = "Changed";
 
 #[test]
 fn an_agent_hears_once_that_a_function_is_not_as_it_has_read_it() {
@@ -379,6 +379,32 @@ fn whoever_has_landed_doesnt_hear_who_was_in_their_way() {
     assert_eq!(after(&mut ann), NONE);
 }
 
+/// What she had edited meanwhile stays in the same workspace, but it is other work now.
+#[test]
+fn two_who_have_met_hear_of_each_other_again_when_one_comes_back_with_other_work() {
+    let world = world();
+    world.check("true");
+    let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
+    replace(&mut ann, "src/queue.rs", "self.jobs.pop()", "self.jobs.pop_front()");
+    after(&mut ann);
+    replace(&mut cid, "src/queue.rs", "next(&mut self)", "next(&mut self, wait: u64)");
+    assert_eq!((after(&mut cid).len(), after(&mut ann).len()), (1, 1));
+    ann.land("The first comes first");
+    replace(&mut ann, "docs/idea.md", "Ten.", "Eleven.");
+    after(&mut ann);
+    let _line = world.line();
+    world.settled();
+    cid.save();
+    after(&mut cid);
+    ann.start("Look before");
+    replace(&mut ann, "src/queue.rs", "self.jobs.pop_front()", "self.look();\n        self.jobs.pop_front()");
+    let heard = (after(&mut ann), after(&mut cid));
+    assert!(heard.0.iter().any(|n| n.starts_with("cid is changing Queue::next()")) && heard.1.iter().any(|n| n.starts_with("ann is changing Queue::next()")), "{heard:#?}");
+    // Once is enough for that, too.
+    replace(&mut ann, "src/queue.rs", "self.look();", "self.look(1);");
+    assert_eq!((after(&mut ann), after(&mut cid)), (vec![], vec![]));
+}
+
 #[test]
 fn that_one_calls_what_the_other_changes_is_news_once_it_is_on_trunk() {
     let world = world();
@@ -449,7 +475,7 @@ fn before_it_stops_an_agent_hears_once_what_it_leaves_behind() {
     let mut ann = at_work(&world, "ann");
     replace(&mut ann, "src/main.rs", "hello", "bye");
     let end = |agent: &mut Agent| agent.ok("keep", json!({ "moment": "end" }))["before_you_stop"].clone();
-    assert_eq!(end(&mut ann), "T2 hasn't landed: start() in src/main.rs. Land it. If you can't, say what is left, so that the next one can go on: save --note <what is left>.");
+    assert_eq!(end(&mut ann), "T2 unlanded (start() in src/main.rs). Land it, or leave a note: save --note <what is left>.");
     assert_eq!(end(&mut ann), Value::Null);
     ann.land("Bye");
     assert_eq!(end(&mut ann), Value::Null);

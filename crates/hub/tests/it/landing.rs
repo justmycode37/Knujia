@@ -349,6 +349,23 @@ fn whoever_lands_again_and_only_says_what_is_new_loses_nothing_of_what_was_said_
 }
 
 #[test]
+fn whoever_lands_the_same_again_without_more_keeps_the_words_and_the_proof() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    let step = json!({ "summary": "Counts from one", "why": "Zero looked like a debt.", "ruled_out": "A dash.", "people": "Lists begin with one.", "proof": ["It counts."], "more": true });
+    ann.ok("land", step.clone());
+    ann.ok("land", step);
+    ann.ok("land", json!({ "summary": "Done", "why": "That was all." }));
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.column("SELECT summary || ' / ' || why || ' / ' || ruled_out || ' / ' || people FROM changes WHERE id > 2"), ["Done / That was all.\nCounts from one: Zero looked like a debt. / A dash. / Lists begin with one."]);
+    assert_eq!(world.count("SELECT json_array_length(detail, '$.proof') FROM changes WHERE id > 2"), 1);
+}
+
+#[test]
 fn landing_again_replaces_what_was_in_line_unless_it_is_a_step() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("true");

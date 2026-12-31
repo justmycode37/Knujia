@@ -61,14 +61,18 @@ fn stopping_the_hub_never_ends_a_program_of_somebody_else() {
 
 /// A program that ends what its conversation has started finds it by who started whom.
 #[test]
-fn the_hub_is_nobodys_child_also_while_the_one_who_started_it_goes_on() {
+fn the_hub_is_not_below_the_one_who_started_it_also_while_the_one_who_started_it_goes_on() {
     let world = World::with(&[("a.txt", "a\n")]);
     world.kill();
     let mut mcp = Mcp::new(&world, "claude-code");
     mcp.ask("tools/call", json!({ "name": "start", "arguments": { "what": "One" } }));
-    let hub = world.hub_process().unwrap().to_string();
-    let out = std::process::Command::new("/bin/ps").args(["-o", "ppid=", "-p", &hub]).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+    let parent = |pid: &u32| {
+        let out = std::process::Command::new("/bin/ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok().filter(|pid| *pid > 0)
+    };
+    // Who gets it instead isn't always the first process of the system: on Linux others can ask for it.
+    let above: Vec<u32> = std::iter::successors(world.hub_process(), parent).skip(1).collect();
+    assert!(!above.is_empty() && !above.contains(&mcp.child.id()), "{above:?}");
 }
 
 /// Whoever copies its data does that next.

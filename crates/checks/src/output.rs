@@ -4,7 +4,7 @@
 use knujia_core::reply::short;
 use std::path::Path;
 
-const LINES: usize = 40;
+const LINES: usize = 28;
 
 /// Lines that name the reason. Compared in lower case.
 const STRONG: [&str; 17] = [
@@ -23,7 +23,8 @@ pub fn telling(output: &[u8], dir: &Path) -> String {
     let dir = format!("{}/", dir.display());
     let text = String::from_utf8_lossy(output).replace(&format!("file://{dir}"), "").replace(&dir, "");
     let foreign = |line: &str| line.trim_start().starts_with("at ") && FOREIGN.iter().any(|place| line.contains(place));
-    let mut lines: Vec<String> = text.split('\n').filter(|line| !foreign(line)).map(plain).collect();
+    let is_rule = |line: &str| line.len() >= 8 && line.bytes().all(|b| matches!(b, b'=' | b'-' | b'_' | b'*'));
+    let mut lines: Vec<String> = text.split('\n').filter(|line| !foreign(line)).map(plain).map(|line| if is_rule(&line) { String::new() } else { line }).collect();
     lines.dedup_by(|a, b| a == b && a.is_empty());
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
@@ -93,7 +94,7 @@ pub fn plain(line: &str) -> String {
             break;
         }
     }
-    short(out.trim_end(), 300)
+    short(out.trim_end(), 220)
 }
 
 /// The last number in an output: "p99: 4.25 ms" gives 4.25.
@@ -169,5 +170,17 @@ mod tests {
             assert_eq!(ran(output.as_bytes()), wanted, "{output}");
         }
         ran(&b"99999999999999999999999 passed = : ( 7 passed".repeat(10_000));
+    }
+
+    #[test]
+    fn telling_drops_separator_bars_and_caps_lines() {
+        let mut raw = String::new();
+        for i in 0..8 {
+            raw += &format!("{}\nFAIL: test_{i}\n{}\nTraceback:\n  File \"t.py\", line {i}\nAssertionError: bad {i}\n", "=".repeat(70), "-".repeat(70));
+        }
+        let out = telling(raw.as_bytes(), Path::new("/tmp/x"));
+        assert!(!out.contains("======") && !out.contains("------"), "{out}");
+        assert!(out.contains("FAIL: test_0") && out.contains("AssertionError: bad 0"), "{out}");
+        assert!(out.lines().count() <= LINES + 4, "{out}");
     }
 }

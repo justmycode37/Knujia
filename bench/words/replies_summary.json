@@ -1,0 +1,20 @@
+{
+  "old_chars": 6920,
+  "new_chars": 4804,
+  "delta_pct": -30.6,
+  "scores": {
+    "old_haiku": {
+      "passed": 40,
+      "total": 40,
+      "non_timeout_total": 40,
+      "pct": 100.0
+    },
+    "new_haiku": {
+      "passed": 40,
+      "total": 40,
+      "non_timeout_total": 40,
+      "pct": 100.0
+    }
+  },
+  "failures": []
+}

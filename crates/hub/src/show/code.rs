@@ -157,7 +157,7 @@ fn why(look: &Look, f: &File, s: Option<&Symbol>, lines: &Lines, reply: &mut Rep
     let mut list = vec![];
     for (i, step) in story.iter().take(3).enumerate() {
         let c = &step.change;
-        let long = if i == 0 { 500 } else { 200 };
+        let long = if i == 0 { 260 } else { 120 };
         let mut line = format!("{}. {}", change_line(c).trim_end_matches('.'), one_line(&c.why, long)).trim_end().to_string();
         if !c.ruled_out.is_empty() {
             line += &format!(" Ruled out: {}", one_line(&c.ruled_out, long));
@@ -187,10 +187,10 @@ fn changing(look: &Look, path: &str, name: &str) -> Result<Vec<String>> {
         let is_in = |other: &str| other.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
         let print = near::footprint(look.view, &w)?;
         let changes = print.files.iter().filter(|f| f.path == path).flat_map(|f| &f.changes);
-        let what: Vec<String> = changes.filter(|c| is_in(&c.name)).map(|c| one_line(&c.to_string(), 200)).collect();
+        let what: Vec<String> = changes.filter(|c| is_in(&c.name)).map(|c| one_line(&c.to_string(), 120)).collect();
         if !what.is_empty() {
             let task = w.task.map_or(String::new(), |t| format!(" for {t}"));
-            out.push(format!("{}{task}, {} ago: {}", w.agent, ago(w.updated), some(what, 6)));
+            out.push(format!("{}{task}, {} ago: {}", w.agent, ago(w.updated), some(what, 4)));
         }
     }
     Ok(look.fit(out, 5, ""))
@@ -229,8 +229,8 @@ pub fn place(look: &Look, path: &str, also: Vec<String>) -> Result<Reply> {
 fn contents(look: &Look, f: &File, reply: &mut Reply) {
     let symbols = f.outline(look.versions);
     let line = |s: &Symbol| {
-        let about = if s.about.is_empty() || s.kind == Kind::Section { String::new() } else { format!("  // {}", one_line(&s.about, 100)) };
-        format!("{}{} {}{about}", "  ".repeat(s.name.matches("::").count().min(4)), s.lines.start(), one_line(&s.signature, 160))
+        let about = if s.about.is_empty() || s.kind == Kind::Section { String::new() } else { format!("  // {}", one_line(&s.about, 60)) };
+        format!("{}{} {}{about}", "  ".repeat(s.name.matches("::").count().min(4)), s.lines.start(), one_line(&s.signature, 120))
     };
     let mut list: Vec<String> = symbols.iter().map(line).collect();
     if list.iter().map(|line| line.len() + 4).sum::<usize>() > look.room.get() {
@@ -253,7 +253,7 @@ fn headline(f: &File) -> String {
         return String::new();
     }
     let first = said.split(|l| l.is_empty()).find(|part| !part.is_empty()).unwrap_or_default().join(" ");
-    one_line(first.split_inclusive(". ").next().unwrap_or_default(), 160)
+    one_line(first.split_inclusive(". ").next().unwrap_or_default(), 100)
 }
 
 /// Where a directory says what it is for.

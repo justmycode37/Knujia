@@ -44,7 +44,7 @@ pub fn in_words(source: &dyn Source, edits: &[Edit]) -> Result<Vec<String>> {
 }
 
 /// A longer line is cut.
-const LONGEST: usize = 300;
+const LONGEST: usize = 220;
 /// So many lines around a change are shown with it.
 const AROUND: usize = 2;
 
@@ -116,7 +116,7 @@ fn write(out: &mut String, sign: char, line: &[u8]) {
 }
 
 /// The most things that are told about one file.
-const MOST: usize = 10;
+const MOST: usize = 5;
 
 /// What changed in a file, function by function. If its language isn't known, how many lines.
 fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
@@ -126,21 +126,33 @@ fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
         // Whoever reads that as code finds things that nobody has written.
         (_, Some(text)) if has_markers(text) => return "still has both versions in it".into(),
         (None, Some(text)) => {
-            let names: Vec<String> = knujia_code::outline(path, text).iter().filter(|s| !s.name.contains("::") || s.kind == Kind::Function).map(call).collect();
-            return format!("new, {}{}", size(text), if names.is_empty() { String::new() } else { format!(": {}", some(names, 8)) });
+            let names: Vec<String> = if path.ends_with(".json") {
+                vec![]
+            } else {
+                knujia_code::outline(path, text).iter().filter(|s| !s.name.contains("::") || s.kind == Kind::Function).map(call).collect()
+            };
+            return format!("new, {}{}", size(text), if names.is_empty() { String::new() } else { format!(": {}", some(names, 5)) });
         }
         (Some(a), Some(b)) if !is_text(a) || !is_text(b) || has_markers(a) => return format!("{}, was {}", size(b), size(a)),
         (Some(a), Some(b)) => (a, b),
     };
     let changes = knujia_code::changes(&knujia_code::outline(path, a), &knujia_code::outline(path, b));
+    let most = if is_test(path, "") { 3 } else { MOST };
     // Whoever only uses something doesn't care about its body, so those come last and short.
     let (bodies, others): (Vec<_>, Vec<_>) = changes.iter().partition(|c| c.change == What::Body);
-    let mut out: Vec<String> = others.iter().take(MOST).map(|c| one_line(&c.to_string(), 200)).collect();
-    if others.len() > MOST {
-        out.push(format!("{} more", others.len() - MOST));
+    let mut out: Vec<String> = others.iter().take(most).map(|c| {
+        let text = c.to_string();
+        if matches!(c.change, What::Signature { .. }) && c.kind == Kind::Value && text.len() > 80 {
+            format!("{} changed", called(&one_line(&c.name, 80), c.kind))
+        } else {
+            one_line(&text, 120)
+        }
+    }).collect();
+    if others.len() > most {
+        out.push(format!("{} more", others.len() - most));
     }
     if !bodies.is_empty() {
-        out.push(format!("body of {}", some(bodies.iter().map(|c| called(&one_line(&c.name, 100), c.kind)), MOST)));
+        out.push(format!("body of {}", some(bodies.iter().map(|c| called(&one_line(&c.name, 80), c.kind)), most)));
     }
     if out.is_empty() {
         let (gone, new) = hunks(&lines(a), &lines(b)).iter().fold((0, 0), |(gone, new), h| (gone + h.a.len(), new + h.b.len()));

@@ -70,7 +70,7 @@ pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp
 
 /// Keeps what the hub has open from a program that it starts: one that runs for long would hold the output
 /// of another, whose reader then waits for it. Linux opens nothing that could be passed on.
-pub fn only_its_own(command: &mut Command) {
+pub fn only_its_own(#[cfg_attr(not(target_os = "macos"), expect(unused_variables))] command: &mut Command) {
     #[cfg(target_os = "macos")]
     // SAFETY: between fork and exec it makes system calls only. What isn't open is an error that harms nobody.
     unsafe {
@@ -416,7 +416,7 @@ mod system {
     /// Calls `each` for everything below a directory that neither is closed nor has something closed in it.
     fn around(dir: &Path, closed: &[PathBuf], each: &dyn Fn(&Path)) {
         for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
-            if closed.iter().any(|c| *c == path) {
+            if closed.contains(&path) {
             } else if closed.iter().any(|c| c.starts_with(&path)) {
                 around(&path, closed, each);
             } else {
@@ -458,6 +458,7 @@ mod system {
         // On x86, every call has a second number.
         for second in [0, 0x4000_0000] {
             let call = |number: i64| (CALL, number as u32 | second, true);
+            #[allow(clippy::unnecessary_cast, reason = "it is another type with musl")]
             let mark = libc::RLIMIT_LOCKS as u32;
             refuse(&[call(libc::SYS_setrlimit), (FIRST, mark, true)]);
             refuse(&[call(libc::SYS_prlimit64), (FIRST, 0, false)]);

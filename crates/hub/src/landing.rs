@@ -44,11 +44,11 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
     let people = ctx.project.read(|view| crate::names::for_people(view, a.people.as_deref().unwrap_or_default()))?;
     let work_out = |view: &View| {
         let w = work::current(view, &ctx.who.name)?;
-        let next = if w.as_ref().is_some_and(|w| w.task.is_some()) { "If the task needs none, close it: task --state done --note <why>." } else { "You are on no task. Call start for the next one." };
-        let nothing = || err!("nothing_to_land", "There are no edits to land.").status(409).next(next);
+        let next = if w.as_ref().is_some_and(|w| w.task.is_some()) { "If done without edits: task --state done --note <why>." } else { "No active task. Call start." };
+        let nothing = || err!("nothing_to_land", "No edits to land.").status(409).next(next);
         let w = w.ok_or_else(nothing)?;
         if let Some(submission) = w.review {
-            return Err(err!("in_review", "You are on the review of {submission}.").status(409).next("Give your verdict with review. What you repaired goes along with it."));
+            return Err(err!("in_review", "You are reviewing {submission}.").status(409).next("Call review (your repairs go with it)."));
         }
         if !w.has_edits() {
             return Err(nothing());
@@ -71,7 +71,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
             return Ok(Some(not_landed("Trunk and you changed the same places.", &w).and(reply! { "collides": collides })));
         }
         if w.conflicts.iter().any(|c| !c.told) {
-            let reply = not_landed("These are not decided yet: trunk and you did different things with them, and your directory has one of the two.", &w);
+            let reply = not_landed("These are not decided (trunk and you diverged; one version is in your dir).", &w);
             w.conflicts.iter_mut().for_each(|c| c.told = true);
             tx.run("UPDATE workspaces SET conflicts = ?1 WHERE id = ?2", (&w.conflicts, w.id))?;
             return Ok(Some(reply));
@@ -80,9 +80,9 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
             // With the newest trunk as its base, landing again goes through.
             work::bring_in(tx, &mut w)?;
             return Ok(Some(reply! {
-                "not_landed": "It merges, but what you use has changed on trunk.",
+                "not_landed": "Merges, but what you use changed on trunk.",
                 "you_use": outdated,
-                "next": "Trunk is in your files now. Repair what doesn't fit any more, and land again. If it fits, land it as it is.",
+                "next": "Trunk is in your files; fix callers and land again (or land as-is if fine).",
             }));
         }
         if w.is_loose() {
@@ -168,7 +168,7 @@ fn but(view: &View, c: &Change) -> Result<Option<String>> {
 
 fn not_landed(why: &str, w: &Workspace) -> Reply {
     let marked = w.conflicts.iter().any(|c| c.marked);
-    let next = if marked { "Both versions are in your files now. Settle them and land again." } else { "Change what you want to be different, and land again." };
+    let next = if marked { "Settle conflicts in your files and land again." } else { "Change what you want different and land again." };
     reply! { "not_landed": why, "to_settle": w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>(), "next": next }
 }
 
@@ -184,6 +184,25 @@ struct Words {
     ruled_out: String,
     people: String,
     proof: Vec<Value>,
+}
+
+impl Words {
+    /// What was said about the same work before still holds. Many say all of it again.
+    fn keep(&mut self, old: &Submission) {
+        if !self.why.contains(&old.why) {
+            self.why += &format!("\n{}: {}", old.summary, old.why);
+        }
+        for (new, old) in [(&mut self.ruled_out, &old.ruled_out), (&mut self.people, &old.people)] {
+            if !new.contains(old) {
+                *new = [&**new, old].join("\n").trim().into();
+            }
+        }
+        for proof in old.proof.iter() {
+            if !self.proof.contains(proof) {
+                self.proof.push(proof.clone());
+            }
+        }
+    }
 }
 
 /// The last thing that was handed in of some work, and wasn't taken back.
@@ -231,6 +250,7 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
         // Landing the same change again changes nothing but the words, and it keeps its place and its
         // reviews. The same files on a newer trunk may be another one.
         Some(same) if same.state == Landing::Open && before == Some(w.tree) => {
+            words.keep(&same);
             tx.run(
                 "UPDATE submissions SET summary = ?2, why = ?3, ruled_out = ?4, people = ?5, proof = ?6, more = ?7, updated = ?8 WHERE id = ?1",
                 (same.id, words.summary, words.why, words.ruled_out, words.people, Json(words.proof), more, now()),
@@ -258,17 +278,8 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
         replaced.splice(0..0, withdraw(tx, w.id, SubmissionId(0))?);
         w = tx.workspace(w.id)?;
     }
-    for old in replaced.into_iter().rev() {
-        // Many say all of it again.
-        if !words.why.contains(&old.why) {
-            words.why += &format!("\n{}: {}", old.summary, old.why);
-        }
-        for (new, old) in [(&mut words.ruled_out, old.ruled_out), (&mut words.people, old.people)] {
-            if !new.contains(&old) {
-                *new = [&**new, &*old].join("\n").trim().into();
-            }
-        }
-        words.proof.extend(old.proof.0);
+    for old in replaced.iter().rev() {
+        words.keep(old);
     }
     let id = SubmissionId(tx.insert(
         "INSERT INTO submissions (workspace, agent, model, task, undoes, handed, base, base_tree, tree, summary, why, ruled_out, people, proof, more, state, detail, at, updated)
@@ -405,7 +416,7 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
     let Some(task) = task else { return Ok(()) };
     tasks::free(tx, task.id)?;
     tx.run("UPDATE tasks SET updated = ?1 WHERE id = ?2", (now(), task.id))?;
-    let text = format!("{text}\n{id} is open again. If nobody wants it any more, close it: task {id} --state cancelled --note <why>.", id = task.id);
+    let text = format!("{text}\n{id} is open again. Close if unwanted: task {id} --state cancelled --note <why>.", id = task.id);
     talk::tell(tx, &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))?;
     Ok(())
 }
@@ -430,10 +441,11 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
         ..Change::new(kind, tree)
     })?;
     tx.run("UPDATE submissions SET state = 'landed', change = ?1, updated = ?2 WHERE id = ?3", (change.id, now(), s.id))?;
-    work::landed(tx, s, &change)?;
+    // The task first, as long as its work still knows it: its questions end with it.
     if let Some(task) = s.task.filter(|_| !s.more) {
         tasks::finish(tx, task, &s.agent, &format!("{}: {}", change.id, change.summary))?;
     }
+    work::landed(tx, s, &change)?;
     if let Some(undone) = s.undoes {
         reopen(tx, s, &change, undone)?;
     }
@@ -458,7 +470,7 @@ fn origin(view: &View, s: &Submission) -> Result<Option<Value>> {
 /// with all that stands on it.
 pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Result<()> {
     let after: Vec<String> = withdraw(tx, s.workspace, SubmissionId(s.id.0 + 1))?.iter().map(|s| s.id.to_string()).collect();
-    let also = (!after.is_empty()).then(|| format!("{} stood on it. That is in your directory too, and the next land hands in all of it.", after.join(" and ")));
+    let also = (!after.is_empty()).then(|| format!("{} stood on it (also in your dir; next land includes it).", after.join(" and ")));
     let detail = Reply(s.detail.0.clone()).and(detail).and(reply! { "also_back": also });
     tx.run("UPDATE submissions SET state = ?1, detail = ?2, updated = ?3 WHERE id = ?4", (state, Json(&detail), now(), s.id))?;
     reviews::over(tx, s, "goes back to its author")?;
@@ -497,7 +509,7 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
     let rest = match (there, w.task) {
         (true, _) => knujia_core::reply::render(&told(state, &detail).and(reply! { "collides": collides }).into()),
         (false, Some(task)) if w.state != WorkState::Active => format!("Nobody is on it. Whoever takes it with start {task} goes on from there."),
-        (false, Some(task)) => format!("Go back to it with start {task}, or it comes up when you are done with what you do now."),
+        (false, Some(task)) => format!("Return with start {task} (or after your current task)."),
         (false, None) => String::new(),
     };
     talk::update(tx, &[&w.agent], s.id, &format!("{} \"{}\" didn't land. It {}.\n{rest}", s.id, short(&s.summary, 80), what_happened(state, &detail)), w.task)?;
@@ -515,11 +527,11 @@ fn what_happened(state: Landing, detail: &Reply) -> String {
 /// What the author has to know to go on.
 fn told(state: Landing, detail: &Reply) -> Reply {
     let next = match state {
-        Landing::Collided => "Both versions are in your files. Settle them and land again.",
-        Landing::Failed => "Repair it and land again. If you are sure that it wasn't your work, land it as it is: then the check gets another try.",
-        _ => "What the reviewer would change is in your files, with undo you get rid of it. Land again when you agree.",
+        Landing::Collided => "Settle conflicts in your files and land again.",
+        Landing::Failed => "Repair it and land again (or land unchanged to retry a flaky check).",
+        _ => "Reviewer's edits are in your files (undo to revert); land when ready.",
     };
-    let hidden = ["tested", "origin", "checks", "numbers", MADE_ON, reviews::WEAKER];
+    let hidden = ["run", "tested", "origin", "checks", "numbers", MADE_ON, reviews::WEAKER];
     let detail = detail.0.iter().filter(|(key, _)| !hidden.contains(&key.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     Reply(detail).and(reply! { "next": next })
 }

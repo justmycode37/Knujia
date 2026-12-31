@@ -565,6 +565,26 @@ fn a_question_belongs_to_the_work_its_asker_was_on_and_not_to_the_newest() {
 }
 
 #[test]
+fn a_question_ends_with_its_task_also_if_something_else_was_edited_since() {
+    for edits in [false, true] {
+        let (world, [mut ann, mut ben]) = team(["ann", "ben"]);
+        world.check("true");
+        ann.start("Roof");
+        say(&mut ann, "ben", "Which red?");
+        news(&mut ben);
+        ann.write("roof.txt", "red\n");
+        ann.land("Roof");
+        if edits {
+            ann.write("door.txt", "blue\n");
+            ann.save();
+        }
+        let _line = world.line();
+        world.settled();
+        assert_eq!(world.column("SELECT state FROM messages WHERE text = 'Which red?'"), ["said"], "{edits}");
+    }
+}
+
+#[test]
 fn when_everything_is_done_nobody_is_reminded_of_a_question() {
     let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
     // It belongs to no work of hers, so it isn't over with any.

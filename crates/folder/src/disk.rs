@@ -182,7 +182,7 @@ mod look {
         let size = if file & libc::ATTR_FILE_DATALENGTH != 0 { long(next(8)?.1)? as u64 } else { 0 };
         // From sys/vnode.h: a file, a directory, a link.
         let what = match kind_of_object {
-            1 => What::File(kind(mode)),
+            1 => What::File(kind(mode as _)),
             2 => What::Dir,
             5 => What::File(Kind::Link),
             _ => What::Other,
@@ -195,7 +195,7 @@ pub use look::{list, stat};
 
 fn look_at(s: &rustix::fs::Stat) -> (What, Stat) {
     let what = match FileType::from_raw_mode(s.st_mode as _) {
-        FileType::RegularFile => What::File(kind(s.st_mode as u32)),
+        FileType::RegularFile => What::File(kind(s.st_mode)),
         FileType::Symlink => What::File(Kind::Link),
         FileType::Directory => What::Dir,
         _ => What::Other,
@@ -204,7 +204,7 @@ fn look_at(s: &rustix::fs::Stat) -> (What, Stat) {
     (what, stat)
 }
 
-fn kind(mode: u32) -> Kind {
+fn kind(mode: rustix::fs::RawMode) -> Kind {
     if mode & 0o100 != 0 { Kind::Executable } else { Kind::File }
 }
 
@@ -262,7 +262,7 @@ pub fn read(at: BorrowedFd, name: &str) -> Io<Option<(FileRef, Vec<u8>)>> {
         if data.len() as u64 > MAX_FILE {
             return Err(Errno::FBIG);
         }
-        (self::kind(mode as u32), data)
+        (self::kind(mode), data)
     };
     Ok(Some((FileRef { kind, hash: Hash::of(&data) }, data)))
 }

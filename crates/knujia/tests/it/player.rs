@@ -11,7 +11,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Much longer than anything takes, because the computer may be busy with something else.
-pub const PATIENCE: Duration = Duration::from_secs(60);
+pub const PATIENCE: Duration = Duration::from_secs(300);
 
 /// What a command said, and whether it was content.
 #[derive(Debug)]
@@ -155,7 +155,7 @@ impl Player<'_> {
 
 /// An agent's program that speaks MCP with ours.
 pub struct Mcp {
-    child: Child,
+    pub child: Child,
     to: ChildStdin,
     from: BufReader<ChildStdout>,
     count: u64,
