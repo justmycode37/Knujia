@@ -44,7 +44,6 @@ struct State {
 /// home/    their HOME, with download caches of its own
 /// tmp/     their TMPDIR, emptied before every use
 /// state/   what `folder` knows about files/. Commands can't write here.
-/// alive    a file that only commands of this slot may write to, which is how they are found
 /// ```
 pub struct Slot {
     pub(crate) slots: Slots,
@@ -70,7 +69,7 @@ impl Slots {
         let mut idle = vec![];
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
-            sandbox::sweep(&entry.path().join("alive"));
+            sandbox::sweep(&entry.path());
             match entry.file_name().to_str().and_then(|name| name.parse().ok()) {
                 Some(number) if (1..=count).contains(&number) => idle.push(number),
                 _ => remove(&entry.path()),
@@ -156,11 +155,6 @@ impl Slot {
         &self.dir
     }
 
-    /// See [`Walls::alive`](crate::Walls::alive).
-    pub(crate) fn alive(&self) -> PathBuf {
-        self.dir.join("alive")
-    }
-
     /// Where the snapshot is.
     pub fn files(&self) -> PathBuf {
         self.dir.join("files")
@@ -170,11 +164,13 @@ impl Slot {
     /// ignored. Also between two checks on the same snapshot, so that they don't depend on each other.
     pub fn fill(&mut self, source: &dyn Source, tree: Hash) -> Result<()> {
         let top = source.tree(tree)?;
-        if !self.alive().exists() {
+        let home = self.dir.join("home");
+        if !home.is_dir() {
             remove(&self.dir);
-            fs::create_dir_all(self.dir.join("files"))?;
-            furnish(&self.dir.join("home"), self.person(), &top)?;
-            fs::write(self.alive(), "")?;
+            // In one step, so that nobody ever works in half a home.
+            let new = self.dir.join("new");
+            furnish(&new, self.person(), &top)?;
+            fs::rename(new, home)?;
         }
         remove(&self.dir.join("tmp"));
         self.slots.make_space();

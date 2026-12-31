@@ -307,7 +307,8 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
         for w in at_work.iter().filter(|w| w.agent == who.name) {
             let files = landing::not_handed_in(tx, w)?;
             if !files.is_empty() {
-                return Err(err!("not_landed", "{} has edits of yours that aren't on their way to trunk: {}.", task.id, some(&files, 10)).status(409).next("Land them, which closes the task too. Or take back what nobody needs: undo <path>."));
+                let first = if work::current(tx, &who.name)?.is_some_and(|now| now.id == w.id) { String::new() } else { format!("They aren't in your directory now: start {} brings them back. ", task.id) };
+                return Err(err!("not_landed", "{} has edits of yours that aren't on their way to trunk: {}.", task.id, some(&files, 10)).status(409).next(format!("{first}Land them, which closes the task too. Or take back what nobody needs: undo <path>.")));
             }
         }
     }

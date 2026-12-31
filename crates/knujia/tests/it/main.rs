@@ -57,7 +57,7 @@ fn mistakes_say_what_to_do() {
     let dir = tempfile::tempdir().unwrap();
     let run = |words: &[&str]| knujia(dir.path(), words, "");
     assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\nnext:\n- knujia help\n".into(), false));
-    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\nnext:\n- The reason. Whoever merges with this later reads it.\n".into(), false));
+    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\nnext:\n- Reason.\n".into(), false));
     for words in [["land", "a", "--json"], ["--json", "land", "a"]] {
         let (json, ok) = run(&words);
         assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");

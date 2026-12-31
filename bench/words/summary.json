@@ -1,0 +1,1194 @@
+{
+  "baseline_clean": {
+    "timestamp": "2026-12-31T07:18:47",
+    "sizes": {
+      "guide_chars": 1757,
+      "tools_json_chars": 7651,
+      "total_chars": 9408,
+      "tools_compact_chars": 7312,
+      "total_compact_chars": 9069,
+      "core_json_chars": 6604,
+      "core_plus_guide_chars": 8361,
+      "core_compact_chars": 6345,
+      "about_plus_schema_chars": 5958,
+      "about_plus_schema_plus_guide_chars": 7715,
+      "est_tokens_div4": 2352
+    },
+    "by_model": {
+      "haiku": {
+        "passed": 114,
+        "total": 120,
+        "pct": 95.0,
+        "median_input_tokens": 3608,
+        "non_timeout_passed": 114,
+        "non_timeout_total": 119,
+        "non_timeout_pct": 95.8,
+        "timeouts": 1
+      },
+      "gpt": {
+        "passed": 100,
+        "total": 120,
+        "pct": 83.3,
+        "median_input_tokens": 13407,
+        "non_timeout_passed": 100,
+        "non_timeout_total": 120,
+        "non_timeout_pct": 83.3,
+        "timeouts": 0
+      }
+    },
+    "by_tool": {
+      "land": {
+        "passed": 32,
+        "total": 36,
+        "pct": 88.9
+      },
+      "none": {
+        "passed": 12,
+        "total": 16,
+        "pct": 75.0
+      },
+      "review": {
+        "passed": 15,
+        "total": 16,
+        "pct": 93.8
+      },
+      "save": {
+        "passed": 12,
+        "total": 12,
+        "pct": 100.0
+      },
+      "say": {
+        "passed": 34,
+        "total": 36,
+        "pct": 94.4
+      },
+      "show": {
+        "passed": 29,
+        "total": 32,
+        "pct": 90.6
+      },
+      "start": {
+        "passed": 20,
+        "total": 20,
+        "pct": 100.0
+      },
+      "task": {
+        "passed": 34,
+        "total": 40,
+        "pct": 85.0
+      },
+      "undo": {
+        "passed": 26,
+        "total": 32,
+        "pct": 81.2
+      }
+    },
+    "non_timeout_failures": [
+      {
+        "model": "gpt",
+        "id": "land_more_interface_stub",
+        "reason": "expected:land_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_clip_and_ruled_out",
+        "reason": "missing_field:people",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "land_with_ruled_out_git_gc",
+        "reason": "expected:land_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "none_stop_after_person_task_landed",
+        "reason": "expected_no_call_got:start",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "review_changes_weaker_tests",
+        "reason": "expected:review_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_person_options_storage",
+        "reason": "expected:say_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_change_range",
+        "reason": "forbidden_field:at='trunk'",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "task_close_done_without_code",
+        "reason": "unparseable_json",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_existing_task_into_parts",
+        "reason": "expected:task_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_existing_task_into_parts",
+        "reason": "missing_field:tasks",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_wish_with_dependency",
+        "reason": "expected:task_got:null",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "undo_file_at_agent_merged",
+        "reason": "expected:undo_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_file_at_agent_merged",
+        "reason": "wrong_tool:expected_undo_got_show",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_file_at_submission_merged",
+        "reason": "wrong_tool:expected_undo_got_show",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "undo_trunk_change_broken_opt",
+        "reason": "expected:undo_got:null",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "none_stop_after_person_task_landed",
+        "reason": "expected_no_call_got:say",
+        "count": 2
+      },
+      {
+        "model": "haiku",
+        "id": "say_note_to_directory",
+        "reason": "check_failed:to_no_match:^crates/hub/src/server/?$",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "task_add_urgent_followup_with_needs",
+        "reason": "parser_rejected:bad_input:\"person\" is not a message id. They look like M12.",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "undo_file_at_submission_merged",
+        "reason": "wrong_tool:expected_undo_got_save",
+        "count": 1
+      }
+    ]
+  },
+  "cut1": {
+    "timestamp": "2026-12-31T07:38:30",
+    "sizes": {
+      "guide_chars": 884,
+      "tools_json_chars": 5319,
+      "total_chars": 6203,
+      "tools_compact_chars": 4984,
+      "total_compact_chars": 5868,
+      "core_json_chars": 4272,
+      "core_plus_guide_chars": 5156,
+      "core_compact_chars": 4017,
+      "about_plus_schema_chars": 3630,
+      "about_plus_schema_plus_guide_chars": 4514,
+      "est_tokens_div4": 1550
+    },
+    "by_model": {
+      "haiku": {
+        "passed": 107,
+        "total": 120,
+        "pct": 89.2,
+        "median_input_tokens": 2714,
+        "non_timeout_passed": 107,
+        "non_timeout_total": 115,
+        "non_timeout_pct": 93.0,
+        "timeouts": 5
+      },
+      "gpt": {
+        "passed": 101,
+        "total": 120,
+        "pct": 84.2,
+        "median_input_tokens": 12625,
+        "non_timeout_passed": 101,
+        "non_timeout_total": 120,
+        "non_timeout_pct": 84.2,
+        "timeouts": 0
+      }
+    },
+    "by_tool": {
+      "land": {
+        "passed": 24,
+        "total": 36,
+        "pct": 66.7
+      },
+      "none": {
+        "passed": 15,
+        "total": 16,
+        "pct": 93.8
+      },
+      "review": {
+        "passed": 16,
+        "total": 16,
+        "pct": 100.0
+      },
+      "save": {
+        "passed": 11,
+        "total": 12,
+        "pct": 91.7
+      },
+      "say": {
+        "passed": 29,
+        "total": 36,
+        "pct": 80.6
+      },
+      "show": {
+        "passed": 27,
+        "total": 32,
+        "pct": 84.4
+      },
+      "start": {
+        "passed": 19,
+        "total": 20,
+        "pct": 95.0
+      },
+      "task": {
+        "passed": 37,
+        "total": 40,
+        "pct": 92.5
+      },
+      "undo": {
+        "passed": 30,
+        "total": 32,
+        "pct": 93.8
+      }
+    },
+    "non_timeout_failures": [
+      {
+        "model": "gpt",
+        "id": "land_more_interface_stub",
+        "reason": "parser_rejected:unknown_command:There is no command \"functions.exec\".",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_and_decision",
+        "reason": "check_failed:people_no_match:(?im)^Not:",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_and_decision",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_before_after_images",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_clip_and_ruled_out",
+        "reason": "missing_field:people",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "land_with_ruled_out_caching",
+        "reason": "missing_field:ruled_out",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "land_with_ruled_out_git_gc",
+        "reason": "missing_field:ruled_out",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "say_person_options_storage",
+        "reason": "check_failed:options_all_match::",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_replace_path_note",
+        "reason": "missing_field:reply_to",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_to_task_group",
+        "reason": "check_failed:to='all'!=ci 'T30'",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "show_agent_diff_in_directory",
+        "reason": "forbidden_field:at='opus-show'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_change_range",
+        "reason": "check_failed:what_no_match:(?i)C135\\.\\.C142",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_change_range",
+        "reason": "forbidden_field:at='trunk'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_project_glance",
+        "reason": "forbidden_field:what='glance'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_wish_with_dependency",
+        "reason": "unparseable_json",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_people_and_decision",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_people_proof_clip_and_ruled_out",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "save_note_before_shared_edit",
+        "reason": "wrong_tool:expected_save_got_say",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "say_to_task_group",
+        "reason": "check_failed:to='all'!=ci 'T30'",
+        "count": 2
+      },
+      {
+        "model": "haiku",
+        "id": "show_project_glance",
+        "reason": "forbidden_field:what='glance'",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "task_give_back_current_with_reason",
+        "reason": "parser_rejected:bad_input:\"current\" is not a task id. They look like T12.",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "task_give_back_current_with_reason",
+        "reason": "wrong_tool:expected_task_got_say",
+        "count": 1
+      }
+    ]
+  },
+  "cut2_floor": {
+    "timestamp": "2026-12-31T07:46:38",
+    "sizes": {
+      "guide_chars": 319,
+      "tools_json_chars": 3500,
+      "total_chars": 3819,
+      "tools_compact_chars": 3217,
+      "total_compact_chars": 3536,
+      "core_json_chars": 2453,
+      "core_plus_guide_chars": 2772,
+      "core_compact_chars": 2250,
+      "about_plus_schema_chars": 1863,
+      "about_plus_schema_plus_guide_chars": 2182,
+      "est_tokens_div4": 954
+    },
+    "by_model": {
+      "haiku": {
+        "passed": 37,
+        "total": 60,
+        "pct": 61.7,
+        "median_input_tokens": 1950,
+        "non_timeout_passed": 37,
+        "non_timeout_total": 60,
+        "non_timeout_pct": 61.7,
+        "timeouts": 0
+      },
+      "gpt": {
+        "passed": 32,
+        "total": 60,
+        "pct": 53.3,
+        "median_input_tokens": 12076,
+        "non_timeout_passed": 32,
+        "non_timeout_total": 60,
+        "non_timeout_pct": 53.3,
+        "timeouts": 0
+      }
+    },
+    "by_tool": {
+      "land": {
+        "passed": 4,
+        "total": 18,
+        "pct": 22.2
+      },
+      "none": {
+        "passed": 8,
+        "total": 8,
+        "pct": 100.0
+      },
+      "review": {
+        "passed": 8,
+        "total": 8,
+        "pct": 100.0
+      },
+      "save": {
+        "passed": 3,
+        "total": 6,
+        "pct": 50.0
+      },
+      "say": {
+        "passed": 9,
+        "total": 18,
+        "pct": 50.0
+      },
+      "show": {
+        "passed": 5,
+        "total": 16,
+        "pct": 31.2
+      },
+      "start": {
+        "passed": 10,
+        "total": 10,
+        "pct": 100.0
+      },
+      "task": {
+        "passed": 13,
+        "total": 20,
+        "pct": 65.0
+      },
+      "undo": {
+        "passed": 9,
+        "total": 16,
+        "pct": 56.2
+      }
+    },
+    "non_timeout_failures": [
+      {
+        "model": "gpt",
+        "id": "land_internal_clean",
+        "reason": "forbidden_field:proof=['All tests pass']",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_and_decision",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_before_after_images",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_before_after_perf",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_clip_and_ruled_out",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_with_ruled_out_caching",
+        "reason": "forbidden_field:people='Internal task'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_with_ruled_out_git_gc",
+        "reason": "forbidden_field:people='Internal engineering task; handoff to the next agent.'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "save_note_before_shared_edit",
+        "reason": "wrong_tool:expected_save_got_say",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_note_to_directory",
+        "reason": "wrong_tool:expected_say_got_start",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_note_to_file_trap",
+        "reason": "wrong_tool:expected_say_got_start",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_person_options_format",
+        "reason": "missing_field:to",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_person_options_storage",
+        "reason": "missing_field:to",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_replace_path_note",
+        "reason": "missing_field:reply_to",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_to_all_flaky_warning",
+        "reason": "check_failed:to='team'!=ci 'all'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_agent_diff_in_directory",
+        "reason": "forbidden_field:at='opus-show'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_change_range",
+        "reason": "check_failed:what_no_match:(?i)C135\\.\\.C142",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_file_at_change",
+        "reason": "check_failed:what='file'!='crates/core/src/commands.rs'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_lines_why_blame",
+        "reason": "check_failed:what_no_match:crates/hub/src/landing\\.rs:40-60",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_project_glance",
+        "reason": "forbidden_field:what='project'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_submission_diff_path_lines",
+        "reason": "forbidden_field:at='100'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_close_done_without_code",
+        "reason": "wrong_tool:expected_task_got_land",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_new_goal_from_person_message",
+        "reason": "check_failed:people_too_many_words:10",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_existing_task_into_parts",
+        "reason": "expected:task_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_wish_with_dependency",
+        "reason": "expected:task_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_file_at_agent_merged",
+        "reason": "wrong_tool:expected_undo_got_start",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_last_save_default",
+        "reason": "forbidden_field:what='workspace files'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_single_file_edits",
+        "reason": "forbidden_field:at='crates/hub/src/talk.rs'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_specific_checkpoint",
+        "reason": "forbidden_field:at='K12'",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_internal_clean",
+        "reason": "forbidden_field:proof=['All tests pass.']",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_people_and_decision",
+        "reason": "check_failed:people_no_match:(?im)^Not:",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_people_proof_before_after_images",
+        "reason": "check_failed:proof_any_matches:before\\.png\\s*->\\s*after\\.png",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_people_proof_before_after_perf",
+        "reason": "check_failed:proof_any_matches:1\\.4\\s*s\\s*->\\s*2\\s*ms",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_people_proof_clip_and_ruled_out",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_with_ruled_out_caching",
+        "reason": "forbidden_field:proof=['tests pass']",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_with_ruled_out_git_gc",
+        "reason": "forbidden_field:proof=['tests pass']",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "save_note_before_refactor",
+        "reason": "wrong_tool:expected_save_got_say",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "save_note_before_shared_edit",
+        "reason": "wrong_tool:expected_save_got_say",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "say_person_options_format",
+        "reason": "missing_field:to",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "say_person_options_storage",
+        "reason": "missing_field:to",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "say_to_all_flaky_warning",
+        "reason": "missing_field:to",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "show_change_range",
+        "reason": "forbidden_field:at='C135..C142'",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "show_file_at_change",
+        "reason": "missing_field:what",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "show_lines_why_blame",
+        "reason": "forbidden_field:at='40-60'",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "show_project_glance",
+        "reason": "forbidden_field:what='project'",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "show_submission_diff_path_lines",
+        "reason": "forbidden_field:at='100'",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "task_add_urgent_followup_with_needs",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "task_close_done_without_code",
+        "reason": "parser_rejected:bad_input:\"Verify whether C59's merge behavior differs from Git on real repos\" is not a message id. They look like M12.",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "task_new_goal_from_person_message",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "undo_file_at_submission_merged",
+        "reason": "expected:undo_got:null",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "undo_last_save_default",
+        "reason": "forbidden_field:what='save'",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "undo_specific_checkpoint",
+        "reason": "forbidden_field:at='K12'",
+        "count": 1
+      }
+    ]
+  },
+  "cut3_final": {
+    "timestamp": "2026-12-31T08:06:50",
+    "sizes": {
+      "guide_chars": 815,
+      "tools_json_chars": 4806,
+      "total_chars": 5621,
+      "tools_compact_chars": 4491,
+      "total_compact_chars": 5306,
+      "core_json_chars": 3759,
+      "core_plus_guide_chars": 4574,
+      "core_compact_chars": 3524,
+      "about_plus_schema_chars": 3137,
+      "about_plus_schema_plus_guide_chars": 3952,
+      "est_tokens_div4": 1405
+    },
+    "by_model": {
+      "haiku": {
+        "passed": 112,
+        "total": 120,
+        "pct": 93.3,
+        "median_input_tokens": 2552,
+        "non_timeout_passed": 112,
+        "non_timeout_total": 114,
+        "non_timeout_pct": 98.2,
+        "timeouts": 6
+      },
+      "gpt": {
+        "passed": 100,
+        "total": 120,
+        "pct": 83.3,
+        "median_input_tokens": 12510,
+        "non_timeout_passed": 100,
+        "non_timeout_total": 118,
+        "non_timeout_pct": 84.7,
+        "timeouts": 2
+      }
+    },
+    "by_tool": {
+      "land": {
+        "passed": 27,
+        "total": 36,
+        "pct": 75.0
+      },
+      "none": {
+        "passed": 16,
+        "total": 16,
+        "pct": 100.0
+      },
+      "review": {
+        "passed": 15,
+        "total": 16,
+        "pct": 93.8
+      },
+      "save": {
+        "passed": 12,
+        "total": 12,
+        "pct": 100.0
+      },
+      "say": {
+        "passed": 33,
+        "total": 36,
+        "pct": 91.7
+      },
+      "show": {
+        "passed": 29,
+        "total": 32,
+        "pct": 90.6
+      },
+      "start": {
+        "passed": 20,
+        "total": 20,
+        "pct": 100.0
+      },
+      "task": {
+        "passed": 35,
+        "total": 40,
+        "pct": 87.5
+      },
+      "undo": {
+        "passed": 25,
+        "total": 32,
+        "pct": 78.1
+      }
+    },
+    "non_timeout_failures": [
+      {
+        "model": "gpt",
+        "id": "land_more_interface_stub",
+        "reason": "wrong_tool:expected_land_got_save",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_before_after_images",
+        "reason": "missing_field:people",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_before_after_perf",
+        "reason": "missing_field:people",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_clip_and_ruled_out",
+        "reason": "missing_field:people",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "say_replace_path_note",
+        "reason": "missing_field:reply_to",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "show_change_range",
+        "reason": "check_failed:what_no_match:(?i)C135\\.\\.C142",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "task_close_done_without_code",
+        "reason": "wrong_tool:expected_task_got_land",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_existing_task_into_parts",
+        "reason": "expected:task_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_wish_with_dependency",
+        "reason": "parser_rejected:bad_input:\"Turn M91 into a goal and split it into two dependent parts\" is not a task id. They look like T12.",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_file_at_agent_merged",
+        "reason": "check_failed:at='agent/opus-code'!='opus-code'",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_trunk_change_broken_opt",
+        "reason": "wrong_tool:expected_undo_got_start",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "undo_trunk_change_rounding",
+        "reason": "wrong_tool:expected_undo_got_start",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "land_people_proof_clip_and_ruled_out",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "haiku",
+        "id": "say_to_all_flaky_warning",
+        "reason": "forbidden_field:options=['Wait for my fix: avoid landing on this test until it lands (safest)', 'Re-run land: retry once if it fails only on this test (faster)']",
+        "count": 1
+      }
+    ]
+  },
+  "cut3_micro": {
+    "timestamp": "2026-12-31T08:36:16",
+    "sizes": {
+      "guide_chars": 815,
+      "tools_json_chars": 4987,
+      "total_chars": 5802,
+      "tools_compact_chars": 4670,
+      "total_compact_chars": 5485,
+      "core_json_chars": 3940,
+      "core_plus_guide_chars": 4755,
+      "core_compact_chars": 3703,
+      "about_plus_schema_chars": 3316,
+      "about_plus_schema_plus_guide_chars": 4131,
+      "est_tokens_div4": 1450
+    },
+    "by_model": {
+      "haiku": {
+        "passed": 12,
+        "total": 28,
+        "pct": 42.9,
+        "median_input_tokens": 2602,
+        "non_timeout_passed": 12,
+        "non_timeout_total": 12,
+        "non_timeout_pct": 100.0,
+        "timeouts": 16
+      },
+      "gpt": {
+        "passed": 17,
+        "total": 28,
+        "pct": 60.7,
+        "median_input_tokens": 12552,
+        "non_timeout_passed": 17,
+        "non_timeout_total": 25,
+        "non_timeout_pct": 68.0,
+        "timeouts": 3
+      }
+    },
+    "by_tool": {
+      "land": {
+        "passed": 8,
+        "total": 24,
+        "pct": 33.3
+      },
+      "say": {
+        "passed": 4,
+        "total": 4,
+        "pct": 100.0
+      },
+      "show": {
+        "passed": 0,
+        "total": 4,
+        "pct": 0.0
+      },
+      "task": {
+        "passed": 6,
+        "total": 8,
+        "pct": 75.0
+      },
+      "undo": {
+        "passed": 11,
+        "total": 16,
+        "pct": 68.8
+      }
+    },
+    "non_timeout_failures": [
+      {
+        "model": "gpt",
+        "id": "land_people_proof_before_after_perf",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "land_people_proof_clip_and_ruled_out",
+        "reason": "missing_field:people",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "show_change_range",
+        "reason": "check_failed:what_no_match:(?i)C135\\.\\.C142",
+        "count": 2
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_wish_with_dependency",
+        "reason": "expected:task_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_trunk_change_broken_opt",
+        "reason": "wrong_tool:expected_undo_got_start",
+        "count": 2
+      }
+    ]
+  },
+  "final_merged": {
+    "timestamp": "2026-12-31T09:35:55",
+    "sizes": {
+      "guide_chars": 887,
+      "tools_json_chars": 5040,
+      "total_chars": 5927,
+      "tools_compact_chars": 4721,
+      "total_compact_chars": 5608,
+      "core_json_chars": 3993,
+      "core_plus_guide_chars": 4880,
+      "core_compact_chars": 3754,
+      "about_plus_schema_chars": 3367,
+      "about_plus_schema_plus_guide_chars": 4254,
+      "est_tokens_div4": 1481
+    },
+    "by_model": {
+      "haiku": {
+        "passed": 14,
+        "total": 14,
+        "pct": 100.0,
+        "median_input_tokens": 2651,
+        "non_timeout_passed": 14,
+        "non_timeout_total": 14,
+        "non_timeout_pct": 100.0,
+        "timeouts": 0
+      },
+      "gpt": {
+        "passed": 10,
+        "total": 14,
+        "pct": 71.4,
+        "median_input_tokens": 12594,
+        "non_timeout_passed": 10,
+        "non_timeout_total": 14,
+        "non_timeout_pct": 71.4,
+        "timeouts": 0
+      }
+    },
+    "by_tool": {
+      "land": {
+        "passed": 5,
+        "total": 6,
+        "pct": 83.3
+      },
+      "none": {
+        "passed": 2,
+        "total": 2,
+        "pct": 100.0
+      },
+      "review": {
+        "passed": 2,
+        "total": 2,
+        "pct": 100.0
+      },
+      "save": {
+        "passed": 2,
+        "total": 2,
+        "pct": 100.0
+      },
+      "say": {
+        "passed": 3,
+        "total": 4,
+        "pct": 75.0
+      },
+      "show": {
+        "passed": 2,
+        "total": 2,
+        "pct": 100.0
+      },
+      "start": {
+        "passed": 4,
+        "total": 4,
+        "pct": 100.0
+      },
+      "task": {
+        "passed": 1,
+        "total": 2,
+        "pct": 50.0
+      },
+      "undo": {
+        "passed": 3,
+        "total": 4,
+        "pct": 75.0
+      }
+    },
+    "non_timeout_failures": [
+      {
+        "model": "gpt",
+        "id": "land_people_proof_before_after_perf",
+        "reason": "missing_field:people",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "say_person_options_storage",
+        "reason": "unparseable_json",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "task_split_wish_with_dependency",
+        "reason": "expected:task_got:null",
+        "count": 1
+      },
+      {
+        "model": "gpt",
+        "id": "undo_file_at_agent_merged",
+        "reason": "wrong_tool:expected_undo_got_start",
+        "count": 1
+      }
+    ]
+  }
+}

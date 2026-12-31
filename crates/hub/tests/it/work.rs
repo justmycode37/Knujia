@@ -323,3 +323,23 @@ fn whoever_begins_something_else_hears_where_their_edits_are() {
     assert_eq!(ann.ok("start", json!({}))["task"], "T3 Two");
     assert_eq!(ann.read("a.txt"), "two\n");
 }
+
+/// An agent saw its files make way for a review, took its work for lost, and did it again in there.
+#[test]
+fn whoever_begins_something_else_hears_that_what_they_handed_in_is_not_lost() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "one\n");
+    ann.land("One");
+    let next = ann.start("Two");
+    assert!(next["on_its_way"].as_str().is_some_and(|text| text.starts_with("S2,")), "{next:#}");
+    assert_eq!(ann.read("a.txt"), "a\n");
+    // It has been said, and isn't about what comes after.
+    ann.write("b.txt", "b\n");
+    let urgent = ann.start("Urgent");
+    assert!(urgent.get("on_its_way").is_none() && urgent.get("put_aside").is_some(), "{urgent:#}");
+    let refused = ann.fails("task", json!({ "task": "T3", "state": "done", "note": "Done." }));
+    assert!(refused.is("not_landed") && refused.next[0].contains("start T3 brings them back"), "{refused:?}");
+}

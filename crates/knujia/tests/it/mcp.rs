@@ -19,11 +19,13 @@ fn a_program_gets_to_know_us() {
     ]);
     assert_eq!(answers[0]["error"]["code"], -32601);
     assert_eq!(answers[1]["result"]["protocolVersion"], "2025-06-18");
-    assert!(answers[1]["result"]["instructions"].as_str().unwrap().contains("directory of your own"));
+    let instructions = answers[1]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Edit only in that directory"));
     let tools = answers[2]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 8);
-    let tokens = answers[2]["result"].to_string().len() / 4;
-    assert!(tokens < 2600, "The tools cost every conversation {tokens} tokens.");
+    let compact_tools = answers[2]["result"]["tools"].to_string().len();
+    let total = compact_tools + instructions.len();
+    assert!(total <= 5608, "Tool definitions ({compact_tools}) + guide ({}) = {total} chars (limit 5608).", instructions.len());
     assert_eq!(answers[3]["error"]["code"], -32700);
     assert_eq!(answers.len(), 4);
 }

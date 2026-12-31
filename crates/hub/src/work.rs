@@ -238,15 +238,19 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
                 Some(Next::Task(task)) => claim(tx, who, &task)?,
             };
             let aside: Option<Workspace> = tx.first(&format!("WHERE {UNFINISHED} AND id = (SELECT workspace FROM agents WHERE name = ?1) AND id <> ?2"), (&who.name, w.id))?;
+            let on_its_way: Option<SubmissionId> = tx.value("SELECT max(s.id) FROM submissions s JOIN agents a ON a.workspace = s.workspace WHERE a.name = ?1 AND s.workspace <> ?2 AND s.state = 'open' HAVING count(*) > 0", (&who.name, w.id))?;
             go_to(tx, &mut w)?;
             // Looking up where it was says nothing about how it came there.
             if !mine || !what.is_empty() {
                 tx.run("UPDATE agents SET goes_on = ?1 WHERE name = ?2", (what.is_empty(), &who.name))?;
             }
             let mut reply = describe(tx, &w, mine)?;
-            // Its files are gone from the directory, and that looks like a loss.
+            // Its files are gone from the directory, and that looks like a loss: one agent did its work
+            // twice, the second time in the middle of a review.
             if let Some(aside) = aside.filter(Workspace::has_edits) {
                 reply.put("put_aside", format!("{}, with your edits. start gives it back when this is done.", doing(tx, &aside)?));
+            } else if let Some(id) = on_its_way {
+                reply.put("on_its_way", format!("{id}, what you did before. It isn't in these files until it has landed, so don't do it again."));
             }
             // All of it is in `came_back`.
             for s in w.task.map_or(Ok(vec![]), |task| landing::came_back(tx, task))? {
@@ -577,9 +581,6 @@ pub fn landed(tx: &Tx, submission: &Submission, change: &Change) -> Result<()> {
     mind::wrote(tx, submission, change.id)?;
     near::over(tx, submission.workspace)?;
     let before = tx.workspace(submission.workspace)?;
-    if before.state != WorkState::Active {
-        return Ok(());
-    }
     let mut draft = Draft::new(&**tx);
     // Whoever saved meanwhile has a newer trunk than what they handed in. Without it there too, the work
     // of others would count as theirs, and collide with what landed on top of it.
@@ -589,7 +590,9 @@ pub fn landed(tx: &Tx, submission: &Submission, change: &Change) -> Result<()> {
     let conflicts = merging::unsettled(&draft, tree, &before.conflicts, &merged.conflicts)?;
     tx.put(&tx.pack(draft.new)?)?;
     let mut w = Workspace { base: change.id, base_tree: change.tree, tree, conflicts: Json(conflicts), ..before.clone() };
-    if submission.more {
+    // Also if nobody is on it any more. For whoever goes on with it, this would be an edit of their own, and
+    // come back when others have changed it since.
+    if submission.more || before.state != WorkState::Active {
         return store(tx, Some(&before), &mut w, &format!("landed as {}", change.id), true);
     }
     if !w.has_edits() {

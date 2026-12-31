@@ -52,9 +52,11 @@ fn stopping_the_hub_never_ends_a_program_of_somebody_else() {
     let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
     std::fs::write(world.home().join("hub/hub.pid"), format!("{}\n", other.id())).unwrap();
     let (said, _) = world.run(None, &["stop"], "");
+    // Neither do these tests.
+    let hub = world.hub_process();
     let ended = other.try_wait().unwrap();
     _ = other.kill().and_then(|()| other.wait());
-    assert!(ended.is_none() && said.contains("wasn't running"), "{ended:?} {said}");
+    assert!(ended.is_none() && hub.is_none() && said.contains("wasn't running"), "{ended:?} {hub:?} {said}");
 }
 
 /// A program that ends what its conversation has started finds it by who started whom.

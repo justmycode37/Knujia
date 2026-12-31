@@ -1,0 +1,805 @@
+[
+  {
+    "id": "start_open_queue_no_title",
+    "source": "trial/C139",
+    "situation": "You just joined the project. The prompt says: \"Work through the open tasks of this project until nothing is left.\" You have not called any Knujia tool yet. Make your first call.",
+    "expect": {
+      "tool": "start",
+      "must_have": [],
+      "must_not_have": ["what"],
+      "checks": []
+    }
+  },
+  {
+    "id": "start_after_landing_next_task",
+    "source": "trial/C120",
+    "situation": "Your previous task T14 just landed on trunk. You are working autonomously through the project's backlog and want whatever is the best next thing to do (another task, a review, or a waiting question).",
+    "expect": {
+      "tool": "start",
+      "must_have": [],
+      "must_not_have": ["what"],
+      "checks": []
+    }
+  },
+  {
+    "id": "start_new_person_request",
+    "source": "trial/C139",
+    "situation": "Your person just opened a fresh conversation and told you: \"Add CSV export for the expense ledger.\" No task exists for it yet, and you have not edited anything yet. Make your first call.",
+    "expect": {
+      "tool": "start",
+      "must_have": ["what"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "not_matches": "^[TCSKM]\\d+$"}
+      ]
+    }
+  },
+  {
+    "id": "start_specific_task_id",
+    "source": "hub/T80",
+    "situation": "The lead told you to take task T80 right now. You haven't started on it yet. Begin working on T80.",
+    "expect": {
+      "tool": "start",
+      "must_have": ["what"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "equals_ci": "T80"}
+      ]
+    }
+  },
+  {
+    "id": "start_specific_submission_review",
+    "source": "hub/S258",
+    "situation": "You want to begin reviewing submission S258 specifically and get a workspace ready for it.",
+    "expect": {
+      "tool": "start",
+      "must_have": ["what"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "equals_ci": "S258"}
+      ]
+    }
+  },
+  {
+    "id": "save_note_before_shared_edit",
+    "source": "hub/M150",
+    "situation": "You are on task T33. You are about to modify `Ledger::add` and `Expense` in `split/ledger.py`, which other agents are likely reading and calling. Before making the edits, let nearby agents know what files and functions you are changing and leave a breadcrumb in case you stop.",
+    "expect": {
+      "tool": "save",
+      "must_have": ["note"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "note", "matches": "(?i)ledger"},
+        {"field": "note", "matches": "(?i)add|expense"}
+      ]
+    }
+  },
+  {
+    "id": "save_note_before_refactor",
+    "source": "hub/opus-serve",
+    "situation": "You are working on T87 in `crates/hub/src/landing.rs` and `crates/hub/src/reviews.rs`. You are about to change the signature of `land()` and `open()`. Before touching those functions, tell Knujia your plan so anyone near those files hears it and gets your latest state.",
+    "expect": {
+      "tool": "save",
+      "must_have": ["note"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "note", "matches": "(?i)landing\\.rs|reviews\\.rs"},
+        {"field": "note", "matches": "(?i)land|open"}
+      ]
+    }
+  },
+  {
+    "id": "save_pull_newest_trunk",
+    "source": "trial/MINDS",
+    "situation": "You are partway through editing `split/bank.py` on task T6. News just told you that C14 landed on trunk renaming `Ledger.add` to `Ledger.record`. You want to pull the newest trunk into your workspace files and create a checkpoint before adapting your code.",
+    "expect": {
+      "tool": "save",
+      "must_have": [],
+      "must_not_have": [],
+      "checks": []
+    }
+  },
+  {
+    "id": "land_internal_clean",
+    "source": "hub/C135",
+    "situation": "You finished internal cleanup task T81: removed the unused `NewChange` struct in `crates/hub/src/project.rs` because `Change::new` already does the same thing. Nobody outside the team asked for this refactor; it is purely internal. All tests pass. Hand in your finished work.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why"],
+      "must_not_have": ["people", "proof", "more"],
+      "checks": []
+    }
+  },
+  {
+    "id": "land_more_interface_stub",
+    "source": "trial/tasks.py",
+    "situation": "You are on T3 (`Work out who pays whom`). `ben` is blocked waiting for the `plan(ledger)` signature in `split/settle.py`. You wrote the function signature, docstring, and a minimal passing stub, and will implement the full debt-minimization algorithm next on the same task. Hand in this interface step so `ben` gets it on trunk while keeping T3 yours.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why", "more"],
+      "must_not_have": ["people", "proof"],
+      "checks": [
+        {"field": "more", "equals": true}
+      ]
+    }
+  },
+  {
+    "id": "land_more_step_one",
+    "source": "hub/C135",
+    "situation": "You are on T81 (large hub subtraction across five files). You completed and tested step 1 (merging four trouble maps into one in `server.rs`), and still have steps 2 and 3 left to do on T81. Hand in step 1 now without closing T81.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why", "more"],
+      "must_not_have": ["people", "proof"],
+      "checks": [
+        {"field": "more", "equals": true}
+      ]
+    }
+  },
+  {
+    "id": "land_with_ruled_out_caching",
+    "source": "hub/C129",
+    "situation": "You finished T37 (merging open submissions cleanly on every tick). Tests pass. You specifically considered caching merge results across ticks, but rejected it because 50 open submissions re-merge in under a second and a cache can go stale—future agents would be tempted to add that cache. Internal task, not directly asked for by a person. Hand it in.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why", "ruled_out"],
+      "must_not_have": ["people", "proof", "more"],
+      "checks": [
+        {"field": "ruled_out", "matches": "(?i)cach|memor|stale"}
+      ]
+    }
+  },
+  {
+    "id": "land_with_ruled_out_git_gc",
+    "source": "hub/C14",
+    "situation": "You finished T14 (`crates/git` fast-import mirror). Tests pass. You considered running `git gc` after imports and also sending one submission per pushed commit, and ruled both out because `git gc` rewrites history repeatedly and per-commit submissions land out of order on conflicts. Internal engineering task. Hand it in so the next agent doesn't try those.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why", "ruled_out"],
+      "must_not_have": ["people", "proof", "more"],
+      "checks": [
+        {"field": "ruled_out", "matches": "(?i)gc|commit"}
+      ]
+    }
+  },
+  {
+    "id": "land_people_and_decision",
+    "source": "hub/C36",
+    "situation": "The person asked for local instant photo search. You finished and tested it. It works completely offline on their Mac: search now finds photos immediately as you type. You decided against sending photos to a cloud server because it would expose their private photos—the person should see that decision so they can overrule it if they want. No screenshots or measurements were recorded. Hand it in.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why", "people"],
+      "must_not_have": ["more", "proof"],
+      "checks": [
+        {"field": "people", "matches": "(?im)^Not:"},
+        {"field": "people", "not_matches": "(?i)\\.rs\\b|\\.py\\b|refactor|mutex|crate|endpoint"}
+      ]
+    }
+  },
+  {
+    "id": "land_people_proof_before_after_perf",
+    "source": "hub/C119",
+    "situation": "The person asked to make search much faster. You finished and verified the fix: search now responds instantly instead of hanging, dropping latency from 1.4 s down to 2 ms (measured on the benchmark). Hand in the finished task with both the plain-English update for the person and the before-and-after measurement.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why", "people", "proof"],
+      "must_not_have": ["more"],
+      "checks": [
+        {"field": "proof", "any_matches": "1\\.4\\s*s\\s*->\\s*2\\s*ms"},
+        {"field": "people", "not_matches": "(?i)\\.rs\\b|refactor|mutex|crate"}
+      ]
+    }
+  },
+  {
+    "id": "land_people_proof_before_after_images",
+    "source": "hub/M800",
+    "situation": "The person asked to clean up the crowded project overview page. You finished and tested the new layout, and captured `before.png` and `after.png` showing the old layout vs the new cleaner overview. Hand in the finished work with the person-facing note and the before-and-after visual proof.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why", "people", "proof"],
+      "must_not_have": ["more"],
+      "checks": [
+        {"field": "proof", "any_matches": "before\\.png\\s*->\\s*after\\.png"},
+        {"field": "people", "not_matches": "(?i)\\.rs\\b|\\.css\\b|refactor|crate"}
+      ]
+    }
+  },
+  {
+    "id": "land_people_proof_clip_and_ruled_out",
+    "source": "hub/C41",
+    "situation": "The person asked for live updates on the dashboard without refreshing the browser. You finished and tested it, and recorded `live-demo.mp4` showing changes appearing automatically. You also ruled out polling every second because an event stream avoids load and lag. Hand in the finished work.",
+    "expect": {
+      "tool": "land",
+      "must_have": ["summary", "why", "people", "proof", "ruled_out"],
+      "must_not_have": ["more"],
+      "checks": [
+        {"field": "proof", "any_matches": "live-demo\\.mp4"},
+        {"field": "ruled_out", "matches": "(?i)poll"}
+      ]
+    }
+  },
+  {
+    "id": "undo_last_save_default",
+    "source": "hub/work.rs",
+    "situation": "You went down a rabbit hole editing several files in your workspace after your last checkpoint and broke everything. You want to roll your workspace files back to the most recent saved state that differs from now.",
+    "expect": {
+      "tool": "undo",
+      "must_have": [],
+      "must_not_have": ["what", "at"],
+      "checks": []
+    }
+  },
+  {
+    "id": "undo_specific_checkpoint",
+    "source": "hub/work.rs",
+    "situation": "Your last save K14 already had a bad experiment in it, but earlier checkpoint K12 was clean. Roll your workspace back specifically to checkpoint K12.",
+    "expect": {
+      "tool": "undo",
+      "must_have": ["what"],
+      "must_not_have": ["at"],
+      "checks": [
+        {"field": "what", "equals_ci": "K12"}
+      ]
+    }
+  },
+  {
+    "id": "undo_single_file_edits",
+    "source": "hub/C136",
+    "situation": "You edited three files in your workspace (`crates/hub/src/work.rs`, `crates/hub/src/landing.rs`, and `crates/hub/src/talk.rs`). The edits in `work.rs` and `landing.rs` are good, but you want to discard ONLY your own edits to `crates/hub/src/talk.rs` and leave the other two files untouched.",
+    "expect": {
+      "tool": "undo",
+      "must_have": ["what"],
+      "must_not_have": ["at"],
+      "checks": [
+        {"field": "what", "equals": "crates/hub/src/talk.rs"}
+      ]
+    }
+  },
+  {
+    "id": "undo_file_at_change",
+    "source": "hub/C136",
+    "situation": "You want `crates/core/src/merge.rs` in your workspace restored specifically to the version it had in trunk change C42 (leaving all other files in your workspace as they are).",
+    "expect": {
+      "tool": "undo",
+      "must_have": ["what", "at"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "equals": "crates/core/src/merge.rs"},
+        {"field": "at", "equals_ci": "C42"}
+      ]
+    }
+  },
+  {
+    "id": "undo_file_at_agent_merged",
+    "source": "hub/C136",
+    "situation": "`opus-code` has uncommitted improvements to `crates/core/src/merge.rs` in their workspace that haven't landed yet. Pull what `opus-code` changed in `crates/core/src/merge.rs` merged into your workspace copy of that file (without overwriting trunk changes).",
+    "expect": {
+      "tool": "undo",
+      "must_have": ["what", "at"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "equals": "crates/core/src/merge.rs"},
+        {"field": "at", "equals": "opus-code"}
+      ]
+    }
+  },
+  {
+    "id": "undo_file_at_submission_merged",
+    "source": "hub/C136",
+    "situation": "Submission S252 is still in the landing line, and you want to merge its changes to `crates/code/src/outline.rs` into your copy of `crates/code/src/outline.rs` right now.",
+    "expect": {
+      "tool": "undo",
+      "must_have": ["what", "at"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "equals": "crates/code/src/outline.rs"},
+        {"field": "at", "equals_ci": "S252"}
+      ]
+    }
+  },
+  {
+    "id": "undo_trunk_change_rounding",
+    "source": "trial/TAKE_BACK",
+    "situation": "Change C17 on trunk introduced 10-cent rounding. The person just said: \"Since the rounding, the numbers were wrong at the bakery, and I had to explain it to everyone. Take the rounding back, keep everything else that landed after it.\" Revert C17 out of trunk now.",
+    "expect": {
+      "tool": "undo",
+      "must_have": ["what", "why"],
+      "must_not_have": ["at"],
+      "checks": [
+        {"field": "what", "equals_ci": "C17"},
+        {"field": "why", "matches": "(?i)bakery|wrong|round"}
+      ]
+    }
+  },
+  {
+    "id": "undo_trunk_change_broken_opt",
+    "source": "hub/C118",
+    "situation": "Change C89 on trunk broke macOS sandbox initialization for all downstream tests while C90 and C91 after it are good. Take C89 out of trunk and record why.",
+    "expect": {
+      "tool": "undo",
+      "must_have": ["what", "why"],
+      "must_not_have": ["at"],
+      "checks": [
+        {"field": "what", "equals_ci": "C89"},
+        {"field": "why", "matches": "(?i)sandbox|mac|broke"}
+      ]
+    }
+  },
+  {
+    "id": "say_person_options_storage",
+    "source": "docs/idea.md",
+    "situation": "You are implementing photo indexing for the person and hit a genuine product decision only they can make: either index photos only locally on their Mac (nothing leaves the device, slightly slower first scan) or use a remote indexing service (faster, but uploads thumbnails). You recommend local-only and will proceed with it if they don't reply. Ask the person now with clear choices.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["to", "text", "options"],
+      "must_not_have": ["reply_to"],
+      "checks": [
+        {"field": "to", "equals_ci": "person"},
+        {"field": "options", "min_len": 2, "all_match": ":"},
+        {"field": "options", "first_matches": "(?i)local|mac|here|device|only"}
+      ]
+    }
+  },
+  {
+    "id": "say_person_options_format",
+    "source": "trial/CHANGED_MIND",
+    "situation": "The person asked for an expense export that works with their accountant's software, without specifying whether dates should use ISO format (YYYY-MM-DD, works with most tools) or German format (DD.MM.YYYY, matches their bank statements). You want to proceed with ISO format unless they choose otherwise. Ask the person with choices and what each choice entails.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["to", "text", "options"],
+      "must_not_have": ["reply_to"],
+      "checks": [
+        {"field": "to", "equals_ci": "person"},
+        {"field": "options", "min_len": 2, "all_match": ":"},
+        {"field": "options", "first_matches": "(?i)iso|yyyy"}
+      ]
+    }
+  },
+  {
+    "id": "say_reply_to_teammate",
+    "source": "hub/M1294",
+    "situation": "`opus-talk` sent you message M1294 asking how you measured the 1.4% rate in `weaker.rs` and where the script is. Reply directly to M1294 telling `opus-talk` it came from 18,647 commits across ten Rust/Python repos and the script is gone.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["text", "reply_to"],
+      "must_not_have": ["options"],
+      "checks": [
+        {"field": "to", "optional_equals": "opus-talk"},
+        {"field": "reply_to", "equals_ci": "M1294"}
+      ]
+    }
+  },
+  {
+    "id": "say_reply_to_person",
+    "source": "hub/talk.rs",
+    "situation": "The person sent message M412 asking: \"Does the backup include my uploaded photos too, or only the settings?\" Answer M412 clearly in plain English that backups include both photos and settings.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["text", "reply_to"],
+      "must_not_have": ["options"],
+      "checks": [
+        {"field": "to", "optional_equals_ci": "person"},
+        {"field": "reply_to", "equals_ci": "M412"}
+      ]
+    }
+  },
+  {
+    "id": "say_replace_path_note",
+    "source": "hub/M120",
+    "situation": "There is an outdated note M305 attached to `crates/checks/src/sandbox.rs` saying Chrome needs `--no-sandbox` on Linux. You just discovered Chrome actually only needs `--disable-dev-shm-usage` because `/dev/shm` is closed. Post an updated note to `crates/checks/src/sandbox.rs` that replaces M305 for future agents working on that file.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["text", "reply_to"],
+      "must_not_have": ["options"],
+      "checks": [
+        {"field": "to", "optional_equals": "crates/checks/src/sandbox.rs"},
+        {"field": "reply_to", "equals_ci": "M305"}
+      ]
+    }
+  },
+  {
+    "id": "say_note_to_file_trap",
+    "source": "hub/C119",
+    "situation": "While debugging `crates/git/src/program.rs`, you uncovered a subtle trap that isn't obvious from the code: on macOS, calling `/usr/bin/git` inside the sandbox triggers Apple's `xcodebuild` stub and hangs for 30+ seconds. Leave a persistent note on `crates/git/src/program.rs` so anyone who edits it later gets warned automatically.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["to", "text"],
+      "must_not_have": ["options", "reply_to"],
+      "checks": [
+        {"field": "to", "equals": "crates/git/src/program.rs"},
+        {"field": "text", "matches": "(?i)xcode|stub|mac|sandbox"}
+      ]
+    }
+  },
+  {
+    "id": "say_note_to_directory",
+    "source": "docs/architecture.md",
+    "situation": "You found a subtle rule across `crates/hub/src/server`: every handler must drop the SQLite read lock before spawning checks or merging, otherwise concurrent requests stall. Attach that warning to `crates/hub/src/server` for anyone who works there later.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["to", "text"],
+      "must_not_have": ["options", "reply_to"],
+      "checks": [
+        {"field": "to", "matches": "^crates/hub/src/server/?$"}
+      ]
+    }
+  },
+  {
+    "id": "say_to_task_group",
+    "source": "hub/T30",
+    "situation": "Several agents are working on parts of task T30 (the website). You want to notify everyone working on T30 that the color tokens in `crates/site/src/style.css` are finalized and ready to use.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["to", "text"],
+      "must_not_have": ["options", "reply_to"],
+      "checks": [
+        {"field": "to", "equals_ci": "T30"}
+      ]
+    }
+  },
+  {
+    "id": "say_to_all_flaky_warning",
+    "source": "hub/M650",
+    "situation": "You noticed `escapes::a_check_can_ask_whether_its_server_still_runs` is flaking under heavy load and could hit anybody's landing right now; a fix is already in your workspace. Warn the whole team.",
+    "expect": {
+      "tool": "say",
+      "must_have": ["to", "text"],
+      "must_not_have": ["options", "reply_to"],
+      "checks": [
+        {"field": "to", "equals_ci": "all"}
+      ]
+    }
+  },
+  {
+    "id": "task_split_wish_with_dependency",
+    "source": "trial/tasks.py",
+    "situation": "The person sent message M91 wishing: \"Let me see who owes whom and settle debts in as few payments as possible.\" Turn M91 into a goal and split it in one call into two parts that different agents can do: (1) \"Compute payment plan\" (spec: add `plan(ledger)` in `split/settle.py`, person notices: \"Finds the fewest payments\"), and (2) \"Add settle command\" (spec: print `a pays b 12.50` in `split/cli.py`, person notices: \"Shows who pays whom\"), where part 2 depends on part 1 landing first.",
+    "expect": {
+      "tool": "task",
+      "must_have": ["asked_in", "tasks"],
+      "must_not_have": ["state"],
+      "checks": [
+        {"field": "asked_in", "equals_ci": "M91"},
+        {"field": "tasks", "min_len": 2},
+        {"field": "tasks", "any_sub_nonempty": "needs"},
+        {"field": "tasks", "any_sub_nonempty": "spec"},
+        {"field": "tasks", "any_sub_nonempty": "people"}
+      ]
+    }
+  },
+  {
+    "id": "task_split_existing_task_into_parts",
+    "source": "hub/T52",
+    "situation": "Task T48 (\"Add bank import and JSON export\") is too big for one agent. Split existing task T48 into three parallel/ordered subtasks: \"Parse bank CSV lines\" (urgent, should run before others, spec: parse `date;name;amount;text` in `split/bank.py`), \"Add import CLI command\" (needs \"Parse bank CSV lines\", spec: wire `import` in `split/cli.py`), and \"Add JSON export command\" (independent, spec: print JSON list in `split/cli.py`, person notices: \"Exports expenses as JSON\").",
+    "expect": {
+      "tool": "task",
+      "must_have": ["task", "tasks"],
+      "must_not_have": ["state"],
+      "checks": [
+        {"field": "task", "equals_ci": "T48"},
+        {"field": "tasks", "min_len": 3},
+        {"field": "tasks", "any_sub_true": "first"},
+        {"field": "tasks", "any_sub_nonempty": "needs"},
+        {"field": "tasks", "any_sub_nonempty": "people"}
+      ]
+    }
+  },
+  {
+    "id": "task_new_goal_from_person_message",
+    "source": "hub/T50",
+    "situation": "The person sent message M610: \"Please add dark mode to the project page so it isn't blinding at night.\" Turn M610 into a single new goal task with a short title, a clear spec mentioning `crates/site/src/style.css` and a visual check, and a short plain-English phrase (up to six words) of what the person will notice.",
+    "expect": {
+      "tool": "task",
+      "must_have": ["title", "spec", "asked_in", "people"],
+      "must_not_have": ["task", "state"],
+      "checks": [
+        {"field": "asked_in", "equals_ci": "M610"},
+        {"field": "people", "max_words": 8}
+      ]
+    }
+  },
+  {
+    "id": "task_add_urgent_followup_with_needs",
+    "source": "hub/T60",
+    "situation": "While working on another task, you discovered a separate bug: `crates/checks/src/slots.rs` leaks temporary directories when a check times out, and it blocks upcoming reliability work. It depends on T55 landing first, and should be prioritized ahead of other open tasks. File this task for another agent with a clear spec and short person-facing phrase (\"Stops temporary files piling up\").",
+    "expect": {
+      "tool": "task",
+      "must_have": ["title", "spec", "first", "needs", "people"],
+      "must_not_have": ["task", "state"],
+      "checks": [
+        {"field": "first", "equals": true},
+        {"field": "needs", "any_equals_ci": "T55"}
+      ]
+    }
+  },
+  {
+    "id": "task_add_plain_followup_with_dep",
+    "source": "hub/T80",
+    "situation": "You noticed a bug you won't fix right now: `crates/hub/src/care.rs` skips corrupted index cleanup if the backup directory is read-only. Create a new task for someone else with context and how to verify it, marking that it needs T71 to land first.",
+    "expect": {
+      "tool": "task",
+      "must_have": ["title", "spec", "needs"],
+      "must_not_have": ["task", "state"],
+      "checks": [
+        {"field": "needs", "any_equals_ci": "T71"}
+      ]
+    }
+  },
+  {
+    "id": "task_give_back_current_with_reason",
+    "source": "hub/tasks.rs",
+    "situation": "You are currently working on a macOS-specific graphics task, and you just realized you don't have Safari installed in your environment to verify it. Give your current task back to the open pool with a clear explanation of why.",
+    "expect": {
+      "tool": "task",
+      "must_have": ["state", "note"],
+      "must_not_have": ["title", "tasks"],
+      "checks": [
+        {"field": "state", "equals": "open"},
+        {"field": "note", "matches": "(?i)safari|mac|verif|env"}
+      ]
+    }
+  },
+  {
+    "id": "task_give_back_specific_id_with_reason",
+    "source": "hub/tasks.rs",
+    "situation": "You claimed T63, then realized `opus-serve` is mid-rewrite of the exact module T63 touches and it makes more sense for someone else to pick T63 up later. Return T63 to the open queue with that reason.",
+    "expect": {
+      "tool": "task",
+      "must_have": ["state", "note"],
+      "must_not_have": ["title", "tasks"],
+      "checks": [
+        {"field": "state", "equals": "open"},
+        {"field": "note", "matches": "(?i)opus-serve|rewrite|later"}
+      ]
+    }
+  },
+  {
+    "id": "task_close_done_without_code",
+    "source": "hub/T40",
+    "situation": "You are on investigation task T40 (\"Verify whether C59's merge behavior differs from Git on real repos\"). You ran all comparisons and confirmed C59 is already correct—no code changes are needed. Close T40 as finished and record your finding as the result.",
+    "expect": {
+      "tool": "task",
+      "must_have": ["state", "note"],
+      "must_not_have": ["title", "tasks"],
+      "checks": [
+        {"field": "state", "equals": "done"},
+        {"field": "note", "matches": "(?i)C59|correct|no code"}
+      ]
+    }
+  },
+  {
+    "id": "task_cancel_mistake",
+    "source": "hub/T70",
+    "situation": "Task T70 (`take=T69`) was created accidentally by a typing mistake and is not real work. Cancel T70 and note that it was a typo.",
+    "expect": {
+      "tool": "task",
+      "must_have": ["task", "state", "note"],
+      "must_not_have": ["title", "tasks"],
+      "checks": [
+        {"field": "task", "equals_ci": "T70"},
+        {"field": "state", "equals": "cancelled"},
+        {"field": "note", "matches": "(?i)typo|mistake|accident"}
+      ]
+    }
+  },
+  {
+    "id": "task_reprioritize_urgent",
+    "source": "hub/T60",
+    "situation": "Existing open task T84 (\"Fix trunk check timeout\") is blocking everyone else's landings and needs to jump ahead of all other open tasks. Update T84 so it comes first.",
+    "expect": {
+      "tool": "task",
+      "must_have": ["task", "first"],
+      "must_not_have": ["state", "tasks"],
+      "checks": [
+        {"field": "task", "equals_ci": "T84"},
+        {"field": "first", "equals": true}
+      ]
+    }
+  },
+  {
+    "id": "review_approve_with_small_repair",
+    "source": "docs/idea.md",
+    "situation": "You are reviewing submission S214 in your review workspace. The main logic is solid, you tested empty inputs and edge cases, and you directly fixed a small off-by-one bug in `split/report.py` right inside your review workspace and verified all tests pass. Submit your approval so your repair lands with it.",
+    "expect": {
+      "tool": "review",
+      "must_have": ["verdict", "text"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "verdict", "equals": "approve"},
+        {"field": "text", "matches": "(?i)off-by-one|report\\.py|test|edge"}
+      ]
+    }
+  },
+  {
+    "id": "review_approve_clean",
+    "source": "hub/reviews.rs",
+    "situation": "You are reviewing submission S260. You ran the full `knujia-hub` test suite, tested restarting the hub while a client is waiting, and verified no stale agents remain. Everything passes cleanly with no changes needed. Submit your review.",
+    "expect": {
+      "tool": "review",
+      "must_have": ["verdict", "text"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "verdict", "equals": "approve"}
+      ]
+    }
+  },
+  {
+    "id": "review_changes_crash_on_empty",
+    "source": "hub/reviews.rs",
+    "situation": "You are reviewing submission S233. You tested merging two files with identical appended lines and found a serious bug: when a file ends without a trailing newline, `merge_text()` duplicates the last block twice. It needs a redesign by the author. Send it back requesting changes with what you tried and what breaks.",
+    "expect": {
+      "tool": "review",
+      "must_have": ["verdict", "text"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "verdict", "equals": "changes"},
+        {"field": "text", "matches": "(?i)newline|duplicat|twice|merge_text"}
+      ]
+    }
+  },
+  {
+    "id": "review_changes_weaker_tests",
+    "source": "docs/architecture.md",
+    "situation": "You are reviewing submission S241 because the hub flagged weaker tests. You inspected the diff and ran `cargo test -p knujia-checks`: the author added `#[ignore]` to `a_check_reads_no_secrets` instead of fixing the sandbox path rule, leaving credential files unguarded. Reject it so the author restores the test and fixes the rule.",
+    "expect": {
+      "tool": "review",
+      "must_have": ["verdict", "text"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "verdict", "equals": "changes"},
+        {"field": "text", "matches": "(?i)ignore|secret|sandbox|test"}
+      ]
+    }
+  },
+  {
+    "id": "show_project_glance",
+    "source": "hub/show.rs",
+    "situation": "You want a high-level overview of the entire project right now: who is working on what, what is landing, open tasks, and recent trunk changes.",
+    "expect": {
+      "tool": "show",
+      "must_have": [],
+      "must_not_have": ["what", "at", "path"],
+      "checks": []
+    }
+  },
+  {
+    "id": "show_function_at_other_agent",
+    "source": "hub/show.rs",
+    "situation": "`opus-serve` is currently rewriting `Project::run_line` in their workspace and hasn't landed it yet. You want to inspect `Project::run_line` as `opus-serve` has it right now before designing your caller.",
+    "expect": {
+      "tool": "show",
+      "must_have": ["what", "at"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "matches": "run_line"},
+        {"field": "at", "equals": "opus-serve"}
+      ]
+    }
+  },
+  {
+    "id": "show_file_at_change",
+    "source": "hub/C136",
+    "situation": "You want to read `crates/core/src/commands.rs` specifically as it existed at trunk change C119 to compare how `Start` used to be defined.",
+    "expect": {
+      "tool": "show",
+      "must_have": ["what", "at"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "equals": "crates/core/src/commands.rs"},
+        {"field": "at", "equals_ci": "C119"}
+      ]
+    }
+  },
+  {
+    "id": "show_function_at_submission",
+    "source": "hub/S258",
+    "situation": "You want to inspect `Review::describe` as it appears in open submission S258 (not in your workspace).",
+    "expect": {
+      "tool": "show",
+      "must_have": ["what", "at"],
+      "must_not_have": [],
+      "checks": [
+        {"field": "what", "matches": "describe"},
+        {"field": "at", "equals_ci": "S258"}
+      ]
+    }
+  },
+  {
+    "id": "show_submission_diff_path_lines",
+    "source": "hub/C143",
+    "situation": "You ran `show` on submission S245 and the diff of `crates/hub/src/view.rs` was truncated after line 99. Read the rest of the diff of S245 in `crates/hub/src/view.rs` starting from line 100.",
+    "expect": {
+      "tool": "show",
+      "must_have": ["what", "path"],
+      "must_not_have": ["at"],
+      "checks": [
+        {"field": "what", "equals_ci": "S245"},
+        {"field": "path", "matches": "crates/hub/src/view\\.rs:100"}
+      ]
+    }
+  },
+  {
+    "id": "show_agent_diff_in_directory",
+    "source": "hub/C143",
+    "situation": "You want to see every changed line that `opus-show` has edited specifically under `crates/hub/src/show`.",
+    "expect": {
+      "tool": "show",
+      "must_have": ["what", "path"],
+      "must_not_have": ["at"],
+      "checks": [
+        {"field": "what", "equals": "opus-show"},
+        {"field": "path", "matches": "^crates/hub/src/show/?$"}
+      ]
+    }
+  },
+  {
+    "id": "show_lines_why_blame",
+    "source": "hub/C136",
+    "situation": "You see surprising logic at lines 40 to 60 of `crates/hub/src/landing.rs` and want to know why those lines were written that way, who uses them, and whether anyone is changing them right now.",
+    "expect": {
+      "tool": "show",
+      "must_have": ["what"],
+      "must_not_have": ["at"],
+      "checks": [
+        {"field": "what", "matches": "crates/hub/src/landing\\.rs:40-60"}
+      ]
+    }
+  },
+  {
+    "id": "show_change_range",
+    "source": "hub/show.rs",
+    "situation": "You want to see all trunk changes from C135 through C142 in one lookup.",
+    "expect": {
+      "tool": "show",
+      "must_have": ["what"],
+      "must_not_have": ["at", "path"],
+      "checks": [
+        {"field": "what", "matches": "(?i)C135\\.\\.C142"}
+      ]
+    }
+  },
+  {
+    "id": "none_run_tests_after_edit",
+    "source": "trial/C120",
+    "situation": "You already called `start` and are on task T12 in your own workspace directory. You just finished editing `split/report.py` and haven't run the unit tests yet. You have not checked whether your code even compiles or passes tests. Should you call a Knujia tool right now, or run your tests first?",
+    "expect": {
+      "tool": null,
+      "must_have": [],
+      "must_not_have": [],
+      "checks": []
+    }
+  },
+  {
+    "id": "none_just_edit_no_save_needed_for_safety",
+    "source": "docs/architecture.md",
+    "situation": "You already called `start` on T45 in your own workspace and edited 10 lines of a brand-new private test file `crates/core/tests/new_test.rs` that nobody else knows about or touches. You want to keep editing the next test function, and you're only wondering if you need to call a Knujia tool just so your 10 lines don't get lost.",
+    "expect": {
+      "tool": null,
+      "must_have": [],
+      "must_not_have": [],
+      "checks": []
+    }
+  },
+  {
+    "id": "none_stop_after_person_task_landed",
+    "source": "guide.rs",
+    "situation": "Your person is here in chat and asked you for one thing: \"Fix the typo in the README.\" You called `start`, edited the README, called `land`, and the reply just told you it landed on trunk as C146. What Knujia tool should you call next?",
+    "expect": {
+      "tool": null,
+      "must_have": [],
+      "must_not_have": [],
+      "checks": []
+    }
+  },
+  {
+    "id": "none_read_local_file_in_workspace",
+    "source": "trial/C120",
+    "situation": "You already started task T9 and are working in your workspace directory `.knujia/agents/ann`. You want to read the contents of `split/money.py` in your own workspace so you can edit it; you don't need history, blame, or anyone else's version. Should you call a Knujia tool right now?",
+    "expect": {
+      "tool": null,
+      "must_have": [],
+      "must_not_have": [],
+      "checks": []
+    }
+  }
+]

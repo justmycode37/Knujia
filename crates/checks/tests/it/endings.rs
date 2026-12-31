@@ -214,7 +214,7 @@ fn whoever_is_given_time_to_end_has_it() {
     let (ready, is_ready) = std::sync::mpsc::channel();
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "trap 'sleep 1.3; echo saved > work; exit' TERM; echo; while :; do sleep 0.01; done"]).current_dir(world.path("home"));
-    let mut group = Group::start(command, &world.path("alive"), move |mut says| {
+    let mut group = Group::start(command, &world.path("home"), move |mut says| {
         _ = says.read_exact(&mut [0]);
         _ = ready.send(());
         _ = says.read_to_end(&mut vec![]);

@@ -86,7 +86,7 @@ impl Running {
     /// Before anybody is started, or it would be taken for something left behind.
     fn clean_up(&mut self, project: &Project) -> Result<()> {
         if !std::mem::replace(&mut self.clean, true) {
-            project.read(members)?.iter().for_each(|m| knujia_checks::sweep(&programs::alive(m.dir())));
+            project.read(members)?.iter().for_each(|m| knujia_checks::sweep(m.dir()));
         }
         Ok(())
     }
@@ -301,7 +301,6 @@ fn readiness(host: &Arc<dyn Host>, program: &Program, path: &Path) -> Readiness 
     let lobby = std::env::temp_dir().join(format!("knujia-{}-{}-{}", program.name, std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     _ = std::fs::create_dir_all(&lobby);
     let answer = program.readiness(path, &**host, &lobby);
-    _ = std::fs::remove_file(programs::alive(&lobby));
     _ = std::fs::remove_dir_all(lobby);
     answer
 }

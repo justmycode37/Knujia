@@ -231,6 +231,11 @@ pub fn is_new(view: &View, s: &Submission, fewer: &[String]) -> Result<bool> {
     Ok(!fewer.is_empty() && !knows_fewer(s) && !by_person(view, s)?)
 }
 
+/// Whether an agent has repaired something in it as a reviewer.
+pub fn is_repaired(view: &View, s: &Submission) -> Result<bool> {
+    Ok(view.value::<i64>("SELECT 1 FROM workspaces w JOIN agents a ON a.name = w.agent WHERE w.review = ?1 AND w.joined AND NOT a.person LIMIT 1", (s.id,))?.is_some())
+}
+
 /// Whether it was noted that fewer tests ran.
 pub fn knows_fewer(s: &Submission) -> bool {
     let all = s.detail.get(WEAKER).and_then(|w| w.as_array());

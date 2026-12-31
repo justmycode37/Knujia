@@ -401,3 +401,37 @@ fn only_the_step_that_turns_tests_off_waits_for_a_yes() {
     world.settled();
     assert_eq!(states(&world), ["2 landed", "3 landed", "4 landed"]);
 }
+
+/// Whoever goes on with the task has the step in their files too. It isn't theirs any more.
+#[test]
+fn a_step_that_landed_after_its_agent_was_gone_does_not_come_back() {
+    for silent in [false, true] {
+        let world = World::with(&[("a.txt", CODE)]);
+        world.check("true");
+        let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+        ann.start("Two steps");
+        step(&mut ann, "a.txt", &format!("{CODE}eight\n"), true);
+        ann.write("b.txt", "half\n");
+        ann.save();
+        if silent {
+            world.time_out();
+        } else {
+            ann.ok("task", json!({ "task": "T2", "state": "open", "note": "That is as far as I get." }));
+        }
+        let _line = world.line();
+        world.settled();
+        assert!(world.trunk()["a.txt"].contains("eight"));
+        // Somebody takes it out again.
+        cid.start("Seven are enough");
+        cid.write("a.txt", CODE);
+        cid.land("Seven are enough");
+        world.settled();
+        assert_eq!(world.trunk()["a.txt"], CODE);
+        let job = ben.ok("start", json!({ "what": "T2" }));
+        assert_eq!((ben.read("b.txt"), ben.read("a.txt")), ("half\n".into(), CODE.into()), "silent: {silent} {job:#}");
+        ben.write("b.txt", "whole\n");
+        ben.land("Both");
+        world.settled();
+        assert_eq!((&*world.trunk()["a.txt"], &*world.trunk()["b.txt"]), (CODE, "whole\n"));
+    }
+}

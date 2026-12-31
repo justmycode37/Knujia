@@ -20,7 +20,7 @@ pub struct Group {
     /// only to its own processes.
     watcher: Child,
     command: Child,
-    alive: PathBuf,
+    whose: PathBuf,
     all_heard: Receiver<()>,
 }
 
@@ -28,10 +28,10 @@ pub struct Group {
 const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; rm -f \"$0\"; kill -TERM 0; sleep 1; kill -9 0";
 
 impl Group {
-    /// Starts a command that was put behind walls with this file ([`Walls::alive`](crate::Walls::alive)),
+    /// Starts a command that was put behind walls for this directory ([`Walls::whose`](crate::Walls::whose)),
     /// without any input. `hears` reads what it prints, in a thread of its own.
-    pub fn start(mut command: Command, alive: &Path, hears: impl FnOnce(PipeReader) + Send + 'static) -> Result<Group> {
-        let link = sandbox::temporary_link(alive).unwrap_or_default();
+    pub fn start(mut command: Command, whose: &Path, hears: impl FnOnce(PipeReader) + Send + 'static) -> Result<Group> {
+        let link = sandbox::temporary_link(whose).unwrap_or_default();
         let mut watcher = Command::new("/bin/sh");
         [&mut watcher, &mut command].into_iter().for_each(sandbox::only_its_own);
         let mut watcher = watcher.args(["-c", WATCH]).arg(link).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
@@ -51,11 +51,11 @@ impl Group {
             hears(read);
             _ = done.send(());
         });
-        Ok(Group { watcher, command, alive: alive.into(), all_heard })
+        Ok(Group { watcher, command, whose: whose.into(), all_heard })
     }
 
     pub fn members(&self) -> Members {
-        Members { alive: sandbox::real_file(&self.alive), leader: Pid::from_raw(self.watcher.id() as i32) }
+        Members { whose: sandbox::real_path(&self.whose), leader: Pid::from_raw(self.watcher.id() as i32) }
     }
 
     /// How it ended, if it has.
@@ -82,7 +82,7 @@ impl Group {
         signal(Signal::KILL);
         _ = self.command.wait();
         _ = self.watcher.wait();
-        sandbox::sweep(&self.alive);
+        sandbox::sweep(&self.whose);
         // With everybody gone the pipe is closed. The limit is for a process that got away.
         _ = self.all_heard.recv_timeout(Duration::from_secs(2));
     }
@@ -91,7 +91,7 @@ impl Group {
 /// The processes of a group, also those that have left it.
 #[derive(Clone)]
 pub struct Members {
-    alive: PathBuf,
+    whose: PathBuf,
     leader: Option<Pid>,
 }
 
@@ -99,7 +99,7 @@ impl Members {
     pub fn has(&self, pid: i32) -> bool {
         // Behind a wall there are no walls to tell them apart by.
         let is_near = || sandbox::inside() && Pid::from_raw(pid).is_some_and(|pid| self.leader == getpgid(Some(pid)).ok());
-        pid > 1 && (sandbox::belongs(pid, &self.alive) || is_near())
+        pid > 1 && (sandbox::belongs(pid, &self.whose) || is_near())
     }
 
     pub fn all(&self) -> Vec<i32> {
@@ -125,7 +125,7 @@ impl Line {
         command.args(["/bin/sh", "-c", line]).envs(env.iter().copied());
         let output = Arc::new(Mutex::new(Kept::default()));
         let kept = output.clone();
-        let group = Group::start(command, &slot.alive(), move |mut read| {
+        let group = Group::start(command, slot.dir(), move |mut read| {
             let mut buffer = [0; 16 << 10];
             while let Ok(n @ 1..) = read.read(&mut buffer) {
                 kept.lock().add(&buffer[..n]);

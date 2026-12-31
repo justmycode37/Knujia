@@ -2,7 +2,6 @@
 //! program itself does, and when the hub is gone, whatever the reason.
 
 use super::ending::Said;
-use super::programs;
 use knujia_checks::Group;
 use knujia_core::Result;
 use parking_lot::Mutex;
@@ -28,7 +27,7 @@ impl Process {
     pub fn start(command: Command, dir: &Path) -> Result<Process> {
         let said = Arc::new(Mutex::new(Said::default()));
         let hears = said.clone();
-        let group = Group::start(command, &programs::alive(dir), move |read| {
+        let group = Group::start(command, dir, move |read| {
             let mut read = BufReader::new(read);
             let mut line = vec![];
             while matches!(read.by_ref().take(LINE).read_until(b'\n', &mut line), Ok(1..)) {

@@ -289,9 +289,10 @@ class Knujia:
 
     @staticmethod
     def close(dir):
-        pid = dir / "home/hub/hub.pid"
-        if pid.exists():
-            os.kill(int(pid.read_text().split()[0]), signal.SIGTERM)
+        # It knows whether the number that is written down is still a hub's.
+        hub = dir / "home/bin/knujia"
+        if hub.exists():
+            subprocess.run([hub, "stop"], env={**CLEAN, "KNUJIA_HOME": str(dir / "home")}, cwd=dir, capture_output=True)
 
     def script(self, agent):
         me = ["--as", agent.name, "--json"]
@@ -336,7 +337,8 @@ class Agent:
 
     def kill(self):
         self.is_dead = True
-        if self.process:
+        # As long as nobody has asked how it ended, its number can't be anybody else's.
+        if self.process and self.process.returncode is None:
             os.killpg(self.process.pid, signal.SIGKILL)
 
     # What a scripted agent does.

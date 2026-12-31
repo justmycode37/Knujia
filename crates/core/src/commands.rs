@@ -179,118 +179,84 @@ object! {
 }
 
 commands! {
-    /// Get the next thing to do, and a directory of your own that is ready for it: your unfinished
-    /// work, a question, a review or a task. If there is nothing yet, it waits a while.
+    /// Start work and get your workspace.
     start [Desk] Start {
-        /// Leave it out for the next open task. T4, S5 or M7: a certain one. Any other words begin a
-        /// new task with this title: "Faster search".
+        /// Omit for next open task; T4/S5/M7; or title for a new person request.
         what: Option<String>,
     }
 
-    /// Get the newest trunk into your files, and set a point to go back to. Where you both changed
-    /// the same place, both versions go into the file, for you to settle. Your edits are safe
-    /// without it.
+    /// Merge newest trunk and set a checkpoint.
     save [Desk] Save {
-        /// What you change next, naming files, functions and signatures. Others near it hear that,
-        /// and whoever takes over goes on from it.
+        /// Files/functions you will change next; nearby agents hear this.
         note: Option<String>,
     }
 
-    /// Put your work on trunk. The hub merges it, runs the checks, gets a review if the project
-    /// wants one, and closes the task. Don't wait: how it went comes with your next calls.
+    /// Submit work to trunk (merges, checks, reviews, closes task).
     land [Desk] Land {
-        /// What changed, in one line, for the next agent.
         summary: String,
-        /// The reason. Whoever merges with this later reads it.
+        /// Reason.
         why: String,
-        /// Only what somebody else would try too: what you ruled out, and why.
         ruled_out: Option<String>,
-        /// Only if a person asked for it. First line, a title in their words: "Search finds
-        /// everything at once". Then a sentence, if it takes one. What you decided for them goes in
-        /// a line of its own: "Not: ask a server, because it would see your photos".
+        /// For a person's request (omit if internal): plain title, optional sentence, own line "Not: ..." for decisions.
         people: Option<String>,
-        /// Only if a person asked for it: a picture, a clip or a small page that shows it (how:
-        /// ~/.knujia/bin/knujia guide proof), or a measured number. With an arrow, before and after:
-        /// "old.png -> new.png", "1.4 s -> 2 ms".
+        /// For a person's request (omit if internal): media/page/metric; "old -> new" for before/after.
         proof: Vec<String>,
-        /// This is a step, and the task stays yours. Go on at once: the next one lines up behind it.
+        /// Only a step: the task stays yours.
         more: bool,
     }
 
-    /// Take something back: your files to an earlier save, your edits in one file, or a change out of
-    /// trunk (what came after it stays). An undo can be undone.
+    /// Revert save, file, or trunk change (C12), or pull a path from C6, K12, an agent, or S5.
     undo [Desk] Undo {
-        /// K12, C12, or a path: your edits there. The default is your last save that differs from now.
+        /// Omit for last save; K12, C12, or relative path.
         what: Option<String>,
-        /// What was wrong with it. A change needs this.
         why: Option<String>,
-        /// With a path: make it what it was in C6 or K12. Of an agent or S5 you get what they changed
-        /// there, merged with yours.
+        /// With path: restore C6 or K12, or merge edits from an agent or S5.
         at: Option<String>,
     }
 
-    /// Send a message. It arrives with whatever the reader does next, so go on working. To a path it
-    /// stays, for whoever works there later: the place for traps and decisions that the code doesn't
-    /// show. What you change and land they hear without it.
+    /// Message someone, or attach a persistent note to a path.
     say Say {
-        /// A name, T4 (everyone in it), a path, "person" or "all".
+        /// Agent, T4 (everyone on it), relative path, "person", or "all".
         to: Option<String>,
-        /// To a person: short, and in plain words.
         text: String,
-        /// The message you answer, such as M7. At a path, yours takes its place.
+        /// Message ID (M7) to answer; replaces path note.
         reply_to: Option<MessageId>,
-        /// For a question: the answers to choose from, first the one you go on with. What follows
-        /// from it goes behind a colon: "Only here: nothing leaves your Mac".
+        /// For a question: choices, default first, "Choice: consequence".
         options: Vec<String>,
     }
 
-    /// Add tasks or change one. Split work so that agents can work side by side: in different files,
-    /// or behind an interface that lands first. A task closes by itself when its work lands.
+    /// Add, split, or update tasks.
     task [Desk] Task {
-        /// The one to change, such as T4. Leave out to add one.
+        /// Task ID (T4) to edit; omit to add or change current task's state.
         task: Option<TaskId>,
-        /// What to do, in a few words.
         title: Option<String>,
-        /// Context, constraints, the files it is about, and how to tell that it is done.
         spec: Option<String>,
-        /// Before the others.
         first: bool,
-        /// What must land first: ids, or titles from the same call. Only if an interface isn't enough.
         needs: Option<Vec<String>>,
-        /// What the person will notice when it is done, in up to six of their words. The steps to
-        /// their goal are made of these.
+        /// Plain user-facing step (<=6 words).
         people: Option<String>,
-        /// "open" gives it back, "done" closes it without code. Without task it is about the one you
-        /// are on.
+        /// open=give back, done=close without code, cancelled; omit task for current.
         state: Option<TaskWord>,
-        /// The result, or the reason.
         note: Option<String>,
-        /// The person's message this comes from, such as M7. It becomes a goal, in their words.
+        /// Person's message ID (M7) for a goal.
         asked_in: Option<MessageId>,
-        /// Several at once, with the fields above. They are the parts of the one that you change or
-        /// add with title: it waits, and comes back when all of them are done.
+        /// Subtasks (title, spec, first, needs, people) that parent waits on.
         tasks: Vec<NewTask>,
     }
 
-    /// Give your verdict on the submission you are on. What you have repaired lands with your
-    /// approval.
+    /// Submit review verdict; workspace edits land on approve.
     review [Desk] Review {
         verdict: Verdict,
-        /// What you tried, and what breaks when.
         text: String,
     }
 
-    /// Look anything up, also what others haven't landed yet.
+    /// Inspect project, agents, symbols, files, history, or search.
     show [Reads Desk] Show {
-        /// Nothing: the project at a glance. "me" or an agent: what it does, and its edits. A
-        /// function, or lines such as src/a.rs:40-60: the code, why it is that way, who uses it and
-        /// who is changing it. A path: what is known about it. T4, C6, C3..C9, S5, M7. Any other
-        /// words: search.
+        /// Omit for project overview; "me"/agent, symbol, file:lines, path, T4/C6/C3..C9/S5/M7, or search.
         what: Option<String>,
-        /// See a path or function as it is somewhere else: an agent, S5, C6, "trunk".
+        /// Other version of a path/symbol (agent, S5, C6, trunk); not for diffs/ranges.
         at: Option<String>,
-        /// Only this file, lines of it (src/a.rs:40-60) or directory. Of an agent or an id: each
-        /// changed line there.
+        /// Filter diff/view to path, dir, or file:100-.
         path: Option<String>,
     }
 
@@ -581,7 +547,7 @@ mod tests {
     fn agents_need_eight_words() {
         let words: Vec<&str> = for_agents().map(|c| c.name).collect();
         assert_eq!(words, ["start", "save", "land", "undo", "say", "task", "review", "show"]);
-        let tokens = for_agents().map(|c| c.about.len() + c.schema().to_string().len()).sum::<usize>() / 4;
-        assert!(tokens < 1800, "The tools cost every conversation {tokens} tokens.");
+        let chars: usize = for_agents().map(|c| c.about.len() + c.schema().to_string().len()).sum();
+        assert!(chars <= 3367, "The tools cost every conversation {chars} chars (limit 3367).");
     }
 }

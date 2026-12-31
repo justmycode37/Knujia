@@ -52,14 +52,6 @@ pub struct Launch<'a> {
     pub settings: &'a [String],
 }
 
-/// The file by which everything is found that runs for the agent in this directory
-/// ([`Walls::alive`]). It lies next to it, where agents can't change anything.
-pub fn alive(dir: &Path) -> PathBuf {
-    let mut name = dir.file_name().unwrap_or_default().to_os_string();
-    name.push(".alive");
-    dir.with_file_name(name)
-}
-
 /// The home of a program, in the directory of its agent.
 const HOME: &str = ".knujia/home";
 /// And its temporary files.
@@ -146,7 +138,7 @@ impl Program {
 
     /// Gives it a home, its sign-in and the walls. `command` is what starts it.
     fn settle_in(&self, mut command: Command, path: &Path, host: &dyn Host, dir: &Path, pass: Option<&Pass>) -> Result<Command> {
-        let mut walls = Walls { alive: Some(alive(dir)), no_sockets: true, ..host.walls(dir) };
+        let mut walls = Walls { whose: Some(dir.into()), no_sockets: true, ..host.walls(dir) };
         walls.open.extend(knujia_checks::tools(&host.person()));
         let real = path.canonicalize()?;
         // One that npm has installed is in several packages next to each other.
@@ -191,9 +183,8 @@ impl Program {
     /// up to a few seconds.
     pub fn readiness(&self, path: &Path, host: &dyn Host, dir: &Path) -> Readiness {
         let inside = self.settle_in(Command::new("/usr/bin/env"), path, host, dir, signin::read(self, host).as_ref());
-        let alive = alive(dir);
-        let inside = inside.ok().and_then(|command| self.answers(command, &alive));
-        match (inside, || self.answers(Command::new(path), &alive)) {
+        let inside = inside.ok().and_then(|command| self.answers(command, dir));
+        match (inside, || self.answers(Command::new(path), dir)) {
             (Some(true), _) => Readiness::Ready,
             (None, _) => Readiness::Silent,
             (Some(false), outside) => outside().map_or(Readiness::Silent, |is_in| if is_in { Readiness::Exposed } else { Readiness::SignedOut }),
@@ -201,9 +192,9 @@ impl Program {
     }
 
     /// None if it says nothing, as on a computer that is too busy. That isn't a no.
-    fn answers(&self, mut command: Command, alive: &Path) -> Option<bool> {
+    fn answers(&self, mut command: Command, dir: &Path) -> Option<bool> {
         command.args(self.signed_in);
-        let mut asked = Group::start(command, alive, |mut read| _ = std::io::copy(&mut read, &mut std::io::sink())).ok()?;
+        let mut asked = Group::start(command, dir, |mut read| _ = std::io::copy(&mut read, &mut std::io::sink())).ok()?;
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_secs(20) {
             match asked.ended() {

@@ -73,6 +73,20 @@ The series was begun twice. The first time the trial itself called `knujia conne
 
 **17 % fewer tokens and 13 % less time: a draw.** And in two of Knujia's three runs the trial had to call another agent: the one who came was told "Nothing is left for you. Stop." while the dead one still held the task. See 4 below.
 
+### Shorter words, C186
+
+Knujia on both sides, built from the same source. Only the guide and the descriptions of the tools differ: 9,400 characters, or 5,900.
+
+| Three runs each | Long | Short |
+|---|---|---|
+| Hidden tests, reasons, broken on trunk | all, all, never | all, all, never |
+| Tokens, weighted like their price | 863,000 · 1,010,000 · 1,416,000 | 814,000 · 822,000 · 973,000 |
+| Until everything was on trunk | 113 · 137 · 652 s | 107 · 114 · 139 s |
+| Called `start` although `land` had brought the next task | 7 of 15 | 0 of 15 |
+| Told the others beforehand, with `save` | 41 times | 12 times |
+
+**The short ones are not worse,** and that was the question. In the middle they need 19 % fewer tokens and 17 % less time, but three runs are too few to promise that. The 652 seconds are not the words' fault: one agent waited ten minutes in a loop of its own for a file of another, and one did its work twice, because its files made way for a review and nobody said where they were. Now `start` says it.
+
 ### Three agents, nobody dies, C120
 
 | Three runs each | Git | Knujia |

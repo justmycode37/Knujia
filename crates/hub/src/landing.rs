@@ -18,7 +18,7 @@ use knujia_core::ids::*;
 use knujia_core::merge::Merged;
 use knujia_core::objects::{Draft, diff_trees, files};
 use knujia_core::policy::Check;
-use knujia_core::reply::{Reply, short};
+use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{Millis, now, span};
 use knujia_core::{Hash, Result, err, fail, reply};
 use parking_lot::Mutex;
@@ -733,7 +733,12 @@ fn perform(tx: &Tx, head: &Change, act: Act) -> Result<bool> {
             if !holds(&s)? {
                 return Ok(false);
             }
-            reviews::note_fewer(tx, &mut s, &fewer)?;
+            if reviews::is_repaired(tx, &s)? {
+                let text = format!("{}. A reviewer has repaired something in it, and nobody says yes to tests that they may have turned off themselves.", some(&fewer, 3));
+                give_back(tx, &s, Landing::Changes, reply! { "text": text })?;
+            } else {
+                reviews::note_fewer(tx, &mut s, &fewer)?;
+            }
         }
         Act::Land(steps) => {
             for step in &steps {

@@ -44,9 +44,9 @@ pub struct Walls {
     /// Directories that can be read and written, but not removed or replaced: the next one to work
     /// there would follow whatever stands in their place.
     pub own: Vec<PathBuf>,
-    /// A file next to what is its own, that it can only write to. Whoever may do that belongs to
-    /// this, and that is how [`sweep`] finds it.
-    pub alive: Option<PathBuf>,
+    /// The directory that all of this is for. The walls are marked with it, and that is how [`sweep`]
+    /// finds whoever is behind them.
+    pub whose: Option<PathBuf>,
     /// No sockets that are files on Linux, not even its own, because they can't be told from those
     /// of others. Behind some of them somebody starts whatever they are asked to, without walls.
     pub no_sockets: bool,
@@ -61,14 +61,11 @@ pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp
     let keys: Vec<_> = walls.open.iter().filter(|path| path.ends_with(".dotnet")).map(|path| path.join("corefx")).collect();
     let closed = [&walls.closed[..], &shared(), &keys].concat();
     let own = walls.own.iter().map(|path| itself(path)).collect::<Result<_>>()?;
-    let alive = walls.alive.as_deref().map(real_file);
-    if let Some(alive) = alive.as_ref().filter(|alive| !alive.exists()) {
-        fs::write(alive, "")?;
-    }
-    system::confine(command, &Walls { closed: real(&closed), open: real(&walls.open), own, alive: alive.clone(), ..walls.clone() })?;
+    let whose = walls.whose.as_deref().map(real_path);
+    system::confine(command, &Walls { closed: real(&closed), open: real(&walls.open), own, whose: whose.clone(), ..walls.clone() })?;
     make_dir(dir, home)?;
     make_dir(dir, tmp)?;
-    live_in(command, &dir.join(home), &dir.join(tmp), alive.as_deref())
+    live_in(command, &dir.join(home), &dir.join(tmp), whose.as_deref())
 }
 
 /// Keeps what the hub has open from a program that it starts: one that runs for long would hold the output
@@ -81,8 +78,8 @@ pub fn only_its_own(command: &mut Command) {
     }
 }
 
-/// The real path of a file that may not be there yet.
-pub(crate) fn real_file(path: &Path) -> PathBuf {
+/// The real path of something that may not be there any more.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     path.parent().and_then(|dir| dir.canonicalize().ok()).map_or_else(|| path.into(), |dir| dir.join(path.file_name().unwrap_or_default()))
 }
 
@@ -107,7 +104,7 @@ fn walls_of(slot: &Slot) -> Walls {
         closed: [&[slot.person().into(), slot.dir().into()], slot.closed()].concat(),
         open: tools(slot.person()),
         own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into_iter().chain(slot.data.clone()).collect(),
-        alive: Some(slot.alive()),
+        whose: Some(slot.dir().into()),
         no_sockets: false,
     }
 }
@@ -123,7 +120,7 @@ pub fn command(slot: &Slot) -> Result<Command> {
 }
 
 /// Gives a program a home that isn't the person's, and of the hub's variables only the harmless ones.
-fn live_in(command: &mut Command, home: &Path, tmp: &Path, alive: Option<&Path>) -> Result<()> {
+fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>) -> Result<()> {
     command.env_clear();
     command.envs(PASSED_ON.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
     // Apple's libraries don't look at HOME. Xcode's tools keep their paths in a file, and otherwise
@@ -153,7 +150,7 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, alive: Option<&Path>)
     // Neither do they look at TMPDIR, but they can be given a name below where they put their files.
     // Whoever is in a sandbox already can't, and may not know it: a hub drops most variables.
     let outer = std::env::var_os(SUFFIX);
-    let link = alive.and_then(temporary_link).filter(|link| {
+    let link = whose.and_then(temporary_link).filter(|link| {
         _ = fs::remove_file(link);
         outer.is_none() && std::os::unix::fs::symlink(tmp, link).is_ok()
     });
@@ -169,9 +166,9 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, alive: Option<&Path>)
     Ok(())
 }
 
-/// Leads Apple's libraries to the TMPDIR of whoever belongs to this file.
-pub fn temporary_link(alive: &Path) -> Option<PathBuf> {
-    Some(system::temporary()?.join(format!("kn-{}", &Hash::of(real_file(alive).as_os_str().as_encoded_bytes()).to_string()[..8])))
+/// Leads Apple's libraries to the TMPDIR of whoever works for this directory.
+pub fn temporary_link(whose: &Path) -> Option<PathBuf> {
+    Some(system::temporary()?.join(format!("kn-{}", &Hash::of(real_path(whose).as_os_str().as_encoded_bytes()).to_string()[..8])))
 }
 
 const SUFFIX: &str = "DIRHELPER_USER_DIR_SUFFIX";
@@ -200,7 +197,13 @@ mod system {
         fn sandbox_check(pid: c_int, operation: *const c_char, kind: c_int, ...) -> c_int;
     }
 
+    /// What a question is about: a path, or the name of a service.
     const PATH: c_int = 1;
+    const SERVICE: c_int = 2;
+
+    /// Services that nobody offers. Our walls refuse the first, with a mark behind it, and never the other.
+    const REFUSED: &str = "knujia.refused";
+    const OPEN: &str = "knujia.open";
 
     /// Whether these are walls like ours, and not just any sandbox: whoever is in ours can't send others a
     /// signal, and neither read nor write where everybody leaves files.
@@ -242,7 +245,7 @@ mod system {
         let mut read: Vec<_> = closed.chain(walls.open.iter().map(|path| (path, "(allow file-read* (subpath PATH))"))).collect();
         read.sort_by_key(|(path, _)| path.components().count());
         let read: String = read.iter().map(|(path, rule)| rule.replace("PATH", &quoted(path))).collect();
-        let alive = walls.alive.iter().map(|path| format!("(allow file-write-data (literal {}))", quoted(path))).collect::<String>();
+        let mark = walls.whose.iter().map(|whose| format!("(deny mach-lookup (global-name \"{}\"))", mark(whose))).collect::<String>();
         let roots = walls.own.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
         let roots = if roots.is_empty() { roots } else { format!("(deny file-write-unlink file-write-create {roots})") };
         // `ps` belongs to root, and nothing like that starts in a sandbox. Tests ask it whether their
@@ -261,11 +264,10 @@ mod system {
             (allow pseudo-tty)
             (deny file-read* file-write* (literal "/dev/tty"))
             (allow file-read* file-write* {own}) {roots}
-            {alive}
             (deny signal) (allow signal (target same-sandbox))
             (allow process-exec (with no-sandbox) (literal "/bin/ps"))
             (deny appleevent-send) (deny lsopen) (deny job-creation) (deny authorization-right-obtain)
-            (deny mach-lookup (global-name "com.apple.pasteboard.1"))
+            (deny mach-lookup (global-name "com.apple.pasteboard.1") (global-name "{REFUSED}")) {mark}
             (deny network-outbound (subpath "/")) (allow network-outbound (literal "/private/var/run/mDNSResponder") {own})"#
         )
     }
@@ -275,19 +277,22 @@ mod system {
         format!("\"{}\"", path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))
     }
 
-    /// Whatever was started in a slot can't leave its sandbox, so that is how it is found, even when
-    /// it has left its process group and its parent is gone.
-    pub fn belongs(pid: i32, alive: &Path) -> bool {
-        let may_write = |path: &Path| {
-            let path = CString::new(path.as_os_str().as_bytes()).unwrap_or_default();
-            let operation: &CStr = c"file-write-data";
-            // SAFETY: a path is what this kind of question takes, and both texts live until it is answered.
-            unsafe { sandbox_check(pid, operation.as_ptr(), PATH, path.as_ptr()) == 0 }
+    fn mark(whose: &Path) -> String {
+        format!("{REFUSED}.{}", Hash::of(whose.as_os_str().as_bytes()))
+    }
+
+    /// Whatever was started behind walls can't leave them, so that is how it is found, even when it has
+    /// left its process group and its parent is gone. Files would say less: others may be allowed to
+    /// write exactly there, and what vanishes between two questions is refused to everybody.
+    pub fn belongs(pid: i32, whose: &Path) -> bool {
+        let refused = |service: &str| {
+            let service = CString::new(service).unwrap_or_default();
+            // SAFETY: a name is what this kind of question takes, and both texts live until it is answered.
+            unsafe { sandbox_check(pid, c"mach-lookup".as_ptr(), SERVICE, service.as_ptr()) }
         };
-        // SAFETY: as above, a question without further arguments. Without it, a file that vanishes
-        // between the two others would make every process look as if it belonged to it.
-        let confined = unsafe { sandbox_check(pid, std::ptr::null(), 0) } == 1;
-        confined && may_write(alive) && !alive.parent().is_some_and(may_write)
+        // Other sandboxes refuse both or none. Whoever has ended is refused everything, so the last
+        // answer shows that it was still there.
+        [OPEN, &mark(whose), OPEN].map(refused) == [0, 1, 0]
     }
 
     pub fn processes() -> Vec<i32> {
@@ -351,7 +356,7 @@ mod system {
             err!("no_walls", "This Linux can't keep programs in their place: {error}").next("It takes Linux 5.13 or newer, with Landlock turned on: \"landlock\" has to be in /sys/kernel/security/lsm. Until then nothing runs here.")
         })?;
         let mut steps = filter(walls.no_sockets);
-        let mark = walls.alive.as_deref().map(mark);
+        let mark = walls.whose.as_deref().map(mark);
         // SAFETY: between fork and exec it makes system calls only, and allocates nothing.
         unsafe {
             command.pre_exec(move || {
@@ -403,7 +408,7 @@ mod system {
         for open in &walls.open {
             if closed.iter().any(|c| c.starts_with(open)) { around(open, &closed, &|path| allow(path, READ)) } else { allow(open, READ) }
         }
-        walls.own.iter().chain(&walls.alive).for_each(|path| allow(path, READ | WRITE));
+        walls.own.iter().for_each(|path| allow(path, READ | WRITE));
         ["null", "zero", "full", "random", "urandom", "ptmx", "pts", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
         Ok(fd)
     }
@@ -472,14 +477,14 @@ mod system {
     /// Whatever a program starts inherits its limits, and one of them has meant nothing since Linux
     /// 2.4: how many locks it may have. So it says to whom a process belongs, even when that has left
     /// its process group and its parent is gone. Variables would do, but anybody can drop those.
-    fn mark(alive: &Path) -> u64 {
-        let hash = Hash::of(alive.as_os_str().as_encoded_bytes()).0;
+    fn mark(whose: &Path) -> u64 {
+        let hash = Hash::of(whose.as_os_str().as_encoded_bytes()).0;
         u64::from_le_bytes(std::array::from_fn(|i| hash[i])) >> 2
     }
 
-    pub fn belongs(pid: i32, alive: &Path) -> bool {
+    pub fn belongs(pid: i32, whose: &Path) -> bool {
         let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap_or_default();
-        let mark = mark(alive).to_string();
+        let mark = mark(whose).to_string();
         limits.lines().find_map(|line| line.strip_prefix("Max file locks")).is_some_and(|line| line.split_whitespace().nth(1) == Some(&mark))
     }
 
@@ -491,19 +496,25 @@ mod system {
 pub use system::inside;
 pub(crate) use system::{belongs, processes};
 
-/// Ends everything that belongs to a file ([`Walls::alive`]), also what has left its process group.
-pub fn sweep(alive: &Path) {
-    let alive = &real_file(alive);
+/// Ends everything that runs for a directory ([`Walls::whose`]), also what has left its process group.
+pub fn sweep(whose: &Path) {
+    let whose = &real_path(whose);
     // Until nobody is found: a signal takes a moment, and one of them may just have started another.
     for _ in 0..1000 {
-        let left: Vec<_> = processes().into_iter().filter(|pid| *pid > 1 && belongs(*pid, alive)).filter_map(rustix::process::Pid::from_raw).collect();
-        if left.is_empty() {
+        let mut found = false;
+        for pid in processes().into_iter().filter(|pid| *pid > 1) {
+            // Asked right before the signal: whoever has the same number a moment later is somebody else.
+            if belongs(pid, whose) {
+                found = true;
+                _ = rustix::process::Pid::from_raw(pid).map(|pid| rustix::process::kill_process(pid, rustix::process::Signal::KILL));
+            }
+        }
+        if !found {
             break;
         }
-        left.iter().for_each(|pid| _ = rustix::process::kill_process(*pid, rustix::process::Signal::KILL));
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    _ = temporary_link(alive).map(fs::remove_file);
+    _ = temporary_link(whose).map(fs::remove_file);
 }
 
 /// What a command may read in the person's home: tools, and what is on the PATH.
@@ -521,4 +532,74 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
     }
     out.extend(TOOLS.iter().filter_map(|tool| home.join(tool).canonicalize().ok()));
     out
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::{Child, Stdio};
+
+    /// Runs until it is dropped.
+    struct Sleeper(Child);
+
+    impl Sleeper {
+        fn new(mut command: Command) -> Sleeper {
+            let mut child = command.args(["/bin/sh", "-c", "echo; exec sleep 60"]).stdout(Stdio::piped()).spawn().unwrap();
+            // Now it is where it was put.
+            child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+            Sleeper(child)
+        }
+
+        fn belongs(&self, whose: &Path) -> bool {
+            belongs(self.0.id() as i32, &real_path(whose))
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            _ = self.0.kill();
+            _ = self.0.wait();
+        }
+    }
+
+    /// Whoever is taken for ours gets killed, so this only asks.
+    #[test]
+    fn nobody_in_a_sandbox_of_somebody_else_is_ever_ours() {
+        if inside() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (ann, ben) = (dir.path().join("ann"), dir.path().join("ben"));
+        [&ann, &ben].into_iter().for_each(|dir| fs::create_dir(dir).unwrap());
+        let ours = |whose: &Path| {
+            let mut command = Command::new("/usr/bin/env");
+            confine(&mut command, &Walls { own: vec![whose.into()], whose: Some(whose.into()), ..Walls::default() }, whose, "home", "tmp").unwrap();
+            Sleeper::new(command)
+        };
+        let anns = ours(&ann);
+        assert!(anns.belongs(&ann) && !anns.belongs(&ben) && !anns.belongs(dir.path()));
+        let real = real_path(&ann).display().to_string();
+        let others = [
+            // May write everything.
+            "(allow default)".into(),
+            r#"(allow default) (deny file-write* (literal "/nowhere"))"#.into(),
+            // As in Apple's App Sandbox, after the person has opened this one in it, or one in there.
+            format!(r#"(deny default) (allow process* file-read* sysctl-read) (allow file-write* (literal "{real}"))"#),
+            format!(r#"(allow default) (deny file-write*) (allow file-write* (regex #"^{real}/"))"#),
+            "(allow default) (deny mach-lookup)".into(),
+        ];
+        for rules in others {
+            let mut command = Command::new("/usr/bin/sandbox-exec");
+            command.args(["-p", &format!("(version 1) {rules}")]);
+            assert!(!Sleeper::new(command).belongs(&ann), "{rules}");
+        }
+        assert!(!Sleeper::new(Command::new("/usr/bin/env")).belongs(&ann));
+        // Everybody on this computer, with the real App Sandbox among them, and whoever has ended.
+        let found: Vec<i32> = processes().into_iter().filter(|pid| belongs(*pid, &real_path(&ann))).collect();
+        assert_eq!(found, [anns.0.id() as i32]);
+        let number = anns.0.id() as i32;
+        drop(anns);
+        assert!(!belongs(number, &real_path(&ann)));
+    }
 }
