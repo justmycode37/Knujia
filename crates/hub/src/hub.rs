@@ -122,6 +122,11 @@ impl Hub {
         open.iter().filter_map(|project| project.mirror.lock().clone()).for_each(|(_, mirror)| mirror.stop());
     }
 
+    /// The last thing before the process ends.
+    pub fn end(&self) {
+        self.open.lock().values().for_each(|project| project.crew.end());
+    }
+
     /// Whether an error comes from damaged data. A page may be the first that comes across them, so
     /// the project knows it from then on.
     pub fn is_damage(&self, name: &str, error: &Error) -> bool {
@@ -198,7 +203,7 @@ impl Project {
         let is_origin = matches!(call, Call::Import(_)) || desk.map(|desk| self.read(|view| desk::is_origin(view, &who.name, desk))).transpose()?.unwrap_or(false);
         let Found { mut reply, until } = ctx.run(call).map_err(|error| match &held {
             // Whoever hears that there is nothing to land has to know what was left out.
-            Some(held) if !held.left_out.is_empty() && error.is("nothing_to_land") => error.first(format!("The hub can't take these from your directory, so change that first: {}.", some(not_saved(held), 5))),
+            Some(held) if !held.left_out.is_empty() && error.is("nothing_to_land") => error.first(format!("The hub can't take these from your directory, so see to that first: {}.", some(not_saved(held), 5))),
             _ => error,
         })?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
@@ -258,7 +263,9 @@ impl Project {
 }
 
 fn not_saved(held: &desk::Held) -> Vec<String> {
-    held.left_out.iter().map(|(path, why)| format!("{}: {why}", short(path, 300))).collect()
+    let mut paths: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    held.left_out.iter().for_each(|(path, why)| paths.entry(why).or_default().push(short(path, 300)));
+    paths.into_iter().map(|(why, paths)| format!("{}: {why}", some(paths, 5))).collect()
 }
 
 impl Ctx<'_> {

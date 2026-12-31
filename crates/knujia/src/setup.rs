@@ -42,6 +42,9 @@ pub fn init(words: &[String]) -> Result<Reply> {
     }
     // Whatever can't be read is said before anything has happened.
     let repository = knujia_git::repository(&dir);
+    if let Some(file) = repository.as_ref().and_then(|_| knujia_git::left_out(&dir)) {
+        return Err(err!("not_all_here", "Git was told to leave out files in this folder, such as {file}, and to Knujia they would be deleted.").next("git sparse-checkout disable brings them here. Then do the same again."));
+    }
     Edit::new(&dir, "AGENTS.md")?;
     let person = Person::at(&hub.map_or_else(local::own_hub, Ok)?)?;
     let projects = person.projects()?;

@@ -21,13 +21,27 @@ fn undo_of_everything_says_a_call_that_undo_takes() {
 fn whoever_made_a_task_can_close_it_and_the_error_for_others_says_so() {
     let world = World::new();
     let [mut ann, mut ben, mut cid] = ["ann", "ben", "cid"].map(|name| world.agent(name));
-    ben.ok("task", json!({ "title": "Dig" }));
+    ben.ok("task", json!({ "tasks": [{ "title": "Dig" }] }));
     ann.ok("start", json!({ "what": "T1" }));
     let close = json!({ "task": "T1", "state": "done", "note": "It is there already." });
     let error = cid.fails("task", close.clone());
     assert!(error.message.contains("ann is on T1, so only they, whoever made it or a person"), "{error:?}");
     cid.ok("say", json!({ "to": "T1", "text": "It is there already." }));
     ben.ok("task", close);
+}
+
+#[test]
+fn a_task_whose_agent_has_stopped_is_free_when_the_error_says_so() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let [mut ann, mut ben] = ["ann", "ben"].map(|name| world.agent(name));
+    ann.start("Two");
+    ann.write("a.txt", "two\n");
+    ann.save();
+    let error = ben.fails("task", json!({ "task": "T2", "state": "open" }));
+    assert!(error.next[1].contains("after half an hour of silence T2 is free by itself, and start T2 goes on"), "{error:?}");
+    world.time_out();
+    ben.ok("start", json!({ "what": "T2" }));
+    assert_eq!(ben.read("a.txt"), "two\n");
 }
 
 #[test]

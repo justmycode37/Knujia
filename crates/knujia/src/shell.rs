@@ -25,18 +25,48 @@ pub fn runs(line: &str, dir: &Path) -> Vec<Run> {
         let words: Vec<String> = words.collect();
         match words.first().map(String::as_str) {
             None if into.is_empty() => {}
-            Some("cd") => dir = resolve(&dir, words.get(1).map_or("~", String::as_str)),
+            Some("cd") => dir = resolve(&dir, words[1..].iter().find(|w| !w.starts_with('-')).map_or("~", String::as_str)),
             _ => out.push(Run { dir: dir.clone(), words, into }),
         }
     }
     out
 }
 
+/// The directory all of a command goes to before anything else, and the rest of it.
+pub fn goes_to(line: &str) -> Option<(String, &str)> {
+    let mut line = line.trim_start();
+    while line.starts_with('#') {
+        line = line.split_once('\n')?.1.trim_start();
+    }
+    let line = line.strip_prefix("cd ")?;
+    let (at, end) = ["&&", ";", "\n"].iter().filter_map(|end| Some((line.find(end)?, end))).min()?;
+    let (to, rest) = (&line[..at], line[at + end.len()..].trim_start());
+    if *end == "&&" && may_run_behind(rest) {
+        return None; // In `cd a && b & c`, only b runs in a.
+    }
+    // Half of a name in quotes is none, and a comment ends where the line does.
+    let is_whole = !to.contains('#') && ['\'', '"'].iter().all(|quote| to.matches(*quote).count() % 2 == 0);
+    let mut commands = split(to);
+    let (mut words, into) = commands.pop().filter(|_| commands.is_empty() && is_whole && !rest.is_empty())?;
+    (words.len() == 1 && into.is_empty()).then(|| (words.remove(0), rest))
+}
+
+/// Whether it asks Git for the root of the project. In a copy that is another place.
+pub fn asks_for_the_root(line: &str) -> bool {
+    const ASKS: &str = "git rev-parse --show-toplevel";
+    split(line).iter().any(|(words, _)| words.join(" ").starts_with(ASKS) || words.iter().any(|word| word.contains(&format!("$({ASKS}"))))
+}
+
+/// Whether there is nothing in it but comments. Behind "&&" that is a mistake to a shell.
+pub fn does_nothing(line: &str) -> bool {
+    split(line).is_empty()
+}
+
 /// Whether something in it may go into the background. It doesn't look at quotes, because an apostrophe
-/// in a comment would hide the "&" behind it.
+/// in a comment would hide the "&" behind it. "&>" is one, too: dash doesn't know it as an arrow.
 pub fn may_run_behind(line: &str) -> bool {
     let is_escaped = ["\\&", "\\>", "\\<"].iter().any(|s| line.contains(s));
-    is_escaped || ["&&", ">&", "<&", "&>"].iter().fold(line.to_string(), |line, other| line.replace(other, " ")).contains('&')
+    is_escaped || ["&&", ">&", "<&"].iter().fold(line.to_string(), |line, other| line.replace(other, " ")).contains('&')
 }
 
 /// A path as a program in `dir` would understand it, without looking at the disk.
@@ -96,6 +126,7 @@ fn split(line: &str) -> Vec<(Vec<String>, Vec<String>)> {
                 quote = Some(c);
                 s.word.get_or_insert_default();
             }
+            ('#', None) if s.word.is_none() => while chars.next_if(|c| *c != '\n').is_some() {},
             ('\n', None) if here_document => break,
             // 2>&1 and &> are about output, not about another command.
             ('&', None) if s.after_arrow => {
@@ -205,6 +236,8 @@ mod tests {
         assert_eq!(changes("(cd /tmp/y; git init .)\ngh pr create --fill"), ["git init in /tmp/y", "gh pr create in /tmp/y"]);
         assert!(changes("git status; git log --oneline; git diff HEAD; gh pr list; echo git push; cargo add git").is_empty());
         assert!(changes("cat > notes.md <<'E'\ngit commit\nE\n").is_empty());
+        assert!(changes("# don't; git add\nls # git add; git add").is_empty());
+        assert_eq!(changes("ls a#b $# # it's\ncd -P -- src; git add x"), ["git add in /p/src"]);
         assert!(changes("git").is_empty() && changes("git -C").is_empty() && changes("").is_empty() && changes("'").is_empty());
     }
 
@@ -218,11 +251,32 @@ mod tests {
     }
 
     #[test]
+    fn it_sees_where_a_command_goes_first() {
+        for (line, to) in [("cd a && b; c", "a"), (" cd 'a b';\nb", "a b"), ("cd a\nb && c", "a"), ("cd a\\ b && c", "a b"), ("# x; y\n\n # z\ncd a && b", "a")] {
+            let (dir, rest) = goes_to(line).unwrap();
+            assert!(dir == to && line.ends_with(rest) && rest.starts_with(['b', 'c']), "{line}: {dir}, {rest}");
+        }
+        for line in ["", "cd", "cd a", "cd a &&", "cd && a", "cd a || b; c", "cd a & b; c", "cd 'a;b' && c", "cd a > b && c", "cd -P a && b", "(cd a && b)", "cdx a && b", "ls; cd a; b", "cd a # x; y\nb", "# cd a && b", "cd a && b & c"] {
+            assert_eq!(goes_to(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn it_sees_who_asks_for_the_root() {
+        for line in ["cd \"$(git rev-parse --show-toplevel)\" && ls", "R=$(git rev-parse --show-toplevel); ls", "ls `git rev-parse --show-toplevel`"] {
+            assert!(asks_for_the_root(line), "{line}");
+        }
+        for line in ["git rev-parse HEAD # --show-toplevel", "grep -rn 'rev-parse --show-toplevel' .", "echo git rev-parse --show-toplevel"] {
+            assert!(!asks_for_the_root(line), "{line}");
+        }
+    }
+
+    #[test]
     fn it_sees_what_may_go_into_the_background() {
-        for line in ["a & b", "a&b", "a &", "a && b & c", "a >&2 & b", "a &> x & b", "# don't\na & b", "echo \\&& b", "cat <<E &&\nx\nE\na & b", "a |& b"] {
+        for line in ["a & b", "a&b", "a &", "a && b & c", "a >&2 & b", "a &> x & b", "# don't\na & b", "echo \\&& b", "cat <<E &&\nx\nE\na & b", "a |& b", "a &> x"] {
             assert!(may_run_behind(line), "{line}");
         }
-        for line in ["a && b", "a; b || c", "a 2>&1 | b", "a &> x", "a >& x && b <&3", "cat <<'E'\nx\nE", ""] {
+        for line in ["a && b", "a; b || c", "a 2>&1 | b", "a >& x && b <&3", "cat <<'E'\nx\nE", ""] {
             assert!(!may_run_behind(line), "{line}");
         }
     }

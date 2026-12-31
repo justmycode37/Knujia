@@ -74,15 +74,14 @@ fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
     let new = NewTask { title, spec: Some(spec), first: a.first, needs: a.needs.clone().unwrap_or_default(), people: a.people.clone() };
     let (task, was_there) = add(tx, who, &[new], &origin)?.remove(0);
     let parts = split(tx, who, &task, &a.tasks)?;
-    // An idle agent turning a person's message into one task almost always builds it right away.
+    // An agent without a task that makes exactly one means its own next work. Several are a plan.
     let mut started = false;
-    if a.asked_in.is_some()
-        && !who.person
+    if !who.person
         && !was_there
         && parts.is_empty()
         && task.state == TaskState::Open
         && unmet(tx, task.id)?.is_empty()
-        && work::current(tx, &who.name)?.is_none()
+        && work::current(tx, &who.name)?.is_none_or(|w| w.is_loose())
     {
         let (mut w, _) = work::claim(tx, who, &task)?;
         work::go_to(tx, &mut w)?;
@@ -91,7 +90,7 @@ fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
     Ok(reply! {
         "task": line(tx, &tx.task(task.id)?, was_there)?,
         "parts": parts,
-        "next": started.then_some("Started; edit and land directly."),
+        "next": started.then_some("Started; edit and land directly. If it is for others: state open."),
     })
 }
 
@@ -315,12 +314,16 @@ fn change(tx: &Tx, who: &Caller, task: &Task, a: &Args) -> Result<Reply> {
 
 /// What of it is on its way to trunk still lands, unless nobody wants it any more. The reply says so.
 fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str) -> Result<Reply> {
-    if state == TaskWord::Cancelled && task.is_goal() && !who.person {
-        return Err(err!("not_yours", "{} is what a person wishes for, and only a person gives that up.", task.id).status(403).next("Tell them why, and what you would do instead: say --to person --options <what you would do>."));
+    if state == TaskWord::Cancelled && task.is_goal() && !who.person && !is_their_word(tx, task, note)? {
+        return Err(err!("not_yours", "{} is what a person wishes for, and only a person gives that up.", task.id).status(403)
+            .next(format!("Tell them why, and what you would do instead: say --to person,{} --options <what you would do>.", task.id))
+            .next(format!("If they have said so since, name the task or the message where they did: task {} --state cancelled --note <T11, or M7>.", task.id)));
     }
     // What nobody is on belongs to everybody.
     if let Some(whose) = task.agent.as_ref().filter(|whose| !who.person && ![*whose, &task.made_by].contains(&&who.name)) {
-        return Err(err!("not_yours", "{whose} is on {}, so only they, whoever made it or a person can say that it is {state}.", task.id).status(403).next(format!("Tell them: say --to {}.", task.id)));
+        return Err(err!("not_yours", "{whose} is on {}, so only they, whoever made it or a person can say that it is {state}.", task.id).status(403)
+            .next(format!("Tell them: say --to {}.", task.id))
+            .next(format!("If {whose} has stopped: after half an hour of silence {0} is free by itself, and start {0} goes on from their last save.", task.id)));
     }
     if state == TaskWord::Done && note.is_empty() && task.state != TaskState::Done {
         return Err(err!("bad_input", "Say in \"note\" what came out of {}.", task.id).next("A task that changes files closes by itself when its work lands."));
@@ -385,6 +388,26 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
     }
     let ids: Vec<SubmissionId> = steps.iter().map(|s| s.id).collect();
     Ok(reply! { "on_the_way": some(&ids, 10), "next": ends })
+}
+
+/// Whether this names something that a person has said since they wished for the task: another wish,
+/// a message, or a question that has its answer. What it means, only the reader can tell.
+pub fn is_their_word(view: &View, task: &Task, text: &str) -> Result<bool> {
+    for id in names::refs(text) {
+        let found: Option<i64> = match id {
+            Ref::Task(id) => view.value("SELECT 1 FROM tasks WHERE id = ?1 AND id > ?2 AND wish <> ''", (id, task.id))?,
+            Ref::Message(id) => view.value(
+                "SELECT 1 FROM messages m WHERE m.id = ?1 AND m.at > ?2
+                   AND (m.state = 'decided' OR EXISTS (SELECT 1 FROM messages said JOIN agents ON name = said.sender AND person WHERE m.id IN (said.id, said.reply_to)))",
+                (id, task.at),
+            )?,
+            _ => None,
+        };
+        if found.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn because(note: &str) -> String {
@@ -478,7 +501,8 @@ const CHOICE: usize = 30;
 /// The best task to begin: what people wish for comes first, then what is urgent, then what is far
 /// from everyone else's edits. Nothing of `taken`, and only what belongs to `below` if that is given.
 /// One that this agent has given back only comes up again when something has happened to it since,
-/// such as its parts being done.
+/// such as its parts being done. And if whoever gave it back has asked a person about it, nobody is
+/// sent there before there is an answer.
 pub fn pick(view: &View, who: &Caller, taken: &[&str], below: Option<TaskId>) -> Result<Option<Task>> {
     let ready: Vec<TaskId> = view.column(
         &format!("SELECT tasks.id FROM tasks LEFT JOIN tasks goal ON goal.id = tasks.goal
@@ -486,6 +510,8 @@ pub fn pick(view: &View, who: &Caller, taken: &[&str], below: Option<TaskId>) ->
            AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.{TO_DO})
            AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
              AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
+           AND tasks.id NOT IN (SELECT w.task FROM messages m JOIN workspaces w ON w.id = m.workspace
+             WHERE m.due IS NOT NULL AND m.state = 'open' AND w.state = 'closed' AND w.task IS NOT NULL)
            AND (?2 IS NULL OR tasks.id IN (
              WITH RECURSIVE below(id) AS (SELECT needs FROM task_needs WHERE task = ?2 UNION SELECT n.needs FROM task_needs n JOIN below ON n.task = below.id) SELECT id FROM below))
          ORDER BY tasks.priority >= 100 DESC, tasks.wish <> '' OR goal.id IS NOT NULL DESC, coalesce(goal.priority, tasks.priority) DESC, tasks.priority DESC, tasks.id"),

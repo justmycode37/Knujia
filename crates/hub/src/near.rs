@@ -294,6 +294,8 @@ struct Meeting {
     /// `store(), set() in src/work.rs`
     place: String,
     merges: bool,
+    /// The other one has it from here, and needn't hear of it.
+    is_known: bool,
 }
 
 impl Meeting {
@@ -327,20 +329,21 @@ fn meetings(view: &View, w: &Workspace) -> Result<Vec<(Workspace, Vec<Meeting>)>
     let mut found = vec![];
     for other in near.into_iter().filter(|w| view.project.is_here(&w.agent) && is_readable(w)) {
         let theirs = footprint(view, &other)?;
-        let taken = taken::had(view, &other, &w.agent)?;
+        let (taken, given) = (taken::had(view, &other, &w.agent)?, taken::had(view, w, &other.agent)?);
         let mut places = vec![];
         for f in &mine.files {
-            let Some(g) = theirs.file(&f.path).or_else(|| theirs.file(f.was.as_deref()?)).filter(|g| taken.get(&g.path) != Some(&g.after)) else { continue };
-            let path = || f.path.clone();
+            let Some(g) = theirs.file(&f.path).or_else(|| theirs.file(f.was.as_deref()?)).filter(|g| !taken.contains(&taken::has(&g.path, g.after))) else { continue };
+            let is_known = given.contains(&taken::has(&f.path, f.after));
+            let mut meet = |place, merges| places.push(Meeting { path: f.path.clone(), place, merges, is_known });
             if f.after.is_some() != g.after.is_some() {
-                places.push(Meeting { place: format!("one of you deletes {}", f.path), path: path(), merges: false });
+                meet(format!("one of you deletes {}", f.path), false);
             } else if let Some(place) = collision(view, w, f, &other, g)? {
-                places.push(Meeting { place, path: path(), merges: false });
+                meet(place, false);
             } else {
                 let both = f.changes.iter().filter(|c| c.kind == Kind::Function && g.changes.iter().any(|d| (&d.name, d.kind) == (&c.name, c.kind)));
                 let both = some(both.map(|c| called(&c.name, c.kind)), 4);
                 if !both.is_empty() {
-                    places.push(Meeting { place: format!("{both} in {}", f.path), path: path(), merges: true });
+                    meet(format!("{both} in {}", f.path), true);
                 }
             }
         }
@@ -455,9 +458,9 @@ pub fn over(tx: &Tx, w: WorkspaceId) -> Result<()> {
 }
 
 /// From here on the workspace is other work. Whoever has met its agent there meets them for the first
-/// time now, and both sides hear it.
+/// time now, and both sides hear it. What they have of each other they still have.
 pub fn begin_anew(tx: &Tx, w: WorkspaceId) -> Result<()> {
-    tx.run("DELETE FROM told WHERE workspace = ?1 OR other = ?1 AND workspace IN (SELECT id FROM workspaces WHERE state = 'active')", (w,)).map(drop)
+    tx.run("DELETE FROM told WHERE what NOT LIKE 'has %' AND (workspace = ?1 OR other = ?1 AND workspace IN (SELECT id FROM workspaces WHERE state = 'active'))", (w,)).map(drop)
 }
 
 /// Whether this is with the hub as it is. Then it is for the others to get along with it.
@@ -483,7 +486,7 @@ pub fn watch(ctx: &Ctx) -> Result<()> {
                 let is_new = |what: &str| first_time(tx, me.id, them.id, what);
                 let mut news = vec![];
                 let by_a_person = them.is_loose() && tx.is_person(&them.agent)?;
-                for meeting in places {
+                for meeting in places.iter().filter(|meeting| me.id == w.id || !meeting.is_known) {
                     if is_new(&meeting.key())? {
                         // A person's folder stays as it is until somebody does that.
                         let settle = if by_a_person && !meeting.merges { format!(". Only you can settle that: undo {} --at {}", meeting.path, them.agent) } else { String::new() };
@@ -524,7 +527,7 @@ pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
     let others = others(view, who, Some(paths))?;
     for w in others.iter().take(5) {
         let (print, taken) = (footprint(view, w)?, taken::had(view, w, who)?);
-        let files = print.files.iter().filter(|f| taken.get(&f.path) != Some(&f.after)).filter(|f| paths.iter().any(|path| is_in(&f.path, path) || f.was.as_ref().is_some_and(|was| is_in(was, path))));
+        let files = print.files.iter().filter(|f| paths.iter().any(|path| is_in(&f.path, path) || f.was.as_ref().is_some_and(|was| is_in(was, path)))).filter(|f| !taken.contains(&taken::has(&f.path, f.after)));
         let edits: Vec<String> = files.take(3).map(Touched::in_words).collect();
         if edits.is_empty() {
             continue;

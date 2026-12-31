@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn begin(world: &World, session: &str, title: &str) {
@@ -79,18 +78,18 @@ fn a_command_in_the_persons_folder_runs_in_the_agents_own_copy() {
     assert_eq!((read(&theirs).as_str(), read(&own).as_str()), ("one\n", "two\n"));
     assert_eq!(shell(&own), Value::Null);
     assert_eq!(world.hook("s1", "PreToolUse", "Bash", json!(7)), Value::Null);
-    let named = json!({ "command": "cat .knujia/agents/opus/a.txt" });
-    assert_eq!(world.hook("s1", "PreToolUse", "Bash", named), Value::Null, "that is no path in the copy");
     // What isn't in the copy is only there.
     std::fs::create_dir(world.dir.join("new")).unwrap();
     assert_eq!(shell(&world.dir.join("new")), Value::Null);
 }
 
 /// `cd <own> && npm run dev & npm test` takes only the server there: the shell puts the `cd` into the
-/// background with it, and the rest wrote into the person's files.
+/// background with it, and the rest wrote into the person's files. And one that named a copy, if only
+/// in a comment, stayed where it was.
 #[test]
-fn no_command_writes_into_the_persons_folder_whatever_it_does_in_the_background() {
-    let world = World::with(&[("a.txt", "one\n")]);
+fn no_command_writes_into_the_persons_folder_whatever_it_does_or_says() {
+    let world = World::with(&[("a.txt", "one\n"), ("build.sh", "echo two > a.txt\n"), ("web/a", ""), ("api/go.sh", "echo two > ../a.txt\n")]);
+    let there = format!("cd \"{}\" && sh build.sh", world.dir.display());
     let lines = [
         "true & sh <<'E'\necho two > a.txt\nE",
         "sleep 0.01 & echo two > a.txt",
@@ -105,20 +104,112 @@ fn no_command_writes_into_the_persons_folder_whatever_it_does_in_the_background(
         "false && true || echo two > a.txt; true",
         "(cd /; true); ! false; echo two > a.txt # done",
         "true && cat <<'E' > a.txt\ntwo\nE",
+        "sh build.sh # see .knujia/agents/opus/a.txt",
+        "cd .knujia/agents/opus && sh build.sh",
+        "echo 'It is in .knujia/agents/opus' && sh build.sh",
+        "cat .knujia/agents/opus/a.txt; sh build.sh",
+        "cd web; true & cd ../api && sh go.sh",
+        "cd $PWD && true & sh build.sh",
+        "true&>a.txt; echo two > a.txt",
+        &there,
+        &format!("# Generate; and build.\n{}", there.replace("&&", ";")),
     ];
-    let hook = |line: &str| world.hook("s1", "PreToolUse", "Bash", json!({ "command": line }))["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap().to_string();
+    let hook = |line: &str| world.hook("s1", "PreToolUse", "Bash", json!({ "command": line }))["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap_or(line).to_string();
     let read = |dir: &std::path::Path| std::fs::read_to_string(dir.join("a.txt")).unwrap();
+    let shells = || ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash"].into_iter().filter(|shell| std::path::Path::new(shell).exists());
+    let run = |shell: &str, command: &str, dir: &std::path::Path| {
+        std::fs::write(world.desk("opus").join("a.txt"), "one\n").unwrap();
+        // It waits for what is in the background, too: that has the same output.
+        std::process::Command::new(shell).args(["-c", command]).current_dir(dir).output().unwrap();
+    };
     for line in lines {
         let command = hook(line);
-        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"].into_iter().filter(|shell| std::path::Path::new(shell).exists()) {
-            std::fs::write(world.desk("opus").join("a.txt"), "one\n").unwrap();
-            // It waits for what is in the background, too: that has the same output.
-            std::process::Command::new(shell).args(["-c", &command]).current_dir(&world.dir).output().unwrap();
+        for shell in shells() {
+            run(shell, &command, &world.dir);
             assert_eq!((read(&world.dir).as_str(), read(&world.desk("opus")).as_str()), ("one\n", "two\n"), "{shell}: {command}");
         }
     }
+    let own = world.desk("opus");
+    // Only what is in the background goes to web, but in zsh the rest does, too. It stays that way.
+    let line = "cd web && true & cd api && sh go.sh";
+    let command = hook(line);
+    for shell in shells() {
+        run(shell, line, &own);
+        let as_written = read(&own);
+        run(shell, &command, &world.dir);
+        assert_eq!((read(&world.dir), read(&own)), ("one\n".into(), as_written.clone()), "{shell}: {command}");
+        assert!(shell == "/bin/zsh" || as_written == "two\n", "{shell}");
+    }
+    // `.knujia/agents/opus` is no place in the copy: an edit there would be lost without a word.
+    let at_home = |line: &str| world.hook_at(&own, "s1", "PreToolUse", "Bash", json!({ "command": line }));
+    let lost = "mkdir -p .knujia/agents/opus/web && echo edit > .knujia/agents/opus/web/a.txt";
+    for line in [lost, "echo x | tee .knujia/agents/opus/web", "cp a.txt ./.knujia/agents/opus/web", "cd web; echo x > ../.knujia/agents/opus/web"] {
+        for said in [world.hook("s1", "PreToolUse", "Bash", json!({ "command": line })), at_home(line)] {
+            assert!(reason(&said).ends_with(&format!("Yours has the same file: {}/web", own.display())), "{said}");
+        }
+    }
+    let edit = world.hook("s1", "PreToolUse", "Write", json!({ "file_path": own.join(".knujia/agents/opus/a.txt") }));
+    assert!(reason(&edit).ends_with(&format!("Yours has the same file: {}/a.txt", own.display())), "{edit}");
+    // At any depth, as a shell stays where a command has gone.
+    let in_web = |tool: &str, input: Value| world.hook_at(&own.join("web"), "s1", "PreToolUse", tool, input);
+    for said in [in_web("Bash", json!({ "command": lost })), in_web("Write", json!({ "file_path": ".knujia/agents/opus/web/a.txt" }))] {
+        assert!(reason(&said).contains(&format!("Yours has the same file: {}/web", own.display())), "{said}");
+    }
+    // Nobody is told to delete their own directory.
+    for said in [at_home("rm -rf .knujia/agents/opus"), in_web("Bash", json!({ "command": "rm -rf .knujia/agents/opus/" })), at_home("rm -rf .knujia/agents"), at_home("mkdir web/.knujia"), at_home(&format!("rm -rf '{}'", world.dir.display()))] {
+        assert!(!reason(&said).contains("same file") && reason(&said).contains(&format!("your own directory, {}:", own.display())), "{said}");
+    }
+    // The crew has its home and its temporary files there.
+    for line in ["mkdir -p .knujia/home/x", "echo x > .knujia/tmp/.knujia/agents/opus/a.txt", "cd .knujia/tmp/.knujia/agents/opus && ls"] {
+        assert_eq!(at_home(line), Value::Null, "{line}");
+    }
+    let there_again = at_home("cd .knujia/agents/opus && sh build.sh");
+    assert_eq!(there_again["hookSpecificOutput"]["updatedInput"]["command"], format!("cd '{}/' && sh build.sh", own.display()));
+    // Nor is Git's root. Whoever only speaks of them is free to.
+    let root = "cd \"$(git rev-parse --show-toplevel)\" && sh build.sh";
+    for said in [world.hook("s1", "PreToolUse", "Bash", json!({ "command": root })), at_home(root)] {
+        assert!(reason(&said).ends_with(&format!("your own copy, which is {}", own.display())), "{said}");
+    }
+    for line in ["grep -rn 'rev-parse --show-toplevel' .", "echo 'my copy: .knujia/agents/opus'"] {
+        assert!(hook(line).ends_with(&format!("' && {line}")) && at_home(line).is_null(), "{line}");
+    }
+    // What is next to the project isn't next to the copy.
+    let side = world.dir.with_file_name("side");
+    std::fs::create_dir(&side).unwrap();
+    assert_eq!(hook("cd ../side && ls"), format!("cd '{}' && ls", side.display()));
+    // Whoever stands in their own copy gets the same help.
+    let instead = at_home(&there)["hookSpecificOutput"]["updatedInput"]["command"].to_string();
+    assert!(instead.contains(&own.display().to_string()) && instead.ends_with("' && sh build.sh\""), "{instead}");
+    for line in [format!("({there})"), format!("ls; {there}"), format!("if true; then {there}; fi")] {
+        let said = at_home(&line);
+        assert!(reason(&said).ends_with(&format!("Go to the same place there: cd '{}/'", own.display())), "{said}");
+    }
+    for line in [format!("ls # ({there})"), format!("echo '({there})'"), "cd /tmp && ls".into(), "cd .. ; ls".into()] {
+        assert_eq!(at_home(&line), Value::Null, "{line}");
+    }
+    // Behind "&&" there has to be something.
+    for nothing in ["# nothing to do", "", " # a\n\n# b\n"] {
+        assert_eq!(hook(nothing), nothing);
+    }
     // Claude Code asks the person about every command that it can't follow.
     assert!(hook("npm test 2>&1 | tail").ends_with("' && npm test 2>&1 | tail"));
+}
+
+/// The crew of a project in Documents works in the hub's home, in a place that looks like the folder.
+#[test]
+fn a_command_stays_in_the_own_copy_wherever_that_is() {
+    let world = World::with(&[("web/a.txt", "one\n")]);
+    let camp = world.dir.with_file_name("camp");
+    std::fs::create_dir_all(camp.join(".knujia")).unwrap();
+    std::fs::copy(world.dir.join(".knujia/config.json"), camp.join(".knujia/config.json")).unwrap();
+    let own = camp.join(".knujia/agents/opus");
+    let shell = |dir: &std::path::Path, line: &str| world.hook_at(dir, "s1", "PreToolUse", "Bash", json!({ "command": line }));
+    let line = format!("cd '{}' && ls", camp.join("web").display());
+    for dir in [&camp, &own] {
+        assert_eq!(shell(dir, &line)["hookSpecificOutput"]["updatedInput"]["command"], format!("cd '{}' && ls", own.join("web").display()));
+        assert!(reason(&shell(dir, "echo x > .knujia/agents/opus/web/a.txt")).ends_with(&format!("{}/web/a.txt", own.display())));
+        assert!(reason(&shell(dir, "ls $(git rev-parse --show-toplevel)")).ends_with(&own.display().to_string()));
+    }
 }
 
 /// Codex stays in the person's folder for good. When its patch was refused there, it believed that it
@@ -483,7 +574,7 @@ fn a_wish_is_done_by_itself() {
 #[test]
 fn the_crew_of_a_project_in_documents_works_where_a_browser_starts() {
     let script = format!(
-        "[ \"$1\" = auth ] && exit\n[ -e done ] && exit\necho '{{\"session_id\":\"s\"}}'\n'{0}' start && pwd -P > where.txt && '{0}' land 'Say where' 'They want it' && touch done\n",
+        "[ \"$1\" = auth ] && exit\n[ -e done ] && exit\necho '{{\"session_id\":\"s\"}}'\n'{0}' start && mkdir .vscode && echo '{{}}' > .vscode/tasks.json && pwd -P > where.txt && '{0}' land 'Say where' 'They want it' && touch done\n",
         env!("CARGO_BIN_EXE_knujia")
     );
     let world = World::on(&[("claude", &script)], &[]);
@@ -508,8 +599,10 @@ fn the_crew_of_a_project_in_documents_works_where_a_browser_starts() {
     person("Documents/tents", &["task", "Say where you are"]);
     until("it says where", &|| folder.join("where.txt").exists());
     let camp = std::fs::read_to_string(folder.join("where.txt")).unwrap();
-    let camp = Path::new(camp.trim());
+    let camp = std::path::Path::new(camp.trim());
     assert!(camp.starts_with(world.home().canonicalize().unwrap()) && camp.ends_with(".knujia/agents/claude"), "{camp:?}");
+    // Only what the folder's own programs may run by themselves stays there.
+    assert!(camp.join(".vscode/tasks.json").exists() && !folder.join(".vscode").exists());
     // What is installed comes along, and what is secret doesn't.
     until("it has the packages", &|| camp.join("node_modules/x/index.js").exists());
     assert!(!camp.join(".env").exists());

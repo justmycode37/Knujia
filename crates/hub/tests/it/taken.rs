@@ -531,3 +531,51 @@ fn a_person_never_gets_two_versions_of_somebody_elses_work() {
     assert!(eva.fails("undo", json!({ "what": "a.txt", "at": "ann" })).is("collides"));
     assert_eq!(eva.read("a.txt"), CHEESE);
 }
+
+/// One had stopped, and nobody could know that yet. Whoever went on with its files was warned about them.
+#[test]
+fn whoever_takes_the_files_of_an_agent_along_hears_only_what_is_new_there() {
+    let world = World::with(&[("a.txt", A), ("b.txt", A)]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Cheese");
+    ann.write("a.txt", CHEESE);
+    ann.save();
+    ben.start("What ann has begun");
+    ben.ok("undo", json!({ "what": ".", "at": "ann" }));
+    let quiet = |ben: &mut Agent, text: &str| {
+        ben.write("a.txt", text);
+        let heard = [ben.save().to_string(), ben.news(), ben.ok("show", json!({ "what": "a.txt" }))["near"].to_string()];
+        assert!(!heard.iter().any(|heard| heard.contains("ann")), "{heard:?}");
+    };
+    quiet(&mut ben, &CHEESE.replace("cheese", "blue cheese"));
+    // She is still there, and hears of him. He knows what she has.
+    ann.write("b.txt", CHEESE);
+    let heard = ann.save().to_string();
+    assert!(heard.contains("those of ben don't merge: line 2 in a.txt"), "{heard}");
+    quiet(&mut ben, &CHEESE.replace("cheese", "old cheese"));
+    // But not what he hasn't got from her, nor what she does with it from now on.
+    ben.write("b.txt", &CHEESE.replace("cheese", "wine"));
+    let news = ben.save().to_string();
+    assert!(news.contains("those of ann don't merge: line 2 in b.txt") && !news.contains("a.txt"), "{news}");
+    ann.write("a.txt", &CHEESE.replace("cheese", "red cheese"));
+    ann.save();
+    let news = ben.save().to_string();
+    assert!(news.contains("those of ann don't merge: line 2 in a.txt"), "{news}");
+}
+
+#[test]
+fn whoever_has_landed_a_first_step_still_has_the_files_of_the_other() {
+    let world = World::with(&[("a.txt", A), ("b.txt", A)]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Cheese");
+    ann.write("a.txt", CHEESE);
+    ann.write("b.txt", CHEESE);
+    ann.save();
+    ben.start("What ann has begun");
+    ben.ok("undo", json!({ "what": ".", "at": "ann" }));
+    ben.write("b.txt", A);
+    assert!(ben.ok("land", json!({ "summary": "Cheese", "why": "A test", "more": true })).get("landed").is_some());
+    ben.write("b.txt", &CHEESE.replace("cheese", "old cheese"));
+    let heard = [ben.save().to_string(), ben.news()];
+    assert!(!heard.iter().any(|heard| heard.contains("ann")), "{heard:?}");
+}

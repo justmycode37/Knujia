@@ -246,7 +246,8 @@ fn landing_the_same_again_gives_the_check_another_try() {
     let world = World::with(&[("a.txt", CODE)]);
     let flag = tempfile::tempdir().unwrap();
     let flag = flag.path().canonicalize().unwrap().join("open");
-    world.check(&format!("! grep -q 1 a.txt || [ -f {} ]", flag.display()));
+    // Of what lies outside of its walls, a check sees only links.
+    world.check(&format!("! grep -q 1 a.txt || [ -L {} ]", flag.display()));
     let _line = world.line();
     let mut ann = world.agent("ann");
     ann.start("One");
@@ -254,7 +255,7 @@ fn landing_the_same_again_gives_the_check_another_try() {
     ann.land("One");
     world.settled();
     assert!(ann.news().contains("fails the check"));
-    std::fs::write(&flag, "").unwrap();
+    std::os::unix::fs::symlink("anywhere", &flag).unwrap();
     ann.land("One");
     world.settled();
     assert!(ann.news().contains("S3 landed"));
@@ -936,9 +937,7 @@ fn whoever_takes_what_is_best_hears_with_its_landing_what_comes_next() {
     let world = World::new();
     world.check("true");
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    for title in ["One", "Two", "Three"] {
-        ben.ok("task", json!({ "title": title }));
-    }
+    ben.ok("task", json!({ "tasks": [{ "title": "One" }, { "title": "Two" }, { "title": "Three" }] }));
     let land = |summary: &str| json!({ "summary": summary, "why": "-" });
     assert_eq!(ann.ok("start", json!({}))["task"], "T1 One");
     ann.write("a.txt", &CODE.replace("one", "1"));

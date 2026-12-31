@@ -236,7 +236,7 @@ impl crate::project::Tx<'_> {
 }
 
 /// These mean something else wherever a name can stand.
-const NOT_NAMES: &[&str] = &["agents", "all", "everyone", "hub", "human", "knujia", "me", "nobody", "person", "somebody", "system", "team", "trunk", "user", "you"];
+const NOT_NAMES: &[&str] = &["admin", "agents", "all", "everyone", "hub", "human", "knujia", "me", "nobody", "owner", "person", "root", "somebody", "system", "team", "trunk", "user", "you"];
 
 fn good_name(name: &str) -> Result<&str> {
     let letters = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn names_that_mean_something_else_are_refused() {
-        for name in ["", "T4", "all", "Person", "user", "Human", "system", "you", "team", "agents", "a/b", "-a", "a b", &"a".repeat(41)] {
+        for name in ["", "T4", "all", "Person", "user", "Human", "Admin", "system", "you", "team", "agents", "a/b", "-a", "a b", &"a".repeat(41)] {
             assert!(good_name(name).unwrap_err().is("bad_name"), "{name}");
         }
         assert!(good_name("opus-2.b_c").is_ok());

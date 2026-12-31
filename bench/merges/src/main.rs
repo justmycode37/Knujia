@@ -1,6 +1,6 @@
 use knujia_code::Meaning;
 use knujia_core::diff::{hunks, is_text, lines};
-use knujia_core::merge::{FileMerge, Labels, Options, Syntax, has_markers, merge_file, merge_text, merge_trees};
+use knujia_core::merge::{FileMerge, Labels, Options, has_markers, merge_file, merge_text, merge_trees};
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MemoryStore, Source};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -759,10 +759,8 @@ fn verify_clean(path: &str, base: &[u8], p1: &[u8], p2: &[u8], human: &[u8], got
     {
         return Outcome::Fine;
     }
-    // Real tree-sitter syntax check across 20 languages: if p1, p2, and human all parse cleanly
-    // and our merge introduces new syntax errors, it is unconditionally WRONG!
-    let is_valid = |text| Meaning.is_valid(path, text) != Some(false);
-    if !is_valid(got) && [p1, p2, human].into_iter().all(is_valid) {
+    // If all others can be read, and our merge can't, it is wrong.
+    if [p1, p2, human].into_iter().all(|text| knujia_code::breaks(path, text, got)) {
         return Outcome::Wrong;
     }
     // Delimiter balance fallback for languages without tree-sitter grammar

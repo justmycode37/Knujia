@@ -18,7 +18,7 @@ mod tests;
 
 pub use own::{Own, open_or_make};
 
-use index::{Dir, Entry, Index, Now, Place, Step};
+use index::{Dir, Entry, Index, Place, Step};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{self, Edits, FileRef, Source};
 use knujia_core::paths::{check_path, path_problem};
@@ -232,14 +232,13 @@ impl Locked<'_> {
         let mut other = BTreeSet::new();
         for path in private.values() {
             let (is, new) = (self.index.files().get(path), found.change.get(path));
-            let new = if new == Entry::default() { is } else { new };
-            if new.edit().is_none() {
+            // One that could be read, and is the same by now, is a file like any other.
+            if !is.is_hiding() || new.now.is_some_and(|now| Some(now.file) == is.base) && !found.left_out.iter().any(|(left_out, _)| left_out == path) {
                 continue;
             }
-            let unchanged = Entry { now: new.base.map(|file| Now { file, stat: None }), ..new };
             found.change.remove(path);
-            if unchanged != is {
-                found.change.set(path, unchanged);
+            if is.base.is_none() {
+                found.change.set(path, Entry::default());
             }
             other.insert(path.clone());
         }
@@ -295,8 +294,8 @@ impl Locked<'_> {
         let unread: Vec<Step> = steps.extract_if(.., |step| is_unread(&step.path)).collect();
         if !unread.is_empty() {
             let mut change = Dir::default();
-            for Step { path, after } in &unread {
-                change.set(path, Entry { now: after.map(|file| Now { file, stat: None }), ..self.index.files().get(path) });
+            for Step { path, .. } in &unread {
+                change.set(path, Entry::hiding(self.index.files().get(path).base));
             }
             private::add(&self.own, &unread.iter().map(|step| step.path.clone()).collect::<Vec<_>>()).map_err(|e| disk_error(&self.folder.state, e.into()))?;
             self.index.learn(&change);
@@ -366,7 +365,7 @@ impl Locked<'_> {
     fn moving<T>(&mut self, run: impl FnOnce(&mut Mover) -> Result<T>) -> Result<T> {
         let Folder { root: root_path, state, other, is_persons, .. } = self.folder;
         put::open(&self.own).and_then(|(waiting, new)| run(&mut Mover {
-            index: &mut self.index, root: self.root.as_fd(), state, own: &self.own, other: other.as_deref(), is_persons: *is_persons, kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], whole: None,
+            index: &mut self.index, root: self.root.as_fd(), state, own: &self.own, other: other.as_deref(), is_persons: *is_persons, kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], hides: false, whole: None,
         })).map_err(|e| disk_error(root_path, e))
     }
 }

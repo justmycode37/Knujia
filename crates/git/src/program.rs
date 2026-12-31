@@ -67,6 +67,8 @@ pub fn remote(repo: &Path) -> Command {
 }
 
 fn person(command: &mut Command) {
+    // A repository can name a program there that Git runs whenever it looks at the index.
+    command.args(["-c", "core.fsmonitor=false"]);
     // A hub that was started from a Git hook would otherwise work in that repository. And what a person can do
     // with a token in their environment, their hub can't: it has none of that.
     ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GH_TOKEN", "GITHUB_TOKEN"].iter().for_each(|name| _ = command.env_remove(name));

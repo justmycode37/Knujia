@@ -176,8 +176,12 @@ pub fn change(look: &Look, id: ChangeId) -> Result<Reply> {
     let c = look.view.get_change(id)?;
     let before: Option<Hash> = look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))?;
     let kind = if c.kind == ChangeKind::Land { String::new() } else { format!(" ({})", c.kind) };
-    let said = if look.closely { vec![] } else { crate::talk::about_change(look.view, id)? };
-    let reply = reply! { "change": format!("{}{kind}", change_line(&c)), "said": look.fit(said, 5, "") };
+    let mut reply = reply! { "change": format!("{}{kind}", change_line(&c)) };
+    if !look.closely {
+        let reviews = c.submission.map(|s| reviews::words(look.view, s)).transpose()?.unwrap_or_default();
+        reply.put("reviews", look.fit(reviews.iter().map(|r| short(r, 4000)), 10, ""));
+        reply.put("said", look.fit(crate::talk::about_change(look.view, id)?, 5, ""));
+    }
     told(look, reply, c.task, [&c.why, &c.ruled_out], &c.detail, [before.unwrap_or(*EMPTY_TREE), c.tree], &id.to_string(), &ChangeId(id.0 - 1).to_string())
 }
 
@@ -187,7 +191,7 @@ fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
         "submission": format!("{id} by {}, {} ago: {}", s.agent, ago(s.at), one_line(&s.summary, 100)),
         "state": s.change.map_or_else(|| s.state.to_string(), |c| format!("{} as {c}", s.state)),
         "waits_for": if s.state == Landing::Open { landing::gates(look.view, &s)? } else { vec![] },
-        "reviews": reviews::visible(look.view, look.who, &s)?.iter().filter(|_| !look.closely).map(|r| short(r, 400)).collect::<Vec<_>>(),
+        "reviews": if look.closely { vec![] } else { look.fit(reviews::visible(look.view, look.who, &s)?.iter().map(|r| short(r, 4000)), 10, "") },
     };
     told(look, reply, s.task, [&s.why, &s.ruled_out], &s.detail, [s.base_tree, s.tree], &id.to_string(), &format!("before:{id}"))
 }
@@ -202,24 +206,9 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
         reply.put("ruled_out", short(ruled_out, 400));
         // Passing checks and proof are noise on a landed change; failures keep their output.
         let mut detail = detail.clone();
-        ["run", MADE_ON].iter().for_each(|key| _ = detail.shift_remove(*key));
+        ["run", "reviews", MADE_ON].iter().for_each(|key| _ = detail.shift_remove(*key));
         if !detail.contains_key("output") {
             ["checks", "proof", "numbers"].iter().for_each(|key| _ = detail.shift_remove(*key));
-            if let Some(reviews) = detail.get("reviews").and_then(|v| v.as_array()) {
-                let compact: Vec<serde_json::Value> = reviews
-                    .iter()
-                    .filter_map(|r| {
-                        let by = r.get("by")?.as_str()?;
-                        let text = r.get("text").and_then(|v| v.as_str()).unwrap_or_default();
-                        let repaired: Vec<&str> = r.get("repaired").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).collect();
-                        let fix = if repaired.is_empty() { String::new() } else { format!(" (repaired {})", some(repaired, 4)) };
-                        Some(serde_json::Value::String(format!("{by}{fix}: {}", one_line(text, 120))))
-                    })
-                    .collect();
-                if !compact.is_empty() {
-                    detail.insert("reviews".into(), serde_json::Value::Array(compact));
-                }
-            }
         }
         let most = if detail.contains_key("output") { 2400 } else { 500 };
         reply.put("how_it_went", short(&render(&serde_json::Value::Object(detail)), most));

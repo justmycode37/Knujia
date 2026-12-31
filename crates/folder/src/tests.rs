@@ -992,11 +992,14 @@ fn a_link_that_appears_in_the_middle_leads_nowhere() {
 #[test]
 fn a_watched_folder_misses_nothing() {
     // Elsewhere the others are different files, which no snapshot can hold together.
-    let names = &["a", "c", "new", "b", "B", "ä", "a\u{308}"][..if cfg!(target_os = "macos") { 7 } else { 3 }];
-    for seed in seeds(1) {
+    let names = ["a", "c", "new", "b", "B", "ä", "a\u{308}"];
+    // With few names, things come back to where they were. And a person's folder keeps what an agent's doesn't.
+    let forms = [(3, false), (3, true), (7, false), (7, true)].into_iter().filter(|(few, _)| *few == 3 || cfg!(target_os = "macos"));
+    for (seed, (few, is_persons)) in seeds(1).flat_map(|seed| forms.clone().map(move |form| (seed, form))) {
+        let names = &names[..few];
         let (mut r, mut w) = (Random(seed), World::new());
         w.go(&random_files(&mut r));
-        let folder = w.folder();
+        let folder = Folder { is_persons, ..w.folder() };
         folder.watch();
         assert_eq!(folder.watch.get().unwrap().is_some(), cfg!(target_os = "macos"));
         let mut log = vec![];
@@ -1035,10 +1038,28 @@ fn a_watched_folder_misses_nothing() {
             locked.scan(None).unwrap();
             let edits = locked.index.edits().clone();
             assert_eq!(edits, locked.index.files().edits(), "seed {seed} step {step}");
-            let missed = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING, &private::listed(&locked.own).unwrap()).unwrap().change;
+            let private = private::listed(&locked.own).unwrap();
+            let mut missed = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING, &private).unwrap().change;
+            private.values().filter(|path| locked.index.files().get(path).is_hiding()).for_each(|path| missed.remove(path));
             locked.index.learn(&missed);
-            assert_eq!(edits, *locked.index.edits(), "seed {seed} step {step}: {log:#?}");
+            assert_eq!(edits, *locked.index.edits(), "seed {seed} step {step}, {} names, a person's: {is_persons}: {log:#?}", names.len());
         }
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_watched_folder_sees_an_edit_under_any_spelling_of_its_path() {
+    let mut w = World::new();
+    w.go(&files(&[("Src/Ä/a", "1"), ("Src/b", "1")]));
+    let folder = w.folder();
+    folder.watch();
+    let edits = || folder.lock(Duration::ZERO).unwrap().scan(None).unwrap().edits.into_iter().collect::<Vec<_>>();
+    assert!(edits().is_empty());
+    for (path, n) in ["src/ä/a", "SRC/a\u{308}/A", "Src/Ä/a", "src/A\u{308}/a"].into_iter().zip(2..) {
+        w.write(path, &n.to_string());
+        let hash = Hash::of(n.to_string().as_bytes());
+        assert!(matches!(&edits()[..], [(at, Some(file))] if at == "Src/Ä/a" && file.hash == hash), "{path}");
     }
 }
 
@@ -1307,6 +1328,39 @@ fn a_secret_is_known_by_its_name_or_by_the_key_in_it() {
     assert_eq!(edits(&w), [""; 0]);
     // Landing something in its place is possible.
     assert!(matches!(w.go(&files(&[("notes", "theirs")])), Put::Done { kept: Some(_) }));
+}
+
+/// A name can be on the list for what was there before.
+#[test]
+fn what_an_agent_does_to_a_file_of_the_project_is_seen_also_if_one_of_that_name_was_private() {
+    let mut w = World::new();
+    w.go(&files(&[(".gitignore", "made\n")]));
+    w.write("made", "here");
+    let all = files(&[(".gitignore", ""), ("made", "there")]);
+    w.go(&files(&[(".gitignore", "")]));
+    assert!(fs::read_to_string(w.at(".knujia/private")).unwrap().contains("made"));
+    assert!(matches!(w.go(&all), Put::Done { kept: Some(_) }));
+    assert_eq!(edits(&w), [""; 0]);
+    w.write("made", "better");
+    assert_eq!(edits(&w), ["made f"]);
+    fs::remove_file(w.at("made")).unwrap();
+    assert_eq!(edits(&w), ["made -"]);
+}
+
+/// Otherwise it would be sent as an edit of whoever works here, and there is nothing to send.
+#[test]
+fn what_could_not_be_put_in_place_of_an_unreadable_file_is_no_edit() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1"), ("large", "1")]));
+    fs::File::create(w.at("large")).unwrap().set_len(objects::MAX_FILE + 1).unwrap();
+    let to = w.snapshot(&files(&[("a", "2"), ("large", "2")]));
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    let from = w.send(&mut folder);
+    let (to, blobs) = w.answer(from, to);
+    w.write("a", "mine");
+    assert_eq!(put(&mut folder, &to, &blobs).unwrap(), Put::Changed);
+    assert_eq!(folder.scan(None).unwrap().edits.into_keys().collect::<Vec<_>>(), ["a"]);
 }
 
 /// What the hub hasn't got from here stays where a person has it, whatever lands in its place.

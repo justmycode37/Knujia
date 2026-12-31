@@ -50,11 +50,11 @@ pub fn serve(words: &[String]) -> Result<()> {
     let mut keys = vec![];
     std::io::stdin().read_to_end(&mut keys)?;
     let keys: Keys = serde_json::from_slice(&keys).unwrap_or_default();
-    let (mut host, mut port) = ("127.0.0.1", 7420);
+    let (mut host, mut port) = ("127.0.0.1", None);
     for pair in words.chunks(2) {
         match pair {
             [name, value] if name == "--host" => host = value,
-            [name, value] if name == "--port" && let Ok(number) = value.parse() => port = number,
+            [name, value] if name == "--port" && let Ok(number) = value.parse() => port = Some(number),
             _ => fail!("bad_input", "serve takes --host <address> and --port <number>."),
         }
     }
@@ -64,7 +64,13 @@ pub fn serve(words: &[String]) -> Result<()> {
     let server = Arc::new(Server::open(&home)?);
     // Nor does it belong to an agent's program that the last hub has left behind.
     desks(&home).iter().for_each(|dir| knujia_checks::sweep(dir));
-    let listeners = listen(host, port)?;
+    // Without a number it is where it was the last time.
+    let port = port.or(local::known_hub()?.and_then(|hub| hub.rsplit_once(':')?.1.parse().ok()));
+    let listeners = match port {
+        Some(port) => listen(host, port)?,
+        // Others on this computer may have a hub too, also one that begins at this moment.
+        None => (7420..7520).find_map(|port| listen(host, port).ok()).map_or_else(|| listen(host, 7420), Ok)?,
+    };
     let port = listeners[0].local_addr()?.port().to_string();
     let address = format!("http://127.0.0.1:{port}");
     server.hub.host(Arc::new(Computer { home: home.clone(), hub: address.clone(), keys: keys.clone() }));

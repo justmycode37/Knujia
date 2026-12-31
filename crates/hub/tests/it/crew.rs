@@ -660,6 +660,54 @@ fn a_sign_in_that_runs_out_is_renewed_outside_and_the_agent_goes_on() {
     assert_eq!(seat(&world, "claude").trouble, "Nobody is signed in to Claude Code: open it on this computer and sign in.");
 }
 
+/// An agent that sleeps or was sent home needs nothing, and a key of the person is good for ever.
+#[test]
+fn what_lets_a_program_in_is_there_only_while_it_runs() {
+    let computer = Computer::with(&["claude"]);
+    computer.keys.lock().insert("ANTHROPIC_API_KEY", "MARKER-1");
+    let world = computer.world();
+    let home = computer.desk("claude").join(".knujia/home/.claude");
+    let is_in = || home.join("key").exists() || home.join("settings.json").exists();
+    wish(&world, "One");
+    until(&world, "it starts", || computer.starts().len() == 1);
+    assert!(is_in());
+    // By itself, and it comes back for what it hasn't done.
+    computer.tell_to_end("claude");
+    until(&world, "it ends", || !is_in());
+    until(&world, "it goes on", || is_in() && computer.starts().len() == 2);
+    world.hub.end();
+    assert!(!is_in());
+    let world = world.restart();
+    computer.is_used_by(&world);
+    until(&world, "the next hub starts it", || is_in() && computer.starts().len() == 3);
+    world.person("ann").ok("send_home", json!({ "agent": "claude" }));
+    assert!(!is_in());
+    // Earlier hubs let it lie there.
+    let world = world.restart_after(|_| fs::write(home.join("key"), "left behind").unwrap());
+    until(&world, "it is taken away", || !is_in());
+}
+
+/// The person had sent the only other one home, and got a new one of the same kind a moment later.
+#[test]
+fn whoever_was_sent_home_is_not_replaced_for_what_only_they_could_take() {
+    let computer = Computer::with(&["claude", "codex"]);
+    let world = computer.world();
+    until(&world, "both are known", || world.project.candidates().len() == 2);
+    wish(&world, "A page for my friends");
+    until(&world, "the first", || !computer.starts().is_empty());
+    let mut author = at_work(&world, "claude");
+    author.write("a.txt", "one\n");
+    author.land("One");
+    until(&world, "the other one comes to try it", || computer.starts().len() == 2);
+    at_work(&world, "codex");
+    world.person("ann").ok("send_home", json!({ "agent": "codex" }));
+    computer.tell_to_end("claude");
+    until(&world, "claude has nothing to do", || !seat(&world, "claude").working);
+    settle(&world);
+    assert_eq!(world.project.crew().unwrap().iter().map(|seat| &*seat.agent).collect::<Vec<_>>(), ["claude"]);
+    assert_eq!(computer.starts().len(), 2);
+}
+
 /// Not a test: the program of the next one. What a program of Apple has in its environment nobody sees anyway.
 #[test]
 #[ignore = "started by another test"]

@@ -119,7 +119,7 @@ fn no_word_of_an_agent_looks_like_a_line_of_ours() {
     eve(&["undo", "C4", "--why", fenced]);
     landed("C5");
     has(hook("PostToolUse"), "has taken C4 out of trunk again");
-    let given = id(&eve(&["task", "--title", evil, "--spec", fenced]));
+    let given = id(&eve(&["task", "--tasks", &json!([{ "title": evil, "spec": fenced }]).to_string()]));
     ann("start", json!({ "what": given }));
     eve(&["task", "--task", &given, "--state", "cancelled", "--note", fenced]);
     has(hook("PostToolUse"), "isn't yours any more");

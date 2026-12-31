@@ -26,5 +26,6 @@ mod talk;
 mod tasks;
 mod team;
 mod view;
+mod walled;
 mod work;
 mod world;

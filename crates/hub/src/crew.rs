@@ -85,11 +85,22 @@ struct Running {
     refused: HashSet<(&'static str, Model)>,
 }
 
+impl Crew {
+    /// The hub ends, and takes all programs with it.
+    pub fn end(&self) {
+        if let Some(running) = self.running.try_lock_for(Duration::from_secs(1)) {
+            running.runs.values().for_each(|run| programs::lock_out(&run.dir));
+        }
+    }
+}
+
 impl Running {
     /// Before anybody is started, or it would be taken for something left behind.
     fn clean_up(&mut self, project: &Project) -> Result<()> {
         if !self.clean {
             project.read(members)?.iter().for_each(|m| knujia_checks::sweep(m.dir()));
+            // Also with those who are home: earlier hubs let them keep it.
+            project.read(|view| view.all::<Member>("", ()))?.iter().for_each(|m| programs::lock_out(m.dir()));
             self.clean = true;
         }
         Ok(())
@@ -106,6 +117,7 @@ struct Ready {
 /// A program at work.
 struct Run {
     process: Process,
+    dir: PathBuf,
     /// What it was let in with.
     pass: Option<Pass>,
     model: Model,
@@ -116,6 +128,14 @@ struct Run {
     takes: String,
     /// When it last printed something.
     heard: Duration,
+}
+
+/// What lets a program in lies in its home only while it runs. A key of the person is good for ever.
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.process.stop();
+        programs::lock_out(&self.dir);
+    }
 }
 
 /// One agent of the crew, for whoever shows the team.
@@ -409,6 +429,11 @@ pub fn can_grow(view: &View) -> Result<bool> {
 /// Brings somebody in, if a person waits for something that nobody here can take.
 fn grow(project: &Project, host: &Arc<dyn Host>, running: &mut Running) -> Result<()> {
     let all = project.read(members)?;
+    // Whoever the person has sent home isn't replaced by somebody else, and what only another model
+    // may take waits. An account that is used up is a different thing.
+    if !all.is_empty() && all.iter().filter(|m| m.until <= now()).count() >= project.read(wanted)? {
+        return Ok(());
+    }
     // As long as the person has agents of their own at work, those do it.
     let others = project.read(|view| view.value::<i64>("SELECT 1 FROM agents WHERE NOT person AND seen > ?1 AND name NOT IN (SELECT agent FROM crew)", (now() - NAP,)))?;
     let waiting_for = |who: Caller| project.read(|view| Ok(waiting(view, &who, running)?.filter(|what| !all.is_empty() || what.wished && others.is_none())));
@@ -530,13 +555,18 @@ fn begin(project: &Project, host: &Arc<dyn Host>, running: &mut Running, mut m: 
         model = Model::default();
     }
     let launch = Launch { model: &model, session: &m.session, prompt: &prompt, settings: &host.settings(program.name) };
+    // Before it can call: whoever is in the crew is behind walls.
+    project.write(|tx| m.store(tx))?;
     match program.start(&path, &launch, &**host, m.dir(), pass.as_ref()).and_then(|command| Process::start(command, m.dir())) {
         Ok(process) => {
-            project.write(|tx| m.store(tx))?;
-            running.runs.insert(m.agent, Run { process, pass, model, note, began, takes: what.what, heard: project.presence.clock() });
+            let dir = m.dir().into();
+            running.runs.insert(m.agent, Run { process, dir, pass, model, note, began, takes: what.what, heard: project.presence.clock() });
             Ok(true)
         }
-        Err(error) => ended(project, m, began, Ending::Broken(error.message.clone())).map(|()| true),
+        Err(error) => {
+            programs::lock_out(m.dir());
+            ended(project, m, began, Ending::Broken(error.message.clone())).map(|()| true)
+        }
     }
 }
 

@@ -23,6 +23,37 @@ fn a_check_reads_no_secrets() {
     assert_eq!(world.says("cat ~/.nvm/node ~/.dotnet/sdk"), "TOOLTOOL");
 }
 
+/// Whoever may ask when a file has changed gets its name from FSEvents, each time that it does.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_check_does_not_hear_which_closed_files_change() {
+    let mut world = World::new(1);
+    if inside() {
+        return;
+    }
+    let home = world.path("home");
+    let output = world.says(&format!("stat '{}/Documents/diary'", home.display()));
+    assert!(output.contains(REFUSED), "{output}");
+    // But it finds out where it is, and whether there are such places.
+    let output = world.says(&format!("stat -f there '{}' /tmp/ && cd ~ && realpath . > /dev/null && echo here", home.display()));
+    assert_eq!(output, "there\nthere\nhere");
+}
+
+/// `claude` in ~/.local/bin is a link to ~/.local/share/claude/versions.
+#[test]
+fn a_program_can_be_started_that_only_a_link_among_the_tools_leads_to() {
+    let mut world = World::new(1);
+    let [link, program] = ["home/.local/bin/greet", "home/.local/share/greet/1.0"].map(|path| world.path(path));
+    [&link, &program].iter().for_each(|path| fs::create_dir_all(path.parent().unwrap()).unwrap());
+    fs::write(&program, "#!/bin/sh\necho hello").unwrap();
+    fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&program, &link).unwrap();
+    if inside() {
+        return;
+    }
+    assert_eq!(world.says("PATH=~/.local/bin:$PATH; greet"), "hello");
+}
+
 #[test]
 fn a_check_writes_only_to_its_slot() {
     let mut world = World::new(1);
@@ -147,7 +178,8 @@ fn what_ordinary_tools_ask_for_is_there() {
     }
     for (line, says) in [
         ("sh -c 'sleep 60 & pgrep -P $$ > /dev/null && echo found; pkill -P $$ && echo ended' 2> /dev/null", "found\nended"),
-        ("ls /dev/fd/ | head -n 3", "0\n1\n2"),
+        // Whoever runs these tests may have more open than that.
+        ("ls /dev/fd/ | sort -n | head -n 3", "0\n1\n2"),
         ("echo a > /dev/stderr; echo b | tee /dev/stderr; exec 5> five; echo c > /dev/fd/5; cat five", "a\nb\nb\nc"),
         ("bash -c 'diff <(echo a) <(echo a) && echo same'", "same"),
     ] {

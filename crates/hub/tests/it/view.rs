@@ -3,7 +3,7 @@
 use super::world::World;
 use knujia_core::ids::*;
 use knujia_core::policy::{Check, Measure, Policy};
-use knujia_core::time::{Millis, now};
+use knujia_core::time::{Millis, now, worked};
 use knujia_core::{Hash, objects::EMPTY_TREE};
 use knujia_hub::rows::{Change, ChangeKind, Json};
 use knujia_hub::view::*;
@@ -362,7 +362,7 @@ fn a_wish_with_very_many_parts_is_there_at_once() {
     let columns = "c.hash, c.tree, c.kind, c.agent, c.model, c.submission, c.summary, c.why, c.ruled_out, c.detail";
     many(&world, N, &format!("INSERT INTO tasks (title, spec, priority, state, made_by, wish, goal, people, result, at, updated) SELECT 't', '', 1, 'done', 'ann', '', {}, 'Part ' || i, '', i, i FROM all_of", goal.0));
     sql(&world, &format!("INSERT INTO changes (id, task, people, at, {}) SELECT 1000000 + t.id, t.id, 'It works', t.at, {columns} FROM tasks t JOIN changes c ON c.id = (SELECT max(id) FROM changes) WHERE t.goal = {}", columns.replace("c.", ""), goal.0));
-    let took = |look: &dyn Fn()| (0..3).map(|_| { let begun = std::time::Instant::now(); look(); begun.elapsed() }).min().unwrap();
+    let took = |look: &dyn Fn()| (0..3).map(|_| { let before = worked(); look(); worked() - before }).min().unwrap();
     let open = took(&|| assert!(world.project.goal(goal, 0).unwrap().steps.iter().any(|s| s.text == format!("Part {N}"))));
     world.person("ben").ok("task", json!({ "task": goal, "state": "done", "note": "All of it." }));
     let today = took(&|| assert_eq!(world.project.today(0).unwrap().all, N));

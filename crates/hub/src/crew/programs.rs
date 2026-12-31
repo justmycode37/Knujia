@@ -88,6 +88,11 @@ pub fn tidy_up(dir: &Path) {
     }
 }
 
+/// Takes away what lets a program in.
+pub fn lock_out(dir: &Path) {
+    _ = signin::hand_over(dir, HOME, None);
+}
+
 fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|word| word.to_string()).collect()
 }

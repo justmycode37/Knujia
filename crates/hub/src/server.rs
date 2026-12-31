@@ -53,6 +53,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// How often the projects are looked after.
 const TICK: Duration = Duration::from_secs(3);
 const MINUTE: Duration = Duration::from_secs(60);
+const DAY: Duration = Duration::from_secs(24 * 3600);
 const LOG: u64 = 8 << 20;
 /// How long a call that goes on to a hub elsewhere gets to finish when this one ends.
 const HERE_LASTS: Duration = Duration::from_secs(1);
@@ -143,6 +144,7 @@ impl Server {
         // Whoever only waits for a hub elsewhere asks again, and is no reason to stay.
         let is_done = self.turns.available_permits() == AT_ONCE && self.beside.available_permits() == BESIDE;
         runtime.shutdown_timeout(if is_done { Duration::ZERO } else { LAST_CALL });
+        self.hub.end();
         log("hub ends");
         result
     }
@@ -310,6 +312,7 @@ impl Server {
                 let run = || {
                     let person = std::env::home_dir().unwrap_or_else(|| home.clone());
                     let slots = Slots::new(&home.join("slots").join(&this.name), at_once(), &person, &[home.parent().unwrap_or(&home)])?;
+                    slots.renew_after(DAY);
                     this.run_line(&slots, &until)
                 };
                 _ = says.send(run());

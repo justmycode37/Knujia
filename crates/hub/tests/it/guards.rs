@@ -417,6 +417,7 @@ fn when_trunk_fails_everybody_waits_for_the_repair_and_lands_with_it() {
 fn when_somebody_else_repairs_trunk_the_task_for_it_is_done() {
     let world = begin();
     world.check("test -e fixed");
+    world.once_it_passed();
     world.ran(None, &[FAIL, FAIL]);
     let mut eve = joins(&world, "eve");
     let _line = world.line();

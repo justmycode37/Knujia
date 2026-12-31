@@ -111,11 +111,17 @@ pub struct Shared {
 }
 
 /// Where the `origin` of a repository is, if whoever sits here may push to it right now, and has in
-/// front of them what everybody gets there: its main branch, not something half done. Nothing is
-/// pushed, nobody is asked for a password, and it takes seconds at most.
+/// front of them what everybody gets there: its main branch, not something half done. Trunk holds what is
+/// in the folder, so where Git has something else for that, a submodule or what a filter makes of a file
+/// (Git LFS, git-crypt), it would be replaced there, and what is encrypted could be read by everybody.
+/// Nothing is pushed, nobody is asked for a password, and it takes seconds at most.
 pub fn shared(dir: &Path) -> Option<Shared> {
     let line = |args: &[&str]| program::ask(dir, args).map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
     let Repository { branch: Some(branch), .. } = repository(dir)? else { return None };
+    let filtered = program::ask(dir, &["ls-files", "--", ":(exclude,attr:!filter)", ":(exclude,attr:-filter)"])?;
+    if !filtered.is_empty() || program::ask(dir, &["ls-files", "--stage"])?.lines().any(|line| line.starts_with("160000 ")) {
+        return None;
+    }
     let mut remote = line(&["remote", "get-url", "--push", "origin"])?;
     if !remote.contains(':') {
         remote = dir.join(remote).canonicalize().ok()?.to_str()?.into();
@@ -166,6 +172,12 @@ pub fn repository(dir: &Path) -> Option<Repository> {
         let line = |args| ask(args).map(|text| text.trim_end().to_string());
         Repository { branch: line(&["symbolic-ref", "--short", "HEAD"]), remote: line(&["remote", "get-url", "origin"]) }
     })
+}
+
+/// A file that Git has left out here because it was told to, as in a sparse checkout. It isn't deleted.
+pub fn left_out(dir: &Path) -> Option<String> {
+    let files = program::ask(dir, &["ls-files", "-t", "-z"])?;
+    files.split('\0').filter_map(|line| line.strip_prefix("S ")).find(|path| dir.join(path).symlink_metadata().is_err()).map(String::from)
 }
 
 #[cfg(test)]

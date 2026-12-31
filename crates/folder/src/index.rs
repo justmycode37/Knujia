@@ -40,7 +40,19 @@ pub struct Now {
     pub stat: Option<Stat>,
 }
 
+/// No file looks like this. The snapshot's file isn't here, but another one under its name that stays here.
+pub const ANOTHER: Option<Stat> = Some(Stat { size: u64::MAX, mtime: 0, ctime: 0, inode: 0 });
+
 impl Entry {
+    /// The same with another file on the disk that nobody hears of.
+    pub fn hiding(base: Option<FileRef>) -> Entry {
+        Entry { base, now: base.map(|file| Now { file, stat: ANOTHER }) }
+    }
+
+    pub fn is_hiding(&self) -> bool {
+        self.now.is_some_and(|now| now.stat == ANOTHER)
+    }
+
     /// What it is now, if that is different from the snapshot.
     pub fn edit(&self) -> Option<Option<FileRef>> {
         let now = self.now.map(|now| now.file);

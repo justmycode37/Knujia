@@ -154,12 +154,18 @@ impl Hook {
                 _ => Ok(None),
             },
             Moment::Before(Tool::Shell(line, args)) => {
-                // Whatever writes there, a script too, then writes into the right files. Whoever
-                // names a copy means it from here. How Antigravity changes a command hasn't been
-                // tried.
-                let stays = event.dialect == Dialect::Antigravity || line.contains(".knujia/agents/");
-                let own = self.own_file(&event.cwd).filter(|own| !stays && own.is_dir());
-                let runs = shell::runs(line, own.as_ref().unwrap_or(&event.cwd));
+                // Every part of it runs in the agent's own copy, or a script would write into the
+                // person's files, and tests would run on them. Where it stands and where it goes first
+                // are easy to change. How Antigravity changes a command hasn't been tried.
+                let here = self.own_file(&event.cwd);
+                let goes = shell::goes_to(line).and_then(|(to, rest)| {
+                    let to = resolve(&event.cwd, &to);
+                    Some((self.own_file(&to).or(here.is_some().then_some(to))?, rest))
+                });
+                let ways = [goes, here.map(|own| (own, line.as_str()))].into_iter().flatten();
+                let own = ways.filter(|_| event.dialect != Dialect::Antigravity).find(|(own, _)| own.is_dir());
+                let (dir, line) = own.as_ref().map_or((&event.cwd, line.as_str()), |(own, rest)| (own, rest));
+                let runs = shell::runs(line, dir);
                 if let Some((_, what)) = runs.iter().filter_map(shell::git_change).find(|(dir, _)| self.client.in_project(dir).is_some()) {
                     let instead = match self.desk {
                         Some(_) => "Every edit is saved by itself, save brings in what others did, land puts your work on trunk.",
@@ -167,9 +173,14 @@ impl Hook {
                     };
                     return just(Say::Stop(format!("No {what} here: this project is versioned with Knujia. {instead}")));
                 }
-                match runs.iter().flat_map(shell::files_written).find_map(|path| self.wrong_place(&path)) {
+                // What can't be changed for sure is refused.
+                let there = runs.iter().filter(|run| run.dir != *dir).find_map(|run| self.own_file(&run.dir).filter(|own| own.is_dir()));
+                let there = there.map(|own| format!("A cd in this leads out of your own copy. Go to the same place there: cd {}", quoted(&own.to_string_lossy())));
+                let root = self.desk.as_ref().filter(|_| self.inside(dir).is_some() && shell::asks_for_the_root(line));
+                let there = there.or_else(|| Some(format!("Git's root isn't your own copy, which is {}", root?.display())));
+                match there.or_else(|| runs.iter().flat_map(shell::files_written).find_map(|path| self.wrong_place(&path))) {
                     Some(reason) => just(Say::Stop(reason)),
-                    None if let Some(dir) = own => {
+                    None if own.is_some() && !shell::does_nothing(line) => {
                         let mut args = args.clone();
                         // What stands in front of "&" goes into the background as one, with the cd, and
                         // the rest would run in the person's folder. Claude Code knows where a command
@@ -225,31 +236,35 @@ impl Hook {
     }
 
     /// The caller's own copy of what is in the person's folder, or in a worktree of it. Those are as
-    /// old as their commit, and nothing lands from there.
+    /// old as their commit, and nothing lands from there. Nor from a copy inside of the own one, which
+    /// is where `.knujia/agents/ann/a.txt` leads from there.
     fn own_file(&self, path: &Path) -> Option<PathBuf> {
-        let inside = self.client.in_project(path).filter(|path| !path.starts_with(".knujia"))?;
-        self.client.has_files().then_some(self.desk.as_ref()?.join(inside))
+        let desk = self.desk.as_ref()?;
+        let same = match path.strip_prefix(desk) {
+            Ok(inside) => in_a_copy(inside).filter(|(name, _)| desk.ends_with(name))?.1,
+            Err(_) => self.client.in_project(path).filter(|path| !path.starts_with(".knujia"))?,
+        };
+        self.client.has_files().then(|| desk.join(same))
     }
 
     /// Why a file must not be edited from here, if so.
     fn wrong_place(&self, path: &Path) -> Option<String> {
-        let inside = self.client.in_project(path)?;
-        if self.inside(path).is_some() {
-            return None;
-        }
+        let own = self.desk.as_ref().and_then(|desk| path.strip_prefix(desk).ok());
+        let inside = own.or_else(|| self.client.in_project(path))?;
+        let is_hidden = |path: &Path| path.iter().any(|part| part == ".knujia");
         // Behind .knujia/agents/<name>/ it is the same file in somebody else's directory.
-        let other = inside.strip_prefix(".knujia/agents").ok().and_then(|p| p.components().next());
-        let same = match other {
-            Some(name) => inside.strip_prefix(Path::new(".knujia/agents").join(name)).ok()?,
-            None if inside.starts_with(".knujia") => return None,
-            None => inside,
-        };
-        let whose = match other {
-            Some(name) => format!("the directory of {}", name.as_os_str().display()),
-            None if self.client.project_dir().join(inside) == path => "the person's folder".into(),
-            None => "a worktree of Git, and nothing lands from there".into(),
+        let (whose, same) = match in_a_copy(inside) {
+            _ if is_of_the_copy(inside) => return None,
+            Some((_, same)) if own.is_some() => ("a copy inside of your own, and nothing is saved there".into(), same),
+            Some((name, same)) => (format!("the directory of {name}"), same),
+            None if own.is_some() && !is_hidden(inside) => return None,
+            None if own.is_some() => ("a .knujia inside of your copy, and nothing is saved there".into(), inside),
+            None if self.client.project_dir().join(inside) == path => ("the person's folder".into(), inside),
+            None => ("a worktree of Git, and nothing lands from there".into(), inside),
         };
         Some(match &self.desk {
+            // Whoever wants to delete a whole directory must not be sent to their own.
+            Some(desk) if same == Path::new("") || is_hidden(same) => format!("This is {whose}. You are in your own directory, {}: name what you mean in there.", desk.display()),
             Some(desk) => format!("This is {whose}. Yours has the same file: {}", desk.join(same).display()),
             None => format!("This is {whose}. Call Knujia's tool start first: it gives you a directory of your own."),
         })
@@ -269,6 +284,18 @@ impl Hook {
         };
         files.into_iter().filter_map(read).collect()
     }
+}
+
+/// Whose copy something in a project is in, at any depth, and what it is there.
+fn in_a_copy(inside: &Path) -> Option<(String, &Path)> {
+    let agents = inside.ancestors().find(|at| at.ends_with(".knujia/agents")).filter(|_| !is_of_the_copy(inside))?;
+    let mut parts = inside.strip_prefix(agents).ok()?.components();
+    Some((parts.next()?.as_os_str().display().to_string(), parts.as_path()))
+}
+
+/// What a directory has in its own `.knujia`, such as the home and the temporary files of the crew.
+fn is_of_the_copy(inside: &Path) -> bool {
+    inside.starts_with(".knujia") && !inside.starts_with(".knujia/agents")
 }
 
 // --- The dialects ---

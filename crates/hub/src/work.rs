@@ -492,8 +492,8 @@ pub fn describe(view: &View, w: &Workspace, mine: bool) -> Result<Reply> {
     let about = tasks::about(&task, &edited);
     let earlier: Option<Workspace> = view.first("WHERE task = ?1 AND id < ?2 ORDER BY id DESC LIMIT 1", (task.id, w.id))?;
     let mut reply = tasks::describe(view, &task)?;
-    match earlier.filter(|_| !mine && !edited.is_empty()) {
-        Some(last) => reply.put("goes_on_from", reply! { "agent": &last.agent, "note": &w.note, "edited": some(&edited, 20) }),
+    match earlier.filter(|last| !mine && matches!(last.state, WorkState::Closed | WorkState::Lost) && !(edited.is_empty() && last.note.is_empty())) {
+        Some(last) => reply.put("goes_on_from", reply! { "agent": &last.agent, "note": &last.note, "edited": some(&edited, 20) }),
         None => reply.put("so_far", reply! { "note": &w.note, "edited": near::footprint(view, w)?.in_words(8) }),
     }
     reply.put("came_back", landing::outcome(view, w, task.id)?);
@@ -805,6 +805,11 @@ fn undo_path(ctx: &Ctx, path: &str, at: Option<&str>) -> Result<Reply> {
             return Err(parts_gone(w.id));
         }
         store(tx, Some(&before), &mut w, "", false)?;
+        if let (None, Some(other)) = (&offer, from.as_ref().and_then(|from| from.work)) {
+            for (path, file) in &edits {
+                near::first_time(tx, w.id, other, &taken::has(path, *file))?;
+            }
+        }
         Ok(reply! {
             "changed": some(edits.keys(), 10),
             "to_settle": w.conflicts.iter().map(Open::line).collect::<Vec<_>>(),

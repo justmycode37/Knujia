@@ -475,7 +475,7 @@ fn words_find_code_reasons_and_tasks() {
     let world = world();
     let mut ann = world.agent("ann");
     land(&mut ann, "src/queue.rs", &QUEUE.replace("remove(0)", "swap_remove(0)"), "Jobs are taken faster", "Removing the first element moved every other one.");
-    ann.ok("task", json!({ "title": "Thieves steal from busy workers" }));
+    ann.ok("task", json!({ "tasks": [{ "title": "Thieves steal from busy workers" }] }));
     let mut first = |what: &str| text(&show(&mut ann, what)["found"][0]);
     assert!(first("oldest job").starts_with("src/queue.rs:7: `pub fn next(&mut self) -> Option<u32>` Takes the oldest job."), "{}", first("oldest job"));
     assert!(first("why is removing an element slow").starts_with("C3 by ann"));
@@ -646,11 +646,18 @@ fn everything_is_found_where_it_is() {
 }
 
 #[test]
-fn a_damaged_index_is_made_anew() {
-    let world = world();
+fn a_damaged_or_old_index_is_made_anew() {
+    const NAME: &str = "somebody_who_comes_back_after_a_week_hears_only_of_what_is_still_open";
+    let world = World::with(&[("src/queue.rs", QUEUE), ("tests/back.rs", &format!("#[test]\nfn {NAME}() {{}}\n"))]);
     show(&mut world.agent("ann"), "next");
     let world = world.restart_after(|home| std::fs::write(home.join(INDEX), "This is no database.").unwrap());
     assert_eq!(show(&mut world.agent("ann"), "next")["at"], "src/queue.rs:7-13 Queue::next()");
+    // One from before names could be so long says that everything is in it.
+    let world = world.restart_after(|home| {
+        let index = rusqlite::Connection::open(home.join(INDEX)).unwrap();
+        index.execute_batch("DELETE FROM words WHERE rowid IN (SELECT rowid FROM words WHERE words MATCH 'somebody'); PRAGMA user_version = 1").unwrap();
+    });
+    assert_eq!(show(&mut world.agent("ann"), NAME)["at"], format!("tests/back.rs:1-2 {NAME}()"));
 }
 
 #[test]

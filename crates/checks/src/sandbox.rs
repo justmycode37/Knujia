@@ -258,6 +258,7 @@ exec /usr/bin/mktemp -p "${TMPDIR%/}" "$@"
 mod system {
     use super::*;
     use knujia_core::err;
+    use std::collections::BTreeSet;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
 
@@ -337,10 +338,15 @@ mod system {
         let below = |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<String>();
         let own = below(&walls.own);
         // The last rule that fits counts, so whatever lies in something else comes after it.
-        let closed = walls.closed.iter().map(|path| (path, "(deny file-read* (subpath PATH)) (allow file-read-metadata (subpath PATH))"));
+        let closed = walls.closed.iter().map(|path| (path, "(deny file-read* (subpath PATH))"));
         let mut read: Vec<_> = closed.chain(walls.open.iter().map(|path| (path, "(allow file-read* (subpath PATH))"))).collect();
         read.sort_by_key(|(path, _)| path.components().count());
         let read: String = read.iter().map(|(path, rule)| rule.replace("PATH", &quoted(path))).collect();
+        // Whoever finds out where they are looks at each directory on the way, and at links. With the same right
+        // for all that is closed, FSEvents would tell the name of every file that changes in there.
+        let ways = walls.own.iter().chain(&walls.open).flat_map(|path| path.ancestors().skip(1));
+        let ways: BTreeSet<_> = ways.chain(walls.closed.iter().map(PathBuf::as_path)).collect();
+        let ways = ways.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
         let mark = walls.whose.iter().map(|whose| format!("(global-name \"{}\")", mark(whose))).collect::<String>();
         let roots = walls.own.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
         let roots = if roots.is_empty() { roots } else { format!("(deny file-write-unlink file-write-create {roots})") };
@@ -365,6 +371,7 @@ mod system {
             (allow signal process-info* system-sched mach-priv-task-port mach-task-name (target same-sandbox))
             (deny file-read* (regex #"/\.knujia(/|$)") (regex #"^/dev/"))
             {read} {asked_for}
+            (allow file-read-metadata (vnode-type SYMLINK) {ways})
             (allow file-read* (regex #"^/dev/u?random$"))
             (allow file-read* file-write* (regex #"^/dev/(null|zero|ptmx|dtracehelper|fd(/.*)?|std(in|out|err))$") (regex #"^/private/tmp/diff\.[A-Za-z0-9]+$") {own}
                 (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
@@ -764,6 +771,11 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
         }
     }
     out.extend(TOOLS.iter().filter_map(|tool| home.join(tool).canonicalize().ok()));
+    // `.local/bin` has links to programs that are somewhere else in the home.
+    let programs = out.iter().filter(|dir| dir.ends_with("bin")).flat_map(fs::read_dir).flatten().flatten();
+    let programs = programs.filter_map(|entry| entry.path().canonicalize().ok()).filter(|path| path.is_file() && !out.iter().any(|dir| path.starts_with(dir)));
+    let programs: Vec<_> = programs.collect();
+    out.extend(programs);
     out
 }
 

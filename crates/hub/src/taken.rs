@@ -14,7 +14,7 @@ use knujia_core::merge::{Options, merge_trees, renames};
 use knujia_core::objects::{Draft, Edits, FileRef, diff_trees, find};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, err};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// What these are by now: of some, only the parts count.
 fn those(view: &View, ids: &[i64]) -> Result<Vec<Taken>> {
@@ -273,13 +273,20 @@ pub fn not_on_trunk(view: &View, stuck: bool) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+/// That somebody has this file of other work, as it is there.
+pub fn has(path: &str, file: Option<FileRef>) -> String {
+    format!("has {path} {}", file.map_or("deleted".into(), |file| file.hash.to_string()))
+}
+
 /// The files of some work whose edits somebody has taken along, as they were then. They are in both by
 /// now, and that is in nobody's way.
-pub fn had(view: &View, from: &Workspace, by: &str) -> Result<HashMap<String, Option<FileRef>>> {
+pub fn had(view: &View, from: &Workspace, by: &str) -> Result<HashSet<String>> {
+    // Of an agent who may still land them itself, only this is known.
+    let told: Vec<String> = view.column("SELECT what FROM told WHERE other = ?2 AND what LIKE 'has %' AND workspace IN (SELECT id FROM workspaces WHERE state = 'active' AND agent = ?1)", (by, from.id))?;
     let ids: Vec<Json<Vec<i64>>> = view.column("SELECT taken FROM workspaces WHERE state = 'active' AND agent = ?1 AND taken <> '[]'", (by,))?;
-    let mut had = HashMap::new();
+    let mut had = HashSet::from_iter(told);
     for t in those(view, &ids.into_iter().flat_map(|ids| ids.0).collect::<Vec<_>>())?.iter().filter(|t| t.work == from.id) {
-        had.extend(diff_trees(view, t.base_tree, t.tree)?.into_iter().map(|d| (d.path, d.after)));
+        had.extend(diff_trees(view, t.base_tree, t.tree)?.into_iter().map(|d| has(&d.path, d.after)));
     }
     Ok(had)
 }

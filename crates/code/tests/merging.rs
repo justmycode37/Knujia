@@ -109,6 +109,25 @@ fn what_an_import_of_everything_brought_is_not_missing() {
 }
 
 #[test]
+fn what_is_right_on_both_sides_and_broken_together_is_a_conflict() {
+    let lines = |names: &str| names.split(' ').map(|name| format!("        {name}();\n")).collect::<String>();
+    let base = format!("fn f(a: bool) {{\n    if a {{\n{}    }}\n}}\n", lines("one two three four five six seven"));
+    let yours = format!("fn f(a: bool) {{\n{}}}\n", lines("one two three four five six seven"));
+    let trunk = base.replace("four();\n", "four();\n    } else {\n        other();\n");
+    assert_eq!(whole("a.rs", [&base, &yours, &trunk]), None);
+    // One puts a comment around a comment of the other, which ends it.
+    let base = "one();\ntwo();\nthree();\nfour();\nfive();\nsix();\n";
+    let yours = base.replace("two();", "/*\ntwo();").replace("five();", "five();\n*/");
+    assert_eq!(whole("a.js", [base, &yours, &base.replace("three();", "three(); /* two */")]), None);
+}
+
+#[test]
+fn a_comment_that_both_added_is_not_there_twice() {
+    let file = |more: &str| format!("fn f() {{\n    one();\n{more}    two();\n}}\n");
+    conflicts("a.rs", [&file(""), &file("    // Why.\n\n"), &file("    // Why.\n\n    // Now this.\n    three();\n")]);
+}
+
+#[test]
 fn both_add_a_function_at_the_end() {
     becomes("a.rs", [
         "fn a() {\n    1;\n}\n",
@@ -142,12 +161,6 @@ fn both_add_a_name_to_the_same_import() {
 
 #[test]
 fn the_same_new_import_is_there_once() {
-    becomes("a.ts", [
-        "const x = 1;\n",
-        "import { a, b } from 'x';\nconst x = 1;\nconst y = 2;\n",
-        "import { b, c } from 'x';\nconst x = 1;\nconst z = 2;\n",
-        "import { b, c, a } from 'x';\nconst x = 1;\nconst z = 2;\nconst y = 2;\n",
-    ]);
     becomes("a.rs", ["fn a() {}\n", "use x::Y;\n\nfn a() {}\nfn b() {}\n", "use x::Y;\n\nfn a() {}\nfn c() {}\n", "use x::Y;\n\nfn a() {}\nfn c() {}\nfn b() {}\n"]);
 }
 
@@ -202,13 +215,11 @@ fn different_parts_of_one_function_combine() {
 }
 
 #[test]
-fn one_renames_and_the_other_changes_the_body() {
-    becomes("a.rs", ["fn a() {\n    1;\n}\n", "fn b() {\n    1;\n}\n", "fn a() {\n    2;\n}\n", "fn b() {\n    2;\n}\n"]);
-}
-
-#[test]
 fn what_is_not_certain_is_a_conflict() {
     // The same line, twice.
+    // A new name on one side and a new body on the other, and two imports from one place.
+    conflicts("a.rs", ["fn a() {\n    1;\n}\n", "fn b() {\n    1;\n}\n", "fn a() {\n    2;\n}\n"]);
+    conflicts("a.ts", ["const x = 1;\n", "import { a, b } from 'x';\nconst x = 1;\n", "import { b, c } from 'x';\nconst x = 1;\n"]);
     conflicts("a.rs", ["fn a() { x(1, 2) }\n", "fn a() { x(3, 2) }\n", "fn a() { x(1, 4) }\n"]);
     // Two statements in one place: which comes first?
     conflicts("a.rs", ["fn a() {\n    1;\n}\n", "fn a() {\n    1;\n    2;\n}\n", "fn a() {\n    1;\n    3;\n}\n"]);
@@ -286,6 +297,11 @@ fn a_comment_stays_in_order_and_merges_by_lines() {
 }
 
 #[test]
+fn what_stands_behind_a_comment_does_not_become_a_part_of_it() {
+    conflicts("a.js", ["x = [\n  1, 2\n];\n", "x = [\n  1, 4, 2\n];\n", "x = [\n  1, 3, // why\n  2\n];\n"]);
+}
+
+#[test]
 fn a_new_first_element_has_a_space_before_it_if_another_comes_first() {
     becomes("a.rs", ["use a::{m};\n", "use a::{x, m};\n", "use a::{y, m};\n", "use a::{x, y, m};\n"]);
 }
@@ -310,6 +326,12 @@ fn a_separator_only_comes_where_one_is_needed() {
 #[test]
 fn equal_elements_of_a_list_keep_their_places() {
     becomes("a.js", ["x = [a, '', b, '', c, d];\n", "x = [z, '', a, '', b, '', c, d];\n", "x = [a, '', b, '', c, d, e];\n", "x = [z, '', a, '', b, '', c, d, e];\n"]);
+}
+
+#[test]
+fn a_change_does_not_go_to_a_new_function_with_the_name_of_the_old_one() {
+    let long = |name: &str, first: &str| format!("fn {name}() {{\n    {first};\n    two();\n    three();\n    four();\n}}\n");
+    conflicts("a.rs", [&long("a", "one()"), &(long("b", "one()") + "\nfn a() {\n    one();\n    b();\n}\n"), &long("a", "one(1)")]);
 }
 
 #[test]

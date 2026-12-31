@@ -549,3 +549,52 @@ fn a_folder_without_git_stays_as_it_was_also_when_programs_are_told_and_untold()
         assert_eq!(state(&dir), after, "{word}: {said}");
     }
 }
+
+#[test]
+fn what_git_left_out_on_purpose_is_not_taken_for_deleted() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let from = committed(&world, "whole", &[("a.txt", "one\n"), ("web/b.txt", "one\n"), ("app/c.txt", "one\n")]);
+    write(&from, "a.txt", "two\n");
+    commit(&from, "Two");
+    // Without the contents of the past, and only a part of the files.
+    git(&from, &["config", "uploadpack.allowFilter", "true"]);
+    let dir = from.with_file_name("part");
+    git(&world.dir, &["clone", "-q", "--filter=blob:none", "--sparse", &format!("file://{}", from.display()), dir.to_str().unwrap()]);
+    git(&dir, &["sparse-checkout", "set", "app"]);
+    write(&dir, "something", "");
+    let before = state(&dir);
+    let (said, ok) = world.run_in("part", &["init", "--yes", "--hub", &world.address]);
+    assert!(!ok && said.contains("such as web/b.txt") && said.contains("git sparse-checkout disable"), "{said}");
+    assert!(state(&dir) == before && !dir.join(".knujia").exists() && !dir.join("AGENTS.md").exists());
+    // What it says to do is enough. What the person deletes themselves is another thing.
+    git(&dir, &["sparse-checkout", "disable"]);
+    std::fs::remove_file(dir.join("app/c.txt")).unwrap();
+    stays_as_it_was(&world, &dir, "a partial clone");
+    let trunk = |path: &str, at: &str| world.run_in("part", &["show", path, "--at", at]).0;
+    assert!(trunk("web/b.txt", "trunk").contains("one") && trunk("app/c.txt", "trunk").starts_with("gone: "));
+    assert!(trunk("a.txt", "C2").contains("one") && trunk("a.txt", "trunk").contains("two"));
+}
+
+#[test]
+fn what_git_has_instead_of_a_file_is_never_replaced_elsewhere() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let lib = committed(&world, "lib", &[("lib.c", "int x;\n")]);
+    for name in ["submodule", "filter"] {
+        let (dir, there) = shared(&world, name);
+        if name == "submodule" {
+            git(&dir, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.to_str().unwrap(), "lib"]);
+        } else {
+            git(&dir, &["config", "filter.lfs.clean", "echo pointer"]);
+            write(&dir, ".gitattributes", "*.big filter=lfs\n");
+            write(&dir, "x.big", "the real one\n");
+        }
+        commit(&dir, name);
+        git(&dir, &["push", "-q", "origin", "main"]);
+        let before = (state(&dir), git(&there, &["rev-parse", "main"]));
+        let said = type_knujia(&world, &dir, "\n");
+        assert!(said.contains("Your project is in the browser.") && !said.contains("up to date, too?"), "{name}: {said}");
+        assert_eq!((state(&dir), git(&there, &["rev-parse", "main"])), before, "{name}");
+        let (file, holds) = if name == "submodule" { ("lib/lib.c", "int x;") } else { ("x.big", "the real one") };
+        assert!(world.run_in(name, &["show", file, "--at", "trunk"]).0.contains(holds), "{name}: agents need what is really there");
+    }
+}

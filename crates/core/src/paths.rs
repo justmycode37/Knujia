@@ -2,6 +2,7 @@
 
 use crate::{Result, fail};
 use std::borrow::Cow;
+use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 /// Two names with the same key are one file on macOS and Windows. "ß" becomes a capital only as "SS",
@@ -18,12 +19,15 @@ fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
+fn visible(name: &str) -> String {
+    name.chars().filter(|c| !is_invisible(*c)).collect()
+}
+
 pub fn is_reserved_name(name: &str) -> bool {
     if !name.contains(['.', '~']) {
         return false;
     }
-    let visible: String = name.chars().filter(|c| !is_invisible(*c)).collect();
-    matches!(fold_name(&visible).trim_end_matches(['.', ' ']), ".git" | ".knujia" | "git~1")
+    matches!(fold_name(&visible(name)).trim_end_matches(['.', ' ']), ".git" | ".knujia" | "git~1")
 }
 
 /// Everything that walks through directories calls itself for each of them.
@@ -47,6 +51,27 @@ pub fn is_secret(path: &str) -> bool {
             _ => name.ends_with(".p12") || name.ends_with(".pfx") || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].contains(&&*name),
         }
     })
+}
+
+/// Directories with a dot whose programs wait until somebody runs them.
+const WAIT: [&str; 6] = [".well-known", ".storybook", ".vitepress", ".vuepress", ".changeset", ".streamlit"];
+
+/// Files outside of such a directory that don't wait: for agents and editors, shells and Git, and services.
+static DO_NOT_WAIT: LazyLock<Pattern> = LazyLock::new(|| {
+    let files = ".mcp.json,opencode.json*,crush.json,.crush.json,.aider.conf.yml,conductor.json,_agent/*.json,_agents/*.json,.devcontainer.json,*.code-workspace,buildserver.json,.exrc,.vimrc,.nvimrc,.nvim.lua,.rprofile,\
+        .envrc,.tool-versions,mise.toml,mise.*.toml,.mise.toml,.mise.*.toml,mise/config*.toml,lefthook*.*,.lefthook*.*,.pre-commit-config.y*ml,prek.toml,\
+        .gitlab-ci.yml,.travis.yml,.cirrus.yml,appveyor.yml,.appveyor.yml,azure-pipelines.yml,bitbucket-pipelines.yml,jenkinsfile,ci_scripts/*";
+    Pattern::new(&format!("**/{{{files}}}")).expect("it is short, and has no \"..\"")
+});
+
+/// Whether programs may run a file, or what it names, without being asked to: when somebody opens the
+/// folder, enters it, commits, or pushes. Every month brings another agent or editor with a directory of
+/// its own (.claude, .vscode, .husky, .github), so all of them count, except those that are known to wait.
+/// A Makefile or a package.json waits as well.
+pub fn runs_by_itself(path: &str) -> bool {
+    let path = visible(path);
+    let path = fold_name(&path);
+    path.split('/').rev().skip(1).any(|dir| dir.starts_with('.') && !WAIT.contains(&dir)) || DO_NOT_WAIT.covers(&path)
 }
 
 /// Whether a file is a private key, whatever its name is. In one that is there for keys, something
@@ -304,6 +329,25 @@ mod tests {
         assert_eq!(path_problem(&deep[2..]), None);
         for path in [&deep, &longer, "", "/a", "a/", "a//b", ".", "a/../b", "a\\b", "a\nb", ".git/config", "a/.GIT", ".g\u{200c}it", ".git.", "x/.knujia/y", "GIT~1", &long] {
             assert!(path_problem(path).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_runs_by_itself_is_known_in_any_directory_and_spelling() {
+        for path in [
+            ".claude/settings.json", "web/.Claude/settings.local.json", ".cl\u{200d}aude/x", "\u{200d}.claude/x", ".mcp.json", ".codex/config.toml", ".agents/hooks.json", "_agents/hooks.json",
+            ".next-year/hooks.json", ".cargo/config.toml", ".vscode/tasks.json", "opencode.jsonc", ".devcontainer.json", "a/b/.envrc", "mise.toml", "mise.local.toml", ".mise.toml", ".config/mise/config.toml",
+            "mise/config.toml", "mise/config.local.toml", ".tool-versions", ".husky/pre-commit", "lefthook.yml", ".lefthook.yaml", "lefthook-local.yml", "lefthook.json", ".pre-commit-config.yaml",
+            "shop.code-workspace", "buildServer.json", ".aider.conf.yml", "crush.json", ".nvim.lua", ".Rprofile", ".github/workflows/ci.yml", ".GitHub/Workflows/ci.yml", ".gitlab-ci.yml",
+            ".travis.yml", "azure-pipelines.yml", "Jenkinsfile", "ios/ci_scripts/ci_post_clone.sh",
+        ] {
+            assert!(runs_by_itself(path), "{path}");
+        }
+        for path in [
+            "AGENTS.md", "CLAUDE.md", "package.json", "Makefile", "Procfile", "claude/settings.json", ".claude.md", "_agents/base.py", ".gitignore", "web/.gitattributes", ".eslintrc.json", ".env.example",
+            "public/.well-known/security.txt", ".storybook/main.ts", "workflows/ci.yml", "docs/mise.md", "mise/src/a.rs", "src/lefthook/a.rs", ".nvmrc", "data-pipelines.yml", "",
+        ] {
+            assert!(!runs_by_itself(path), "{path}");
         }
     }
 

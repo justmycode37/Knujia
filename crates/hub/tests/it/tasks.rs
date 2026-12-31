@@ -190,6 +190,8 @@ fn what_a_person_has_closed_stays_closed_when_the_last_of_it_comes_back() {
         assert!(!ben.ok("start", json!({}))["task"].to_string().contains("One"), "{word} {how}");
         let news = ann.news();
         assert!(word == "cancelled" || news.contains(&format!("{id} is done, so nobody goes on with it.")), "{how}: {news}");
+        let told = pat.news();
+        assert_eq!(told.contains(&format!("You closed {id} \"One\", and the last of it didn't work, so it isn't there: One.")), word == "done", "{word} {how}: {told}");
         // Whoever wants it after all says so, and goes on with what was there.
         pat.ok("task", json!({ "task": id, "state": "open" }));
         let begun = ann.ok("start", json!({ "what": id }));
@@ -426,8 +428,10 @@ fn what_everybody_gives_back_stays_until_something_happens() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ann.ok("task", json!({ "title": "Too hard" }));
-    for who in [&mut ann, &mut ben] {
-        assert_eq!(next(who), "Too hard");
+    for (who, before) in [(&mut ann, Value::Null), (&mut ben, json!({ "agent": "ann", "note": "It needs a Mac." }))] {
+        let begun = who.ok("start", json!({}));
+        // Whoever comes next hears why, also if nothing was edited.
+        assert_eq!((&begun["task"], &begun["goes_on_from"]), (&json!("T2 Too hard"), &before));
         who.ok("task", json!({ "state": "open", "note": "It needs a Mac." }));
     }
     // Nobody passes it round and round.
@@ -466,6 +470,44 @@ fn only_those_it_belongs_to_say_what_became_of_a_task() {
     assert!(says(&mut ann, "T3", "cancelled").unwrap_err().is("not_yours"));
 }
 
+/// One agent alone took something back because its person had asked for that. The old wish was open
+/// again, and ten agents after it looked at it and could do nothing.
+#[test]
+fn a_wish_ends_with_the_word_of_its_person_whoever_passes_it_on() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
+    pat.ok("task", json!({ "title": "Round to 10 cents" }));
+    pat.ok("task", json!({ "title": "Show a total" }));
+    assert_eq!(next(&mut ann), "Round to 10 cents");
+    ann.write("a.txt", "rounded\n");
+    ann.land("Rounded");
+    ben.ok("show", json!({}));
+    let hint = ann.ok("say", json!({ "to": "ben", "text": "It rounds now." }))["sent"].clone();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    pat.ok("task", json!({ "title": "Take the rounding back" }));
+    ann.start("T4");
+    let news = ann.ok("undo", json!({ "what": "C3", "why": "The numbers were wrong." })).to_string();
+    assert!(news.contains("T2 is open again. If your person has taken it back themselves"), "{news}");
+    // An agent's own opinion isn't enough, nor what was said before, nor what another agent says.
+    for note in ["Nobody needs it.", "T1 is over.", "T2", hint.as_str().unwrap(), "M99, T99"] {
+        assert!(ann.fails("task", json!({ "task": "T2", "state": "cancelled", "note": note })).is("not_yours"), "{note}");
+    }
+    ann.ok("task", json!({ "task": "T2", "state": "cancelled", "note": "They took it back in T4." }));
+    ann.ok("task", json!({ "task": "T4", "state": "done", "note": "C4" }));
+    // The same goes for a question to them, once it has its answer.
+    assert_eq!(next(&mut ben), "Show a total");
+    let asked = ben.ok("say", json!({ "to": "person", "text": "Is a total still useful without rounding?", "options": ["No", "Yes"] }))["sent"].clone();
+    let give_up = json!({ "task": "T3", "state": "cancelled", "note": asked });
+    assert!(ben.fails("task", give_up.clone()).is("not_yours"));
+    ben.ok("task", json!({ "state": "open", "note": "It waits for an answer." }));
+    // Until then nobody is sent there.
+    assert_eq!((next(&mut ann), next(&mut ben)), ("".into(), "".into()));
+    pat.ok("say", json!({ "to": asked, "text": "No" }));
+    assert_eq!(ann.ok("start", json!({ "what": "T3" }))["goes_on_from"]["note"], "It waits for an answer.");
+    ann.ok("task", give_up);
+    assert_eq!(world.column("SELECT state FROM tasks ORDER BY id"), ["done", "cancelled", "cancelled", "done"]);
+}
+
 #[test]
 fn what_a_person_asks_for_is_not_lost_in_a_task_that_was_there_already() {
     let world = World::new();
@@ -487,18 +529,41 @@ fn what_a_person_asks_for_is_not_lost_in_a_task_that_was_there_already() {
 }
 
 #[test]
-fn an_idle_agent_who_turns_a_message_into_a_task_starts_it_at_once() {
+fn an_agent_without_a_task_that_makes_exactly_one_is_on_it_at_once() {
     let world = World::new();
-    let mut pat = world.person("pat");
-    let sent = pat.ok("say", json!({ "text": "Export as JSON instead of CSV." }))["sent"].clone();
+    let sent = world.person("pat").ok("say", json!({ "text": "Export as JSON instead of CSV." }))["sent"].clone();
     let mut ann = world.agent("ann");
     ann.ok("start", json!({}));
-    let made = ann.ok("task", json!({ "asked_in": sent, "title": "Export as JSON" }));
-    assert!(made["task"].as_str().unwrap().contains("ann is on it") && made["next"].as_str().unwrap().contains("Started"), "{made:#}");
-    ann.write("export.py", "print('[]')\n");
-    let landed = ann.land("Export as JSON");
-    assert!(landed["landed"].is_string(), "{landed:#}");
-    assert_eq!(world.column("SELECT state FROM tasks WHERE title = 'Export as JSON'"), ["done"]);
+    for (new, title) in [(json!({ "title": "Remove" }), "Remove"), (json!({ "asked_in": sent, "title": "Export as JSON" }), "Export as JSON")] {
+        // What she has edited already is the beginning of it.
+        ann.write("export.py", title);
+        let made = ann.ok("task", new);
+        assert!(made["task"].as_str().unwrap().contains("ann is on it") && made["next"].as_str().unwrap().contains("Started"), "{made:#}");
+        ann.write("more.py", title);
+        assert!(ann.land(title)["landed"].is_string());
+        assert_eq!(world.column(&format!("SELECT state FROM tasks WHERE title = '{title}'")), ["done"]);
+    }
+    assert_eq!(world.count("SELECT count(*) FROM tasks"), 2);
+}
+
+#[test]
+fn a_plan_begins_nothing() {
+    let world = World::new();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    let parts = json!([{ "title": "Walls" }, { "title": "Roof" }]);
+    ann.ok("task", json!({ "tasks": parts }));
+    ann.ok("task", json!({ "title": "House", "tasks": parts }));
+    ann.ok("task", json!({ "title": "Garden", "needs": ["Walls"] }));
+    world.person("pat").ok("task", json!({ "title": "Fence" }));
+    ann.ok("task", json!({ "title": "Fence" }));
+    assert_eq!(world.count("SELECT count(*) FROM tasks WHERE state != 'open'"), 0);
+    // Whoever is on something notes the next thing, and what nobody has begun stays there.
+    ann.ok("task", json!({ "title": "Paint" }));
+    let later = ann.ok("task", json!({ "title": "Lamp" }));
+    assert!(later.get("next").is_none(), "{later:#}");
+    ann.start("Lamp");
+    assert_eq!(world.column("SELECT title FROM tasks WHERE state = 'taken'"), ["Lamp"]);
+    ben.start("Paint");
 }
 
 #[test]
@@ -520,7 +585,7 @@ fn naming_a_task_never_waits_and_nothing_is_begun_twice() {
 fn a_task_that_somebody_only_looked_at_is_free_for_the_others() {
     let world = World::new();
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    ben.ok("task", json!({ "title": "Left alone" }));
+    ben.ok("task", json!({ "tasks": [{ "title": "Left alone" }] }));
     for title in ["Left alone", "Only an idea", "Has a note", "Has edits", "Has landed a step", "A goal"] {
         ann.start(title);
         match title {
@@ -546,7 +611,7 @@ fn a_task_that_somebody_only_looked_at_is_free_for_the_others() {
 fn a_note_is_for_whoever_is_on_the_task_now_or_later() {
     let world = World::new();
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    ben.ok("task", json!({ "title": "Fix totals", "note": "Since yesterday." }));
+    ben.ok("task", json!({ "tasks": [{ "title": "Fix totals", "spec": "Since yesterday." }] }));
     ben.ok("task", json!({ "task": "T1", "note": "Only in euros." }));
     let begun = ann.ok("start", json!({}));
     assert!(begun["spec"] == "Since yesterday." && begun["messages"].to_string().contains("Only in euros."), "{begun:#}");

@@ -3,7 +3,7 @@
 
 use crate::connection::new_id;
 use knujia_core::{Result, VERSION, err, fail, plug};
-use knujia_checks::{can_look, inside, is_over, processes, taker};
+use knujia_checks::{can_look, inside, is_over, taker};
 use knujia_folder::{Own, open_or_make};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, PipeReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -257,7 +257,8 @@ const ACCEPTS: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } e
 
 /// Whether this home's hub has taken a connection. Anybody can listen on a port that the hub has left, say that they
 /// are the hub, and wait for a token. But only the hub has its file locked, and nobody behind walls can write that.
-/// `false` if we can't know, because we are behind walls ourselves. The error says who has it instead.
+/// `false` if we can't know, because we are behind walls ourselves. Who has it instead isn't looked for: while somebody
+/// looks through the sockets of a program, macOS can end a connection that this program shares with another one.
 pub fn is_with_hub(stream: &TcpStream) -> io::Result<bool> {
     let home = home().map_err(|e| io::Error::other(e.to_string()))?;
     let hidden = match File::open(home.join("hub/hub.pid")) {
@@ -287,8 +288,7 @@ pub fn is_with_hub(stream: &TcpStream) -> io::Result<bool> {
         }
         if hub.is_none() || begun.elapsed() > ACCEPTS {
             let hub = hub.map_or("no hub runs in this home".into(), |pid| format!("the hub is process {pid}"));
-            let taker = taker(stream, processes()).map_or("nobody that we can see".into(), |pid| format!("process {pid}"));
-            return Err(io::Error::new(ErrorKind::ConnectionRefused, format!("{hub}, but {taker} has taken the connection to its port")));
+            return Err(io::Error::new(ErrorKind::ConnectionRefused, format!("{hub}, and somebody else has the connection to its port")));
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(20));
@@ -349,8 +349,8 @@ pub fn ensure(hub: &str) -> Result<()> {
     begin(Some(hub)).map(drop)
 }
 
-/// Starts this home's hub, unless somebody else has done so meanwhile. The first time there is no address yet, and
-/// it gets the first port that is free: others on this computer may have a hub too.
+/// Starts this home's hub, unless somebody else has done so meanwhile. The first time there is no address yet: the
+/// hub writes it down as soon as it has one.
 fn begin(hub: Option<&str>) -> Result<String> {
     // It would be locked in with whoever started it.
     if std::env::var_os("CODEX_SANDBOX").is_some() {
@@ -370,16 +370,11 @@ fn begin(hub: Option<&str>) -> Result<String> {
         lock => lock?,
     };
     lock.lock()?;
-    let free = || (7420..7520).find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap_or(7420);
-    let hub = match hub.map(String::from) {
-        Some(hub) => hub,
-        // By now it is written down, if somebody else was quicker.
-        None => known_hub()?.unwrap_or_else(|| format!("http://127.0.0.1:{}", free())),
-    };
+    let mut hub = hub.map_or_else(known_hub, |hub| Ok(Some(hub.into())))?;
     // Somebody else may have done it while we waited.
-    if let Some(there) = about(&hub) {
+    if let Some(there) = hub.as_deref().and_then(about) {
         if !is_older(&there.knujia, VERSION) {
-            return Ok(hub);
+            return Ok(hub.unwrap_or_default());
         }
         stop()?;
     }
@@ -387,7 +382,10 @@ fn begin(hub: Option<&str>) -> Result<String> {
     let (mut begin, mut begins, mut tries) = (0, None, 0);
     let until = Instant::now() + SLOW;
     while Instant::now() < until {
-        if about(&hub).is_some() {
+        if hub.is_none() {
+            hub = known_hub()?;
+        }
+        if let Some(hub) = hub.take_if(|hub| about(hub).is_some()) {
             return Ok(hub);
         }
         match begins.as_mut().map(|says: &mut PipeReader| says.read(&mut [0])) {
@@ -400,12 +398,12 @@ fn begin(hub: Option<&str>) -> Result<String> {
             None if tries == 3 => break,
             None => {
                 (begin, tries) = (log.metadata()?.len(), tries + 1);
-                begins = Some(start(&home, &hub, &log)?);
+                begins = Some(start(&home, hub.as_deref(), &log)?);
             }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let ended = running(&home).map_or(String::new(), |pid| format!(": process {pid} is the hub of this home, but doesn't answer at {hub}"));
+    let ended = running(&home).map_or(String::new(), |pid| format!(": process {pid} is the hub of this home, but doesn't answer"));
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);
@@ -415,11 +413,14 @@ fn begin(hub: Option<&str>) -> Result<String> {
 /// Starts the hub as nobody's child. The programs of agents end what their conversations have started, with all
 /// that comes from it, and the hub is there for everybody. What it says comes to its end without a word if it
 /// ends before it is there.
-fn start(home: &Path, hub: &str, log: &File) -> Result<PipeReader> {
+fn start(home: &Path, hub: Option<&str>, log: &File) -> Result<PipeReader> {
     let (hears, says) = std::io::pipe()?;
     rustix::io::ioctl_fionbio(&hears, true)?;
     let mut command = Command::new(std::env::current_exe()?);
-    command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
+    command.arg("serve");
+    if let Some(hub) = hub {
+        command.arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
+    }
     CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
     command.envs(path_of_a_person().map(|path| ("PATH", path)));
     command.current_dir(home).stdin(Stdio::null()).stdout(says).stderr(log.try_clone()?).process_group(0);

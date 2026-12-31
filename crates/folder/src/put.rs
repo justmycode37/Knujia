@@ -38,6 +38,8 @@ pub struct Mover<'a> {
     pub new: BorrowedFd<'a>,
     /// How the new files look.
     pub made: Vec<Option<Stat>>,
+    /// The last step has left what was there, and it stays.
+    pub hides: bool,
     /// A directory that wasn't there and went to its place with everything in it.
     pub whole: Option<String>,
 }
@@ -140,10 +142,7 @@ impl Mover<'_> {
             let (above, name) = step.path.split_at(step.path.rfind('/').map_or(0, |i| i + 1));
             (fold_name(name) == ".gitignore").then_some((above, step.after.is_some()))
         });
-        let mut paths = private::uncovered(self.root, self.new, &rules.collect())?;
-        // What the project has already stays an ordinary file.
-        paths.retain(|path| self.index.files().get(path) == Entry::default());
-        Ok(private::add(self.own, &paths)?)
+        Ok(private::add(self.own, &private::uncovered(self.root, self.new, &rules.collect())?)?)
     }
 
     /// Makes all new files, in the place where they wait.
@@ -202,7 +201,8 @@ impl Mover<'_> {
             change.set(path, Entry { base: now.map(|now| now.file), now });
         }
         for step in &intent.left_out {
-            change.set(&step.path, Entry { base: step.after, now: self.index.files().get(&step.path).now });
+            let known = self.index.files().get(&step.path);
+            change.set(&step.path, if known.is_hiding() { Entry::hiding(step.after) } else { Entry { base: step.after, ..known } });
         }
         let mut emptied = BTreeSet::new();
         let (mut way, mut new) = (Way::new(self.root), Way::new(self.new));
@@ -214,6 +214,7 @@ impl Mover<'_> {
                 None => Ok(None),
             });
             match now {
+                Ok(Some(_)) if std::mem::take(&mut self.hides) => change.set(&step.path, Entry::hiding(step.after)),
                 Ok(Some(now)) => change.set(&step.path, Entry { base: step.after, now }),
                 stop => {
                     // The directory holds a bit of both then, and that is fine: compared with the old
@@ -377,8 +378,10 @@ impl Mover<'_> {
                 }
                 match self.clear(way, part, &to.path)? {
                     Cleared::Yes => {}
-                    // The new one counts as there.
-                    Cleared::Stays => return Ok(true),
+                    Cleared::Stays => {
+                        self.hides = true;
+                        return Ok(true);
+                    }
                     Cleared::Edited => return Ok(false),
                 }
             }

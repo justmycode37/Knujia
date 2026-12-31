@@ -165,7 +165,7 @@ fn a_question_that_was_read_and_forgotten_comes_up_with_start() {
 #[test]
 fn what_was_said_about_a_task_waits_for_whoever_takes_it() {
     let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
-    ann.ok("task", json!({ "title": "One" }));
+    ann.ok("task", json!({ "tasks": [{ "title": "One" }] }));
     let sent = say(&mut ann, "T2", "The parser is lazy.");
     assert!(sent["next"].as_str().unwrap().contains("Whoever takes it"), "{sent}");
     let begun = ben.ok("start", json!({ "what": "T2" }));
@@ -271,7 +271,7 @@ fn a_flood_begins_with_what_matters_most() {
 #[test]
 fn a_task_that_changes_three_times_is_news_once() {
     let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
-    ann.ok("task", json!({ "title": "One" }));
+    ann.ok("task", json!({ "tasks": [{ "title": "One" }] }));
     ben.ok("start", json!({ "what": "T2" }));
     for spec in ["a", "b", "c"] {
         ann.ok("task", json!({ "task": "T2", "spec": spec }));

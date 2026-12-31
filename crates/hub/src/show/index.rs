@@ -15,11 +15,14 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const STEPS: &[&str] = &["
-    CREATE VIRTUAL TABLE words USING fts5(text, content='', contentless_delete=1, detail=none, tokenize=\"unicode61 remove_diacritics 0 tokenchars '_'\");
-    CREATE VIRTUAL TABLE vocabulary USING fts5vocab(words, 'row');
-    CREATE TABLE state (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
-"];
+const STEPS: &[&str] = &[
+    "CREATE VIRTUAL TABLE words USING fts5(text, content='', contentless_delete=1, detail=none, tokenize=\"unicode61 remove_diacritics 0 tokenchars '_'\");
+     CREATE VIRTUAL TABLE vocabulary USING fts5vocab(words, 'row');
+     CREATE TABLE state (id INTEGER PRIMARY KEY, value TEXT NOT NULL);",
+    // Names as long as a sentence weren't in it: it begins anew.
+    "INSERT INTO words (words) VALUES ('delete-all');
+     DELETE FROM state;",
+];
 
 /// What a row is about. Together with an id it makes the number of the row, so that each kind can be
 /// searched alone, the newest first.

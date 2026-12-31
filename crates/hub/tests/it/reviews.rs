@@ -43,6 +43,23 @@ fn what_a_reviewer_repairs_goes_along() {
     assert!(detail.contains(r#""repaired":["a.txt"]"#), "{detail}");
 }
 
+/// Two mistakes stood at the end of a long yes, and its author couldn't find a way to read them.
+#[test]
+fn a_long_yes_can_be_read_to_its_end() {
+    let (world, mut ann) = waiting(json!({ "approvals": 1 }));
+    let _line = world.line();
+    let mut ben = world.agent("ben");
+    ben.ok("start", json!({}));
+    ben.ok("review", json!({ "verdict": "approve", "text": format!("{}Two is still a word.", "Fine. ".repeat(100)) }));
+    world.settled();
+    let news = ann.news();
+    let change = ann.ok("show", json!({ "what": "C3" }))["reviews"][0].to_string();
+    for cut in [&news, &change] {
+        assert!(cut.contains("ben approves: Fine.") && cut.contains("… (all of it: show S2)") && !cut.contains("still a word"), "{cut}");
+    }
+    assert!(ann.ok("show", json!({ "what": "S2" }))["reviews"][0].as_str().unwrap().ends_with("Two is still a word."));
+}
+
 #[test]
 fn a_repair_is_not_lost_when_its_author_lands_again() {
     // Whether ann has something new, and whether ben is done.

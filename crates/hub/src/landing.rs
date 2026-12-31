@@ -145,7 +145,7 @@ fn outcome_of(ctx: &Ctx, id: SubmissionId, handed: Reply) -> Result<Found> {
     let detail = Reply(s.detail.0.clone());
     let reply = match (s.state, s.change) {
         (Landing::Open | Landing::Withdrawn, _) => handed,
-        (_, Some(change)) => ctx.project.read(|view| Ok(reply! { "landed": change, "reviews": reviews::words(view, &s)?.trim(), "next": but(view, &view.get_change(change)?)? }))?,
+        (_, Some(change)) => ctx.project.read(|view| Ok(reply! { "landed": change, "reviews": reviews::words(view, s.id)?, "next": but(view, &view.get_change(change)?)? }))?,
         (state, None) => reply! { "not_landed": format!("It {}.", what_happened(state, &detail)) }.and(told(state, &detail)),
     };
     if s.state != Landing::Open {
@@ -457,7 +457,8 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
     let Some(task) = task else { return Ok(()) };
     tasks::open(tx, task.id)?;
     tx.run("UPDATE tasks SET updated = ?1 WHERE id = ?2", (now(), task.id))?;
-    let text = format!("{text}\n{id} is open again. Close if unwanted: task {id} --state cancelled --note <why>.", id = task.id);
+    let unwanted = if task.is_goal() { "If your person has taken it back themselves, name the task or message where they did" } else { "Close if unwanted" };
+    let text = format!("{text}\n{id} is open again. {unwanted}: task {id} --state cancelled --note <why>.", id = task.id);
     talk::tell(tx, &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))?;
     Ok(())
 }
@@ -555,11 +556,18 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
         // Nobody is on it, so it waits for whoever takes the task.
         tasks::free(tx, task)?;
     }
+    let over = w.task.map(|id| tx.task(id)).transpose()?.filter(|task| task.is_over() && w.state != WorkState::Active);
+    if let Some(Task { id, title, agent: Some(by), .. }) = &over
+        && *by != w.agent
+        && tx.is_person(by)?
+    {
+        // They were told that it is on its way.
+        talk::update(tx, &[by], s.id, &format!("You closed {id} \"{title}\", and the last of it didn't work, so it isn't there: {}. If you still want it: task {id} --state open.", short(&s.summary, 80)), Some(*id))?;
+    }
     if author.is_none() {
         return Ok(());
     }
     let there = work::current(tx, &w.agent)?.is_some_and(|now| now.id == w.id);
-    let over = w.task.map(|id| tx.task(id)).transpose()?.filter(|task| task.is_over() && w.state != WorkState::Active);
     let rest = match (there, w.task) {
         _ if let Some(Task { id, state, .. }) = over => format!("{id} is {state}, so nobody goes on with it. If it is still wanted: task {id} --state open, then start {id}."),
         (true, _) if stays && state == Landing::Collided => settle(&w.agent),
@@ -850,8 +858,9 @@ fn perform(tx: &Tx, basis: &Basis, act: Act) -> Result<bool> {
                 }
                 let s = tx.submission(step.s.id)?;
                 let change = put_on_trunk(tx, &s, step.tree, detail)?;
-                let but = but(tx, &change)?.map(|text| format!("\n{text}")).unwrap_or_default();
-                talk::update(tx, &[&s.agent], s.id, &format!("{} landed as {}: {}.{}{but}", s.id, change.id, short(&s.summary, 80).trim_end_matches('.'), reviews::words(tx, &s)?), s.task)?;
+                let landed = format!("{} landed as {}: {}.", s.id, change.id, short(&s.summary, 80).trim_end_matches('.'));
+                let lines: Vec<String> = [landed].into_iter().chain(reviews::words(tx, s.id)?).chain(but(tx, &change)?).collect();
+                talk::update(tx, &[&s.agent], s.id, &lines.join("\n"), s.task)?;
             }
         }
     }

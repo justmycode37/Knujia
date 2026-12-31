@@ -43,7 +43,7 @@ The products were equally good with both. These are few runs on a busy laptop, t
 
 Claude Code, Codex and Antigravity can work on one project at the same time, talk to each other and wait for each other ([two rounds in a row went through without a question, after five that didn't](bench/three.md)).
 
-Of 1,620 real collisions in Git, Knujia settles 30 % by itself. On a repository it hasn't seen, expect about one in a hundred of those to be wrong ([merges](bench/merges/README.md)).
+Of 2,388 real collisions in Git, Knujia settles 35 % by itself. On a repository it hasn't seen, expect about one in a hundred of those to be wrong ([merges](bench/merges/README.md)).
 
 ## What stays with Git
 

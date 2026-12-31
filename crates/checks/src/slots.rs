@@ -18,6 +18,9 @@ use std::time::Duration;
 /// has left that passed on trunk, and its own copy takes that one's place only when its snapshot has
 /// become trunk.
 ///
+/// What has landed may leave something there, too, and what nobody asks for any more stays. So after
+/// [`Slots::renew_after`] one check begins with nothing. If it fails, the next one has everything again.
+///
 /// ```text
 /// 1/          where commands work, made for each snapshot and gone after it. The same place each
 ///             time, because installs and builds know where they are
@@ -26,9 +29,9 @@ use std::time::Duration;
 /// trash/      what is being removed. That takes seconds, so nobody waits for it
 /// ```
 ///
-/// A copy shares its contents with the original. Where the disk can't do that, `1.kept/` itself moves
-/// to `1/`, and when the check fails there is nothing left: correct comes before quick. Not even the
-/// downloads stay, because there are programs among them.
+/// A copy shares its contents with the original. Where the disk can't do that, or a check has closed
+/// something that it left, `1.kept/` itself moves to `1/`, and when the check fails there is nothing
+/// left: correct comes before quick. Not even the downloads stay, because there are programs among them.
 #[derive(Clone)]
 pub struct Slots(Arc<Inner>);
 
@@ -43,6 +46,8 @@ struct Inner {
     clones: AtomicBool,
     /// So many bytes always stay free on the disk.
     keep_free: AtomicU64,
+    /// What is kept gets no older than so many milliseconds.
+    renew: AtomicU64,
     /// How often something was thrown away, for a name in the trash.
     thrown: AtomicU64,
 }
@@ -55,6 +60,9 @@ struct State {
     busy: BTreeMap<usize, u64>,
     takes: u64,
 }
+
+/// When a slot began with nothing. Commands can't write there.
+const SINCE: &str = "state/since";
 
 /// A directory of one's own that holds a snapshot. Goes back when dropped.
 ///
@@ -91,7 +99,7 @@ impl Slots {
         let (person, keep_free) = (person.canonicalize()?, AtomicU64::new(spare(&dir)));
         // Whatever an earlier hub had no time to remove has other names.
         let thrown = AtomicU64::new(now() as u64);
-        let slots = Slots(Arc::new(Inner { dir, count: count.max(1), person, closed, state: Mutex::default(), freed: Condvar::new(), clones: AtomicBool::new(clones), keep_free, thrown }));
+        let slots = Slots(Arc::new(Inner { dir, count: count.max(1), person, closed, state: Mutex::default(), freed: Condvar::new(), clones: AtomicBool::new(clones), keep_free, renew: AtomicU64::new(u64::MAX), thrown }));
         let mut idle = vec![];
         for entry in fs::read_dir(&slots.0.dir)?.flatten() {
             sandbox::sweep(&entry.path());
@@ -113,6 +121,19 @@ impl Slots {
     /// How many bytes always have to stay free, if it isn't [`spare`].
     pub fn keep_free(&self, bytes: u64) {
         self.0.keep_free.store(bytes, Ordering::Relaxed);
+    }
+
+    /// How old what is kept may get. Without this, as old as it likes.
+    pub fn renew_after(&self, time: Duration) {
+        self.0.renew.store(time.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Whether it is time to find out if it works without what is kept. Asked again, it has just been.
+    fn is_too_old(&self, kept: &Path) -> bool {
+        let since = kept.join(SINCE);
+        let made: Option<u64> = fs::read_to_string(&since).ok().and_then(|at| at.parse().ok());
+        let is_old = (now() as u64).saturating_sub(made.unwrap_or(0)) >= self.0.renew.load(Ordering::Relaxed);
+        is_old && fs::write(since, now().to_string()).is_ok()
     }
 
     /// Whether slots are copies. For tests: what happens on a disk that can't make any.
@@ -242,7 +263,9 @@ impl Slots {
         let slot = Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), data: None, tree: *EMPTY_TREE, warm: AtomicBool::new(false) };
         // Never what another place has kept: installs know where they are, and lead back there.
         let kept = self.path(number, "kept");
-        _ = if self.0.clones.load(Ordering::Relaxed) { clone(&kept, &slot.dir) } else { fs::rename(&kept, &slot.dir).is_ok() };
+        if !self.is_too_old(&kept) {
+            _ = self.0.clones.load(Ordering::Relaxed) && clone(&kept, &slot.dir) || fs::rename(&kept, &slot.dir).is_ok();
+        }
         Ok(slot)
     }
 }
@@ -264,7 +287,8 @@ impl Slot {
         self.warm.store(false, Ordering::Relaxed);
         let top = source.tree(tree)?;
         let home = self.dir.join("home");
-        if !home.is_dir() {
+        let is_new = !home.is_dir();
+        if is_new {
             remove_all(&self.dir);
             // In one step, so that nobody ever works in half a home.
             let new = self.dir.join("new");
@@ -278,6 +302,9 @@ impl Slot {
         }
         for name in ["files", "home", "tmp", "state"] {
             make_dir(&self.dir, name)?;
+        }
+        if is_new {
+            fs::write(self.dir.join(SINCE), now().to_string())?;
         }
         // It comes first in the PATH.
         remove_all(&self.dir.join("home/bin"));
@@ -305,6 +332,8 @@ impl Drop for Slot {
         // With the lock, or `keep` may promise the place of what was kept to what goes here.
         let mut state = slots.0.state.lock();
         if self.warm.load(Ordering::Relaxed) {
+            // Tests leave directories in it that nobody may look into, and those can't be copied.
+            slots.throw(&self.dir.join("tmp"));
             slots.waiting().iter().filter(|(of, _)| *of == self.number).for_each(|(of, tree)| _ = slots.throw(&slots.path(*of, &tree.to_string())));
             _ = fs::rename(&self.dir, slots.path(self.number, &self.tree.to_string()));
         }

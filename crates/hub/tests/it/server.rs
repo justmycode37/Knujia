@@ -500,7 +500,7 @@ fn what_is_no_proper_request_is_refused() {
 fn a_damaged_project_does_not_hurt_the_others_and_comes_back() {
     let hub = Running::new();
     let ann = hub.agent("ann");
-    hub.call(&ann, "task", json!({ "title": "Dig" })).reply();
+    hub.call(&ann, "task", json!({ "tasks": [{ "title": "Dig" }] })).reply();
     hub.post("/api/projects", &hub.person, &json!({ "create": "q" }));
     hub.project().back_up(&hub.home.as_ref().unwrap().path().join("hub/backups/projects/p.db"), &|| false).unwrap();
     let home = hub.stop();

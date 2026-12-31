@@ -23,7 +23,7 @@ pub use connection::{Entrance, can_look, is_over, taker};
 pub use product::{Preview, Products, Running, start};
 pub use run::{Ended, Outcome, Stop, run};
 pub use group::Group;
-pub use sandbox::{PASSED_ON, Walls, confine, guard, inside, is_blind_in, processes, sweep, tools};
+pub use sandbox::{PASSED_ON, Walls, confine, guard, inside, is_blind_in, sweep, tools};
 pub use slots::{Slot, Slots, lay_out, spare};
 pub use knujia_folder::remove_all;
 

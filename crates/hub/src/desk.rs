@@ -6,14 +6,14 @@ use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
-use crate::{merging, talk, work};
+use crate::{crew, merging, talk, work};
 use knujia_core::ids::{ChangeId, WorkspaceId};
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, Kind, MAX_FILE, Source, diff_trees, find};
-use knujia_core::paths::{is_private_key, is_secret, link_problem, path_problem};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MAX_FILE, Source, diff_trees, find};
+use knujia_core::paths::{is_private_key, is_secret, link_problem, path_problem, runs_by_itself};
 use knujia_core::reply::some;
 use knujia_core::time::now;
 use knujia_core::wire::{Blobs, Desk, Move};
-use knujia_core::{Hash, Result, err};
+use knujia_core::{Error, Hash, Result, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -70,13 +70,26 @@ pub fn take(ctx: &Ctx, desk: &Desk, blobs: &Blobs) -> Result<Held> {
     ctx.project.change(|view| plan(view, who, desk, blobs), |tx, plan| write(tx, who, desk, plan))
 }
 
+fn unknown() -> Error {
+    err!("unknown_snapshot", "The hub doesn't know the version this directory was made from.").status(409)
+}
+
 fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     let (since, turn) = last_heard(view, who, desk)?;
     if !view.has(since, true)? || !view.has(desk.tree, true)? {
-        return Err(err!("unknown_snapshot", "The hub doesn't know the version this directory was made from.").status(409));
+        return Err(unknown());
     }
     let mut draft = Draft::new(view);
-    let (tree, left_out) = apply(view, &mut draft, desk, blobs)?;
+    let is_walled = crew::is_member(view, who)?;
+    let (tree, left_out) = apply(view, &mut draft, desk, blobs, is_walled)?;
+    if is_walled && desk.tree != since {
+        // It can't change by naming another snapshot what it can't edit.
+        for d in diff_trees(&draft, since, tree)? {
+            if gets_out(view, &d.path, d.after)? {
+                return Err(unknown());
+            }
+        }
+    }
     let (home, before) = find_home(view, who, desk, since)?;
     let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, is_news: tree != since };
     let mut after = before.clone();
@@ -244,14 +257,27 @@ fn tell_new_owner(tx: &Tx, who: &str, before: &Workspace, after: &Workspace) -> 
     Ok(())
 }
 
+/// Whether an edit from behind the walls would do something outside of them. Such a file becomes only
+/// what it is on trunk. Undo and taking over still bring what somebody outside has written.
+fn gets_out(view: &View, path: &str, file: Option<FileRef>) -> Result<bool> {
+    let on_trunk = find(view, view.head()?.tree, path)?;
+    // A link stands for a directory.
+    let is_link = [file, on_trunk].iter().flatten().any(|file| file.kind == Kind::Link);
+    Ok(file != on_trunk && (runs_by_itself(path) || is_link && runs_by_itself(&format!("{path}/"))))
+}
+
 /// Puts the edits on top of the snapshot, except those that can't be stored.
-fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(Hash, BTreeMap<String, String>)> {
+fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs, is_walled: bool) -> Result<(Hash, BTreeMap<String, String>)> {
     let mut left_out = BTreeMap::new();
     let mut missing = vec![];
     let mut edits = Edits::new();
     for (path, file) in &desk.edits {
         if let Some(problem) = path_problem(path) {
             left_out.insert(path.clone(), format!("its name {problem}"));
+            continue;
+        }
+        if is_walled && gets_out(view, path, *file)? {
+            left_out.insert(path.clone(), "programs outside of your walls may run this by themselves, so only an agent that the person talks to can change it. If it is needed, tell them in plain words what to ask that agent for: say --to person".into());
             continue;
         }
         if let Some(file) = file {

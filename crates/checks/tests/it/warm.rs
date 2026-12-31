@@ -79,6 +79,34 @@ fn what_is_kept_is_there_after_a_restart_and_again_after_the_disk_was_full() {
     assert_eq!(world.runs(good, FIND, &[good]).output, "warm");
 }
 
+/// Such a directory can't be copied, and every check would have begun with nothing.
+#[test]
+fn what_a_check_has_closed_does_not_keep_the_next_one_from_beginning_warm() {
+    let mut world = World::new(1);
+    let [good, _] = world.trees();
+    for closed in ["$TMPDIR/closed", "cache/closed"] {
+        assert!(world.runs(good, &format!("mkdir -p cache {closed} && echo warm > cache/x && chmod 0 {closed}"), &[good]).passed());
+        assert_eq!(world.runs(good, FIND, &[good]).output, "warm", "{closed}");
+    }
+}
+
+/// Somebody's test had left a file that made every later one pass, long after the test was gone.
+#[test]
+fn what_is_kept_is_made_anew_after_a_while() {
+    on_every_disk(1, |mut world, _| {
+        let [good, other] = world.trees();
+        assert!(world.runs(good, PLANT, &[good]).passed());
+        world.slots.renew_after(Duration::from_secs(3600));
+        assert!(world.runs(other, FIND, &[good]).output.ends_with("/verdict"));
+        assert!(world.runs(good, PLANT, &[good]).passed());
+        world.slots.settle(|tree| tree == good);
+        fs::write(world.path("hub/slots/1.kept/state/since"), "7").unwrap();
+        assert_eq!(world.runs(other, FIND, &[good]).output, "nothing");
+        // It has failed. That may be due to what is missing, so the next one has it again.
+        assert!(world.runs(other, FIND, &[good]).output.ends_with("/verdict"));
+    });
+}
+
 /// A project may say that a number has to get better. Without one, the check has failed.
 #[test]
 fn what_a_measurement_leaves_that_printed_no_number_is_not_kept() {

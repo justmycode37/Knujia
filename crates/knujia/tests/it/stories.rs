@@ -1,8 +1,8 @@
 //! What agents live through on an ordinary day.
 
 use crate::player::{Mcp, wait_for};
-use crate::truth;
-use crate::world::World;
+use crate::world::{World, finish};
+use crate::{command, truth};
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -106,6 +106,20 @@ fn a_hub_that_cannot_begin_says_why_at_once() {
     assert!(!ok && said.contains("did not start") && said.contains("denied"), "{said}");
     // Whoever waits for it to begin waits for 300 seconds.
     assert!(took < std::time::Duration::from_secs(150), "{took:?}");
+}
+
+/// All of them find the same port free, and only one can have it.
+#[test]
+fn hubs_that_begin_at_the_same_moment_each_get_a_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |home: usize, words: &[&str]| finish(command(dir.path()).env("KNUJIA_HOME", dir.path().join(home.to_string())).args(words), "");
+    let all = std::thread::scope(|scope| {
+        let begun = [0, 1, 2, 3].map(|home| scope.spawn(move || run(home, &["open", "--print"])));
+        begun.map(|one| one.join().unwrap())
+    });
+    [0, 1, 2, 3].iter().for_each(|home| _ = run(*home, &["stop"]));
+    let ports: std::collections::HashSet<_> = all.iter().filter_map(|(said, _)| said.split("/in/").next()).collect();
+    assert!(all.iter().all(|(_, ok)| *ok) && ports.len() == all.len(), "{all:?}");
 }
 
 /// Somebody deletes the home to start over.
