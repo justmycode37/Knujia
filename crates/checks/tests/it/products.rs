@@ -18,6 +18,11 @@ fn get(port: u16) -> Option<String> {
     Some(text.split_once("\r\n\r\n")?.1.into())
 }
 
+/// Its port is free again, so by now another product may answer there.
+fn closed(port: u16, page: &str) -> bool {
+    get(port).is_none_or(|text| text != page)
+}
+
 #[test]
 fn two_states_of_the_product_run_side_by_side() {
     let mut world = World::new(2);
@@ -28,7 +33,7 @@ fn two_states_of_the_product_run_side_by_side() {
     assert!(old.alive());
     let port = old.port;
     drop(old);
-    assert_eq!((get(port), get(new.port)), (None, Some("new".into())));
+    assert_eq!((closed(port, "old"), get(new.port)), (true, Some("new".into())));
 }
 
 #[test]
@@ -51,11 +56,11 @@ fn the_product_nobody_looks_at_makes_room() {
     let (a, b) = (open(0), open(1));
     assert_eq!(open(0), a, "it still runs");
     let c = open(2);
-    assert_eq!((get(a), get(b), get(c)), (Some("a".into()), None, Some("c".into())));
+    assert_eq!((get(a), closed(b, "b"), get(c)), (Some("a".into()), true, Some("c".into())));
     products.close_idle(Duration::from_secs(60));
     assert_eq!(get(a), Some("a".into()));
     products.close_idle(Duration::ZERO);
-    assert_eq!((get(a), get(c)), (None, None));
+    assert!(closed(a, "a") && closed(c, "c"));
 }
 
 #[test]
@@ -71,6 +76,6 @@ fn what_a_product_remembers_is_there_for_its_next_version() {
     assert_eq!(get(old), Some("1".into()));
     assert_eq!(open(0, &data), old, "it still runs");
     let new = open(1, &data);
-    assert_eq!((get(old), get(new)), (None, Some("2".into())), "never two on the same data");
+    assert_eq!((closed(old, "1"), get(new)), (true, Some("2".into())), "never two on the same data");
     assert_eq!((get(open(0, &world.path("copy"))), get(new)), (Some("1".into()), Some("2".into())));
 }

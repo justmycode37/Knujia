@@ -399,7 +399,7 @@ impl Agent {
     // --- What tests do all the time ---
 
     pub fn start(&mut self, title: &str) -> Value {
-        self.ok("start", json!({ "title": title }))
+        self.ok("start", json!({ "what": title }))
     }
 
     pub fn save(&mut self) -> Value {

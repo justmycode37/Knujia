@@ -156,7 +156,7 @@ fn an_agent_joins_and_works() {
     assert_eq!((&about["knujia"], &about["pid"]), (&json!(knujia_core::VERSION), &json!(std::process::id())));
     let ann = hub.agent("ann");
     assert_eq!(hub.post("/api/projects", &hub.person, &json!({})).json(), json!({ "projects": ["p"] }));
-    assert_eq!(hub.call(&ann, "start", json!({ "title": "Paint it" })).reply()["task"], "T1 Paint it");
+    assert_eq!(hub.call(&ann, "start", json!({ "what": "Paint it" })).reply()["task"], "T1 Paint it");
     assert_eq!(hub.project().read(|view| view.task(TaskId(1))).unwrap().agent.as_deref(), Some("ann"));
 }
 
@@ -201,53 +201,57 @@ fn tokens_outlive_the_hub_and_only_their_hashes_are_kept() {
         assert!(![&ann, &person].iter().any(|token| data.windows(20).any(|part| part == &token.as_bytes()[3..23])), "{}", file.display());
     }
     let hub = Running::at(home, With::default());
-    assert_eq!(hub.call(&ann, "start", json!({ "title": "x" })).status, 200);
+    assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
     assert_eq!(hub.server.person("kim", Some(&person)).unwrap(), person);
     assert_ne!(hub.server.person("kim", Some(&ann)).unwrap(), ann);
+}
+
+/// Somebody is at something that others may get a part of.
+fn may_be_split(hub: &Running, by: &str) {
+    hub.call(&hub.person, "task", json!({ "title": "Make a garden" })).reply();
+    assert_eq!(hub.call(by, "start", json!({})).reply()["task"], "T1 Make a garden");
 }
 
 #[test]
 fn whoever_waits_gets_it_as_soon_as_it_is_there() {
     let hub = Running::new();
     let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
-    std::thread::scope(|scope| {
-        let begun = Instant::now();
-        let waiting = scope.spawn(|| hub.call(&ann, "start", json!({ "wait_s": 200 })).reply());
-        std::thread::sleep(Duration::from_millis(50));
-        hub.call(&ben, "task", json!({ "title": "Dig" })).reply();
-        assert_eq!(waiting.join().unwrap()["task"], "T1 Dig");
-        assert!(begun.elapsed() < Duration::from_secs(60));
-    });
-    // That it was the last task is worth knowing too.
-    std::thread::scope(|scope| {
-        let begun = Instant::now();
-        let waiting = scope.spawn(|| hub.call(&ben, "start", json!({ "wait_s": 20 })).reply());
-        std::thread::sleep(Duration::from_millis(50));
-        hub.call(&ann, "task", json!({ "task": "T1", "state": "done", "note": "Dug" })).reply();
-        assert!(waiting.join().unwrap()["next"].as_str().unwrap().starts_with("Everything is done"));
-        assert!(begun.elapsed() < Duration::from_secs(15));
-    });
-    // Whoever waits from then on waits for new ones.
+    let start = |who: &str| hub.call(who, "start", json!({})).reply();
+    assert_eq!(start(&ann)["next"], "Stop.", "nobody is at anything");
+    may_be_split(&hub, &ben);
     let begun = Instant::now();
-    assert!(hub.call(&ben, "start", json!({ "wait_s": 1 })).reply()["nothing"].is_string());
-    assert!(begun.elapsed() >= Duration::from_secs(1));
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| start(&ann));
+        std::thread::sleep(Duration::from_millis(50));
+        hub.call(&ben, "task", json!({ "task": "T1", "tasks": [{ "title": "Dig" }] })).reply();
+        assert_eq!(waiting.join().unwrap()["task"], "T2 Dig");
+    });
+    // That nothing more comes is worth knowing too.
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| start(&ben));
+        std::thread::sleep(Duration::from_millis(50));
+        let end = json!({ "task": "T1", "state": "cancelled", "note": "It rains." });
+        hub.call(&hub.person, "task", end).reply();
+        assert_eq!(waiting.join().unwrap()["next"], "Stop.");
+    });
+    assert!(begun.elapsed() < Duration::from_secs(45), "{:?}", begun.elapsed());
 }
 
 #[test]
 fn whoever_hangs_up_waits_no_longer() {
     let hub = Running::new();
     let ann = hub.agent("ann");
+    may_be_split(&hub, &hub.agent("ben"));
     let project = hub.project();
     let before = Arc::strong_count(&project);
     let mut stream = hub.connect();
-    let body = json!({ "args": { "wait_s": 200 } }).to_string();
-    stream.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), body.as_bytes())).unwrap();
+    stream.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}")).unwrap();
     soon("the wait", || Arc::strong_count(&project) > before);
     drop(stream);
     soon("the end of it", || Arc::strong_count(&project) == before);
     // What comes now is for whoever asks next.
     hub.call(&hub.person, "task", json!({ "title": "Dig" })).reply();
-    assert_eq!(hub.call(&ann, "start", json!({})).reply()["task"], "T1 Dig");
+    assert_eq!(hub.call(&ann, "start", json!({})).reply()["task"], "T2 Dig");
 }
 
 #[test]
@@ -283,9 +287,9 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     let home = hub.home.as_ref().unwrap().path().to_path_buf();
     assert!(Server::open(&home).err().unwrap().is("already_running"));
     assert_eq!(std::fs::read_to_string(home.join("hub/hub.pid")).unwrap().trim(), std::process::id().to_string());
+    may_be_split(&hub, &hub.agent("ben"));
     let mut waiting = hub.connect();
-    let body = json!({ "args": { "wait_s": 200 } }).to_string();
-    waiting.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), body.as_bytes())).unwrap();
+    waiting.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}")).unwrap();
     std::thread::sleep(Duration::from_millis(50));
     let idle = hub.connect();
     let begun = Instant::now();
@@ -295,7 +299,7 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     assert_eq!(BufReader::new(idle).read(&mut [0]).unwrap_or(0), 0);
     assert_eq!(std::fs::read_to_string(home.path().join("hub/hub.pid")).unwrap(), "");
     let hub = Running::at(home, With::default());
-    assert_eq!(hub.call(&ann, "start", json!({ "title": "x" })).status, 200);
+    assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
 }
 
 /// What somebody gets who opens a link that signs in: the cookie, and the token.
@@ -545,15 +549,16 @@ fn six_digits_let_another_computer_in() {
 fn nobody_can_take_all_the_places() {
     let hub = Running::new();
     let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
+    may_be_split(&hub, &ben);
     let project = hub.project();
-    let wait = request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), br#"{"args":{"wait_s":100}}"#);
+    let wait = request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}");
     let mut waiting: Vec<_> = (0..100).map(|_| hub.connect()).collect();
     waiting.iter_mut().for_each(|stream| stream.write_all(&wait).unwrap());
     soon("everybody waits", || Arc::strong_count(&project) > 100);
     assert_eq!(hub.call(&ann, "start", json!({})).code(), (429, "too_many".into()));
     assert_eq!(hub.call(&ben, "start", json!({})).status, 200);
     waiting.pop();
-    soon("a place", || hub.call(&ann, "start", json!({})).status == 200);
+    soon("a place", || hub.call(&ann, "show", json!({})).status == 200);
 }
 
 #[test]
@@ -600,11 +605,12 @@ fn numbers() {
     }
     let before = memory();
     let agents: Vec<String> = (0..20).map(|n| hub.agent(&format!("a{n}"))).collect();
+    may_be_split(&hub, &ann);
     let begun = Instant::now();
     let mut waiting: Vec<_> = (0..1000).map(|_| hub.connect()).collect();
     for (n, stream) in waiting.iter_mut().enumerate() {
         let headers = format!("host: x\r\nauthorization: Bearer {}\r\n", agents[n % 20]);
-        stream.write_all(&request("POST", "/api/p/p/start", &headers, br#"{"args":{"wait_s":100}}"#)).unwrap();
+        stream.write_all(&request("POST", "/api/p/p/start", &headers, b"{}")).unwrap();
     }
     let project = hub.project();
     soon("everybody waits", || Arc::strong_count(&project) > 1000);

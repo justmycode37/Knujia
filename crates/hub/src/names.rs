@@ -1,6 +1,7 @@
 //! Names in what agents write: files, functions, ids. And what must not be in a text for people.
 
 use crate::project::View;
+use crate::rows::Task;
 use knujia_core::ids::{Ref, parse_ref};
 use knujia_core::reply::short;
 use knujia_core::{Result, err};
@@ -61,33 +62,10 @@ fn humps(name: &str) -> usize {
 
 // --- Words for people ---
 
-/// Our words, and what to write instead. An ending may follow, as in "merged" or "commits".
-const JARGON: &[(&str, &str)] = &[
-    ("api", "say what can be connected now"),
-    ("backend", "say what works now"),
-    ("boolean", "say yes or no"),
-    ("codebase", "say \"the project\""),
-    ("commit", "say that it is saved, or done"),
-    ("crate", "say which part of the product it is"),
-    ("diff", "say what is different now"),
-    ("endpoint", "say what can be reached or done now"),
-    ("frontend", "say what they see"),
-    ("json", "say what is in it"),
-    ("merge", "say that it is in, or that two things are one now"),
-    ("middleware", "leave it out"),
-    ("mutex", "leave it out"),
-    ("pull request", "say \"a suggestion\""),
-    ("rebase", "leave it out"),
-    ("refactor", "leave it out: they don't notice it"),
-    ("regex", "say what it finds"),
-    ("repo", "say \"the project\""),
-    ("repository", "say \"the project\""),
-    ("schema", "say what is stored now"),
-    ("stderr", "say what went wrong"),
-    ("stdout", "say what it shows"),
-    ("submission", "say \"the work\""),
-    ("trunk", "say \"the project\""),
-    ("worktree", "leave it out"),
+/// Our words. An ending may follow, as in "merged" or "commits".
+const JARGON: &[&str] = &[
+    "backend", "boolean", "codebase", "commit", "crate", "diff", "endpoint", "frontend", "merge", "middleware", "mutex", "pull request", "rebase", "refactor", "regex", "repo",
+    "repository", "stderr", "stdout", "submission", "trunk", "worktree",
 ];
 
 /// Parts of names that only code has. "GitHub" and "YouTube" have none of them.
@@ -98,19 +76,31 @@ const CODE_PLACES: &[&str] = &["app", "bin", "build", "crates", "dist", "docs", 
 
 const MOST: usize = 1000;
 
-/// Refuses a text for people that has something of ours in it: ids, paths, code, or words that only
+/// A text as people get to read it: without the ticks around names, and a task goes by its title
+/// instead of its id. Refuses what still has something of ours in it: paths, code, or words that only
 /// those know who build software. It rather lets something through than being a nuisance, and what
 /// people here have said themselves they understand.
-pub fn for_people(view: &View, text: &str) -> Result<()> {
+pub fn for_people(view: &View, text: &str) -> Result<String> {
     if plain(text, &HashSet::new()).is_ok() {
-        return Ok(());
+        return Ok(text.into());
     }
     let said: Vec<String> = view.column(
         "SELECT * FROM (SELECT text FROM messages WHERE sender IN (SELECT name FROM agents WHERE person) ORDER BY id DESC LIMIT 100)
          UNION ALL SELECT * FROM (SELECT wish FROM tasks WHERE wish <> '' ORDER BY id DESC LIMIT 100)",
         (),
     )?;
-    plain(text, &said.iter().flat_map(|text| text.split_whitespace()).map(|word| bare(word).to_lowercase()).collect())
+    let known: HashSet<String> = said.iter().flat_map(|text| text.split_whitespace()).map(|word| bare(word).to_lowercase()).collect();
+    let mut clean = String::new();
+    for word in text.replace('`', "").split_inclusive(char::is_whitespace) {
+        let id = bare(word);
+        let task: Option<Task> = match parse_ref(id) {
+            Some(Ref::Task(task)) if id.starts_with('T') && !known.contains(&id.to_lowercase()) => view.first("WHERE id = ?1", (task,))?,
+            _ => None,
+        };
+        clean += &task.map_or_else(|| word.into(), |task| word.replace(id, &format!("\"{}\"", task.title)));
+    }
+    plain(&clean, &known)?;
+    Ok(clean)
 }
 
 fn bare(word: &str) -> &str {
@@ -118,16 +108,13 @@ fn bare(word: &str) -> &str {
 }
 
 fn plain(text: &str, known: &HashSet<String>) -> Result<()> {
-    let refuse = |what: &str, instead: &str| {
-        let what = short(what, 60);
-        Err(err!("not_plain", "A person doesn't know what \"{what}\" is.").next(format!("Write it in their words: {instead}. They read this, not the code.")))
-    };
+    let refuse = |what: &str| Err(err!("not_plain", "A person doesn't know what \"{}\" is.", short(what, 60)).next("Say what they notice, in their words. They read this, not the code."));
     let length = text.chars().count();
     if length > MOST {
         return Err(err!("too_long", "Nobody reads {length} characters.").next(format!("Say what matters to them in a few sentences, at most {MOST} characters.")));
     }
     if let Some(code) = ["`", "::", "=>", "->", "==", "&&", "()", "</", "/>", "{\"", "};"].iter().find(|code| text.contains(**code)) {
-        return refuse(code, "without code");
+        return refuse(code);
     }
     let mut before = "";
     for raw in text.split_whitespace() {
@@ -138,24 +125,24 @@ fn plain(text: &str, known: &HashSet<String>) -> Result<()> {
         }
         let is_link = raw.contains("://");
         if !is_link && let Some(path) = path_in(word) {
-            return refuse(path, "say which part of the product it is");
+            return refuse(path);
         }
         if !is_link && word.split(['/', '-']).any(|w| w.trim_matches('_').contains('_') || is_camel(w)) {
-            return refuse(word, "say what it does, not what it is called");
+            return refuse(word);
         }
         // "M3" may be a chip in a Mac.
         let is_id = |w: &str| w.starts_with(|c: char| "CKMSTW".contains(c)) && parse_ref(w).is_some();
         let chip = word.starts_with('M') && word.len() == 2;
         if is_id(word) && !chip {
-            return refuse(word, "say what it is about instead of its id");
+            return refuse(word);
         }
-        for (jargon, instead) in JARGON {
+        for jargon in JARGON {
             let hit = match jargon.split_once(' ') {
                 Some((first, second)) => before == first && is_form_of(&small, second),
                 None => small.split('-').any(|part| is_form_of(part, jargon)),
             };
             if hit && !known.iter().any(|word| is_form_of(word, jargon)) {
-                return refuse(word, instead);
+                return refuse(word);
             }
         }
         before = if small == "pull" { "pull" } else { "" };
@@ -242,8 +229,8 @@ mod tests {
         for (text, word) in [
             ("The hub merges faster", "merges"), ("Nach dem Commit ist alles da", "Commit"), ("T4 is done", "T4"), ("See M77.", "M77"), ("Fixed src/hub.rs", "src/hub.rs"),
             ("Changed app/start", "app/start"), ("I changed index.html", "index.html"), ("The field wait_s is gone", "wait_s"), ("wordCount is right", "wordCount"),
-            ("No more HubError", "HubError"), ("Calls land() twice", "()"), ("Set `x`", "`"), ("Opened a pull request", "request"), ("The API is stable", "API"),
-            ("Merging is safe", "Merging"), ("Two new REST-APIs", "REST-APIs"), ("It is on trunk", "trunk"),
+            ("No more HubError", "HubError"), ("Calls land() twice", "()"), ("Set `x`", "`"), ("Opened a pull request", "request"),
+            ("Merging is safe", "Merging"), ("Two new sub-repos", "sub-repos"), ("It is on trunk", "trunk"),
         ] {
             let error = plain(text, &HashSet::new()).unwrap_err();
             assert!(error.is("not_plain") && error.message.contains(&format!("\"{word}\"")) && !error.next.is_empty(), "{text}: {error:?}");

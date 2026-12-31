@@ -166,7 +166,7 @@ fn a_file_that_one_side_deleted_is_decided_by_landing_twice() {
     ann.save();
     ben.remove("b.txt");
     ben.land("Less");
-    ann.ok("save", json!({ "merge": true }));
+    ann.ok("save", json!({}));
     let not = ann.land("Better");
     assert!(not["not_landed"].is_string() && not["to_settle"] == json!(["b.txt"]), "{not:#}");
     assert!(landed(&ann.land("Better")));
@@ -209,7 +209,7 @@ fn bringing_back_does_not_take_a_task_from_whoever_has_begun_again() {
     ann.write("x", "x\n");
     ann.land("One");
     ann.ok("undo", json!({ "what": "C3", "why": "No." }));
-    ben.ok("start", json!({ "take": "T2" }));
+    ben.ok("start", json!({ "what": "T2" }));
     ann.ok("undo", json!({ "what": "C4", "why": "Yes." }));
     assert_eq!(world.column("SELECT state || ' ' || agent FROM tasks WHERE id = 2"), ["taken ben"]);
 }
@@ -222,7 +222,7 @@ fn what_collides_never_gets_into_files_that_are_being_settled() {
     eva.write("b.txt", "eva\n");
     eva.land("b");
     ann.write("b.txt", "ann\n");
-    ann.ok("save", json!({ "merge": true }));
+    ann.save();
     let settling = ann.read("b.txt");
     assert!(settling.contains("<<<<<<<"));
     eva.start("Eva's a");
@@ -527,7 +527,7 @@ fn what_is_gone_from_the_store_is_made_again() {
         tx.run("DELETE FROM objects WHERE hash = ?1", (hash,))?;
         tx.run("DELETE FROM check_runs", ()).map(drop)
     }).unwrap();
-    eva.ok("start", json!({ "take": "S2" }));
+    eva.ok("start", json!({ "what": "S2" }));
     eva.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
     world.settled();
     assert_eq!(world.trunk()["a.txt"].as_bytes(), both);
@@ -543,7 +543,7 @@ fn verdict(who: &mut Agent, word: &str) -> Value {
 }
 
 fn takes(who: &mut Agent, what: &str) -> Value {
-    who.ok("start", json!({ "take": what }))
+    who.ok("start", json!({ "what": what }))
 }
 
 /// S2 of ann waits for this many approvals.
@@ -593,7 +593,7 @@ fn another_model_reviews_as_long_as_one_is_here() {
     twin.who.model = ann.who.model.clone();
     nobody.who.model.clear();
     for who in [&mut twin, &mut nobody] {
-        assert!(who.fails("start", json!({ "take": "S2" })).is("cannot_review"));
+        assert!(who.fails("start", json!({ "what": "S2" })).is("cannot_review"));
     }
     // Whoever made the first files runs on another one, but is gone now.
     world.time_out();
@@ -653,7 +653,7 @@ fn a_review_that_is_taken_again_goes_on_and_one_that_is_over_cannot_be_taken() {
     verdict(&mut ben, FINE);
     let _line = world.line();
     world.settled();
-    assert!(ben.fails("start", json!({ "take": "S2" })).is("not_in_review"));
+    assert!(ben.fails("start", json!({ "what": "S2" })).is("not_in_review"));
 }
 
 #[test]
@@ -727,7 +727,7 @@ fn a_proposal_never_gets_into_the_way_of_what_the_author_does() {
         eva.write("b.txt", "eva\n");
         eva.land("Eva's");
         ann.write("b.txt", "ann\n");
-        ann.ok("save", json!({ "merge": true }));
+        ann.ok("save", json!({}));
         assert!(ann.read("b.txt").contains("<<<<<<<"));
     });
     assert_eq!(text.unwrap(), "one\n2\n3\n4\n5\n");

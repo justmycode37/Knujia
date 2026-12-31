@@ -1,7 +1,7 @@
 //! Messages between agents, and between agents and people. News rides along with every reply.
 //! Who answers a person, and what happens if a person doesn't answer, is in `answers`.
 
-use crate::hub::{Caller, Ctx, Found};
+use crate::hub::{Caller, Ctx};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::{Topic, answers, names, work};
@@ -30,17 +30,6 @@ pub mod rank {
 }
 
 // --- Saying something ---
-
-pub fn say(ctx: &Ctx, a: &Say) -> Result<Found> {
-    let reply = send(ctx, a, "")?;
-    // The answer comes as news, like everything else. Waiting only makes sense if there can be one.
-    let sent = reply.get("sent").and_then(|id| id.as_str()).and_then(|id| id.parse::<MessageId>().ok());
-    let waits = match sent.filter(|_| a.wait_s.is_some()) {
-        Some(id) => ctx.project.read(|view| Ok(view.message(id)?.state == Talk::Open && reply.get("away").is_none()))?,
-        None => false,
-    };
-    Ok(Found { until: if waits { vec![Topic::Inbox(ctx.who.name.clone())] } else { vec![] }, ..reply.into() })
-}
 
 const MOST_NAMES: usize = 20;
 
@@ -78,7 +67,7 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
     if text.is_empty() {
         fail!("bad_input", "\"text\" is missing.");
     }
-    let asks = asks(text) || !a.options.is_empty() || a.wait_s.is_some();
+    let asks = asks(text) || !a.options.is_empty();
     ctx.commit(|tx| {
         let mut original = a.reply_to.map(|id| tx.message(id)).transpose()?;
         let mut to = To::default();
@@ -114,9 +103,10 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
             answers::close(tx, m.id)?;
         }
         to.readers.remove(&who.name);
+        let (mut text, mut options) = (text.to_string(), a.options.clone());
         if to.person && !who.person {
-            names::for_people(tx, text)?;
-            a.options.iter().try_for_each(|option| names::for_people(tx, option))?;
+            text = names::for_people(tx, &text)?;
+            options = options.iter().map(|option| names::for_people(tx, option)).collect::<Result<_>>()?;
             if asks && a.options.is_empty() {
                 return Err(err!("options_needed", "A person may be asleep, so a question to them needs options.").next("Give the answers to choose from in options, first the one you go on with. One is enough: what you will do if they say nothing."));
             }
@@ -125,10 +115,10 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
         let wants_answer = if who.person { answered.is_none() || !to.readers.keys().any(|name| tx.project.is_here(name)) } else { asks };
         let m = Message {
             target: to.target.join(", "),
-            text: text.into(),
+            text,
             task: to.task.or(original.as_ref().and_then(|m| m.task)),
             reply_to: original.as_ref().map(|m| m.id),
-            options: Json(a.options.clone()),
+            options: Json(options),
             about: about.trim().into(),
             state: if wants_answer { Talk::Open } else { Talk::Said },
             due: (to.person && asks && !who.person).then(|| now() + answers::HOUR),
@@ -148,7 +138,7 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
             if to.target != ["all"] {
                 first.extend(to.readers.into_keys());
             }
-            first.extend(answers::behind(tx, &format!("{about} {text}"))?);
+            first.extend(answers::behind(tx, &format!("{about} {}", m.text))?);
             let agent = answers::assign(tx, id, &first)?;
             reply.put("to", agent.unwrap_or_else(|| "whoever is free first".into()));
             return Ok(reply);

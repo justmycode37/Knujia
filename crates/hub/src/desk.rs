@@ -85,7 +85,7 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
         after.tree = tree;
         collided = merged.conflicts;
     }
-    after.conflicts.0 = merging::unsettled(&draft, after.base_tree, after.tree, &before.conflicts, &collided)?;
+    after.conflicts.0 = merging::unsettled(&draft, after.tree, &before.conflicts, &collided)?;
     let is_back = home == Home::Back && (held.is_news || !desk.stays);
     let arrival = (after.tree != before.tree || after.conflicts.0 != before.conflicts.0 || is_back).then_some((home, before, after));
     // What was held has to be there too, or the next request can't be compared with it.

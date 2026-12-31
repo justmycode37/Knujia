@@ -9,9 +9,9 @@ use serde_json::json;
 fn a_call_that_comes_twice_does_nothing_twice() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    let title = json!({ "title": "One" });
-    let first = ann.lost("1", "start", title.clone());
-    assert_eq!(ann.again("1", "start", title), first);
+    let what = json!({ "what": "One" });
+    let first = ann.lost("1", "start", what.clone());
+    assert_eq!(ann.again("1", "start", what), first);
     ann.write("a.txt", "one\n");
     let land = json!({ "summary": "One", "why": "Because." });
     let first = ann.lost("2", "land", land.clone());
@@ -28,7 +28,7 @@ fn a_call_that_comes_twice_does_nothing_twice() {
 fn an_agent_that_has_lost_track_hears_where_it_was() {
     let world = World::with(&[("a.txt", "a\n")]);
     let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "title": "Make a.txt better" }));
+    ann.ok("start", json!({ "what": "Make a.txt better" }));
     ann.write("a.txt", "better\n");
     ann.ok("save", json!({ "note": "Half of a.txt is done." }));
     let again = ann.ok("start", json!({}));
@@ -61,12 +61,10 @@ fn what_an_agent_wants_with_a_task_is_about_its_own() {
     ann.ok("task", json!({ "state": "done", "note": "It is fine." }));
     let done = world.project.read(|view| view.task(TaskId(2))).unwrap();
     assert_eq!((done.state, done.result.as_str()), (TaskState::Done, "It is fine."));
-    // Either something that is there, or something new.
-    assert!(ann.fails("start", json!({ "take": "T2", "title": "Two" })).is("bad_input"));
 }
 
 #[test]
-fn saving_brings_in_trunk_unless_it_collides() {
+fn saving_brings_in_trunk_also_where_it_collides() {
     let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n"), ("b.txt", "b\n")]);
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ann.start("One");
@@ -75,17 +73,14 @@ fn saving_brings_in_trunk_unless_it_collides() {
     ben.write("a.txt", "1\n2\n3\n4\n5\n6\nben\n");
     ben.land("Two");
     let saved = ann.save();
-    assert_eq!((ann.read("a.txt").as_str(), saved["new_on_trunk"][0].as_str()), ("ann\n2\n3\n4\n5\n6\nben\n", Some("C3 by ben: Two")), "{saved:#}");
-    // Now in the same line. Nothing changes until she wants it to.
+    assert_eq!((ann.read("a.txt").as_str(), &saved["new_on_trunk"]), ("ann\n2\n3\n4\n5\n6\nben\n", &json!("C3")), "{saved:#}");
+    // Now in the same line.
     ben.start("Three");
     ben.write("a.txt", "ben again\n2\n3\n4\n5\n6\nben\n");
     ben.ok("land", json!({ "summary": "Three", "why": "The first line has to be ben's." }));
     let saved = ann.save();
-    assert_eq!(ann.read("a.txt"), "ann\n2\n3\n4\n5\n6\nben\n");
-    assert_eq!(saved["collides"][0]["path"], "a.txt:1", "{saved:#}");
+    assert_eq!((&saved["to_settle"], &saved["collides"][0]["path"]), (&json!(["a.txt"]), &json!("a.txt:1")), "{saved:#}");
     assert!(saved["collides"][0]["trunk_side"][0].as_str().unwrap().contains("The first line has to be ben's."));
-    let not = ann.land("One");
-    assert_eq!((not["to_settle"].clone(), not["collides"][0]["path"].as_str()), (json!(["a.txt"]), Some("a.txt:1")), "{not:#}");
     let text = ann.read("a.txt");
     assert!(text.contains("ann\n") && text.contains("ben again\n") && text.contains("yours: ann, T2 One"), "{text}");
     assert!(ann.fails("land", json!({ "summary": "One", "why": "-" })).is("unsettled"));
@@ -99,7 +94,9 @@ fn saving_brings_in_trunk_unless_it_collides() {
 fn undo_goes_back_to_what_was_saved_and_forward_again() {
     let world = World::with(&[("a.txt", "a\n")]);
     let mut ann = world.agent("ann");
-    assert!(ann.fails("undo", json!({})).is("nothing_begun"));
+    // Whoever wants something gone that has landed hears how.
+    let nothing = ann.fails("undo", json!({}));
+    assert!(nothing.is("nothing_to_undo") && nothing.next[0].contains("what=C12"), "{nothing:?}");
     ann.start("One");
     assert!(ann.fails("undo", json!({})).is("nothing_to_undo"));
     ann.write("a.txt", "good\n");
@@ -211,10 +208,9 @@ fn a_file_with_both_versions_in_it_does_not_land_under_another_name() {
     ann.write("a.txt", "ann\n");
     ann.land("One");
     ben.write("a.txt", "ben\n");
-    ben.ok("save", json!({ "merge": true }));
+    ben.ok("save", json!({}));
     let both = ben.files.remove("a.txt").unwrap();
     ben.files.insert("b.txt".into(), both);
-    assert_eq!(ben.save()["to_settle"], json!(["b.txt"]));
     assert!(ben.fails("land", json!({ "summary": "Two", "why": "-" })).is("unsettled"));
     ben.write("b.txt", "ann and ben\n");
     ben.land("Two");

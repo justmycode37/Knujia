@@ -21,7 +21,7 @@ fn the_best_task_comes_first() {
     let world = World::new();
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
     ann.ok("task", json!({ "tasks": [
-        { "title": "Ordinary" }, { "title": "Urgent", "priority": 5 }, { "title": "Later", "needs": ["first"], "priority": 9 }, { "title": "First", "key": "first" },
+        { "title": "Ordinary" }, { "title": "Urgent", "first": true }, { "title": "Later", "needs": ["The way"], "first": true }, { "title": "The way" },
     ] }));
     pat.ok("task", json!({ "title": "make it faster" }));
     // What a person wishes for comes before everything that agents thought of.
@@ -30,10 +30,9 @@ fn the_best_task_comes_first() {
     done(&mut ben);
     assert_eq!(next(&mut ben), "Ordinary");
     done(&mut ben);
-    // The first one opens the way for the one that waits for it.
-    assert_eq!(next(&mut ben), "First");
-    let error = ann.fails("start", json!({ "take": "T3" }));
-    assert!(error.is("task_waiting") && error.message.contains("T4 First"), "{error:?}");
+    // It is needed for the one that waits for it, and nobody gets that before.
+    assert_eq!(next(&mut ben), "The way");
+    assert_eq!(ann.ok("start", json!({ "what": "T3" }))["nothing"], "T3 Later (waits for T4)");
     done(&mut ben);
     assert_eq!(next(&mut ben), "Later");
 }
@@ -44,7 +43,7 @@ fn a_wish_keeps_its_words_and_its_parts() {
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
     pat.ok("task", json!({ "title": "it must never lose anything", "spec": "even if my Mac dies" }));
     let begun = ann.ok("start", json!({}));
-    assert_eq!(begun["wish"], "it must never lose anything\neven if my Mac dies");
+    assert!(begun["spec"] == "even if my Mac dies" && begun["wish"].as_str().unwrap().contains("in the words of the person"), "{begun:#}");
     // She splits it, and takes the first part herself.
     let split = ann.ok("task", json!({ "task": "T1", "tasks": [{ "title": "Write it down" }, { "title": "Read it again" }] }));
     assert_eq!(split["parts"], json!(["T2 Write it down (ready)", "T3 Read it again (ready)"]), "{split:#}");
@@ -82,16 +81,56 @@ fn one_idea_is_one_task() {
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ann.start("Fix the queue");
     let added = ben.ok("task", json!({ "title": "fix the QUEUE" }));
-    assert_eq!(added["tasks"], json!(["T1 Fix the queue (ann is on it, was there already)"]));
-    let error = ben.fails("start", json!({ "title": "Fix the queue" }));
-    assert!(error.is("task_taken") && error.next[0].contains("say to T1"), "{error:?}");
+    assert_eq!(added["task"], "T1 Fix the queue (ann is on it, was there already)");
+    assert_eq!(ben.ok("start", json!({ "what": "Fix the queue" }))["nothing"], "T1 Fix the queue (ann is on it)");
+}
+
+#[test]
+fn whoever_wants_what_somebody_has_gets_a_part_of_it() {
+    let world = World::new();
+    let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
+    pat.ok("task", json!({ "title": "a shop" }));
+    assert_eq!(next(&mut ann), "a shop");
+    // She has split nothing yet, and may still.
+    let answer = ben.send("", "start", json!({ "what": "T1" })).unwrap();
+    assert!(!answer.until.is_empty());
+    ann.ok("task", json!({ "task": "T1", "tasks": [{ "title": "Shelves" }, { "title": "Till", "needs": ["Shelves"] }] }));
+    assert_eq!(next(&mut ann), "Shelves");
+    let text = |who: &mut Agent, what: &str| who.ok("start", json!({ "what": what }));
+    assert_eq!(text(&mut ben, "T1")["nothing"], "T1 a shop (waits for T2, T3)");
+    done(&mut ann);
+    assert_eq!(task_of(&text(&mut ben, "T1 a shop")), "Till");
+    // Its id is enough, whatever follows. What isn't there is new.
+    pat.ok("task", json!({ "title": "a logo" }));
+    assert_eq!(task_of(&text(&mut ann, "T4: the logo")), "a logo");
+    assert_eq!(task_of(&text(&mut ann, "T99 is a tank")), "T99 is a tank");
+    assert!(ann.fails("start", json!({ "what": "T99" })).is("not_found"));
+}
+
+#[test]
+fn a_goal_and_its_parts_are_one_call() {
+    let world = World::new();
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    let asked = pat.ok("say", json!({ "text": "I want a shop.\nFor my bread." }))["sent"].clone();
+    let added = ann.ok("task", json!({ "asked_in": asked, "tasks": [{ "title": "Shelves" }, { "title": "Till" }] }));
+    assert_eq!(added, json!({ "task": "T1 I want a shop. (waits for T2, T3)", "parts": ["T2 Shelves (ready)", "T3 Till (ready)"] }));
+    let part = ann.ok("start", json!({}));
+    assert_eq!((task_of(&part), &part["wish"]), ("Shelves", &json!("T1 I want a shop.\nFor my bread.")));
+}
+
+#[test]
+fn a_long_wish_keeps_all_its_words() {
+    let mut ann = World::new().agent("ann");
+    let words = "Search has to find umlauts, also when somebody writes them as two letters, and it must stay fast\nSee src/search.rs";
+    let begun = ann.ok("start", json!({ "what": words }));
+    assert_eq!((task_of(&begun).chars().count(), &begun["spec"]), (80, &json!(words)));
 }
 
 #[test]
 fn nothing_waits_for_itself() {
     let world = World::new();
     let mut ann = world.agent("ann");
-    ann.ok("task", json!({ "tasks": [{ "title": "A", "key": "a" }, { "title": "B", "needs": ["a"] }, { "title": "C", "needs": ["T2"] }] }));
+    ann.ok("task", json!({ "tasks": [{ "title": "A" }, { "title": "B", "needs": ["a"] }, { "title": "C", "needs": ["T2"] }] }));
     assert!(ann.fails("task", json!({ "task": "T1", "needs": ["T3"] })).is("task_loop"));
     assert!(ann.fails("task", json!({ "tasks": [{ "title": "D", "needs": ["T99"] }] })).is("not_found"));
     // All or nothing.
@@ -102,7 +141,7 @@ fn nothing_waits_for_itself() {
 fn a_task_that_was_given_back_goes_to_somebody_else() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
-    ann.ok("start", json!({ "title": "One" }));
+    ann.ok("start", json!({ "what": "One" }));
     ann.write("a.txt", "half\n");
     ann.ok("task", json!({ "task": "T2", "state": "open", "note": "The other half needs a Mac." }));
     // Her directory is on trunk again, and nobody asks her to go on.
@@ -171,7 +210,7 @@ fn what_a_person_asks_for_is_not_lost_in_a_task_that_was_there_already() {
     let world = World::new();
     let (mut ben, mut eva) = (world.agent("ben"), world.agent("eva"));
     ben.ok("task", json!({ "title": "Export", "spec": "As CSV." }));
-    ben.ok("start", json!({ "take": "T1" }));
+    ben.ok("start", json!({ "what": "T1" }));
     let words = "I want to take my guest list with me, as a table";
     let mut ann = world.person("ann");
     let sent = ann.ok("say", json!({ "text": words }))["sent"].clone();

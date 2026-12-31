@@ -9,7 +9,6 @@ use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
 use knujia_core::{Error, Result, err, fail, reply};
-use std::collections::HashMap;
 
 pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
     ctx.commit(|tx| {
@@ -40,34 +39,48 @@ struct Origin {
 
 fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
     let asked = a.asked_in.map(|id| tx.message(id)).transpose()?;
-    if let Some(m) = &asked
-        && !tx.agent(&m.sender)?.is_some_and(|agent| agent.person)
-    {
-        fail!("not_a_wish", "{} is not from a person.", m.id);
-    }
-    let mut list = if a.tasks.is_empty() {
-        let title = a.title.clone().or_else(|| asked.as_ref().map(|m| short(m.text.lines().next().unwrap_or_default(), 80)));
-        let title = title.ok_or_else(|| err!("bad_input", "Give it a title, or say with task which one to change."))?;
-        vec![NewTask { key: None, title, spec: a.spec.clone(), priority: a.priority, needs: a.needs.clone().unwrap_or_default(), people: a.people.clone() }]
-    } else {
-        a.tasks.clone()
-    };
+    let mut spec = a.spec.clone().unwrap_or_default();
     if let Some(m) = &asked {
+        if !tx.agent(&m.sender)?.is_some_and(|agent| agent.person) {
+            fail!("not_a_wish", "{} is not from a person.", m.id);
+        }
         answers::close(tx, m.id)?;
         if !m.about.is_empty() {
             // Whoever takes it has to know what they were looking at.
-            for new in &mut list {
-                new.spec = Some(format!("{}\n{} was about {}.", new.spec.as_deref().unwrap_or_default(), m.id, m.about).trim().into());
-            }
+            spec = format!("{spec}\n{} was about {}.", m.id, m.about).trim().into();
         }
     }
+    let title = a.title.clone().or_else(|| asked.as_ref().map(|m| title_of(&m.text)));
     let origin = match asked {
         Some(m) => Origin { wish: Some(m.text), goal: None },
         None if who.person => Origin { wish: Some(String::new()), goal: None },
         None => Origin { wish: None, goal: goal_of(tx, who)? },
     };
-    let added = add(tx, who, &list, &origin)?;
-    Ok(reply! { "tasks": added.iter().map(|(task, old)| line(tx, task, *old)).collect::<Result<Vec<_>>>()? })
+    let Some(title) = title else {
+        if a.tasks.is_empty() {
+            return Err(err!("bad_input", "Give it a title, or say with task which one to change."));
+        }
+        return Ok(reply! { "tasks": lines(tx, &add(tx, who, &a.tasks, &origin)?)? });
+    };
+    let new = NewTask { title, spec: Some(spec), first: a.first, needs: a.needs.clone().unwrap_or_default(), people: a.people.clone() };
+    let (task, was_there) = add(tx, who, &[new], &origin)?.remove(0);
+    let parts = split(tx, who, &task, &a.tasks)?;
+    Ok(reply! { "task": line(tx, &tx.task(task.id)?, was_there)?, "parts": parts })
+}
+
+/// Makes tasks the parts of another one, which waits for them from now on.
+fn split(tx: &Tx, who: &Caller, task: &Task, parts: &[NewTask]) -> Result<Vec<String>> {
+    if parts.is_empty() {
+        return Ok(vec![]);
+    }
+    let parts = add(tx, who, parts, &Origin { wish: None, goal: task.goal() })?;
+    add_needs(tx, task.id, &parts.iter().map(|(part, _)| part.id).collect::<Vec<_>>())?;
+    // Whoever split it can take a part now. It comes back when all of them are done.
+    if let Some(w) = work::current(tx, &who.name)?.filter(|w| w.task == Some(task.id) && !w.has_edits()) {
+        work::close(tx, &w, WorkState::Closed)?;
+        free(tx, task.id)?;
+    }
+    lines(tx, &parts)
 }
 
 /// What an agent adds while it works belongs to the same goal as its work.
@@ -79,18 +92,36 @@ fn goal_of(view: &View, who: &Caller) -> Result<Option<TaskId>> {
 /// One task for something that somebody does right away.
 pub fn add_one(tx: &Tx, who: &Caller, title: &str, spec: &str) -> Result<Task> {
     let new = NewTask { spec: Some(spec.into()), ..titled(title) };
-    let mut added = add(tx, who, &[new], &Origin { wish: None, goal: goal_of(tx, who)? })?;
-    Ok(added.remove(0).0)
+    Ok(add(tx, who, &[new], &Origin { wish: None, goal: goal_of(tx, who)? })?.remove(0).0)
+}
+
+/// Something new that somebody begins, in their words.
+pub fn begin(tx: &Tx, who: &Caller, words: &str) -> Result<Task> {
+    let title = title_of(words);
+    let spec = if title == words.trim() { "" } else { words.trim() };
+    add_one(tx, who, &title, spec)
 }
 
 /// What a person wants, in their words.
 pub fn wish(tx: &Tx, who: &Caller, words: &str) -> Result<Task> {
-    let title = short(words.trim().lines().next().unwrap_or_default(), 80);
-    Ok(add(tx, who, &[titled(&title)], &Origin { wish: Some(words.trim().into()), goal: None })?.remove(0).0)
+    Ok(add(tx, who, &[titled(&title_of(words))], &Origin { wish: Some(words.trim().into()), goal: None })?.remove(0).0)
+}
+
+fn title_of(words: &str) -> String {
+    short(words.trim().lines().next().unwrap_or_default(), 80)
 }
 
 fn titled(title: &str) -> NewTask {
-    NewTask { key: None, title: title.into(), spec: None, priority: None, needs: vec![], people: None }
+    NewTask { title: title.into(), spec: None, first: false, needs: vec![], people: None }
+}
+
+/// The task that somebody means: by its id, perhaps with the title behind it, or by its title.
+pub fn named(view: &View, text: &str) -> Result<Option<Task>> {
+    let first = text.split_whitespace().next().unwrap_or_default().trim_end_matches([':', ',']);
+    match parse_ref(first) {
+        Some(Ref::Task(id)) => view.first("WHERE id = ?1", (id,)),
+        _ => view.first("WHERE state IN ('open', 'taken') AND lower(title) = lower(?1)", (text.trim(),)),
+    }
 }
 
 /// The task for edits that were made without one. If somebody wanted just that and nobody has begun
@@ -123,10 +154,14 @@ fn ask_again(tx: &Tx, who: &Caller, task: &Task, new: &NewTask, wish: &str) -> R
     if (&wish, &spec) == (&task.wish, &task.spec) {
         return Ok(());
     }
-    let priority = task.priority.max(new.priority.unwrap_or(1));
+    let priority = task.priority.max(priority(new.first));
     tx.run("UPDATE tasks SET wish = ?2, spec = ?3, priority = ?4, updated = ?5 WHERE id = ?1", (task.id, &wish, spec, priority, now()))?;
     tx.event("task", &who.name, task.id, &task.title)?;
     work::tell_those_on(tx, task.id, &who.name, &format!("A person has asked for {} now, in these words: {wish}", task.id))
+}
+
+fn priority(first: bool) -> u32 {
+    if first { 2 } else { 1 }
 }
 
 fn insert(tx: &Tx, who: &Caller, new: &NewTask, origin: &Origin) -> Result<TaskId> {
@@ -134,7 +169,7 @@ fn insert(tx: &Tx, who: &Caller, new: &NewTask, origin: &Origin) -> Result<TaskI
     let wish = wish_of(new, origin);
     let id = TaskId(tx.insert(
         "INSERT INTO tasks (title, spec, priority, state, made_by, wish, goal, people, result, at, updated) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, '', ?8, ?8)",
-        (title, spec, new.priority.unwrap_or(1), &who.name, wish, origin.goal, new.people.as_deref().unwrap_or_default(), now()),
+        (title, spec, priority(new.first), &who.name, wish, origin.goal, new.people.as_deref().unwrap_or_default(), now()),
     )?);
     tx.event("task", &who.name, id, title)?;
     Ok(id)
@@ -177,16 +212,16 @@ pub fn is_fresh(view: &View, who: &Caller, goal: TaskId) -> Result<bool> {
 /// Adds tasks. Several agents often have the same idea, so one that is there already isn't added
 /// again: it comes back with `true`. A person's words are never lost that way.
 fn add(tx: &Tx, who: &Caller, list: &[NewTask], origin: &Origin) -> Result<Vec<(Task, bool)>> {
-    let mut keys = HashMap::new();
     let mut added = vec![];
     for new in list {
-        names::for_people(tx, new.people.as_deref().unwrap_or_default())?;
         let title = new.title.trim();
         if title.is_empty() {
             fail!("bad_input", "Every task needs a title.");
         }
+        let people = names::for_people(tx, new.people.as_deref().unwrap_or_default())?;
+        let new = &NewTask { people: Some(people), ..new.clone() };
         let twin: Option<Task> = tx.first("WHERE state IN ('open', 'taken') AND lower(title) = lower(?1)", (title,))?;
-        let (id, old) = match twin {
+        added.push(match twin {
             Some(task) => {
                 let wish = wish_of(new, origin);
                 if !wish.is_empty() {
@@ -195,25 +230,25 @@ fn add(tx: &Tx, who: &Caller, list: &[NewTask], origin: &Origin) -> Result<Vec<(
                 (task.id, true)
             }
             None => (insert(tx, who, new, origin)?, false),
-        };
-        if let Some(key) = &new.key {
-            keys.insert(key.as_str(), id);
-        }
-        added.push((id, old));
+        });
     }
-    for (new, (id, old)) in list.iter().zip(&added) {
-        if !old {
-            let needs = new.needs.iter().map(|need| keys.get(need.as_str()).copied().map_or_else(|| need.parse(), Ok));
-            set_needs(tx, *id, &needs.collect::<Result<Vec<_>>>()?)?;
-        }
+    // Only now, because they can wait for each other.
+    for (new, (id, _)) in list.iter().zip(&added).filter(|(_, (_, was_there))| !was_there) {
+        set_needs(tx, *id, &new.needs)?;
     }
     tx.ring(Topic::Tasks);
-    added.into_iter().map(|(id, old)| Ok((tx.task(id)?, old))).collect()
+    added.into_iter().map(|(id, was_there)| Ok((tx.task(id)?, was_there))).collect()
 }
 
-fn set_needs(tx: &Tx, task: TaskId, needs: &[TaskId]) -> Result<()> {
+fn lines(view: &View, tasks: &[(Task, bool)]) -> Result<Vec<String>> {
+    tasks.iter().map(|(task, was_there)| line(view, task, *was_there)).collect()
+}
+
+fn set_needs(tx: &Tx, task: TaskId, needs: &[String]) -> Result<()> {
+    let unknown = |need: &str| err!("not_found", "There is no open task \"{}\" to wait for.", short(need, 80)).status(404).next("Name it by its id, or by its title if it is from the same call.");
+    let needs: Vec<TaskId> = needs.iter().map(|need| Ok(named(tx, need)?.ok_or_else(|| unknown(need))?.id)).collect::<Result<_>>()?;
     tx.run("DELETE FROM task_needs WHERE task = ?1", (task,))?;
-    add_needs(tx, task, needs)
+    add_needs(tx, task, &needs)
 }
 
 fn add_needs(tx: &Tx, task: TaskId, needs: &[TaskId]) -> Result<()> {
@@ -240,40 +275,24 @@ fn change(tx: &Tx, who: &Caller, task: &Task, a: &Args) -> Result<Reply> {
         return Err(err!("bad_input", "A note says why a task gets another state.").next(format!("To change what is to be done use \"spec\", to talk about it use say with to={}.", task.id)));
     }
     if let Some(needs) = &a.needs {
-        set_needs(tx, task.id, &needs.iter().map(|need| need.parse()).collect::<Result<Vec<_>>>()?)?;
+        set_needs(tx, task.id, needs)?;
     }
-    if a.title.is_some() || a.spec.is_some() || a.priority.is_some() || a.people.is_some() {
-        names::for_people(tx, a.people.as_deref().unwrap_or_default())?;
+    if a.title.is_some() || a.spec.is_some() || a.first || a.people.is_some() {
+        let people = names::for_people(tx, a.people.as_deref().unwrap_or(&task.people))?;
         tx.run(
             "UPDATE tasks SET title = ?2, spec = ?3, priority = ?4, people = ?5, updated = ?6 WHERE id = ?1",
-            (task.id, a.title.as_deref().unwrap_or(&task.title), a.spec.as_deref().unwrap_or(&task.spec), a.priority.unwrap_or(task.priority), a.people.as_deref().unwrap_or(&task.people), now()),
+            (task.id, a.title.as_deref().unwrap_or(&task.title), a.spec.as_deref().unwrap_or(&task.spec), task.priority.max(priority(a.first)), people, now()),
         )?;
         if a.title.is_some() || a.spec.is_some() {
             work::tell_those_on(tx, task.id, &who.name, &format!("{} is different now. Read it again: show {}.", task.id, task.id))?;
         }
     }
-    let mut parts = vec![];
-    if !a.tasks.is_empty() {
-        parts = add(tx, who, &a.tasks, &Origin { wish: None, goal: task.goal() })?;
-        add_needs(tx, task.id, &parts.iter().map(|(part, _)| part.id).collect::<Vec<_>>())?;
-        // Whoever split it can take a part now. It comes back when all of them are done.
-        if let Some(w) = work::current(tx, &who.name)?
-            && w.task == Some(task.id)
-            && !w.has_edits()
-        {
-            work::close(tx, &w, WorkState::Closed)?;
-            free(tx, task.id)?;
-        }
-    }
+    let parts = split(tx, who, task, &a.tasks)?;
     if let Some(state) = a.state {
         change_state(tx, who, task, state, note)?;
     }
     tx.ring(Topic::Tasks);
-    let after = tx.task(task.id)?;
-    Ok(reply! {
-        "task": line(tx, &after, false)?,
-        "parts": parts.iter().map(|(part, old)| line(tx, part, *old)).collect::<Result<Vec<_>>>()?,
-    })
+    Ok(reply! { "task": line(tx, &tx.task(task.id)?, false)?, "parts": parts })
 }
 
 fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str) -> Result<()> {
@@ -370,17 +389,20 @@ pub fn is_urgent(tx: &Tx, task: TaskId) -> Result<()> {
 }
 
 /// The best task to begin: what people wish for comes first, then what is urgent, then what is far
-/// from everyone else's edits. Nothing of `taken`. One that this agent has given back only comes up again when
-/// something has happened to it since, such as its parts being done.
-pub fn pick(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Task>> {
+/// from everyone else's edits. Nothing of `taken`, and only what belongs to `below` if that is given.
+/// One that this agent has given back only comes up again when something has happened to it since,
+/// such as its parts being done.
+pub fn pick(view: &View, who: &Caller, taken: &[&str], below: Option<TaskId>) -> Result<Option<Task>> {
     let mut ready: Vec<Task> = view.all(
         "LEFT JOIN tasks goal ON goal.id = tasks.goal
          WHERE tasks.state = 'open'
            AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.state <> 'done')
            AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
              AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
+           AND (?2 IS NULL OR tasks.id IN (
+             WITH RECURSIVE below(id) AS (SELECT needs FROM task_needs WHERE task = ?2 UNION SELECT n.needs FROM task_needs n JOIN below ON n.task = below.id) SELECT id FROM below))
          ORDER BY tasks.priority >= 100 DESC, tasks.wish <> '' OR goal.id IS NOT NULL DESC, coalesce(goal.priority, tasks.priority) DESC, tasks.priority DESC, tasks.id LIMIT 30",
-        (&who.name,),
+        (&who.name, below),
     )?;
     let crowd = near::crowd(view, &who.name)?;
     ready.retain(|task| !taken.contains(&&*task.id.to_string()));
@@ -401,6 +423,19 @@ pub fn pick(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Task>> {
         }
     }
     Ok(choice.map(|(_, task)| task))
+}
+
+/// Whether something may come up for an agent that has nothing to do: a task waits for others who are
+/// at it, somebody may still split a goal, or what it has handed in, or others will, needs it.
+pub fn more_may_come(view: &View, who: &Caller) -> Result<bool> {
+    let found: bool = view.value(
+        "SELECT EXISTS (SELECT 1 FROM tasks t JOIN task_needs n ON n.task = t.id JOIN tasks needed ON needed.id = n.needs WHERE t.state = 'open' AND needed.state IN ('open', 'taken'))
+             OR EXISTS (SELECT 1 FROM tasks t WHERE t.state = 'taken' AND t.wish <> '' AND NOT EXISTS (SELECT 1 FROM tasks part WHERE part.goal = t.id))
+             OR EXISTS (SELECT 1 FROM submissions WHERE state = 'open' AND agent = ?1)
+             OR ?2 AND EXISTS (SELECT 1 FROM tasks WHERE state = 'taken')",
+        (&who.name, view.project.policy().approvals > 0),
+    )?.unwrap_or_default();
+    Ok(found)
 }
 
 /// Some tasks are only for fresh eyes.
@@ -426,7 +461,12 @@ pub fn line(view: &View, task: &Task, was_there: bool) -> Result<String> {
 /// Everything about a task, for someone who is about to work on it.
 pub fn describe(view: &View, task: &Task) -> Result<Reply> {
     let goal = task.goal.map(|id| view.task(id)).transpose()?;
-    let wish = goal.as_ref().map_or_else(|| task.wish.clone(), |goal| format!("{} {}", goal.id, goal.wish));
+    let wish = match goal {
+        Some(goal) => format!("{} {}", goal.id, goal.wish),
+        // Nobody has to read the same twice.
+        None if task.is_goal() && task.wish.trim() == format!("{}\n{}", task.title, task.spec).trim() => "The task and its spec are in the words of the person who asked for them.".into(),
+        None => task.wish.clone(),
+    };
     let builds_on: Vec<Change> = view.all("JOIN task_needs n ON n.needs = changes.task WHERE n.task = ?1 ORDER BY changes.id DESC LIMIT 10", (task.id,))?;
     Ok(reply! {
         "task": format!("{} {}", task.id, task.title),

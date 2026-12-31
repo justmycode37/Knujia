@@ -293,7 +293,7 @@ fn whoever_comes_back_goes_on_from_the_last_one_who_had_the_task() {
     ann.write("a.txt", "ann\n");
     ann.save();
     world.time_out();
-    ben.ok("start", json!({ "take": "T2" }));
+    ben.ok("start", json!({ "what": "T2" }));
     ben.write("a.txt", "ben\n");
     ben.ok("task", json!({ "task": "T2", "state": "open", "note": "That is as far as I get." }));
     let begun = ann.ok("start", json!({}));

@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use hyper::http::request::Parts;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Method, Request};
-use knujia_core::commands::{Call, Say, Start};
+use knujia_core::commands::{Call, PATIENCE};
 use knujia_core::objects::{MAX_FILE, NewObjects, Source};
 use knujia_core::wire::{Blobs, Desk, Request as Asked, Response as Answered, pack, unpack};
 use knujia_core::{Hash, Result, VERSION, err, fail};
@@ -35,8 +35,6 @@ const SILENCE: Duration = Duration::from_secs(30);
 const LINGER: Duration = Duration::from_secs(2);
 /// Contents in one answer. The client asks again for the rest.
 const FETCHED: usize = 8 << 20;
-/// The longest that a call waits for something to happen, in seconds.
-const LONGEST: u32 = 240;
 
 impl Server {
     /// `Err` only when the hub ends and somebody waits.
@@ -223,27 +221,23 @@ impl Server {
         }
     }
 
-    /// A command that waits has no thread while it does: it is made again when something happened.
+    /// Whoever asks without a directory has time. No thread waits with them: the call is made again when
+    /// something has happened.
     async fn command(&self, by: Arc<Identity>, project: Arc<Project>, name: String, id: String, got: String, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
         let first = move || {
             let calls: Vec<&str> = got.split(',').map(str::trim).filter(|id| !id.is_empty()).take(200).collect();
             project.heard(&by.who.name, &calls)?;
-            Waiting::new(by, project, &name, id, &body)?.call()
+            Asking::new(by, project, &name, id, &body)?.call()
         };
-        let ready = self.work(&self.turns, first).await?;
-        let (mut answer, mut waiting) = (ready.0, ready.1);
-        let until = Instant::now() + Duration::from_secs(waiting.wait_s.into());
+        let (mut answer, mut asking) = self.work(&self.turns, first).await?;
+        let until = Instant::now() + PATIENCE;
         let mut ends = self.ends.subscribe();
-        while !answer.until.is_empty() && Instant::now() < until {
+        while asking.desk.is_none() && !answer.until.is_empty() && Instant::now() < until {
             tokio::select! {
-                () = waiting.project.bell.wait(&answer.until, answer.since, until) => {}
+                () = asking.project.bell.wait(&answer.until, answer.since, until) => {}
                 _ = ends.wait_for(|ends| *ends) => return Ok(None),
             }
-            let was_done = answer.all_done;
-            (answer, waiting) = self.work(&self.turns, move || waiting.call()).await?;
-            if answer.all_done && !was_done {
-                break;
-            }
+            (answer, asking) = self.work(&self.turns, move || asking.call()).await?;
         }
         Ok(Some(answer.body))
     }
@@ -262,14 +256,13 @@ fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
 }
 
 /// A command, and all it needs to be made again.
-struct Waiting {
+struct Asking {
     by: Arc<Identity>,
     project: Arc<Project>,
     id: String,
     call: Call,
     desk: Option<Desk>,
     blobs: Blobs,
-    wait_s: u32,
 }
 
 struct Ready {
@@ -277,26 +270,20 @@ struct Ready {
     since: u64,
     /// Empty if there is nothing to wait for.
     until: Vec<Topic>,
-    all_done: bool,
 }
 
-impl Waiting {
-    fn new(by: Arc<Identity>, project: Arc<Project>, name: &str, id: String, body: &[u8]) -> Result<Waiting> {
+impl Asking {
+    fn new(by: Arc<Identity>, project: Arc<Project>, name: &str, id: String, body: &[u8]) -> Result<Asking> {
         let (Asked { args, desk }, blobs) = unpack(body)?;
-        let call = Call::read(name, args)?;
-        let wait_s = match &call {
-            Call::Start(Start { wait_s, .. }) | Call::Say(Say { wait_s, .. }) => wait_s.unwrap_or(0).min(LONGEST),
-            _ => 0,
-        };
-        Ok(Waiting { by, project, id, call, desk, blobs, wait_s })
+        Ok(Asking { by, project, id, call: Call::read(name, args)?, desk, blobs })
     }
 
-    fn call(self) -> Result<(Ready, Waiting)> {
+    fn call(self) -> Result<(Ready, Asking)> {
         // Before looking, so that nothing slips through between looking and waiting.
         let since = self.project.bell.now();
         let answer = self.project.call(&self.by.who, &self.id, &self.call, self.desk.as_ref(), &self.blobs)?;
-        let body = pack(&Answered { reply: answer.reply.into(), desk: answer.desk }, &answer.blobs)?;
-        Ok((Ready { body, since, until: answer.until, all_done: answer.all_done }, self))
+        let body = pack(&Answered { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty() }, &answer.blobs)?;
+        Ok((Ready { body, since, until: answer.until }, self))
     }
 }
 

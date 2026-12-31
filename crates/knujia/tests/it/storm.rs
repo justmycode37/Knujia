@@ -104,7 +104,7 @@ impl Hand<'_> {
     }
 
     fn settle(&mut self) {
-        self.call(&["save", "--merge"]);
+        self.call(&["save"]);
         self.keep_both();
     }
 
@@ -223,7 +223,7 @@ fn storm(seed: u64) {
                     match hand.dice.roll(20) {
                         0..=8 => hand.edit(&word),
                         9 => hand.rename(&word),
-                        10 | 11 => _ = hand.call(&["start", "--title", &word]),
+                        10 | 11 => _ = hand.call(&["start", &word]),
                         12 => _ = hand.call(&["save"]),
                         13 => hand.settle(),
                         14..=16 => {

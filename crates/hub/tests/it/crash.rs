@@ -27,7 +27,7 @@ fn finish(who: &mut Agent) -> bool {
         }
         return true;
     }
-    who.ok("save", json!({ "merge": true }));
+    who.ok("save", json!({}));
     who.keep_both();
     for (_, data) in who.files.values_mut() {
         let text = String::from_utf8_lossy(data).into_owned();
@@ -79,7 +79,7 @@ fn storm(seed: u64) {
             8 | 9 => go_on(who, &mut dice),
             10 => _ = who.save(),
             11..=14 => {
-                who.ok("save", json!({ "merge": true }));
+                who.ok("save", json!({}));
                 who.keep_both();
                 _ = who.call("land", json!({ "summary": word, "why": "-", "more": dice.roll(4) == 0 }));
             }

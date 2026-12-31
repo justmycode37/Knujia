@@ -120,10 +120,10 @@ fn links_lead_nobody_out_of_a_directory() {
     kim.write("src/a.txt", "A\n");
     kim.write("src/new.txt", "new\n");
     kim.land("Changed");
-    ben.say(&["save", "--merge"]);
+    ben.say(&["save"]);
     ben.say(&["land", "Links", "Because."]);
     ben.say(&["undo", "trunk"]);
-    ben.say(&["save", "--merge"]);
+    ben.say(&["save"]);
     let inside: Vec<_> = fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!((inside, fs::read_to_string(outside.join("a.txt")).unwrap()), (vec!["a.txt".into()], "secret\n".into()));
 }
@@ -160,7 +160,7 @@ fn the_keeper_follows_no_link_that_an_agent_has_laid() {
         }
     }
     ben.write("a.txt", "b\n");
-    ben.ok(&["save", "--merge"]);
+    ben.ok(&["save"]);
 }
 
 #[test]

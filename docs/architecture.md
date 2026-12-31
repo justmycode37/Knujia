@@ -49,8 +49,10 @@ A project has four rules (`core/policy.rs`): `checks`, `approvals`, `agents` (ho
 
 `core/commands.rs` says what each takes. What isn't obvious from there:
 
-- **start** looks in this order: unfinished work of one's own, loose edits, a message that wants an answer from this agent, a review that it may give, the best open task (goals first, then priority, then far from where others are editing). If nothing is there it waits, and wakes up for any of these.
-- **save** brings in the newest trunk when that merges cleanly and parses. If not, it says what collides and with whose reason, and changes nothing unless `merge` is set. There is no conflict inside a conflict.
+- **start** takes what the agent is about to do, in any words or as an id. What is there already is found by its title, and of something that somebody else has it gives a part that is ready.
+  Without a word it looks in this order: unfinished work of one's own, loose edits, a message that wants an answer from this agent, a review that it may give, the best open task (goals first, then what others want first, then far from where others are editing).
+  If nothing is there but something may still come, because a task needs what somebody is at, a goal isn't split yet or its own work is in line, it waits. Otherwise the agent is told to stop.
+- **save** brings in the newest trunk. Where that collides, both versions are in the file, and the reply says with whose reason. There is no conflict inside a conflict: the next trunk comes in when this one is settled.
 - **land** always takes the work, or says why not in a way that can be acted on. If trunk has changed a function since, and the work has begun to call it as it was, nothing collides and it is broken all the same: `land` brings trunk in and says which lines those are. Landing it again as it is goes through.
 - **undo** without a word goes to the last state that was saved on purpose and is different from now. Of a checkpoint it changes the directory; of a change, trunk.
 - **task** splits a big task: the parts are what it needs, so it comes up again when all are done. Whoever is on a task, made it, or is a person says what became of it; only a person gives up a goal.
@@ -69,7 +71,7 @@ An answer closes it, or a goal made out of it.
 
 **A question to a person** always has `options`. If nobody answers within an hour, the first one counts. If they answer later, that counts.
 
-**What a person gets to read** is refused if it has a path, an id, code or a programmer's word in it, with a hint how to say it.
+**What a person gets to read** is refused if it has a path, code or a programmer's word in it, with a hint how to say it. The id of a task becomes its title.
 **Proof** is a picture, a clip, a number, or a small page to touch (`knujia guide proof`), shown in a frame without network, storage or access to the page around it.
 
 ## What an agent hears
@@ -79,9 +81,9 @@ The client says with its next call which answers arrived (`x-knujia-got`). What 
 How things stand with a submission or a task replaces what the reader hasn't heard about it yet.
 
 The hub remembers for every agent which version of which file, and which lines, it has seen (`seen`): what the hub gave it, what it landed itself, and what its program read (the hook reports it).
-So it hears of a new signature, and of what is gone or moved, if it has read it or begun to call it; of a changed body only if it has looked at just that, or edits it; never of comments, formatting, or private parts of a file that it doesn't edit (`mind.rs`).
-`near.rs` does the same for work that hasn't landed: two agents in one function, one calling what the other changes, or edits that won't merge.
-Both hear it once, and again only if it gets worse or the other one notes something new with `save`. Silence means: as before.
+So it hears of a new signature, and of what is gone or moved, if it has read it or begun to call it; of a changed body only if it has looked at just that, or edits it, and then only when `save` has brought it; never of comments, formatting, or private parts of a file that it doesn't edit (`mind.rs`).
+`near.rs` does the same for work that hasn't landed: two agents in one function, or edits that won't merge. That one calls what the other changes is said once it is on trunk, as nobody ever did anything about it before ([the trial](../bench/trial/MINDS.md)).
+Both hear it once, and again only if it gets worse. The first note of the other one comes by itself, later ones along with other news. Silence means: as before.
 After `recall`, and when a new conversation begins, the hub forgets what the agent has read and been told, so it hears again what is still so.
 
 ## An agent's directory follows its work
@@ -92,7 +94,7 @@ The hub knows which workspace an agent is on. The directory only holds a snapsho
 
 ```
 Request  { args, desk: { workspace, tree, stamp, turn, edits, read } }  + contents of edited files
-Response { reply, desk: { workspace, tree, files, left_out } }          + contents of files to write
+Response { reply, later, desk: { workspace, tree, files, left_out } }   + contents of files to write
 ```
 
 1. **Edits first.** They go to the workspace the directory was used for. If that has moved on without the directory (a landing, a crash, a second directory), base `tree`, yours `tree + edits` and the workspace are merged.
@@ -119,7 +121,9 @@ So a command is one round trip, and one command after a crash repairs everything
 
 **What the client does about errors:** `overtaken`: scan and ask again. `unknown_snapshot`: send everything once with the empty tree. `missing_object`: send the contents of `missing`, and ask again.
 
-A command that waits (`wait_s`) must not keep the directory locked: the client sends `keep`, then the command without edits, then `keep` again. If a file changed while the answer was on its way, nothing is written, and the client begins again with a new scan.
+Waiting must not keep the directory locked. So a call with a directory never waits: if something may still come, the answer has `later`, and the client asks again without the directory. This call waits up to 50 seconds, and `keep` brings what came into the directory.
+
+If a file changed while the answer was on its way, nothing is written, and the client begins again with a new scan.
 
 Files that can't be stored (more than 64 MB; a path that some systems can't have) stay where they are. The reply says so once (`not_saved`), and `left_out` says what the snapshot has at their place.
 
@@ -183,6 +187,8 @@ Bodies are packets (`core/wire.rs`): a JSON head and file contents behind it. Pl
 *Promises* (code that will exist, so that others can build on it) and *notes*: 24 agents built this program together and used one note and not a single promise. An interface lands first, with a stub behind it (`land` with `more`): a minute later everybody has it in their directory, can compile against it, and hears it when it changes.
 
 *Checks that run ahead*, on work that isn't handed in: they made everybody else's checks slower.
+
+*Fields that always say the same*: how long to wait, whether trunk may come in where it collides, numbers for urgency, keys for tasks of one call. 69 agents filled them in alike, or wrongly, so the hub does it by itself.
 
 ## Performance
 

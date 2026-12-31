@@ -61,7 +61,7 @@ fn a_repair_is_not_lost_when_its_author_lands_again() {
             let news = handed["news"].to_string();
             assert!(news.contains("What ben has repaired in S2 is in your files now: fix.txt."), "{handed:#}");
             assert_eq!(ann.read("fix.txt"), "missing\n");
-            ben.ok("start", json!({ "take": "S3" }));
+            ben.ok("start", json!({ "what": "S3" }));
             assert_eq!((&*ben.read("fix.txt"), &*ben.read("b.txt")), ("missing\n", "more\n"));
             ben.ok("review", json!({ "verdict": "approve", "text": "Now it is complete." }));
         }
@@ -109,16 +109,16 @@ fn wanted_changes_arrive_as_a_proposal() {
 #[test]
 fn nobody_reviews_themselves_also_not_under_another_name() {
     let (world, mut ann) = waiting(json!({ "approvals": 1 }));
-    assert!(ann.fails("start", json!({ "take": "S2" })).is("cannot_review"));
+    assert!(ann.fails("start", json!({ "what": "S2" })).is("cannot_review"));
     let mut twin = world.agent("twin");
     twin.who.session = ann.who.session.clone();
-    assert!(twin.fails("start", json!({ "take": "S2" })).is("cannot_review"));
+    assert!(twin.fails("start", json!({ "what": "S2" })).is("cannot_review"));
     // Somebody else with the same model, as long as one with another model is here.
     let (mut cid, mut dan) = (world.agent("cid"), world.agent("dan"));
     dan.who.model = ann.who.model.clone();
     cid.save();
-    assert!(dan.fails("start", json!({ "take": "S2" })).is("cannot_review"));
-    assert_eq!(dan.ok("start", json!({}))["nothing"], "No task is ready for you.");
+    assert!(dan.fails("start", json!({ "what": "S2" })).is("cannot_review"));
+    assert!(dan.ok("start", json!({}))["nothing"].is_string());
     assert!(cid.ok("start", json!({}))["review"].is_string());
 }
 
@@ -182,7 +182,7 @@ fn a_review_that_is_over_leaves_nothing_behind() {
     ben.ok("start", json!({}));
     ben.write("b.txt", "missing\n");
     ben.ok("keep", json!({}));
-    boss.ok("start", json!({ "take": "S2" }));
+    boss.ok("start", json!({ "what": "S2" }));
     boss.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
     let line = world.line();
     world.settled();
@@ -203,7 +203,7 @@ fn whoever_comes_back_to_a_decided_review_changes_nothing_about_it() {
     ben.ok("start", json!({}));
     world.time_out();
     let mut cid = world.agent("cid");
-    cid.ok("start", json!({ "take": "S2" }));
+    cid.ok("start", json!({ "what": "S2" }));
     let line = world.line();
     cid.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
     world.settled();

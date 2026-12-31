@@ -3,6 +3,7 @@
 use crate::connection::{Connection, at_once, new_id};
 use crate::slips::Slips;
 use crate::{Answer, local, project_of};
+use knujia_core::commands::PATIENCE;
 use knujia_core::objects::{EMPTY_TREE, Edits};
 use knujia_core::reply::Reply;
 use knujia_core::wire::{Blobs, Move, Read, Request, Response, pack, unpack};
@@ -62,10 +63,10 @@ impl Errand {
         Errand::new("keep", json!({}))
     }
 
-    /// How long it wants to wait for something to happen. `None` if it can't wait for anything.
+    /// How long it may wait for something to happen. `None` if it can't wait for anything.
     pub fn wait(&self) -> Option<Duration> {
-        let seconds = self.args.get("wait_s").and_then(Value::as_u64).unwrap_or_default().min(3600);
-        (!self.quick).then(|| Duration::from_secs(seconds))
+        let may = ["start", "land"].contains(&self.command.as_str());
+        (!self.quick).then_some(if may { PATIENCE } else { Duration::ZERO })
     }
 }
 
@@ -110,7 +111,7 @@ impl Desk {
     pub fn ask(&self, errand: Errand, id: &str) -> Result<Answer> {
         let (command, wait) = (errand.command.clone(), errand.wait());
         let (response, _) = self.send(&command, &Request { args: errand.args, desk: None }, &[], id, wait)?;
-        Ok(Answer { reply: response.reply.into(), id: id.into() })
+        Ok(Answer { reply: response.reply.into(), id: id.into(), later: response.later })
     }
 
     /// A command that works on the directory: edits to the hub, the command, and the directory to
@@ -163,12 +164,12 @@ impl Desk {
                 // Without it, only something is said or sent twice.
                 _ = local::write_private(&self.left_out, &left_out);
             }
-            let answer = answer.get_or_insert_with(|| Answer { reply, id: id.clone() });
-            let Some(to) = response.desk else { return Ok(answer.take()) };
+            let answer = answer.get_or_insert_with(|| Answer { reply, id: id.clone(), later: response.later });
+            let Some(to) = response.desk else { return Ok(std::mem::take(answer)) };
             match self.put(&mut folder, &to, &untold, blobs) {
                 Ok(Put::Done { kept }) => {
                     answer.reply.put("kept", kept.map(|at| format!("Files that no version has were in the way. They are in {} now.", at.display())));
-                    return Ok(answer.take());
+                    return Ok(std::mem::take(answer));
                 }
                 // Somebody is editing. The command is done, only the directory isn't there yet.
                 Ok(Put::Changed(_)) => (errand, id) = (Errand { quick: errand.quick, aside: errand.aside, ..Errand::keep() }, new_id()),
@@ -302,8 +303,3 @@ impl Desk {
     }
 }
 
-impl Answer {
-    fn take(&mut self) -> Answer {
-        Answer { reply: std::mem::take(&mut self.reply), id: std::mem::take(&mut self.id) }
-    }
-}

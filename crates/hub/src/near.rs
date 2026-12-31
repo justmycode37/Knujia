@@ -339,9 +339,11 @@ pub fn watch(ctx: &Ctx) -> Result<()> {
                     continue;
                 }
                 let mut news = news(tx, me.id, them.id, facts, side)?;
-                // What the other one is on comes along, and again when they have noted something else.
+                // What the other one is on comes along if it is new. Only their first note is worth
+                // a message of its own: many write another one with every save.
                 let on = format!("{} is on {}", them.agent, doing(tx, them)?);
-                if first_time(tx, me.id, them.id, &format!("on {}", Hash::of(on.as_bytes()).short()))? {
+                let is_first_note = !them.note.is_empty() && first_time(tx, me.id, them.id, "note")?;
+                if (is_first_note || !news.is_empty()) && first_time(tx, me.id, them.id, &format!("on {}", Hash::of(on.as_bytes()).short()))? {
                     news.push(&on);
                 }
                 if !news.is_empty() {

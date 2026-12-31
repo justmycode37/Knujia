@@ -30,19 +30,13 @@ pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: H
 
 /// What is left to settle in a snapshot: the collisions of a merge, and the ones from before that
 /// nobody has dealt with.
-pub fn unsettled(source: &dyn Source, base: Hash, tree: Hash, before: &[Open], new: &[Conflict]) -> Result<Vec<Open>> {
+pub fn unsettled(source: &dyn Source, tree: Hash, before: &[Open], new: &[Conflict]) -> Result<Vec<Open>> {
     let mut open = BTreeMap::new();
-    let mut is_gone = false;
     for old in before {
         let hash = find(source, tree, &old.path)?.map(|f| f.hash);
-        is_gone |= old.marked && hash.is_none();
         if if old.marked { has_both(source, hash)? } else { hash == old.hash } {
             open.insert(old.path.clone(), old.clone());
         }
-    }
-    if is_gone {
-        // It may have another name now.
-        open.extend(marked(source, base, tree)?.into_iter().map(|(path, hash)| (path.clone(), Open { path, marked: true, what: String::new(), hash: Some(hash), told: false })));
     }
     for c in new {
         let marked = !c.regions.is_empty();
@@ -70,21 +64,6 @@ pub fn check_settled(view: &View, w: &Workspace) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Edited files that have two versions in them, between markers that weren't there before.
-fn marked(source: &dyn Source, base: Hash, tree: Hash) -> Result<Vec<(String, Hash)>> {
-    let mut found = vec![];
-    for d in diff_trees(source, base, tree)? {
-        let (old, new) = (d.before.map(|f| f.hash), d.after.map(|f| f.hash));
-        if let Some(hash) = new.filter(|hash| Some(*hash) != old)
-            && has_both(source, new)?
-            && !has_both(source, old)?
-        {
-            found.push((d.path, hash));
-        }
-    }
-    Ok(found)
 }
 
 fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {

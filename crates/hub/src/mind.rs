@@ -413,7 +413,9 @@ impl Concerns<'_> {
         }
         let why = why.filter(|_| !self.is_behind);
         let mine = self.mine.filter(|_| step.change.id > self.base);
-        if mine.is_some_and(|mine| mine.edits(self.path, &change.name)) {
+        // What is only inside comes with the next save, which says so. Before that nobody acts on it.
+        let can_wait = self.is_behind && (body || change.kind == Kind::Value);
+        if !can_wait && mine.is_some_and(|mine| mine.edits(self.path, &change.name)) {
             return Ok(Some(Concern::Edits));
         }
         if why == Some(Concern::Read) && body {
@@ -583,10 +585,6 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
         match work::current(view, who)? {
             Some(w) => {
                 let mut there = work::describe(view, &w, true)?;
-                let task = w.task.map(|id| view.task(id)).transpose()?;
-                if task.is_some_and(|t| t.is_goal() && t.wish.trim() == format!("{}\n{}", t.title, t.spec).trim()) {
-                    there.put("wish", "The task and its spec are in the words of the person who asked for them.");
-                }
                 if let Some(spec) = there.get("spec").and_then(|s| s.as_str()).filter(|s| s.chars().count() > SPEC) {
                     let rest = w.task.map(|id| format!("\n(show {id} has the rest)")).unwrap_or_default();
                     there.put("spec", short(spec, SPEC) + &rest);

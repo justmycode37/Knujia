@@ -40,8 +40,8 @@ struct Handed {
 }
 
 pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
+    let people = ctx.project.read(|view| crate::names::for_people(view, a.people.as_deref().unwrap_or_default()))?;
     let work_out = |view: &View| {
-        crate::names::for_people(view, a.people.as_deref().unwrap_or_default())?;
         let nothing = || err!("nothing_to_land", "There are no edits to land.").status(409).next("If the task needs none, close it with task: state=done, and say why in note.");
         let w = work::current(view, &ctx.who.name)?.ok_or_else(nothing)?;
         if let Some(submission) = w.review {
@@ -90,7 +90,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
             summary: a.summary.trim().into(),
             why: a.why.trim().into(),
             ruled_out: a.ruled_out.clone().unwrap_or_default(),
-            people: a.people.clone().unwrap_or_default(),
+            people: people.clone(),
             proof: proof::read(tx, w.tree, &a.proof)?,
         };
         let s = hand_in(tx, &w, &ctx.who.model, words, a.more, Map::new())?;
@@ -365,7 +365,7 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
     let there = work::current(tx, &s.agent)?.is_some_and(|now| now.id == w.id);
     let rest = match (there, w.task) {
         (true, _) => knujia_core::reply::render(&told(state, &detail).and(reply! { "collides": collides }).into()),
-        (false, Some(task)) => format!("Go back to it with start take={task}, or it comes up when you are done with what you do now."),
+        (false, Some(task)) => format!("Go back to it with start {task}, or it comes up when you are done with what you do now."),
         (false, None) => String::new(),
     };
     talk::update(tx, &[&s.agent], s.id, &format!("{} \"{}\" didn't land. It {what}\n{rest}", s.id, short(&s.summary, 80)), w.task)?;

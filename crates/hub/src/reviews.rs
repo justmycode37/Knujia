@@ -277,7 +277,7 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
     ctx.commit(|tx| {
         let (mut w, id) = match work::current(tx, &ctx.who.name)?.map(|w| (w.review, w)) {
             Some((Some(id), w)) => (w, id),
-            _ => return Err(err!("not_reviewing", "You are on no review.").status(409).next("Call start with take=S5 to review a certain submission, or without anything for the best next thing.")),
+            _ => return Err(err!("not_reviewing", "You are on no review.").status(409).next("Call start with S5 to review a certain submission, or without anything for the best next thing.")),
         };
         let s = tx.submission(id)?;
         merging::check_settled(tx, &w)?;
@@ -329,7 +329,7 @@ fn join(tx: &Tx, s: &Submission, w: &mut Workspace) -> Result<bool> {
     let mut draft = Draft::new(&**tx);
     let (tree, merged) = merging::merge(tx, &mut draft, w, w.base_tree, w.tree, s.tree)?;
     let fits = merged.conflicts.is_empty();
-    let conflicts = merging::unsettled(&draft, s.base_tree, tree, &[], &merged.conflicts)?;
+    let conflicts = merging::unsettled(&draft, tree, &[], &merged.conflicts)?;
     tx.put(&tx.pack(draft.new)?)?;
     if fits {
         tx.run("UPDATE submissions SET tree = ?1, updated = ?2 WHERE id = ?3", (tree, now(), s.id))?;

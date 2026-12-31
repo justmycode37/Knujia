@@ -124,7 +124,7 @@ fn nothing_is_lost_when_it_is_swept_while_agents_work() {
             };
             scope.spawn(move || {
                 for round in 0..12 {
-                    ask(&mut agent, "start", json!({ "title": format!("Round {who} {round}") }));
+                    ask(&mut agent, "start", json!({ "what": format!("Round {who} {round}") }));
                     let path = format!("d/{who}.txt");
                     // Back and forth, so that what was just let go is needed again.
                     for text in ["x\n", "y\n", "x\n"] {

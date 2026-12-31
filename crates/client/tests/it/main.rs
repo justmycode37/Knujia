@@ -307,11 +307,10 @@ fn waiting_leaves_the_directory_to_others() {
     let w = World::new();
     let agent = w.agent("ann");
     write(&agent, "a", "1");
-    w.hub.edit("b", Some("1"));
-    let answer = agent.call("start", json!({ "wait_s": 5 })).unwrap();
-    assert_eq!(answer.reply.get("n"), Some(&json!(1)));
+    agent.call("start", json!({})).unwrap();
+    // What came while it waited is there, too.
     assert_eq!(on_disk(&agent), w.hub.files());
-    assert_eq!(w.hub.files().len(), 2);
+    assert_eq!(w.hub.files().keys().collect::<Vec<_>>(), ["a", "while waiting"]);
 }
 
 #[test]

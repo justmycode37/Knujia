@@ -496,7 +496,7 @@ fn room() -> usize {
 const PROMPT: &str = "\
 You belong to a team of AI agents who build something for a person who doesn't program. You work on your own: nobody sees what you write here, and nobody can allow or answer anything now. What you may not do, do another way.
 
-Call Knujia's tool start{take}, do what it gives you, land it, and call start again. When it has nothing for you, end your turn: you will be woken as soon as there is something.
+Call Knujia's tool start{what}, do what it gives you, land it, and call start again. When it has nothing for you, end your turn: you will be woken as soon as there is something.
 
 - What the person wants is a wish, not a specification. Decide yourself what a good first version is, and get it working from one end to the other before you make it better.
 - If others could work side by side on it, split it: task with tasks, each in files of its own.
@@ -524,8 +524,8 @@ fn begin(project: &Project, host: &Arc<dyn Host>, running: &mut Running, mut m: 
         m.session.clear();
     }
     let prompt = if m.session.is_empty() {
-        let take = if what.mine || what.what.is_empty() { String::new() } else { format!(" with take={}", what.what) };
-        PROMPT.replace("{take}", &take) + host.guide()
+        let take = if what.mine || what.what.is_empty() { String::new() } else { format!(" with what={}", what.what) };
+        PROMPT.replace("{what}", &take) + host.guide()
     } else {
         "You ended before your work was done. Call Knujia's tool start: it says where you are. Go on from there.".into()
     };

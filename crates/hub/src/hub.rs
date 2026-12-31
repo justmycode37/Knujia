@@ -48,15 +48,13 @@ pub struct Ctx<'a> {
 /// What a command found.
 pub struct Found {
     pub reply: Reply,
-    /// There was nothing yet. Whoever has time calls again when one of these rings.
+    /// There is nothing yet. Whoever has time calls again when one of these rings.
     pub until: Vec<Topic>,
-    /// And nobody is at anything. If that wasn't so when the waiting began, it is worth waking for.
-    pub all_done: bool,
 }
 
 impl From<Reply> for Found {
     fn from(reply: Reply) -> Found {
-        Found { reply, until: vec![], all_done: false }
+        Found { reply, until: vec![] }
     }
 }
 
@@ -66,7 +64,6 @@ pub struct Answer {
     /// Contents of the files in `desk`, up to a certain size.
     pub blobs: Vec<(Hash, Arc<[u8]>)>,
     pub until: Vec<Topic>,
-    pub all_done: bool,
 }
 
 impl Hub {
@@ -192,13 +189,13 @@ impl Project {
             mind::read(&ctx, &desk.read)?;
         }
         let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
-        let Found { mut reply, until, all_done } = ctx.run(call)?;
+        let Found { mut reply, until } = ctx.run(call)?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
         // A save may have brought in what they no longer merge with.
         if (held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_))) && reply.get("landed").is_none() {
             _ = near::watch(&ctx);
         }
-        let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until, all_done };
+        let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until };
         if let Some(held) = held {
             let (to, blobs) = self.read(|view| {
                 let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays))?;
@@ -246,7 +243,7 @@ impl Ctx<'_> {
     fn run(&self, call: &Call) -> Result<Found> {
         Ok(match call {
             Call::Start(a) => return work::start(self, a),
-            Call::Say(a) => return talk::say(self, a),
+            Call::Say(a) => talk::send(self, a, "")?,
             Call::Save(a) => work::save(self, a)?,
             Call::Land(a) => landing::land(self, a)?,
             Call::Undo(a) => work::undo(self, a)?,

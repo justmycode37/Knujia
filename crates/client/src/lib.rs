@@ -42,6 +42,9 @@ pub struct Who {
 pub struct Answer {
     pub reply: Reply,
     pub id: String,
+    /// There is nothing yet, and waiting helps.
+    #[serde(skip)]
+    later: bool,
 }
 
 /// One agent, or the person, in one project. Can be used by many threads at once.
@@ -266,15 +269,19 @@ impl Me {
         if !commands::find(&errand.command)?.is(Mark::Desk) {
             return desk.ask(errand, id);
         }
-        if errand.wait().unwrap_or_default().is_zero() {
-            return desk.trip(errand, id);
+        let first = desk.trip(errand.clone(), id)?;
+        if !first.later {
+            return Ok(first);
         }
-        // Nobody else could use the directory while this waits, so it waits without it.
-        desk.trip(Errand::keep(), &new_id())?;
+        // Nobody else could use the directory while this waits, so it waits without it. It is still the
+        // same call: what it has done already isn't done again.
         let mut answer = desk.ask(errand, id)?;
-        match desk.trip(Errand::keep(), &new_id()) {
-            Ok(after) => answer.reply = answer.reply.and(after.reply),
-            Err(e) => answer.reply.put("directory", format!("It is not up to date yet, the next command tries again. {}", e.message)),
+        answer.reply.put("not_saved", first.reply.get("not_saved"));
+        if !answer.later {
+            match desk.trip(Errand::keep(), &new_id()) {
+                Ok(after) => answer.reply = answer.reply.and(after.reply),
+                Err(e) => answer.reply.put("directory", format!("It is not up to date yet, the next command tries again. {}", e.message)),
+            }
         }
         Ok(answer)
     }

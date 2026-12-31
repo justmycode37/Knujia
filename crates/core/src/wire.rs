@@ -68,6 +68,10 @@ pub struct Response {
     pub reply: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk: Option<Move>,
+    /// There is nothing yet. Whoever has time asks again without the directory, which others may
+    /// need meanwhile, and gets the answer when there is something.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later: bool,
 }
 
 /// What the directory should hold now. The hub has all edits that were sent, so they count as

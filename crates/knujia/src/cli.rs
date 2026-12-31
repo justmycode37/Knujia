@@ -112,7 +112,7 @@ fn put(args: &mut Map<String, Value>, field: &Field, value: String, stdin: &mut 
 /// Which fields words without a name are for: those the command can't do without, then the first
 /// ones, in the order of the table. So `say "text"` and `say ann "text"` both mean what they say.
 fn places(command: &Command, words: &[String]) -> Vec<&'static Field> {
-    // T4 is a task to take, anything else is the title of a new one.
+    // T4 is the task to change, anything else is the title of a new one.
     let title = command.fields.iter().position(|f| f.name() == "title");
     if let (Some(word), Some(title)) = (words.first(), title)
         && parse_ref(word).is_none()
@@ -241,7 +241,7 @@ pub fn help_for(command: &Command) -> String {
 fn example(fields: &[Field]) -> String {
     let (needed, free): (Vec<_>, Vec<_>) = fields.iter().partition(|f| f.missing == Missing::Fails);
     let names: Vec<String> = needed.iter().chain(&free).map(|f| match f.kind {
-        Kind::Number => format!("\"{}\": 1", f.name()),
+        Kind::Flag => format!("\"{}\": true", f.name()),
         Kind::List(_) => format!("\"{}\": [\"…\"]", f.name()),
         _ => format!("\"{}\": \"…\"", f.name()),
     }).collect();
@@ -266,8 +266,7 @@ mod tests {
             (&["land", "a", "b"], json!({ "summary": "a", "why": "b" })),
             (&["say", "hello"], json!({ "text": "hello" })),
             (&["say", "ann", "hello"], json!({ "to": "ann", "text": "hello" })),
-            (&["start", "T4"], json!({ "take": "T4" })),
-            (&["start", "Fix the queue"], json!({ "title": "Fix the queue" })),
+            (&["start", "T4"], json!({ "what": "T4" })),
             (&["task", "Fix it"], json!({ "title": "Fix it" })),
             (&["task", "t4", "--state", "done"], json!({ "task": "t4", "state": "done" })),
             (&["review", "approve", "fine"], json!({ "verdict": "approve", "text": "fine" })),

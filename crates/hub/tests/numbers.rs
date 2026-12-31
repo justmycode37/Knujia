@@ -93,7 +93,7 @@ fn hooks() {
     agents.iter_mut().skip(1).for_each(|a| a.tree = first.tree);
     let mut times = vec![];
     for (i, a) in agents.iter_mut().enumerate() {
-        times.push(a.call(&project, "start", json!({ "title": format!("Work {i}") }), &[], vec![]).1);
+        times.push(a.call(&project, "start", json!({ "what": format!("Work {i}") }), &[], vec![]).1);
     }
     show("start with a title", times);
 
@@ -119,7 +119,7 @@ fn hooks() {
     let mut landing = vec![];
     let (mut hooks, mut heard) = (vec![], 0);
     for n in 0..10 {
-        first.call(&project, "start", json!({ "title": format!("Landing {n}") }), &[], vec![]);
+        first.call(&project, "start", json!({ "what": format!("Landing {n}") }), &[], vec![]);
         let edits: Vec<_> = [3, 5, 70_000 + n].iter().map(|i| (path(*i), text(*i, &format!(", wait{n}: u8"), "let _ = 1;"))).collect();
         landing.push(first.call(&project, "land", land.clone(), &edits, vec![]).1);
         for a in &mut agents {

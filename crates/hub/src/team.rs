@@ -235,7 +235,7 @@ mod tests {
         let call = |who: &Caller, command, args| Value::from(project.call(who, "", &Call::read(command, args).unwrap(), None, &Default::default()).unwrap().reply);
         let join = |name: &str| project.join(&Newcomer { name: Some(name.into()), ..Newcomer::default() }).unwrap();
         let (ann, bob) = (join("ann"), join("bob"));
-        call(&ann, "start", json!({ "title": "One" }));
+        call(&ann, "start", json!({ "what": "One" }));
         let a_minute_later = || {
             project.let_pass(COMES_BACK);
             project.tick().unwrap();

@@ -144,9 +144,9 @@ fn many_land_together_and_the_one_that_fails_is_found() {
     world.check("[ ! -f bad5 ] && ([ ! -f half11 ] || [ ! -f half17 ])");
     let mut team: Vec<_> = (0..24).map(|i| world.agent(&format!("a{i}"))).collect();
     for (i, who) in team.iter_mut().enumerate() {
-        who.start(&format!("t{i}"));
+        who.start(&format!("Work {i}"));
         who.write(&match i { 5 => "bad5".into(), 11 | 17 => format!("half{i}"), _ => format!("f{i}") }, "x\n");
-        who.land(&format!("t{i}"));
+        who.land(&format!("Work {i}"));
     }
     let _line = world.line();
     world.settled();
@@ -234,9 +234,9 @@ fn a_collision_in_the_line_goes_back_with_both_sides() {
     let _line = world.line();
     world.settled();
     let news = ben.news();
-    assert!(news.contains("collides with what landed meanwhile: a.txt") && news.contains("start take=T3"), "{news}");
+    assert!(news.contains("collides with what landed meanwhile: a.txt") && news.contains("start T3"), "{news}");
     assert_eq!(ben.read("a.txt"), CODE.replace("one", "1"));
-    let back = ben.ok("start", json!({ "take": "T3" }));
+    let back = ben.ok("start", json!({ "what": "T3" }));
     assert_eq!(back["came_back"]["submission"], "S3 collided", "{back:#}");
     assert!(back["came_back"]["collides"][0]["trunk_side"][0].as_str().unwrap().contains("They are shorter."));
     let text = ben.read("a.txt");
@@ -356,7 +356,7 @@ fn what_nobody_wants_is_not_built_again() {
     ben.ok("undo", json!({ "what": "C4", "why": "No digits, as the boss says." }));
     assert_eq!(states(), ["cancelled", "open"]);
     ben.ok("task", json!({ "task": "T3", "state": "cancelled", "note": "No digits." }));
-    assert_eq!(ann.ok("start", json!({}))["nothing"], "No task is ready for you.");
+    assert_eq!(ann.ok("start", json!({}))["next"], "Stop.");
     // Whoever changes their mind gets it back.
     boss.ok("undo", json!({ "what": "C5", "why": "They look good after all." }));
     assert_eq!(states(), ["done", "cancelled"]);
@@ -554,7 +554,7 @@ fn numbers() {
     let started = Instant::now();
     for (i, who) in team.iter_mut().enumerate() {
         who.write(&format!("t{i}"), "x\n");
-        who.land(&format!("t{i}"));
+        who.land(&format!("Work {i}"));
     }
     println!("50 handed in after {:.2} s", started.elapsed().as_secs_f64());
     world.settled();

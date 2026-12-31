@@ -10,8 +10,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 fn begin(world: &World, session: &str, title: &str) {
-    let (said, ok) = world.tool(session, "start", json!({ "title": title }));
+    let (said, ok) = world.tool(session, "start", json!({ "what": title }));
     assert!(ok, "{said}");
+}
+
+/// Somebody is at something that something else needs, so whoever has nothing to do waits.
+fn more_may_come(world: &World) {
+    let (said, ok) = world.tool("s0", "task", json!({ "tasks": [{ "title": "One" }, { "title": "Then", "needs": ["One"] }] }));
+    assert!(ok, "{said}");
+    begin(world, "s0", "One");
 }
 
 /// Why a hook doesn't let an agent do something.
@@ -23,7 +30,7 @@ fn reason(said: &Value) -> &str {
 #[test]
 fn an_agent_works_from_the_first_word_to_trunk() {
     let world = World::with(&[("a.txt", "one\n")]);
-    let (said, ok) = world.tool("s1", "start", json!({ "title": "Say two" }));
+    let (said, ok) = world.tool("s1", "start", json!({ "what": "Say two" }));
     let desk = world.desk("claude");
     assert!(ok && said.contains(&format!("work in: {}", desk.display())), "{said}");
     std::fs::write(desk.join("a.txt"), "one\ntwo\n").unwrap();
@@ -56,8 +63,8 @@ fn hooks_keep_agents_in_their_own_directory() {
 #[test]
 fn a_hook_says_who_calls_our_tools() {
     let world = World::with(&[]);
-    let said = world.hook("s1", "PreToolUse", "mcp__knujia__start", json!({ "title": "x" }));
-    assert_eq!(said["hookSpecificOutput"]["updatedInput"], json!({ "title": "x", "_session": "s1", "_model": "claude-opus-5-6" }));
+    let said = world.hook("s1", "PreToolUse", "mcp__knujia__start", json!({ "what": "x" }));
+    assert_eq!(said["hookSpecificOutput"]["updatedInput"], json!({ "what": "x", "_session": "s1", "_model": "claude-opus-5-6" }));
     let (said, ok) = world.tool("another", "start", said["hookSpecificOutput"]["updatedInput"].clone());
     assert!(ok && said.contains("agents/opus"), "{said}");
 }
@@ -81,9 +88,10 @@ fn without_a_hub_hooks_are_silent_and_the_next_command_starts_one() {
 #[test]
 fn whoever_waits_gets_a_new_task_at_once() {
     let world = World::with(&[]);
+    more_may_come(&world);
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| {
-            let (said, ok) = world.tool("s1", "start", json!({ "wait_s": 30 }));
+            let (said, ok) = world.tool("s1", "start", json!({}));
             (said, ok, Instant::now())
         });
         // Long enough to be waiting in most runs. It must work either way.
@@ -286,10 +294,11 @@ fn a_wish_is_done_by_itself() {
 #[test]
 fn a_call_that_waits_holds_up_nobody_on_the_same_connection() {
     let world = World::with(&[]);
+    more_may_come(&world);
     let call = |id: u32, name: &str, args: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } });
     let given_up = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1 } });
     // The first one is given up while it waits. The third has something for both.
-    let messages = [call(1, "start", json!({ "wait_s": 60, "_session": "a" })), given_up, call(2, "start", json!({ "wait_s": 60, "_session": "b" })), call(3, "task", json!({ "tasks": [{ "title": "Paint it blue" }, { "title": "Paint it red" }], "_session": "c" }))];
+    let messages = [call(1, "start", json!({ "_session": "a" })), given_up, call(2, "start", json!({ "_session": "b" })), call(3, "task", json!({ "tasks": [{ "title": "Paint it blue" }, { "title": "Paint it red" }], "_session": "c" }))];
     let mut program = world.command().arg("mcp").spawn().unwrap();
     let mut to = program.stdin.take().unwrap();
     messages.iter().for_each(|m| writeln!(to, "{m}").unwrap());
@@ -320,7 +329,7 @@ fn an_agent_hears_once_that_what_it_has_read_is_different_now() {
     assert_eq!(after("s1", "Read", json!({ "file_path": own })), Value::Null);
     // The other one is at the same function, and it is saved.
     let text = std::fs::read_to_string(&other).unwrap();
-    std::fs::write(&other, text.replace("a + b", "int(a) + int(b)")).unwrap();
+    std::fs::write(&other, text.replace("add(a, b)", "add(a, b=0)").replace("a + b", "int(a) + int(b)")).unwrap();
     after("s2", "Edit", json!({ "file_path": other }));
     std::fs::write(&own, text.replace("a + b", "b + a")).unwrap();
     let warned = after("s1", "Edit", json!({ "file_path": own }));

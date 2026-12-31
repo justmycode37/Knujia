@@ -31,9 +31,9 @@ fn agents_on_one_connection_are_told_apart_by_their_threads() {
     let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
     let thread = |id: &str| json!({ "x-codex-turn-metadata": { "thread_id": id, "model": "gpt-6.3-astra" } });
     let mut codex = Mcp::new(&world, "codex-mcp-client");
-    let (one, ok) = codex.tool("start", json!({ "title": "One" }), thread("t1"));
+    let (one, ok) = codex.tool("start", json!({ "what": "One" }), thread("t1"));
     assert!(ok, "{one}");
-    let (two, _) = codex.tool("start", json!({ "title": "Two" }), thread("t2"));
+    let (two, _) = codex.tool("start", json!({ "what": "Two" }), thread("t2"));
     assert_ne!(work_in(&one), work_in(&two));
     fs::write(work_in(&two).join("b.txt"), "B\n").unwrap();
     // The program ends, and another one goes on with the same conversation.
@@ -129,10 +129,10 @@ fn a_check_decides_what_lands() {
 fn whoever_waits_wakes_up_when_what_a_task_needs_has_landed() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (kim, ben) = (world.agent("kim"), world.agent("ben"));
-    kim.ok(&["task", "--tasks", r#"[{"title":"First","key":"first"},{"title":"Second","needs":["first"]}]"#]);
+    kim.ok(&["task", "--tasks", r#"[{"title":"First"},{"title":"Second","needs":["First"]}]"#]);
     assert!(kim.start("First")["task"].as_str().unwrap().ends_with("First"));
     std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| ben.ok(&["start", "--wait_s", "50"]));
+        let waiting = scope.spawn(|| ben.ok(&["start"]));
         kim.write("a.txt", "b\n");
         kim.land("The first part");
         let begun = waiting.join().unwrap();

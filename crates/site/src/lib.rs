@@ -208,7 +208,7 @@ struct Words {
 
 async fn say(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(words): Form<Words>) -> Response {
     let about = [words.about, words.spot].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
-    let say = Call::Say(Say { to: Some(words.to).filter(|to| !to.is_empty()), text: words.text, reply_to: words.reply.map(MessageId), options: vec![], wait_s: None });
+    let say = Call::Say(Say { to: Some(words.to).filter(|to| !to.is_empty()), text: words.text, reply_to: words.reply.map(MessageId), options: vec![] });
     done(ask(move || command(&*hub.project(&name)?, &who, &say, &about)).await)
 }
 

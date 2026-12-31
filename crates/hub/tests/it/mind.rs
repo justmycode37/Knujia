@@ -62,8 +62,7 @@ fn an_agent_hears_once_that_a_function_is_not_as_it_has_read_it() {
     assert_eq!(after(&mut ann), NONE);
     // But when it changes again.
     lands(&world, "src/queue.rs", "wait: u64", "wait: u8");
-    // The save says itself what C4 is about.
-    assert_eq!(news(&ann.save()), ["Not as you know it any more, C4 by ben: src/queue.rs: Queue::next(&mut self, wait: u8) -> Option<Job>, was next(&mut self, wait: u64) -> Option<Job>"]);
+    assert_eq!(news(&ann.save()), [format!("{NOW}, C4 by ben: src/queue.rs: Queue::next(&mut self, wait: u8) -> Option<Job>, was next(&mut self, wait: u64) -> Option<Job>")]);
 }
 
 #[test]
@@ -108,7 +107,9 @@ fn a_changed_body_matters_to_whoever_has_looked_at_just_that_or_edits_it() {
     replace(&mut cid, "src/queue.rs", "queue.len()", "queue.jobs.len()");
     assert_eq!(after(&mut cid), NONE);
     replace(&mut cid, "src/queue.rs", "-> Option<Job> {\n", "-> Option<Job> {\n        self.check();\n");
-    assert_eq!(after(&mut cid), [format!("{TRUNK}, C3 by ben, Ben was here: src/queue.rs: inside Queue::next()")]);
+    // It is said once, when it is in her directory.
+    assert_eq!(after(&mut cid), NONE);
+    assert_eq!(news(&cid.save()), [format!("{NOW}, C3 by ben: src/queue.rs: inside Queue::next()")]);
     assert_eq!(after(&mut cid), NONE);
 }
 
@@ -235,13 +236,14 @@ fn two_in_the_same_function_both_hear_it_once_and_again_only_if_it_gets_worse() 
     assert_eq!(after(&mut ann), ["cid is changing Queue::next() in src/queue.rs too. cid is on T3 Work of cid"]);
     replace(&mut cid, "src/queue.rs", "wait: u64)", "wait: u8)");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
-    // What she does next concerns him now, too. The same note again says nothing.
+    // His first note concerns her, now that they have met. Another one can wait for other news.
+    cid.ok("save", json!({ "note": "Queue::next() waits" }));
+    assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec!["cid is on T3 Work of cid: Queue::next() waits".to_string()]));
     ann.ok("save", json!({ "note": "Queue::next() gets no limit" }));
-    ann.ok("save", json!({ "note": "Queue::next() gets no limit" }));
-    assert_eq!((after(&mut cid), after(&mut ann)), (vec!["ann is on T2 Work of ann: Queue::next() gets no limit".to_string()], vec![]));
+    assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
     // Now it doesn't merge any more.
     replace(&mut cid, "src/queue.rs", "self.jobs.pop()", "self.look();\n        self.jobs.pop()");
-    assert_eq!(after(&mut cid), ["Your edits and those of ann don't merge: Queue::next() in src/queue.rs"]);
+    assert_eq!(after(&mut cid), ["Your edits and those of ann don't merge: Queue::next() in src/queue.rs. ann is on T2 Work of ann: Queue::next() gets no limit"]);
     assert_eq!(after(&mut ann), ["Your edits and those of cid don't merge: Queue::next() in src/queue.rs"]);
     replace(&mut cid, "src/queue.rs", "self.look();", "self.look(1);");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
@@ -308,7 +310,7 @@ fn half_an_edit_and_a_conflict_take_no_function_away() {
     replace(&mut dan, "src/queue.rs", "queue.len()", "queue.jobs.len()");
     after(&mut dan);
     lands(&world, "src/queue.rs", "queue.len()", "queue.max");
-    let saved = dan.ok("save", json!({ "merge": true }));
+    let saved = dan.ok("save", json!({}));
     assert!(dan.read("src/queue.rs").contains("<<<<<<<"), "{saved:#}");
     after(&mut dan);
     assert!(!format!("{:?}", after(&mut ann)).contains("dan"));
@@ -325,7 +327,7 @@ fn what_collides_is_not_told_again_as_news() {
     replace(&mut ben, "src/queue.rs", "drain(queue: &mut Queue)", "drain(queue: Queue)");
     ann.look("src/queue.rs", None);
     ben.land("Next");
-    let said = ann.ok("save", json!({ "merge": true }));
+    let said = ann.ok("save", json!({}));
     assert!(said["collides"][0]["path"].as_str().unwrap().starts_with("src/queue.rs:"), "{said:#}");
     // That another function has changed too, the collision doesn't say.
     let heard = format!("{:?}", news(&said));
@@ -433,7 +435,7 @@ fn whoever_has_forgotten_everything_is_back_at_work_after_one_answer() {
     let mut mia = world.person("mia");
     mia.ok("task", json!({ "title": "Nobody waits for a job for ever", "spec": "src/queue.rs. next() waits at most for some time." }));
     let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "take": "T2" }));
+    ann.ok("start", json!({ "what": "T2" }));
     replace(&mut ann, "src/queue.rs", "max: usize,", "max: usize,\n    wait: u64,");
     ann.ok("land", json!({ "summary": "Queue knows how long to wait", "why": "next() needs it", "ruled_out": "A global setting: two queues need different ones", "more": true }));
     ann.ok("save", json!({ "note": "Queue::next() sleeps in a loop" }));

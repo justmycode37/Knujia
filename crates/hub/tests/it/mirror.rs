@@ -80,7 +80,7 @@ fn what_lands_is_soon_where_the_person_wants_it() {
     world.write("a.txt", "1\n");
     world.land("The first");
     soon("the commit", || Command::new("git").current_dir(there.path()).args(["show", "main:a.txt"]).output().unwrap().stdout == b"1\n");
-    assert_eq!(hub.call(&ann, "start", json!({ "title": "x" })).status, 200);
+    assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
 }
 
 /// A project that has a repository somewhere else, and Kim's clone of it.

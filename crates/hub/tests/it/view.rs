@@ -50,8 +50,7 @@ fn wish(world: &World, words: &str, parts: &[&str]) -> (TaskId, Vec<TaskId>) {
 }
 
 fn first_id(reply: &Value) -> &str {
-    let line = &reply["tasks"][0];
-    line["id"].as_str().or_else(|| line.as_str()?.split_whitespace().next()).unwrap_or_else(|| panic!("no task in {reply}"))
+    reply["task"].as_str().and_then(|line| line.split_whitespace().next()).unwrap_or_else(|| panic!("no task in {reply}"))
 }
 
 fn states(goal: &Goal) -> Vec<(StepState, &str)> {
@@ -63,10 +62,10 @@ fn a_wish_shows_its_steps_in_the_words_of_people() {
     let world = World::new();
     let (goal, parts) = wish(&world, "I want to search my photos by what is on them", &["It knows what is on a photo", "You type and it finds", "It works without internet"]);
     let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "take": parts[0] }));
+    ann.ok("start", json!({ "what": parts[0] }));
     ann.write("eyes.rs", "fn see() {}");
     ann.ok("land", json!({ "summary": "Add see() to eyes.rs", "why": "x", "people": "It recognises 400 things.\nEven a dog behind a fence." }));
-    world.agent("bob").ok("start", json!({ "take": parts[1] }));
+    world.agent("bob").ok("start", json!({ "what": parts[1] }));
 
     let found = world.project.goal(goal, now() - HOUR).unwrap();
     assert_eq!(found.wish, "I want to search my photos by what is on them");
@@ -84,7 +83,7 @@ fn a_wish_that_nobody_has_found_words_for_still_has_a_step() {
     let look = || world.project.goal(goal, 0).unwrap();
     assert_eq!(states(&look()), [(StepState::Open, "")]);
     let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "take": goal }));
+    ann.ok("start", json!({ "what": goal }));
     assert_eq!((states(&look()), look().steps[0].say.as_str()), (vec![(StepState::Now, "")], "ann is at it."));
     ann.write("a.rs", "fast");
     ann.land("Cache parse() in a.rs");
@@ -112,7 +111,7 @@ fn what_did_not_hold_is_one_hole_until_it_works() {
     let world = World::new();
     let (goal, parts) = wish(&world, "Undo everywhere", &["Undo in the list"]);
     let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "take": parts[0] }));
+    ann.ok("start", json!({ "what": parts[0] }));
     ann.write("undo.rs", "1");
     ann.ok("land", json!({ "summary": "s", "why": "w", "more": true }));
     sql(&world, "UPDATE submissions SET state = 'failed', people = 'Undo works in the list'");
@@ -301,8 +300,8 @@ fn the_team_stands_next_to_what_it_works_on() {
     let world = World::new();
     let (goal, parts) = wish(&world, "Search", &["It sees", "It finds"]);
     let (mut ann, mut bob, mut cat) = (world.agent("ann"), world.agent("bob"), world.agent("cat"));
-    ann.ok("start", json!({ "take": parts[0] }));
-    bob.ok("start", json!({ "take": parts[1] }));
+    ann.ok("start", json!({ "what": parts[0] }));
+    bob.ok("start", json!({ "what": parts[1] }));
     cat.start("Tidy up");
     world.agent("dan").save();
     for agent in [&mut ann, &mut cat] {
@@ -342,7 +341,7 @@ fn one_can_go_back_to_what_was_new_and_look_at_what_is_coming() {
         made_at(&world, "ann", None, &people, json!({}), now(), tree);
     }
     let mut ben = world.agent("bob");
-    ben.ok("start", json!({ "take": parts[0] }));
+    ben.ok("start", json!({ "what": parts[0] }));
     let moments = world.project.moments().unwrap();
     let names: Vec<&str> = moments.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["Step 4", "Step 5", "Step 7", "Now", "Any beach you like, not finished yet"]);
@@ -354,7 +353,7 @@ fn what_is_being_made_can_be_tried_before_anything_is_finished() {
     let world = World::new();
     let (goal, _) = wish(&world, "a page about tides", &[]);
     let mut ann = world.agent("ann");
-    ann.ok("start", json!({ "take": goal }));
+    ann.ok("start", json!({ "what": goal }));
     assert!(world.project.moments().unwrap().is_empty());
     ann.write("index.html", "<h1>High tide at 14:20</h1>");
     ann.save();
