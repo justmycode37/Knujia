@@ -29,6 +29,41 @@ pub fn is_reserved_name(name: &str) -> bool {
 /// Everything that walks through directories calls itself for each of them.
 pub const MOST_DIRS: usize = 100;
 
+/// A path where a line begins. A name can be a whole sentence, so one that is more than a plain path has
+/// quotes.
+pub fn leading(path: &str) -> String {
+    let is_odd = |c: char| c.is_whitespace() || c.is_control() || is_invisible(c) || ":()[]{}<>\"'`".contains(c);
+    if path.contains(is_odd) { format!("\"{path}\"") } else { path.into() }
+}
+
+/// Whether something that is new in a project is a secret by its name, or by that of a directory it is
+/// in. Client and hub both ask this, and the next one.
+pub fn is_secret(path: &str) -> bool {
+    path.split('/').any(|name| {
+        let name = name.to_ascii_lowercase();
+        match name.strip_prefix(".env") {
+            Some("") => true,
+            Some(more) if more.starts_with('.') => ![".example", ".sample", ".template"].iter().any(|end| more.ends_with(end)),
+            _ => name.ends_with(".p12") || name.ends_with(".pfx") || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].contains(&&*name),
+        }
+    })
+}
+
+/// Whether a file is a private key, whatever its name is. In one that is there for keys, something
+/// else may come first.
+pub fn is_private_key(path: &str, data: &[u8]) -> bool {
+    const END: &[u8] = b"PRIVATE KEY-----";
+    if can_hold_keys(path) {
+        return data.windows(END.len()).any(|part| part == END);
+    }
+    let first = data.trim_ascii_start().split(|c| *c == b'\n').next().unwrap_or_default();
+    first.starts_with(b"-----BEGIN ") && first.trim_ascii_end().ends_with(END)
+}
+
+pub fn can_hold_keys(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, end)| ["pem", "key", "p8"].iter().any(|known| end.eq_ignore_ascii_case(known)))
+}
+
 /// Why a path can't be stored, or `None` if it is fine. Hub and client both check this.
 pub fn path_problem(path: &str) -> Option<String> {
     if path.is_empty() {
@@ -102,7 +137,7 @@ impl Pattern {
             other => other,
         };
         if clean.len() > 512 || clean.split('/').any(|part| part == "..") {
-            return Err(crate::err!("bad_pattern", "\"{}\" is not a usable path pattern.", crate::reply::short(text, 80))
+            return Err(crate::err!("bad_input", "\"{}\" is not a usable path pattern.", crate::reply::short(text, 80))
                 .next("Use paths from the project's root, such as src/auth or src/**/*.ts."));
         }
         let part = |part: &str| match part {

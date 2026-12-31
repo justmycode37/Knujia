@@ -112,6 +112,29 @@ fn an_old_request_cannot_bring_back_what_was_taken_out() {
     assert!(!ann.files.contains_key("secret.txt"));
 }
 
+/// The client never sends them, so this one isn't ours. What lands would take the place of the person's
+/// own file.
+#[test]
+fn the_hub_takes_no_secret_that_the_project_does_not_have() {
+    let key = "-----BEGIN PRIVATE KEY-----\nx\n";
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let secrets = [(".env", "A=1"), ("web/.ENV.local", "A=1"), ("tls/a.pem", key), ("signing.p8", key), (".env.key", "x"), ("id_ed25519", "x"), (".env/x", "x")];
+    for (path, text) in secrets {
+        ann.write(path, text);
+        let reply = ann.ok("save", json!({}));
+        assert!(reply["not_saved"].to_string().contains(&format!("{path}: looks like a secret")), "{path}: {reply}");
+        ann.remove(path);
+    }
+    ann.write("tls/ca.pem", "-----BEGIN CERTIFICATE-----\n");
+    ann.write(".env.example", "A=\n");
+    ann.write(".env", "A=1");
+    ann.land("Some of it");
+    let names: Vec<String> = world.trunk().into_keys().collect();
+    assert_eq!(names, [".env.example", "a.txt", "tls/ca.pem"]);
+}
+
 #[test]
 fn two_directories_of_one_agent_come_together() {
     let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
@@ -393,134 +416,4 @@ fn kinds_of_files_survive() {
     ann.land("One");
     ben.start("Two");
     assert_eq!((ben.files["run"].0, ben.files["link"].0), (Kind::Executable, Kind::Link));
-}
-
-// --- The folder of a person ---
-
-#[test]
-fn what_a_person_has_edited_stays_on_top_of_what_lands() {
-    let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n"), ("b.txt", "b\n")]);
-    let (mut eva, mut ann) = (world.person("eva"), world.agent("ann"));
-    eva.ok("keep", json!({}));
-    eva.write("a.txt", "1\n2\n3\n4\nfive\n");
-    eva.write("photo.txt", "Alps\n");
-    eva.ok("keep", json!({}));
-    ann.start("One");
-    ann.write("a.txt", "one\n2\n3\n4\n5\n");
-    ann.write("b.txt", "bee\n");
-    ann.land("One");
-    eva.ok("keep", json!({}));
-    assert_eq!((eva.read("a.txt"), eva.read("b.txt"), eva.read("photo.txt")), ("one\n2\n3\n4\nfive\n".into(), "bee\n".into(), "Alps\n".into()));
-    // Nobody has landed that, and it comes back to nothing.
-    assert_eq!(world.trunk().len(), 2);
-    eva.write("a.txt", "one\n2\n3\n4\n5\n");
-    eva.remove("photo.txt");
-    eva.ok("keep", json!({}));
-    for text in ["bea\n", "ben\n"] {
-        ann.start(text);
-        ann.write("b.txt", text);
-        ann.land(text);
-        eva.ok("keep", json!({}));
-        assert_eq!((eva.read("b.txt").as_str(), eva.files.len()), (text, 2));
-    }
-    assert_eq!(world.count("SELECT count(*) FROM workspaces WHERE agent = 'eva' AND state = 'active'"), 0);
-}
-
-#[test]
-fn a_person_gets_what_an_agent_has_made_out_of_their_edits() {
-    let world = World::with(&[("page.html", "<h1>Shop</h1>\n<p>Bread</p>\n<p>Milk</p>\n")]);
-    let (mut eva, mut ann) = (world.person("eva"), world.agent("ann"));
-    eva.ok("keep", json!({}));
-    eva.write("page.html", "<h1>Eva's shop</h1>\n<p>Cheese from the Alps</p>\n<p>Bread</p>\n<p>Milk</p>\n");
-    eva.write("photo.txt", "Alps\n");
-    eva.ok("keep", json!({}));
-    let begun = ann.start("Make the headline blue, and put the cheese at the end");
-    assert!(begun["not_on_trunk"][0].as_str().unwrap().starts_with("eva has edited this in the project's own folder: page.html"), "{begun:#}");
-    let taken = ann.ok("undo", json!({ "what": ".", "at": "eva" }));
-    assert!(taken["next"].as_str().unwrap().contains("the folder of eva"), "{taken}");
-    assert_eq!((ann.read("page.html"), ann.read("photo.txt")), (eva.read("page.html"), eva.read("photo.txt")));
-    ann.write("page.html", "<h1 class=\"blue\">Eva's shop</h1>\n<p>Bread</p>\n<p>Milk</p>\n<p>Cheese from the Alps</p>\n");
-    let (news, seen) = (ann.news(), ann.ok("show", json!({ "what": "page.html" })).to_string());
-    assert!(!news.contains("eva") && !seen.contains("eva"), "that is hers already: {news} {seen}");
-    // She goes on meanwhile, with something else.
-    eva.write("ideas.txt", "Wine\n");
-    eva.ok("keep", json!({}));
-    ann.land("A blue headline");
-    eva.ok("keep", json!({}));
-    assert_eq!((eva.read("page.html"), eva.read("ideas.txt")), (world.trunk()["page.html"].clone(), "Wine\n".into()));
-    let begun = ann.start("Something else");
-    assert!(begun["not_on_trunk"].to_string().contains("folder: ideas.txt"), "{begun:#}");
-}
-
-/// An agent whose computer went off had begun without a title. The next one was told that there was
-/// nothing, made it all again, and left out half.
-#[test]
-fn what_an_agent_left_without_a_task_goes_to_whoever_takes_it_along() {
-    let world = World::with(&[("todo.py", "add\nlist\n")]);
-    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    ann.save();
-    ann.write("todo.py", "add\ndue dates\nlist\n");
-    ann.save();
-    let line = "ann stopped before landing this: todo.py";
-    assert!(!ben.ok("show", json!({})).to_string().contains(line), "ann is still at it");
-    world.time_out();
-    for asked in [ben.ok("show", json!({})), ben.ok("start", json!({})), ben.start("Finish the due dates")] {
-        assert!(asked["not_on_trunk"].to_string().contains(line), "{asked:#}");
-    }
-    ben.ok("undo", json!({ "what": ".", "at": "ann" }));
-    assert_eq!(ben.read("todo.py"), "add\ndue dates\nlist\n");
-    ben.write("todo.py", "add\ndue dates\nlist, the first due first\n");
-    ben.land("Due dates");
-    assert!(ben.start("Something else").get("not_on_trunk").is_none());
-    // Its computer is on again, and there is nothing to do twice.
-    ann.save();
-    assert_eq!(ann.read("todo.py"), world.trunk()["todo.py"]);
-}
-
-#[test]
-fn an_agent_settles_what_a_person_has_edited_at_the_same_place() {
-    let world = World::with(&[("page.html", "<h1>Shop</h1>\n<p>Bread</p>\n"), ("b.txt", "b\n")]);
-    let (mut eva, mut ann, mut ben) = (world.person("eva"), world.agent("ann"), world.agent("ben"));
-    eva.ok("keep", json!({}));
-    eva.write("page.html", "<h1>Eva's shop</h1>\n<p>Bread</p>\n");
-    eva.ok("keep", json!({}));
-    ann.start("Another headline");
-    ann.write("page.html", "<h1>The best shop</h1>\n<p>Bread</p>\n");
-    ann.write("b.txt", "bee\n");
-    let news = ann.news();
-    assert!(news.contains("those of eva don't merge") && news.contains("undo page.html --at eva") && !news.contains("without a task"), "{news}");
-    // She doesn't listen, so the folder can't follow. Nothing of eva's is gone or full of marks.
-    let landed = ann.land("The best shop");
-    assert!(landed["not_on_trunk"].to_string().contains("nothing new gets there"), "{landed:#}");
-    let before = eva.files.clone();
-    eva.ok("keep", json!({}));
-    assert_eq!(eva.files, before);
-    let begun = ben.start("Sell cheese");
-    assert!(begun["not_on_trunk"].to_string().contains("nothing new gets there"), "{begun:#}");
-    let taken = ben.ok("undo", json!({ "what": ".", "at": "eva" }));
-    assert_eq!(taken["to_settle"], json!(["page.html"]));
-    assert!(ben.read("page.html").contains("<h1>Eva's shop</h1>\n>>>>>>> theirs: eva\n"), "{}", ben.read("page.html"));
-    ben.write("page.html", "<h1>Eva's best shop</h1>\n<p>Bread</p>\n<p>Cheese</p>\n");
-    ben.land("Cheese");
-    eva.ok("keep", json!({}));
-    assert_eq!((eva.read("page.html"), eva.read("b.txt")), (world.trunk()["page.html"].clone(), "bee\n".into()));
-}
-
-#[test]
-fn what_a_person_takes_back_is_not_what_an_agent_had_from_trunk() {
-    let world = World::with(&[("a.txt", "old\n")]);
-    let (mut eva, mut ann, mut ben) = (world.person("eva"), world.agent("ann"), world.agent("ben"));
-    ann.start("One");
-    ben.start("Two");
-    ben.write("a.txt", "new\n");
-    ben.land("Two");
-    eva.ok("keep", json!({}));
-    eva.write("a.txt", "old\n");
-    eva.ok("keep", json!({}));
-    // Ann has seen the old text too, but she has gone on from the new one.
-    ann.save();
-    ann.write("a.txt", "newer\n");
-    ann.land("One");
-    eva.ok("keep", json!({}));
-    assert_eq!(eva.read("a.txt"), "old\n");
 }

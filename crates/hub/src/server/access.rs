@@ -10,8 +10,9 @@ use hyper::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, HeaderMap, LOCATI
 use hyper::http::request::Parts;
 use hyper::{Method, Request};
 use knujia_core::time::now;
-use knujia_core::{Hash, Result, err};
+use knujia_core::{Error, Hash, Result, err};
 use parking_lot::{Mutex, RwLock};
+use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -63,8 +64,8 @@ pub struct Access {
     db: Db,
     /// Where the copy of it is. Whoever has the lock is alone with it.
     copy: Mutex<PathBuf>,
-    /// All of them, because every request asks. They change inside of a transaction, where nobody
-    /// else can come in between.
+    /// All of them, because every request asks. They change when that is committed, before anybody
+    /// else can write.
     tokens: RwLock<HashMap<Hash, Arc<Identity>>>,
     /// Who is let in by the code in a link, once.
     links: Mutex<HashMap<String, Invited>>,
@@ -155,8 +156,7 @@ impl Access {
         // The copy would let them in again if it is needed. The next one comes within the hour.
         let copy = self.copy.lock();
         std::fs::remove_file(&*copy).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-        let mut people = 0;
-        self.db.write(|db| {
+        let work = |db: &Connection| {
             let mut gone = db.prepare(
                 "WITH lost AS (SELECT hash FROM tokens WHERE project IS NULL AND name = ?1 AND hash NOT IN (?2, ?3))
                  SELECT hash FROM tokens WHERE hash IN lost OR via IN lost",
@@ -165,12 +165,15 @@ impl Access {
             for hash in &gone {
                 db.execute("DELETE FROM tokens WHERE hash = ?1", (hash,))?;
             }
+            Ok(gone)
+        };
+        let mut people = 0;
+        self.db.write_then(work, |gone| {
             self.tokens.write().retain(|hash, id| {
                 let stays = !gone.contains(hash);
                 people += usize::from(!stays && id.who.person);
                 stays
             });
-            Ok(())
         })?;
         // What they have asked for a moment ago may be in the wrong hands as well.
         self.links.lock().clear();
@@ -184,15 +187,16 @@ impl Access {
     pub fn let_in(&self, project: Option<&str>, who: &Caller, by: Option<Hash>) -> Result<String> {
         let token = format!("kn_{}", random()?);
         let hash = Hash::of(token.as_bytes());
-        self.db.write(|db| {
+        let work = |db: &Connection| {
             if by.is_some_and(|by| !self.tokens.read().contains_key(&by)) {
-                return Err(err!("no_access", "You have been signed out.").status(401));
+                return Err(stranger());
             }
             let via = by.filter(|_| project.is_some());
             db.execute("INSERT INTO tokens (hash, project, name, model, session, at, via) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", (hash, project, &who.name, &who.model, &who.session, now(), via))?;
-            self.tokens.write().insert(hash, Arc::new(Identity { places: Arc::new(Semaphore::new(AT_ONCE)), project: project.map(String::from), who: who.clone() }));
             Ok(())
-        })?;
+        };
+        let identity = Identity { places: Arc::new(Semaphore::new(AT_ONCE)), project: project.map(String::from), who: who.clone() };
+        self.db.write_then(work, |()| self.tokens.write().insert(hash, Arc::new(identity)))?;
         Ok(token)
     }
 
@@ -256,6 +260,11 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     text(headers, AUTHORIZATION).strip_prefix("Bearer ").map(str::trim)
 }
 
+/// Whoever hears this and has a person behind them gets a new token.
+pub fn stranger() -> Error {
+    err!("no_access", "This hub doesn't know you.").status(401)
+}
+
 /// The site's cookie. Cookies don't care about ports, so any program on this computer whose page is
 /// opened gets to see it, also the products that agents build. So it is only the hash of the person's
 /// token, and good for looking and nothing else. The token itself is in the storage of the site,
@@ -265,8 +274,7 @@ const SIGNED_IN: &str = "knujia";
 impl Server {
     /// Whose request this is, by its token.
     pub fn caller(&self, headers: &HeaderMap) -> Result<Arc<Identity>> {
-        let token = bearer(headers).ok_or_else(|| err!("no_access", "This needs a token.").status(401))?;
-        self.access.who(token).ok_or_else(|| err!("no_access", "This hub doesn't know you.").status(401).next("Ask the person to run knujia login <hub> <code>. knujia login, without anything behind it, prints both where they have access."))
+        bearer(headers).and_then(|token| self.access.who(token)).ok_or_else(stranger)
     }
 
     /// The person at the site: by their token, or, if they only look, by its cookie.
@@ -360,5 +368,23 @@ mod tests {
             assert_eq!(stored, HashSet::from([ours]), "round {round}");
             assert_eq!(access.tokens.read().keys().copied().collect::<HashSet<_>>(), stored, "round {round}");
         }
+    }
+
+    #[test]
+    fn who_could_not_be_written_down_is_not_in_and_not_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let access = Access::open(&dir.path().join("hub.db"), &dir.path().join("copy.db")).unwrap();
+        let ours = Hash::of(access.own("kim", None).unwrap().as_bytes());
+        let other = access.let_in_person("kim", None).unwrap();
+        // Refused only when all of it is written, as if the disk were full.
+        access.db.write(|db| Ok(db.execute_batch(
+            "CREATE TABLE room (id INTEGER PRIMARY KEY); CREATE TABLE late (id INTEGER REFERENCES room DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER out AFTER DELETE ON tokens BEGIN INSERT INTO late VALUES (1); END;
+             CREATE TRIGGER in_ AFTER INSERT ON tokens BEGIN INSERT INTO late VALUES (1); END;",
+        )?)).unwrap();
+        access.sign_out("kim", ours).unwrap_err();
+        access.let_in_person("kim", None).unwrap_err();
+        assert!(access.who(&other).is_some());
+        assert_eq!(access.tokens.read().len(), 2);
     }
 }

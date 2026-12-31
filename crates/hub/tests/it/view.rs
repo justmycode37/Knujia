@@ -391,8 +391,8 @@ fn proof_is_only_what_a_browser_can_show_safely() {
         let id = made(&world, "ann", None, "Better", json!({ "proof": [value] }));
         world.project.outcome(id).unwrap().proof
     };
-    assert_eq!(proof(json!({ "kind": "number", "text": "2 ms", "before": { "text": "1.4 s" } })), Some(Proof::Race("1.4 s".into(), "2 ms".into())));
-    assert_eq!(proof(json!({ "kind": "number", "text": "400 things" })), Some(Proof::Number("400 things".into())));
+    assert_eq!(proof(json!({ "kind": "number", "text": "2 ms", "before": { "text": "1.4 s" } })), Some(Proof::Text { before: Some("1.4 s".into()), now: "2 ms".into() }));
+    assert_eq!(proof(json!({ "kind": "number", "text": "400 things" })), Some(Proof::Text { before: None, now: "400 things".into() }));
     let png = Media { hash: blob, kind: "image/png" };
     assert_eq!(proof(json!({ "blob": blob, "type": "image/png" })), Some(Proof::Picture(png.clone())));
     assert_eq!(proof(json!({ "blob": blob, "type": "image/png", "before": { "blob": blob, "type": "image/png" } })), Some(Proof::Pair(png.clone(), png)));
@@ -418,7 +418,7 @@ fn the_team_stands_next_to_what_it_works_on() {
     let names: Vec<_> = team.at_work.iter().map(|w| (w.face.name.as_str(), w.side)).collect();
     assert_eq!(names, [("ann", Some(Side::Right)), ("cat", Some(Side::Left)), ("bob", None)]);
     assert_eq!((team.at_work[0].does.as_str(), team.at_work[0].goal), ("It sees", Some(goal)));
-    assert_eq!(team.at_work[1].does, "works behind the scenes");
+    assert_eq!(team.at_work[1].does, "");
     assert_eq!(team.free.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["planner", "dan"]);
     assert_eq!(team.wishes, [(goal, "Search".to_string())]);
 }

@@ -2,7 +2,7 @@
 
 use crate::marks::mark;
 use crate::page::{Composer, Page, alone, ask, count, feed};
-use crate::proof::stage;
+use crate::proof::{stage, text};
 use crate::stairs::{flag, stairs, title, told};
 use crate::team::team;
 use knujia_core::Result;
@@ -244,7 +244,7 @@ fn goals(project: &Project, base: &str, all: &[Goal]) -> Page {
                     h2 { "“" (title(&g.wish)) "”" }
                     @match &g.shown {
                         Some(o) => div class="card" { div class="made" { span class="on" { (mark(o.who.n, "landed", "stands", None)) (flag()) }
-                            @if o.proof.is_none() { div class="stage words" { p { (o.title) } } } @else { (stage(base, o, true)) }
+                            @if o.proof.is_none() { div class="stage" { (text(None, &o.title)) } } @else { (stage(base, o, true)) }
                         } },
                         None => (stairs(g, None)),
                     }

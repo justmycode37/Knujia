@@ -21,6 +21,14 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::RangeInclusive;
 
+/// Over this, a file is data or generated, and nobody wants to hear about its functions.
+pub const MAX_TEXT: usize = 1 << 20;
+
+/// Whether [`read`] will parse a file of this path and byte length.
+pub fn will_read(path: &str, size: u64) -> bool {
+    size <= MAX_TEXT as u64 && (outline::is_markdown(path) || languages::language(path).is_some())
+}
+
 /// Everything Knujia knows about one version of a file, read from a single syntax tree.
 #[derive(Clone, Debug, Default)]
 pub struct File {

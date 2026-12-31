@@ -6,6 +6,7 @@ use knujia_core::objects::{self, NewObjects, Source};
 use knujia_core::time::now;
 use rusqlite::Connection;
 use serde_json::json;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -282,4 +283,22 @@ fn a_restored_project_finds_what_is_said_from_then_on() {
     say(&world, "The giraffe is new");
     assert!(find(&world, "giraffe").contains("is new"));
     assert!(world.agent("ann").fails("show", json!({ "what": "zebra" })).is("not_found"));
+}
+
+/// Somebody deletes the home to start over, and the old hub needs a moment until it has noticed.
+#[test]
+fn a_hub_never_opens_what_has_taken_the_place_of_its_data() {
+    fn read_in_each_other(world: &World, times: usize) -> knujia_core::Result<()> {
+        world.project.read(|_| if times == 0 { Ok(()) } else { read_in_each_other(world, times - 1) })
+    }
+    let world = World::with(&[("a.txt", "a\n")]);
+    read_in_each_other(&world, 3).unwrap();
+    let (data, log) = (file(&world), file(&world).with_extension("db-wal"));
+    fs::rename(&data, data.with_extension("old")).unwrap();
+    // More at the same time than were open.
+    assert!(read_in_each_other(&world, 20).unwrap_err().is("hub_down"));
+    assert!(!data.exists());
+    [&data, &log].iter().for_each(|file| fs::write(file, "new").unwrap());
+    assert!(read_in_each_other(&world, 20).unwrap_err().is("hub_down"));
+    assert!([data, log].iter().all(|file| fs::read_to_string(file).is_ok_and(|text| text == "new")));
 }

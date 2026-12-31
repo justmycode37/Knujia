@@ -1,6 +1,8 @@
 //! The real program, from the outside.
 
+mod advice;
 mod attack;
+mod elsewhere;
 #[path = "../../../hub/tests/it/hints.rs"]
 mod hints;
 mod mcp;
@@ -10,20 +12,16 @@ mod plug;
 mod storm;
 mod stories;
 mod truth;
+mod voices;
 mod team;
 mod world;
 
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Runs `knujia` and gives what it printed, and whether it was content.
 fn knujia(dir: &Path, words: &[&str], input: &str) -> (String, bool) {
-    let mut child = command(dir).args(words).spawn().unwrap();
-    // It may be done before it has read everything.
-    _ = child.stdin.take().unwrap().write_all(input.as_bytes());
-    let out = child.wait_with_output().unwrap();
-    (String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(), out.status.success())
+    world::finish(command(dir).args(words), input)
 }
 
 /// With a home of its own, and nothing from the agent who runs these tests.
@@ -57,7 +55,7 @@ fn mistakes_say_what_to_do() {
     let dir = tempfile::tempdir().unwrap();
     let run = |words: &[&str]| knujia(dir.path(), words, "");
     assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\nnext:\n- knujia help\n".into(), false));
-    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\nnext:\n- why: Reason.\n".into(), false));
+    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\n".into(), false));
     for words in [["land", "a", "--json"], ["--json", "land", "a"]] {
         let (json, ok) = run(&words);
         assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");

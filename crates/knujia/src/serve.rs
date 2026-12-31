@@ -1,25 +1,60 @@
 //! Running and restoring the hub on this computer.
 
-use crate::crew::Computer;
+use crate::crew::{Computer, Keys};
 use knujia_client::{Keeper, desks, local};
 use knujia_core::reply::Reply;
 use knujia_core::{Result, err, fail};
+use knujia_hub::crew::{PASSED_ON, programs::PROGRAMS};
 use knujia_hub::server::{Server, With, log};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::Arc;
 
+/// Says that the hub finds the person's keys in what it reads first.
+const KEYS: &str = "KNUJIA_KEYS";
+
+/// What the hub keeps of its environment, besides what goes on to checks and what is Knujia's own. For Git, and
+/// for the person's programs when they renew their sign-in.
+const KEPT: [&str; 22] = [
+    "PATH", "HOME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy", "SSH_AUTH_SOCK", "GIT_SSH", "GIT_SSH_COMMAND",
+    "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_BASE_URL",
+];
+
+/// Becomes the hub, in the same process. People keep passwords in their environment, and as long as a program
+/// runs, everybody on this computer can read what it was started with, also a check behind its walls. So the
+/// hub gets only what it needs, and the keys in a pipe.
+fn begin(words: &[String], keys: &Keys) -> Result<()> {
+    let (read, mut write) = std::io::pipe()?;
+    write.write_all(&serde_json::to_vec(keys)?)?;
+    drop(write);
+    let is_kept = |name: &str| name.starts_with("KNUJIA_") || KEPT.contains(&name) || PASSED_ON.contains(&name);
+    let kept = std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_kept));
+    Err(Command::new(std::env::current_exe()?).arg("serve").args(words).env_clear().envs(kept).env(KEYS, "stdin").stdin(read).exec().into())
+}
+
+/// The keys in our environment. None is as long as this, and all of them have to fit into a pipe.
+fn own_keys() -> Keys {
+    let names = PROGRAMS.iter().flat_map(|program| program.keys);
+    names.filter_map(|name| Some((name.to_string(), std::env::var(name).ok().filter(|key| !key.is_empty() && key.len() < 8 << 10)?))).collect()
+}
+
 /// `knujia serve [--host address] [--port number]`: is the hub, until somebody stops it. The first
 /// command that needs a hub on this computer starts it, so nobody has to.
 pub fn serve(words: &[String]) -> Result<()> {
     local::let_go();
+    if std::env::var_os(KEYS).is_none() {
+        return begin(words, &own_keys());
+    }
+    let mut keys = vec![];
+    std::io::stdin().read_to_end(&mut keys)?;
+    let keys: Keys = serde_json::from_slice(&keys).unwrap_or_default();
     let (mut host, mut port) = ("127.0.0.1", 7420);
     for pair in words.chunks(2) {
         match pair {
             [name, value] if name == "--host" => host = value,
-            [name, value] if name == "--port" => port = value.parse()?,
+            [name, value] if name == "--port" && let Ok(number) = value.parse() => port = number,
             _ => fail!("bad_input", "serve takes --host <address> and --port <number>."),
         }
     }
@@ -32,7 +67,7 @@ pub fn serve(words: &[String]) -> Result<()> {
     let listeners = listen(host, port)?;
     let port = listeners[0].local_addr()?.port().to_string();
     let address = format!("http://127.0.0.1:{port}");
-    server.hub.host(Arc::new(Computer { home: home.clone(), hub: address.clone() }));
+    server.hub.host(Arc::new(Computer { home: home.clone(), hub: address.clone(), keys: keys.clone() }));
     let before = local::person_token(&address)?;
     let token = server.person(&user(), before.as_deref())?;
     if before.as_ref() != Some(&token) {
@@ -40,14 +75,14 @@ pub fn serve(words: &[String]) -> Result<()> {
     }
     // Whoever started it may have closed its ears since.
     _ = writeln!(std::io::stdout(), "The hub is at {address}");
-    let keeper = Keeper::start(home, address);
+    let keeper = Keeper::start(home);
     let site = knujia_site::router(server.hub.clone());
     server.clone().run(listeners, With { site, here: Some(Box::new(move |command, token, id, body| keeper.answer(command, token, id, body))) })?;
     if server.hub.goes_back() {
         drop(server);
         // The same process, so that whoever looks after it doesn't notice. If it can't, the next
         // command starts a hub.
-        return Err(Command::new(std::env::current_exe()?).args(["serve", "--host", host, "--port", &port]).exec().into());
+        return begin(&["--host", host, "--port", &port].map(String::from), &keys);
     }
     // The home is ours until this process is gone. A thread may still be closing its data, and whoever has
     // stopped us copies them next.

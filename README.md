@@ -30,16 +30,16 @@ If it is on GitHub, or anywhere else you may push to, it asks one more: whether 
 
 ## What it is good for
 
-Several agents on one project, and work that must survive when one of them stops. Three small agents did the same eight tasks with each, three runs, in the middle:
+Several agents on one project, and work that must survive when one of them stops. Three small agents did the same eight tasks with each, three runs unless it says otherwise, in the middle:
 
 | | Knujia, compared with Git |
 |---|---|
 | Three agents | 22 % fewer tokens, 19 % less time. An earlier version lost this one: 17 % more tokens, 76 % more time |
 | Six agents (two runs) | 38 % fewer tokens, 47 % less time |
 | One of three is killed | 17 % fewer tokens, 7 % less time |
-| **One agent alone** | **11 % more tokens**, 8 % less time |
+| One agent alone (nine runs) | 8 % fewer tokens, 16 % less time. An earlier version lost this one: 11 % more tokens |
 
-The products were equally good with both. These are few runs on a busy laptop, the first row with version 157 of Knujia, the others with 120. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
+The products were equally good with both. These are few runs on a busy laptop, the first row with version 157 of Knujia, the last with 291 and 296, the others with 120. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
 
 Claude Code, Codex and Antigravity can work on one project at the same time, talk to each other and wait for each other ([two rounds in a row went through without a question, after five that didn't](bench/three.md)).
 

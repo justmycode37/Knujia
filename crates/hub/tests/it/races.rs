@@ -4,7 +4,9 @@
 use super::crash::check;
 use super::world::{Agent, World};
 use knujia_core::commands::Call;
+use knujia_core::policy::Policy;
 use knujia_core::wire::Blobs;
+use knujia_hub::Caller;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::{Barrier, Mutex};
@@ -122,4 +124,46 @@ fn nothing_lands_without_a_check_that_was_there_before() {
         });
         assert_eq!(newest(), before, "round {i}");
     }
+}
+
+#[test]
+fn rules_in_memory_are_those_committed_last_and_none_gets_lost() {
+    let world = World::with(&[("a.txt", "0\n")]);
+    world.project.write(|tx| tx.run("CREATE TRIGGER full BEFORE INSERT ON settings WHEN NEW.value LIKE '%\"approvals\":7%' BEGIN SELECT RAISE(ABORT, 'no room'); END", ()).map(drop)).unwrap();
+    let person = Caller { name: "pat".into(), person: true, ..Caller::default() };
+    let says = |set: Value| world.project.call(&person, "", &Call::read("policy", json!({ "set": set })).unwrap(), None, &Blobs::new()).map(drop);
+    says(json!({ "checks": [] })).unwrap();
+    for i in 1..=5 {
+        let check = format!("check {i}");
+        std::thread::scope(|threads| {
+            // All of them know the old rules before the first one can write.
+            world.project.write(|_| {
+                threads.spawn(|| says(json!({ "checks": [{ "name": &check, "run": "true" }] })).unwrap());
+                threads.spawn(|| says(json!({ "agents": i })).unwrap());
+                threads.spawn(|| says(json!({ "approvals": 7 })).unwrap_err());
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(())
+            }).unwrap();
+        });
+        let rules = world.project.policy();
+        assert_eq!((&*rules.checks[0].name, rules.agents, rules.approvals), (&*check, i, 0), "round {i}");
+        let stored = world.column("SELECT value FROM settings WHERE key = 'policy'").remove(0);
+        assert_eq!(serde_json::from_str::<Policy>(&stored).unwrap(), *rules, "round {i}");
+    }
+}
+
+#[test]
+fn when_an_agent_was_heard_is_written_down_later_if_it_could_not_be_now() {
+    let world = World::with(&[("a.txt", "0\n")]);
+    let mut ann = world.agent("ann");
+    let sql = |sql: &str| world.project.write(|tx| tx.run(sql, ()).map(drop)).unwrap();
+    ann.ok("show", json!({}));
+    world.project.let_pass(Duration::from_secs(1));
+    ann.ok("show", json!({}));
+    sql("UPDATE agents SET heard = 0");
+    sql("CREATE TRIGGER full BEFORE UPDATE ON agents BEGIN SELECT RAISE(ABORT, 'no room'); END");
+    world.project.tick().unwrap_err();
+    sql("DROP TRIGGER full");
+    world.project.tick().unwrap();
+    assert_eq!(world.count("SELECT heard > 0 FROM agents WHERE name = 'ann'"), 1);
 }

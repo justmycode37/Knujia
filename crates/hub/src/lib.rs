@@ -47,6 +47,7 @@ pub mod rows;
 pub mod server;
 mod show;
 mod store;
+mod taken;
 mod talk;
 mod tasks;
 pub mod team;

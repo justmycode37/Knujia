@@ -58,6 +58,8 @@ In every run on both sides all hidden tests passed in the end. With several agen
 | seconds | 242 · 284 · 322 | 164 · 264 · 296 | 7 % less | |
 | **Six agents**, C120, two runs, tokens | 1,309 · 2,004 | 836 · 1,205 | 38 % less | **won** |
 | seconds | 132 · 524 | 107 · 242 | 47 % less | |
+| **One agent alone**, C291 and C296, nine runs, tokens | 418 · 513 · 513 · 529 · 546 · 582 · 604 · 704 · 755 | 385 · 428 · 438 · 447 · 501 · 533 · 538 · 544 · 582 | 8 % less | draw |
+| seconds | 188 · 222 · 224 · 235 · 238 · 241 · 272 · 282 · 971 | 165 · 183 · 187 · 193 · 199 · 218 · 220 · 222 · 236 | 16 % less | |
 | **One agent alone**, C120, tokens | 594 · 664 · 830 | 734 · 739 · 751* | 11 % more | **lost** |
 | seconds | 270 · 274 · 343 | 221 · 252 · 284 | 8 % less | |
 | **What another left half done**, C157, tokens | 127 · 128 · 130 | 105 · 107 · 121 | 16 % less | draw |
@@ -78,12 +80,15 @@ What a dead agent had begun and not handed in got to trunk with Knujia nearly al
 
 - Few runs, one small model, one small product. In the C157 series the difference in the middle (209,000 tokens) is hardly larger than what Git's own runs differ by (203,000).
 - Only the two sides of one series can be compared: in C157 Git needed 10 % fewer tokens than in C120, although nothing had changed for it.
-- One agent alone, six agents and the crash were not measured again after C120.
+- Six agents and the crash were not measured again after C120.
+- **C291 and C296**, one agent alone: both sides got shorter instructions than before, about 600 characters each, without rules for a team. The runs of each side differ by more than the two sides do. In seven of the nine pairs Knujia needed fewer tokens, in one as many, in one 29 % more. The four pairs with C291 were 8 % apart, the five with C296 17 %, and nothing that changed in between explains it. In its slowest run Git's agent waited for 658 seconds.
 - **C157** was begun twice. The first time the trial called `knujia connect` in a way that no longer exists, after one run of Git was through (1,325,000 tokens, 192 s). That run isn't counted. In two of the three runs with work half done the trial had to call another agent: the first was told that nothing is left while the dead one still held the task.
 - **C120**, half done: the results of Git's first run could not be saved, and it was run once more at the end.
 - **C69**: the hidden tests gave up after 20 seconds, and in Git's third run one failed in three states and worked again one state later. That was most likely the load, so it doesn't count against Git, but its 702 seconds may be wrong, too. The limit is 300 seconds now.
 
 With scripted agents, which need no time to think, the tools alone take 7 to 10 s with Knujia (49 to 52 calls) and 35 to 39 s with Git (255 to 271 calls).
+
+One agent alone, C296, average of five runs in thousands of tokens: the work itself is the same with both, 341 with Git and 347 with Knujia. Versions and messages take 152 and 39. What a conversation carries from its first turn takes 53 and 58, because Knujia's tools make it 1,800 tokens longer. So even if Knujia said nothing at all, it could save hardly more than a third here.
 
 ### Shorter words, C186
 
@@ -125,7 +130,7 @@ All of it is repaired, and what it cost was seen before that:
 
 ## Where Git is better
 
-- **One agent alone.** There is nobody to stand in its way, every model knows Git by heart, and its conversation began 2,400 tokens lighter. The shorter words have taken about 1,000 of these away since.
+- **One agent alone** has nobody in its way, and every model knows Git by heart. It was worse off with Knujia on C120, and since C291 a little better off, by less than what we call a win.
 - **A small team where nobody dies** was worse off with Knujia on C120, and is better off only just on C157.
 
 Knujia is better the more agents there are, and when one of them disappears.

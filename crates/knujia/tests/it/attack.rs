@@ -2,7 +2,7 @@
 
 use crate::player::{Player, wait_for};
 use crate::truth;
-use crate::world::World;
+use crate::world::{World, listen};
 use knujia_core::Hash;
 use serde_json::{Value, json};
 use std::fs;
@@ -293,7 +293,7 @@ fn whoever_takes_the_port_of_the_hub_gets_no_token() {
     kim.start("Work");
     world.kill();
     let port = world.address.rsplit_once(':').unwrap().1.parse().unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let listener = listen(port);
     let heard = Arc::new(Mutex::new(String::new()));
     let (hears, about) = (heard.clone(), format!(r#"{{"knujia":"99.0.0","pid":{}}}"#, std::process::id()));
     // It ends with this process.

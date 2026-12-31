@@ -10,18 +10,18 @@ use crate::show::index::Index;
 use crate::store::Cache;
 use crate::team::Presence;
 use crate::versions::Versions;
-use crate::{checking, mind};
+use crate::{checking, mind, mirror};
 use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, diff_trees};
 use knujia_core::policy::{Policy, Remote};
 use knujia_core::time::now;
 use knujia_core::{Error, Hash, Result, err};
-use knujia_git::Mirror;
+use knujia_git::{Mirror, Past};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Params, ToSql};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -77,6 +77,19 @@ const STEPS: &[&str] = &[
     "ALTER TABLE tasks ADD COLUMN done INTEGER;
      UPDATE tasks SET done = updated WHERE state = 'done';
      CREATE INDEX tasks_came_true ON tasks (done) WHERE wish <> '' AND state = 'done';",
+    // The same, as facts: see taken.rs. Which of them some work has is a part of its state, as a list of
+    // their ids. `stamp` says from which of a person's folders the edits of a checkpoint came.
+    "DROP TABLE taken;
+     CREATE TABLE taken (
+       id INTEGER PRIMARY KEY, work INTEGER NOT NULL REFERENCES workspaces, base_tree BLOB NOT NULL, tree BLOB NOT NULL,
+       landed INTEGER, part_of INTEGER REFERENCES taken, origin INTEGER);
+     CREATE INDEX taken_work ON taken (work);
+     CREATE INDEX taken_part ON taken (part_of) WHERE part_of IS NOT NULL;
+     ALTER TABLE workspaces ADD COLUMN taken TEXT NOT NULL DEFAULT '[]';
+     ALTER TABLE checkpoints ADD COLUMN taken TEXT NOT NULL DEFAULT '[]';
+     ALTER TABLE submissions ADD COLUMN taken TEXT NOT NULL DEFAULT '[]';
+     CREATE INDEX workspaces_taken ON workspaces (id) WHERE taken <> '[]';
+     ALTER TABLE checkpoints ADD COLUMN stamp INTEGER;",
 ];
 
 pub struct Project {
@@ -88,6 +101,8 @@ pub struct Project {
     pub(crate) dir: PathBuf,
     /// Opened when it is needed first, with the rule that it follows.
     pub(crate) mirror: Mutex<Option<(Option<Remote>, Arc<Mirror>)>>,
+    /// The contents of files that only its history has.
+    pub(crate) past: Past,
     /// What goes on by itself and fails, since when and why.
     pub(crate) failing: Mutex<HashMap<&'static str, (Instant, Error)>>,
     pub bell: Bell,
@@ -95,8 +110,10 @@ pub struct Project {
     pub(crate) presence: Presence,
     pub(crate) versions: Versions,
     pub(crate) up_to_date: mind::UpToDate,
-    /// Agents that have already received the one-time team rules in this hub run.
-    pub(crate) team_told: Mutex<HashSet<String>>,
+    /// The call with which an agent has heard the rules of a team, since this hub runs.
+    pub(crate) team_told: Mutex<HashMap<String, String>>,
+    /// What their authors last saw that their work waits for.
+    pub(crate) looked_at: Mutex<HashMap<SubmissionId, Vec<String>>>,
     pub(crate) crew: Crew,
     pub(crate) previews: Previews,
     /// Why no check can run right now.
@@ -113,12 +130,14 @@ impl Project {
         // <home>/hub/projects/<name>.db
         let home = path.ancestors().nth(3).unwrap_or(Path::new("")).to_path_buf();
         let index = Index::open(path)?;
+        let dir = path.ancestors().nth(2).unwrap_or(Path::new("")).to_path_buf();
         let project = Arc::new_cyclic(|me| Project {
             name: name.into(),
             db,
             cache: Cache::default(),
             care,
-            dir: path.ancestors().nth(2).unwrap_or(Path::new("")).into(),
+            past: Past::of(&mirror::place(&dir, name)),
+            dir,
             mirror: Mutex::default(),
             failing: Mutex::default(),
             bell: Bell::default(),
@@ -127,6 +146,7 @@ impl Project {
             versions: Versions::default(),
             up_to_date: mind::UpToDate::default(),
             team_told: Mutex::default(),
+            looked_at: Mutex::default(),
             index,
             crew: Crew::new(host),
             previews: Previews::new(home),
@@ -151,13 +171,19 @@ impl Project {
 
     /// Changes something, all or nothing. Keep it short: only one can write at a time.
     pub fn write<T>(&self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
+        self.write_then(f, |result| result)
+    }
+
+    /// The same for what is in memory, too: see [`Db::write_then`].
+    pub fn write_then<T, U>(&self, f: impl FnOnce(&Tx) -> Result<T>, then: impl FnOnce(T) -> U) -> Result<U> {
         let mut rings = vec![];
-        let result = self.db.write(|db| {
+        let work = |db: &Connection| {
             let tx = Tx { view: View { project: self, db }, rings: RefCell::default() };
             let result = f(&tx)?;
             rings = tx.rings.into_inner();
             Ok(result)
-        })?;
+        };
+        let result = self.db.write_then(work, then)?;
         // Only now can others see what happened.
         self.bell.ring(rings);
         Ok(result)
@@ -181,26 +207,20 @@ impl Project {
     }
 
     pub fn set_policy(&self, policy: Policy) -> Result<()> {
-        self.set_policy_by("", policy)
+        self.change_policy("", |_| Ok(policy))
     }
 
-    /// The same, if it matters which person has said so.
-    pub fn set_policy_by(&self, person: &str, policy: Policy) -> Result<()> {
-        let before = self.policy();
-        // While nobody else can write, so that nothing lands by the old rules once these are there.
-        let done = self.write(|tx| {
+    /// Makes new rules out of those that hold when nobody else can write, so none that somebody has
+    /// just set gets lost. `person` is who has said so, if that matters.
+    pub fn change_policy(&self, person: &str, change: impl FnOnce(&Policy) -> Result<Policy>) -> Result<()> {
+        let work = |tx: &Tx| {
+            let policy = change(&self.policy())?;
             crate::mirror::go_out_as(tx, policy.mirror.as_ref().and_then(|mirror| mirror.person.as_deref()), person)?;
             tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('policy', ?1)", (Json(&policy),))?;
-            *self.policy.write() = Arc::new(policy);
-            Ok(())
-        });
-        if done.is_err() {
-            *self.policy.write() = before;
-        }
-        done?;
-        // Not earlier, or whoever wakes up would still read the old one.
-        self.bell.ring([Topic::Landing]);
-        Ok(())
+            tx.ring(Topic::Landing);
+            Ok(policy)
+        };
+        self.write_then(work, |policy| *self.policy.write() = Arc::new(policy))
     }
 }
 

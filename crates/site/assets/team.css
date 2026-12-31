@@ -4,7 +4,7 @@
 .team { display: flex; align-items: flex-end; gap: 3.5rem; justify-content: center; }
 .team > li { position: relative; flex: 0 1 14rem; min-width: 0; }
 .team > li > button { display: grid; justify-items: center; gap: 1.25rem; width: 100%; border-radius: 26px; }
-.does { max-width: 14rem; font-size: .9375rem; min-height: 4.2em; text-align: center; line-height: 1.4; color: var(--muted); text-wrap: balance; overflow-wrap: anywhere; }
+.does { max-width: 14rem; font-size: .9375rem; text-align: center; line-height: 1.4; color: var(--muted); text-wrap: balance; overflow-wrap: anywhere; }
 .does b { display: block; color: var(--text); }
 .weave .mark { font-size: 5.5rem; transition: scale .35s var(--ease); transform-origin: 50% 100%; }
 .weave button:hover > .mark { scale: 1.06; }
@@ -63,7 +63,7 @@
   .team > li { margin: 0 !important; padding-left: min(2.75rem, 12vw); }
   .team > li > button { grid-template-columns: auto minmax(0, 1fr); justify-items: start !important; align-items: center; gap: 1.125rem; }
   .team .mark { order: -1; } .team:not(.many) .mark { font-size: min(4.5rem, 19vw); }
-  .does { max-width: none; font-size: inherit; min-height: 0; text-align: left !important; padding: 0 !important; }
+  .does { max-width: none; font-size: inherit; text-align: left !important; padding: 0 !important; }
   .beside.left { margin-top: -1rem !important; }
   .many > li { max-width: none; } .many h2 { text-align: left; margin-bottom: .75rem; } .many .others { text-align: left; margin-top: -.75rem; margin-bottom: .75rem; } .many ol { justify-content: flex-start; flex-wrap: wrap; }
   .words { gap: 3rem; } .many + .shore > ul { max-width: none; } .all > ul .mark { font-size: 4rem; } .shore.all.all { flex-wrap: wrap-reverse; align-items: flex-start; padding: 0 0 1px; } .shore { padding: 0 0 calc(var(--thick) / 2) 2.25rem; }

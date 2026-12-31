@@ -1,7 +1,7 @@
 //! Syntax trees, and the few questions the rest of the crate has about their nodes.
 
-use crate::Kind;
 use crate::languages::{Language, Role, language};
+use crate::{Kind, MAX_TEXT};
 use std::cell::RefCell;
 use std::ops::{ControlFlow, Range};
 use std::time::Duration;
@@ -11,8 +11,6 @@ thread_local! {
     static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
 }
 
-/// Over this, a file is data or generated, and nobody wants to hear about its functions.
-const MAX_TEXT: usize = 1 << 20;
 /// How deep anything here looks into nested code. No person or agent writes such code.
 pub const MAX_DEPTH: usize = 200;
 

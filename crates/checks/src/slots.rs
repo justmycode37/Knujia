@@ -22,12 +22,13 @@ use std::time::Duration;
 /// 1/          where commands work, made for each snapshot and gone after it. The same place each
 ///             time, because installs and builds know where they are
 /// 1.kept/     what the last one on trunk has left there
-/// 1.<tree>/   what one has left that passed, until it is known whether its snapshot lands
+/// 1.<tree>/   what the last one has left that passed there, for when its snapshot lands
 /// trash/      what is being removed. That takes seconds, so nobody waits for it
 /// ```
 ///
-/// A copy shares its contents with the original. Where the disk can't do that, `1/` stays, but of
-/// its home only what was downloaded.
+/// A copy shares its contents with the original. Where the disk can't do that, `1.kept/` itself moves
+/// to `1/`, and when the check fails there is nothing left: correct comes before quick. Not even the
+/// downloads stay, because there are programs among them.
 #[derive(Clone)]
 pub struct Slots(Arc<Inner>);
 
@@ -97,8 +98,8 @@ impl Slots {
             let name = entry.file_name().into_string().unwrap_or_default();
             let (number, what) = name.split_once('.').map_or((&*name, None), |(number, what)| (number, Some(what)));
             match number.parse() {
-                // With copies, nobody knows who has worked in `1/`. Without them it is all there is.
-                Ok(number) if (1..=count).contains(&number) && what.is_some() == clones => idle.push(number),
+                // Nobody knows who has worked in `1/`.
+                Ok(number) if (1..=count).contains(&number) && what.is_some() => idle.push(number),
                 _ if name == "trash" => {}
                 _ => _ = slots.throw(&entry.path()),
             }
@@ -119,21 +120,18 @@ impl Slots {
         self.0.clones.store(clones, Ordering::Relaxed);
     }
 
-    fn clones(&self) -> bool {
-        self.0.clones.load(Ordering::Relaxed)
-    }
-
     /// Trunk has moved. What passed on a snapshot that is trunk by now takes the place of what was kept.
     pub fn settle(&self, was_trunk: impl Fn(Hash) -> bool) {
         let state = self.0.state.lock();
-        self.keep(&state, was_trunk);
+        self.keep(was_trunk);
         drop(state);
         self.empty();
     }
 
-    fn keep(&self, state: &State, was_trunk: impl Fn(Hash) -> bool) {
+    /// Only with the lock.
+    fn keep(&self, was_trunk: impl Fn(Hash) -> bool) {
         for (number, tree) in self.waiting() {
-            if !state.busy.contains_key(&number) && was_trunk(tree) {
+            if was_trunk(tree) {
                 self.throw(&self.path(number, "kept"));
                 _ = fs::rename(self.path(number, &tree.to_string()), self.path(number, "kept"));
             }
@@ -211,7 +209,10 @@ impl Slots {
             let mut state = self.0.state.lock();
             state.idle.clear();
             for entry in fs::read_dir(&self.0.dir).into_iter().flatten().flatten() {
-                if !entry.file_name().to_str().and_then(|name| name.parse().ok()).is_some_and(|number| state.busy.contains_key(&number)) {
+                let name = entry.file_name().into_string().unwrap_or_default();
+                let number = name.split('.').next().and_then(|number| number.parse().ok());
+                // Next to them others keep what they need, such as the data of a preview that runs.
+                if name == "trash" || number.is_some_and(|number| name.contains('.') || !state.busy.contains_key(&number)) {
                     remove_all(&entry.path());
                 }
             }
@@ -226,24 +227,22 @@ impl Slots {
             }
             self.0.freed.wait_for(&mut state, Duration::from_millis(250));
         }
-        self.keep(&state, was_trunk);
+        self.keep(was_trunk);
         // A place that can't be cleared is left lying.
-        let is_free = |number: &usize| !state.busy.contains_key(number) && (!self.clones() || self.throw(&self.0.dir.join(number.to_string())));
-        let number = state.idle.iter().rev().copied().chain(1..).find(is_free).unwrap_or(1);
+        let is_free = |number: &usize| !state.busy.contains_key(number) && self.throw(&self.0.dir.join(number.to_string()));
+        // A warm one comes first, and one where nothing waits that somebody may still put on trunk.
+        let mut places: Vec<usize> = state.idle.iter().rev().copied().chain(1..=self.0.count).collect();
+        let waiting = self.waiting();
+        places.sort_by_key(|number| (!self.path(*number, "kept").is_dir(), waiting.iter().any(|(of, _)| of == number)));
+        let number = places.into_iter().chain(self.0.count + 1..).find(is_free).unwrap_or(1);
         state.idle.retain(|other| *other != number);
         state.takes += 1;
         let take = state.takes;
         state.busy.insert(number, take);
         let slot = Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), data: None, tree: *EMPTY_TREE, warm: AtomicBool::new(false) };
-        if self.clones() {
-            // This hasn't landed, or it would be kept by now.
-            self.waiting().iter().filter(|(of, _)| *of == number).for_each(|(_, tree)| _ = self.throw(&self.path(number, &tree.to_string())));
-            // What another one has kept is better than nothing. With the lock, so that it stays.
-            let kept = [number].into_iter().chain(1..=self.0.count).map(|number| self.path(number, "kept")).find(|kept| kept.is_dir());
-            _ = kept.is_some_and(|kept| clone(&kept, &slot.dir));
-        } else {
-            slot.clear_home();
-        }
+        // Never what another place has kept: installs know where they are, and lead back there.
+        let kept = self.path(number, "kept");
+        _ = if self.0.clones.load(Ordering::Relaxed) { clone(&kept, &slot.dir) } else { fs::rename(&kept, &slot.dir).is_ok() };
         Ok(slot)
     }
 }
@@ -266,14 +265,11 @@ impl Slot {
         let top = source.tree(tree)?;
         let home = self.dir.join("home");
         if !home.is_dir() {
-            if !self.dir.join("old").is_dir() {
-                remove_all(&self.dir);
-            }
+            remove_all(&self.dir);
             // In one step, so that nobody ever works in half a home.
             let new = self.dir.join("new");
-            furnish(&new, self.person(), &top, &self.dir.join("old"))?;
+            furnish(&new, self.person(), &top)?;
             fs::rename(new, home)?;
-            remove_all(&self.dir.join("old"));
         }
         remove_all(&self.dir.join("tmp"));
         self.slots.make_space();
@@ -301,26 +297,18 @@ impl Slot {
         let state = self.slots.0.state.lock();
         state.busy.len() > 1 && state.busy.values().max() == state.busy.get(&self.number)
     }
-
-    /// Where there are no copies, a failed check may have left anything in the home. The next one gets
-    /// a new home, with the downloads of the old one.
-    fn clear_home(&self) {
-        let (home, old) = (self.dir.join("home"), self.dir.join("old"));
-        remove_all(&old);
-        if !fs::symlink_metadata(&home).is_ok_and(|meta| meta.is_dir()) || fs::rename(&home, old).is_err() {
-            remove_all(&home);
-        }
-    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let slots = &self.slots;
-        let keeps = || self.warm.load(Ordering::Relaxed) && fs::rename(&self.dir, slots.path(self.number, &self.tree.to_string())).is_ok();
-        if slots.clones() && !keeps() {
-            slots.throw(&self.dir);
-        }
+        // With the lock, or `keep` may promise the place of what was kept to what goes here.
         let mut state = slots.0.state.lock();
+        if self.warm.load(Ordering::Relaxed) {
+            slots.waiting().iter().filter(|(of, _)| *of == self.number).for_each(|(of, tree)| _ = slots.throw(&slots.path(*of, &tree.to_string())));
+            _ = fs::rename(&self.dir, slots.path(self.number, &self.tree.to_string()));
+        }
+        slots.throw(&self.dir);
         state.busy.remove(&self.number);
         state.idle.push(self.number);
         slots.0.freed.notify_all();
@@ -358,15 +346,10 @@ const CACHES: [(&str, &[&str]); 14] = [
     (".m2/repository", &["pom.xml"]),
 ];
 
-/// Makes a home for commands: copies of download caches, and links to the person's other tools. If
-/// there is an `old` home, its downloads move over.
-fn furnish(home: &Path, person: &Path, project: &Tree, old: &Path) -> Result<()> {
+/// Makes a home for commands: copies of download caches, and links to the person's other tools.
+fn furnish(home: &Path, person: &Path, project: &Tree) -> Result<()> {
     fs::create_dir_all(home)?;
-    for (name, _) in CACHES.iter().filter(|(_, signs)| signs.iter().any(|sign| project.get(sign).is_some())) {
-        // Whoever worked there may have left links on the way, which lead to somebody else's.
-        let is_there = Path::new(name).ancestors().all(|part| fs::symlink_metadata(old.join(part)).is_ok_and(|meta| meta.is_dir()));
-        if is_there { place(home, old, name, |from, to| fs::rename(from, to).is_ok()) } else { place(home, person, name, clone) }
-    }
+    CACHES.iter().filter(|(_, signs)| signs.iter().any(|sign| project.get(sign).is_some())).for_each(|(name, _)| place(home, person, name, clone));
     lay_out(home, person);
     Ok(())
 }
@@ -416,7 +399,7 @@ fn clone(from: &Path, to: &Path) -> bool {
     done
 }
 
-fn can_clone(dir: &Path) -> bool {
+pub(crate) fn can_clone(dir: &Path) -> bool {
     let (from, to) = (dir.join("from"), dir.join("to"));
     remove_all(&to);
     let done = fs::write(&from, "x").is_ok() && clone(&from, &to);

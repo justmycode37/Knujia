@@ -12,12 +12,17 @@
 //! of others of the same person. So nothing secret belongs in either.
 //!
 //! On Linux it is Landlock, from Linux 5.13. Without it nothing runs. Signals to others are only
-//! refused from 6.12. Sockets that are files, such as Docker's, it can't refuse: a check may use
-//! them, an agent gets none at all.
+//! refused from 6.12, and the hub's port only from 6.7. Sockets that are files, such as Docker's, it can
+//! only refuse from its version 9: before that a check may use them, and an agent gets none at all.
+//! The person's terminals lie where new ones would, so nobody gets any. Nothing refuses to change the
+//! mode, the owner or the times of the person's files: Landlock doesn't know these calls, and builds
+//! need them for files of their own.
 
 use crate::Slot;
 use crate::slots::make_dir;
 use knujia_core::{Hash, Result, fail};
+use parking_lot::Mutex;
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -25,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Passed on from the hub's environment. Nothing else is, because it may hold secrets.
-const PASSED_ON: [&str; 10] =
+pub const PASSED_ON: [&str; 10] =
     ["USER", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JAVA_HOME", "DEVELOPER_DIR", "SDKROOT"];
 
 /// Where tools live in a person's home. Commands see them in theirs, but can't change them. Named
@@ -51,6 +56,30 @@ pub struct Walls {
     /// No sockets that are files on Linux, not even its own, because they can't be told from those
     /// of others. Behind some of them somebody starts whatever they are asked to, without walls.
     pub no_sockets: bool,
+    /// May ask the hub, as agents do. For everybody else its address is closed: a product would read
+    /// all projects with what the browser of whoever looks at it sends along.
+    pub asks_hub: bool,
+}
+
+/// The ports of the hubs in this process.
+static HUBS: Mutex<Vec<u16>> = Mutex::new(vec![]);
+
+/// Until it is dropped, nobody who is put behind walls can take the place of the hub on this port,
+/// where whoever asks the hub would send them a token.
+pub struct Guarded(u16);
+
+pub fn guard(port: u16) -> Guarded {
+    HUBS.lock().push(port);
+    Guarded(port)
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        let mut hubs = HUBS.lock();
+        if let Some(at) = hubs.iter().position(|port| *port == self.0) {
+            hubs.swap_remove(at);
+        }
+    }
 }
 
 /// Puts a program behind walls, with a home and a place for temporary files below `dir`, which are
@@ -64,9 +93,22 @@ pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp
     let own = walls.own.iter().map(|path| itself(path)).collect::<Result<_>>()?;
     let whose = walls.whose.as_deref().map(real_path);
     system::confine(command, &Walls { closed: real(&closed), open: real(&walls.open), own, whose: whose.clone(), ..walls.clone() })?;
+    leave_processes(command);
     make_dir(dir, home)?;
     make_dir(dir, tmp)?;
     live_in(command, &dir.join(home), &dir.join(tmp), whose.as_deref())
+}
+
+/// A person may only have so many processes. Of those that are still free, half stay theirs, or whoever
+/// starts others without end would leave them none to stop it with.
+fn leave_processes(command: &mut Command) {
+    let Some(most) = getrlimit(Resource::Nproc).current.filter(|_| !inside()) else { return };
+    let running = system::running() as u64;
+    let limit = Some(running + most.saturating_sub(running) / 2);
+    // SAFETY: it makes a single system call.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, move || Ok(setrlimit(Resource::Nproc, Rlimit { current: limit, maximum: limit })?));
+    }
 }
 
 /// Keeps what the hub has open from a program that it starts: one that runs for long would hold the output
@@ -121,7 +163,7 @@ fn walls_of(slot: &Slot) -> Walls {
         open: tools(slot.person()),
         own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into_iter().chain(slot.data.clone()).collect(),
         whose: Some(slot.dir().into()),
-        no_sockets: false,
+        ..Walls::default()
     }
 }
 
@@ -140,6 +182,11 @@ pub fn command(slot: &Slot) -> Result<Command> {
 /// Gives a program a home that isn't the person's, and of the hub's variables only the harmless ones.
 fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>) -> Result<()> {
     command.env_clear();
+    // Codex, and whatever else is written in Rust, asks the keychain which certificates are good. That
+    // is closed, because it has the person's passwords too. macOS keeps the same ones in a file.
+    if cfg!(target_os = "macos") {
+        command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    }
     command.envs(PASSED_ON.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
     // Apple's libraries don't look at HOME. Xcode's tools keep their paths in a file, and otherwise
     // complain that they can't write elsewhere.
@@ -230,13 +277,15 @@ mod system {
     const NOBODY: &str = "knujia.nobody";
 
     /// What the system does for whoever asks happens outside of the walls. So these are the only ones.
-    const SERVICES: [&str; 10] = [
+    const SERVICES: [&str; 11] = [
         // Who has which number.
         "com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership",
         "com.apple.system.notification_center", "com.apple.logd", "com.apple.diagnosticd", "com.apple.bsd.dirhelper",
         // Which files change. Whoever builds again when that happens needs it.
         "com.apple.FSEvents",
         "com.apple.SystemConfiguration.configd",
+        // Who runs, for `pgrep` and `pkill`, with which tools end what they have started. `ps` says it too.
+        "com.apple.sysmond",
         // Whether a certificate is good.
         "com.apple.trustd", "com.apple.trustd.agent",
     ];
@@ -266,7 +315,7 @@ mod system {
         // SAFETY: asks about this process, with no operation and so without further arguments.
         if unsafe { sandbox_check(std::process::id() as c_int, std::ptr::null(), 0) } != 0 {
             return Err(err!("no_walls", "This hub was started in the sandbox of another program, where it can't keep what it starts in its place. So nothing runs here.")
-                .next(format!("End this hub, process {}. The next command that is typed outside of that sandbox starts another one.", std::process::id())));
+                .next("knujia stop, typed outside of that sandbox. The next command there starts another hub."));
         }
         command.args(["/usr/bin/sandbox-exec", "-p", &profile(walls)]);
         Ok(())
@@ -299,12 +348,16 @@ mod system {
         let asked_for = format!(r#"(deny file-read* (regex #"^/Users/[^/]+/({})(/|$)"))"#, ASKED_FOR.join("|"));
         let has_windows = disclaim().is_some() && !walls.own.iter().chain(&walls.open).any(|path| is_asked_for(path));
         let (windows, asked_for): (&[&str], _) = if has_windows { (&WINDOWS, asked_for) } else { (&[], String::new()) };
+        let hubs = if walls.asks_hub { "(deny network-bind (local ip \"*:PORT\"))" } else { "(deny network-bind (local ip \"*:PORT\")) (deny network-outbound (remote ip \"*:PORT\"))" };
+        let hubs = HUBS.lock().iter().map(|port| hubs.replace("PORT", &port.to_string())).collect::<String>();
         let services = SERVICES.iter().chain(windows).map(|name| format!("(global-name \"{name}\")")).collect::<String>();
         // What isn't named is closed, above all what others would do for whoever asks: settings, disks,
         // links and files that open an app, the keychain, the clipboard. In /dev are also terminals,
         // in which the person types passwords, and disks.
         // `ps` belongs to root, and nothing like that starts in a sandbox. Tests ask it whether their
         // server has ended. It tells them nothing that they couldn't find out themselves.
+        // Apple's `diff` copies what comes from a pipe to a file in /tmp, wherever TMPDIR is, and removes it
+        // before it writes.
         // Sockets that are files belong to others: Docker, the SSH agent.
         format!(
             r#"(version 1) (deny default)
@@ -312,21 +365,23 @@ mod system {
             (allow signal process-info* system-sched mach-priv-task-port mach-task-name (target same-sandbox))
             (deny file-read* (regex #"/\.knujia(/|$)") (regex #"^/dev/"))
             {read} {asked_for}
-            (allow file-read* (regex #"^/dev/(u?random|fd/.*|std(in|out|err))$"))
-            (allow file-read* file-write* (regex #"^/dev/(null|zero|ptmx|dtracehelper)$") {own}
+            (allow file-read* (regex #"^/dev/u?random$"))
+            (allow file-read* file-write* (regex #"^/dev/(null|zero|ptmx|dtracehelper|fd(/.*)?|std(in|out|err))$") (regex #"^/private/tmp/diff\.[A-Za-z0-9]+$") {own}
                 (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
             {roots}
             (allow process-exec (with no-sandbox) (literal "/bin/ps"))
             (allow mach-lookup (global-name "{WALLS}") {mark} {services})
             (allow mach-lookup mach-register (global-name-regex #"{OWN}"))
-            (deny network-outbound (subpath "/")) (allow network-outbound (literal "/private/var/run/mDNSResponder") {own})"#
+            (deny network-outbound (subpath "/")) (allow network-outbound (literal "/private/var/run/mDNSResponder") {own}) {hubs}"#
         )
     }
 
     /// Before a program gets in there, macOS asks the person, unless the app that started it may already.
-    fn is_asked_for(path: &Path) -> bool {
-        let in_home = path.strip_prefix("/Users").ok().and_then(|rest| rest.strip_prefix(rest.iter().next()?).ok());
-        path.starts_with("/Volumes") || in_home.is_some_and(|rest| ASKED_FOR.iter().any(|folder| rest.starts_with(folder)))
+    pub fn is_asked_for(path: &Path) -> bool {
+        let of_somebody = path.strip_prefix("/Users").ok().and_then(|rest| rest.strip_prefix(rest.iter().next()?).ok());
+        let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+        let own = home.as_ref().and_then(|home| path.strip_prefix(home).ok());
+        path.starts_with("/Volumes") || [of_somebody, own].into_iter().flatten().any(|rest| ASKED_FOR.iter().any(|folder| rest.starts_with(folder)))
     }
 
     type Disclaim = unsafe extern "C" fn(*mut libc::posix_spawnattr_t, c_int) -> c_int;
@@ -397,6 +452,10 @@ mod system {
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size_of_val(&*pids) as c_int) };
         pids.truncate(count.max(0) as usize);
         pids
+    }
+
+    pub fn running() -> usize {
+        processes().len()
     }
 
     /// A process itself, not whoever has its number: an audit token, with its number and its version,
@@ -518,10 +577,19 @@ mod system {
             ..=1 => (1 << 13) - 1,
             2 => (1 << 14) - 1,
             3 | 4 => (1 << 15) - 1,
-            _ => (1 << 16) - 1,
+            5..=8 => (1 << 16) - 1,
+            // Sockets that are files, unless they were made behind the same walls.
+            _ => (1 << 17) - 1,
         };
-        let rules = Rules { files: known, network: 0, scoped: if version >= 6 { 3 } else { 0 } };
-        let size = if version >= 6 { size_of::<Rules>() } else { size_of::<u64>() };
+        let hubs = HUBS.lock().clone();
+        // Listening (1) and connecting (2) with TCP.
+        let network = if version < 4 || hubs.is_empty() { 0 } else if walls.asks_hub { 1 } else { 3 };
+        let rules = Rules { files: known, network, scoped: if version >= 6 { 3 } else { 0 } };
+        let size = match version {
+            ..=3 => size_of::<u64>(),
+            4 | 5 => 2 * size_of::<u64>(),
+            _ => size_of::<Rules>(),
+        };
         // SAFETY: `rules` is what the call expects, at least `size` long. The result is a new descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(check(libc::syscall(libc::SYS_landlock_create_ruleset, &raw const rules, size, 0))? as i32) };
         let allow = |path: &Path, rights: u64| {
@@ -537,7 +605,13 @@ mod system {
             if closed.iter().any(|c| c.starts_with(open)) { around(open, &closed, &|path| allow(path, READ)) } else { allow(open, READ) }
         }
         walls.own.iter().for_each(|path| allow(path, READ | WRITE));
-        ["null", "zero", "full", "random", "urandom", "ptmx", "pts", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
+        ["null", "zero", "full", "random", "urandom", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
+        // It can't forbid a port, only allow all others.
+        for port in (0..=u16::MAX).filter(|port| network != 0 && !hubs.contains(port)) {
+            let rule = [network, port.into()];
+            // SAFETY: a rule of kind 2 is two numbers, the rights and the port.
+            check(unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 2, &raw const rule, 0) })?;
+        }
         Ok(fd)
     }
 
@@ -593,6 +667,8 @@ mod system {
             // Without a third argument it only asks. That is an address, and so has two halves.
             refuse(&[call(libc::SYS_prlimit64), (SECOND, mark, true), (THIRD, 0, false)]);
             refuse(&[call(libc::SYS_prlimit64), (SECOND, mark, true), (THIRD + 4, 0, false)]);
+            // It reaches the ports of TCP too, and Landlock doesn't ask about it.
+            refuse(&[call(libc::SYS_socket), (THIRD, libc::IPPROTO_MPTCP as u32, true)]);
             if no_sockets {
                 refuse(&[call(libc::SYS_socket), (FIRST, libc::AF_UNIX as u32, true)]);
                 // It makes sockets too, in its own way.
@@ -621,6 +697,12 @@ mod system {
         std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
     }
 
+    /// Threads count too: "0.20 0.18 0.12 1/80 11206".
+    pub fn running() -> usize {
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        load.split(['/', ' ']).nth(4).and_then(|all| all.parse().ok()).unwrap_or(0)
+    }
+
     /// A process itself, not whoever has its number.
     pub struct Process(OwnedFd);
 
@@ -636,7 +718,8 @@ mod system {
 }
 
 pub use system::inside;
-pub(crate) use system::{belongs, give_up_rights, processes};
+pub(crate) use system::{belongs, give_up_rights};
+pub use system::processes;
 
 /// Ends everything that runs for a directory ([`Walls::whose`]), also what has left its process group.
 pub fn sweep(whose: &Path) {
@@ -657,6 +740,14 @@ pub fn sweep(whose: &Path) {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     temporary_links(whose).iter().for_each(|link| _ = fs::remove_file(link));
+}
+
+/// Whether whoever works in there gets no window server, and so no browser. See [`system::give_up_rights`].
+pub fn is_blind_in(#[cfg_attr(not(target_os = "macos"), expect(unused_variables))] dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return system::is_asked_for(dir);
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// What a command may read in the person's home: tools, and what is on the PATH.

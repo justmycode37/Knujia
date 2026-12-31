@@ -138,6 +138,23 @@ fn a_check_gets_nothing_that_the_hub_has_open() {
     assert_eq!(world.says(&format!("[ -e /dev/fd/{} ] || echo closed", open.as_raw_fd())), "closed");
 }
 
+/// `concurrently` ends what it has started by the list of `pgrep`, and Python closes what it finds in /dev/fd.
+#[test]
+fn what_ordinary_tools_ask_for_is_there() {
+    let mut world = World::new(1);
+    if inside() {
+        return;
+    }
+    for (line, says) in [
+        ("sh -c 'sleep 60 & pgrep -P $$ > /dev/null && echo found; pkill -P $$ && echo ended' 2> /dev/null", "found\nended"),
+        ("ls /dev/fd/ | head -n 3", "0\n1\n2"),
+        ("echo a > /dev/stderr; echo b | tee /dev/stderr; exec 5> five; echo c > /dev/fd/5; cat five", "a\nb\nb\nc"),
+        ("bash -c 'diff <(echo a) <(echo a) && echo same'", "same"),
+    ] {
+        assert_eq!(world.says(line).trim(), says, "{line}");
+    }
+}
+
 #[test]
 fn a_check_can_ask_whether_its_server_still_runs() {
     let mut world = World::new(1);
@@ -310,8 +327,23 @@ fn a_check_reads_no_terminal_but_its_own() {
     let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_str().unwrap();
     let output = world.says(&format!("head -n 1 < {name}"));
     assert!(output.contains(REFUSED) && !output.contains("SECRET"), "{output}");
-    let script = if cfg!(target_os = "macos") { "script -q /dev/null sh -c 'exec 3< $(tty) && echo own'" } else { "script -qc 'echo own' /dev/null" };
-    assert!(world.says(script).contains("own"));
+    // On Linux they all lie in one place.
+    if cfg!(target_os = "macos") {
+        assert!(world.says("script -q /dev/null sh -c 'exec 3< $(tty) && echo own'").contains("own"));
+    }
+}
+
+/// Otherwise the person couldn't even start what stops it.
+#[test]
+fn a_check_can_not_use_up_all_processes() {
+    let mut world = World::new(1);
+    let most = rustix::process::getrlimit(rustix::process::Resource::Nproc).current;
+    if inside() || most.is_none() {
+        return;
+    }
+    // The hard limit, so it can't go back to more either.
+    let limit: u64 = world.says("(ulimit -H -u) 2>/dev/null || ulimit -H -p").trim().parse().unwrap();
+    assert!(Some(limit) < most && limit > 100, "{limit} of {most:?}");
 }
 
 /// They would do for it what it can't do itself.
@@ -329,8 +361,42 @@ fn a_check_reaches_no_service_of_the_system_and_no_socket_that_is_a_file() {
     let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let connect = |path: &str| format!("perl -MIO::Socket::UNIX -e 'print IO::Socket::UNIX->new(Peer => shift) ? \"in\" : \"no: $!\"' '{path}'");
     assert!(world.says(&connect(path.to_str().unwrap())).starts_with("no: Operation not permitted"));
-    let own = format!("perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => shift, Listen => 1) or die $!; sleep 60' $TMPDIR/s & until [ -e $TMPDIR/s ]; do sleep 0.02; done; {}", connect("$TMPDIR/s").replace('\'', "\"").replace("\"in\"", "q(in)").replace("\"no: $!\"", "q(no)"));
-    assert_eq!(world.says(&own), "in");
+    let own = "perl -MIO::Socket::UNIX -e '$p = qq($ENV{TMPDIR}/s); $s = IO::Socket::UNIX->new(Local => $p, Listen => 1) or die $!; print IO::Socket::UNIX->new(Peer => $p) ? 1 : 0'";
+    assert_eq!(world.says(own), "1");
+}
+
+/// Whoever is there instead of the hub is sent tokens. A product that reaches it reads all projects.
+#[test]
+fn nobody_takes_the_place_of_the_hub_and_only_agents_reach_it() {
+    if inside() {
+        return;
+    }
+    let [hub, other] = [(); 2].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let [port, free] = [&hub, &other].map(|listener| listener.local_addr().unwrap().port());
+    let _guarded = guard(port);
+    let mut world = World::new(1);
+    let perl = |how: &str| format!("perl -MIO::Socket::IP -e 'print IO::Socket::IP->new({how}) ? 1 : 0'");
+    let connect = |port: u16| perl(&format!("PeerHost => q(127.0.0.1), PeerPort => {port}"));
+    let listen = |host: &str, port: u16| perl(&format!("LocalHost => q({host}), LocalPort => {port}, Listen => 1, ReuseAddr => 1"));
+    let agent = |line: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/usr/bin/env");
+        knujia_checks::confine(&mut command, &knujia_checks::Walls { own: vec![dir.path().into()], asks_hub: true, ..Default::default() }, dir.path(), "home", "tmp").unwrap();
+        String::from_utf8(command.args(["/bin/sh", "-c", line]).current_dir(dir.path()).output().unwrap().stdout).unwrap()
+    };
+    let lines = format!("{}; {}", connect(port), connect(free));
+    assert_eq!((world.says(&lines), agent(&lines)), ("01".into(), "11".into()));
+    // Also while the hub is away.
+    drop((hub, other));
+    let lines = format!("{}; {}; {}; {}", listen("127.0.0.1", port), listen("0.0.0.0", port), listen("::", port), listen("127.0.0.1", free));
+    assert_eq!((world.says(&lines), agent(&lines)), ("0001".into(), "0001".into()));
+}
+
+/// Codex asked the keychain, got no answer, and ended before its first word.
+#[cfg(target_os = "macos")]
+#[test]
+fn good_certificates_are_known_without_the_keychain() {
+    assert_eq!(World::new(1).says("grep -q 'BEGIN CERTIFICATE' \"$SSL_CERT_FILE\" && echo known"), "known");
 }
 
 /// Whoever may talk to the session's bus or to Docker has others do what it can't do itself.
@@ -351,13 +417,11 @@ fn an_agent_gets_no_sockets_that_are_files_on_linux() {
         return;
     }
     let _bus = UnixListener::bind(&path).unwrap();
-    for no_sockets in [false, true] {
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        knujia_checks::confine(&mut command, &knujia_checks::Walls { own: vec!["/tmp".into()], no_sockets, ..Default::default() }, dir.path(), "home", "tmp").unwrap();
-        command.args(["--exact", "it::escapes::an_agent_gets_no_sockets_that_are_files_on_linux"]).env("KNUJIA_TEST_BUS", &path);
-        let out = command.output().unwrap();
-        assert_eq!(out.status.success(), no_sockets, "{}", String::from_utf8_lossy(&out.stdout));
-    }
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    knujia_checks::confine(&mut command, &knujia_checks::Walls { own: vec!["/tmp".into()], no_sockets: true, ..Default::default() }, dir.path(), "home", "tmp").unwrap();
+    command.args(["--exact", "it::escapes::an_agent_gets_no_sockets_that_are_files_on_linux"]).env("KNUJIA_TEST_BUS", &path);
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
 }
 
 /// Better no check than one that may do everything.

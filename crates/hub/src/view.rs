@@ -76,10 +76,8 @@ pub enum Proof {
     Picture(Media),
     Pair(Media, Media),
     Clip(Media),
-    /// "4,000 crashes, nothing lost"
-    Number(String),
-    /// "1.4 s" and "2 ms"
-    Race(String, String),
+    /// "4,000 crashes, nothing lost", or "2 ms" where it was "1.4 s" before.
+    Text { before: Option<String>, now: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -356,7 +354,7 @@ impl Project {
             // Whoever made the newest one stands at now.
             let who = past.first().map_or_else(|| people.face("", Mood::Waiting), |c| people.face(&c.agent, Mood::Landed));
             found.push(Moment { at: None, name: "Now".into(), who });
-            let making = workers(&people)?.into_iter().filter(|w| w.face.mood != Mood::Reading && w.does != UNSEEN);
+            let making = workers(&people)?.into_iter().filter(|w| w.face.mood != Mood::Reading && !w.does.is_empty());
             found.extend(making.take(MOMENTS / 2).map(|w| Moment { at: Some(w.face.name.clone()), name: format!("{}, not finished yet", w.does.trim_end_matches('.')), who: w.face }));
             found.retain(|m| can_try(view, m.at.as_deref()));
             Ok(found)
@@ -423,9 +421,6 @@ impl Faces<'_> {
     }
 }
 
-/// What somebody does whose work no person will notice.
-const UNSEEN: &str = "works behind the scenes";
-
 /// Everybody who is on something, in the order in which they stand: who began first stands first,
 /// two who work together stand side by side, and whoever is almost done stands last.
 fn workers(people: &Faces) -> Result<Vec<Worker>> {
@@ -447,9 +442,9 @@ fn workers(people: &Faces) -> Result<Vec<Worker>> {
         };
         let goal = task.goal();
         let does = match goal {
-            _ if !task.people.is_empty() => first_line(&task.people).to_string(),
+            _ if !task.people.is_empty() => short(first_line(&task.people), 60),
             Some(goal) => format!("“{}”", short(first_line(&view.task(goal)?.wish), 60)),
-            None => UNSEEN.into(),
+            None => String::new(),
         };
         let mut maker = Worker { face: people.face(&w.agent, mood), does, says, asks: asks.map(|(id, _)| *id), goal, tries, tested: false, side: None };
         let handed_in = last.filter(|s| s.state == Landing::Open).map(|s| s.id);
@@ -551,10 +546,7 @@ fn outcome(people: &Faces, c: &Change) -> Outcome {
 impl Proof {
     fn read(value: &serde_json::Value) -> Option<Proof> {
         if let Some(text) = value["text"].as_str() {
-            return Some(match value["before"]["text"].as_str() {
-                Some(before) => Proof::Race(before.into(), text.into()),
-                None => Proof::Number(text.into()),
-            });
+            return Some(Proof::Text { before: value["before"]["text"].as_str().map(String::from), now: text.into() });
         }
         let media = |value: &serde_json::Value| {
             let kind = value.get("type")?.as_str()?;

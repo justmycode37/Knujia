@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -68,7 +70,7 @@ impl Errand {
 
     /// How long it may wait for something to happen. `None` if it can't wait for anything.
     pub fn wait(&self) -> Option<Duration> {
-        let may = ["start", "land"].contains(&self.command.as_str());
+        let may = ["start", "land", "show"].contains(&self.command.as_str());
         (!self.quick).then_some(if may { PATIENCE } else { Duration::ZERO })
     }
 }
@@ -92,6 +94,8 @@ impl Desk {
         let mut folder = Folder::open(dir, dir.join(".knujia/desk"))?;
         if let Some(project) = project_of(dir) {
             folder = folder.beside(project);
+        } else {
+            folder = folder.of_a_person();
         }
         Ok(Desk { folder, link, project: project.into(), got: Slips::new(dir, ".knujia/desk/got"), read: Slips::new(dir, ".knujia/desk/read"), left_out: Mutex::default() })
     }
@@ -253,20 +257,42 @@ impl Desk {
 
     fn upload(&self, folder: &Locked, hashes: &[Hash]) -> Result<()> {
         let send = |batch: &[_]| self.post("blobs", "", &pack(&json!({}), batch)?, Some(Duration::ZERO)).map(drop);
-        let mut batch = vec![];
-        let mut size = 0;
-        for hash in hashes {
-            let data = folder.read(*hash)?;
-            // The largest file fills a request on its own.
-            if size + data.len() > ALONG && !batch.is_empty() {
-                send(&batch)?;
-                batch.clear();
-                size = 0;
+        let (says, hears) = sync_channel::<Vec<_>>(0);
+        let (hears, failed) = (Mutex::new(hears), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let mut senders = vec![];
+            let mut batch = vec![];
+            let mut size = 0;
+            for hash in hashes {
+                let data = folder.read(*hash)?;
+                // The largest file fills a request on its own.
+                if size + data.len() > ALONG && !batch.is_empty() {
+                    // While the hub writes down one, it can look through the next.
+                    if senders.len() < 3 {
+                        senders.push(scope.spawn(|| {
+                            let mut result = Ok(());
+                            // Somebody has to take them until the end, or the one who reads waits for ever.
+                            loop {
+                                let next = hears.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                                let Ok(batch) = next else { return result };
+                                if result.is_ok() {
+                                    result = send(&batch).inspect_err(|_| failed.store(true, Ordering::Relaxed));
+                                }
+                            }
+                        }));
+                    }
+                    if failed.load(Ordering::Relaxed) || says.send(std::mem::take(&mut batch)).is_err() {
+                        break;
+                    }
+                    size = 0;
+                }
+                size += data.len();
+                batch.push((*hash, data));
             }
-            size += data.len();
-            batch.push((*hash, data));
-        }
-        send(&batch)
+            drop(says);
+            senders.into_iter().try_for_each(|sender| sender.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))?;
+            send(&batch)
+        })
     }
 
     fn put(&self, folder: &mut Locked, to: &Move, untold: &[String], mut have: Blobs) -> Result<Put> {
@@ -289,7 +315,7 @@ impl Desk {
         if !got.is_empty() {
             headers += &format!("x-knujia-got: {}\r\n", got.join(","));
         }
-        let answer = unpack(&self.post(command, &headers, &pack(request, contents)?, wait)?)?;
+        let answer = unpack(&self.post(command, &headers, &pack(request, contents)?, wait)?).map_err(|e| self.link.explain(e))?;
         self.got.remove(&got);
         Ok(answer)
     }

@@ -65,6 +65,19 @@ impl Dir {
         dir.files.insert(name.into(), entry);
     }
 
+    pub fn remove(&mut self, path: &str) {
+        let Some((name, rest)) = path.split_once('/') else {
+            self.files.remove(path);
+            return;
+        };
+        if let Some(dir) = self.dirs.get_mut(name) {
+            dir.remove(rest);
+            if dir.is_empty() {
+                self.dirs.remove(name);
+            }
+        }
+    }
+
     /// Takes over what `change` says. Nothing empty stays.
     pub fn apply(&mut self, change: &Dir) {
         for (name, entry) in &change.files {

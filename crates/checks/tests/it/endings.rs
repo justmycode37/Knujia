@@ -115,7 +115,7 @@ fn a_check_that_takes_too_long_is_ended_with_everything_it_started() {
     // On a busy computer a second can be over before its first word.
     let says = [1, 5, 30, 300].into_iter().find_map(|limit| {
         let outcome = world.check(&Check { timeout_s: limit, ..check("sleep 60 & echo $!; echo so far; wait") });
-        assert_eq!((outcome.ended, outcome.detail), (Ended::TimedOut, format!("Stopped after {limit} s, the limit for this check.")));
+        assert!(outcome.ended == Ended::TimedOut && outcome.detail.starts_with(&format!("Stopped after {limit} s, the limit for this check. ")), "{}", outcome.detail);
         outcome.output.strip_suffix("\nso far").map(String::from)
     });
     assert!(gone(&says.unwrap()));

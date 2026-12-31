@@ -138,6 +138,22 @@ pub trait Source {
     }
 }
 
+/// So many bytes of contents are in memory at once, however many files somebody asks about.
+pub const PORTION: u64 = 16 << 20;
+
+/// The first of these whose contents fit into a [`PORTION`], and at least one. Whoever needs many
+/// files takes them one portion after the other.
+pub fn portion<T>(left: &[T], size: impl Fn(&T) -> Result<u64>) -> Result<&[T]> {
+    let mut room = PORTION;
+    for (at, one) in left.iter().enumerate() {
+        match room.checked_sub(size(one)?) {
+            Some(rest) => room = rest,
+            None => return Ok(&left[..at.max(1)]),
+        }
+    }
+    Ok(left)
+}
+
 pub fn missing(what: &str, hash: Hash) -> Error {
     crate::err!("missing_object", "{what} {} is not in the store.", hash.short()).status(404)
 }
@@ -153,7 +169,14 @@ pub struct Draft<'a> {
 pub struct NewObjects {
     pub trees: HashMap<Hash, Arc<Tree>>,
     pub blobs: HashMap<Hash, Arc<[u8]>>,
+    /// Contents that a Git repository keeps: how long they are, and what they are called there. None
+    /// is [`SMALL`].
+    pub in_git: HashMap<Hash, (usize, String)>,
 }
+
+/// Whatever is shorter than this isn't worth any trouble, neither compressing it nor looking for it
+/// somewhere else.
+pub const SMALL: usize = 100;
 
 impl<'a> Draft<'a> {
     pub fn new(source: &'a dyn Source) -> Draft<'a> {
@@ -409,6 +432,19 @@ pub(crate) mod tests {
 
     fn paths(store: &MemoryStore, tree: Hash) -> Vec<String> {
         files(store, tree).unwrap().into_keys().collect()
+    }
+
+    #[test]
+    fn portions_are_everything_once_and_none_is_larger_than_it_may_be() {
+        let sizes = [0, PORTION / 2, PORTION / 2, 1, PORTION * 5, PORTION, 0, 7];
+        let (mut left, mut all) = (&sizes[..], vec![]);
+        while !left.is_empty() {
+            let now = portion(left, |size| Ok(*size)).unwrap();
+            assert!(now.len() == 1 || now.iter().sum::<u64>() <= PORTION, "{now:?}");
+            all.push(now.len());
+            left = &left[now.len()..];
+        }
+        assert_eq!(all, [3, 1, 1, 2, 1]);
     }
 
     #[test]

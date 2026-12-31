@@ -7,7 +7,7 @@ use knujia::{cli, guide, hook, host, mcp, person, setup};
 
 use knujia_core::commands::{self, Command};
 use knujia_core::reply::render;
-use knujia_core::{Result, VERSION, err, reply};
+use knujia_core::{Result, VERSION, reply};
 
 /// What there is besides the commands of the hub. A person needs none of it: for them it is
 /// `knujia` and nothing else. And `mcp` and `hook` are called by programs.
@@ -68,7 +68,7 @@ fn run(mut words: Vec<String>) -> Result<()> {
         "help" | "__help" | "_h" => cli::say(&help(&words.first().map_or(String::new(), |name| name.replace('-', "_")))),
         _ => match command(&name) {
             Some(command) => cli::run(command, words)?,
-            None => return Err(err!("unknown_command", "There is no command \"{typed}\".").next("knujia help")),
+            None => return Err(commands::unknown(&typed).next("knujia help")),
         },
     }
     Ok(())

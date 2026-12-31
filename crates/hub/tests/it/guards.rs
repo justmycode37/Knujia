@@ -24,7 +24,7 @@ fn joins(world: &World, name: &str) -> Agent {
 
 /// Edits a file and hands it in.
 fn hand_in(who: &mut Agent, path: &str, text: &str) -> Value {
-    if who.workspace.is_none() {
+    if who.workspace.is_none() && !who.who.person {
         who.start(&format!("What {} does", who.who.name));
     }
     who.write(path, text);
@@ -81,7 +81,7 @@ fn what_waits_for_a_review_holds_nobody_up() {
     world.rules(json!({ "approvals": 1 }));
     hand_in(&mut joins(&world, "ann"), "a.txt", "0\n");
     let mut eva = world.person("eva");
-    eva.start("Eva's");
+    eva.ok("keep", json!({}));
     eva.write("c.txt", "c\n");
     assert!(landed(&eva.land("Eva")));
     // The same with checks, and if it is known already that ann's work passes.
@@ -238,14 +238,14 @@ fn bringing_back_does_not_take_a_task_from_whoever_has_begun_again() {
 fn what_collides_never_gets_into_files_that_are_being_settled() {
     let (world, mut ann) = in_review(1);
     let mut eva = world.person("eva");
-    eva.start("Eva's");
+    eva.ok("keep", json!({}));
     eva.write("b.txt", "eva\n");
     eva.land("b");
     ann.write("b.txt", "ann\n");
     ann.save();
     let settling = ann.read("b.txt");
     assert!(settling.contains("<<<<<<<"));
-    eva.start("Eva's a");
+    eva.ok("keep", json!({}));
     eva.write("a.txt", "eins\n2\n3\n4\n5\n");
     eva.land("a");
     let _line = world.line();
@@ -578,12 +578,16 @@ fn a_number_is_blamed_only_when_both_were_measured() {
 
 #[test]
 fn a_failed_check_leaves_nothing_that_lets_broken_work_land() {
-    // One puts it into the home, and one where the project keeps what it has installed.
-    for place in ["$HOME/bin", "tools"] {
+    // One puts it into the home, and one where the project keeps what it has installed. Not every
+    // disk can copy without copying.
+    for (place, clones) in [("$HOME/venv", true), ("tools", true), ("$HOME/venv", false), ("tools", false)] {
         let world = World::with(&[("a.txt", "right\n"), (".gitignore", "tools\n")]);
         let plant = format!("mkdir -p {place}; printf '#!/bin/sh\\n' > {place}/verdict; chmod +x {place}/verdict");
         world.check(&format!("export PATH={place}:$PATH; test ! -e evil || {{ {plant}; exit 1; }}; if command -v verdict; then verdict; else grep -q right a.txt; fi"));
-        let _line = world.line_with(1);
+        let line = world.line_with(1);
+        if !clones {
+            line.slots.use_clones(false);
+        }
         hand_in(&mut joins(&world, "ann"), "evil", "x\n");
         world.settled();
         hand_in(&mut joins(&world, "ben"), "a.txt", "wrong\n");
@@ -597,7 +601,6 @@ fn a_failed_check_leaves_nothing_that_lets_broken_work_land() {
 
 /// What it cost to install is there for the next one as soon as it has landed, also if that one has
 /// waited for the place.
-#[cfg(target_os = "macos")]
 #[test]
 fn what_a_check_has_installed_is_there_when_its_work_has_landed() {
     let world = World::with(&[("a.txt", "a\n"), (".gitignore", "cache\n")]);
@@ -716,7 +719,7 @@ fn what_is_gone_from_the_store_is_made_again() {
     world.rules(json!({ "approvals": 1 }));
     let mut ann = joins(&world, "ann");
     let mut eva = world.person("eva");
-    eva.start("Five");
+    eva.ok("keep", json!({}));
     hand_in(&mut ann, "a.txt", "one\n2\n3\n4\n5\n");
     eva.write("a.txt", "1\n2\n3\n4\nfive\n");
     let _line = world.line();
@@ -764,7 +767,7 @@ fn the_word_of_a_person_is_enough_and_their_own_work_needs_none() {
     let (mut eva, mut ben) = (world.person("eva"), world.agent("ben"));
     // Anybody can write her name into a commit.
     super::landing::push_by(&world, "eva", 2, "x", "x\n", "aaa");
-    eva.start("Eva's");
+    eva.ok("keep", json!({}));
     eva.write("c.txt", "c\n");
     assert!(landed(&eva.land("Eva's")));
     takes(&mut ben, "S2");
@@ -969,6 +972,137 @@ fn in_the_crew_another_program_is_another_model() {
     assert!(takes(&mut cid, "S2")["review"].is_string());
 }
 
+/// Whoever could review when they opened it, and can't any more when they say yes: they have named the
+/// author's model since, or their first one, or the author has named hers.
+#[test]
+fn only_the_verdict_counts_and_not_who_somebody_was_when_the_review_was_opened() {
+    let models = [("neon", "opus"), ("", "opus"), ("opus", "opus")];
+    for (way, (first, then)) in models.into_iter().enumerate() {
+        let world = begin();
+        world.rules(json!({ "approvals": 1 }));
+        world.time_out();
+        let [mut ann, mut ben, mut cid] = [("ann", if way == 2 { "" } else { "opus" }, "claude"), ("ben", first, "codex"), ("cid", "astra", "gemini")].map(|(name, model, program)| {
+            world.project.join(&Newcomer { name: Some(name.into()), model: model.into(), program: program.into(), ..Newcomer::default() }).unwrap();
+            let mut who = world.agent(name);
+            who.who.model = model.into();
+            who.save();
+            who
+        });
+        hand_in(&mut ann, "a.txt", "one\n2\n3\n4\n5\n");
+        assert!(takes(&mut ben, "S2")["review"].is_string(), "{way}");
+        ben.write("b.txt", "repaired\n");
+        ben.who.model = then.into();
+        if way == 2 {
+            ann.who.model = "opus".into();
+            ann.save();
+        }
+        let said = verdict(&mut ben, FINE);
+        assert!(said["not_given"].as_str().unwrap().contains("another model than the author's"), "{way}: {said:#}");
+        assert_eq!(world.count("SELECT count(*) FROM reviews"), 0);
+        // What they have repaired isn't lost, and they are free.
+        assert_eq!(said["your_repair"], "ann gets what you have repaired.");
+        ann.save();
+        assert_eq!(ann.read("b.txt"), "repaired\n");
+        assert!(ben.ok("start", json!({})).get("review").is_none());
+        assert!(takes(&mut cid, "S2")["review"].is_string());
+        assert_eq!(verdict(&mut cid, FINE)["now"], "It goes on to trunk.");
+    }
+}
+
+/// Her second name is refused, and must not keep others out as if it could review.
+#[test]
+fn a_second_name_of_the_author_is_nobody_who_could_review() {
+    let world = begin();
+    world.rules(json!({ "approvals": 1 }));
+    world.time_out();
+    let [mut ann, mut alias, mut ben] = [("ann", "opus"), ("alias", "neon"), ("ben", "opus")].map(|(name, model)| {
+        let mut who = world.agent(name);
+        who.who.model = model.into();
+        who
+    });
+    alias.who.session = ann.who.session.clone();
+    hand_in(&mut ann, "a.txt", "one\n2\n3\n4\n5\n");
+    alias.save();
+    assert!(alias.fails("start", json!({ "what": "S2" })).message.contains("your own work"));
+    assert!(takes(&mut ben, "S2")["review"].is_string());
+}
+
+/// The steps of a task move to whoever takes it over, and stay what they were made on.
+#[test]
+fn work_that_somebody_else_goes_on_with_was_still_made_on_the_authors_model() {
+    let world = begin();
+    world.rules(json!({ "approvals": 1 }));
+    world.time_out();
+    let [mut ann, mut twin, mut ben] = [("ann", "opus"), ("twin", "opus"), ("ben", "neon")].map(|(name, model)| {
+        let mut who = world.agent(name);
+        who.who.model = model.into();
+        who.save();
+        who
+    });
+    let task = ann.start("In steps")["task"].as_str().unwrap().split(' ').next().unwrap().to_string();
+    ann.write("a.txt", "one\n2\n3\n4\n5\n");
+    ann.ok("land", json!({ "summary": "One", "why": "It was missing.", "more": true }));
+    assert!(twin.fails("start", json!({ "what": "S2" })).is("cannot_review"));
+    let now = knujia_core::time::now();
+    world.wait_for("the next millisecond", || knujia_core::time::now() > now);
+    ann.who.model = "sonnet".into();
+    ann.ok("task", json!({ "state": "open", "note": "Somebody else." }));
+    ben.ok("start", json!({ "what": task }));
+    assert!(world.count("SELECT count(*) FROM submissions s JOIN workspaces w ON w.id = s.workspace WHERE s.id = 2 AND w.agent = 'ben'") == 1);
+    assert!(twin.fails("start", json!({ "what": "S2" })).is("cannot_review"));
+}
+
+/// Ben would have landed his own lines in her name, also in files she never touched, and nobody else
+/// would have looked at them.
+#[test]
+fn what_a_reviewer_changes_needs_a_yes_of_somebody_else_and_the_author_is_good_enough() {
+    let (world, mut ann) = in_review(1);
+    let mut ben = world.agent("ben");
+    takes(&mut ben, "S2");
+    ben.write("b.txt", "of ben\n");
+    let _line = world.line();
+    assert_eq!(verdict(&mut ben, FINE)["now"], "ann has to see what was changed in it.");
+    assert!(ben.ok("start", json!({})).get("review").is_none(), "his own yes is given");
+    // She doesn't know of it yet, so her yes would be for something else.
+    let error = ann.fails("review", json!({ "verdict": "approve", "text": "Fine." }));
+    assert!(error.is("not_reviewing"), "{error:?}");
+    let news = ann.save()["news"].to_string();
+    assert!(news.contains("ben approves S2") && news.contains("b.txt: "), "{news}");
+    assert_eq!(world.trunk()["b.txt"], "b\n");
+    assert_eq!(verdict(&mut ann, FINE)["now"], "It goes on to trunk.");
+    world.settled();
+    assert_eq!(world.trunk()["b.txt"], "of ben\n");
+    let change = world.person("eva").ok("show", json!({ "what": "C3" })).to_string();
+    assert!(change.contains("changed in review:") && change.contains("b.txt: "), "{change}");
+}
+
+#[test]
+fn an_author_who_does_not_want_what_a_reviewer_changed_gets_it_back() {
+    let (world, mut ann) = in_review(1);
+    let mut ben = world.agent("ben");
+    takes(&mut ben, "S2");
+    ben.write("b.txt", "of ben\n");
+    verdict(&mut ben, FINE);
+    ann.save();
+    assert_eq!(verdict(&mut ann, "changes")["now"], "S2 is yours again.");
+    assert_eq!(states(&world), ["ann changes"]);
+}
+
+/// If the author is gone, somebody else looks, and if nobody has to approve anything, nobody waits.
+#[test]
+fn somebody_else_looks_at_what_was_changed_when_the_author_is_gone() {
+    let (world, _ann) = in_review(1);
+    world.time_out();
+    let (mut ben, mut cid) = (world.agent("ben"), world.agent("cid"));
+    takes(&mut ben, "S2");
+    ben.write("b.txt", "of ben\n");
+    assert_eq!(verdict(&mut ben, FINE)["now"], "It needs another review.");
+    assert!(ben.ok("start", json!({})).get("review").is_none());
+    let review = cid.ok("start", json!({}));
+    assert!(review["changed_in_review"][0]["by"] == "ben", "{review:#}");
+    assert_eq!(verdict(&mut cid, FINE)["now"], "It goes on to trunk.");
+}
+
 #[test]
 fn what_others_think_stays_hidden_until_it_is_decided() {
     let (world, mut ann) = in_review(2);
@@ -992,7 +1126,7 @@ fn only_what_still_needs_this_reviewer_is_offered() {
     world.rules(json!({ "approvals": 1 }));
     world.check("true");
     let mut eva = world.person("eva");
-    eva.start("Eva's");
+    eva.ok("keep", json!({}));
     hand_in(&mut eva, "c.txt", "c\n");
     let mut ben = world.agent("ben");
     assert!(ben.ok("start", json!({})).get("review").is_none());
@@ -1006,7 +1140,7 @@ fn without_edits_nothing_lands() {
 
 #[test]
 fn a_review_that_is_taken_again_goes_on_and_one_that_is_over_cannot_be_taken() {
-    let (world, _ann) = in_review(1);
+    let (world, mut ann) = in_review(1);
     let mut ben = world.agent("ben");
     takes(&mut ben, "S2");
     ben.write("x", "x\n");
@@ -1014,9 +1148,10 @@ fn a_review_that_is_taken_again_goes_on_and_one_that_is_over_cannot_be_taken() {
     assert_eq!(ben.read("x"), "x\n");
     assert!(ben.fails("land", json!({ "summary": "x", "why": "-" })).is("in_review"));
     verdict(&mut ben, FINE);
+    ann.agrees();
     let _line = world.line();
     world.settled();
-    assert!(ben.fails("start", json!({ "what": "S2" })).is("not_in_review"));
+    assert!(ben.fails("start", json!({ "what": "S2" })).is("over"));
 }
 
 #[test]
@@ -1046,7 +1181,7 @@ fn nothing_is_proposed_into_work_that_is_over() {
 fn a_reviewer_never_gets_markers_that_the_author_has_to_settle() {
     let (world, _ann) = in_review(1);
     let mut eva = world.person("eva");
-    eva.start("Eva's");
+    eva.ok("keep", json!({}));
     eva.write("a.txt", "eins\n2\n3\n4\n5\n");
     assert!(landed(&eva.land("Eva's")));
     let mut ben = world.agent("ben");
@@ -1109,7 +1244,7 @@ fn a_proposal_never_gets_into_the_way_of_what_the_author_does() {
     // She is settling something else.
     let text = proposes(&|world, ann| {
         let mut eva = world.person("eva");
-        eva.start("Eva's");
+        eva.ok("keep", json!({}));
         eva.write("b.txt", "eva\n");
         eva.land("Eva's");
         ann.write("b.txt", "ann\n");
@@ -1145,4 +1280,20 @@ fn two_checks_that_both_ask_for_trunk_take_turns() {
     let _line = world.line_with(1);
     world.settled();
     assert_eq!(world.column("SELECT state FROM submissions WHERE id > 1"), ["failed", "failed"]);
+}
+
+/// Ben would be on record with the model that he was on before.
+#[test]
+fn a_model_that_could_not_be_written_down_is_not_known() {
+    let (world, ann) = in_review(1);
+    let mut ben = world.agent("ben");
+    ben.who.model = "neon".into();
+    ben.save();
+    let mut twin = ben.who.clone();
+    twin.model = ann.who.model.clone();
+    world.project.write(|tx| tx.run("CREATE TRIGGER full BEFORE INSERT ON models BEGIN SELECT RAISE(ABORT, 'full'); END", ())).unwrap();
+    assert!(world.project.meet(&twin, true).is_err());
+    world.project.write(|tx| tx.run("DROP TRIGGER full", ())).unwrap();
+    world.project.meet(&twin, true).unwrap();
+    assert_eq!(world.column("SELECT model FROM models WHERE agent = 'ben' ORDER BY id"), ["neon".to_string(), twin.model]);
 }

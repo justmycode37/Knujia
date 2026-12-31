@@ -2,6 +2,7 @@
 
 use knujia_core::commands::Verdict;
 use knujia_core::ids::*;
+use knujia_core::paths::leading;
 use knujia_core::time::{Millis, now};
 use knujia_core::{Hash, words};
 use rusqlite::ToSql;
@@ -98,8 +99,25 @@ rows! {
         checkpoint: Option<CheckpointId>,
         note: String,
         conflicts: Json<Vec<Open>>,
+        /// What it has of the edits of people, as ids of [`Taken`].
+        taken: Json<Vec<i64>>,
         at: Millis,
         updated: Millis,
+    }
+
+    /// Edits of a person that somebody has taken along: what the person had without them, and with them.
+    Taken in taken {
+        id: i64,
+        /// The person's.
+        work: WorkspaceId,
+        base_tree: Hash,
+        tree: Hash,
+        /// Since this change trunk has what somebody has made out of them.
+        landed: Option<ChangeId>,
+        /// Where only some of these edits went on, there are two parts, which count from then on.
+        part_of: Option<i64>,
+        /// What it was a part of in the beginning.
+        origin: Option<i64>,
     }
 
     Checkpoint in checkpoints {
@@ -110,6 +128,7 @@ rows! {
         base_tree: Hash,
         tree: Hash,
         conflicts: Json<Vec<Open>>,
+        taken: Json<Vec<i64>>,
         note: String,
         by_hand: bool,
         at: Millis,
@@ -131,6 +150,8 @@ rows! {
         ruled_out: String,
         people: String,
         proof: Json<Vec<Value>>,
+        /// What lands with it of the edits of people.
+        taken: Json<Vec<i64>>,
         more: bool,
         state: Landing,
         detail: Json<Map<String, Value>>,
@@ -146,6 +167,7 @@ rows! {
         verdict: Verdict,
         text: String,
         repaired: Json<Vec<String>>,
+        at: Millis,
     }
 
     CheckRun in check_runs {
@@ -257,7 +279,7 @@ pub struct Open {
 
 impl Open {
     pub fn line(&self) -> String {
-        if self.marked { self.path.clone() } else { format!("{}: {}", self.path, self.what) }
+        if self.marked { leading(&self.path) } else { format!("{}: {}", leading(&self.path), self.what) }
     }
 }
 

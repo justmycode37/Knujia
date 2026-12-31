@@ -274,7 +274,7 @@ pub fn read(at: BorrowedFd, name: &str) -> Io<Option<(FileRef, Vec<u8>)>> {
 pub fn create(at: BorrowedFd, name: &str, kind: Kind, data: &[u8]) -> Result<Option<Stat>> {
     if kind == Kind::Link {
         if data.is_empty() || data.contains(&0) {
-            fail!("bad_link", "A link leads to no possible place.");
+            fail!("bad_input", "A link leads to no possible place.");
         }
         rustix::fs::symlinkat(data, at, name)?;
         return Ok(None);
@@ -366,8 +366,16 @@ fn open_any(at: BorrowedFd, name: impl Arg + Copy) -> Io<Option<OwnedFd>> {
     unlock(at, name);
     let dir = match open_dir(at, name) {
         Err(Errno::ACCESS) => {
-            // Linux can't do this without following links, and says so.
+            #[cfg(target_os = "macos")]
             rustix::fs::chmodat(at, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
+            // Linux can't do that without following links, but it can hold a closed directory, and
+            // this is a name for what is held.
+            #[cfg(not(target_os = "macos"))]
+            {
+                use std::os::fd::AsRawFd;
+                let held = rustix::fs::openat(at, name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+                rustix::fs::chmod(format!("/proc/self/fd/{}", held.as_raw_fd()), Mode::RWXU)?;
+            }
             open_dir(at, name)
         }
         dir => dir,

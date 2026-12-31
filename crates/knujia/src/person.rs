@@ -9,6 +9,8 @@ use knujia_core::{Error, Result};
 use serde_json::json;
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::Path;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::Duration;
 
 /// Somebody sits at a terminal, and it isn't an agent's.
 pub fn is_there() -> bool {
@@ -31,7 +33,7 @@ fn show_project() -> Result<()> {
     let dir = std::env::current_dir()?;
     let here: Vec<_> = PROGRAMS.iter().filter(|program| program.is_here()).collect();
     let names = and(&here.iter().map(|program| program.title).collect::<Vec<_>>());
-    let is_told = match local::find(&dir)? {
+    let is_told = match local::find(&dir)?.filter(|_| !setup::is_unfinished(&dir)) {
         None if !make_project(&dir, &names)? => return Ok(()),
         None => true,
         Some((project, _)) => here.is_empty() || programs::is_told(&project),
@@ -56,11 +58,21 @@ fn make_project(dir: &Path, names: &str) -> Result<bool> {
         return Ok(false);
     }
     let tell = if names.is_empty() { String::new() } else { format!(", and tell {names} about it") };
-    if !agrees(&format!("Make this folder a project{tell}?"))? {
+    if !setup::is_unfinished(dir) && !agrees(&format!("Make this folder a project{tell}?"))? {
         say("Nothing has changed.");
         return Ok(false);
     }
-    setup::init(&["--yes".into()])?;
+    let (done, is_done) = channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if is_done.recv_timeout(Duration::from_secs(2)) == Err(RecvTimeoutError::Timeout) {
+                say("Your files and their history are coming in. That can take a minute.");
+            }
+        });
+        let made = setup::init(&["--yes".into()]);
+        drop(done);
+        made
+    })?;
     if names.is_empty() {
         say("Done. There is no agent on this computer yet. Install one, such as Claude Code or Codex, then type knujia again.");
     } else {
@@ -97,9 +109,7 @@ fn keep_up_to_date(dir: &Path) -> Result<()> {
 }
 
 fn talk_to(names: &str) -> String {
-    // It skips what nobody has looked at, and only says so in small print.
-    let codex = if names.contains("Codex") { " In Codex, type /hooks once and trust the ones of Knujia." } else { "" };
-    format!("Done. Talk to {names} as always, in this folder. If one of them asks whether it may use Knujia, say yes.{codex}")
+    format!("Done. Talk to {names} as always, in this folder. If one of them asks whether it may use Knujia, say yes.")
 }
 
 fn and(names: &[&str]) -> String {

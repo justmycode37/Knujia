@@ -111,22 +111,27 @@ pub fn pack(head: &impl Serialize, blobs: &[(Hash, Arc<[u8]>)]) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Reads JSON that somebody sent. Nothing at all is an empty object.
+pub fn read<T: DeserializeOwned>(json: &[u8]) -> Result<T> {
+    serde_json::from_slice(if json.is_empty() { b"{}" } else { json }).map_err(invalid)
+}
+
+fn invalid(error: serde_json::Error) -> Error {
+    err!("bad_input", "The input is not valid: {error}.")
+}
+
 /// Reads a message. Every content is checked against its hash.
 pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
     let broken = || err!("bad_input", "The message arrived damaged.");
-    let bad = |error: serde_json::Error| -> Error { err!("bad_input", "The input is not valid: {error}.") };
-    if message.is_empty() {
-        return Ok((serde_json::from_str("{}").map_err(bad)?, Blobs::new()));
-    }
-    if message[0] == b'{' {
-        return Ok((serde_json::from_slice(message).map_err(bad)?, Blobs::new()));
+    if matches!(message.first(), None | Some(b'{')) {
+        return Ok((read(message)?, Blobs::new()));
     }
     let (length, rest) = message.split_first_chunk::<4>().ok_or_else(broken)?;
     let (json, mut rest) = rest.split_at_checked(u32::from_be_bytes(*length) as usize).ok_or_else(broken)?;
-    let mut head: Value = serde_json::from_slice(json).map_err(bad)?;
+    let mut head: Value = read(json)?;
     let list = head.as_object_mut().and_then(|map| map.remove("blobs")).unwrap_or_default();
     let mut blobs = Blobs::new();
-    for (hash, size) in serde_json::from_value::<Vec<(Hash, usize)>>(list).map_err(bad)? {
+    for (hash, size) in serde_json::from_value::<Vec<(Hash, usize)>>(list).map_err(invalid)? {
         let (data, after) = rest.split_at_checked(size).ok_or_else(broken)?;
         if Hash::of(data) != hash {
             fail!("damaged", "A file arrived damaged.");
@@ -134,7 +139,7 @@ pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
         blobs.insert(hash, data.into());
         rest = after;
     }
-    Ok((serde_json::from_value(head).map_err(bad)?, blobs))
+    Ok((serde_json::from_value(head).map_err(invalid)?, blobs))
 }
 
 #[cfg(test)]

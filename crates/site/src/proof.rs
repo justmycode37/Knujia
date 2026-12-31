@@ -1,11 +1,11 @@
-//! What shows that something is better: a small page to touch, a picture, a clip, a number.
+//! What shows that something is better: a small page to touch, a picture, a clip, a number, a sentence.
 
 use crate::assets::{SCENE_CSS, SCENE_JS};
 use crate::marks::{colour, mark};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::HeaderName;
 use axum::response::{IntoResponse, Response};
-use knujia_hub::view::{Media, Outcome, Proof};
+use knujia_hub::view::{Media, Outcome, Proof, short};
 use maud::{Html, html};
 use std::sync::Arc;
 
@@ -42,6 +42,9 @@ fn src(base: &str, o: &Outcome, media: &Media) -> String {
     format!("{base}/proof/{}/{which}", o.id.0)
 }
 
+/// So many letters of a sentence can be read on a small picture. All of it stands on its page.
+const FEW: usize = 80;
+
 /// The proof with its maker on it. `small` is how it stands on Today: only the thing itself.
 pub fn stage(base: &str, o: &Outcome, small: bool) -> Html {
     let inside = o.proof.as_ref().map(|proof| match proof {
@@ -49,12 +52,8 @@ pub fn stage(base: &str, o: &Outcome, small: bool) -> Html {
         Proof::Picture(m) => html! { img src=(src(base, o, m)) alt=(o.title); },
         Proof::Pair(a, b) => html! { img class="was" src=(src(base, o, a)) alt={ "Before: " (o.title) }; img class="now" src=(src(base, o, b)) alt=(o.title); },
         Proof::Clip(m) => html! { video src=(src(base, o, m)) muted playsinline preload="auto" aria-label=(o.title) {} },
-        Proof::Number(text) => {
-            let (n, rest) = split(text);
-            // Words are too long to be as large as a number.
-            html! { div class={ "number" @if n.chars().count() > 9 { " said" } } { b { (n) } @if !rest.is_empty() { p { (rest) } } } }
-        }
-        Proof::Race(a, b) => race(a, b),
+        Proof::Text { before, now } if small => text(before.as_ref().map(|before| short(before, FEW)).as_deref(), &short(now, FEW)),
+        Proof::Text { before, now } => text(before.as_deref(), now),
     });
     let class = match o.proof {
         Some(Proof::Picture(_) | Proof::Clip(_)) => "stage shown",
@@ -74,44 +73,58 @@ pub fn stage(base: &str, o: &Outcome, small: bool) -> Html {
     }
 }
 
-/// Two values, one beside the other. Times that one can wait for take as long as they really take.
-pub fn race(a: &str, b: &str) -> Html {
-    let both = worth(a).zip(worth(b)).filter(|(a, b)| a.unit == b.unit && a.n.max(b.n) > 0.0);
-    let row = |text: &str, n: Option<f64>| {
-        let bar = both.as_ref().zip(n).map(|((x, y), n)| {
-            let most = x.n.max(y.n);
-            let takes = if x.unit == "s" && most <= 5.0 { n } else { 1.5 * n / most };
-            format!("--part:{:.4};--for:{takes:.3}s", n / most)
-        });
-        let (n, rest) = split(text);
-        html! { p { b { (n) @if !rest.is_empty() { " " small { (rest) } } } @if let Some(bar) = bar { i style=(bar) {} } } }
-    };
-    html! { div class="race" { (row(a, both.as_ref().map(|(x, _)| x.n))) (row(b, both.as_ref().map(|(_, y)| y.n))) } }
-}
-
-struct Worth<'a> {
-    n: f64,
-    unit: &'a str,
-}
-
-fn worth(text: &str) -> Option<Worth<'_>> {
-    let text = &text[text.find(|c: char| c.is_ascii_digit())?..];
-    let end = text.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').unwrap_or(text.len());
-    let n: f64 = text[..end].replace(',', "").parse().ok()?;
-    let unit = text[end..].split_whitespace().next().unwrap_or("");
-    let seconds = [("ms", 0.001), ("s", 1.0), ("sec", 1.0), ("min", 60.0), ("h", 3600.0)].into_iter().find(|(name, _)| *name == unit);
-    Some(seconds.map_or(Worth { n, unit }, |(_, each)| Worth { n: n * each, unit: "s" }))
-}
-
-/// "4,000" and "crashes, nothing lost". A unit stays with its number.
-pub fn split(text: &str) -> (&str, &str) {
-    let end = text.find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').unwrap_or(text.len());
-    if end == 0 {
-        return (text, "");
+/// A number is large, with what it counts below. Of two one sees how far they are apart, and what
+/// they count is said once. Whatever isn't a number is a sentence.
+pub fn text(before: Option<&str>, now: &str) -> Html {
+    let numbers = (before.map(number), number(now));
+    let words = |words: &str| html! { @if !words.is_empty() { p class="counts" { (words) } } };
+    match numbers {
+        (None, Some(n)) => html! { div class="number" { b { (n.shown) } (words(n.counts)) } },
+        (Some(Some(was)), Some(n)) if was.unit == n.unit && was.worth.max(n.worth) > 0.0 && (was.counts == n.counts || was.counts.is_empty() || n.counts.is_empty()) => {
+            let most = was.worth.max(n.worth);
+            let row = |n: &Number| {
+                // Times that one can wait for take as long as they really take.
+                let takes = if n.unit == "s" && most <= 5.0 { n.worth } else { 1.5 * n.worth / most };
+                html! { b { (n.shown) } i style={ (format!("--part:{:.4};--for:{takes:.3}s", n.worth / most)) } {} }
+            };
+            html! { div class="race" { p class="was" { (row(&was)) } p { (row(&n)) } (words(if n.counts.is_empty() { was.counts } else { n.counts })) } }
+        }
+        _ => html! { div class="text" { @if let Some(before) = before { p { (before) } } p { (now) } } },
     }
-    let rest = text[end..].trim_start();
-    let word = rest.split_whitespace().next().unwrap_or("");
-    let is_unit = ["%", "ms", "s", "min", "h", "KB", "MB", "GB", "TB"].contains(&word);
-    let end = if is_unit { text.len() - rest.len() + word.len() } else { end };
-    (&text[..end], text[end..].trim_start())
+}
+
+/// "52 ms to open it": what is large, how much that is, and what it counts.
+#[derive(Debug, PartialEq)]
+pub struct Number<'a> {
+    pub shown: &'a str,
+    pub counts: &'a str,
+    pub worth: f64,
+    pub unit: &'a str,
+}
+
+/// So much stands next to each other in large on a phone.
+const LARGE: usize = 9;
+
+/// What begins with a number, if that is short enough to be large.
+pub fn number(text: &str) -> Option<Number<'_>> {
+    const SECONDS: [(&str, f64); 5] = [("ms", 0.001), ("s", 1.0), ("sec", 1.0), ("min", 60.0), ("h", 3600.0)];
+    let text = text.trim();
+    let start = text.find(|c: char| c.is_ascii_digit()).filter(|at| text[..*at].chars().all(|c| !c.is_alphanumeric() && !c.is_whitespace()))?;
+    let digits = text[start..].find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',').unwrap_or(text.len() - start);
+    let digits = start + text[start..start + digits].trim_end_matches(['.', ',']).len();
+    let word = |from: usize| text[from..].split_whitespace().next().unwrap_or("").trim_end_matches(['.', ',', ':', ';']);
+    // A unit stays with its number, with a space between them or without.
+    let mut end = digits + if text[digits..].starts_with(char::is_whitespace) { 0 } else { word(digits).len() };
+    let mut unit = &text[digits..end];
+    if unit.is_empty() {
+        let next = text.len() - text[digits..].trim_start().len();
+        unit = word(next);
+        if ["%", "KB", "MB", "GB", "TB"].contains(&unit) || SECONDS.iter().any(|(name, _)| *name == unit) {
+            end = next + unit.len();
+        }
+    }
+    let worth: f64 = text[start..digits].replace(',', "").parse().ok()?;
+    let (unit, each) = SECONDS.iter().find(|(name, _)| *name == unit).map_or((unit, 1.0), |(_, each)| ("s", *each));
+    let counts = text[end..].trim_start_matches(|c: char| c.is_whitespace() || ",.:;".contains(c));
+    (text[..end].chars().count() <= LARGE).then_some(Number { shown: &text[..end], counts, worth: worth * each, unit })
 }

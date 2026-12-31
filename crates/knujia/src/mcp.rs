@@ -5,7 +5,7 @@ use knujia_client::{Answer, Client, Who, local};
 use crate::guide::GUIDE;
 use knujia_core::commands::{self, Mark};
 use knujia_core::reply::render;
-use knujia_core::{Result, VERSION, fail};
+use knujia_core::{Result, VERSION};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
@@ -170,10 +170,7 @@ impl Server {
     }
 
     fn run(&self, name: &str, args: Map<String, Value>, who: &Who) -> Result<(Arc<Client>, Answer)> {
-        let command = commands::find(name)?;
-        if command.is(Mark::Person) || command.is(Mark::Internal) {
-            fail!("unknown_command", "There is no tool \"{name}\".");
-        }
+        let command = commands::for_agents().find(|command| command.name == name).ok_or_else(|| commands::unknown(name))?;
         let known = lock(&self.clients).get(who).cloned();
         let client = match known {
             Some(client) => client,

@@ -1,6 +1,7 @@
 //! What must be said is said once, and what doesn't matter is never said.
 
 use super::world::{Agent, World};
+use knujia_core::time::worked;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -643,7 +644,7 @@ fn whoever_uses_thousands_of_functions_that_change_is_told_at_once_and_briefly()
     let mut ben = at_work(&world, "ben");
     ben.write("src/names.rs", &names("a: u8, b: u8"));
     ben.land("Names take b too");
-    let started = std::time::Instant::now();
+    let before = worked();
     let heard = after(&mut ann);
     let back = ann.land("Use all names");
     assert_eq!(
@@ -655,7 +656,7 @@ fn whoever_uses_thousands_of_functions_that_change_is_told_at_once_and_briefly()
     // It has heard of all of them.
     assert_eq!(after(&mut ann), NONE);
     // It takes one. When each name was looked for anew it took six minutes.
-    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    assert!((worked() - before).as_secs() < 10);
 }
 
 #[test]

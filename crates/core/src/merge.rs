@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
 
 /// One disagreement in a file.
@@ -73,9 +74,15 @@ const OPEN: &str = "<<<<<<< yours: ";
 const BASE: &str = "||||||| before";
 const SPLIT: &str = "=======";
 const CLOSE: &str = ">>>>>>> theirs: ";
+/// Older hubs wrote this, and work from then still has it.
+const OLD_CLOSE: &str = ">>>>>>> trunk: ";
+
+fn closes(line: &[u8]) -> bool {
+    [CLOSE, OLD_CLOSE].iter().any(|close| line.starts_with(close.as_bytes()))
+}
 
 pub fn has_markers(text: &[u8]) -> bool {
-    lines(text).iter().any(|line| line.starts_with(OPEN.as_bytes()) || line.starts_with(CLOSE.as_bytes()) || line.trim_ascii_end() == BASE.as_bytes())
+    lines(text).iter().any(|line| line.starts_with(OPEN.as_bytes()) || closes(line) || line.trim_ascii_end() == BASE.as_bytes())
 }
 
 /// Merges two versions of a text. Works on bytes, so text that isn't valid UTF-8 survives.
@@ -109,7 +116,7 @@ fn marker_blocks(lines: &[&[u8]]) -> Vec<Block> {
                 nearly = Some(Block { open: open_at, base, split: i, close: i });
                 (open, half) = (None, None);
             }
-            _ if line.starts_with(CLOSE.as_bytes()) => {
+            _ if closes(line) => {
                 blocks.extend(nearly.take().map(|block| Block { close: i, ..block }));
                 (open, half) = (None, None);
             }
@@ -240,10 +247,15 @@ fn is_same_block(a: &HashMap<&[u8], usize>, b: &HashMap<&[u8], usize>) -> bool {
     smaller >= 4 && shared * 2 >= smaller
 }
 
+/// Whether this is part of a word, in whatever language: what isn't ASCII has no other meaning in code.
+fn in_word(c: &u8) -> bool {
+    c.is_ascii_alphanumeric() || *c == b'_' || !c.is_ascii()
+}
+
 /// How often each line with a word in it is there more often than before.
 fn new_lines<'a>(old: &[&'a [u8]], now: &[&'a [u8]]) -> HashMap<&'a [u8], usize> {
     let mut count = HashMap::new();
-    for line in now.iter().map(|l| l.trim_ascii()).filter(|l| l.iter().any(u8::is_ascii_alphanumeric)) {
+    for line in now.iter().map(|l| l.trim_ascii()).filter(|l| l.iter().any(in_word)) {
         *count.entry(line).or_default() += 1;
     }
     for line in old {
@@ -253,13 +265,14 @@ fn new_lines<'a>(old: &[&'a [u8]], now: &[&'a [u8]]) -> HashMap<&'a [u8], usize>
 }
 
 /// How often each line with a word in it is there, and which are between markers. Those count as once.
+/// What only was there before doesn't: it's gone, whichever side somebody takes.
 fn count<'a>(lines: &[&'a [u8]]) -> (HashMap<&'a [u8], usize>, HashSet<&'a [u8]>) {
-    let says = |line: &&'a [u8]| Some(line.trim_ascii()).filter(|line| line.iter().any(u8::is_ascii_alphanumeric));
+    let says = |line: &&'a [u8]| Some(line.trim_ascii()).filter(|line| line.iter().any(in_word));
     let (mut count, mut inside) = (HashMap::new(), HashSet::new());
     let mut from = 0;
     for b in marker_blocks(lines) {
         lines[from..b.open].iter().filter_map(says).for_each(|line| *count.entry(line).or_default() += 1);
-        inside.extend(lines[b.open + 1..b.close].iter().filter_map(says));
+        inside.extend(lines[b.open + 1..b.base].iter().chain(&lines[b.split + 1..b.close]).filter_map(says));
         from = b.close + 1;
     }
     lines[from..].iter().filter_map(says).for_each(|line| *count.entry(line).or_default() += 1);
@@ -502,7 +515,7 @@ fn resolve_shared_edge<'a, 'b>(old: &[&'a [u8]], mine: &'b [&'a [u8]], theirs: &
 
 /// Whether one line may have become the other: they share half of their words.
 fn is_alike(a: &[u8], b: &[u8]) -> bool {
-    let [a, b] = [a, b].map(|line| line.split(|c| !c.is_ascii_alphanumeric() && *c != b'_').filter(|word| !word.is_empty()).collect::<HashSet<_>>());
+    let [a, b] = [a, b].map(|line| line.split(|c| !in_word(c)).filter(|word| !word.is_empty()).collect::<HashSet<_>>());
     !a.is_empty() && a.intersection(&b).count() * 2 >= a.len().max(b.len())
 }
 
@@ -998,7 +1011,7 @@ pub fn merge_file(source: &dyn Source, path: &str, base: Option<FileRef>, yours:
 fn rests_on_what_is_gone(base: &[u8], yours: &[u8], trunk: &[u8]) -> bool {
     fn count(text: &[u8]) -> HashMap<&[u8], usize> {
         let mut count = HashMap::new();
-        for word in text.split(|c| !c.is_ascii_alphanumeric() && *c != b'_' && c.is_ascii()).filter(|word| word.len() > 4) {
+        for word in text.split(|c| !in_word(c)).filter(|word| word.len() > 4) {
             *count.entry(word).or_default() += 1;
         }
         count
@@ -1499,6 +1512,7 @@ pub fn renames<'a>(source: &dyn Source, deltas: &'a [Delta]) -> Result<Vec<(&'a 
         }
         let mut pairs = vec![];
         for (from, to) in by_name.values() {
+            known.clear();
             if from.is_empty() || to.is_empty() || from.len() * to.len() > 64 {
                 continue;
             }
@@ -1587,20 +1601,30 @@ fn closeness(a: &str, b: &str) -> usize {
     end.min(9) * 10 + start.min(9)
 }
 
+/// How many lines are remembered to compare files. A file can have millions of them, and there can be many
+/// such files: those after that count as unlike.
+const KNOWN_LINES: usize = if cfg!(test) { 40_000 } else { 4_000_000 };
+
 /// How alike two files are, from 0 to 1000: the share of lines they have in common, in any order.
-fn likeness(source: &dyn Source, known: &mut HashMap<Hash, Vec<Hash>>, a: Option<FileRef>, b: Option<FileRef>) -> Result<usize> {
+fn likeness(source: &dyn Source, known: &mut HashMap<Hash, Vec<u64>>, a: Option<FileRef>, b: Option<FileRef>) -> Result<usize> {
     let (Some(a), Some(b)) = (a, b) else { return Ok(0) };
     let (x, y) = (source.size(a.hash)?, source.size(b.hash)?);
     if x < 40 || y < 40 || x > y * 5 / 2 || y > x * 5 / 2 {
         return Ok(0);
     }
-    for file in [a, b] {
-        if let std::collections::hash_map::Entry::Vacant(entry) = known.entry(file.hash) {
-            let data = source.blob(file.hash)?;
-            let mut list: Vec<Hash> = if is_text(&data) { lines(&data).iter().map(|l| l.trim_ascii()).filter(|l| !l.is_empty()).map(Hash::of).collect() } else { vec![] };
-            list.sort_unstable();
-            entry.insert(list);
+    for file in [a, b].iter().filter(|file| !known.contains_key(&file.hash)).collect::<Vec<_>>() {
+        if known.values().map(Vec::len).sum::<usize>() > KNOWN_LINES {
+            return Ok(0);
         }
+        let data = source.blob(file.hash)?;
+        let hash = |line: &[u8]| {
+            let mut hasher = DefaultHasher::new();
+            hasher.write(line);
+            hasher.finish()
+        };
+        let mut list: Vec<u64> = if is_text(&data) { lines(&data).iter().map(|l| l.trim_ascii()).filter(|l| !l.is_empty()).map(hash).collect() } else { vec![] };
+        list.sort_unstable();
+        known.insert(file.hash, list);
     }
     let (a, b) = (&known[&a.hash], &known[&b.hash]);
     let (mut i, mut j, mut common) = (0, 0, 0);
@@ -1620,15 +1644,30 @@ mod tests {
     use crate::diff::tests::random;
     use crate::objects::tests::snapshot;
     use crate::objects::{EMPTY_TREE, MemoryStore, files};
+    use crate::time::worked;
     use std::collections::BTreeMap;
 
     fn text(lines: &[&str]) -> String {
         lines.iter().map(|l| format!("{l}\n")).collect()
     }
 
+    /// Merges, and once more with each letter and digit as one of another alphabet: no rule is only for English.
     fn merge(base: &str, yours: &str, trunk: &str) -> (String, usize, Vec<String>) {
-        let m = merge_text(base.as_bytes(), yours.as_bytes(), trunk.as_bytes(), &Labels::default());
-        (String::from_utf8(m.text).unwrap(), m.regions.len(), m.resolved)
+        let one = |[base, yours, trunk]: [&str; 3]| {
+            let m = merge_text(base.as_bytes(), yours.as_bytes(), trunk.as_bytes(), &Labels::default());
+            (String::from_utf8(m.text).unwrap(), m.regions.len(), m.resolved)
+        };
+        let merged = one([base, yours, trunk]);
+        // Cyrillic, Devanagari, or Chinese.
+        let alphabet = [0x400, 0x900, 0x4e00][(base.len() + yours.len()) % 3];
+        let other = |c: char| if c.is_ascii_alphanumeric() { char::from_u32(alphabet + c as u32).unwrap() } else { c };
+        let is_marker = |line: &str| ["<<<<<<<", "|||||||", ">>>>>>>"].iter().any(|marker| line.starts_with(marker));
+        let written = |text: &str| text.split_inclusive('\n').map(|line| if is_marker(line) { line.to_string() } else { line.chars().map(other).collect() }).collect::<String>();
+        let foreign = one([&written(base), &written(yours), &written(trunk)]);
+        // Which of two equal lines is in a collision depends on which side comes first in the alphabet.
+        assert_eq!(foreign.1 > 0, merged.1 > 0, "{base:?} {yours:?} {trunk:?}");
+        assert!(merged.1 > 0 || foreign.0 == written(&merged.0), "{base:?} {yours:?} {trunk:?}");
+        merged
     }
 
     #[test]
@@ -1813,10 +1852,46 @@ mod tests {
                 let back = base.iter().find(|line| times(&one.0, line) > times(&yours, line).min(times(&trunk, line)));
                 assert_eq!(back, None, "seed {seed}: it came back\n{}\nyours\n{yours}\ntrunk\n{trunk}\nmerged\n{}", base.concat(), one.0);
             }
+            // What one side deleted is gone for whoever settles every collision with that side.
+            for (side, text) in [&yours, &trunk].into_iter().enumerate().filter(|_| !brackets) {
+                let settled = settle(&one.0, side);
+                let times = |text: &str, line: &String| text.lines().filter(|l| l.trim() == line.trim()).count();
+                let back = base.iter().find(|line| times(text, line) == 0 && times(&settled, line) > 0);
+                assert_eq!(back, None, "seed {seed}: it came back\n{}\nyours\n{yours}\ntrunk\n{trunk}\nmerged\n{}", base.concat(), one.0);
+            }
             if one.1 == 0 && !brackets && !moves {
                 let all = all.unwrap_or_else(|| panic!("seed {seed}: they disagree, and nobody hears of it: {base:?} {work:?}\n{}", one.0));
                 assert_eq!((&one.0, &two.0), (&text(&all), &one.0), "seed {seed}: {base:?} {work:?}");
             }
+        }
+    }
+
+    /// What is left of a text if every collision in it is settled with one side, yours or trunk's.
+    fn settle(text: &str, side: usize) -> String {
+        let all = lines(text.as_bytes());
+        let (mut out, mut done) = (vec![], 0);
+        for b in marker_blocks(&all) {
+            out.extend_from_slice(&all[done..b.open]);
+            out.extend_from_slice(if side == 0 { &all[b.open + 1..b.base] } else { &all[b.split + 1..b.close] });
+            done = b.close + 1;
+        }
+        out.extend_from_slice(&all[done..]);
+        String::from_utf8(out.concat()).unwrap()
+    }
+
+    #[test]
+    fn a_deleted_line_does_not_hide_in_the_middle_of_a_collision() {
+        let [base, moved, gone] = ["A\nD\nB\nC\n", "A1\nB\nC\nD\n", "A2\nB\nC\n"];
+        for (yours, trunk, side) in [(moved, gone, 1), (gone, moved, 0)] {
+            assert_eq!(settle(&merge(base, yours, trunk).0, side), gone);
+        }
+    }
+
+    #[test]
+    fn a_line_that_one_side_deleted_does_not_come_back_in_any_language() {
+        for line in ["東京", "Москва", "Αθήνα", "القاهرة", "दिल्ली", "Paris"] {
+            let (rest, last) = ("one\ntwo\nthree\nfour\nfive\n", "six\n");
+            assert!(merge(&format!("{line}\n{rest}{last}"), &format!("{rest}{last}"), &format!("{rest}{line}\n{last}")).1 > 0, "{line}");
         }
     }
 
@@ -1844,6 +1919,14 @@ mod tests {
         let m = merge_text(example("old").as_bytes(), example("mine").as_bytes(), example("theirs").as_bytes(), &Labels::default());
         assert!(String::from_utf8(m.text).unwrap().starts_with(example("").trim_end_matches("\nb\n")));
         assert_eq!((m.regions.len(), &*m.regions[0].yours), (1, "mine\n"));
+    }
+
+    #[test]
+    fn a_collision_that_an_older_hub_wrote_is_one_too() {
+        assert!(has_markers(format!("a\n{OLD_CLOSE}C3\n").as_bytes()));
+        let yours = format!("a\n{OPEN}ann\nmine\n{BASE}\nb\n{SPLIT}\nfirst\n{OLD_CLOSE}C2\nc\n");
+        let m = merge_text(b"a\nfirst\nc\n", yours.as_bytes(), b"a\nsecond\nc\n", &Labels::default());
+        assert_eq!(String::from_utf8(m.text).unwrap().matches(OPEN).count(), 1);
     }
 
     #[test]
@@ -1876,22 +1959,22 @@ mod tests {
     #[test]
     fn a_long_document_that_one_side_wrote_anew_does_not_make_it_slow() {
         let text = |word: &str, last: &str| (0..40_000).map(|i| format!("{word} {i}\n")).collect::<String>() + last + "\n";
-        let begun = std::time::Instant::now();
+        let before = worked();
         let merged = merge_one(Some(&text("old", "end")), &text("new", "end"), &text("old", "The end."), "a.md", &Options::default());
         assert!(!merged.regions.is_empty());
-        assert!(begun.elapsed().as_secs() < 10, "{:?}", begun.elapsed());
+        assert!((worked() - before).as_secs() < 10);
     }
 
     #[test]
     fn many_older_collisions_do_not_make_it_slow() {
         let block = |i: usize| format!("{OPEN}a\n{i}\n{BASE}\n{SPLIT}\n{CLOSE}b\nx{i}\n");
         let text = |change: usize| (0..10_000).map(|i| if i % 3 == change { block(i).replace('x', "y") } else { block(i) }).collect::<String>();
-        let begun = std::time::Instant::now();
+        let before = worked();
         merge_text(text(3).as_bytes(), text(0).as_bytes(), text(1).as_bytes(), &Labels::default());
         // Nor do many that begin and don't end.
         let open = |line: &str| format!("{}{line}{}", format!("{OPEN}a\n").repeat(30_000), (0..30_000).map(|i| format!("{i}\n")).collect::<String>());
         merge_text(open("").as_bytes(), open("x\n").as_bytes(), open("y\n").as_bytes(), &Labels::default());
-        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+        assert!((worked() - before).as_secs() < 30);
     }
 
     #[test]
@@ -2242,6 +2325,19 @@ mod tests {
         let t_lines = lines(trunk_edit.as_bytes());
         assert!(resolve_shared_edge(&b_lines, &y_lines, &t_lines).is_none());
         assert!(resolve_shared_edge(&b_lines, &t_lines, &y_lines).is_none());
+    }
+
+    #[test]
+    fn many_long_files_that_moved_are_not_all_remembered() {
+        let text = |i: usize, end: &str| (0..2000).map(|n| format!("{i} {n}\n")).collect::<String>() + end;
+        // Under their old names all find each other, and under new ones as many as can be looked at.
+        for (name, found) in [("f", 40..=40), ("g", 1..=20)] {
+            let [old, new] = [("old", "f", ""), ("new", name, "x\n")].map(|(dir, name, end)| (0..40).map(|i| (format!("{dir}/{name}{i}"), text(i, end))).collect::<Vec<_>>());
+            let mut store = MemoryStore::default();
+            let [old, new] = [old, new].map(|files| snapshot(&mut store, &files.iter().map(|(path, text)| (&**path, &**text)).collect::<Vec<_>>()));
+            let count = renames(&store, &diff_trees(&store, old, new).unwrap()).unwrap().len();
+            assert!(found.contains(&count), "{count}");
+        }
     }
 
     #[test]

@@ -168,11 +168,14 @@ impl Project {
 
 /// Browsers keep cookies by host, whatever the port is. So every project has hosts of its own, also if
 /// another one's name differs only in what no host may have. All of it is one label, because the
-/// servers of some frameworks (Rails) don't answer under a longer name.
+/// servers of some frameworks (Rails) don't answer under a longer name. If it is too long, only the
+/// project's name is cut, because its number tells the projects apart.
 fn host(at: Option<&str>, project: &str) -> String {
-    let whole = format!("{}-{}-{project}", at.unwrap_or("now"), &Hash::of(project.as_bytes()).to_string()[..8]);
-    let label: String = whole.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(63).collect();
-    format!("{}.localhost", label.trim_matches('-'))
+    let at = at.map_or("now".into(), |at| parse_ref(at).map_or_else(|| at.to_string(), |id| id.to_string()));
+    let whole = format!("{at:.40}-{}-{project}", &Hash::of(project.as_bytes()).to_string()[..8]).to_ascii_lowercase();
+    // One dash at a time, because "xn--" at the beginning means something else to a browser.
+    let label = whole.split(|c: char| !c.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-");
+    format!("{}.localhost", label[..label.len().min(63)].trim_end_matches('-'))
 }
 
 /// What has to be there so that something can be tried.
@@ -426,16 +429,28 @@ mod tests {
     fn no_two_projects_have_the_same_host_whatever_they_are_called() {
         let long = "x".repeat(59);
         let names = ["bank", "a-b", "a.b", "a_b", "a--b", "b", "a-b-", "xn--a", "9", "0_", &format!("{long}1"), &format!("{long}2")];
-        let agents = [None, Some("ann"), Some("ann-a"), Some("Xn"), Some("C12"), Some("a_very.long-name-that-has-forty-letters_")];
-        for at in agents {
+        let (blanks, zeros, letters) = (format!("C1{}", " ".repeat(65)), format!("C{}1", "0".repeat(65)), "İ-".repeat(40));
+        let agents = ["ann", "ann-a", "Xn", "xn--a", "C12", "a_very.long-name-that-has-forty-letters_", &blanks, &zeros, &letters, "", "-"];
+        for at in std::iter::once(None).chain(agents.map(Some)) {
             let hosts: std::collections::HashSet<String> = names.iter().map(|name| host(at, name)).collect();
             assert_eq!(hosts.len(), names.len(), "{hosts:?}");
+            for name in names {
+                assert!(host(at, name).contains(&Hash::of(name.as_bytes()).to_string()[..8]), "{at:?} {name}");
+            }
             for host in hosts {
                 let label = host.strip_suffix(".localhost").unwrap();
                 assert!((1..=63).contains(&label.len()) && !label.starts_with("xn--") && label.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'), "{host}");
                 assert!(!label.starts_with('-') && !label.ends_with('-'), "{host}");
             }
         }
+    }
+
+    #[test]
+    fn a_state_has_one_host_however_it_is_written() {
+        for at in ["c1", " C1 ", "C01", &format!("C1{}", " ".repeat(65))] {
+            assert_eq!(host(Some(at), "bank"), host(Some("C1"), "bank"), "{at:?}");
+        }
+        assert!(host(Some("C1"), "bank").starts_with("c1-"));
     }
 
     #[test]

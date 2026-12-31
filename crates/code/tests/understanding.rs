@@ -1,6 +1,7 @@
 //! What Knujia says about code in every language.
 
 use knujia_code::{at, became, breaks, changes, outline, uses};
+use knujia_core::time::worked;
 
 fn sample(file: &str) -> Vec<u8> {
     std::fs::read(format!("{}/tests/samples/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -142,6 +143,23 @@ fn reading_once_gives_the_same_outline_uses_and_errors() {
 }
 
 #[test]
+fn will_read_matches_what_read_and_outline_parse() {
+    let limit = knujia_code::MAX_TEXT as u64;
+    for path in ["a.rs", "a.py", "a.ts", "a.md", "README.MDX"] {
+        assert!(knujia_code::will_read(path, 0), "{path}");
+        assert!(knujia_code::will_read(path, limit), "{path}");
+        assert!(!knujia_code::will_read(path, limit + 1), "{path}");
+    }
+    for path in ["a.bin", "a.png", "a.txt", "Makefile", ""] {
+        assert!(!knujia_code::will_read(path, 10), "{path}");
+    }
+    let big_md = "# Heading\n".repeat(knujia_code::MAX_TEXT / 10 + 1);
+    assert!(big_md.len() > knujia_code::MAX_TEXT);
+    assert!(outline("a.md", big_md.as_bytes()).is_empty());
+    assert!(knujia_code::read("a.md", big_md.as_bytes()).outline.is_empty());
+}
+
+#[test]
 fn changes_matches_linear_pairing_on_random_outlines_and_stays_fast() {
     use knujia_code::{Change, Kind, Symbol, SymbolChange};
     use std::collections::HashMap;
@@ -225,8 +243,8 @@ fn changes_matches_linear_pairing_on_random_outlines_and_stays_fast() {
     };
     let old: Vec<Symbol> = (0..15_000).map(|i| sym(i, "b")).collect();
     let new: Vec<Symbol> = (0..15_000).map(|i| sym(i, "c")).collect();
-    let started = std::time::Instant::now();
+    let before = worked();
     let diff = changes(&old, &new);
     assert_eq!(diff.len(), 15_000);
-    assert!(started.elapsed().as_secs() < 5, "took {:?}", started.elapsed());
+    assert!((worked() - before).as_secs() < 5);
 }

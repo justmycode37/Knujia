@@ -62,7 +62,7 @@ pub fn check_settled(view: &View, w: &Workspace) -> Result<()> {
     for d in diff_trees(view, w.base_tree, w.tree)? {
         let (before, text) = (read(d.before)?, read(d.after)?);
         if has_markers(&text) && !has_markers(&before) {
-            return Err(err!("unsettled", "{} still has both versions in it.", d.path).status(409).next("Settle what stands between the markers first."));
+            return Err(err!("unsettled", "{} still has both versions in it: settle what stands between the markers.", d.path).status(409));
         }
         if !by_a_person && let Some(key) = keys::added(&d.path, &before, &text) {
             return Err(err!("holds_a_key", "{}:{} holds a key of {}. What lands goes to everybody who gets the project, and stays in its history.", d.path, key.line, key.whose)

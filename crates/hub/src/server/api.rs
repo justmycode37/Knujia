@@ -1,7 +1,7 @@
 //! Everything under /api. Bodies are packets (core/wire.rs), errors are JSON with their status.
 
-use super::access::{Identity, bearer, text};
-use super::{Server, With, tell};
+use super::access::{Identity, bearer, stranger, text};
+use super::{HERE_LASTS, Server, With, tell};
 use crate::hub::Caller;
 use crate::project::Project;
 use crate::team::Newcomer;
@@ -14,10 +14,9 @@ use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Method, Request};
 use knujia_core::commands::{Call, PATIENCE};
 use knujia_core::objects::{MAX_FILE, NewObjects, Source};
-use knujia_core::wire::{Blobs, Desk, Request as Asked, Response as Answered, pack, unpack};
+use knujia_core::wire::{Blobs, Desk, Request as Asked, Response as Answered, pack, read, unpack};
 use knujia_core::{Hash, Result, VERSION, err, fail};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::io;
 use std::sync::Arc;
@@ -42,9 +41,10 @@ const NAME: usize = 200;
 
 impl Server {
     /// `Err` only when the hub ends and somebody waits.
-    pub(super) async fn api(self: Arc<Self>, request: Request<Body>, with: &Arc<With>) -> io::Result<Response> {
+    /// `near`: it comes from this computer.
+    pub(super) async fn api(self: Arc<Self>, request: Request<Body>, with: &Arc<With>, near: bool) -> io::Result<Response> {
         let (head, mut body) = request.into_parts();
-        let answer = self.route(&head, &mut body, with).await;
+        let answer = self.route(&head, &mut body, with, near).await;
         if answer.is_err() {
             // Closing the connection while they still send would take the answer from them.
             let until = Instant::now() + LINGER;
@@ -64,7 +64,7 @@ impl Server {
         Ok(answer.expect("these headers are fine"))
     }
 
-    async fn route(self: Arc<Self>, head: &Parts, body: &mut Body, with: &Arc<With>) -> Result<Option<Vec<u8>>> {
+    async fn route(self: Arc<Self>, head: &Parts, body: &mut Body, with: &Arc<With>, near: bool) -> Result<Option<Vec<u8>>> {
         let path = head.uri.path();
         let path: Vec<&str> = path.split('/').skip(2).collect();
         if head.method == Method::GET && matches!(path[..], [] | [""]) {
@@ -78,6 +78,13 @@ impl Server {
             let body = self.receive(head, body, 1000).await?;
             return self.login(&body).await;
         }
+        // Their hub may be another one, so we needn't know them. The keeper looks whose the directory is.
+        if let (["here", command], &Method::POST) = (&path[..], &head.method) {
+            if !near || head.headers.contains_key("sec-fetch-site") {
+                return Err(err!("no_access", "This is only for programs on the same computer.").status(403));
+            }
+            return self.at_home(command, head, body, with).await;
+        }
         let by = self.caller(&head.headers)?;
         let token = Hash::of(bearer(&head.headers).unwrap_or_default().as_bytes());
         let _place = by.places.clone().try_acquire_owned().map_err(|_| err!("too_many", "{} asks for too much at the same time.", by.who.name).status(429).next("Wait for some of the answers first."))?;
@@ -85,10 +92,9 @@ impl Server {
             return Err(nothing_here());
         }
         match path[..] {
-            ["here", command] => self.at_home(command, head, body, with).await,
             ["p", project, what] => {
                 if by.project.as_deref().is_some_and(|own| own != project) {
-                    return Err(err!("no_access", "This token is for the project {}.", by.project.as_deref().unwrap_or_default()).status(403));
+                    return Err(stranger());
                 }
                 self.in_project(by, project, what, head, body).await
             }
@@ -142,13 +148,21 @@ impl Server {
 
     async fn at_home(&self, command: &str, head: &Parts, body: &mut Body, with: &Arc<With>) -> Result<Option<Vec<u8>>> {
         let (command, headers) = (command.to_string(), head.headers.clone());
+        if bearer(&headers).is_none_or(str::is_empty) {
+            return Err(err!("no_access", "This needs a token.").status(401));
+        }
         let body = self.receive(head, body, BODY).await?;
         let with = with.clone();
         let work = move || {
             let here = with.here.as_ref().ok_or_else(|| err!("no_keeper", "Nobody looks after directories here.").status(404))?;
             here(&command, bearer(&headers).unwrap_or_default(), text(&headers, "x-knujia-call"), &body).map(Some)
         };
-        self.work(&self.here, work).await
+        let mut ends = self.ends.subscribe();
+        tokio::select! {
+            answer = self.work(&self.here, work) => answer,
+            // It may wait for a hub elsewhere, which doesn't end.
+            _ = async { _ = ends.wait_for(|ends| *ends).await; tokio::time::sleep(HERE_LASTS).await } => Ok(None),
+        }
     }
 
     /// Lets a person in on another computer, with the six digits that this one shows.
@@ -252,10 +266,6 @@ fn nothing_here() -> knujia_core::Error {
 
 fn json(value: Value) -> Result<Option<Vec<u8>>> {
     Ok(Some(serde_json::to_vec(&value)?))
-}
-
-fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
-    serde_json::from_slice(if body.is_empty() { b"{}" } else { body }).map_err(|e| err!("bad_input", "The input is not valid: {e}."))
 }
 
 /// A command, and all it needs to be made again.

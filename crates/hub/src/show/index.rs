@@ -8,6 +8,8 @@
 use super::*;
 use crate::db::Db;
 use crate::project::Project;
+use knujia_core::diff::MAX_TEXT;
+use knujia_core::objects::{Delta, portion};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -116,21 +118,25 @@ impl Index {
                 (state.to, state.done) = (head, String::new());
             }
             let deltas = project.read(|view| diff_trees(view, state.tree, state.to))?;
-            let left = &deltas[deltas.partition_point(|d| d.path <= state.done)..];
-            for batch in left.chunks(BATCH) {
+            let mut left = &deltas[deltas.partition_point(|d| d.path <= state.done)..];
+            while !left.is_empty() {
                 if Instant::now() > end {
                     return Ok(());
                 }
                 let texts = project.read(|view| {
+                    // What is too large for a text has no words, so nobody needs to load it.
+                    let size = |d: &Delta| Ok::<_, Error>(d.after.map(|file| view.size(file.hash)).transpose()?.filter(|size| *size <= MAX_TEXT as u64));
                     let mut texts = vec![];
-                    for d in batch {
+                    for d in portion(&left[..left.len().min(BATCH)], |d| Ok(size(d)?.unwrap_or(0)))? {
                         let id: Option<i64> = view.value("SELECT id FROM paths WHERE path = ?1", (&d.path,))?;
-                        texts.push((id, &*d.path, d.after.map(|file| view.blob(file.hash)).transpose()?));
+                        let text = d.after.map(|file| if size(d)?.is_some() { view.blob(file.hash) } else { Ok(Arc::default()) }).transpose()?;
+                        texts.push((id, &*d.path, text));
                     }
                     Ok(texts)
                 })?;
+                state.done = left[texts.len() - 1].path.clone();
+                left = &left[texts.len()..];
                 let rows: Vec<_> = texts.into_par_iter().filter_map(|(id, path, text)| Some((row(Kind::File, id?), text.map(|text| file_words(path, &text)).unwrap_or_default()))).collect();
-                state.done = batch.last().map(|d| d.path.clone()).unwrap_or_default();
                 self.write(&rows, state)?;
             }
             state.tree = state.to;

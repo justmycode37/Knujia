@@ -10,10 +10,12 @@
 mod import;
 mod mirror;
 mod objects;
+mod past;
 mod program;
 mod write;
 
 pub use mirror::Mirror;
+pub use past::Past;
 
 use knujia_core::Hash;
 use knujia_core::ids::{ChangeId, TaskId};

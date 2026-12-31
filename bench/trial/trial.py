@@ -35,7 +35,7 @@ WAITS = re.compile(r"\bsleep\b|\bnews\b|knujia start\b")
 NO_CACHE = shutil.ignore_patterns("__pycache__")
 NAMES = ["ann", "ben", "cem", "dan", "eve", "fay", "gus", "hal", "ida", "jon"]
 # Nothing of the person who runs this may leak in: not their rules, their accounts, or their hub.
-PRIVATE = re.compile(r"^(CLAUDE|CODEX|KNUJIA|GIT_|GH_|GITHUB_|T3)")
+PRIVATE = re.compile(r"^(CLAUDE|CODEX|ANTIGRAVITY|KNUJIA|GIT_|GH_|GITHUB_|T3)")
 CLEAN = {**{k: v for k, v in os.environ.items() if not PRIVATE.match(k)}, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
@@ -79,6 +79,14 @@ This project is on GitHub (team/split). You work in a clone of your own, {dir}, 
 `news` tells you what has happened since you last asked, as far as it concerns you: free issues, comments, what became of your pull requests. Call it between two issues. If there is nothing it waits for something, up to 5 minutes, so never sleep or poll.
 
 With the others: look at their branches and pull requests (`gh pr list`, `git diff origin/main...origin/BRANCH`) when your work touches theirs, and talk to them with comments on issues and pull requests. If you need code that somebody else is writing, agree on it there, or begin from their branch. If one of them is gone, take over what they had."""
+    GUIDE_SOLO = """\
+This project is on GitHub (team/split). Work in {dir}. Issues say what to do; main is protected by a merge queue.
+
+1. `git fetch` and `gh issue list` show open issues; `gh issue view N --comments` reads one.
+2. Branch from origin/main, edit, test, commit, push, and open a PR (`gh pr create`) with "Closes #N" and why in its body. Re-read the issue before landing: the person comments there when something changes.
+3. `gh pr merge --squash --auto` queues it (merges once tests pass). Move on without waiting; if removed from the queue, a comment says why.
+
+`news` shows new issues, comments, and PR outcomes (waits up to 5m if none; never sleep or poll)."""
     ALL_DONE = "until `gh issue list` is empty and all your pull requests are merged. If all open issues are taken, wait with `news`"
 
     def __init__(self, dir, knujia):
@@ -236,8 +244,8 @@ class Knujia:
         self.env = {**CLEAN, "TMPDIR": str(dir / "tmp"), "KNUJIA_HOME": str(dir / "home"), "PATH": f"{dir / 'home/bin'}:{CLEAN['PATH']}"}
         shutil.copytree(HERE / "product", self.repo, ignore=NO_CACHE)
         self.pat("init", "split", "--hub", self.hub)
-        self.pat("connect")
-        self.pat("land", "Tell the agents about Knujia", "--why", "So that they find it.")
+        if "handed in:" not in self.pat("connect"):
+            self.pat("land", "Tell the agents about Knujia", "--why", "So that they find it.")
         self.pat("policy", "--set", json.dumps({"checks": [{"name": "tests", "run": " ".join(TESTS)}], "agents": 0}))
 
     def pat(self, *args):
@@ -314,10 +322,10 @@ class Knujia:
                 self.pat("task", f"T{task}", "--state", "open", "--note", f"{agent.replaces} has crashed.")
             begun = kn("start", cwd=self.repo)
             if "answer_first" in begun:
-                kn("say", "--reply-to", re.search(r"M\d+", begun["answer_first"])[0], "--text", "Your accountant can read it now.")
+                kn("say", "--to", re.search(r"M\d+", begun["answer_first"])[0], "--text", "Your accountant can read it now.")
                 continue
             if "task" not in begun:
-                if "Stop" in str(begun.get("next")):
+                if "stop" in str(begun.get("next", "")).lower():
                     return
                 continue
             task = int(begun["task"].split()[0][1:])
@@ -457,7 +465,10 @@ def trial(side_of, a):
     old_tmpdir, old_tempdir = os.environ.get("TMPDIR"), tempfile.tempdir
     os.environ["TMPDIR"] = tempfile.tempdir = str(tmp)
     try:
-        return watch(side_of(dir, a.knujia), dir, trees, log, a)
+        side = side_of(dir, a.knujia)
+        if a.agents == 1 and not a.crash and hasattr(side, "GUIDE_SOLO"):
+            side.GUIDE = side.GUIDE_SOLO
+        return watch(side, dir, trees, log, a)
     finally:
         if old_tmpdir is None:
             os.environ.pop("TMPDIR", None)

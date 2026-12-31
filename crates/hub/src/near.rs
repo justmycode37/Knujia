@@ -8,11 +8,11 @@ use crate::rows::*;
 use crate::show::edits::{Edit, between};
 use crate::show::users::{Used, family, is_import};
 use crate::versions::last;
-use crate::{talk, work};
+use crate::{taken, talk, work};
 use knujia_code::{Change as What, File, Kind, SymbolChange};
 use knujia_core::ids::*;
 use knujia_core::merge::{FileMerge, Options, has_markers, merge_file};
-use knujia_core::objects::{Draft, FileRef, Source};
+use knujia_core::objects::{Draft, FileRef, Source, portion};
 use knujia_core::reply::{short, some};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result};
@@ -43,6 +43,16 @@ pub struct Touched {
 /// Work with more files than this moves things around. Function by function it says nothing.
 const MANY: usize = 300;
 
+/// Whether it says something function by function. The marks of a collision would be functions, too.
+fn is_code(view: &View, e: &Edit) -> Result<bool> {
+    for file in [e.before, e.after].into_iter().flatten() {
+        if !knujia_code::will_read(&e.path, view.size(file.hash)?) {
+            return Ok(false);
+        }
+    }
+    Ok(!has_markers(&view.content(e.after.map(|f| f.hash))?))
+}
+
 pub fn footprint(view: &View, w: &Workspace) -> Result<Arc<Footprint>> {
     view.project.versions.footprints.get("", &[Some(w.base_tree), Some(w.tree)], || {
         let edits = between(view, w.base_tree, w.tree, |_| true)?;
@@ -51,12 +61,10 @@ pub fn footprint(view: &View, w: &Workspace) -> Result<Arc<Footprint>> {
         if few {
             let mut wanted = vec![];
             for (i, e) in edits.iter().enumerate() {
-                let after = e.after.map(|f| f.hash);
-                // The marks of a collision would be functions, too.
-                if !has_markers(&view.content(after)?) {
+                if is_code(view, e)? {
                     readable[i] = true;
                     wanted.extend(e.before.map(|f| (e.path.as_str(), f.hash)));
-                    wanted.extend(after.map(|h| (e.path.as_str(), h)));
+                    wanted.extend(e.after.map(|f| (e.path.as_str(), f.hash)));
                 }
             }
             view.warm_files(wanted)?;
@@ -86,7 +94,7 @@ pub fn glance_edits(view: &View, workspaces: &[&Workspace], max: usize) -> Resul
         }
         let edits = between(view, w.base_tree, w.tree, |_| true)?;
         let (few, more) = (edits.len() <= MANY, edits.len().saturating_sub(max));
-        let shown: Vec<(bool, Edit)> = edits.into_iter().take(max).map(|e| Ok((few && !has_markers(&view.content(e.after.map(|f| f.hash))?), e))).collect::<Result<_>>()?;
+        let shown: Vec<(bool, Edit)> = edits.into_iter().take(max).map(|e| Ok((few && is_code(view, &e)?, e))).collect::<Result<_>>()?;
         todo.push((i, trees, shown, more));
     }
     view.warm_files(todo.iter().flat_map(|(_, _, shown, _)| shown).filter(|(ok, _)| *ok).flat_map(|(_, e)| e.before.into_iter().chain(e.after).map(|f| (e.path.as_str(), f.hash))))?;
@@ -166,8 +174,10 @@ struct Text {
 
 impl<'a> Calls<'a> {
     pub fn of(view: &'a View<'a>, work: &'a Footprint) -> Result<Calls<'a>> {
-        let readable = work.files.iter().filter(|f| f.readable).filter_map(|f| Some((f, f.after?.hash)));
-        let files = readable.map(|(f, hash)| Ok((f, hash, view.file(&f.path, Some(hash))?))).collect::<Result<_>>()?;
+        let readable: Vec<_> = work.files.iter().filter(|f| f.readable).filter_map(|f| Some((f, f.after?.hash))).collect();
+        // They all stay in memory, and nobody writes more than a portion by hand.
+        let readable = portion(&readable, |(_, hash)| view.size(*hash))?;
+        let files = readable.iter().map(|&(f, hash)| Ok((f, hash, view.file(&f.path, Some(hash))?))).collect::<Result<_>>()?;
         Ok(Calls { view, work, files, texts: RefCell::default() })
     }
 
@@ -303,16 +313,6 @@ fn is_readable(w: &Workspace) -> bool {
     w.has_edits() && !w.conflicts.iter().any(|c| c.marked)
 }
 
-/// What somebody has taken along of a person's edits, as it was then. The person has it still, and
-/// that is in nobody's way.
-fn taken(view: &View, from: &Workspace, by: &str) -> Result<HashMap<String, Option<FileRef>>> {
-    let rows: Vec<(String, Json<Option<FileRef>>)> = view.rows(
-        "SELECT p.path, t.file FROM taken t JOIN paths p ON p.id = t.path JOIN workspaces b ON b.id = t.by WHERE t.work = ?1 AND b.agent = ?2 AND b.state = 'active'",
-        (from.id, by),
-    )?;
-    Ok(rows.into_iter().map(|(path, file)| (path, file.0)).collect())
-}
-
 fn meetings(view: &View, w: &Workspace) -> Result<Vec<(Workspace, Vec<Meeting>)>> {
     if w.review.is_some() || !is_readable(w) {
         return Ok(vec![]);
@@ -327,7 +327,7 @@ fn meetings(view: &View, w: &Workspace) -> Result<Vec<(Workspace, Vec<Meeting>)>
     let mut found = vec![];
     for other in near.into_iter().filter(|w| view.project.is_here(&w.agent) && is_readable(w)) {
         let theirs = footprint(view, &other)?;
-        let taken = taken(view, &other, &w.agent)?;
+        let taken = taken::had(view, &other, &w.agent)?;
         let mut places = vec![];
         for f in &mine.files {
             let Some(g) = theirs.file(&f.path).or_else(|| theirs.file(f.was.as_deref()?)).filter(|g| taken.get(&g.path) != Some(&g.after)) else { continue };
@@ -523,7 +523,7 @@ pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
     let mut lines = vec![];
     let others = others(view, who, Some(paths))?;
     for w in others.iter().take(5) {
-        let (print, taken) = (footprint(view, w)?, taken(view, w, who)?);
+        let (print, taken) = (footprint(view, w)?, taken::had(view, w, who)?);
         let files = print.files.iter().filter(|f| taken.get(&f.path) != Some(&f.after)).filter(|f| paths.iter().any(|path| is_in(&f.path, path) || f.was.as_ref().is_some_and(|was| is_in(was, path))));
         let edits: Vec<String> = files.take(3).map(Touched::in_words).collect();
         if edits.is_empty() {

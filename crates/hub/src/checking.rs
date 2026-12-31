@@ -10,7 +10,7 @@ use knujia_checks::{Ended, Outcome, Slots, Stop, guess, run};
 use knujia_core::objects::{EMPTY_TREE, Source, diff_trees};
 use knujia_core::ids::TaskId;
 use knujia_core::paths::Pattern;
-use knujia_core::policy::{Check, Measure};
+use knujia_core::policy::{Check, Measure, Policy};
 use knujia_core::reply::Reply;
 use knujia_core::time::now;
 use knujia_core::{Error, Hash, Result, err, reply};
@@ -198,17 +198,16 @@ pub fn find(project: &Project) -> Result<()> {
         if view.value::<i64>("SELECT 1 FROM settings WHERE key = 'guessed'", ())?.is_some() {
             return Ok(None);
         }
-        let mut policy = (*project.policy()).clone();
-        if policy.checks.is_empty() {
-            let trunk = view.head()?.tree;
-            policy.checks = guess::checks(&|path| view.text(trunk, path), &|dir| view.names(trunk, dir));
+        if !project.policy().checks.is_empty() {
+            return Ok(Some(vec![]));
         }
-        Ok(Some(policy).filter(|policy| !policy.checks.is_empty()))
+        let trunk = view.head()?.tree;
+        let checks = guess::checks(&|path| view.text(trunk, path), &|dir| view.names(trunk, dir));
+        Ok(Some(checks).filter(|checks| !checks.is_empty()))
     })?;
-    let Some(policy) = found else { return Ok(()) };
-    if policy != *project.policy() {
-        project.set_policy(policy)?;
-    }
+    let Some(checks) = found else { return Ok(()) };
+    // Somebody may have said meanwhile what has to pass.
+    project.change_policy("", |now| Ok(if now.checks.is_empty() { Policy { checks, ..now.clone() } } else { now.clone() }))?;
     project.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('guessed', '1')", ()).map(drop))
 }
 

@@ -1,0 +1,316 @@
+//! A person's own folder, and what agents take along of the edits in it.
+//!
+//! A person gives no commands, so their folder follows trunk by itself, with what they have edited on
+//! top. What somebody takes along of that is a [`Taken`]: two snapshots that never change, whatever is
+//! done with these edits afterwards. When it lands, it is over for everybody who has them, and [`basis`]
+//! is the only place that knows what this means.
+
+use crate::hub::Ctx;
+use crate::project::{Tx, View};
+use crate::rows::*;
+use crate::{answers, near, tasks, work};
+use knujia_core::ids::*;
+use knujia_core::merge::{Options, merge_trees, renames};
+use knujia_core::objects::{Draft, Edits, FileRef, diff_trees, find};
+use knujia_core::time::now;
+use knujia_core::{Hash, Result, err};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// What these are by now: of some, only the parts count.
+fn those(view: &View, ids: &[i64]) -> Result<Vec<Taken>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    view.all(
+        "WHERE id IN (WITH RECURSIVE a (id) AS (SELECT value FROM json_each(?1) UNION SELECT t.id FROM taken t JOIN a ON t.part_of = a.id) SELECT id FROM a)
+           AND NOT EXISTS (SELECT 1 FROM taken part WHERE part.part_of = taken.id) ORDER BY ifnull(origin, id), id",
+        (Json(ids),),
+    )
+}
+
+/// All that was ever taken along of this work.
+fn of(view: &View, work: WorkspaceId) -> Result<Vec<Taken>> {
+    view.all("WHERE work = ?1 AND NOT EXISTS (SELECT 1 FROM taken part WHERE part.part_of = taken.id) ORDER BY ifnull(origin, id), id", (work,))
+}
+
+/// A snapshot with some edits on top. Where they don't fit it stays as it is, and those paths come back too.
+fn add(draft: &mut Draft, onto: Hash, [from, to]: [Hash; 2]) -> Result<(Hash, BTreeSet<String>)> {
+    let (tree, merged) = merge_trees(draft, from, onto, to, &Options { labels: None, syntax: Some(&knujia_code::Meaning) })?;
+    // Of two files with one name, one has got this ending.
+    let clash: BTreeSet<String> = merged.conflicts.iter().flat_map(|c| [&*c.path, c.path.trim_end_matches(".yours")]).map(String::from).collect();
+    let as_before = clash.iter().map(|path| Ok((path.clone(), find(draft, onto, path)?))).collect::<Result<Edits>>()?;
+    Ok((if clash.is_empty() { tree } else { draft.apply(tree, &as_before)?.tree }, clash))
+}
+
+/// What the edits of some work start from. What has landed since its base, and is in there, is an edit no
+/// more: neither what it has handed in itself, nor what somebody has made out of a person's edits.
+pub fn basis(view: &View, draft: &mut Draft, w: &Workspace) -> Result<Hash> {
+    let own: Vec<Submission> = view.all("WHERE workspace = ?1 AND state = 'landed' AND change > ?2", (w.id, w.base))?;
+    let mut over: Vec<(Option<ChangeId>, [Hash; 2])> = own.iter().map(|s| (s.change, s.as_handed())).collect();
+    let taken = those(view, &w.taken)?.into_iter().chain(of(view, w.id)?);
+    // What went with its own change is in there as it was handed in.
+    over.extend(taken.filter(|t| t.landed > Some(w.base) && own.iter().all(|s| s.change != t.landed)).map(|t| (t.landed, [t.base_tree, t.tree])));
+    over.sort_by_key(|(change, _)| *change);
+    over.into_iter().try_fold(w.base_tree, |tree, (_, edits)| Ok(add(draft, tree, edits)?.0))
+}
+
+/// The same for something that was handed in, and whose edits go from this snapshot on.
+pub fn basis_of(view: &View, draft: &mut Draft, s: &Submission, from: Hash) -> Result<Hash> {
+    let over = those(view, &s.taken)?.into_iter().filter(|t| t.landed > Some(s.base));
+    over.into_iter().try_fold(from, |tree, t| Ok(add(draft, tree, [t.base_tree, t.tree])?.0))
+}
+
+/// What of the edits of people lands with some work: what it has, or what others have of its own. What
+/// went with an earlier step doesn't count.
+pub fn lands_with(view: &View, w: &Workspace) -> Result<Vec<i64>> {
+    let steps: Vec<Json<Vec<i64>>> = view.column("SELECT taken FROM submissions WHERE workspace = ?1 AND state = 'open'", (w.id,))?;
+    let gone: BTreeSet<i64> = those(view, &steps.into_iter().flat_map(|ids| ids.0).collect::<Vec<_>>())?.iter().map(|t| t.id).collect();
+    Ok(those(view, &w.taken)?.into_iter().chain(of(view, w.id)?).filter(|t| t.landed.is_none() && !gone.contains(&t.id)).map(|t| t.id).collect())
+}
+
+/// Two that have the same edits of a person can't land together: the second has to see what the first has
+/// made out of them.
+pub fn share(view: &View, a: &Submission, b: &Submission) -> Result<bool> {
+    if a.taken.is_empty() || b.taken.is_empty() {
+        return Ok(false);
+    }
+    let ids = |s: &Submission| -> Result<BTreeSet<i64>> { Ok(those(view, &s.taken)?.into_iter().map(|t| t.id).collect()) };
+    Ok(!ids(a)?.is_disjoint(&ids(b)?))
+}
+
+fn is_over(tx: &Tx, id: i64, since: ChangeId) -> Result<()> {
+    tx.run("UPDATE taken SET landed = ?1 WHERE id = ?2 AND landed IS NULL", (since, id)).map(drop)
+}
+
+/// Whatever somebody has made out of it, trunk has that now.
+pub fn landed(tx: &Tx, s: &Submission, change: ChangeId) -> Result<()> {
+    those(tx, &s.taken)?.iter().try_for_each(|t| is_over(tx, t.id, change))
+}
+
+/// Somebody needed no edits. Where trunk and the person had different versions, they have seen both, and
+/// left it at that of trunk. The rest is still the person's.
+pub fn left_alone(tx: &Tx, w: &Workspace) -> Result<()> {
+    let mut draft = Draft::new(&**tx);
+    let mut over = vec![];
+    for t in those(tx, &w.taken)?.into_iter().filter(|t| t.landed.is_none()) {
+        let clash = add(&mut draft, w.base_tree, [t.base_tree, t.tree])?.1;
+        over.extend(split(tx, &mut draft, w.base_tree, &t, &|path| clash.contains(path))?.0);
+    }
+    tx.put(&tx.pack(draft.new)?)?;
+    over.into_iter().try_for_each(|id| is_over(tx, id, w.base))
+}
+
+fn new(tx: &Tx, work: WorkspaceId, [from, to]: [Hash; 2], part_of: Option<&Taken>) -> Result<i64> {
+    tx.insert(
+        "INSERT INTO taken (work, base_tree, tree, part_of, origin) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (work, from, to, part_of.map(|t| t.id), part_of.map(|t| t.origin.unwrap_or(t.id))),
+    )
+}
+
+/// The part of it in some paths, as they are called in the snapshot `onto`, and the rest.
+fn split(tx: &Tx, draft: &mut Draft, onto: Hash, t: &Taken, is_in: &dyn Fn(&str) -> bool) -> Result<(Option<i64>, Option<i64>)> {
+    let (all, clash) = add(draft, onto, [t.base_tree, t.tree])?;
+    let (inside, outside): (Vec<_>, Vec<_>) = diff_trees(draft, onto, all)?.into_iter().partition(|d| is_in(&d.path));
+    if inside.is_empty() && !clash.iter().any(|path| is_in(path)) {
+        return Ok((None, Some(t.id)));
+    }
+    if outside.is_empty() {
+        return Ok((Some(t.id), None));
+    }
+    let rest = [onto, draft.apply(onto, &outside.into_iter().map(|d| (d.path, d.after)).collect())?.tree];
+    let without = add(draft, t.base_tree, rest)?.0;
+    Ok((Some(new(tx, t.work, [without, t.tree], Some(t))?), Some(new(tx, t.work, rest, Some(t))?)))
+}
+
+/// What some work has of the edits of people: in these paths, and in all others. What is over counts for
+/// both, as long as their base is older.
+pub fn parts(tx: &Tx, draft: &mut Draft, mut onto: Hash, ids: &[i64], is_in: &dyn Fn(&str) -> bool) -> Result<[Vec<i64>; 2]> {
+    let [mut inside, mut outside] = [vec![], vec![]];
+    for t in those(tx, ids)? {
+        let (a, b) = if t.landed.is_some() { (Some(t.id), Some(t.id)) } else { split(tx, draft, onto, &t, is_in)? };
+        inside.extend(a);
+        outside.extend(b);
+        onto = add(draft, onto, [t.base_tree, t.tree])?.0;
+    }
+    Ok([inside, outside])
+}
+
+// --- What there is to take ---
+
+/// What somebody can take along of a person's edits.
+pub struct Offer {
+    /// The person's work without it.
+    pub tree: Hash,
+    /// Files with edits that somebody else brings to trunk already, and who: an agent, or a task that waits
+    /// for one.
+    pub others: BTreeMap<String, String>,
+    /// What somebody had, and has no more.
+    free: Vec<i64>,
+}
+
+pub fn offer(view: &View, draft: &mut Draft, person: &Workspace, me: Option<&Workspace>) -> Result<Offer> {
+    let mut offer = Offer { tree: basis(view, draft, person)?, others: BTreeMap::new(), free: vec![] };
+    for s in view.all::<Submission>("WHERE workspace = ?1 AND state = 'open' ORDER BY id", (person.id,))? {
+        let [from, to] = s.as_handed();
+        let edits = [basis_of(view, draft, &s, from)?, to];
+        offer.is_brought(draft, edits, Some(&person.agent))?;
+    }
+    let open: Vec<Taken> = of(view, person.id)?.into_iter().filter(|t| t.landed.is_none()).collect();
+    let holders = if open.is_empty() { BTreeMap::new() } else { holders(view, me.map_or(WorkspaceId(0), |me| me.id))? };
+    let mine: BTreeSet<i64> = those(view, me.map_or(&[], |me| &me.taken))?.iter().map(|t| t.id).collect();
+    for t in open {
+        let who = holders.get(&t.id);
+        if who.is_some() || mine.contains(&t.id) { offer.is_brought(draft, [t.base_tree, t.tree], who)? } else { offer.free.push(t.id) }
+    }
+    // Whatever the person calls such a file by now, the same edits are in it.
+    if !offer.others.is_empty() {
+        for (before, after) in renames(draft, &diff_trees(draft, offer.tree, person.tree)?)? {
+            if let Some(who) = offer.others.get(&before.path).cloned() {
+                offer.others.insert(after.path.clone(), who);
+            }
+        }
+    }
+    Ok(offer)
+}
+
+impl Offer {
+    fn is_brought(&mut self, draft: &mut Draft, edits: [Hash; 2], by: Option<&String>) -> Result<()> {
+        let before = self.tree;
+        self.tree = add(draft, before, edits)?.0;
+        if let Some(who) = by {
+            self.others.extend(diff_trees(draft, before, self.tree)?.into_iter().map(|d| (d.path, who.clone())));
+        }
+        Ok(())
+    }
+
+    /// From now on somebody has all there is in these paths. Edits that somebody had before are the same
+    /// ones again, as whoever goes back to an earlier save may still land them.
+    pub fn take(&self, tx: &Tx, draft: &mut Draft, person: &Workspace, is_in: &dyn Fn(&str) -> bool) -> Result<Vec<i64>> {
+        let [mut ids, _] = parts(tx, draft, self.tree, &self.free, is_in)?;
+        let before = those(tx, &ids)?.iter().try_fold(self.tree, |tree, t| Ok::<_, knujia_core::Error>(add(draft, tree, [t.base_tree, t.tree])?.0))?;
+        let edits = diff_trees(draft, before, person.tree)?.into_iter().filter(|d| is_in(&d.path)).map(|d| (d.path, d.after)).collect();
+        let after = draft.apply(before, &edits)?.tree;
+        if after != before {
+            ids.push(new(tx, person.id, [before, after], None)?);
+        }
+        Ok(ids)
+    }
+}
+
+/// Whoever goes back to an earlier state may have had edits of a person there that somebody else has by now.
+pub fn nobody_else_has(view: &View, w: &Workspace) -> Result<()> {
+    let holders = if w.taken.is_empty() { BTreeMap::new() } else { holders(view, w.id)? };
+    match those(view, &w.taken)?.iter().filter(|t| t.landed.is_none()).find_map(|t| holders.get(&t.id)) {
+        Some(who) => Err(err!("taken", "There are edits of a person in it that {who} is bringing to trunk by now.").status(409).next("When that has landed, it works.").next(format!("If you need it before, ask: say --to {who}."))),
+        None => Ok(()),
+    }
+}
+
+/// Who else is going to land edits of a person: whoever works on them or has handed them in, and tasks with
+/// work that the next one goes on with. Somebody who has disappeared without a task doesn't count.
+fn holders(view: &View, me: WorkspaceId) -> Result<BTreeMap<i64, String>> {
+    let all: Vec<(Json<Vec<i64>>, WorkspaceId, String, Option<TaskId>, bool)> = view.rows(
+        "SELECT taken, id, agent, task, state = 'active' FROM workspaces w WHERE taken <> '[]' AND id <> ?1 AND (state = 'active'
+           OR state IN ('closed', 'lost') AND tree <> base_tree AND id = (SELECT max(id) FROM workspaces WHERE task = w.task) AND EXISTS (SELECT 1 FROM tasks WHERE id = w.task AND state = 'open'))
+         UNION ALL SELECT taken, workspace, agent, task, 1 FROM submissions WHERE taken <> '[]' AND state = 'open' AND workspace <> ?1",
+        (me,),
+    )?;
+    let mut holders = BTreeMap::new();
+    for (ids, work, agent, task, is_on_it) in all {
+        let who = match task {
+            Some(task) if !is_on_it => task.to_string(),
+            None if !view.project.is_here(&agent) => continue,
+            _ => agent,
+        };
+        // What a person has handed in themselves is what they have, and not what they have taken.
+        holders.extend(those(view, &ids)?.into_iter().filter(|t| t.work != work).map(|t| (t.id, who.clone())));
+    }
+    Ok(holders)
+}
+
+/// Whether nobody will bring the edits in this work to trunk unless somebody takes them along: a person's
+/// in their own folder, and what an agent left that went without landing it and was on no task, which
+/// others would get.
+pub fn is_left(view: &View, w: &Workspace) -> Result<bool> {
+    let is_gone = || view.project.seems_gone(&w.agent) || !view.project.is_here(&w.agent);
+    Ok(w.state == WorkState::Active && w.review.is_none() && (view.is_person(&w.agent)? || w.is_loose() && is_gone()))
+}
+
+/// What there is of that. Whoever works here has to know, because their person may be talking about it.
+/// `stuck`: only what keeps a person's folder from getting what lands.
+pub fn not_on_trunk(view: &View, stuck: bool) -> Result<Vec<String>> {
+    // What went unnoticed for long is hardly what somebody means.
+    const LEFT: usize = 3;
+    let all: Vec<Workspace> = view.all(
+        "WHERE state = 'active' AND review IS NULL AND tree <> base_tree AND (task IS NULL AND updated > ?1 OR agent IN (SELECT name FROM agents WHERE person)) ORDER BY id DESC",
+        (now() - 24 * answers::HOUR,),
+    )?;
+    let (mut lines, mut left) = (vec![], 0);
+    for w in &all {
+        let (who, person) = (&w.agent, view.is_person(&w.agent)?);
+        if !person {
+            if stuck || left == LEFT || !is_left(view, w)? {
+                continue;
+            }
+            left += 1;
+        }
+        let news = work::renew(view, w)?;
+        let collides = person && !news.merged.conflicts.is_empty();
+        if !collides && (stuck || !news.w.has_edits()) {
+            continue;
+        }
+        let mut draft = Draft::new(view);
+        let offer = offer(view, &mut draft, w, None)?;
+        let free: BTreeSet<String> = diff_trees(&draft, offer.tree, w.tree)?.into_iter().map(|d| d.path).filter(|path| !offer.others.contains_key(path)).collect();
+        let edits = near::footprint(view, w)?.in_words_of(5, |path| free.contains(path));
+        if edits.is_empty() {
+            continue;
+        }
+        let what = if person { "has edited this in the project's own folder" } else { "stopped before landing this" };
+        let then = if collides { "It collides with trunk, so nothing new gets there. Settle that too" } else { "If your person means that, take it along before you edit" };
+        lines.push(format!("{who} {what}: {edits}. {then}: undo . --at {who}"));
+    }
+    Ok(lines)
+}
+
+/// The files of some work whose edits somebody has taken along, as they were then. They are in both by
+/// now, and that is in nobody's way.
+pub fn had(view: &View, from: &Workspace, by: &str) -> Result<HashMap<String, Option<FileRef>>> {
+    let ids: Vec<Json<Vec<i64>>> = view.column("SELECT taken FROM workspaces WHERE state = 'active' AND agent = ?1 AND taken <> '[]'", (by,))?;
+    let mut had = HashMap::new();
+    for t in those(view, &ids.into_iter().flat_map(|ids| ids.0).collect::<Vec<_>>())?.iter().filter(|t| t.work == from.id) {
+        had.extend(diff_trees(view, t.base_tree, t.tree)?.into_iter().map(|d| (d.path, d.after)));
+    }
+    Ok(had)
+}
+
+// --- The folder ---
+
+/// A person never brings in trunk. Their folder follows it by itself, with what they have edited on
+/// top. Where the two don't merge it stays as it is, until an agent has settled that.
+pub fn follow(ctx: &Ctx) -> Result<()> {
+    let who = &ctx.who.name;
+    let work_out = |view: &View| {
+        let Some(w) = work::current(view, who)?.filter(|w| w.review.is_none()) else { return Ok(None) };
+        let news = work::renew(view, &w)?;
+        let is_over = !news.w.has_edits() && view.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 AND state = 'open'", (w.id,))?.is_none();
+        Ok((news.merged.conflicts.is_empty() && (is_over || news.w.base != w.base)).then_some((w, news, is_over)))
+    };
+    // Mostly there is nothing to do, and that has to wait for nobody.
+    if ctx.project.read(work_out)?.is_none() {
+        return Ok(());
+    }
+    ctx.project.change(work_out, |tx, plan| {
+        let Some((before, news, is_over)) = plan else { return Ok(Some(())) };
+        if work::current(tx, who)?.as_ref() != Some(&before) || news.w.base != tx.head()?.id || !tx.put(&news.packed)? {
+            return Ok(None);
+        }
+        if !is_over {
+            return work::store(tx, Some(&before), &mut { news.w }, "", false).map(Some);
+        }
+        work::close(tx, &before, WorkState::Closed)?;
+        // It came back from landing, and somebody else has settled it.
+        before.task.map(|task| tasks::finish(tx, task, who, "Nothing of it is left to land.")).transpose()?;
+        Ok(Some(()))
+    })
+}

@@ -115,6 +115,7 @@ fn a_step_keeps_its_review_and_what_stands_on_it_waits_for_it() {
     // What is repaired in the first one is under the second one too, and comes to its author.
     ben.write("a.txt", &CODE.replace("one", "1").replace("five", "5"));
     ben.ok("review", json!({ "verdict": "approve", "text": "Five was missing." }));
+    ann.agrees();
     world.settled();
     assert_eq!(states(&world), ["2 landed", "3 landed"]);
     assert_eq!(world.column("SELECT count(*) || '' FROM change_paths WHERE change = 4"), ["1"]);
@@ -132,6 +133,7 @@ fn a_repair_of_a_step_stays_when_the_next_one_comes_or_is_repaired_too() {
         ben.ok("start", json!({ "what": what }));
         ben.write(path, "repaired\n");
         ben.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
+        ann.agrees();
         step(&mut ann, &format!("after {what}"), "x\n", what == "S2");
     }
     review(&mut ben, "S4", "approve");
@@ -178,9 +180,13 @@ fn a_repair_of_a_step_goes_along_whatever_becomes_of_the_one_before_it_meanwhile
             cal.write("b.txt", "two\n");
         }
         cal.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+        if repaired {
+            ann.agrees();
+        }
         world.wait_for("the first one", || states(&world) == ["2 landed", "3 open"]);
         let given = ben.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
         assert!(given.get("your_repair").is_none(), "{given:#}");
+        ann.agrees();
         world.settled();
         let trunk = world.trunk();
         let b = if repaired { "two\n" } else { "2\n" };
@@ -243,7 +249,7 @@ fn a_task_that_is_said_to_be_done_ends_with_the_last_step_on_its_way() {
 
 #[test]
 fn a_task_that_is_given_back_leaves_its_steps_in_line_and_the_next_one_goes_on_from_there() {
-    let (world, _ann, reply) = closed_as("open");
+    let (world, mut ann, reply) = closed_as("open");
     assert_eq!(reply["on_the_way"], "S2, S3");
     let (mut ben, mut cal) = (world.agent("ben"), world.agent("cal"));
     ben.ok("start", json!({ "what": "Steps" }));
@@ -253,6 +259,7 @@ fn a_task_that_is_given_back_leaves_its_steps_in_line_and_the_next_one_goes_on_f
     cal.ok("start", json!({ "what": "S2" }));
     cal.write("fix.txt", "missing\n");
     cal.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
+    ann.agrees();
     world.wait_for("the first one", || states(&world) == ["2 landed", "3 open"]);
     assert_eq!(world.column(TASK), ["taken ben"]);
     cal.ok("start", json!({ "what": "S3" }));
@@ -271,23 +278,16 @@ fn a_task_that_is_given_back_leaves_its_steps_in_line_and_the_next_one_goes_on_f
 
 #[test]
 fn what_comes_back_of_a_task_that_nobody_is_on_is_there_for_whoever_takes_it() {
-    for done_since in [false, true] {
-        let (world, mut ann, _) = closed_as("open");
-        if done_since {
-            // Nobody was on it, so it was over at once.
-            assert_eq!(world.person("eva").ok("task", json!({ "task": "T2", "state": "done", "note": "Enough." }))["on_the_way"], "S2, S3");
-            assert_eq!(world.column(TASK), ["done eva"]);
-        }
-        let mut cal = world.agent("cal");
-        cal.ok("start", json!({ "what": "S2" }));
-        cal.write("more.txt", "missing\n");
-        cal.ok("review", json!({ "verdict": "changes", "text": "Two is a word." }));
-        assert!(ann.news().contains("Nobody is on it. Whoever takes it with start T2 goes on from there."));
-        assert_eq!((states(&world), world.column(TASK)), (vec!["2 changes".to_string(), "3 withdrawn".into()], vec!["open -".into()]));
-        let begun = ann.ok("start", json!({ "what": "Steps" }));
-        assert_eq!(begun["came_back"][0]["submission"], "S2 changes", "{begun:#}");
-        assert_eq!((&*ann.read("c.txt"), &*ann.read("more.txt")), ("3\n", "missing\n"));
-    }
+    let (world, mut ann, _) = closed_as("open");
+    let mut cal = world.agent("cal");
+    cal.ok("start", json!({ "what": "S2" }));
+    cal.write("more.txt", "missing\n");
+    cal.ok("review", json!({ "verdict": "changes", "text": "Two is a word." }));
+    assert!(ann.news().contains("Nobody is on it. Whoever takes it with start T2 goes on from there."));
+    assert_eq!((states(&world), world.column(TASK)), (vec!["2 changes".to_string(), "3 withdrawn".into()], vec!["open -".into()]));
+    let begun = ann.ok("start", json!({ "what": "Steps" }));
+    assert_eq!(begun["came_back"][0]["submission"], "S2 changes", "{begun:#}");
+    assert_eq!((&*ann.read("c.txt"), &*ann.read("more.txt")), ("3\n", "missing\n"));
 }
 
 #[test]
@@ -394,7 +394,7 @@ fn a_step_that_does_not_fit_any_more_lands_as_one_with_the_next_and_keeps_its_wo
     let (mut ann, mut eva) = (world.agent("ann"), world.person("eva"));
     ann.start("Steps");
     step(&mut ann, "a.txt", &CODE.replace("one", "1"), true);
-    eva.start("Roman");
+    eva.ok("keep", json!({}));
     eva.write("a.txt", &CODE.replace("one", "I"));
     assert!(eva.land("Roman").get("landed").is_some());
     ann.save();

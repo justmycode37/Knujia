@@ -518,17 +518,31 @@ async fn of_very_many_things_the_page_knows_the_number_and_shows_the_newest() {
 }
 
 #[test]
-fn a_unit_stays_with_its_number() {
-    for (text, n, rest) in [("4,000 crashes, nothing lost", "4,000", "crashes, nothing lost"), ("12 ms to open", "12 ms", "to open"), ("80% less", "80%", "less"), ("nothing", "nothing", ""), ("", "", ""), ("7", "7", "")] {
-        assert_eq!(knujia_site::proof::split(text), (n, rest), "{text}");
+fn a_number_is_large_and_what_it_counts_is_not() {
+    let read = |text| knujia_site::proof::number(text).map(|n| (n.shown, n.counts));
+    for (text, shown, counts) in [
+        ("4,000 crashes, nothing lost", "4,000", "crashes, nothing lost"), ("12 ms to open", "12 ms", "to open"), ("12ms to open", "12ms", "to open"), ("80% less", "80%", "less"),
+        ("2.4x faster", "2.4x", "faster"), ("~3 s, not more", "~3 s", "not more"), ("$5 a month", "$5", "a month"), ("7", "7", ""), ("7.", "7", ""),
+    ] {
+        assert_eq!(read(text), Some((shown, counts)), "{text}");
+    }
+    for text in ["", "nothing", "For 3 hours nothing has come", "123,456,789 stars", "2026-12-31 was the day", "…", "３ things", "- 5"] {
+        assert_eq!(read(text), None, "{text}");
     }
 }
 
 #[test]
-fn times_are_compared_whatever_their_unit() {
-    assert!(knujia_site::proof::race("1.4 s", "2 ms").into_string().contains("--part:0.0014"));
-    assert!(!knujia_site::proof::race("1.4 s", "2 MB").into_string().contains("--part"));
-    assert!(!knujia_site::proof::race("0", "0").into_string().contains("NaN"));
+fn two_numbers_are_compared_only_if_they_count_the_same() {
+    let drawn = |before, now| knujia_site::proof::text(Some(before), now).into_string();
+    let page = drawn("627 ms to open a wish", "52 ms to open a wish");
+    assert!(page.contains("--part:0.0829") && page.matches("to open a wish").count() == 1, "{page}");
+    assert!(drawn("1.4 s", "2 ms to open it").contains("--part:0.0014"));
+    assert!(drawn("10 words", "8 words").contains("--part:0.8000"));
+    // Everything else is said in words, all of them.
+    for (before, now) in [("1.4 s", "2 MB"), ("0", "0"), ("3 s by hand", "1 s by itself"), ("It has got nothing new", "Nothing new has reached it"), ("Three forms", "2 clicks")] {
+        let page = drawn(before, now);
+        assert!(!page.contains("--part") && page.contains(&format!("<p>{before}</p><p>{now}</p>")), "{page}");
+    }
 }
 
 #[test]

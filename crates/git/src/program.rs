@@ -3,7 +3,9 @@
 use crate::without_passwords;
 use knujia_core::reply::short;
 use knujia_core::{Error, Result, err, fail};
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -65,8 +67,9 @@ pub fn remote(repo: &Path) -> Command {
 }
 
 fn person(command: &mut Command) {
-    // A hub that was started from a Git hook would otherwise work in that repository.
-    ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE"].iter().for_each(|name| _ = command.env_remove(name));
+    // A hub that was started from a Git hook would otherwise work in that repository. And what a person can do
+    // with a token in their environment, their hub can't: it has none of that.
+    ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GH_TOKEN", "GITHUB_TOKEN"].iter().for_each(|name| _ = command.env_remove(name));
     command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never"), ("GCM_INTERACTIVE", "never"), ("LC_ALL", "C")]);
 }
 
@@ -86,7 +89,9 @@ pub fn ask_far(dir: &Path, args: &[&str]) -> Option<String> {
     if std::env::var_os("GIT_SSH_COMMAND").is_none() && ask(dir, &["config", "core.sshCommand"]).is_none() {
         command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
     }
-    command.arg("-C").arg(dir).args(args).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command.arg("-C").arg(dir).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |now| now.as_nanos());
+    let _login = add_words(&mut command, args, std::env::temp_dir().join(format!("knujia-login-{}-{now}", std::process::id()))).ok()?;
     let out = finish(spawn(&mut command).ok()?, Some(Duration::from_secs(5)), &AtomicBool::new(false)).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -141,6 +146,8 @@ fn kind(stdout: &str, stderr: &str) -> &'static str {
         }
     } else if has(&["Authentication failed", "could not read Username", "could not read Password", "Permission denied (", "Host key verification failed", "Repository not found", "' not found", "Permission to ", "The requested URL returned error: 403"]) {
         "git_sign_in"
+    } else if has(&["No space left on device"]) {
+        "disk_full"
     } else {
         "git_failed"
     }
@@ -162,6 +169,45 @@ pub fn check(command: &mut Command, what: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Adds what Git is told, without the passwords in addresses. Git starts other programs with them, and everybody
+/// on this computer can read with what words a program was started. So they are in a file, which Git's own store
+/// of passwords reads, and which goes with what this gives.
+fn add_words(command: &mut Command, args: &[&str], file: PathBuf) -> Result<Option<Login>> {
+    let (args, logins): (Vec<_>, Vec<_>) = args.iter().map(|arg| apart(arg)).unzip();
+    let logins: String = logins.into_iter().flatten().collect();
+    let mut login = None;
+    if !logins.is_empty() {
+        // One that a crash has left.
+        _ = std::fs::remove_file(&file);
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?.write_all(logins.as_bytes())?;
+        // The empty one stands for: none of the person's own, which may know somebody else for this address.
+        command.args(["-c", "credential.helper=", "-c", "credential.helper=store --file=\"$KNUJIA_LOGIN\""]).env("KNUJIA_LOGIN", &file);
+        login = Some(Login(file));
+    }
+    command.args(args);
+    Ok(login)
+}
+
+/// A file with a password, for as long as it is needed.
+struct Login(PathBuf);
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// An address without its password, and with it the line that Git's store has for it.
+fn apart(word: &str) -> (String, Option<String>) {
+    let split = || {
+        let (scheme, rest) = word.split_once("://").filter(|(scheme, _)| ["http", "https"].contains(scheme))?;
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let (who, host) = host.rsplit_once('@').filter(|(who, _)| who.contains(':'))?;
+        Some((format!("{scheme}://{host}{path}"), format!("{scheme}://{}@{host}\n", who.replace('@', "%40"))))
+    };
+    split().map_or_else(|| (word.into(), None), |(address, login)| (address, Some(login)))
+}
+
 /// Runs a command that depends on a network. It is stopped, with everything it started, when the
 /// time is up or `stop` is set.
 ///
@@ -170,7 +216,8 @@ pub fn check(command: &mut Command, what: &str) -> Result<Option<Vec<u8>>> {
 pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, stop: &AtomicBool) -> Result<Vec<u8>> {
     let said = repo.join("knujia.said");
     let mut command = remote(repo);
-    command.args(args).process_group(0).stderr(std::fs::File::create(&said)?);
+    let _login = add_words(&mut command, args, repo.join("knujia.login"))?;
+    command.process_group(0).stderr(std::fs::File::create(&said)?);
     let out = finish(spawn(&mut command)?, Some(limit), stop);
     // It may have an address with a password in it.
     let text = std::fs::read(&said).unwrap_or_default();
@@ -181,7 +228,7 @@ pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, stop: &A
     }
     let mut error = failure(what, &said);
     if error.is("git_failed") {
-        error = error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question.");
+        error = error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question, and without a password in a variable.");
         error.code = kind(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&said)).into();
     }
     Err(error)

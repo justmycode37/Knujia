@@ -9,7 +9,8 @@ use knujia_core::wire::Read;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read as _, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read as _, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -390,7 +391,7 @@ fn a_directory_that_cannot_be_written_does_not_hide_the_answer() {
 #[test]
 fn the_keeper_takes_a_new_token_when_the_directory_has_one() {
     let w = World::new();
-    w.hub.keep(home());
+    w.hub.keep(w.dir.path());
     let old = w.agent("ann");
     old.call("save", json!({})).unwrap();
     let file = old.dir().join(".knujia/config.json");
@@ -413,7 +414,7 @@ fn nothing_is_lost_on_the_way() {
         let mut agent = w.agent("ann");
         if seed % 2 == 1 {
             // Now it isn't the client that does the work, and the keeper saves in between.
-            w.hub.keep(home());
+            w.hub.keep(w.dir.path());
         }
         agent.call("save", json!({})).unwrap();
         let mut expected = BTreeMap::new();
@@ -467,37 +468,59 @@ fn the_keeper_saves_without_being_asked() {
     let person = Client::find(w.dir.path(), Who::default()).unwrap();
     w.hub.edit("b", Some("1"));
     fs::create_dir(w.dir.path().join("node_modules")).unwrap();
-    w.hub.keep(home());
+    w.hub.keep(w.dir.path());
     write(&agent, "a", "1");
     wait_for("the agent's edit", || w.hub.files().contains_key("a"));
     wait_for("the person's folder", || person.dir().join("b").exists());
     assert!(agent.dir().join("node_modules").exists());
 }
 
+/// The next hub has the lock already, and will never hear of a connection that went to the last one.
+#[test]
+fn a_connection_that_ended_with_the_last_hub_is_not_waited_for() {
+    // This process is the hub, as far as its file says.
+    home();
+    for is_taken in [false, true] {
+        let last = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(last.local_addr().unwrap()).unwrap();
+        if is_taken {
+            last.accept().unwrap();
+        }
+        drop(last);
+        let begun = Instant::now();
+        assert_eq!(local::is_with_hub(&stream).unwrap_err().kind(), ErrorKind::ConnectionReset);
+        assert!(begun.elapsed() < Duration::from_secs(10), "{is_taken}: {:?}", begun.elapsed());
+    }
+}
+
 /// Its network is open, and nobody has asked the person.
 #[test]
 fn one_of_the_crew_gets_no_secrets_of_the_person() {
     let w = World::new();
-    fs::write(w.dir.path().join(".env"), "KEY=1").unwrap();
+    fs::write(w.dir.path().join(".gitignore"), "config.json\n").unwrap();
+    w.hub.edit(".gitignore", Some("config.json\n"));
+    for name in [".env", "config.json"] {
+        fs::write(w.dir.path().join(name), "KEY=1").unwrap();
+    }
     fs::create_dir_all(w.dir.path().join("node_modules/x")).unwrap();
     fs::write(w.dir.path().join("node_modules/x/.env"), "KEY=1").unwrap();
     let (ann, crew) = (w.agent("ann"), w.session("s1"));
     crew.joins_crew().unwrap();
-    w.hub.keep(home());
+    w.hub.keep(w.dir.path());
     for agent in [&ann, &crew] {
         agent.call("save", json!({})).unwrap();
         wait_for("what is installed", || agent.dir().join(".knujia/desk/brought").exists());
         assert!(agent.dir().join("node_modules/x").exists());
     }
-    let has = |agent: &Client| [".env", "node_modules/x/.env"].map(|path| agent.dir().join(path).exists());
-    assert_eq!((has(&ann), has(&crew)), ([true; 2], [false; 2]));
+    let has = |agent: &Client| [".env", "config.json", "node_modules/x/.env"].map(|path| agent.dir().join(path).exists());
+    assert_eq!((has(&ann), has(&crew)), ([true; 3], [false; 3]));
 }
 
 #[test]
 fn the_keeper_does_the_work_of_a_command() {
     let w = World::new();
     let (ann, bob) = (w.agent("ann"), w.agent("bob"));
-    w.hub.keep(home());
+    w.hub.keep(w.dir.path());
     write(&ann, "a", "1");
     let answer = ann.call("save", json!({ "note": "x" })).unwrap();
     assert_eq!((answer.reply.get("n"), w.hub.files()["a"].as_str()), (Some(&json!(1)), "1"));
@@ -521,7 +544,7 @@ fn the_hub_hears_that_an_agents_program_has_ended() {
     agent.lives_in_what_started_us();
     let file = agent.dir().join(".knujia/desk/program");
     let mut program: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    w.hub.keep(home());
+    w.hub.keep(w.dir.path());
     // It has looked, and whoever started this test is still there.
     write(&agent, "a", "1");
     wait_for("the edit", || w.hub.files().contains_key("a"));
@@ -557,7 +580,7 @@ fn an_agent_becomes_nobody_else_whatever_it_writes_into_its_directory() {
             symlink(bob.dir().join(".knujia"), &own).unwrap();
         }),
     ];
-    w.hub.keep(home());
+    w.hub.keep(w.dir.path());
     for (lie, tell) in lies {
         config.write(ann.dir()).unwrap();
         tell();

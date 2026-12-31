@@ -1,7 +1,7 @@
 //! A real hub without a server, and agents whose directories are in memory.
 
 use super::hints;
-use knujia_core::commands::{Call, Mark, find};
+use knujia_core::commands::{self, Call, Mark, Missing, find};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::merge::has_markers;
 use knujia_core::objects::{self, EMPTY_TREE, Edits, FileRef, Kind};
@@ -151,19 +151,7 @@ impl World {
 
     /// What is on the disk if the hub is killed right now, and a new hub that begins from there.
     pub fn killed(&self) -> World {
-        let home = tempfile::tempdir().unwrap();
-        let (from, to) = (self.home.path().join("hub/projects"), home.path().join("hub/projects"));
-        std::fs::create_dir_all(&to).unwrap();
-        // Nobody else writes meanwhile, so this is exactly what the last transaction left.
-        let copied = self.project.write(|_| {
-            for name in ["test.db", "test.db-wal"] {
-                if from.join(name).exists() {
-                    std::fs::copy(from.join(name), to.join(name))?;
-                }
-            }
-            Ok(())
-        });
-        copied.unwrap();
+        let home = copy(&self.project);
         let hub = Hub::open(home.path()).unwrap();
         let project = hub.project("test").unwrap();
         World { hub, project, home, host: None }
@@ -204,6 +192,10 @@ impl World {
         self.project.read(|view| texts(view, view.head()?.tree)).unwrap()
     }
 
+    pub fn files_of(&self, tree: Hash) -> BTreeMap<String, String> {
+        self.project.read(|view| texts(view, tree)).unwrap()
+    }
+
     /// Everybody has been silent for too long, and the hub sees it.
     pub fn time_out(&self) {
         self.project.let_pass(HALF_AN_HOUR);
@@ -228,11 +220,48 @@ impl Drop for Line {
     }
 }
 
+/// The first call that an error advises, with something wherever words have to be filled in. `None` if
+/// a place has to be chosen.
+fn first_call(text: &str) -> Option<(&'static str, Value)> {
+    let (name, mut args) = hints::calls(text).unwrap().into_iter().next()?;
+    let command = find(name).ok()?;
+    for field in command.fields {
+        let is_open = args.get(field.name()).map_or(field.missing == Missing::Fails, |said| said.as_str().is_some_and(|said| said.starts_with('<')));
+        match (field.name(), &field.kind) {
+            _ if !is_open => {}
+            (name, commands::Kind::Word(words)) => _ = args.insert(name.into(), words[0].into()),
+            (name @ ("text" | "why" | "summary" | "note" | "options"), _) => _ = args.insert(name.into(), "The parcel is heavy".into()),
+            _ => return None,
+        }
+    }
+    Some((command.name, args.into()))
+}
+
+/// What a hub that begins with everything that is on the disk now has.
+fn copy(project: &Project) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let to = home.path().join("hub/projects/test.db");
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    // Nobody else writes meanwhile, so this is exactly what the last transaction left.
+    let copied = project.write(|tx| {
+        let from: String = tx.value("SELECT file FROM pragma_database_list WHERE name = 'main'", ())?.unwrap();
+        for (from, to) in [(from.clone(), to.clone()), (from + "-wal", to.with_extension("db-wal"))] {
+            if Path::new(&from).exists() {
+                std::fs::copy(from, to)?;
+            }
+        }
+        Ok(())
+    });
+    copied.unwrap();
+    home
+}
+
 fn texts(source: &dyn objects::Source, tree: Hash) -> Result<BTreeMap<String, String>> {
     objects::files(source, tree)?.into_iter().map(|(path, file)| Ok((path, String::from_utf8_lossy(&source.blob(file.hash)?).into_owned()))).collect()
 }
 
 /// Whoever has a directory: an agent, or a person.
+#[derive(Clone)]
 pub struct Agent {
     project: Arc<Project>,
     pub who: Caller,
@@ -244,6 +273,8 @@ pub struct Agent {
     pub workspace: Option<WorkspaceId>,
     pub stamp: u64,
     pub turn: u64,
+    /// What its client has seen in it last.
+    seen: Option<BTreeMap<String, (Kind, Arc<[u8]>)>>,
     /// What its program has read since the last call.
     pub has_read: Vec<Read>,
     /// Calls whose answers have arrived since the last one.
@@ -258,7 +289,7 @@ fn count() -> u64 {
 
 impl Agent {
     fn new(project: &Arc<Project>, who: Caller) -> Agent {
-        Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, has_read: vec![], got: vec![] }
+        Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, seen: None, has_read: vec![], got: vec![] }
     }
 
     /// An agent of a project that is served by somebody else.
@@ -284,7 +315,7 @@ impl Agent {
     /// Forgets which snapshot the directory holds, so that every file counts as an edit.
     pub fn start_over(&mut self) {
         self.base.clear();
-        (self.tree, self.workspace, self.stamp, self.turn) = (*EMPTY_TREE, None, count(), 0);
+        (self.tree, self.workspace, self.stamp, self.turn, self.seen) = (*EMPTY_TREE, None, count(), 0, None);
     }
 
     // --- Its files ---
@@ -343,7 +374,11 @@ impl Agent {
             }
         }
         edits.extend(self.base.keys().filter(|path| !now.contains_key(*path)).map(|path| (path.clone(), None)));
-        self.turn += 1;
+        // Only something new is later than the last time.
+        if self.seen.as_ref() != Some(&self.files) {
+            self.turn += 1;
+            self.seen = Some(self.files.clone());
+        }
         (Desk { workspace: self.workspace, tree: self.tree, stamp: self.stamp, turn: self.turn, edits, read: std::mem::take(&mut self.has_read), stays: false }, blobs)
     }
 
@@ -382,7 +417,7 @@ impl Agent {
         }
         let tree = self.project.read(|view| objects::files(view, to.tree)).unwrap();
         assert_eq!(self.base, tree, "the directory of {} isn't what it should be", self.who.name);
-        (self.tree, self.workspace, self.stamp, self.turn) = (to.tree, to.workspace, count(), 0);
+        (self.tree, self.workspace, self.stamp, self.turn, self.seen) = (to.tree, to.workspace, count(), 0, Some(self.files.clone()));
     }
 
     /// A command, as its client makes it. Every call in every test checks that the directory then
@@ -403,9 +438,35 @@ impl Agent {
     }
 
     pub fn fails(&mut self, command: &str, args: Value) -> Error {
-        match self.call(command, args) {
-            Err(error) => error,
+        match self.call(command, args.clone()) {
+            Err(error) => {
+                self.obey(command, &args, &error);
+                error
+            }
             Ok(reply) => panic!("{} {command} should have failed, but: {reply:#}", self.who.name),
+        }
+    }
+
+    /// Whoever hears an error does what it says first, word by word, and asks nobody. So every test that
+    /// runs into one does the same, on a copy of everything. It has to work, or to say something new,
+    /// and to come to an end soon. Only the reader knows what to do if there is no call in it, or one
+    /// with a place that they have to choose.
+    pub fn obey(&self, command: &str, args: &Value, error: &Error) {
+        let home = copy(&self.project);
+        let project = Project::open("test", &home.path().join("hub/projects/test.db"), None).unwrap();
+        let mut me = Agent { project, ..self.clone() };
+        let mut heard = vec![error.clone()];
+        loop {
+            let said = heard.last().unwrap().next.first().cloned().unwrap_or_default();
+            let next = if said.starts_with("Try again") { Some((command, args.clone())) } else { first_call(&said) };
+            let Some((command, args)) = next else { return };
+            assert!(heard.len() < 3, "this goes on and on: {heard:#?}");
+            if said.contains("--model <") {
+                me.who.model = "a-model-of-its-own".into();
+            }
+            let Err(error) = me.call(command, args) else { return };
+            assert!(heard.iter().all(|before| before.message != error.message), "{} is sent in a circle: {error:?}\n{heard:#?}", self.who.name);
+            heard.push(error);
         }
     }
 
@@ -448,6 +509,12 @@ impl Agent {
     pub fn news(&mut self) -> String {
         let news = self.ok("save", json!({}));
         news["news"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Hears that a reviewer has changed something in its work, and says yes to that.
+    pub fn agrees(&mut self) {
+        assert!(self.news().contains("has changed something in it"));
+        assert_eq!(self.ok("review", json!({ "verdict": "approve", "text": "Fine." }))["now"], "It goes on to trunk.");
     }
 
     pub fn land(&mut self, summary: &str) -> Value {

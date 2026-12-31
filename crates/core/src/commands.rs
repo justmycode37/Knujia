@@ -3,7 +3,7 @@
 
 use crate::ids::*;
 use crate::reply::some;
-use crate::{Error, Result, err, words};
+use crate::{Error, Result, err, fail, words};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -336,8 +336,8 @@ pub fn find(name: &str) -> Result<&'static Command> {
     COMMANDS.iter().copied().find(|c| c.name == name).ok_or_else(|| unknown(name))
 }
 
-fn unknown(name: &str) -> Error {
-    err!("unknown_command", "There is no command \"{name}\".").status(404).next(format!("Commands: {}.", some(visible().map(|c| c.name), 99)))
+pub fn unknown(name: &str) -> Error {
+    err!("unknown_command", "There is no command \"{name}\".").status(404)
 }
 
 /// Reads what an agent gave a command.
@@ -471,8 +471,7 @@ fn clean_fields(fields: &[Field], mut map: Map<String, Value>, at: &str) -> Resu
     let missing: Vec<&Field> = fields.iter().filter(|field| matches!(field.missing, Missing::Fails) && is_empty(&out, field)).collect();
     if !missing.is_empty() {
         let names = missing.iter().map(|field| format!("\"{}\"", path(field.name()))).collect::<Vec<_>>().join(" and ");
-        let error = err!("bad_input", "{names} {} missing.", if missing.len() == 1 { "is" } else { "are" });
-        return Err(missing.iter().filter(|field| !field.about.is_empty()).fold(error, |error, field| error.next(format!("{}: {}", field.name(), field.about))));
+        fail!("bad_input", "{names} {} missing.", if missing.len() == 1 { "is" } else { "are" });
     }
     for field in fields {
         let empty = is_empty(&out, field);

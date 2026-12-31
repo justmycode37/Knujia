@@ -5,7 +5,7 @@ use crate::disk::{self, Stat, Way, What};
 use crate::ignore::Ignore;
 use crate::{Own, private};
 use knujia_core::objects::FileRef;
-use knujia_core::paths::is_reserved_name;
+use knujia_core::paths::{self, is_reserved_name};
 use knujia_core::Result;
 use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd};
@@ -89,19 +89,20 @@ impl Wanted<'_> {
 /// Each thing appears in one step, so nobody finds half of a `node_modules`. It is first made in
 /// `own`, on the same disk.
 ///
-/// With `secrets` that includes files such as `.env`: it is the same person on the same computer, and
-/// without them the product doesn't start here. Nothing that came like this ever goes to a hub, also
-/// if whoever works here changes what is ignored.
-pub fn bring(from: &Path, to: &Path, own: &Own, secrets: bool) -> Result<()> {
+/// With `files` that includes single ones, such as `.env`: it is the same person on the same computer,
+/// and without them the product doesn't start here. Otherwise only directories come along, without
+/// the secrets in them, because a file that somebody has named in a `.gitignore` is private. Nothing
+/// that came like this ever goes to a hub, also if whoever works here changes what is ignored.
+pub fn bring(from: &Path, to: &Path, own: &Own, files: bool) -> Result<()> {
     let (source, target) = (disk::open_root(from)?, disk::open_root(to)?);
-    let done = below(source.as_fd(), target.as_fd(), "", &Ignore::defaults(), &To { own, secrets }, 0);
+    let done = below(source.as_fd(), target.as_fd(), "", &Ignore::defaults(), &To { own, files }, 0);
     _ = disk::remove_all(own.as_fd(), NEXT);
     done
 }
 
 struct To<'a> {
     own: &'a Own,
-    secrets: bool,
+    files: bool,
 }
 
 /// What is about to appear.
@@ -118,6 +119,9 @@ fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore
         }
         let path = format!("{path}{name}");
         if ignore.ignores(&path, what == What::Dir) {
+            if !to.files && what != What::Dir {
+                continue;
+            }
             // The programs in a Python environment point to where it was made. Whatever an agent
             // installs with them would end up in somebody else's.
             let is_python = || Ok::<_, Errno>(disk::open_dir(source, &name)?.is_some_and(|dir| matches!(disk::stat(dir.as_fd(), "pyvenv.cfg"), Ok(Some(_)))));
@@ -126,7 +130,7 @@ fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore
             }
             _ = disk::remove_all(own, NEXT);
             // Only a head start. Whoever needs it can still make it.
-            if copy(source, &name, own, NEXT).is_ok() && (to.secrets || !private::is_secret(source, &name) && private::take_out(own, NEXT).is_ok()) {
+            if copy(source, &name, own, NEXT).is_ok() && (to.files || !paths::is_secret(&name) && private::take_out(own, NEXT).is_ok()) {
                 private::add(to.own, &[path])?;
                 match disk::move_to(own, NEXT, target, &name) {
                     Err(Errno::EXIST | Errno::NOTEMPTY) => {}

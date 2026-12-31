@@ -12,15 +12,24 @@ use std::path::Path;
 const BEGIN: &str = "<!-- knujia: written by \"knujia connect\", removed by \"knujia disconnect\" -->\n";
 const END: &str = "<!-- end of knujia -->\n";
 
+/// Has the name of the project while it is being made. If that was interrupted, the next one goes on.
+const UNFINISHED: &str = ".knujia/unfinished";
+
+pub fn is_unfinished(dir: &Path) -> bool {
+    dir.join(UNFINISHED).exists()
+}
+
 /// `knujia init [name] [--hub address] [--yes]`: makes a project of this directory, with the
 /// history it has in Git.
 pub fn init(words: &[String]) -> Result<Reply> {
     let dir = std::env::current_dir()?;
-    if let Some((there, _)) = local::find(&dir)? {
+    let begun = std::fs::read_to_string(dir.join(UNFINISHED)).ok();
+    let found = local::find(&dir)?;
+    if let Some((there, _)) = found.as_ref().filter(|_| begun.is_none()) {
         return Err(err!("already_set_up", "This already is a Knujia project, in {}.", there.display()).next("knujia connect tells the agent programs about it."));
     }
     let mut name = None;
-    let mut hub = None;
+    let mut hub = found.map(|(_, config)| config.hub);
     let mut yes = false;
     let mut words = words.iter();
     while let Some(word) = words.next() {
@@ -36,7 +45,8 @@ pub fn init(words: &[String]) -> Result<Reply> {
     Edit::new(&dir, "AGENTS.md")?;
     let person = Person::at(&hub.map_or_else(local::own_hub, Ok)?)?;
     let projects = person.projects()?;
-    let name = match name {
+    let name = match begun.or(name) {
+        Some(name) if is_unfinished(&dir) => name,
         Some(name) if projects.contains(&name) => return bring(&person, &name, &dir),
         Some(name) => name,
         None => {
@@ -46,15 +56,21 @@ pub fn init(words: &[String]) -> Result<Reply> {
             std::iter::once(name.clone()).chain(more).find(|name| !projects.contains(name)).unwrap_or(name)
         }
     };
-    person.create_project(&name)?;
+    std::fs::create_dir_all(dir.join(".knujia"))?;
+    std::fs::write(dir.join(UNFINISHED), &name)?;
+    if !projects.contains(&name) {
+        person.create_project(&name)?;
+    }
     person.settle_in(&name, &dir)?;
     let client = Client::find(&dir, Who::default())?;
     let mut history = None;
     if repository.is_some() {
-        // The files come in without it too.
         history = Some(match client.call("import", json!({ "from": dir })) {
-            Ok(_) => "from Git, which stays as it is".into(),
-            Err(error) => format!("Git's history isn't here: {}", error.message),
+            // The files come in without it too. But if it's no fault of Git's, the next try may bring it.
+            Err(error) if error.code.contains("git") => format!("Git's history isn't here: {}", error.message),
+            // Nobody has waited for the end of the last try, but the hub got there.
+            Err(error) if !error.is("not_empty") => return Err(error),
+            _ => "from Git, which stays as it is".into(),
         });
     }
     let here = PROGRAMS.iter().filter(|p| p.is_here()).map(|p| p.title).collect::<Vec<_>>();
@@ -62,6 +78,7 @@ pub fn init(words: &[String]) -> Result<Reply> {
     // What isn't in Git yet, or everything if there is no Git. In one step, as the hub finds out by
     // itself how the project is tested from then on, and the next one would have to wait for that.
     land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet, and what tells the agent programs about Knujia.")?;
+    std::fs::remove_file(dir.join(UNFINISHED))?;
     let rules = client.call("policy", json!({}))?;
     let checks = rules.reply.get("policy").and_then(|policy| policy["checks"].as_array()).into_iter().flatten().filter_map(|check| check["run"].as_str());
     let mut reply = reply! { "project": name, "history": history, "checks": some(checks, 9) };

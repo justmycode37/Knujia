@@ -4,7 +4,7 @@ use knujia_client::{Person, local};
 use knujia_core::reply::{Reply, some};
 use knujia_core::{Result, err, fail, reply};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -12,8 +12,9 @@ pub fn stop() -> Result<Reply> {
     Ok(reply! { "hub": if local::stop()? { "stopped, and starts again when somebody needs it" } else { "wasn't running" } })
 }
 
-/// `knujia login <hub> <code>`: from now on this person can use that hub from this computer.
-/// Without anything behind it, it says what to type on another one.
+/// `knujia login <hub>`: from now on this person can use that hub from this computer. It asks for the code,
+/// because everybody on a computer can read with what words a program was started. Without anything behind
+/// it, it says what to type on another one.
 pub fn login(words: &[String]) -> Result<Reply> {
     match words {
         [] => {
@@ -22,18 +23,23 @@ pub fn login(words: &[String]) -> Result<Reply> {
             let port = hub.rsplit(':').next().filter(|_| local::is_local(&hub));
             let tunnel = port.map(|port| format!("ssh -NL 7400:127.0.0.1:{port} <this computer>, in a terminal that stays open"));
             let address = if tunnel.is_some() { "http://localhost:7400" } else { &hub };
-            Ok(reply! { "on_the_other_computer": tunnel.into_iter().chain([format!("knujia login {address} {code}")]).collect::<Vec<_>>(), "the_code": "is good for two minutes, once" })
+            Ok(reply! { "on_the_other_computer": tunnel.into_iter().chain([format!("knujia login {address}")]).collect::<Vec<_>>(), "the_code_it_asks_for": code, "good_for": "two minutes, once" })
         }
-        [hub, code] => {
+        [hub] => {
             let mut hub = hub.trim_end_matches('/').to_string();
             // Behind this number is only the hub that this computer may start. Any other is the end of a tunnel.
             if local::is_local(&hub) && local::known_hub()?.as_ref() != Some(&hub) {
                 hub = hub.replacen("127.0.0.1", "localhost", 1);
             }
-            let projects = Person::log_in(&hub, code)?.projects()?;
+            if std::io::stdin().is_terminal() {
+                eprint!("The code: ");
+            }
+            let mut code = String::new();
+            std::io::stdin().lock().take(100).read_line(&mut code)?;
+            let projects = Person::log_in(&hub, code.trim())?.projects()?;
             Ok(reply! { "hub": &hub, "projects": some(&projects, 20), "next": [format!("In an empty directory, knujia init <project> --hub {hub} brings one of them here.")] })
         }
-        _ => Err(err!("bad_input", "It is knujia login <hub> <code>.").next("knujia login, without anything behind it, prints both where the person has access.")),
+        _ => Err(err!("bad_input", "It is knujia login <hub>, and then it asks for the code.").next("knujia login, without anything behind it, prints both where the person has access.")),
     }
 }
 

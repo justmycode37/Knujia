@@ -77,7 +77,7 @@ fn worker(base: &str, w: &Worker, alone: bool, crew: &[Seat]) -> Html {
     html! {
         li class=[look.map(|look| format!("beside {look}"))] data-who=(w.face.name) data-look=[look] data-strand[strand] data-tries=[(w.tries > 0).then_some(w.tries)] data-tested[w.tested]
             style={ "--agent:" (colour(w.face.n)) } {
-            button type="button" popovertarget=(id) aria-label=[(!alone).then(|| format!("{} {}", w.face.name, w.does))] {
+            button type="button" popovertarget=(id) aria-label=[(!alone).then(|| format!("{} {}", w.face.name, w.does).trim_end().to_string())] {
                 @if alone { span class="does" { b { (w.face.name) } " " (w.does) } }
                 (mark(w.face.n, w.face.mood.word(), "stands", None))
             }

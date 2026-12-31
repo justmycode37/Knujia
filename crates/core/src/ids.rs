@@ -31,7 +31,7 @@ macro_rules! ids {
                     let text = text.trim();
                     let digits = text.strip_prefix($letter).or_else(|| text.strip_prefix(&$letter.to_lowercase())).unwrap_or(text);
                     number(digits).map($name).ok_or_else(|| {
-                        err!("bad_id", concat!("\"{}\" is not a ", $word, " id. They look like ", $letter, "12."), text)
+                        err!("bad_input", concat!("\"{}\" is not a ", $word, " id. They look like ", $letter, "12."), text)
                     })
                 }
             }
@@ -93,6 +93,19 @@ pub enum Ref {
     Checkpoint(CheckpointId),
 }
 
+impl fmt::Display for Ref {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Ref::Task(id) => id.fmt(f),
+            Ref::Workspace(id) => id.fmt(f),
+            Ref::Submission(id) => id.fmt(f),
+            Ref::Change(id) => id.fmt(f),
+            Ref::Message(id) => id.fmt(f),
+            Ref::Checkpoint(id) => id.fmt(f),
+        }
+    }
+}
+
 /// Reads an id of any kind. `None` if it is something else, such as a name or a path.
 pub fn parse_ref(text: &str) -> Option<Ref> {
     let text = text.trim();
@@ -119,7 +132,7 @@ mod tests {
             assert_eq!(text.parse::<TaskId>().unwrap(), TaskId(12));
         }
         for text in ["C12", "T", "", "T-1", "T1.5", "T99999999999999999999"] {
-            assert!(text.parse::<TaskId>().unwrap_err().is("bad_id"), "{text}");
+            assert!(text.parse::<TaskId>().unwrap_err().is("bad_input"), "{text}");
         }
     }
 

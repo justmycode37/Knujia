@@ -39,6 +39,12 @@ impl Error {
         self
     }
 
+    /// Adds what has to be done before anything else.
+    pub fn first(mut self, step: impl Into<String>) -> Error {
+        self.next.insert(0, step.into());
+        self
+    }
+
     pub fn with(mut self, key: &str, value: impl serde::Serialize) -> Error {
         self.data.insert(key.into(), serde_json::to_value(value).unwrap_or(Value::Null));
         self
@@ -115,7 +121,7 @@ impl<E: std::error::Error> From<E> for Error {
     }
 }
 
-/// Makes an [`Error`]: `err!("task_closed", "{task} is done.")`.
+/// Makes an [`Error`]: `err!("over", "{task} is done.")`.
 #[macro_export]
 macro_rules! err {
     ($code:expr, $($message:tt)+) => { $crate::Error::new($code, format!($($message)+)) };

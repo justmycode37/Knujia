@@ -8,11 +8,11 @@ use crate::disk::{self, Way, What};
 use crate::ignore::Ignore;
 use crate::Own;
 use knujia_core::objects::Kind;
-use knujia_core::paths::{MOST_DIRS, fold_name, is_reserved_name, path_problem};
+use knujia_core::paths::{self, MOST_DIRS, fold_name, is_reserved_name, path_problem};
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::sync::Arc;
 
@@ -22,20 +22,13 @@ const LIST: &str = "private";
 /// As far as we read it. With half of it, the other half would be sent.
 const MOST: u64 = 64 << 20;
 
-/// Whether something is a secret: by its name, or because a private key is in it.
+/// For something that isn't read anyway.
 pub fn is_secret(dir: BorrowedFd, name: &str) -> bool {
-    let has_key = || matches!(disk::read(dir, name), Ok(Some((_, data))) if data.windows(16).any(|part| part == b"PRIVATE KEY-----"));
-    let name = name.to_ascii_lowercase();
-    match name.rsplit_once('.') {
-        Some(("", "env")) | Some((_, "p12" | "pfx")) => true,
-        Some((_, "pem" | "key")) => has_key(),
-        Some((_, end)) => name.starts_with(".env.") && !["example", "sample", "template"].contains(&end),
-        None => ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].contains(&&*name),
-    }
+    paths::is_secret(name) || matches!(disk::read(dir, name), Ok(Some((_, data))) if paths::is_private_key(name, &data))
 }
 
-/// The paths in the list, as `is_listed` wants them.
-pub fn listed(own: &Own) -> Result<HashSet<String>> {
+/// The paths in the list, under what `is_listed` looks for.
+pub fn listed(own: &Own) -> Result<HashMap<String, String>> {
     let mut text = vec![];
     match own.file(LIST, OFlags::RDONLY) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -44,12 +37,12 @@ pub fn listed(own: &Own) -> Result<HashSet<String>> {
     if text.len() as u64 > MOST {
         return Err(Error::other(format!("the list \"{LIST}\" is too long")));
     }
-    Ok(String::from_utf8_lossy(&text).lines().filter(|line| !line.is_empty()).map(|path| fold_name(path).into()).collect())
+    Ok(String::from_utf8_lossy(&text).lines().filter(|line| !line.is_empty()).map(|path| (fold_name(path).into(), path.into())).collect())
 }
 
 /// Somebody else can also land another spelling of a directory.
-pub fn is_listed(list: &HashSet<String>, path: &str) -> bool {
-    !list.is_empty() && list.contains(&*fold_name(path))
+pub fn is_listed(list: &HashMap<String, String>, path: &str) -> bool {
+    !list.is_empty() && list.contains_key(&*fold_name(path))
 }
 
 /// Two may do this at the same time, and one that died may have left half a line.
@@ -84,10 +77,13 @@ impl Walk<'_> {
         if !self.coming.keys().any(|at| at.starts_with(path) || path.starts_with(at)) {
             return Ok(());
         }
-        let rules = |dir: BorrowedFd, name: &str| disk::read(dir, name).ok().flatten().filter(|(file, _)| file.kind != Kind::Link).map(|(_, text)| text);
-        let is = rules(dir, ".gitignore");
+        let rules = |dir: BorrowedFd, name: &str| Ok::<_, Errno>(disk::read(dir, name)?.filter(|(file, _)| file.kind != Kind::Link).map(|(_, text)| text));
+        let is = rules(dir, ".gitignore")?;
         let comes = match self.coming.get(path) {
-            Some(true) => self.new.to(&format!("{path}.gitignore"))?.and_then(|(dir, name)| rules(dir, name)),
+            Some(true) => match self.new.to(&format!("{path}.gitignore"))? {
+                Some((dir, name)) => rules(dir, name)?,
+                None => None,
+            },
             Some(false) => None,
             None => is.clone(),
         };
@@ -100,11 +96,17 @@ impl Walk<'_> {
                 if !new.ignores(&path, is_dir) {
                     self.out.push(path);
                 }
-            } else if is_dir
-                && depth < MOST_DIRS
-                && let Some(below) = disk::open_dir(dir, &name).or_else(|e| if e == Errno::ACCESS { Ok(None) } else { Err(e) })?
-            {
-                self.dir(below.as_fd(), &format!("{path}/"), &old, &new, depth + 1)?;
+            } else if is_dir && depth < MOST_DIRS {
+                let looked = match disk::open_dir(dir, &name) {
+                    Ok(Some(below)) => self.dir(below.as_fd(), &format!("{path}/"), &old, &new, depth + 1),
+                    other => other.map(drop),
+                };
+                match looked {
+                    Err(e @ (Errno::MFILE | Errno::NFILE | Errno::NOMEM)) => return Err(e),
+                    // It may open again, and by then nobody knows any more what was ignored in it.
+                    Err(_) => self.out.push(path),
+                    Ok(()) => {}
+                }
             }
         }
         Ok(())
@@ -113,7 +115,7 @@ impl Walk<'_> {
 
 /// Takes the secrets out of a directory that was copied as a whole.
 pub fn take_out(dir: BorrowedFd, name: &str) -> rustix::io::Result<()> {
-    if is_secret(dir, name) {
+    if paths::is_secret(name) || paths::can_hold_keys(name) && is_secret(dir, name) {
         return disk::remove_all(dir, name);
     }
     let Some(inside) = disk::open_dir(dir, name)? else { return Ok(()) };

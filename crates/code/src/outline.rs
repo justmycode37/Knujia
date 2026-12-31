@@ -248,6 +248,9 @@ pub(crate) fn is_markdown(path: &str) -> bool {
 
 /// A grammar for Markdown would cost more than all of this file.
 pub(crate) fn headings(text: &[u8]) -> Vec<Symbol> {
+    if text.len() > crate::MAX_TEXT {
+        return vec![];
+    }
     let text = String::from_utf8_lossy(text);
     let mut found: Vec<(usize, usize, String)> = vec![];
     let mut fence: Option<&str> = None;

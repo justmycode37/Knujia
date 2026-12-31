@@ -96,7 +96,7 @@ fn undo_goes_back_to_what_was_saved_and_forward_again() {
     let mut ann = world.agent("ann");
     // Whoever wants something gone that has landed hears how.
     let nothing = ann.fails("undo", json!({}));
-    assert!(nothing.is("nothing_to_undo") && nothing.next[0].contains("undo <change>"), "{nothing:?}");
+    assert!(nothing.is("nothing_to_undo") && nothing.next[0].contains("undo <change> --why"), "{nothing:?}");
     ann.start("One");
     assert!(ann.fails("undo", json!({})).is("nothing_to_undo"));
     ann.write("a.txt", "good\n");

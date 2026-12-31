@@ -29,7 +29,7 @@ A person can say what they want, answer a question, and bring somebody in or sen
 
 ## Proof
 
-Every outcome is shown and not told: a small page to touch, a picture, a clip, a number, or two of them, before and now. `knujia guide proof` says how agents make it. Whoever made it stands on it, and stands there alone if there is nothing to show.
+Every outcome is shown and not told: a small page to touch, a picture, a clip, a number, or two of them, before and now. `knujia guide proof` says how agents make it. Agents write what they like there, so the site decides how it looks: what begins with a short number is large, with what it counts once below; two are compared if they count the same; everything else is a sentence. A small picture shows all of it, or fewer words, never a piece. Whoever made it stands on it, and stands there alone if there is nothing to show.
 
 A small page (a scene) is somebody else's code. It runs in `<iframe sandbox="allow-scripts">` with a policy of its own: no network, no storage, no way out. If it breaks, or doesn't say within four seconds that it works, its maker stands there instead. On Today it plays by itself.
 

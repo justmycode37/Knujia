@@ -1,6 +1,7 @@
 //! What nobody has to think about: a project stays small, and there is a good copy of it. All of it
 //! happens beside the work of others, in small steps, once a day.
 
+use crate::mirror;
 use crate::db::{Db, damaged, is_damaged};
 use crate::project::{Project, View, chain, select};
 use crate::rows::{Change, Row};
@@ -47,7 +48,7 @@ pub fn copied(dir: &Path, project: &str) -> Option<Millis> {
 /// too many in this one have the project open.
 pub fn go_back(dir: &Path, project: &str) -> Result<()> {
     if copied(dir, project).is_none() {
-        return Err(err!("no_copy", "There is no copy of {project}.").status(409).next("There is one a day after a project has begun."));
+        return Err(err!("not_found", "There is no copy of {project}.").status(409).next("There is one a day after a project has begun."));
     }
     let part = dir.join("projects").join(format!("{project}.part"));
     std::fs::copy(backup(dir, project), &part)?;
@@ -72,8 +73,8 @@ pub fn change_places(dir: &Path) -> Result<()> {
                 std::fs::rename(&old, aside.join(format!("{project}.{end}")))?;
             }
         }
-        // Git may know more than the copy. It grows back out of it.
-        _ = std::fs::rename(dir.join("git").join(format!("{project}.git")), aside.join("git"));
+        // Git may know more than the copy. It grows back out of it, and what came before stays.
+        _ = std::fs::rename(mirror::place(dir, &project), aside.join("git"));
         plug::moment();
         std::fs::rename(new, new.with_extension("db"))?;
     }

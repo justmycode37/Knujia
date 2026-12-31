@@ -581,7 +581,7 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
                     "You are on no task. Call start for the next one."
                 });
                 reply.put("you_landed", done.iter().map(landed).collect::<Vec<_>>());
-                reply.put("not_on_trunk", work::not_on_trunk(view, false)?);
+                reply.put("not_on_trunk", crate::taken::not_on_trunk(view, false)?);
             }
         }
         Ok(reply)

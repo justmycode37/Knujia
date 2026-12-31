@@ -7,6 +7,8 @@ use knujia_hub::rows::Change;
 use knujia_core::Hash;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, Edits, FileRef, Kind};
+use knujia_core::commands::Call;
+use knujia_core::wire::Blobs;
 use knujia_hub::Topic;
 use knujia_hub::checking::Trouble;
 use serde_json::json;
@@ -650,8 +652,8 @@ fn proof_is_kept_by_its_contents() {
     ann.write("old.png", "old");
     ann.write("new.png", "new");
     ann.write("net.html", "<main><img src='https://example.com/a.png'></main>");
-    let land = |proof: &str| json!({ "summary": "One", "why": "-", "proof": [proof, "1.4 s -> 2 ms"] });
-    assert!(ann.fails("land", land("gone.png")).is("no_proof"));
+    let land = |proof: &str| json!({ "summary": "One", "why": "-", "proof": [proof, "1.4 s -> `2 ms`"] });
+    assert!(ann.fails("land", land("gone.png")).is("bad_proof"));
     assert!(ann.fails("land", land("/timetable")).next[0].contains("a picture"));
     assert!(ann.fails("land", land("net.html")).is("bad_proof"));
     // What the website wouldn't show is refused while somebody can still give something else.
@@ -669,7 +671,7 @@ fn proof_is_kept_by_its_contents() {
     ann.write("a.txt", "b");
     let two = json!({ "summary": "Two", "why": "-", "people": "It is faster", "proof": ["split/order.py: only total() is faster", "All tests pass", "105 tests of landing pass", "Unit tests: 19 -> 24", "total() 1.4 s -> 2 ms", "1.4 s -> 2 ms"] });
     let id = ann.ok("land", two)["landed"].as_str().unwrap().parse().unwrap();
-    assert_eq!(world.project.outcome(id).unwrap().proof, Some(knujia_hub::view::Proof::Race("1.4 s".into(), "2 ms".into())));
+    assert_eq!(world.project.outcome(id).unwrap().proof, Some(knujia_hub::view::Proof::Text { before: Some("1.4 s".into()), now: "2 ms".into() }));
 }
 
 #[test]
@@ -993,10 +995,35 @@ fn a_solo_agent_hears_no_team_rules_and_stops_on_the_last_land() {
     ann.write("b.txt", "2\n");
     let last = ann.land("Second");
     assert_eq!(last["nothing"], "Nothing is left for you. Stop.", "{last:#}");
-    // Once a colleague is here, team rules come once on start.
+    // As soon as somebody else is here, both hear how a team works, and only once.
     let mut ben = world.agent("ben");
-    let team_start = ben.start("Colleague work");
-    assert!(team_start["team_rules"].as_str().is_some_and(|s| s.contains("Team active:")), "{team_start:#}");
-    let again = ben.ok("start", json!({}));
-    assert!(again.get("team_rules").is_none(), "{again:#}");
+    let replies = [ben.start("Colleague work"), ann.save(), ben.save(), ann.save()];
+    assert_eq!(replies.each_ref().map(|reply| reply["team_rules"].to_string().contains("Team active:")), [true, true, false, false], "{replies:#?}");
+}
+
+#[test]
+fn whoever_looks_at_their_own_work_in_line_again_hears_it_when_something_happens() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.rules(json!({ "approvals": 1 }));
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.land("One");
+    let looks = |who: &knujia_hub::Caller, args| world.project.call(who, "", &Call::read("show", args).unwrap(), None, &Blobs::new()).unwrap();
+    let (me, it) = (ann.who.clone(), json!({ "what": "S2" }));
+    assert!(looks(&me, it.clone()).until.is_empty(), "the first look is answered at once");
+    assert!(looks(&ben.who, it.clone()).until.is_empty() && looks(&ben.who, it.clone()).until.is_empty(), "it isn't theirs");
+    assert!(looks(&me, json!({ "what": "S2", "path": "." })).until.is_empty(), "they want to read it");
+    assert_eq!(looks(&me, it.clone()).until, [Topic::Landing, Topic::Inbox("ann".into())]);
+    // Somebody who wants something of them comes first.
+    ben.ok("say", json!({ "to": "ann", "text": "Why one?" }));
+    let told = looks(&me, it.clone());
+    assert!(told.until.is_empty() && told.reply.get("news").unwrap().to_string().contains("Why one?"), "{:?}", told.reply);
+    assert!(!looks(&me, it.clone()).until.is_empty());
+    ben.ok("start", json!({ "what": "S2" }));
+    ben.ok("review", json!({ "verdict": "approve", "text": "Good." }));
+    let _line = world.line();
+    world.settled();
+    let over = looks(&me, it);
+    assert!(over.until.is_empty() && over.reply.get("state").unwrap().to_string().contains("landed"), "{:?}", over.reply);
 }

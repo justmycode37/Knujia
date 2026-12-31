@@ -6,7 +6,7 @@ use crate::project::View;
 use crate::show::users::is_import;
 use knujia_code::{Change, File, SymbolChange};
 use knujia_core::diff::{hunks, is_text, lines};
-use knujia_core::objects::Source;
+use knujia_core::objects::{Source, portion};
 use knujia_core::{Hash, Result};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -76,25 +76,33 @@ impl View<'_> {
         version.map_or_else(|| Ok(Arc::default()), |hash| self.blob(hash))
     }
 
-    /// Everything known about a version of a file. Empty if there is none, or the language isn't known.
+    /// Everything known about a version of a file. Empty if there is none, or nobody reads such a file.
     pub fn file(&self, path: &str, version: Option<Hash>) -> Result<Arc<File>> {
         let Some(hash) = version else { return Ok(Arc::default()) };
-        self.project.versions.files.get(path, &[version], || Ok(knujia_code::read(path, &self.blob(hash)?)))
+        self.project.versions.files.get(path, &[version], || match knujia_code::will_read(path, self.size(hash)?) {
+            true => Ok(knujia_code::read(path, &self.blob(hash)?)),
+            false => Ok(File::default()),
+        })
     }
 
-    /// Loads bytes of uncached `(path, hash)` pairs from the store, then parses them on all cores.
+    /// Reads those of these files that aren't known yet, on all cores.
     pub fn warm_files<'a>(&self, wanted: impl IntoIterator<Item = (&'a str, Hash)>) -> Result<()> {
         let mut seen = HashSet::new();
         let mut todo = vec![];
         for (path, hash) in wanted {
-            if self.project.versions.files.peek(path, &[Some(hash)]).is_none() && seen.insert((path.to_string(), hash)) {
-                todo.push((path.to_string(), hash, self.blob(hash)?));
+            if self.project.versions.files.peek(path, &[Some(hash)]).is_none() && seen.insert((path, hash)) {
+                let size = self.size(hash)?;
+                if knujia_code::will_read(path, size) {
+                    todo.push((path, hash, size));
+                }
             }
         }
-        if todo.len() > 1 {
-            todo.into_par_iter().for_each(|(path, hash, text)| _ = self.project.versions.read(&path, hash, &text));
-        } else if let Some((path, hash, text)) = todo.pop() {
-            self.project.versions.read(&path, hash, &text);
+        let mut left = &todo[..];
+        while !left.is_empty() {
+            let now = portion(left, |(.., size)| Ok(*size))?;
+            left = &left[now.len()..];
+            let texts = now.iter().map(|(_, hash, _)| self.blob(*hash)).collect::<Result<Vec<_>>>()?;
+            now.par_iter().zip(texts).for_each(|((path, hash, _), text)| _ = self.project.versions.read(path, *hash, &text));
         }
         Ok(())
     }
@@ -139,4 +147,32 @@ fn differing(before: &[u8], after: &[u8]) -> Vec<(RangeInclusive<usize>, RangeIn
 /// `next` for `Queue::next`: how it is called.
 pub fn last(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::Project;
+    use knujia_core::objects::NewObjects;
+
+    #[test]
+    fn what_nobody_reads_is_not_even_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+        let (code, large) = (b"fn a() {}\n".to_vec(), vec![b' '; knujia_code::MAX_TEXT + 1]);
+        let [small, too_large] = [&code, &large].map(|text| Hash::of(text));
+        let mut new = NewObjects::default();
+        new.blobs.extend([(small, code.into()), (too_large, large.into())]);
+        let packed = project.read(|view| view.pack(new)).unwrap();
+        project.write(|tx| tx.put(&packed)).unwrap();
+        // Whoever loads it finds out that it is damaged.
+        project.write(|tx| tx.run("UPDATE objects SET data = x'00' WHERE hash = ?1", (too_large,))).unwrap();
+        project.read(|view| {
+            assert!(view.blob(too_large).is_err());
+            view.warm_files([("a.rs", small), ("b.rs", too_large), ("c.md", too_large), ("d.bin", too_large)])?;
+            assert!(view.project.versions.files.peek("a.rs", &[Some(small)]).is_some_and(|file| file.outline[0].name == "a"));
+            assert!(view.file("b.rs", Some(too_large))?.outline.is_empty());
+            Ok(())
+        }).unwrap();
+    }
 }

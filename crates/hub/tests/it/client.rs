@@ -26,7 +26,7 @@ enum Trouble {
 struct Shared {
     project: Arc<Project>,
     trouble: Mutex<Vec<Trouble>>,
-    keeper: RwLock<Option<Keeper>>,
+    keeper: RwLock<Option<(Keeper, TempDir)>>,
 }
 
 struct Bridge {
@@ -49,8 +49,11 @@ impl Bridge {
         Bridge { address, shared }
     }
 
-    fn keep(&self, home: PathBuf) {
-        *self.shared.keeper.write().unwrap() = Some(Keeper::start(home, self.address.clone()));
+    /// Other tests have their folders in the same home, so this keeper knows only of one.
+    fn keep(&self, folder: &Path) {
+        let home = tempfile::tempdir().unwrap();
+        local::write_private(&home.path().join("places/1"), &folder.canonicalize().unwrap()).unwrap();
+        *self.shared.keeper.write().unwrap() = Some((Keeper::start(home.path().into()), home));
     }
 }
 
@@ -69,7 +72,7 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
         }
         let mut body = vec![0; headers.get("content-length").map_or(0, |n| n.parse().unwrap())];
         stream.read_exact(&mut body).ok()?;
-        let answer = if let (Some(command), Some(keeper)) = (path.strip_prefix("here/"), &*shared.keeper.read().unwrap()) {
+        let answer = if let (Some(command), Some((keeper, _))) = (path.strip_prefix("here/"), &*shared.keeper.read().unwrap()) {
             keeper.answer(command, headers["authorization"].trim_start_matches("Bearer "), &headers["x-knujia-call"], &body)
         } else {
             let trouble = if path.is_empty() { None } else { shared.trouble.lock().unwrap().pop() };
@@ -201,7 +204,7 @@ fn a_picture_that_proves_something_need_not_be_part_of_the_project() {
     write(&agent, ".gitignore", "shots/\n");
     write(&agent, "shots/new.png", "new");
     let land = |proof: &str| agent.call("land", json!({ "summary": "s", "why": "w", "proof": proof }));
-    assert!(land("shots/none.png").unwrap_err().is("no_proof"));
+    assert!(land("shots/none.png").unwrap_err().is("bad_proof"));
     fs::File::create(w.dir.path().join("film.mov")).unwrap().set_len(65 << 20).unwrap();
     assert!(land(w.dir.path().join("film.mov").to_str().unwrap()).unwrap_err().message.contains("at most 64 MB"));
     land(&format!("{} -> shots/new.png", elsewhere.display())).unwrap();
@@ -231,7 +234,7 @@ fn a_team_loses_nothing() {
             agent.call("save", json!({})).unwrap();
         }
         if seed % 2 == 1 {
-            w.hub.keep(home());
+            w.hub.keep(w.dir.path());
         }
         let work = |i: usize| {
             let mut state = seed * 3 + i as u64 + 77;

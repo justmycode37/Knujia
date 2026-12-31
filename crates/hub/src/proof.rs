@@ -48,11 +48,11 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
     if !KINDS.contains(&mime) {
         // Agents take the pages of their product for proof, and the person would see a "/".
         if path.starts_with('/') {
-            return Err(err!("no_proof", "{} is no picture, clip, page or number.", short(path, 80)).next("If it is an address of the product, give a picture of what is there."));
+            return Err(err!("bad_proof", "{} is no picture, clip, page or number.", short(path, 80)).next("If it is an address of the product, give a picture of what is there."));
         }
         // Words and numbers have dots too.
         if !["image", "video", "audio"].contains(&kind) {
-            return Ok(("", reply! { "text": path }));
+            return Ok(("", reply! { "text": path.replace('`', "") }));
         }
         return Err(err!("bad_proof", "Not every browser shows {}.", short(path, 80)).next("Give a png, jpg, webp, gif, mp4, webm or html."));
     }
@@ -60,7 +60,7 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         Some(hash) => hash,
         None => match find(view, tree, path.trim_start_matches("./"))? {
             Some(file) => file.hash,
-            None => return Err(err!("no_proof", "There is no {} in your directory.", short(path, 80)).next("Give its path from the top of the project, or the whole path.")),
+            None => return Err(err!("bad_proof", "There is no {} in your directory.", short(path, 80)).next("Give its path from the top of the project, or the whole path.")),
         },
     };
     if !view.has(hash, false)? {

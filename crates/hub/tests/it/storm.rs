@@ -1,9 +1,10 @@
 //! Everything at once, in any order: no edit may get lost.
 
 use super::world::{Agent, World};
+use knujia_core::Hash;
 use knujia_core::objects::{Source, files};
-use serde_json::json;
-use std::collections::BTreeSet;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env::var;
 use std::ops::Range;
 
@@ -143,54 +144,220 @@ fn nothing_gets_lost_when_agents_disappear() {
     storms().for_each(|seed| storm(seed, true, true));
 }
 
-/// A person edits in their own folder, while agents land, and now and then take that along.
+/// Lines of one word each, in some files.
+fn words_in<'a>(texts: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+    texts.flat_map(|text| text.lines()).map(|line| line.trim_end_matches('!')).filter(|line| line.contains('-')).collect()
+}
+
+fn are_twice<'a>(lines: &[&str], words: &'a [String]) -> impl Iterator<Item = &'a String> {
+    words.iter().filter(|word| lines.iter().filter(|line| *line == word).count() > 1)
+}
+
+fn texts(who: &Agent) -> Vec<String> {
+    who.files.keys().map(|path| who.read(path)).collect()
+}
+
+/// Which file each word is in.
+fn places(who: &Agent) -> BTreeMap<String, String> {
+    who.files.keys().flat_map(|path| words_in([who.read(path)].iter()).into_iter().map(|word| (word.to_string(), path.clone())).collect::<Vec<_>>()).collect()
+}
+
+/// The words on trunk, and in what somebody is about to land.
+fn on_its_way(world: &World, who: &Agent) -> BTreeSet<String> {
+    let sql = "SELECT tree FROM submissions WHERE state = 'open' AND agent = ?1 UNION SELECT tree FROM changes WHERE id = (SELECT max(id) FROM changes)";
+    let trees: Vec<Hash> = world.project.read(|view| view.column(sql, (&who.who.name,))).unwrap();
+    trees.into_iter().flat_map(|tree| words_in(world.files_of(tree).values()).into_iter().map(String::from).collect::<Vec<_>>()).collect()
+}
+
+/// Settles conflicts like somebody who looks at them: what has moved is there once. `false` if there are none.
+/// What it throws out goes to `twice`.
+fn settle_well(who: &mut Agent, twice: &mut BTreeSet<String>) -> bool {
+    if !texts(who).iter().any(|text| text.contains("<<<<<<<")) {
+        return false;
+    }
+    who.keep_both();
+    let mut seen = BTreeSet::new();
+    for path in who.files.keys().cloned().collect::<Vec<_>>() {
+        let text = who.read(&path);
+        let mut is_first = |line: &str| !line.contains('-') || seen.insert(line.trim_end_matches('!').to_string());
+        let (once, again): (Vec<&str>, Vec<&str>) = text.lines().partition(|line| is_first(line));
+        twice.extend(again.iter().map(|line| line.trim_end_matches('!').to_string()));
+        who.write(&path, &once.iter().map(|line| format!("{line}\n")).collect::<String>());
+    }
+    true
+}
+
+/// Does something with a line of eva's that somebody has taken along: throws it out, writes it anew, or puts
+/// it somewhere else. Returns what is gone.
+fn rework(who: &mut Agent, dice: &mut Dice, trunk: &[String]) -> Option<String> {
+    let on_trunk = words_in(trunk.iter());
+    let theirs: Vec<(String, String)> = who.files.keys().flat_map(|path| who.read(path).lines().map(|line| (path.clone(), line.to_string())).collect::<Vec<_>>()).collect();
+    let theirs: Vec<_> = theirs.into_iter().filter(|(_, line)| line.starts_with("eva-") && !on_trunk.contains(&line.trim_end_matches('!'))).collect();
+    let (path, line) = theirs.get(dice.roll(theirs.len().max(1)))?.clone();
+    let how = dice.roll(6);
+    let lines: Vec<String> = who.read(&path).lines().filter(|l| how == 0 || *l != line).map(|l| if *l == line { format!("{l}!") } else { l.into() }).collect();
+    who.write(&path, &lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+    match how {
+        0 => {}
+        1 => return Some(line.trim_end_matches('!').into()),
+        _ => {
+            let to = who.files.keys().nth(dice.roll(who.files.len())).unwrap().clone();
+            let mut lines: Vec<String> = who.read(&to).lines().map(String::from).collect();
+            lines.insert(dice.roll(lines.len() + 1), line);
+            who.write(&to, &lines.iter().map(|l| format!("{l}\n")).collect::<String>());
+        }
+    }
+    None
+}
+
+/// A person edits in their own folder, and now and then lands that, while agents take it along, rework it,
+/// give it back, disappear with it, go back and forward, and go on with what others have begun.
 fn beside_a_person(seed: u64, renames: bool) {
-    let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n"), ("src/b.txt", "1\n2\n3\n"), ("src/c.txt", "")]);
+    // Of a tiny file nobody can tell whether it has moved.
+    let more = if renames { ", and enough more to know this line again" } else { "" };
+    let text = |lines: u32| (1..=lines).map(|line| format!("{line}{more}\n")).collect::<String>();
+    let world = World::with(&[("a.txt", &text(8)), ("src/b.txt", &text(3)), ("src/c.txt", "")]);
+    // In every other storm nothing lands before the line has looked at it.
+    let in_line = seed % 2 == 1;
+    if in_line {
+        world.check("true");
+    }
+    let go_on = || if in_line {
+        let _line = world.line();
+        world.settled();
+    };
     let mut dice = Dice(seed);
     let mut eva = world.person("eva");
     let mut team = ["ann", "ben"].map(|name| world.agent(name));
-    let mut words = vec![];
-    for step in 0..120 {
-        let (who, word) = (&mut team[dice.roll(2)], format!("word-{step}"));
-        match dice.roll(14) {
-            0..=2 => {
+    let (mut words, mut decided, mut undone, mut twice) = (vec![], BTreeSet::new(), [vec![], vec![]], BTreeSet::new());
+    let log = var("LOG").is_ok();
+    let show = |who: &Agent, world: &World| if log {
+        let all = world.column("SELECT 'W' || w.id || ' ' || w.agent || ' ' || w.state || ' ' || w.taken || ifnull(' T' || t.id || ' ' || t.state, '') FROM workspaces w LEFT JOIN tasks t ON t.id = w.task WHERE w.state = 'active' OR w.taken <> '[]'
+             UNION ALL SELECT 'S' || id || ' of W' || workspace || ' ' || state || ' ' || taken || ifnull(' C' || change, '') FROM submissions
+             UNION ALL SELECT 'F' || id || ifnull(' C' || landed, '') || ifnull(' of F' || part_of, '') FROM taken");
+        println!("   {} {:?}\n   trunk {:?}\n   rows {}", who.who.name, who.files.keys().map(|path| (path, who.read(path))).collect::<Vec<_>>(), world.trunk(), all.join("; "));
+    };
+    for step in 0..150 {
+        let at = dice.roll(2);
+        let who = &mut team[at];
+        let name = who.who.name.clone();
+        let what = dice.roll(28);
+        if log {
+            println!("{step}: {what} by {name}");
+        }
+        match what {
+            0..=3 | 24..=26 => {
+                let word = format!("eva-{step}{more}");
                 edit(&mut eva, &mut dice, &word);
                 words.push(word);
             }
-            3 | 4 => _ = eva.ok("keep", json!({})),
-            5 => _ = eva.lost("", "keep", json!({})),
-            6 if renames => rename(if dice.roll(2) == 0 { who } else { &mut eva }, &mut dice, &word),
-            6..=8 => {
-                edit(who, &mut dice, &word);
-                words.push(word);
+            4 | 5 => _ = eva.ok("keep", json!({})),
+            6 => _ = eva.lost("", "keep", json!({})),
+            7 => _ = eva.call("land", json!({ "summary": format!("Eva's {step}"), "why": "-" })),
+            8 if renames => rename(if dice.roll(2) == 0 { who } else { &mut eva }, &mut dice, &step.to_string()),
+            8 | 9 => {
+                settle_well(who, &mut twice);
+                edit(who, &mut dice, &format!("{name}-{step}{more}"));
             }
-            9 | 10 => {
-                if who.start(&word).get("not_on_trunk").is_some() {
-                    who.ok("undo", json!({ "what": ".", "at": "eva" }));
+            10..=12 => {
+                _ = who.start(&format!("{name}'s {step}"));
+                _ = who.call("undo", json!({ "what": if dice.roll(3) == 0 { "src" } else { "." }, "at": "eva" }));
+            }
+            13 | 14 => {
+                settle_well(who, &mut twice);
+                decided.extend(rework(who, &mut dice, &world.trunk().into_values().collect::<Vec<_>>()));
+            }
+            15 | 16 => {
+                let back = undone[at].get(dice.roll(undone[at].len().max(1))).and_then(|way: &Value| way.as_str()?.strip_prefix("undo "));
+                let path = ["a.txt", "src/b.txt", "src", "."][dice.roll(4)];
+                let to = back.filter(|_| what == 16).unwrap_or(path).to_string();
+                let (had, lands) = (places(who), on_its_way(&world, who));
+                if let Ok(back) = who.call("undo", json!({ "what": to })) {
+                    undone[at].push(back[if what == 15 { "to_go_back" } else { "to_go_forward_again" }].clone());
+                    // What was somewhere else than in her folder, and what lands or has landed: from here on
+                    // it is wherever they have put it by hand, or nowhere, and no longer her edit.
+                    let (has, hers) = (places(who), places(&eva));
+                    let is_theirs = |word: &String, at: &String| to == path && to != "." && hers.get(word) != Some(at) || lands.contains(word) && has.get(word) != Some(at);
+                    decided.extend(had.iter().filter(|(word, path)| is_theirs(word, path)).map(|(word, _)| word.clone()));
                 }
             }
-            _ => _ = finish_something(who),
+            27 => {
+                if let Some(k) = who.save()["saved"].as_str() {
+                    undone[at].push(format!("undo {k}").into());
+                }
+            }
+            17 | 18 => {
+                who.save();
+                settle_well(who, &mut twice);
+                _ = who.call("land", json!({ "summary": format!("{name}'s {step}"), "why": "-", "more": dice.roll(3) == 0 }));
+            }
+            19 => {
+                let task = world.column(&format!("SELECT 'T' || id FROM tasks WHERE agent = '{name}' AND state = 'taken' ORDER BY id DESC LIMIT 1"));
+                let state = ["open", "done"][dice.roll(2)];
+                if let Some(task) = task.first() {
+                    _ = who.call("task", json!({ "task": task, "state": state, "note": "Enough." }));
+                }
+            }
+            20 => _ = who.call("start", json!({})),
+            21 => _ = who.lost("", ["save", "keep"][dice.roll(2)], json!({})),
+            22 if dice.roll(2) == 0 => world.time_out(),
+            _ => go_on(),
         }
-        assert!(!eva.files.keys().any(|path| eva.read(path).contains("<<<<<<<")), "seed {seed}: nobody writes both versions into a person's files");
+        show(&eva, &world);
+        show(&team[at], &world);
+        let (has, trunk) = (texts(&eva), world.trunk());
+        assert!(!has.iter().any(|text| text.contains("<<<<<<<")), "seed {seed}, step {step}: nobody writes both versions into a person's files");
+        for (whose, all) in [("her folder", words_in(has.iter())), ("trunk", words_in(trunk.values()))] {
+            let twice = are_twice(&all, &words).find(|word| !decided.contains(*word));
+            assert!(renames || twice.is_none(), "seed {seed}, step {step}: {twice:?} is in {whose} twice");
+        }
     }
-    for who in &mut team {
-        while finish_something(who) {}
+    // Everybody finishes what they have, and what others have left behind. Whatever eva still has is
+    // brought by the next one who does something for her.
+    for round in 0.. {
+        assert!(round < 60, "seed {seed}: this never ends");
+        go_on();
+        eva.ok("keep", json!({}));
+        let mut more = false;
+        for who in &mut team {
+            // What was open already may hide more.
+            while {
+                who.save();
+                settle_well(who, &mut twice)
+            } {}
+            if log {
+                println!("END {round}:");
+                show(who, &world);
+            }
+            more |= finish_something(who);
+            if renames {
+                // A file with another name and hardly a line of the old one is a new file for everybody. Whoever
+                // sees the same lines in both may throw out one of them, or somebody else the other.
+                twice.extend(are_twice(&words_in(world.trunk().values()), &words).cloned());
+            }
+        }
+        if !more {
+            let begun = team[0].start(&format!("The rest {round}"));
+            if begun.get("not_on_trunk").is_none() {
+                break;
+            }
+            team[0].ok("undo", json!({ "what": ".", "at": "eva" }));
+        }
     }
-    // What is still in the way gets settled by the next one who does something for her.
-    eva.ok("keep", json!({}));
-    team[0].start("The rest");
-    _ = team[0].call("undo", json!({ "what": ".", "at": "eva" }));
-    while finish_something(&mut team[0]) {}
-    eva.ok("keep", json!({}));
+    if log {
+        println!("END decided {} of {} {:?}", decided.len(), words.len(), world.column("SELECT 'taken ' || count(*) || ' landed ' || count(landed) || ' parts ' || count(part_of) FROM taken UNION ALL SELECT 'S ' || state || ' ' || count(*) FROM submissions GROUP BY state UNION ALL SELECT 'eva S ' || state || ' ' || count(*) FROM submissions WHERE agent = 'eva' GROUP BY state"));
+    }
     let trunk = world.trunk();
     let has: Vec<String> = eva.files.keys().map(|path| (path.clone(), eva.read(path))).filter(|(path, text)| trunk.get(path) != Some(text)).map(|(path, _)| path).collect();
     let differ = |path: &String| format!("\n{path}: she has {:?}, and trunk has {:?}", eva.read(path), trunk.get(path));
-    assert!(has.is_empty(), "seed {seed}: not everything is as on trunk:{}", has.iter().map(differ).collect::<String>());
-    let lines: Vec<&str> = trunk.values().flat_map(|text| text.lines()).collect();
+    assert!(has.is_empty() && eva.files.len() == trunk.len(), "seed {seed}: not everything is as on trunk:{}", has.iter().map(differ).collect::<String>());
+    let lines = words_in(trunk.values());
+    decided.extend(twice.into_iter().filter(|_| renames));
     for word in &words {
         let times = lines.iter().filter(|line| *line == word).count();
-        assert!(times == 1 || renames && times > 1, "seed {seed}: {word} is there {times} times");
+        assert!(times == 1 || decided.contains(word), "seed {seed}: {word} is there {times} times");
     }
+    assert_eq!(world.count("SELECT count(*) FROM tasks WHERE agent = 'eva' AND state = 'taken'"), 0, "seed {seed}");
 }
 
 #[test]

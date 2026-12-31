@@ -3,6 +3,7 @@
 use super::edits::{between, in_words};
 use super::*;
 use crate::checking;
+use knujia_core::paths::leading;
 use knujia_core::time::span;
 
 /// Agents, ids and ranges of changes. What looks like one but isn't there may be something else.
@@ -76,7 +77,7 @@ pub fn glance(look: &Look) -> Result<Reply> {
         "not_answered": look.fit(asked.iter().map(|m| said(m, |text| one_line(text, 160))), 6, ""),
         "open": look.fit(open.iter().enumerate().map(|(i, t)| if i < OPEN { tasks::line(view, t, false) } else { Ok(String::new()) }).collect::<Result<Vec<_>>>()?, OPEN, ""),
         "trunk": look.fit(last.iter().map(change_line), 5, "show C1.."),
-        "not_on_trunk": if look.who.person { vec![] } else { work::not_on_trunk(view, false)? },
+        "not_on_trunk": if look.who.person { vec![] } else { crate::taken::not_on_trunk(view, false)? },
         // The longest comes last, so that it takes no room from what waits for somebody.
         "team": look.fit(team, TEAM, ""),
     })
@@ -119,7 +120,7 @@ fn workspace(look: &Look, w: &Workspace) -> Result<Reply> {
             Landing::Collided | Landing::Failed | Landing::Changes => Some(format!("{} came back ({}), start says why", s.id, s.state)),
             _ => None,
         }));
-        reply.put("to_settle", w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>());
+        reply.put("to_settle", w.conflicts.iter().map(|c| leading(&c.path)).collect::<Vec<_>>());
     }
     edits(look, [w.base_tree, w.tree], &w.id.to_string(), &format!("before:{}", w.id), &mut reply)?;
     Ok(reply)
@@ -131,6 +132,7 @@ fn edits(look: &Look, [from, to]: [Hash; 2], of: &str, before: &str, reply: &mut
     let mut edits = between(look.view, from, to, |path| look.is_within(path))?;
     edits.sort_by_key(|e| is_test(&e.path, "") || e.path.ends_with(".lock"));
     let mut shown = 0;
+    let mut diff = Reply::default();
     if look.closely {
         if edits.is_empty() {
             reply.put("edits", if look.within.is_empty() { "none".into() } else { format!("none in {}", look.within) });
@@ -142,7 +144,7 @@ fn edits(look: &Look, [from, to]: [Hash; 2], of: &str, before: &str, reply: &mut
             let (text, next) = e.lines(look.view, &wanted, left, before)?;
             left = left.saturating_sub(text.len());
             look.room.set(look.room.get().saturating_sub(text.len()));
-            reply.put(&e.path, if text.is_empty() { "no changed lines".into() } else { quoted(&text) });
+            diff.put(&e.path, quoted(if text.is_empty() { "no changed lines" } else { &text }));
             shown += 1;
             if let Some(next) = next {
                 let end = if *wanted.end() == usize::MAX { String::new() } else { wanted.end().to_string() };
@@ -153,9 +155,10 @@ fn edits(look: &Look, [from, to]: [Hash; 2], of: &str, before: &str, reply: &mut
             }
         }
     }
+    reply.put("diff", diff);
     let edits = &edits[shown..];
     // Working it all out for a thousand files would only be thrown away.
-    let list = in_words(look.view, &edits[..edits.len().min(40)])?.into_iter().chain(edits.iter().skip(40).map(|e| e.path.clone()));
+    let list = in_words(look.view, &edits[..edits.len().min(40)])?.into_iter().chain(edits.iter().skip(40).map(|e| leading(&e.path)));
     reply.put("edits", look.fit(list, 40, &format!("show {of} --path {}", edits.last().map_or("", |e| &e.path))));
     Ok(())
 }
@@ -282,7 +285,7 @@ fn message(look: &Look, id: MessageId) -> Result<Reply> {
     Ok(reply! {
         "answers": m.reply_to.map(|id| look.view.message(id)).transpose()?.map(|m| line(&m, 600)),
         "message": line(&m, 4000),
-        "options": &m.options.0,
+        "options": one_line(&m.options.join(" | "), 4000),
         "about": m.task,
         "replies": look.fit(replies.iter().map(|m| line(m, 600)), 20, ""),
     })

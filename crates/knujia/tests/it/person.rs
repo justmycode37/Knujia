@@ -2,6 +2,7 @@
 
 use crate::player::wait_for;
 use crate::world::World;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -46,8 +47,40 @@ fn one_word_is_enough_for_a_person() {
     let said = type_knujia(&world, &chairs, "");
     assert!(said.starts_with("Your project is in the browser."), "{said}");
     let code = said.trim().rsplit_once(' ').unwrap().1;
-    let (said, ok) = world.run_in("empty", &["login", &world.address, code]);
+    let (said, ok) = world.run(None, &["login", &world.address], code);
     assert!(ok, "{said}");
+}
+
+#[test]
+fn a_project_that_was_only_half_made_is_finished_with_the_same_word() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let config = |dir: &Path| dir.join(".knujia/config.json");
+    // Interrupted before the hub knew of it, before the folder did, before its history came, and after.
+    for (n, name) in ["one", "two", "three", "four"].into_iter().enumerate() {
+        let (dir, _) = shared(&world, name);
+        if n > 0 {
+            let (said, ok) = world.run_in(name, &["init", "--hub", &world.address]);
+            assert!(ok, "{said}");
+        }
+        if n == 1 {
+            std::fs::remove_file(config(&dir)).unwrap();
+        }
+        if n == 2 {
+            // The hub has an empty one.
+            let settings = std::fs::read_to_string(config(&dir)).unwrap().replace("\"three\"", "\"three-b\"");
+            std::fs::write(config(&dir), settings).unwrap();
+        }
+        std::fs::create_dir_all(dir.join(".knujia")).unwrap();
+        std::fs::write(dir.join(".knujia/unfinished"), if n == 2 { "three-b" } else { name }).unwrap();
+        let said = type_knujia(&world, &dir, "n\n");
+        assert!(!said.contains("Make this folder a project") && said.contains("Your project is in the browser."), "{name}: {said}");
+        assert!(!dir.join(".knujia/unfinished").exists(), "{name}");
+        for (change, what) in [("C2", "Begin"), ("C3", "as it was when it came")] {
+            let (said, _) = world.run_in(name, &["show", change]);
+            assert!(said.contains(what), "{name}: {said}");
+        }
+        assert!(!type_knujia(&world, &dir, "n\n").contains("[Y/n]"), "{name}");
+    }
 }
 
 /// A folder with a Git repository, whose `origin` is a copy that everybody gets.
@@ -114,10 +147,25 @@ fn a_program_that_comes_later_is_told_with_the_same_word() {
     std::fs::write(world.dir.join("notes.txt"), "Mine.\n").unwrap();
     let said = type_knujia(&world, &world.dir, "\n");
     assert!(said.contains("Codex") && said.contains("about this project?") && said.contains("say yes"), "{said}");
-    assert!(!said.contains("land"), "a person has nothing to do with that: {said}");
+    assert!(!said.contains("land") && !said.contains("/hooks"), "a person has nothing to do with that: {said}");
     assert!(world.dir.join(".codex/config.toml").exists());
     let said = type_knujia(&world, &world.dir, "");
     assert!(said.starts_with("Your project is in the browser."), "{said}");
+}
+
+#[test]
+fn agents_md_shows_how_to_land_without_our_tools() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    world.ok(&["connect"]);
+    let text = std::fs::read_to_string(world.dir.join("AGENTS.md")).unwrap();
+    let line = text.split('`').find(|code| code.starts_with("land \"")).expect("the whole command");
+    let words: Vec<&str> = line.split('"').map(str::trim).filter(|word| !word.is_empty()).collect();
+    assert!(words.contains(&"--people"), "{line}");
+    let (said, ok) = world.run(Some("s1"), &["start", "Two"], "");
+    assert!(ok, "{said}");
+    std::fs::write(world.desk("claude").join("a.txt"), "two\n").unwrap();
+    let (said, ok) = world.run(Some("s1"), &words, "");
+    assert!(ok && said.contains("landed: C"), "{said}");
 }
 
 #[test]
@@ -255,4 +303,249 @@ fn a_project_is_ready_before_anybody_knows_if_its_tests_work() {
     assert!(ok && said.contains("make test"), "{said}");
     let (said, _) = world.run_in("old", &["show"]);
     assert!(said.contains("old as it was when it came to Knujia") && !said.contains("landing"), "{said}");
+}
+
+/// Every file and link in a folder, with its rights and what it holds, and what Git says about it. Without
+/// what belongs to us.
+fn state(dir: &Path) -> (BTreeMap<String, (u32, String)>, Vec<String>) {
+    fn below(at: &Path, prefix: &str, out: &mut BTreeMap<String, (u32, String)>) {
+        for entry in std::fs::read_dir(at).unwrap().map(Result::unwrap) {
+            let (path, full) = (format!("{prefix}{}", entry.file_name().to_str().unwrap()), entry.path());
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() && ![".git", ".knujia"].contains(&&*path) {
+                below(&full, &format!("{path}/"), out);
+            } else if meta.is_symlink() {
+                out.insert(path, (0, std::fs::read_link(&full).unwrap().into_os_string().into_string().unwrap()));
+            } else if meta.is_file() {
+                let is_large = meta.len() > 1 << 20;
+                out.insert(path, (meta.permissions().mode(), if is_large { meta.len().to_string() } else { std::fs::read_to_string(&full).unwrap() }));
+            }
+        }
+    }
+    let is_ours = |path: &str| ["AGENTS.md", "CLAUDE.md", ".mcp.json", ".claude/", ".agents/", ".codex/", ".knujia/"].iter().any(|ours| path.starts_with(ours));
+    let mut files = BTreeMap::new();
+    below(dir, "", &mut files);
+    files.retain(|path, _| !is_ours(path));
+    let out = Command::new("/usr/bin/git").current_dir(dir).env("HOME", dir).args(["status", "--porcelain", "-uall"]).output().unwrap();
+    (files, String::from_utf8(out.stdout).unwrap().lines().filter(|line| !is_ours(&line[3..])).map(String::from).collect())
+}
+
+/// Makes a project of a folder, which must not change anything in it, and then lets an agent land
+/// something.
+fn stays_as_it_was(world: &World, dir: &Path, about: &str) {
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    // It is always there, as `run_in` makes it.
+    std::fs::write(dir.join("something"), "").unwrap();
+    let before = state(dir);
+    let (said, ok) = world.run_in(name, &["init", "--yes", "--hub", &world.address]);
+    assert!(ok, "{about}: {said}");
+    assert_eq!(state(dir), before, "{about}: {said}");
+    let session = |words: &[&str]| {
+        let out = world.command().current_dir(dir).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", name).args(words).output().unwrap();
+        assert!(out.status.success(), "{about}: {out:?}");
+    };
+    session(&["start", "Something new"]);
+    let desk = dir.join(".knujia/agents/claude");
+    std::fs::write(desk.join("from-an-agent"), "new").unwrap();
+    session(&["land", "Something new", "To see what the folder does."]);
+    wait_for("what has landed", || dir.join("from-an-agent").exists());
+    std::fs::remove_file(dir.join("from-an-agent")).unwrap();
+    assert_eq!(state(dir), before, "{about}, after something landed");
+}
+
+fn commit(dir: &Path, what: &str) {
+    git(dir, &["add", "-f", "."]);
+    git(dir, &["-c", "user.name=Pat", "-c", "user.email=pat@example.org", "commit", "-q", "-m", what]);
+}
+
+/// A repository with one commit of these files.
+fn committed(world: &World, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = world.dir.with_file_name(name);
+    std::fs::create_dir(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    files.iter().for_each(|(path, text)| write(&dir, path, text));
+    commit(&dir, "Begin");
+    dir
+}
+
+fn write(dir: &Path, path: &str, text: &str) {
+    std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+    std::fs::write(dir.join(path), text).unwrap();
+}
+
+const KEY: &str = "-----BEGIN PRIVATE KEY-----\n";
+
+#[test]
+fn a_folder_that_becomes_a_project_stays_as_it_was() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let names = ["a.txt", "gone.js", "web/gone.css", "all/one", "all/two", "file", "dir/a", "dir/b", "old.txt", "MM", "cached", "run.sh", ".env", ".env.local", "server.pem", "conf/local.json", "conf/gone.json", "grows"];
+    let mut files = names.map(|name| (name, "committed\n")).to_vec();
+    files.extend([(".gitignore", "conf/\n*.log\n"), ("server.pem", KEY)]);
+    let dir = committed(&world, "all-of-it", &files);
+    std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
+    commit(&dir, "A link");
+    for path in ["gone.js", "web/gone.css", "file", ".env.local", "conf/gone.json", "link"] {
+        std::fs::remove_file(dir.join(path)).unwrap();
+    }
+    for path in ["all", "dir"] {
+        std::fs::remove_dir_all(dir.join(path)).unwrap();
+    }
+    std::fs::rename(dir.join("old.txt"), dir.join("new.txt")).unwrap();
+    for path in ["a.txt", "MM", "AM", "AD", "file/now/a/directory", "dir", ".env", ".env.new", "conf/local.json", "link", "untracked", "x.log"] {
+        write(&dir, path, "mine\n");
+    }
+    git(&dir, &["add", "MM", "AM", "AD"]);
+    git(&dir, &["rm", "-q", "--cached", "cached"]);
+    std::fs::remove_file(dir.join("AD")).unwrap();
+    ["MM", "AM"].iter().for_each(|path| write(&dir, path, "mine again\n"));
+    write(&dir, "server.pem", &format!("{KEY}mine\n"));
+    std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::File::create(dir.join("grows")).unwrap().set_len(knujia_core::objects::MAX_FILE + 1).unwrap();
+    stays_as_it_was(&world, &dir, "all of it");
+    let trunk = |path: &str| world.run_in("all-of-it", &["show", path, "--at", "trunk"]);
+    // What Git has the project has, with what the person did to it since.
+    for (path, holds) in [("a.txt", "mine\n"), (".env", "mine\n"), ("conf/local.json", "mine\n"), ("server.pem", &format!("{KEY}mine\n")), ("dir", "mine\n"), ("link", "mine\n"), ("MM", "mine again\n"), ("new.txt", "committed\n"), ("cached", "committed\n"), ("grows", "committed\n"), ("untracked", "mine\n"), ("file/now/a/directory", "mine\n")] {
+        let (said, ok) = trunk(path);
+        assert!(ok && holds.lines().all(|line| said.contains(line)), "{path}: {said}");
+    }
+    for path in ["gone.js", "web/gone.css", "all/one", "dir/a", "old.txt", "AD", ".env.local", ".env.new", "conf/gone.json", "x.log"] {
+        let (said, ok) = trunk(path);
+        // It says where else the word is.
+        assert!(!ok || said.starts_with("gone: ") || said.starts_with("found:"), "{path}: {said}");
+    }
+}
+
+#[test]
+fn a_merge_that_is_half_done_stays_half_done() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let dir = committed(&world, "merging", &[("a.txt", "one\n"), ("b.txt", "one\n"), ("c.txt", "one\n")]);
+    for (branch, text) in [("feature", "two\n"), ("main", "three\n")] {
+        git(&dir, &["checkout", "-q", "-B", branch]);
+        write(&dir, "a.txt", text);
+        write(&dir, &format!("only-{branch}"), text);
+        commit(&dir, branch);
+        git(&dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+    }
+    git(&dir, &["checkout", "-q", "feature"]);
+    let out = Command::new("/usr/bin/git").current_dir(&dir).env("HOME", &dir).args(["-c", "user.name=Pat", "-c", "user.email=pat@example.org", "merge", "main"]).output().unwrap();
+    assert!(!out.status.success());
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+    assert!(std::fs::read_to_string(dir.join("a.txt")).unwrap().contains("<<<<<<<"));
+    stays_as_it_was(&world, &dir, "a merge");
+    assert!(dir.join(".git/MERGE_HEAD").exists());
+}
+
+#[test]
+fn a_folder_on_no_branch_stays_there() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let dir = committed(&world, "detached", &[("a.txt", "one\n"), ("b.txt", "one\n")]);
+    write(&dir, "a.txt", "two\n");
+    commit(&dir, "Two");
+    git(&dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+    stays_as_it_was(&world, &dir, "a detached head");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+}
+
+/// Few names, so that files, directories, links, secrets and what is ignored swap places.
+#[test]
+fn whatever_the_person_did_before_is_still_there() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let from = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let range = std::env::var("KNUJIA_SEEDS").ok().map(|seeds| seeds.split('-').map(|seed| seed.parse().unwrap()).collect::<Vec<u64>>());
+    let seeds = range.map_or(from..from + 2, |range| range[0]..range[1]);
+    for seed in seeds {
+        let mut state = seed;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let dir = committed(&world, &format!("seed-{seed}"), &[(".gitignore", "*.log\n/out\n"), ("a", "a\n")]);
+        for round in 0..3 {
+            for _ in 0..25 {
+                let mut path = vec![];
+                for depth in 0..3 {
+                    path.push(["a", "B", "c.log", "out", ".env", "k.pem", "ü"][below(7) as usize]);
+                    if depth == 2 || below(2) == 0 { break }
+                }
+                let at = dir.join(path.join("/"));
+                if below(3) == 0 {
+                    _ = std::fs::remove_file(&at).or_else(|_| std::fs::remove_dir_all(&at));
+                    continue;
+                }
+                // What is in the way goes.
+                let mut above = dir.clone();
+                for part in &path {
+                    above.push(part);
+                    if above != at && !above.is_symlink() && above.is_dir() { continue }
+                    _ = std::fs::remove_file(&above).or_else(|_| std::fs::remove_dir_all(&above));
+                }
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                match below(8) {
+                    0 => std::os::unix::fs::symlink("a", &at).unwrap(),
+                    n => std::fs::write(&at, format!("{}{}\n", if n < 3 { KEY } else { "" }, below(4))).unwrap(),
+                }
+                if below(5) == 0 && !at.is_symlink() {
+                    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            match round {
+                0 => { git(&dir, &["add", "-f", "."]); git(&dir, &["-c", "user.name=Pat", "-c", "user.email=pat@example.org", "commit", "-q", "--allow-empty", "-m", "More"]); }
+                1 => _ = git(&dir, &["add", "."]),
+                _ => {}
+            }
+        }
+        stays_as_it_was(&world, &dir, &format!("KNUJIA_SEEDS={seed}-{}", seed + 1));
+    }
+}
+
+#[test]
+fn nothing_lands_over_a_file_that_only_the_person_has() {
+    let world = World::with(&[(".gitignore", "local.txt\nbuild\n"), ("local.txt", "mine\n"), ("build/out", "mine\n"), (".env", "mine\n"), ("a.txt", "one\n")]);
+    let read = |path: &str| std::fs::read_to_string(world.dir.join(path)).unwrap();
+    let agent = |words: &[&str]| {
+        let (said, ok) = world.run(Some("s1"), words, "");
+        assert!(ok, "{words:?}: {said}");
+    };
+    let mut said = String::new();
+    for text in ["theirs\n", "theirs again\n"] {
+        agent(&["start", "Share it"]);
+        let desk = world.desk("claude");
+        // They may have a copy of the person's.
+        _ = std::fs::remove_dir_all(desk.join("build"));
+        [(".gitignore", ""), ("local.txt", text), ("build", text), ("a.txt", text)].iter().for_each(|(path, text)| std::fs::write(desk.join(path), text).unwrap());
+        agent(&["land", "Share it", "Everybody needs it."]);
+        wait_for("what has landed", || read("a.txt") == text);
+        assert_eq!([read("local.txt"), read("build/out"), read(".env")], ["mine\n"; 3]);
+        let shown = world.ok(&["show", "local.txt", "--at", "trunk"]);
+        assert!(shown.contains(text.trim()));
+        said += &shown;
+    }
+    // It says so once, and theirs is no edit.
+    for path in ["local.txt", "build"] {
+        assert_eq!(said.matches(&format!("{path}: stays as it is on this computer")).count(), 1, "{said}");
+    }
+    let mine = world.ok(&["show", "me"]);
+    assert!(!mine.contains("local.txt") && !mine.contains("build"), "{mine}");
+}
+
+#[test]
+fn a_folder_without_git_stays_as_it_was_also_when_programs_are_told_and_untold() {
+    let world = World::on(&[("claude", "exit 1")], &[]);
+    let dir = world.dir.with_file_name("plain");
+    for (path, text) in [(".env", "mine\n"), ("conf/server.pem", KEY), (".gitignore", "*.log\n"), ("x.log", "mine\n"), ("a/b/c", "mine\n"), ("node_modules/x/y", "mine\n")] {
+        write(&dir, path, text);
+    }
+    std::os::unix::fs::symlink("/nowhere", dir.join("link")).unwrap();
+    std::fs::File::create(dir.join("large")).unwrap().set_len(knujia_core::objects::MAX_FILE + 1).unwrap();
+    stays_as_it_was(&world, &dir, "without Git");
+    let before = state(&dir);
+    std::fs::remove_file(dir.join("a/b/c")).unwrap();
+    let after = state(&dir);
+    assert_ne!(after, before);
+    for word in ["disconnect", "connect"] {
+        let (said, ok) = world.run_in("plain", &[word]);
+        assert!(ok, "{word}: {said}");
+        assert_eq!(state(&dir), after, "{word}: {said}");
+    }
 }

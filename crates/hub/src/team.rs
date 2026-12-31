@@ -1,7 +1,7 @@
 //! Who belongs to the team, and who is here right now.
 
 use crate::hub::Caller;
-use crate::project::Project;
+use crate::project::{Project, Tx};
 use crate::rows::Agent;
 use crate::{answers, crew, mind, models, talk, work};
 use knujia_core::ids::parse_ref;
@@ -84,7 +84,7 @@ impl Project {
     /// Lets somebody in. Whoever comes back is who they were: by their name, or by the conversation
     /// they are in.
     pub fn join(&self, new: &Newcomer) -> Result<Caller> {
-        let who = self.write(|tx| {
+        let work = |tx: &Tx| {
             let known: Option<Agent> = match &new.name {
                 Some(name) => tx.first("WHERE lower(name) = lower(?1)", (name,))?,
                 None if new.session.is_empty() => None,
@@ -127,11 +127,14 @@ impl Project {
             }
             tx.event("joined", &who.name, "", &who.model)?;
             Ok(who)
+        };
+        let who = self.write_then(work, |who| {
+            let mut heard = self.presence.heard.lock();
+            let at = self.presence.last(&heard, &who.name);
+            heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: true });
+            who
         })?;
         self.up_to_date.forget(&who.name);
-        let mut heard = self.presence.heard.lock();
-        let at = self.presence.last(&heard, &who.name);
-        heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: true });
         Ok(who)
     }
 
@@ -153,9 +156,8 @@ impl Project {
             // The first call since the hub started, or it has another model now.
             _ => {
                 let at = if in_person { self.presence.clock() } else { self.presence.last(&heard, &who.name) };
-                heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person });
                 drop(heard);
-                self.write(|tx| tx.meet(&who))?;
+                self.write_then(|tx| tx.meet(&who), |()| self.presence.heard.lock().insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person }))?;
                 self.up_to_date.forget(&who.name);
             }
         }
@@ -196,12 +198,14 @@ impl Project {
     pub fn tick(&self) -> Result<()> {
         let mut news = vec![];
         let clock = self.presence.clock();
-        for (name, heard) in self.presence.heard.lock().iter_mut().filter(|(_, heard)| !heard.written) {
-            heard.written = true;
-            news.push((name.clone(), now() - clock.saturating_sub(heard.at).as_millis() as Millis, heard.at.as_millis() as Millis));
+        for (name, heard) in self.presence.heard.lock().iter().filter(|(_, heard)| !heard.written) {
+            news.push((name.clone(), now() - clock.saturating_sub(heard.at).as_millis() as Millis, heard.at));
         }
         if !news.is_empty() {
-            self.write(|tx| news.iter().try_for_each(|(name, seen, heard)| tx.run("UPDATE agents SET seen = ?1, heard = ?2 WHERE name = ?3", (seen, heard, name)).map(drop)))?;
+            self.write(|tx| news.iter().try_for_each(|(name, seen, at)| tx.run("UPDATE agents SET seen = ?1, heard = ?2 WHERE name = ?3", (seen, at.as_millis() as Millis, name)).map(drop)))?;
+            let mut heard = self.presence.heard.lock();
+            // Whoever has called meanwhile is written down the next time.
+            news.iter().for_each(|(name, _, at)| _ = heard.get_mut(name).filter(|heard| heard.at == *at).map(|heard| heard.written = true));
         }
         work::sweep(self)?;
         answers::tick(self)?;

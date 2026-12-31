@@ -3,7 +3,7 @@
 use super::world::{Agent, World, once_in_three};
 use knujia_core::objects::{Draft, Edits, FileRef, Kind};
 use knujia_core::reply::render;
-use knujia_core::time::Millis;
+use knujia_core::time::{Millis, worked};
 use knujia_hub::rows::{Change, ChangeKind};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -251,7 +251,7 @@ fn an_agent_and_its_edits() {
     }
     // Line by line for whoever wants it.
     let lines = ann.ok("show", json!({ "what": "ben", "path": "src/queue.rs" }));
-    let diff = text(&lines["src/queue.rs"]);
+    let diff = text(&lines["diff"]["src/queue.rs"]);
     assert!(diff.contains("\n@@ 8 Queue::next()\n") && diff.contains("\n-    pub fn next(&mut self) -> Option<u32> {\n+    pub fn next(&mut self, wait: u32) -> Option<u32> {\n"), "{diff}");
     let glance = show(&mut ann, "");
     assert_eq!(glance["team"], json!(["ben: T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first"]), "{glance:#}");
@@ -287,9 +287,9 @@ fn many_removed_functions_with_many_imports_do_not_stall_save() {
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ann.start("Re-export");
     ann.write("names.rs", &after);
-    let started = std::time::Instant::now();
+    let before = worked();
     ann.save();
-    assert!(started.elapsed().as_secs() < 5, "save took {:?}", started.elapsed());
+    assert!((worked() - before).as_secs() < 5);
     let team = show(&mut ben, "")["team"].to_string();
     assert!(!team.contains("n0()") && team.contains("n1()"), "{team}");
 }
@@ -323,8 +323,8 @@ fn what_a_step_deletes_is_read_from_the_step_before_it() {
     ann.write("c.txt", "c\n");
     ann.ok("land", json!({ "summary": "Takes it out", "why": "-", "more": true }));
     let shown = follow(&mut ben, "show S3 --path b.txt");
-    let mut found: Vec<String> = inside(&text(&shown["b.txt"])).iter().filter_map(|line| line.strip_prefix('-')).map(String::from).collect();
-    let mut next = text(&shown["b.txt"]).split_once("gone here: ").map(|(_, call)| call.lines().next().unwrap().to_string());
+    let mut found: Vec<String> = inside(&text(&shown["diff"]["b.txt"])).iter().filter_map(|line| line.strip_prefix('-')).map(String::from).collect();
+    let mut next = text(&shown["diff"]["b.txt"]).split_once("gone here: ").map(|(_, call)| call.lines().next().unwrap().to_string());
     while let Some(call) = next {
         let part = follow(&mut ben, &call);
         found.extend(inside(&text(&part["code"])).into_iter().map(String::from));
@@ -347,7 +347,7 @@ fn two_versions_between_markers_are_no_code() {
     assert!(ann.read("calc.py").contains("<<<<<<< yours"));
     assert_eq!(show(&mut ann, "me")["edits"], json!(["calc.py: still has both versions in it"]));
     let lines = ann.ok("show", json!({ "what": "me", "path": "calc.py" }));
-    assert!(!text(&lines["calc.py"]).lines().any(|line| line.starts_with("@@") && line.contains("yours")), "{lines:#}");
+    assert!(!text(&lines["diff"]["calc.py"]).lines().any(|line| line.starts_with("@@") && line.contains("yours")), "{lines:#}");
 }
 
 #[test]
@@ -388,7 +388,7 @@ fn however_long_a_difference_is_all_of_it_can_be_read() {
         while let Some(call) = calls.pop() {
             let reply = follow(&mut ben, &call);
             for (path, _) in &old {
-                for line in reply.get(path).map(|part| inside(part.as_str().unwrap())).unwrap_or_default() {
+                for line in reply["diff"].get(path).map(|part| inside(part.as_str().unwrap())).unwrap_or_default() {
                     let known = found.entry(path.clone()).or_default();
                     if line.starts_with(['-', '+']) {
                         known.push(line.into());
@@ -415,12 +415,14 @@ fn however_long_a_difference_is_all_of_it_can_be_read() {
     ann.write("src/worker.rs", &WORKER.replace("Does the jobs", "Does all jobs").replace("is_none", "is_some"));
     ann.save();
     ann.ok("save", json!({ "note": "A long story." }));
+    // The rules of a team come with the first answer.
+    ben.ok("show", json!({}));
     let whole = follow(&mut ben, "show ann --path src/worker.rs");
-    assert_eq!(whole.as_object().unwrap().keys().collect::<Vec<_>>(), ["agent", "on", "src/worker.rs"], "only whose it is, and the difference");
+    assert_eq!(whole.as_object().unwrap().keys().collect::<Vec<_>>(), ["agent", "on", "diff"], "only whose it is, and the difference");
     let some = follow(&mut ben, "show W2 --path src/worker.rs:9-");
-    let some = text(&some["src/worker.rs"]);
+    let some = text(&some["diff"]["src/worker.rs"]);
     assert!(some.contains("\n@@ 16 tests::it_works()\n") && !some.contains("all jobs"), "{some}");
-    assert_eq!(follow(&mut ben, "show W2 --path src/worker.rs:4-9")["src/worker.rs"], "no changed lines");
+    assert!(text(&follow(&mut ben, "show W2 --path src/worker.rs:4-9")["diff"]["src/worker.rs"]).contains("no changed lines"));
 }
 
 #[test]
@@ -441,11 +443,11 @@ fn everything_with_an_id() {
     for id in ["C3", "S2", "W2"] {
         let look = |ben: &mut Agent, path: &str| ben.ok("show", json!({ "what": id, "path": path }));
         let one = look(&mut ben, "src/queue.rs");
-        assert!(one.get("src/queue.rs").is_some() && one.get("why").is_none() && one.get("wished_for").is_none(), "{one:#}");
+        assert!(one["diff"].get("src/queue.rs").is_some() && one.get("why").is_none() && one.get("wished_for").is_none(), "{one:#}");
         // A dot is everything.
         let all = look(&mut ben, ".");
-        assert_eq!(all["src/queue.rs"], one["src/queue.rs"]);
-        assert!(all.get("src/worker.rs").is_some() && all.get("why").is_none(), "{all:#}");
+        assert_eq!(all["diff"]["src/queue.rs"], one["diff"]["src/queue.rs"]);
+        assert!(all["diff"].get("src/worker.rs").is_some() && all.get("why").is_none(), "{all:#}");
     }
     has(show(&mut ben, "T2"), &["T2 Fast jobs (done", "Jobs should not wait for each other.", "C3 by ann"]);
     has(show(&mut ben, "W2"), &["T2 Fast jobs", "landed"]);

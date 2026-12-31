@@ -3,7 +3,7 @@
 
 use crate::crew::{self, Host};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
+use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, show, taken, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
 use knujia_core::policy::Policy;
 use knujia_core::reply::{Reply, short, some};
@@ -106,7 +106,7 @@ impl Hub {
             return Ok(project.clone());
         }
         if !self.projects()?.iter().any(|p| p == name) {
-            return Err(err!("no_project", "There is no project \"{name}\".").status(404));
+            return Err(err!("no_project", "The hub has no project \"{name}\".").status(404).next("If it is gone for good, the person can delete .knujia/config.json in its folder, and knujia init makes a new one from what is there."));
         }
         self.load(name)
     }
@@ -189,15 +189,16 @@ impl Project {
             self.meet(who, true)?;
         }
         if keeper && who.person {
-            work::follow(&ctx)?;
+            taken::follow(&ctx)?;
         }
         if let Some(desk) = desk {
             mind::read(&ctx, &desk.read)?;
         }
         let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
+        let is_origin = matches!(call, Call::Import(_)) || desk.map(|desk| self.read(|view| desk::is_origin(view, &who.name, desk))).transpose()?.unwrap_or(false);
         let Found { mut reply, until } = ctx.run(call).map_err(|error| match &held {
             // Whoever hears that there is nothing to land has to know what was left out.
-            Some(held) if !held.left_out.is_empty() => error.next(format!("The hub couldn't take these from your directory: {}.", some(not_saved(held), 5))),
+            Some(held) if !held.left_out.is_empty() && error.is("nothing_to_land") => error.first(format!("The hub can't take these from your directory, so change that first: {}.", some(not_saved(held), 5))),
             _ => error,
         })?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
@@ -208,7 +209,7 @@ impl Project {
         let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until };
         if let Some(held) = held {
             let (to, blobs) = self.read(|view| {
-                let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays))?;
+                let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays), is_origin)?;
                 let blobs = desk::contents(view, &to)?;
                 Ok((to, blobs))
             })?;
@@ -231,6 +232,13 @@ impl Project {
                     answer.until.clear();
                 }
                 reply.put("news", news);
+                let is_team = |view: &View| Ok(talk::here(view)?.iter().any(|name| *name != who.name));
+                // The same call once more, because its answer got lost, gets the same.
+                let is_new = self.team_told.lock().get(&who.name).is_none_or(|told| !id.is_empty() && told == id);
+                if is_new && answer.until.is_empty() && !who.person && self.read(is_team)? {
+                    self.team_told.lock().insert(who.name.clone(), id.into());
+                    reply.put("team_rules", work::TEAM_RULES);
+                }
             }
         }
         answer.reply = reply;
@@ -263,7 +271,11 @@ impl Ctx<'_> {
             Call::Undo(a) => work::undo(self, a)?,
             Call::Task(a) => tasks::task(self, a)?,
             Call::Review(a) => reviews::review(self, a)?,
-            Call::Show(a) => show::show(self, a)?,
+            Call::Show(a) => {
+                // Asked before, or what lands between the two ends the waiting with the old answer.
+                let until = landing::asked_again(self, a)?;
+                return Ok(Found { reply: show::show(self, a)?, until });
+            }
             Call::Recall(_) => mind::recall(self)?,
             Call::Import(a) => mirror::import(self, a)?,
             Call::Keep(a) => mind::moment(self, a)?,
@@ -273,7 +285,7 @@ impl Ctx<'_> {
             Call::Policy(a) => {
                 checking::find(self.project)?;
                 if let Some(set) = &a.set {
-                    self.project.set_policy_by(&self.who.name, self.project.policy().with(set)?)?;
+                    self.project.change_policy(&self.who.name, |policy| policy.with(set))?;
                 }
                 let mut policy = Policy::clone(&self.project.policy());
                 if let Some(mirror) = &mut policy.mirror {

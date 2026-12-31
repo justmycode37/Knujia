@@ -473,6 +473,7 @@ name = "knujia-core"
 version = "0.2.0"
 dependencies = [
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

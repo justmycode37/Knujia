@@ -55,11 +55,11 @@ impl FromStr for Hash {
         };
         let bytes = text.as_bytes();
         if bytes.len() != 64 {
-            fail!("bad_hash", "That is not a hash.");
+            fail!("bad_input", "That is not a hash.");
         }
         let mut out = [0u8; 32];
         for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            let (Some(high), Some(low)) = (digit(pair[0]), digit(pair[1])) else { fail!("bad_hash", "That is not a hash.") };
+            let (Some(high), Some(low)) = (digit(pair[0]), digit(pair[1])) else { fail!("bad_input", "That is not a hash.") };
             out[i] = high << 4 | low;
         }
         Ok(Hash(out))

@@ -41,9 +41,9 @@ pub fn open(view: &View, who: &Caller, id: MessageId) -> Result<()> {
     let Some(m) = view.first::<Message>(&format!("WHERE id = ?1 AND {UNANSWERED}"), (id,))? else {
         let m = view.message(id)?;
         return Err(if m.state == Talk::Open && m.sender != who.name {
-            err!("not_open", "{id} is a question of {}, and needs no start.", m.sender).status(409).next(format!("Answer it: say --to {id}."))
+            err!("over", "{id} is a question of {}, and needs no start.", m.sender).status(409).next(format!("Answer it: say --to {id}."))
         } else {
-            err!("not_open", "{id} doesn't wait for an answer.").status(409).next("Call start for the next thing.")
+            err!("over", "{id} doesn't wait for an answer.").status(409).next("Call start for the next thing.")
         });
     };
     match m.agent.filter(|agent| *agent != who.name && is_awake(view.project, agent)) {

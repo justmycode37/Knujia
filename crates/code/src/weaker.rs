@@ -5,15 +5,14 @@
 //! It speaks up seldom, because somebody has to read what it says. New tests, tests that say
 //! something else now, that moved, got another name or became one are everyday life.
 
-use knujia_core::{Error, Result};
+use crate::MAX_TEXT;
 use knujia_core::reply::{short, some};
+use knujia_core::{Error, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// Reads a file of a snapshot, if it is there.
 pub type Read<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>>;
-
-const MAX_TEXT: usize = 1 << 20;
 
 fn text(read: Read, path: &str) -> Result<String> {
     let bytes = read(path)?.filter(|bytes| bytes.len() <= MAX_TEXT);
@@ -203,6 +202,8 @@ fn join(dir: &str, path: &str) -> String {
 
 struct Test<'t> {
     name: String,
+    /// It says itself that it doesn't always run, or not everywhere.
+    may_rest: bool,
     /// What is in it, without its name.
     lines: Vec<&'t str>,
 }
@@ -219,39 +220,53 @@ fn is_test(line: &str) -> bool {
     last.ends_with("test") || matches!(&*last, "test_case" | "testcase" | "testmethod" | "fact" | "theory")
 }
 
+/// Whether what stands in front of a test says that it doesn't always run: `#[ignore]`,
+/// `#[cfg(target_os = "linux")]`, `@pytest.mark.skipif(…)`, `[Fact(Skip = "…")]`, `it.skip("…")`, `xit("…")`.
+fn may_rest(line: &str) -> bool {
+    let words = line[..line.find(['"', '\'', '`']).unwrap_or(line.len())].to_ascii_lowercase();
+    ["ignore", "skip", "disabled", "enabled", "todo", "pending", "[cfg(", "[cfg_attr("].iter().any(|word| words.contains(word)) || ["xit", "xtest", "xspecify"].iter().any(|word| words.starts_with(word))
+}
+
 const DEFINES: [&str; 6] = ["void ", "fun ", "func ", "fn ", "def ", "function "];
 const CLOSE: [char; 3] = [')', ']', '}'];
+
+/// How tests are written in such a file: as calls, and as functions whose name says it. Nothing if it
+/// has none.
+fn kinds(path: &str) -> Option<(bool, bool)> {
+    let kind = path.rsplit('.').next().unwrap_or_default();
+    let by_call = matches!(kind, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "rb" | "ex" | "exs" | "dart" | "cc" | "cpp" | "cxx");
+    let by_name = matches!(kind, "py" | "go" | "rb" | "php" | "swift") && path.to_ascii_lowercase().contains("test");
+    (by_call || by_name || matches!(kind, "rs" | "java" | "kt" | "cs" | "scala" | "swift" | "php")).then_some((by_call, by_name))
+}
 
 /// The tests of a file that have something in them, in its order. Whether they run is not to be
 /// seen here: that is what the check itself says.
 fn tests<'t>(path: &str, text: &'t str) -> Vec<Test<'t>> {
+    let Some((by_call, by_name)) = kinds(path) else { return vec![] };
     let kind = path.rsplit('.').next().unwrap_or_default();
-    let by_call = matches!(kind, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "rb" | "ex" | "exs" | "dart" | "cc" | "cpp" | "cxx");
-    let by_name = matches!(kind, "py" | "go" | "rb" | "php" | "swift") && path.to_ascii_lowercase().contains("test");
-    if !by_call && !by_name && !matches!(kind, "rs" | "java" | "kt" | "cs" | "scala" | "swift" | "php") {
-        return vec![];
-    }
     let lines: Vec<&str> = text.lines().collect();
     let indent = |line: &str| line.len() - line.trim_start().len();
     let mut found = vec![];
-    // How far the attributes above are indented, and whether one of them makes a test.
-    let mut marks: Option<(usize, bool)> = None;
+    // How far the attributes above are indented, and whether one of them makes a test, or lets it rest.
+    let mut marks: Option<(usize, bool, bool)> = None;
     for (i, whole) in lines.iter().enumerate() {
         let (line, at) = (whole.trim(), indent(whole));
         if line.is_empty() || is_comment(line) {
             continue;
         }
         if line.starts_with("#[") || line.starts_with('@') || kind == "cs" && line.starts_with('[') {
-            marks = Some((at, is_test(line) || marks.is_some_and(|(_, test)| test)));
+            let (test, rests) = marks.map_or((false, false), |(_, test, rests)| (test, rests));
+            marks = Some((at, test || is_test(line), rests || may_rest(line)));
             if !DEFINES.iter().any(|word| line.contains(word)) {
                 continue;
             }
-        } else if marks.is_some_and(|(mark, _)| at > mark || line.starts_with(CLOSE)) {
+        } else if marks.is_some_and(|(mark, ..)| at > mark || line.starts_with(CLOSE)) {
             continue;
         }
-        let marked = marks.take().is_some_and(|(_, test)| test);
+        let (marked, rests) = marks.take().map_or((false, false), |(_, test, rests)| (test, rests));
         let named = |name: &&str| marked || by_name && DEFINES.iter().any(|word| line.contains(word)) && name.starts_with(if kind == "go" { "Test" } else { "test" });
         let call = by_call.then(|| called(line, lines.get(i + 1).copied().unwrap_or_default())).flatten();
+        let rests = rests || call.is_some() && may_rest(line);
         let Some((name, rest)) = call.or_else(|| {
             let name = defined(line).filter(named)?;
             // All of it can stand in one line.
@@ -261,7 +276,7 @@ fn tests<'t>(path: &str, text: &'t str) -> Vec<Test<'t>> {
         let mut lines = std::iter::once(rest).chain(inside.copied()).map(str::trim).filter(|l| l.contains(char::is_alphanumeric) && !is_comment(l) && !l.starts_with("\"\"\"")).peekable();
         // Whoever empties a test has taken it away.
         if lines.peek().is_some_and(|l| !matches!(l.split(['#', ';', '}']).next().map(str::trim), Some("pass" | "return"))) {
-            found.push(Test { name: name.into(), lines: lines.collect() });
+            found.push(Test { name: name.into(), may_rest: rests, lines: lines.collect() });
         }
     }
     found
@@ -302,53 +317,75 @@ fn called<'t>(line: &'t str, next: &'t str) -> Option<(&'t str, &'t str)> {
     }
 }
 
-/// How many tests fewer there are in the files that changed.
+/// How many tests fewer there are in the files that changed. A new one that doesn't always run isn't
+/// counted, as nobody misses it if it doesn't.
 pub fn tests_less(changed: &[&str], before: Read, after: Read) -> Result<i64> {
-    changed.iter().try_fold(0, |less, path| {
-        let count = |read| Ok::<_, Error>(tests(path, &text(read, path)?).len() as i64);
-        Ok(less + count(before)? - count(after)?)
-    })
+    let (mut less, mut known) = (0, HashSet::new());
+    for path in changed {
+        let text = text(before, path)?;
+        let tests = tests(path, &text);
+        less += tests.len() as i64;
+        known.extend(tests.into_iter().map(|test| test.name));
+    }
+    for path in changed {
+        less -= tests(path, &text(after, path)?).iter().filter(|test| !test.may_rest || known.contains(&test.name)).count() as i64;
+    }
+    Ok(less)
+}
+
+/// A test that isn't where it was.
+struct Lost {
+    name: String,
+    lines: Vec<String>,
 }
 
 fn tests_lost(changed: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
-    let mut files = vec![];
-    for path in changed {
-        files.push((*path, text(before, path)?, text(after, path)?));
-    }
-    let of = |new: bool| files.iter().enumerate().flat_map(move |(at, (path, was, is))| tests(path, if new { is } else { was }).into_iter().map(move |t| (at, t)));
-    let old: Vec<(usize, Test)> = of(false).collect();
+    // One file after the other: together they can be larger than the memory.
+    let both = |path: &str| Ok::<_, Error>((text(before, path)?, text(after, path)?));
+    let mut gone: Vec<(usize, Lost)> = vec![];
     // By its name, first in its own file, then in any other: it may have moved.
-    let mut left: HashMap<String, Vec<(usize, Test)>> = HashMap::new();
-    if !old.is_empty() {
-        of(true).for_each(|(at, t)| left.entry(t.name.clone()).or_default().push((at, t)));
-    }
-    let mut gone = vec![];
-    for (at, test) in &old {
-        let same = left.entry(test.name.clone()).or_default();
-        match same.iter().position(|(there, _)| there == at) {
-            Some(best) => drop(same.swap_remove(best)),
-            None => gone.push((*at, test)),
+    let mut left: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, path) in changed.iter().enumerate().filter(|(_, path)| kinds(path).is_some()) {
+        let (was, is) = both(path)?;
+        let mut here: HashMap<String, usize> = HashMap::new();
+        tests(path, &is).into_iter().for_each(|t| *here.entry(t.name).or_default() += 1);
+        for t in tests(path, &was) {
+            match here.get_mut(&t.name).filter(|count| **count > 0) {
+                Some(count) => *count -= 1,
+                None => gone.push((at, Lost { name: t.name, lines: t.lines.into_iter().map(String::from).collect() })),
+            }
         }
+        here.into_iter().for_each(|(name, count)| left.entry(name).or_default().extend(std::iter::repeat_n(at, count)));
     }
     gone.retain(|(_, test)| left.get_mut(&test.name).and_then(Vec::pop).is_none());
     if gone.is_empty() {
         return Ok(vec![]);
     }
-    // Every line that is new somewhere, also if only its test is.
-    let mut fresh: HashSet<&str> = HashSet::new();
-    for (path, was, is) in &files {
-        let lines: HashSet<&str> = was.lines().map(str::trim).collect();
-        fresh.extend(is.lines().map(str::trim).filter(|l| !lines.contains(l)));
-        let was = tests(path, was);
-        let was: HashSet<(&str, &str)> = was.iter().flat_map(|t| t.lines.iter().map(|l| (&*t.name, *l))).collect();
-        fresh.extend(tests(path, is).iter().flat_map(|t| t.lines.iter().filter(|l| !was.contains(&(&*t.name, **l)))));
+    // Which of their lines are new somewhere, also if only its test is, and which of the names in them
+    // the program doesn't have any more. The test of something goes with it, but what only helped the
+    // tests doesn't count.
+    let lines: HashSet<&str> = gone.iter().flat_map(|(_, t)| t.lines.iter().map(String::as_str)).collect();
+    let wanted: HashSet<&str> = lines.iter().flat_map(|l| names(l)).collect();
+    let (mut fresh, mut had, mut has): (HashSet<&str>, HashSet<&str>, HashSet<&str>) = Default::default();
+    for path in changed {
+        let (was, is) = both(path)?;
+        let old: HashSet<&str> = was.lines().map(str::trim).collect();
+        fresh.extend(is.lines().map(str::trim).filter(|l| !old.contains(l)).filter_map(|l| lines.get::<str>(l).copied()));
+        let old = tests(path, &was);
+        let old: HashSet<(&str, &str)> = old.iter().flat_map(|t| t.lines.iter().map(|l| (&*t.name, *l))).collect();
+        for t in tests(path, &is) {
+            fresh.extend(t.lines.iter().filter(|l| !old.contains(&(&*t.name, **l))).filter_map(|l| lines.get::<str>(l).copied()));
+        }
+        if !path.contains("test") && !path.contains("spec") {
+            had.extend(was.lines().filter_map(introduces).filter_map(|name| wanted.get(name).copied()));
+            has.extend(is.lines().filter_map(introduces).filter_map(|name| wanted.get(name).copied()));
+        }
     }
     // In a heap of tests that nobody reads, names aren't worth the time.
     let few = if gone.len() < 1000 { 200 } else { 0 };
-    let mut others: Vec<(usize, Vec<String>)> = left.into_values().flatten().take(few).map(|(at, t)| (at, words(&t.name))).collect();
-    let no_longer = no_longer(&files);
-    gone.retain(|(at, test)| {
-        if test.lines.iter().filter(|l| fresh.contains(*l)).count() * 2 >= test.lines.len() {
+    let mut others: Vec<(usize, Vec<String>)> = left.into_iter().flat_map(|(name, ats)| ats.into_iter().map(move |at| (at, words(&name)))).take(few).collect();
+    let gone = gone.iter().filter(|(at, test)| {
+        if test.lines.iter().filter(|l| fresh.contains(l.as_str())).count() * 2 >= test.lines.len() {
             return false;
         }
         // Another name and another content, but still about the same.
@@ -358,14 +395,20 @@ fn tests_lost(changed: &[&str], before: Read, after: Read) -> Result<Vec<String>
             others.swap_remove(i);
             return false;
         }
-        !test.lines.iter().flat_map(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_')).any(|w| no_longer.contains(w))
+        !test.lines.iter().flat_map(|l| names(l)).any(|name| had.contains(name) && !has.contains(name))
     });
+    let gone: Vec<&(usize, Lost)> = gone.collect();
     let mut found = vec![];
     for of_file in gone.chunk_by(|a, b| a.0 == b.0) {
         let how_many = if of_file.len() == 1 { "a test is".into() } else { format!("{} tests are", of_file.len()) };
-        found.push(format!("{}: {how_many} gone or empty: {}", files[of_file[0].0].0, some(of_file.iter().map(|(_, t)| &t.name), 8)));
+        found.push(format!("{}: {how_many} gone or empty: {}", changed[of_file[0].0], some(of_file.iter().map(|(_, t)| &t.name), 8)));
     }
     Ok(found)
+}
+
+/// Whatever could be the name of something in a line.
+fn names(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|c: char| !c.is_alphanumeric() && c != '_')
 }
 
 /// The words of a name that say something: `doesnt`, `stop` for `testDoesntStop`.
@@ -385,17 +428,6 @@ fn words(name: &str) -> Vec<String> {
     words
 }
 
-/// What the program doesn't have any more. The test of something goes with it, but what only
-/// helped the tests doesn't count.
-fn no_longer<'t>(files: &'t [(&str, String, String)]) -> HashSet<&'t str> {
-    let program = || files.iter().filter(|(path, ..)| !path.contains("test") && !path.contains("spec"));
-    let mut gone: HashSet<&str> = program().flat_map(|(_, was, _)| was.lines().filter_map(introduces)).collect();
-    program().flat_map(|(_, _, is)| is.lines().filter_map(introduces)).for_each(|name| {
-        gone.remove(name);
-    });
-    gone
-}
-
 /// `Queue` for `pub(crate) struct Queue<T> {`. Nothing for what is only known in one place, such as
 /// a `const` inside a function.
 fn introduces(line: &str) -> Option<&str> {
@@ -413,6 +445,7 @@ fn introduces(line: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use knujia_core::time::worked;
 
     type Files<'a> = &'a [(&'a str, &'a str)];
 
@@ -533,7 +566,7 @@ mod tests {
 
     #[test]
     fn whatever_is_in_the_files_it_ends_soon() {
-        let start = std::time::Instant::now();
+        let begun = worked();
         for part in ["it('", "@a(", "#[", "make: make\n\tmake make\n", "def test_a():\n", " it('a', () => {\n", "\u{1F980}`", "a:b;c|d&&e ", "[](){}\"'"] {
             let (text, half) = (part.repeat(20_000 / part.len()), part.repeat(9_000 / part.len()));
             for path in ["a.test.ts", "test_a.py", "a.rs", "a_test.go", "A.kt", "a_spec.rb", "a_test.cc", "Makefile", "package.json", "run.sh"] {
@@ -546,6 +579,12 @@ mod tests {
         let before: Vec<(&str, &str)> = names.iter().map(|name| (&**name, PY)).collect();
         assert_eq!(between(&[], &before, &[]).len(), 2000);
         // It takes half a second. Reading everything again for every line would take minutes.
-        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+        assert!((worked() - begun).as_secs() < 30);
+    }
+
+    #[test]
+    fn as_long_as_no_test_is_gone_only_files_with_tests_are_read() {
+        let read = |path: &str| if path == "test_a.py" { Ok(Some(PY.into())) } else { panic!("{path}") };
+        assert!(weaker(&[], &["big.md", "data.bin", "test_a.py"], &read, &read).unwrap().is_empty());
     }
 }

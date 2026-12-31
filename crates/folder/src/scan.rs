@@ -1,12 +1,12 @@
 //! Looking at a directory: many threads, and only what may have changed is read.
 
 use crate::disk::{self, Stat, Way, What};
-use crate::ignore::Ignore;
+use crate::ignore::{Ignore, MOST_RULES};
 use crate::index::{Dir, Entry, Now};
 use crate::private;
 use crate::watch::{Dirty, EVERYTHING};
 use knujia_core::objects::{Kind, MAX_FILE};
-use knujia_core::paths::{is_reserved_name, path_problem};
+use knujia_core::paths::{is_private_key, is_reserved_name, is_secret, path_problem};
 use knujia_core::{Hash, Result, fail};
 use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd};
@@ -20,6 +20,8 @@ use unicode_normalization::UnicodeNormalization;
 /// Contents that are kept until they are sent. What is beyond is read again.
 const KEEP: u64 = 64 << 20;
 
+const SECRET: &str = "looks like a secret, so it stays on this computer";
+
 pub type Contents = HashMap<Hash, Arc<[u8]>>;
 
 /// What is different from what the index says.
@@ -30,14 +32,14 @@ pub struct Found {
     pub contents: Contents,
 }
 
-struct Look {
+struct Look<'a> {
     /// Files changed after this are read again the next time.
     settled: i64,
     kept: AtomicU64,
     contents: Mutex<Contents>,
     left_out: Mutex<Vec<(String, String)>>,
     /// What stays here, though no `.gitignore` says so any more.
-    private: HashSet<String>,
+    private: &'a HashMap<String, String>,
 }
 
 /// What became of one name in a directory.
@@ -49,7 +51,7 @@ enum Seen {
 }
 
 /// Looks only where `dirty` says, and what isn't looked at counts as unchanged.
-pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: HashSet<String>) -> Result<Found> {
+pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: &HashMap<String, String>) -> Result<Found> {
     let look = Look { settled: disk::settled(), kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default(), private };
     let change = match look.dir(root.as_fd(), "", known, &Ignore::defaults(), false, dirty) {
         Ok(change) => change,
@@ -62,7 +64,7 @@ pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: HashSet<String
 }
 
 /// Whether a scan would pass over a new file.
-pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashSet<String>) -> bool {
+pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashMap<String, String>) -> bool {
     let mut way = Way::new(root);
     let mut ignore = Ignore::defaults();
     let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
@@ -86,7 +88,7 @@ pub fn is_ignored(root: BorrowedFd, path: &str, private: &HashSet<String>) -> bo
     false
 }
 
-impl Look {
+impl Look<'_> {
     /// `path` is "" or ends with a slash. In an `ignored` directory only known files count.
     fn dir(&self, dir: BorrowedFd, path: &str, known: &Dir, ignore: &Arc<Ignore>, ignored: bool, dirty: &Dirty) -> Result<Dir, Errno> {
         // Something may vanish between looking and reading: a program that replaces a file, or a
@@ -109,7 +111,12 @@ impl Look {
         if !ignored && (!here || list.iter().any(|(name, what, _)| name == b".gitignore" && matches!(what, What::File(kind) if *kind != Kind::Link))) {
             match disk::read(dir, ".gitignore") {
                 Ok(None) if !here => {}
-                Ok(Some((_, rules))) => ignore = Cow::Owned(ignore.with(path, &rules)),
+                Ok(Some((_, rules))) => {
+                    ignore = Cow::Owned(ignore.with(path, &rules));
+                    if ignore.is_cut {
+                        self.leave_out(&format!("{path}.gitignore"), &format!("has too many rules: only the first {MOST_RULES} count, together with those of the directories above, and the others hide nothing"));
+                    }
+                }
                 Ok(None) => return Ok(None),
                 // It will be left out with the reason. Without its rules too much would be kept.
                 Err(_) => return Err(Errno::ACCESS),
@@ -120,9 +127,9 @@ impl Look {
             if ignored || is_reserved_name(name) || ignore.ignores(&path, is_dir) {
                 return true;
             }
-            let why = if private::is_secret(dir, name) {
-                "looks like a secret, so it stays on this computer"
-            } else if private::is_listed(&self.private, &path) {
+            let why = if is_secret(name) {
+                SECRET
+            } else if private::is_listed(self.private, &path) {
                 "was ignored until the .gitignore changed, so it stays on this computer; to share it, delete its line in .knujia/desk/private"
             } else {
                 return false;
@@ -244,6 +251,10 @@ impl Look {
                 return if unchanged == entry { Seen::Same } else { Seen::Changed(unchanged) };
             }
         };
+        if entry.base.is_none() && is_private_key(name, &data) {
+            self.leave_out(&path, SECRET);
+            return if entry.now.is_none() { Seen::Same } else { Seen::Changed(Entry { now: None, ..entry }) };
+        }
         // Where a link leads is read so quickly that there is no need to remember how it looks.
         let settled = kind != Kind::Link && file.kind == kind && stat.mtime < self.settled && stat.ctime < self.settled;
         let now = Now { file, stat: settled.then_some(stat) };

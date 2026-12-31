@@ -63,7 +63,9 @@ fn guess_checks(look: &Look, names: &dyn Fn(&str) -> Vec<String>) -> Vec<Check> 
             names.push("build");
         }
         for name in names {
-            let install = package.install.as_ref().filter(|_| checks.is_empty()).map(|line| format!("{line} && ")).unwrap_or_default();
+            // Also if there is nothing to install yet. The check stays as it is now, and the work that
+            // brings the first package would fail it.
+            let install = if checks.is_empty() { format!("{} && ", package.install) } else { String::new() };
             let run = if is_written(name) || name == "build" { format!("{} run {name}", package.manager) } else { "node --test".into() };
             checks.push(Check::new(name, &(install + &run)));
         }
@@ -105,7 +107,7 @@ fn guess_preview(look: &Look) -> Option<Preview> {
     if let Some(package) = Package::read(look)
         && let Some(name) = ["dev", "start"].into_iter().find(|name| package.script(name).is_some())
     {
-        return Some(Preview { run: format!("{} run {name}", package.manager), prepare: package.install });
+        return Some(Preview { run: format!("{} run {name}", package.manager), prepare: package.needs_any.then_some(package.install) });
     }
     python_app(look)
 }
@@ -114,8 +116,8 @@ fn guess_preview(look: &Look) -> Option<Preview> {
 struct Package {
     json: Value,
     manager: &'static str,
-    /// `None` if there is nothing to install.
-    install: Option<String>,
+    install: String,
+    needs_any: bool,
 }
 
 /// Each lock file, the program that wrote it, what gets that one where it isn't installed, and what
@@ -143,9 +145,8 @@ impl Package {
         }
         let (_, program, elsewhere, install) = locked.iter().find(|(_, program, ..)| (look.on_path)(program)).or(locked.first()).copied().unwrap_or(&MANAGERS[0]);
         let manager = if (look.on_path)(program) { program } else { elsewhere };
-        let installs = !needs.is_empty() || json["workspaces"].is_array() || json["workspaces"].is_object();
-        let install = installs.then(|| format!("{manager} {install}"));
-        Some(Package { json, manager, install })
+        let needs_any = !needs.is_empty() || json["workspaces"].is_array() || json["workspaces"].is_object();
+        Some(Package { manager, install: format!("{manager} {install}"), needs_any, json })
     }
 
     fn script(&self, name: &str) -> Option<&str> {
@@ -282,13 +283,14 @@ mod tests {
     const VITE: &str = r#"{ "scripts": { "test": "vitest", "lint": "eslint", "dev": "vite --host" }, "devDependencies": { "vite": "1" } }"#;
 
     const NODE: &[&str] = &["npm", "pnpm", "yarn", "bun"];
+    const NPM: &str = "npm install --no-audit --no-fund --silent --prefer-offline";
 
     #[test]
     fn a_project_is_checked_with_what_it_has() {
         assert_eq!(checked(NODE, &[("package.json", VITE), ("pnpm-lock.yaml", "")]), ["pnpm install --frozen-lockfile && pnpm run lint", "pnpm run test"]);
         assert_eq!(checked(NODE, &[("package.json", r#"{ "scripts": { "test": "echo \"Error: no test specified\"" } }"#)]), [""; 0]);
-        assert_eq!(checked(NODE, &[("package.json", r#"{ "scripts": { "build": "tsc -b", "lint": "eslint" } }"#)]), ["npm run lint", "npm run build"]);
-        assert_eq!(checked(NODE, &[("package.json", r#"{ "scripts": { "build": "next build", "typecheck": "tsc --noEmit" } }"#)]), ["npm run build"]);
+        assert_eq!(checked(NODE, &[("package.json", r#"{ "scripts": { "build": "tsc -b", "lint": "eslint" } }"#)]), [&format!("{NPM} && npm run lint"), "npm run build"]);
+        assert_eq!(checked(NODE, &[("package.json", r#"{ "scripts": { "build": "next build", "typecheck": "tsc --noEmit" } }"#)]), [format!("{NPM} && npm run build")]);
         assert_eq!(checked(&[], &[("package.json", "nope"), ("Cargo.toml", ""), ("Makefile", "test:")]), ["cargo test --quiet"]);
         assert_eq!(checked(&[], &[("Makefile", "all:\n\ntest: all\n")]), ["make test"]);
     }
@@ -337,7 +339,7 @@ mod tests {
         let nothing = r#"{ "scripts": { "test": "echo \"Error: no test specified\"", "build": "tsc" }, "dependencies": { "x": "1" } }"#;
         assert_eq!(run(&[("calc.test.js", node)]), "node --test");
         assert!(run(&[("package.json", nothing), ("test/calc.js", node), ("test/test.js", node)]).ends_with("--prefer-offline && node --test"));
-        assert_eq!(run(&[("package.json", r#"{ "scripts": { "test": "jest" } }"#), ("calc.test.js", node)]), "npm run test");
+        assert_eq!(run(&[("package.json", r#"{ "scripts": { "test": "jest" } }"#), ("calc.test.js", node)]), format!("{NPM} && npm run test"));
 
         assert!(run(&[("test/test_calc.rb", "")]).starts_with("ruby -Ilib -Itest -e "));
         assert_eq!(run(&[("Rakefile", "Minitest::TestTask.create"), ("test/test_calc.rb", "")]), "rake test");

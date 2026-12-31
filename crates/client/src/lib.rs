@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub use keeper::{Keeper, desks, folders};
+pub use keeper::{Keeper, camp, desks, folders};
 
 /// Who is calling, as far as it is known.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -75,7 +75,11 @@ struct Me {
     agent: Option<String>,
     dir: PathBuf,
     token: String,
+    /// The project it is in.
+    config: Config,
     desk: Desk,
+    /// To this computer's own process, if the project's hub is elsewhere.
+    own: OnceLock<Connection>,
 }
 
 impl Client {
@@ -113,7 +117,7 @@ impl Client {
             None if is_helper => None,
             None if let Some(name) = owner => {
                 let me = Me::agent(&client.project_dir, &client.config, &name)?;
-                Some(me.ok_or_else(|| err!("damaged", "The directory of {name} has lost its .knujia/config.json.").next(format!("Say once who you are, and it gets a new one: knujia --as {name} save.")))?)
+                Some(me.ok_or_else(|| err!("damaged", "The directory of {name} has lost its token.").next(format!("Say once who you are, and it gets a new one: knujia --as {name} save.")))?)
             }
             None if client.who.session.is_none() => {
                 let token = person_token(&client.config.hub)?;
@@ -202,14 +206,19 @@ impl Client {
     /// The whole round trip of a command: edits to the hub, the command, and the directory to where
     /// it should be then.
     pub fn call(&self, command: &str, args: Value) -> Result<Answer> {
+        let is_new = self.me.get().is_none() && self.who.name.is_none();
         let (me, errand, id) = (self.me()?, self.errand(command, args), new_id());
         let answer = match self.run(me, &errand, &id) {
             Err(e) if e.status == 401 && let Some(name) = &me.agent => self.run(&self.come_back(me, name)?, &errand, &id),
             answer => answer,
         };
         // An agent whose program has begun a new conversation has to notice.
-        let (Some(owner), Some(name)) = (&self.visits, &me.agent) else { return answer };
-        let who = format!("{name}, in the directory of {owner}. If you are {owner}, say so once with --as {owner}.");
+        let who = match (&self.visits, &me.agent) {
+            (Some(owner), Some(name)) => format!("{name}, in the directory of {owner}. If you are {owner}, say so once with --as {owner}."),
+            // `start` says so by itself.
+            (None, Some(name)) if is_new && command != "start" => format!("{name}, who is new here. If you had another name, say so once with --as <name>."),
+            _ => return answer,
+        };
         match answer {
             Ok(mut answer) => {
                 answer.reply.put("you", who);
@@ -231,13 +240,14 @@ impl Client {
         Errand { model: self.who.model.clone().unwrap_or_default(), ..Errand::new(command, args) }
     }
 
-    /// The hub on this computer watches the directory, so it is quicker with everything than a
-    /// process that has just begun. If there is nobody who does that, this process does the work.
+    /// This computer's own process watches the directory, so it is quicker with everything than one
+    /// that has just begun. The first time it doesn't know the folder, and this process does the work.
     fn run(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
         let errand = &me.desk.with_proof(&me.dir, errand.clone())?;
-        if local::is_local(&self.config.hub) && commands::find(&errand.command)?.is(Mark::Desk) {
-            match keeper::ask(&me.desk.link, &me.dir, errand, id) {
-                Err(e) if e.is("no_keeper") => {}
+        if commands::find(&errand.command)?.is(Mark::Desk) {
+            match keeper::ask(me.own(&self.config.hub)?, &me.dir, errand, id) {
+                // Behind walls it can't be written down. Somebody outside of them does.
+                Err(e) if e.is("no_keeper") => _ = keeper::remember(&self.project_dir),
                 answer => return answer,
             }
         }
@@ -309,7 +319,6 @@ impl Client {
             let is_first = name.is_none() || known.is_none();
             local::remember_session(&self.project_dir, &if is_first { session.clone() } else { format!("{session}/{agent}") }, &agent)?;
         }
-        keeper::remember(&self.project_dir, hub)?;
         Me::new(Some(agent), dir, &self.config, &token)
     }
 
@@ -321,7 +330,7 @@ impl Client {
             let token = self.let_in(Some(name))?.token;
             Config { agent: Some(name.into()), token: Some(token), ..self.config.clone() }.write(&me.dir)?;
         }
-        Me::agent(&self.project_dir, &self.config, name)?.ok_or_else(|| err!("no_access", "{name} has no token.").status(401))
+        Me::agent(&self.project_dir, &self.config, name)?.ok_or_else(|| connection::no_access(&self.config.hub))
     }
 
     fn let_in(&self, name: Option<&str>) -> Result<Joined> {
@@ -355,7 +364,20 @@ impl Me {
     fn new(agent: Option<String>, dir: PathBuf, config: &Config, token: &str) -> Result<Me> {
         let link = if agent.is_some() { Connection::new } else { Connection::of_person };
         let desk = Desk::new(&dir, &config.project, link(&config.hub, token)?)?;
-        Ok(Me { agent, dir, token: token.into(), desk })
+        Ok(Me { agent, dir, token: token.into(), config: config.clone(), desk, own: OnceLock::new() })
+    }
+
+    /// The way to this computer's own process, which is the project's hub too if that is here.
+    fn own(&self, hub: &str) -> Result<&Connection> {
+        if local::is_local(hub) {
+            return Ok(&self.desk.link);
+        }
+        if let Some(own) = self.own.get() {
+            return Ok(own);
+        }
+        let link = if self.agent.is_some() { Connection::new } else { Connection::of_person };
+        let own = link(&local::own_hub()?, &self.token)?;
+        Ok(self.own.get_or_init(|| own))
     }
 
     fn call(&self, errand: Errand, id: &str) -> Result<Answer> {
@@ -416,8 +438,18 @@ fn check_name(name: &str) -> Result<()> {
     check_path(name)
 }
 
+/// A hub on this computer lets its person in when it starts, so it has to be there first.
 fn person_token(hub: &str) -> Result<String> {
-    local::person_token(hub)?.ok_or_else(|| err!("no_access", "You have no access to {hub}.").status(401).next("The person can type knujia login where they have access. It says what to type here."))
+    if local::is_local(hub) {
+        local::ensure(hub)?;
+    }
+    known_token(hub)
+}
+
+fn known_token(hub: &str) -> Result<String> {
+    // Nobody has access to what is no address.
+    Connection::new(hub, "")?;
+    local::person_token(hub)?.ok_or_else(|| connection::no_access(hub))
 }
 
 /// A person's own connection to a hub, for what isn't about one project.
@@ -429,10 +461,6 @@ pub struct Person {
 impl Person {
     /// Starts the hub if it is one on this computer and isn't running.
     pub fn at(hub: &str) -> Result<Person> {
-        if local::is_local(hub) {
-            // The first time, this also makes the person's token.
-            local::ensure(hub)?;
-        }
         Person::with(hub, &person_token(hub)?)
     }
 
@@ -476,8 +504,7 @@ impl Person {
 
     /// From now on this directory belongs to the project.
     pub fn settle_in(&self, name: &str, dir: &Path) -> Result<()> {
-        Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(&dir.canonicalize()?)?;
-        keeper::remember(dir, &self.hub)
+        Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(&dir.canonicalize()?)
     }
 }
 

@@ -178,7 +178,7 @@ fn a_token_opens_only_its_own_door() {
     let ann = hub.agent("ann");
     hub.post("/api/projects", &hub.person, &json!({ "create": "q" }));
     for (path, token, code) in [
-        ("/api/p/p/show", "kn_nobody", (401, "no_access")), ("/api/p/q/show", &ann, (403, "no_access")), ("/api/projects", &ann, (403, "only_people")),
+        ("/api/p/p/show", "kn_nobody", (401, "no_access")), ("/api/p/q/show", &ann, (401, "no_access")), ("/api/projects", &ann, (403, "only_people")),
         ("/api/join", &ann, (403, "only_people")), ("/api/link", &ann, (403, "only_people")), ("/api/p/p/policy", &ann, (403, "only_people")),
         ("/api/p/r/show", &hub.person, (404, "no_project")), ("/api/p/..%2fhub/show", &hub.person, (404, "no_project")),
         ("/api/p/p/dance", &ann, (404, "unknown_command")), ("/api/dance", &hub.person, (404, "not_found")), ("/api/here/save", &ann, (404, "no_keeper")),
@@ -186,6 +186,9 @@ fn a_token_opens_only_its_own_door() {
         assert_eq!(hub.post(path, token, &json!({})).code(), (code.0, code.1.to_string()), "{path}");
     }
     assert_eq!(hub.send("POST", "/api/p/p/show", "", b"").code().0, 401);
+    // No website gets to a directory, not even with the right token.
+    assert_eq!(hub.send("POST", "/api/here/save", &format!("sec-fetch-site: none\r\nauthorization: Bearer {ann}\r\n"), b"{}").code(), (403, "no_access".into()));
+    assert_eq!(hub.send("POST", "/api/here/save", "", b"{}").code().0, 401);
     // An agent can't be the person.
     assert_eq!(hub.post("/api/join", &hub.person, &json!({ "project": "p", "name": "Kim" })).code(), (409, "name_taken".into()));
 }
@@ -501,23 +504,23 @@ fn a_damaged_project_does_not_hurt_the_others_and_comes_back() {
     hub.post("/api/projects", &hub.person, &json!({ "create": "q" }));
     hub.project().back_up(&hub.home.as_ref().unwrap().path().join("hub/backups/projects/p.db"), &|| false).unwrap();
     let home = hub.stop();
-    assert!(restore(home.path(), "q").unwrap_err().is("no_copy"));
+    assert!(restore(home.path(), "q").unwrap_err().is("not_found"));
     std::fs::write(home.path().join("hub/projects/p.db"), [7; 50_000]).unwrap();
     std::fs::write(home.path().join("hub/hub.db"), [7; 50_000]).unwrap();
 
     // Nobody is known any more, but whoever sits at this computer gets in.
     let hub = Running::at(home, With::default());
-    let answer = hub.call(&hub.person, "start", json!({}));
+    let answer = hub.call(&hub.person, "show", json!({}));
     assert_eq!(answer.code(), (500, "damaged".into()));
     assert!(answer.json()["next"][0].as_str().unwrap().contains("knujia restore"));
-    assert_eq!(hub.post("/api/p/q/start", &hub.person, &json!({})).status, 200);
+    assert_eq!(hub.post("/api/p/q/show", &hub.person, &json!({})).status, 200);
     assert!(restore(hub.home.as_ref().unwrap().path(), "p").unwrap_err().is("already_running"));
     let home = hub.stop();
     let said = restore(home.path(), "p").unwrap();
     let aside = std::fs::read_dir(said.get("damaged").unwrap().as_str().unwrap()).unwrap().next().unwrap().unwrap();
     assert_eq!(std::fs::read(aside.path().join("p.db")).unwrap(), [7; 50_000]);
     let hub = Running::at(home, With::default());
-    assert_eq!(hub.call(&hub.person, "start", json!({})).reply()["task"], "T1 Dig");
+    assert_eq!(hub.call(&hub.agent("ann"), "start", json!({})).reply()["task"], "T1 Dig");
 }
 
 #[test]

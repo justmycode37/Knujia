@@ -4,7 +4,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::show::change_line;
-use crate::{Topic, answers, crew, landing, models, names, near, talk, work};
+use crate::{Topic, answers, crew, landing, models, names, near, taken, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
@@ -47,7 +47,7 @@ fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
     let mut spec = [a.spec.as_deref(), a.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n");
     if let Some(m) = &asked {
         if !tx.is_person(&m.sender)? {
-            fail!("not_a_wish", "{} is not from a person.", m.id);
+            fail!("bad_input", "{} is not from a person, so leave asked_in out.", m.id);
         }
         answers::close(tx, m.id)?;
         if !m.about.is_empty() {
@@ -237,9 +237,6 @@ fn add(tx: &Tx, who: &Caller, list: &[NewTask], origin: &Origin) -> Result<Vec<(
     let mut added = vec![];
     for new in list {
         let title = new.title.trim();
-        if title.is_empty() {
-            fail!("bad_input", "Every task needs a title.");
-        }
         let people = names::for_people(tx, new.people.as_deref().unwrap_or_default())?;
         let new = &NewTask { people: Some(people), ..new.clone() };
         let twin: Option<Task> = tx.first("WHERE state IN ('open', 'taken') AND lower(title) = lower(?1)", (title,))?;
@@ -285,7 +282,7 @@ fn add_needs(tx: &Tx, task: TaskId, needs: &[TaskId]) -> Result<()> {
         (task,),
     )?;
     if waits_for_itself.is_some() {
-        fail!("task_loop", "{task} would end up waiting for itself.");
+        fail!("bad_input", "{task} would end up waiting for itself.");
     }
     Ok(())
 }
@@ -326,7 +323,7 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
         return Err(err!("not_yours", "{whose} is on {}, so only they, whoever made it or a person can say that it is {state}.", task.id).status(403).next(format!("Tell them: say --to {}.", task.id)));
     }
     if state == TaskWord::Done && note.is_empty() && task.state != TaskState::Done {
-        return Err(err!("note_needed", "Say in \"note\" what came out of {}.", task.id).next("A task that changes files closes by itself when its work lands."));
+        return Err(err!("bad_input", "Say in \"note\" what came out of {}.", task.id).next("A task that changes files closes by itself when its work lands."));
     }
     let steps: Vec<Submission> = tx.all("WHERE task = ?1 AND state = 'open' ORDER BY id", (task.id,))?;
     let at_work: Vec<Workspace> = tx.all("WHERE task = ?1 AND state = 'active'", (task.id,))?;
@@ -340,14 +337,10 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
             }
         }
     }
-    if state == TaskWord::Done {
-        // Whatever others still do for it: somebody has said so. If that was a person, they don't want any
-        // more for it, so what has nobody on it and nothing on its way goes.
-        tx.run(&format!("DELETE FROM task_needs WHERE task = ?1 AND needs IN (SELECT id FROM tasks WHERE {TO_DO})"), (task.id,))?;
-        if who.person {
-            for part in tx.all::<Task>("WHERE goal = ?1 AND state = 'open' AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.task = tasks.id AND s.state = 'open')", (task.id,))? {
-                cancel(tx, &who.name, &part, note)?;
-            }
+    if state == TaskWord::Done && who.person {
+        // They don't want any more for it, so what has nobody on it and nothing on its way goes.
+        for part in tx.all::<Task>("WHERE goal = ?1 AND state = 'open' AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.task = tasks.id AND s.state = 'open')", (task.id,))? {
+            cancel(tx, &who.name, &part, note)?;
         }
     }
     let kept: Vec<WorkspaceId> = at_work.iter().filter(|w| w.has_edits()).map(|w| w.id).collect();
@@ -364,15 +357,14 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
         if !goes_on {
             work::close(tx, &w, WorkState::Closed)?;
             if state == TaskWord::Done && !w.has_edits() {
-                work::brought(tx, w.id, None)?;
+                taken::left_alone(tx, &w)?;
             }
         }
         if w.agent != who.name {
             let what = if state == TaskWord::Open { "gave it back to the team".into() } else { format!("closed it as {state}") };
-            let why = if note.is_empty() { String::new() } else { format!(": {note}") };
             let text = match &ends {
-                Some(ends) if goes_on => format!("{} \"{}\" needs nothing more. {} {what}{why}. {ends}", task.id, task.title, who.name),
-                _ => format!("{} \"{}\" isn't yours any more. {} {what}{why}. Your edits are kept in {}.", task.id, task.title, who.name, w.id),
+                Some(ends) if goes_on => format!("{} \"{}\" needs nothing more. {} {what}{}. {ends}", task.id, task.title, who.name, because(note)),
+                _ => format!("{} \"{}\" isn't yours any more. {} {what}{}. Your edits are kept in {}.", task.id, task.title, who.name, because(note), w.id),
             };
             talk::tell(tx, &[&w.agent], &text, Some(task.id))?;
         }
@@ -383,16 +375,20 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
             return Ok(reply! { "taken_back": some(&back, 10), "edits_kept_in": some(&kept, 10) });
         }
         TaskWord::Open => {
-            free(tx, task.id)?;
+            open(tx, task.id)?;
             tx.event("given_back", &who.name, task.id, note)?;
         }
         // A second time it is nothing new.
         TaskWord::Done if task.state == TaskState::Done => {}
         TaskWord::Done if ends.is_none() => finish(tx, task.id, &who.name, note)?,
-        TaskWord::Done => {}
+        TaskWord::Done => _ = tx.run("UPDATE tasks SET result = ?1 WHERE id = ?2", (note, task.id))?,
     }
     let ids: Vec<SubmissionId> = steps.iter().map(|s| s.id).collect();
     Ok(reply! { "on_the_way": some(&ids, 10), "next": ends })
+}
+
+fn because(note: &str) -> String {
+    if note.is_empty() { String::new() } else { format!(": {note}") }
 }
 
 /// Somebody is on it now. That is nothing new about the task itself: whoever has given it back
@@ -401,8 +397,13 @@ pub fn take(tx: &Tx, task: TaskId, agent: &str) -> Result<()> {
     tx.run("UPDATE tasks SET state = 'taken', agent = ?1 WHERE id = ?2", (agent, task)).map(drop)
 }
 
-/// Puts a task back for others to take. One that was closed can go to anybody again.
+/// Puts a task back for others to take. What is over stays over, whatever still happens to its work.
 pub fn free(tx: &Tx, task: TaskId) -> Result<()> {
+    if tx.task(task)?.is_over() { Ok(()) } else { open(tx, task) }
+}
+
+/// Somebody has said that it isn't over, so anybody can take it again.
+pub fn open(tx: &Tx, task: TaskId) -> Result<()> {
     tx.run("UPDATE tasks SET updated = CASE state WHEN 'taken' THEN updated ELSE ?2 END, state = 'open', agent = NULL, result = '' WHERE id = ?1", (task, now()))?;
     tx.ring(Topic::Tasks);
     Ok(())
@@ -413,7 +414,8 @@ pub fn finish(tx: &Tx, id: TaskId, agent: &str, result: &str) -> Result<()> {
     let task = tx.task(id)?;
     tx.run("UPDATE tasks SET done = CASE state WHEN 'done' THEN done ELSE ?3 END, state = 'done', agent = ?1, result = ?2, updated = ?3 WHERE id = ?4", (agent, result, now(), id))?;
     answers::over(tx, id)?;
-    if task.is_goal() && crew::has_fresh_eyes(tx, id)? {
+    // What a person has ended, nobody goes on with.
+    if task.is_goal() && !tx.is_person(agent)? && crew::has_fresh_eyes(tx, id)? {
         second_look(tx, &task)?;
     }
     tx.event(if task.is_goal() { "reached" } else { "done" }, agent, id, result)?;
@@ -442,7 +444,7 @@ pub fn cancel(tx: &Tx, by: &str, task: &Task, why: &str) -> Result<Vec<Submissio
         let mut to: Vec<&str> = [Some(&t.made_by), t.agent.as_ref()].into_iter().flatten().map(String::as_str).filter(|name| *name != by).collect();
         to.dedup();
         to.retain(|name| tx.agent(name).is_ok_and(|agent| agent.is_some_and(|agent| !agent.person)));
-        let text = format!("{0} \"{1}\" doesn't wait for {2} any more, which was cancelled: {why}. If it needs something else now: task {0} --needs <ids>.", t.id, t.title, task.id);
+        let text = format!("{0} \"{1}\" doesn't wait for {2} any more, which was cancelled{3}. If it needs something else now: task {0} --needs <ids>.", t.id, t.title, task.id, because(why));
         talk::tell(tx, &to, &text, Some(t.id))?;
     }
     Ok(back)
@@ -459,10 +461,10 @@ pub fn unmet(view: &View, task: TaskId) -> Result<Vec<Task>> {
 }
 
 /// The task that is over when this lands. A step doesn't end it, nor does what its author has done
-/// for it while others are still on its parts.
+/// for it while others are still on its parts, unless somebody has said that it is done.
 pub fn ended_by(view: &View, s: &Submission) -> Result<Option<Task>> {
-    let Some(task) = s.task.filter(|_| !s.more) else { return Ok(None) };
-    if unmet(view, task)?.is_empty() { view.task(task).map(Some) } else { Ok(None) }
+    let Some(task) = s.task.filter(|_| !s.more).map(|id| view.task(id)).transpose()? else { return Ok(None) };
+    Ok(if !task.result.is_empty() || unmet(view, task.id)?.is_empty() { Some(task) } else { None })
 }
 
 /// This comes before everything else, also before what people wish for: others can't go on.

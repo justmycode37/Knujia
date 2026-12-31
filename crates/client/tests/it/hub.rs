@@ -3,15 +3,16 @@
 
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, MemoryStore, Source, diff_trees, find};
 use knujia_core::wire::{Move, Request, Response, pack, unpack};
-use knujia_client::Keeper;
+use knujia_client::{Keeper, local};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::{Error, Hash, Result, err};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use tempfile::TempDir;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Trouble {
@@ -55,7 +56,7 @@ pub struct Hub {
 
 struct Shared {
     state: Mutex<State>,
-    keeper: RwLock<Option<Keeper>>,
+    keeper: RwLock<Option<(Keeper, TempDir)>>,
 }
 
 impl Hub {
@@ -75,9 +76,12 @@ impl Hub {
         hub
     }
 
-    /// Looks after the directories itself, as the real one does.
-    pub fn keep(&self, home: PathBuf) {
-        *self.shared.keeper.write().unwrap() = Some(Keeper::start(home, self.address.clone()));
+    /// Looks after the directories itself, as the real one does. Other tests have their folders in the same
+    /// home, so this keeper knows only of one.
+    pub fn keep(&self, folder: &Path) {
+        let home = tempfile::tempdir().unwrap();
+        local::write_private(&home.path().join("places/1"), &folder.canonicalize().unwrap()).unwrap();
+        *self.shared.keeper.write().unwrap() = Some((Keeper::start(home.path().into()), home));
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -111,7 +115,7 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
         }
         let mut body = vec![0; headers.get("content-length").map_or(0, |n| n.parse().unwrap())];
         stream.read_exact(&mut body).ok()?;
-        let answer = if let (Some(command), Some(keeper)) = (path.strip_prefix("here/"), &*shared.keeper.read().unwrap()) {
+        let answer = if let (Some(command), Some((keeper, _))) = (path.strip_prefix("here/"), &*shared.keeper.read().unwrap()) {
             keeper.answer(command, headers["authorization"].trim_start_matches("Bearer "), &headers["x-knujia-call"], &body)
         } else {
             let mut state = shared.state.lock().unwrap();

@@ -77,7 +77,55 @@ fn what_is_said_to_a_place_that_is_still_to_come_goes_to_one_that_is_there() {
     let mut ann = world.agent("ann");
     for (wanted, there) in [("src/new/deep/b.rs", "src"), ("other/c.rs", "."), ("d.rs", ".")] {
         let error = ann.fails("say", json!({ "to": wanted, "text": "It will need the clock." }));
-        assert!(error.next[0].ends_with(&format!("say --to {there}.")), "{error:?}");
+        assert!(error.next[0].ends_with(&format!("say --to \"{there}\".")), "{error:?}");
         ann.ok("say", json!({ "to": there, "text": "It will need the clock." }));
     }
+}
+
+#[test]
+#[should_panic(expected = "ann is sent in a circle")]
+fn advice_that_leads_back_to_its_own_error_is_found() {
+    let world = World::new();
+    let ann = world.agent("ann");
+    ann.obey("start", &json!({ "what": "T9" }), &knujia_core::err!("not_found", "There is no T9 in this project.").next("Call start for something else. Or: start T9."));
+    ann.obey("start", &json!({ "what": "T9" }), &knujia_core::err!("not_found", "There is no T9 in this project.").next("start T9 brings it."));
+}
+
+/// Every one of these is followed by what it advises (see `Agent::fails`), and is about the right thing.
+#[test]
+fn what_nobody_does_on_purpose_has_an_error_that_leads_on() {
+    let world = World::with(&[("src/a.txt", "one\n"), ("old.png", "a")]);
+    let (mut pat, mut ann, mut ben) = (world.person("pat"), world.agent("ann"), world.agent("ben"));
+    ben.save();
+    let wish = pat.ok("say", json!({ "text": "Parcels should go express." }))["sent"].clone();
+    ann.ok("start", json!({ "what": wish }));
+    ann.ok("task", json!({ "title": "Express", "asked_in": wish }));
+    let said = ben.ok("say", json!({ "to": "ann", "text": "The clock is slow." }))["sent"].clone();
+    ann.start("Two");
+    ann.write("src/a.txt", "two\n");
+    let land = |proof: &str| json!({ "summary": "Two", "why": "-", "proof": [proof] });
+    let long = "It is late. ".repeat(200);
+    for (command, args, about) in [
+        ("task", json!({}), "a title"),
+        ("task", json!({ "title": "Clock", "asked_in": said }), "leave asked_in out"),
+        ("task", json!({ "task": "T2", "state": "cancelled" }), "only a person"),
+        ("task", json!({ "state": "done" }), "note"),
+        ("task", json!({ "state": "finished" }), "one of: open, done, cancelled"),
+        ("task", json!({ "task": "S2" }), "look like T12"),
+        ("say", json!({ "to": "all" }), "\"text\" is missing"),
+        ("say", json!({ "to": "M1, M2", "text": "Yes." }), "one message"),
+        ("say", json!({ "to": "person", "text": long }), "Nobody reads"),
+        ("land", land("old.png -> 3 ms"), "same kind"),
+        ("undo", json!({ "at": "C1" }), "which path"),
+        ("undo", json!({ "what": "old.png", "at": "ann" }), "changed nothing"),
+        ("undo", json!({ "what": "K99" }), "no K99"),
+        ("undo", json!({ "what": "C1" }), "beginning"),
+        ("show", json!({ "path": "nowhere" }), "nowhere"),
+        ("show", json!({ "what": "?!", "path": "src" }), "?!"),
+        ("review", json!({ "verdict": "approve", "text": "Fine." }), "no review"),
+    ] {
+        let error = ann.fails(command, args.clone());
+        assert!(error.message.contains(about), "{command} {args}: {error:?}");
+    }
+    assert!(ann.fails("undo", json!({ "at": "C1" })).next[0].ends_with("undo . --at C1"));
 }

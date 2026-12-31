@@ -81,8 +81,9 @@ const MOST: usize = 1000;
 
 /// A text as people get to read it: without the ticks around names, and a task goes by its title
 /// instead of its id. Refuses what still has something of ours in it: paths, code, or words that only
-/// those know who build software. It rather lets something through than being a nuisance, and what
-/// people here have said themselves they understand.
+/// those know who build software. What one types to use a product is its button, and stays. It rather
+/// lets something through than being a nuisance, and what people here have said themselves they
+/// understand.
 pub fn for_people(view: &View, text: &str) -> Result<String> {
     if plain(text, &HashSet::new()).is_ok() {
         return Ok(text.into());
@@ -93,13 +94,6 @@ pub fn for_people(view: &View, text: &str) -> Result<String> {
         (),
     )?;
     let known: HashSet<String> = said.iter().flat_map(|text| text.split_whitespace()).map(|word| bare(word).to_lowercase()).collect();
-    // Agents put ticks around code. One word may be the name of something, more are what one types.
-    let ticks: Vec<&str> = text.split('`').collect();
-    for typed in ticks[..ticks.len() - 1].iter().skip(1).step_by(2).filter(|typed| typed.trim().contains(char::is_whitespace)) {
-        if !typed.split_whitespace().all(|word| known.contains(&bare(word).to_lowercase())) {
-            return Err(not_plain(typed.trim()));
-        }
-    }
     let mut clean = String::new();
     for word in text.replace('`', "").split_inclusive(char::is_whitespace) {
         let id = bare(word);
@@ -118,14 +112,14 @@ fn bare(word: &str) -> &str {
 }
 
 fn not_plain(what: &str) -> Error {
-    err!("not_plain", "A person doesn't know what \"{}\" is.", short(what, 60)).next("Say what they notice, in their words, such as \"Parcels can go express\", and not what one types for it. They read this, not the code.")
+    err!("not_plain", "A person doesn't know what \"{}\" is.", short(what, 60)).next("Say what they notice, in their words, such as \"Parcels can go express\". They read this, not the code.")
 }
 
 fn plain(text: &str, known: &HashSet<String>) -> Result<()> {
     let refuse = |what: &str| Err(not_plain(what));
     let length = text.chars().count();
     if length > MOST {
-        return Err(err!("too_long", "Nobody reads {length} characters.").next(format!("Say what matters to them in a few sentences, at most {MOST} characters.")));
+        return Err(err!("bad_input", "Nobody reads {length} characters.").next(format!("Say what matters to them in a few sentences, at most {MOST} characters.")));
     }
     if let Some(code) = ["`", "::", "=>", "->", "==", "&&", "()", "</", "/>", "{\"", "};", "\": true", "\": false"].iter().find(|code| text.contains(**code)) {
         return refuse(code);
@@ -136,10 +130,6 @@ fn plain(text: &str, known: &HashSet<String>) -> Result<()> {
         let small = word.to_lowercase();
         if known.contains(&small) {
             continue;
-        }
-        // "-q" and "--yes" are options of a command.
-        if raw.starts_with('-') && raw.trim_start_matches('-').starts_with(|c: char| c.is_ascii_lowercase()) {
-            return refuse(raw);
         }
         let is_link = raw.contains("://");
         if !is_link && let Some(path) = path_in(word) {
@@ -232,6 +222,7 @@ mod tests {
             "Only here: nothing leaves your Mac", "Es gibt jetzt einen dunklen Modus. Größer/kleiner geht auch!", "Done on 30/12/2026.", "At -5 °C it stops - and tells you", "It runs on Node.js", "Emergency exits and committees",
             "Rapid replies, reported at once", "Meet at the T-junction in B4", "",
             "Quotes now read: \"4.30 € (net 3.61 €, VAT 0.69 €), there in 1 day\".", "If you lose a computer, one word signs it out: knujia logout",
+            "You can take a task off the list: python3 -m todo remove <number>.", "Add a date with --due, or later with todo due 2 2027-01-15.",
         ] {
             assert!(plain(text, &HashSet::new()).is_ok(), "{text}: {:?}", plain(text, &HashSet::new()));
         }
@@ -243,11 +234,11 @@ mod tests {
             ("The hub merges faster", "merges"), ("Nach dem Commit ist alles da", "Commit"), ("T4 is done", "T4"), ("See M77.", "M77"), ("Fixed src/hub.rs", "src/hub.rs"),
             ("Changed app/start", "app/start"), ("I changed index.html", "index.html"), ("The field wait_s is gone", "wait_s"), ("wordCount is right", "wordCount"),
             ("No more HubError", "HubError"), ("Calls land() twice", "()"), ("Set `x`", "`"), ("Give a parcel \"express\": true", "\": true"), ("Opened a pull request", "request"),
-            ("Merging is safe", "Merging"), ("Two new sub-repos", "sub-repos"), ("python3 -m unittest: 26 tests passed", "-m"), ("It is on trunk", "trunk"),
+            ("Merging is safe", "Merging"), ("Two new sub-repos", "sub-repos"), ("Type git commit -m x for it", "commit"), ("Try python3 src/todo.py list", "src/todo.py"), ("It is on trunk", "trunk"),
         ] {
             let error = plain(text, &HashSet::new()).unwrap_err();
             assert!(error.is("not_plain") && error.message.contains(&format!("\"{word}\"")) && !error.next.is_empty(), "{text}: {error:?}");
         }
-        assert!(plain(&"word ".repeat(300), &HashSet::new()).unwrap_err().is("too_long"));
+        assert!(plain(&"word ".repeat(300), &HashSet::new()).unwrap_err().is("bad_input"));
     }
 }

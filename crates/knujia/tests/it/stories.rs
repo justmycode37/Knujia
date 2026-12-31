@@ -227,6 +227,25 @@ fn a_hub_that_an_agent_has_started_keeps_none_of_its_tools() {
 }
 
 #[test]
+fn a_second_look_at_what_is_in_line_is_answered_when_it_has_landed() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.person().ok(&["policy", "--set", r#"{"approvals":1}"#]);
+    let (kim, lee) = (world.agent("kim"), world.agent("lee"));
+    kim.start("Change it");
+    kim.write("a.txt", "b\n");
+    kim.land("Changed it");
+    lee.ok(&["start", "S2"]);
+    let looks = || kim.ok(&["show", "S2"])["state"].clone();
+    assert_eq!(looks(), "open");
+    std::thread::scope(|scope| {
+        let again = scope.spawn(looks);
+        lee.ok(&["review", "approve", "Good."]);
+        let state = again.join().unwrap();
+        assert!(state.as_str().unwrap().starts_with("landed"), "{state}");
+    });
+}
+
+#[test]
 fn whoever_waits_wakes_up_when_what_a_task_needs_has_landed() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (kim, ben) = (world.agent("kim"), world.agent("ben"));

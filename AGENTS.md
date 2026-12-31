@@ -25,6 +25,7 @@ On 31 December 2026 a test of ours ended every program of the person whose compu
 - `cargo test -p <crate>` and `cargo clippy -p <crate> --all-targets -- -D warnings` for what you touch. The hub runs everything before it lands your work.
 - Test names are sentences that say what holds: `an_edit_follows_a_file_that_moved`.
 - Test through the outside where that's possible: `crates/knujia/tests/it/world.rs` gives you a real hub over HTTP and agents with directories.
+- Agents do what an error says, word by word. So `fails` in the hub's tests does the first `.next` of whatever error comes back, on a copy, and it has to lead on. Provoke every new error once.
 - A bug fix comes with a test that fails without it. For anything that merges, moves files or stores data, a test with random inputs guards against lost work, with a seed in its message.
 - `~/.knujia` is the hub you are working with right now. Every experiment gets a `KNUJIA_HOME`, a `HOME` and a port of its own, and its hub `PATH=/usr/bin:/bin`, or it starts agents on the person's account.
 - A test takes less than a second, needs no network, and leaves no process and no file behind. But it never fails because the computer is busy: it waits for something to happen, not for a time to pass, and a limit is ten times what it takes.

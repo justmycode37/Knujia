@@ -124,6 +124,79 @@ fn what_a_person_has_closed_stays_closed_when_the_last_of_it_lands() {
     assert_eq!((world.column(STATES), world.trunk().contains_key("base.rs")), (now.map(String::from).to_vec(), true));
 }
 
+/// Ann says that the wish has come true, whatever others still do for it, as soon as her last step
+/// has landed. Ben sends that back.
+fn said_too_early() -> (World, Agent, Agent) {
+    let (world, mut ann, _) = shop();
+    world.rules(json!({ "approvals": 1 }));
+    ann.ok("land", json!({ "summary": "The base", "why": "x" }));
+    let said = ann.ok("task", json!({ "task": "T1", "state": "done", "note": "It needs no more." }));
+    assert_eq!(said["next"], "The task is done when S1 has landed.", "{said:#}");
+    let mut ben = world.agent("ben");
+    ben.ok("start", json!({ "what": "S1" }));
+    ben.ok("review", json!({ "verdict": "changes", "text": "Where is the door?" }));
+    (world, ann, ben)
+}
+
+#[test]
+fn a_wish_whose_last_step_fails_still_waits_for_its_parts() {
+    let (_world, mut ann, _) = said_too_early();
+    let back = ann.ok("task", json!({ "task": "T1", "state": "open", "note": "I have to go." }));
+    assert_eq!(back["task"], "T1 a shop (waits for T2, T3)");
+}
+
+#[test]
+fn whoever_has_said_that_it_is_done_says_it_once() {
+    let (world, mut ann, mut ben) = said_too_early();
+    let _line = world.line();
+    ann.write("base.rs", "fn base() {} fn door() {}");
+    ann.ok("land", json!({ "summary": "The base with a door", "why": "x" }));
+    ben.ok("start", json!({ "what": "S2" }));
+    ben.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+    world.settled();
+    assert_eq!(world.column(STATES), ["1 done", "2 open", "3 open"]);
+}
+
+#[test]
+fn what_a_person_has_closed_stays_closed_when_the_last_of_it_comes_back() {
+    for (word, how) in ["done", "cancelled"].into_iter().flat_map(|word| ["failed", "collided", "changes"].map(|how| (word, how))) {
+        let world = World::with(&[("a.txt", "0\n")]);
+        let run = if how == "failed" { "grep -q 0 a.txt" } else { "true" };
+        world.rules(json!({ "checks": [{ "name": "test", "run": run }], "approvals": u32::from(how == "changes") }));
+        let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
+        if how == "collided" {
+            ben.start("Other");
+            ben.write("a.txt", "2\n");
+            ben.land("Two");
+        }
+        ann.start("One");
+        ann.write("a.txt", "1\n");
+        ann.land("One");
+        let one = "SELECT 'T' || id || ' ' || state || ' ' || result FROM tasks WHERE title = 'One'";
+        let id = world.column(one)[0].split(' ').next().unwrap().to_string();
+        let mine = "SELECT state FROM submissions WHERE agent = 'ann'";
+        if how == "changes" {
+            ben.ok("start", json!({ "what": "S2" }));
+        }
+        pat.ok("task", json!({ "task": id, "state": word, "note": "Enough." }));
+        let _line = (how != "changes").then(|| world.line());
+        if how == "changes" && word == "done" {
+            ben.ok("review", json!({ "verdict": "changes", "text": "No." }));
+        }
+        world.settled();
+        // What is cancelled is taken back at once, so nothing of it can come back.
+        assert_eq!(world.column(mine), [if word == "done" { how } else { "withdrawn" }], "{word} {how}");
+        assert_eq!(world.column(one), [format!("{id} {word} Enough.")], "{word} {how}");
+        assert!(!ben.ok("start", json!({}))["task"].to_string().contains("One"), "{word} {how}");
+        let news = ann.news();
+        assert!(word == "cancelled" || news.contains(&format!("{id} is done, so nobody goes on with it.")), "{how}: {news}");
+        // Whoever wants it after all says so, and goes on with what was there.
+        pat.ok("task", json!({ "task": id, "state": "open" }));
+        let begun = ann.ok("start", json!({ "what": id }));
+        assert!(ann.read("a.txt").contains('1'), "{word} {how}: {begun:#}");
+    }
+}
+
 /// However a wish is taken apart, it ends once, and nobody is left waiting.
 #[test]
 fn every_wish_comes_true_once_or_is_given_up() {
@@ -319,7 +392,7 @@ fn nothing_waits_for_itself() {
     let world = World::new();
     let mut ann = world.agent("ann");
     ann.ok("task", json!({ "tasks": [{ "title": "A" }, { "title": "B", "needs": ["a"] }, { "title": "C", "needs": ["T2"] }] }));
-    assert!(ann.fails("task", json!({ "task": "T1", "needs": ["T3"] })).is("task_loop"));
+    assert!(ann.fails("task", json!({ "task": "T1", "needs": ["T3"] })).is("bad_input"));
     assert!(ann.fails("task", json!({ "tasks": [{ "title": "D", "needs": ["T99"] }] })).is("not_found"));
     // All or nothing.
     assert_eq!(world.project.read(|view| view.value::<i64>("SELECT count(*) FROM tasks", ())).unwrap(), Some(3));
@@ -439,7 +512,7 @@ fn naming_a_task_never_waits_and_nothing_is_begun_twice() {
     ann.write("a.txt", "a\n");
     ann.land("Totals are right");
     let over = ben.fails("start", json!({ "what": "T1" }));
-    assert!(over.is("task_closed") && over.message.contains("Totals are right"), "{over:?}");
+    assert!(over.is("over") && over.message.contains("Totals are right"), "{over:?}");
     assert_eq!(world.count("SELECT count(*) FROM tasks"), 1);
 }
 

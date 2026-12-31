@@ -12,6 +12,8 @@ use knujia_checks::{Group, Walls};
 use knujia_core::Result;
 use knujia_folder::Own;
 use serde_json::Value;
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -30,8 +32,9 @@ pub struct Program {
     /// What makes it renew its sign-in, if that is needed: a question that costs next to nothing, to
     /// a model without tools.
     pub question: &'static [&'static str],
-    /// The variables that people sign it in with.
-    variables: &'static [&'static str],
+    /// The variables that people sign it in with. The first that is there counts. It gets none of them:
+    /// everybody could read it there ([`signin`]).
+    pub keys: &'static [&'static str],
     words: fn(&Launch) -> Vec<String>,
 }
 
@@ -66,9 +69,9 @@ const ASK_CODEX: &[&str] = &[
 
 /// The hub brings in those further up first.
 pub static PROGRAMS: &[Program] = &[
-    Program { name: "claude", title: "Claude", product: "Claude Code", also: &["anthropic"], signed_in: &["auth", "status"], question: ASK_CLAUDE, variables: &["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"], words: claude },
-    Program { name: "codex", title: "GPT", product: "Codex", also: &["gpt", "openai"], signed_in: &["login", "status"], question: ASK_CODEX, variables: &["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"], words: codex },
-    Program { name: "agy", title: "Gemini", product: "Antigravity", also: &["gemini", "antigravity", "google"], signed_in: &["usage", "--json"], question: &[], variables: &[], words: antigravity },
+    Program { name: "claude", title: "Claude", product: "Claude Code", also: &["anthropic"], signed_in: &["auth", "status"], question: ASK_CLAUDE, keys: &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], words: claude },
+    Program { name: "codex", title: "GPT", product: "Codex", also: &["gpt", "openai"], signed_in: &["login", "status"], question: ASK_CODEX, keys: &["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"], words: codex },
+    Program { name: "agy", title: "Gemini", product: "Antigravity", also: &["gemini", "antigravity", "google"], signed_in: &["usage", "--json"], question: &[], keys: &[], words: antigravity },
 ];
 
 pub fn find(name: &str) -> Option<&'static Program> {
@@ -148,7 +151,7 @@ impl Program {
 
     /// Gives it a home, its sign-in and the walls. `command` is what starts it.
     fn settle_in(&self, mut command: Command, path: &Path, host: &dyn Host, dir: &Path, pass: Option<&Pass>) -> Result<Command> {
-        let mut walls = Walls { whose: Some(dir.into()), no_sockets: true, ..host.walls(dir) };
+        let mut walls = Walls { whose: Some(dir.into()), no_sockets: true, asks_hub: true, ..host.walls(dir) };
         walls.open.extend(knujia_checks::tools(&host.person()));
         let real = path.canonicalize()?;
         // One that npm has installed is in several packages next to each other.
@@ -156,8 +159,9 @@ impl Program {
         knujia_checks::confine(&mut command, &walls, dir, HOME, TMP)?;
         knujia_checks::lay_out(&dir.join(HOME), &host.person());
         command.arg(path).current_dir(dir);
-        command.envs(self.variables.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
-        signin::hand_over(&mut command, dir, HOME, pass)?;
+        // Where people have a server of their own between them and Claude.
+        command.envs(std::env::var_os("ANTHROPIC_BASE_URL").map(|address| ("ANTHROPIC_BASE_URL", address)));
+        signin::hand_over(dir, HOME, pass)?;
         // It would put them where all users have theirs, and renew itself in this home.
         command.env("CLAUDE_CODE_TMPDIR", dir.join(TMP)).env("DISABLE_AUTOUPDATER", "1");
         // So that agents can run knujia themselves, such as for its guides.
@@ -182,11 +186,6 @@ impl Program {
             }
             _ => Model::default(),
         }
-    }
-
-    /// The person signs it in with a variable, which is all it takes.
-    pub fn has_key(&self) -> bool {
-        self.variables.iter().any(|name| !name.ends_with("_URL") && std::env::var_os(name).is_some_and(|key| !key.is_empty()))
     }
 
     /// Whether it can work here: somebody is signed in, and it gets along behind the walls. Takes
@@ -231,6 +230,28 @@ pub enum Readiness {
     Exposed,
 }
 
+/// An empty directory to ask a program something in, until it is dropped. On Linux all users of a
+/// computer share the place it lies in, so they can neither know its name before nor look into it. Below
+/// the hub's home, a socket in there could get a path that is too long.
+pub struct Lobby(pub PathBuf);
+
+impl Lobby {
+    pub fn new() -> Result<Lobby> {
+        let mut name = [0; 16];
+        getrandom::fill(&mut name).map_err(std::io::Error::other)?;
+        let dir = std::env::temp_dir().join(format!("knujia-{:032x}", u128::from_ne_bytes(name)));
+        // Fails if there is anything.
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Lobby(dir))
+    }
+}
+
+impl Drop for Lobby {
+    fn drop(&mut self) {
+        knujia_checks::remove_all(&self.0);
+    }
+}
+
 /// It becomes a word of a command, and a part of a file.
 fn is_plain(word: &str) -> bool {
     word.len() <= 100 && word.starts_with(|c: char| c.is_ascii_alphanumeric()) && word.chars().all(|c| c.is_ascii_alphanumeric() || ".-[]".contains(c))
@@ -255,6 +276,21 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nobody_else_knows_or_reads_the_place_where_a_program_is_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let [one, two] = [(); 2].map(|()| Lobby::new().unwrap());
+        assert_eq!(std::fs::metadata(&one.0).unwrap().permissions().mode() & 0o777, 0o700);
+        let name = |lobby: &Lobby| lobby.0.file_name().unwrap().to_str().unwrap()["knujia-".len()..].to_string();
+        // Neither says anything about the other.
+        let same = name(&one).bytes().zip(name(&two).bytes()).filter(|(a, b)| a == b).count();
+        assert!(name(&one).len() == 32 && same < 16, "{:?} {:?}", one.0, two.0);
+        let dir = one.0.clone();
+        std::fs::write(dir.join("left"), "x").unwrap();
+        drop(one);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn of_a_file_in_toml_only_the_top_counts() {

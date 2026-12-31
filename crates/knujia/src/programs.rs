@@ -55,7 +55,7 @@ pub static PROGRAMS: &[Program] = &[
             let server = format!("[mcp_servers.knujia]\ncommand = \"/bin/sh\"\nargs = {}\ntool_timeout_sec = 300\ndefault_tools_approval_mode = \"approve\"\n", json!(launch.server()));
             vec![(".codex/config.toml", Part::Toml(server + &hooks))]
         },
-        ask: Some("Codex reads this only in a project you trust: say yes when it asks, and look at the hooks once with /hooks."),
+        ask: Some("Codex reads this only in a project you trust: say yes when it asks."),
     },
     Program {
         name: "claude",

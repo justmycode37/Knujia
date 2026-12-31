@@ -11,9 +11,9 @@ use crate::preview::{TO_TRY, can_try};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
-use crate::{Topic, merging, names, near, proof, reviews, talk, tasks, work};
+use crate::{Topic, merging, names, near, proof, reviews, taken, talk, tasks, work};
 use knujia_checks::{Slots, Stop};
-use knujia_core::commands::Land;
+use knujia_core::commands::{Land, Show};
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
 use knujia_core::objects::{Draft, diff_trees, files};
@@ -46,7 +46,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
     let work_out = |view: &View| {
         let rules = view.project.policy();
         let w = work::current(view, &ctx.who.name)?;
-        let next = if w.as_ref().is_some_and(|w| w.task.is_some()) { "If done without edits: task --state done --note <why>." } else { "No active task. Call start." };
+        let next = if w.as_ref().is_some_and(|w| w.task.is_some()) { "If it is done without edits: task --state done --note <why>." } else { "You are on no task: call start." };
         let nothing = || err!("nothing_to_land", "No edits to land.").status(409).next(next);
         let w = w.ok_or_else(nothing)?;
         if let Some(submission) = w.review {
@@ -58,7 +58,8 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
         merging::check_settled(view, &w)?;
         let head = view.head()?;
         let mut draft = Draft::new(view);
-        let (tree, merged) = merging::merge(view, &mut draft, &w, w.base_tree, w.tree, head.tree)?;
+        let from = taken::basis(view, &mut draft, &w)?;
+        let (tree, merged) = merging::merge(view, &mut draft, &w, from, w.tree, head.tree)?;
         let ready = matches!(checking::judge(view, &draft, head.tree, tree)?, Verdict::Passed) && !somebody_waits(view, &w)? && checking::fewer(view, &draft, head.tree, tree, false)?.is_empty();
         let outdated = near::outdated_calls(view, &w, head.tree)?;
         Ok(Handed { w, tree, merged, outdated, ready, basis: (head, rules), packed: view.pack(draft.new)? })
@@ -69,6 +70,10 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
             return Ok(None);
         }
         if !merged.conflicts.is_empty() {
+            if ctx.who.person {
+                let files = some(merged.conflicts.iter().map(|c| &c.path), 5);
+                return Ok(Some(reply! { "not_landed": format!("Trunk and you changed the same places: {files}."), "next": settle(&w.agent) }));
+            }
             let collides = work::bring_in(tx, &mut w)?;
             return Ok(Some(not_landed("Trunk and you changed the same places.", &w).and(reply! { "collides": collides })));
         }
@@ -112,7 +117,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
     };
     let is_done = found.until.is_empty() && ["handed_in", "landed"].iter().any(|key| found.reply.get(key).is_some());
     if is_done {
-        found.reply.put("not_on_trunk", ctx.project.read(|view| work::not_on_trunk(view, true))?);
+        found.reply.put("not_on_trunk", ctx.project.read(|view| crate::taken::not_on_trunk(view, true))?);
     }
     if is_done && a.more {
         // Whoever took "more" for more tasks hears here why start gives them the same one again.
@@ -175,6 +180,11 @@ fn but(view: &View, c: &Change) -> Result<Option<String>> {
     Ok(Some(says.join("\n")).filter(|says| !says.is_empty()))
 }
 
+/// A person's folder never gets two versions of something.
+fn settle(person: &str) -> String {
+    format!("Your files stay as they are. An agent settles that and lands it: undo . --at {person}.")
+}
+
 fn not_landed(why: &str, w: &Workspace) -> Reply {
     let marked = w.conflicts.iter().any(|c| c.marked);
     let next = if marked { "Settle conflicts in your files and land again." } else { "Change what you want different and land again." };
@@ -229,6 +239,7 @@ pub fn with_steps(view: &View, draft: &mut Draft, w: &Workspace, until: Submissi
     let mut tree = onto;
     for step in view.all::<Submission>("WHERE workspace = ?1 AND id < ?2 AND state = 'open' ORDER BY id", (w.id, until))? {
         let [from, to] = edits(&step);
+        let from = taken::basis_of(view, draft, &step, from)?;
         let (next, merged) = merging::merge(view, draft, w, from, to, tree)?;
         if !merged.conflicts.is_empty() {
             return Ok(None);
@@ -241,15 +252,19 @@ pub fn with_steps(view: &View, draft: &mut Draft, w: &Workspace, until: Submissi
 /// The files with edits that aren't on their way to trunk.
 pub fn not_handed_in(view: &View, w: &Workspace) -> Result<Vec<String>> {
     let mut draft = Draft::new(view);
-    let handed = with_steps(view, &mut draft, w, SubmissionId(i64::MAX), w.base_tree, Submission::as_handed)?;
-    Ok(diff_trees(&draft, handed.unwrap_or(w.base_tree), w.tree)?.into_iter().map(|d| d.path).collect())
+    let from = taken::basis(view, &mut draft, w)?;
+    let handed = with_steps(view, &mut draft, w, SubmissionId(i64::MAX), from, Submission::as_handed)?;
+    Ok(diff_trees(&draft, handed.unwrap_or(from), w.tree)?.into_iter().map(|d| d.path).collect())
 }
 
 /// From here on the work is on its way, whatever happens to its agent. After a step it lines up
 /// behind it, with only what is new since then. Anything else that is on its way is replaced, but
 /// what was said about it stays: whoever lands again may only say what is new.
 fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, detail: Map<String, Value>) -> Result<Submission> {
-    let on_steps = |draft: &mut Draft, w: &Workspace| with_steps(tx, draft, w, SubmissionId(i64::MAX), w.base_tree, Submission::as_handed);
+    let on_steps = |draft: &mut Draft, w: &Workspace| {
+        let from = taken::basis(tx, draft, w)?;
+        with_steps(tx, draft, w, SubmissionId(i64::MAX), from, Submission::as_handed)
+    };
     let mut draft = Draft::new(&**tx);
     let mut before = on_steps(&mut draft, w)?;
     // As it is now, also if a reviewer's repair of the one before comes into it.
@@ -279,21 +294,21 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
         }
         _ => {}
     }
-    if let Some(before) = before {
-        tx.put(&tx.pack(draft.new)?)?;
-        w.base_tree = before;
-    } else {
+    if before.is_none() {
         // A step doesn't fit on the trunk that is in here, so it can't land by itself any more.
         replaced.splice(0..0, withdraw(tx, w.id, SubmissionId(0))?);
         w = tx.workspace(w.id)?;
+        before = on_steps(&mut draft, &w)?;
     }
+    w.base_tree = before.unwrap_or(w.base_tree);
+    tx.put(&tx.pack(draft.new)?)?;
     for old in replaced.iter().rev() {
         words.keep(old);
     }
     let id = SubmissionId(tx.insert(
-        "INSERT INTO submissions (workspace, agent, model, task, undoes, handed, base, base_tree, tree, summary, why, ruled_out, people, proof, more, state, detail, at, updated)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10, ?11, ?12, ?13, ?14, 'open', ?15, ?16, ?16)",
-        rusqlite::params![w.id, w.agent, model, w.task, w.undoes, w.tree, w.base, w.base_tree, words.summary, words.why, words.ruled_out, words.people, Json(words.proof), more, Json(detail), now()],
+        "INSERT INTO submissions (workspace, agent, model, task, undoes, handed, base, base_tree, tree, summary, why, ruled_out, people, proof, taken, more, state, detail, at, updated)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'open', ?16, ?17, ?17)",
+        rusqlite::params![w.id, w.agent, model, w.task, w.undoes, w.tree, w.base, w.base_tree, words.summary, words.why, words.ruled_out, words.people, Json(words.proof), Json(taken::lands_with(tx, &w)?), more, Json(detail), now()],
     )?);
     let mut s = tx.submission(id)?;
     reviews::note_weaker(tx, &mut s)?;
@@ -325,6 +340,23 @@ pub fn gates(view: &View, s: &Submission) -> Result<Vec<String>> {
     }
     gates.extend(checking::held_up(view, &s.agent)?);
     Ok(gates)
+}
+
+/// Whoever looks at their own work in line once more, and it still waits for the same, hears it when
+/// something happens. So a loop around it is a call or two.
+pub fn asked_again(ctx: &Ctx, a: &Show) -> Result<Vec<Topic>> {
+    let Show { what: Some(what), path: None, at: None } = a else { return Ok(vec![]) };
+    let Ok(id) = what.trim().parse::<SubmissionId>() else { return Ok(vec![]) };
+    let me = &ctx.who.name;
+    let gates = ctx.project.read(|view| {
+        let s = view.submission(id)?;
+        (s.state == Landing::Open && s.agent == *me).then(|| gates(view, &s)).transpose()
+    })?;
+    let Some(gates) = gates else { return Ok(vec![]) };
+    let before = ctx.project.looked_at.lock().insert(id, gates.clone());
+    // If nothing is left, it is about to land, and that is what they want to hear.
+    let waits = before.is_some_and(|before| before == gates || gates.is_empty());
+    Ok(if waits { vec![Topic::Landing, Topic::Inbox(me.clone())] } else { vec![] })
 }
 
 fn waiting(view: &View, s: &Submission) -> Result<Reply> {
@@ -423,7 +455,7 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
         return talk::tell(tx, &[&c.agent], &text, c.task);
     }
     let Some(task) = task else { return Ok(()) };
-    tasks::free(tx, task.id)?;
+    tasks::open(tx, task.id)?;
     tx.run("UPDATE tasks SET updated = ?1 WHERE id = ?2", (now(), task.id))?;
     let text = format!("{text}\n{id} is open again. Close if unwanted: task {id} --state cancelled --note <why>.", id = task.id);
     talk::tell(tx, &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))?;
@@ -436,7 +468,7 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
 fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Change> {
     let origin = origin(tx, s)?;
     let ended = tasks::ended_by(tx, s)?;
-    let detail = detail.and(reply! { "reviews": reviews::given(tx, s)?, "proof": &*s.proof, "origin": &origin, "undoes": s.undoes, "weaker": s.detail.get(reviews::WEAKER) });
+    let detail = detail.and(reply! { "reviews": reviews::given(tx, s)?, "proof": &*s.proof, "origin": &origin, "undoes": s.undoes, "weaker": s.detail.get(reviews::WEAKER), "changed_in_review": s.detail.get(reviews::ADDED) });
     let kind = if s.undoes.is_some() { ChangeKind::Undo } else if s.detail.contains_key("origin") { ChangeKind::Import } else { ChangeKind::Land };
     let change = tx.add_change(Change {
         agent: s.agent.clone(),
@@ -503,7 +535,8 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
         tx.run("UPDATE submissions SET task = ?1 WHERE id = ?2", (task.id, s.id))?;
     }
     let mut collides = vec![];
-    if state == Landing::Collided && !w.conflicts.iter().any(|c| c.marked) {
+    let stays = tx.is_person(&w.agent)?;
+    if state == Landing::Collided && !stays && !w.conflicts.iter().any(|c| c.marked) {
         collides = work::bring_in(tx, &mut w)?;
         // Now it is part of what its author reads when it goes on.
         let detail = detail.clone().and(reply! { "collides": &collides });
@@ -519,14 +552,17 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
         work::close(tx, &w, WorkState::Lost)?;
     }
     if let Some(task) = w.task.filter(|_| author.is_none() || w.state != WorkState::Active) {
-        // Nobody is on it, so it waits for whoever takes the task, also if that was over.
+        // Nobody is on it, so it waits for whoever takes the task.
         tasks::free(tx, task)?;
     }
     if author.is_none() {
         return Ok(());
     }
     let there = work::current(tx, &w.agent)?.is_some_and(|now| now.id == w.id);
+    let over = w.task.map(|id| tx.task(id)).transpose()?.filter(|task| task.is_over() && w.state != WorkState::Active);
     let rest = match (there, w.task) {
+        _ if let Some(Task { id, state, .. }) = over => format!("{id} is {state}, so nobody goes on with it. If it is still wanted: task {id} --state open, then start {id}."),
+        (true, _) if stays && state == Landing::Collided => settle(&w.agent),
         (true, _) => knujia_core::reply::render(&told(state, &detail).and(reply! { "collides": collides }).into()),
         (false, Some(task)) if w.state != WorkState::Active => format!("Nobody is on it. Whoever takes it with start {task} goes on from there."),
         (false, Some(task)) => format!("Return with start {task} (or after your current task)."),
@@ -701,6 +737,7 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &HashSet<Hash>) 
             // If it collides with something before it that may not make it, it has to wait.
             line.extend(match line.last() {
                 None => Some(step),
+                Some(_) if line.iter().map(|before| taken::share(view, &before.s, &s)).collect::<Result<Vec<_>>>()?.contains(&true) => None,
                 Some(last) => fit(view, draft, &s, last.tree)?,
             });
         }
@@ -725,7 +762,8 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &HashSet<Hash>) 
 
 /// `None` if it collides.
 fn fit(view: &View, draft: &mut Draft, s: &Submission, onto: Hash) -> Result<Option<Step>> {
-    let (tree, merged) = merging::merge(view, draft, &view.workspace(s.workspace)?, s.base_tree, s.tree, onto)?;
+    let from = taken::basis_of(view, draft, s, s.base_tree)?;
+    let (tree, merged) = merging::merge(view, draft, &view.workspace(s.workspace)?, from, s.tree, onto)?;
     Ok(merged.conflicts.is_empty().then(|| Step { s: s.clone(), tree }))
 }
 
@@ -874,8 +912,12 @@ impl Project {
             // Also if this ends in an error or a panic, nobody waits for a check of an hour.
             let end = Ending(&runs);
             let mut settled = None;
-            while !stop.stopped() {
+            loop {
+                // Before it looks whether to stop, or it would miss that ring and wait for a minute.
                 let since = self.bell.now();
+                if stop.stopped() {
+                    break;
+                }
                 let running = runs.0.lock().keys().copied().collect();
                 let jobs = match advance(self, &running) {
                     // Nothing can be written, so nothing can land, and nobody can be told.

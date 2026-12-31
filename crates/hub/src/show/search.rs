@@ -1,5 +1,6 @@
 //! A question in words: code, reasons, tasks and messages in one list, the best first.
 
+use knujia_core::paths::leading;
 use super::users::is_import;
 use super::*;
 use crate::talk::distance;
@@ -123,7 +124,7 @@ fn in_best(versions: &Versions, f: &File, wanted: &Wanted, score: f64, lines: &[
     let thing = |s: &Symbol| {
         let name = s.name.rsplit("::").next().unwrap_or_default();
         let (named, said) = (weight(name, wanted), weight(&format!("{name} {}", s.about), wanted));
-        let line = format!("{}:{}: `{}` {}", f.path, s.lines.start(), one_line(&s.signature, 100), one_line(&s.about, 60));
+        let line = format!("{}:{}: `{}` {}", leading(&f.path), s.lines.start(), one_line(&s.signature, 100), one_line(&s.about, 60));
         (said > 0.0).then(|| Hit { score: (said * 1.4 + named * 0.3 + in_path) * aside(is_test(&f.path, &s.name)), place: format!("{} {}", f.path, call(s)), line: line.trim_end().into() })
     };
     let mut hits: Vec<Hit> = if wanted.exact.is_none() { symbols.iter().filter_map(thing).collect() } else { vec![] };
@@ -134,7 +135,7 @@ fn in_best(versions: &Versions, f: &File, wanted: &Wanted, score: f64, lines: &[
     let line = text.lines().nth(lines[0] - 1).unwrap_or_default();
     let others = if lines.len() > 1 { format!(" (also {})", some(&lines[1..], 6)) } else { String::new() };
     let place = format!("{}{name}", f.path);
-    hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(line)), place, line: format!("{}:{}{name}: `{}`{others}", f.path, lines[0], excerpt(line, wanted, 100)) });
+    hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(line)), place, line: format!("{}:{}{name}: `{}`{others}", leading(&f.path), lines[0], excerpt(line, wanted, 100)) });
     hits
 }
 

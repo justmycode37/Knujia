@@ -1,6 +1,7 @@
 //! Who uses something. Only a compiler knows that for sure, but a name, what stands before it and
 //! what else a file mentions tell nearly as much, in every language.
 
+use knujia_core::paths::leading;
 use super::*;
 use crate::near::refers;
 
@@ -41,7 +42,7 @@ pub(super) fn users(look: &Look, f: &File, s: &Symbol, reply: &mut Reply) -> Res
         for (other, places) in files.iter().zip(&places) {
             let those: Vec<String> = places.iter().filter(|(place, _)| is_test(&other.path, place) == tests).map(|(place, line)| format!("{place} {line}")).collect();
             if !those.is_empty() {
-                list.push((Reverse(those.len()), format!("{}: {}", other.path, some(those, most))));
+                list.push((Reverse(those.len()), format!("{}: {}", leading(&other.path), some(those, most))));
             }
         }
         list.sort();

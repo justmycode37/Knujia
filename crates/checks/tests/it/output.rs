@@ -35,9 +35,9 @@ fn colours_are_not_turned_off_but_taken_out() {
 
 /// Its own words don't say that it is the walls, and what works instead.
 #[test]
-fn a_check_that_needs_a_simulator_hears_what_works_instead() {
+fn a_check_that_needs_what_the_walls_take_away_hears_what_works_instead() {
     let mut world = World::new(1);
-    for (says, hint) in [("CoreSimulatorService connection became invalid.", "from your own directory"), ("webkit.launch: Target closed", "Chromium and Firefox do"), ("rm: x: Operation not permitted", "only below their directory")] {
+    for (says, hint) in [("CoreSimulatorService connection became invalid.", "from your own directory"), ("webkit.launch: Target closed", "Chromium and Firefox do"), ("sandbox-exec: sandbox_apply: Operation not permitted", "--disable-sandbox"), ("rm: x: Operation not permitted", "only below their directory")] {
         let outcome = world.check(&check(&format!("echo '{says}'; exit 1")));
         assert!(outcome.detail.contains(hint), "{outcome:?}");
     }

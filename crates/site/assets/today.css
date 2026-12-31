@@ -11,6 +11,8 @@
 /* ---------- What needs him: on the same axis as the place to write ---------- */
 .ask { width: 100%; max-width: 45rem; margin-inline: auto; }
 
+/* Small pictures are still large enough to be read */
+@media (max-width: 63.99rem) { .better li { width: calc((100% - 1.5rem) / 2); } }
 @media (max-width: 47.99rem) {
   .better { padding-top: 6rem; } .better li { width: 100%; }
 }

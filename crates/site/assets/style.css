@@ -57,7 +57,7 @@ button, label { cursor: pointer; }
 .name { color: var(--text); font-weight: 600; }
 
 /* ---------- Words ---------- */
-.lead { color: var(--muted); text-wrap: pretty; }
+.lead { color: var(--muted); text-wrap: balance; }
 h1 + .lead { margin-top: .75rem; }
 
 /* ---------- A wish that came true. Pale: not yet ---------- */
@@ -86,7 +86,7 @@ main header { text-align: center; }
 .thing { height: 2.5rem; margin: 1.5rem 0 -.75rem; text-align: center; } .thing + .lines { margin-top: 5.5rem; } .quiet > .thing, .part > .thing { margin-bottom: 0; }
 
 /* One thing by itself, in the middle: a character, or a flag */
-.quiet { display: grid; justify-items: center; margin-block: auto; text-align: center; } .quiet h1 { margin-top: 2rem; } .quiet .lead { text-wrap: balance; } .quiet .flag { display: block; width: 5.5rem; height: 8rem; }
+.quiet { display: grid; justify-items: center; margin-block: auto; text-align: center; } .quiet h1 { margin-top: 2rem; } .quiet .flag { display: block; width: 5.5rem; height: 8rem; }
 
 /* What has nothing to show is a line */
 .lines { display: grid; justify-content: center; gap: .5rem; margin-top: 4rem; } .lines a { display: flex; align-items: center; gap: 1rem; padding: .375rem .75rem; border-radius: 16px; text-align: left; } .lines .flag { display: block; width: 2.25rem; height: 2.25rem; } .lines b { line-height: 1.3; }

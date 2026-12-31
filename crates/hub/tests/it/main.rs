@@ -21,6 +21,7 @@ mod preview;
 mod show;
 mod steps;
 mod storm;
+mod taken;
 mod talk;
 mod tasks;
 mod team;

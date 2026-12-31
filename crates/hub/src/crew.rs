@@ -17,7 +17,7 @@ use crate::team::PATIENCE;
 use crate::view::clock;
 use crate::{tasks, work};
 use ending::Ending;
-pub use knujia_checks::Walls;
+pub use knujia_checks::{PASSED_ON, Walls};
 use knujia_core::commands::{BringIn, SendHome};
 use knujia_core::ids::{Ref, TaskId, parse_ref};
 use knujia_core::policy::Policy;
@@ -26,12 +26,11 @@ use knujia_core::time::{Millis, now};
 use knujia_core::{Result, err, reply};
 use parking_lot::Mutex;
 use process::Process;
-use programs::{Launch, Model, PROGRAMS, Program, Readiness};
+use programs::{Launch, Lobby, Model, PROGRAMS, Program, Readiness};
 use signin::{Access, Pass};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// What the crew needs of the computer it is on, and only the whole program can do.
@@ -47,6 +46,10 @@ pub trait Host: Send + Sync {
     fn bin(&self) -> PathBuf;
     /// The home of the person.
     fn person(&self) -> PathBuf;
+    /// What the person has given the hub under this name to sign a program in ([`Program::keys`]).
+    fn key(&self, _name: &str) -> Option<&str> {
+        None
+    }
     /// What every agent has to know about it.
     fn guide(&self) -> &str;
     /// What an agent may touch that works in this directory. The first of `own` is the directory.
@@ -85,8 +88,9 @@ struct Running {
 impl Running {
     /// Before anybody is started, or it would be taken for something left behind.
     fn clean_up(&mut self, project: &Project) -> Result<()> {
-        if !std::mem::replace(&mut self.clean, true) {
+        if !self.clean {
             project.read(members)?.iter().for_each(|m| knujia_checks::sweep(m.dir()));
+            self.clean = true;
         }
         Ok(())
     }
@@ -256,9 +260,9 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
     }
     let (name, model) = a.agent.trim().split_once(' ').unwrap_or((a.agent.trim(), ""));
     let program = programs::find(name)
-        .ok_or_else(|| err!("unknown_program", "Nobody is called \"{}\".", knujia_core::reply::short(name, 40)).next(format!("Say one of: {}.", some(PROGRAMS.iter().map(|p| p.name), 9))))?;
+        .ok_or_else(|| err!("not_found", "Nobody is called \"{}\".", knujia_core::reply::short(name, 40)).next(format!("Say one of: {}.", some(PROGRAMS.iter().map(|p| p.name), 9))))?;
     let Some(path) = host.find(program.name) else {
-        return Err(err!("not_here", "{} is not on this computer.", program.product).status(409).next(format!("Install {}, open it once and sign in.", program.product)));
+        return Err(err!("not_found", "{} is not on this computer.", program.product).status(409).next(format!("Install {}, open it once and sign in.", program.product)));
     };
     // The person may have just signed in. And whoever hasn't been asked yet is asked now.
     let known = project.crew.ready.lock().known.get(program.name).copied();
@@ -294,12 +298,7 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
 
 /// Whether a program can work here. It is asked in an empty directory, behind the walls it would have.
 fn readiness(host: &Arc<dyn Host>, program: &Program, path: &Path) -> Readiness {
-    static COUNT: AtomicU32 = AtomicU32::new(0);
-    let lobby = std::env::temp_dir().join(format!("knujia-{}-{}-{}", program.name, std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
-    _ = std::fs::create_dir_all(&lobby);
-    let answer = program.readiness(path, &**host, &lobby);
-    knujia_checks::remove_all(&lobby);
-    answer
+    Lobby::new().map_or(Readiness::Silent, |lobby| program.readiness(path, &**host, &lobby.0))
 }
 
 /// Why a program can't be used here, in one sentence for people.
@@ -339,9 +338,9 @@ pub fn send_home(ctx: &Ctx, a: &SendHome) -> Result<Reply> {
 
 /// Whoever brings somebody in wants more of them at work, and whoever sends one home wants fewer.
 fn allow(project: &Project, agents: impl Fn(u32, u32) -> u32) -> Result<()> {
-    let policy = project.policy();
-    let agents = agents(policy.agents, project.read(members)?.len() as u32);
-    if agents == policy.agents { Ok(()) } else { project.set_policy(Policy { agents, ..(*policy).clone() }) }
+    let there = project.read(members)?.len() as u32;
+    let is_so = |policy: &Policy| agents(policy.agents, there) == policy.agents;
+    if is_so(&project.policy()) { Ok(()) } else { project.change_policy("", |policy| Ok(Policy { agents: agents(policy.agents, there), ..policy.clone() })) }
 }
 
 // --- What goes by itself ---
@@ -437,10 +436,11 @@ fn choose(project: &Project, all: &[Member]) -> Vec<&'static Program> {
     well
 }
 
-/// Whoever was here in this program before, and would be the same one again.
+/// Whoever was here in this program before, and would be the same one again. Not from a directory in
+/// which it could never look at a page: earlier hubs put it into the project's folder, wherever that is.
 pub(crate) fn at_home(view: &View, program: &str, model: &str) -> Result<Option<Member>> {
     let known: Vec<Member> = view.all("WHERE program = ?1 AND model = ?2 AND until = ?3 ORDER BY agent", (program, model, NEVER))?;
-    Ok(known.into_iter().find(|m| m.dir().exists()))
+    Ok(known.into_iter().find(|m| m.dir().exists() && !knujia_checks::is_blind_in(m.dir())))
 }
 
 /// An agent in this program: one that was here before, or a new one.
@@ -494,8 +494,8 @@ Call Knujia's tool start{what}, do what it gives you, land it, and call start ag
 - If others could work side by side on it, split it: task --tasks <the parts>, each in files of its own. Whoever is free takes one by itself, so you needn't tell anybody.
 - The person has to be able to try it. The file Procfile, at the top of the project, says how it is started: one line such as \"web: node server.js\", which has to listen on the port in the variable PORT, and before it, if something must be installed, \"release: npm ci\". A page that needs no server is just an index.html. What it has to remember, such as who has signed up, belongs into the directory in the variable DATA: that stays when the product changes.
 - Write tests for what must not break, as is usual in its language (for Node: node:test, in files named *.test.js). Then they run by themselves before anything lands.
-- Use it as the person would, not only its parts. Look at pictures of it: Chrome takes them here with --headless --no-sandbox, and hangs without. Once the wish has landed, somebody on another model tries it too, if there is one: you don't have to find reviewers.
-- You get no copy of the person's secrets: no .env and no keys. If the product needs one, build it so that it works without until then, and say to the person what you need and what for (say --to person).
+- Use it as the person would, not only its parts. Look at pictures of it: Chrome takes them here with --headless --no-sandbox, and hangs without. On a Mac it is /Applications/Google Chrome.app/Contents/MacOS/Google Chrome. Once the wish has landed, somebody on another model tries it too, if there is one: you don't have to find reviewers.
+- You get no copy of what a .gitignore names as a single file, such as .env, and of no key: that is private. If the product needs one, build it so that it works without until then, and say to the person what you need and what for (say --to person).
 - Read AGENTS.md first, if there is one.
 
 ";

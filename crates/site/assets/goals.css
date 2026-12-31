@@ -23,9 +23,9 @@
 /* What stands next to each other stands on one line, whatever its height, and so do the words below */
 .goals > li:not(.lead-on), .goals > li:not(.lead-on) > .goal { display: grid; grid-row: span 2; grid-template-rows: subgrid; } .goals > li { grid-column: span 2; }
 /* A row that isn't full stands in the middle */
-.goals > :nth-child(3n + 1 of :not(.lead-on)):last-child { grid-column: 3 / span 2; } .goals > :nth-child(3n + 1 of :not(.lead-on)):nth-last-child(2) { grid-column: 2 / span 2; }
+@media (min-width: 64rem) { .goals > :nth-child(3n + 1 of :not(.lead-on)):last-child { grid-column: 3 / span 2; } .goals > :nth-child(3n + 1 of :not(.lead-on)):nth-last-child(2) { grid-column: 2 / span 2; } }
+@media (max-width: 63.99rem) { .goals { grid-template-columns: repeat(4, minmax(0, 1fr)); } .goals > :nth-child(odd of :not(.lead-on)):last-child { grid-column: 2 / span 2; } }
 .goals > li { margin-bottom: 3.5rem; } .goals > li:not(.lead-on) .goal > :not(h2) { order: -1; align-self: end; } .goal .card { padding-top: 3rem; } .goal .made > .on { gap: .25rem; }
-.words.stage { place-content: center; padding: 1rem 1.5rem; text-align: center; } .card .words.stage p { font-size: 13cqh; font-weight: 600; line-height: 1.15; letter-spacing: -.03em; text-wrap: balance; }
 .goal { gap: 1rem 0; border-radius: 1.5rem; outline-offset: .75rem; }
 .goal h2 { text-align: center; }
 .goal .stairs { height: 8.5rem; padding-top: 1rem; }

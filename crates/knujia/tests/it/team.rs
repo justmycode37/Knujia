@@ -2,11 +2,12 @@
 
 use crate::attack::{raw, signed_in};
 use crate::player::wait_for;
-use crate::world::World;
+use crate::world::{World, finish};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn begin(world: &World, session: &str, title: &str) {
@@ -227,7 +228,8 @@ fn a_directory_that_has_lost_its_configuration_gets_a_new_one() {
     let world = World::with(&[("a.txt", "one\n")]);
     begin(&world, "s1", "One");
     let desk = world.desk("claude");
-    std::fs::remove_dir_all(desk.join(".knujia")).unwrap();
+    // The hub looks after this directory and may write something there at the same moment.
+    wait_for("nothing is there", || std::fs::remove_dir_all(desk.join(".knujia")).is_ok());
     let out = world.command().current_dir(&desk).arg("save").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(desk.join(".knujia/config.json").exists());
@@ -287,7 +289,7 @@ fn a_token_opens_only_its_own_door() {
     assert_eq!(status(&agent, "projects", "{\"create\":\"q\"}"), 403);
     assert_eq!(status(&agent, "join", "{\"project\":\"p\"}"), 403);
     assert_eq!(status(&person, "projects", "{\"create\":\"q\"}"), 200);
-    assert_eq!(status(&agent, "p/q/tasks", ""), 403);
+    assert_eq!(status(&agent, "p/q/tasks", ""), 401);
     assert_eq!(status(&person, "p/none/show", ""), 404);
     assert_eq!(world.post(&agent, "p/p/commit", "{}").1["code"], "unknown_command");
     assert_eq!(world.post(&agent, "p/p/policy", "{}").1["code"], "only_people");
@@ -303,19 +305,34 @@ fn six_digits_let_a_person_in_on_another_computer() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     // Through a tunnel it has this name, and nobody there knows that it is on the same computer.
     let hub = world.address.replace("127.0.0.1", "localhost");
-    let there = |words: &[&str]| {
-        let out = world.command().current_dir(&elsewhere).env("KNUJIA_HOME", world.dir.with_file_name("other home")).args(words).output().unwrap();
-        (String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(), out.status.success())
-    };
-    let said = world.ok(&["login"]);
-    let code = said.lines().find_map(|line| line.split_once("knujia login ")?.1.split(' ').nth(1)).unwrap();
-    assert_eq!(code.len(), 6, "{said}");
-    let (said, ok) = there(&["login", &hub, code]);
+    let there = |words: &[&str], input: &str| finish(world.command().current_dir(&elsewhere).env("KNUJIA_HOME", world.dir.with_file_name("other home")).args(words), input);
+    let code = world.code();
+    let (said, ok) = there(&["login", &hub], &code);
     assert!(ok && said.contains("projects: p"), "{said}");
-    let (said, ok) = there(&["init", "p", "--hub", &hub, "--yes"]);
+    let (said, ok) = there(&["init", "p", "--hub", &hub, "--yes"], "");
     assert!(ok && elsewhere.join("a.txt").exists(), "{said}");
-    let (said, ok) = there(&["login", &hub, code]);
+    let (said, ok) = there(&["login", &hub], &code);
     assert!(!ok && said.contains("This code is wrong"), "only once: {said}");
+}
+
+/// Everybody on this computer can read what a program was started with, also a check behind its walls.
+#[test]
+fn the_hub_has_the_keys_of_its_person_and_nobody_sees_them() {
+    let world = World::on(&[("claude", "[ \"$1\" = auth ] && exit; cat ~/.claude/key > got.new; mv got.new got")], &[]);
+    world.ok(&["stop"]);
+    // The next command starts it, with all that the person has.
+    let path = format!("{}:/usr/bin:/bin", world.dir.with_file_name("bin").display());
+    let (said, ok) = finish(world.command().env("HOME", world.dir.parent().unwrap()).env("PATH", path).env("ANTHROPIC_API_KEY", "MARKER-2").env("GITHUB_TOKEN", "MARKER-3").args(["task", "Say hello"]), "");
+    assert!(ok, "{said}");
+    let hub = std::fs::read_to_string(world.home().join("hub/hub.pid")).unwrap();
+    let seen = if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("/bin/ps").args(["-Eww", "-o", "command=", "-p", hub.trim()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    } else {
+        std::fs::read_to_string(format!("/proc/{}/environ", hub.trim())).unwrap()
+    };
+    assert!(seen.contains("KNUJIA_HOME=") && !seen.contains("MARKER"), "{seen}");
+    wait_for("its key", || std::fs::read_to_string(world.desk("claude").join("got")).is_ok_and(|key| key == "MARKER-2"));
 }
 
 #[test]
@@ -347,9 +364,8 @@ fn an_agent_is_back_when_its_person_is() {
         command
     };
     let login = || {
-        let said = world.ok(&["login"]);
-        let code = said.lines().find_map(|line| line.split_once("knujia login ")?.1.split(' ').nth(1)).unwrap();
-        assert!(there().args(["login", &hub, code]).output().unwrap().status.success());
+        let (said, ok) = finish(there().args(["login", &hub]), &world.code());
+        assert!(ok, "{said}");
     };
     login();
     assert!(there().args(["init", "p", "--hub", &hub, "--yes"]).output().unwrap().status.success());
@@ -461,6 +477,64 @@ fn a_wish_is_done_by_itself() {
     }
 }
 
+/// Most people keep their projects in Documents. macOS guards that, so whoever may go there can't open a
+/// browser, and would never see what they build.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_crew_of_a_project_in_documents_works_where_a_browser_starts() {
+    let script = format!(
+        "[ \"$1\" = auth ] && exit\n[ -e done ] && exit\necho '{{\"session_id\":\"s\"}}'\n'{0}' start && pwd -P > where.txt && '{0}' land 'Say where' 'They want it' && touch done\n",
+        env!("CARGO_BIN_EXE_knujia")
+    );
+    let world = World::on(&[("claude", &script)], &[]);
+    let person = |at: &str, words: &[&str]| {
+        let (said, ok) = world.run_in(at, words);
+        assert!(ok, "{said}");
+        said
+    };
+    let until = |what: &str, is: &dyn Fn() -> bool| {
+        let begun = Instant::now();
+        while !is() {
+            assert!(begun.elapsed() < Duration::from_secs(300), "{what}: {}", world.run_in("Documents/tents", &["show"]).0);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let folder = world.dir.with_file_name("Documents/tents");
+    for (path, text) in [("node_modules/x/index.js", "x"), (".env", "SECRET")] {
+        std::fs::create_dir_all(folder.join(path).parent().unwrap()).unwrap();
+        std::fs::write(folder.join(path), text).unwrap();
+    }
+    person("Documents/tents", &["init", "--yes", "--hub", &world.address]);
+    person("Documents/tents", &["task", "Say where you are"]);
+    until("it says where", &|| folder.join("where.txt").exists());
+    let camp = std::fs::read_to_string(folder.join("where.txt")).unwrap();
+    let camp = Path::new(camp.trim());
+    assert!(camp.starts_with(world.home().canonicalize().unwrap()) && camp.ends_with(".knujia/agents/claude"), "{camp:?}");
+    // What is installed comes along, and what is secret doesn't.
+    until("it has the packages", &|| camp.join("node_modules/x/index.js").exists());
+    assert!(!camp.join(".env").exists());
+    // It is looked after like any other agent, also when the person moves their folder.
+    for (at, file) in [("Documents/tents", "half.txt"), ("Documents/pavilions", "more.txt")] {
+        if !world.dir.with_file_name(at).exists() {
+            std::fs::rename(&folder, world.dir.with_file_name(at)).unwrap();
+            person(at, &["show"]);
+        }
+        std::fs::write(camp.join(file), "half\n").unwrap();
+        until("its edits are seen", &|| person(at, &["show", "claude"]).contains(file));
+    }
+    // Whoever an earlier hub has put into the folder doesn't go on there when it comes back.
+    let at = "Documents/pavilions";
+    person(at, &["send_home", "claude"]);
+    let blind = world.dir.with_file_name(at).join(".knujia/agents/claude");
+    std::fs::create_dir_all(&blind).unwrap();
+    world.kill();
+    let change = format!("UPDATE crew SET dir = '{}'", blind.display());
+    assert!(std::process::Command::new("/usr/bin/sqlite3").arg(world.home().join("hub/projects/tents.db")).arg(change).status().unwrap().success());
+    world.serve("");
+    let said = person(at, &["bring_in", "claude"]);
+    assert!(said.contains("claude-2") && camp.with_file_name("claude-2").exists(), "{said}");
+}
+
 #[test]
 fn a_call_that_waits_holds_up_nobody_on_the_same_connection() {
     let world = World::with(&[]);
@@ -496,7 +570,9 @@ fn an_agent_hears_once_that_what_it_has_read_is_different_now() {
     begin(&world, "s2", "Two");
     let (own, other) = (world.desk("claude").join("calc.py"), world.desk("claude-2").join("calc.py"));
     let after = |session: &str, tool: &str, input: Value| world.hook(session, "PostToolUse", tool, input);
-    assert_eq!(after("s1", "Read", json!({ "file_path": own })), Value::Null);
+    // It began alone, so the rules of a team are all there is to hear.
+    let rules = after("s1", "Read", json!({ "file_path": own }));
+    assert!(told(&rules).starts_with("team rules: ") && !told(&rules).contains("claude-2"), "{rules}");
     // The other one is at the same function, and it is saved.
     let text = std::fs::read_to_string(&other).unwrap();
     std::fs::write(&other, text.replace("add(a, b)", "add(a, b=0)").replace("a + b", "int(a) + int(b)")).unwrap();

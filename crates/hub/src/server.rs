@@ -30,7 +30,7 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -54,6 +54,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(3);
 const MINUTE: Duration = Duration::from_secs(60);
 const LOG: u64 = 8 << 20;
+/// How long a call that goes on to a hub elsewhere gets to finish when this one ends.
+const HERE_LASTS: Duration = Duration::from_secs(1);
 /// How long what is running gets to finish when the hub ends.
 const LAST_CALL: Duration = Duration::from_secs(10);
 
@@ -133,11 +135,14 @@ impl Server {
     pub fn run(self: Arc<Self>, listeners: Vec<TcpListener>, with: With) -> Result<()> {
         let most = more_files();
         listeners.iter().try_for_each(|listener| listener.set_nonblocking(true))?;
+        let _guarded: Vec<_> = listeners.iter().filter_map(|listener| Some(knujia_checks::guard(listener.local_addr().ok()?.port()))).collect();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(AT_ONCE + HERE + BESIDE).enable_all().build()?;
         log(&format!("hub {} begins, process {}", knujia_core::VERSION, std::process::id()));
         let result = runtime.block_on(self.clone().serve(listeners, Arc::new(with), most));
         self.end();
-        runtime.shutdown_timeout(LAST_CALL);
+        // Whoever only waits for a hub elsewhere asks again, and is no reason to stay.
+        let is_done = self.turns.available_permits() == AT_ONCE && self.beside.available_permits() == BESIDE;
+        runtime.shutdown_timeout(if is_done { Duration::ZERO } else { LAST_CALL });
         log("hub ends");
         result
     }
@@ -181,22 +186,23 @@ impl Server {
             // One more than there is room for finds the door closed, and tries again.
             let Ok(place) = open.clone().try_acquire_owned() else { continue };
             _ = stream.set_nodelay(true);
+            let near = stream.peer_addr().is_ok_and(|from| is_near(from.ip()));
             let (server, with) = (self.clone(), with.clone());
             tokio::spawn(async move {
-                server.connection(stream, with).await;
+                server.connection(stream, with, near).await;
                 drop(place);
             });
         }
     }
 
-    async fn connection(self: Arc<Self>, stream: tokio::net::TcpStream, with: Arc<With>) {
+    async fn connection(self: Arc<Self>, stream: tokio::net::TcpStream, with: Arc<With>, near: bool) {
         let mut ends = self.ends.subscribe();
         let service = service_fn(|request: Request<Incoming>| {
             let (server, with) = (self.clone(), with.clone());
             async move {
                 let request = request.map(Body::new);
                 if request.uri().path().strip_prefix("/api").is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
-                    return server.api(request, &with).await;
+                    return server.api(request, &with, near).await;
                 }
                 Ok(server.site(request, &with).await)
             }
@@ -381,6 +387,11 @@ impl Server {
     }
 }
 
+/// Whether whoever has this address is on this computer.
+fn is_near(address: IpAddr) -> bool {
+    address.to_canonical().is_loopback()
+}
+
 /// Something done for a project. The function says whether the hub ends.
 type Job = fn(&Project, &dyn Fn() -> bool) -> Result<()>;
 
@@ -467,5 +478,17 @@ impl Drop for Pid {
     /// A program that is being started right now has this file open too, for a moment, and would keep the lock.
     fn drop(&mut self) {
         _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_computer_is_near() {
+        for (address, near) in [("127.0.0.1", true), ("::1", true), ("::ffff:127.0.0.1", true), ("10.0.0.5", false), ("::ffff:10.0.0.5", false), ("fe80::1", false)] {
+            assert_eq!(is_near(address.parse().unwrap()), near, "{address}");
+        }
     }
 }

@@ -98,7 +98,8 @@ impl Policy {
             all[key] = value.clone();
         }
         let next: Policy = serde_json::from_value(all).map_err(|e| {
-            err!("bad_policy", "{e}").next("Checks look like this: [{\"name\": \"tests\", \"run\": \"cargo test\", \"timeout_s\": 600, \"paths\": [\"src\"]}].")
+            let error = err!("bad_input", "{e}.");
+            if patch.contains_key("checks") { error.next("Checks look like this: [{\"name\": \"tests\", \"run\": \"cargo test\", \"timeout_s\": 600, \"paths\": [\"src\"]}].") } else { error }
         })?;
         next.check()?;
         Ok(next)
@@ -107,25 +108,25 @@ impl Policy {
     fn check(&self) -> Result<()> {
         for (name, value, max) in [("approvals", self.approvals, 10), ("agents", self.agents, 50)] {
             if value > max {
-                fail!("bad_policy", "{name} must be from 0 to {max}.");
+                fail!("bad_input", "{name} must be from 0 to {max}.");
             }
         }
         if let Some(person) = self.mirror.as_ref().and_then(|mirror| mirror.person.as_ref()).filter(|person| !is_person(person)) {
-            fail!("bad_policy", "\"{person}\" is no name for a commit. It looks like this: Pat <pat@example.org>.");
+            fail!("bad_input", "\"{person}\" is no name for a commit. It looks like this: Pat <pat@example.org>.");
         }
         for (i, check) in self.checks.iter().enumerate() {
             let name = &check.name;
             if name.is_empty() || name.len() > 40 || !name.chars().all(|c| c.is_alphanumeric() || " _.-".contains(c)) {
-                fail!("bad_policy", "Each check needs a short name.");
+                fail!("bad_input", "Each check needs a short name.");
             }
             if self.checks[..i].iter().any(|other| other.name == *name) {
-                fail!("bad_policy", "Two checks are named \"{name}\".");
+                fail!("bad_input", "Two checks are named \"{name}\".");
             }
             if check.run.trim().is_empty() {
-                fail!("bad_policy", "Check \"{name}\" needs a command in \"run\".");
+                fail!("bad_input", "Check \"{name}\" needs a command in \"run\".");
             }
             if !(1..=7200).contains(&check.timeout_s) {
-                fail!("bad_policy", "Check \"{name}\": timeout_s must be from 1 to 7200.");
+                fail!("bad_input", "Check \"{name}\": timeout_s must be from 1 to 7200.");
             }
             check.paths.iter().try_for_each(|p| Pattern::new(p).map(drop))?;
         }
@@ -161,7 +162,7 @@ mod tests {
             json!({ "checks": [{ "name": "a", "run": " " }] }), json!({ "checks": [{ "name": "a", "run": "b" }, { "name": "a", "run": "c" }] }),
             json!({ "checks": [{ "name": "a", "run": "b", "timeout_s": 0 }] }), json!({ "checks": [{ "name": "../a", "run": "b" }] }),
         ] {
-            assert!(set(patch.clone()).unwrap_err().is("bad_policy"), "{patch}");
+            assert!(set(patch.clone()).unwrap_err().is("bad_input"), "{patch}");
         }
     }
 }

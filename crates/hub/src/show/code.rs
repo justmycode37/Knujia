@@ -1,5 +1,6 @@
 //! Code, and what one has to know about it: why it is that way, who uses it, who is changing it.
 
+use knujia_core::paths::leading;
 use super::story::{lines_of, story};
 use super::*;
 
@@ -10,8 +11,8 @@ pub fn called(look: &Look, name: &str) -> Result<Option<Reply>> {
     let is_main = |(f, s): &(File, Symbol)| matches!(s.kind, Kind::Function | Kind::Type) && !is_test(&f.path, &s.name);
     let (main, others): (Vec<_>, Vec<_>) = defined(look, name)?.into_iter().partition(is_main);
     let paths = named(look, name)?;
-    let place_of = |(f, s): &(File, Symbol)| format!("{}:{}", f.path, s.name);
-    let all = main.iter().map(place_of).chain(paths.iter().cloned()).chain(others.iter().map(place_of));
+    let place_of = |(f, s): &(File, Symbol)| format!("{}:{}", leading(&f.path), s.name);
+    let all = main.iter().map(place_of).chain(paths.iter().map(|path| leading(path))).chain(others.iter().map(place_of));
     // Whoever asks for a name that many things have, has to see that before anything else.
     let also = look.fit(all.skip(1), 5, "");
     if let Some((f, s)) = main.first().or(others.first().filter(|_| paths.is_empty())) {
@@ -267,7 +268,7 @@ fn directory(look: &Look, path: &str, dir: Hash) -> Result<Vec<String>> {
     let mut list = vec![];
     for e in entries.entries().iter().take(80) {
         let inner = format!("{path}/{}", e.name);
-        let name = one_line(&e.name, 100);
+        let name = leading(&one_line(&e.name, 100));
         let (name, about) = match e.node {
             Node::File(_) => (name, look.file(&inner)?.map(|f| headline(&f)).unwrap_or_default()),
             Node::Dir(below) => {
