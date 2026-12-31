@@ -1,6 +1,8 @@
 //! The real program, from the outside.
 
+mod advice;
 mod attack;
+mod elsewhere;
 #[path = "../../../hub/tests/it/hints.rs"]
 mod hints;
 mod mcp;
@@ -10,27 +12,23 @@ mod plug;
 mod storm;
 mod stories;
 mod truth;
+mod voices;
 mod team;
 mod world;
 
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Runs `knujia` and gives what it printed, and whether it was content.
 fn knujia(dir: &Path, words: &[&str], input: &str) -> (String, bool) {
-    let mut child = command(dir).args(words).spawn().unwrap();
-    // It may be done before it has read everything.
-    _ = child.stdin.take().unwrap().write_all(input.as_bytes());
-    let out = child.wait_with_output().unwrap();
-    (String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(), out.status.success())
+    world::finish(command(dir).args(words), input)
 }
 
 /// With a home of its own, and nothing from the agent who runs these tests.
 fn command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_knujia"));
     // Behind a wall, as in a check, only the directory in TMPDIR can be written.
-    command.current_dir(dir).env_clear().env("HOME", dir).env("TMPDIR", std::env::temp_dir()).env("KNUJIA_HOME", dir.join("home")).env("KNUJIA_PATIENCE_MS", "60000").env("PATH", "/usr/bin:/bin");
+    command.current_dir(dir).env_clear().env("HOME", dir).env("TMPDIR", std::env::temp_dir()).env("KNUJIA_HOME", dir.join("home")).env("KNUJIA_PATIENCE_MS", "300000").env("PATH", "/usr/bin:/bin");
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }
@@ -57,14 +55,14 @@ fn mistakes_say_what_to_do() {
     let dir = tempfile::tempdir().unwrap();
     let run = |words: &[&str]| knujia(dir.path(), words, "");
     assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\nnext:\n- knujia help\n".into(), false));
-    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\nnext:\n- Reason.\n".into(), false));
+    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\n".into(), false));
     for words in [["land", "a", "--json"], ["--json", "land", "a"]] {
         let (json, ok) = run(&words);
         assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");
     }
     assert!(run(&["--as", "ann", "bring-inn"]).0.contains("no command \"bring-inn\""));
-    assert!(run(&["--as", "ann"]).0.contains("is not part of a Knujia project"));
-    assert!(run(&["show"]).0.contains("is not part of a Knujia project"));
+    assert!(run(&["--as", "ann"]).0.contains("isn't connected to Knujia"));
+    assert!(run(&["show"]).0.contains("isn't connected to Knujia"));
 }
 
 #[test]

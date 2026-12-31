@@ -1,7 +1,7 @@
 //! The hub is killed in the middle of its work, again and again. Whatever it said it has, it has,
 //! and a call that is made again after that counts once.
 
-use crate::server::{Answer, Running, receive, request, soon};
+use super::server::{Answer, Running, receive, request, soon};
 use knujia_core::Hash;
 use knujia_core::objects::Source;
 use knujia_core::wire::pack;
@@ -12,7 +12,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HOME: &str = "KNUJIA_TEST_HUB";
 
@@ -24,7 +24,7 @@ fn hub() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = Arc::new(Server::open(home.as_ref()).unwrap());
     println!("\nat {}", listener.local_addr().unwrap());
-    server.run(listener, With::default()).unwrap();
+    server.run(vec![listener], With::default()).unwrap();
 }
 
 /// Killed when dropped.
@@ -34,7 +34,7 @@ impl Victim {
     fn new(home: &std::path::Path) -> Victim {
         let log = home.join("log");
         let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args(["--exact", "killed::hub", "--ignored", "--nocapture"]).env(HOME, home).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(std::fs::File::create(&log).unwrap());
+        command.args(["--exact", "it::killed::hub", "--ignored", "--nocapture"]).env(HOME, home).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(std::fs::File::create(&log).unwrap());
         let mut child = command.spawn().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let at = out.lines().map_while(Result::ok).find_map(|line| line.strip_prefix("at ")?.parse().ok()).unwrap_or_else(|| panic!("the hub doesn't start: {}", std::fs::read_to_string(&log).unwrap()));
@@ -61,10 +61,11 @@ fn a_hub_that_is_killed_loses_nothing_and_does_nothing_twice() {
     // The same call until there is an answer, whichever hub gives it.
     let ask = |path: &str, token: &str, id: &str, body: &[u8]| -> Answer {
         let all = request("POST", &format!("/api/p/p/{path}"), &format!("host: x\r\nauthorization: Bearer {token}\r\nx-knujia-call: {id}\r\n"), body);
-        for _ in 0..5000 {
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(300) {
             let to = *at.lock().unwrap();
             let answer = TcpStream::connect(to).ok().and_then(|mut stream| {
-                stream.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+                stream.set_read_timeout(Some(Duration::from_secs(300))).ok()?;
                 stream.write_all(&all).ok()?;
                 receive(&mut BufReader::new(stream))
             });

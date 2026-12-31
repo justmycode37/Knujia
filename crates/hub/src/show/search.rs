@@ -1,5 +1,6 @@
 //! A question in words: code, reasons, tasks and messages in one list, the best first.
 
+use knujia_core::paths::leading;
 use super::users::is_import;
 use super::*;
 use crate::talk::distance;
@@ -29,7 +30,7 @@ struct Hit {
 /// The most of each kind that are looked at.
 const MOST: usize = 60;
 /// How many are shown.
-const SHOWN: usize = 12;
+const SHOWN: usize = 8;
 
 pub fn search(look: &Look, what: &str) -> Result<Reply> {
     let exact = what.strip_prefix('"').map(|text| text.trim_end_matches('"').to_string()).filter(|text| !text.trim().is_empty());
@@ -115,25 +116,26 @@ fn in_code(look: &Look, wanted: &Wanted) -> Result<(Vec<Hit>, bool)> {
 
 /// The best line of a file, and what is called like that or said to be that, which says more.
 fn in_best(versions: &Versions, f: &File, wanted: &Wanted, score: f64, lines: &[usize]) -> Vec<Hit> {
-    let symbols = f.outline(versions);
+    let file = f.read(versions);
+    let symbols = &file.outline;
     // Neither tests nor imports are where something is done.
     let aside = |is: bool| if is { 0.6 } else { 1.0 };
     let in_path = weight(&f.path, wanted) * 0.4;
     let thing = |s: &Symbol| {
         let name = s.name.rsplit("::").next().unwrap_or_default();
         let (named, said) = (weight(name, wanted), weight(&format!("{name} {}", s.about), wanted));
-        let line = format!("{}:{}: `{}` {}", f.path, s.lines.start(), one_line(&s.signature, 140), one_line(&s.about, 100));
+        let line = format!("{}:{}: `{}` {}", leading(&f.path), s.lines.start(), one_line(&s.signature, 100), one_line(&s.about, 60));
         (said > 0.0).then(|| Hit { score: (said * 1.4 + named * 0.3 + in_path) * aside(is_test(&f.path, &s.name)), place: format!("{} {}", f.path, call(s)), line: line.trim_end().into() })
     };
     let mut hits: Vec<Hit> = if wanted.exact.is_none() { symbols.iter().filter_map(thing).collect() } else { vec![] };
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     hits.truncate(3);
-    let name = knujia_code::at(&symbols, lines[0]).map_or(String::new(), |s| format!(" {}", call(s)));
+    let name = knujia_code::at(symbols, lines[0]).map_or(String::new(), |s| format!(" {}", call(s)));
     let text = f.str();
     let line = text.lines().nth(lines[0] - 1).unwrap_or_default();
     let others = if lines.len() > 1 { format!(" (also {})", some(&lines[1..], 6)) } else { String::new() };
     let place = format!("{}{name}", f.path);
-    hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(line)), place, line: format!("{}:{}{name}: `{}`{others}", f.path, lines[0], excerpt(line, wanted, 140)) });
+    hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(line)), place, line: format!("{}:{}{name}: `{}`{others}", leading(&f.path), lines[0], excerpt(line, wanted, 100)) });
     hits
 }
 
@@ -198,7 +200,7 @@ fn in_texts(look: &Look, wanted: &Wanted) -> Result<Vec<Hit>> {
         if has_exact(title) || has_exact(&text) {
             let score = if wanted.exact.is_none() { weight(&format!("{title} {text}"), wanted) * scale } else { 10.0 };
             // What it is about, and if that isn't what was asked for, the part that is.
-            let part = if weight(title, wanted) >= weight(&text, wanted) && has_exact(title) { String::new() } else { format!(" `{}`", excerpt(&text, wanted, 150)) };
+            let part = if weight(title, wanted) >= weight(&text, wanted) && has_exact(title) { String::new() } else { format!(" `{}`", excerpt(&text, wanted, 100)) };
             hits.push(Hit { score, place: head.clone(), line: format!("{head}{}{part}", one_line(title, 90)) });
         }
     };

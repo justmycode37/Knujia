@@ -1,8 +1,9 @@
 use crate::import::{Contents, history, message};
 use crate::objects::{self, RawCommit, Reader, diff, main_line};
 use crate::program::{check, local, run, run_far};
+use crate::past::{dir_of, objects_of, take};
 use crate::write::{TRUNK, Writer};
-use crate::{Change, Commit, Incoming, Origin};
+use crate::{Change, Commit, Incoming, Origin, without_password};
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, EMPTY_TREE, NewObjects, Source};
 use knujia_core::reply::short;
@@ -26,6 +27,8 @@ const MANY_PACKS: usize = 50;
 /// remote, which can take as long as it wants: nothing else waits for it.
 pub struct Mirror {
     dir: PathBuf,
+    /// See [`crate::Past`].
+    past: PathBuf,
     branch: String,
     remote: Option<String>,
     tip: Mutex<Tip>,
@@ -58,14 +61,18 @@ impl Mirror {
         if check(local(dir).args(["check-ref-format", "--branch", branch]), "read the name of the branch").ok().flatten().is_none() {
             // Without Git this fails too, and says so.
             run(local(dir).arg("version"), "start")?;
-            fail!("bad_branch", "\"{branch}\" can't be the name of a branch.");
+            fail!("bad_input", "\"{branch}\" can't be the name of a branch.");
         }
+        let past = dir_of(dir);
         if !dir.join("HEAD").exists() {
-            std::fs::create_dir_all(dir)?;
-            run(local(dir).args(["init", "--quiet", "--bare", "--template="]), "make a repository")?;
+            make(dir)?;
+            if past.exists() {
+                begin_with(&past, dir)?;
+            }
         }
         let mirror = Mirror {
             dir: dir.into(),
+            past,
             branch: format!("refs/heads/{branch}"),
             remote: remote.map(String::from),
             tip: Mutex::new(Tip { change: ChangeId(0), tree: *EMPTY_TREE, commit: None }),
@@ -113,7 +120,7 @@ impl Mirror {
                         none => {
                             if let Some(remote) = self.remote.as_ref().filter(|_| !self.has(&origin.commit)) {
                                 // The mirror was lost. The remote has what this project came with.
-                                self.fetch(remote, &self.branch, "refs/knujia/remote")?;
+                                self.fetch(&self.dir, remote, &self.branch, "refs/knujia/remote")?;
                             }
                             none.insert(Reader::open(&self.dir)?)
                         }
@@ -178,7 +185,7 @@ impl Mirror {
             }
             if let Some(theirs) = theirs {
                 if !self.has(&theirs) {
-                    self.fetch(remote, &self.branch, "refs/knujia/remote")?;
+                    self.fetch(&self.dir, remote, &self.branch, "refs/knujia/remote")?;
                 }
                 if !self.contains(tip.as_deref(), &theirs)? {
                     return Ok(Some(theirs));
@@ -186,7 +193,7 @@ impl Mirror {
             }
             if let Some(tip) = &tip {
                 let to = format!("{tip}:{}", self.branch);
-                self.far(remote, &["push", "--porcelain", "--no-signed", "--no-follow-tags", "--recurse-submodules=no", "--", remote, &to], "push", SENDING)?;
+                self.far(&["push", "--porcelain", "--no-signed", "--no-follow-tags", "--recurse-submodules=no", "--", remote, &to], "push", SENDING)?;
             }
         }
         self.tidy()?;
@@ -212,7 +219,10 @@ impl Mirror {
         // Everything is told as a difference to trunk, so what Knujia can't hold is on both sides.
         let mut step = |from: &str, tree: Hash, to: &str| {
             let changes = diff(&self.dir, from, to)?;
-            contents.fetch(&changes, &mut |hash, data, _| Ok(objects.blobs.insert(hash, data).is_some()))?;
+            contents.fetch(&changes, &mut |found| {
+                objects.blobs.insert(found.hash, found.data);
+                Ok(())
+            })?;
             contents.apply(&mut draft, tree, &changes)
         };
         let (base, after) = match &tip.commit {
@@ -245,13 +255,32 @@ impl Mirror {
     /// `store` has them, and makes a change of each commit. Those changes then go to
     /// [`Mirror::add`], and get the commits they came from.
     ///
+    /// Contents that only the past has stay in Git: `store` gets their names, for [`crate::Past::content`].
+    /// If this fails, nothing may refer to it, and [`Mirror::forget`] clears up.
+    ///
     /// Gives the paths that Knujia can't hold. They stay in the mirror.
     pub fn import<S: Source>(&self, from: &str, store: &mut S, keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Vec<String>> {
         let _talking = lock(&self.talking);
         check_address(from)?;
         let Some(head) = self.ask(from, "HEAD")? else { return Ok(vec![]) };
-        self.fetch(from, "HEAD", "refs/knujia/import")?;
-        history(&self.dir, &head, store, keep)
+        // Somebody may have been here before and been interrupted.
+        self.forget()?;
+        make(&self.past)?;
+        if let Some(objects) = objects_of(Path::new(from)) {
+            take(&objects, &self.past.join("objects"), !cfg!(target_os = "macos"))?;
+        }
+        self.fetch(&self.past, from, "HEAD", "refs/knujia/import")?;
+        let left_out = history(&self.past, &head, store, keep)?;
+        begin_with(&self.past, &self.dir)?;
+        Ok(left_out)
+    }
+
+    /// Deletes what the project came with.
+    pub fn forget(&self) -> Result<()> {
+        match std::fs::remove_dir_all(&self.past) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Moves the branch to a commit of trunk, unless somebody has pushed something to it that this
@@ -285,23 +314,17 @@ impl Mirror {
 
     /// The commit that a name stands for in another repository.
     fn ask(&self, remote: &str, name: &str) -> Result<Option<String>> {
-        let out = self.far(remote, &["ls-remote", "--", remote, name], "reach the other repository", ASKING)?;
+        let out = self.far(&["ls-remote", "--", remote, name], "reach the other repository", ASKING)?;
         Ok(String::from_utf8_lossy(&out).lines().find_map(|line| line.split_once('\t').filter(|(_, n)| *n == name).map(|(commit, _)| commit.into())))
     }
 
-    fn fetch(&self, remote: &str, name: &str, to: &str) -> Result<()> {
+    fn fetch(&self, repo: &Path, remote: &str, name: &str, to: &str) -> Result<()> {
         let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--update-shallow", "--", remote, &format!("+{name}:{to}")];
-        self.far(remote, &args, "fetch", SENDING).map(|_| ())
+        run_far(repo, &args, "fetch", SENDING, &self.stop).map(drop)
     }
 
-    fn far(&self, remote: &str, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>> {
-        run_far(&self.dir, args, what, limit, &self.stop).map_err(|mut error| {
-            // An address may have a password in it.
-            if let Some((secret, _)) = remote.split_once("://").and_then(|(_, rest)| rest.split_once('@')) {
-                error.message = error.message.replace(secret, "…");
-            }
-            error
-        })
+    fn far(&self, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>> {
+        run_far(&self.dir, args, what, limit, &self.stop)
     }
 
     fn branch_name(&self) -> &str {
@@ -313,10 +336,26 @@ impl Mirror {
     }
 }
 
+/// Makes a repository without a working directory.
+fn make(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    run(local(dir).args(["init", "--quiet", "--bare", "--template="]), "make a repository").map(drop)
+}
+
+/// Gives a new mirror what the project came with.
+fn begin_with(past: &Path, dir: &Path) -> Result<()> {
+    take(&past.join("objects"), &dir.join("objects"), true)?;
+    // Says where a history ends that wasn't whole to begin with.
+    match std::fs::copy(past.join("shallow"), dir.join("shallow")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Addresses come from people, and Git would take one that begins with a dash for an option.
 fn check_address(address: &str) -> Result<()> {
     if address.trim().is_empty() || address.starts_with('-') || address.contains(char::is_control) {
-        fail!("bad_address", "\"{}\" is not the address of a Git repository.", short(address, 200));
+        fail!("bad_address", "\"{}\" is not the address of a Git repository.", short(&without_password(address), 200));
     }
     Ok(())
 }

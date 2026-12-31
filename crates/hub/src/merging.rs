@@ -10,22 +10,30 @@ use knujia_core::reply::{Reply, short};
 use knujia_core::{Hash, Result, err, keys, reply};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Merges two states that both come from `base`. In the files, `yours` gets the name of the work,
-/// and `trunk` that of whoever landed there since its base.
-pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, trunk: Hash) -> Result<(Hash, Merged)> {
-    if base == trunk {
+/// Merges two states that both come from `base`. In the files, `yours` gets the name of the work, and
+/// `theirs` that of whoever landed there since its base.
+pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, theirs: Hash) -> Result<(Hash, Merged)> {
+    merge_of(view, draft, w, base, yours, theirs, None)
+}
+
+/// The same, if it is known `whose` the other state is.
+pub fn merge_of(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, theirs: Hash, whose: Option<&str>) -> Result<(Hash, Merged)> {
+    if base == theirs {
         return Ok((yours, Merged::default()));
     }
     if base == yours {
-        return Ok((trunk, Merged::default()));
+        return Ok((theirs, Merged::default()));
     }
     let task = w.task.and_then(|id| view.task(id).ok());
     let name = task.map_or_else(|| w.agent.clone(), |t| format!("{}, {} {}", w.agent, t.id, short(&t.title, 60)));
     let labels = |path: &str| {
-        let last = view.changes_of(path, w.base, 1).unwrap_or_default().pop();
-        Labels { yours: name.clone(), trunk: last.map_or_else(|| "landed".into(), |c| format!("{} by {}, {}", c.id, c.agent, short(&c.summary, 60))) }
+        let landed = || {
+            let last = view.changes_of(path, w.base, 1).unwrap_or_default().pop();
+            last.map_or_else(|| "landed".into(), |c| format!("{} by {}, {}", c.id, c.agent, short(&c.summary, 60)))
+        };
+        Labels { yours: name.clone(), trunk: whose.map_or_else(landed, |whose| short(whose, 60)) }
     };
-    merge_trees(draft, base, yours, trunk, &Options { labels: Some(&labels), syntax: Some(&knujia_code::Meaning) })
+    merge_trees(draft, base, yours, theirs, &Options { labels: Some(&labels), syntax: Some(&knujia_code::Meaning) })
 }
 
 /// What is left to settle in a snapshot: the collisions of a merge, and the ones from before that
@@ -54,7 +62,7 @@ pub fn check_settled(view: &View, w: &Workspace) -> Result<()> {
     for d in diff_trees(view, w.base_tree, w.tree)? {
         let (before, text) = (read(d.before)?, read(d.after)?);
         if has_markers(&text) && !has_markers(&before) {
-            return Err(err!("unsettled", "{} still has both versions in it.", d.path).status(409).next("Settle what stands between the markers first."));
+            return Err(err!("unsettled", "{} still has both versions in it: settle what stands between the markers.", d.path).status(409));
         }
         if !by_a_person && let Some(key) = keys::added(&d.path, &before, &text) {
             return Err(err!("holds_a_key", "{}:{} holds a key of {}. What lands goes to everybody who gets the project, and stays in its history.", d.path, key.line, key.whose)
@@ -74,14 +82,17 @@ fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {
 /// versions themselves stand in the files.
 pub fn describe(view: &View, conflicts: &[Conflict], since: ChangeId) -> Result<Vec<Reply>> {
     // Whoever takes back something large collides with many, and often with the same ones.
-    let (mut said, mut room) = (BTreeSet::new(), 3000);
+    let (mut said, mut room) = (BTreeSet::new(), 1400);
     let mut reason = |c: Change| {
-        let why = if said.insert(c.id) { short(&c.why, room.min(400)) } else { String::new() };
+        let why = if said.insert(c.id) { short(&c.why, room.min(180)) } else { String::new() };
         room -= why.len().min(room);
-        format!("{} by {}: {}. {why}", c.id, c.agent, c.summary).trim_end().to_string()
+        format!("{} by {}: {}. {why}", c.id, c.agent, short(&c.summary, 110)).trim_end().to_string()
     };
+    let more = conflicts.len().saturating_sub(MOST_TOLD);
+    let rest = (more > 0).then(|| Ok(reply! { "path": format!("and {more} more files: start lists them all") }));
     conflicts
         .iter()
+        .take(MOST_TOLD)
         .map(|c| {
             // Both versions of a file whose name clashed are there, one of them with this ending.
             let theirs = c.path.trim_end_matches(".yours");
@@ -93,5 +104,9 @@ pub fn describe(view: &View, conflicts: &[Conflict], since: ChangeId) -> Result<
                 "trunk_side": reasons,
             })
         })
+        .chain(rest)
         .collect()
 }
+
+/// Of a formatter that ran over everything, the first files say enough.
+const MOST_TOLD: usize = 10;

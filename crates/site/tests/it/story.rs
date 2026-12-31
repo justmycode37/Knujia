@@ -64,7 +64,7 @@ impl Story {
 
     pub fn wish(&self, wish: &str, priority: u32, state: &str) -> TaskId {
         TaskId(self.sql(
-            "INSERT INTO tasks (title, spec, priority, state, made_by, wish, result, at, updated) VALUES (?1, '', ?2, ?3, 'ben', ?1, '', ?4, ?4)",
+            "INSERT INTO tasks (title, spec, priority, state, made_by, wish, result, at, updated, done) VALUES (?1, '', ?2, ?3, 'ben', ?1, '', ?4, ?4, ?4)",
             &[&wish, &priority, &state, &(now() - 20 * HOUR)],
         ))
     }

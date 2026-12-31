@@ -1,6 +1,6 @@
 //! What shows that work does what it should: a picture, a clip, a number, or a small page to touch.
 
-use crate::preview;
+use crate::{names, preview};
 use crate::project::View;
 use crate::view::KINDS;
 use knujia_core::objects::{Source, find};
@@ -12,6 +12,17 @@ use serde_json::Value;
 /// its snapshot, or the client has uploaded them: then their hash stands behind an @.
 pub fn read(view: &View, tree: Hash, proof: &[String]) -> Result<Vec<Value>> {
     proof.iter().filter(|p| !p.trim().is_empty()).map(|p| one(view, tree, p.trim())).collect()
+}
+
+/// Whether it says something to a person: a picture does, and a number or a before and after that
+/// tells what got better. Many give a sentence about a file, or how many tests pass, which goes
+/// without saying. The page would put that above everything, and refusing it when it lands would only
+/// make them write another one.
+pub fn is_for_people(view: &View, proof: &Value) -> bool {
+    let is_test = |word: &str| ["test", "tests"].iter().any(|test| word.eq_ignore_ascii_case(test));
+    let is_plain = |text: &Value| text.as_str().is_none_or(|text| !text.split(|c: char| !c.is_alphanumeric()).any(is_test) && names::for_people(view, text).is_ok());
+    let shows = proof["text"].as_str().is_none_or(|text| proof.get("before").is_some() || text.contains(|c: char| c.is_ascii_digit()));
+    shows && is_plain(&proof["text"]) && is_plain(&proof["before"]["text"])
 }
 
 fn one(view: &View, tree: Hash, proof: &str) -> Result<Value> {
@@ -35,9 +46,13 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
     let mime = preview::kind(path).split(';').next().unwrap_or_default();
     let kind = mime.split('/').next().unwrap_or_default();
     if !KINDS.contains(&mime) {
+        // Agents take the pages of their product for proof, and the person would see a "/".
+        if path.starts_with('/') {
+            return Err(err!("bad_proof", "{} is no picture, clip, page or number.", short(path, 80)).next("If it is an address of the product, give a picture of what is there."));
+        }
         // Words and numbers have dots too.
         if !["image", "video", "audio"].contains(&kind) {
-            return Ok(("", reply! { "text": path }));
+            return Ok(("", reply! { "text": path.replace('`', "") }));
         }
         return Err(err!("bad_proof", "Not every browser shows {}.", short(path, 80)).next("Give a png, jpg, webp, gif, mp4, webm or html."));
     }
@@ -45,7 +60,7 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         Some(hash) => hash,
         None => match find(view, tree, path.trim_start_matches("./"))? {
             Some(file) => file.hash,
-            None => return Err(err!("no_proof", "There is no {} in your directory.", short(path, 80)).next("Give its path from the top of the project, or the whole path.")),
+            None => return Err(err!("bad_proof", "There is no {} in your directory.", short(path, 80)).next("Give its path from the top of the project, or the whole path.")),
         },
     };
     if !view.has(hash, false)? {

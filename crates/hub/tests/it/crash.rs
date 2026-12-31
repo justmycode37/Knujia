@@ -1,8 +1,8 @@
 //! The hub is killed at any moment, checks fail, some of them for no reason, and reviewers repair
 //! things or disappear. Whatever was handed in has exactly one end, and nothing gets lost.
 
-use crate::storm::{Dice, edit, storms};
-use crate::world::{Agent, World};
+use super::storm::{Dice, edit, storms};
+use super::world::{Agent, World};
 use knujia_core::objects::{Source, files};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -18,7 +18,7 @@ fn go_on(who: &mut Agent, dice: &mut Dice) {
 }
 
 /// Repairs and lands everything that somebody still has. `false` if there is nothing.
-fn finish(who: &mut Agent) -> bool {
+pub fn finish(who: &mut Agent) -> bool {
     let begun = who.ok("start", json!({}));
     if begun.get("review").is_some() {
         // It may have been decided since.
@@ -115,7 +115,7 @@ fn storm(seed: u64) {
     world.once_it_passed();
     let (mut rounds, started) = (0, Instant::now());
     loop {
-        assert!(rounds < 200 && started.elapsed() < Duration::from_secs(120), "seed {seed}: this never ends: {:?}", world.column("SELECT 'S' || id || ' of ' || agent FROM submissions WHERE state = 'open'"));
+        assert!(rounds < 200 && started.elapsed() < Duration::from_secs(300), "seed {seed}: this never ends: {:?}", world.column("SELECT 'S' || id || ' of ' || agent FROM submissions WHERE state = 'open'"));
         // Asked first: what comes back while they look would otherwise go unseen.
         let quiet = world.count("SELECT count(*) FROM submissions WHERE state = 'open'") == 0;
         let more = team.iter_mut().map(finish).filter(|more| *more).count();

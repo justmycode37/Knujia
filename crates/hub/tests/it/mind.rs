@@ -1,6 +1,7 @@
 //! What must be said is said once, and what doesn't matter is never said.
 
-use crate::world::{Agent, World};
+use super::world::{Agent, World};
+use knujia_core::time::worked;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -482,6 +483,24 @@ fn before_it_stops_an_agent_hears_once_what_it_leaves_behind() {
 }
 
 #[test]
+fn whoever_stops_because_something_is_missing_hears_who_is_making_it() {
+    let world = world();
+    let mut ann = world.agent("ann");
+    ann.ok("start", json!({ "what": "A page with all prices and the tax in them" }));
+    let mut ben = world.agent("ben");
+    ben.ok("start", json!({ "what": "Every price says how much of it is tax" }));
+    let end = ann.ok("keep", json!({ "moment": "end" }));
+    let task = ben.ok("show", json!({ "what": "me" }))["on"].as_str().unwrap().split(": ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+    assert!(end["others"].as_str().unwrap().starts_with(&format!("ben is on {task} Every price says how much of it is tax. If you miss")), "{end}");
+    ann.ok("task", json!({ "state": "open", "needs": [task] }));
+    ben.write("src/tax.rs", "pub const TAX: u32 = 19;\n");
+    ben.land("Tax");
+    let begun = ann.ok("start", json!({}));
+    assert!(begun["task"].as_str().unwrap().contains("A page with all prices"), "{begun}");
+    assert!(ann.read("src/tax.rs").contains("19"));
+}
+
+#[test]
 fn a_conversation_that_begins_anew_knows_nothing() {
     let world = world();
     let mut ann = at_work(&world, "ann");
@@ -612,4 +631,46 @@ fn what_an_agent_believes_is_true_after_every_hook() {
             }
         }
     }
+}
+
+#[test]
+fn whoever_uses_thousands_of_functions_that_change_is_told_at_once_and_briefly() {
+    const MANY: usize = 2000;
+    let names = |args: &str| (0..MANY).map(|i| format!("pub fn name{i}({args}) {{}}\n")).collect::<String>();
+    let world = World::with(&[("src/names.rs", &names("a: u8")), ("src/user.rs", "use crate::names;\n")]);
+    let mut ann = at_work(&world, "ann");
+    ann.write("src/user.rs", &format!("use crate::names;\n\nfn all() {{\n{}}}\n", (0..MANY).map(|i| format!("    names::name{i}(1);\n")).collect::<String>()));
+    after(&mut ann);
+    let mut ben = at_work(&world, "ben");
+    ben.write("src/names.rs", &names("a: u8, b: u8"));
+    ben.land("Names take b too");
+    let before = worked();
+    let heard = after(&mut ann);
+    let back = ann.land("Use all names");
+    assert_eq!(
+        heard,
+        [format!("{TRUNK}, C3 by ben: src/names.rs: name0() takes b: u8 too (you use it in src/user.rs:4); name1() takes b: u8 too (you use it in src/user.rs:5); name10() takes b: u8 too (you use it in src/user.rs:14); also name100(), name1000(), name1001(), name1002() and 1993 more")]
+    );
+    let used = back["you_use"].as_array().unwrap();
+    assert_eq!((used.len(), &used[0], &used[12]), (13, &json!("src/user.rs:4: name0() takes b: u8 too (src/names.rs)"), &json!("and 1988 more from src/names.rs")));
+    // It has heard of all of them.
+    assert_eq!(after(&mut ann), NONE);
+    // It takes one. When each name was looked for anew it took six minutes.
+    assert!((worked() - before).as_secs() < 10);
+}
+
+#[test]
+fn whoever_collides_in_many_files_reads_of_ten() {
+    let files: Vec<(String, String)> = (0..30).map(|i| (format!("src/f{i:02}.txt"), "a\n".into())).collect();
+    let world = World::with(&files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>());
+    let (mut ann, mut ben) = (at_work(&world, "ann"), at_work(&world, "ben"));
+    files.iter().for_each(|(path, _)| ann.write(path, "ann\n"));
+    ann.save();
+    files.iter().for_each(|(path, _)| ben.write(path, "ben\n"));
+    ben.land("Ben everywhere");
+    let saved = ann.save();
+    let collides = saved["collides"].as_array().unwrap();
+    assert_eq!((collides.len(), &collides[10]["path"]), (11, &json!("and 20 more files: start lists them all")), "{saved:#}");
+    // Which ones, it hears all the same.
+    assert_eq!(ann.call("start", json!({})).unwrap()["to_settle"].as_array().unwrap().len(), 30);
 }

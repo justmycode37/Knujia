@@ -9,10 +9,10 @@
 //! Units carry the space in front of them, so what comes out looks like what somebody wrote.
 
 use crate::languages::Role;
-use crate::outline::items;
+use crate::outline::{items, walk};
 use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
 use crate::{Kind, last};
-use knujia_core::diff::{hunks, lines};
+use knujia_core::diff::{Hunk, hunks, lines};
 use knujia_core::merge::{Labels, merge_text};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -21,35 +21,86 @@ use tree_sitter::Node;
 
 pub fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
     let (b, y, t) = (parse(path, base)?, parse(path, yours)?, parse(path, trunk)?);
-    let merger = Merger { b: &b, y: &y, t: &t, inline: RefCell::default(), disagree: Cell::default() };
+    let merger = Merger { p: [&b, &y, &t], inline: RefCell::default(), disagree: Cell::default() };
     let root = |p: &'_ Parsed| 0..p.text.len();
     let out = merger.node([b.tree.root_node(), y.tree.root_node(), t.tree.root_node()], [root(&b), root(&y), root(&t)], true, 0)?;
     // Some grammars can't read everything that is right, above all in C with its macros. So it's enough
     // that nothing got worse.
     let result = parse(path, &out)?;
     let whole = errors(&result) <= errors(&b).min(errors(&y)).min(errors(&t));
-    (whole && merger.keeps_all(&out) && !Twice::of(&result, true).is_new([&b, &y, &t]) && has_all_it_needs([&b, &y, &t], &result)).then_some(out)
+    (whole && merger.keeps_all(&out) && !Twice::of(&result, true).is_new([&b, &y, &t]) && !needs_what_is_gone(&gone(&b, &result), [&b, &y, &t]) && has_all_it_needs([&b, &y, &t], &result)).then_some(out)
 }
 
 /// Whether a merge says nothing twice, and has all it needs if anything `collided`. `true` if nobody
 /// here can read it.
 pub fn is_sound(path: &str, [base, yours, trunk]: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
-    let Some(merged) = parse(path, merged) else { return true };
-    let twice = Twice::of(&merged, collided);
-    if !collided && twice.is_nothing() {
+    let (Some(merged), Some(b)) = (parse(path, merged), parse(path, base)) else { return true };
+    let (twice, gone) = (Twice::of(&merged, collided), gone(&b, &merged));
+    if !collided && twice.is_nothing() && gone.is_empty() {
         return true;
     }
-    let (Some(b), Some(y), Some(t)) = (parse(path, base), parse(path, yours), parse(path, trunk)) else { return true };
-    !twice.is_new([&b, &y, &t]) && (!collided || has_all_it_needs([&b, &y, &t], &merged))
+    let (Some(y), Some(t)) = (parse(path, yours), parse(path, trunk)) else { return true };
+    let sides = [&b, &y, &t];
+    !twice.is_new(sides) && !needs_what_is_gone(&gone, sides) && (!collided || has_all_it_needs(sides, &merged))
 }
 
 fn has_all_it_needs([b, y, t]: [&Parsed; 3], merged: &Parsed) -> bool {
     !calls_what_changed([b, y, t]) && !misses_an_import([b, y, t], merged) && !misses_a_wildcard(b, y, t) && !misses_a_wildcard(b, t, y)
 }
 
+/// The names of functions, types and values that a merge has no more.
+fn gone(base: &Parsed, merged: &Parsed) -> HashSet<String> {
+    &names(base) - &names(merged)
+}
+
+fn names(p: &Parsed) -> HashSet<String> {
+    walk(p).iter().filter(|item| item.symbol.kind != Kind::Section).map(|item| last(&item.symbol.name).to_string()).collect()
+}
+
+/// Whether the word itself is gone on one side, and the other, which still has what it names, uses
+/// it in a new place.
+fn needs_what_is_gone(gone: &HashSet<String>, [b, y, t]: [&Parsed; 3]) -> bool {
+    if gone.is_empty() {
+        return false;
+    }
+    // Where something gets this name, inside of a function too, it isn't used.
+    let uses = |p: &Parsed| {
+        let mut uses: HashMap<Vec<u8>, usize> = HashMap::new();
+        leaves(p.tree.root_node(), |leaf, above| {
+            let defines = above.is_some_and(|above| matches!(p.role(above), Role::Item(_)) && above.child_by_field_name("name") == Some(leaf));
+            *uses.entry(p.text[leaf.byte_range()].to_vec()).or_default() += usize::from(!defines);
+        });
+        uses
+    };
+    let before = uses(b);
+    [(y, t), (t, y)].into_iter().any(|(without, with)| {
+        let (without, still, with) = (uses(without), names(with), uses(with));
+        let count = |uses: &HashMap<Vec<u8>, usize>, name: &str| uses.get(name.as_bytes()).copied();
+        gone.intersection(&still).any(|name| count(&without, name).is_none() && count(&with, name) > count(&before, name))
+    })
+}
+
+/// Functions and types that are there twice in one place. A value can be set again.
+fn defined_twice(p: &Parsed) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut twice = HashSet::new();
+    for item in walk(p).into_iter().filter(|item| matches!(item.symbol.kind, Kind::Function | Kind::Type)) {
+        let mut place = item.node.parent();
+        while let Some(wrap) = place.filter(|node| p.role(*node) == Role::Wrap) {
+            place = wrap.parent();
+        }
+        let one = (place.map(|node| node.id()), item.symbol.name);
+        if !seen.insert(one.clone()) {
+            twice.insert(one.1);
+        }
+    }
+    twice
+}
+
 /// What is there more than once: names that are imported, and how often something is defined.
 struct Twice<'a> {
     imports: HashSet<&'a [u8]>,
+    names: HashSet<String>,
     defined: HashMap<Definition<'a>, usize>,
     by_name: bool,
 }
@@ -60,7 +111,7 @@ type Definition<'a> = (String, &'a [u8]);
 
 fn definitions<'a>(p: &Parsed<'a>, by_name: bool) -> HashMap<Definition<'a>, usize> {
     let mut count = HashMap::new();
-    for item in items(p) {
+    for item in walk(p) {
         let text: &[u8] = if by_name { b"" } else { p.text[item.node.byte_range()].trim_ascii() };
         if by_name || text.contains(&b'\n') {
             *count.entry((item.symbol.name, text)).or_default() += 1;
@@ -73,11 +124,11 @@ impl<'a> Twice<'a> {
     fn of(p: &Parsed<'a>, by_name: bool) -> Twice<'a> {
         let mut defined = definitions(p, by_name);
         defined.retain(|_, count| *count > 1);
-        Twice { imports: imported_twice(p), defined, by_name }
+        Twice { imports: imported_twice(p), names: defined_twice(p), defined, by_name }
     }
 
     fn is_nothing(&self) -> bool {
-        self.imports.is_empty() && self.defined.is_empty()
+        self.imports.is_empty() && self.names.is_empty() && self.defined.is_empty()
     }
 
     /// Whether both sides added the same, and now it is there from each.
@@ -90,6 +141,7 @@ impl<'a> Twice<'a> {
             move |one: &Definition<'_>| count.get(one).copied().unwrap_or(0)
         });
         !self.imports.is_subset(&(&imported_twice(versions[1]) | &imported_twice(versions[2])))
+            || !self.names.is_subset(&(&defined_twice(versions[1]) | &defined_twice(versions[2])))
             || self.defined.iter().any(|(one, now)| y(one) > b(one) && t(one) > b(one) && *now > y(one).max(t(one)))
     }
 }
@@ -223,7 +275,7 @@ fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// What Git would do.
-fn by_lines(base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
+fn by_lines([base, yours, trunk]: [&[u8]; 3]) -> Option<Vec<u8>> {
     let merged = merge_text(base, yours, trunk, &Labels::default());
     merged.regions.is_empty().then_some(merged.text)
 }
@@ -237,9 +289,8 @@ fn errors(p: &Parsed) -> usize {
 }
 
 struct Merger<'a> {
-    b: &'a Parsed<'a>,
-    y: &'a Parsed<'a>,
-    t: &'a Parsed<'a>,
+    /// The base, your version and trunk's. So is everything that comes in threes.
+    p: [&'a Parsed<'a>; 3],
     /// Lines of your version and of trunk's that a list is on to which both added. In the result
     /// they are one line, so it can't be the same as either.
     inline: RefCell<[HashSet<usize>; 2]>,
@@ -264,6 +315,8 @@ struct Unit<'t> {
     free: bool,
     /// Whether it stands in a list, with separators between it and its neighbours.
     element: bool,
+    /// Whether it is one of the names in an import.
+    imported: bool,
     /// Whether what is in it is free: members, imports, elements.
     opens: bool,
 }
@@ -275,11 +328,16 @@ struct Row<'t> {
 }
 
 /// Where a unit of the result comes from: its place in each of the three versions.
-#[derive(Clone, Copy, Default, Debug)]
-struct Place {
-    b: Option<usize>,
-    y: Option<usize>,
-    t: Option<usize>,
+#[derive(Clone, Copy)]
+struct Place([Option<usize>; 3]);
+
+/// For each place how many before it are so. With that, a question about many of them takes no time.
+fn counts(all: impl Iterator<Item = bool>) -> Vec<usize> {
+    let count = all.scan(0, |count, is| {
+        *count += usize::from(is);
+        Some(*count)
+    });
+    std::iter::once(0).chain(count).collect()
 }
 
 /// One of the two versions, compared with the base.
@@ -337,27 +395,24 @@ impl<'r> Side<'r> {
 impl<'a> Merger<'a> {
     /// Merges a node that both sides changed. The ranges are what of the text belongs to it.
     fn node(&self, nodes: [Node; 3], ranges: [Range<usize>; 3], free: bool, depth: usize) -> Option<Vec<u8>> {
-        let [b, y, t] = nodes;
-        if depth > MAX_DEPTH || b.kind_id() != y.kind_id() || b.kind_id() != t.kind_id() || nodes.iter().any(|n| n.child_count() == 0 || n.is_error()) {
+        if depth > MAX_DEPTH || nodes.iter().any(|n| n.kind_id() != nodes[0].kind_id()) || nodes.iter().any(|n| n.child_count() == 0 || n.is_error()) {
             return None;
         }
-        let [rb, ry, rt] = ranges;
-        let mut rows = [row(self.b, b, rb.clone(), free)?, row(self.y, y, ry.clone(), free)?, row(self.t, t, rt.clone(), free)?];
-        tell_apart([self.b, self.y, self.t], &mut rows);
-        let [rows_b, rows_y, rows_t] = &rows;
+        let row = |side: usize| row(self.p[side], nodes[side], ranges[side].clone(), free);
+        let mut rows = [row(0)?, row(1)?, row(2)?];
+        tell_apart(self.p, &mut rows);
+        let is_list = matches!(self.p[0].role(nodes[0]), Role::List | Role::Import);
         if free {
             let mut inline = self.inline.borrow_mut();
-            for (side, p, range) in [(0, self.y, &ry), (1, self.t, &rt)] {
-                let (first, last) = (p.line(range.start), p.line(range.end));
-                if first == last || matches!(p.role(y), Role::List | Role::Import) {
-                    inline[side].extend(first..=last);
+            for side in [1, 2] {
+                let (first, last) = (self.p[side].line(ranges[side].start), self.p[side].line(ranges[side].end));
+                if first == last || is_list {
+                    inline[side - 1].extend(first..=last);
                 }
             }
         }
-        let y_pairs = pair(self.b, rows_b, self.y, rows_y);
-        let t_pairs = pair(self.b, rows_b, self.t, rows_t);
-        let order = self.order(&rows, &y_pairs, &t_pairs)?;
-        if self.says_twice(&rows, &order) || missed_what_all_got([self.b, self.y, self.t], &rows, &order) || self.became_another(&rows, &order) || matches!(self.b.role(b), Role::List | Role::Import) && self.one_in_two_versions(&rows, &order, &rb) {
+        let order = self.order(&rows)?;
+        if self.says_twice(&rows, &order) || missed_what_all_got(self.p, &rows, &order) || self.became_another(&rows, &order) || is_list && self.one_in_two_versions(&rows, &order, &ranges[0]) {
             self.disagree.set(true);
             return None;
         }
@@ -365,27 +420,28 @@ impl<'a> Merger<'a> {
     }
 
     /// Which units the result has, and in which order.
-    fn order(&self, rows: &[Row; 3], y_pairs: &[Option<usize>], t_pairs: &[Option<usize>]) -> Option<Vec<Place>> {
-        let [b, y, t] = rows;
+    fn order(&self, rows: &[Row; 3]) -> Option<Vec<Place>> {
+        let pairs = [1, 2].map(|side| pair(self.p[0], &rows[0], self.p[side], &rows[side]));
         // Gone on one side: fine if the other left it as it was.
-        for (i, unit) in b.units.iter().enumerate() {
-            let was = self.b.text(&unit.range);
-            match (y_pairs[i], t_pairs[i]) {
-                (None, Some(n)) if self.t.text(&t.units[n].range) != was => return None,
-                (Some(n), None) if self.y.text(&y.units[n].range) != was => return None,
+        for (i, unit) in rows[0].units.iter().enumerate() {
+            let was = self.p[0].text(&unit.range);
+            let is_as_it_was = |side: usize, n: usize| self.p[side].text(&rows[side].units[n].range) == was;
+            match (pairs[0][i], pairs[1][i]) {
+                (None, Some(n)) if !is_as_it_was(2, n) => return None,
+                (Some(n), None) if !is_as_it_was(1, n) => return None,
                 _ => {}
             }
         }
         // One side gives the order, and what the other has added is put in. If only you moved things,
         // that is you.
-        let (yours, trunk) = (Side::new(self.y, y, y_pairs), Side::new(self.t, t, t_pairs));
+        let [yours, trunk] = [1, 2].map(|side| Side::new(self.p[side], &rows[side], &pairs[side - 1]));
         let moved = |side: &Side| !side.back.iter().flatten().is_sorted();
         let you_lead = moved(&yours);
         if you_lead && moved(&trunk) {
             return None;
         }
         let (lead, other) = if you_lead { (yours, trunk) } else { (trunk, yours) };
-        let place = |b: Option<usize>, l: Option<usize>, o: Option<usize>| if you_lead { Place { b, y: l, t: o } } else { Place { b, y: o, t: l } };
+        let place = |b: Option<usize>, l: Option<usize>, o: Option<usize>| Place(if you_lead { [b, l, o] } else { [b, o, l] });
 
         // What both added is there once.
         let mut both = [vec![None; lead.back.len()], vec![None; other.back.len()]];
@@ -395,7 +451,7 @@ impl<'a> Merger<'a> {
         for o in other.added().filter(|o| other.units[*o].free) {
             let key = other.units[o].key.as_deref().unwrap_or_default();
             match added.get(key) {
-                Some(l) if other.text(o) == lead.text(*l) || other.p.role(other.units[o].node) == Role::Import => same(*l, o),
+                Some(l) if other.text(o) == lead.text(*l) => same(*l, o),
                 // Two things with one name.
                 None if !names.contains(name_of(key)) => {}
                 _ => {
@@ -415,22 +471,22 @@ impl<'a> Merger<'a> {
         let [lead_both, other_both] = both;
 
         // Gone on both sides, but something took its place: maybe that is what became of it.
-        let mut replaced = vec![false; b.units.len()];
-        for (side, both) in [(&lead, &lead_both), (&other, &other_both)] {
-            for run in side.runs.iter().filter(|run| run.units.clone().any(|n| both[n].is_none())) {
-                replaced.get_mut(run.span(b.units.len())).into_iter().flatten().for_each(|r| *r = true);
-            }
-        }
-        if (0..replaced.len()).any(|i| replaced[i] && lead.pairs[i].is_none() && other.pairs[i].is_none()) {
+        let len = rows[0].units.len();
+        let any = |counts: &[usize], range: Range<usize>| !range.is_empty() && counts[range.start] < counts[range.end];
+        let gone = counts((0..len).map(|b| lead.pairs[b].is_none() && other.pairs[b].is_none()));
+        let new = |both: &[Option<usize>], run: &Run| run.units.clone().any(|n| both[n].is_none());
+        if [(&lead, &lead_both), (&other, &other_both)].iter().any(|(side, both)| side.runs.iter().any(|run| any(&gone, run.span(len)) && new(both, run))) {
             return None;
         }
         // A statement depends on what is before and after it, so the other side must have left that alone.
         for (side, both, across) in [(&lead, &lead_both, &other), (&other, &other_both, &lead)] {
+            let gone = counts(across.pairs.iter().map(Option::is_none));
+            let added = counts((0..across.back.len()).map(|n| across.back[n].is_none() && !across.units[n].free));
             for run in side.runs.iter().filter(|run| run.units.clone().any(|n| both[n].is_none() && !side.units[n].free)) {
-                let around = across.pairs.get(run.span(b.units.len()))?;
+                let around = run.span(len);
                 let from = run.before.and_then(|b| across.pairs[b]).map_or(0, |n| n + 1);
                 let to = run.after.and_then(|b| across.pairs[b]).unwrap_or(across.back.len());
-                if around.contains(&None) || (from..to).any(|n| across.back[n].is_none() && !across.units[n].free) {
+                if around.start > around.end || any(&gone, around) || any(&added, from..to) {
                     return None;
                 }
             }
@@ -446,33 +502,58 @@ impl<'a> Merger<'a> {
                 None => after.entry(anchor).or_default().push(place(None, None, Some(o))),
             }
         }
-        let mut out = vec![];
+        let mut out: Vec<Place> = vec![];
         let mut waiting = after.remove(&None).unwrap_or_default();
+        // Where the additions in this place begin. Those of the lead come first.
+        let mut from = 0;
         for l in 0..lead.back.len() {
-            // The lead's own additions in this place come first.
-            if lead.back[l].is_some() || !lead.units[l].free {
+            let ends = lead.back[l].is_some() || !lead.units[l].free;
+            if ends {
                 out.append(&mut waiting);
+                self.sort_imports(rows, &mut out[from..]);
             }
             match lead.back[l] {
                 // Unless the other side removed it.
                 Some(b) => out.extend(other.pairs[b].map(|o| place(Some(b), Some(l), Some(o)))),
                 None => out.push(place(None, Some(l), lead_both[l])),
             }
+            if ends {
+                from = out.len();
+            }
             waiting.append(&mut after.remove(&Some(l)).unwrap_or_default());
         }
         out.append(&mut waiting);
+        self.sort_imports(rows, &mut out[from..]);
         Some(out)
+    }
+
+    /// Imports that both added in one place are in order if those of each side were: many projects
+    /// check that.
+    fn sort_imports(&self, rows: &[Row; 3], added: &mut [Place]) {
+        let mut texts: [Vec<&[u8]>; 3] = Default::default();
+        let mut leads = HashSet::new();
+        for place in added.iter() {
+            let Some((side, unit)) = place.any(rows) else { return };
+            if self.p[side].role(unit.node) != Role::Import && !unit.imported {
+                return;
+            }
+            texts[side].push(self.p[side].text(&unit.range));
+            leads.insert(self.p[side].text(&unit.lead));
+        }
+        if leads.len() == 1 && texts.iter().all(|texts| texts.is_sorted()) {
+            added.sort_by_key(|place| place.any(rows).map(|(side, unit)| self.p[side].text(&unit.range)));
+        }
     }
 
     /// Whether both wrote the same in different places, so that it would be there twice.
     fn says_twice(&self, rows: &[Row; 3], order: &[Place]) -> bool {
         let mut count: HashMap<&[u8], [usize; 4]> = HashMap::new();
-        let mut see = |side: usize, unit: &Unit, column: usize| if unit.node.is_named() { count.entry(self.p(side).text(&unit.range)).or_default()[column] += 1 };
+        let mut see = |side: usize, unit: &Unit, column: usize| if unit.node.is_named() { count.entry(self.p[side].text(&unit.range)).or_default()[column] += 1 };
         (0..3).for_each(|side| rows[side].units.iter().for_each(|unit| see(side, unit, side)));
         for from in order {
-            let [y, t] = [from.y.map(|n| &rows[1].units[n]), from.t.map(|n| &rows[2].units[n])];
+            let [y, t] = [1, 2].map(|side| from.0[side].map(|n| &rows[side].units[n]));
             y.into_iter().for_each(|unit| see(1, unit, 3));
-            t.filter(|t| y.is_none_or(|y| self.y.text(&y.range) != self.t.text(&t.range))).into_iter().for_each(|unit| see(2, unit, 3));
+            t.filter(|t| y.is_none_or(|y| self.p[1].text(&y.range) != self.p[2].text(&t.range))).into_iter().for_each(|unit| see(2, unit, 3));
         }
         count.values().any(|[b, y, t, out]| y > b && t > b && out > y.max(t))
     }
@@ -484,16 +565,15 @@ impl<'a> Merger<'a> {
         fn telling<'t>(p: &'t Parsed, unit: &Unit) -> impl Iterator<Item = &'t [u8]> {
             lines(&p.text[unit.range.clone()]).into_iter().map(|line| line.trim_ascii()).filter(|line| line.len() > 3)
         }
-        let both_changed = |from: &&Place| from.b.is_some() && self.pick(rows, from, |u| u.range.clone()).is_none();
+        let both_changed = |from: &&Place| from.0[0].is_some() && self.pick(rows, from, |u| u.range.clone()).is_none();
         if !order.iter().any(|from| both_changed(&from)) {
             return false;
         }
         [1, 2].into_iter().any(|side| {
-            let at = |from: &Place| if side == 1 { from.y } else { from.t };
-            let p = self.p(side);
+            let p = self.p[side];
             // Lines that many have say nothing, and looking at all of them would take forever.
             let mut owners: HashMap<&[u8], Vec<usize>> = HashMap::new();
-            for n in order.iter().filter(|from| from.b.is_none()).filter_map(at) {
+            for n in order.iter().filter(|from| from.0[0].is_none()).filter_map(|from| from.0[side]) {
                 for line in telling(p, &rows[side].units[n]) {
                     let owners = owners.entry(line).or_default();
                     if owners.len() < 9 && owners.last() != Some(&n) {
@@ -502,10 +582,10 @@ impl<'a> Merger<'a> {
                 }
             }
             order.iter().filter(both_changed).any(|from| {
-                let (Some(b), Some(n)) = (from.b, at(from)) else { return false };
+                let (Some(b), Some(n)) = (from.0[0], from.0[side]) else { return false };
                 let now: HashSet<&[u8]> = telling(p, &rows[side].units[n]).collect();
                 let (mut here, mut there) = (0, HashMap::new());
-                for line in telling(self.b, &rows[0].units[b]) {
+                for line in telling(self.p[0], &rows[0].units[b]) {
                     here += usize::from(now.contains(line));
                     owners.get(line).filter(|owners| owners.len() < 9).into_iter().flatten().for_each(|n| *there.entry(n).or_insert(0) += 1);
                 }
@@ -517,11 +597,11 @@ impl<'a> Merger<'a> {
     /// Whether what one added to a list and what the other added share a word that nobody used there
     /// before. Then they are probably the same thing, said differently. `python` and `python>=3` are.
     fn one_in_two_versions(&self, rows: &[Row; 3], order: &[Place], base: &Range<usize>) -> bool {
-        let new = |side: usize, at: fn(&Place) -> Option<usize>| {
-            let units = order.iter().filter(|from| from.b.is_none() && (from.y.is_none() || from.t.is_none())).filter_map(at).map(move |n| &rows[side].units[n]);
-            units.filter(|unit| unit.key.as_ref().is_some_and(|key| key.starts_with("text "))).map(move |unit| self.p(side).text(&unit.range))
+        let new = |side: usize| {
+            let units = order.iter().filter_map(move |from| from.only(side)).map(move |n| &rows[side].units[n]);
+            units.filter(|unit| unit.key.as_ref().is_some_and(|key| key.starts_with("text "))).map(move |unit| self.p[side].text(&unit.range))
         };
-        let (yours, trunk) = (|| new(1, |from| from.y), || new(2, |from| from.t));
+        let (yours, trunk) = (|| new(1), || new(2));
         let packages: HashSet<&[u8]> = yours().filter_map(package).collect();
         if trunk().filter_map(package).any(|name| packages.contains(name)) {
             return true;
@@ -529,40 +609,29 @@ impl<'a> Merger<'a> {
         let yours: HashSet<&[u8]> = yours().flat_map(words).collect();
         let mut shared = trunk().flat_map(words).filter(|word| yours.contains(word)).peekable();
         shared.peek().is_some() && {
-            let known: HashSet<&[u8]> = words(self.b.text(base)).collect();
+            let known: HashSet<&[u8]> = words(self.p[0].text(base)).collect();
             shared.any(|word| !known.contains(word))
         }
     }
 
     fn write(&self, rows: &[Row; 3], order: &[Place], depth: usize) -> Option<Vec<u8>> {
-        let [b, y, t] = rows;
         let mut out = vec![];
         // The style of the separators, and whether the last element has one.
-        let comma = rows.iter().zip([self.b, self.y, self.t]).flat_map(|(row, p)| row.units.iter().map(move |u| p.text(&u.separator))).find(|s| !s.is_empty()).map(|s| s[s.len() - 1]);
-        let last_has = |row: &Row| row.units.iter().rfind(|u| u.is_element()).is_some_and(|u| !u.separator.is_empty());
-        let trailing = pick(last_has(b), last_has(y), last_has(t)).unwrap_or(last_has(y));
+        let comma = rows.iter().zip(self.p).flat_map(|(row, p)| row.units.iter().map(move |u| p.text(&u.separator))).find(|s| !s.is_empty()).map(|s| s[s.len() - 1]);
+        let last_has = |side: usize| rows[side].units.iter().rfind(|u| u.is_element()).is_some_and(|u| !u.separator.is_empty());
+        let trailing = pick([0, 1, 2].map(last_has)).unwrap_or(last_has(1));
         let element = |from: &Place| from.any(rows).is_some_and(|(_, u)| u.is_element());
-        let last_element = order.iter().rposition(element);
-        let each_on_its_line = rows.iter().zip([self.b, self.y, self.t]).any(|(row, p)| row.units.iter().any(Unit::is_element) && row.units.iter().filter(|u| u.is_element()).all(|u| p.text(&u.lead).contains(&b'\n')));
-        let mut space_before: Option<Vec<u8>> = None;
         let mut comment_before = false;
         for (i, from) in order.iter().enumerate() {
             let (side, unit) = from.any(rows)?;
-            let mut lead = self.lead(rows, from, i)?;
-            if element(from) {
-                // One element per line stays one element per line.
-                match &space_before {
-                    Some(space) if from.b.is_none() && !lead.contains(&b'\n') && each_on_its_line => lead = space.clone(),
-                    // It was the first in its version, and isn't any more.
-                    Some(_) if lead.is_empty() && from.stands_first(rows) => lead = b" ".to_vec(),
-                    _ => {}
-                }
-                space_before = Some(lead.clone());
-            }
+            let lead = self.lead(rows, from, i)?;
+            // On one line with a comment it would become a part of it.
             if comment_before && !lead.contains(&b'\n') {
                 return None;
             }
-            out.extend_from_slice(&lead);
+            // It was the first in its version, and isn't any more.
+            let is_second = lead.is_empty() && element(from) && order[..i].last().is_some_and(element) && from.stands_first(rows);
+            out.extend_from_slice(if is_second { b" " } else { &lead });
             out.extend(self.unit(rows, from, depth)?);
             // Only what was the last in its version can lack a separator that it needs now. All others
             // know better: macros in C stand where the grammar would like to see one.
@@ -574,52 +643,43 @@ impl<'a> Merger<'a> {
             };
             match comma.filter(|_| element(from)) {
                 Some(comma) if needs(comma) => out.push(comma),
-                Some(b',') if next.is_none() && Some(i) == last_element && !trailing => {}
                 _ => out.extend_from_slice(own),
             }
             let trail = self.pick(rows, from, |u| u.trail.clone())?;
             out.extend_from_slice(trail);
-            comment_before = !trail.is_empty() || self.p(side).role(unit.node) == Role::Comment;
+            comment_before = !trail.is_empty() || self.p[side].role(unit.node) == Role::Comment;
         }
-        let tail = |p: &'a Parsed, row: &Row| p.text(&row.tail);
-        let (b, y, t) = (tail(self.b, b), tail(self.y, y), tail(self.t, t));
-        out.extend_from_slice(pick(b, y, t).unwrap_or(y));
+        let tail = |side: usize| self.p[side].text(&rows[side].tail);
+        out.extend_from_slice(pick([0, 1, 2].map(tail)).unwrap_or(tail(1)));
         Some(out)
-    }
-
-    fn p(&self, side: usize) -> &'a Parsed<'a> {
-        [self.b, self.y, self.t][side]
     }
 
     /// The version of a part of a unit that counts: the changed one.
     fn pick(&self, rows: &[Row; 3], from: &Place, part: fn(&Unit) -> Range<usize>) -> Option<&'a [u8]> {
-        let text = |side: usize, at: Option<usize>| at.map(|n| self.p(side).text(&part(&rows[side].units[n])));
-        let (b, y, t) = (text(0, from.b), text(1, from.y), text(2, from.t));
-        match (b, y, t) {
-            (Some(b), Some(y), Some(t)) => pick(b, y, t),
-            (None, Some(y), Some(t)) => (y == t).then_some(y),
-            (_, y, t) => y.or(t),
+        match [0, 1, 2].map(|side| from.0[side].map(|n| self.p[side].text(&part(&rows[side].units[n])))) {
+            [Some(b), Some(y), Some(t)] => pick([b, y, t]),
+            [None, Some(y), Some(t)] => (y == t).then_some(y),
+            [_, y, t] => y.or(t),
         }
     }
 
     /// The space in front of a unit. Where a file or a block begins there is none, so if something
     /// comes to stand there or goes from there, it takes the space of its neighbour.
     fn lead(&self, rows: &[Row; 3], from: &Place, i: usize) -> Option<Vec<u8>> {
-        let first = |side: usize| rows[side].units.first().map(|u| self.p(side).text(&u.lead));
+        let first = |side: usize| rows[side].units.first().map(|u| self.p[side].text(&u.lead));
         if i == 0 {
             return first(1).map(Vec::from);
         }
-        let of = |side: usize, at: Option<usize>| {
+        let of = |side: usize| {
             let units = &rows[side].units;
-            match at? {
-                0 => units.get(1).map(|u| self.p(side).text(&u.lead)),
-                n => Some(self.p(side).text(&units[n].lead)),
+            match from.0[side]? {
+                0 => units.get(1).map(|u| self.p[side].text(&u.lead)),
+                n => Some(self.p[side].text(&units[n].lead)),
             }
         };
-        let (b, y, t) = (of(0, from.b), of(1, from.y), of(2, from.t));
-        let lead = match (b, y, t) {
-            (Some(b), Some(y), Some(t)) => pick(b, y, t).or(Some(y)),
-            (_, y, t) => y.or(t),
+        let lead = match [0, 1, 2].map(of) {
+            [Some(b), Some(y), Some(t)] => pick([b, y, t]).or(Some(y)),
+            [_, y, t] => y.or(t),
         };
         Some(lead.unwrap_or(b"\n").to_vec())
     }
@@ -629,44 +689,18 @@ impl<'a> Merger<'a> {
         if let Some(text) = self.pick(rows, from, |u| u.range.clone()) {
             return Some(text.to_vec());
         }
-        let (y, t) = (&rows[1].units[from.y?], &rows[2].units[from.t?]);
-        let Some(b) = from.b.map(|b| &rows[0].units[b]) else {
-            return self.both(y, t);
-        };
+        let unit = |side: usize| from.0[side].map(|n| &rows[side].units[n]);
+        let units = [unit(0)?, unit(1)?, unit(2)?];
         // The comments are one part, the thing itself is the other.
-        let comments = |p: &'a Parsed, u: &Unit| p.text(&(u.range.start..u.node.start_byte()));
-        let (b_says, y_says, t_says) = (comments(self.b, b), comments(self.y, y), comments(self.t, t));
-        let mut out = pick(b_says, y_says, t_says).map(Vec::from).or_else(|| by_lines(b_says, y_says, t_says))?;
-        let ranges = [self.b.range(b.node), self.y.range(y.node), self.t.range(t.node)];
-        let text = pick(self.b.text(&ranges[0]), self.y.text(&ranges[1]), self.t.text(&ranges[2]));
-        out.extend(match text {
+        let comments = [0, 1, 2].map(|side| self.p[side].text(&(units[side].range.start..units[side].node.start_byte())));
+        let mut out = pick(comments).map(Vec::from).or_else(|| by_lines(comments))?;
+        let ranges = [0, 1, 2].map(|side| self.p[side].range(units[side].node));
+        let texts = [0, 1, 2].map(|side| self.p[side].text(&ranges[side]));
+        let opens = units[0].opens;
+        out.extend(match pick(texts) {
             Some(text) => text.to_vec(),
-            None => {
-                let whole = || by_lines(self.b.text(&ranges[0]), self.y.text(&ranges[1]), self.t.text(&ranges[2]));
-                self.node([b.node, y.node, t.node], ranges.clone(), b.opens, depth + 1)
-                    .or_else(|| if b.opens || self.disagree.get() { None } else { whole() })?
-            }
+            None => self.node(units.map(|unit| unit.node), ranges, opens, depth + 1).or_else(|| if opens || self.disagree.get() { None } else { by_lines(texts) })?,
         });
-        Some(out)
-    }
-
-    /// Two new imports from one place become one with the names of both.
-    fn both(&self, y: &Unit, t: &Unit) -> Option<Vec<u8>> {
-        let (y_list, t_list) = (import_list(self.y, y.node)?, import_list(self.t, t.node)?);
-        let (y_row, t_row) = (row(self.y, y_list, self.y.range(y_list), true)?, row(self.t, t_list, self.t.range(t_list), true)?);
-        let there: HashSet<&str> = t_row.units.iter().filter_map(|u| u.key.as_deref()).collect();
-        let last = t_row.units.iter().rfind(|u| u.is_element())?;
-        let mut out = self.t.text[t.range.start..last.range.end].to_vec();
-        for unit in y_row.units.iter().filter(|u| u.is_element() && !there.contains(u.key.as_deref().unwrap_or_default())) {
-            out.push(b',');
-            let lead = self.t.text(&last.lead);
-            out.extend_from_slice(if lead.is_empty() { b" " } else { lead });
-            out.extend_from_slice(self.y.text(&unit.range));
-        }
-        out.extend_from_slice(&self.t.text[last.range.end..t.range.end]);
-        let mut inline = self.inline.borrow_mut();
-        inline[0].extend(self.y.line(y.range.start)..=self.y.line(y.range.end));
-        inline[1].extend(self.t.line(t.range.start)..=self.t.line(t.range.end));
         Some(out)
     }
 
@@ -679,8 +713,8 @@ impl<'a> Merger<'a> {
             }
             count
         }
-        let (base, out) = (count(self.b.text), count(out));
-        [self.y, self.t].iter().zip(&*self.inline.borrow()).all(|(side, inline)| {
+        let (base, out) = (count(self.p[0].text), count(out));
+        self.p[1..].iter().zip(&*self.inline.borrow()).all(|(side, inline)| {
             let all = count(side.text);
             lines(side.text).iter().enumerate().all(|(n, line)| {
                 let line = bare(line);
@@ -712,11 +746,7 @@ fn missed_what_all_got(versions: [&Parsed; 3], rows: &[Row; 3], order: &[Place])
             let count = were.entry(kind(unit)).or_insert(Some(0));
             *count = count.filter(|_| !now.contains(text(0, unit))).map(|count| count + 1);
         }
-        let added = order.iter().filter(|from| from.b.is_none()).filter_map(|from| match one {
-            1 => from.y.filter(|_| from.t.is_none()),
-            _ => from.t.filter(|_| from.y.is_none()),
-        });
-        added.map(|n| &rows[one].units[n]).filter(|unit| unit.node.is_named()).any(|unit| {
+        order.iter().filter_map(|from| from.only(one)).map(|n| &rows[one].units[n]).filter(|unit| unit.node.is_named()).any(|unit| {
             let count = were.get(&kind(unit)).copied().flatten().unwrap_or(0);
             count > 2 || count > 0 && unit.element && !kinds.is_empty() && !kinds.contains(&kind(unit))
         })
@@ -730,7 +760,7 @@ fn bare(line: &[u8]) -> &[u8] {
 }
 
 /// The changed one of three versions, if there is only one.
-fn pick<T: PartialEq>(base: T, yours: T, trunk: T) -> Option<T> {
+fn pick<T: PartialEq>([base, yours, trunk]: [T; 3]) -> Option<T> {
     if yours == trunk || trunk == base {
         Some(yours)
     } else if yours == base {
@@ -752,11 +782,16 @@ impl Place {
 
     /// Its places in your version and in trunk's.
     fn own(&self) -> impl Iterator<Item = (usize, usize)> {
-        [(1, self.y), (2, self.t)].into_iter().filter_map(|(side, at)| Some((side, at?)))
+        [1, 2].into_iter().filter_map(|side| Some((side, self.0[side]?)))
     }
 
     fn any<'r, 't>(&self, rows: &'r [Row<'t>; 3]) -> Option<(usize, &'r Unit<'t>)> {
-        [(1, self.y), (2, self.t), (0, self.b)].into_iter().find_map(|(side, at)| Some((side, &rows[side].units[at?])))
+        [1, 2, 0].into_iter().find_map(|side| Some((side, &rows[side].units[self.0[side]?])))
+    }
+
+    /// Where it is on this side, if nobody else has it.
+    fn only(&self, side: usize) -> Option<usize> {
+        self.0[side].filter(|_| self.0.iter().flatten().count() == 1)
     }
 }
 
@@ -800,8 +835,9 @@ fn row<'t>(p: &Parsed, node: Node<'t>, range: Range<usize>, free: bool) -> Optio
     let mut at = range.start;
     // Comments and attributes that wait for what they belong to.
     let mut waiting: Vec<(Node, Range<usize>)> = vec![];
+    let imported = ["import", "use_"].iter().any(|word| node.kind().contains(word));
     let unit = |node: Node<'t>, start: usize, end: usize, at: usize, key: Option<String>, free: bool, opens: bool| Unit {
-        range: start..end, node, separator: end..end, trail: end..end, lead: at..start, key, free, element: free, opens,
+        range: start..end, node, separator: end..end, trail: end..end, lead: at..start, key, free, element: free, imported, opens,
     };
     // Comments that belong to nothing. They are read from top to bottom, so they keep their place.
     let alone = |units: &mut Vec<Unit<'t>>, waiting: &mut Vec<(Node<'t>, Range<usize>)>, at: &mut usize| {
@@ -835,17 +871,17 @@ fn row<'t>(p: &Parsed, node: Node<'t>, range: Range<usize>, free: bool) -> Optio
         }
         let separates = p.text(&range) == b"," || free && !commas && p.text(&range) == b";";
         if separates && waiting.is_empty() && let Some(last) = units.last_mut().filter(|u| u.separator.is_empty()) {
+            // A comment before the comma belongs to the element.
             if !last.trail.is_empty() {
                 last.range.end = last.trail.end;
-                last.trail = range.end..range.end;
             }
             last.separator = last.range.end..range.end;
             last.trail = range.end..range.end;
             at = range.end;
             continue;
         }
-        let gap = between.iter().filter(|c| **c == b'\n').count() > 1;
-        if gap && waiting.iter().all(|(n, _)| p.role(*n) == Role::Comment) {
+        // What an empty line separates from this doesn't belong to it.
+        if between.iter().filter(|c| **c == b'\n').count() > 1 && waiting.iter().all(|(n, _)| p.role(*n) == Role::Comment) {
             alone(&mut units, &mut waiting, &mut at);
         }
         let start = waiting.first().map_or(range.start, |(_, r)| r.start);
@@ -977,17 +1013,14 @@ fn pair(b_p: &Parsed, b: &Row, s_p: &Parsed, s: &Row) -> Vec<Option<usize>> {
     let mut pairs = vec![None; b.units.len()];
     let mut taken = vec![false; s.units.len()];
     let (mut at_b, mut at_s) = (0, 0);
-    let all = hunks(&b_names, &s_names);
+    let mut all = hunks(&b_names, &s_names);
+    // The end is like a last change.
+    all.push(Hunk { a: b.units.len()..b.units.len(), b: s.units.len()..s.units.len() });
     for hunk in &all {
-        while at_b < hunk.a.start {
-            (pairs[at_b], taken[at_s]) = (Some(at_s), true);
-            (at_b, at_s) = (at_b + 1, at_s + 1);
+        for (b, s) in (at_b..hunk.a.start).zip(at_s..) {
+            (pairs[b], taken[s]) = (Some(s), true);
         }
         (at_b, at_s) = (hunk.a.end, hunk.b.end);
-    }
-    while at_b < b.units.len() {
-        (pairs[at_b], taken[at_s]) = (Some(at_s), true);
-        (at_b, at_s) = (at_b + 1, at_s + 1);
     }
     // What has a name can have moved.
     let places: HashMap<&[u8], usize> = s.units.iter().enumerate().filter(|(i, u)| u.free && !taken[*i]).filter_map(|(i, u)| Some((u.key.as_ref()?.as_bytes(), i))).collect();
@@ -1000,10 +1033,8 @@ fn pair(b_p: &Parsed, b: &Row, s_p: &Parsed, s: &Row) -> Vec<Option<usize>> {
     for hunk in all.iter().filter(|h| h.a.len() == h.b.len()) {
         let same = |(i, j): (usize, usize)| {
             let (old, new) = (&b.units[i], &s.units[j]);
-            let body = |p: &Parsed, u: &Unit| p.body(u.node).map(|body| p.str(p.range(body)));
             pairs[i].is_none() && !taken[j] && old.node.kind_id() == new.node.kind_id()
-                // With another name it is only the same if nothing else changed.
-                && (old.key.is_none() && new.key.is_none() || matches!(b_p.role(old.node), Role::Item(_)) && body(b_p, old).is_some_and(|text| Some(text) == body(s_p, new)))
+                && old.key.is_none() && new.key.is_none()
         };
         if hunk.a.clone().zip(hunk.b.clone()).all(same) {
             hunk.a.clone().zip(hunk.b.clone()).for_each(|(i, j)| pairs[i] = Some(j));

@@ -3,6 +3,7 @@
 
 use crate::marks::{colour, mark};
 use crate::page::{count, send, time};
+use knujia_core::ids::MessageId;
 use knujia_hub::crew::{Candidate, Seat};
 use knujia_hub::view::{Face, Side, Team, Worker, short};
 use maud::{Html, html};
@@ -70,13 +71,13 @@ fn groups(team: &Team) -> Vec<(String, Vec<&Worker>)> {
 fn worker(base: &str, w: &Worker, alone: bool, crew: &[Seat]) -> Html {
     let side = w.side.filter(|_| alone);
     let look = side.map(|side| if side == Side::Right { "right" } else { "left" });
-    // Whoever only tries to break what another made has nothing of its own that flows down.
+    // Whoever only tries out what another made has nothing of its own that flows down.
     let strand = w.face.mood != knujia_hub::view::Mood::Reading;
     let id = format!("with-{}", w.face.name);
     html! {
         li class=[look.map(|look| format!("beside {look}"))] data-who=(w.face.name) data-look=[look] data-strand[strand] data-tries=[(w.tries > 0).then_some(w.tries)] data-tested[w.tested]
             style={ "--agent:" (colour(w.face.n)) } {
-            button type="button" popovertarget=(id) aria-label=[(!alone).then(|| format!("{} {}", w.face.name, w.does))] {
+            button type="button" popovertarget=(id) aria-label=[(!alone).then(|| format!("{} {}", w.face.name, w.does).trim_end().to_string())] {
                 @if alone { span class="does" { b { (w.face.name) } " " (w.does) } }
                 (mark(w.face.n, w.face.mood.word(), "stands", None))
             }
@@ -84,7 +85,7 @@ fn worker(base: &str, w: &Worker, alone: bool, crew: &[Seat]) -> Html {
                 @if !alone { p { b { (w.face.name) } " " (w.does) } }
                 @if !w.says.is_empty() { p { (w.says) } }
                 @if let Some(why) = trouble(&w.face, crew) { p { (why) } }
-                (tell(base, &w.face, w.asks.map(|id| id.0), if w.asks.is_some() { "Your answer" } else { "Say something" }))
+                (tell(base, &w.face, w.asks, if w.asks.is_some() { "Your answer" } else { "Say something" }))
                 (home(base, &w.face, crew))
             }
         }
@@ -136,11 +137,10 @@ fn newcomer(base: &str, c: &Candidate, face: &Face) -> Html {
     }
 }
 
-fn tell(base: &str, face: &Face, reply: Option<i64>, hint: &str) -> Html {
+fn tell(base: &str, face: &Face, asks: Option<MessageId>, hint: &str) -> Html {
     html! {
         form method="post" action={ (base) "/say" } {
-            input type="hidden" name="to" value=(face.name);
-            @if let Some(id) = reply { input type="hidden" name="reply" value=(id); }
+            input type="hidden" name="to" value=(asks.map_or(face.name.clone(), |id| id.to_string()));
             input name="text" required autocomplete="off" aria-label={ (hint) ", " (face.name) } placeholder=(hint);
             (send("Send"))
         }

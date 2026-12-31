@@ -53,6 +53,54 @@ fn what_both_added_in_different_places_does_not_come_twice() {
 }
 
 #[test]
+fn one_name_is_not_defined_twice_in_one_place() {
+    // Each side has it at another place and on one line. What is the same may be there once.
+    let cases = [
+        ("a.rs", "fn a() {\n    1;\n}\n", "fn n() {}\n", "fn n() -> u8 { 1 }\n"),
+        ("a.py", "def a():\n    return 1\n", "def n(): pass\n", "def n(): return 1\n"),
+        ("a.ts", "function a() {\n  one();\n}\n", "export function n() {}\n", "function n() { return 1 }\n"),
+        ("a.go", "func a() {\n\tone()\n}\n", "func n() {}\n", "func n() int { return 1 }\n"),
+        ("a.c", "int a(void) {\n    return 1;\n}\n", "void n(void) {}\n", "int n(void) { return 1; }\n"),
+        ("a.rb", "def a\n  1\nend\n", "class N; end\n", "class N; X = 1; end\n"),
+    ];
+    for (path, a, one, other) in cases {
+        let b = a.replacen('a', "b", 1).replacen(" a", " b", 1).replace("def b\n", "def bb\n");
+        let base = format!("{a}\n{b}");
+        assert!(whole(path, [&base, &format!("{one}\n{base}"), &format!("{base}\n")]).is_some(), "{path}");
+        let merged = |other: &str| whole(path, [&base, &format!("{one}\n{base}"), &format!("{base}\n{other}")]);
+        assert_eq!(merged(other), None, "{path}");
+        assert!(merged(one).is_none_or(|text| text.matches(one).count() == 1), "{path}");
+    }
+    // The same name in two places is two things.
+    let rust = |one: &str, two: &str| format!("struct A;\nstruct B;\n\nimpl A {{\n    fn a() {{}}\n{one}}}\n\nimpl B {{\n    fn b() {{}}\n{two}}}\n");
+    let new = "    fn new() {}\n";
+    assert_eq!(whole("a.rs", [&rust("", ""), &rust(new, ""), &rust("", new)]), Some(rust(new, new)));
+}
+
+#[test]
+fn a_new_use_of_what_the_other_side_did_away_with_is_a_conflict() {
+    // The definition, something after it, and the use.
+    let cases = [
+        ("a.ts", "function old() {\n  return 1;\n}\n", "function a() {\n  return 2;\n}\n", "function b() {\n  return old();\n}\n"),
+        ("a.rs", "const OLD: u8 = 1;\n", "fn a() -> u8 {\n    2\n}\n", "fn b() -> u8 {\n    OLD\n}\n"),
+        ("a.py", "class Old:\n    pass\n", "def a():\n    return 2\n", "def b():\n    return Old()\n"),
+        ("a.go", "type Old struct{}\n", "func a() int {\n\treturn 2\n}\n", "func b() Old {\n\treturn Old{}\n}\n"),
+        ("A.java", "class Old {\n}\n", "class A {\n    int a;\n}\n", "class B extends Old {\n}\n"),
+        ("a.c", "static int old(void) {\n    return 1;\n}\n", "int a(void) {\n    return 2;\n}\n", "int b(void) {\n    return old();\n}\n"),
+    ];
+    for (path, old, a, new) in cases {
+        let [base, without, with] = [format!("{old}\n{a}"), a.to_string(), format!("{old}\n{a}\n{new}")];
+        assert_eq!(whole(path, [&base, &without, &with]), None, "{path}");
+        assert!(whole(path, [&base, &format!("\n{base}"), &with]).is_some(), "{path}");
+    }
+    // Something else that only has the same name isn't a use of it.
+    let file = |old: &str, new: &str| format!("<?php\n\n{old}function a()\n{{\n    return 2;\n}}\n{new}");
+    let old = "class Old\n{\n    function read()\n    {\n    }\n}\n\n";
+    let new = "\nfunction b()\n{\n    return new class {\n        function read()\n        {\n        }\n    };\n}\n";
+    assert_eq!(whole("a.php", [&file(old, ""), &file("", ""), &file(old, new)]), Some(file("", new)));
+}
+
+#[test]
 fn an_import_that_one_side_still_needs_is_not_missing() {
     let file = |imports: &str, a: &str, b: &str| format!("{imports}\n\ndef a():\n{a}\n\ndef b():\n    return 1\n{b}");
     let base = file("import os\nimport sys", "    return os.path.join(1)\n", "");
@@ -109,6 +157,25 @@ fn what_an_import_of_everything_brought_is_not_missing() {
 }
 
 #[test]
+fn what_is_right_on_both_sides_and_broken_together_is_a_conflict() {
+    let lines = |names: &str| names.split(' ').map(|name| format!("        {name}();\n")).collect::<String>();
+    let base = format!("fn f(a: bool) {{\n    if a {{\n{}    }}\n}}\n", lines("one two three four five six seven"));
+    let yours = format!("fn f(a: bool) {{\n{}}}\n", lines("one two three four five six seven"));
+    let trunk = base.replace("four();\n", "four();\n    } else {\n        other();\n");
+    assert_eq!(whole("a.rs", [&base, &yours, &trunk]), None);
+    // One puts a comment around a comment of the other, which ends it.
+    let base = "one();\ntwo();\nthree();\nfour();\nfive();\nsix();\n";
+    let yours = base.replace("two();", "/*\ntwo();").replace("five();", "five();\n*/");
+    assert_eq!(whole("a.js", [base, &yours, &base.replace("three();", "three(); /* two */")]), None);
+}
+
+#[test]
+fn a_comment_that_both_added_is_not_there_twice() {
+    let file = |more: &str| format!("fn f() {{\n    one();\n{more}    two();\n}}\n");
+    conflicts("a.rs", [&file(""), &file("    // Why.\n\n"), &file("    // Why.\n\n    // Now this.\n    three();\n")]);
+}
+
+#[test]
 fn both_add_a_function_at_the_end() {
     becomes("a.rs", [
         "fn a() {\n    1;\n}\n",
@@ -120,25 +187,28 @@ fn both_add_a_function_at_the_end() {
 
 #[test]
 fn both_add_an_import() {
-    becomes("a.rs", ["use a::b;\n\nfn x() {}\n", "use a::b;\nuse a::c;\n\nfn x() {}\n", "use a::b;\nuse a::d;\n\nfn x() {}\n", "use a::b;\nuse a::d;\nuse a::c;\n\nfn x() {}\n"]);
-    becomes("a.py", ["import a\n\nx = 1\n", "import a\nimport b\n\nx = 1\n", "import a\nimport c\n\nx = 1\n", "import a\nimport c\nimport b\n\nx = 1\n"]);
+    becomes("a.rs", ["use a::b;\n\nfn x() {}\n", "use a::b;\nuse a::c;\n\nfn x() {}\n", "use a::b;\nuse a::d;\n\nfn x() {}\n", "use a::b;\nuse a::c;\nuse a::d;\n\nfn x() {}\n"]);
+    becomes("a.py", ["import a\n\nx = 1\n", "import a\nimport b\n\nx = 1\n", "import a\nimport c\n\nx = 1\n", "import a\nimport b\nimport c\n\nx = 1\n"]);
+}
+
+#[test]
+fn one_name_from_two_places_is_a_conflict() {
+    conflicts("a.rs", ["use a::A;\n", "use a::A;\nuse x::Foo;\n", "use a::A;\nuse y::Foo;\n"]);
+    conflicts("a.rs", ["use a::A;\n", "use a::A;\nuse x::Foo;\n", "use a::A;\nuse x::{Bar, Foo};\n"]);
+    conflicts("a.rs", ["use ty::{self, Ty};\n", "use ty::{self, Foo as _, Ty};\n", "use ty::{self, Ty, Foo};\n"]);
+    conflicts("a.py", ["import a\n", "import a\nfrom x import foo\n", "import a\nfrom y import foo\n"]);
+    conflicts("a.ts", ["import { a } from 'a';\n", "import { a } from 'a';\nimport { foo } from 'x';\n", "import { a } from 'a';\nimport { foo } from 'y';\n"]);
 }
 
 #[test]
 fn both_add_a_name_to_the_same_import() {
-    becomes("a.rs", ["use a::{b, c};\n", "use a::{b, c, d};\n", "use a::{b, c, e};\n", "use a::{b, c, e, d};\n"]);
+    becomes("a.rs", ["use a::{b, c};\n", "use a::{b, c, d};\n", "use a::{b, c, e};\n", "use a::{b, c, d, e};\n"]);
     becomes("a.ts", ["import { a } from 'x';\n", "import { a, b } from 'x';\n", "import { c, a } from 'x';\n", "import { c, a, b } from 'x';\n"]);
-    becomes("a.py", ["from a import b\n", "from a import b, c\n", "from a import b, d\n", "from a import b, d, c\n"]);
+    becomes("a.py", ["from a import b\n", "from a import b, c\n", "from a import b, d\n", "from a import b, c, d\n"]);
 }
 
 #[test]
 fn the_same_new_import_is_there_once() {
-    becomes("a.ts", [
-        "const x = 1;\n",
-        "import { a, b } from 'x';\nconst x = 1;\nconst y = 2;\n",
-        "import { b, c } from 'x';\nconst x = 1;\nconst z = 2;\n",
-        "import { b, c, a } from 'x';\nconst x = 1;\nconst z = 2;\nconst y = 2;\n",
-    ]);
     becomes("a.rs", ["fn a() {}\n", "use x::Y;\n\nfn a() {}\nfn b() {}\n", "use x::Y;\n\nfn a() {}\nfn c() {}\n", "use x::Y;\n\nfn a() {}\nfn c() {}\nfn b() {}\n"]);
 }
 
@@ -193,13 +263,11 @@ fn different_parts_of_one_function_combine() {
 }
 
 #[test]
-fn one_renames_and_the_other_changes_the_body() {
-    becomes("a.rs", ["fn a() {\n    1;\n}\n", "fn b() {\n    1;\n}\n", "fn a() {\n    2;\n}\n", "fn b() {\n    2;\n}\n"]);
-}
-
-#[test]
 fn what_is_not_certain_is_a_conflict() {
     // The same line, twice.
+    // A new name on one side and a new body on the other, and two imports from one place.
+    conflicts("a.rs", ["fn a() {\n    1;\n}\n", "fn b() {\n    1;\n}\n", "fn a() {\n    2;\n}\n"]);
+    conflicts("a.ts", ["const x = 1;\n", "import { a, b } from 'x';\nconst x = 1;\n", "import { b, c } from 'x';\nconst x = 1;\n"]);
     conflicts("a.rs", ["fn a() { x(1, 2) }\n", "fn a() { x(3, 2) }\n", "fn a() { x(1, 4) }\n"]);
     // Two statements in one place: which comes first?
     conflicts("a.rs", ["fn a() {\n    1;\n}\n", "fn a() {\n    1;\n    2;\n}\n", "fn a() {\n    1;\n    3;\n}\n"]);
@@ -277,8 +345,13 @@ fn a_comment_stays_in_order_and_merges_by_lines() {
 }
 
 #[test]
+fn what_stands_behind_a_comment_does_not_become_a_part_of_it() {
+    conflicts("a.js", ["x = [\n  1, 2\n];\n", "x = [\n  1, 4, 2\n];\n", "x = [\n  1, 3, // why\n  2\n];\n"]);
+}
+
+#[test]
 fn a_new_first_element_has_a_space_before_it_if_another_comes_first() {
-    becomes("a.rs", ["use a::{m};\n", "use a::{x, m};\n", "use a::{y, m};\n", "use a::{y, x, m};\n"]);
+    becomes("a.rs", ["use a::{m};\n", "use a::{x, m};\n", "use a::{y, m};\n", "use a::{x, y, m};\n"]);
 }
 
 #[test]
@@ -301,6 +374,12 @@ fn a_separator_only_comes_where_one_is_needed() {
 #[test]
 fn equal_elements_of_a_list_keep_their_places() {
     becomes("a.js", ["x = [a, '', b, '', c, d];\n", "x = [z, '', a, '', b, '', c, d];\n", "x = [a, '', b, '', c, d, e];\n", "x = [z, '', a, '', b, '', c, d, e];\n"]);
+}
+
+#[test]
+fn a_change_does_not_go_to_a_new_function_with_the_name_of_the_old_one() {
+    let long = |name: &str, first: &str| format!("fn {name}() {{\n    {first};\n    two();\n    three();\n    four();\n}}\n");
+    conflicts("a.rs", [&long("a", "one()"), &(long("b", "one()") + "\nfn a() {\n    one();\n    b();\n}\n"), &long("a", "one(1)")]);
 }
 
 #[test]
@@ -434,4 +513,31 @@ fn a_merge_has_what_both_added_and_nothing_that_one_removed() {
     }
     println!("{merged} of {all} merged");
     assert!(merged * 10 > all * 7, "only {merged} of {all} could be merged");
+}
+
+#[test]
+fn imports_that_were_in_order_stay_in_order() {
+    let java = |add: &str| format!("package a;\n\nimport a.A;\n{add}import z.Z;\n\nclass B {{ A a; Z z; }}\n");
+    let merged = whole("a/B.java", [&java(""), &java("import m.M;\nimport p.P;\n"), &java("import b.B;\nimport n.N;\n")]).unwrap();
+    assert_eq!(merged, java("import b.B;\nimport m.M;\nimport n.N;\nimport p.P;\n"));
+    let rust = |names: &str| format!("use a::{{{names}}};\n\nfn f() {{}}\n");
+    assert_eq!(whole("a.rs", [&rust("A, Z"), &rust("A, C, Z"), &rust("A, B, Z")]).unwrap(), rust("A, B, C, Z"));
+    // Whoever had them in no order gets none.
+    let merged = whole("a/B.java", [&java(""), &java("import p.P;\nimport m.M;\n"), &java("import b.B;\n")]).unwrap();
+    assert_eq!(merged, java("import b.B;\nimport p.P;\nimport m.M;\n"));
+}
+
+#[test]
+fn what_one_side_deleted_does_not_come_back_where_the_other_moved_it() {
+    let file = |lines: &str| format!("fn f() {{\n{}}}\n", lines.split(' ').map(|line| format!("    {line}();\n")).collect::<String>());
+    let versions = [file("allow_admin a b c d e f"), file("a b c d e f"), file("a b c d e allow_admin f")];
+    for (path, note) in [("a.rs", "by meaning"), ("a.txt", "by lines")] {
+        assert_eq!(whole(path, versions.each_ref().map(String::as_str)), None, "{note}");
+    }
+    let [one, two, gone] = ["one", "two", "allow_admin"].map(|name| format!("fn {name}() {{\n    let {name} = 1;\n    go_{name}({name});\n}}\n\n"));
+    // A function has a name, so it is clear that it was only moved and that it can go.
+    let left = format!("{one}{two}");
+    for versions in [[format!("{gone}{left}"), left.clone(), format!("{left}{gone}")], [format!("{left}{gone}"), left.clone(), format!("{gone}{left}")]] {
+        assert_eq!(whole("a.rs", versions.each_ref().map(String::as_str)).as_ref(), Some(&left));
+    }
 }

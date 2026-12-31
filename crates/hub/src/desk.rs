@@ -6,14 +6,14 @@ use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
-use crate::{merging, talk, work};
-use knujia_core::ids::WorkspaceId;
-use knujia_core::objects::{Draft, Edits, Kind, MAX_FILE, Source, diff_trees, find};
-use knujia_core::paths::{link_problem, path_problem};
+use crate::{crew, merging, talk, work};
+use knujia_core::ids::{ChangeId, WorkspaceId};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MAX_FILE, Source, diff_trees, find};
+use knujia_core::paths::{is_private_key, is_secret, link_problem, path_problem, runs_by_itself};
 use knujia_core::reply::some;
 use knujia_core::time::now;
 use knujia_core::wire::{Blobs, Desk, Move};
-use knujia_core::{Hash, Result, err};
+use knujia_core::{Error, Hash, Result, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -52,6 +52,8 @@ struct Plan {
     packed: Packed,
     /// Where they belong, and that work before and after they came in.
     arrival: Option<(Home, Workspace, Workspace)>,
+    /// What a person's folder has until it gets that. If the answer gets lost, it goes on from there.
+    seen: Option<Workspace>,
 }
 
 /// Takes in what a directory holds. Whatever the hub has got meanwhile is merged with what is new,
@@ -68,23 +70,46 @@ pub fn take(ctx: &Ctx, desk: &Desk, blobs: &Blobs) -> Result<Held> {
     ctx.project.change(|view| plan(view, who, desk, blobs), |tx, plan| write(tx, who, desk, plan))
 }
 
+fn unknown() -> Error {
+    err!("unknown_snapshot", "The hub doesn't know the version this directory was made from.").status(409)
+}
+
 fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     let (since, turn) = last_heard(view, who, desk)?;
     if !view.has(since, true)? || !view.has(desk.tree, true)? {
-        return Err(err!("unknown_snapshot", "The hub doesn't know the version this directory was made from.").status(409).next("Send all files again."));
+        return Err(unknown());
     }
     let mut draft = Draft::new(view);
-    let (tree, left_out) = apply(view, &mut draft, desk, blobs)?;
-    let (home, before) = find_home(view, who, desk)?;
+    let is_walled = crew::is_member(view, who)?;
+    let (tree, left_out) = apply(view, &mut draft, desk, blobs, is_walled)?;
+    if is_walled && desk.tree != since {
+        // It can't change by naming another snapshot what it can't edit.
+        for d in diff_trees(&draft, since, tree)? {
+            if gets_out(view, &d.path, d.after)? {
+                return Err(unknown());
+            }
+        }
+    }
+    let (home, before) = find_home(view, who, desk, since)?;
     let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, is_news: tree != since };
     let mut after = before.clone();
-    let mut collided = vec![];
+    let (mut collided, mut seen) = (vec![], None);
     if before.tree == since {
         after.tree = tree;
     } else if held.is_news {
         let (tree, merged) = merging::merge(view, &mut draft, &before, since, tree, before.tree)?;
         after.tree = tree;
         collided = merged.conflicts;
+        if view.is_person(who)? {
+            let has = as_seen(view, &before, since, desk.stamp).map(|w| Workspace { tree: held.tree, ..w });
+            if collided.is_empty() {
+                seen = has.ok();
+            } else {
+                // They have never got what came into it since, so it goes back to what the folder has.
+                after = has?;
+                collided.clear();
+            }
+        }
     }
     after.conflicts.0 = merging::unsettled(&draft, after.tree, &before.conflicts, &collided)?;
     let is_back = home == Home::Back && (held.is_news || !desk.stays);
@@ -92,16 +117,17 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     // What was held has to be there too, or the next request can't be compared with it.
     let mut packed = view.pack(draft.new)?;
     packed.relies_on(tree);
-    Ok(Plan { since, is_new: desk.stamp != 0 && (held.is_news || desk.turn > turn), held, packed, arrival })
+    Ok(Plan { since, is_new: desk.stamp != 0 && (held.is_news || desk.turn > turn), held, packed, arrival, seen })
 }
 
 fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
-    let Plan { since, is_new, mut held, packed, arrival } = plan;
-    if last_heard(tx, who, desk)?.0 != since || !tx.put(&packed)? {
+    let Plan { since, is_new, mut held, packed, arrival, seen } = plan;
+    let (heard, _) = last_heard(tx, who, desk)?;
+    if heard != since || !tx.put(&packed)? {
         return Ok(None);
     }
     if let Some((home, before, mut after)) = arrival {
-        let (home_now, now) = find_home(tx, who, desk)?;
+        let (home_now, now) = find_home(tx, who, desk, since)?;
         if (home_now, now.id, now.tree, now.base) != (home, before.id, before.tree, before.base) {
             return Ok(None);
         }
@@ -120,7 +146,14 @@ fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
             Home::Back => work::revive(tx, &mut after)?,
             Home::Work | Home::Old => {}
         }
+        let is_from_here = |w: &Workspace| tx.run("UPDATE checkpoints SET stamp = ?1 WHERE id = ?2", (desk.stamp as i64, w.checkpoint));
+        if let Some(mut seen) = seen {
+            work::remember(tx, &mut seen, "", false)?;
+            is_from_here(&seen)?;
+            after.checkpoint = seen.checkpoint;
+        }
         work::store(tx, Some(&before), &mut after, "", false)?;
+        is_from_here(&after)?;
         held.work = Some(after.id);
         if home == Home::Old {
             tell_new_owner(tx, who, &before, &after)?;
@@ -137,12 +170,15 @@ fn last_heard(view: &View, who: &str, desk: &Desk) -> Result<(Hash, u64)> {
     let last: Option<(i64, Hash)> = view.row("SELECT turn, tree FROM desks WHERE agent = ?1 AND stamp = ?2", (who, desk.stamp as i64))?;
     match last {
         None => Ok((desk.tree, 0)),
-        Some((turn, _)) if turn as u64 > desk.turn => Err(err!("overtaken", "A later request from this directory was here first.").status(409).next("Try again.")),
+        Some((turn, _)) if turn as u64 > desk.turn => Err(err!("overtaken", "A later request from this directory was here first.").status(409)),
         Some((turn, tree)) => Ok((tree, turn as u64)),
     }
 }
 
-fn find_home(view: &View, who: &str, desk: &Desk) -> Result<(Home, Workspace)> {
+fn find_home(view: &View, who: &str, desk: &Desk, since: Hash) -> Result<(Home, Workspace)> {
+    if view.is_person(who)? {
+        return home_of_a_person(view, who, since);
+    }
     let mut id = desk.workspace;
     while let Some(on) = view.value("SELECT went_to FROM workspaces WHERE id = ?1 AND went_to IS NOT NULL", (id,))? {
         id = Some(on);
@@ -173,6 +209,35 @@ fn find_home(view: &View, who: &str, desk: &Desk) -> Result<(Home, Workspace)> {
     }
 }
 
+/// A person has one work for all of their folders, whichever they edit in.
+fn home_of_a_person(view: &View, who: &str, since: Hash) -> Result<(Home, Workspace)> {
+    if let Some(now) = work::current(view, who)? {
+        return Ok((Home::Work, now));
+    }
+    // Without work, everything in the folder is on trunk, also if trunk was never exactly like that.
+    let on = match view.first::<Change>("WHERE tree = ?1 ORDER BY id DESC LIMIT 1", (since,))? {
+        Some(change) => Some(change.id),
+        None => view.value("SELECT base FROM checkpoints WHERE tree = ?1 AND workspace IN (SELECT id FROM workspaces WHERE agent = ?2) ORDER BY id DESC LIMIT 1", (since, who))?,
+    };
+    Ok((Home::New, Workspace { base: on.unwrap_or(ChangeId(1)), base_tree: since, tree: since, ..work::blank(view, who)? }))
+}
+
+/// A person's work, as it was when a folder of theirs got `tree`. Nobody chooses between the edits of two
+/// folders, so if another one has brought some since then, this one keeps its own to itself.
+fn as_seen(view: &View, now: &Workspace, tree: Hash, stamp: u64) -> Result<Workspace> {
+    let seen: Option<Checkpoint> = view.first("WHERE workspace = ?1 AND tree = ?2 ORDER BY id DESC LIMIT 1", (now.id, tree))?;
+    let others = |seen: &Checkpoint| {
+        let sql = "WITH RECURSIVE up (id, parent, stamp) AS (SELECT id, parent, stamp FROM checkpoints WHERE id = ?1
+             UNION SELECT k.id, k.parent, k.stamp FROM checkpoints k JOIN up ON k.id = up.parent WHERE k.id > ?2)
+           SELECT 1 FROM up WHERE id > ?2 AND stamp <> ?3 LIMIT 1";
+        view.value::<i64>(sql, (now.checkpoint, seen.id, stamp as i64))
+    };
+    match seen {
+        Some(seen) if others(&seen)?.is_none() => Ok(Workspace { base: seen.base, base_tree: seen.base_tree, conflicts: seen.conflicts, ..now.clone() }),
+        _ => Err(err!("two_folders", "You have edited the same places in another folder of this project, so the edits here stay only here.").status(409).next("Make these places the same in both folders. Then this one goes on.")),
+    }
+}
+
 /// An agent is on something, and another directory of it has edits that don't belong to that.
 fn tell_of_strays(tx: &Tx, who: &str, desk: &Desk, kept_in: WorkspaceId) -> Result<()> {
     let from = desk.workspace.map_or_else(|| "a directory that was for nothing yet".into(), |w| format!("a directory for {w}, which is over"));
@@ -192,14 +257,27 @@ fn tell_new_owner(tx: &Tx, who: &str, before: &Workspace, after: &Workspace) -> 
     Ok(())
 }
 
+/// Whether an edit from behind the walls would do something outside of them. Such a file becomes only
+/// what it is on trunk. Undo and taking over still bring what somebody outside has written.
+fn gets_out(view: &View, path: &str, file: Option<FileRef>) -> Result<bool> {
+    let on_trunk = find(view, view.head()?.tree, path)?;
+    // A link stands for a directory.
+    let is_link = [file, on_trunk].iter().flatten().any(|file| file.kind == Kind::Link);
+    Ok(file != on_trunk && (runs_by_itself(path) || is_link && runs_by_itself(&format!("{path}/"))))
+}
+
 /// Puts the edits on top of the snapshot, except those that can't be stored.
-fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(Hash, BTreeMap<String, String>)> {
+fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs, is_walled: bool) -> Result<(Hash, BTreeMap<String, String>)> {
     let mut left_out = BTreeMap::new();
     let mut missing = vec![];
     let mut edits = Edits::new();
     for (path, file) in &desk.edits {
         if let Some(problem) = path_problem(path) {
             left_out.insert(path.clone(), format!("its name {problem}"));
+            continue;
+        }
+        if is_walled && gets_out(view, path, *file)? {
+            left_out.insert(path.clone(), "programs outside of your walls may run this by themselves, so only an agent that the person talks to can change it. If it is needed, tell them in plain words what to ask that agent for: say --to person".into());
             continue;
         }
         if let Some(file) = file {
@@ -225,6 +303,11 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(
                 left_out.insert(path.clone(), format!("a link that {problem}"));
                 continue;
             }
+            let is_key = |data: &Arc<[u8]>| is_private_key(path, data);
+            if (is_secret(path) || sent.map_or_else(|| view.blob(file.hash).map(|data| is_key(&data)), |data| Ok(is_key(data)))?) && find(view, desk.tree, path)?.is_none() && find(view, view.head()?.tree, path)?.is_none() {
+                left_out.insert(path.clone(), "looks like a secret, and those never go to the hub. Whoever needs it has to get it from the person".into());
+                continue;
+            }
             draft.new.blobs.extend(sent.map(|data| (file.hash, data.clone())));
         }
         edits.insert(path.clone(), *file);
@@ -244,16 +327,32 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(
     }
 }
 
-/// What the directory of an agent should hold now: its work, or trunk if it has none.
-pub fn place(view: &View, who: &str, held: &Held, stays: bool) -> Result<Move> {
+/// Whether a person's folder is one that a project with a history was made of, and hasn't heard what is in
+/// that yet, as the answer to the import got lost.
+pub fn is_origin(view: &View, who: &str, desk: &Desk) -> Result<bool> {
+    if desk.tree != *EMPTY_TREE || desk.edits.is_empty() || !view.is_person(who)? {
+        return Ok(false);
+    }
+    let base = work::current(view, who)?.map_or_else(|| view.head(), |w| view.get_change(w.base))?;
+    Ok(base.kind == ChangeKind::Import)
+}
+
+/// What the directory of an agent should hold now: its work, or trunk if it has none. In the folder that
+/// the project was made of, whatever is different is what the person has done since their last commit.
+/// Nothing there is touched, and what isn't there is deleted.
+pub fn place(view: &View, who: &str, held: &Held, stays: bool, is_origin: bool) -> Result<Move> {
     let (workspace, tree) = match work::current(view, who)? {
         _ if stays => (held.work, held.tree),
         Some(w) => (Some(w.id), w.tree),
         None => (None, view.head()?.tree),
     };
     let deltas = diff_trees(view, held.tree, tree)?.into_iter().filter(|d| !held.left_out.contains_key(&d.path));
-    let left_out = held.left_out.keys().map(|path| Ok((path.clone(), find(view, tree, path)?))).collect::<Result<_>>()?;
-    Ok(Move { workspace, tree, files: deltas.map(|d| (d.path, d.after)).collect(), left_out })
+    let mut files: Edits = deltas.map(|d| (d.path, d.after)).collect();
+    let mut left_out: Edits = held.left_out.keys().map(|path| Ok((path.clone(), find(view, tree, path)?))).collect::<Result<_>>()?;
+    if is_origin {
+        left_out.append(&mut files);
+    }
+    Ok(Move { workspace, tree, files, left_out })
 }
 
 /// What travels with an answer. The client asks for the rest.

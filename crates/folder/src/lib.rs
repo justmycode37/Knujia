@@ -9,6 +9,7 @@ mod disk;
 mod ignore;
 mod index;
 mod own;
+mod private;
 mod put;
 mod scan;
 mod watch;
@@ -20,7 +21,7 @@ pub use own::{Own, open_or_make};
 use index::{Dir, Entry, Index, Place, Step};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{self, Edits, FileRef, Source};
-use knujia_core::paths::check_path;
+use knujia_core::paths::{check_path, path_problem};
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err, fail};
 use put::Mover;
@@ -28,10 +29,10 @@ use watch::{Dirty, Watch};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct Folder {
@@ -39,6 +40,8 @@ pub struct Folder {
     state: PathBuf,
     /// Another directory of the same project, which new files are cloned from.
     other: Option<PathBuf>,
+    /// Nothing in here that the hub hasn't got is ever moved away.
+    is_persons: bool,
     /// Stays in memory, so a process that lives longer reads only what others have added.
     index: Mutex<Index>,
     /// Knows where something happened, if somebody asked for it.
@@ -49,8 +52,11 @@ impl Folder {
     /// `state` is where the folder keeps what it knows about `root`. It must be on the same disk,
     /// and may lie inside `root` if it is called `.knujia`. Both are made if they aren't there.
     pub fn open(root: impl Into<PathBuf>, state: impl Into<PathBuf>) -> Result<Folder> {
+        // A thread that waits for another one begins something else meanwhile, on top of what it is in.
+        static THREADS: Once = Once::new();
+        THREADS.call_once(|| _ = rayon::ThreadPoolBuilder::new().stack_size(16 << 20).build_global());
         let (root, state) = (root.into(), state.into());
-        let folder = Folder { root, state, other: None, index: Mutex::default(), watch: OnceLock::new() };
+        let folder = Folder { root, state, other: None, is_persons: false, index: Mutex::default(), watch: OnceLock::new() };
         for dir in [&folder.root, folder.above().0] {
             std::fs::create_dir_all(dir).map_err(|e| disk_error(dir, e.into()))?;
         }
@@ -74,6 +80,11 @@ impl Folder {
         Folder { other: Some(other.into()), ..self }
     }
 
+    /// A person has their own things in it, which nobody else moves.
+    pub fn of_a_person(self) -> Folder {
+        Folder { is_persons: true, ..self }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -85,14 +96,15 @@ impl Folder {
     }
 
     /// Copies what is ignored in the other directory, such as `node_modules`, if this one doesn't have
-    /// it, once. That can take a while, and doesn't keep anybody from working.
-    pub fn bring(&self) -> Result<()> {
+    /// it, once. That can take a while, and doesn't keep anybody from working. Single
+    /// files, and secrets anywhere, only come along if `files` says so.
+    pub fn bring(&self, files: bool) -> Result<()> {
         let Some(other) = &self.other else { return Ok(()) };
         let own = self.own()?;
         if disk::stat(own.as_fd(), "brought").map_err(|e| disk_error(&self.state, e.into()))?.is_some() {
             return Ok(());
         }
-        let done = bring::bring(other, &self.root, own.as_fd()).map_err(|e| disk_error(&self.root, e));
+        let done = bring::bring(other, &self.root, &own, files).map_err(|e| disk_error(&self.root, e));
         _ = disk::create(own.as_fd(), "brought", objects::Kind::File, b"");
         done
     }
@@ -124,7 +136,7 @@ impl Folder {
             index
         });
         let root = disk::open_root(&self.root).map_err(|e| no_directory(&self.root, e))?;
-        let mut locked = Locked { folder: self, own: own.clone(), index, root, contents: BTreeMap::new(), kept: None, _lock: lock };
+        let mut locked = Locked { folder: self, own: own.clone(), index, root, contents: BTreeMap::new(), unfit: BTreeSet::new(), kept: None, _lock: lock };
         locked.index.refresh(own).map_err(|e| disk_error(&self.state, e))?;
         locked.repair()?;
         Ok(locked)
@@ -139,6 +151,8 @@ pub struct Locked<'a> {
     root: OwnedFd,
     /// What the last scan has read.
     contents: BTreeMap<Hash, Arc<[u8]>>,
+    /// What it has left out.
+    unfit: BTreeSet<String>,
     /// Where the repair put what was in the way.
     kept: Option<PathBuf>,
     _lock: Lock,
@@ -205,16 +219,40 @@ impl Locked<'_> {
             Some(Some(watch)) => {
                 let new = if touched.is_some() { watch.drain() } else { watch.take(&self.own) };
                 self.index.dirty.and(new);
-                touched.unwrap_or_default().iter().for_each(|path| self.index.dirty.add(path, false));
+                for path in touched.unwrap_or_default() {
+                    // Whoever says something strange has edited something all the same.
+                    if path_problem(path).is_none() { self.index.dirty.add(path, false) } else { self.index.dirty = Dirty::everything() }
+                }
             }
             _ => self.index.dirty = Dirty::everything(),
         }
-        let found = scan::look(&self.root, self.index.files(), &self.index.dirty)?;
+        let private = private::listed(&self.own).map_err(|e| disk_error(&self.folder.state, e.into()))?;
+        let mut found = scan::look(&self.root, self.index.files(), &self.index.dirty, &private)?;
+        // The project has a file under the name of one that stays here.
+        let mut other = BTreeSet::new();
+        for path in private.values() {
+            let (is, new) = (self.index.files().get(path), found.change.get(path));
+            // One that could be read, and is the same by now, is a file like any other.
+            if !is.is_hiding() || new.now.is_some_and(|now| Some(now.file) == is.base) && !found.left_out.iter().any(|(left_out, _)| left_out == path) {
+                continue;
+            }
+            found.change.remove(path);
+            if is.base.is_none() {
+                found.change.set(path, Entry::default());
+            }
+            other.insert(path.clone());
+        }
+        if !other.is_empty() {
+            found.left_out.retain(|(path, _)| !other.contains(path));
+            found.left_out.extend(other.into_iter().map(|path| (path, ANOTHER.into())));
+            found.left_out.sort();
+        }
         self.index.learn(&found.change);
         self.contents = found.contents.into_iter().collect();
         self.index.dirty = Dirty::default();
         // What can't be stored is looked at every time, so that it isn't forgotten.
         found.left_out.iter().for_each(|(path, _)| self.index.dirty.add(path, true));
+        self.unfit = found.left_out.iter().map(|(path, _)| path.clone()).collect();
         Ok(Scan { edits: self.index.edits().clone(), left_out: found.left_out })
     }
 
@@ -244,9 +282,27 @@ impl Locked<'_> {
         // A hub could be anybody's, and it must not write outside of the directory.
         to.files.keys().try_for_each(|path| check_path(path))?;
         let step = |(path, after): (&String, &Option<FileRef>)| Step { path: path.clone(), after: *after };
-        let steps = to.files.iter().filter(|(path, _)| !untold.contains(path)).map(step).collect();
+        let mut steps: Vec<Step> = to.files.iter().filter(|(path, _)| !untold.contains(path)).map(step).collect();
         let mut left_out: Vec<Step> = to.left_out.iter().map(step).collect();
         left_out.extend(untold.iter().map(|path| Step { path: path.clone(), after: to.files.get(path).copied().unwrap_or(self.index.files().get(path).base) }));
+        // What can't be read isn't what the hub thinks it is, so nobody may write over it.
+        let mut way = disk::Way::new(self.root.as_fd());
+        let mut is_unread = |path: &str| {
+            let known = self.index.files().get(path).now.map(|now| now.file);
+            self.unfit.contains(path) && known.is_some() && put::read_at(&mut way, path).ok() != Some(known)
+        };
+        let unread: Vec<Step> = steps.extract_if(.., |step| is_unread(&step.path)).collect();
+        if !unread.is_empty() {
+            let mut change = Dir::default();
+            for Step { path, .. } in &unread {
+                change.set(path, Entry::hiding(self.index.files().get(path).base));
+            }
+            private::add(&self.own, &unread.iter().map(|step| step.path.clone()).collect::<Vec<_>>()).map_err(|e| disk_error(&self.folder.state, e.into()))?;
+            self.index.learn(&change);
+            left_out.extend(unread);
+        }
+        // Nobody has looked yet at what is there instead.
+        left_out.iter().for_each(|step| self.index.dirty.add(&step.path, true));
         self.go(Place::new(to.tree, to.workspace), steps, &left_out, content)
     }
 
@@ -257,7 +313,7 @@ impl Locked<'_> {
             let Scan { edits, left_out } = self.scan(None)?;
             if !left_out.is_empty() {
                 // It would count as unchanged. Nobody needs it here, so it goes.
-                left_out.iter().for_each(|(path, _)| force_away(&self.root().join(path)));
+                left_out.iter().for_each(|(path, _)| force_away(&self.root, path));
                 continue;
             }
             let mut target: BTreeMap<String, Option<FileRef>> = BTreeMap::new();
@@ -307,23 +363,30 @@ impl Locked<'_> {
     }
 
     fn moving<T>(&mut self, run: impl FnOnce(&mut Mover) -> Result<T>) -> Result<T> {
-        let Folder { root: root_path, state, other, .. } = self.folder;
+        let Folder { root: root_path, state, other, is_persons, .. } = self.folder;
         put::open(&self.own).and_then(|(waiting, new)| run(&mut Mover {
-            index: &mut self.index, root: self.root.as_fd(), state, own: &self.own, other: other.as_deref(), kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], whole: None,
+            index: &mut self.index, root: self.root.as_fd(), state, own: &self.own, other: other.as_deref(), is_persons: *is_persons, kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], hides: false, whole: None,
         })).map_err(|e| disk_error(root_path, e))
     }
 }
 
+const ANOTHER: &str = "stays as it is on this computer, and the project has another version of it; to share this one, delete its line in .knujia/desk/private";
+
 /// Removes something that can't be read. If there is more of that below it, the next scan finds it.
-fn force_away(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let allow = |dir: &Path| _ = std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700));
-    path.parent().into_iter().for_each(allow);
-    if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        allow(path);
-        _ = std::fs::remove_dir_all(path);
-    } else {
-        _ = std::fs::remove_file(path);
+fn force_away(root: &OwnedFd, path: &str) {
+    if let Ok(Some((dir, name))) = disk::Way::new(root.as_fd()).to(path) {
+        _ = disk::open_up(dir);
+        _ = disk::remove_all(dir, name);
+    }
+}
+
+/// Removes a file or directory that somebody else may have made, whatever is in it. It may still be
+/// there after this, if somebody writes in it.
+pub fn remove_all(path: &Path) {
+    if let (Some(above), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(above) = rustix::fs::open(above, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, rustix::fs::Mode::empty())
+    {
+        _ = disk::remove_all(above.as_fd(), name);
     }
 }
 

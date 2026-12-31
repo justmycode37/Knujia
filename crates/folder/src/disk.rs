@@ -2,12 +2,14 @@
 //! place of a directory never leads out of the folder.
 
 use knujia_core::objects::{FileRef, Kind, MAX_FILE};
+use knujia_core::paths::MOST_DIRS;
 use knujia_core::{Hash, Result, fail};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
 use rustix::path::Arg;
 use rustix::io::{Errno, Result as Io};
 use rustix::time::ClockId;
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -90,7 +92,6 @@ mod look {
 mod look {
     use super::*;
     use rustix::fd::AsRawFd;
-    use std::ffi::CString;
 
     const ALL: libc::attrlist = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -273,7 +274,7 @@ pub fn read(at: BorrowedFd, name: &str) -> Io<Option<(FileRef, Vec<u8>)>> {
 pub fn create(at: BorrowedFd, name: &str, kind: Kind, data: &[u8]) -> Result<Option<Stat>> {
     if kind == Kind::Link {
         if data.is_empty() || data.contains(&0) {
-            fail!("bad_link", "A link leads to no possible place.");
+            fail!("bad_input", "A link leads to no possible place.");
         }
         rustix::fs::symlinkat(data, at, name)?;
         return Ok(None);
@@ -319,15 +320,105 @@ pub fn remove_dir(at: BorrowedFd, name: impl Arg) -> bool {
     matches!(rustix::fs::unlinkat(at, name, AtFlags::REMOVEDIR), Ok(()) | Err(Errno::NOENT))
 }
 
-/// Removes everything that has this name, and doesn't mind if there is nothing.
+/// Removes everything that has this name, and doesn't mind if there is nothing. Somebody else may have
+/// made it, with any number of directories in each other: this calls itself for each, and holds it
+/// open. So what lies too deep is first moved to the top.
 pub fn remove_all(at: BorrowedFd, name: impl Arg + Copy) -> Io<()> {
-    let Some(dir) = open_dir(at, name)? else { return remove(at, name) };
-    open_up(dir.as_fd())?;
-    for (below, what, _) in list(dir.as_fd())? {
-        if what == What::Dir { remove_all(dir.as_fd(), &*below)? } else { remove(dir.as_fd(), &*below)? }
-    }
+    let Some(top) = open_any(at, name)? else { return remove(at, name) };
+    while empty(top.as_fd(), top.as_fd(), 0)? {}
     if remove_dir(at, name) { Ok(()) } else { Err(Errno::NOTEMPTY) }
 }
+
+/// Says whether something new is at the top now.
+fn empty(dir: BorrowedFd, top: BorrowedFd, depth: usize) -> Io<bool> {
+    let mut moved = false;
+    for (name, may_be_dir) in names(dir)? {
+        let Some(below) = (if may_be_dir { open_any(dir, &*name)? } else { None }) else {
+            remove(dir, &*name).or_else(|_| {
+                unlock(dir, &*name);
+                remove(dir, &*name)
+            })?;
+            continue;
+        };
+        if depth < MOST_DIRS {
+            moved |= empty(below.as_fd(), top, depth + 1)?;
+            if !remove_dir(dir, &*name) {
+                return Err(Errno::NOTEMPTY);
+            }
+        } else {
+            let mut random = [0; 8];
+            getrandom::fill(&mut random).map_err(|_| Errno::IO)?;
+            rustix::fs::renameat(dir, &*name, top, format!("{:x}", u64::from_le_bytes(random)))?;
+            moved = true;
+        }
+    }
+    Ok(moved)
+}
+
+/// What is in a directory. [`list`] asks more, and on macOS somebody can forbid to ask it.
+fn names(dir: BorrowedFd) -> Io<Vec<(CString, bool)>> {
+    let entries = rustix::fs::Dir::read_from(dir)?.filter(|entry| !entry.as_ref().is_ok_and(|entry| matches!(entry.file_name().to_bytes(), b"." | b"..")));
+    entries.map(|entry| entry.map(|entry| (entry.file_name().to_owned(), matches!(entry.file_type(), FileType::Directory | FileType::Unknown)))).collect()
+}
+
+/// Opens a directory of ours that somebody may have closed or locked.
+fn open_any(at: BorrowedFd, name: impl Arg + Copy) -> Io<Option<OwnedFd>> {
+    unlock(at, name);
+    let dir = match open_dir(at, name) {
+        Err(Errno::ACCESS) => {
+            #[cfg(target_os = "macos")]
+            rustix::fs::chmodat(at, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
+            // Linux can't do that without following links, but it can hold a closed directory, and
+            // this is a name for what is held.
+            #[cfg(not(target_os = "macos"))]
+            {
+                use std::os::fd::AsRawFd;
+                let held = rustix::fs::openat(at, name, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+                rustix::fs::chmod(format!("/proc/self/fd/{}", held.as_raw_fd()), Mode::RWXU)?;
+            }
+            open_dir(at, name)
+        }
+        dir => dir,
+    }?;
+    dir.iter().try_for_each(|dir| open_up(dir.as_fd()))?;
+    Ok(dir)
+}
+
+/// On macOS a file can be locked, or have a list of who may not remove it, and its owner is on it.
+/// If this fails, so does whatever needs it.
+#[cfg(target_os = "macos")]
+fn unlock(at: BorrowedFd, name: impl Arg + Copy) {
+    unsafe extern "C" {
+        fn lchflags(path: *const libc::c_char, flags: u32) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+        fn acl_set_file(path: *const libc::c_char, kind: libc::c_uint, list: *mut libc::c_void) -> libc::c_int;
+        fn acl_free(list: *mut libc::c_void) -> libc::c_int;
+    }
+    const EXTENDED: libc::c_uint = 0x100;
+    // Neither call takes an open directory, but each has a path by its number, whatever leads there.
+    let Ok(path) = rustix::fs::fstat(at).and_then(|dir| {
+        let mut path = format!("/.vol/{}/{}/", dir.st_dev, dir.st_ino).into_bytes();
+        path.extend_from_slice(name.as_cow_c_str()?.to_bytes());
+        CString::new(path).map_err(|_| Errno::INVAL)
+    }) else {
+        return;
+    };
+    // Links have no such list, and whose they lead to is none of our business. The list can forbid
+    // even to ask what something is, but a link always says where it leads.
+    let is_link = rustix::fs::readlinkat(at, name, vec![]).is_ok();
+    // SAFETY: the text ends with a zero and lives until all have returned, and the list is freed once.
+    unsafe {
+        lchflags(path.as_ptr(), 0);
+        let nobody = if is_link { std::ptr::null_mut() } else { acl_init(0) };
+        if !nobody.is_null() {
+            acl_set_file(path.as_ptr(), EXTENDED, nobody);
+            acl_free(nobody);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unlock(_: BorrowedFd, _: impl Arg + Copy) {}
 
 /// Makes sure that its owner can work in a directory.
 pub fn open_up(dir: BorrowedFd) -> Io<()> {
@@ -355,7 +446,11 @@ impl<'a> Way<'a> {
     }
 
     /// The directory that a path lies in, and its name there. `None` if there is no such directory.
+    /// No path leads up again, whoever it is from.
     pub fn to<'p>(&mut self, path: &'p str) -> Io<Option<(BorrowedFd<'_>, &'p str)>> {
+        if path.split('/').any(|part| matches!(part, "." | "..")) {
+            return Ok(None);
+        }
         let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
         let parts = || above.split('/').filter(|part| !part.is_empty());
         let same = self.open.iter().zip(parts()).take_while(|((open, _), part)| open == part).count();

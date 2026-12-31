@@ -1,8 +1,8 @@
 //! Contents of files, and directories: compressed, each only once, and checked when they are read.
 
 use crate::project::{Tx, View};
-use knujia_core::objects::{EMPTY_TREE, NewObjects, Node, Source, Tree, find, missing};
-use knujia_core::{Hash, Result, err};
+use knujia_core::objects::{EMPTY_TREE, NewObjects, Node, SMALL, Source, Tree, find, missing};
+use knujia_core::{Error, Hash, Result, err};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -53,14 +53,22 @@ impl Packed {
     }
 }
 
-/// Small things and those that hardly get smaller stay as they are.
+/// Small things and those that hardly get smaller stay as they are. Of a film, two samples say so.
 fn compress(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() < 100 {
+    const SAMPLE: usize = 64 << 10;
+    let gets_smaller = |data: &[u8]| Ok::<_, std::io::Error>(Some(zstd::bulk::compress(data, 1)?).filter(|small| small.len() < data.len() / 10 * 9));
+    if data.len() < SMALL {
         return Ok(data.into());
     }
-    let small = zstd::bulk::compress(data, 1)?;
-    Ok(if small.len() < data.len() / 10 * 9 { small } else { data.into() })
+    if data.len() > 8 * SAMPLE && gets_smaller(&data[..SAMPLE])?.is_none() && gets_smaller(&data[data.len() / 2..][..SAMPLE])?.is_none() {
+        return Ok(data.into());
+    }
+    Ok(gets_smaller(data)?.unwrap_or_else(|| data.into()))
 }
+
+/// Begins what is stored for a content that the Git repository of the project's past has. Nothing
+/// that is compressed begins like this, and nothing that isn't has another length than it says.
+const IN_GIT: &[u8] = b"git:";
 
 impl View<'_> {
     /// A file of a snapshot as text, if it is there.
@@ -88,12 +96,17 @@ impl View<'_> {
 
     fn object(&self, hash: Hash, is_tree: bool) -> Result<Option<Vec<u8>>> {
         let row: Option<(i64, Vec<u8>)> = self.row("SELECT size, data FROM objects WHERE hash = ?1 AND is_tree = ?2", (hash, is_tree))?;
-        row.map(|(size, data)| unpacked(hash, is_tree, size, data)).transpose()
+        let row = row.map(|(size, data)| match data.strip_prefix(IN_GIT).filter(|_| data.len() as i64 != size) {
+            Some(name) => Ok((size, self.project.past.content(&String::from_utf8_lossy(name))?)),
+            None => Ok::<_, Error>((size, data)),
+        });
+        row.transpose()?.map(|(size, data)| unpacked(hash, is_tree, size, data)).transpose()
     }
 
-    /// Reads an object to see whether that still works.
+    /// Reads an object to see whether that still works. Git looks after its own.
     pub fn check(&self, id: i64) -> Result<()> {
         let row: Option<(Hash, bool, i64, Vec<u8>)> = self.row("SELECT hash, is_tree, size, data FROM objects WHERE id = ?1", (id,))?;
+        let row = row.filter(|(.., size, data)| data.len() as i64 == *size || !data.starts_with(IN_GIT));
         row.map(|(hash, is_tree, size, data)| unpacked(hash, is_tree, size, data)).transpose().map(drop)
     }
 
@@ -113,7 +126,7 @@ fn unpacked(hash: Hash, is_tree: bool, size: i64, data: Vec<u8>) -> Result<Vec<u
     // What didn't get smaller was stored as it is.
     let data = if data.len() == size { Ok(data) } else { zstd::bulk::decompress(&data, size) };
     let is_right = |data: &Vec<u8>| hash == if is_tree { Hash::of_parts(&[b"tree\0", data]) } else { Hash::of(data) };
-    data.ok().filter(is_right).ok_or_else(|| err!("damaged", "The stored object {} is damaged.", hash.short()).status(500).next("The disk may be failing. knujia restore brings back the last good copy."))
+    data.ok().filter(is_right).ok_or_else(|| err!("damaged", "The stored object {} is damaged.", hash.short()).status(500).next("The disk may be failing. knujia restore <project> brings back the last good copy."))
 }
 
 impl Source for View<'_> {
@@ -152,7 +165,10 @@ impl View<'_> {
         }
         let pack = |(hash, is_tree, data): (Hash, bool, Arc<[u8]>)| Ok((hash, is_tree, data.len(), compress(&data)?));
         // Handing out the work costs more than a few small files.
-        packed.new = if todo.len() < 32 { todo.into_iter().map(pack).collect::<Result<_>>()? } else { todo.into_par_iter().map(pack).collect::<Result<_>>()? };
+        packed.new = if todo.len() < 32 && todo.iter().map(|(.., data)| data.len()).sum::<usize>() < 1 << 20 { todo.into_iter().map(pack).collect::<Result<_>>()? } else { todo.into_par_iter().map(pack).collect::<Result<_>>()? };
+        for (hash, (size, name)) in new.in_git {
+            if self.has(hash, false)? { packed.known.push((hash, false)) } else { packed.new.push((hash, false, size, [IN_GIT, name.as_bytes()].concat())) }
+        }
         Ok(packed)
     }
 }

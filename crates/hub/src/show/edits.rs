@@ -5,7 +5,8 @@ use crate::near::called;
 use knujia_code::Change as What;
 use knujia_core::diff::{hunks, lines};
 use knujia_core::merge::{has_markers, renames};
-use knujia_core::objects::{Delta, FileRef};
+use knujia_core::objects::{Delta, FileRef, portion};
+use knujia_core::paths::leading;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -33,14 +34,23 @@ pub fn between(view: &View, from: Hash, to: Hash, wanted: impl Fn(&str) -> bool)
 
 /// One line for each file: `src/land.rs: land(a: Args, proof: Proof), was land(a: Args); body of retry()`.
 pub fn in_words(source: &dyn Source, edits: &[Edit]) -> Result<Vec<String>> {
-    let texts = edits.iter().map(|e| e.texts(source)).collect::<Result<Vec<_>>>()?;
+    // It was only moved, or is another kind of file now.
+    let is_same = |e: &Edit| e.before.map(|f| f.hash) == e.after.map(|f| f.hash);
+    let needs_texts = |e: &Edit| !is_same(e) && e.after.is_some();
+    let size = |e: &Edit| [e.before, e.after].iter().flatten().filter(|_| needs_texts(e)).try_fold(0, |sum, file| Ok(sum + source.size(file.hash)?));
     let one = |(e, [a, b]): (&Edit, [Option<Arc<[u8]>>; 2])| {
         let from = e.from.as_ref().map_or(String::new(), |from| format!(", was {from}"));
-        // It was only moved, or is another kind of file now.
-        let words = if e.before.map(|f| f.hash) == e.after.map(|f| f.hash) { String::new() } else { format!(": {}", words(&e.path, a.as_deref(), b.as_deref())) };
-        format!("{}{from}{words}", e.path)
+        let words = if is_same(e) { String::new() } else { format!(": {}", words(&e.path, a.as_deref(), b.as_deref())) };
+        format!("{}{from}{words}", leading(&e.path))
     };
-    Ok(edits.par_iter().zip(texts).map(one).collect())
+    let (mut left, mut all) = (edits, vec![]);
+    while !left.is_empty() {
+        let now = portion(left, size)?;
+        left = &left[now.len()..];
+        let texts = now.iter().map(|e| if needs_texts(e) { e.texts(source) } else { Ok([None, None]) }).collect::<Result<Vec<_>>>()?;
+        all.par_extend(now.par_iter().zip(texts).map(one));
+    }
+    Ok(all)
 }
 
 /// A longer line is cut.
@@ -137,7 +147,8 @@ fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
         (Some(a), Some(b)) => (a, b),
     };
     let changes = knujia_code::changes(&knujia_code::outline(path, a), &knujia_code::outline(path, b));
-    let most = if is_test(path, "") { 3 } else { MOST };
+    let test = is_test(path, "");
+    let (most, cap) = if test { (2, 60) } else { (MOST, 120) };
     // Whoever only uses something doesn't care about its body, so those come last and short.
     let (bodies, others): (Vec<_>, Vec<_>) = changes.iter().partition(|c| c.change == What::Body);
     let mut out: Vec<String> = others.iter().take(most).map(|c| {
@@ -145,14 +156,14 @@ fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
         if matches!(c.change, What::Signature { .. }) && c.kind == Kind::Value && text.len() > 80 {
             format!("{} changed", called(&one_line(&c.name, 80), c.kind))
         } else {
-            one_line(&text, 120)
+            one_line(&text, cap)
         }
     }).collect();
     if others.len() > most {
         out.push(format!("{} more", others.len() - most));
     }
     if !bodies.is_empty() {
-        out.push(format!("body of {}", some(bodies.iter().map(|c| called(&one_line(&c.name, 80), c.kind)), most)));
+        out.push(format!("body of {}", some(bodies.iter().map(|c| called(&one_line(&c.name, if test { 45 } else { 80 }), c.kind)), most)));
     }
     if out.is_empty() {
         let (gone, new) = hunks(&lines(a), &lines(b)).iter().fold((0, 0), |(gone, new), h| (gone + h.a.len(), new + h.b.len()));
@@ -164,4 +175,55 @@ fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
 /// `Queue::next()`
 pub fn call(s: &Symbol) -> String {
     called(&one_line(&s.name, 100), s.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knujia_core::objects::{Kind as FileKind, PORTION, Tree};
+    use std::cell::RefCell;
+    use std::sync::Weak;
+
+    /// Makes each content when it is asked for, and knows which ones somebody still has.
+    #[derive(Default)]
+    struct Counts {
+        given: RefCell<Vec<Weak<[u8]>>>,
+        most: Cell<usize>,
+        all: Cell<usize>,
+    }
+
+    const LARGE: usize = 3 << 20;
+
+    impl Source for Counts {
+        fn tree(&self, _: Hash) -> Result<Arc<Tree>> {
+            unreachable!()
+        }
+        fn blob(&self, hash: Hash) -> Result<Arc<[u8]>> {
+            let mut content = vec![0; LARGE];
+            content[..32].copy_from_slice(&hash.0);
+            let content: Arc<[u8]> = content.into();
+            let mut given = self.given.borrow_mut();
+            given.push(Arc::downgrade(&content));
+            given.retain(|content| content.strong_count() > 0);
+            self.most.set(self.most.get().max(given.len() * LARGE));
+            self.all.set(self.all.get() + LARGE);
+            Ok(content)
+        }
+        fn size(&self, _: Hash) -> Result<u64> {
+            Ok(LARGE as u64)
+        }
+    }
+
+    #[test]
+    fn however_many_files_somebody_asks_about_only_a_portion_of_them_is_in_memory() {
+        let file = |n: usize| Some(FileRef { kind: FileKind::File, hash: Hash::of(&n.to_le_bytes()) });
+        let edit = |n: usize, before, after| Edit { path: format!("{n}.bin"), from: None, before, after };
+        let mut edits: Vec<Edit> = (0..20).map(|n| edit(n, file(n), file(n + 100))).collect();
+        // Nobody needs to look into these.
+        edits.extend([edit(20, file(20), file(20)), edit(21, file(21), None)]);
+        let source = Counts::default();
+        let said = in_words(&source, &edits).unwrap();
+        assert_eq!((said.len(), &*said[0], &*said[20], &*said[21]), (22, "0.bin: 3145728 bytes, was 3145728 bytes", "20.bin", "21.bin: gone"));
+        assert!(source.most.get() as u64 <= PORTION && source.all.get() == 40 * LARGE, "{} at once", source.most.get());
+    }
 }

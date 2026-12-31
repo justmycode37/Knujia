@@ -4,6 +4,7 @@ use crate::program::{Running, failure, local, run, spawn};
 use knujia_core::objects::Kind;
 use knujia_core::time::Millis;
 use knujia_core::{Result, err, fail};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Stdio};
@@ -16,7 +17,7 @@ pub struct Reader {
 }
 
 /// So few names fit into any pipe, and neither side ever waits for the other.
-const AT_ONCE: usize = 50;
+pub const AT_ONCE: usize = 50;
 
 impl Reader {
     pub fn open(repo: &Path) -> Result<Reader> {
@@ -133,6 +134,12 @@ fn raw_change(info: &[u8], path: &[u8]) -> Result<RawChange> {
     let words: Vec<&str> = info.split(' ').collect();
     let [_, mode, _, object, _] = words[..] else { fail!("git_failed", "Git answered a comparison with \"{info}\".") };
     Ok(RawChange { path: path.into(), mode: (mode != "000000").then(|| mode.into()), object: object.into() })
+}
+
+/// The names of all contents in a commit.
+pub fn files_of(repo: &Path, commit: &str) -> Result<HashSet<String>> {
+    let out = run(local(repo).args(["ls-tree", "-r", "-z", "--format=%(objectname)", commit]), "list the files")?;
+    Ok(String::from_utf8_lossy(&out).split_terminator('\0').map(String::from).collect())
 }
 
 /// The commits on the main line up to `head`, oldest first. What was merged into it counts as the

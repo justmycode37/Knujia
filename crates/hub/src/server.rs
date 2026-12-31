@@ -30,7 +30,7 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use stream::{Patient, UntilTheEnd};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 
 /// How many commands run at the same time. The others wait for their turn.
@@ -53,7 +53,10 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// How often the projects are looked after.
 const TICK: Duration = Duration::from_secs(3);
 const MINUTE: Duration = Duration::from_secs(60);
+const DAY: Duration = Duration::from_secs(24 * 3600);
 const LOG: u64 = 8 << 20;
+/// How long a call that goes on to a hub elsewhere gets to finish when this one ends.
+const HERE_LASTS: Duration = Duration::from_secs(1);
 /// How long what is running gets to finish when the hub ends.
 const LAST_CALL: Duration = Duration::from_secs(10);
 
@@ -66,6 +69,7 @@ pub struct Server {
     /// Memory for what is on its way in, in kilobytes.
     room: Semaphore,
     ends: watch::Sender<bool>,
+    wake: Notify,
     /// What the log knows already.
     trouble: Mutex<HashMap<String, String>>,
     dir: PathBuf,
@@ -99,6 +103,13 @@ impl Server {
         let dir = home.join("hub");
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let pid = Pid::take(dir.join("hub.pid"))?;
+        // Before anybody can ask us: what is left of a check may be waiting at our port.
+        let below = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
+        ["slots", "previews"].into_iter().flat_map(|name| below(dir.join(name))).flat_map(below).for_each(|dir| knujia_checks::sweep(&dir));
+        // The same goes for programs that the last hub was asking something, and for what let them in.
+        let lobby = dir.join("lobby");
+        below(lobby.clone()).for_each(|dir| knujia_checks::sweep(&dir));
+        knujia_checks::remove_all(&lobby);
         Ok(Server {
             hub: Arc::new(Hub::open(home)?),
             access: Access::open_or_mend(&dir.join("hub.db"), &dir.join("backups/hub.db"))?,
@@ -107,6 +118,7 @@ impl Server {
             beside: Arc::new(Semaphore::new(BESIDE)),
             room: Semaphore::new(api::ROOM_KB),
             ends: watch::Sender::new(false),
+            wake: Notify::new(),
             trouble: Mutex::default(),
             dir,
             pid,
@@ -125,29 +137,47 @@ impl Server {
 
     /// Serves until it is told to stop. Then what is running comes to its end, and whoever waits is
     /// sent away without an answer: they ask the next hub.
-    pub fn run(self: Arc<Self>, listener: TcpListener, with: With) -> Result<()> {
+    pub fn run(self: Arc<Self>, listeners: Vec<TcpListener>, with: With) -> Result<()> {
         let most = more_files();
-        listener.set_nonblocking(true)?;
+        listeners.iter().try_for_each(|listener| listener.set_nonblocking(true))?;
+        let _guarded: Vec<_> = listeners.iter().filter_map(|listener| Some(knujia_checks::guard(listener.local_addr().ok()?.port()))).collect();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(AT_ONCE + HERE + BESIDE).enable_all().build()?;
         log(&format!("hub {} begins, process {}", knujia_core::VERSION, std::process::id()));
-        let result = runtime.block_on(self.clone().serve(listener, Arc::new(with), most));
+        let result = runtime.block_on(self.clone().serve(listeners, Arc::new(with), most));
         self.end();
-        runtime.shutdown_timeout(LAST_CALL);
+        // Whoever only waits for a hub elsewhere asks again, and is no reason to stay.
+        let is_done = self.turns.available_permits() == AT_ONCE && self.beside.available_permits() == BESIDE;
+        runtime.shutdown_timeout(if is_done { Duration::ZERO } else { LAST_CALL });
+        self.hub.end();
         log("hub ends");
         result
     }
 
-    async fn serve(self: Arc<Self>, listener: TcpListener, with: Arc<With>, most: usize) -> Result<()> {
-        let listener = tokio::net::TcpListener::from_std(listener)?;
+    async fn serve(self: Arc<Self>, listeners: Vec<TcpListener>, with: Arc<With>, most: usize) -> Result<()> {
         let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
         let mut ends = self.ends.subscribe();
         let beside = tokio::spawn(self.clone().look_after());
         let open = Arc::new(Semaphore::new(most));
+        for listener in listeners {
+            tokio::spawn(self.clone().listen(tokio::net::TcpListener::from_std(listener)?, with.clone(), open.clone()));
+        }
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = ends.wait_for(|ends| *ends) => {}
+        }
+        self.end();
+        self.hub.stop();
+        // All places are free again when the last connection is gone.
+        _ = tokio::time::timeout(LAST_CALL, async { tokio::join!(open.acquire_many(most as u32), beside) }).await;
+        Ok(())
+    }
+
+    async fn listen(self: Arc<Self>, listener: tokio::net::TcpListener, with: Arc<With>, open: Arc<Semaphore>) {
+        let mut ends = self.ends.subscribe();
         loop {
             let accepted = tokio::select! {
-                _ = term.recv() => break,
-                _ = int.recv() => break,
-                _ = ends.wait_for(|ends| *ends) => break,
+                _ = ends.wait_for(|ends| *ends) => return,
                 accepted = listener.accept() => accepted,
             };
             let stream = match accepted {
@@ -162,28 +192,23 @@ impl Server {
             // One more than there is room for finds the door closed, and tries again.
             let Ok(place) = open.clone().try_acquire_owned() else { continue };
             _ = stream.set_nodelay(true);
+            let near = stream.peer_addr().is_ok_and(|from| is_near(from.ip()));
             let (server, with) = (self.clone(), with.clone());
             tokio::spawn(async move {
-                server.connection(stream, with).await;
+                server.connection(stream, with, near).await;
                 drop(place);
             });
         }
-        drop(listener);
-        self.end();
-        self.hub.stop();
-        // All places are free again when the last connection is gone.
-        _ = tokio::time::timeout(LAST_CALL, async { tokio::join!(open.acquire_many(most as u32), beside) }).await;
-        Ok(())
     }
 
-    async fn connection(self: Arc<Self>, stream: tokio::net::TcpStream, with: Arc<With>) {
+    async fn connection(self: Arc<Self>, stream: tokio::net::TcpStream, with: Arc<With>, near: bool) {
         let mut ends = self.ends.subscribe();
         let service = service_fn(|request: Request<Incoming>| {
             let (server, with) = (self.clone(), with.clone());
             async move {
                 let request = request.map(Body::new);
                 if request.uri().path().strip_prefix("/api").is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
-                    return server.api(request, &with).await;
+                    return server.api(request, &with, near).await;
                 }
                 Ok(server.site(request, &with).await)
             }
@@ -271,6 +296,7 @@ impl Server {
             }
             tokio::select! {
                 () = tokio::time::sleep(TICK) => {}
+                () = self.wake.notified() => {}
                 _ = ends.wait_for(|ends| *ends) => break,
             }
         }
@@ -290,6 +316,7 @@ impl Server {
                 let run = || {
                     let person = std::env::home_dir().unwrap_or_else(|| home.clone());
                     let slots = Slots::new(&home.join("slots").join(&this.name), at_once(), &person, &[home.parent().unwrap_or(&home)])?;
+                    slots.renew_after(DAY);
                     this.run_line(&slots, &until)
                 };
                 _ = says.send(run());
@@ -326,11 +353,12 @@ impl Server {
         let mut wait = first;
         let mut since = project.bell.now();
         loop {
+            let debounce = if failed > 0 { wait / 20 } else { (wait / 20).min(Duration::from_millis(50)) };
             tokio::select! {
                 () = async {
                     // Not at once again, so that many landings in a row are one piece of work.
-                    tokio::time::sleep(wait / 20).await;
-                    project.bell.wait(&topics, since, tokio::time::Instant::now() + wait * 19 / 20).await;
+                    tokio::time::sleep(debounce).await;
+                    project.bell.wait(&topics, since, tokio::time::Instant::now() + wait.saturating_sub(debounce)).await;
                 } => {}
                 _ = ends.wait_for(|ends| *ends) => return,
             }
@@ -364,6 +392,11 @@ impl Server {
         }
         Ok(())
     }
+}
+
+/// Whether whoever has this address is on this computer.
+fn is_near(address: IpAddr) -> bool {
+    address.to_canonical().is_loopback()
 }
 
 /// Something done for a project. The function says whether the hub ends.
@@ -452,5 +485,17 @@ impl Drop for Pid {
     /// A program that is being started right now has this file open too, for a moment, and would keep the lock.
     fn drop(&mut self) {
         _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_computer_is_near() {
+        for (address, near) in [("127.0.0.1", true), ("::1", true), ("::ffff:127.0.0.1", true), ("10.0.0.5", false), ("::ffff:10.0.0.5", false), ("fe80::1", false)] {
+            assert_eq!(is_near(address.parse().unwrap()), near, "{address}");
+        }
     }
 }

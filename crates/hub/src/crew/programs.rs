@@ -10,9 +10,13 @@ use super::Host;
 use super::signin::{self, Pass};
 use knujia_checks::{Group, Walls};
 use knujia_core::Result;
+use knujia_folder::Own;
 use serde_json::Value;
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct Program {
@@ -29,8 +33,9 @@ pub struct Program {
     /// What makes it renew its sign-in, if that is needed: a question that costs next to nothing, to
     /// a model without tools.
     pub question: &'static [&'static str],
-    /// The variables that people sign it in with.
-    variables: &'static [&'static str],
+    /// The variables that people sign it in with. The first that is there counts. It gets none of them:
+    /// everybody could read it there ([`signin`]).
+    pub keys: &'static [&'static str],
     words: fn(&Launch) -> Vec<String>,
 }
 
@@ -65,14 +70,28 @@ const ASK_CODEX: &[&str] = &[
 
 /// The hub brings in those further up first.
 pub static PROGRAMS: &[Program] = &[
-    Program { name: "claude", title: "Claude", product: "Claude Code", also: &["anthropic"], signed_in: &["auth", "status"], question: ASK_CLAUDE, variables: &["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"], words: claude },
-    Program { name: "codex", title: "GPT", product: "Codex", also: &["gpt", "openai"], signed_in: &["login", "status"], question: ASK_CODEX, variables: &["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"], words: codex },
-    Program { name: "agy", title: "Gemini", product: "Antigravity", also: &["gemini", "antigravity", "google"], signed_in: &["usage", "--json"], question: &[], variables: &[], words: antigravity },
+    Program { name: "claude", title: "Claude", product: "Claude Code", also: &["anthropic"], signed_in: &["auth", "status"], question: ASK_CLAUDE, keys: &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], words: claude },
+    Program { name: "codex", title: "GPT", product: "Codex", also: &["gpt", "openai"], signed_in: &["login", "status"], question: ASK_CODEX, keys: &["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"], words: codex },
+    Program { name: "agy", title: "Gemini", product: "Antigravity", also: &["gemini", "antigravity", "google"], signed_in: &["usage", "--json"], question: &[], keys: &[], words: antigravity },
 ];
 
 pub fn find(name: &str) -> Option<&'static Program> {
     let name = name.to_lowercase();
     PROGRAMS.iter().find(|p| p.name == name || p.title.to_lowercase() == name || p.also.contains(&&*name))
+}
+
+/// Clears away the temporary files of an agent. Every look at a page with Chrome leaves 50 MB there.
+pub fn tidy_up(dir: &Path) {
+    if let Some((at, name)) = TMP.rsplit_once('/')
+        && let Ok(own) = Own::open(dir, at.as_ref())
+    {
+        own.remove_all(name);
+    }
+}
+
+/// Takes away what lets a program in.
+pub fn lock_out(dir: &Path) {
+    _ = signin::hand_over(dir, HOME, None);
 }
 
 fn words(list: &[&str]) -> Vec<String> {
@@ -131,14 +150,14 @@ impl Program {
         if let ("codex", [settings]) = (self.name, launch.settings) {
             let effort = &launch.model.effort;
             let effort = if effort.is_empty() { String::new() } else { format!("model_reasoning_effort = \"{effort}\"\n") };
-            signin::put(dir, &Path::new(HOME).join(".codex/config.toml"), &format!("project_root_markers = []\n{effort}{settings}"))?;
+            signin::put(dir, &format!("{HOME}/.codex/config.toml"), &format!("project_root_markers = []\n{effort}{settings}"))?;
         }
         Ok(command)
     }
 
     /// Gives it a home, its sign-in and the walls. `command` is what starts it.
     fn settle_in(&self, mut command: Command, path: &Path, host: &dyn Host, dir: &Path, pass: Option<&Pass>) -> Result<Command> {
-        let mut walls = Walls { whose: Some(dir.into()), no_sockets: true, ..host.walls(dir) };
+        let mut walls = Walls { whose: Some(dir.into()), no_sockets: true, asks_hub: true, ..host.walls(dir) };
         walls.open.extend(knujia_checks::tools(&host.person()));
         let real = path.canonicalize()?;
         // One that npm has installed is in several packages next to each other.
@@ -146,8 +165,9 @@ impl Program {
         knujia_checks::confine(&mut command, &walls, dir, HOME, TMP)?;
         knujia_checks::lay_out(&dir.join(HOME), &host.person());
         command.arg(path).current_dir(dir);
-        command.envs(self.variables.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
-        signin::hand_over(&mut command, dir, HOME, pass)?;
+        // Where people have a server of their own between them and Claude.
+        command.envs(std::env::var_os("ANTHROPIC_BASE_URL").map(|address| ("ANTHROPIC_BASE_URL", address)));
+        signin::hand_over(dir, HOME, pass)?;
         // It would put them where all users have theirs, and renew itself in this home.
         command.env("CLAUDE_CODE_TMPDIR", dir.join(TMP)).env("DISABLE_AUTOUPDATER", "1");
         // So that agents can run knujia themselves, such as for its guides.
@@ -174,11 +194,6 @@ impl Program {
         }
     }
 
-    /// The person signs it in with a variable, which is all it takes.
-    pub fn has_key(&self) -> bool {
-        self.variables.iter().any(|name| !name.ends_with("_URL") && std::env::var_os(name).is_some_and(|key| !key.is_empty()))
-    }
-
     /// Whether it can work here: somebody is signed in, and it gets along behind the walls. Takes
     /// up to a few seconds.
     pub fn readiness(&self, path: &Path, host: &dyn Host, dir: &Path) -> Readiness {
@@ -193,13 +208,18 @@ impl Program {
 
     /// None if it says nothing, as on a computer that is too busy. That isn't a no.
     fn answers(&self, mut command: Command, dir: &Path) -> Option<bool> {
-        command.args(self.signed_in);
+        // Never where the hub was started: a project there may have settings that run something.
+        command.args(self.signed_in).current_dir(dir);
         let mut asked = Group::start(command, dir, |mut read| _ = std::io::copy(&mut read, &mut std::io::sink())).ok()?;
         let begun = Instant::now();
+        let mut pause = Duration::from_millis(1);
         while begun.elapsed() < Duration::from_secs(20) {
             match asked.ended() {
                 Ok(Some(status)) => return Some(status.success()),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(20));
+                }
                 Err(_) => break,
             }
         }
@@ -215,6 +235,25 @@ pub enum Readiness {
     Silent,
     /// It is signed in, but only works if it can also read what is none of its business.
     Exposed,
+}
+
+/// An empty directory to ask a program something in, until it is dropped. A hub that is killed leaves it
+/// behind, with what let the program in, and the next one clears them all when it begins.
+pub struct Lobby(pub PathBuf);
+
+impl Lobby {
+    pub fn new(host: &dyn Host) -> Result<Lobby> {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let dir = host.lobby().join(COUNT.fetch_add(1, Ordering::Relaxed).to_string());
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        Ok(Lobby(dir))
+    }
+}
+
+impl Drop for Lobby {
+    fn drop(&mut self) {
+        knujia_checks::remove_all(&self.0);
+    }
 }
 
 /// It becomes a word of a command, and a part of a file.

@@ -29,6 +29,16 @@ pub struct Remote {
     pub remote: String,
     #[serde(default = "main_branch")]
     pub branch: String,
+    /// In whose name everything goes there, as in "Pat <pat@example.org>". Some services deploy only
+    /// what comes from somebody they know. Changed later, it counts for what lands from then on.
+    #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+}
+
+/// Whether Git can take this for a name and an address.
+fn is_person(text: &str) -> bool {
+    let is_plain = |part: &str| !part.trim().is_empty() && !part.contains(|c: char| c.is_control() || "<>".contains(c));
+    text.strip_suffix('>').and_then(|text| text.split_once(" <")).is_some_and(|(name, address)| is_plain(name) && is_plain(address))
 }
 
 fn main_branch() -> String {
@@ -88,7 +98,8 @@ impl Policy {
             all[key] = value.clone();
         }
         let next: Policy = serde_json::from_value(all).map_err(|e| {
-            err!("bad_policy", "{e}").next("Checks look like this: [{\"name\": \"tests\", \"run\": \"cargo test\", \"timeout_s\": 600, \"paths\": [\"src\"]}].")
+            let error = err!("bad_input", "{e}.");
+            if patch.contains_key("checks") { error.next("Checks look like this: [{\"name\": \"tests\", \"run\": \"cargo test\", \"timeout_s\": 600, \"paths\": [\"src\"]}].") } else { error }
         })?;
         next.check()?;
         Ok(next)
@@ -97,22 +108,25 @@ impl Policy {
     fn check(&self) -> Result<()> {
         for (name, value, max) in [("approvals", self.approvals, 10), ("agents", self.agents, 50)] {
             if value > max {
-                fail!("bad_policy", "{name} must be from 0 to {max}.");
+                fail!("bad_input", "{name} must be from 0 to {max}.");
             }
+        }
+        if let Some(person) = self.mirror.as_ref().and_then(|mirror| mirror.person.as_ref()).filter(|person| !is_person(person)) {
+            fail!("bad_input", "\"{person}\" is no name for a commit. It looks like this: Pat <pat@example.org>.");
         }
         for (i, check) in self.checks.iter().enumerate() {
             let name = &check.name;
             if name.is_empty() || name.len() > 40 || !name.chars().all(|c| c.is_alphanumeric() || " _.-".contains(c)) {
-                fail!("bad_policy", "Each check needs a short name.");
+                fail!("bad_input", "Each check needs a short name.");
             }
             if self.checks[..i].iter().any(|other| other.name == *name) {
-                fail!("bad_policy", "Two checks are named \"{name}\".");
+                fail!("bad_input", "Two checks are named \"{name}\".");
             }
             if check.run.trim().is_empty() {
-                fail!("bad_policy", "Check \"{name}\" needs a command in \"run\".");
+                fail!("bad_input", "Check \"{name}\" needs a command in \"run\".");
             }
             if !(1..=7200).contains(&check.timeout_s) {
-                fail!("bad_policy", "Check \"{name}\": timeout_s must be from 1 to 7200.");
+                fail!("bad_input", "Check \"{name}\": timeout_s must be from 1 to 7200.");
             }
             check.paths.iter().try_for_each(|p| Pattern::new(p).map(drop))?;
         }
@@ -135,6 +149,9 @@ mod tests {
         assert_eq!((policy.approvals, policy.checks[0].timeout_s), (2, 600));
         let policy = set(json!({ "mirror": { "remote": "https://example.org/x.git" } })).unwrap();
         assert_eq!(policy.mirror.as_ref().unwrap().branch, "main");
+        for (person, is_right) in [("Pat <pat@example.org>", true), ("Pat", false), ("<a@b>", false), ("P <a@b>\nfrom x <>", false), ("P <>", false)] {
+            assert_eq!(set(json!({ "mirror": { "remote": "x", "as": person } })).is_ok(), is_right, "{person}");
+        }
         assert_eq!(policy.with(json!({ "mirror": null }).as_object().unwrap()).unwrap(), Policy::default());
     }
 
@@ -145,7 +162,7 @@ mod tests {
             json!({ "checks": [{ "name": "a", "run": " " }] }), json!({ "checks": [{ "name": "a", "run": "b" }, { "name": "a", "run": "c" }] }),
             json!({ "checks": [{ "name": "a", "run": "b", "timeout_s": 0 }] }), json!({ "checks": [{ "name": "../a", "run": "b" }] }),
         ] {
-            assert!(set(patch.clone()).unwrap_err().is("bad_policy"), "{patch}");
+            assert!(set(patch.clone()).unwrap_err().is("bad_input"), "{patch}");
         }
     }
 }

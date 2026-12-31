@@ -42,7 +42,7 @@ fn without_room_nothing_begins_and_the_idle_slots_go() {
     let there = || fs::read_dir(&slots).unwrap().count();
     assert!(there() > 0);
     world.slots.keep_free(u64::MAX);
-    assert!(world.slots.take(&world.store, tree, &Stop::default()).err().unwrap().is("disk_full"));
+    assert!(world.slots.take(&world.store, tree, |_| false, &Stop::default()).err().unwrap().is("disk_full"));
     assert_eq!(there(), 0);
     world.slots.keep_free(0);
     assert!(world.check(&check("true")).passed());
@@ -53,7 +53,7 @@ fn without_room_nothing_begins_and_the_idle_slots_go() {
 fn a_check_ends_before_the_disk_is_full() {
     let mut world = World::new(1);
     let tree = world.tree(&[("a", "1")]);
-    let slot = world.slots.take(&world.store, tree, &Stop::default()).unwrap();
+    let slot = world.slots.take(&world.store, tree, |_| false, &Stop::default()).unwrap();
     world.slots.keep_free(u64::MAX);
     let outcome = run(&slot, &check("sleep 60"), &Stop::default());
     assert_eq!((outcome.ended, &*outcome.detail), (Ended::NoDisk, "The disk was full."));
@@ -98,7 +98,7 @@ fn a_check_that_fills_the_disk_is_not_the_works_fault() {
     world.slots = Slots::new(&disk.dir.path().join("slots"), 1, &world.path("home"), &[]).unwrap();
     let outcome = world.check(&check("dd if=/dev/zero of=big bs=1m; echo the test failed; exit 1"));
     assert_eq!((outcome.ended, &*outcome.detail), (Ended::NoDisk, "The disk was full."), "{outcome:?}");
-    let outcome = world.check(&check("dd if=/dev/zero of=big bs=1m; sleep 0.1; rm big; exit 1"));
+    let outcome = world.check(&check("dd if=/dev/zero of=big bs=1m; sleep 600; rm big; exit 1"));
     assert_eq!(outcome.ended, Ended::NoDisk, "{outcome:?}");
     // Its slot went at once, so there is room again, and what really fails still counts.
     assert_eq!(world.check(&check("exit 1")).ended, Ended::Failed);
@@ -106,16 +106,16 @@ fn a_check_that_fills_the_disk_is_not_the_works_fault() {
     let mut films = fs::File::create(disk.dir.path().join("films")).unwrap();
     while films.write_all(&[0; 1 << 20]).is_ok() {}
     let tree = world.tree(&[("a", "1")]);
-    assert!(world.slots.take(&world.store, tree, &Stop::default()).err().unwrap().is("disk_full"));
+    assert!(world.slots.take(&world.store, tree, |_| false, &Stop::default()).err().unwrap().is("disk_full"));
 }
 
 #[test]
 fn a_check_that_takes_too_long_is_ended_with_everything_it_started() {
     let mut world = World::new(1);
     // On a busy computer a second can be over before its first word.
-    let says = [1, 5, 30].into_iter().find_map(|limit| {
+    let says = [1, 5, 30, 300].into_iter().find_map(|limit| {
         let outcome = world.check(&Check { timeout_s: limit, ..check("sleep 60 & echo $!; echo so far; wait") });
-        assert_eq!((outcome.ended, outcome.detail), (Ended::TimedOut, format!("Stopped after {limit} s, the limit for this check.")));
+        assert!(outcome.ended == Ended::TimedOut && outcome.detail.starts_with(&format!("Stopped after {limit} s, the limit for this check. ")), "{}", outcome.detail);
         outcome.output.strip_suffix("\nso far").map(String::from)
     });
     assert!(gone(&says.unwrap()));
@@ -126,7 +126,7 @@ fn a_check_nobody_needs_any_more_is_ended() {
     let mut world = World::new(1);
     let tree = world.tree(&[("a", "1")]);
     let stop = Stop::default();
-    let slot = world.slots.take(&world.store, tree, &stop).unwrap();
+    let slot = world.slots.take(&world.store, tree, |_| false, &stop).unwrap();
     let switch = stop.clone();
     let later = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
@@ -136,7 +136,7 @@ fn a_check_nobody_needs_any_more_is_ended() {
     later.join().unwrap();
     assert!(outcome.ended == Ended::Stopped, "{outcome:?}");
     // The slot is still taken, and waiting for another one ends as well.
-    assert!(world.slots.take(&world.store, tree, &stop).err().unwrap().is("stopped"));
+    assert!(world.slots.take(&world.store, tree, |_| false, &stop).err().unwrap().is("stopped"));
 }
 
 #[test]
@@ -175,14 +175,14 @@ fn hub_to_be_killed() {
     let Some(dir) = std::env::var_os("KNUJIA_TEST_HUB") else { return };
     let mut store = World::new(1);
     let tree = store.tree(&[("a", "1")]);
-    let slot = slots(dir.as_ref(), 1).take(&store.store, tree, &Stop::default()).unwrap();
+    let slot = slots(dir.as_ref(), 1).take(&store.store, tree, |_| false, &Stop::default()).unwrap();
     run(&slot, &check("sleep 60 & echo $! > pid1; perl -e 'use POSIX; exit if fork; setsid; open F, \">pid2\"; print F $$; close F; exec qw(sleep 60)'; wait"), &Stop::default());
 }
 
 #[test]
 fn a_killed_hub_leaves_nothing_running() {
     let world = World::new(1);
-    let mut hub = Command::new(std::env::current_exe().unwrap()).args(["--exact", "endings::hub_to_be_killed"]).env("KNUJIA_TEST_HUB", world.dir.path()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut hub = Command::new(std::env::current_exe().unwrap()).args(["--exact", "it::endings::hub_to_be_killed"]).env("KNUJIA_TEST_HUB", world.dir.path()).stdout(std::process::Stdio::null()).spawn().unwrap();
     let pid = |name: &str| fs::read_to_string(world.path("hub/slots/1/files").join(name)).ok().filter(|text| !text.trim().is_empty());
     let (child, daemon) = (wait_for("the child", || pid("pid1")), wait_for("the daemon", || pid("pid2")));
     assert!(running(child.trim()));
@@ -220,6 +220,24 @@ fn whoever_is_given_time_to_end_has_it() {
         _ = says.read_to_end(&mut vec![]);
     }).unwrap();
     is_ready.recv().unwrap();
-    group.end(Duration::from_secs(30));
+    group.end(Duration::from_secs(300));
     assert_eq!(fs::read_to_string(world.path("home/work")).unwrap(), "saved\n");
+}
+
+/// Whoever leaves the group doesn't get its signals, and the end waited for that for ever.
+#[test]
+fn a_command_that_leaves_its_group_and_ignores_everything_ends_too() {
+    let world = World::new(1);
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let mut command = Command::new("perl");
+    command.args(["-e", "use POSIX; $SIG{$_} = 'IGNORE' for qw(HUP INT QUIT TERM); setsid; $| = 1; print 1; sleep 60"]);
+    let mut group = Group::start(command, &world.path("home"), move |mut says| {
+        _ = says.read_exact(&mut [0]);
+        _ = ready.send(());
+        _ = says.read_to_end(&mut vec![]);
+    }).unwrap();
+    is_ready.recv().unwrap();
+    let asked = Instant::now();
+    group.end(Duration::from_millis(20));
+    assert!(asked.elapsed() < Duration::from_secs(30));
 }

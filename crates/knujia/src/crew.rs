@@ -1,18 +1,23 @@
 //! What the hub needs of this computer to bring in agents of its own.
 
-use crate::guide::GUIDE;
-use crate::programs::{quoted, settings};
-use knujia_client::{Client, Who, folders};
+use knujia::guide::GUIDE;
+use knujia::programs::{quoted, settings};
+use knujia_client::{Client, Who, camp, folders};
 use knujia_core::{Result, err};
 use knujia_hub::crew::{Host, Walls};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub struct Computer {
     pub home: PathBuf,
     /// The address of the hub.
     pub hub: String,
+    pub keys: Keys,
 }
+
+/// What the person signs programs in with, by the name of its variable.
+pub type Keys = BTreeMap<String, String>;
 
 fn me() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| "knujia".into())
@@ -20,12 +25,13 @@ fn me() -> PathBuf {
 
 impl Host for Computer {
     fn seat(&self, project: &str, program: &str, model: &str) -> Result<(String, PathBuf)> {
-        let folder = folders(&self.home, &self.hub).into_iter().find(|(_, name)| name == project);
-        let (folder, _) = folder.ok_or_else(|| err!("no_folder", "The project {project} has no folder on this computer.").status(409).next(format!("In an empty directory, run knujia init {project}.")))?;
+        let folder = folders(&self.home).into_iter().find(|(_, config)| config.hub == self.hub && config.project == project);
+        let (folder, config) = folder.ok_or_else(|| err!("no_folder", "The project {project} has no folder on this computer.").status(409).next(format!("In an empty directory, run knujia init {project}.")))?;
         // Its program has no conversation yet. The directory will tell who it is.
         let session = Some(format!("{project}-{}", knujia_core::time::now()));
         let model = Some(model).filter(|model| !model.is_empty()).map(String::from);
-        let client = Client::find(&folder, Who { model, client: Some(program.into()), session, name: None })?;
+        let client = Client::find(&camp(&self.home, &folder, &config)?, Who { model, client: Some(program.into()), session, name: None })?;
+        client.joins_crew()?;
         client.call("keep", json!({}))?;
         let name = client.agent().ok_or_else(|| err!("internal", "The new agent has no name.").status(500))?;
         Ok((name.into(), client.dir().into()))
@@ -43,6 +49,10 @@ impl Host for Computer {
         me().parent().map_or_else(PathBuf::new, Path::to_path_buf)
     }
 
+    fn key(&self, name: &str) -> Option<&str> {
+        self.keys.get(name).map(String::as_str)
+    }
+
     fn guide(&self) -> &str {
         GUIDE
     }
@@ -50,6 +60,10 @@ impl Host for Computer {
     fn person(&self) -> PathBuf {
         // Without a home there is nothing that would have to be closed.
         std::env::home_dir().and_then(|home| home.canonicalize().ok()).unwrap_or_else(|| "/nowhere".into())
+    }
+
+    fn lobby(&self) -> PathBuf {
+        self.home.join("hub/lobby")
     }
 
     fn walls(&self, dir: &Path) -> Walls {

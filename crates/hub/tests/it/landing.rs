@@ -1,12 +1,14 @@
 //! The way to trunk: merged, checked, and told how it went.
 
-use crate::world::{Agent, World};
+use super::world::{ASKS, Agent, World};
 use knujia_core::objects::EMPTY_TREE;
 use knujia_hub::project::chain;
 use knujia_hub::rows::Change;
 use knujia_core::Hash;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, Edits, FileRef, Kind};
+use knujia_core::commands::Call;
+use knujia_core::wire::Blobs;
 use knujia_hub::Topic;
 use knujia_hub::checking::Trouble;
 use serde_json::json;
@@ -227,14 +229,13 @@ fn nobody_is_blamed_for_a_trunk_that_fails_itself() {
 #[test]
 fn a_flaky_check_blames_nobody() {
     let world = World::with(&[("a.txt", CODE)]);
-    // Fails the first time it sees a certain file.
-    world.check("[ -f $HOME/seen ] || { touch $HOME/seen; echo the moon is full; exit 1; }");
+    world.check(ASKS);
     let mut ann = world.agent("ann");
     ann.start("One");
     ann.write("a.txt", "1\n");
     ann.land("One");
     let _line = world.line_with(1);
-    world.settled();
+    world.settled_with(&["echo the moon is full; exit 1", "true"]);
     assert!(ann.news().contains("S2 landed as C3"));
     let spec = world.column("SELECT spec FROM tasks WHERE title = 'The check \"test\" is flaky'");
     assert!(spec.len() == 1 && spec[0].contains("the moon is full"), "{spec:?}");
@@ -245,7 +246,8 @@ fn landing_the_same_again_gives_the_check_another_try() {
     let world = World::with(&[("a.txt", CODE)]);
     let flag = tempfile::tempdir().unwrap();
     let flag = flag.path().canonicalize().unwrap().join("open");
-    world.check(&format!("! grep -q 1 a.txt || [ -f {} ]", flag.display()));
+    // Of what lies outside of its walls, a check sees only links.
+    world.check(&format!("! grep -q 1 a.txt || [ -L {} ]", flag.display()));
     let _line = world.line();
     let mut ann = world.agent("ann");
     ann.start("One");
@@ -253,7 +255,7 @@ fn landing_the_same_again_gives_the_check_another_try() {
     ann.land("One");
     world.settled();
     assert!(ann.news().contains("fails the check"));
-    std::fs::write(&flag, "").unwrap();
+    std::os::unix::fs::symlink("anywhere", &flag).unwrap();
     ann.land("One");
     world.settled();
     assert!(ann.news().contains("S3 landed"));
@@ -286,6 +288,33 @@ fn a_collision_in_the_line_goes_back_with_both_sides() {
     world.settled();
     assert!(!world.trunk()["a.txt"].contains("<<<"));
     assert_eq!(world.column("SELECT state FROM submissions ORDER BY id"), ["landed", "landed", "collided", "landed"]);
+}
+
+/// start said to land it again, and land that there is nothing: an agent went round and round like that.
+#[test]
+fn what_came_back_and_is_on_trunk_by_now_can_be_closed_and_not_landed() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ben.start("Uno");
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    ben.write("a.txt", &CODE.replace("one", "uno"));
+    ann.land("Digits");
+    ben.land("Italian");
+    let _line = world.line();
+    world.settled();
+    let next = |answer: &serde_json::Value| answer["came_back"][0]["next"].as_str().unwrap().to_string();
+    assert!(next(&ben.ok("start", json!({}))).contains("land again"));
+    // They agree with trunk.
+    let trunk = world.trunk()["a.txt"].clone();
+    ben.write("a.txt", &trunk);
+    ben.save();
+    let back = next(&ben.ok("start", json!({})));
+    assert!(back.contains("task --state done") && !back.contains("land"), "{back}");
+    assert!(ben.fails("land", json!({ "summary": "Italian", "why": "-" })).is("nothing_to_land"));
+    ben.ok("task", json!({ "state": "done", "note": "Digits are fine." }));
+    assert_eq!(ben.ok("start", json!({}))["nothing"], "Nothing is left for you.");
 }
 
 #[test]
@@ -349,13 +378,28 @@ fn whoever_lands_again_and_only_says_what_is_new_loses_nothing_of_what_was_said_
 }
 
 #[test]
+fn what_was_said_before_and_is_said_again_in_better_words_is_told_once() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.ok("land", json!({ "summary": "One", "why": "Zero looked like a debt to all who read it.", "ruled_out": "A dash, for 3 of 9 took it for a minus." }));
+    ann.write("a.txt", "1\n2\n");
+    ann.ok("land", json!({ "summary": "One", "why": "Zero looked like a debt to nearly all who read it.", "ruled_out": "A dash, for 3 of 9 people took it for a minus. A dot." }));
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.column("SELECT why || ' / ' || ruled_out FROM changes WHERE id > 2"), ["Zero looked like a debt to nearly all who read it. / A dash, for 3 of 9 people took it for a minus. A dot."]);
+}
+
+#[test]
 fn whoever_lands_the_same_again_without_more_keeps_the_words_and_the_proof() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("true");
     let mut ann = world.agent("ann");
     ann.start("One");
     ann.write("a.txt", "1\n");
-    let step = json!({ "summary": "Counts from one", "why": "Zero looked like a debt.", "ruled_out": "A dash.", "people": "Lists begin with one.", "proof": ["It counts."], "more": true });
+    let step = json!({ "summary": "Counts from one", "why": "Zero looked like a debt.", "ruled_out": "A dash.", "people": "Lists begin with one.", "proof": ["It counts from 1"], "more": true });
     ann.ok("land", step.clone());
     ann.ok("land", step);
     ann.ok("land", json!({ "summary": "Done", "why": "That was all." }));
@@ -459,7 +503,7 @@ fn what_nobody_wants_is_not_built_again() {
     ben.ok("undo", json!({ "what": "C4", "why": "No digits, as the boss says." }));
     assert_eq!(states(), ["cancelled", "open"]);
     ben.ok("task", json!({ "task": "T3", "state": "cancelled", "note": "No digits." }));
-    assert_eq!(ann.ok("start", json!({}))["next"], "Stop.");
+    assert_eq!(ann.ok("start", json!({}))["next"], super::world::DONE);
     // Whoever changes their mind gets it back.
     boss.ok("undo", json!({ "what": "C5", "why": "They look good after all." }));
     assert_eq!(states(), ["done", "cancelled"]);
@@ -489,6 +533,23 @@ fn whoever_undoes_settles_what_stands_on_it() {
     let asked = boss.ok("undo", json!({ "what": "C4", "why": "I liked it." }));
     assert!(asked["next"].as_str().unwrap().contains("the team"), "{asked:#}");
     assert!(ann.ok("start", json!({}))["to_settle"][0] == "a.txt");
+}
+
+#[test]
+fn whoever_wants_the_same_taken_back_hears_how_it_went_for_the_first() {
+    let world = World::with(&[("a.txt", "1\n")]);
+    let [mut ann, mut ben, mut cid] = ["ann", "ben", "cid"].map(|name| world.agent(name));
+    ann.start("Two");
+    ann.write("a.txt", "2\n");
+    ann.land("Two");
+    world.check("grep -q 2 a.txt");
+    let undo = json!({ "what": "C3", "why": "One was better." });
+    ben.ok("undo", undo.clone());
+    assert_eq!(cid.lost("c1", "undo", undo.clone())["next"], "ben takes C3 back already.");
+    let _line = world.line();
+    world.settled();
+    assert_eq!(cid.again("c1", "undo", undo)["not_landed"], "S3 of ben fails the check \"test\".");
+    assert!(ben.news().contains("fails the check"));
 }
 
 /// Something is wrong with the computer until `well` puts it right.
@@ -609,8 +670,9 @@ fn proof_is_kept_by_its_contents() {
     ann.write("old.png", "old");
     ann.write("new.png", "new");
     ann.write("net.html", "<main><img src='https://example.com/a.png'></main>");
-    let land = |proof: &str| json!({ "summary": "One", "why": "-", "proof": [proof, "1.4 s -> 2 ms"] });
-    assert!(ann.fails("land", land("gone.png")).is("no_proof"));
+    let land = |proof: &str| json!({ "summary": "One", "why": "-", "proof": [proof, "1.4 s -> `2 ms`"] });
+    assert!(ann.fails("land", land("gone.png")).is("bad_proof"));
+    assert!(ann.fails("land", land("/timetable")).next[0].contains("a picture"));
     assert!(ann.fails("land", land("net.html")).is("bad_proof"));
     // What the website wouldn't show is refused while somebody can still give something else.
     for unseen in ["new.svg", "new.mov", "new.avif"] {
@@ -623,11 +685,11 @@ fn proof_is_kept_by_its_contents() {
     let proof: serde_json::Value = serde_json::from_str(&proof).unwrap();
     assert_eq!((proof[0]["type"].as_str(), proof[0]["blob"].as_str()), (Some("image/png"), Some(knujia_core::Hash::of(b"new").to_string().as_str())));
     assert_eq!(proof[1], json!({ "text": "2 ms", "before": { "text": "1.4 s" } }));
-    // The first is what people see, and a number is one they can see.
+    // People see the first that says something to them. A sentence about code or tests doesn't.
     ann.write("a.txt", "b");
-    let two = json!({ "summary": "Two", "why": "-", "people": "It is faster", "proof": ["1.4 s -> 2 ms"] });
+    let two = json!({ "summary": "Two", "why": "-", "people": "It is faster", "proof": ["split/order.py: only total() is faster", "All tests pass", "105 tests of landing pass", "Unit tests: 19 -> 24", "total() 1.4 s -> 2 ms", "1.4 s -> 2 ms"] });
     let id = ann.ok("land", two)["landed"].as_str().unwrap().parse().unwrap();
-    assert_eq!(world.project.outcome(id).unwrap().proof, Some(knujia_hub::view::Proof::Race("1.4 s".into(), "2 ms".into())));
+    assert_eq!(world.project.outcome(id).unwrap().proof, Some(knujia_hub::view::Proof::Text { before: Some("1.4 s".into()), now: "2 ms".into() }));
 }
 
 #[test]
@@ -763,6 +825,8 @@ fn land_answers_with_the_outcome_if_it_is_known_in_a_moment() {
     world.settled();
     assert_eq!(ann.again("first", "land", land.clone())["landed"], "C3");
     drop(line);
+    // However long it took on a busy computer.
+    world.project.write(|tx| tx.run("UPDATE check_runs SET ms = 1", ()).map(drop)).unwrap();
     ann.write("a.txt", &CODE.replace("one", "broken"));
     let second = ann.send("second", "land", land.clone()).unwrap();
     assert!(waits(&second) && second.reply.get("handed_in").is_some());
@@ -773,6 +837,46 @@ fn land_answers_with_the_outcome_if_it_is_known_in_a_moment() {
     assert!(back["next"].as_str().unwrap().starts_with("Repair it"), "{back:#}");
     // She knows it now, so it is no news.
     assert!(!format!("{back:#} {}", ann.news()).contains("S3"));
+}
+
+/// "Handed in" helped nobody: they had to find out by themselves how it went.
+#[test]
+fn what_is_said_meanwhile_comes_with_the_outcome() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    world.ran(None, &[(false, None)]);
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    ann.start("Numbers");
+    ann.write("a.txt", "1\n");
+    for (command, args) in [("land", json!({ "summary": "One", "why": "-" })), ("undo", json!({ "what": "C3", "why": "-" }))] {
+        world.project.write(|tx| tx.run("UPDATE check_runs SET ms = 1", ()).map(drop)).unwrap();
+        let waits = |ann: &mut Agent| ann.send(command, command, args.clone()).unwrap().until == [Topic::Landing];
+        assert!(waits(&mut ann));
+        pat.ok("say", json!({ "to": "ann", "text": format!("Is {command} done?") }));
+        assert!(waits(&mut ann));
+        let line = world.line();
+        world.settled();
+        drop(line);
+        let back = ann.again(command, command, args.clone());
+        assert!(back["landed"].is_string() && back["news"].to_string().contains(&format!("Is {command} done?")), "{back:#}");
+    }
+}
+
+#[test]
+fn what_is_said_meanwhile_comes_also_if_the_waiting_ends_without_an_outcome() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    world.ran(None, &[(false, None)]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Numbers");
+    ann.write("a.txt", "1\n");
+    let land = json!({ "summary": "One", "why": "-" });
+    assert_eq!(ann.send("first", "land", land.clone()).unwrap().until, [Topic::Landing]);
+    ben.ok("say", json!({ "to": "ann", "text": "Is it done?" }));
+    let mut answer = ann.send("first", "land", land).unwrap();
+    assert!(answer.reply.get("news").is_none());
+    world.project.waited(&ann.who, "first", &mut answer).unwrap();
+    assert!(answer.reply.get("news").unwrap().to_string().contains("Is it done?") && !answer.until.is_empty());
 }
 
 #[test]
@@ -793,7 +897,7 @@ fn whoever_waits_for_the_outcome_wakes_up_when_it_comes_back() {
     let since = world.project.bell.now();
     let _line = world.line();
     let clock = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-    let limit = std::time::Duration::from_secs(20);
+    let limit = std::time::Duration::from_secs(300);
     let rang = clock.block_on(async { tokio::time::timeout(limit, world.project.bell.wait(&[Topic::Landing], since, tokio::time::Instant::now() + 2 * limit)).await });
     assert!(rang.is_ok() && world.count("SELECT count(*) FROM submissions WHERE state = 'collided'") == 1);
 }
@@ -890,9 +994,7 @@ fn whoever_takes_what_is_best_hears_with_its_landing_what_comes_next() {
     let world = World::new();
     world.check("true");
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    for title in ["One", "Two", "Three"] {
-        ben.ok("task", json!({ "title": title }));
-    }
+    ben.ok("task", json!({ "tasks": [{ "title": "One" }, { "title": "Two" }, { "title": "Three" }] }));
     let land = |summary: &str| json!({ "summary": summary, "why": "-" });
     assert_eq!(ann.ok("start", json!({}))["task"], "T1 One");
     ann.write("a.txt", &CODE.replace("one", "1"));
@@ -931,4 +1033,53 @@ fn whoever_disappears_between_landing_and_the_next_task_has_taken_nothing() {
     let landed = ann.land("One");
     assert!(landed["landed"].is_string() && landed["yours_now"].is_null(), "{landed:#}");
     assert_eq!(world.column("SELECT title FROM tasks WHERE state = 'open' AND agent IS NULL"), ["Two"]);
+}
+
+#[test]
+fn a_solo_agent_hears_no_team_rules_and_stops_on_the_last_land() {
+    let world = World::new();
+    let mut pia = world.person("pia");
+    pia.ok("task", json!({ "title": "First", "spec": "Do first." }));
+    pia.ok("task", json!({ "title": "Second", "spec": "Do second." }));
+    let mut ann = world.agent("ann");
+    let first = ann.ok("start", json!({}));
+    assert!(first.get("team_rules").is_none(), "{first:#}");
+    ann.write("a.txt", "1\n");
+    let landed = ann.land("First");
+    assert!(landed["yours_now"]["next"].as_str().is_some_and(|s| s.contains("without calling start")), "{landed:#}");
+    assert!(landed["yours_now"].get("wish").is_none(), "{landed:#}");
+    ann.write("b.txt", "2\n");
+    let last = ann.land("Second");
+    assert_eq!(last["nothing"], "Nothing is left for you. Stop.", "{last:#}");
+    // As soon as somebody else is here, both hear how a team works, and only once.
+    let mut ben = world.agent("ben");
+    let replies = [ben.start("Colleague work"), ann.save(), ben.save(), ann.save()];
+    assert_eq!(replies.each_ref().map(|reply| reply["team_rules"].to_string().contains("Team active:")), [true, true, false, false], "{replies:#?}");
+}
+
+#[test]
+fn whoever_looks_at_their_own_work_in_line_again_hears_it_when_something_happens() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.rules(json!({ "approvals": 1 }));
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.land("One");
+    let looks = |who: &knujia_hub::Caller, args| world.project.call(who, "", &Call::read("show", args).unwrap(), None, &Blobs::new()).unwrap();
+    let (me, it) = (ann.who.clone(), json!({ "what": "S2" }));
+    assert!(looks(&me, it.clone()).until.is_empty(), "the first look is answered at once");
+    assert!(looks(&ben.who, it.clone()).until.is_empty() && looks(&ben.who, it.clone()).until.is_empty(), "it isn't theirs");
+    assert!(looks(&me, json!({ "what": "S2", "path": "." })).until.is_empty(), "they want to read it");
+    assert_eq!(looks(&me, it.clone()).until, [Topic::Landing, Topic::Inbox("ann".into())]);
+    // Somebody who wants something of them comes first.
+    ben.ok("say", json!({ "to": "ann", "text": "Why one?" }));
+    let told = looks(&me, it.clone());
+    assert!(told.until.is_empty() && told.reply.get("news").unwrap().to_string().contains("Why one?"), "{:?}", told.reply);
+    assert!(!looks(&me, it.clone()).until.is_empty());
+    ben.ok("start", json!({ "what": "S2" }));
+    ben.ok("review", json!({ "verdict": "approve", "text": "Good." }));
+    let _line = world.line();
+    world.settled();
+    let over = looks(&me, it);
+    assert!(over.until.is_empty() && over.reply.get("state").unwrap().to_string().contains("landed"), "{:?}", over.reply);
 }

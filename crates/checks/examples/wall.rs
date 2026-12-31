@@ -14,7 +14,7 @@ fn main() -> knujia_core::Result<()> {
     let dir = tempfile::tempdir()?;
     let slots = Slots::new(dir.path(), 1, &std::env::home_dir().unwrap_or_default(), &[])?;
     slots.keep_free(0);
-    let slot = slots.take(&MemoryStore::default(), *EMPTY_TREE, &Stop::default())?;
+    let slot = slots.take(&MemoryStore::default(), *EMPTY_TREE, |_| false, &Stop::default())?;
     for file in words.map(std::path::PathBuf::from) {
         std::fs::copy(&file, slot.files().join(file.file_name().unwrap_or_default()))?;
     }

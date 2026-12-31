@@ -1,9 +1,9 @@
 //! What people see of a project, without HTML.
 
-use crate::world::World;
+use super::world::World;
 use knujia_core::ids::*;
 use knujia_core::policy::{Check, Measure, Policy};
-use knujia_core::time::{Millis, now};
+use knujia_core::time::{Millis, now, worked};
 use knujia_core::{Hash, objects::EMPTY_TREE};
 use knujia_hub::rows::{Change, ChangeKind, Json};
 use knujia_hub::view::*;
@@ -55,6 +55,43 @@ fn first_id(reply: &Value) -> &str {
 
 fn states(goal: &Goal) -> Vec<(StepState, &str)> {
     goal.steps.iter().map(|s| (s.state, s.text.as_str())).collect()
+}
+
+#[test]
+fn a_part_that_landed_without_a_word_for_people_is_there_in_the_words_of_the_plan() {
+    let world = World::new();
+    let (goal, parts) = wish(&world, "A hall without paper", &["Book a course", "A map of the walls"]);
+    let mut ann = world.agent("ann");
+    ann.ok("start", json!({ "what": parts[0] }));
+    ann.write("book.rs", "fn book() {}");
+    ann.ok("land", json!({ "summary": "A step", "why": "x", "more": true }));
+    let since = now() - HOUR;
+    assert!(world.project.today(since).unwrap().better.is_empty(), "a step isn't the part");
+    ann.write("book.rs", "fn book() -> bool { true }");
+    ann.ok("land", json!({ "summary": "Add book()", "why": "x" }));
+    assert_eq!(states(&world.project.goal(goal, since).unwrap()), [(StepState::Done, "Book a course"), (StepState::Open, "A map of the walls")]);
+    assert_eq!(world.project.today(since).unwrap().better[0].title, "Book a course");
+}
+
+#[test]
+fn nobody_reads_that_something_is_there_while_parts_of_it_are_missing() {
+    let world = World::new();
+    let (_, parts) = wish(&world, "A hall without paper", &["Dark mode works"]);
+    let (mut ann, mut bob) = (world.agent("ann"), world.agent("bob"));
+    let titles = || world.project.today(now() - HOUR).unwrap().better.iter().map(|outcome| outcome.title.clone()).collect::<Vec<_>>();
+    ann.ok("start", json!({ "what": parts[0] }));
+    ann.write("dark.rs", "fn dark() {}");
+    let split = ann.ok("task", json!({ "task": parts[0], "tasks": [{ "title": "Choose the colours" }] }));
+    ann.ok("land", json!({ "summary": "Add dark()", "why": "x" }));
+    assert!(titles().is_empty(), "{split:#}");
+    bob.ok("start", json!({ "what": "Choose the colours" }));
+    bob.write("colours.rs", "fn colours() {}");
+    bob.ok("land", json!({ "summary": "Add colours()", "why": "x" }));
+    assert!(titles().is_empty());
+    ann.ok("start", json!({ "what": parts[0] }));
+    ann.write("dark.rs", "fn dark() { colours() }");
+    ann.ok("land", json!({ "summary": "Use them", "why": "x" }));
+    assert_eq!(titles(), ["Dark mode works"]);
 }
 
 #[test]
@@ -117,7 +154,7 @@ fn what_did_not_hold_is_one_hole_until_it_works() {
     sql(&world, "UPDATE submissions SET state = 'failed', people = 'Undo works in the list'");
     let found = world.project.goal(goal, 0).unwrap();
     assert_eq!(states(&found)[0], (StepState::Failed, "Undo works in the list"));
-    assert_eq!(found.steps[0].say, "ann tried it, but it didn’t hold. So you didn’t get it.");
+    assert_eq!(found.steps[0].say, "ann tried it, but it didn’t work yet.");
     made_at(&world, "ann", Some(parts[0]), "Undo works in the list", json!({}), now() + 5, *EMPTY_TREE);
     let found = world.project.goal(goal, 0).unwrap();
     assert_eq!(states(&found)[0].0, StepState::Done);
@@ -206,7 +243,7 @@ fn a_question_says_what_happens_without_an_answer() {
     assert_eq!(look()[0].answer.as_deref(), Some("Only here"));
     assert_eq!(look()[1].options, [("Only here".into(), "nothing leaves your Mac".into()), ("Everywhere".into(), String::new())]);
     assert!(look()[1].answer.is_none() && look()[1].until > now());
-    ben.ok("say", json!({ "reply_to": asked, "text": "Everywhere" }));
+    ben.ok("say", json!({ "to": asked, "text": "Everywhere" }));
     assert_eq!(look()[1].answer.as_deref(), Some("Everywhere"));
     assert!(world.project.said(Place::Today(0)).unwrap().is_empty(), "an answer to a question isn't also something that was said");
 }
@@ -263,6 +300,75 @@ fn a_wish_that_came_true_at_once_is_what_came_of_it() {
     assert_eq!(shown(0, &[number.clone(), number.clone(), number]), None);
 }
 
+/// Rows for `n` tasks, numbered from 1 as `i`.
+fn many(world: &World, n: usize, insert: &str) {
+    sql(world, &format!("WITH RECURSIVE all_of(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM all_of WHERE i < {n}) {insert}"));
+}
+
+#[test]
+fn every_wish_that_came_true_without_a_word_is_news_once() {
+    let world = World::new();
+    let came_true = |since| (world.project.today(since).unwrap().all, world.project.glance("ben").unwrap().better);
+    let done = |world: &World, words: &str| {
+        let (id, _) = wish(world, words, &[]);
+        world.person("ben").ok("task", json!({ "task": id, "state": "done", "note": "It is there." }));
+        id
+    };
+    let first = done(&world, "A page about tides");
+    let since = now();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    // What was told already doesn't hide what nobody has heard of.
+    for i in 0..21 {
+        done(&world, &format!("Wish {i}"));
+    }
+    assert_eq!((came_true(0), came_true(since)), ((22, 22), (21, 22)));
+    assert!(world.project.today(0).unwrap().came_true.len() < 22, "nobody looks at all of them");
+    for i in 0..21 {
+        let told = done(&world, &format!("Told {i}"));
+        made(&world, "ann", Some(told), "It says when to swim", json!({}));
+    }
+    assert_eq!(came_true(0), (43, 43));
+    // Whoever gives an old wish another name, or says once more that it is done, doesn't make it come true again.
+    let ben = &mut world.person("ben");
+    ben.ok("task", json!({ "task": first, "title": "Tides" }));
+    ben.ok("task", json!({ "task": first, "state": "done", "note": "It is there, really." }));
+    assert_eq!(came_true(since), (42, 43));
+    ben.ok("task", json!({ "task": first, "state": "open" }));
+    ben.ok("task", json!({ "task": first, "state": "done", "note": "Now with the moon." }));
+    assert_eq!(came_true(since), (43, 43));
+}
+
+#[test]
+fn words_that_did_not_land_are_no_news_of_a_wish_that_came_true() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    world.check("true");
+    let (id, _) = wish(&world, "A page about tides", &[]);
+    let mut ann = world.agent("ann");
+    ann.start(&id.to_string());
+    ann.write("a.txt", "two\n");
+    ann.ok("land", json!({ "summary": "Two", "why": "It is two.", "people": "It shows the tides" }));
+    sql(&world, "UPDATE submissions SET state = 'failed'");
+    world.person("ben").ok("task", json!({ "task": id, "state": "done", "note": "It was there already." }));
+    assert_eq!(world.project.today(0).unwrap().all, 1);
+}
+
+#[test]
+fn a_wish_with_very_many_parts_is_there_at_once() {
+    // Each part with each change would take 2.5 s, and this takes 0.1 s.
+    const N: usize = 10_000;
+    let world = World::new();
+    let (goal, _) = wish(&world, "Everything", &[]);
+    made(&world, "ann", None, "", json!({}));
+    let columns = "c.hash, c.tree, c.kind, c.agent, c.model, c.submission, c.summary, c.why, c.ruled_out, c.detail";
+    many(&world, N, &format!("INSERT INTO tasks (title, spec, priority, state, made_by, wish, goal, people, result, at, updated) SELECT 't', '', 1, 'done', 'ann', '', {}, 'Part ' || i, '', i, i FROM all_of", goal.0));
+    sql(&world, &format!("INSERT INTO changes (id, task, people, at, {}) SELECT 1000000 + t.id, t.id, 'It works', t.at, {columns} FROM tasks t JOIN changes c ON c.id = (SELECT max(id) FROM changes) WHERE t.goal = {}", columns.replace("c.", ""), goal.0));
+    let took = |look: &dyn Fn()| (0..3).map(|_| { let before = worked(); look(); worked() - before }).min().unwrap();
+    let open = took(&|| assert!(world.project.goal(goal, 0).unwrap().steps.iter().any(|s| s.text == format!("Part {N}"))));
+    world.person("ben").ok("task", json!({ "task": goal, "state": "done", "note": "All of it." }));
+    let today = took(&|| assert_eq!(world.project.today(0).unwrap().all, N));
+    assert!(open.max(today) < std::time::Duration::from_secs(1), "{open:?} and {today:?}");
+}
+
 #[test]
 fn what_is_said_about_a_wish_comes_with_the_wish() {
     let world = World::new();
@@ -285,8 +391,8 @@ fn proof_is_only_what_a_browser_can_show_safely() {
         let id = made(&world, "ann", None, "Better", json!({ "proof": [value] }));
         world.project.outcome(id).unwrap().proof
     };
-    assert_eq!(proof(json!({ "kind": "number", "text": "2 ms", "before": { "text": "1.4 s" } })), Some(Proof::Race("1.4 s".into(), "2 ms".into())));
-    assert_eq!(proof(json!({ "kind": "number", "text": "400 things" })), Some(Proof::Number("400 things".into())));
+    assert_eq!(proof(json!({ "kind": "number", "text": "2 ms", "before": { "text": "1.4 s" } })), Some(Proof::Text { before: Some("1.4 s".into()), now: "2 ms".into() }));
+    assert_eq!(proof(json!({ "kind": "number", "text": "400 things" })), Some(Proof::Text { before: None, now: "400 things".into() }));
     let png = Media { hash: blob, kind: "image/png" };
     assert_eq!(proof(json!({ "blob": blob, "type": "image/png" })), Some(Proof::Picture(png.clone())));
     assert_eq!(proof(json!({ "blob": blob, "type": "image/png", "before": { "blob": blob, "type": "image/png" } })), Some(Proof::Pair(png.clone(), png)));
@@ -312,7 +418,7 @@ fn the_team_stands_next_to_what_it_works_on() {
     let names: Vec<_> = team.at_work.iter().map(|w| (w.face.name.as_str(), w.side)).collect();
     assert_eq!(names, [("ann", Some(Side::Right)), ("cat", Some(Side::Left)), ("bob", None)]);
     assert_eq!((team.at_work[0].does.as_str(), team.at_work[0].goal), ("It sees", Some(goal)));
-    assert_eq!(team.at_work[1].does, "looks after what nobody sees");
+    assert_eq!(team.at_work[1].does, "");
     assert_eq!(team.free.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["planner", "dan"]);
     assert_eq!(team.wishes, [(goal, "Search".to_string())]);
 }

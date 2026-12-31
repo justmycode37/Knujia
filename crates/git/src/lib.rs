@@ -10,10 +10,12 @@
 mod import;
 mod mirror;
 mod objects;
+mod past;
 mod program;
 mod write;
 
 pub use mirror::Mirror;
+pub use past::Past;
 
 use knujia_core::Hash;
 use knujia_core::ids::{ChangeId, TaskId};
@@ -31,6 +33,10 @@ pub struct Change {
     /// A person's name or an agent's.
     pub author: String,
     pub person: bool,
+    /// In whose name it goes out, as in "Pat <pat@example.org>". Without one it has an address that
+    /// belongs to nobody, and services that deploy only for people they know leave it alone. An author
+    /// with another name is named, too.
+    pub on_behalf_of: Option<String>,
     /// Empty if unknown.
     pub model: String,
     pub at: Millis,
@@ -95,6 +101,68 @@ pub struct Repository {
     pub remote: Option<String>,
 }
 
+/// Where a person's repository is shared with others.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shared {
+    pub remote: String,
+    pub branch: String,
+    /// Who they are in its commits.
+    pub person: Option<String>,
+}
+
+/// Where the `origin` of a repository is, if whoever sits here may push to it right now, and has in
+/// front of them what everybody gets there: its main branch, not something half done. Trunk holds what is
+/// in the folder, so where Git has something else for that, a submodule or what a filter makes of a file
+/// (Git LFS, git-crypt), it would be replaced there, and what is encrypted could be read by everybody.
+/// Nothing is pushed, nobody is asked for a password, and it takes seconds at most.
+pub fn shared(dir: &Path) -> Option<Shared> {
+    let line = |args: &[&str]| program::ask(dir, args).map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
+    let Repository { branch: Some(branch), .. } = repository(dir)? else { return None };
+    let filtered = program::ask(dir, &["ls-files", "--", ":(exclude,attr:!filter)", ":(exclude,attr:-filter)"])?;
+    if !filtered.is_empty() || program::ask(dir, &["ls-files", "--stage"])?.lines().any(|line| line.starts_with("160000 ")) {
+        return None;
+    }
+    let mut remote = line(&["remote", "get-url", "--push", "origin"])?;
+    if !remote.contains(':') {
+        remote = dir.join(remote).canonicalize().ok()?.to_str()?.into();
+    }
+    let head = program::ask_far(dir, &["ls-remote", "--symref", "--", &remote, "HEAD"])?;
+    let main = head.lines().find_map(|line| line.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD"));
+    if main.is_some_and(|main| main != branch) {
+        return None;
+    }
+    program::ask_far(dir, &["push", "--dry-run", "--no-verify", "--quiet", "--recurse-submodules=no", "--", &remote, "HEAD:refs/heads/knujia-may-push"])?;
+    let person = line(&["config", "user.name"]).zip(line(&["config", "user.email"])).map(|(name, address)| format!("{name} <{address}>"));
+    Some(Shared { remote, branch, person })
+}
+
+/// An address without what stands before the @, for that may be a password. In one can be every
+/// character that would end it elsewhere, so it rather hides too much.
+pub fn without_password(address: &str) -> String {
+    match address.split_once("://").and_then(|(kind, rest)| Some((kind, rest.rsplit_once('@')?.1))) {
+        Some((kind, rest)) => format!("{kind}://…@{rest}"),
+        None => address.into(),
+    }
+}
+
+/// The same for every address in a text.
+fn without_passwords(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace).map(without_password).collect()
+}
+
+/// What people call the place that an address leads to.
+pub fn place(remote: &str) -> String {
+    let rest = remote.split_once("://").map_or(remote, |(_, rest)| rest);
+    let host = rest.split_once('/').map_or(rest, |(host, _)| host);
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host).split(':').next().unwrap_or_default();
+    match host.to_lowercase() {
+        host if host.contains("github") => "GitHub".into(),
+        host if host.contains("gitlab") => "GitLab".into(),
+        host if host.contains('.') && !host.starts_with('.') => host,
+        _ => "your other copy".into(),
+    }
+}
+
 /// Looks at a directory. `None` if it isn't the top of a Git repository with at least one commit.
 pub fn repository(dir: &Path) -> Option<Repository> {
     let ask = |args: &[&str]| program::ask(dir, args);
@@ -105,3 +173,15 @@ pub fn repository(dir: &Path) -> Option<Repository> {
         Repository { branch: line(&["symbolic-ref", "--short", "HEAD"]), remote: line(&["remote", "get-url", "origin"]) }
     })
 }
+
+/// A file that Git has left out here because it was told to, as in a sparse checkout. It isn't deleted.
+pub fn left_out(dir: &Path) -> Option<String> {
+    let files = program::ask(dir, &["ls-files", "-t", "-z"])?;
+    files.split('\0').filter_map(|line| line.strip_prefix("S ")).find(|path| dir.join(path).symlink_metadata().is_err()).map(String::from)
+}
+
+#[cfg(test)]
+extern crate self as knujia_git;
+#[cfg(test)]
+#[path = "../tests/it/main.rs"]
+mod it;

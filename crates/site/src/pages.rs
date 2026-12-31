@@ -2,7 +2,7 @@
 
 use crate::marks::mark;
 use crate::page::{Composer, Page, alone, ask, count, feed};
-use crate::proof::stage;
+use crate::proof::{stage, text};
 use crate::stairs::{flag, stairs, title, told};
 use crate::team::team;
 use knujia_core::Result;
@@ -144,7 +144,7 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
                 // What only the owner of this computer can do something about. It goes away by itself.
                 @if project.is_damaged() { div class="notice" { p { "Something in " (project.name) " is damaged." } (go_back(&project.name, project.copied())) } }
                 @else if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
-                @if !t.better.is_empty() { (news(base, &t, &thing)) } @else if open.is_empty() { (quiet(&found, is_stopped, &lead, &thing)) } @else { (thing) }
+                @if t.all > 0 { (news(base, &t, &thing)) } @else if open.is_empty() { (quiet(&found, is_stopped, &lead, &thing)) } @else { (thing) }
             }),
             ("answered", asks(&answered)),
             ("said", feed(&project.said(view::Place::Today(since))?, false)),
@@ -154,11 +154,11 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
 }
 
 fn news(base: &str, t: &Today, thing: &Html) -> Html {
-    let n = t.better.len();
     // What can be seen comes first, and whatever has nothing to show is only a line.
     let (cards, lines): (Vec<&Outcome>, Vec<&Outcome>) = t.better.iter().partition(|o| o.proof.is_some());
     let cards = &cards[..cards.len().min(SIX)];
     let lines = &lines[..lines.len().min(SIX - cards.len())];
+    let came_true = &t.came_true[..t.came_true.len().min(SIX - cards.len() - lines.len())];
     let when = match t.since {
         Since::Night => " while you slept",
         Since::Away => " while you were away",
@@ -166,10 +166,13 @@ fn news(base: &str, t: &Today, thing: &Html) -> Html {
     };
     html! {
         header {
-            h1 { (count(n)) @if n == 1 { " thing" } @else { " things" } " got better" (when) "." }
+            h1 { (count(t.all)) @if t.all == 1 { " thing" } @else { " things" } " got better" (when) "." }
             (thing)
             @if !cards.is_empty() { ul class="better" { @for o in cards { (card(base, o)) } } }
-            @if !lines.is_empty() { ul class="lines" { @for o in lines { li data-key={ "line" (o.id.0) } { a href={ (base) "/outcome/" (o.id.0) } { (mark(o.who.n, "landed", "", None)) b { (o.title) } } } } } }
+            @if !lines.is_empty() || !came_true.is_empty() { ul class="lines" {
+                @for g in came_true { (line(base, g)) }
+                @for o in lines { li data-key={ "line" (o.id.0) } { a href={ (base) "/outcome/" (o.id.0) } { (mark(o.who.n, "landed", "", None)) b { (o.title) } } } }
+            } }
         }
     }
 }
@@ -188,7 +191,8 @@ fn card(base: &str, o: &Outcome) -> Html {
 
 fn quiet(team: &Team, is_stopped: bool, lead: &str, thing: &Html) -> Html {
     let who = team.at_work.first().map(|w| &w.face).or(team.free.first());
-    alone(who.map_or(0, |f| f.n), who.map_or("gone", |f| if is_stopped { "asleep" } else { f.mood.word() }), "Nothing new yet.", lead, thing)
+    let figure = mark(who.map_or(0, |f| f.n), who.map_or("gone", |f| if is_stopped { "asleep" } else { f.mood.word() }), "huge", None);
+    alone(&figure, &html! { h1 { "Nothing new yet." } }, lead, thing)
 }
 
 /// The first minute: one field, and someone waiting for it.
@@ -209,32 +213,45 @@ fn begin(project: &Project, base: &str, team: &Team) -> Page {
 
 // --- Wishes ---
 
+/// Whoever stands for a wish in one picture: who is on it or made it, or else the flag that is there, or not yet.
+fn face(g: &Goal, size: &str) -> Html {
+    match (g.shown.as_ref(), &g.who) {
+        (Some(o), _) => mark(o.who.n, "landed", size, None),
+        (_, Some(who)) if !g.reached => mark(who.n, "writing", size, None),
+        _ => html! { span class=[(!g.reached).then_some("far")] { (flag()) } },
+    }
+}
+
+/// A wish that there is nothing more to show of.
+fn line(base: &str, g: &Goal) -> Html {
+    html! { li data-key={ "goal" (g.id.0) } { a href={ (base) "/goal/" (g.id.0) } { (face(g, "")) b { "“" (title(&g.wish)) "”" } } } }
+}
+
 fn goals(project: &Project, base: &str, all: &[Goal]) -> Page {
-    let title_of = |came_true: usize| match came_true {
-        0 => "Your wishes".to_string(),
-        1 => "One wish came true.".into(),
-        n => format!("{} wishes came true.", count(n)),
-    };
     let listed: Vec<&Goal> = all.iter().filter(|g| !g.reached).chain(all.iter().filter(|g| g.reached).take(MANY)).collect();
-    // What made several wishes come true is shown with the first of them. The others are only a line.
+    // What made several wishes come true is shown with the first of them. The others are only a line, and so is a wish that there is nothing to say about.
     let is_known = |i: usize, g: &Goal| g.shown.as_ref().is_some_and(|o| listed[..i].iter().any(|g| g.shown.as_ref().is_some_and(|before| before.id == o.id)));
-    let (lines, large): (Vec<_>, Vec<_>) = listed.iter().copied().enumerate().partition(|(i, g)| is_known(*i, g));
+    let (lines, large): (Vec<_>, Vec<_>) = listed.iter().copied().enumerate().partition(|(i, g)| !g.is_told() || is_known(*i, g));
+    // What is still being made stands before what is there.
+    let (made, open): (Vec<_>, Vec<_>) = lines.into_iter().map(|(_, g)| g).partition(|g| g.reached && !large.is_empty());
+    let lines = |all: &[&Goal]| html! { @if !all.is_empty() { ul class="lines" { @for g in all { (line(base, g)) } } } };
     let list = html! {
-        header { h1 { (title_of(all.iter().filter(|g| g.reached).count())) } }
-        ol class="goals" {
-            @for (i, g) in large {
+        header class="unseen" { h1 { "Your wishes" } }
+        (lines(&open))
+        @if !large.is_empty() { ol class="goals" {
+            @for (i, (_, g)) in large.iter().enumerate() {
                 li class=[(i == 0 && g.shown.is_none()).then_some("lead-on")] data-key={ "goal" (g.id.0) } { a class="goal" href={ (base) "/goal/" (g.id.0) } {
                     h2 { "“" (title(&g.wish)) "”" }
                     @match &g.shown {
                         Some(o) => div class="card" { div class="made" { span class="on" { (mark(o.who.n, "landed", "stands", None)) (flag()) }
-                            @if o.proof.is_none() { div class="stage words" { p { (o.title) } } } @else { (stage(base, o, true)) }
+                            @if o.proof.is_none() { div class="stage" { (text(None, &o.title)) } } @else { (stage(base, o, true)) }
                         } },
                         None => (stairs(g, None)),
                     }
                 } }
             }
-        }
-        @if !lines.is_empty() { ul class="lines" { @for (_, g) in lines { li data-key={ "goal" (g.id.0) } { a href={ (base) "/goal/" (g.id.0) } { @if let Some(o) = &g.shown { (mark(o.who.n, "landed", "", None)) } b { "“" (title(&g.wish)) "”" } } } } } }
+        } }
+        (lines(&made))
     };
     Page {
         title: format!("Goals · {}", project.name),
@@ -258,16 +275,18 @@ fn goal(project: &Project, base: &str, g: &Goal, hint: &'static str, to: &str) -
     // What somebody is making, and then the thing itself, if nothing else shows it.
     let who = if g.reached { None } else { g.who.as_ref().map(|who| &who.name) };
     let moment = moments.iter().find(|m| m.at.as_ref() == who).filter(|_| who.is_some() || g.reached && seen.is_none());
+    let wish = html! { h1 class=[(g.wish.chars().count() > 80).then_some("long")] { "“" (g.wish) "”" } };
     Ok(Page {
         title: format!("{} · {}", title(&g.wish), project.name),
         class: "wide",
         own: if seen.is_some() { &["goals", "outcome"] } else { &["goals"] },
         parts: vec![
             ("goal", html! {
-                header { h1 class=[(g.wish.chars().count() > 80).then_some("long")] { "“" (g.wish) "”" } (thing(base, moment)) }
+                @if !g.is_told() { (alone(&face(g, "huge"), &wish, if g.reached { "It came true." } else { told(g, &rest) }, &thing(base, moment))) }
+                @else { header { (wish) (thing(base, moment)) } }
                 @if let Some(o) = seen {
                     div class="proof wished" { (flag()) (stage(base, o, false)) p class="told" { b { a href={ (base) "/outcome/" (o.id.0) } { (o.title) } } span { (o.say) } } }
-                } @else { section class="one" data-play=[new.map(|_| if g.reached { "reached" } else { "step" })] data-new=[new.map(|id| id.0)] {
+                } @else if g.is_told() { section class="one" data-play=[new.map(|_| if g.reached { "reached" } else { "step" })] data-new=[new.map(|id| id.0)] {
                     (stairs(g, Some(&way)))
                     p class="told" aria-live="polite" { b {} span { (told(g, &rest)) } }
                 } }
@@ -297,7 +316,8 @@ fn outcome(project: &Project, base: &str, o: &Outcome) -> Result<Page> {
                     label { input type="radio" name="which" value="now" checked; "Now" }
                 }
             }
-            @if let Some(way) = &o.instead { (fork(way, o.who.n)) }
+            // Whoever would rather have it only has to press on it and send the sentence.
+            @if let Some(way) = &o.instead { label class="instead" for="say" data-write={ "I’d rather have it like this: " (way.split(" because").next().unwrap_or(way).trim_end_matches(',')) } { "Decided against: " (way.trim_end_matches('.')) "." } }
         }
     };
     Ok(Page {
@@ -317,28 +337,10 @@ fn scene(base: &str, o: &Outcome) -> Html {
     }
 }
 
-/// Another way was possible: theirs goes on in their colour, the other one ends. Whoever would
-/// rather have it only has to send the sentence.
-fn fork(way: &str, who: u32) -> Html {
-    let (what, because) = way.find(" because").map_or((way, ""), |at| (way[..at].trim_end_matches(','), way[at..].trim_start()));
-    html! {
-        section class="fork" style={ "--agent:" (crate::marks::colour(who)) } aria-label="Another way was possible" {
-            svg viewBox="0 0 400 96" aria-hidden="true" { path class="ended" pathLength="1" d="M200 26C200 66 300 44 300 94" {} path class="taken" pathLength="1" d="M200 26C200 66 100 44 100 94" {} path class="trunk" d="M200 0V27" {} }
-            p { b { "This way" } }
-            label for="say" data-write={ "I’d rather have it like this: " (what) } { b { (what) } @if !because.is_empty() { small { "Not taken, " (because) } } }
-        }
-    }
-}
-
 // --- Outside of a project ---
 
 /// Every project is a stage, and whoever works there stands on it.
-pub fn projects(all: &[(Option<Glance>, String)], hour: i32) -> Page {
-    let greeting = match hour {
-        4..12 => "Good morning.",
-        12..18 => "Hello.",
-        _ => "Good evening.",
-    };
+pub fn projects(all: &[(Option<Glance>, String)]) -> Page {
     let news = |g: &Option<Glance>| match g {
         None => "It can’t be opened".to_string(),
         Some(g) if g.asks => "There is a question for you".into(),
@@ -349,8 +351,7 @@ pub fn projects(all: &[(Option<Glance>, String)], hour: i32) -> Page {
         },
     };
     let list = html! {
-        // Where there is news, that is the greeting.
-        header class=[all.iter().any(|(g, _)| !news(g).is_empty()).then_some("unseen")] { h1 { (greeting) } }
+        header class="unseen" { h1 { "Your projects" } }
         ul class="projects" {
             @for (g, name) in all {
                 li { a href={ "/p/" (name) } {
@@ -378,7 +379,7 @@ pub fn sign_in() -> Page {
 
 /// The hub begins again for it. The script waits for that, and then loads the page.
 fn go_back(name: &str, copied: Option<Millis>) -> Html {
-    let Some(at) = copied else { return html! { p { "It is too new to have an earlier state. Your agents still have their files: ask one of them to begin it again." } } };
+    let Some(at) = copied else { return html! { p { "It is too new to go back to anything. But your agents still have what they made: ask one of them to begin it again." } } };
     let ago = match (now() - at) / 3_600_000 {
         ..1 => "less than an hour ago".to_string(),
         1 => "an hour ago".into(),
@@ -399,5 +400,5 @@ pub fn damaged(name: &str, copied: Option<Millis>) -> Page {
 
 /// For what isn't there.
 pub fn door(state: &str, title: &str, lead: &str) -> Page {
-    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", alone(0, state, title, lead, &html! {}))], composer: None }
+    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", alone(&mark(0, state, "huge", None), &html! { h1 { (title) } }, lead, &html! {}))], composer: None }
 }

@@ -36,6 +36,7 @@ pub mod landing;
 mod merging;
 mod mind;
 mod mirror;
+mod models;
 mod names;
 mod near;
 mod preview;
@@ -46,6 +47,7 @@ pub mod rows;
 pub mod server;
 mod show;
 mod store;
+mod taken;
 mod talk;
 mod tasks;
 pub mod team;
@@ -57,3 +59,9 @@ pub use bell::Topic;
 pub use hub::{Answer, Caller, Hub};
 pub use project::Project;
 pub use team::Newcomer;
+
+#[cfg(test)]
+extern crate self as knujia_hub;
+#[cfg(test)]
+#[path = "../tests/it/main.rs"]
+mod it;

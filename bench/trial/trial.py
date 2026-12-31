@@ -35,7 +35,7 @@ WAITS = re.compile(r"\bsleep\b|\bnews\b|knujia start\b")
 NO_CACHE = shutil.ignore_patterns("__pycache__")
 NAMES = ["ann", "ben", "cem", "dan", "eve", "fay", "gus", "hal", "ida", "jon"]
 # Nothing of the person who runs this may leak in: not their rules, their accounts, or their hub.
-PRIVATE = re.compile(r"^(CLAUDE|CODEX|KNUJIA|GIT_|GH_|GITHUB_|T3)")
+PRIVATE = re.compile(r"^(CLAUDE|CODEX|ANTIGRAVITY|KNUJIA|GIT_|GH_|GITHUB_|T3)")
 CLEAN = {**{k: v for k, v in os.environ.items() if not PRIVATE.match(k)}, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
@@ -79,11 +79,19 @@ This project is on GitHub (team/split). You work in a clone of your own, {dir}, 
 `news` tells you what has happened since you last asked, as far as it concerns you: free issues, comments, what became of your pull requests. Call it between two issues. If there is nothing it waits for something, up to 5 minutes, so never sleep or poll.
 
 With the others: look at their branches and pull requests (`gh pr list`, `git diff origin/main...origin/BRANCH`) when your work touches theirs, and talk to them with comments on issues and pull requests. If you need code that somebody else is writing, agree on it there, or begin from their branch. If one of them is gone, take over what they had."""
+    GUIDE_SOLO = """\
+This project is on GitHub (team/split). Work in {dir}. Issues say what to do; main is protected by a merge queue.
+
+1. `git fetch` and `gh issue list` show open issues; `gh issue view N --comments` reads one.
+2. Branch from origin/main, edit, test, commit, push, and open a PR (`gh pr create`) with "Closes #N" and why in its body. Re-read the issue before landing: the person comments there when something changes.
+3. `gh pr merge --squash --auto` queues it (merges once tests pass). Move on without waiting; if removed from the queue, a comment says why.
+
+`news` shows new issues, comments, and PR outcomes (waits up to 5m if none; never sleep or poll)."""
     ALL_DONE = "until `gh issue list` is empty and all your pull requests are merged. If all open issues are taken, wait with `news`"
 
     def __init__(self, dir, knujia):
         self.dir = dir
-        self.env = {**CLEAN, "PATH": f"{HERE / 'bin'}:{CLEAN['PATH']}", "TRIAL_GH": str(dir / "github"), "GIT_CONFIG_GLOBAL": str(dir / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
+        self.env = {**CLEAN, "TMPDIR": str(dir / "tmp"), "PATH": f"{HERE / 'bin'}:{CLEAN['PATH']}", "TRIAL_GH": str(dir / "github"), "GIT_CONFIG_GLOBAL": str(dir / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_EDITOR": "true", "GIT_TERMINAL_PROMPT": "0", "GH_CONFIG_DIR": str(dir), "GH_TOKEN": "none"}
         (dir / "gitconfig").write_text("[init]\n defaultBranch = main\n[push]\n autoSetupRemote = true\n[advice]\n detachedHead = false\n")
         os.environ["TRIAL_GH"], os.environ["GIT_CONFIG_GLOBAL"] = str(dir / "github"), str(dir / "gitconfig")
@@ -136,6 +144,9 @@ With the others: look at their branches and pull requests (`gh pr list`, `git di
     def is_begun(self, task):
         issue = self.items("issue")[task - 1]
         return bool(issue["assignees"]) or issue["state"] == "CLOSED"
+
+    def is_done(self, task):
+        return self.items("issue")[task - 1]["state"] == "CLOSED"
 
     def open_tasks(self):
         return sum(i["state"] == "OPEN" for i in self.items("issue"))
@@ -230,11 +241,11 @@ class Knujia:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.hub = f"http://127.0.0.1:{s.getsockname()[1]}"
-        self.env = {**CLEAN, "KNUJIA_HOME": str(dir / "home"), "PATH": f"{dir / 'home/bin'}:{CLEAN['PATH']}"}
+        self.env = {**CLEAN, "TMPDIR": str(dir / "tmp"), "KNUJIA_HOME": str(dir / "home"), "PATH": f"{dir / 'home/bin'}:{CLEAN['PATH']}"}
         shutil.copytree(HERE / "product", self.repo, ignore=NO_CACHE)
         self.pat("init", "split", "--hub", self.hub)
-        self.pat("connect")
-        self.pat("land", "Tell the agents about Knujia", "--why", "So that they find it.")
+        if "handed in:" not in self.pat("connect"):
+            self.pat("land", "Tell the agents about Knujia", "--why", "So that they find it.")
         self.pat("policy", "--set", json.dumps({"checks": [{"name": "tests", "run": " ".join(TESTS)}], "agents": 0}))
 
     def pat(self, *args):
@@ -254,8 +265,14 @@ class Knujia:
     def is_begun(self, task):
         return self.rows(f"SELECT state FROM tasks WHERE id = {task}")[0] != "open"
 
+    def is_done(self, task):
+        return self.rows(f"SELECT state FROM tasks WHERE id = {task}")[0] == "done"
+
     def open_tasks(self):
-        return int(self.rows("SELECT count(*) FROM tasks WHERE state IN ('open', 'taken')")[0])
+        return int(self.rows(
+            "SELECT (SELECT count(*) FROM tasks WHERE state IN ('open', 'taken')) + "
+            "(SELECT count(*) FROM messages WHERE state = 'open' AND sender IN (SELECT name FROM agents WHERE person))"
+        )[0])
 
     @property
     def kicked(self):
@@ -305,10 +322,10 @@ class Knujia:
                 self.pat("task", f"T{task}", "--state", "open", "--note", f"{agent.replaces} has crashed.")
             begun = kn("start", cwd=self.repo)
             if "answer_first" in begun:
-                kn("say", "--reply-to", re.search(r"M\d+", begun["answer_first"])[0], "--text", "Your accountant can read it now.")
+                kn("say", "--to", re.search(r"M\d+", begun["answer_first"])[0], "--text", "Your accountant can read it now.")
                 continue
             if "task" not in begun:
-                if "Stop" in str(begun.get("next")):
+                if "stop" in str(begun.get("next", "")).lower():
                     return
                 continue
             task = int(begun["task"].split()[0][1:])
@@ -441,12 +458,23 @@ def tokens(agents):
 
 def trial(side_of, a):
     dir = Path(tempfile.mkdtemp(prefix="trial-")).resolve()
-    trees, log = dir / "trees", dir / "log"
+    trees, log, tmp = dir / "trees", dir / "log", dir / "tmp"
     trees.mkdir()
     log.mkdir()
+    tmp.mkdir()
+    old_tmpdir, old_tempdir = os.environ.get("TMPDIR"), tempfile.tempdir
+    os.environ["TMPDIR"] = tempfile.tempdir = str(tmp)
     try:
-        return watch(side_of(dir, a.knujia), dir, trees, log, a)
+        side = side_of(dir, a.knujia)
+        if a.agents == 1 and not a.crash and hasattr(side, "GUIDE_SOLO"):
+            side.GUIDE = side.GUIDE_SOLO
+        return watch(side, dir, trees, log, a)
     finally:
+        if old_tmpdir is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = old_tmpdir
+        tempfile.tempdir = old_tempdir
         side_of.close(dir)
         time.sleep(1)
         if a.save:
@@ -474,8 +502,8 @@ def watch(side, dir, trees, log, a):
     agents = [Agent(side, name, a.model, log, crash_at=2 if a.crash and name == NAMES[0] and not a.model else 0) for name in NAMES[: a.agents]]
     now = dir / "now"
     story = {}
-    begun_at = None
     lost = set()
+    export_ready = side.is_done if a.model else side.is_begun
 
     def is_complete():
         return (a.half or {"rounding", "changed_mind"} <= story.keys()) and not side.open_tasks() and wanted <= set(tasks.score(now))
@@ -489,9 +517,7 @@ def watch(side, dir, trees, log, a):
         if "rounding" not in story and tasks.is_rounded(now):
             story["rounding"] = clock()
             side.numbers.append(side.add_task(*tasks.TAKE_BACK))
-        if begun_at is None and not a.half and side.is_begun(side.numbers[tasks.EXPORT - 1]):
-            begun_at = clock()
-        if begun_at is not None and "changed_mind" not in story and clock() - begun_at >= (20 if a.model else 0):
+        if not a.half and "changed_mind" not in story and export_ready(side.numbers[tasks.EXPORT - 1]):
             story["changed_mind"] = clock()
             side.say(side.numbers[tasks.EXPORT - 1], tasks.CHANGED_MIND)
         if a.crash and "crash" not in story and (clock() > 60 or a.half or not a.model):

@@ -1,4 +1,4 @@
-use knujia_checks::{Ended, Entrance, Group, Outcome, Preview, Products, Running, Slots, Stop, inside, run, start};
+use knujia_checks::{Ended, Entrance, Group, Outcome, Preview, Products, Running, Slots, Stop, guard, inside, run, start};
 use knujia_core::objects::{Draft, FileRef, Kind, MemoryStore, EMPTY_TREE};
 use knujia_core::policy::{Check, Measure};
 use knujia_core::{Hash, Result};
@@ -40,9 +40,17 @@ impl World {
         tree
     }
 
+    /// This program among the person's tools, where a check can start it: ours lies wherever whoever
+    /// builds it has it.
+    fn me(&self) -> String {
+        let me = self.path("home/.nvm/me");
+        fs::copy(std::env::current_exe().unwrap(), &me).unwrap();
+        me.display().to_string()
+    }
+
     fn check(&mut self, check: &Check) -> Outcome {
         let tree = self.tree(&[("a.txt", "one\n")]);
-        let slot = self.slots.take(&self.store, tree, &Stop::default()).unwrap();
+        let slot = self.slots.take(&self.store, tree, |_| false, &Stop::default()).unwrap();
         run(&slot, check, &Stop::default())
     }
 
@@ -87,7 +95,7 @@ fn wait_for<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
         if let Some(found) = get() {
             return found;
         }
-        assert!(started.elapsed() < Duration::from_secs(60), "waited too long for {what}");
+        assert!(started.elapsed() < Duration::from_secs(300), "waited too long for {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }

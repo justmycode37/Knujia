@@ -4,7 +4,7 @@ use crate::languages::{Public, Role};
 use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
 use crate::{Change, Kind, Symbol, SymbolChange, last};
 use knujia_core::reply::short;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use tree_sitter::Node;
 
@@ -17,12 +17,26 @@ pub struct Item<'t> {
     body: Option<Node<'t>>,
 }
 
-pub fn items<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
+pub fn walk<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
     let root = parsed.tree.root_node();
     let mut walk = Walk { parsed, exported: exported(parsed, root), out: vec![] };
     walk.inside(root, &Place { prefix: String::new(), level: 1, depth: 0, public: true, says: true }, None);
-    hash_all(parsed, &mut walk.out);
     walk.out
+}
+
+pub fn items<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
+    let mut out = walk(parsed);
+    hash_all(parsed, &mut out, None);
+    out
+}
+
+/// Extracts both outline symbols and identifier uses from one tree in a single leaf walk.
+pub(crate) fn read_parsed(parsed: &Parsed) -> (Vec<Symbol>, HashMap<String, Vec<usize>>) {
+    let mut out = walk(parsed);
+    let mut uses = HashMap::new();
+    hash_all(parsed, &mut out, Some(&mut uses));
+    let symbols = out.into_iter().map(|item| Symbol { signature: short(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect();
+    (symbols, uses)
 }
 
 struct Walk<'t, 'a> {
@@ -228,12 +242,15 @@ pub fn outline(path: &str, text: &[u8]) -> Vec<Symbol> {
     items(&parsed).into_iter().map(|item| Symbol { signature: short(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect()
 }
 
-fn is_markdown(path: &str) -> bool {
+pub(crate) fn is_markdown(path: &str) -> bool {
     [".md", ".mdx", ".markdown"].iter().any(|end| path.to_lowercase().ends_with(end))
 }
 
 /// A grammar for Markdown would cost more than all of this file.
-fn headings(text: &[u8]) -> Vec<Symbol> {
+pub(crate) fn headings(text: &[u8]) -> Vec<Symbol> {
+    if text.len() > crate::MAX_TEXT {
+        return vec![];
+    }
     let text = String::from_utf8_lossy(text);
     let mut found: Vec<(usize, usize, String)> = vec![];
     let mut fence: Option<&str> = None;
@@ -273,12 +290,16 @@ fn add(hash: &mut u64, word: &[u8]) {
     word.iter().chain(&[0]).for_each(|byte| *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3));
 }
 
-/// Hashes the words of every item, without comments and without the items in it.
-fn hash_all(parsed: &Parsed, items: &mut [Item]) {
+/// Hashes the words of every item, without comments and without the items in it. When `uses` is
+/// given, collects identifier uses in the same pass.
+fn hash_all(parsed: &Parsed, items: &mut [Item], mut uses: Option<&mut HashMap<String, Vec<usize>>>) {
     let mut owners: Vec<(usize, usize, usize)> = items.iter().enumerate().map(|(i, item)| (item.node.start_byte(), item.node.end_byte(), i)).collect();
     owners.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
     let (mut next, mut open): (usize, Vec<usize>) = (0, vec![]);
     leaves(parsed.tree.root_node(), |leaf, above| {
+        if let Some(uses) = uses.as_deref_mut() {
+            crate::read::collect(parsed, leaf, above, uses);
+        }
         while next < owners.len() && owners[next].0 <= leaf.start_byte() {
             open.push(next);
             next += 1;
@@ -329,20 +350,20 @@ fn parents(symbols: &[Symbol]) -> Vec<Option<usize>> {
 pub fn changes(old: &[Symbol], new: &[Symbol]) -> Vec<SymbolChange> {
     let (old_parents, new_parents) = (parents(old), parents(new));
     // Two things can have one name. Those that are the same are paired first, then the rest in order.
-    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-    old.iter().enumerate().for_each(|(i, s)| by_name.entry(&s.name).or_default().push(i));
     let mut pairs: Vec<Option<usize>> = vec![None; new.len()];
-    let same = [
-        |a: &Symbol, b: &Symbol| a.usage == b.usage && a.inside == b.inside,
-        |a: &Symbol, b: &Symbol| a.usage == b.usage,
-        |_: &Symbol, _: &Symbol| true,
-    ];
-    for same in same {
-        for (n, symbol) in new.iter().enumerate().filter(|(n, _)| pairs[*n].is_none()).collect::<Vec<_>>() {
-            if let Some(free) = by_name.get_mut(symbol.name.as_str())
-                && let Some(at) = free.iter().position(|o| same(&old[*o], symbol))
+    let mut kept = vec![false; old.len()];
+    let key: [fn(&Symbol) -> (u64, u64); 3] = [|s| (s.usage, s.inside), |s| (s.usage, 0), |_| (0, 0)];
+    for key in key {
+        let mut free: HashMap<(&str, (u64, u64)), VecDeque<usize>> = HashMap::new();
+        old.iter().enumerate().filter(|(o, _)| !kept[*o]).for_each(|(o, s)| free.entry((&s.name, key(s))).or_default().push_back(o));
+        if free.is_empty() {
+            break;
+        }
+        for (n, symbol) in new.iter().enumerate() {
+            if pairs[n].is_none()
+                && let Some(o) = free.get_mut(&(symbol.name.as_str(), key(symbol))).and_then(VecDeque::pop_front)
             {
-                pairs[n] = Some(free.remove(at));
+                (pairs[n], kept[o]) = (Some(o), true);
             }
         }
     }
@@ -362,8 +383,6 @@ pub fn changes(old: &[Symbol], new: &[Symbol]) -> Vec<SymbolChange> {
             Some(_) => {}
         }
     }
-    let mut kept = vec![false; old.len()];
-    pairs.iter().flatten().for_each(|o| kept[*o] = true);
     for (o, symbol) in old.iter().enumerate() {
         if !kept[o] && old_parents[o].is_none_or(|p| kept[p]) {
             report(symbol, symbol.public, Change::Removed);

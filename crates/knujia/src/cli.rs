@@ -130,10 +130,10 @@ fn unknown_option(command: &Command, option: &str) -> Error {
     err!("bad_input", "{} has no option --{}. {known}", command.name, option.split('=').next().unwrap_or(option))
 }
 
-/// A command, and where the agent works if it has just got something to do.
+/// A command, and where the agent works.
 pub fn call(client: &Client, command: &str, args: Value) -> Result<Answer> {
     let mut answer = client.call(command, args)?;
-    if command == "start" && client.agent().is_some() && answer.reply.get("nothing").is_none() {
+    if ["start", "recall"].contains(&command) && client.agent().is_some() {
         answer.reply.put("work_in", client.dir());
     }
     Ok(answer)

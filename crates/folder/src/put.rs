@@ -8,9 +8,9 @@
 use crate::disk::{self, Stat, Way, What};
 use crate::index::{Dir, Entry, Index, Intent, Now, Place, Step};
 use crate::watch::Dirty;
-use crate::{Own, Put, bring, scan};
+use crate::{Own, Put, bring, private, scan};
 use knujia_core::objects::{FileRef, missing};
-use knujia_core::paths::fold_name;
+use knujia_core::paths::{MOST_DIRS, fold_name};
 use knujia_core::wire::Blobs;
 use knujia_core::{Hash, Result, err, fail};
 use rayon::prelude::*;
@@ -29,6 +29,7 @@ pub struct Mover<'a> {
     pub own: &'a Own,
     /// Another directory of the same project.
     pub other: Option<&'a Path>,
+    pub is_persons: bool,
     /// Where things went that were in the way.
     pub kept: &'a mut Option<PathBuf>,
     /// New files wait in `new`, under their path. What was taken away lies next to it, under the
@@ -37,12 +38,22 @@ pub struct Mover<'a> {
     pub new: BorrowedFd<'a>,
     /// How the new files look.
     pub made: Vec<Option<Stat>>,
+    /// The last step has left what was there, and it stays.
+    pub hides: bool,
     /// A directory that wasn't there and went to its place with everything in it.
     pub whole: Option<String>,
 }
 
 /// The number of a step, and the new file that it brings.
 type New<'s> = (usize, &'s str, FileRef);
+
+/// What became of something that was in the way.
+enum Cleared {
+    Yes,
+    Stays,
+    /// It is an edit that the hub doesn't know.
+    Edited,
+}
 
 const WAITING: &str = "moving";
 const NEW: &str = "new";
@@ -72,7 +83,7 @@ impl Mover<'_> {
         }
         // Something that was left behind must not go along with a new directory.
         self.clean_up()?;
-        self.write(&steps, content).inspect_err(|_| _ = self.clean_up())?;
+        self.write(&steps, content).and_then(|()| self.keep_private(&steps)).inspect_err(|_| _ = self.clean_up())?;
         let intent = Intent { place, steps, left_out: left_out.to_vec() };
         if !intent.steps.is_empty() {
             self.index.commit(self.index.place, Some(intent.clone()), &Dir::default()).inspect_err(|_| _ = self.clean_up())?;
@@ -104,7 +115,7 @@ impl Mover<'_> {
         if self.index.files().is_empty() && disk::list(self.root)?.iter().all(|(name, ..)| name == b".knujia") {
             return Ok(false);
         }
-        let mut way = Way::new(self.root);
+        let (mut way, private) = (Way::new(self.root), private::listed(self.own)?);
         for Step { path, after } in steps {
             let now = self.index.files().get(path).now;
             let Some((dir, name)) = way.to(path)? else {
@@ -113,7 +124,7 @@ impl Mover<'_> {
             let same = match (disk::stat(dir, name)?, now) {
                 (Some((What::File(kind), stat)), Some(now)) => kind == now.file.kind && now.stat == Some(stat) || !disk::is_strange(dir, name, &[Some(now.file)])?,
                 // What would never be sent anyway may go: it is ignored, or can't be stored.
-                (Some((What::File(_), _)), None) => scan::is_ignored(self.root, path) || disk::read(dir, name).map_or(true, |found| found.map(|(file, _)| file) == *after),
+                (Some((What::File(_), _)), None) => scan::is_ignored(self.root, path, &private) || disk::read(dir, name).map_or(true, |found| found.map(|(file, _)| file) == *after),
                 // A directory in the place of a file that doesn't exist yet: its files are looked
                 // at when it has to go.
                 (_, now) => now.is_none(),
@@ -123,6 +134,15 @@ impl Mover<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// Before another `.gitignore` comes, or one goes.
+    fn keep_private(&self, steps: &[Step]) -> Result<()> {
+        let rules = steps.iter().filter_map(|step| {
+            let (above, name) = step.path.split_at(step.path.rfind('/').map_or(0, |i| i + 1));
+            (fold_name(name) == ".gitignore").then_some((above, step.after.is_some()))
+        });
+        Ok(private::add(self.own, &private::uncovered(self.root, self.new, &rules.collect())?)?)
     }
 
     /// Makes all new files, in the place where they wait.
@@ -181,7 +201,8 @@ impl Mover<'_> {
             change.set(path, Entry { base: now.map(|now| now.file), now });
         }
         for step in &intent.left_out {
-            change.set(&step.path, Entry { base: step.after, now: self.index.files().get(&step.path).now });
+            let known = self.index.files().get(&step.path);
+            change.set(&step.path, if known.is_hiding() { Entry::hiding(step.after) } else { Entry { base: step.after, ..known } });
         }
         let mut emptied = BTreeSet::new();
         let (mut way, mut new) = (Way::new(self.root), Way::new(self.new));
@@ -193,6 +214,7 @@ impl Mover<'_> {
                 None => Ok(None),
             });
             match now {
+                Ok(Some(_)) if std::mem::take(&mut self.hides) => change.set(&step.path, Entry::hiding(step.after)),
                 Ok(Some(now)) => change.set(&step.path, Entry { base: step.after, now }),
                 stop => {
                     // The directory holds a bit of both then, and that is fine: compared with the old
@@ -354,43 +376,52 @@ impl Mover<'_> {
                 if !is_dir && disk::read(dir, name).is_ok_and(|found| found.map(|(file, _)| file) == to.after) {
                     return Ok(true);
                 }
-                if !self.clear(way, part)? {
-                    return Ok(false);
+                match self.clear(way, part, &to.path)? {
+                    Cleared::Yes => {}
+                    Cleared::Stays => {
+                        self.hides = true;
+                        return Ok(true);
+                    }
+                    Cleared::Edited => return Ok(false),
                 }
             }
         }
         Ok(true)
     }
 
-    /// Gets something out of the way that isn't in any snapshot. What is ignored is kept elsewhere.
-    /// False if it is an edit that the hub doesn't know.
-    fn clear(&mut self, way: &mut Way, path: &str) -> Result<bool> {
+    /// Gets something out of the way of `new` that isn't in any snapshot. What is ignored is kept
+    /// elsewhere, but in a person's folder it stays, and `new` is written down as private.
+    fn clear(&mut self, way: &mut Way, path: &str, new: &str) -> Result<Cleared> {
         way.forget();
-        let Some((dir, name)) = way.to(path)? else { return Ok(false) };
+        let Some((dir, name)) = way.to(path)? else { return Ok(Cleared::Edited) };
         // On a Mac it may be there under a name with other capitals.
         let there = disk::list(dir)?.into_iter().filter_map(|(there, what, _)| Some((String::from_utf8(there).ok()?, what)));
-        let Some((real, what)) = there.into_iter().find(|(there, _)| fold_name(there) == fold_name(name)) else { return Ok(true) };
+        let Some((real, what)) = there.into_iter().find(|(there, _)| fold_name(there) == fold_name(name)) else { return Ok(Cleared::Yes) };
         if what == What::Dir {
-            if real != name {
+            if real != name && path != new {
                 // The same directory, renamed.
                 crate::step()?;
                 rustix::fs::renameat(dir, &*real, dir, name)?;
-                return Ok(true);
+                return Ok(Cleared::Yes);
             }
-            if remove_empty_below(dir, name)? {
-                return Ok(true);
+            if remove_empty_below(dir, name, 0)? {
+                return Ok(Cleared::Yes);
             }
         }
         let there = format!("{}{real}", path.strip_suffix(name).unwrap_or_default());
         let mut dirty = Dirty::default();
         dirty.add(&there, true);
-        let unsent = scan::look(self.root, self.index.files(), &dirty)?.change.edits();
+        let unsent = scan::look(self.root, self.index.files(), &dirty, &private::listed(self.own)?)?.change.edits();
         if unsent.iter().any(|(edit, now)| now.is_some() && edit.strip_prefix(&there).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))) {
-            return Ok(false);
+            return Ok(Cleared::Edited);
         }
         crate::step()?;
+        if self.is_persons {
+            private::add(self.own, &[new.into()])?;
+            return Ok(Cleared::Stays);
+        }
         self.keep(dir, &real, &there)?;
-        Ok(true)
+        Ok(Cleared::Yes)
     }
 
     /// Removes directories in which nothing is left, but not before everything is in its place:
@@ -438,17 +469,18 @@ impl Mover<'_> {
     }
 }
 
-fn read_at(way: &mut Way, path: &str) -> Result<Option<FileRef>> {
+pub fn read_at(way: &mut Way, path: &str) -> Result<Option<FileRef>> {
     let Some((dir, name)) = way.to(path)? else { return Ok(None) };
     Ok(disk::read(dir, name)?.map(|(file, _)| file))
 }
 
-/// Removes a directory that holds nothing but empty directories. Says whether it is gone.
-fn remove_empty_below(dir: BorrowedFd, name: &str) -> Result<bool> {
+/// Removes a directory that holds nothing but empty directories. Says whether it is gone. With too many
+/// in each other it stays, like one with files.
+fn remove_empty_below(dir: BorrowedFd, name: &str, depth: usize) -> Result<bool> {
     let Some(inside) = disk::open_dir(dir, name)? else { return Ok(true) };
     for (below, what, _) in disk::list(inside.as_fd())? {
         let Ok(below) = String::from_utf8(below) else { return Ok(false) };
-        if what != What::Dir || !remove_empty_below(inside.as_fd(), &below)? {
+        if what != What::Dir || depth == MOST_DIRS || !remove_empty_below(inside.as_fd(), &below, depth + 1)? {
             return Ok(false);
         }
     }

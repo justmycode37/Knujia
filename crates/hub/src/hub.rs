@@ -3,9 +3,10 @@
 
 use crate::crew::{self, Host};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
+use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, show, taken, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
-use knujia_core::reply::{Reply, short};
+use knujia_core::policy::Policy;
+use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::Millis;
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err, fail, reply};
@@ -26,14 +27,21 @@ pub struct Hub {
     goes_back: AtomicBool,
 }
 
-/// Who calls. The server knows it from their token.
+/// Who calls. The server knows it from their token, except for the model.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Caller {
     pub name: String,
+    /// In a call: only if it has named one. After [`Project::meet`]: the last one that it has named.
     pub model: String,
     /// What the program it runs in calls the conversation, or nothing.
     pub session: String,
     pub person: bool,
+}
+
+impl Caller {
+    pub fn named(name: &str) -> Caller {
+        Caller { name: name.into(), ..Caller::default() }
+    }
 }
 
 /// One call of a command.
@@ -98,7 +106,7 @@ impl Hub {
             return Ok(project.clone());
         }
         if !self.projects()?.iter().any(|p| p == name) {
-            return Err(err!("no_project", "There is no project \"{name}\".").status(404));
+            return Err(err!("no_project", "The hub has no project \"{name}\".").status(404).next("If it is gone for good, the person can delete .knujia/config.json in its folder, and knujia init makes a new one from what is there."));
         }
         self.load(name)
     }
@@ -112,6 +120,11 @@ impl Hub {
     pub fn stop(&self) {
         let open: Vec<_> = self.open.lock().values().cloned().collect();
         open.iter().filter_map(|project| project.mirror.lock().clone()).for_each(|(_, mirror)| mirror.stop());
+    }
+
+    /// The last thing before the process ends.
+    pub fn end(&self) {
+        self.open.lock().values().for_each(|project| project.crew.end());
     }
 
     /// Whether an error comes from damaged data. A page may be the first that comes across them, so
@@ -172,19 +185,27 @@ impl Project {
         if command.is(Mark::Person) && !who.person {
             return Err(err!("only_people", "Only people can use {}.", command.name).status(403));
         }
-        let ctx = Ctx { project: self, who, id };
         let keeper = matches!(call, Call::Keep(keep) if keep.moment.is_none());
-        self.meet(who, !keeper)?;
+        let who = &self.meet(who, !keeper)?;
+        let ctx = Ctx { project: self, who, id };
         let held = desk.map(|desk| desk::take(&ctx, desk, blobs)).transpose()?;
         if keeper && held.as_ref().is_some_and(|held| held.is_news) {
             // Somebody has edited something, so they are there.
             self.meet(who, true)?;
         }
+        if keeper && who.person {
+            taken::follow(&ctx)?;
+        }
         if let Some(desk) = desk {
             mind::read(&ctx, &desk.read)?;
         }
         let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
-        let Found { mut reply, until } = ctx.run(call)?;
+        let is_origin = matches!(call, Call::Import(_)) || desk.map(|desk| self.read(|view| desk::is_origin(view, &who.name, desk))).transpose()?.unwrap_or(false);
+        let Found { mut reply, until } = ctx.run(call).map_err(|error| match &held {
+            // Whoever hears that there is nothing to land has to know what was left out.
+            Some(held) if !held.left_out.is_empty() && error.is("nothing_to_land") => error.first(format!("The hub can't take these from your directory, so see to that first: {}.", some(not_saved(held), 5))),
+            _ => error,
+        })?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
         // A save may have brought in what they no longer merge with.
         if (held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_))) && reply.get("landed").is_none() {
@@ -193,12 +214,12 @@ impl Project {
         let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until };
         if let Some(held) = held {
             let (to, blobs) = self.read(|view| {
-                let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays))?;
+                let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays), is_origin)?;
                 let blobs = desk::contents(view, &to)?;
                 Ok((to, blobs))
             })?;
             if !command.is(Mark::Internal) {
-                reply.put("not_saved", held.left_out.iter().map(|(path, why)| format!("{}: {why}", short(path, 300))).collect::<Vec<_>>());
+                reply.put("not_saved", not_saved(&held));
             }
             (answer.desk, answer.blobs) = (Some(to), blobs);
         }
@@ -216,16 +237,32 @@ impl Project {
                     answer.until.clear();
                 }
                 reply.put("news", news);
+                let is_team = |view: &View| Ok(talk::here(view)?.iter().any(|name| *name != who.name));
+                // The same call once more, because its answer got lost, gets the same.
+                let is_new = self.team_told.lock().get(&who.name).is_none_or(|told| !id.is_empty() && told == id);
+                if is_new && answer.until.is_empty() && !who.person && self.read(is_team)? {
+                    self.team_told.lock().insert(who.name.clone(), id.into());
+                    reply.put("team_rules", work::TEAM_RULES);
+                }
             }
         }
         answer.reply = reply;
         Ok(answer)
     }
 
+    /// Somebody has waited as long as they can, and it isn't known yet how it went. What was held back
+    /// so that it doesn't end the waiting comes now.
+    pub fn waited(&self, who: &Caller, id: &str, answer: &mut Answer) -> Result<()> {
+        if !answer.until.is_empty() {
+            answer.reply.put("news", talk::news(&Ctx { project: self, who, id }, None)?);
+        }
+        Ok(())
+    }
+
     /// What a person does on the website, with what it is about. Nobody reads the reply there, so their
     /// news waits for a call that is read.
     pub fn on_the_site(&self, who: &Caller, call: &Call, about: &str) -> Result<Reply> {
-        self.meet(who, true)?;
+        let who = &self.meet(who, true)?;
         let ctx = Ctx { project: self, who, id: "" };
         match call {
             Call::Say(a) => talk::send(&ctx, a, about),
@@ -234,17 +271,27 @@ impl Project {
     }
 }
 
+fn not_saved(held: &desk::Held) -> Vec<String> {
+    let mut paths: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    held.left_out.iter().for_each(|(path, why)| paths.entry(why).or_default().push(short(path, 300)));
+    paths.into_iter().map(|(why, paths)| format!("{}: {why}", some(paths, 5))).collect()
+}
+
 impl Ctx<'_> {
     fn run(&self, call: &Call) -> Result<Found> {
         Ok(match call {
             Call::Start(a) => return work::start(self, a),
             Call::Say(a) => talk::send(self, a, "")?,
             Call::Land(a) => return landing::land(self, a),
+            Call::Undo(a) => return work::undo(self, a),
             Call::Save(a) => work::save(self, a)?,
-            Call::Undo(a) => work::undo(self, a)?,
             Call::Task(a) => tasks::task(self, a)?,
             Call::Review(a) => reviews::review(self, a)?,
-            Call::Show(a) => show::show(self, a)?,
+            Call::Show(a) => {
+                // Asked before, or what lands between the two ends the waiting with the old answer.
+                let until = landing::asked_again(self, a)?;
+                return Ok(Found { reply: show::show(self, a)?, until });
+            }
             Call::Recall(_) => mind::recall(self)?,
             Call::Import(a) => mirror::import(self, a)?,
             Call::Keep(a) => mind::moment(self, a)?,
@@ -254,12 +301,22 @@ impl Ctx<'_> {
             Call::Policy(a) => {
                 checking::find(self.project)?;
                 if let Some(set) = &a.set {
-                    self.project.set_policy(self.project.policy().with(set)?)?;
+                    self.project.change_policy(&self.who.name, |policy| policy.with(set))?;
                 }
-                reply! { "policy": serde_json::to_value(&*self.project.policy())? }
+                let mut policy = Policy::clone(&self.project.policy());
+                if let Some(mirror) = &mut policy.mirror {
+                    mirror.remote = knujia_git::without_password(&mirror.remote);
+                }
+                reply! { "policy": serde_json::to_value(policy)?, "trouble": self.project.not_mirrored(), "reason": self.project.refusal() }
             }
         }
         .into())
+    }
+
+    /// Something else that the same call does, and also only once.
+    pub fn step<T>(&self, name: &str, f: impl FnOnce(&Ctx) -> Result<T>) -> Result<T> {
+        let id = if self.id.is_empty() { String::new() } else { format!("{}, {name}", self.id) };
+        f(&Ctx { id: &id, ..*self })
     }
 
     /// The transaction that does what a command is for. If the same call did it before and only its

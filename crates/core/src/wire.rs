@@ -22,6 +22,9 @@ pub struct Request {
     pub args: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk: Option<Desk>,
+    /// What the agent runs on, if its program or it itself says so. That can change with every call.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 /// What an agent's directory holds: a snapshot, and edits on top of it.
@@ -108,22 +111,27 @@ pub fn pack(head: &impl Serialize, blobs: &[(Hash, Arc<[u8]>)]) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Reads JSON that somebody sent. Nothing at all is an empty object.
+pub fn read<T: DeserializeOwned>(json: &[u8]) -> Result<T> {
+    serde_json::from_slice(if json.is_empty() { b"{}" } else { json }).map_err(invalid)
+}
+
+fn invalid(error: serde_json::Error) -> Error {
+    err!("bad_input", "The input is not valid: {error}.")
+}
+
 /// Reads a message. Every content is checked against its hash.
 pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
     let broken = || err!("bad_input", "The message arrived damaged.");
-    let bad = |error: serde_json::Error| -> Error { err!("bad_input", "The input is not valid: {error}.") };
-    if message.is_empty() {
-        return Ok((serde_json::from_str("{}").map_err(bad)?, Blobs::new()));
-    }
-    if message[0] == b'{' {
-        return Ok((serde_json::from_slice(message).map_err(bad)?, Blobs::new()));
+    if matches!(message.first(), None | Some(b'{')) {
+        return Ok((read(message)?, Blobs::new()));
     }
     let (length, rest) = message.split_first_chunk::<4>().ok_or_else(broken)?;
     let (json, mut rest) = rest.split_at_checked(u32::from_be_bytes(*length) as usize).ok_or_else(broken)?;
-    let mut head: Value = serde_json::from_slice(json).map_err(bad)?;
+    let mut head: Value = read(json)?;
     let list = head.as_object_mut().and_then(|map| map.remove("blobs")).unwrap_or_default();
     let mut blobs = Blobs::new();
-    for (hash, size) in serde_json::from_value::<Vec<(Hash, usize)>>(list).map_err(bad)? {
+    for (hash, size) in serde_json::from_value::<Vec<(Hash, usize)>>(list).map_err(invalid)? {
         let (data, after) = rest.split_at_checked(size).ok_or_else(broken)?;
         if Hash::of(data) != hash {
             fail!("damaged", "A file arrived damaged.");
@@ -131,13 +139,13 @@ pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
         blobs.insert(hash, data.into());
         rest = after;
     }
-    Ok((serde_json::from_value(head).map_err(bad)?, blobs))
+    Ok((serde_json::from_value(head).map_err(invalid)?, blobs))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::objects::Kind;
+    use crate::objects::{Entry, Kind, Node, Tree};
     use serde_json::json;
 
     #[test]
@@ -145,7 +153,7 @@ mod tests {
         let data: Arc<[u8]> = b"hello\0world".as_slice().into();
         let hash = Hash::of(&data);
         let edits = [("a".to_string(), Some(FileRef { kind: Kind::File, hash })), ("b".to_string(), None)].into();
-        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }], stays: false }) };
+        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }], stays: false }), model: String::new() };
         let mut packed = pack(&sent, &[(hash, data.clone())]).unwrap();
         let (got, blobs) = unpack::<Request>(&packed).unwrap();
         assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(&sent).unwrap());
@@ -153,6 +161,36 @@ mod tests {
         *packed.last_mut().unwrap() ^= 1;
         assert!(unpack::<Request>(&packed).unwrap_err().is("damaged"));
         assert!(unpack::<Request>(&packed[..packed.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn whatever_arrives_is_a_message_or_an_error() {
+        let data: Arc<[u8]> = b"hello".as_slice().into();
+        let hash = Hash::of(&data);
+        let edits = [("a/b".to_string(), Some(FileRef { kind: Kind::File, hash }))].into();
+        let desk = Desk { workspace: None, tree: hash, stamp: 1, turn: 2, edits, read: vec![], stays: false };
+        let message = pack(&Request { args: json!({ "note": "x" }), desk: Some(desk), model: String::new() }, &[(hash, data)]).unwrap();
+        let tree = Tree::new(["a", "ä"].map(|name| Entry { name: name.into(), node: Node::Dir(hash) }).into()).encode();
+        let mut seed = 5u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..3000 {
+            for (whole, is_message) in [(&message, true), (&tree, false)] {
+                let mut bytes = whole.clone();
+                for _ in 0..1 + below(3) {
+                    let at = below(bytes.len());
+                    match below(4) {
+                        0 => bytes.truncate(at.max(1)),
+                        1 => bytes[at] ^= 1 << below(8),
+                        2 => bytes[at..].iter_mut().take(4).for_each(|byte| *byte = 0xff),
+                        _ => bytes.splice(at..at, b"[{\"a\":".repeat(1 + below(2000))).for_each(drop),
+                    }
+                }
+                if is_message { _ = unpack::<Request>(&bytes) } else { _ = Tree::decode(&bytes) }
+            }
+        }
     }
 
     #[test]

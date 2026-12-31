@@ -107,7 +107,8 @@ pub fn last_number(output: &[u8]) -> Option<f64> {
 }
 
 /// How many tests a command says it has run, all its summaries together. Nearly every runner says
-/// it, as "57 passed", "# pass 57" or "Tests run: 57, Skipped: 2". `None` if it says nothing.
+/// it, as "57 passed", "# pass 57" or "Tests run: 57, Skipped: 2". `None` if it says nothing. One that
+/// failed counts as little as one that was left out: a runner can be told to go on all the same.
 pub fn ran(output: &[u8]) -> Option<i64> {
     let text = String::from_utf8_lossy(output).to_lowercase();
     let (mut passed, mut all, mut left_out) = (None, None, 0);
@@ -118,6 +119,9 @@ pub fn ran(output: &[u8]) -> Option<i64> {
         add(&mut passed, beside(&line, &["passed", "passing", "pass"]));
         add(&mut all, beside(&line, &["tests", "test", "examples", "runs", "run"]));
         left_out += beside(&line, &["skipped", "pending", "ignored", "skips", "disabled", "incomplete"]).unwrap_or(0);
+        if line.contains("fail") {
+            left_out += beside(&line, &["failures", "failure"]).unwrap_or(0) + beside(&line, &["errors", "error"]).unwrap_or(0);
+        }
     }
     passed.or(all.map(|n| (n - left_out).max(0)))
 }
@@ -155,6 +159,9 @@ mod tests {
             ("# tests 12\n# suites 2\n# pass 11\n# skipped 1", Some(11)),
             ("ℹ tests 12\nℹ pass 12", Some(12)),
             ("12 examples, 0 failures, 1 pending", Some(11)),
+            ("12 examples, 1 failure", Some(11)),
+            ("Ran 12 tests in 0.001s\n\nFAILED (failures=2, errors=1)", Some(9)),
+            ("Tests run: 12, Failures: 3, Errors: 1, Skipped: 1", Some(7)),
             ("12 runs, 30 assertions, 0 failures, 0 errors, 1 skips", Some(11)),
             ("OK (12 tests, 30 assertions)", Some(12)),
             ("Tests: 12, Assertions: 30, Skipped: 1.", Some(11)),

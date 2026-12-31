@@ -5,12 +5,20 @@ use std::sync::Arc;
 /// Never worth keeping, or dangerous to share. A project's own file can say otherwise.
 const DEFAULTS: &str = ".DS_Store\nnode_modules/\n__pycache__/\n.venv/\n.env\n.env.*\n!.env.example\n";
 
+/// As many rules as count for one path. Nobody has that many on purpose, and with 100,000 of them a
+/// look at 10,000 new files would take minutes.
+pub const MOST_RULES: usize = 5000;
+
 /// The rules of one file, on top of those from the directories above it.
 pub struct Ignore {
     above: Option<Arc<Ignore>>,
     /// How much of a path belongs to the directory that the file lies in.
     prefix: usize,
     rules: Vec<Rule>,
+    /// How many there still can be further down.
+    room: usize,
+    /// Some were left out.
+    pub is_cut: bool,
 }
 
 struct Rule {
@@ -39,12 +47,14 @@ enum Piece {
 
 impl Ignore {
     pub fn defaults() -> Arc<Ignore> {
-        Arc::new(Ignore { above: None, prefix: 0, rules: parse(DEFAULTS.as_bytes()) })
+        Arc::new(Ignore { above: None, prefix: 0, rules: parse(DEFAULTS.as_bytes()).collect(), room: MOST_RULES, is_cut: false })
     }
 
     /// Adds the rules of a file in the directory `dir`, which is "" or ends with a slash.
     pub fn with(self: &Arc<Ignore>, dir: &str, text: &[u8]) -> Arc<Ignore> {
-        Arc::new(Ignore { above: Some(self.clone()), prefix: dir.len(), rules: parse(text) })
+        let mut all = parse(text);
+        let rules: Vec<Rule> = all.by_ref().take(self.room).collect();
+        Arc::new(Ignore { above: Some(self.clone()), prefix: dir.len(), room: self.room - rules.len(), rules, is_cut: all.next().is_some() })
     }
 
     /// The last rule that fits decides, and a file further down comes before one further up.
@@ -52,8 +62,8 @@ impl Ignore {
         let name = path.rsplit('/').next().unwrap_or_default().as_bytes();
         let mut layer = Some(self);
         while let Some(l) = layer {
-            let inside = &path.as_bytes()[l.prefix..];
-            if let Some(rule) = l.rules.iter().rfind(|r| (is_dir || !r.only_dirs) && r.fits(inside, name)) {
+            let inside: Vec<&[u8]> = path.as_bytes()[l.prefix..].split(|c| *c == b'/').collect();
+            if let Some(rule) = l.rules.iter().rfind(|r| (is_dir || !r.only_dirs) && r.fits(&inside, name)) {
                 return !rule.negated;
             }
             layer = l.above.as_deref();
@@ -63,14 +73,13 @@ impl Ignore {
 }
 
 impl Rule {
-    fn fits(&self, path: &[u8], name: &[u8]) -> bool {
+    fn fits(&self, path: &[&[u8]], name: &[u8]) -> bool {
         if let [Part::Name(pieces)] = self.parts.as_slice() {
-            return (!self.anchored || path.len() == name.len()) && name_fits(pieces, name);
+            return (!self.anchored || path.len() == 1) && name_fits(pieces, name);
         }
-        let path: Vec<&[u8]> = path.split(|c| *c == b'/').collect();
         let is_any = |part: &Part| matches!(part, Part::Any);
         // At the end `**` stands for everything inside, but not for the directory itself.
-        rest(&self.parts, &path, is_any, |part, name| matches!(part, Part::Name(pieces) if name_fits(pieces, name))).is_some_and(<[Part]>::is_empty)
+        rest(&self.parts, path, is_any, |part, name| matches!(part, Part::Name(pieces) if name_fits(pieces, name))).is_some_and(<[Part]>::is_empty)
     }
 }
 
@@ -106,9 +115,9 @@ fn rest<'p, P, T>(pattern: &'p [P], text: &[T], is_wild: impl Fn(&P) -> bool, fi
     Some(&pattern[p..])
 }
 
-fn parse(text: &[u8]) -> Vec<Rule> {
+fn parse(text: &[u8]) -> impl Iterator<Item = Rule> {
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
-    text.split(|c| *c == b'\n').filter_map(rule).collect()
+    text.split(|c| *c == b'\n').filter_map(rule)
 }
 
 /// `None` for lines that say nothing, and for patterns that can't fit anything.
@@ -231,7 +240,7 @@ mod tests {
 
     fn ignored(rules: &str, path: &str) -> bool {
         let (path, is_dir) = path.strip_suffix('/').map_or((path, false), |p| (p, true));
-        Arc::new(Ignore { above: None, prefix: 0, rules: parse(rules.as_bytes()) }).ignores(path, is_dir)
+        Arc::new(Ignore { above: None, prefix: 0, rules: parse(rules.as_bytes()).collect(), room: 0, is_cut: false }).ignores(path, is_dir)
     }
 
     #[test]

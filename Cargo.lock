@@ -428,9 +428,9 @@ name = "knujia-client"
 version = "0.2.0"
 dependencies = [
  "getrandom",
+ "knujia-checks",
  "knujia-core",
  "knujia-folder",
- "knujia-hub",
  "libc",
  "rayon",
  "rustix",
@@ -473,6 +473,7 @@ name = "knujia-core"
 version = "0.2.0"
 dependencies = [
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -513,8 +514,10 @@ dependencies = [
  "hyper",
  "hyper-util",
  "knujia-checks",
+ "knujia-client",
  "knujia-code",
  "knujia-core",
+ "knujia-folder",
  "knujia-git",
  "libc",
  "memchr",

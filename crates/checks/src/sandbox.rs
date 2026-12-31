@@ -1,22 +1,28 @@
 //! What a command may touch. It can read the system and the tools it needs, write only to what is its
 //! own, such as its slot, and reach the network. Closed to it: the person's home with all that is in
-//! it, the hub's data, other slots, agents' directories, other processes, and ways to have others act
-//! for it. The programs of the agents that the hub starts get the same walls.
+//! it, the hub's data, other slots, agents' directories, other processes, terminals, disks, and ways to
+//! have others act for it. The programs of the agents that the hub starts get the same walls.
 //!
 //! None can be put inside another one. A hub that runs in one of ours (our own tests do, as a check)
 //! starts its commands without: the outer one holds them. In a sandbox of somebody else, who may allow
 //! everything, nothing runs.
 //!
-//! On macOS that is Seatbelt. One gap is left, because no rule closes it: a process can read the
-//! arguments and variables of others of the same person. So nothing secret belongs in either.
+//! On macOS that is Seatbelt. What isn't named is closed, so a service that nobody has thought of is no
+//! way out. One gap is left, because no rule closes it: a process can read the arguments and variables
+//! of others of the same person. So nothing secret belongs in either.
 //!
 //! On Linux it is Landlock, from Linux 5.13. Without it nothing runs. Signals to others are only
-//! refused from 6.12. Sockets that are files, such as Docker's, it can't refuse: a check may use
-//! them, an agent gets none at all.
+//! refused from 6.12, and the hub's port only from 6.7. Sockets that are files, such as Docker's, it can
+//! only refuse from its version 9: before that a check may use them, and an agent gets none at all.
+//! The person's terminals lie where new ones would, so nobody gets any. Nothing refuses to change the
+//! mode, the owner or the times of the person's files: Landlock doesn't know these calls, and builds
+//! need them for files of their own.
 
 use crate::Slot;
 use crate::slots::make_dir;
 use knujia_core::{Hash, Result, fail};
+use parking_lot::Mutex;
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -24,8 +30,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Passed on from the hub's environment. Nothing else is, because it may hold secrets.
-const PASSED_ON: [&str; 10] =
-    ["USER", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JAVA_HOME", "DEVELOPER_DIR", "SDKROOT"];
+pub const PASSED_ON: [&str; 13] = [
+    "USER", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "JAVA_HOME", "DEVELOPER_DIR", "SDKROOT",
+];
 
 /// Where tools live in a person's home. Commands see them in theirs, but can't change them. Named
 /// closely, because some keep sign-ins next to them.
@@ -50,6 +57,30 @@ pub struct Walls {
     /// No sockets that are files on Linux, not even its own, because they can't be told from those
     /// of others. Behind some of them somebody starts whatever they are asked to, without walls.
     pub no_sockets: bool,
+    /// May ask the hub, as agents do. For everybody else its address is closed: a product would read
+    /// all projects with what the browser of whoever looks at it sends along.
+    pub asks_hub: bool,
+}
+
+/// The ports of the hubs in this process.
+static HUBS: Mutex<Vec<u16>> = Mutex::new(vec![]);
+
+/// Until it is dropped, nobody who is put behind walls can take the place of the hub on this port,
+/// where whoever asks the hub would send them a token.
+pub struct Guarded(u16);
+
+pub fn guard(port: u16) -> Guarded {
+    HUBS.lock().push(port);
+    Guarded(port)
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        let mut hubs = HUBS.lock();
+        if let Some(at) = hubs.iter().position(|port| *port == self.0) {
+            hubs.swap_remove(at);
+        }
+    }
 }
 
 /// Puts a program behind walls, with a home and a place for temporary files below `dir`, which are
@@ -63,18 +94,52 @@ pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp
     let own = walls.own.iter().map(|path| itself(path)).collect::<Result<_>>()?;
     let whose = walls.whose.as_deref().map(real_path);
     system::confine(command, &Walls { closed: real(&closed), open: real(&walls.open), own, whose: whose.clone(), ..walls.clone() })?;
+    leave_processes(command);
     make_dir(dir, home)?;
     make_dir(dir, tmp)?;
     live_in(command, &dir.join(home), &dir.join(tmp), whose.as_deref())
+}
+
+/// A person may only have so many processes. Of those that are still free, half stay theirs, or whoever
+/// starts others without end would leave them none to stop it with.
+fn leave_processes(command: &mut Command) {
+    let Some(most) = getrlimit(Resource::Nproc).current.filter(|_| !inside()) else { return };
+    let Some(limit) = leaves_half(most, system::running() as u64) else { return };
+    let limit = Some(limit);
+    // SAFETY: it makes a single system call.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, move || Ok(setrlimit(Resource::Nproc, Rlimit { current: limit, maximum: limit })?));
+    }
+}
+
+/// What runs is counted for everybody on the computer, so it can be more than one person may have. Then nothing
+/// is known, and a limit above their own would be refused.
+fn leaves_half(most: u64, running: u64) -> Option<u64> {
+    most.checked_sub(running).map(|free| running + free / 2)
 }
 
 /// Keeps what the hub has open from a program that it starts: one that runs for long would hold the output
 /// of another, whose reader then waits for it. Linux opens nothing that could be passed on.
 pub fn only_its_own(#[cfg_attr(not(target_os = "macos"), expect(unused_variables))] command: &mut Command) {
     #[cfg(target_os = "macos")]
-    // SAFETY: between fork and exec it makes system calls only. What isn't open is an error that harms nobody.
+    // SAFETY: between fork and exec it makes system calls only and touches only stack memory.
     unsafe {
-        std::os::unix::process::CommandExt::pre_exec(command, || Ok((3..libc::getdtablesize()).for_each(|fd| _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))));
+        std::os::unix::process::CommandExt::pre_exec(command, || {
+            let mut fds = [std::mem::MaybeUninit::<libc::proc_fdinfo>::uninit(); 1024];
+            let bytes = libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size_of_val(&fds) as libc::c_int);
+            if bytes >= 0 && (bytes as usize) < size_of_val(&fds) {
+                let count = bytes as usize / size_of::<libc::proc_fdinfo>();
+                for info in &fds[..count] {
+                    let fd = info.assume_init().proc_fd;
+                    if fd >= 3 {
+                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    }
+                }
+            } else {
+                (3..libc::getdtablesize()).for_each(|fd| _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC));
+            }
+            Ok(())
+        });
     }
 }
 
@@ -92,11 +157,12 @@ fn itself(path: &Path) -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
-/// Where everybody leaves files for a while, and other disks. Nobody knows what others have there.
+/// Where everybody leaves files for a while, and other disks: nobody knows what others have there. And what
+/// the system writes down about everything that happens, which whoever may administer the computer can read.
 fn shared() -> Vec<PathBuf> {
-    let others: &[&str] = if cfg!(target_os = "macos") { &["/Volumes"] } else { &["/media", "/mnt"] };
-    let temporary = [Some(std::env::temp_dir()), system::temporary()].into_iter().flatten();
-    ["/tmp", "/var/tmp"].iter().chain(others).map(PathBuf::from).chain(temporary).collect()
+    let others: &[&str] = if cfg!(target_os = "macos") { &["/Volumes", "/Library/Logs", "/var/db/diagnostics"] } else { &["/media", "/mnt"] };
+    let temporary = [std::env::temp_dir()].into_iter().chain(system::temporary());
+    ["/tmp", "/var/tmp", "/var/log"].iter().chain(others).map(PathBuf::from).chain(temporary).collect()
 }
 
 fn walls_of(slot: &Slot) -> Walls {
@@ -105,16 +171,18 @@ fn walls_of(slot: &Slot) -> Walls {
         open: tools(slot.person()),
         own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into_iter().chain(slot.data.clone()).collect(),
         whose: Some(slot.dir().into()),
-        no_sockets: false,
+        ..Walls::default()
     }
 }
 
 /// The command for a slot, to which the program and its arguments are added.
 pub fn command(slot: &Slot) -> Result<Command> {
-    let mut command = Command::new("nice");
+    // It starts outside of the walls and is looked for on the PATH of the check, where that has a
+    // directory of its own on macOS.
+    let mut command = Command::new(if cfg!(target_os = "macos") { "/usr/bin/nice" } else { "nice" });
     command.args(["-n", "10"]);
     confine(&mut command, &walls_of(slot), slot.dir(), "home", "tmp")?;
-    command.current_dir(slot.files()).envs([("CI", "1"), ("TZ", "UTC")]);
+    command.current_dir(slot.files());
     command.envs(slot.data.iter().map(|data| ("DATA", data)));
     Ok(command)
 }
@@ -122,6 +190,11 @@ pub fn command(slot: &Slot) -> Result<Command> {
 /// Gives a program a home that isn't the person's, and of the hub's variables only the harmless ones.
 fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>) -> Result<()> {
     command.env_clear();
+    // Codex, and whatever else is written in Rust, asks the keychain which certificates are good. That
+    // is closed, because it has the person's passwords too. macOS keeps the same ones in a file.
+    if cfg!(target_os = "macos") {
+        command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    }
     command.envs(PASSED_ON.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
     // Apple's libraries don't look at HOME. Xcode's tools keep their paths in a file, and otherwise
     // complain that they can't write elsewhere.
@@ -130,6 +203,8 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
     command.env("TMPPREFIX", tmp.join("zsh"));
     // Chrome doesn't look at TMPDIR, and agents try pages in it.
     command.env("MAC_CHROMIUM_TMPDIR", tmp);
+    // Firefox puts its pages in a sandbox, and there is none inside of another one.
+    command.env("MOZ_DISABLE_CONTENT_SANDBOX", "1");
     command.envs([("TERM", "dumb"), ("LANG", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })]);
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
     if !cfg!(target_os = "macos") {
@@ -142,7 +217,7 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
     let first = "PATH=\"$HOME/bin:$PATH\"\n";
     for (name, text) in [("bin/mktemp", MKTEMP), (".zprofile", first), (".profile", first)] {
         let path = home.join(name);
-        crate::slots::remove(&path);
+        knujia_folder::remove_all(&path);
         fs::OpenOptions::new().write(true).create_new(true).mode(0o755).open(path)?.write_all(text.as_bytes())?;
     }
     let path = std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&path))).unwrap_or(path);
@@ -150,14 +225,15 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
     // Neither do they look at TMPDIR, but they can be given a name below where they put their files.
     // Whoever is in a sandbox already can't, and may not know it: a hub drops most variables.
     let outer = std::env::var_os(SUFFIX);
-    let link = whose.and_then(temporary_link).filter(|link| {
-        _ = fs::remove_file(link);
-        outer.is_none() && std::os::unix::fs::symlink(tmp, link).is_ok()
-    });
-    if let Some(name) = link.as_deref().and_then(Path::file_name).or(outer.as_deref()) {
+    make_dir(home, "Library/Caches")?;
+    let links = whose.map(temporary_links).unwrap_or_default();
+    links.iter().for_each(|link| _ = fs::remove_file(link));
+    let made = outer.is_none() && links.iter().zip([tmp, &home.join("Library/Caches")]).all(|(link, place)| std::os::unix::fs::symlink(place, link).is_ok());
+    let link = links.first().filter(|_| made);
+    if let Some(name) = link.and_then(|link| link.file_name()).or(outer.as_deref()) {
         command.env(SUFFIX, name);
     }
-    if let Some(link) = &link {
+    if let Some(link) = link {
         // Also much shorter: a socket's path may have 104 letters, and the directory of an agent can
         // take most of them. With a slash, because that of the system has one, and for `find`.
         // Chrome wants to be told apart from all others.
@@ -166,9 +242,10 @@ fn live_in(command: &mut Command, home: &Path, tmp: &Path, whose: Option<&Path>)
     Ok(())
 }
 
-/// Leads Apple's libraries to the TMPDIR of whoever works for this directory.
-pub fn temporary_link(whose: &Path) -> Option<PathBuf> {
-    Some(system::temporary()?.join(format!("kn-{}", &Hash::of(real_path(whose).as_os_str().as_encoded_bytes()).to_string()[..8])))
+/// Lead Apple's libraries to the TMPDIR of whoever works for this directory, and to their caches.
+pub fn temporary_links(whose: &Path) -> Vec<PathBuf> {
+    let name = format!("kn-{}", &Hash::of(real_path(whose).as_os_str().as_encoded_bytes()).to_string()[..8]);
+    system::temporary().iter().map(|place| place.join(&name)).collect()
 }
 
 const SUFFIX: &str = "DIRHELPER_USER_DIR_SUFFIX";
@@ -189,7 +266,8 @@ exec /usr/bin/mktemp -p "${TMPDIR%/}" "$@"
 mod system {
     use super::*;
     use knujia_core::err;
-    use std::ffi::{CStr, CString, c_char, c_int};
+    use std::collections::BTreeSet;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
 
     unsafe extern "C" {
@@ -197,22 +275,46 @@ mod system {
         fn sandbox_check(pid: c_int, operation: *const c_char, kind: c_int, ...) -> c_int;
     }
 
-    /// What a question is about: a path, or the name of a service.
-    const PATH: c_int = 1;
-    const SERVICE: c_int = 2;
+    /// What a question is about: the name of a service. The system's log needs no word about it.
+    const SERVICE: c_int = 2 | 0x4000_0000;
 
-    /// Services that nobody offers. Our walls refuse the first, with a mark behind it, and never the other.
+    /// Services that nobody offers. Our walls allow the first, and one with a mark behind it. The
+    /// others are refused, like whatever they don't name.
+    const WALLS: &str = "knujia.walls";
     const REFUSED: &str = "knujia.refused";
-    const OPEN: &str = "knujia.open";
+    /// The walls of older hubs refuse the one above and allow all others. This tells them from ours.
+    const NOBODY: &str = "knujia.nobody";
 
-    /// Whether these are walls like ours, and not just any sandbox: whoever is in ours can't send others a
-    /// signal, and neither read nor write where everybody leaves files.
+    /// What the system does for whoever asks happens outside of the walls. So these are the only ones.
+    const SERVICES: [&str; 11] = [
+        // Who has which number.
+        "com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership",
+        "com.apple.system.notification_center", "com.apple.logd", "com.apple.diagnosticd", "com.apple.bsd.dirhelper",
+        // Which files change. Whoever builds again when that happens needs it.
+        "com.apple.FSEvents",
+        "com.apple.SystemConfiguration.configd",
+        // Who runs, for `pgrep` and `pkill`, with which tools end what they have started. `ps` says it too.
+        "com.apple.sysmond",
+        // Whether a certificate is good.
+        "com.apple.trustd", "com.apple.trustd.agent",
+    ];
+
+    /// Chrome doesn't start without them, not even without a window. See [`give_up_rights`].
+    const WINDOWS: [&str; 2] = ["com.apple.windowserver.active", "com.apple.coreservices.launchservicesd"];
+
+    /// In a person's home. See [`give_up_rights`].
+    const ASKED_FOR: [&str; 6] = ["Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage", "Library/Containers"];
+
+    /// By such names the parts of a browser find each other.
+    const OWN: &str = r"^(org\.chromium|com\.google\.[Cc]hrome)\.[A-Za-z.]*(MachPortRendezvousServer|child_port_handshake)\.|^org\.mozilla\.machname\.";
+
+    /// Whether these are walls like ours, and not just any sandbox.
     pub fn inside() -> bool {
-        let me = std::process::id() as c_int;
-        // SAFETY: a question about signals takes nothing further, one about files takes a path.
-        let signals = unsafe { sandbox_check(me, c"signal".as_ptr(), 0) };
-        let files = [c"file-read-data", c"file-write-create"].map(|operation| unsafe { sandbox_check(me, operation.as_ptr(), PATH, c"/private/tmp".as_ptr()) });
-        signals == 1 && files == [1, 1]
+        walled(std::process::id() as c_int)
+    }
+
+    pub fn walled(pid: c_int) -> bool {
+        marked(pid, WALLS, REFUSED)
     }
 
     pub fn confine(command: &mut Command, walls: &Walls) -> Result<()> {
@@ -222,18 +324,21 @@ mod system {
         // SAFETY: asks about this process, with no operation and so without further arguments.
         if unsafe { sandbox_check(std::process::id() as c_int, std::ptr::null(), 0) } != 0 {
             return Err(err!("no_walls", "This hub was started in the sandbox of another program, where it can't keep what it starts in its place. So nothing runs here.")
-                .next(format!("End this hub, process {}. The next command that is typed outside of that sandbox starts another one.", std::process::id())));
+                .next("knujia stop, typed outside of that sandbox. The next command there starts another hub."));
         }
         command.args(["/usr/bin/sandbox-exec", "-p", &profile(walls)]);
         Ok(())
     }
 
-    /// Where Apple's libraries put temporary files, whatever TMPDIR says.
-    pub fn temporary() -> Option<PathBuf> {
-        let mut text = [0u8; 1024];
-        // SAFETY: it writes no more than the size it is given, and ends the text with a zero.
-        let length = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, text.as_mut_ptr().cast(), text.len()) };
-        CStr::from_bytes_until_nul(&text).ok().filter(|_| length > 0).map(|text| Path::new(std::ffi::OsStr::from_bytes(text.to_bytes())).into())
+    /// Where Apple's libraries put temporary files, whatever TMPDIR says, and what is worth keeping.
+    pub fn temporary() -> Vec<PathBuf> {
+        let place = |name| {
+            let mut text = [0u8; 1024];
+            // SAFETY: it writes no more than the size it is given, and ends the text with a zero.
+            let length = unsafe { libc::confstr(name, text.as_mut_ptr().cast(), text.len()) };
+            CStr::from_bytes_until_nul(&text).ok().filter(|_| length > 0).map(|text| Path::new(std::ffi::OsStr::from_bytes(text.to_bytes())).into())
+        };
+        [libc::_CS_DARWIN_USER_TEMP_DIR, libc::_CS_DARWIN_USER_CACHE_DIR].into_iter().filter_map(place).collect()
     }
 
     /// The last rule that fits counts.
@@ -241,35 +346,93 @@ mod system {
         let below = |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<String>();
         let own = below(&walls.own);
         // The last rule that fits counts, so whatever lies in something else comes after it.
-        let closed = walls.closed.iter().map(|path| (path, "(deny file-read* (subpath PATH)) (allow file-read-metadata (subpath PATH))"));
+        let closed = walls.closed.iter().map(|path| (path, "(deny file-read* (subpath PATH))"));
         let mut read: Vec<_> = closed.chain(walls.open.iter().map(|path| (path, "(allow file-read* (subpath PATH))"))).collect();
         read.sort_by_key(|(path, _)| path.components().count());
         let read: String = read.iter().map(|(path, rule)| rule.replace("PATH", &quoted(path))).collect();
-        let mark = walls.whose.iter().map(|whose| format!("(deny mach-lookup (global-name \"{}\"))", mark(whose))).collect::<String>();
+        // Whoever finds out where they are looks at each directory on the way, and at links. With the same right
+        // for all that is closed, FSEvents would tell the name of every file that changes in there.
+        let ways = walls.own.iter().chain(&walls.open).flat_map(|path| path.ancestors().skip(1));
+        let ways: BTreeSet<_> = ways.chain(walls.closed.iter().map(PathBuf::as_path)).collect();
+        let ways = ways.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
+        let mark = walls.whose.iter().map(|whose| format!("(global-name \"{}\")", mark(whose))).collect::<String>();
         let roots = walls.own.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
         let roots = if roots.is_empty() { roots } else { format!("(deny file-write-unlink file-write-create {roots})") };
+        // The walls refuse first, so with that closed the person isn't asked for anything. Not even names are
+        // told in there: each file has a number, and the system gives its path to whoever tries them all.
+        let asked_for = format!(r#"(deny file-read* file-test-existence (regex #"^/Users/[^/]+/({})(/|$)"))"#, ASKED_FOR.join("|"));
+        let has_windows = disclaim().is_some() && !walls.own.iter().chain(&walls.open).any(|path| is_asked_for(path));
+        let (windows, asked_for): (&[&str], _) = if has_windows { (&WINDOWS, asked_for) } else { (&[], String::new()) };
+        let hubs = if walls.asks_hub { "(deny network-bind (local ip \"*:PORT\"))" } else { "(deny network-bind (local ip \"*:PORT\")) (deny network-outbound (remote ip \"*:PORT\"))" };
+        let hubs = HUBS.lock().iter().map(|port| hubs.replace("PORT", &port.to_string())).collect::<String>();
+        let services = SERVICES.iter().chain(windows).map(|name| format!("(global-name \"{name}\")")).collect::<String>();
+        // What isn't named is closed, above all what others would do for whoever asks: settings, disks,
+        // links and files that open an app, the keychain, the clipboard. In /dev are also terminals,
+        // in which the person types passwords, and disks.
         // `ps` belongs to root, and nothing like that starts in a sandbox. Tests ask it whether their
         // server has ended. It tells them nothing that they couldn't find out themselves.
-        // Some programs need the keychain's service to check certificates. It only gives away what is
-        // in files that one can read, and those of the person are closed.
+        // Apple's `diff` copies what comes from a pipe to a file in /tmp, wherever TMPDIR is, and removes it
+        // before it writes.
         // Sockets that are files belong to others: Docker, the SSH agent.
         format!(
-            r#"(version 1) (allow default)
-            (deny file-read* (regex #"/\.knujia(/|$)"))
-            {read}
-            (allow file-read* (literal "/dev/null"))
-            (deny file-write*)
-            (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/ptmx")
-                (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
-            (allow pseudo-tty)
-            (deny file-read* file-write* (literal "/dev/tty"))
-            (allow file-read* file-write* {own}) {roots}
-            (deny signal) (allow signal (target same-sandbox))
+            r#"(version 1) (deny default)
+            (allow process-exec process-fork file-read* file-ioctl sysctl-read ipc-posix* ipc-sysv* network* pseudo-tty)
+            (allow signal process-info* system-sched mach-priv-task-port mach-task-name (target same-sandbox))
+            (deny file-read* (regex #"/\.knujia(/|$)") (regex #"^/dev/"))
+            {read} {asked_for}
+            (allow file-read-metadata (vnode-type SYMLINK) {ways})
+            (allow file-read* (regex #"^/dev/u?random$"))
+            (allow file-read* file-write* (regex #"^/dev/(null|zero|ptmx|dtracehelper|fd(/.*)?|std(in|out|err))$") (regex #"^/private/tmp/diff\.[A-Za-z0-9]+$") {own}
+                (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
+            {roots}
             (allow process-exec (with no-sandbox) (literal "/bin/ps"))
-            (deny appleevent-send) (deny lsopen) (deny job-creation) (deny authorization-right-obtain)
-            (deny mach-lookup (global-name "com.apple.pasteboard.1") (global-name "{REFUSED}")) {mark}
-            (deny network-outbound (subpath "/")) (allow network-outbound (literal "/private/var/run/mDNSResponder") {own})"#
+            (allow mach-lookup (global-name "{WALLS}") {mark} {services})
+            (allow mach-lookup mach-register (global-name-regex #"{OWN}"))
+            (deny network-outbound (subpath "/")) (allow network-outbound (literal "/private/var/run/mDNSResponder") {own}) {hubs}"#
         )
+    }
+
+    /// Before a program gets in there, macOS asks the person, unless the app that started it may already.
+    pub fn is_asked_for(path: &Path) -> bool {
+        let of_somebody = path.strip_prefix("/Users").ok().and_then(|rest| rest.strip_prefix(rest.iter().next()?).ok());
+        let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+        let own = home.as_ref().and_then(|home| path.strip_prefix(home).ok());
+        path.starts_with("/Volumes") || [of_somebody, own].into_iter().flatten().any(|rest| ASKED_FOR.iter().any(|folder| rest.starts_with(folder)))
+    }
+
+    type Disclaim = unsafe extern "C" fn(*mut libc::posix_spawnattr_t, c_int) -> c_int;
+
+    /// What Chromium and LLDB use as well. It isn't documented, so it may be gone one day.
+    fn disclaim() -> Option<Disclaim> {
+        // SAFETY: it looks for a name, and this is the type of what has that name.
+        unsafe { std::mem::transmute(libc::dlsym(libc::RTLD_DEFAULT, c"responsibility_spawnattrs_setdisclaim".as_ptr())) }
+    }
+
+    /// macOS lets everything that an app has started see the screen, hear the keyboard and type, if the
+    /// person lets the app: a terminal, say, from which the hub was started. Whoever reaches the window
+    /// server gives that up. For the person's Documents macOS would then ask them once more, so whoever
+    /// needs something in there keeps the rights and doesn't reach that server, without which they are
+    /// worth nothing.
+    pub fn give_up_rights(command: &mut Command) {
+        let words: Vec<_> = std::iter::once(command.get_program()).chain(command.get_args()).filter_map(|word| CString::new(word.as_bytes()).ok()).collect();
+        let Some(disclaim) = disclaim().filter(|_| words.iter().any(|word| word.to_string_lossy().contains(WINDOWS[0]))) else { return };
+        let set = |(name, value): (&std::ffi::OsStr, Option<&std::ffi::OsStr>)| CString::new([name.as_bytes(), b"=", value?.as_bytes()].concat()).ok();
+        let env: Vec<_> = command.get_envs().filter_map(set).collect();
+        let start = move || {
+            let list = |of: &[CString]| of.iter().map(|text| text.as_ptr().cast_mut()).chain([std::ptr::null_mut()]).collect::<Vec<_>>();
+            let mut how = std::ptr::null_mut();
+            // SAFETY: the lists end with a null, and all they point to outlives the call. If that goes
+            // well, this process is the new program, as after `exec`.
+            let error = unsafe {
+                libc::posix_spawnattr_init(&mut how);
+                libc::posix_spawnattr_setflags(&mut how, libc::POSIX_SPAWN_SETEXEC as _);
+                disclaim(&mut how, 1);
+                libc::posix_spawn(std::ptr::null_mut(), words[0].as_ptr(), std::ptr::null(), &how, list(&words).as_ptr(), list(&env).as_ptr())
+            };
+            Err(std::io::Error::from_raw_os_error(error))
+        };
+        // SAFETY: memory can be taken here too, because macOS leaves its allocator in order in a fork.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(command, start) };
     }
 
     /// A text for a profile. Paths that aren't UTF-8 don't get in, and so stay closed.
@@ -278,21 +441,25 @@ mod system {
     }
 
     fn mark(whose: &Path) -> String {
-        format!("{REFUSED}.{}", Hash::of(whose.as_os_str().as_bytes()))
+        format!("{WALLS}.{}", Hash::of(whose.as_os_str().as_bytes()))
     }
 
     /// Whatever was started behind walls can't leave them, so that is how it is found, even when it has
     /// left its process group and its parent is gone. Files would say less: others may be allowed to
     /// write exactly there, and what vanishes between two questions is refused to everybody.
     pub fn belongs(pid: i32, whose: &Path) -> bool {
-        let refused = |service: &str| {
+        marked(pid, &mark(whose), NOBODY)
+    }
+
+    fn marked(pid: c_int, mark: &str, refused: &str) -> bool {
+        let is_refused = |service: &str| {
             let service = CString::new(service).unwrap_or_default();
             // SAFETY: a name is what this kind of question takes, and both texts live until it is answered.
             unsafe { sandbox_check(pid, c"mach-lookup".as_ptr(), SERVICE, service.as_ptr()) }
         };
         // Other sandboxes refuse both or none. Whoever has ended is refused everything, so the last
         // answer shows that it was still there.
-        [OPEN, &mark(whose), OPEN].map(refused) == [0, 1, 0]
+        [mark, refused, mark].map(is_refused) == [0, 1, 0]
     }
 
     pub fn processes() -> Vec<i32> {
@@ -301,6 +468,38 @@ mod system {
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size_of_val(&*pids) as c_int) };
         pids.truncate(count.max(0) as usize);
         pids
+    }
+
+    pub fn running() -> usize {
+        processes().len()
+    }
+
+    /// A process itself, not whoever has its number: an audit token, with its number and its version,
+    /// which is another one for every program that starts.
+    #[derive(PartialEq)]
+    pub struct Process([u32; 8]);
+
+    impl Process {
+        pub fn of(pid: i32) -> Option<Process> {
+            // PROC_PIDUNIQIDENTIFIERINFO, which `libc` doesn't know. After 32 bytes comes the version.
+            let mut info = [0u32; 14];
+            // SAFETY: the kernel writes no more than the size it is given.
+            let written = unsafe { libc::proc_pidinfo(pid, 17, 0, info.as_mut_ptr().cast(), size_of_val(&info) as c_int) };
+            (written as usize == size_of_val(&info)).then(|| Process([0, 0, 0, 0, 0, pid as u32, 0, info[8]]))
+        }
+
+        pub fn kill(&self) {
+            // SAFETY: looks for a name. An old macOS doesn't have it, and if we were linked to it, we wouldn't start there.
+            let exact = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr()) };
+            let pid = self.0[5] as c_int;
+            if !exact.is_null() {
+                // SAFETY: this is how `libproc.h` declares it, and it only reads the token.
+                unsafe { std::mem::transmute::<*mut c_void, extern "C" fn(*const [u32; 8], c_int) -> c_int>(exact)(&self.0, libc::SIGKILL) };
+            } else if Process::of(pid).as_ref() == Some(self) {
+                // SAFETY: sends a signal, nothing else.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
     }
 }
 
@@ -312,6 +511,7 @@ mod system {
     use knujia_core::err;
     use rustix::fd::{AsRawFd, FromRawFd, OwnedFd};
     use rustix::fs::{Mode, OFlags};
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
     use std::io::Error;
     use std::os::unix::process::CommandExt;
 
@@ -376,9 +576,12 @@ mod system {
     }
 
     /// TMPDIR counts for everybody here.
-    pub fn temporary() -> Option<PathBuf> {
-        None
+    pub fn temporary() -> Vec<PathBuf> {
+        vec![]
     }
+
+    /// Nobody has any here because of who has started them.
+    pub fn give_up_rights(_: &mut Command) {}
 
     fn check(result: i64) -> std::io::Result<i64> {
         if result < 0 { Err(Error::last_os_error()) } else { Ok(result) }
@@ -390,10 +593,19 @@ mod system {
             ..=1 => (1 << 13) - 1,
             2 => (1 << 14) - 1,
             3 | 4 => (1 << 15) - 1,
-            _ => (1 << 16) - 1,
+            5..=8 => (1 << 16) - 1,
+            // Sockets that are files, unless they were made behind the same walls.
+            _ => (1 << 17) - 1,
         };
-        let rules = Rules { files: known, network: 0, scoped: if version >= 6 { 3 } else { 0 } };
-        let size = if version >= 6 { size_of::<Rules>() } else { size_of::<u64>() };
+        let hubs = HUBS.lock().clone();
+        // Listening (1) and connecting (2) with TCP.
+        let network = if version < 4 || hubs.is_empty() { 0 } else if walls.asks_hub { 1 } else { 3 };
+        let rules = Rules { files: known, network, scoped: if version >= 6 { 3 } else { 0 } };
+        let size = match version {
+            ..=3 => size_of::<u64>(),
+            4 | 5 => 2 * size_of::<u64>(),
+            _ => size_of::<Rules>(),
+        };
         // SAFETY: `rules` is what the call expects, at least `size` long. The result is a new descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(check(libc::syscall(libc::SYS_landlock_create_ruleset, &raw const rules, size, 0))? as i32) };
         let allow = |path: &Path, rights: u64| {
@@ -409,7 +621,13 @@ mod system {
             if closed.iter().any(|c| c.starts_with(open)) { around(open, &closed, &|path| allow(path, READ)) } else { allow(open, READ) }
         }
         walls.own.iter().for_each(|path| allow(path, READ | WRITE));
-        ["null", "zero", "full", "random", "urandom", "ptmx", "pts", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
+        ["null", "zero", "full", "random", "urandom", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
+        // It can't forbid a port, only allow all others.
+        for port in (0..=u16::MAX).filter(|port| network != 0 && !hubs.contains(port)) {
+            let rule = [network, port.into()];
+            // SAFETY: a rule of kind 2 is two numbers, the rights and the port.
+            check(unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 2, &raw const rule, 0) })?;
+        }
         Ok(fd)
     }
 
@@ -465,6 +683,8 @@ mod system {
             // Without a third argument it only asks. That is an address, and so has two halves.
             refuse(&[call(libc::SYS_prlimit64), (SECOND, mark, true), (THIRD, 0, false)]);
             refuse(&[call(libc::SYS_prlimit64), (SECOND, mark, true), (THIRD + 4, 0, false)]);
+            // It reaches the ports of TCP too, and Landlock doesn't ask about it.
+            refuse(&[call(libc::SYS_socket), (THIRD, libc::IPPROTO_MPTCP as u32, true)]);
             if no_sockets {
                 refuse(&[call(libc::SYS_socket), (FIRST, libc::AF_UNIX as u32, true)]);
                 // It makes sockets too, in its own way.
@@ -492,10 +712,30 @@ mod system {
     pub fn processes() -> Vec<i32> {
         std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
     }
+
+    /// Threads count too: "0.20 0.18 0.12 1/80 11206".
+    pub fn running() -> usize {
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        load.split(['/', ' ']).nth(4).and_then(|all| all.parse().ok()).unwrap_or(0)
+    }
+
+    /// A process itself, not whoever has its number.
+    pub struct Process(OwnedFd);
+
+    impl Process {
+        pub fn of(pid: i32) -> Option<Process> {
+            pidfd_open(Pid::from_raw(pid)?, PidfdFlags::empty()).ok().map(Process)
+        }
+
+        pub fn kill(&self) {
+            _ = pidfd_send_signal(&self.0, Signal::KILL);
+        }
+    }
 }
 
 pub use system::inside;
-pub(crate) use system::{belongs, processes};
+pub(crate) use system::{belongs, give_up_rights};
+pub use system::processes;
 
 /// Ends everything that runs for a directory ([`Walls::whose`]), also what has left its process group.
 pub fn sweep(whose: &Path) {
@@ -504,10 +744,10 @@ pub fn sweep(whose: &Path) {
     for _ in 0..1000 {
         let mut found = false;
         for pid in processes().into_iter().filter(|pid| *pid > 1) {
-            // Asked right before the signal: whoever has the same number a moment later is somebody else.
-            if belongs(pid, whose) {
+            // Held before the question: if it ends now, the signal reaches nobody, whoever gets its number.
+            if let Some(process) = system::Process::of(pid).filter(|_| belongs(pid, whose)) {
                 found = true;
-                _ = rustix::process::Pid::from_raw(pid).map(|pid| rustix::process::kill_process(pid, rustix::process::Signal::KILL));
+                process.kill();
             }
         }
         if !found {
@@ -515,7 +755,15 @@ pub fn sweep(whose: &Path) {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    _ = temporary_link(whose).map(fs::remove_file);
+    temporary_links(whose).iter().for_each(|link| _ = fs::remove_file(link));
+}
+
+/// Whether whoever works in there gets no window server, and so no browser. See [`system::give_up_rights`].
+pub fn is_blind_in(#[cfg_attr(not(target_os = "macos"), expect(unused_variables))] dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return system::is_asked_for(dir);
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// What a command may read in the person's home: tools, and what is on the PATH.
@@ -532,13 +780,18 @@ pub fn tools(home: &Path) -> Vec<PathBuf> {
         }
     }
     out.extend(TOOLS.iter().filter_map(|tool| home.join(tool).canonicalize().ok()));
+    // `.local/bin` has links to programs that are somewhere else in the home.
+    let programs = out.iter().filter(|dir| dir.ends_with("bin")).flat_map(fs::read_dir).flatten().flatten();
+    let programs = programs.filter_map(|entry| entry.path().canonicalize().ok()).filter(|path| path.is_file() && !out.iter().any(|dir| path.starts_with(dir)));
+    let programs: Vec<_> = programs.collect();
+    out.extend(programs);
     out
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::process::{Child, Stdio};
 
     /// Runs until it is dropped.
@@ -546,7 +799,7 @@ mod tests {
 
     impl Sleeper {
         fn new(mut command: Command) -> Sleeper {
-            let mut child = command.args(["/bin/sh", "-c", "echo; exec sleep 60"]).stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = command.args(["/bin/sh", "-c", "echo; exec sleep 600"]).stdout(Stdio::piped()).spawn().unwrap();
             // Now it is where it was put.
             child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
             Sleeper(child)
@@ -555,6 +808,11 @@ mod tests {
         fn belongs(&self, whose: &Path) -> bool {
             belongs(self.0.id() as i32, &real_path(whose))
         }
+
+        /// What [`inside`] says in there.
+        fn is_inside(&self) -> bool {
+            system::walled(self.0.id() as i32)
+        }
     }
 
     impl Drop for Sleeper {
@@ -562,6 +820,29 @@ mod tests {
             _ = self.0.kill();
             _ = self.0.wait();
         }
+    }
+
+    /// A program that starts in the place of another one has its number, as a stranger would later on.
+    #[test]
+    fn a_signal_is_for_one_process_and_not_for_its_number() {
+        for is_for_the_first in [true, false] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "read _; exec /bin/sh -c 'echo; read _'"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            let (mut says, mut hears) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+            let process = || system::Process::of(child.id() as i32).unwrap();
+            let first = process();
+            says.write_all(b"\n").unwrap();
+            hears.read_exact(&mut [0]).unwrap();
+            if is_for_the_first { first } else { process() }.kill();
+            _ = says.write_all(b"\n");
+            assert_eq!(child.wait().unwrap().success(), is_for_the_first);
+        }
+    }
+
+    #[test]
+    fn half_of_what_is_free_stays_with_the_person() {
+        assert_eq!([(1000, 600), (1000, 1000), (1000, 1001)].map(|(most, running)| leaves_half(most, running)), [Some(800), Some(1000), None]);
     }
 
     /// Whoever is taken for ours gets killed, so this only asks.
@@ -579,7 +860,7 @@ mod tests {
             Sleeper::new(command)
         };
         let anns = ours(&ann);
-        assert!(anns.belongs(&ann) && !anns.belongs(&ben) && !anns.belongs(dir.path()));
+        assert!(anns.is_inside() && anns.belongs(&ann) && !anns.belongs(&ben) && !anns.belongs(dir.path()));
         let real = real_path(&ann).display().to_string();
         let others = [
             // May write everything.
@@ -593,14 +874,22 @@ mod tests {
         for rules in others {
             let mut command = Command::new("/usr/bin/sandbox-exec");
             command.args(["-p", &format!("(version 1) {rules}")]);
-            assert!(!Sleeper::new(command).belongs(&ann), "{rules}");
+            let other = Sleeper::new(command);
+            assert!(!other.is_inside() && !other.belongs(&ann), "{rules}");
         }
-        assert!(!Sleeper::new(Command::new("/usr/bin/env")).belongs(&ann));
+        // The walls of an older hub, which may still run.
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.args(["-p", r#"(version 1) (allow default) (deny mach-lookup (global-name "knujia.refused"))"#]);
+        let older = Sleeper::new(command);
+        assert!(older.is_inside() && !older.belongs(&ann));
+        let free = Sleeper::new(Command::new("/usr/bin/env"));
+        assert!(!free.is_inside() && !free.belongs(&ann));
         // Everybody on this computer, with the real App Sandbox among them, and whoever has ended.
         let found: Vec<i32> = processes().into_iter().filter(|pid| belongs(*pid, &real_path(&ann))).collect();
         assert_eq!(found, [anns.0.id() as i32]);
         let number = anns.0.id() as i32;
         drop(anns);
         assert!(!belongs(number, &real_path(&ann)));
+        temporary_links(&ann).iter().for_each(|link| _ = fs::remove_file(link));
     }
 }

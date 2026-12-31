@@ -4,8 +4,23 @@ use serde_json::{Value, json};
 /// Sends these messages and gives the answers in the order they came.
 fn talk(messages: &[Value]) -> Vec<Value> {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".knujia")).unwrap();
+    std::fs::write(dir.path().join(".knujia/config.json"), json!({ "hub": "http://127.0.0.1:9", "project": "p" }).to_string()).unwrap();
+    talk_in(dir.path(), messages)
+}
+
+fn talk_in(dir: &std::path::Path, messages: &[Value]) -> Vec<Value> {
     let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
-    knujia(dir.path(), &["mcp"], &input).0.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    knujia(dir, &["mcp"], &input).0.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+#[test]
+fn in_a_folder_that_is_not_connected_nobody_is_kept_from_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {} });
+    let answers = talk_in(dir.path(), &[hello, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })]);
+    assert!(answers[0]["result"]["instructions"].as_str().unwrap().ends_with("Git is fine."));
+    assert_eq!(answers[1]["result"]["tools"], json!([]));
 }
 
 #[test]
@@ -20,12 +35,12 @@ fn a_program_gets_to_know_us() {
     assert_eq!(answers[0]["error"]["code"], -32601);
     assert_eq!(answers[1]["result"]["protocolVersion"], "2025-06-18");
     let instructions = answers[1]["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("Edit only in that directory"));
+    assert!(instructions.contains("Knujia replaces Git"));
     let tools = answers[2]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 8);
     let compact_tools = answers[2]["result"]["tools"].to_string().len();
     let total = compact_tools + instructions.len();
-    assert!(total <= 5608, "Tool definitions ({compact_tools}) + guide ({}) = {total} chars (limit 5608).", instructions.len());
+    assert!(total <= 5350, "Tool definitions ({compact_tools}) + guide ({}) = {total} chars (limit 5350).", instructions.len());
     assert_eq!(answers[3]["error"]["code"], -32700);
     assert_eq!(answers.len(), 4);
 }

@@ -24,17 +24,17 @@ pub struct Group {
     all_heard: Receiver<()>,
 }
 
-/// Its argument is a file that goes too.
-const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; rm -f \"$0\"; kill -TERM 0; sleep 1; kill -9 0";
+/// Its arguments are files that go too.
+const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; rm -f \"$@\"; kill -TERM 0; sleep 1; kill -9 0";
 
 impl Group {
     /// Starts a command that was put behind walls for this directory ([`Walls::whose`](crate::Walls::whose)),
     /// without any input. `hears` reads what it prints, in a thread of its own.
     pub fn start(mut command: Command, whose: &Path, hears: impl FnOnce(PipeReader) + Send + 'static) -> Result<Group> {
-        let link = sandbox::temporary_link(whose).unwrap_or_default();
         let mut watcher = Command::new("/bin/sh");
         [&mut watcher, &mut command].into_iter().for_each(sandbox::only_its_own);
-        let mut watcher = watcher.args(["-c", WATCH]).arg(link).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+        sandbox::give_up_rights(&mut command);
+        let mut watcher = watcher.args(["-c", WATCH, "sh"]).args(sandbox::temporary_links(whose)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
         let mut start = || -> Result<_> {
             let (read, write) = std::io::pipe()?;
             Ok((read, command.stdin(Stdio::null()).stdout(write.try_clone()?).stderr(write).process_group(watcher.id() as i32).spawn()?))
@@ -80,6 +80,8 @@ impl Group {
             }
         }
         signal(Signal::KILL);
+        // It may have left the group.
+        _ = self.command.kill();
         _ = self.command.wait();
         _ = self.watcher.wait();
         sandbox::sweep(&self.whose);

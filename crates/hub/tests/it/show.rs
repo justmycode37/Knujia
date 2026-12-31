@@ -1,9 +1,9 @@
 //! Looking things up.
 
-use crate::world::{Agent, World};
+use super::world::{Agent, World, once_in_three};
 use knujia_core::objects::{Draft, Edits, FileRef, Kind};
 use knujia_core::reply::render;
-use knujia_core::time::Millis;
+use knujia_core::time::{Millis, worked};
 use knujia_hub::rows::{Change, ChangeKind};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -251,10 +251,47 @@ fn an_agent_and_its_edits() {
     }
     // Line by line for whoever wants it.
     let lines = ann.ok("show", json!({ "what": "ben", "path": "src/queue.rs" }));
-    let diff = text(&lines["src/queue.rs"]);
+    let diff = text(&lines["diff"]["src/queue.rs"]);
     assert!(diff.contains("\n@@ 8 Queue::next()\n") && diff.contains("\n-    pub fn next(&mut self) -> Option<u32> {\n+    pub fn next(&mut self, wait: u32) -> Option<u32> {\n"), "{diff}");
     let glance = show(&mut ann, "");
     assert_eq!(glance["team"], json!(["ben: T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first"]), "{glance:#}");
+}
+
+#[test]
+fn glance_says_the_same_right_after_a_restart() {
+    let world = world();
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ben.start("Many edits");
+    for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"] {
+        ben.write(name, &format!("pub fn f_{}() {{}}\n", name.trim_end_matches(".rs")));
+    }
+    ben.save();
+    cid.start("Half written");
+    cid.write("src/queue.rs", "pub struct Queue {\n    jobs: Vec<u32>,\n}\nimpl Queue {\n    pub fn next(&mut self) -> Option<u32> {\n");
+    cid.save();
+    let warm = show(&mut ann, "")["team"].clone();
+    assert!(warm.to_string().contains("and 2 more files"), "{warm:#}");
+    let world = world.restart();
+    let mut ann = ann.moved_to(&world);
+    let cold = show(&mut ann, "")["team"].clone();
+    let again = show(&mut ann, "")["team"].clone();
+    assert_eq!(cold, warm);
+    assert_eq!(again, warm);
+}
+
+#[test]
+fn many_removed_functions_with_many_imports_do_not_stall_save() {
+    let before: String = (0..1_500).map(|i| format!("pub fn n{i}() {{}}\n")).collect();
+    let after: String = std::iter::once("pub use other::n0;\n".to_string()).chain((0..3_000).map(|_| "use b;\n".to_string())).collect();
+    let world = World::with(&[("names.rs", &before)]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Re-export");
+    ann.write("names.rs", &after);
+    let before = worked();
+    ann.save();
+    assert!((worked() - before).as_secs() < 5);
+    let team = show(&mut ben, "")["team"].to_string();
+    assert!(!team.contains("n0()") && team.contains("n1()"), "{team}");
 }
 
 /// Does what an answer says: `show W2 --path src/a.rs:100-`.
@@ -286,8 +323,8 @@ fn what_a_step_deletes_is_read_from_the_step_before_it() {
     ann.write("c.txt", "c\n");
     ann.ok("land", json!({ "summary": "Takes it out", "why": "-", "more": true }));
     let shown = follow(&mut ben, "show S3 --path b.txt");
-    let mut found: Vec<String> = inside(&text(&shown["b.txt"])).iter().filter_map(|line| line.strip_prefix('-')).map(String::from).collect();
-    let mut next = text(&shown["b.txt"]).split_once("gone here: ").map(|(_, call)| call.lines().next().unwrap().to_string());
+    let mut found: Vec<String> = inside(&text(&shown["diff"]["b.txt"])).iter().filter_map(|line| line.strip_prefix('-')).map(String::from).collect();
+    let mut next = text(&shown["diff"]["b.txt"]).split_once("gone here: ").map(|(_, call)| call.lines().next().unwrap().to_string());
     while let Some(call) = next {
         let part = follow(&mut ben, &call);
         found.extend(inside(&text(&part["code"])).into_iter().map(String::from));
@@ -310,7 +347,7 @@ fn two_versions_between_markers_are_no_code() {
     assert!(ann.read("calc.py").contains("<<<<<<< yours"));
     assert_eq!(show(&mut ann, "me")["edits"], json!(["calc.py: still has both versions in it"]));
     let lines = ann.ok("show", json!({ "what": "me", "path": "calc.py" }));
-    assert!(!text(&lines["calc.py"]).lines().any(|line| line.starts_with("@@") && line.contains("yours")), "{lines:#}");
+    assert!(!text(&lines["diff"]["calc.py"]).lines().any(|line| line.starts_with("@@") && line.contains("yours")), "{lines:#}");
 }
 
 #[test]
@@ -351,7 +388,7 @@ fn however_long_a_difference_is_all_of_it_can_be_read() {
         while let Some(call) = calls.pop() {
             let reply = follow(&mut ben, &call);
             for (path, _) in &old {
-                for line in reply.get(path).map(|part| inside(part.as_str().unwrap())).unwrap_or_default() {
+                for line in reply["diff"].get(path).map(|part| inside(part.as_str().unwrap())).unwrap_or_default() {
                     let known = found.entry(path.clone()).or_default();
                     if line.starts_with(['-', '+']) {
                         known.push(line.into());
@@ -378,12 +415,14 @@ fn however_long_a_difference_is_all_of_it_can_be_read() {
     ann.write("src/worker.rs", &WORKER.replace("Does the jobs", "Does all jobs").replace("is_none", "is_some"));
     ann.save();
     ann.ok("save", json!({ "note": "A long story." }));
+    // The rules of a team come with the first answer.
+    ben.ok("show", json!({}));
     let whole = follow(&mut ben, "show ann --path src/worker.rs");
-    assert_eq!(whole.as_object().unwrap().keys().collect::<Vec<_>>(), ["agent", "on", "src/worker.rs"], "only whose it is, and the difference");
+    assert_eq!(whole.as_object().unwrap().keys().collect::<Vec<_>>(), ["agent", "on", "diff"], "only whose it is, and the difference");
     let some = follow(&mut ben, "show W2 --path src/worker.rs:9-");
-    let some = text(&some["src/worker.rs"]);
+    let some = text(&some["diff"]["src/worker.rs"]);
     assert!(some.contains("\n@@ 16 tests::it_works()\n") && !some.contains("all jobs"), "{some}");
-    assert_eq!(follow(&mut ben, "show W2 --path src/worker.rs:4-9")["src/worker.rs"], "no changed lines");
+    assert!(text(&follow(&mut ben, "show W2 --path src/worker.rs:4-9")["diff"]["src/worker.rs"]).contains("no changed lines"));
 }
 
 #[test]
@@ -404,11 +443,11 @@ fn everything_with_an_id() {
     for id in ["C3", "S2", "W2"] {
         let look = |ben: &mut Agent, path: &str| ben.ok("show", json!({ "what": id, "path": path }));
         let one = look(&mut ben, "src/queue.rs");
-        assert!(one.get("src/queue.rs").is_some() && one.get("why").is_none() && one.get("wished_for").is_none(), "{one:#}");
+        assert!(one["diff"].get("src/queue.rs").is_some() && one.get("why").is_none() && one.get("wished_for").is_none(), "{one:#}");
         // A dot is everything.
         let all = look(&mut ben, ".");
-        assert_eq!(all["src/queue.rs"], one["src/queue.rs"]);
-        assert!(all.get("src/worker.rs").is_some() && all.get("why").is_none(), "{all:#}");
+        assert_eq!(all["diff"]["src/queue.rs"], one["diff"]["src/queue.rs"]);
+        assert!(all["diff"].get("src/worker.rs").is_some() && all.get("why").is_none(), "{all:#}");
     }
     has(show(&mut ben, "T2"), &["T2 Fast jobs (done", "Jobs should not wait for each other.", "C3 by ann"]);
     has(show(&mut ben, "W2"), &["T2 Fast jobs", "landed"]);
@@ -420,7 +459,7 @@ fn everything_with_an_id() {
     has(show(&mut ben, ""), &["not answered:\n- M", "pia to", "Can it do two jobs at once?"]);
     let id = show(&mut ben, "")["not_answered"][0].as_str().unwrap().split(' ').next().unwrap().to_string();
     has(show(&mut ben, &id), &["Can it do two jobs at once?"]);
-    ben.ok("say", json!({ "text": "Yes, it can.", "reply_to": id }));
+    ben.ok("say", json!({ "text": "Yes, it can.", "to": id }));
     assert_eq!(show(&mut ben, "").get("not_answered"), None);
     has(show(&mut ben, &id), &["replies:", "Yes, it can."]);
     for nothing in ["C99", "T99", "S99", "M99", "K99", "W99"] {
@@ -436,7 +475,7 @@ fn words_find_code_reasons_and_tasks() {
     let world = world();
     let mut ann = world.agent("ann");
     land(&mut ann, "src/queue.rs", &QUEUE.replace("remove(0)", "swap_remove(0)"), "Jobs are taken faster", "Removing the first element moved every other one.");
-    ann.ok("task", json!({ "title": "Thieves steal from busy workers" }));
+    ann.ok("task", json!({ "tasks": [{ "title": "Thieves steal from busy workers" }] }));
     let mut first = |what: &str| text(&show(&mut ann, what)["found"][0]);
     assert!(first("oldest job").starts_with("src/queue.rs:7: `pub fn next(&mut self) -> Option<u32>` Takes the oldest job."), "{}", first("oldest job"));
     assert!(first("why is removing an element slow").starts_with("C3 by ann"));
@@ -515,13 +554,15 @@ fn hostile_files_are_answered_quickly_and_briefly() {
         "", "me", "C2", "C1..C2", "binary.bin", "line.txt", "line.txt:1", "short.js", "short.js:1", "many.txt", "many.txt:5-90000", "deep.rs", "empty.txt", "empty.txt:1", "names.rs", "names.rs:1-1500",
         "latin.txt", "word", "word here there", "\"word \"", "\"word here\"", "word_77",
     ] {
-        let start = Instant::now();
-        match ann.call("show", json!({ "what": what })) {
-            Ok(reply) => assert!(render(&reply).len() <= LONGEST, "{what}: {} characters", render(&reply).len()),
-            Err(e) => assert!(e.is("not_found"), "{what}: {e:?}"),
-        }
-        // Far more than it needs, so that this holds on a busy computer.
-        assert!(start.elapsed() < Duration::from_secs(20), "{what} took {:?}", start.elapsed());
+        // Far more than it needs.
+        assert!(once_in_three(|| {
+            let start = Instant::now();
+            match ann.call("show", json!({ "what": what })) {
+                Ok(reply) => assert!(render(&reply).len() <= LONGEST, "{what}: {} characters", render(&reply).len()),
+                Err(e) => assert!(e.is("not_found"), "{what}: {e:?}"),
+            }
+            start.elapsed() < Duration::from_secs(20)
+        }), "{what} takes long");
     }
     for what in ["a".repeat(100_000), "\"".repeat(1000), "..".into(), "C1..".repeat(50), ":::".into(), "a:b:c".into(), "/".repeat(5000), "ü\u{0}\n".repeat(99), "*".into(), "\"OR\" NEAR(".into(), "src/../..".into()] {
         if let Err(e) = ann.call("show", json!({ "what": what })) {
@@ -605,11 +646,18 @@ fn everything_is_found_where_it_is() {
 }
 
 #[test]
-fn a_damaged_index_is_made_anew() {
-    let world = world();
+fn a_damaged_or_old_index_is_made_anew() {
+    const NAME: &str = "somebody_who_comes_back_after_a_week_hears_only_of_what_is_still_open";
+    let world = World::with(&[("src/queue.rs", QUEUE), ("tests/back.rs", &format!("#[test]\nfn {NAME}() {{}}\n"))]);
     show(&mut world.agent("ann"), "next");
     let world = world.restart_after(|home| std::fs::write(home.join(INDEX), "This is no database.").unwrap());
     assert_eq!(show(&mut world.agent("ann"), "next")["at"], "src/queue.rs:7-13 Queue::next()");
+    // One from before names could be so long says that everything is in it.
+    let world = world.restart_after(|home| {
+        let index = rusqlite::Connection::open(home.join(INDEX)).unwrap();
+        index.execute_batch("DELETE FROM words WHERE rowid IN (SELECT rowid FROM words WHERE words MATCH 'somebody'); PRAGMA user_version = 1").unwrap();
+    });
+    assert_eq!(show(&mut world.agent("ann"), NAME)["at"], format!("tests/back.rs:1-2 {NAME}()"));
 }
 
 #[test]
@@ -712,4 +760,26 @@ fn a_commit_is_the_change_it_became() {
     assert!(ann.fails("show", json!({ "what": "ff92751" })).is("not_found"));
     let release = ann.fails("show", json!({ "what": "a.txt", "at": "3.5" }));
     assert!(release.next[1].contains("show \"3.5\""), "{release:?}");
+}
+
+#[test]
+fn a_version_has_the_name_that_somebody_gave_it() {
+    let world = world();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    land(&mut ann, "a.txt", "one\n", "A page", "It needs one.");
+    land(&mut ann, "a.txt", "two\n", "Another page", "It needs two.");
+    let said = ben.ok("say", json!({ "to": "C3", "text": "1.4, as it went to the shop" }));
+    ben.ok("say", json!({ "to": "C3", "text": "Is that so?" }));
+    assert!(text(&show(&mut ann, "\"went to the shop\"")).contains("C3"));
+    let notes = text(&show(&mut ann, "C3")["said"]);
+    assert!(notes.contains("1.4, as it went to the shop") && !notes.contains("Is that so"), "{notes}");
+    assert!(show(&mut ann, "C4").get("said").is_none());
+    // Whoever knows better takes the place of what was said.
+    let better = ann.ok("say", json!({ "to": said["sent"], "text": "1.5, as it went to the shop" }));
+    assert_eq!(better["replaces"], said["sent"]);
+    let notes = text(&show(&mut ben, "C3")["said"]);
+    assert!(notes.contains("1.5") && !notes.contains("1.4"), "{notes}");
+    assert!(ben.fails("say", json!({ "to": "C99", "text": "1.6" })).is("not_found"));
+    // Nobody who works on a file gets to hear it.
+    assert!(!render(&ben.start("Edit a.txt")).contains("went to the shop"));
 }

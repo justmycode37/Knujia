@@ -1,19 +1,20 @@
 //! Knowing where to look. The system tells which directories something happened in, so a look at a
 //! hundred thousand files takes as long as one at ten. Without it everything is looked at.
 
+use knujia_core::paths::{MOST_DIRS, fold_name};
 use std::collections::BTreeMap;
 
 /// Where something may have changed: a tree of directories, with only those in it that matter.
+/// What lies directly in one of them is always looked at.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dirty {
     /// Everything in here and below.
     pub all: bool,
-    /// What lies directly in here.
-    pub here: bool,
+    /// By [`fold_name`]: a Mac tells of a path as somebody has spelled it, and not as it is.
     pub below: BTreeMap<Box<str>, Dirty>,
 }
 
-pub static EVERYTHING: Dirty = Dirty { all: true, here: true, below: BTreeMap::new() };
+pub static EVERYTHING: Dirty = Dirty { all: true, below: BTreeMap::new() };
 
 impl Dirty {
     pub fn everything() -> Dirty {
@@ -22,17 +23,16 @@ impl Dirty {
 
     pub fn and(&mut self, other: Dirty) {
         self.all |= other.all;
-        self.here |= other.here;
         for (name, dirty) in other.below {
             self.below.entry(name).or_default().and(dirty);
         }
     }
 
-    /// Something happened to the file or directory `path`.
+    /// Something happened to the file or directory `path`. Nothing is kept from below [`MOST_DIRS`].
     pub fn add(&mut self, path: &str, is_dir: bool) {
+        let path = &*fold_name(path);
         let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let dir = above.split('/').filter(|part| !part.is_empty()).fold(&mut *self, |dir, name| dir.below.entry(name.into()).or_default());
-        dir.here = true;
+        let dir = above.split('/').filter(|part| !part.is_empty()).take(MOST_DIRS + 1).fold(&mut *self, |dir, name| dir.below.entry(name.into()).or_default());
         // Another directory may have taken its place. And other rules count for everything below.
         if is_dir {
             dir.below.entry(name.into()).or_default().all = true;

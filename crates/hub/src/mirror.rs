@@ -7,10 +7,13 @@ use crate::project::{Project, Tx, View};
 use crate::rows::{Change, ChangeKind, Json, Landing, Submission, TaskState, Workspace};
 use knujia_core::commands::Import;
 use knujia_core::ids::ChangeId;
-use knujia_core::objects::{Draft, NewObjects, Source, Tree, files};
+use knujia_core::objects::{Draft, Edits, NewObjects, Source, Tree, files};
+use knujia_core::paths::fold_name;
 use knujia_core::reply::{Reply, some};
 use knujia_core::{Hash, Result, err, reply};
 use knujia_git::{Commit, Incoming, Mirror, Origin};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// So many changes go to Git at once.
@@ -18,7 +21,34 @@ const STEP: u32 = 200;
 /// Under this name a change remembers the commit it came from.
 const ORIGIN: &str = "origin";
 
+/// Where a project's repository is, in the hub's data.
+pub fn place(dir: &Path, project: &str) -> PathBuf {
+    dir.join("git").join(format!("{project}.git"))
+}
+
 impl Project {
+    /// What only a person can settle, so they hear it at once: what goes out is refused, or this
+    /// computer isn't known there any more. A network that is gone comes back by itself.
+    pub fn not_mirrored(&self) -> Option<String> {
+        let code = self.failing.lock().get("Git")?.1.code.clone();
+        let place = knujia_git::place(&self.policy().mirror.as_ref()?.remote);
+        Some(match &*code {
+            "git_protected" => format!("{place} doesn't take anything new, because a rule there forbids it. Allow yourself to pass it in the settings there, and it goes on by itself."),
+            "git_secret" => format!("{place} doesn't take anything new, because it has found a password or a key in it. Make that one invalid where it is from. Then {place} lets you say that it may pass."),
+            "git_large" => format!("{place} doesn't take anything new, because a file is larger than it allows. That doesn't go away by itself, not even if the file is taken out. Ask one of your agents for help."),
+            "git_workflow" => format!("{place} doesn't take anything new, because this computer may not change what runs there by itself. Sign in to {place} on it once more, with the right to do that, and it goes on by itself."),
+            "git_refused" => format!("{place} doesn't take anything new. Ask one of your agents why: they can read its reason."),
+            "git_sign_in" => format!("Nothing new gets to {place}: this computer isn't signed in there. Sign in, and it goes on by itself."),
+            "other_history" => format!("Nothing goes to {place}: what is there is a different project."),
+            _ => return None,
+        })
+    }
+
+    /// The same in the words of whoever refuses it, for agents.
+    pub fn refusal(&self) -> Option<String> {
+        self.not_mirrored().and_then(|_| Some(self.failing.lock().get("Git")?.1.message.clone()))
+    }
+
     /// The project's repository, as its rules want it now.
     pub fn mirror(&self) -> Result<Arc<Mirror>> {
         let rule = self.policy().mirror.clone();
@@ -28,7 +58,7 @@ impl Project {
         {
             return Ok(mirror.clone());
         }
-        let dir = self.dir.join("git").join(format!("{}.git", self.name));
+        let dir = place(&self.dir, &self.name);
         let mirror = Arc::new(Mirror::open(&dir, rule.as_ref().map_or("main", |r| &r.branch), rule.as_ref().map(|r| &*r.remote))?);
         *open = Some((rule, mirror.clone()));
         Ok(mirror)
@@ -41,7 +71,8 @@ impl Project {
         loop {
             let added = self.read(|view| {
                 let changes: Vec<Change> = view.all("WHERE id > ?1 ORDER BY id LIMIT ?2", (mirror.last(), STEP))?;
-                mirror.add(&changes.iter().map(|c| told(view, c)).collect::<Result<Vec<_>>>()?, view)?;
+                let names = names(view)?;
+                mirror.add(&changes.iter().map(|c| told(view, c, &names)).collect::<Result<Vec<_>>>()?, view)?;
                 Ok(changes.len())
             })?;
             if added < STEP as usize {
@@ -97,15 +128,38 @@ impl Project {
     }
 }
 
+/// In whose name changes go out, from which on, and which person here that is: the newest last.
+type Names = Vec<(ChangeId, Option<String>, String)>;
+
+fn names(view: &View) -> Result<Names> {
+    let known: Option<Json<Names>> = view.value("SELECT value FROM settings WHERE key = 'names'", ())?;
+    // Whoever has never changed it has had the same from the beginning.
+    Ok(known.map_or_else(|| vec![(ChangeId(0), view.project.policy().mirror.as_ref().and_then(|mirror| mirror.person.clone()), String::new())], |known| known.0))
+}
+
+/// A name counts for what lands from now on. What is there has the name that it went out with, or a
+/// mirror that was lost would grow back with other commits, and fit its remote no longer.
+pub fn go_out_as(tx: &Tx, name: Option<&str>, by: &str) -> Result<()> {
+    let mut names = names(tx)?;
+    if names.last().is_none_or(|(_, now, _)| now.as_deref() != name) {
+        names.push((ChangeId(tx.head()?.id.0 + 1), name.map(String::from), by.into()));
+        tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('names', ?1)", (Json(&names),))?;
+    }
+    Ok(())
+}
+
 /// A change as Git gets to see it.
-fn told(view: &View, c: &Change) -> Result<knujia_git::Change> {
+fn told(view: &View, c: &Change, names: &Names) -> Result<knujia_git::Change> {
     let origin: Option<Origin> = c.detail.get(ORIGIN).map(|origin| serde_json::from_value(origin.clone())).transpose()?;
     let reviewers = view.column("SELECT agent FROM reviews WHERE submission = ?1 AND verdict = 'approve' ORDER BY at", (c.submission,))?;
+    let lent = names.iter().rfind(|(from, ..)| *from <= c.id).and_then(|(_, name, by)| Some((name.as_deref()?, by)));
     Ok(knujia_git::Change {
         id: c.id,
         tree: c.tree,
-        author: c.agent.clone(),
+        // Whoever lends their name is the one who has it.
+        author: lent.filter(|(_, by)| **by == c.agent).and_then(|(name, _)| name.split(" <").next()).unwrap_or(&c.agent).into(),
         person: view.agent(&c.agent)?.is_none_or(|agent| agent.person),
+        on_behalf_of: lent.map(|(name, _)| name.into()),
         model: c.model.clone(),
         at: c.at,
         summary: c.summary.clone(),
@@ -135,7 +189,7 @@ impl Source for Inside<'_> {
 /// The history of a Git repository becomes the beginning of a project: all of it, or nothing.
 pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
     let mirror = ctx.project.mirror()?;
-    ctx.commit(|tx| {
+    let done = ctx.commit(|tx| {
         if tx.head()?.id != ChangeId(1) {
             return Err(err!("not_empty", "This project has a history already.").status(409).next("Make a new project for it."));
         }
@@ -154,7 +208,14 @@ pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
         tx.event("imported", &ctx.who.name, head.id, "")?;
         tx.ring(crate::Topic::Landing);
         Ok(reply! { "changes": head.id.0 - 1, "newest": head.summary, "left_out": some(left_out, 20) })
-    })
+    });
+    if done.is_err() {
+        // In a transaction, as somebody else may be at it already.
+        _ = ctx.project.write(|tx| if tx.head()?.id == ChangeId(1) { mirror.forget() } else { Ok(()) });
+    }
+    // All of it went through the log, which would stay as large as that.
+    _ = ctx.project.db.settle();
+    done
 }
 
 /// What lies in the folder is this history with whatever wasn't committed yet. Seen as something
@@ -162,14 +223,21 @@ pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
 fn go_on_from(tx: &Tx, who: &str) -> Result<()> {
     let Some(before) = work::current(tx, who)? else { return Ok(()) };
     let (view, head): (&View, _) = (tx, tx.head()?);
-    let held = files(view, before.tree)?.into_iter().map(|(path, file)| (path, Some(file))).collect();
+    let mut held: Edits = files(view, before.tree)?.into_iter().map(|(path, file)| (path, Some(file))).collect();
+    // A name can only be one file or one directory, however it is spelled. So what Git has instead of
+    // something in the folder is gone from there.
+    fn parts(path: &str) -> impl Iterator<Item = (&str, bool)> {
+        path.match_indices('/').map(|(end, _)| (&path[..end], false)).chain([(path, true)])
+    }
+    let there: HashMap<_, _> = held.keys().flat_map(|path| parts(path)).map(|part| (fold_name(part.0).into_owned(), (part.0.to_string(), part.1))).collect();
+    for (path, _) in files(view, head.tree)? {
+        if parts(&path).any(|(part, is_file)| there.get(&*fold_name(part)).is_some_and(|there| (&*there.0, there.1) != (part, is_file))) {
+            held.insert(path, None);
+        }
+    }
     let mut draft = Draft::new(view);
     let on_top = draft.apply(head.tree, &held)?;
-    // A file where a directory was is for the person to settle.
-    if on_top.collisions.is_empty() {
-        tx.put(&view.pack(draft.new)?)?;
-        let mut w = Workspace { base: head.id, base_tree: head.tree, tree: on_top.tree, ..before.clone() };
-        work::store(tx, Some(&before), &mut w, "", false)?;
-    }
-    Ok(())
+    tx.put(&view.pack(draft.new)?)?;
+    let mut w = Workspace { base: head.id, base_tree: head.tree, tree: on_top.tree, ..before.clone() };
+    work::store(tx, Some(&before), &mut w, "", false)
 }

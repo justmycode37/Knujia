@@ -10,7 +10,7 @@ use knujia_checks::{Ended, Outcome, Slots, Stop, guess, run};
 use knujia_core::objects::{EMPTY_TREE, Source, diff_trees};
 use knujia_core::ids::TaskId;
 use knujia_core::paths::Pattern;
-use knujia_core::policy::{Check, Measure};
+use knujia_core::policy::{Check, Measure, Policy};
 use knujia_core::reply::Reply;
 use knujia_core::time::now;
 use knujia_core::{Error, Hash, Result, err, reply};
@@ -198,17 +198,16 @@ pub fn find(project: &Project) -> Result<()> {
         if view.value::<i64>("SELECT 1 FROM settings WHERE key = 'guessed'", ())?.is_some() {
             return Ok(None);
         }
-        let mut policy = (*project.policy()).clone();
-        if policy.checks.is_empty() {
-            let trunk = view.head()?.tree;
-            policy.checks = guess::checks(&|path| view.text(trunk, path), &|dir| view.names(trunk, dir));
+        if !project.policy().checks.is_empty() {
+            return Ok(Some(vec![]));
         }
-        Ok(Some(policy).filter(|policy| !policy.checks.is_empty()))
+        let trunk = view.head()?.tree;
+        let checks = guess::checks(&|path| view.text(trunk, path), &|dir| view.names(trunk, dir));
+        Ok(Some(checks).filter(|checks| !checks.is_empty()))
     })?;
-    let Some(policy) = found else { return Ok(()) };
-    if policy != *project.policy() {
-        project.set_policy(policy)?;
-    }
+    let Some(checks) = found else { return Ok(()) };
+    // Somebody may have said meanwhile what has to pass.
+    project.change_policy("", |now| Ok(if now.checks.is_empty() { Policy { checks, ..now.clone() } } else { now.clone() }))?;
     project.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('guessed', '1')", ()).map(drop))
 }
 
@@ -307,7 +306,7 @@ pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Res
             tries += 1;
             // Also between two checks, so that they don't depend on what the other one wrote.
             let ready = project.read(|view| match &mut slot {
-                None => slots.take(view, job.tree, stop).map(|new| slot = Some(new)),
+                None => slots.take(view, job.tree, |tree| view.was_trunk(tree), stop).map(|new| slot = Some(new)),
                 Some(slot) => slot.fill(view, job.tree),
             });
             let outcome = match (ready, &slot) {
@@ -344,7 +343,7 @@ pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Res
 /// Whether this computer can run anything at all: nothing, on trunk.
 fn can_run(project: &Project, slots: &Slots, stop: &Stop) -> Result<()> {
     let nothing = Check { timeout_s: 60, ..Check::new("", "true") };
-    let slot = project.read(|view| slots.take(view, view.head()?.tree, stop))?;
+    let slot = project.read(|view| slots.take(view, view.head()?.tree, |tree| view.was_trunk(tree), stop))?;
     let outcome = run(&slot, &nothing, stop);
     if outcome.passed() || stop.stopped() { Ok(()) } else { Err(err!("internal", "{} {}", outcome.detail, outcome.output)) }
 }
@@ -383,18 +382,18 @@ impl Project {
 
     /// What is wrong with this computer, for the person it belongs to. Nobody else can help.
     pub fn trouble(&self) -> Option<String> {
-        self.is_damaged().then(|| "The data of this project are damaged. Its page has a button that goes back to the last good copy.".into()).or_else(|| self.no_checks()).or_else(|| self.failing(LONG))
+        self.is_damaged().then(|| "The data of this project are damaged. Its page has a button that goes back to the last good copy.".into()).or_else(|| self.no_checks()).or_else(|| self.not_mirrored()).or_else(|| self.failing(LONG))
     }
 
     /// The same, if nothing can land because of it.
     pub fn no_checks(&self) -> Option<String> {
         let pause = (*self.pause.lock())?;
         let says = match pause.why {
-            Trouble::Disk => "Your disk is full. Work goes on by itself when there is more room: 2 GB are enough.",
+            Trouble::Disk => "Your disk is full. Make room, 2 GB are enough, and work goes on by itself.",
             // These often pass in a moment.
             _ if pause.tries < 3 => return None,
-            Trouble::Memory => "Your computer has no memory left. Work goes on by itself when you close something.",
-            Trouble::Other => "Your computer can't try out what the team makes at the moment. It goes on trying, and work goes on when it can.",
+            Trouble::Memory => "Too much is open on your computer. Close something, and work goes on by itself.",
+            Trouble::Other => "Your computer can't try out anything new at the moment. It keeps trying by itself.",
         };
         Some(says.into())
     }
@@ -402,7 +401,7 @@ impl Project {
 
 const FIRST_PAUSE: u64 = if cfg!(debug_assertions) { 50 } else { 5_000 };
 
-fn write_down(project: &Project, tree: Hash, check: &Check, outcome: &Outcome) -> Result<bool> {
+pub fn write_down(project: &Project, tree: Hash, check: &Check, outcome: &Outcome) -> Result<bool> {
     let passed = outcome.passed();
     project.write(|tx| {
         let output = [&*outcome.detail, &*outcome.output].join("\n");
@@ -533,7 +532,7 @@ mod tests {
             std::thread::sleep(project.paused().unwrap());
             project.pause_for(Trouble::Memory);
         }
-        assert!(project.trouble().unwrap().contains("no memory"));
+        assert!(project.trouble().unwrap().contains("Too much is open"));
         // Nothing passes by itself on a full disk.
         project.pause_for(Trouble::Disk);
         assert!(project.trouble().unwrap().contains("disk"));

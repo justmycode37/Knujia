@@ -31,10 +31,14 @@ pub fn path_part(name: &str) -> String {
 /// What a name is called without the types around it. A whole `impl A for B` has none.
 pub fn last_name(name: &str) -> Option<&str> {
     let last = name.rsplit("::").next().unwrap_or(name);
-    (!last.is_empty() && last.len() <= LONGEST && last.chars().all(is_letter)).then_some(last)
+    (!last.is_empty() && is_name(last) && last.chars().all(is_letter)).then_some(last)
 }
 
-const LONGEST: usize = 60;
+/// Tests often have a whole sentence as their name. Whatever goes on for longer without a `_` is a
+/// key, or a picture written as text.
+fn is_name(word: &str) -> bool {
+    word.len() <= 200 && word.split('_').all(|part| part.len() <= 60)
+}
 
 pub fn is_letter(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -42,7 +46,7 @@ pub fn is_letter(c: char) -> bool {
 
 /// The names and words in a text, as they are written.
 pub fn names(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c| !is_letter(c)).filter(|w| w.len() <= LONGEST && w.chars().any(char::is_alphanumeric))
+    text.split(|c| !is_letter(c)).filter(|w| is_name(w) && w.chars().any(char::is_alphanumeric))
 }
 
 /// Every word that a text can be found by, at least once.
@@ -115,6 +119,9 @@ mod tests {
     fn a_name_is_found_by_its_parts() {
         assert_eq!(of("changed_for_you nextJob HTTPServer2 x"), ["changed_for_you", "chang", "for", "you", "nextjob", "next", "job", "httpserver2", "http", "server2", "x"]);
         assert_eq!(of("_ -- 5.6"), ["5", "6"]);
+        let (sentence, key) = ("somebody_who_comes_back_after_a_week_hears_only_of_what_is_still_open", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08");
+        assert_eq!(of(&format!("{sentence} {key}"))[..3], [sentence, "somebod", "who"]);
+        assert_eq!(of(key), Vec::<String>::new());
     }
 
     #[test]

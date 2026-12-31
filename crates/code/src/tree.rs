@@ -1,13 +1,16 @@
 //! Syntax trees, and the few questions the rest of the crate has about their nodes.
 
-use crate::Kind;
 use crate::languages::{Language, Role, language};
+use crate::{Kind, MAX_TEXT};
+use std::cell::RefCell;
 use std::ops::{ControlFlow, Range};
 use std::time::Duration;
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
-/// Over this, a file is data or generated, and nobody wants to hear about its functions.
-const MAX_TEXT: usize = 1 << 20;
+thread_local! {
+    static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
+
 /// How deep anything here looks into nested code. No person or agent writes such code.
 pub const MAX_DEPTH: usize = 200;
 
@@ -22,8 +25,6 @@ pub struct Parsed<'a> {
 /// `None` if the language isn't known, or the text is too long or too strange to be read in time.
 pub fn parse<'a>(path: &str, text: &'a [u8]) -> Option<Parsed<'a>> {
     let language = language(path).filter(|_| text.len() <= MAX_TEXT)?;
-    let mut parser = Parser::new();
-    parser.set_language(&language.grammar).ok()?;
     // Finding a way through broken text can take far longer than reading good text. The parser
     // reports about every hundred steps, and good code needs less than two steps for a byte. Some
     // grammars look through all of the rest at every step, so time counts, too. It's the time of this
@@ -34,7 +35,11 @@ pub fn parse<'a>(path: &str, text: &'a [u8]) -> Option<Parsed<'a>> {
         left = left.saturating_sub(1);
         if left == 0 || left.is_multiple_of(16) && thread_time() > end { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     };
-    let tree = parser.parse_with_options(&mut |at, _| text.get(at..).unwrap_or_default(), None, Some(ParseOptions::new().progress_callback(&mut watch)))?;
+    let tree = PARSER.with(|parser| {
+        let mut parser = parser.borrow_mut();
+        parser.set_language(&language.grammar).ok()?;
+        parser.parse_with_options(&mut |at, _| text.get(at..).unwrap_or_default(), None, Some(ParseOptions::new().progress_callback(&mut watch)))
+    })?;
     let starts = std::iter::once(0).chain(text.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i + 1)).collect();
     Some(Parsed { language, text, tree, starts })
 }
@@ -52,7 +57,7 @@ pub fn children(node: Node) -> Vec<Node> {
 fn is_whole(node: Node) -> bool {
     match node.kind() {
         "double_quote_scalar" | "single_quote_scalar" | "block_scalar" | "raw_string_literal" => true,
-        "string" => children(node).iter().all(|kid| !kid.is_named() || kid.kind() == "escape_sequence"),
+        "string" => node.children(&mut node.walk()).all(|kid| !kid.is_named() || kid.kind() == "escape_sequence"),
         _ => false,
     }
 }

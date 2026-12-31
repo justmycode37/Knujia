@@ -66,7 +66,7 @@ pub fn frame(page: &Page, at: &At) -> Html {
                 main id="main" class=(page.class) {
                     @for (name, html) in &page.parts { (part(name, html)) }
                     @if let Some(c) = &page.composer { (composer(&base, c)) }
-                    noscript { p class="silent" { "To say something here, this page needs its script." } }
+                    noscript { p class="silent" { "To say something here, turn on JavaScript in your browser." } }
                 }
             }
         }
@@ -114,7 +114,7 @@ fn composer(base: &str, c: &Composer) -> Html {
 pub fn ask(base: &str, q: &Question) -> Html {
     html! {
         form class="ask" method="post" action={ (base) "/say" } data-key={ "ask" (version(&html! { (q.text) })) } {
-            input type="hidden" name="reply" value=(q.id.0);
+            input type="hidden" name="to" value=(q.id);
             (mark(q.who.n, if q.answer.is_some() { "landed" } else { "waiting" }, "large", None))
             div {
                 h2 { (q.text) }
@@ -124,7 +124,7 @@ pub fn ask(base: &str, q: &Question) -> Html {
                     }
                 }
                 @match &q.answer {
-                    None => p class="silent" { "If you don’t answer by " (time(q.until)) ", it’s the first." },
+                    None => p class="silent" { "If you don’t answer by " (time(q.until)) ", it’s “" (q.options[0].0) "”." },
                     Some(own) if q.options.iter().all(|(answer, _)| answer != own) => p class="silent" { "You said: “" (own) "”" },
                     Some(_) => {}
                 }
@@ -156,13 +156,13 @@ pub fn feed(said: &[Said], quiet_about: bool) -> Html {
     }
 }
 
-/// A character by itself: large, with something to say.
-pub fn alone(n: u32, state: &str, title: &str, lead: &str, thing: &Html) -> Html {
-    html! { section class="quiet" { (mark(n, state, "huge", None)) h1 { (title) } @if !lead.is_empty() { p class="lead" { (lead) } } (thing) } }
+/// Something by itself, a character for example: large, and what there is to say about it.
+pub fn alone(figure: &Html, title: &Html, lead: &str, thing: &Html) -> Html {
+    html! { section class="quiet" { (figure) (title) @if !lead.is_empty() { p class="lead" { (lead) } } (thing) } }
 }
 
 /// "Three", for the beginning of a sentence.
 pub fn count(n: usize) -> String {
     const WORDS: [&str; 13] = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"];
-    WORDS.get(n).map_or_else(|| n.to_string(), |word| word.to_string())
+    WORDS.get(n).map_or_else(|| crate::stairs::number(n as f64), |word| word.to_string())
 }

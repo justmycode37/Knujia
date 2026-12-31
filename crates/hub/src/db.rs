@@ -4,6 +4,7 @@ use knujia_core::reply::some;
 use knujia_core::{Error, Result, err, plug};
 use parking_lot::Mutex;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,6 +13,8 @@ const IDLE: usize = 8;
 
 pub struct Db {
     path: PathBuf,
+    /// Which file that is.
+    file: (u64, u64),
     writer: Mutex<Connection>,
     /// The ones nobody uses right now. Whoever finds none opens another.
     readers: Mutex<Vec<Connection>>,
@@ -33,13 +36,22 @@ impl Db {
             tx.pragma_update(None, "user_version", i as i64 + 1)?;
             tx.commit()?;
         }
-        Ok(Db { path: path.into(), writer: Mutex::new(writer), readers: Mutex::default() })
+        Ok(Db { path: path.into(), file: file_at(path)?, writer: Mutex::new(writer), readers: Mutex::default() })
+    }
+
+    /// Another connection. If somebody has deleted the home, or put a copy in the place of the file, what is there
+    /// now belongs to the next hub.
+    fn connect(&self) -> Result<Connection> {
+        if !file_at(&self.path).is_ok_and(|there| there == self.file) {
+            return Err(err!("hub_down", "The data of this hub are not where they were.").status(503).next("Try again."));
+        }
+        connect(&self.path)
     }
 
     /// Everything that is read inside belongs to the same moment.
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let idle = self.readers.lock().pop();
-        let db = idle.map_or_else(|| connect(&self.path), Ok)?;
+        let db = idle.map_or_else(|| self.connect(), Ok)?;
         let tx = db.unchecked_transaction()?;
         let result = f(&tx);
         tx.finish()?;
@@ -52,13 +64,24 @@ impl Db {
 
     /// All or nothing, and one at a time. What can be worked out before belongs in [`Db::read`].
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.write_then(f, |result| result)
+    }
+
+    /// The same. `then` takes over into memory what is committed, before anybody else can write. So
+    /// memory has what was committed last, whatever fails and in whatever order.
+    pub fn write_then<T, U>(&self, f: impl FnOnce(&Connection) -> Result<T>, then: impl FnOnce(T) -> U) -> Result<U> {
         let db = self.writer.lock();
         let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
         let result = f(&tx)?;
         plug::moment();
         tx.commit()?;
         plug::moment();
-        Ok(result)
+        Ok(then(result))
+    }
+
+    /// Empties the log into the file.
+    pub fn settle(&self) -> Result<()> {
+        Ok(self.writer.lock().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
     }
 
     /// Writes everything into one new file, in one step, while others go on.
@@ -72,7 +95,7 @@ impl Db {
         let new = file.with_extension("new");
         // Left over from a hub that was killed.
         _ = std::fs::remove_file(&new);
-        connect(&self.path)?.execute("VACUUM INTO ?1", (new.to_str(),))?;
+        self.connect()?.execute("VACUUM INTO ?1", (new.to_str(),))?;
         std::fs::File::open(&new)?.sync_all()?;
         std::fs::rename(&new, file)?;
         Ok(std::fs::File::open(dir)?.sync_all()?)
@@ -100,6 +123,10 @@ pub fn is_damaged(error: &Error) -> bool {
 pub fn damaged(problems: &[String]) -> Error {
     let next = "knujia restore <project> brings back the last good copy. What is damaged stays next to it.";
     err!("damaged", "The hub's data are damaged: {}.", some(problems, 5)).status(500).next(next)
+}
+
+fn file_at(path: &Path) -> std::io::Result<(u64, u64)> {
+    std::fs::metadata(path).map(|file| (file.dev(), file.ino()))
 }
 
 fn connect(path: &Path) -> Result<Connection> {

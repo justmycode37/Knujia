@@ -1,7 +1,11 @@
 //! Runs `git`.
 
+use crate::without_passwords;
+use knujia_core::reply::short;
 use knujia_core::{Error, Result, err, fail};
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -63,8 +67,11 @@ pub fn remote(repo: &Path) -> Command {
 }
 
 fn person(command: &mut Command) {
-    // A hub that was started from a Git hook would otherwise work in that repository.
-    ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE"].iter().for_each(|name| _ = command.env_remove(name));
+    // A repository can name a program there that Git runs whenever it looks at the index.
+    command.args(["-c", "core.fsmonitor=false"]);
+    // A hub that was started from a Git hook would otherwise work in that repository. And what a person can do
+    // with a token in their environment, their hub can't: it has none of that.
+    ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GH_TOKEN", "GITHUB_TOKEN"].iter().for_each(|name| _ = command.env_remove(name));
     command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never"), ("GCM_INTERACTIVE", "never"), ("LC_ALL", "C")]);
 }
 
@@ -73,6 +80,21 @@ pub fn ask(dir: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program());
     person(&mut command);
     let out = command.arg("-C").arg(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The same for a question that goes over the network. It has seconds, and nobody to talk to: SSH
+/// would ask for a password right at the terminal.
+pub fn ask_far(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut command = Command::new(program());
+    person(&mut command);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && ask(dir, &["config", "core.sshCommand"]).is_none() {
+        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    }
+    command.arg("-C").arg(dir).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |now| now.as_nanos());
+    let _login = add_words(&mut command, args, std::env::temp_dir().join(format!("knujia-login-{}-{now}", std::process::id()))).ok()?;
+    let out = finish(spawn(&mut command).ok()?, Some(Duration::from_secs(5)), &AtomicBool::new(false)).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -105,7 +127,32 @@ pub fn failure(what: &str, stderr: &[u8]) -> Error {
         return no_git();
     }
     let said: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("hint:")).collect();
-    err!("git_failed", "Git could not {what}: {}", knujia_core::reply::short(&said.join(" "), 600))
+    err!("git_failed", "Git could not {what}: {}", short(&without_passwords(&said.join(" ")), 600))
+}
+
+/// What gets well by itself, such as no network, is told from what only a person can settle.
+fn kind(stdout: &str, stderr: &str) -> &'static str {
+    let has = |parts: &[&str]| parts.iter().any(|part| stderr.contains(part));
+    if stdout.contains("[remote rejected]") {
+        // GitHub calls a password it has found a violated rule, too, so the order counts.
+        if has(&["PUSH PROTECTION", "cannot contain secrets"]) {
+            "git_secret"
+        } else if has(&["GH001", "file size limit", "larger than the maximum"]) {
+            "git_large"
+        } else if stdout.contains("without `workflow") {
+            "git_workflow"
+        } else if has(&["rotected branch", "ule violations"]) || stdout.contains("rotected branch") {
+            "git_protected"
+        } else {
+            "git_refused"
+        }
+    } else if has(&["Authentication failed", "could not read Username", "could not read Password", "Permission denied (", "Host key verification failed", "Repository not found", "' not found", "Permission to ", "The requested URL returned error: 403"]) {
+        "git_sign_in"
+    } else if has(&["No space left on device"]) {
+        "disk_full"
+    } else {
+        "git_failed"
+    }
 }
 
 /// Runs a command to its end and gives its output.
@@ -124,6 +171,45 @@ pub fn check(command: &mut Command, what: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Adds what Git is told, without the passwords in addresses. Git starts other programs with them, and everybody
+/// on this computer can read with what words a program was started. So they are in a file, which Git's own store
+/// of passwords reads, and which goes with what this gives.
+fn add_words(command: &mut Command, args: &[&str], file: PathBuf) -> Result<Option<Login>> {
+    let (args, logins): (Vec<_>, Vec<_>) = args.iter().map(|arg| apart(arg)).unzip();
+    let logins: String = logins.into_iter().flatten().collect();
+    let mut login = None;
+    if !logins.is_empty() {
+        // One that a crash has left.
+        _ = std::fs::remove_file(&file);
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?.write_all(logins.as_bytes())?;
+        // The empty one stands for: none of the person's own, which may know somebody else for this address.
+        command.args(["-c", "credential.helper=", "-c", "credential.helper=store --file=\"$KNUJIA_LOGIN\""]).env("KNUJIA_LOGIN", &file);
+        login = Some(Login(file));
+    }
+    command.args(args);
+    Ok(login)
+}
+
+/// A file with a password, for as long as it is needed.
+struct Login(PathBuf);
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// An address without its password, and with it the line that Git's store has for it.
+fn apart(word: &str) -> (String, Option<String>) {
+    let split = || {
+        let (scheme, rest) = word.split_once("://").filter(|(scheme, _)| ["http", "https"].contains(scheme))?;
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let (who, host) = host.rsplit_once('@').filter(|(who, _)| who.contains(':'))?;
+        Some((format!("{scheme}://{host}{path}"), format!("{scheme}://{}@{host}\n", who.replace('@', "%40"))))
+    };
+    split().map_or_else(|| (word.into(), None), |(address, login)| (address, Some(login)))
+}
+
 /// Runs a command that depends on a network. It is stopped, with everything it started, when the
 /// time is up or `stop` is set.
 ///
@@ -132,16 +218,22 @@ pub fn check(command: &mut Command, what: &str) -> Result<Option<Vec<u8>>> {
 pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, stop: &AtomicBool) -> Result<Vec<u8>> {
     let said = repo.join("knujia.said");
     let mut command = remote(repo);
-    command.args(args).process_group(0).stderr(std::fs::File::create(&said)?);
-    let out = finish(spawn(&mut command)?, Some(limit), stop)?;
+    let _login = add_words(&mut command, args, repo.join("knujia.login"))?;
+    command.process_group(0).stderr(std::fs::File::create(&said)?);
+    let out = finish(spawn(&mut command)?, Some(limit), stop);
+    // It may have an address with a password in it.
+    let text = std::fs::read(&said).unwrap_or_default();
+    std::fs::remove_file(&said)?;
+    let (out, said) = (out?, text);
     if out.status.success() {
         return Ok(out.stdout);
     }
-    let error = failure(what, &std::fs::read(&said).unwrap_or_default());
-    Err(match error.is("git_failed") {
-        true => error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question."),
-        false => error,
-    })
+    let mut error = failure(what, &said);
+    if error.is("git_failed") {
+        error = error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question, and without a password in a variable.");
+        error.code = kind(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&said)).into();
+    }
+    Err(error)
 }
 
 /// Waits for a program while reading what it says. With a limit it must lead its own process group.
@@ -185,4 +277,38 @@ fn finish(mut running: Running, limit: Option<Duration>, stop: &AtomicBool) -> R
         let done = |data: thread::Result<std::io::Result<Vec<u8>>>| data.map_err(|_| err!("internal", "Reading from Git failed.").status(500))?.map_err(Error::from);
         Ok(Output { status, stdout: done(out.join())?, stderr: done(err.join())? })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_person_has_to_settle_is_told_from_a_bad_network() {
+        for (said, code) in [
+            ("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "git_sign_in"),
+            ("git@github.com: Permission denied (publickey).", "git_sign_in"),
+            ("remote: Permission to pat/shop.git denied to kim.", "git_sign_in"),
+            ("fatal: repository 'https://github.com/pat/shop.git/' not found", "git_sign_in"),
+            ("fatal: unable to access 'https://github.com/x/': Could not resolve host: github.com", "git_failed"),
+            ("ssh: connect to host github.com port 22: Operation timed out", "git_failed"),
+        ] {
+            assert_eq!(kind("", said), code, "{said}");
+        }
+        for (reason, said, code) in [
+            ("protected branch hook declined", "remote: error: GH006: Protected branch update failed for refs/heads/main.", "git_protected"),
+            ("push declined due to repository rule violations", "remote: error: GH013: Repository rule violations found for refs/heads/main.", "git_protected"),
+            ("pre-receive hook declined", "remote: GitLab: You are not allowed to push code to protected branches on this project.", "git_protected"),
+            ("push declined due to repository rule violations", "remote: error: GH013: Repository rule violations found for refs/heads/main.\nremote: - GITHUB PUSH PROTECTION", "git_secret"),
+            ("pre-receive hook declined", "remote: error: File a.zip is 120.00 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH001: Large files detected.", "git_large"),
+            ("refusing to allow an OAuth App to create or update workflow `.github/workflows/a.yml` without `workflow` scope", "", "git_workflow"),
+            ("pre-receive hook declined", "remote: No room for you.", "git_refused"),
+        ] {
+            assert_eq!(kind(&format!("!\tHEAD:refs/heads/main\t[remote rejected] ({reason})"), said), code, "{reason}: {said}");
+        }
+        let error = failure("push", format!("fatal: 'ftp://a:geheim@b/c' and\nssh://{}@b are gone, ask x@y", "geheim".repeat(200)).as_bytes());
+        assert_eq!(error.message, "Git could not push: fatal: 'ftp://…@b/c' and ssh://…@b are gone, ask x@y");
+        // Somebody else was quicker, and the next try takes that in first.
+        assert_eq!(kind("!\tHEAD:refs/heads/main\t[rejected] (fetch first)", "error: failed to push some refs"), "git_failed");
+    }
 }

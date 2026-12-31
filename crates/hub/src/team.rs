@@ -1,9 +1,9 @@
 //! Who belongs to the team, and who is here right now.
 
 use crate::hub::Caller;
-use crate::project::Project;
+use crate::project::{Project, Tx};
 use crate::rows::Agent;
-use crate::{answers, mind, work};
+use crate::{answers, crew, mind, models, talk, work};
 use knujia_core::ids::parse_ref;
 use knujia_core::time::{Millis, now};
 use knujia_core::{Result, err};
@@ -84,7 +84,7 @@ impl Project {
     /// Lets somebody in. Whoever comes back is who they were: by their name, or by the conversation
     /// they are in.
     pub fn join(&self, new: &Newcomer) -> Result<Caller> {
-        let who = self.write(|tx| {
+        let work = |tx: &Tx| {
             let known: Option<Agent> = match &new.name {
                 Some(name) => tx.first("WHERE lower(name) = lower(?1)", (name,))?,
                 None if new.session.is_empty() => None,
@@ -94,6 +94,14 @@ impl Project {
                 && agent.person != new.person
             {
                 return Err(err!("name_taken", "{} is {}.", agent.name, if agent.person { "a person" } else { "an agent" }).status(409).next("Choose another name."));
+            }
+            // Whoever doesn't say what it runs on may have said it before.
+            let model = known.as_ref().filter(|_| new.model.is_empty()).map_or(&new.model, |agent| &agent.model).clone();
+            // An agent keeps such a name only until its conversation is over.
+            if let (Some(agent), false) = (&known, new.person)
+                && agent.session != new.session
+            {
+                good_name(&agent.name)?;
             }
             let name = match (known, &new.name) {
                 (Some(agent), _) => agent.name,
@@ -110,23 +118,37 @@ impl Project {
                     name
                 }
             };
-            let who = Caller { name, model: new.model.clone(), session: new.session.clone(), person: new.person };
+            let who = Caller { name, model, session: new.session.clone(), person: new.person };
             tx.meet(&who)?;
+            if !new.program.is_empty() {
+                // One program has several names: antigravity is agy.
+                let program = crew::programs::find(&new.program).map_or(&*new.program, |p| p.name);
+                tx.run("UPDATE agents SET program = ?1 WHERE name = ?2", (program, &who.name))?;
+            }
             tx.event("joined", &who.name, "", &who.model)?;
             Ok(who)
+        };
+        let who = self.write_then(work, |who| {
+            let mut heard = self.presence.heard.lock();
+            let at = self.presence.last(&heard, &who.name);
+            heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: true });
+            who
         })?;
         self.up_to_date.forget(&who.name);
         Ok(who)
     }
 
-    /// Somebody calls, or their keeper does, which goes on when they are long gone.
-    pub fn meet(&self, who: &Caller, in_person: bool) -> Result<()> {
+    /// Somebody calls, or their keeper does, which goes on when they are long gone. A model that is
+    /// named with a call counts from then on, and whoever names none still has the last one.
+    pub fn meet(&self, who: &Caller, in_person: bool) -> Result<Caller> {
         if in_person {
             self.presence.ended.lock().remove(&who.name);
         }
         let mut heard = self.presence.heard.lock();
+        let model = heard.get(&who.name).filter(|_| who.model.is_empty()).map_or(&who.model, |known| &known.who.model).clone();
+        let who = Caller { model, ..who.clone() };
         match heard.get_mut(&who.name) {
-            Some(known) if known.who == *who => {
+            Some(known) if known.who == who => {
                 if in_person {
                     (known.at, known.written) = (self.presence.clock(), false);
                 }
@@ -134,13 +156,12 @@ impl Project {
             // The first call since the hub started, or it has another model now.
             _ => {
                 let at = if in_person { self.presence.clock() } else { self.presence.last(&heard, &who.name) };
-                heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person });
                 drop(heard);
-                self.write(|tx| tx.meet(who))?;
+                self.write_then(|tx| tx.meet(&who), |()| self.presence.heard.lock().insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person }))?;
                 self.up_to_date.forget(&who.name);
             }
         }
-        Ok(())
+        Ok(who)
     }
 
     /// For how long an agent has been silent.
@@ -177,12 +198,14 @@ impl Project {
     pub fn tick(&self) -> Result<()> {
         let mut news = vec![];
         let clock = self.presence.clock();
-        for (name, heard) in self.presence.heard.lock().iter_mut().filter(|(_, heard)| !heard.written) {
-            heard.written = true;
-            news.push((name.clone(), now() - clock.saturating_sub(heard.at).as_millis() as Millis, heard.at.as_millis() as Millis));
+        for (name, heard) in self.presence.heard.lock().iter().filter(|(_, heard)| !heard.written) {
+            news.push((name.clone(), now() - clock.saturating_sub(heard.at).as_millis() as Millis, heard.at));
         }
         if !news.is_empty() {
-            self.write(|tx| news.iter().try_for_each(|(name, seen, heard)| tx.run("UPDATE agents SET seen = ?1, heard = ?2 WHERE name = ?3", (seen, heard, name)).map(drop)))?;
+            self.write(|tx| news.iter().try_for_each(|(name, seen, at)| tx.run("UPDATE agents SET seen = ?1, heard = ?2 WHERE name = ?3", (seen, at.as_millis() as Millis, name)).map(drop)))?;
+            let mut heard = self.presence.heard.lock();
+            // Whoever has called meanwhile is written down the next time.
+            news.iter().for_each(|(name, _, at)| _ = heard.get_mut(name).filter(|heard| heard.at == *at).map(|heard| heard.written = true));
         }
         work::sweep(self)?;
         answers::tick(self)?;
@@ -195,7 +218,8 @@ impl Project {
 impl crate::project::Tx<'_> {
     fn meet(&self, who: &Caller) -> Result<()> {
         let session: Option<String> = self.value("SELECT session FROM agents WHERE name = ?1", (&who.name,))?;
-        if session.is_some_and(|session| session != who.session) {
+        let joins = session.as_ref() != Some(&who.session);
+        if joins && session.is_some() {
             // Another conversation, so nothing of what it has read is in its head any more.
             mind::forget(self, &who.name)?;
         }
@@ -204,12 +228,15 @@ impl crate::project::Tx<'_> {
              ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session",
             (&who.name, who.person, &who.model, &who.session, now(), self.project.presence.clock().as_millis() as Millis),
         )?;
-        Ok(())
+        if joins && !who.person {
+            talk::catch_up(self, &who.name)?;
+        }
+        models::note(self, who)
     }
 }
 
 /// These mean something else wherever a name can stand.
-const NOT_NAMES: &[&str] = &["all", "everyone", "hub", "knujia", "me", "nobody", "person", "somebody", "trunk"];
+const NOT_NAMES: &[&str] = &["admin", "agents", "all", "everyone", "hub", "human", "knujia", "me", "nobody", "owner", "person", "root", "somebody", "system", "team", "trunk", "user", "you"];
 
 fn good_name(name: &str) -> Result<&str> {
     let letters = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
@@ -277,7 +304,7 @@ mod tests {
 
     #[test]
     fn names_that_mean_something_else_are_refused() {
-        for name in ["", "T4", "all", "Person", "a/b", "-a", "a b", &"a".repeat(41)] {
+        for name in ["", "T4", "all", "Person", "user", "Human", "Admin", "system", "you", "team", "agents", "a/b", "-a", "a b", &"a".repeat(41)] {
             assert!(good_name(name).unwrap_err().is("bad_name"), "{name}");
         }
         assert!(good_name("opus-2.b_c").is_ok());

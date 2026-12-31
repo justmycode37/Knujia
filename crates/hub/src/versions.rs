@@ -4,12 +4,13 @@
 use crate::near::Footprint;
 use crate::project::View;
 use crate::show::users::is_import;
-use knujia_code::{Change, Symbol, SymbolChange};
+use knujia_code::{Change, File, SymbolChange};
 use knujia_core::diff::{hunks, is_text, lines};
-use knujia_core::objects::Source;
+use knujia_core::objects::{Source, portion};
 use knujia_core::{Hash, Result};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -23,39 +24,50 @@ impl<T, const MOST: usize> Default for Known<T, MOST> {
 }
 
 impl<T, const MOST: usize> Known<T, MOST> {
-    pub fn get(&self, path: &str, versions: &[Option<Hash>], work_out: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+    fn key(path: &str, versions: &[Option<Hash>]) -> Hash {
         let mut key = path.as_bytes().to_vec();
         for version in versions {
             key.push(0);
             key.extend(version.iter().flat_map(|hash| hash.0));
         }
-        let key = Hash::of(&key);
-        if let Some(known) = self.0.lock().get(&key) {
-            return Ok(known.clone());
-        }
-        let answer = Arc::new(work_out()?);
+        Hash::of(&key)
+    }
+
+    pub fn peek(&self, path: &str, versions: &[Option<Hash>]) -> Option<Arc<T>> {
+        self.0.lock().get(&Self::key(path, versions)).cloned()
+    }
+
+    pub fn insert(&self, path: &str, versions: &[Option<Hash>], value: T) -> Arc<T> {
+        let answer = Arc::new(value);
         let mut known = self.0.lock();
         if known.len() >= MOST {
             known.clear();
         }
-        known.insert(key, answer.clone());
-        Ok(answer)
+        known.insert(Self::key(path, versions), answer.clone());
+        answer
+    }
+
+    pub fn get(&self, path: &str, versions: &[Option<Hash>], work_out: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+        if let Some(known) = self.peek(path, versions) {
+            return Ok(known);
+        }
+        Ok(self.insert(path, versions, work_out()?))
     }
 }
 
 #[derive(Default)]
 pub struct Versions {
-    outlines: Known<Vec<Symbol>>,
-    uses: Known<HashMap<String, Vec<usize>>>,
+    files: Known<File, 4_000>,
     /// Where the edits of two agents don't merge (near.rs).
     pub collisions: Known<Option<String>>,
     pub footprints: Known<Footprint, 1000>,
+    pub glances: Known<String, 1000>,
 }
 
 impl Versions {
-    /// What is in a version of a file whose text is at hand, for those who look into many at once.
-    pub fn outline(&self, path: &str, version: Hash, text: &[u8]) -> Arc<Vec<Symbol>> {
-        self.outlines.get(path, &[Some(version)], || Ok(knujia_code::outline(path, text))).unwrap_or_default()
+    /// What is in a version of a file whose text is at hand, read once for outline, uses and errors.
+    pub fn read(&self, path: &str, version: Hash, text: &[u8]) -> Arc<File> {
+        self.files.get(path, &[Some(version)], || Ok(knujia_code::read(path, text))).unwrap_or_default()
     }
 }
 
@@ -64,49 +76,63 @@ impl View<'_> {
         version.map_or_else(|| Ok(Arc::default()), |hash| self.blob(hash))
     }
 
-    /// What is in a version of a file. Nothing if there is none, or if the language isn't known.
-    pub fn outline(&self, path: &str, version: Option<Hash>) -> Result<Arc<Vec<Symbol>>> {
+    /// Everything known about a version of a file. Empty if there is none, or nobody reads such a file.
+    pub fn file(&self, path: &str, version: Option<Hash>) -> Result<Arc<File>> {
         let Some(hash) = version else { return Ok(Arc::default()) };
-        self.project.versions.outlines.get(path, &[version], || Ok(knujia_code::outline(path, &self.blob(hash)?)))
+        self.project.versions.files.get(path, &[version], || match knujia_code::will_read(path, self.size(hash)?) {
+            true => Ok(knujia_code::read(path, &self.blob(hash)?)),
+            false => Ok(File::default()),
+        })
+    }
+
+    /// Reads those of these files that aren't known yet, on all cores.
+    pub fn warm_files<'a>(&self, wanted: impl IntoIterator<Item = (&'a str, Hash)>) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut todo = vec![];
+        for (path, hash) in wanted {
+            if self.project.versions.files.peek(path, &[Some(hash)]).is_none() && seen.insert((path, hash)) {
+                let size = self.size(hash)?;
+                if knujia_code::will_read(path, size) {
+                    todo.push((path, hash, size));
+                }
+            }
+        }
+        let mut left = &todo[..];
+        while !left.is_empty() {
+            let now = portion(left, |(.., size)| Ok(*size))?;
+            left = &left[now.len()..];
+            let texts = now.iter().map(|(_, hash, _)| self.blob(*hash)).collect::<Result<Vec<_>>>()?;
+            now.par_iter().zip(texts).for_each(|((path, hash, _), text)| _ = self.project.versions.read(path, *hash, &text));
+        }
+        Ok(())
     }
 
     /// What changed between two versions, function by function.
     pub fn changes_between(&self, path: &str, before: Option<Hash>, after: Option<Hash>) -> Result<Vec<SymbolChange>> {
-        let mut changes = knujia_code::changes(&self.outline(path, before)?, &self.outline(path, after)?);
+        let mut changes = knujia_code::changes(&self.file(path, before)?.outline, &self.file(path, after)?.outline);
         if changes.iter().any(|c| c.change == Change::Removed) {
             // `pub use read::uses` in its place is as good.
             let text = self.content(after)?;
             let text = String::from_utf8_lossy(&text);
-            let handed_on: Vec<&str> = text.lines().filter(|line| is_import(line)).collect();
-            changes.retain(|c| c.change != Change::Removed || !handed_on.iter().any(|line| line.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == c.name)));
+            let handed_on: HashSet<&str> = text.lines().filter(|line| is_import(line)).flat_map(|line| line.split(|c: char| !c.is_alphanumeric() && c != '_')).collect();
+            changes.retain(|c| c.change != Change::Removed || !handed_on.contains(c.name.as_str()));
         }
         Ok(changes)
     }
 
-    /// Whether a file could be read before an edit, and can't be any more.
-    pub fn is_broken(&self, path: &str, before: Option<Hash>, after: Option<Hash>) -> Result<bool> {
-        Ok(after.is_some() && knujia_code::breaks(path, &self.content(before)?, &self.content(after)?))
+    /// Changes between two versions, dropping bogus removals if the new version is half-written.
+    pub fn readable_changes(&self, path: &str, before: Option<Hash>, after: Option<Hash>) -> Result<Vec<SymbolChange>> {
+        let mut changes = self.changes_between(path, before, after)?;
+        // Half of an edit can't be read, and then functions seem to be gone that are still there.
+        if changes.iter().any(|c| c.change == Change::Removed) && after.is_some() && self.file(path, after)?.broken && !self.file(path, before)?.broken {
+            changes.retain(|c| c.change != Change::Removed);
+        }
+        Ok(changes)
     }
 
-    /// The names on lines that are new in `after`, each with those lines: what somebody has just
-    /// begun to rely on.
-    pub fn new_uses(&self, path: &str, before: Option<Hash>, after: Option<Hash>) -> Result<Arc<HashMap<String, Vec<usize>>>> {
-        self.project.versions.uses.get(path, &[before, after], || {
-            let after = self.content(after)?;
-            let new = differing(&self.content(before)?, &after);
-            let mut at = 0;
-            let mut is_new = |line: usize| {
-                while at < new.len() && *new[at].1.end() < line {
-                    at += 1;
-                }
-                new.get(at).is_some_and(|(_, new)| new.contains(&line))
-            };
-            let mut uses: HashMap<String, Vec<usize>> = HashMap::new();
-            for u in knujia_code::uses(path, &after).into_iter().filter(|u| is_new(u.line)) {
-                uses.entry(u.name).or_default().push(u.line);
-            }
-            Ok(uses)
-        })
+    /// The lines of `after` that `before` doesn't have.
+    pub fn new_lines(&self, before: Option<Hash>, after: Hash) -> Result<Vec<RangeInclusive<usize>>> {
+        Ok(differing(&self.content(before)?, &self.blob(after)?).into_iter().map(|(_, new)| new).collect())
     }
 }
 
@@ -121,4 +147,32 @@ fn differing(before: &[u8], after: &[u8]) -> Vec<(RangeInclusive<usize>, RangeIn
 /// `next` for `Queue::next`: how it is called.
 pub fn last(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::Project;
+    use knujia_core::objects::NewObjects;
+
+    #[test]
+    fn what_nobody_reads_is_not_even_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+        let (code, large) = (b"fn a() {}\n".to_vec(), vec![b' '; knujia_code::MAX_TEXT + 1]);
+        let [small, too_large] = [&code, &large].map(|text| Hash::of(text));
+        let mut new = NewObjects::default();
+        new.blobs.extend([(small, code.into()), (too_large, large.into())]);
+        let packed = project.read(|view| view.pack(new)).unwrap();
+        project.write(|tx| tx.put(&packed)).unwrap();
+        // Whoever loads it finds out that it is damaged.
+        project.write(|tx| tx.run("UPDATE objects SET data = x'00' WHERE hash = ?1", (too_large,))).unwrap();
+        project.read(|view| {
+            assert!(view.blob(too_large).is_err());
+            view.warm_files([("a.rs", small), ("b.rs", too_large), ("c.md", too_large), ("d.bin", too_large)])?;
+            assert!(view.project.versions.files.peek("a.rs", &[Some(small)]).is_some_and(|file| file.outline[0].name == "a"));
+            assert!(view.file("b.rs", Some(too_large))?.outline.is_empty());
+            Ok(())
+        }).unwrap();
+    }
 }

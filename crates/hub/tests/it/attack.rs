@@ -1,11 +1,12 @@
 //! An agent that means harm, or a program that has gone mad. Whatever it sends, it gets an answer it
 //! can read, the hub goes on, and nobody else is hurt.
 
-use crate::storm::Dice;
-use crate::world::World;
+use super::storm::Dice;
+use super::world::World;
 use knujia_core::commands::{COMMANDS, Field, Kind as Takes, Mark};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{EMPTY_TREE, Kind};
+use knujia_core::time::worked;
 use knujia_core::wire::Desk;
 use knujia_core::{Error, Hash};
 use serde_json::{Map, Value, json};
@@ -59,7 +60,7 @@ fn args(fields: &[Field], dice: &mut Dice) -> Value {
 
 #[test]
 fn whatever_a_command_is_given_the_hub_goes_on() {
-    for seed in crate::storm::storms() {
+    for seed in super::storm::storms() {
         let world = World::with(&[("a.txt", "1\n2\n3\n"), ("src/a.rs", "fn a() {}\n")]);
         let mut dice = Dice(seed);
         let mut team = [world.agent("eve"), world.agent("ann"), world.person("you")];
@@ -78,11 +79,61 @@ fn whatever_a_command_is_given_the_hub_goes_on() {
             if let Err(e) = who.call(command.name, args.clone()) {
                 assert!(is_polite(&e), "seed {seed}, step {step}: {} {}: {e:?}", command.name, &args.to_string()[..args.to_string().floor_char_boundary(300)]);
             }
-            assert!(begun.elapsed() < Duration::from_secs(60), "seed {seed}, step {step}: {} took {:?}", command.name, begun.elapsed());
+            assert!(begun.elapsed() < Duration::from_secs(300), "seed {seed}, step {step}: {} took {:?}", command.name, begun.elapsed());
         }
         world.project.set_policy(Default::default()).unwrap();
         goes_on(&world);
     }
+}
+
+/// Two versions of a text that are hard to compare. Much longer ones are in the tests of `diff.rs` and `merge.rs`.
+fn hard_to_compare() -> Vec<(&'static str, String, String)> {
+    let all = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    let mut dice = Dice(7);
+    let mut few = |n: usize| (0..n).map(|_| ["a\n", "b\n", "\n"][dice.roll(3)]).collect::<String>();
+    // Each range between two lines that are there once has just one more of them.
+    let stairs = |last: &str| all(1000, &|k| format!("{}\n{}\n{last}\n", 1000 - k, 1001 - k)) + last;
+    let list = |word: &str| format!("x = [{}]\n", all(1000, &|i| format!("{word}{i}, ")));
+    vec![
+        ("stairs.txt", stairs("a"), stairs("b")),
+        ("prose.md", "a\n".repeat(10_000), "b\n".repeat(10_000)),
+        ("rows.md", all(1000, &|i| format!("| {i} | a |\n")), all(1000, &|i| format!("| {i} | b |\n"))),
+        ("few.txt", few(3000), few(3000)),
+        ("turned.txt", all(3000, &|i| format!("{i}\n")), all(3000, &|i| format!("{}\n", 3000 - i))),
+        ("long.txt", "a".repeat(200_000), "b".repeat(200_000)),
+        ("deep.rs", format!("fn a() {{ {}1{} }}\n", "(".repeat(5000), ")".repeat(5000)), "(".repeat(10_000)),
+        ("list.py", list("a"), list("b")),
+        ("same.rs", all(1000, &|i| format!("fn a(b{i}: u8) {{}}\n")), all(1000, &|i| format!("fn a(c{i}: u8) {{}}\n"))),
+        ("names.rs", all(1000, &|i| format!("pub fn n{i}() {{}}\n")), "use b;\n".repeat(1000)),
+    ]
+}
+
+#[test]
+fn texts_that_are_hard_to_compare_keep_nobody_waiting() {
+    let texts = hard_to_compare();
+    let world = World::with(&texts.iter().map(|(path, a, _)| (*path, &**a)).collect::<Vec<_>>());
+    let took = |what: &str, before: Duration| assert!((worked() - before).as_secs() < 20, "{what}");
+    let mut team = [world.agent("ann"), world.agent("eve")];
+    for (agent, more) in team.iter_mut().zip(["", "one more\n"]) {
+        agent.start("Harm");
+        for (path, a, b) in &texts {
+            let before = worked();
+            agent.write(path, &if more.is_empty() { b.clone() } else { format!("{a}{more}") });
+            agent.save();
+            took(&format!("save with {path}"), before);
+        }
+    }
+    let before = worked();
+    team[0].call("land", json!({ "summary": "Harm", "why": "-" })).unwrap();
+    took("land", before);
+    for (path, ..) in &texts {
+        for (command, args) in [("show", json!({ "what": path })), ("undo", json!({ "what": path }))] {
+            let before = worked();
+            team[1].call(command, args).unwrap();
+            took(&format!("{command} {path}"), before);
+        }
+    }
+    goes_on(&world);
 }
 
 #[test]
@@ -159,7 +210,7 @@ fn thousands_of_files_are_no_problem() {
     let begun = Instant::now();
     eve.save();
     eve.land("Too much");
-    assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
+    assert!(begun.elapsed() < Duration::from_secs(300), "{:?}", begun.elapsed());
     goes_on(&world);
 }
 

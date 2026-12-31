@@ -21,3 +21,9 @@ pub use error::{Error, Result};
 pub use hash::Hash;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+extern crate self as knujia_core;
+#[cfg(test)]
+#[path = "../tests/same_place.rs"]
+mod same_place;

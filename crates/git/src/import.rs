@@ -1,52 +1,85 @@
 //! Turns commits into changes.
 
-use crate::objects::{RawChange, Reader, each_step, main_line};
+use crate::objects::{AT_ONCE, RawChange, Reader, each_step, files_of, main_line};
 use crate::write::quote;
 use crate::{Commit, Origin};
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, NewObjects, Source, find};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, NewObjects, SMALL, Source, find};
 use knujia_core::paths::path_problem;
-use knujia_core::{Hash, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
-use std::sync::Arc;
+use knujia_core::{Error, Hash, Result, err};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Contents are handed over when they get larger than this, so that no repository fills the memory.
 const MANY_BYTES: usize = 64 << 20;
+
+/// So many files that differ are looked at together, as the first commit or a thousand small ones.
+const MANY_CHANGES: usize = 5_000;
 
 /// Reads the history up to a commit. `keep` gets everything that is new, and a commit whenever one
 /// is complete; from then on `store` must have it. Gives the paths that had to be left out.
 pub fn history<S: Source>(repo: &Path, head: &str, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Vec<String>> {
     let line = main_line(repo, &[head])?;
     let mut contents = Contents::open(repo)?;
+    let now: HashSet<String> = files_of(repo, head)?;
     let mut left_out = BTreeSet::new();
     let mut tree = *EMPTY_TREE;
-    each_step(repo, &line, |name, changes| {
+    let mut some = |store: &mut S, steps: &mut Vec<(String, Vec<RawChange>)>| {
         let mut new = NewObjects::default();
-        contents.fetch(&changes, &mut |hash, data, size| {
-            new.blobs.insert(hash, data);
-            if size > MANY_BYTES {
-                keep(store, std::mem::take(&mut new), None)?;
-                return Ok(true);
+        let mut size = 0;
+        contents.fetch(steps.iter().flat_map(|(_, changes)| changes), &mut |found| {
+            // What nobody has in front of them any more is in Git already.
+            if found.data.len() >= SMALL && !now.contains(&found.object) {
+                new.in_git.insert(found.hash, (found.data.len(), found.object));
+                return Ok(());
             }
-            Ok(false)
+            size += found.data.len();
+            new.blobs.insert(found.hash, found.data);
+            if size > MANY_BYTES {
+                size = 0;
+                keep(store, std::mem::take(&mut new), None)?;
+            }
+            Ok(())
         })?;
-        let mut draft = Draft::new(&*store);
-        let step = contents.apply(&mut draft, tree, &changes)?;
-        new.trees = draft.new.trees;
-        tree = step.tree;
-        left_out.extend(step.unseen.into_iter().filter(|(_, object)| object.is_some()).map(|(path, _)| path));
-        let raw = contents.reader.commits(&[name])?.remove(0);
-        let (summary, why) = message(&raw.message);
-        let origin = Origin { commit: name.into(), tree, unseen: BTreeMap::new() };
-        keep(store, new, Some(Commit { author: raw.author, at: raw.at, summary, why, tree, origin }))
+        let commits = contents.reader.commits(&steps.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())?;
+        for ((name, changes), raw) in steps.drain(..).zip(commits) {
+            let mut draft = Draft::new(&*store);
+            let step = contents.apply(&mut draft, tree, &changes)?;
+            new.trees = draft.new.trees;
+            tree = step.tree;
+            left_out.extend(step.unseen.into_iter().filter(|(_, object)| object.is_some()).map(|(path, _)| path));
+            let (summary, why) = message(&raw.message);
+            let origin = Origin { commit: name, tree, unseen: BTreeMap::new() };
+            keep(store, std::mem::take(&mut new), Some(Commit { author: raw.author, at: raw.at, summary, why, tree, origin }))?;
+        }
+        Ok::<_, Error>(())
+    };
+    let (mut steps, mut size) = (vec![], 0);
+    each_step(repo, &line, |name, changes| {
+        size += changes.len() + 1;
+        steps.push((name.to_string(), changes));
+        if size > MANY_CHANGES {
+            size = 0;
+            some(store, &mut steps)?;
+        }
+        Ok(())
     })?;
+    some(store, &mut steps)?;
     Ok(left_out.into_iter().collect())
 }
 
 /// Reads files out of a repository, and remembers under which hash Knujia knows them.
 pub struct Contents {
+    repo: PathBuf,
     pub reader: Reader,
     known: HashMap<String, Hash>,
+}
+
+pub struct Found {
+    pub object: String,
+    pub hash: Hash,
+    pub data: Arc<[u8]>,
 }
 
 pub struct Step {
@@ -57,24 +90,49 @@ pub struct Step {
 
 impl Contents {
     pub fn open(repo: &Path) -> Result<Contents> {
-        Ok(Contents { reader: Reader::open(repo)?, known: HashMap::new() })
+        Ok(Contents { repo: repo.into(), reader: Reader::open(repo)?, known: HashMap::new() })
     }
 
-    /// Calls `each` for every content it hasn't seen before, with how much there was since `each`
-    /// last said `true`.
-    pub fn fetch(&mut self, changes: &[RawChange], each: &mut dyn FnMut(Hash, Arc<[u8]>, usize) -> Result<bool>) -> Result<()> {
-        let mut size = 0;
-        let new: BTreeSet<&str> = changes.iter().filter(|c| c.kind().is_some() && usable(&c.path).is_some() && !self.known.contains_key(&c.object)).map(|c| c.object.as_str()).collect();
-        let new: Vec<&str> = new.into_iter().collect();
-        self.reader.each(&new, |object, data| {
-            let data = data.ok_or_else(|| crate::objects::missing(object))?;
-            let hash = Hash::of(&data);
-            self.known.insert(object.into(), hash);
-            size += data.len();
-            if each(hash, data.into(), size)? {
-                size = 0;
+    /// Calls `each` for every content it hasn't seen before, in any order.
+    pub fn fetch<'a>(&mut self, changes: impl IntoIterator<Item = &'a RawChange>, each: &mut dyn FnMut(Found) -> Result<()>) -> Result<()> {
+        let mut new: Vec<&str> = vec![];
+        let mut seen = HashSet::new();
+        for c in changes {
+            if c.kind().is_some() && usable(&c.path).is_some() && !self.known.contains_key(&c.object) && seen.insert(&*c.object) {
+                new.push(&c.object);
             }
-            Ok(())
+        }
+        // Git unpacks with one core only, and it has most of the work.
+        let readers = std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(8).min(new.len() / AT_ONCE);
+        let known = &mut self.known;
+        let mut keep = |found: Found| {
+            known.insert(found.object.clone(), found.hash);
+            each(found)
+        };
+        if readers < 2 {
+            return read_all(&mut self.reader, &new, &mut keep);
+        }
+        let batches = Mutex::new(new.chunks(AT_ONCE));
+        let (says, hears) = sync_channel::<Result<Found>>(readers);
+        std::thread::scope(|scope| {
+            for _ in 0..readers {
+                let (says, batches, repo) = (says.clone(), &batches, &self.repo);
+                scope.spawn(move || {
+                    let next = || batches.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let read = || {
+                        let mut reader = Reader::open(repo)?;
+                        while let Some(batch) = next() {
+                            read_all(&mut reader, batch, &mut |found| says.send(Ok(found)).map_err(|_| err!("stopped", "Nobody listens.")))?;
+                        }
+                        Ok(())
+                    };
+                    if let Err(error) = read() {
+                        _ = says.send(Err(error));
+                    }
+                });
+            }
+            drop(says);
+            hears.into_iter().try_for_each(|found| keep(found?))
         })
     }
 
@@ -110,6 +168,13 @@ impl Contents {
         }
         Ok(Step { tree: after, unseen })
     }
+}
+
+fn read_all(reader: &mut Reader, objects: &[&str], each: &mut dyn FnMut(Found) -> Result<()>) -> Result<()> {
+    reader.each(objects, |object, data| {
+        let data = data.ok_or_else(|| crate::objects::missing(object))?;
+        each(Found { object: object.into(), hash: Hash::of(&data), data: data.into() })
+    })
 }
 
 fn usable(path: &[u8]) -> Option<&str> {

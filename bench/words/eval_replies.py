@@ -37,7 +37,7 @@ def grade_reply_answer(case: dict, parsed, rust_check):
         for f in exp.get("must_have", []):
             if not words_eval.is_present(args.get(f)):
                 return False, f"missing:{f}"
-        for k in ("state", "what", "path", "reply_to"):
+        for k in ("state", "what", "path", "to"):
             if k in exp and str(args.get(k) or "").strip().lower() != exp[k].lower():
                 return False, f"mismatch:{k}={args.get(k)!r}"
         return True, "ok"

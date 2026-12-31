@@ -12,15 +12,24 @@ use std::path::Path;
 const BEGIN: &str = "<!-- knujia: written by \"knujia connect\", removed by \"knujia disconnect\" -->\n";
 const END: &str = "<!-- end of knujia -->\n";
 
+/// Has the name of the project while it is being made. If that was interrupted, the next one goes on.
+const UNFINISHED: &str = ".knujia/unfinished";
+
+pub fn is_unfinished(dir: &Path) -> bool {
+    dir.join(UNFINISHED).exists()
+}
+
 /// `knujia init [name] [--hub address] [--yes]`: makes a project of this directory, with the
 /// history it has in Git.
 pub fn init(words: &[String]) -> Result<Reply> {
     let dir = std::env::current_dir()?;
-    if let Some((there, _)) = local::find(&dir)? {
+    let begun = std::fs::read_to_string(dir.join(UNFINISHED)).ok();
+    let found = local::find(&dir)?;
+    if let Some((there, _)) = found.as_ref().filter(|_| begun.is_none()) {
         return Err(err!("already_set_up", "This already is a Knujia project, in {}.", there.display()).next("knujia connect tells the agent programs about it."));
     }
     let mut name = None;
-    let mut hub = None;
+    let mut hub = found.map(|(_, config)| config.hub);
     let mut yes = false;
     let mut words = words.iter();
     while let Some(word) = words.next() {
@@ -33,11 +42,14 @@ pub fn init(words: &[String]) -> Result<Reply> {
     }
     // Whatever can't be read is said before anything has happened.
     let repository = knujia_git::repository(&dir);
-    let hidden = hidden_from_git(&dir)?;
+    if let Some(file) = repository.as_ref().and_then(|_| knujia_git::left_out(&dir)) {
+        return Err(err!("not_all_here", "Git was told to leave out files in this folder, such as {file}, and to Knujia they would be deleted.").next("git sparse-checkout disable brings them here. Then do the same again."));
+    }
     Edit::new(&dir, "AGENTS.md")?;
     let person = Person::at(&hub.map_or_else(local::own_hub, Ok)?)?;
     let projects = person.projects()?;
-    let name = match name {
+    let name = match begun.or(name) {
+        Some(name) if is_unfinished(&dir) => name,
         Some(name) if projects.contains(&name) => return bring(&person, &name, &dir),
         Some(name) => name,
         None => {
@@ -47,16 +59,21 @@ pub fn init(words: &[String]) -> Result<Reply> {
             std::iter::once(name.clone()).chain(more).find(|name| !projects.contains(name)).unwrap_or(name)
         }
     };
-    person.create_project(&name)?;
+    std::fs::create_dir_all(dir.join(".knujia"))?;
+    std::fs::write(dir.join(UNFINISHED), &name)?;
+    if !projects.contains(&name) {
+        person.create_project(&name)?;
+    }
     person.settle_in(&name, &dir)?;
     let client = Client::find(&dir, Who::default())?;
     let mut history = None;
     if repository.is_some() {
-        hidden.map(Edit::write).transpose()?;
-        // The files come in without it too.
         history = Some(match client.call("import", json!({ "from": dir })) {
-            Ok(_) => "from Git, which stays as it is".into(),
-            Err(error) => format!("Git's history isn't here: {}", error.message),
+            // The files come in without it too. But if it's no fault of Git's, the next try may bring it.
+            Err(error) if error.code.contains("git") => format!("Git's history isn't here: {}", error.message),
+            // Nobody has waited for the end of the last try, but the hub got there.
+            Err(error) if !error.is("not_empty") => return Err(error),
+            _ => "from Git, which stays as it is".into(),
         });
     }
     let here = PROGRAMS.iter().filter(|p| p.is_here()).map(|p| p.title).collect::<Vec<_>>();
@@ -64,16 +81,23 @@ pub fn init(words: &[String]) -> Result<Reply> {
     // What isn't in Git yet, or everything if there is no Git. In one step, as the hub finds out by
     // itself how the project is tested from then on, and the next one would have to wait for that.
     land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet, and what tells the agent programs about Knujia.")?;
+    std::fs::remove_file(dir.join(UNFINISHED))?;
     let rules = client.call("policy", json!({}))?;
     let checks = rules.reply.get("policy").and_then(|policy| policy["checks"].as_array()).into_iter().flatten().filter_map(|check| check["run"].as_str());
     let mut reply = reply! { "project": name, "history": history, "checks": some(checks, 9) };
+    let mut next = vec![];
     if here.is_empty() {
-        reply.put("next", ["No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp."]);
+        next.push("No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp.".to_string());
     } else if let Some(told) = told {
+        next.extend(told.get("next").and_then(|next| next.as_array()).into_iter().flatten().filter_map(|line| line.as_str().map(String::from)));
         reply = reply.and(told);
     } else {
-        reply.put("next", [format!("knujia connect tells {} about Knujia. It writes only into this project, and knujia disconnect takes it back. Ask the person first.", some(&here, 9))]);
+        next.push(format!("knujia connect tells {} about Knujia. It writes only into this project, and knujia disconnect takes it back. Ask the person first.", some(&here, 9)));
     }
+    if let Some(remote) = repository.and_then(|repository| repository.remote) {
+        next.push(format!("From now on nothing new gets to {} by itself. If the person wants that, they type knujia in this folder: it asks them.", knujia_git::place(&remote)));
+    }
+    reply.put("next", next);
     Ok(reply)
 }
 
@@ -101,19 +125,6 @@ fn project_name(dir: &Path) -> String {
     Some(name.trim_matches(['-', '.', '_'])).filter(|n| !n.is_empty()).unwrap_or("project").to_string()
 }
 
-/// Git shouldn't see our files. This list of Git's isn't part of the project.
-fn hidden_from_git(dir: &Path) -> Result<Option<Edit>> {
-    let git = dir.join(".git");
-    if !git.is_dir() {
-        return Ok(None);
-    }
-    let mut edit = Edit::new(&git, "info/exclude")?;
-    if !edit.before.lines().any(|l| l == ".knujia/") {
-        edit.after += if edit.before.is_empty() || edit.before.ends_with('\n') { ".knujia/\n" } else { "\n.knujia/\n" };
-    }
-    Ok(Some(edit))
-}
-
 /// `knujia connect`: tells the agent programs on this computer about Knujia, for this project only.
 /// Calling it is the person's yes.
 pub fn connect(words: &[String]) -> Result<Reply> {
@@ -126,7 +137,7 @@ pub fn connect(words: &[String]) -> Result<Reply> {
 fn connect_in(project: &Path) -> Result<Reply> {
     install()?;
     let here = PROGRAMS.iter().filter(|p| p.is_here()).collect::<Vec<_>>();
-    let mut reply = reply! { "connected": some(here.iter().map(|p| p.title), 9) }.and(tell(project, &here, Some(&Launch::new()))?);
+    let mut reply = reply! { "connected": some(here.iter().map(|p| p.title), 9) }.and(tell(project, &here, Some(&Launch::here()))?);
     reply.put("next", here.iter().filter_map(|p| p.ask).collect::<Vec<_>>());
     Ok(reply)
 }

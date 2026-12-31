@@ -1,21 +1,23 @@
 //! What a program behind walls gets of the person's sign-in for it: what lets it in for some time,
 //! and never what renews that. So nothing has to come back out of the walls.
 //!
+//! It is always in a file in the program's own home. Everybody on this computer can read what a program
+//! has in its environment, also a check behind its walls.
+//!
 //! When it runs out, the person's own program renews it, outside of the walls, in the way it always
 //! does. All that needs is a question.
 
 use super::Host;
 use super::ending::{Ending, Said};
-use super::programs::Program;
+use super::programs::{Lobby, Program};
 use knujia_core::Result;
 use knujia_core::time::{Millis, now};
+use knujia_folder::Own;
 use parking_lot::Mutex;
-use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, renameat, unlinkat};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,13 +29,18 @@ use std::time::{Duration, Instant};
 pub struct Pass {
     text: String,
     until: Millis,
-    /// Where the program looks for it, in its home. Otherwise it is in a variable.
-    file: Option<&'static str>,
+    /// Where the program looks for it, in its home.
+    file: &'static str,
+    /// The person has given it to the hub, and nothing renews it.
+    is_key: bool,
 }
 
 /// Where a program finds what lets it in, or did in an earlier version of ours.
-const FILES: [&str; 3] = [CLAUDE, CODEX, ".gemini/antigravity-cli/antigravity-oauth-token"];
+const FILES: [&str; 5] = [CLAUDE, CLAUDE_KEY, CLAUDE_SETTINGS, CODEX, ".gemini/antigravity-cli/antigravity-oauth-token"];
 const CLAUDE: &str = ".claude/.credentials.json";
+/// A key of the API isn't looked for in any file, but the settings can say how to get it.
+const CLAUDE_KEY: &str = ".claude/key";
+const CLAUDE_SETTINGS: &str = ".claude/settings.json";
 const CODEX: &str = ".codex/auth.json";
 
 /// No sign-in is longer.
@@ -44,12 +51,15 @@ const TOO_SHORT: Millis = 4 * 60_000;
 /// tried again for each agent.
 const AGAIN: Millis = 10 * 60_000;
 const SOON: Millis = 60_000;
+/// JavaScript has no date that is much later.
+const FAR: Millis = 8_000_000_000_000_000;
 
 /// What the person's sign-in gives a program. Nothing, if there is none, or if it could only be had
 /// with what renews it. The program itself may still know a way.
 pub fn read(program: &Program, host: &dyn Host) -> Option<Pass> {
-    if program.has_key() {
-        return None;
+    if let Some((name, key)) = program.keys.iter().find_map(|name| Some((*name, host.key(name)?))) {
+        let (file, text) = as_file(name, key);
+        return Some(Pass { text, until: Millis::MAX, file, is_key: true });
     }
     match program.name {
         "claude" => claude(&keychain(host).or_else(|| file(host, CLAUDE))?),
@@ -57,6 +67,24 @@ pub fn read(program: &Program, host: &dyn Host) -> Option<Pass> {
         // It has nothing for a while only.
         _ => None,
     }
+}
+
+/// The file in which a program takes what people otherwise give it in this variable.
+fn as_file(name: &str, key: &str) -> (&'static str, String) {
+    match name {
+        "CLAUDE_CODE_OAUTH_TOKEN" => (CLAUDE, claude_file(key)),
+        "CODEX_API_KEY" => (CODEX, json!({ "auth_mode": "apikey", "OPENAI_API_KEY": key }).to_string()),
+        // Codex tells the two kinds of its access tokens apart in the same way.
+        "CODEX_ACCESS_TOKEN" if key.starts_with("at-") => (CODEX, json!({ "auth_mode": "personalAccessToken", "personal_access_token": key }).to_string()),
+        "CODEX_ACCESS_TOKEN" => (CODEX, json!({ "auth_mode": "agentIdentity", "agent_identity": key }).to_string()),
+        _ => (CLAUDE_KEY, key.into()),
+    }
+}
+
+/// It takes no token that doesn't say what it is good for. When it runs out is our business: the program would
+/// try to renew it, which it can't.
+fn claude_file(token: &str) -> String {
+    json!({ "claudeAiOauth": { "accessToken": token, "expiresAt": FAR, "scopes": ["user:inference"] } }).to_string()
 }
 
 /// A file in the person's home.
@@ -81,7 +109,9 @@ fn keychain(host: &dyn Host) -> Option<String> {
 fn claude(text: &str) -> Option<Pass> {
     let all: Value = serde_json::from_str(text).ok()?;
     let own = &all["claudeAiOauth"];
-    Some(Pass { text: own["accessToken"].as_str().filter(|token| !token.is_empty() && !token.contains('\0'))?.into(), until: own["expiresAt"].as_i64().unwrap_or(Millis::MAX), file: None })
+    let token = own["accessToken"].as_str().filter(|token| !token.is_empty())?;
+    let until = own["expiresAt"].as_i64().unwrap_or(Millis::MAX);
+    Some(Pass { text: claude_file(token), until, file: CLAUDE, is_key: false })
 }
 
 fn codex(text: &str) -> Option<Pass> {
@@ -91,7 +121,7 @@ fn codex(text: &str) -> Option<Pass> {
     // It doesn't read the file if a field is missing.
     let tokens = json!({ "id_token": own["id_token"], "access_token": token, "account_id": own["account_id"], "refresh_token": "" });
     let text = json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": tokens, "last_refresh": all["last_refresh"] }).to_string();
-    Some(Pass { text, until: expires(token).unwrap_or(Millis::MAX), file: Some(CODEX) })
+    Some(Pass { text, until: expires(token).unwrap_or(Millis::MAX), file: CODEX, is_key: false })
 }
 
 /// When a token of the kind that says so itself runs out: three texts in base64 with dots between
@@ -112,42 +142,24 @@ fn expires(token: &str) -> Option<Millis> {
 
 /// Gives a program its pass, and takes away what an earlier start has left. `home` is below `dir`,
 /// the directory of its agent.
-pub fn hand_over(command: &mut Command, dir: &Path, home: &str, pass: Option<&Pass>) -> Result<()> {
+pub fn hand_over(dir: &Path, home: &str, pass: Option<&Pass>) -> Result<()> {
     for name in FILES {
-        if let Ok((at, name)) = below(dir, &Path::new(home).join(name), false) {
-            _ = unlinkat(at, &*name, AtFlags::empty());
+        let (at, name) = name.rsplit_once('/').unwrap_or_default();
+        if let Ok(own) = Own::open(dir, &Path::new(home).join(at)) {
+            own.remove(name);
         }
     }
     let Some(pass) = pass else { return Ok(()) };
-    let Some(file) = pass.file else {
-        command.env("CLAUDE_CODE_OAUTH_TOKEN", &pass.text);
-        return Ok(());
-    };
-    put(dir, &Path::new(home).join(file), &pass.text)
+    if pass.file == CLAUDE_KEY {
+        put(dir, &format!("{home}/{CLAUDE_SETTINGS}"), &json!({ "apiKeyHelper": format!("cat ~/{CLAUDE_KEY}") }).to_string())?;
+    }
+    put(dir, &format!("{home}/{}", pass.file), &pass.text)
 }
 
 /// Writes a file into the directory of an agent, in one step.
-pub fn put(dir: &Path, name: &Path, text: &str) -> Result<()> {
-    let (at, name) = below(dir, name, true)?;
-    let new = format!(".{}.knujia", name.display());
-    _ = unlinkat(&at, &*new, AtFlags::empty());
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    File::from(openat(&at, &*new, flags, Mode::RUSR | Mode::WUSR)?).write_all(text.as_bytes())?;
-    Ok(renameat(&at, &*new, &at, &*name)?)
-}
-
-/// Opens the directory that a file is in without following any link: the agent could have made one
-/// that leads out of its directory.
-fn below(dir: &Path, name: &Path, make: bool) -> Result<(OwnedFd, PathBuf)> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut at = openat(CWD, dir, flags, Mode::empty())?;
-    for part in name.parent().into_iter().flatten() {
-        if make {
-            _ = rustix::fs::mkdirat(&at, part, Mode::RWXU);
-        }
-        at = openat(&at, part, flags, Mode::empty())?;
-    }
-    Ok((at, name.file_name().unwrap_or_default().into()))
+pub fn put(dir: &Path, name: &str, text: &str) -> Result<()> {
+    let (at, name) = name.rsplit_once('/').unwrap_or_default();
+    Ok(Own::make(dir, at.as_ref())?.write(name, text.as_bytes())?)
 }
 
 /// Whether a program can start.
@@ -194,7 +206,7 @@ pub fn access(program: &'static Program, path: &Path, host: &Arc<dyn Host>) -> A
         let (path, host, ran_out) = (path.to_path_buf(), host.clone(), pass.until <= now() + TOO_SHORT);
         std::thread::spawn(move || {
             let begun = Instant::now();
-            let ending = renew(program, &path);
+            let ending = renew(program, &path, &*host);
             let new = read(program, &*host);
             self::known(host.person(), program, |known| {
                 known.is_renewed = false;
@@ -219,6 +231,9 @@ fn report(program: &Program, ran_out: bool, took: Duration, failed: Option<&Endi
 
 /// Notes that a pass was refused. Says whether a new one may help.
 pub fn refuse(program: &Program, host: &dyn Host, pass: &Pass) -> bool {
+    if pass.is_key {
+        return false;
+    }
     known(host.person(), program, |known| {
         if known.refused.as_ref().is_some_and(|(text, _)| *text == pass.text) {
             return true;
@@ -229,14 +244,11 @@ pub fn refuse(program: &Program, host: &dyn Host, pass: &Pass) -> bool {
 }
 
 /// Has the person's own program renew its sign-in.
-fn renew(program: &Program, path: &Path) -> Ending {
-    let dir = std::env::temp_dir().join(format!("knujia-asks-{}-{}-{}", program.name, std::process::id(), now()));
-    _ = std::fs::create_dir(&dir);
+fn renew(program: &Program, path: &Path, host: &dyn Host) -> Ending {
+    let Ok(lobby) = Lobby::new(host) else { return Ending::Unreachable };
     let mut command = Command::new(path);
-    command.args(program.question).current_dir(&dir);
-    let answer = ask(command, Duration::from_secs(120));
-    _ = std::fs::remove_dir_all(dir);
-    let Some((went_well, said)) = answer else { return Ending::Unreachable };
+    command.args(program.question).current_dir(&lobby.0);
+    let Some((went_well, said)) = ask(command, Duration::from_secs(120)) else { return Ending::Unreachable };
     let mut all = Said::default();
     said.lines().for_each(|line| all.hear(line));
     all.ending(went_well)
@@ -285,7 +297,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&pass.text).unwrap()["tokens"]["refresh_token"], "");
         assert_eq!(pass.until, 4_102_444_800_000);
         let pass = claude(r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"KEEP","expiresAt":5},"mcpOAuth":"KEEP"}"#).unwrap();
-        assert_eq!((&*pass.text, pass.until), ("a", 5));
+        assert_eq!((serde_json::from_str::<Value>(&pass.text).unwrap(), pass.until), (json!({ "claudeAiOauth": { "accessToken": "a", "expiresAt": FAR, "scopes": ["user:inference"] } }), 5));
     }
 
     #[test]
@@ -302,8 +314,8 @@ mod tests {
     fn an_old_copy_goes_and_no_link_leads_a_pass_out_of_the_directory() {
         let root = tempfile::tempdir().unwrap();
         let (dir, out) = (root.path().join("agent"), root.path().join("out"));
-        let pass = Pass { text: "pass".into(), until: 0, file: Some(CODEX) };
-        let give = |pass: Option<&Pass>| hand_over(&mut Command::new("x"), &dir, "home", pass);
+        let pass = Pass { text: "pass".into(), until: 0, file: CODEX, is_key: false };
+        let give = |pass: Option<&Pass>| hand_over(&dir, "home", pass);
         for dir in [&dir, &out] {
             fs::create_dir(dir).unwrap();
         }

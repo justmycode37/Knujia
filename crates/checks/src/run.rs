@@ -64,7 +64,7 @@ impl Stop {
 pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
     let started = Instant::now();
     let end = |ended, detail: String, output, number| Outcome { ended, seconds: started.elapsed().as_secs_f64(), detail, output, number, ran: None };
-    let mut line = match Line::start(slot, &check.run, &[]) {
+    let mut line = match Line::start(slot, &check.run, &[("CI", "1"), ("TZ", "UTC")]) {
         Ok(line) => line,
         Err(error) => return end(Ended::NotRun, format!("It could not be started: {error}"), String::new(), None),
     };
@@ -83,7 +83,7 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
             break (Ended::Stopped, "Stopped, because nobody needs the result any more.".into());
         }
         if started.elapsed() > limit {
-            break (Ended::TimedOut, format!("Stopped after {} s, the limit for this check.", check.timeout_s));
+            break (Ended::TimedOut, format!("Stopped after {} s, the limit for this check. If it is usually quicker, something in it never ends, such as a server that a test leaves open when it fails.", check.timeout_s));
         }
         // A short command is noticed at once, a long one costs nothing.
         let nap = (started.elapsed() / 16).clamp(Duration::from_millis(1), NAP);
@@ -102,10 +102,7 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
     let (ended, detail) = if full { (Ended::NoDisk, FULL.into()) } else { (ended, detail) };
     let text = line.finish();
     let telling = || telling(&text, &slot.files());
-    if ended == Ended::Passed {
-        slot.warm.store(true, Ordering::Relaxed);
-    }
-    match ended {
+    let outcome = match ended {
         Ended::Passed if check.measure.is_some() => match last_number(&text) {
             Some(number) => Outcome { ran: ran(&text), ..end(ended, detail, String::new(), Some(number)) },
             None => end(Ended::Failed, "It passed, but printed no number to measure.".into(), telling(), None),
@@ -113,13 +110,24 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
         Ended::Passed => Outcome { ran: ran(&text), ..end(ended, detail, String::new(), None) },
         _ => {
             let output = telling();
-            // Works for the agent and not here: without a word about the sandbox that is a riddle.
-            let hint = ["not permitted", "EPERM"].iter().any(|sign| output.contains(sign));
-            let hint = if hint { " Checks can write only below their directory, HOME and TMPDIR, and can't read a person's files." } else { "" };
-            end(ended, detail + hint, output, None)
+            let hint = HINTS.iter().find(|(signs, _)| signs.iter().any(|sign| output.contains(sign)));
+            end(ended, detail + if slot.is_fresh { FRESH } else { "" } + hint.map_or("", |(_, hint)| hint), output, None)
         }
-    }
+    };
+    slot.warm.store(outcome.passed(), Ordering::Relaxed);
+    outcome
 }
+
+const FRESH: &str = " It began with nothing that earlier ones have installed or built, as one does every day. So it takes longer, and what is missing below, a fresh copy of the project lacks too.";
+
+/// What works for the agent and not here is a riddle without a word about the walls.
+const HINTS: [(&[&str], &str); 5] = [
+    (&["sandbox_apply: ", "Failed to initialize sandbox"], " No sandbox starts inside the walls of a check. Swift packages build with --disable-sandbox, and Chrome runs with --no-sandbox."),
+    (&["openpty", "forkpty", "posix_openpt", "/dev/ptmx", "pty devices"], " On Linux there are no terminals behind the walls of a check, because the person's lie in the same place. Let it run without one."),
+    (&["CoreSimulator"], " There is no simulator behind the walls of a check. Let it only build for one, run that in the simulator from your own directory, and bring a picture as proof."),
+    (&["ms-playwright/webkit", "webkit.launch", "projects=webkit", "[webkit]"], " WebKit doesn't run behind the walls of a check, because the system starts its parts outside of them. Chromium and Firefox do."),
+    (&["not permitted", "EPERM"], " Checks can write only below their directory, HOME and TMPDIR, and can't read a person's files."),
+];
 
 /// The fastest disks take about 100 MB meanwhile, and [`crate::spare`] leaves room for more.
 const NAP: Duration = Duration::from_millis(20);

@@ -1,3 +1,5 @@
+mod edits;
+
 use knujia_code::Meaning;
 use knujia_core::diff::{hunks, is_text, lines};
 use knujia_core::merge::{FileMerge, Labels, Options, has_markers, merge_file, merge_text, merge_trees};
@@ -44,29 +46,26 @@ fn main() {
             extract(&repos, &corpus, max_per_repo);
         }
         Some("eval") => {
-            let corpus = PathBuf::from(args.get(2).expect("usage: eval <corpus_dir> [--no-syntax] [--dump-wrong N] [--dump-kind KIND] [--dump-order N]"));
+            let corpus = PathBuf::from(args.get(2).expect("usage: eval <corpus_dir> [--no-syntax] [--conflicts-only]"));
             let use_syntax = !args.iter().any(|a| a == "--no-syntax");
             let conflicts_only = args.iter().any(|a| a == "--conflicts-only");
-            let dump_wrong = arg_val(&args, "--dump-wrong").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let dump_order = arg_val(&args, "--dump-order").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let dump_kind = arg_val(&args, "--dump-kind").map(String::from);
-            let dump_kind_n = arg_val(&args, "--dump-kind-n").and_then(|s| s.parse().ok()).unwrap_or(10);
-            let dump_lang = arg_val(&args, "--dump-lang").map(String::from);
-            eval(&corpus, use_syntax, conflicts_only, dump_wrong, dump_order, dump_kind.as_deref(), dump_lang.as_deref(), dump_kind_n);
+            eval(&corpus, use_syntax, conflicts_only);
+        }
+        Some("edits") => {
+            let number = |i: usize| args.get(i).and_then(|s| s.parse().ok()).expect("usage: edits <corpus_dir> <first seed> <count>");
+            let (blobs, cases) = corpus(Path::new(&args[2]));
+            edits::run(&cases, &blobs, number(3), number(4));
         }
         Some("tree-bench") => tree_bench(),
         _ => {
             eprintln!("Usage:");
             eprintln!("  bench-merges extract <repos_dir> <corpus_dir> [max_per_repo]");
-            eprintln!("  bench-merges eval <corpus_dir> [--no-syntax] [--dump-wrong N] [--dump-order N] [--dump-kind KIND]");
+            eprintln!("  bench-merges eval <corpus_dir> [--no-syntax] [--conflicts-only]");
+            eprintln!("  bench-merges edits <corpus_dir> <first seed> <count>");
             eprintln!("  bench-merges tree-bench");
             std::process::exit(1);
         }
     }
-}
-
-fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
 }
 
 // ============================================================================
@@ -768,13 +767,8 @@ fn verify_clean(path: &str, base: &[u8], p1: &[u8], p2: &[u8], human: &[u8], got
     {
         return Outcome::Fine;
     }
-    // Real tree-sitter syntax check across 20 languages: if p1, p2, and human all parse cleanly
-    // and our merge introduces new syntax errors, it is unconditionally WRONG!
-    if knujia_code::broken(path, base, got).is_some()
-        && knujia_code::broken(path, base, p1).is_none()
-        && knujia_code::broken(path, base, p2).is_none()
-        && knujia_code::broken(path, base, human).is_none()
-    {
+    // If all others can be read, and our merge can't, it is wrong.
+    if [p1, p2, human].into_iter().all(|text| knujia_code::breaks(path, text, got)) {
         return Outcome::Wrong;
     }
     // Delimiter balance fallback for languages without tree-sitter grammar
@@ -887,15 +881,28 @@ fn delimiters_balanced(data: &[u8]) -> bool {
     stack.is_empty()
 }
 
-fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool, dump_wrong: usize, dump_order: usize, dump_kind: Option<&str>, dump_lang: Option<&str>, dump_kind_n: usize) {
-    let blobs = fs::read(corpus_dir.join("blobs.bin")).unwrap();
-    let cases_text = fs::read_to_string(corpus_dir.join("cases.jsonl")).unwrap();
-    let cases: Vec<Case> = cases_text
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| serde_json::from_str::<Case>(l).unwrap())
-        .filter(|c| !conflicts_only || c.git_mf_conflict)
-        .collect();
+fn corpus(dir: &Path) -> (Vec<u8>, Vec<Case>) {
+    let cases = fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    (fs::read(dir.join("blobs.bin")).unwrap(), cases.lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect())
+}
+
+/// As the hub does it: whether anything collides, the text, and the rules that settled something.
+fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> (bool, Vec<u8>, Vec<String>) {
+    let mut store = MemoryStore::default();
+    let mut draft = Draft::new(&store);
+    let [base, yours, trunk] = [base, yours, trunk].map(|text| FileRef { kind: Kind::File, hash: draft.put_blob(text) });
+    let new = draft.new;
+    store.keep(new);
+    match merge_file(&store, path, Some(base), yours, trunk, &Options { syntax: Some(&Meaning), ..Options::default() }).unwrap() {
+        FileMerge::Same(f) => (false, store.blob(f.hash).unwrap().to_vec(), vec![]),
+        FileMerge::Text(_, m) => (!m.regions.is_empty(), m.text, m.resolved),
+        FileMerge::Binary => (true, vec![], vec![]),
+    }
+}
+
+fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool) {
+    let (blobs, mut cases) = corpus(corpus_dir);
+    cases.retain(|c| !conflicts_only || c.git_mf_conflict);
 
     let slice = |s: &BlobSpan| &blobs[s.offset as usize..s.offset as usize + s.len as usize];
     let t0 = Instant::now();
@@ -907,7 +914,6 @@ fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool, dump_wrong: u
         git_outcome: Outcome,
         knujia_outcome: Outcome,
         resolved_by: Vec<String>,
-        knujia_text: Option<Vec<u8>>,
     }
 
     let rows: Vec<EvalRow> = cases
@@ -931,19 +937,7 @@ fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool, dump_wrong: u
             };
 
             let (is_conflict, out_text, resolved_by) = if use_syntax {
-                let mut store = MemoryStore::default();
-                let mut draft = Draft::new(&store);
-                let bh = FileRef { kind: Kind::File, hash: draft.put_blob(b) };
-                let y = FileRef { kind: Kind::File, hash: draft.put_blob(p1) };
-                let t = FileRef { kind: Kind::File, hash: draft.put_blob(p2) };
-                let new = draft.new;
-                store.keep(new);
-                let opts = Options { syntax: Some(&Meaning), ..Options::default() };
-                match merge_file(&store, &c.path, Some(bh), y, t, &opts).unwrap() {
-                    FileMerge::Same(f) => (false, store.blob(f.hash).unwrap().to_vec(), vec![]),
-                    FileMerge::Text(_, m) => (!m.regions.is_empty(), m.text, m.resolved),
-                    FileMerge::Binary => (true, vec![], vec![]),
-                }
+                merge(&c.path, b, p1, p2)
             } else {
                 let m = merge_text(b, p1, p2, &Labels::default());
                 (!m.regions.is_empty(), m.text, m.resolved)
@@ -953,8 +947,6 @@ fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool, dump_wrong: u
             } else {
                 verify_clean(&c.path, b, p1, p2, human, &out_text, if c.git_mf_conflict { None } else { Some(git_clean_out.unwrap_or(human)) })
             };
-            let keep_text = (dump_wrong > 0 && knujia_outcome == Outcome::Wrong)
-                || (dump_order > 0 && c.git_mf_conflict && knujia_outcome == Outcome::Fine);
 
             EvalRow {
                 case: c,
@@ -963,7 +955,6 @@ fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool, dump_wrong: u
                 git_outcome,
                 knujia_outcome,
                 resolved_by,
-                knujia_text: keep_text.then_some(out_text),
             }
         })
         .collect();
@@ -1112,79 +1103,6 @@ fn eval(corpus_dir: &Path, use_syntax: bool, conflicts_only: bool, dump_wrong: u
         println!("| {lang} | {kind} | {n} |");
     }
 
-    if dump_wrong > 0 {
-        println!();
-        println!("## Sample WRONG merges (up to {dump_wrong})");
-        for r in rows.iter().filter(|r| r.knujia_outcome == Outcome::Wrong).take(dump_wrong) {
-            let by = if r.resolved_by.is_empty() { "(line)".to_string() } else { r.resolved_by.join(" + ") };
-            let human = slice(&r.case.human);
-            let p1 = slice(&r.case.p1);
-            let p2 = slice(&r.case.p2);
-            let b = slice(&r.case.base);
-            let got = r.knujia_text.as_deref().unwrap_or(b"");
-            let one_sided = if human == p1 { "human==p1" } else if human == p2 { "human==p2" } else if human == b { "human==base" } else { "combined" };
-            let broken_got = knujia_code::broken(&r.case.path, b, got).is_some();
-            println!("--- WRONG [{}/{}] {} ({}: {}, by={}, {}, broken={}) ---", r.case.repo, &r.case.commit[..8], r.case.path, r.lang, r.kind, by, one_sided, broken_got);
-            let d = knujia_core::diff::unified(human, got, 2);
-            for l in d.lines().take(30) {
-                println!("  {l}");
-            }
-        }
-    }
-
-    if dump_order > 0 {
-        println!();
-        println!("## Sample FINE (non-exact) solved Git conflicts (up to {dump_order})");
-        for r in rows.iter().filter(|r| r.case.git_mf_conflict && r.knujia_outcome == Outcome::Fine).take(dump_order) {
-            println!("--- FINE [{}/{}] {} ({}: {}) ---", r.case.repo, &r.case.commit[..8], r.case.path, r.lang, r.kind);
-            let human = slice(&r.case.human);
-            let got = r.knujia_text.as_deref().unwrap_or(b"");
-            let d = knujia_core::diff::unified(human, got, 2);
-            for l in d.lines().take(25) {
-                println!("  {l}");
-            }
-        }
-    }
-
-    if dump_kind.is_some() || dump_lang.is_some() {
-        println!();
-        println!("## Sample unresolved COMBINABLE conflicts (kind={dump_kind:?}, lang={dump_lang:?}, up to {dump_kind_n})");
-        for r in rows
-            .iter()
-            .filter(|r| {
-                r.case.git_mf_conflict
-                    && r.knujia_outcome == Outcome::Conflict
-                    && dump_kind.is_none_or(|k| r.kind == k)
-                    && dump_lang.is_none_or(|l| r.lang == l)
-                    && {
-                        let h = slice(&r.case.human);
-                        h != slice(&r.case.p1) && h != slice(&r.case.p2) && h != slice(&r.case.base)
-                    }
-            })
-            .take(dump_kind_n)
-        {
-            println!("--- CONFLICT [{}/{}] {} ({}: {}) ---", r.case.repo, &r.case.commit[..8], r.case.path, r.lang, r.kind);
-            let b = slice(&r.case.base);
-            let p1 = slice(&r.case.p1);
-            let p2 = slice(&r.case.p2);
-            let human = slice(&r.case.human);
-            let m = merge_text(b, p1, p2, &Labels::default());
-            for reg in m.regions.iter().take(2) {
-                println!("  BASE:\n{}", indent(&reg.base));
-                println!("  P1:\n{}", indent(&reg.yours));
-                println!("  P2:\n{}", indent(&reg.trunk));
-            }
-            let d = knujia_core::diff::unified(b, human, 1);
-            println!("  HUMAN vs BASE:");
-            for l in d.lines().take(16) {
-                println!("    {l}");
-            }
-        }
-    }
-}
-
-fn indent(s: &str) -> String {
-    s.lines().take(12).map(|l| format!("    | {l}\n")).collect()
 }
 
 // ============================================================================

@@ -21,31 +21,36 @@ knujia
 
 It asks one question, makes the folder a project, tells the agent programs on this computer about it, and opens the website. After that, `knujia` shows how things are going. A Git repository in the folder stays as it is.
 
-- On Linux, the walls around checks and agents are complete from version 6.12 on.
+If it is on GitHub, or anywhere else you may push to, it asks one more: whether that should stay up to date, too. Then a website that is made from it goes on changing.
+
+- Linux has to be version 5.13 or newer. The walls around checks and agents are complete from 6.12 on.
 - `knujia disconnect` takes out everything that it wrote into the settings of your agent programs. All of that is in the project's folder.
 - `knujia login` says how to use the same hub on another computer.
 - Projects are files in `~/.knujia`, and only this computer can reach the hub unless you say otherwise. What your agents send to their makers, they send as before.
 
 ## What it is good for
 
-Several agents on one project, and work that must survive when one of them stops. Three small agents did the same eight tasks with each, three runs, in the middle:
+Several agents on one project, and work that must survive when one of them stops. Three small agents did the same eight tasks with each, three runs unless it says otherwise, in the middle:
 
 | | Knujia, compared with Git |
 |---|---|
 | Three agents | 22 % fewer tokens, 19 % less time. An earlier version lost this one: 17 % more tokens, 76 % more time |
 | Six agents (two runs) | 38 % fewer tokens, 47 % less time |
 | One of three is killed | 17 % fewer tokens, 7 % less time |
-| **One agent alone** | **11 % more tokens**, 8 % less time |
+| One agent alone (nine runs) | 8 % fewer tokens, 16 % less time. An earlier version lost this one: 11 % more tokens |
+| The same with a large model (six runs) | As many tokens, 4 % less time. An earlier version lost this one: three times as many tokens |
 
-The products were equally good with both. These are few runs on a busy laptop; only the first row was measured again after the last repairs. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
+The products were equally good with both. These are few runs on a busy laptop, the first row with version 157 of Knujia, the last two with 291 to 337, the others with 120. [How it did against Git](bench/trial/README.md) has all of them, and the rule for who wins, written down beforehand.
 
-Of 3,191 real collisions in Git, Knujia settles 29 % by itself. On a repository it hasn't seen, expect about one in a hundred of those to be wrong ([merges](bench/merges/README.md)).
+Claude Code, Codex and Antigravity can work on one project at the same time, talk to each other and wait for each other ([two rounds in a row went through without a question, after five that didn't](bench/three.md)).
+
+Of 2,388 real collisions in Git, Knujia settles 35 % by itself. On a repository it hasn't seen, expect about one in a hundred of those to be wrong ([merges](bench/merges/README.md)).
 
 ## What stays with Git
 
 - **One agent alone** has little use for a team.
-- Finding by script which change broke something (`git bisect run`), tags, and releases. `git log --oneline` is shorter, and an old version is easier to run ([forty everyday things](bench/switch.md)).
-- Whatever needs GitHub. Knujia can keep a repository there up to date, and takes in what people push to it. Leaving is `git clone`.
+- `git log --oneline` is shorter, and an old version is easier to run ([forty everyday things](bench/switch.md)).
+- Whatever is for the public: releases, packages, pages, strangers ([GitHub's menu, line by line](docs/idea.md#what-one-opens-github-for)). Knujia can keep a repository there up to date, and takes in what people push to it. Leaving is `git clone`.
 
 ## More
 

@@ -26,7 +26,7 @@ use crate::project::View;
 use crate::rows::*;
 use crate::versions::Versions;
 use crate::{landing, mind, names, near, reviews, talk, tasks, work};
-use code::is_test;
+pub use code::is_test;
 use edits::call;
 use index::{Index, Kind as Rows};
 use knujia_code::{Kind, Symbol};
@@ -121,8 +121,8 @@ struct File {
 }
 
 impl File {
-    fn outline(&self, versions: &Versions) -> Arc<Vec<Symbol>> {
-        versions.outline(&self.path, self.hash, &self.text)
+    fn read(&self, versions: &Versions) -> Arc<knujia_code::File> {
+        versions.read(&self.path, self.hash, &self.text)
     }
 
     /// Nearly everything is good UTF-8, and seeing that is a lot faster than repairing it.
@@ -248,6 +248,9 @@ pub struct Version {
     pub upto: ChangeId,
     /// What it was made from, if it is somebody's work.
     pub since: Option<Hash>,
+    pub work: Option<WorkspaceId>,
+    /// What it has of the edits of people.
+    pub taken: Vec<i64>,
 }
 
 /// The snapshot that somebody has, or that something is about.
@@ -257,14 +260,15 @@ pub fn version(view: &View, what: &str) -> Result<Version> {
     if let Some(work) = what.strip_prefix("before:").filter(|work| parse_ref(work).is_some())
         && let Version { since: Some(tree), upto, .. } = version(view, work)?
     {
-        return Ok(Version { tree, upto, since: None });
+        return Ok(Version { tree, upto, since: None, work: None, taken: vec![] });
     }
     let work = things::agent_named(view, what)?.map(|agent| work::current(view, &agent.name)).transpose()?;
+    let of_work = |w: Workspace| Version { tree: w.tree, upto: w.base, since: Some(w.base_tree), work: Some(w.id), taken: w.taken.0 };
     Ok(match (parse_ref(what), work) {
-        (_, Some(Some(w))) => Version { tree: w.tree, upto: w.base, since: Some(w.base_tree) },
-        (Some(Ref::Submission(id)), _) => view.submission(id).map(|s| Version { tree: s.tree, upto: s.base, since: Some(s.base_tree) })?,
-        (Some(Ref::Workspace(id)), _) => view.workspace(id).map(|w| Version { tree: w.tree, upto: w.base, since: Some(w.base_tree) })?,
-        (Some(Ref::Checkpoint(id)), _) => view.checkpoint(id).map(|k| Version { tree: k.tree, upto: k.base, since: None })?,
+        (_, Some(Some(w))) => of_work(w),
+        (Some(Ref::Submission(id)), _) => view.submission(id).map(|s| Version { tree: s.tree, upto: s.base, since: Some(s.base_tree), work: Some(s.workspace), taken: s.taken.0 })?,
+        (Some(Ref::Workspace(id)), _) => of_work(view.workspace(id)?),
+        (Some(Ref::Checkpoint(id)), _) => view.checkpoint(id).map(|k| Version { tree: k.tree, upto: k.base, since: None, work: None, taken: k.taken.0 })?,
         (found, work) => {
             let change = match found {
                 Some(Ref::Change(id)) => view.get_change(id)?,
@@ -275,7 +279,7 @@ pub fn version(view: &View, what: &str) -> Result<Version> {
                         .next(format!("If it is a release, show \"{}\" finds the change that made it.", short(what, 60)))
                 })?,
             };
-            Version { tree: change.tree, upto: change.id, since: None }
+            Version { tree: change.tree, upto: change.id, since: None, work: None, taken: vec![] }
         }
     })
 }

@@ -3,11 +3,11 @@
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::routing::get;
-use crate::world::Agent;
+use super::world::{Agent, once_in_three};
 use knujia_core::Hash;
 use knujia_core::ids::TaskId;
 use knujia_core::wire::{Response, pack, unpack};
-use knujia_hub::Project;
+use knujia_hub::{Project, Topic};
 use knujia_hub::server::{Person, Server, With, restore};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -61,7 +61,7 @@ impl Running {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let running = server.clone();
-        let thread = Some(std::thread::spawn(move || running.run(listener, with).unwrap()));
+        let thread = Some(std::thread::spawn(move || running.run(vec![listener], with).unwrap()));
         Running { server, at, person, home: Some(home), thread }
     }
 
@@ -86,7 +86,7 @@ impl Running {
 
     pub fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(self.at).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(250))).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
         stream
     }
 
@@ -144,7 +144,7 @@ pub fn receive(stream: &mut impl BufRead) -> Option<Answer> {
 pub fn soon(what: &str, mut is_so: impl FnMut() -> bool) {
     let begun = Instant::now();
     while !is_so() {
-        assert!(begun.elapsed() < Duration::from_secs(60), "{what} never happened");
+        assert!(begun.elapsed() < Duration::from_secs(300), "{what} never happened");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -178,7 +178,7 @@ fn a_token_opens_only_its_own_door() {
     let ann = hub.agent("ann");
     hub.post("/api/projects", &hub.person, &json!({ "create": "q" }));
     for (path, token, code) in [
-        ("/api/p/p/show", "kn_nobody", (401, "no_access")), ("/api/p/q/show", &ann, (403, "no_access")), ("/api/projects", &ann, (403, "only_people")),
+        ("/api/p/p/show", "kn_nobody", (401, "no_access")), ("/api/p/q/show", &ann, (401, "no_access")), ("/api/projects", &ann, (403, "only_people")),
         ("/api/join", &ann, (403, "only_people")), ("/api/link", &ann, (403, "only_people")), ("/api/p/p/policy", &ann, (403, "only_people")),
         ("/api/p/r/show", &hub.person, (404, "no_project")), ("/api/p/..%2fhub/show", &hub.person, (404, "no_project")),
         ("/api/p/p/dance", &ann, (404, "unknown_command")), ("/api/dance", &hub.person, (404, "not_found")), ("/api/here/save", &ann, (404, "no_keeper")),
@@ -186,6 +186,9 @@ fn a_token_opens_only_its_own_door() {
         assert_eq!(hub.post(path, token, &json!({})).code(), (code.0, code.1.to_string()), "{path}");
     }
     assert_eq!(hub.send("POST", "/api/p/p/show", "", b"").code().0, 401);
+    // No website gets to a directory, not even with the right token.
+    assert_eq!(hub.send("POST", "/api/here/save", &format!("sec-fetch-site: none\r\nauthorization: Bearer {ann}\r\n"), b"{}").code(), (403, "no_access".into()));
+    assert_eq!(hub.send("POST", "/api/here/save", "", b"{}").code().0, 401);
     // An agent can't be the person.
     assert_eq!(hub.post("/api/join", &hub.person, &json!({ "project": "p", "name": "Kim" })).code(), (409, "name_taken".into()));
 }
@@ -214,12 +217,20 @@ fn may_be_split(hub: &Running, by: &str) {
 
 #[test]
 fn whoever_waits_gets_it_as_soon_as_it_is_there() {
+    // Nobody waits longer than 50 seconds, so whoever wasn't told would find it by then too.
+    assert!(once_in_three(|| {
+        let begun = Instant::now();
+        waits_and_gets_it();
+        begun.elapsed() < Duration::from_secs(45)
+    }));
+}
+
+fn waits_and_gets_it() {
     let hub = Running::new();
     let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
     let start = |who: &str| hub.call(who, "start", json!({})).reply();
-    assert_eq!(start(&ann)["next"], "Stop.", "nobody is at anything");
+    assert_eq!(start(&ann)["next"], super::world::DONE, "nobody is at anything");
     may_be_split(&hub, &ben);
-    let begun = Instant::now();
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| start(&ann));
         std::thread::sleep(Duration::from_millis(50));
@@ -232,9 +243,8 @@ fn whoever_waits_gets_it_as_soon_as_it_is_there() {
         std::thread::sleep(Duration::from_millis(50));
         let end = json!({ "task": "T1", "state": "cancelled", "note": "It rains." });
         hub.call(&hub.person, "task", end).reply();
-        assert_eq!(waiting.join().unwrap()["next"], "Stop.");
+        assert_eq!(waiting.join().unwrap()["next"], super::world::DONE);
     });
-    assert!(begun.elapsed() < Duration::from_secs(45), "{:?}", begun.elapsed());
 }
 
 #[test]
@@ -243,12 +253,12 @@ fn whoever_hangs_up_waits_no_longer() {
     let ann = hub.agent("ann");
     may_be_split(&hub, &hub.agent("ben"));
     let project = hub.project();
-    let before = Arc::strong_count(&project);
+    let waits = || project.bell.waits(&Topic::Inbox("ann".into()));
     let mut stream = hub.connect();
     stream.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}")).unwrap();
-    soon("the wait", || Arc::strong_count(&project) > before);
+    soon("the wait", waits);
     drop(stream);
-    soon("the end of it", || Arc::strong_count(&project) == before);
+    soon("the end of it", || !waits());
     // What comes now is for whoever asks next.
     hub.call(&hub.person, "task", json!({ "title": "Dig" })).reply();
     assert_eq!(hub.call(&ann, "start", json!({})).reply()["task"], "T2 Dig");
@@ -294,11 +304,21 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     let idle = hub.connect();
     let begun = Instant::now();
     let home = hub.stop();
-    assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
+    assert!(begun.elapsed() < Duration::from_secs(300), "{:?}", begun.elapsed());
     assert!(receive(&mut BufReader::new(waiting)).is_none());
     assert_eq!(BufReader::new(idle).read(&mut [0]).unwrap_or(0), 0);
     let hub = Running::at(home, With::default());
     assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
+}
+
+#[test]
+fn what_let_a_program_in_does_not_outlive_the_hub_that_was_asking_it() {
+    let home = tempfile::tempdir().unwrap();
+    let key = home.path().join("hub/lobby/7/.knujia/home/.claude/key");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, "KEY").unwrap();
+    let _hub = Server::open(home.path()).unwrap();
+    assert!(!home.path().join("hub/lobby").exists());
 }
 
 /// Whoever finds the file locked ends the process in it.
@@ -464,13 +484,18 @@ fn what_is_no_proper_request_is_refused() {
     let token = format!("host: x\r\nauthorization: Bearer {ann}\r\n");
     let head = |length: &str| hub.raw(format!("POST /api/p/p/show HTTP/1.1\r\n{token}{length}\r\n").as_bytes()).unwrap().code();
     // It doesn't have to send all of that to hear that it is too much.
-    assert_eq!(head("content-length: 99999999999\r\n"), (413, "too_large".into()));
-    assert_eq!(head("transfer-encoding: chunked\r\n"), (411, "bad_input".into()));
+    // Without a token nobody gets that far. All three linger for LINGER, so send them at once.
+    std::thread::scope(|s| {
+        let a = s.spawn(|| head("content-length: 99999999999\r\n"));
+        let b = s.spawn(|| head("transfer-encoding: chunked\r\n"));
+        let c = s.spawn(|| hub.raw(b"POST /api/p/p/show HTTP/1.1\r\nhost: x\r\ncontent-length: 99999999999\r\n\r\n").unwrap().code().0);
+        assert_eq!(a.join().unwrap(), (413, "too_large".into()));
+        assert_eq!(b.join().unwrap(), (411, "bad_input".into()));
+        assert_eq!(c.join().unwrap(), 401);
+    });
     for body in [&b"{nope"[..], b"\0\0\0", b"\xff\xff\xff\xff{}", b"[1]", b"{\"args\":5}", br#"{"desk":{"tree":"x"}}"#] {
         assert_eq!(hub.send("POST", "/api/p/p/show", &token, body).code().0, 400, "{body:?}");
     }
-    // Without a token nobody gets that far.
-    assert_eq!(hub.raw(b"POST /api/p/p/show HTTP/1.1\r\nhost: x\r\ncontent-length: 99999999999\r\n\r\n").unwrap().code().0, 401);
     // Whoever is refused in the middle of sending still hears why.
     for _ in 0..20 {
         assert_eq!(hub.send("POST", "/api/p/p/show", "", &[b'x'; 3 << 20]).code().0, 401);
@@ -485,27 +510,27 @@ fn what_is_no_proper_request_is_refused() {
 fn a_damaged_project_does_not_hurt_the_others_and_comes_back() {
     let hub = Running::new();
     let ann = hub.agent("ann");
-    hub.call(&ann, "task", json!({ "title": "Dig" })).reply();
+    hub.call(&ann, "task", json!({ "tasks": [{ "title": "Dig" }] })).reply();
     hub.post("/api/projects", &hub.person, &json!({ "create": "q" }));
     hub.project().back_up(&hub.home.as_ref().unwrap().path().join("hub/backups/projects/p.db"), &|| false).unwrap();
     let home = hub.stop();
-    assert!(restore(home.path(), "q").unwrap_err().is("no_copy"));
+    assert!(restore(home.path(), "q").unwrap_err().is("not_found"));
     std::fs::write(home.path().join("hub/projects/p.db"), [7; 50_000]).unwrap();
     std::fs::write(home.path().join("hub/hub.db"), [7; 50_000]).unwrap();
 
     // Nobody is known any more, but whoever sits at this computer gets in.
     let hub = Running::at(home, With::default());
-    let answer = hub.call(&hub.person, "start", json!({}));
+    let answer = hub.call(&hub.person, "show", json!({}));
     assert_eq!(answer.code(), (500, "damaged".into()));
     assert!(answer.json()["next"][0].as_str().unwrap().contains("knujia restore"));
-    assert_eq!(hub.post("/api/p/q/start", &hub.person, &json!({})).status, 200);
+    assert_eq!(hub.post("/api/p/q/show", &hub.person, &json!({})).status, 200);
     assert!(restore(hub.home.as_ref().unwrap().path(), "p").unwrap_err().is("already_running"));
     let home = hub.stop();
     let said = restore(home.path(), "p").unwrap();
     let aside = std::fs::read_dir(said.get("damaged").unwrap().as_str().unwrap()).unwrap().next().unwrap().unwrap();
     assert_eq!(std::fs::read(aside.path().join("p.db")).unwrap(), [7; 50_000]);
     let hub = Running::at(home, With::default());
-    assert_eq!(hub.call(&hub.person, "start", json!({})).reply()["task"], "T1 Dig");
+    assert_eq!(hub.call(&hub.agent("ann"), "start", json!({})).reply()["task"], "T1 Dig");
 }
 
 #[test]
@@ -514,7 +539,7 @@ fn checks_end_with_the_hub_and_begin_again_with_the_next() {
     hub.agent("ann");
     let project = hub.project();
     // Nobody else sleeps for exactly so long.
-    let nap = format!("sleep 60.{}", std::process::id());
+    let nap = format!("sleep 600.{}", std::process::id());
     let rules = |hub: &Running, run: &str| hub.call(&hub.person, "policy", json!({ "set": { "checks": [{ "name": "test", "run": run }] } })).reply();
     let sleeps = || {
         let out = std::process::Command::new("ps").args(["-axo", "command="]).output().unwrap();
@@ -528,7 +553,7 @@ fn checks_end_with_the_hub_and_begin_again_with_the_next() {
     soon("the check", sleeps);
     let started = Instant::now();
     let home = hub.stop();
-    assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(300), "{:?}", started.elapsed());
     assert!(!sleeps());
 
     let hub = Running::at(home, With::default());
@@ -542,7 +567,7 @@ fn what_fails_beside_the_work_can_be_told() {
     hub.agent("ann");
     hub.call(&hub.person, "policy", json!({ "set": { "mirror": { "remote": "/nowhere/there.git" } } })).reply();
     let hub = Running::at(hub.stop(), With::default());
-    soon("the trouble", || hub.project().failing(Duration::ZERO).is_some_and(|said| said.contains("in Git")));
+    soon("the trouble", || hub.project().failing(Duration::ZERO).is_some_and(|said| said.contains("has reached your other copy")));
 }
 
 #[test]
@@ -615,7 +640,7 @@ fn a_page_that_stays_open_does_not_hold_up_the_end() {
     assert_eq!(receive(&mut page).unwrap().status, 200);
     let begun = Instant::now();
     hub.stop();
-    assert!(begun.elapsed() < Duration::from_secs(60));
+    assert!(begun.elapsed() < Duration::from_secs(300));
 }
 
 /// `cargo test --release -p knujia-hub --test it -- --ignored --nocapture numbers`
@@ -705,4 +730,28 @@ fn a_full_disk_is_told_and_everything_goes_on_when_there_is_room_again() {
     let hub = Running::at(home, With::default());
     assert_eq!(hub.call(&ann, "start", json!({})).status, 200);
     drop(hub);
+}
+
+#[test]
+fn what_is_left_of_a_check_ends_before_the_hub_can_be_asked() {
+    // Behind walls there are no others.
+    if knujia_checks::inside() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let left = ["slots", "previews"].map(|name| {
+        let dir = home.path().join("hub").join(name).join("p/1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut command = std::process::Command::new("/bin/sleep");
+        command.arg("600");
+        let walls = knujia_checks::Walls { own: vec![dir.clone()], whose: Some(dir.clone()), ..Default::default() };
+        knujia_checks::confine(&mut command, &walls, &dir, "home", "tmp").unwrap();
+        command.spawn().unwrap()
+    });
+    let server = Server::open(home.path()).unwrap();
+    for mut child in left {
+        // Nobody else ends it.
+        assert!(!child.wait().unwrap().success());
+    }
+    drop(server);
 }

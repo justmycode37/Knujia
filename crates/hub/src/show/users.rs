@@ -1,6 +1,7 @@
 //! Who uses something. Only a compiler knows that for sure, but a name, what stands before it and
 //! what else a file mentions tell nearly as much, in every language.
 
+use knujia_core::paths::leading;
 use super::*;
 use crate::near::refers;
 
@@ -24,7 +25,7 @@ pub struct Used<'a> {
 /// Says who calls or names it, by the names of the functions they do it in. Tests apart.
 pub(super) fn users(look: &Look, f: &File, s: &Symbol, reply: &mut Reply) -> Result<()> {
     let Some(name) = words::last_name(&s.name).filter(|_| s.kind != Kind::Section) else { return Ok(()) };
-    let is_only = look.index.find(Rows::File, &[words::defines(name)], 2)?.len() < 2 && f.outline(look.versions).iter().filter(|o| words::last_name(&o.name) == Some(name)).count() < 2;
+    let is_only = look.index.find(Rows::File, &[words::defines(name)], 2)?.len() < 2 && f.read(look.versions).outline.iter().filter(|o| words::last_name(&o.name) == Some(name)).count() < 2;
     let used = Used { path: &f.path, kind: s.kind, whole: &s.name, name, is_only };
     let (files, left_out) = look.files(look.files_with(&[words::wanted(name)], MOST_SEARCHED)?)?;
     let is_cut = left_out || files.len() >= MOST_SEARCHED;
@@ -34,14 +35,14 @@ pub(super) fn users(look: &Look, f: &File, s: &Symbol, reply: &mut Reply) -> Res
     let unread = files.len().saturating_sub(MOST_READ);
     files.truncate(MOST_READ);
     let versions = look.versions;
-    let places: Vec<Vec<(String, usize)>> = files.par_iter().map(|other| used.places(other, &other.outline(versions), s)).collect();
+    let places: Vec<Vec<(String, usize)>> = files.par_iter().map(|other| used.places(other, &other.read(versions), s)).collect();
     // Those who use it most come first.
     let list = |tests: bool, most: usize| {
         let mut list = vec![];
         for (other, places) in files.iter().zip(&places) {
             let those: Vec<String> = places.iter().filter(|(place, _)| is_test(&other.path, place) == tests).map(|(place, line)| format!("{place} {line}")).collect();
             if !those.is_empty() {
-                list.push((Reverse(those.len()), format!("{}: {}", other.path, some(those, most))));
+                list.push((Reverse(those.len()), format!("{}: {}", leading(&other.path), some(those, most))));
             }
         }
         list.sort();
@@ -72,21 +73,22 @@ impl Used<'_> {
     }
 
     /// The functions of a file that use it, each with the first line where it does.
-    fn places(&self, other: &File, symbols: &[Symbol], itself: &Symbol) -> Vec<(String, usize)> {
+    fn places(&self, other: &File, parsed: &knujia_code::File, itself: &Symbol) -> Vec<(String, usize)> {
+        let Some(used_lines) = parsed.uses.get(self.name) else { return vec![] };
         let text = other.str();
         let all: Vec<&str> = text.lines().collect();
         let mut places = BTreeMap::new();
-        for u in knujia_code::uses(&other.path, &other.text).iter().filter(|u| u.name == self.name) {
-            let line = all.get(u.line - 1).copied().unwrap_or_default();
-            let is_itself = other.path == self.path && itself.lines.contains(&u.line);
+        for &at in used_lines {
+            let line = all.get(at - 1).copied().unwrap_or_default();
+            let is_itself = other.path == self.path && itself.lines.contains(&at);
             if is_itself || is_import(line) || !self.is_on(line, &other.path, &text) {
                 continue;
             }
-            match knujia_code::at(symbols, u.line) {
-                Some(s) => _ = places.entry(call(s)).or_insert(u.line),
+            match knujia_code::at(&parsed.outline, at) {
+                Some(s) => _ = places.entry(call(s)).or_insert(at),
                 // `impl Queue {` belongs to it.
                 None if line.starts_with("impl") => {}
-                None => _ = places.entry("line".into()).or_insert(u.line),
+                None => _ = places.entry("line".into()).or_insert(at),
             }
         }
         places.into_iter().collect()

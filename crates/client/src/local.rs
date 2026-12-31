@@ -3,6 +3,7 @@
 
 use crate::connection::new_id;
 use knujia_core::{Result, VERSION, err, fail, plug};
+use knujia_checks::{can_look, inside, is_over, taker};
 use knujia_folder::{Own, open_or_make};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -10,16 +11,34 @@ use rustix::fs::OFlags;
 use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, PipeReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::io::{self, ErrorKind, PipeReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// For tests: the home of everybody in this process, without changing the environment. The hub of this home is
+/// this process too, or nobody would trust the hubs in it.
+pub fn use_home(dir: PathBuf) -> Result<()> {
+    private_dir(&dir.join("hub"))?;
+    let mut pid = File::create(dir.join("hub/hub.pid"))?;
+    write!(pid, "{}", std::process::id())?;
+    pid.lock()?;
+    std::mem::forget(pid);
+    _ = HOME.set(dir);
+    Ok(())
+}
 
 /// Where everything is that belongs to this person and not to a project.
 pub fn home() -> Result<PathBuf> {
+    if let Some(dir) = HOME.get() {
+        return Ok(dir.clone());
+    }
     match std::env::var_os("KNUJIA_HOME").filter(|home| !home.is_empty()) {
         Some(home) => Ok(home.into()),
         None => Ok(std::env::home_dir().ok_or_else(|| err!("no_home", "There is no home directory. Set KNUJIA_HOME to a directory for Knujia."))?.join(".knujia")),
@@ -30,7 +49,7 @@ pub fn home() -> Result<PathBuf> {
 
 fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
     match fs::read(file) {
-        Ok(text) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display())),
+        Ok(text) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display()).next("Repair it. If you can't, delete it.")),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -93,6 +112,9 @@ impl Config {
     pub fn write(&self, dir: &Path) -> Result<()> {
         private_dir(dir)?;
         let own = Own::make(dir, ".knujia".as_ref())?;
+        // Git doesn't see what is in here, whether it is there already or comes later. With `*` ripgrep would find
+        // nothing for the agents either, whose directories are below.
+        own.write(".gitignore", b"/*\n")?;
         own.write("config.json", format!("{}\n", serde_json::to_string_pretty(self)?).as_bytes())?;
         Ok(own.file("config.json", OFlags::RDONLY)?.sync_all()?)
     }
@@ -105,8 +127,8 @@ pub fn agent_token(dir: &Path) -> Result<Option<String>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         text => text.map_err(|e| err!("damaged", "{} can't be read: {e}.", name.display()))?,
     };
-    let config: Option<Config> = serde_json::from_slice(&text).ok();
-    config.and_then(|config| config.token).map(Some).ok_or_else(|| err!("damaged", "{} has no token.", name.display()))
+    // Without one it is like a new agent, and gets another.
+    Ok(serde_json::from_slice::<Config>(&text).ok().and_then(|config| config.token))
 }
 
 /// The nearest directory that belongs to a project, looking upwards.
@@ -115,8 +137,29 @@ pub fn find(from: &Path) -> Result<Option<(PathBuf, Config)>> {
         if let Some(config) = Config::read(dir)? {
             return Ok(Some((dir.to_path_buf(), config)));
         }
+        if let Some(main) = main_of(dir)
+            && let Some(config) = Config::read(&main)?
+        {
+            return Ok(Some((main, config)));
+        }
     }
     Ok(None)
+}
+
+/// The folder that this directory is a worktree of. Programs give their agents one, and it is another
+/// door to the same project. Git writes it down on both sides, so a file that somebody has brought
+/// along opens no project of the person.
+pub fn main_of(dir: &Path) -> Option<PathBuf> {
+    let read = |file: &Path| {
+        let mut text = String::new();
+        file.is_file().then(|| File::open(file).ok()?.take(1 << 14).read_to_string(&mut text).ok()).flatten()?;
+        Some(text)
+    };
+    let git = dir.join(".git");
+    let place = dir.join(read(&git)?.strip_prefix("gitdir:")?.trim()).canonicalize().ok()?;
+    let back = place.join(read(&place.join("gitdir"))?.trim()).canonicalize().ok()?;
+    let all = place.parent().filter(|all| all.ends_with(".git/worktrees") && Some(back) == git.canonicalize().ok())?;
+    all.ancestors().nth(2).map(Path::to_path_buf)
 }
 
 // --- Who ---
@@ -165,17 +208,31 @@ pub fn remember_session(project_dir: &Path, session: &str, agent: &str) -> Resul
     })
 }
 
+fn crew(project_dir: &Path) -> PathBuf {
+    project_dir.join(".knujia/crew.json")
+}
+
+/// The hub starts this agent by itself, behind walls. That is written down where it can't write.
+pub fn remember_crew(project_dir: &Path, agent: &str) -> Result<()> {
+    change(&crew(project_dir), |all| _ = all.insert(agent.into(), true.into()))
+}
+
+pub fn is_in_crew(project_dir: &Path, agent: &str) -> Result<bool> {
+    Ok(read::<Map<String, Value>>(&crew(project_dir))?.is_some_and(|all| all.contains_key(agent)))
+}
+
 // --- The hub on this computer ---
 
-/// The hub of this home. The first time it is the first port that is free: others on this computer
-/// may have a hub too.
+/// The hub of this home, which also looks after all folders on this computer, whatever hub they belong to.
+/// The first time it begins.
 pub fn own_hub() -> Result<String> {
+    known_hub()?.map_or_else(|| begin(None), Ok)
+}
+
+/// The hub of this home, if there ever was one.
+pub fn known_hub() -> Result<Option<String>> {
     let known = read::<Map<String, Value>>(&home()?.join("credentials.json"))?.unwrap_or_default();
-    if let Some(hub) = known.keys().find(|hub| is_local(hub)) {
-        return Ok(hub.clone());
-    }
-    let port = (7420..7520).find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap_or(7420);
-    Ok(format!("http://127.0.0.1:{port}"))
+    Ok(known.keys().find(|hub| is_local(hub)).cloned())
 }
 
 fn address(hub: &str) -> &str {
@@ -195,16 +252,67 @@ struct About {
     pid: u32,
 }
 
-/// Asks who is there. `None` if nobody answers, or not a hub.
+/// How long the hub may take to accept a connection. It does nothing else in that place.
+const ACCEPTS: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 5 });
+
+/// Whether this home's hub has taken a connection. Anybody can listen on a port that the hub has left, say that they
+/// are the hub, and wait for a token. But only the hub has its file locked, and nobody behind walls can write that.
+/// `false` if we can't know, because we are behind walls ourselves. Who has it instead isn't looked for: while somebody
+/// looks through the sockets of a program, macOS can end a connection that this program shares with another one.
+pub fn is_with_hub(stream: &TcpStream) -> io::Result<bool> {
+    let home = home().map_err(|e| io::Error::other(e.to_string()))?;
+    let hidden = match File::open(home.join("hub/hub.pid")) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => true,
+        // An agent that the hub has started has a home of its own, which never had a hub.
+        Err(_) => inside(),
+        Ok(_) => false,
+    };
+    if hidden || std::env::var_os("CODEX_SANDBOX").is_some() {
+        return Ok(false);
+    }
+    let (begun, mut seen, mut pause) = (Instant::now(), Instant::now(), Duration::from_millis(1));
+    loop {
+        let hub = running(&home).and_then(|pid| i32::try_from(pid).ok());
+        if hub.is_some_and(|pid| taker(stream, [pid]).is_some()) {
+            return Ok(true);
+        }
+        // It went to a hub that has ended since. The one that is there now doesn't know of it.
+        if is_over(stream) {
+            return Err(io::Error::new(ErrorKind::ConnectionReset, "it hung up before it had heard anything"));
+        }
+        // One that is just ending can't be looked into either.
+        if hub.is_none_or(can_look) {
+            seen = Instant::now();
+        } else if seen.elapsed() > Duration::from_secs(1) {
+            return Ok(false);
+        }
+        if hub.is_none() || begun.elapsed() > ACCEPTS {
+            let hub = hub.map_or("no hub runs in this home".into(), |pid| format!("the hub is process {pid}"));
+            return Err(io::Error::new(ErrorKind::ConnectionRefused, format!("{hub}, and somebody else has the connection to its port")));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// Asks who is there. `None` if nobody answers, or not a hub, or on this computer another one than ours.
 fn about(hub: &str) -> Option<About> {
     let patience = Duration::from_secs(2);
-    let address = address(hub).to_socket_addrs().ok()?.next()?;
-    let mut stream = TcpStream::connect_timeout(&address, patience).ok()?;
+    // A name such as localhost has several, and not each of them leads to a hub.
+    let mut stream = address(hub).to_socket_addrs().ok()?.find_map(|address| TcpStream::connect_timeout(&address, patience).ok())?;
+    if is_local(hub) {
+        is_with_hub(&stream).ok()?;
+    }
     stream.set_read_timeout(Some(patience)).ok()?;
-    stream.write_all(format!("GET /api HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    stream.write_all(format!("GET /api HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", address(hub)).as_bytes()).ok()?;
     let mut answer = String::new();
     stream.take(64 * 1024).read_to_string(&mut answer).ok()?;
     serde_json::from_str(answer.split_once("\r\n\r\n")?.1).ok()
+}
+
+/// Whether a hub answers, asked once.
+pub fn is_there(hub: &str) -> bool {
+    about(hub).is_some()
 }
 
 /// Set in the shells of agents. The hub isn't part of anyone's conversation, and neither are the
@@ -230,17 +338,20 @@ pub fn let_go() {
     open.into_iter().filter(|fd| *fd > 2).for_each(|fd| _ = unsafe { libc::close(fd) });
 }
 
-/// How long a hub may take to begin, and to end.
-const SLOW: Duration = Duration::from_secs(20);
+/// How long a hub may take to begin, and to end. Tests run beside many others, and have more time.
+const SLOW: Duration = Duration::from_secs(if cfg!(debug_assertions) { 300 } else { 20 });
 
 /// Makes sure that a hub on this computer runs, and isn't older than we are.
 pub fn ensure(hub: &str) -> Result<()> {
-    if about(hub).is_some_and(|there| !is_older(&there.knujia, VERSION)) {
+    if about(hub).is_some_and(|there| !is_older(&there.knujia, VERSION) || there.pid == std::process::id()) {
         return Ok(());
     }
-    if !is_local(hub) {
-        fail!("hub_down", "The hub at {hub} does not answer.");
-    }
+    begin(Some(hub)).map(drop)
+}
+
+/// Starts this home's hub, unless somebody else has done so meanwhile. The first time there is no address yet: the
+/// hub writes it down as soon as it has one.
+fn begin(hub: Option<&str>) -> Result<String> {
     // It would be locked in with whoever started it.
     if std::env::var_os("CODEX_SANDBOX").is_some() {
         return Err(err!("hub_down", "The hub can't be started or reached from inside this sandbox.").status(503).next("Use Knujia's tools instead of the command line: they run outside of it."));
@@ -255,15 +366,15 @@ pub fn ensure(hub: &str) -> Result<()> {
     let lock = DirBuilder::new().recursive(true).mode(0o700).create(&data).and_then(|()| open_or_make(|| File::create(home.join("start.lock"))));
     let lock = match lock {
         // Behind walls. Somebody outside starts it again, so it is only away for a moment.
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && hub.is_some() => return Ok(hub.unwrap_or_default().into()),
         lock => lock?,
     };
     lock.lock()?;
+    let mut hub = hub.map_or_else(known_hub, |hub| Ok(Some(hub.into())))?;
     // Somebody else may have done it while we waited.
-    if let Some(there) = about(hub) {
-        // One that isn't from our home belongs to somebody else, whatever its version.
-        if !is_older(&there.knujia, VERSION) || running(&home) != Some(there.pid) {
-            return Ok(());
+    if let Some(there) = hub.as_deref().and_then(about) {
+        if !is_older(&there.knujia, VERSION) {
+            return Ok(hub.unwrap_or_default());
         }
         stop()?;
     }
@@ -271,8 +382,11 @@ pub fn ensure(hub: &str) -> Result<()> {
     let (mut begin, mut begins, mut tries) = (0, None, 0);
     let until = Instant::now() + SLOW;
     while Instant::now() < until {
-        if about(hub).is_some() {
-            return Ok(());
+        if hub.is_none() {
+            hub = known_hub()?;
+        }
+        if let Some(hub) = hub.take_if(|hub| about(hub).is_some()) {
+            return Ok(hub);
         }
         match begins.as_mut().map(|says: &mut PipeReader| says.read(&mut [0])) {
             Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => {}
@@ -284,26 +398,29 @@ pub fn ensure(hub: &str) -> Result<()> {
             None if tries == 3 => break,
             None => {
                 (begin, tries) = (log.metadata()?.len(), tries + 1);
-                begins = Some(start(&home, hub, &log)?);
+                begins = Some(start(&home, hub.as_deref(), &log)?);
             }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let ended = running(&home).map_or(String::new(), |pid| format!(": process {pid} is the hub of this home, but doesn't answer at {hub}"));
+    let ended = running(&home).map_or(String::new(), |pid| format!(": process {pid} is the hub of this home, but doesn't answer"));
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);
-    Err(err!("hub_down", "The hub on this computer did not start{ended}. {}", said.trim()).status(503).next(format!("See {}.", data.join("hub.log").display())))
+    Err(err!("hub_down", "The hub on this computer did not start{ended}. {}", said.split_whitespace().collect::<Vec<_>>().join(" ")).status(503).next(format!("See {}.", data.join("hub.log").display())))
 }
 
 /// Starts the hub as nobody's child. The programs of agents end what their conversations have started, with all
 /// that comes from it, and the hub is there for everybody. What it says comes to its end without a word if it
 /// ends before it is there.
-fn start(home: &Path, hub: &str, log: &File) -> Result<PipeReader> {
+fn start(home: &Path, hub: Option<&str>, log: &File) -> Result<PipeReader> {
     let (hears, says) = std::io::pipe()?;
     rustix::io::ioctl_fionbio(&hears, true)?;
     let mut command = Command::new(std::env::current_exe()?);
-    command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
+    command.arg("serve");
+    if let Some(hub) = hub {
+        command.arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
+    }
     CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
     command.envs(path_of_a_person().map(|path| ("PATH", path)));
     command.current_dir(home).stdin(Stdio::null()).stdout(says).stderr(log.try_clone()?).process_group(0);
@@ -321,7 +438,7 @@ fn start(home: &Path, hub: &str, log: &File) -> Result<PipeReader> {
 
 /// The process of this home's hub. It keeps its file locked as long as it lives, and only then is the number in
 /// it surely its own. After a crash it may belong to any program.
-fn running(home: &Path) -> Option<u32> {
+pub fn running(home: &Path) -> Option<u32> {
     use rustix::fs::{FlockOperation, flock};
     let mut file = File::open(home.join("hub/hub.pid")).ok()?;
     if flock(&file, FlockOperation::NonBlockingLockShared) != Err(rustix::io::Errno::WOULDBLOCK) {

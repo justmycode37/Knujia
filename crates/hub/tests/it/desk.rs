@@ -1,6 +1,6 @@
 //! An agent's directory follows its work, whatever happens on the way.
 
-use crate::world::World;
+use super::world::World;
 use knujia_core::commands::Call;
 use knujia_core::ids::TaskId;
 use knujia_core::objects::Kind;
@@ -110,6 +110,29 @@ fn an_old_request_cannot_bring_back_what_was_taken_out() {
     assert!(world.project.call(&ann.who, "", &keep, Some(&old), &blobs).err().unwrap().is("overtaken"));
     ann.save();
     assert!(!ann.files.contains_key("secret.txt"));
+}
+
+/// The client never sends them, so this one isn't ours. What lands would take the place of the person's
+/// own file.
+#[test]
+fn the_hub_takes_no_secret_that_the_project_does_not_have() {
+    let key = "-----BEGIN PRIVATE KEY-----\nx\n";
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    let secrets = [(".env", "A=1"), ("web/.ENV.local", "A=1"), ("tls/a.pem", key), ("signing.p8", key), (".env.key", "x"), ("id_ed25519", "x"), (".env/x", "x")];
+    for (path, text) in secrets {
+        ann.write(path, text);
+        let reply = ann.ok("save", json!({}));
+        assert!(reply["not_saved"].to_string().contains(&format!("{path}: looks like a secret")), "{path}: {reply}");
+        ann.remove(path);
+    }
+    ann.write("tls/ca.pem", "-----BEGIN CERTIFICATE-----\n");
+    ann.write(".env.example", "A=\n");
+    ann.write(".env", "A=1");
+    ann.land("Some of it");
+    let names: Vec<String> = world.trunk().into_keys().collect();
+    assert_eq!(names, [".env.example", "a.txt", "tls/ca.pem"]);
 }
 
 #[test]

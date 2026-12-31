@@ -28,7 +28,7 @@ fn merge(base: &str, yours: &str, trunk: &str) -> (String, bool) {
 }
 
 const OPEN: &str = "<<<<<<< yours: ";
-const CLOSE: &str = ">>>>>>> trunk: ";
+const CLOSE: &str = ">>>>>>> theirs: ";
 
 /// The text in pieces: lines outside of collisions, and of every collision trunk's lines and then
 /// yours. Half of one is text.

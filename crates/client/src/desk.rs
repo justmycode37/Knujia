@@ -5,7 +5,7 @@ use crate::slips::Slips;
 use crate::{Answer, project_of};
 use knujia_core::commands::PATIENCE;
 use knujia_core::objects::{EMPTY_TREE, Edits, MAX_FILE};
-use knujia_core::reply::Reply;
+use knujia_core::reply::{Reply, some};
 use knujia_core::wire::{Blobs, Move, Read, Request, Response, pack, unpack};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, err, fail};
@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -39,6 +41,9 @@ pub struct Errand {
     pub command: String,
     pub dir: PathBuf,
     pub args: Value,
+    /// What the agent runs on, if somebody says so.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
     /// Somebody wants the answer at once or not at all.
     pub quick: bool,
     /// Nobody has asked. Edits are saved, but not if somebody has the directory: they do that too. And
@@ -65,7 +70,7 @@ impl Errand {
 
     /// How long it may wait for something to happen. `None` if it can't wait for anything.
     pub fn wait(&self) -> Option<Duration> {
-        let may = ["start", "land"].contains(&self.command.as_str());
+        let may = ["start", "land", "show"].contains(&self.command.as_str());
         (!self.quick).then_some(if may { PATIENCE } else { Duration::ZERO })
     }
 }
@@ -89,6 +94,8 @@ impl Desk {
         let mut folder = Folder::open(dir, dir.join(".knujia/desk"))?;
         if let Some(project) = project_of(dir) {
             folder = folder.beside(project);
+        } else {
+            folder = folder.of_a_person();
         }
         Ok(Desk { folder, link, project: project.into(), got: Slips::new(dir, ".knujia/desk/got"), read: Slips::new(dir, ".knujia/desk/read"), left_out: Mutex::default() })
     }
@@ -109,7 +116,7 @@ impl Desk {
     /// A command that has nothing to do with the directory.
     pub fn ask(&self, errand: Errand, id: &str) -> Result<Answer> {
         let (command, wait) = (errand.command.clone(), errand.wait());
-        let (response, _) = self.send(&command, &Request { args: errand.args, desk: None }, &[], id, wait)?;
+        let (response, _) = self.send(&command, &Request { args: errand.args, desk: None, model: errand.model }, &[], id, wait)?;
         Ok(Answer { reply: response.reply.into(), id: id.into(), later: response.later })
     }
 
@@ -124,6 +131,7 @@ impl Desk {
         for _ in 0..8 {
             left_out.refused.retain(|_, at| (0..REFUSED).contains(&(now() - *at)));
             let Scan { mut edits, left_out: unfit } = folder.scan(errand.touched.take().as_deref())?;
+            let unfit: Vec<String> = unfit.into_iter().map(|(path, why)| format!("{path}: {why}")).collect();
             let untold: Vec<String> = edits.iter().filter(|(_, file)| file.is_some_and(|file| left_out.refused.contains_key(&file.hash))).map(|(path, _)| path.clone()).collect();
             untold.iter().for_each(|path| _ = edits.remove(path));
             let (response, blobs) = match self.exchange(&folder, &edits, &errand, &id) {
@@ -141,10 +149,10 @@ impl Desk {
                     problem = e.message.clone();
                     break;
                 }
+                Err(e) if !unfit.is_empty() => return Err(e.next(format!("These files can't be kept: {}.", some(unfit, 5)))),
                 other => other?,
             };
             let mut reply = Reply::from(response.reply);
-            let unfit: Vec<String> = unfit.into_iter().map(|(path, why)| format!("{path}: {why}")).collect();
             if unfit != left_out.told && errand.command != "keep" {
                 let more = reply.get("not_saved").and_then(Value::as_array).cloned().unwrap_or_default();
                 reply.put("not_saved", unfit.iter().cloned().map(Value::from).chain(more).collect::<Vec<_>>());
@@ -215,7 +223,7 @@ impl Desk {
         let before = slips.iter().filter_map(|name| serde_json::from_slice::<Vec<Read>>(&self.read.read(name)?).ok()).flatten();
         let read: BTreeSet<_> = before.chain(errand.read.iter().cloned()).map(|r| (r.path, r.hash, r.lines)).collect();
         desk.read = read.into_iter().map(|(path, hash, lines)| Read { path, hash, lines }).collect();
-        let request = Request { args: errand.args.clone(), desk: Some(desk) };
+        let request = Request { args: errand.args.clone(), desk: Some(desk), model: errand.model.clone() };
 
         let hashes: HashSet<Hash> = edits.values().flatten().map(|file| file.hash).collect();
         let mut contents = vec![];
@@ -249,20 +257,42 @@ impl Desk {
 
     fn upload(&self, folder: &Locked, hashes: &[Hash]) -> Result<()> {
         let send = |batch: &[_]| self.post("blobs", "", &pack(&json!({}), batch)?, Some(Duration::ZERO)).map(drop);
-        let mut batch = vec![];
-        let mut size = 0;
-        for hash in hashes {
-            let data = folder.read(*hash)?;
-            // The largest file fills a request on its own.
-            if size + data.len() > ALONG && !batch.is_empty() {
-                send(&batch)?;
-                batch.clear();
-                size = 0;
+        let (says, hears) = sync_channel::<Vec<_>>(0);
+        let (hears, failed) = (Mutex::new(hears), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let mut senders = vec![];
+            let mut batch = vec![];
+            let mut size = 0;
+            for hash in hashes {
+                let data = folder.read(*hash)?;
+                // The largest file fills a request on its own.
+                if size + data.len() > ALONG && !batch.is_empty() {
+                    // While the hub writes down one, it can look through the next.
+                    if senders.len() < 3 {
+                        senders.push(scope.spawn(|| {
+                            let mut result = Ok(());
+                            // Somebody has to take them until the end, or the one who reads waits for ever.
+                            loop {
+                                let next = hears.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                                let Ok(batch) = next else { return result };
+                                if result.is_ok() {
+                                    result = send(&batch).inspect_err(|_| failed.store(true, Ordering::Relaxed));
+                                }
+                            }
+                        }));
+                    }
+                    if failed.load(Ordering::Relaxed) || says.send(std::mem::take(&mut batch)).is_err() {
+                        break;
+                    }
+                    size = 0;
+                }
+                size += data.len();
+                batch.push((*hash, data));
             }
-            size += data.len();
-            batch.push((*hash, data));
-        }
-        send(&batch)
+            drop(says);
+            senders.into_iter().try_for_each(|sender| sender.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))?;
+            send(&batch)
+        })
     }
 
     fn put(&self, folder: &mut Locked, to: &Move, untold: &[String], mut have: Blobs) -> Result<Put> {
@@ -285,7 +315,7 @@ impl Desk {
         if !got.is_empty() {
             headers += &format!("x-knujia-got: {}\r\n", got.join(","));
         }
-        let answer = unpack(&self.post(command, &headers, &pack(request, contents)?, wait)?)?;
+        let answer = unpack(&self.post(command, &headers, &pack(request, contents)?, wait)?).map_err(|e| self.link.explain(e))?;
         self.got.remove(&got);
         Ok(answer)
     }

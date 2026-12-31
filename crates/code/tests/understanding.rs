@@ -1,6 +1,7 @@
 //! What Knujia says about code in every language.
 
 use knujia_code::{at, became, breaks, changes, outline, uses};
+use knujia_core::time::worked;
 
 fn sample(file: &str) -> Vec<u8> {
     std::fs::read(format!("{}/tests/samples/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -113,4 +114,137 @@ fn what_is_exported_somewhere_else_in_a_script_is_public() {
     assert_eq!(public("function a() {}\nfunction b() {}\nconst c = 1;\nexport { a };\nexport default c;\n"), ["a", "c"]);
     // Nothing says what this script is for.
     assert_eq!(public("function a() {}\nmodule.exports = { a };\n"), ["a"]);
+}
+
+#[test]
+fn reading_once_gives_the_same_outline_uses_and_errors() {
+    let dir = format!("{}/tests/samples", env!("CARGO_MANIFEST_DIR"));
+    for entry in std::fs::read_dir(&dir).unwrap().map(Result::unwrap) {
+        let name = entry.file_name().into_string().unwrap();
+        if !name.starts_with("queue.") {
+            continue;
+        }
+        let text = sample(&name);
+        let parsed = knujia_code::read(&name, &text);
+        assert_eq!(parsed.outline, outline(&name, &text), "{name}");
+        assert_eq!(parsed.broken, breaks(&name, b"", &text), "{name}");
+        let mut expected: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        for u in uses(&name, &text) {
+            let lines = expected.entry(u.name).or_default();
+            if lines.last() != Some(&u.line) {
+                lines.push(u.line);
+            }
+        }
+        assert_eq!(parsed.uses, expected, "{name}");
+    }
+    assert!(knujia_code::read("a.rs", b"fn a() {\n").broken);
+    assert!(!knujia_code::read("a.md", b"# Hi\n").broken);
+    assert_eq!(knujia_code::read("a.md", b"# Hi\n").outline, outline("a.md", b"# Hi\n"));
+}
+
+#[test]
+fn will_read_matches_what_read_and_outline_parse() {
+    let limit = knujia_code::MAX_TEXT as u64;
+    for path in ["a.rs", "a.py", "a.ts", "a.md", "README.MDX"] {
+        assert!(knujia_code::will_read(path, 0), "{path}");
+        assert!(knujia_code::will_read(path, limit), "{path}");
+        assert!(!knujia_code::will_read(path, limit + 1), "{path}");
+    }
+    for path in ["a.bin", "a.png", "a.txt", "Makefile", ""] {
+        assert!(!knujia_code::will_read(path, 10), "{path}");
+    }
+    let big_md = "# Heading\n".repeat(knujia_code::MAX_TEXT / 10 + 1);
+    assert!(big_md.len() > knujia_code::MAX_TEXT);
+    assert!(outline("a.md", big_md.as_bytes()).is_empty());
+    assert!(knujia_code::read("a.md", big_md.as_bytes()).outline.is_empty());
+}
+
+#[test]
+fn changes_matches_linear_pairing_on_random_outlines_and_stays_fast() {
+    use knujia_code::{Change, Kind, Symbol, SymbolChange};
+    use std::collections::HashMap;
+
+    // Exact linear-search reference pairing to guard the hash-table implementation against drift.
+    let reference = |old: &[Symbol], new: &[Symbol]| -> Vec<SymbolChange> {
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        old.iter().enumerate().for_each(|(i, s)| by_name.entry(&s.name).or_default().push(i));
+        let mut pairs: Vec<Option<usize>> = vec![None; new.len()];
+        let same = [
+            |a: &Symbol, b: &Symbol| a.usage == b.usage && a.inside == b.inside,
+            |a: &Symbol, b: &Symbol| a.usage == b.usage,
+            |_: &Symbol, _: &Symbol| true,
+        ];
+        for same in same {
+            for (n, symbol) in new.iter().enumerate().filter(|(n, _)| pairs[*n].is_none()).collect::<Vec<_>>() {
+                if let Some(free) = by_name.get_mut(symbol.name.as_str())
+                    && let Some(at) = free.iter().position(|o| same(&old[*o], symbol))
+                {
+                    pairs[n] = Some(free.remove(at));
+                }
+            }
+        }
+        let mut out = vec![];
+        let mut report = |s: &Symbol, public, change| out.push(SymbolChange { name: s.name.clone(), kind: s.kind, public, change, lines: s.lines.clone() });
+        for (n, symbol) in new.iter().enumerate() {
+            match pairs[n].map(|o| &old[o]) {
+                None => report(symbol, symbol.public, Change::Added { signature: symbol.signature.clone() }),
+                Some(o) if o.usage != symbol.usage => {
+                    let (before, after) = (o.signature.clone(), symbol.signature.clone());
+                    report(symbol, o.public || symbol.public, if before == after { Change::Body } else { Change::Signature { before, after } });
+                }
+                Some(o) if o.inside != symbol.inside => report(symbol, symbol.public, Change::Body),
+                Some(_) => {}
+            }
+        }
+        let mut kept = vec![false; old.len()];
+        pairs.iter().flatten().for_each(|o| kept[*o] = true);
+        for (o, symbol) in old.iter().enumerate() {
+            if !kept[o] {
+                report(symbol, symbol.public, Change::Removed);
+            }
+        }
+        out
+    };
+
+    let seed: u64 = 0x5EED_0027;
+    let mut state = seed;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state >> 32
+    };
+    let names = ["a", "b", "c", "d"];
+    let make = |next: &mut dyn FnMut() -> u64| -> Vec<Symbol> {
+        let len = (next() % 20) as usize;
+        (0..len)
+            .map(|i| {
+                let name = names[(next() % names.len() as u64) as usize].to_string();
+                let usage = next() % 4;
+                let inside = next() % 4;
+                Symbol { name, kind: Kind::Function, lines: (i + 1)..=(i + 1), signature: format!("fn s({usage})"), about: String::new(), public: next().is_multiple_of(2), usage, inside }
+            })
+            .collect()
+    };
+    for case in 0..2_000 {
+        let old = make(&mut next);
+        let new = make(&mut next);
+        assert_eq!(changes(&old, &new), reference(&old, &new), "seed {seed:#x} case {case}");
+    }
+
+    // 15,000 same-name symbols with changed signatures must stay linear, not quadratic.
+    let sym = |i: usize, tag: &str| Symbol {
+        name: "a".into(),
+        kind: Kind::Function,
+        lines: (i + 1)..=(i + 1),
+        signature: format!("fn a({tag}{i}: u8)"),
+        about: String::new(),
+        public: true,
+        usage: (i as u64) ^ if tag == "b" { 1 } else { 1 << 40 },
+        inside: i as u64,
+    };
+    let old: Vec<Symbol> = (0..15_000).map(|i| sym(i, "b")).collect();
+    let new: Vec<Symbol> = (0..15_000).map(|i| sym(i, "c")).collect();
+    let before = worked();
+    let diff = changes(&old, &new);
+    assert_eq!(diff.len(), 15_000);
+    assert!((worked() - before).as_secs() < 5);
 }

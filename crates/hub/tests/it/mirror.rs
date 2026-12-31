@@ -1,7 +1,7 @@
 //! A project comes from Git, and goes there.
 
-use crate::server::{Running, soon};
-use crate::world::World;
+use super::server::{Running, soon};
+use super::world::World;
 use serde_json::json;
 use std::path::Path;
 use std::process::Command;
@@ -33,6 +33,7 @@ fn a_history_comes_in_whole_and_goes_out_the_same() {
     assert_eq!((&said["changes"], &said["newest"]), (&json!(3), &json!("Count to 3")));
     assert_eq!(world.trunk()["a.txt"], "3\n");
     assert!(kim.fails("import", json!({ "from": from.path() })).is("not_empty"));
+    assert!(world.home().join("hub/git/test.past").exists());
 
     let mut ann = world.agent("ann");
     ann.start("Go on");
@@ -58,12 +59,58 @@ fn what_was_not_committed_goes_on_top_of_the_history() {
     assert_eq!((&*world.trunk()["a.txt"], &*world.trunk()["new.txt"]), ("3\nand more\n", "new\n"));
 }
 
+/// The person's folder still has only what they have themselves, and mustn't get the rest as if it was new.
+#[test]
+fn what_a_person_deleted_stays_deleted_if_the_answer_to_the_import_gets_lost() {
+    for lost in [false, true] {
+        let from = tempfile::tempdir().unwrap();
+        std::fs::write(from.path().join("gone.txt"), "1\n").unwrap();
+        repository(from.path());
+        let world = World::new();
+        let mut kim = world.person("kim");
+        kim.write("a.txt", "3\n");
+        if lost {
+            kim.lost("1", "import", json!({ "from": from.path() }));
+        } else {
+            kim.ok("import", json!({ "from": from.path() }));
+        }
+        kim.ok("keep", json!({}));
+        assert!(!kim.files.contains_key("gone.txt"), "{lost}");
+        kim.ok("land", json!({ "summary": "As it was", "why": "Not committed yet." }));
+        assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt"], "{lost}");
+    }
+}
+
+/// The hub takes no new ones, but these everybody has already.
+#[test]
+fn a_secret_that_was_in_git_goes_on_like_any_file() {
+    let from = tempfile::tempdir().unwrap();
+    std::fs::write(from.path().join(".env"), "A=1\n").unwrap();
+    repository(from.path());
+    let world = World::new();
+    world.person("kim").ok("import", json!({ "from": from.path() }));
+    let mut ann = world.agent("ann");
+    ann.start("Change it");
+    ann.write(".env", "A=2\n");
+    ann.land("Changed");
+    assert_eq!(world.trunk()[".env"], "A=2\n");
+}
+
 #[test]
 fn an_import_that_fails_leaves_nothing() {
     let world = World::new();
     let mut kim = world.person("kim");
     assert!(kim.call("import", json!({ "from": world.home() })).is_err());
     assert_eq!(world.project.read(|view| view.head()).unwrap().id.0, 1);
+    // One whose files are damaged is found out while they come in.
+    let from = tempfile::tempdir().unwrap();
+    repository(from.path());
+    let name = git(from.path(), &["rev-parse", "HEAD~1:a.txt"]);
+    let (dir, rest) = name.split_at(2);
+    std::fs::remove_file(from.path().join(".git/objects").join(dir).join(rest)).unwrap();
+    assert!(kim.call("import", json!({ "from": from.path() })).is_err());
+    assert_eq!(world.project.read(|view| view.head()).unwrap().id.0, 1);
+    assert!(!world.home().join("hub/git/test.past").exists());
 }
 
 #[test]
@@ -74,13 +121,61 @@ fn what_lands_is_soon_where_the_person_wants_it() {
     let ann = hub.agent("ann");
     let rules = hub.call(&hub.person, "policy", json!({ "set": { "mirror": { "remote": there.path() } } })).reply();
     assert_eq!(rules["policy"]["mirror"]["branch"], "main");
-    assert_eq!(hub.call(&hub.person, "policy", json!({ "set": { "checks": 5 } })).code().1, "bad_policy");
+    assert_eq!(hub.call(&hub.person, "policy", json!({ "set": { "checks": 5 } })).code().1, "bad_input");
     let project = hub.project();
-    let mut world = crate::world::Agent::of(&project, "ann");
+    let mut world = super::world::Agent::of(&project, "ann");
     world.write("a.txt", "1\n");
     world.land("The first");
     soon("the commit", || Command::new("git").current_dir(there.path()).args(["show", "main:a.txt"]).output().unwrap().stdout == b"1\n");
     assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
+}
+
+#[test]
+fn a_lost_mirror_grows_back_with_the_names_that_went_out() {
+    let world = World::new();
+    let mut ann = world.agent("ann");
+    let copy = world.home().join("hub/git/test.git");
+    let mirror = |name: Option<&str>, there: &str| world.rules(json!({ "mirror": { "remote": world.home().join(there), "as": name } }));
+    let mut land = |text: &str| {
+        ann.start(text);
+        ann.write("a.txt", text);
+        ann.land(text);
+    };
+    land("one");
+    mirror(Some("Pat <pat@example.org>"), "a");
+    land("two");
+    mirror(Some("Kim <kim@example.org>"), "a");
+    // The rules change once more before anything lands.
+    mirror(Some("Pat <pat@example.org>"), "a");
+    mirror(Some("Kim <kim@example.org>"), "a");
+    land("three");
+    mirror(None, "a");
+    land("four");
+    // There is nothing at that address, so only the copy here gets them.
+    let log = || {
+        world.project.reflect().unwrap_err();
+        git(&copy, &["log", "--reverse", "--format=%H %ae", "main"])
+    };
+    let before = log();
+    let names: Vec<&str> = before.lines().map(|line| line.split_once(' ').unwrap().1).collect();
+    assert_eq!(names, ["ann@agents.knujia.invalid", "pat@example.org", "kim@example.org", "ann@agents.knujia.invalid"]);
+    std::fs::remove_dir_all(&copy).unwrap();
+    mirror(None, "b");
+    assert_eq!(log(), before);
+}
+
+#[test]
+fn every_person_stays_in_what_goes_out_in_the_name_of_one() {
+    let world = World::new();
+    let (mut pat, mut kim) = (world.person("pat"), world.person("kim"));
+    pat.ok("policy", json!({ "set": { "mirror": { "remote": world.home().join("nowhere"), "as": "Pat Doe <pat@example.org>" } } }));
+    pat.write("a.txt", "1\n");
+    pat.ok("land", json!({ "summary": "Pat's", "why": "-" }));
+    kim.write("b.txt", "1\n");
+    kim.ok("land", json!({ "summary": "Kim's", "why": "-" }));
+    world.project.reflect().unwrap_err();
+    let log = git(&world.home().join("hub/git/test.git"), &["log", "--reverse", "--format=%an: %(trailers:key=Co-authored-by,valueonly,separator=%x2C)", "main"]);
+    assert_eq!(log, "Pat Doe: \nPat Doe: kim <kim@people.knujia.invalid>");
 }
 
 /// A project that has a repository somewhere else, and Kim's clone of it.
@@ -185,4 +280,35 @@ fn a_push_that_did_not_get_through_can_be_repaired_with_the_next() {
     assert_eq!(world.trunk()["a.txt"], "uno\n2\n3\n4\nfive\n");
     assert_eq!(world.column("SELECT state FROM tasks ORDER BY id DESC LIMIT 1"), ["cancelled"]);
     git(&dir.path().join("there.git"), &["merge-base", "--is-ancestor", &commit, "main"]);
+}
+
+#[test]
+fn what_only_the_history_has_stays_readable_and_costs_no_room() {
+    let from = tempfile::tempdir().unwrap();
+    git(from.path(), &["init", "--quiet", "--initial-branch=main"]);
+    // Films don't get smaller, and there are three of them, but only the last is in front of anybody.
+    let mut seed = 7u64;
+    let mut film = || (0..1_000_000).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as u8 }).collect::<Vec<u8>>();
+    let films = [film(), film(), film()];
+    for (n, film) in films.iter().enumerate() {
+        std::fs::write(from.path().join("film.mov"), film).unwrap();
+        git(from.path(), &["add", "."]);
+        git(from.path(), &["commit", "--quiet", "-m", &format!("Cut {n}")]);
+    }
+    let world = World::new();
+    let mut kim = world.person("kim");
+    kim.ok("import", json!({ "from": from.path() }));
+    std::fs::remove_dir_all(from.path().join(".git")).unwrap();
+    let read = |change: i64| {
+        world.project.read(|view| {
+            let tree = view.get_change(knujia_core::ids::ChangeId(change))?.tree;
+            let file = knujia_core::objects::find(view, tree, "film.mov")?.unwrap();
+            knujia_core::objects::Source::blob(view, file.hash)
+        })
+    };
+    for (n, film) in films.iter().enumerate() {
+        assert!(*read(n as i64 + 2).unwrap() == **film, "cut {n}");
+    }
+    let data = std::fs::metadata(world.home().join("hub/projects/test.db")).unwrap().len();
+    assert!(data < 2_000_000, "{data}");
 }

@@ -85,7 +85,7 @@ document.addEventListener('submit', async (e) => {
   if (answer?.ok && 'again' in form.dataset) return back(form);
   if (!answer?.ok) {
     const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Send it again.</p>');
-    if (answer?.status === 401) trouble.innerHTML = 'This browser has to <a href="/in">come in</a> again.';
+    if (answer?.status === 401) trouble.innerHTML = '<a href="/in">Sign in</a> again, then send it.';
     // Where one only presses a button, the reason is one that a person can do something about.
     if (answer?.status === 409 && form.matches('.plain')) trouble.textContent = await answer.text();
     return form.prepend(trouble);

@@ -17,8 +17,38 @@ pub use outline::{changes, outline};
 pub use read::uses;
 
 use knujia_core::merge::Syntax;
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::RangeInclusive;
+
+/// Over this, a file is data or generated, and nobody wants to hear about its functions.
+pub const MAX_TEXT: usize = 1 << 20;
+
+/// Whether [`read`] will parse a file of this path and byte length.
+pub fn will_read(path: &str, size: u64) -> bool {
+    size <= MAX_TEXT as u64 && (outline::is_markdown(path) || languages::language(path).is_some())
+}
+
+/// Everything Knujia knows about one version of a file, read from a single syntax tree.
+#[derive(Clone, Debug, Default)]
+pub struct File {
+    pub outline: Vec<Symbol>,
+    /// Sorted unique line numbers where each bare name is used.
+    pub uses: HashMap<String, Vec<usize>>,
+    /// Whether the syntax tree has an error (false for preprocessed languages).
+    pub broken: bool,
+}
+
+/// Reads a file once for its outline, uses, and whether it parses cleanly.
+pub fn read(path: &str, text: &[u8]) -> File {
+    if outline::is_markdown(path) {
+        return File { outline: outline::headings(text), ..File::default() };
+    }
+    let Some(parsed) = tree::parse(path, text) else { return File::default() };
+    let broken = parsed.tree.root_node().has_error() && !parsed.language.preprocessed;
+    let (outline, uses) = outline::read_parsed(&parsed);
+    File { outline, uses, broken }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -202,3 +232,15 @@ impl Syntax for Meaning {
         meaning::is_sound(path, versions, merged, collided)
     }
 }
+
+#[cfg(test)]
+extern crate self as knujia_code;
+#[cfg(test)]
+#[path = "../tests/hostile.rs"]
+mod hostile;
+#[cfg(test)]
+#[path = "../tests/merging.rs"]
+mod merging;
+#[cfg(test)]
+#[path = "../tests/understanding.rs"]
+mod understanding;

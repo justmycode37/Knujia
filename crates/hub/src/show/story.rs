@@ -140,17 +140,28 @@ fn earlier(look: &Look, (before, after): (Hash, Hash), path: &str, touched: Vec<
     }
     let Some(Symbol { name, .. }) = &part.symbol else { return Ok(None) };
     let found = |f: &File, s: &Symbol| Some(Part::new(f, Some(s), &s.lines));
-    if let Some(f) = &here && let Some(s) = f.outline(look.versions).iter().find(|s| s.name == *name) {
+    if let Some(f) = &here && let Some(s) = f.read(look.versions).outline.iter().find(|s| s.name == *name) {
         return Ok(found(f, s));
     }
-    let elsewhere = touched.iter().filter(|p| *p != path).filter_map(|p| look.file_in(before, p).transpose()).collect::<Result<Vec<_>>>()?;
-    let old: Vec<File> = here.into_iter().chain(elsewhere).collect();
+    // One after the other: a change can touch many files, and each of them can be large.
+    let outline = |tree, path: &str| look.view.file(path, find(look.view, tree, path)?.map(|f| f.hash));
+    let mut old = vec![];
+    for path in [path].into_iter().chain(touched.iter().map(|p| &**p).filter(|p| *p != path)) {
+        if find(look.view, before, path)?.is_some() {
+            old.push(path);
+        }
+    }
     let mut now: Vec<Symbol> = vec![];
-    for path in [&part.path].into_iter().chain(old.iter().map(|f| &f.path).filter(|p| **p != part.path)) {
-        now.extend(look.file_in(after, path)?.map_or(vec![], |f| f.outline(look.versions).to_vec()));
+    for path in [&*part.path].into_iter().chain(old.iter().copied().filter(|p| *p != part.path)) {
+        now.extend(outline(after, path)?.outline.iter().cloned());
     }
     let Some(this) = now.iter().find(|s| s.name == *name) else { return Ok(None) };
-    Ok(old.iter().find_map(|f| f.outline(look.versions).iter().find(|s| became(s, &now).is_some_and(|s| std::ptr::eq(s, this))).and_then(|s| found(f, s))))
+    for path in old {
+        if let Some(s) = outline(before, path)?.outline.iter().find(|s| became(s, &now).is_some_and(|s| std::ptr::eq(s, this))) {
+            return Ok(look.file_in(before, path)?.and_then(|f| found(&f, s)));
+        }
+    }
+    Ok(None)
 }
 
 /// These lines of a text. They count from 1.

@@ -1,6 +1,6 @@
 # Projects of others
 
-Five projects that nobody here had seen before, each cloned from GitHub and brought in the way a person does it: type `knujia` in the folder, say yes, look at the page, try the product, wish for something. What is in them ran only behind the wall. One laptop with 10 cores that many others used too (load 25 to 270), so times are rough.
+Five unfamiliar public GitHub projects brought into Knujia the way a person does (`knujia`, say yes, open the page, try the product, make a wish), measured at C159. Everything ran behind walls on a busy 10-core laptop (load 25–270).
 
 | Project | Kind | Commits | From yes to the page, first | Now |
 |---|---|---:|---:|---:|

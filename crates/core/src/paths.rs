@@ -2,6 +2,7 @@
 
 use crate::{Result, fail};
 use std::borrow::Cow;
+use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 /// Two names with the same key are one file on macOS and Windows. "ß" becomes a capital only as "SS",
@@ -18,12 +19,74 @@ fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
+fn visible(name: &str) -> String {
+    name.chars().filter(|c| !is_invisible(*c)).collect()
+}
+
 pub fn is_reserved_name(name: &str) -> bool {
     if !name.contains(['.', '~']) {
         return false;
     }
-    let visible: String = name.chars().filter(|c| !is_invisible(*c)).collect();
-    matches!(fold_name(&visible).trim_end_matches(['.', ' ']), ".git" | ".knujia" | "git~1")
+    matches!(fold_name(&visible(name)).trim_end_matches(['.', ' ']), ".git" | ".knujia" | "git~1")
+}
+
+/// Everything that walks through directories calls itself for each of them.
+pub const MOST_DIRS: usize = 100;
+
+/// A path where a line begins. A name can be a whole sentence, so one that is more than a plain path has
+/// quotes.
+pub fn leading(path: &str) -> String {
+    let is_odd = |c: char| c.is_whitespace() || c.is_control() || is_invisible(c) || ":()[]{}<>\"'`".contains(c);
+    if path.contains(is_odd) { format!("\"{path}\"") } else { path.into() }
+}
+
+/// Whether something that is new in a project is a secret by its name, or by that of a directory it is
+/// in. Client and hub both ask this, and the next one.
+pub fn is_secret(path: &str) -> bool {
+    path.split('/').any(|name| {
+        let name = name.to_ascii_lowercase();
+        match name.strip_prefix(".env") {
+            Some("") => true,
+            Some(more) if more.starts_with('.') => ![".example", ".sample", ".template"].iter().any(|end| more.ends_with(end)),
+            _ => name.ends_with(".p12") || name.ends_with(".pfx") || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].contains(&&*name),
+        }
+    })
+}
+
+/// Directories with a dot whose programs wait until somebody runs them.
+const WAIT: [&str; 6] = [".well-known", ".storybook", ".vitepress", ".vuepress", ".changeset", ".streamlit"];
+
+/// Files outside of such a directory that don't wait: for agents and editors, shells and Git, and services.
+static DO_NOT_WAIT: LazyLock<Pattern> = LazyLock::new(|| {
+    let files = ".mcp.json,opencode.json*,crush.json,.crush.json,.aider.conf.yml,conductor.json,_agent/*.json,_agents/*.json,.devcontainer.json,*.code-workspace,buildserver.json,.exrc,.vimrc,.nvimrc,.nvim.lua,.rprofile,\
+        .envrc,.tool-versions,mise.toml,mise.*.toml,.mise.toml,.mise.*.toml,mise/config*.toml,lefthook*.*,.lefthook*.*,.pre-commit-config.y*ml,prek.toml,\
+        .gitlab-ci.yml,.travis.yml,.cirrus.yml,appveyor.yml,.appveyor.yml,azure-pipelines.yml,bitbucket-pipelines.yml,jenkinsfile,ci_scripts/*";
+    Pattern::new(&format!("**/{{{files}}}")).expect("it is short, and has no \"..\"")
+});
+
+/// Whether programs may run a file, or what it names, without being asked to: when somebody opens the
+/// folder, enters it, commits, or pushes. Every month brings another agent or editor with a directory of
+/// its own (.claude, .vscode, .husky, .github), so all of them count, except those that are known to wait.
+/// A Makefile or a package.json waits as well.
+pub fn runs_by_itself(path: &str) -> bool {
+    let path = visible(path);
+    let path = fold_name(&path);
+    path.split('/').rev().skip(1).any(|dir| dir.starts_with('.') && !WAIT.contains(&dir)) || DO_NOT_WAIT.covers(&path)
+}
+
+/// Whether a file is a private key, whatever its name is. In one that is there for keys, something
+/// else may come first.
+pub fn is_private_key(path: &str, data: &[u8]) -> bool {
+    const END: &[u8] = b"PRIVATE KEY-----";
+    if can_hold_keys(path) {
+        return data.windows(END.len()).any(|part| part == END);
+    }
+    let first = data.trim_ascii_start().split(|c| *c == b'\n').next().unwrap_or_default();
+    first.starts_with(b"-----BEGIN ") && first.trim_ascii_end().ends_with(END)
+}
+
+pub fn can_hold_keys(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, end)| ["pem", "key", "p8"].iter().any(|known| end.eq_ignore_ascii_case(known)))
 }
 
 /// Why a path can't be stored, or `None` if it is fine. Hub and client both check this.
@@ -35,9 +98,8 @@ pub fn path_problem(path: &str) -> Option<String> {
     if path.len() > 1000 {
         return Some("is longer than 1000 bytes".into());
     }
-    // Everything that walks through directories calls itself for each of them.
-    if path.bytes().filter(|c| *c == b'/').count() > 100 {
-        return Some("lies in more than 100 directories".into());
+    if path.bytes().filter(|c| *c == b'/').count() > MOST_DIRS {
+        return Some(format!("lies in more than {MOST_DIRS} directories"));
     }
     if path.bytes().any(|c| c < 0x20 || c == 0x7f || c == b'\\') {
         return Some("contains a control character or backslash".into());
@@ -100,7 +162,7 @@ impl Pattern {
             other => other,
         };
         if clean.len() > 512 || clean.split('/').any(|part| part == "..") {
-            return Err(crate::err!("bad_pattern", "\"{}\" is not a usable path pattern.", crate::reply::short(text, 80))
+            return Err(crate::err!("bad_input", "\"{}\" is not a usable path pattern.", crate::reply::short(text, 80))
                 .next("Use paths from the project's root, such as src/auth or src/**/*.ts."));
         }
         let part = |part: &str| match part {
@@ -267,6 +329,25 @@ mod tests {
         assert_eq!(path_problem(&deep[2..]), None);
         for path in [&deep, &longer, "", "/a", "a/", "a//b", ".", "a/../b", "a\\b", "a\nb", ".git/config", "a/.GIT", ".g\u{200c}it", ".git.", "x/.knujia/y", "GIT~1", &long] {
             assert!(path_problem(path).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_runs_by_itself_is_known_in_any_directory_and_spelling() {
+        for path in [
+            ".claude/settings.json", "web/.Claude/settings.local.json", ".cl\u{200d}aude/x", "\u{200d}.claude/x", ".mcp.json", ".codex/config.toml", ".agents/hooks.json", "_agents/hooks.json",
+            ".next-year/hooks.json", ".cargo/config.toml", ".vscode/tasks.json", "opencode.jsonc", ".devcontainer.json", "a/b/.envrc", "mise.toml", "mise.local.toml", ".mise.toml", ".config/mise/config.toml",
+            "mise/config.toml", "mise/config.local.toml", ".tool-versions", ".husky/pre-commit", "lefthook.yml", ".lefthook.yaml", "lefthook-local.yml", "lefthook.json", ".pre-commit-config.yaml",
+            "shop.code-workspace", "buildServer.json", ".aider.conf.yml", "crush.json", ".nvim.lua", ".Rprofile", ".github/workflows/ci.yml", ".GitHub/Workflows/ci.yml", ".gitlab-ci.yml",
+            ".travis.yml", "azure-pipelines.yml", "Jenkinsfile", "ios/ci_scripts/ci_post_clone.sh",
+        ] {
+            assert!(runs_by_itself(path), "{path}");
+        }
+        for path in [
+            "AGENTS.md", "CLAUDE.md", "package.json", "Makefile", "Procfile", "claude/settings.json", ".claude.md", "_agents/base.py", ".gitignore", "web/.gitattributes", ".eslintrc.json", ".env.example",
+            "public/.well-known/security.txt", ".storybook/main.ts", "workflows/ci.yml", "docs/mise.md", "mise/src/a.rs", "src/lefthook/a.rs", ".nvmrc", "data-pipelines.yml", "",
+        ] {
+            assert!(!runs_by_itself(path), "{path}");
         }
     }
 

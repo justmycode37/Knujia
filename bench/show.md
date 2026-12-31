@@ -1,6 +1,6 @@
 # Looking things up
 
-Ten questions that `opus-show` really had while it built `show`, on Knujia itself (260 files, 36 changes). With `show`: what comes back. Without: `grep -rn` for the name, then reading the file it is in, as agents do. Tokens are characters divided by four.
+Ten questions `opus-show` asked while building `show` on Knujia (260 files, 36 changes, measured at C68–C93). With `show`: reply size; without: `grep -rn` plus reading the file. Tokens = chars / 4.
 
 | Question | `show …` | Tokens | Without | Calls without |
 |---|---|---:|---:|---:|
@@ -18,9 +18,9 @@ Ten questions that `opus-show` really had while it built `show`, on Knujia itsel
 
 The answers with `show` also say why it is that way, and who is changing it. Grep doesn't.
 
-## In a big project
+## In a big project (C93)
 
-`cargo test --release -p knujia-hub --test numbers -- --ignored --nocapture lookups`: 100,000 small files, 100,000 changes, on an M-series laptop with 10 cores and a load of 45, median of 21:
+`cargo test --release -p knujia-hub --test it -- --ignored --nocapture lookups`: 100,000 small files, 100,000 changes, 10-core M-series laptop, load 45, median of 21:
 
 | | |
 |---|---:|

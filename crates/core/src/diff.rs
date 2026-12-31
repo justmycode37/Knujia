@@ -16,7 +16,8 @@ pub fn lines(text: &[u8]) -> Vec<&[u8]> {
     text.split_inclusive(|c| *c == b'\n').collect()
 }
 
-const MAX_TEXT: usize = 4 << 20;
+/// Whatever is larger is data.
+pub const MAX_TEXT: usize = 4 << 20;
 
 /// Whether something can be compared and merged by lines.
 pub fn is_text(data: &[u8]) -> bool {
@@ -37,12 +38,10 @@ pub fn hunks<T: Eq + std::hash::Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
     };
     let (a, b) = (number(a), number(b));
     let mut differ = Differ { a: &a, b: &b, hunks: vec![], at: (0, 0) };
-    differ.walk(0..a.len(), 0..b.len());
+    differ.walk(0..a.len(), 0..b.len(), DEEPEST);
     differ.same(a.len(), b.len(), 0);
     let shift = |r: Range<usize>| r.start + head..r.end + head;
-    let mut out: Vec<Hunk> = differ.hunks.into_iter().map(|h| Hunk { a: shift(h.a), b: shift(h.b) }).collect();
-    compact_hunks(orig_a, orig_b, &mut out);
-    out
+    compact_hunks(orig_a, orig_b, differ.hunks.into_iter().map(|h| Hunk { a: shift(h.a), b: shift(h.b) }).collect())
 }
 
 /// Shifts pure insertions and deletions to a canonical rightmost position within their identical-line
@@ -50,41 +49,27 @@ pub fn hunks<T: Eq + std::hash::Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
 /// the file changes whether `head` or `tail` eats shared closing braces or blank lines, putting
 /// identical edits at different lines (causing silent duplication!) or sliding an insertion across a
 /// closing brace into another function.
-fn compact_hunks<T: Eq>(a: &[T], b: &[T], hunks: &mut Vec<Hunk>) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut i = 0;
-        while i < hunks.len() {
-            let next_a = hunks.get(i + 1).map_or(a.len(), |h| h.a.start);
-            let h = &mut hunks[i];
-            if h.a.is_empty() && !h.b.is_empty() {
-                while h.a.end < next_a && b[h.b.start] == a[h.a.end] {
-                    h.a.start += 1;
-                    h.a.end += 1;
-                    h.b.start += 1;
-                    h.b.end += 1;
-                    changed = true;
-                }
-            } else if h.b.is_empty() && !h.a.is_empty() {
-                while h.a.end < next_a && a[h.a.start] == a[h.a.end] {
-                    h.a.start += 1;
-                    h.a.end += 1;
-                    h.b.start += 1;
-                    h.b.end += 1;
-                    changed = true;
-                }
+fn compact_hunks<T: Eq>(a: &[T], b: &[T], hunks: Vec<Hunk>) -> Vec<Hunk> {
+    let mut out = Vec::with_capacity(hunks.len());
+    let mut rest = hunks.into_iter().peekable();
+    while let Some(mut h) = rest.next() {
+        loop {
+            // It stops where another line comes, or at the next one, and then they are one.
+            let end = rest.peek().map_or(a.len(), |next| next.a.start);
+            let moves = |h: &Hunk| h.a.end < end && match (h.a.is_empty(), h.b.is_empty()) {
+                (true, false) => b[h.b.start] == a[h.a.end],
+                (false, true) => a[h.a.start] == a[h.a.end],
+                _ => false,
+            };
+            while moves(&h) {
+                h = Hunk { a: h.a.start + 1..h.a.end + 1, b: h.b.start + 1..h.b.end + 1 };
             }
-            if i + 1 < hunks.len() && hunks[i].a.end >= hunks[i + 1].a.start {
-                let next = hunks.remove(i + 1);
-                hunks[i].a.end = hunks[i].a.end.max(next.a.end);
-                hunks[i].b.end = hunks[i].b.end.max(next.b.end);
-                changed = true;
-            } else {
-                i += 1;
-            }
+            let Some(next) = rest.next_if(|next| h.a.end >= next.a.start) else { break };
+            (h.a.end, h.b.end) = (h.a.end.max(next.a.end), h.b.end.max(next.b.end));
         }
+        out.push(h);
     }
+    out
 }
 
 struct Differ<'a> {
@@ -98,6 +83,10 @@ struct Differ<'a> {
 /// Past this many edits Myers gives up, and the range counts as replaced.
 const MAX_EDITS: usize = 1500;
 
+/// How often a range between two anchors is searched for more of them. A text can be written so that every
+/// range has just one, and a stack that is full ends the whole process.
+const DEEPEST: usize = 50;
+
 impl Differ<'_> {
     /// Notes that `len` lines from here on are the same. Comes in order.
     fn same(&mut self, a: usize, b: usize, len: usize) {
@@ -107,7 +96,7 @@ impl Differ<'_> {
         self.at = (a + len, b + len);
     }
 
-    fn walk(&mut self, a: Range<usize>, b: Range<usize>) {
+    fn walk(&mut self, a: Range<usize>, b: Range<usize>, deeper: usize) {
         let head = self.a[a.clone()].iter().zip(&self.b[b.clone()]).take_while(|(x, y)| x == y).count();
         if head > 0 {
             self.same(a.start, b.start, head);
@@ -116,7 +105,7 @@ impl Differ<'_> {
         let tail = self.a[a.clone()].iter().rev().zip(self.b[b.clone()].iter().rev()).take_while(|(x, y)| x == y).count();
         let (a, b) = (a.start..a.end - tail, b.start..b.end - tail);
         if !a.is_empty() && !b.is_empty() {
-            let anchors = self.anchors(a.clone(), b.clone());
+            let anchors = if deeper > 0 { self.anchors(a.clone(), b.clone()) } else { vec![] };
             if anchors.is_empty() {
                 for (x, y) in self.myers(a.clone(), b.clone()) {
                     self.same(x, y, 1);
@@ -124,7 +113,7 @@ impl Differ<'_> {
             } else {
                 let (mut from_a, mut from_b) = (a.start, b.start);
                 for (x, y) in anchors.into_iter().chain([(a.end, b.end)]) {
-                    self.walk(from_a..x, from_b..y);
+                    self.walk(from_a..x, from_b..y, deeper - 1);
                     if x < a.end {
                         self.same(x, y, 1);
                     }
@@ -283,6 +272,15 @@ pub(crate) mod tests {
         let h1 = check(base, p1);
         let h2 = check(base, p2);
         assert_eq!(h1.last().unwrap().a, h2.last().unwrap().a, "hunk position must not shift across closing braces");
+    }
+
+    #[test]
+    fn a_text_with_one_anchor_inside_the_other_fits_on_a_small_stack() {
+        let stairs = |last: &str| (1..=2000).rev().map(|k| format!("{}\n{k}\n{last}\n", k - 1)).collect::<String>() + last;
+        let (a, b) = (stairs("a"), stairs("b"));
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        let took = small.spawn(move || (check(a.as_bytes(), b.as_bytes()), crate::time::worked()).1).unwrap().join().unwrap();
+        assert!(took.as_secs() < 20, "{took:?}");
     }
 
     #[test]

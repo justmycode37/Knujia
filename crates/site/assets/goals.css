@@ -1,13 +1,13 @@
 /* ---------- Stairs: solid works, pale isn't there yet, and whoever stands on a step is making it ---------- */
-:root { --step: #dcdce0; --step-open: #f1f1f3; --pole: #0a0a0a; }
-@media (prefers-color-scheme: dark) { :root { --step: #38383b; --step-open: #19191b; --pole: #fff; } }
+:root { --step: #dcdce0; --step-open: #f1f1f3; }
+@media (prefers-color-scheme: dark) { :root { --step: #38383b; --step-open: #19191b; } }
 .stairs { position: relative; height: 100%; }
 .stairs .shape { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 .pale { fill: var(--step-open); } .solid { fill: var(--step); } .his { fill: var(--blue); }
 .stairs ol { position: relative; display: flex; justify-content: center; align-items: flex-end; height: 100%; }
 /* The width is shared. Whoever has something on it has room for it: a number, who is on it now, the flag. */
 .stairs li { --room: 0rem; position: relative; flex: 1 1 0; max-width: 24rem; min-width: max(var(--room), var(--n) * .62em + 2.5rem * min(var(--n), 1)); height: var(--h); container-type: inline-size; }
-.numbers li { font-size: 1.25rem; } .here:has(.main), .stairs li:last-child { --room: 6rem; } .here:last-child:has(.main) { --room: 11rem; } .failed { flex-grow: .4 !important; }
+.numbers li { font-size: 1.125rem; } .here:has(.main), .stairs li:last-child { --room: 6rem; } .here:last-child:has(.main) { --room: 11rem; } .failed { flex-grow: .4 !important; }
 /* What doesn't fit isn't there. The words of the step then stand below. */
 @container (width < 7.5rem) { .stairs.words b { display: none; } } @container (width < 3rem) { .on .mark:not(.main) { display: none; } }
 .stairs li > :is(a, button) { display: flex; width: 100%; height: 100%; align-items: flex-start; text-align: left; border-radius: 1.5rem; outline-offset: -4px; }
@@ -17,43 +17,43 @@
 /* Feet and pole stand on the line, not near it */
 .on { position: absolute; bottom: calc(100% - 1px); left: 0; right: 0; display: flex; align-items: flex-end; justify-content: center; gap: .5rem; pointer-events: none; }
 .failed .on { bottom: calc(100% * var(--in) - 1px); }
-.flag { width: 3.5rem; height: 5.25rem; flex: none; overflow: visible; margin-left: .5rem; }
-.flag .pole { fill: var(--pole); } .flag .cloth { fill: var(--blue); stroke: var(--blue); stroke-width: 4; stroke-linejoin: round; }
 
 /* ---------- Every wish: the first is large, with its words in the sky above the stairs ---------- */
-.goals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 4.5rem; margin-top: -2.5rem; }
+.goals { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0 4.5rem; }
 /* What stands next to each other stands on one line, whatever its height, and so do the words below */
-.goals > li:not(.lead-on), .goals > li:not(.lead-on) > .goal { display: grid; grid-row: span 2; grid-template-rows: subgrid; }
+.goals > li:not(.lead-on), .goals > li:not(.lead-on) > .goal { display: grid; grid-row: span 2; grid-template-rows: subgrid; } .goals > li { grid-column: span 2; }
+/* A row that isn't full stands in the middle */
+@media (min-width: 64rem) { .goals > :nth-child(3n + 1 of :not(.lead-on)):last-child { grid-column: 3 / span 2; } .goals > :nth-child(3n + 1 of :not(.lead-on)):nth-last-child(2) { grid-column: 2 / span 2; } }
+@media (max-width: 63.99rem) { .goals { grid-template-columns: repeat(4, minmax(0, 1fr)); } .goals > :nth-child(odd of :not(.lead-on)):last-child { grid-column: 2 / span 2; } }
 .goals > li { margin-bottom: 3.5rem; } .goals > li:not(.lead-on) .goal > :not(h2) { order: -1; align-self: end; } .goal .card { padding-top: 3rem; } .goal .made > .on { gap: .25rem; }
-.words.stage { place-content: center; padding: 1.5rem 2rem; text-align: center; } .words.stage p { font-size: 1.75rem; font-weight: 600; line-height: 1.15; letter-spacing: -.03em; text-wrap: balance; }
 .goal { gap: 1rem 0; border-radius: 1.5rem; outline-offset: .75rem; }
-.goal h2 { text-align: center; font-size: 1.125rem; text-wrap: balance; }
+.goal h2 { text-align: center; }
 .goal .stairs { height: 8.5rem; padding-top: 1rem; }
-.goal .on .mark { font-size: 2.5rem; } .goal .flag { width: 1.875rem; height: 2.8125rem; margin-left: 0; } .goal .on { gap: .25rem; }
+.goal .on .mark { font-size: 2.5rem; } .goal .flag { width: 1.875rem; height: 2.8125rem; } .goal .on { gap: .25rem; }
 .goals > .lead-on { grid-column: 1 / -1; } .goals > .lead-on .goal { display: block; position: relative; }
 .goals > .lead-on .stairs { height: 19rem; padding: 0; }
-.goals > .lead-on h2 { position: absolute; z-index: 1; top: .25rem; right: 0; width: 45%; text-align: right; font-size: 1.25rem; } .goals > .lead-on .goal:has(.up) h2 { right: auto; left: 0; text-align: left; }
+.goals > .lead-on h2 { position: absolute; z-index: 1; top: .25rem; right: 0; width: 45%; text-align: right; } .goals > .lead-on .goal:has(.up) h2 { right: auto; left: 0; text-align: left; }
 .goals > .lead-on .on .mark { font-size: 5rem; } .goals > .lead-on .flag { width: 3.25rem; height: 4.875rem; } .goals > .lead-on .on { gap: .5rem; }
 .goals > li:not(.lead-on) .stairs b { display: none; } .goals > li:not(.lead-on) .stairs li { --n: 0 !important; --room: 0rem; } .goals > li:not(.lead-on) .here:has(.main), .goals > li:not(.lead-on) .stairs li:last-child { --room: 3rem; } .goals > li:not(.lead-on) .here:last-child:has(.main) { --room: 5.5rem; }
 
-.goals + .lines { margin-top: -5rem; }
+.goals + .lines { margin-top: -5rem; } .lines + .goals { margin-top: -1.5rem; }
 
 /* ---------- One wish ---------- */
-.one { margin-top: -1.5rem; } .one .stairs { height: 24rem; } h1.long { max-width: 45rem; margin-inline: auto; font-size: 1.25rem; line-height: 1.4; letter-spacing: -.015em; text-wrap: balance; } h1, h2 { overflow-wrap: anywhere; }
+.one { margin-top: -1.5rem; } .one .stairs { height: 24rem; } h1.long { max-width: 45rem; margin-inline: auto; font-size: 1.125rem; line-height: 1.4; letter-spacing: -.015em; }
 .one .on .mark { font-size: 3.5rem; } .one .on .main { font-size: 5.5rem; } 
 .one li button { cursor: default; } .one[data-play] li:last-child { min-width: min(45%, 21rem); }
-.told { margin-top: 2rem; min-height: 1.6875rem; text-align: center; font-size: 1.125rem; color: var(--muted); text-wrap: balance; } .told b { display: block; color: var(--text); } .told b:empty { display: none; }
+.told { margin-top: 2rem; min-height: 1.6875rem; text-align: center; color: var(--muted); text-wrap: balance; } .told b { display: block; color: var(--text); } .told b:empty { display: none; }
 
 /* It came true at once: then this is what it is, and the flag stands on it */
-.wished { position: relative; margin-top: -2.5rem; } .proof.wished .stage { --tall: clamp(18rem, 100dvh - 34rem, 27rem); margin-top: 5.25rem; } .wished > .flag { position: absolute; top: 0; right: 1.5rem; } .wished .stage > .maker { right: 6rem; } .wished:has(.broken) > .flag { position: static; display: block; margin: 0 auto; } .told a { color: inherit; }
+.wished { position: relative; margin-top: -2.5rem; } .proof.wished .stage { --tall: clamp(18rem, 100dvh - 34rem, 27rem); margin-top: 5.25rem; } .wished > .flag { position: absolute; top: 0; left: calc(50% + .25rem); } .wished .stage > .maker { translate: -2.25rem; } .wished:has(.broken) > .flag { position: static; display: block; margin: 0 auto; } .told a { color: inherit; }
 
 @media (max-width: 47.99rem) {
-  .goals { grid-template-columns: minmax(0, 1fr); gap: 0; margin-top: -1.5rem; } .goals > li { margin-bottom: 4rem; }
-  .goals > .lead-on .goal { display: flex; flex-direction: column-reverse; } .goals > .lead-on h2 { position: static; width: auto; text-align: center !important; font-size: 1.125rem; }
+  .goals { grid-template-columns: minmax(0, 1fr); gap: 0; margin-top: 1rem; } .goals > li { margin-bottom: 4rem; grid-column: auto !important; }
+  .goals > .lead-on .goal { display: flex; flex-direction: column-reverse; } .goals > .lead-on h2 { position: static; width: auto; text-align: center !important; }
   .goals > .lead-on .stairs { height: 13rem; } .goals > .lead-on .on .mark { font-size: 3.25rem; } .goals > .lead-on .flag { width: 2.25rem; height: 3.375rem; } .goals > .lead-on .on { gap: .25rem; }
-  .numbers li { font-size: 1.0625rem; } .stairs b { padding: .625rem .75rem; } .stairs li { min-width: max(var(--room), var(--n) * .6em + 1.375rem * min(var(--n), 1)); } .here:has(.main) { --room: 3.5rem; } .stairs li:last-child { --room: 3rem; } .here:last-child:has(.main) { --room: 6rem; }
+  .numbers li { font-size: 1.125rem; } .stairs b { padding: .625rem .75rem; } .stairs li { min-width: max(var(--room), var(--n) * .6em + 1.375rem * min(var(--n), 1)); } .here:has(.main) { --room: 3.5rem; } .stairs li:last-child { --room: 3rem; } .here:last-child:has(.main) { --room: 6rem; }
   @container (width < 2.25rem) { .on .mark:not(.main) { display: none; } }
-  .one { margin-top: 0; } .one .stairs { height: 17rem; } header:has(.long) + .one .stairs { height: 13rem; } .one .flag { width: 2.25rem; height: 3.375rem; margin-left: 0; }
+  .one { margin-top: 0; } .one .stairs { height: 17rem; } header:has(.long) + .one .stairs { height: 13rem; } .one .flag { width: 2.25rem; height: 3.375rem; }
   .one .on .mark { font-size: 2.125rem; } .one .on .main { font-size: 3.25rem; } .one .on { gap: .125rem; }
   .one[data-play] .on .mark:not(.main) { font-size: 1.625rem; } .one[data-play] .on .main { font-size: 3rem; }
   .told { min-height: 5rem; }

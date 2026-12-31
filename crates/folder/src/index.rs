@@ -9,6 +9,7 @@ use crate::own::Own;
 use crate::watch::Dirty;
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
+use knujia_core::paths::{MOST_DIRS, path_problem};
 use knujia_core::{Hash, Result, fail};
 use std::collections::BTreeMap;
 use rustix::fs::OFlags;
@@ -39,7 +40,19 @@ pub struct Now {
     pub stat: Option<Stat>,
 }
 
+/// No file looks like this. The snapshot's file isn't here, but another one under its name that stays here.
+pub const ANOTHER: Option<Stat> = Some(Stat { size: u64::MAX, mtime: 0, ctime: 0, inode: 0 });
+
 impl Entry {
+    /// The same with another file on the disk that nobody hears of.
+    pub fn hiding(base: Option<FileRef>) -> Entry {
+        Entry { base, now: base.map(|file| Now { file, stat: ANOTHER }) }
+    }
+
+    pub fn is_hiding(&self) -> bool {
+        self.now.is_some_and(|now| now.stat == ANOTHER)
+    }
+
     /// What it is now, if that is different from the snapshot.
     pub fn edit(&self) -> Option<Option<FileRef>> {
         let now = self.now.map(|now| now.file);
@@ -62,6 +75,19 @@ impl Dir {
         let (above, name) = path.rsplit_once('/').map_or((None, path), |(above, name)| (Some(above), name));
         let dir = above.into_iter().flat_map(|a| a.split('/')).fold(self, |dir, name| dir.dirs.entry(name.into()).or_default());
         dir.files.insert(name.into(), entry);
+    }
+
+    pub fn remove(&mut self, path: &str) {
+        let Some((name, rest)) = path.split_once('/') else {
+            self.files.remove(path);
+            return;
+        };
+        if let Some(dir) = self.dirs.get_mut(name) {
+            dir.remove(rest);
+            if dir.is_empty() {
+                self.dirs.remove(name);
+            }
+        }
     }
 
     /// Takes over what `change` says. Nothing empty stays.
@@ -183,6 +209,8 @@ const FORMAT: u8 = 1;
 const HEAD: usize = 12;
 /// Room for some million files. More than that isn't from us, and all of it would be in memory.
 const MOST: u64 = 512 << 20;
+/// A name that says nothing takes a few bytes in the file, and thirty times as many in memory.
+const MOST_NAMES: u32 = 5_000_000;
 
 impl Index {
     /// Knows nothing yet.
@@ -263,7 +291,7 @@ impl Index {
     pub fn turn(&mut self, change: &Dir) {
         let mut place = if self.place.stamp == 0 { Place::new(self.place.tree, self.place.workspace) } else { self.place };
         // The clock makes sure that it goes up even if the last one couldn't be written down.
-        place.turn = (place.turn + 1).max(knujia_core::time::now().max(0) as u64);
+        place.turn = place.turn.saturating_add(1).max(knujia_core::time::now().max(0) as u64);
         if self.commit(place, self.intent.clone(), change).is_err() {
             self.apply(change);
             self.place = place;
@@ -312,7 +340,7 @@ impl Index {
 
 // --- The records ---
 
-fn encode(place: Place, intent: Option<&Intent>, change: &Dir) -> Result<Vec<u8>> {
+pub fn encode(place: Place, intent: Option<&Intent>, change: &Dir) -> Result<Vec<u8>> {
     let mut out = Writer(vec![0; HEAD]);
     out.put([FORMAT]);
     out.place(place);
@@ -328,7 +356,11 @@ fn encode(place: Place, intent: Option<&Intent>, change: &Dir) -> Result<Vec<u8>
         }
     }
     out.dir(change);
-    let mut out = out.0;
+    seal(out.0)
+}
+
+/// Fills in the head of a record.
+pub fn seal(mut out: Vec<u8>) -> Result<Vec<u8>> {
     let size = u32::try_from(out.len() - HEAD)?;
     let sum = checksum(&out[HEAD..]);
     out[..4].copy_from_slice(&size.to_le_bytes());
@@ -344,14 +376,16 @@ fn cut(data: &[u8]) -> Option<(&[u8], &[u8])> {
     (checksum(record) == u64::from_le_bytes(*sum)).then_some((record, rest))
 }
 
+/// An agent can write anything into the file, and whoever reads it can do more than the agent. So what
+/// we would never have written is damaged, and nothing is done with it.
 fn decode(record: &[u8]) -> Option<(Place, Option<Intent>, Dir)> {
-    let mut r = Reader(record);
+    let mut r = Reader { rest: record, names: MOST_NAMES };
     if r.take()? != [FORMAT] {
         return None;
     }
     let place = r.place()?;
     let intent = if r.take()? == [0] { None } else { Some(Intent { place: r.place()?, steps: r.steps()?, left_out: r.steps()? }) };
-    Some((place, intent, r.dir()?))
+    Some((place, intent, r.dir(MOST_DIRS)?))
 }
 
 /// Finds out whether a record is complete. It doesn't have to withstand anybody.
@@ -414,12 +448,16 @@ impl Writer {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a> {
+    rest: &'a [u8],
+    /// How many more names there may be.
+    names: u32,
+}
 
 impl<'a> Reader<'a> {
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let (head, rest) = self.0.split_first_chunk::<N>()?;
-        self.0 = rest;
+        let (head, rest) = self.rest.split_first_chunk::<N>()?;
+        self.rest = rest;
         Some(*head)
     }
 
@@ -427,11 +465,17 @@ impl<'a> Reader<'a> {
         self.take().map(u64::from_le_bytes)
     }
 
-    fn text(&mut self) -> Option<&'a str> {
+    /// One that leads nowhere but into the folder.
+    fn path(&mut self) -> Option<&'a str> {
+        self.names = self.names.checked_sub(1)?;
         let size = u16::from_le_bytes(self.take()?) as usize;
-        let (text, rest) = self.0.split_at_checked(size)?;
-        self.0 = rest;
-        std::str::from_utf8(text).ok()
+        let (text, rest) = self.rest.split_at_checked(size)?;
+        self.rest = rest;
+        std::str::from_utf8(text).ok().filter(|path| path_problem(path).is_none())
+    }
+
+    fn name(&mut self) -> Option<Box<str>> {
+        self.path().filter(|name| !name.contains('/')).map(Into::into)
     }
 
     /// A list with its length in front.
@@ -452,7 +496,7 @@ impl<'a> Reader<'a> {
     }
 
     fn steps(&mut self) -> Option<Vec<Step>> {
-        self.list(|r| Some(Step { path: r.text()?.into(), after: r.file()? }))
+        self.list(|r| Some(Step { path: r.path()?.into(), after: r.file()? }))
     }
 
     fn entry(&mut self) -> Option<Entry> {
@@ -465,9 +509,10 @@ impl<'a> Reader<'a> {
         Some(Entry { base, now: file.map(|file| Now { file, stat }) })
     }
 
-    fn dir(&mut self) -> Option<Dir> {
-        let files = self.list(|r| Some((r.text()?.into(), r.entry()?)))?;
-        let dirs = self.list(|r| Some((r.text()?.into(), r.dir()?)))?;
+    /// It calls itself, so `deeper` says how often.
+    fn dir(&mut self, deeper: usize) -> Option<Dir> {
+        let files = self.list(|r| Some((r.name()?, r.entry()?)))?;
+        let dirs = self.list(|r| Some((r.name()?, r.dir(deeper.checked_sub(1)?)?)))?;
         Some(Dir { files: files.into_iter().collect(), dirs: dirs.into_iter().collect() })
     }
 }

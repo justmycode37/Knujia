@@ -2,14 +2,15 @@
 
 use crate::player::{Player, wait_for};
 use crate::truth;
-use crate::world::World;
+use crate::world::{World, listen};
 use knujia_core::Hash;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A request with exactly these headers. The whole answer.
@@ -80,7 +81,7 @@ fn nobody_sends_the_keeper_into_a_directory_of_others() {
     symlink(&kim.dir, &link).unwrap();
     let around = ben.dir.join("../kim");
     for dir in [&kim.dir, &world.dir, &around, &link, &world.home(), &"/".into()] {
-        for (command, args) in [("undo", json!({ "to": "trunk" })), ("land", json!({ "summary": "x", "why": "y" })), ("save", json!({}))] {
+        for (command, args) in [("undo", json!({ "what": ".", "at": "trunk" })), ("land", json!({ "summary": "x", "why": "y" })), ("save", json!({}))] {
             let (status, said) = world.post(&token(&ben), &format!("here/{command}"), &json!({ "dir": dir, "args": args, "quick": false }).to_string());
             assert!(status >= 400, "{} {command}: {said}", dir.display());
         }
@@ -282,4 +283,48 @@ fn a_repository_full_of_traps_comes_in_without_them() {
     assert!(fell.is_empty(), "{fell:?}");
     // A link is only a link, and nobody has read what it leads to.
     assert_eq!(fs::read_link(kim.dir.join("secret")).unwrap(), std::path::Path::new("/etc/passwd"));
+}
+
+/// As what is left of a check may do when the hub has crashed: it takes the port, and says that it is the hub.
+#[test]
+fn whoever_takes_the_port_of_the_hub_gets_no_token() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let kim = world.agent("kim");
+    kim.start("Work");
+    world.kill();
+    let port = world.address.rsplit_once(':').unwrap().1.parse().unwrap();
+    let listener = listen(port);
+    let heard = Arc::new(Mutex::new(String::new()));
+    let (hears, about) = (heard.clone(), format!(r#"{{"knujia":"99.0.0","pid":{}}}"#, std::process::id()));
+    // It ends with this process.
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut some = [0; 4096];
+            while let Ok(size @ 1..) = stream.read(&mut some) {
+                hears.lock().unwrap().push_str(&String::from_utf8_lossy(&some[..size]));
+                _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{about}", about.len());
+            }
+        }
+    });
+    let person = world.person();
+    kim.write("a.txt", "b\n");
+    for (who, words) in [(&person, vec!["show"]), (&person, vec!["save"]), (&kim, vec!["save"]), (&kim, vec!["say", "person", "Hello"])] {
+        let said = who.say(&words);
+        assert!(!said.ok && said.reply.to_string().contains(&format!("Port {port}")), "{words:?}: {}", said.reply);
+    }
+    assert!(!world.run(None, &["open", "--print"], "").1);
+    world.hook("claude", "SessionStart", "", json!({}));
+    assert_eq!(*heard.lock().unwrap(), "");
+}
+
+#[test]
+fn nobody_else_can_have_a_port_of_the_hub_that_means_this_computer() {
+    let world = World::with(&[]);
+    let port: u16 = world.address.rsplit_once(':').unwrap().1.parse().unwrap();
+    for here in ["127.0.0.1", "::1"] {
+        // Not every computer has the second one.
+        if TcpListener::bind((here, 0)).is_ok() {
+            assert!(TcpListener::bind((here, port)).is_err(), "{here}");
+        }
+    }
 }

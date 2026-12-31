@@ -2,7 +2,7 @@
 //! call has an id, and the hub answers a call that it has seen before with its first answer.
 
 use crate::local;
-use knujia_core::{Error, Result, VERSION, err, fail, plug};
+use knujia_core::{Error, Result, VERSION, err, plug};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 /// How long a hub may be away before we give up. It takes a second or two to start again.
 const AWAY: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 15_000 });
+/// The same for one that we can't start.
+const FAR: Duration = Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 5000 });
 /// How often it may end while it has our call. More than that, and our call may be the reason.
 const ENDS: u32 = 20;
 /// How long the hub may think about something, on top of what the call wants to wait.
@@ -27,10 +29,14 @@ pub struct Connection {
     /// Host and port.
     address: String,
     token: String,
+    /// It opens everything, and not only what one agent may do.
+    is_persons: bool,
     /// Open connections that nobody is using.
     idle: Mutex<Vec<BufReader<TcpStream>>>,
     /// The hub has said its version, and if it was older than we are, it has been started again.
     is_checked: AtomicBool,
+    /// What the hub said last.
+    version: Mutex<String>,
 }
 
 /// How long to wait for somebody who wants an answer at once: an agent's program stands still
@@ -41,46 +47,52 @@ pub fn at_once() -> Duration {
 }
 
 impl Connection {
+    /// With the token of an agent.
     pub fn new(hub: &str, token: &str) -> Result<Connection> {
-        let Some(address) = hub.strip_prefix("http://").map(|rest| rest.trim_end_matches('/')) else {
+        let address = hub.strip_prefix("http://").map(|rest| rest.trim_end_matches('/'));
+        let Some(address) = address.filter(|address| !address.is_empty() && !token.contains(['\r', '\n']) && !address.contains(['/', ' ', '\r', '\n'])) else {
             return Err(err!("bad_address", "{hub} is no address of a hub.").next("It looks like http://10.0.0.5:7420. For a hub behind https, use a tunnel such as ssh -L 7420:localhost:7420."));
         };
-        if address.is_empty() || token.contains(['\r', '\n']) || address.contains(['/', ' ', '\r', '\n']) {
-            fail!("bad_address", "{hub} is no address of a hub.");
-        }
         let has_port = address.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok());
         let address = if has_port { address.into() } else { format!("{address}:80") };
-        Ok(Connection { hub: hub.into(), address, token: token.into(), idle: Mutex::default(), is_checked: AtomicBool::new(false) })
+        Ok(Connection { hub: hub.into(), address, token: token.into(), is_persons: false, idle: Mutex::default(), is_checked: AtomicBool::new(false), version: Mutex::default() })
+    }
+
+    /// With the token of the person.
+    pub fn of_person(hub: &str, token: &str) -> Result<Connection> {
+        Ok(Connection { is_persons: true, ..Connection::new(hub, token)? })
     }
 
     /// Asks until there is an answer. `wait` is how long the call itself may take to answer.
     pub fn post(&self, path: &str, headers: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>> {
-        let mut until = Instant::now() + AWAY;
+        let is_local = local::is_local(&self.hub);
+        let away = if is_local { AWAY } else { FAR };
+        let mut until = Instant::now() + away;
         let mut nap = SHORT;
         let mut ends = 0;
         loop {
             let error = match self.send(path, headers, body, wait + THINK) {
                 Ok((status, answer, version)) => {
-                    let is_old = !self.is_checked.swap(true, Ordering::Relaxed) && version.is_some_and(|version| local::is_older(&version, VERSION));
-                    if is_old && local::is_local(&self.hub) {
+                    let is_old = !self.is_checked.swap(true, Ordering::Relaxed) && version.as_ref().is_some_and(|version| local::is_older(version, VERSION));
+                    if is_old && is_local {
                         local::ensure(&self.hub)?;
                         // What was done, and has no id that says so, would be done twice.
                         if status >= 300 || headers.contains("x-knujia-call") {
                             continue;
                         }
                     }
-                    return read(status, answer);
+                    return self.read(status, answer, version);
                 }
                 Err(e) => e,
             };
             // It was there, perhaps for as long as the call wanted to wait, so the next one gets time too.
             if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) && ends < ENDS {
-                (ends, until, nap) = (ends + 1, Instant::now() + AWAY, SHORT);
+                (ends, until, nap) = (ends + 1, Instant::now() + away, SHORT);
             }
-            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || Instant::now() > until {
+            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::PermissionDenied) || Instant::now() > until {
                 return Err(self.down(&error));
             }
-            if local::is_local(&self.hub) {
+            if is_local {
                 local::ensure(&self.hub)?;
             }
             std::thread::sleep(nap);
@@ -93,8 +105,8 @@ impl Connection {
         if let Some(wait) = wait {
             return self.post(path, headers, body, wait);
         }
-        let (status, answer, _) = self.send(path, headers, body, at_once()).map_err(|e| self.down(&e))?;
-        read(status, answer)
+        let (status, answer, version) = self.send(path, headers, body, at_once()).map_err(|e| self.down(&e))?;
+        self.read(status, answer, version)
     }
 
     /// Asks for one field of an answer.
@@ -104,7 +116,36 @@ impl Connection {
     }
 
     fn down(&self, error: &io::Error) -> Error {
-        err!("hub_down", "The hub at {} does not answer: {error}.", self.hub).status(503).next("Try again. Your files are safe, and nothing is done twice.")
+        let next = if local::is_local(&self.hub) {
+            "Try again. Your files are safe, and nothing is done twice."
+        } else if self.address.starts_with("localhost:") {
+            "It is behind a tunnel: ask the person to open that again. What you edit meanwhile is safe, and gets there by itself."
+        } else {
+            "Ask the person whether both computers are on and online. What you edit meanwhile is safe, and gets there by itself."
+        };
+        err!("hub_down", "The hub at {} does not answer: {error}.", self.hub).status(503).next(next)
+    }
+
+    fn read(&self, status: u16, answer: Vec<u8>, version: Option<String>) -> Result<Vec<u8>> {
+        *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version.unwrap_or_default();
+        if status < 300 {
+            return Ok(answer);
+        }
+        if status == 401 {
+            return Err(no_access(&self.hub));
+        }
+        let error = Error::from_json(status, serde_json::from_slice(&answer).unwrap_or_default());
+        let is_misunderstood = ["bad_input", "unknown_command", "not_found", "internal"].iter().any(|code| error.is(code));
+        Err(if is_misunderstood { self.explain(error) } else { error })
+    }
+
+    /// A hub elsewhere may be older or newer, and nobody but the person can change that.
+    pub fn explain(&self, error: Error) -> Error {
+        let theirs = self.version.lock().unwrap_or_else(PoisonError::into_inner);
+        if theirs.is_empty() || *theirs == VERSION || local::is_local(&self.hub) {
+            return error;
+        }
+        error.next(format!("Its hub has Knujia {theirs}, and this computer has {VERSION}. Ask the person to install the same on both."))
     }
 
     fn send(&self, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
@@ -125,12 +166,25 @@ impl Connection {
             match TcpStream::connect_timeout(&address, Duration::from_secs(5).min(patience)) {
                 Ok(stream) => {
                     stream.set_nodelay(true)?;
+                    self.make_sure(&stream)?;
                     return self.exchange(BufReader::with_capacity(64 << 10, stream), &head, body, patience);
                 }
                 Err(e) => last = e,
             }
         }
         Err(last)
+    }
+
+    /// Before a token goes to a hub on this computer, it has to be the hub.
+    fn make_sure(&self, stream: &TcpStream) -> io::Result<()> {
+        if !local::is_local(&self.hub) {
+            return Ok(());
+        }
+        // Whoever is behind walls has only a token of their own there.
+        match local::is_with_hub(stream)? || !self.is_persons {
+            true => Ok(()),
+            false => Err(io::Error::new(ErrorKind::PermissionDenied, "from inside this sandbox nobody can tell whether it is the hub. Use Knujia's tools instead of the command line, they run outside of it")),
+        }
     }
 
     fn exchange(&self, mut stream: BufReader<TcpStream>, head: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
@@ -152,8 +206,11 @@ impl Connection {
     }
 }
 
-fn read(status: u16, answer: Vec<u8>) -> Result<Vec<u8>> {
-    if status < 300 { Ok(answer) } else { Err(Error::from_json(status, serde_json::from_slice(&answer).unwrap_or_default())) }
+/// Nobody here has a token that the hub knows. One on this computer lets its person in when it starts.
+pub(crate) fn no_access(hub: &str) -> Error {
+    let error = err!("no_access", "You have no access to {hub}.").status(401);
+    let error = if local::is_local(hub) { error.next("knujia stop. The next command starts it again, and it lets you in.") } else { error };
+    error.next("The person can type knujia login where they have access. It says what to type here.")
 }
 
 /// Reads an answer: its status, its body, and whether the connection can be used again.

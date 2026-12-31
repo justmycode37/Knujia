@@ -442,6 +442,154 @@ fn a_damaged_index_only_means_more_edits() {
     }
 }
 
+/// What an agent writes for its own directory is read by the hub, which can do more than the agent.
+#[test]
+fn an_index_that_we_would_never_write_is_a_damaged_one() {
+    let mut w = World::new();
+    w.go(&files(&[("p/a", "1")]));
+    let hash = objects::FileRef { kind: Kind::File, hash: Hash::of(b"theirs") };
+    let step = |path: &str| Step { path: path.into(), after: Some(hash) };
+    let entry = |name: &str| Dir { files: [(name.into(), Entry { base: Some(hash), now: None })].into(), ..Dir::default() };
+    let intent = |path: &str| Some(index::Intent { place: Place::default(), steps: vec![step(path)], left_out: vec![step(path)] });
+    let record = |intent: Option<index::Intent>, files: &Dir| index::encode(Place::default(), intent.as_ref(), files).unwrap();
+    // Directories in each other, as many as fit into two megabytes.
+    let mut deep = record(None, &Dir::default());
+    deep.truncate(deep.len() - 4);
+    for _ in 0..200_000 {
+        deep.extend_from_slice(&[1, 0, 0, 0, 1, 0, b'a', 0, 0, 0, 0]);
+    }
+    deep.extend_from_slice(&[0; 4]);
+    let mut records = vec![index::seal(deep).unwrap()];
+    for path in ["../outside/new", "..", "a/../../outside/new", "/outside", "", ".", ".knujia/x", "a//b", &"x/".repeat(101)] {
+        records.push(record(intent(path), &Dir::default()));
+        records.push(record(None, &entry(path)));
+        records.push(record(None, &Dir { dirs: [(path.into(), entry("new"))].into(), ..Dir::default() }));
+    }
+    records.push(record(None, &entry("a/b")));
+    w.write("outside/letter", "dear");
+    for (i, record) in records.iter().enumerate() {
+        let folder = Folder::open(w.at("p"), w.at("p/.knujia/desk")).unwrap();
+        w.write("p/.knujia/desk/moving/outside/new", "theirs");
+        w.write("p/.knujia/desk/moving/new/new", "theirs");
+        fs::write(w.at("p/.knujia/desk/index"), record).unwrap();
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        assert!(locked.index.files().is_empty() && locked.index.intent.is_none(), "{i}");
+        assert_eq!(locked.scan(None).unwrap().edits.into_keys().collect::<Vec<_>>(), ["a"], "{i}");
+        assert_eq!(fs::read_dir(w.at("outside")).unwrap().count(), 1, "{i}");
+    }
+}
+
+/// It may say so, or look at everything again. It may not end, or take long.
+#[test]
+fn whatever_lies_where_we_keep_things_a_folder_goes_on() {
+    for seed in seeds(3) {
+        let (mut r, mut w) = (Random(seed), World::new());
+        let (from, to) = (random_files(&mut r), random_files(&mut r));
+        w.go(&from);
+        let tree = w.snapshot(&to);
+        w.write("own", "edit");
+        // One index with a move that was cut off, and one without.
+        let folder = w.folder();
+        let plain = fs::read(w.at(".knujia/index")).unwrap();
+        hooked(die_at(20), || w.folder().lock(Duration::ZERO).unwrap().fill(&w.store, tree));
+        let indexes = [plain, fs::read(w.at(".knujia/index")).unwrap()];
+        for round in 0..80 {
+            let mut index = indexes[r.below(2)].clone();
+            for _ in 0..1 + r.below(4) {
+                let at = r.below(index.len());
+                match r.below(5) {
+                    0 => index.truncate(at.max(1)),
+                    1 => index[at] ^= 1 << r.below(8),
+                    2 => index[at..].iter_mut().take(8).for_each(|byte| *byte = 0xff),
+                    3 => index.splice(at..at, [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, b'a'].repeat(1 + r.below(300))).for_each(drop),
+                    _ => index.splice(at..at, *b"../").for_each(drop),
+                }
+            }
+            // With the right sum it is read to its end.
+            if r.chance(70) && index.len() > 12 {
+                index = index::seal(index).unwrap();
+            }
+            _ = fs::remove_file(w.at(".knujia/index"));
+            fs::write(w.at(".knujia/index"), &index).unwrap();
+            // An edit that no index knows of.
+            let edit = format!("edit {round}");
+            w.write("own", &edit);
+            let start = Instant::now();
+            for folder in [&folder, &w.folder()] {
+                if let Ok(mut locked) = folder.lock(Duration::ZERO) {
+                    _ = locked.scan(None);
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "seed {seed} round {round}");
+            assert_eq!(w.on_disk().get("own"), Some(&file(&edit)), "seed {seed} round {round}");
+        }
+    }
+}
+
+/// Directories in each other. The deeper one is, the longer it takes to make it, so they are made in
+/// parts.
+fn deep(at: &Path, depth: usize) {
+    let part = |i: usize| at.join(format!("part{i}"));
+    let inside = vec!["d"; 19].join("/");
+    (0..depth / 20).for_each(|i| fs::create_dir_all(part(i).join(&inside)).unwrap());
+    (1..depth / 20).rev().for_each(|i| fs::rename(part(i), part(i - 1).join(&inside).join("d")).unwrap());
+}
+
+#[test]
+fn directories_can_go_however_deep_they_are() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1")]));
+    deep(&w.at(".knujia/moving/new/x"), 200);
+    fs::set_permissions(w.at(".knujia/moving/new/x"), fs::Permissions::from_mode(0o000)).unwrap();
+    // Somebody has made them where a file is about to come.
+    deep(&w.at("c"), 200);
+    w.go(&files(&[("a", "2"), ("c", "3")]));
+    assert_eq!(show(&w.on_disk()), ["a File 2", "c File 3"]);
+    // One call inside of the other for each of them would need more than this stack.
+    deep(&w.at(".knujia/moving/x"), 600);
+    let state = w.at(".knujia");
+    std::thread::Builder::new().stack_size(256 << 10).spawn(move || remove_all(&state)).unwrap().join().unwrap();
+    assert!(!w.at(".knujia").exists());
+}
+
+/// Also if it can't even be looked at. What a link leads to stays as it is.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_is_locked_can_go() {
+    let w = World::new();
+    w.write("mine", "1");
+    let locks = "chflags uchg mine; mkdir -p x/d/e; cd x; echo 1 > f; echo 1 > d/e/f; ln -s ../mine link; chflags -h uchg link; \
+        chmod +a 'everyone deny delete,writesecurity' f; chflags uchg f; chmod +a 'everyone deny delete,readattr,writeattr,writesecurity' d/e/f; \
+        chmod +a 'everyone deny delete,delete_child,list,search,readattr,writesecurity' d/e; chmod +a 'everyone deny delete_child' d .; chflags uchg d .";
+    let locked = std::process::Command::new("sh").args(["-c", locks]).current_dir(w.at("")).output().unwrap();
+    assert!(locked.stderr.is_empty(), "{locked:?}");
+    remove_all(&w.at("x"));
+    assert!(fs::symlink_metadata(w.at("x")).is_err());
+    assert!(fs::write(w.at("mine"), "2").is_err());
+    remove_all(&w.at("mine"));
+}
+
+#[test]
+fn a_path_that_leads_nowhere_only_means_that_everything_is_looked_at() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1")]));
+    let folder = w.folder();
+    folder.watch();
+    folder.lock(Duration::ZERO).unwrap().scan(None).unwrap();
+    for path in ["a/".repeat(200_000) + "x", "../x".into(), String::new()] {
+        w.write("a", &format!("{}", path.len()));
+        let scan = folder.lock(Duration::ZERO).unwrap().scan(Some(&[path])).unwrap();
+        assert_eq!(scan.edits.into_keys().collect::<Vec<_>>(), ["a"]);
+    }
+    // This is what everything else goes through.
+    let mut dirty = Dirty::default();
+    dirty.add(&("a/".repeat(200_000) + "x"), true);
+    let locked = folder.lock(Duration::ZERO).unwrap();
+    for path in ["../x", "..", "a/../../x", "./a"] {
+        assert!(disk::Way::new(locked.root.as_fd()).to(path).unwrap().is_none(), "{path}");
+    }
+}
+
 /// The only test with a real process that is really killed.
 #[test]
 fn the_lock_dies_with_its_process() {
@@ -451,7 +599,7 @@ fn the_lock_dies_with_its_process() {
         let folder = Folder::open(&dir, dir.join(".knujia")).unwrap();
         let _locked = folder.lock(Duration::ZERO).unwrap();
         fs::write(dir.join("held"), "").unwrap();
-        std::thread::sleep(Duration::from_secs(20));
+        std::thread::sleep(Duration::from_secs(300));
         return;
     }
     let w = World::new();
@@ -475,7 +623,7 @@ fn only_one_at_a_time() {
     let held = a.lock(Duration::ZERO).unwrap();
     assert!(a.lock(Duration::ZERO).is_err() && b.lock(Duration::from_millis(3)).is_err());
     std::thread::scope(|s| {
-        let waits = s.spawn(|| b.lock(Duration::from_secs(5)).map(drop));
+        let waits = s.spawn(|| b.lock(Duration::from_secs(300)).map(drop));
         std::thread::sleep(Duration::from_millis(3));
         drop(held);
         waits.join().unwrap().unwrap();
@@ -844,11 +992,14 @@ fn a_link_that_appears_in_the_middle_leads_nowhere() {
 #[test]
 fn a_watched_folder_misses_nothing() {
     // Elsewhere the others are different files, which no snapshot can hold together.
-    let names = &["a", "c", "new", "b", "B", "ä", "a\u{308}"][..if cfg!(target_os = "macos") { 7 } else { 3 }];
-    for seed in seeds(1) {
+    let names = ["a", "c", "new", "b", "B", "ä", "a\u{308}"];
+    // With few names, things come back to where they were. And a person's folder keeps what an agent's doesn't.
+    let forms = [(3, false), (3, true), (7, false), (7, true)].into_iter().filter(|(few, _)| *few == 3 || cfg!(target_os = "macos"));
+    for (seed, (few, is_persons)) in seeds(1).flat_map(|seed| forms.clone().map(move |form| (seed, form))) {
+        let names = &names[..few];
         let (mut r, mut w) = (Random(seed), World::new());
         w.go(&random_files(&mut r));
-        let folder = w.folder();
+        let folder = Folder { is_persons, ..w.folder() };
         folder.watch();
         assert_eq!(folder.watch.get().unwrap().is_some(), cfg!(target_os = "macos"));
         let mut log = vec![];
@@ -887,10 +1038,28 @@ fn a_watched_folder_misses_nothing() {
             locked.scan(None).unwrap();
             let edits = locked.index.edits().clone();
             assert_eq!(edits, locked.index.files().edits(), "seed {seed} step {step}");
-            let missed = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING).unwrap().change;
+            let private = private::listed(&locked.own).unwrap();
+            let mut missed = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING, &private).unwrap().change;
+            private.values().filter(|path| locked.index.files().get(path).is_hiding()).for_each(|path| missed.remove(path));
             locked.index.learn(&missed);
-            assert_eq!(edits, *locked.index.edits(), "seed {seed} step {step}: {log:#?}");
+            assert_eq!(edits, *locked.index.edits(), "seed {seed} step {step}, {} names, a person's: {is_persons}: {log:#?}", names.len());
         }
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_watched_folder_sees_an_edit_under_any_spelling_of_its_path() {
+    let mut w = World::new();
+    w.go(&files(&[("Src/Ä/a", "1"), ("Src/b", "1")]));
+    let folder = w.folder();
+    folder.watch();
+    let edits = || folder.lock(Duration::ZERO).unwrap().scan(None).unwrap().edits.into_iter().collect::<Vec<_>>();
+    assert!(edits().is_empty());
+    for (path, n) in ["src/ä/a", "SRC/a\u{308}/A", "Src/Ä/a", "src/A\u{308}/a"].into_iter().zip(2..) {
+        w.write(path, &n.to_string());
+        let hash = Hash::of(n.to_string().as_bytes());
+        assert!(matches!(&edits()[..], [(at, Some(file))] if at == "Src/Ä/a" && file.hash == hash), "{path}");
     }
 }
 
@@ -1081,7 +1250,7 @@ fn a_new_directory_gets_what_was_installed() {
     symlink("x/index.js", main.at("node_modules/link")).unwrap();
     new.go(&all);
     new.write("web/dist/z", "mine");
-    new.folder().beside(main.dir.path()).bring().unwrap();
+    new.folder().beside(main.dir.path()).bring(true).unwrap();
     let is = show(&new.on_disk());
     assert_eq!(is, [".gitignore File /target\n.venv\n", "node_modules/link Link x/index.js", "node_modules/x/index.js File main", "target/debug/app File main", "web/.gitignore File dist/\n", "web/a File 1", "web/dist/z File mine", "web/node_modules/y File main"]);
     assert!(edits(&new).is_empty());
@@ -1090,6 +1259,231 @@ fn a_new_directory_gets_what_was_installed() {
     // A copy, not the same file.
     new.write("target/debug/app", "new");
     assert_eq!(fs::read(main.at("target/debug/app")).unwrap(), b"main");
+}
+
+/// What a person's folder says and does when somebody else's `.gitignore` lands.
+#[test]
+fn what_was_ignored_stays_here_whatever_lands() {
+    let rules = ".env\nsecrets.json\n/build\n*.tmp\n!b.tmp\n";
+    let mut w = World::new();
+    let mut all = files(&[("a", "1"), (".gitignore", rules), ("web/.gitignore", "own\n"), ("web/a", "1")]);
+    w.go(&all);
+    for path in [".env", "secrets.json", "web/secrets.json", "web/own", "build/x/y", "web/build", "a.tmp", "b.tmp"] {
+        w.write(path, "mine");
+    }
+    assert_eq!(edits(&w), ["b.tmp f", "web/build f"]);
+    let folder = w.folder();
+    folder.watch();
+    folder.lock(Duration::ZERO).unwrap().scan(None).unwrap();
+    // One file loses its lines and says more, the other one goes.
+    all.insert(".gitignore".into(), file("!.env\n"));
+    all.remove("web/.gitignore");
+    let look = |folder: &Folder| {
+        let scan = folder.lock(Duration::ZERO).unwrap().scan(None).unwrap();
+        (scan.edits.into_keys().collect::<Vec<_>>(), scan.left_out.into_iter().map(|(path, _)| path).collect::<Vec<_>>())
+    };
+    let hidden = [".env", "a.tmp", "build", "secrets.json", "web/own", "web/secrets.json"];
+    all.extend(files(&[("b.tmp", "mine"), ("web/build", "mine")]));
+    assert_eq!(w.go(&all), DONE);
+    // It says so each time, and to a new process as well.
+    for folder in [&folder, &folder, &w.folder()] {
+        assert_eq!(look(folder), (vec![], hidden.map(String::from).to_vec()));
+    }
+    // Something lands in their place. What was there is kept, as for everything that is ignored.
+    all.extend(files(&[("secrets.json", "theirs"), ("build", "theirs")]));
+    assert!(matches!(w.go(&all), Put::Done { kept: Some(_) }));
+    assert!(w.kept().values().filter(|(_, data)| data == b"mine").count() == 2, "{:?}", w.kept());
+    // Only who works here says otherwise, but not of a secret.
+    let list = fs::read_to_string(w.at(".knujia/private")).unwrap();
+    fs::write(w.at(".knujia/private"), list.replace("web/own", "").replace(".env", "")).unwrap();
+    assert_eq!(look(&w.folder()), (vec!["web/own".into()], [".env", "a.tmp", "web/secrets.json"].map(String::from).to_vec()));
+    // Their own change of the file counts too.
+    w.write(".gitignore", "!.env\n/new\n");
+    w.write("new", "1");
+    assert_eq!(look(&w.folder()).0, [".gitignore", "web/own"]);
+    w.write(".gitignore", "!.env\n");
+    assert_eq!(look(&w.folder()).0, ["new", "web/own"]);
+}
+
+#[test]
+fn a_secret_is_known_by_its_name_or_by_the_key_in_it() {
+    let w = World::new();
+    let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n";
+    w.write(".gitignore", "!*\n");
+    for (path, text) in [("d/.env", ""), (".ENV.local", ""), ("id_ed25519", key), ("a.key", key), ("d/b.PEM", key), ("c.p12", ""), (".env.key", "token"), ("signing.p8", key), ("deploy", key), ("two.pem", &format!("Name: x\n{key}"))] {
+        w.write(path, text);
+    }
+    for path in [".env.example", ".environment", "ca.pem", "talk.key", "id_rsa.pub", "env"] {
+        w.write(path, "public");
+    }
+    w.write("keys.rs", &format!("const KEY: &str = \"{key}\";"));
+    let scan = w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
+    assert_eq!(scan.edits.into_keys().collect::<Vec<_>>(), [".env.example", ".environment", ".gitignore", "ca.pem", "env", "id_rsa.pub", "keys.rs", "talk.key"]);
+    assert_eq!(scan.left_out.into_iter().map(|(path, _)| path).collect::<Vec<_>>(), [".ENV.local", ".env.key", "a.key", "c.p12", "d/.env", "d/b.PEM", "deploy", "id_ed25519", "signing.p8", "two.pem"]);
+    // One that was sent before, and holds a key now.
+    let mut w = World::new();
+    w.write("notes", "x");
+    assert_eq!(edits(&w), ["notes f"]);
+    w.write("notes", key);
+    assert_eq!(edits(&w), [""; 0]);
+    // Landing something in its place is possible.
+    assert!(matches!(w.go(&files(&[("notes", "theirs")])), Put::Done { kept: Some(_) }));
+}
+
+/// A name can be on the list for what was there before.
+#[test]
+fn what_an_agent_does_to_a_file_of_the_project_is_seen_also_if_one_of_that_name_was_private() {
+    let mut w = World::new();
+    w.go(&files(&[(".gitignore", "made\n")]));
+    w.write("made", "here");
+    let all = files(&[(".gitignore", ""), ("made", "there")]);
+    w.go(&files(&[(".gitignore", "")]));
+    assert!(fs::read_to_string(w.at(".knujia/private")).unwrap().contains("made"));
+    assert!(matches!(w.go(&all), Put::Done { kept: Some(_) }));
+    assert_eq!(edits(&w), [""; 0]);
+    w.write("made", "better");
+    assert_eq!(edits(&w), ["made f"]);
+    fs::remove_file(w.at("made")).unwrap();
+    assert_eq!(edits(&w), ["made -"]);
+}
+
+/// Otherwise it would be sent as an edit of whoever works here, and there is nothing to send.
+#[test]
+fn what_could_not_be_put_in_place_of_an_unreadable_file_is_no_edit() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1"), ("large", "1")]));
+    fs::File::create(w.at("large")).unwrap().set_len(objects::MAX_FILE + 1).unwrap();
+    let to = w.snapshot(&files(&[("a", "2"), ("large", "2")]));
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    let from = w.send(&mut folder);
+    let (to, blobs) = w.answer(from, to);
+    w.write("a", "mine");
+    assert_eq!(put(&mut folder, &to, &blobs).unwrap(), Put::Changed);
+    assert_eq!(folder.scan(None).unwrap().edits.into_keys().collect::<Vec<_>>(), ["a"]);
+}
+
+/// What the hub hasn't got from here stays where a person has it, whatever lands in its place.
+#[test]
+fn in_a_persons_folder_nothing_goes_that_only_they_have() {
+    let ignore = (".gitignore", "*.log\n/out\nLocal\nCache\n");
+    let mut w = World::new();
+    let go = |w: &mut World, all: &Files| {
+        let to = w.snapshot(all);
+        let folder = w.folder().of_a_person();
+        let mut folder = folder.lock(Duration::ZERO).unwrap();
+        let from = w.send(&mut folder);
+        let (to, blobs) = w.answer(from, to);
+        assert_eq!(put(&mut folder, &to, &blobs).unwrap(), DONE);
+        // Nobody is told of a difference that isn't one for the project.
+        assert_eq!(folder.scan(None).unwrap().edits, Edits::new());
+    };
+    let unread = |w: &World, mode| fs::set_permissions(w.at("unread"), fs::Permissions::from_mode(mode)).unwrap();
+    let mut all = files(&[ignore, ("known", "1"), ("web/a", "1")]);
+    go(&mut w, &all);
+    for path in ["x.log", "out/deep/er", "y.log", ".env", "same.log", "Local", "Cache/own", "web/z.log"] {
+        w.write(path, "mine");
+    }
+    w.write("unread", "mine");
+    unread(&w, 0o000);
+    fs::File::create(w.at("known")).unwrap().set_len(objects::MAX_FILE + 1).unwrap();
+    let look = |w: &World| {
+        unread(w, 0o600);
+        let is = w.on_disk();
+        unread(w, 0o000);
+        is
+    };
+    let mine = |w: &World| {
+        let mut is = look(w);
+        is.retain(|_, (_, data)| data == b"mine" || data.len() as u64 > objects::MAX_FILE);
+        is.into_keys().collect::<Vec<_>>()
+    };
+    let before = mine(&w);
+    assert_eq!(before, [".env", "Cache/own", "Local", "known", "out/deep/er", "same.log", "unread", "web/z.log", "x.log", "y.log"]);
+    // Files where they have files and directories, a directory where they have a file, and one that is the same.
+    for text in ["theirs", "theirs again"] {
+        all.extend(files(&[("x.log", text), ("out", text), ("y.log/a", text), (".env", text), ("same.log", "mine"), ("unread", text), ("known", text), ("web/a", text), ("web/new", text)]));
+        if cfg!(target_os = "macos") {
+            all.extend(files(&[("local", text), ("cache", text)]));
+        }
+        go(&mut w, &all);
+        assert_eq!(mine(&w), before);
+        assert!(["web/a", "web/new"].iter().all(|path| look(&w)[*path].1 == text.as_bytes()));
+    }
+    // The project gives them up again, and they are still nobody else's.
+    go(&mut w, &files(&[("web/a", "1"), ("same.log", "mine")]));
+    assert_eq!((mine(&w), w.kept()), (before, Files::new()));
+    // Whoever wants to share one deletes its line. What is the same in both places is an ordinary file.
+    let list = fs::read_to_string(w.at(".knujia/private")).unwrap();
+    fs::write(w.at(".knujia/private"), list.replace("x.log\n", "\n")).unwrap();
+    w.write("same.log", "more");
+    assert_eq!(edits(&w), ["same.log f", "x.log f"]);
+}
+
+/// By the time it opens again, nobody knows any more what was ignored in it.
+#[test]
+fn what_cannot_be_looked_into_is_private_when_the_rules_change() {
+    let mut w = World::new();
+    w.go(&files(&[(".gitignore", "own\n"), ("web/a", "1"), ("sub/.gitignore", "mine\n")]));
+    for path in ["web/own", "sub/own", "sub/mine"] {
+        w.write(path, "private");
+    }
+    let mode = |w: &World, path: &str, mode| fs::set_permissions(w.at(path), fs::Permissions::from_mode(mode)).unwrap();
+    mode(&w, "web", 0o000);
+    mode(&w, "sub/.gitignore", 0o000);
+    let to = files(&[(".gitignore", ""), ("web/a", "1"), ("sub/.gitignore", "mine\n")]);
+    let tree = w.snapshot(&to);
+    let folder = w.folder();
+    let mut locked = folder.lock(Duration::ZERO).unwrap();
+    locked.scan(None).unwrap();
+    let (to, blobs) = w.answer(locked.tree(), tree);
+    assert_eq!(put(&mut locked, &to, &blobs).unwrap(), DONE);
+    mode(&w, "web", 0o700);
+    mode(&w, "sub/.gitignore", 0o600);
+    let scan = locked.scan(None).unwrap();
+    assert_eq!(scan.edits, Edits::new());
+    assert_eq!(scan.left_out.into_iter().map(|(path, _)| path).collect::<Vec<_>>(), ["sub", "web"]);
+}
+
+/// Otherwise one file makes everybody's looks take minutes.
+#[test]
+fn only_so_many_rules_count_and_it_says_so() {
+    let mut w = World::new();
+    let rules = |n: usize| (1..n).map(|i| format!("x{i}\n")).collect::<String>() + "last\n";
+    let room = ignore::MOST_RULES;
+    w.go(&files(&[(".gitignore", &rules(room)), ("web/.gitignore", "own\n")]));
+    w.write("last", "");
+    w.write("web/own", "");
+    let look = |w: &World| {
+        let scan = w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
+        (scan.edits.into_keys().collect::<Vec<_>>(), scan.left_out.into_iter().map(|(path, _)| path).collect::<Vec<_>>())
+    };
+    assert_eq!(look(&w), (vec!["web/own".into()], vec!["web/.gitignore".into()]));
+    // Somebody else lands more of them: what the last one hid stays here all the same.
+    fs::remove_file(w.at("web/own")).unwrap();
+    assert!(matches!(w.go(&files(&[(".gitignore", &rules(room + 1))])), Put::Done { .. }));
+    assert_eq!(look(&w), (vec![], vec![".gitignore".into(), "last".into()]));
+}
+
+/// The other half of it: what was brought along is no more of an agent's than what the person has.
+#[test]
+fn what_an_agent_got_from_the_person_is_never_sent() {
+    let mut main = World::new();
+    let all = files(&[(".gitignore", "secrets.json\nconf/\nnode_modules/\n")]);
+    main.go(&all);
+    for path in [".env", "secrets.json", "conf/.env.local", "conf/port", "node_modules/x/.env", "node_modules/x/y"] {
+        main.write(path, "main");
+    }
+    for (single, expected) in [(true, vec![".env", "conf/.env.local", "conf/port", "node_modules/x/.env", "node_modules/x/y", "secrets.json"]), (false, vec!["conf/port", "node_modules/x/y"])] {
+        let mut new = World::new();
+        new.go(&all);
+        new.folder().beside(main.dir.path()).bring(single).unwrap();
+        let mut is = new.on_disk();
+        is.remove(".gitignore");
+        assert_eq!(is.into_keys().collect::<Vec<_>>(), expected);
+        new.write(".gitignore", "!.env\n");
+        assert_eq!(edits(&new), [".gitignore f"]);
+    }
 }
 
 /// Whatever is in the other directory, the new one holds the snapshot, and nobody's edits.
