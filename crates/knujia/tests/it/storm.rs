@@ -102,7 +102,7 @@ impl<'w> Hand<'w> {
     /// Settles all conflicts: what is on trunk stays where it is, and what is new comes after it.
     fn keep_both(&self) {
         for (path, text) in self.player.files() {
-            if !text.contains("\n>>>>>>> trunk: ") {
+            if !text.contains("\n>>>>>>> theirs: ") {
                 continue;
             }
             let (mut settled, mut yours, mut trunk) = (vec![], vec![], vec![]);
@@ -115,7 +115,7 @@ impl<'w> Hand<'w> {
                     }
                     "||||||| before" => part = 2,
                     "=======" => part = 3,
-                    _ if line.starts_with(">>>>>>> trunk: ") => {
+                    _ if line.starts_with(">>>>>>> theirs: ") => {
                         yours.retain(|line| !trunk.contains(line));
                         settled.append(&mut trunk);
                         settled.append(&mut yours);

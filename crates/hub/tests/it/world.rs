@@ -289,7 +289,7 @@ impl Agent {
             for line in text.lines() {
                 match line {
                     _ if line.starts_with("<<<<<<< yours: ") => (inside, before) = (true, false),
-                    _ if line.starts_with(">>>>>>> trunk: ") => (inside, before) = (false, false),
+                    _ if line.starts_with(">>>>>>> theirs: ") => (inside, before) = (false, false),
                     "||||||| before" => before = true,
                     "=======" => before = false,
                     _ if before => {}

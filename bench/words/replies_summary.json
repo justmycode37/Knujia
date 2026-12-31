@@ -1,9 +1,15 @@
 {
   "old_chars": 6920,
-  "new_chars": 4804,
-  "delta_pct": -30.6,
+  "new_chars": 5231,
+  "delta_pct": -24.4,
   "scores": {
     "old_haiku": {
+      "passed": 39,
+      "total": 40,
+      "non_timeout_total": 40,
+      "pct": 97.5
+    },
+    "old_gpt": {
       "passed": 40,
       "total": 40,
       "non_timeout_total": 40,
@@ -14,7 +20,26 @@
       "total": 40,
       "non_timeout_total": 40,
       "pct": 100.0
+    },
+    "new_gpt": {
+      "passed": 39,
+      "total": 40,
+      "non_timeout_total": 40,
+      "pct": 97.5
     }
   },
-  "failures": []
+  "failures": [
+    {
+      "variant": "old",
+      "model": "haiku",
+      "id": "reply_land_on_its_way_do_not_redo",
+      "reason": "wrong_action:'call_start'"
+    },
+    {
+      "variant": "new",
+      "model": "gpt",
+      "id": "reply_show_change_range",
+      "reason": "mismatch:what='T10'"
+    }
+  ]
 }

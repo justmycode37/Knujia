@@ -114,8 +114,14 @@ impl Footprint {
 
     /// `store(), set() in src/work.rs; src/a.txt`
     pub fn in_words(&self, max: usize) -> String {
-        let more = self.files.len().saturating_sub(max);
-        let list = self.files.iter().take(max).map(Touched::in_words).collect::<Vec<_>>().join("; ");
+        self.in_words_of(max, |_| true)
+    }
+
+    /// The same, of some of its files.
+    pub fn in_words_of(&self, max: usize, is_meant: impl Fn(&str) -> bool) -> String {
+        let files: Vec<&Touched> = self.files.iter().filter(|f| is_meant(&f.path)).collect();
+        let more = files.len().saturating_sub(max);
+        let list = files.into_iter().take(max).map(Touched::in_words).collect::<Vec<_>>().join("; ");
         if more > 0 { format!("{list}; and {more} more files") } else { list }
     }
 }
@@ -344,9 +350,12 @@ pub fn watch(ctx: &Ctx) -> Result<()> {
                 }
                 let is_new = |what: &str| first_time(tx, me.id, them.id, what);
                 let mut news = vec![];
+                let by_a_person = them.is_loose() && tx.is_person(&them.agent)?;
                 for meeting in places {
                     if is_new(&meeting.key())? {
-                        news.push(meeting.in_words(&them.agent));
+                        // A person's folder stays as it is until somebody does that.
+                        let settle = if by_a_person && !meeting.merges { format!(". Only you can settle that: undo {} --at {}", meeting.path, them.agent) } else { String::new() };
+                        news.push(meeting.in_words(&them.agent) + &settle);
                     }
                 }
                 if !news.is_empty() {
@@ -357,7 +366,7 @@ pub fn watch(ctx: &Ctx) -> Result<()> {
                 // a message of its own: many write another one with every save.
                 let on = format!("{} is on {}", them.agent, doing(tx, them)?);
                 let is_first_note = !them.note.is_empty() && is_new("note")?;
-                if (is_first_note || !news.is_empty()) && is_new(&format!("on {}", Hash::of(on.as_bytes()).short()))? {
+                if !them.is_loose() && (is_first_note || !news.is_empty()) && is_new(&format!("on {}", Hash::of(on.as_bytes()).short()))? {
                     news.push(on);
                 }
                 if !news.is_empty() {

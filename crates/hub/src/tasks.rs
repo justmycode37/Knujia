@@ -324,6 +324,9 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
         let goes_on = last.is_some_and(|last| last.workspace == w.id);
         if !goes_on {
             work::close(tx, &w, WorkState::Closed)?;
+            if state == TaskWord::Done && !w.has_edits() {
+                work::brought(tx, w.id, None)?;
+            }
         }
         if w.agent != who.name {
             let what = if state == TaskWord::Open { "gave it back to the team".into() } else { format!("closed it as {state}") };
@@ -496,7 +499,7 @@ pub fn wished(view: &View, task: &Task) -> Result<String> {
     Ok(match task.goal.map(|id| view.task(id)).transpose()? {
         Some(goal) => format!("{} {}", goal.id, goal.wish),
         // Nobody has to read the same twice.
-        None if task.is_goal() && task.wish.trim() == format!("{}\n{}", task.title, task.spec).trim() => "These are the person's own words.".into(),
+        None if task.is_goal() && task.wish.trim() == format!("{}\n{}", task.title, task.spec).trim() => "person's own words".into(),
         None => task.wish.clone(),
     })
 }

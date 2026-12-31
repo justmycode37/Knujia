@@ -180,6 +180,9 @@ impl Project {
             // Somebody has edited something, so they are there.
             self.meet(who, true)?;
         }
+        if keeper && who.person {
+            work::follow(&ctx)?;
+        }
         if let Some(desk) = desk {
             mind::read(&ctx, &desk.read)?;
         }

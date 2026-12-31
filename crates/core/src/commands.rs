@@ -287,7 +287,7 @@ commands! {
     }
 
     /// Saves a directory while its agent works, and says nothing, unless a hook asks. A person's
-    /// folder without edits moves to the newest trunk.
+    /// folder moves to the newest trunk, with their edits on top.
     keep [Internal Desk] Keep {
         /// Set by a hook, which can tell the agent something at this moment.
         moment: Option<Moment>,

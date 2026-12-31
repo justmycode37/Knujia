@@ -347,9 +347,14 @@ pub fn given(view: &View, s: &Submission) -> Result<Vec<Reply>> {
     Ok(all(view, s.id)?.into_iter().map(|r| reply! { "by": r.agent, "model": r.model, "text": r.text, "repaired": &*r.repaired }).collect())
 }
 
-/// What the reviewers said, for the author.
+/// What the reviewers said, for the author. Approvals are already landed so a brief note suffices.
 pub fn words(view: &View, s: &Submission) -> Result<String> {
-    Ok(all(view, s.id)?.iter().map(|r| format!("\n{}", line(r))).collect())
+    let brief = |r: &Given| {
+        let repaired = if r.repaired.is_empty() { String::new() } else { format!(" (repaired {})", some(&*r.repaired, 5)) };
+        let (word, text) = if r.verdict == Verdict::Approve { ("approves", short(&r.text, 120)) } else { ("wants changes", r.text.clone()) };
+        format!("\n{} {word}{repaired}: {text}", r.agent)
+    };
+    Ok(all(view, s.id)?.iter().map(brief).collect())
 }
 
 // --- The verdict ---

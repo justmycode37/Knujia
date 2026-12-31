@@ -7,7 +7,7 @@ use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
 use crate::{merging, talk, work};
-use knujia_core::ids::WorkspaceId;
+use knujia_core::ids::{ChangeId, WorkspaceId};
 use knujia_core::objects::{Draft, Edits, Kind, MAX_FILE, Source, diff_trees, find};
 use knujia_core::paths::{link_problem, path_problem};
 use knujia_core::reply::some;
@@ -35,6 +35,9 @@ enum Home {
     /// In the work the directory was used for or what that has become a part of, or if it had none in what
     /// its agent does now.
     Work,
+    /// The same, but trunk has come into it since, and the answer with that got lost. It goes back to what
+    /// the folder has.
+    Behind,
     /// The same, but it had timed out. Nobody took the task meanwhile, so its agent gets it back.
     Back,
     /// It had timed out, and somebody else goes on with it. The edits stay where they were made.
@@ -75,7 +78,7 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     }
     let mut draft = Draft::new(view);
     let (tree, left_out) = apply(view, &mut draft, desk, blobs)?;
-    let (home, before) = find_home(view, who, desk)?;
+    let (home, before) = find_home(view, who, desk, since, turn)?;
     let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, is_news: tree != since };
     let mut after = before.clone();
     let mut collided = vec![];
@@ -97,11 +100,12 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
 
 fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
     let Plan { since, is_new, mut held, packed, arrival } = plan;
-    if last_heard(tx, who, desk)?.0 != since || !tx.put(&packed)? {
+    let (heard, turn) = last_heard(tx, who, desk)?;
+    if heard != since || !tx.put(&packed)? {
         return Ok(None);
     }
     if let Some((home, before, mut after)) = arrival {
-        let (home_now, now) = find_home(tx, who, desk)?;
+        let (home_now, now) = find_home(tx, who, desk, since, turn)?;
         if (home_now, now.id, now.tree, now.base) != (home, before.id, before.tree, before.base) {
             return Ok(None);
         }
@@ -118,9 +122,10 @@ fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
                 (after.id, after.checkpoint) = (begun.id, begun.checkpoint);
             }
             Home::Back => work::revive(tx, &mut after)?,
+            Home::Behind => work::go_back(tx, &before)?,
             Home::Work | Home::Old => {}
         }
-        work::store(tx, Some(&before), &mut after, "", false)?;
+        work::store(tx, (home != Home::Behind).then_some(&before), &mut after, "", false)?;
         held.work = Some(after.id);
         if home == Home::Old {
             tell_new_owner(tx, who, &before, &after)?;
@@ -142,7 +147,10 @@ fn last_heard(view: &View, who: &str, desk: &Desk) -> Result<(Hash, u64)> {
     }
 }
 
-fn find_home(view: &View, who: &str, desk: &Desk) -> Result<(Home, Workspace)> {
+fn find_home(view: &View, who: &str, desk: &Desk, since: Hash, turn: u64) -> Result<(Home, Workspace)> {
+    if view.is_person(who)? {
+        return home_of_a_person(view, who, since, turn);
+    }
     let mut id = desk.workspace;
     while let Some(on) = view.value("SELECT went_to FROM workspaces WHERE id = ?1 AND went_to IS NOT NULL", (id,))? {
         id = Some(on);
@@ -171,6 +179,26 @@ fn find_home(view: &View, who: &str, desk: &Desk) -> Result<(Home, Workspace)> {
         Some(w) => Ok((Home::Work, w)),
         None => Ok((Home::New, work::blank(view, who)?)),
     }
+}
+
+/// A person's folder never gets two versions of something. So what they edit comes on top of what
+/// they have, however old that is, and [`work::follow`] brings in trunk where the two merge.
+fn home_of_a_person(view: &View, who: &str, since: Hash, turn: u64) -> Result<(Home, Workspace)> {
+    let had = |at: &str| view.first::<Checkpoint>(&format!("WHERE tree = ?1 AND {at} ORDER BY id DESC LIMIT 1"), (since, who));
+    if let Some(now) = work::current(view, who)? {
+        // They have asked before, and never got the answer.
+        let seen = if turn > 0 && now.tree != since { had("workspace = (SELECT workspace FROM agents WHERE name = ?2)")? } else { None };
+        return Ok(match seen {
+            Some(seen) => (Home::Behind, Workspace { base: seen.base, base_tree: seen.base_tree, tree: since, ..now }),
+            None => (Home::Work, now),
+        });
+    }
+    // Without work, everything in the folder is on trunk, also if trunk was never exactly like that.
+    let on = match view.first::<Change>("WHERE tree = ?1 ORDER BY id DESC LIMIT 1", (since,))? {
+        Some(change) => Some(change.id),
+        None => had("workspace IN (SELECT id FROM workspaces WHERE agent = ?2)")?.map(|seen| seen.base),
+    };
+    Ok((Home::New, Workspace { base: on.unwrap_or(ChangeId(1)), base_tree: since, tree: since, ..work::blank(view, who)? }))
 }
 
 /// An agent is on something, and another directory of it has edits that don't belong to that.

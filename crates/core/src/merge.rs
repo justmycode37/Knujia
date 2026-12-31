@@ -72,7 +72,7 @@ impl Default for Labels {
 const OPEN: &str = "<<<<<<< yours: ";
 const BASE: &str = "||||||| before";
 const SPLIT: &str = "=======";
-const CLOSE: &str = ">>>>>>> trunk: ";
+const CLOSE: &str = ">>>>>>> theirs: ";
 
 pub fn has_markers(text: &[u8]) -> bool {
     lines(text).iter().any(|line| line.starts_with(OPEN.as_bytes()) || line.starts_with(CLOSE.as_bytes()) || line.trim_ascii_end() == BASE.as_bytes())
@@ -2528,7 +2528,7 @@ mod tests {
     fn a_conflict_carries_all_three_versions() {
         let m = merge_text(b"a\nb\nc\n", b"a\nmine\nc\n", b"a\ntheirs\nc\n", &Labels { yours: "T1 by\nann".into(), trunk: "C2".into() });
         assert_eq!(m.regions, [Region { line: 2, your_line: 2, base: "b\n".into(), yours: "mine\n".into(), trunk: "theirs\n".into() }]);
-        assert_eq!(String::from_utf8_lossy(&m.text), "a\n<<<<<<< yours: T1 by ann\nmine\n||||||| before\nb\n=======\ntheirs\n>>>>>>> trunk: C2\nc\n");
+        assert_eq!(String::from_utf8_lossy(&m.text), "a\n<<<<<<< yours: T1 by ann\nmine\n||||||| before\nb\n=======\ntheirs\n>>>>>>> theirs: C2\nc\n");
         assert!(has_markers(&m.text));
         assert!(!has_markers(b"<<<<<<< HEAD\n=======\n>>>>>>> main\n"));
     }
@@ -2560,8 +2560,8 @@ mod tests {
         assert_eq!(m.regions[1].base, "");
         let out = String::from_utf8(m.text).unwrap();
         assert!(out.starts_with("head\n<<<<<<<"));
-        assert!(out.contains(">>>>>>> trunk: landed\ncommon\n<<<<<<< yours: your work\n"));
-        assert!(out.ends_with(">>>>>>> trunk: landed\ntail\n"));
+        assert!(out.contains(">>>>>>> theirs: landed\ncommon\n<<<<<<< yours: your work\n"));
+        assert!(out.ends_with(">>>>>>> theirs: landed\ntail\n"));
 
         // Non-empty base where middle common line also existed in base splits base cleanly.
         let m2 = merge_text(b"o1\nmid\no2\n", b"y1\nmid\ny2\n", b"t1\nmid\nt2\n", &Labels::default());
@@ -2572,7 +2572,7 @@ mod tests {
         let m3 = merge_text(b"orig\n", b"y1\nshared\ny2\n", b"t1\nshared\nt2\n", &Labels::default());
         assert_eq!(m3.regions.len(), 2);
         let out3 = String::from_utf8(m3.text).unwrap();
-        assert!(out3.contains(">>>>>>> trunk: landed\nshared\n<<<<<<< yours: your work\n"));
+        assert!(out3.contains(">>>>>>> theirs: landed\nshared\n<<<<<<< yours: your work\n"));
 
         // Edge lines that also matched base are trimmed from `base` too.
         let m4 = merge_text(b"a\nb\n", b"a\nx\n", b"a\ny\n", &Labels::default());

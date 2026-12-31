@@ -394,3 +394,104 @@ fn kinds_of_files_survive() {
     ben.start("Two");
     assert_eq!((ben.files["run"].0, ben.files["link"].0), (Kind::Executable, Kind::Link));
 }
+
+// --- The folder of a person ---
+
+#[test]
+fn what_a_person_has_edited_stays_on_top_of_what_lands() {
+    let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n"), ("b.txt", "b\n")]);
+    let (mut eva, mut ann) = (world.person("eva"), world.agent("ann"));
+    eva.ok("keep", json!({}));
+    eva.write("a.txt", "1\n2\n3\n4\nfive\n");
+    eva.write("photo.txt", "Alps\n");
+    eva.ok("keep", json!({}));
+    ann.start("One");
+    ann.write("a.txt", "one\n2\n3\n4\n5\n");
+    ann.write("b.txt", "bee\n");
+    ann.land("One");
+    eva.ok("keep", json!({}));
+    assert_eq!((eva.read("a.txt"), eva.read("b.txt"), eva.read("photo.txt")), ("one\n2\n3\n4\nfive\n".into(), "bee\n".into(), "Alps\n".into()));
+    // Nobody has landed that, and it comes back to nothing.
+    assert_eq!(world.trunk().len(), 2);
+    eva.write("a.txt", "one\n2\n3\n4\n5\n");
+    eva.remove("photo.txt");
+    eva.ok("keep", json!({}));
+    for text in ["bea\n", "ben\n"] {
+        ann.start(text);
+        ann.write("b.txt", text);
+        ann.land(text);
+        eva.ok("keep", json!({}));
+        assert_eq!((eva.read("b.txt").as_str(), eva.files.len()), (text, 2));
+    }
+    assert_eq!(world.count("SELECT count(*) FROM workspaces WHERE agent = 'eva' AND state = 'active'"), 0);
+}
+
+#[test]
+fn a_person_gets_what_an_agent_has_made_out_of_their_edits() {
+    let world = World::with(&[("page.html", "<h1>Shop</h1>\n<p>Bread</p>\n<p>Milk</p>\n")]);
+    let (mut eva, mut ann) = (world.person("eva"), world.agent("ann"));
+    eva.ok("keep", json!({}));
+    eva.write("page.html", "<h1>Eva's shop</h1>\n<p>Cheese from the Alps</p>\n<p>Bread</p>\n<p>Milk</p>\n");
+    eva.write("photo.txt", "Alps\n");
+    eva.ok("keep", json!({}));
+    let begun = ann.start("Make the headline blue, and put the cheese at the end");
+    assert!(begun["not_on_trunk"][0].as_str().unwrap().starts_with("eva has edited this in the project's own folder: page.html"), "{begun:#}");
+    ann.ok("undo", json!({ "what": ".", "at": "eva" }));
+    assert_eq!((ann.read("page.html"), ann.read("photo.txt")), (eva.read("page.html"), eva.read("photo.txt")));
+    ann.write("page.html", "<h1 class=\"blue\">Eva's shop</h1>\n<p>Bread</p>\n<p>Milk</p>\n<p>Cheese from the Alps</p>\n");
+    // She goes on meanwhile, with something else.
+    eva.write("ideas.txt", "Wine\n");
+    eva.ok("keep", json!({}));
+    ann.land("A blue headline");
+    eva.ok("keep", json!({}));
+    assert_eq!((eva.read("page.html"), eva.read("ideas.txt")), (world.trunk()["page.html"].clone(), "Wine\n".into()));
+    let begun = ann.start("Something else");
+    assert!(begun["not_on_trunk"].to_string().contains("folder: ideas.txt"), "{begun:#}");
+}
+
+#[test]
+fn an_agent_settles_what_a_person_has_edited_at_the_same_place() {
+    let world = World::with(&[("page.html", "<h1>Shop</h1>\n<p>Bread</p>\n"), ("b.txt", "b\n")]);
+    let (mut eva, mut ann, mut ben) = (world.person("eva"), world.agent("ann"), world.agent("ben"));
+    eva.ok("keep", json!({}));
+    eva.write("page.html", "<h1>Eva's shop</h1>\n<p>Bread</p>\n");
+    eva.ok("keep", json!({}));
+    ann.start("Another headline");
+    ann.write("page.html", "<h1>The best shop</h1>\n<p>Bread</p>\n");
+    ann.write("b.txt", "bee\n");
+    let news = ann.news();
+    assert!(news.contains("those of eva don't merge") && news.contains("undo page.html --at eva") && !news.contains("without a task"), "{news}");
+    // She doesn't listen, so the folder can't follow. Nothing of eva's is gone or full of marks.
+    ann.land("The best shop");
+    let before = eva.files.clone();
+    eva.ok("keep", json!({}));
+    assert_eq!(eva.files, before);
+    let begun = ben.start("Sell cheese");
+    assert!(begun["not_on_trunk"].to_string().contains("nothing new gets there"), "{begun:#}");
+    let taken = ben.ok("undo", json!({ "what": ".", "at": "eva" }));
+    assert_eq!(taken["to_settle"], json!(["page.html"]));
+    assert!(ben.read("page.html").contains("<h1>Eva's shop</h1>\n>>>>>>> theirs: eva\n"), "{}", ben.read("page.html"));
+    ben.write("page.html", "<h1>Eva's best shop</h1>\n<p>Bread</p>\n<p>Cheese</p>\n");
+    ben.land("Cheese");
+    eva.ok("keep", json!({}));
+    assert_eq!((eva.read("page.html"), eva.read("b.txt")), (world.trunk()["page.html"].clone(), "bee\n".into()));
+}
+
+#[test]
+fn what_a_person_takes_back_is_not_what_an_agent_had_from_trunk() {
+    let world = World::with(&[("a.txt", "old\n")]);
+    let (mut eva, mut ann, mut ben) = (world.person("eva"), world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ben.start("Two");
+    ben.write("a.txt", "new\n");
+    ben.land("Two");
+    eva.ok("keep", json!({}));
+    eva.write("a.txt", "old\n");
+    eva.ok("keep", json!({}));
+    // Ann has seen the old text too, but she has gone on from the new one.
+    ann.save();
+    ann.write("a.txt", "newer\n");
+    ann.land("One");
+    eva.ok("keep", json!({}));
+    assert_eq!(eva.read("a.txt"), "old\n");
+}

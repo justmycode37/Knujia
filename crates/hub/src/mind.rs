@@ -450,12 +450,12 @@ struct Said {
 fn in_words(said: &[Said]) -> String {
     let (bodies, others): (Vec<_>, Vec<_>) = said.iter().partition(|s| s.change.change == What::Body);
     let names = |list: &[&Said], max| some(list.iter().map(|s| near::called(&s.change.name, s.change.kind)), max);
-    let mut words: Vec<String> = others.iter().take(4).map(|s| s.text.clone()).collect();
-    if others.len() > 4 {
-        words.push(format!("also {}", names(&others[4..], 6)));
+    let mut words: Vec<String> = others.iter().take(3).map(|s| s.text.clone()).collect();
+    if others.len() > 3 {
+        words.push(format!("also {}", names(&others[3..], 4)));
     }
     if !bodies.is_empty() {
-        words.push(format!("inside {}", names(&bodies, 5)));
+        words.push(format!("inside {}", names(&bodies, 3)));
     }
     words.join("; ")
 }

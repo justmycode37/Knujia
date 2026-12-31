@@ -88,7 +88,9 @@ Response { reply, later, desk: { workspace, tree, files, left_out } }          +
 
 So a command is one round trip, and one command after a crash repairs everything.
 
-**Files never move under an agent's hands.** What the keeper saves by itself while the agent thinks has `stays`: the hub takes in the edits, and the directory stays as it is until the agent itself gives a command. Only a person's folder follows trunk without being asked, as long as nothing in it was edited.
+**Files never move under an agent's hands.** What the keeper saves by itself while the agent thinks has `stays`: the hub takes in the edits, and the directory stays as it is until the agent itself gives a command.
+
+**A person's own folder follows trunk by itself**, because a person gives no commands. What they have edited stays on top of it, as long as the two merge. If they don't, the folder stays as it is, without markers in it, until an agent has settled that. Nothing a person edits lands by itself, for it may be private. Whoever begins something for them reads in `start` what is not on trunk, and takes along what belongs to it with `undo . --at <person>`. `taken` keeps who brings which of these edits, so each is brought once, and is no edit of the person's any more when it has landed.
 
 **Where edits belong** when their workspace is over, or there never was one:
 

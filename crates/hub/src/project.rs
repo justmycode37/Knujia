@@ -54,11 +54,19 @@ const STEPS: &[&str] = &[
      CREATE INDEX IF NOT EXISTS change_paths_moved ON change_paths (moved_from, change) WHERE moved_from IS NOT NULL;
      CREATE INDEX IF NOT EXISTS changes_commit ON changes (json_extract(detail, '$.origin.commit')) WHERE json_extract(detail, '$.origin.commit') IS NOT NULL;",
     // Of a review: what the reviewer has seen, as JSON, and whether what they have repaired is a part
-    // of the submission. Until now, every approval meant that.
+    // of the submission. Until now, every approval of somebody with edits meant that.
     "ALTER TABLE workspaces ADD COLUMN seen TEXT;
      ALTER TABLE workspaces ADD COLUMN joined INTEGER NOT NULL DEFAULT 0;
-     UPDATE workspaces SET joined = 1 WHERE review IS NOT NULL AND state = 'closed'
+     UPDATE workspaces SET joined = 1 WHERE review IS NOT NULL AND state = 'closed' AND tree <> base_tree
        AND EXISTS (SELECT 1 FROM reviews r WHERE r.submission = workspaces.review AND r.agent = workspaces.agent AND r.verdict = 'approve');",
+    // What somebody is bringing to trunk of what a person has edited in their own folder. `file` is what
+    // the person had then, as JSON. Whatever was handed in up to `handed` can't have it. With `both` it
+    // didn't merge, so whoever has it decides.
+    "CREATE TABLE IF NOT EXISTS taken (
+       work INTEGER NOT NULL REFERENCES workspaces, path INTEGER NOT NULL REFERENCES paths,
+       by INTEGER NOT NULL REFERENCES workspaces, file TEXT NOT NULL, handed INTEGER NOT NULL, both INTEGER NOT NULL,
+       PRIMARY KEY (work, path)) WITHOUT ROWID;
+     CREATE INDEX IF NOT EXISTS taken_by ON taken (by);",
 ];
 
 pub struct Project {

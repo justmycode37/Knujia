@@ -174,7 +174,7 @@ impl Kept {
         if !settled && recently(self.since) {
             return Ok(());
         }
-        // A person's folder without edits follows trunk.
+        // A person's folder follows trunk.
         desk.trip(Errand { aside: true, ..Errand::keep() }, &new_id())?;
         (self.sent, self.since, self.asked) = (std::mem::take(&mut self.seen), None, Some(Instant::now()));
         // To the hub, edits are a sign of life. These may be the last ones of somebody who is gone.

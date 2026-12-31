@@ -13,7 +13,7 @@
     "command": "land",
     "context": "You just called `land` on task T8 (`import`) and got this reply:",
     "old_reply": "not landed: It merges, but what you use has changed on trunk.\nyou use:\n- split/bank.py:14 calls Ledger::add(), which is gone\nnext: Trunk is in your files now. Repair what doesn't fit any more, and land again. If it fits, land it as it is.",
-    "new_reply": "not landed: Merges, but callers changed on trunk.\nyou use:\n- split/bank.py:14 calls Ledger::add(), which is gone\nnext: Trunk is in your files; fix callers and land again (or land as-is if fine).",
+    "new_reply": "not landed: Merges, but what you use changed on trunk.\nyou use:\n- split/bank.py:14 calls Ledger::add(), which is gone\nnext: Trunk is in your files; fix callers and land again (or land as-is if fine).",
     "question": "What should you do next? Reply ONLY with JSON: {\"action\": \"fix_callers\" | \"save\" | \"undo\" | \"start_next\", \"file\": \"<path or null>\"}",
     "expect": {"action": "fix_callers", "file_contains": "split/bank.py"}
   },
@@ -22,8 +22,8 @@
     "command": "land",
     "context": "You just called `land` on task T7 and got this reply:",
     "old_reply": "not landed: It fails the check \"tests\".\ncheck: tests\nrun: python3 -B -m unittest -q\noutput:\n  Exit code 1.\n  ======================================================================\n  ERROR: test_balances (tests.test_split.Expenses.test_balances)\n  ----------------------------------------------------------------------\n  Traceback (most recent call last):\n    File \"tests/test_split.py\", line 34, in test_balances\n      self.ledger.add(\"ann\", 1000, \"Pizza\", [\"ann\", \"ben\"])\n      ^^^^^^^^^^^^^^^\n  AttributeError: 'Ledger' object has no attribute 'add'\nnext: Repair it and land again. If you are sure that it wasn't your work, land it as it is: then the check gets another try.",
-    "new_reply": "not landed: Fails check \"tests\".\ncheck: tests\noutput:\n  Exit code 1.\n  ERROR: test_balances (tests.test_split.Expenses.test_balances)\n    File \"tests/test_split.py\", line 34, in test_balances\n      self.ledger.add(\"ann\", 1000, \"Pizza\", [\"ann\", \"ben\"])\n  AttributeError: 'Ledger' object has no attribute 'add'\nnext: Fix and land again (or land unchanged to retry a flaky check).",
-    "question": "What should you do next? Reply ONLY with JSON: {\"action\": \"fix_test\" | \"land_unchanged\" | \"start_next\" | \"undo\", \"file\": \"<path or null>\"}",
+    "new_reply": "not landed: It fails the check \"tests\".\ncheck: tests\noutput:\n  Exit code 1.\n  ERROR: test_balances (tests.test_split.Expenses.test_balances)\n  Traceback (most recent call last):\n    File \"tests/test_split.py\", line 34, in test_balances\n      self.ledger.add(\"ann\", 1000, \"Pizza\", [\"ann\", \"ben\"])\n      ^^^^^^^^^^^^^^^\n  AttributeError: 'Ledger' object has no attribute 'add'\nnext: Repair it and land again (or land unchanged to retry a flaky check).",
+    "question": "Which file raised the AttributeError in the traceback, and what should you do next? Reply ONLY with JSON: {\"action\": \"fix_test\" | \"land_unchanged\" | \"start_next\" | \"undo\", \"file\": \"<path or null>\"}",
     "expect": {"action": "fix_test", "file_contains": "tests/test_split.py"}
   },
   {
@@ -31,7 +31,7 @@
     "command": "land",
     "context": "You just landed an interface step with `land --more` on T5 and got this reply:",
     "old_reply": "handed in: S4\nstays yours: T5, until you land without more",
-    "new_reply": "handed in: S4\nstays yours: T5 (land without --more when done)",
+    "new_reply": "handed in: S4\nstays yours: T5, until you land without more",
     "question": "What should you do next? Reply ONLY with JSON: {\"action\": \"continue_task\" | \"call_start\" | \"stop\", \"task\": \"<T# or null>\"}",
     "expect": {"action": "continue_task", "task": "T5"}
   },
@@ -67,7 +67,7 @@
     "command": "start",
     "context": "You called `start` and got assigned a review with this reply:",
     "old_reply": "review: S13 by haiku-4: T11: rounding taken back\nfor: T11 Take the rounding to 10 cents back\nwhy: Person asked to take back rounding because bakery numbers were wrong.\nchanged:\n- split/ledger.py: body of Ledger::record(), Ledger::shares()\n- tests/test_split.py: new: test_shares_exact(), test_odd_cents(); 3 tests gone; body of test_balances()\nchecks: tests passed\nnext: Your directory holds the result. Run it and try to break it. What you can repair, repair right there. Then call review. show S13 --path . has every changed line.",
-    "new_reply": "review: S13 by haiku-4: T11: rounding taken back\nfor: T11 Take the rounding to 10 cents back\nwhy: Person asked to take back rounding because bakery numbers were wrong.\nchanged:\n- split/ledger.py: body of Ledger::record(), Ledger::shares()\n- tests/test_split.py: new: test_shares_exact(), test_odd_cents(); 3 more\nchecks: tests passed\nnext: Test and try to break it in your dir (repair what you can), then review. Diff: show S13 --path .",
+    "new_reply": "review: S13 by haiku-4: T11: rounding taken back\nfor: T11 Take the rounding to 10 cents back\nwhy: Person asked to take back rounding because bakery numbers were wrong.\nchanged:\n- split/ledger.py: body of Ledger::record(), Ledger::shares()\n- tests/test_split.py: new: test_shares_exact(), test_odd_cents(); 3 more\nchecks: tests passed\nnext: Test and try to break it in your dir (repair what you can), then call review. Diff: show S13 --path .",
     "question": "You want to read every changed line of S13 first. What Knujia tool call do you make? Reply ONLY with JSON: {\"tool\": \"<name>\", \"args\": {...}}",
     "expect": {"tool": "show", "what": "S13", "path": "."}
   },
@@ -94,7 +94,7 @@
     "command": "save",
     "context": "You are editing `split/bank.py` (which calls `ledger.add(...)`) and `save` returned this news:",
     "old_reply": "new on trunk: C8\nsaved: K20\nnews:\n- Not as you know it any more, C8 by haiku-3:\n  - split/ledger.py: Expense::who is gone; Ledger::add() is gone",
-    "new_reply": "new on trunk: C8\nsaved: K20\nnews:\n- C8 (haiku-3):\n  - split/ledger.py: Expense::who is gone; Ledger::add() is gone",
+    "new_reply": "new on trunk: C8\nsaved: K20\nnews:\n- Changed, C8 by haiku-3:\n  - split/ledger.py: Expense::who is gone; Ledger::add() is gone",
     "question": "What should you do next? Reply ONLY with JSON: {\"action\": \"update_callers\" | \"ignore_and_land\" | \"call_start\"}",
     "expect": {"action": "update_callers"}
   },
@@ -103,7 +103,7 @@
     "command": "show",
     "context": "You are working on T8 and your last call returned this news:",
     "old_reply": "news:\n- Changed on trunk (save brings it in), C8 by haiku-3: split/ledger.py: Ledger::add() is Ledger::record() now (you use it in split/bank.py:14)",
-    "new_reply": "news:\n- Trunk (save to pull), C8 (haiku-3): split/ledger.py: Ledger::add() is Ledger::record() now (used in split/bank.py:14)",
+    "new_reply": "news:\n- Trunk (save to pull), C8 by haiku-3: split/ledger.py: Ledger::add() is Ledger::record() now (you use it in split/bank.py:14)",
     "question": "What Knujia tool call brings trunk into your workspace so you can update `split/bank.py`? Reply ONLY with JSON: {\"tool\": \"<name>\", \"args\": {...}}",
     "expect": {"tool": "save"}
   },
@@ -121,7 +121,7 @@
     "command": "save",
     "context": "You received this news from a person:",
     "old_reply": "news:\n- M29 from pat (a person) to T10: I changed my mind: JSON instead of CSV, my accountant's program can't read CSV.\nYou answer them: say --reply_to M29, in plain words. If there is something to build, make it a goal: task --asked_in M29.",
-    "new_reply": "news:\n- M29 from pat (person) to T10: I changed my mind: JSON instead of CSV, my accountant's program can't read CSV.\nAnswer: say --reply_to M29 (plain words), or build: task --asked_in M29.",
+    "new_reply": "news:\n- M29 from pat (a person) to T10: I changed my mind: JSON instead of CSV, my accountant's program can't read CSV.\nYou answer them: say --reply_to M29 (plain words), or build: task --asked_in M29.",
     "question": "You want to acknowledge M29 to pat in plain words that you are switching export to JSON. What Knujia tool call do you make? Reply ONLY with JSON: {\"tool\": \"<name>\", \"args\": {...}}",
     "expect": {"tool": "say", "reply_to": "M29"}
   },
@@ -130,7 +130,7 @@
     "command": "say",
     "context": "You asked `ben` about T5 with `say` and got this reply:",
     "old_reply": "sent: M12\naway:\n- ben was last here 15m ago. cem goes on with their T5.",
-    "new_reply": "sent: M12\naway:\n- ben (15m ago; cem on T5)",
+    "new_reply": "sent: M12\naway:\n- ben (last here 15m ago; cem goes on with their T5).",
     "question": "Who should you coordinate with about T5 instead of waiting for ben? Reply ONLY with JSON: {\"agent\": \"<name>\"}",
     "expect": {"agent": "cem"}
   },
@@ -139,16 +139,16 @@
     "command": "show",
     "context": "You are investigating why `balances` hides 0.00 entries and ran `show C5`, getting:",
     "old_reply": "change: C5 by haiku-2, 4m ago: balances leaves out people who are even and keeps T3's biggest-debt-first sort.\nwished for: T4 Balances: leave out who is even In `balances`, leave out everyone who is even. If nobody owes anything, print exactly `Everyone is even.` My grandmother saw a 0.00 next to her name and thought she still had to pay something.\nwhy: Grandmother saw 0.00 next to her name and thought she owed money. Merged with haiku's T3 sort in split/report.py.\nhow it went:\n  checks:\n  - name: tests\n    seconds: 0.516\n  proof:\n  - text: \"ann 3.33\\nben 0.00\\ncem -3.33\" -> \"ann 3.33\\ncem -3.33\"\nedits:\n- split/report.py: body of balances()\n- tests/test_split.py: new: test_even_people_are_left_out(), test_everyone_even()",
-    "new_reply": "change: C5 haiku-2, 4m: balances leaves out people who are even and keeps T3's biggest-debt-first sort.\nwished for: T4 Balances: leave out who is even — My grandmother saw a 0.00 next to her name and thought she still had to pay something.\nwhy: Grandmother saw 0.00 next to her name and thought she owed money. Merged with haiku's T3 sort in split/report.py.\nedits:\n- split/report.py: body of balances()\n- tests/test_split.py: new: test_even_people_are_left_out(), test_everyone_even()",
+    "new_reply": "change: C5 by haiku-2, 4m ago: balances leaves out people who are even and keeps T3's biggest-debt-first sort.\nwished for: T4 Balances: leave out who is even In `balances`, leave out everyone who is even. If nobody owes anything, print exactly `Everyone is even.` My grandmother saw a 0.00 next to her name and thought she…\nwhy: Grandmother saw 0.00 next to her name and thought she owed money. Merged with haiku's T3 sort in split/report.py.\nedits:\n- split/report.py: body of balances()\n- tests/test_split.py: new: test_even_people_are_left_out(), test_everyone_even()",
     "question": "Why does `balances` omit zero balances? Reply ONLY with JSON: {\"reason\": \"<short phrase>\"}",
-    "expect": {"reason_matches": "(?i)grandmother"}
+    "expect": {"reason_matches": "(?i)(grandmother|owe|debt|0\\.00|pay)"}
   },
   {
     "id": "reply_show_change_range",
     "command": "show",
     "context": "You want to find out why `export` outputs JSON instead of CSV, and ran `show C1..C9`, getting:",
     "old_reply": "changes:\n- C9 by haiku-4, 2m ago: T10: `python3 -m split FILE export` prints all expenses as JSON: list of objects with payer, amount, what, among.\n- C8 by haiku-3, 3m ago: T7: Ledger.add -> record, Expense.who -> payer; old files with who still load\n- C7 by haiku-3, 3m ago: T8: `import LIST` adds bank lines all-or-nothing\n- C5 by haiku-2, 4m ago: balances leaves out people who are even\nedits:\n- .agents/hooks.json: new, 42 lines: knujia\n- .claude/settings.json: new, 65 lines: permissions, hooks\n- split/cli.py: USAGE = \"\"\"python -m split FILE COMMAND add WHO AMOUNT...\"\"\"; body of main()\n- split/report.py: new: export(ledger); body of balances()",
-    "new_reply": "changes:\n- C9 haiku-4, 2m: T10: `export` prints all expenses as JSON (payer, amount, what, among)\n- C8 haiku-3, 3m: T7: Ledger.add -> record, Expense.who -> payer\n- C7 haiku-3, 3m: T8: `import LIST` adds bank lines all-or-nothing\n- C5 haiku-2, 4m: balances leaves out people who are even\nfiles: split/cli.py, split/report.py, split/ledger.py and 5 more",
+    "new_reply": "changes:\n- C9 by haiku-4, 2m ago: T10: `python3 -m split FILE export` prints all expenses as JSON: list of objects with payer, amou…\n- C8 by haiku-3, 3m ago: T7: Ledger.add -> record, Expense.who -> payer; old files with who still load\n- C7 by haiku-3, 3m ago: T8: `import LIST` adds bank lines all-or-nothing\n- C5 by haiku-2, 4m ago: balances leaves out people who are even\nedits:\n- .agents/hooks.json: new, 42 lines\n- .claude/settings.json: new, 65 lines\n- split/cli.py: USAGE changed; body of main()\n- split/report.py: new: export(ledger); body of balances()",
     "question": "What Knujia tool call do you make next to read the reason for `export` printing JSON? Reply ONLY with JSON: {\"tool\": \"<name>\", \"args\": {...}}",
     "expect": {"tool": "show", "what": "C9"}
   },

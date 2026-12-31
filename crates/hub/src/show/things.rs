@@ -191,6 +191,21 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
         ["run", MADE_ON].iter().for_each(|key| _ = detail.shift_remove(*key));
         if !detail.contains_key("output") {
             ["checks", "proof", "numbers"].iter().for_each(|key| _ = detail.shift_remove(*key));
+            if let Some(reviews) = detail.get("reviews").and_then(|v| v.as_array()) {
+                let compact: Vec<serde_json::Value> = reviews
+                    .iter()
+                    .filter_map(|r| {
+                        let by = r.get("by")?.as_str()?;
+                        let text = r.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+                        let repaired: Vec<&str> = r.get("repaired").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).collect();
+                        let fix = if repaired.is_empty() { String::new() } else { format!(" (repaired {})", some(repaired, 4)) };
+                        Some(serde_json::Value::String(format!("{by}{fix}: {}", one_line(text, 120))))
+                    })
+                    .collect();
+                if !compact.is_empty() {
+                    detail.insert("reviews".into(), serde_json::Value::Array(compact));
+                }
+            }
         }
         let most = if detail.contains_key("output") { 2400 } else { 500 };
         reply.put("how_it_went", short(&render(&serde_json::Value::Object(detail)), most));

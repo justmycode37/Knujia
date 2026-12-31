@@ -137,7 +137,8 @@ fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
         (Some(a), Some(b)) => (a, b),
     };
     let changes = knujia_code::changes(&knujia_code::outline(path, a), &knujia_code::outline(path, b));
-    let most = if is_test(path, "") { 3 } else { MOST };
+    let test = is_test(path, "");
+    let (most, cap) = if test { (2, 60) } else { (MOST, 120) };
     // Whoever only uses something doesn't care about its body, so those come last and short.
     let (bodies, others): (Vec<_>, Vec<_>) = changes.iter().partition(|c| c.change == What::Body);
     let mut out: Vec<String> = others.iter().take(most).map(|c| {
@@ -145,14 +146,14 @@ fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
         if matches!(c.change, What::Signature { .. }) && c.kind == Kind::Value && text.len() > 80 {
             format!("{} changed", called(&one_line(&c.name, 80), c.kind))
         } else {
-            one_line(&text, 120)
+            one_line(&text, cap)
         }
     }).collect();
     if others.len() > most {
         out.push(format!("{} more", others.len() - most));
     }
     if !bodies.is_empty() {
-        out.push(format!("body of {}", some(bodies.iter().map(|c| called(&one_line(&c.name, 80), c.kind)), most)));
+        out.push(format!("body of {}", some(bodies.iter().map(|c| called(&one_line(&c.name, if test { 45 } else { 80 }), c.kind)), most)));
     }
     if out.is_empty() {
         let (gone, new) = hunks(&lines(a), &lines(b)).iter().fold((0, 0), |(gone, new), h| (gone + h.a.len(), new + h.b.len()));

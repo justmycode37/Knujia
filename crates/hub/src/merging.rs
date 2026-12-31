@@ -10,22 +10,30 @@ use knujia_core::reply::{Reply, short};
 use knujia_core::{Hash, Result, err, keys, reply};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Merges two states that both come from `base`. In the files, `yours` gets the name of the work,
-/// and `trunk` that of whoever landed there since its base.
-pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, trunk: Hash) -> Result<(Hash, Merged)> {
-    if base == trunk {
+/// Merges two states that both come from `base`. In the files, `yours` gets the name of the work, and
+/// `theirs` that of whoever landed there since its base.
+pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, theirs: Hash) -> Result<(Hash, Merged)> {
+    merge_of(view, draft, w, base, yours, theirs, None)
+}
+
+/// The same, if it is known `whose` the other state is.
+pub fn merge_of(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, theirs: Hash, whose: Option<&str>) -> Result<(Hash, Merged)> {
+    if base == theirs {
         return Ok((yours, Merged::default()));
     }
     if base == yours {
-        return Ok((trunk, Merged::default()));
+        return Ok((theirs, Merged::default()));
     }
     let task = w.task.and_then(|id| view.task(id).ok());
     let name = task.map_or_else(|| w.agent.clone(), |t| format!("{}, {} {}", w.agent, t.id, short(&t.title, 60)));
     let labels = |path: &str| {
-        let last = view.changes_of(path, w.base, 1).unwrap_or_default().pop();
-        Labels { yours: name.clone(), trunk: last.map_or_else(|| "landed".into(), |c| format!("{} by {}, {}", c.id, c.agent, short(&c.summary, 60))) }
+        let landed = || {
+            let last = view.changes_of(path, w.base, 1).unwrap_or_default().pop();
+            last.map_or_else(|| "landed".into(), |c| format!("{} by {}, {}", c.id, c.agent, short(&c.summary, 60)))
+        };
+        Labels { yours: name.clone(), trunk: whose.map_or_else(landed, |whose| short(whose, 60)) }
     };
-    merge_trees(draft, base, yours, trunk, &Options { labels: Some(&labels), syntax: Some(&knujia_code::Meaning) })
+    merge_trees(draft, base, yours, theirs, &Options { labels: Some(&labels), syntax: Some(&knujia_code::Meaning) })
 }
 
 /// What is left to settle in a snapshot: the collisions of a merge, and the ones from before that

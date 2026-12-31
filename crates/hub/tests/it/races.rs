@@ -3,6 +3,8 @@
 
 use crate::crash::check;
 use crate::world::{Agent, World};
+use knujia_core::commands::Call;
+use knujia_core::wire::Blobs;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -53,6 +55,29 @@ fn landing_again_while_the_line_moves_replaces_or_follows() {
     drop(line);
     check(&world, 0);
     all_there(&world, 12);
+}
+
+/// Whoever is told to stop doesn't ask again. Here there is always something, or somebody else is at it.
+#[test]
+fn nobody_is_told_to_stop_while_something_comes_back() {
+    let world = World::new();
+    let (ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    world.person("eve").ok("task", json!({ "title": "Build it" }));
+    ben.ok("start", json!({ "what": "T1" }));
+    let turn = |all: &[&str]| world.project.write(|tx| all.iter().try_for_each(|sql| tx.run(sql, ()).map(drop))).unwrap();
+    for i in 0..60 {
+        std::thread::scope(|threads| {
+            threads.spawn(|| match i % 2 {
+                0 => turn(&["UPDATE tasks SET state = 'open', agent = NULL"]),
+                _ => turn(&["UPDATE workspaces SET state = 'lost' WHERE agent = 'ann'", "UPDATE tasks SET state = 'taken', agent = 'ben'"]),
+            });
+            // Several times, so that one of them falls right between.
+            for _ in 0..4 {
+                let answer = Value::from(world.project.call(&ann.who, "", &Call::read("start", json!({})).unwrap(), None, &Blobs::new()).unwrap().reply);
+                assert!(answer["next"] != "Stop.", "{i}: {answer}");
+            }
+        });
+    }
 }
 
 #[test]
