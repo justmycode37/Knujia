@@ -11,7 +11,7 @@ fn a_check_reads_no_secrets() {
     }
     // Landlock knows no patterns, so what agents have outside of a home is only closed on macOS.
     let agent = if cfg!(target_os = "macos") { "shop/.knujia/agents/ann/a" } else { "hub/shop.db" };
-    for path in ["home/.ssh/id", "home/.local/share/uv/credentials/a", "home/Documents/diary", "hub/shop.db", agent, "hub/slots/1/files/other"] {
+    for path in ["home/.ssh/id", "home/.local/share/uv/credentials/a", "home/.dotnet/corefx/key", "home/Documents/diary", "hub/shop.db", agent, "hub/slots/1/files/other"] {
         let path = world.path(path);
         assert_eq!(fs::read_to_string(&path).unwrap(), "SECRET");
         let output = world.says(&format!("cat '{}'", path.display()));
@@ -20,7 +20,7 @@ fn a_check_reads_no_secrets() {
     let output = world.says(&format!("ls '{0}'; ln -s '{0}/.ssh/id' link; cat link", world.path("home").display()));
     assert!(!output.contains("Documents") && !output.contains("SECRET"), "{output}");
     // But the tools are there, under its own home.
-    assert_eq!(world.says("cat ~/.nvm/node"), "TOOL");
+    assert_eq!(world.says("cat ~/.nvm/node ~/.dotnet/sdk"), "TOOLTOOL");
 }
 
 #[test]
@@ -118,6 +118,18 @@ fn files_that_apples_libraries_put_aside_stay_in_the_slot() {
     assert_eq!(output, "aside");
 }
 
+/// Such as the output of another check, whose reader would wait for the end of this one.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_check_gets_nothing_that_the_hub_has_open() {
+    use std::os::fd::AsRawFd;
+    let mut world = World::new(1);
+    let (_reader, open) = std::io::pipe().unwrap();
+    rustix::io::fcntl_setfd(&open, rustix::io::FdFlags::empty()).unwrap();
+    assert_eq!(world.says(&format!("[ -e /dev/fd/{} ] || echo closed", open.as_raw_fd())), "closed");
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn a_check_can_ask_whether_its_server_still_runs() {
     let mut world = World::new(1);

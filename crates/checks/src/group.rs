@@ -32,7 +32,9 @@ impl Group {
     /// without any input. `hears` reads what it prints, in a thread of its own.
     pub fn start(mut command: Command, alive: &Path, hears: impl FnOnce(PipeReader) + Send + 'static) -> Result<Group> {
         let link = sandbox::temporary_link(alive).unwrap_or_default();
-        let mut watcher = Command::new("/bin/sh").args(["-c", WATCH]).arg(link).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+        let mut watcher = Command::new("/bin/sh");
+        [&mut watcher, &mut command].into_iter().for_each(sandbox::only_its_own);
+        let mut watcher = watcher.args(["-c", WATCH]).arg(link).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
         let mut start = || -> Result<_> {
             let (read, write) = std::io::pipe()?;
             Ok((read, command.stdin(Stdio::null()).stdout(write.try_clone()?).stderr(write).process_group(watcher.id() as i32).spawn()?))
@@ -60,10 +62,10 @@ impl Group {
     /// Ends whatever still runs of it, and waits until all it has printed was heard. It is asked to
     /// end first, if it has this long to do so.
     pub fn end(&mut self, patience: Duration) {
+        // Held until the watcher has ended. If it noticed, it would begin to clean up as well, and
+        // could take away what the next command in this place has just got.
+        let Some(_held) = self.watcher.stdin.take() else { return };
         // As long as the watcher isn't waited for, its number can't belong to anyone else.
-        if self.watcher.stdin.take().is_none() {
-            return;
-        }
         let group = Pid::from_raw(self.watcher.id() as i32);
         let signal = |signal| _ = group.map(|group| kill_process_group(group, signal));
         if !patience.is_zero() {

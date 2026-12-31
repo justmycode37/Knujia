@@ -32,7 +32,8 @@ pub struct Held {
 /// Where the edits in a directory belong.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Home {
-    /// In the work the directory was used for, or if it had none in what its agent does now.
+    /// In the work the directory was used for or what that has become a part of, or if it had none in what
+    /// its agent does now.
     Work,
     /// The same, but it had timed out. Nobody took the task meanwhile, so its agent gets it back.
     Back,
@@ -142,7 +143,11 @@ fn last_heard(view: &View, who: &str, desk: &Desk) -> Result<(Hash, u64)> {
 }
 
 fn find_home(view: &View, who: &str, desk: &Desk) -> Result<(Home, Workspace)> {
-    let last: Option<Workspace> = view.first("WHERE id = ?1 AND agent = ?2", (desk.workspace, who))?;
+    let mut id = desk.workspace;
+    while let Some(on) = view.value("SELECT went_to FROM workspaces WHERE id = ?1 AND went_to IS NOT NULL", (id,))? {
+        id = Some(on);
+    }
+    let last: Option<Workspace> = view.first("WHERE id = ?1 AND agent = ?2", (id, who))?;
     if let Some(w) = last {
         match w.state {
             WorkState::Active => return Ok((Home::Work, w)),

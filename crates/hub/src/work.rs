@@ -79,6 +79,7 @@ pub fn go_to(tx: &Tx, w: &mut Workspace) -> Result<()> {
     }
     tx.put(&tx.pack(draft.new)?)?;
     close(tx, &loose, WorkState::Closed)?;
+    tx.run("UPDATE workspaces SET went_to = ?1 WHERE id = ?2", (w.id, loose.id))?;
     let before = std::mem::replace(w, to.w);
     w.tree = tree;
     w.conflicts.0.extend(from.w.conflicts.0);
@@ -430,7 +431,7 @@ pub fn describe(view: &View, w: &Workspace, mine: bool) -> Result<Reply> {
         let mut free = free(view)?;
         free.retain(|name| *name != w.agent);
         if !free.is_empty() {
-            reply.put("free", format!("{}. If they can help, say who does what: task with tasks, each with its files and what the others call.", some(&free, 5)));
+            reply.put("free", format!("{}. If they can help, say who does what: task --tasks <the parts>, each with its files and what the others call.", some(&free, 5)));
         }
     }
     Ok(reply)
@@ -589,16 +590,14 @@ pub fn landed(tx: &Tx, submission: &Submission, change: &Change) -> Result<()> {
     if submission.more {
         return store(tx, Some(&before), &mut w, &format!("landed as {}", change.id), true);
     }
-    let was_there = current(tx, &w.agent)?.is_some_and(|c| c.id == w.id);
-    close(tx, &before, WorkState::Landed)?;
-    if w.has_edits() {
-        w = Workspace { task: None, review: None, undoes: None, checkpoint: None, note: String::new(), ..w };
-        open(tx, &mut w)?;
-        if was_there {
-            go_to(tx, &mut w)?;
-        }
+    if !w.has_edits() {
+        return close(tx, &before, WorkState::Landed);
     }
-    Ok(())
+    // It stays the same work, only without a task: another directory of its agent may hold edits for it.
+    // In new work, what both have would be there twice.
+    w = Workspace { task: None, review: None, undoes: None, checkpoint: None, note: String::new(), ..w };
+    tx.run("UPDATE workspaces SET task = NULL, review = NULL, undoes = NULL WHERE id = ?1", (w.id,))?;
+    store(tx, Some(&before), &mut w, "", true)
 }
 
 // --- undo ---
@@ -614,7 +613,7 @@ pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Reply> {
     };
     ctx.commit(|tx| {
         // Mostly somebody wants to take back what was done before, by others too.
-        let nothing = || err!("nothing_to_undo", "You have no edits to undo.").status(409).next("What has landed goes by its change: undo with what=C12. show, with the name of what has to go, says which change brought it.");
+        let nothing = || err!("nothing_to_undo", "You have no edits to undo.").status(409).next("What has landed goes by its change: undo <change>. show <name> says which change brought it.");
         let before = current(tx, &ctx.who.name)?.ok_or_else(nothing)?;
         let target = match to {
             Some(id) => tx.checkpoint(id)?,
@@ -699,7 +698,7 @@ fn no_edits(view: &View, w: &Workspace, path: &str, at: Option<&str>, is_work: b
     Ok(match at {
         Some(at) if is_work => err!("nothing_to_undo", "{} has changed nothing in {name}.", short(at, 40)),
         Some(at) => err!("nothing_to_undo", "There is no difference in {name} between yours and {}.", short(at, 40)),
-        None if is_known => err!("nothing_to_undo", "You have no edits in {name}.").next(format!("To get an older version of it: undo with what={name} at=C12. show {name} says which changes there were.")),
+        None if is_known => err!("nothing_to_undo", "You have no edits in {name}.").next(format!("To get an older version of it: undo {name} --at <change>. show {name} says which changes there were.")),
         None => err!("not_found", "\"{}\" can't be undone. It takes a save such as K12, a change such as C12, or a path.", short(name, 60)),
     }
     .status(409))

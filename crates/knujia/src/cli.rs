@@ -68,7 +68,7 @@ pub fn read(command: &Command, words: Vec<String>, stdin: &mut dyn FnMut() -> Re
         }
         // Another option here means that the value was forgotten. One that really begins with
         // dashes can be given with "=".
-        let value = inline.or_else(|| words.next_if_value()).ok_or_else(|| err!("bad_input", "--{} needs a value.", name.replace('_', "-")))?;
+        let value = inline.or_else(|| words.next_if_value()).ok_or_else(|| err!("bad_input", "--{name} needs a value."))?;
         match field {
             Some(field) => put(&mut line.args, field, value, stdin)?,
             None if name == "as" => line.name = Some(value),
@@ -81,7 +81,7 @@ pub fn read(command: &Command, words: Vec<String>, stdin: &mut dyn FnMut() -> Re
     let fields = places(command, &bare);
     if bare.len() > fields.len() {
         let hint = "Put longer texts in quotes.";
-        fail!("bad_input", "\"{}\" is one word too many for {}. {hint}", bare[fields.len()], spoken(command.name));
+        fail!("bad_input", "\"{}\" is one word too many for {}. {hint}", bare[fields.len()], command.name);
     }
     for (field, word) in fields.into_iter().zip(bare) {
         put(&mut line.args, field, word, stdin)?;
@@ -125,14 +125,9 @@ fn places(command: &Command, words: &[String]) -> Vec<&'static Field> {
 }
 
 fn unknown_option(command: &Command, option: &str) -> Error {
-    let known: Vec<String> = command.fields.iter().map(|f| format!("--{}", spoken(f.name()))).collect();
+    let known: Vec<String> = command.fields.iter().map(|f| format!("--{}", f.name())).collect();
     let known = if known.is_empty() { "It has none.".into() } else { format!("Options: {}.", some(known, 99)) };
-    err!("bad_input", "{} has no option --{}. {known}", spoken(command.name), option.split('=').next().unwrap_or(option))
-}
-
-/// A name as it is written on the command line.
-fn spoken(name: &str) -> String {
-    name.replace('_', "-")
+    err!("bad_input", "{} has no option --{}. {known}", command.name, option.split('=').next().unwrap_or(option))
 }
 
 /// A command, and where the agent works if it has just got something to do.
@@ -203,7 +198,7 @@ pub fn render_error(error: &Error) -> String {
 
 pub fn help(setup: &[(&str, &str)]) -> String {
     let (rare, words): (Vec<_>, Vec<_>) = commands::visible().partition(|c| c.is(Mark::Person));
-    let rare: Vec<String> = rare.iter().map(|c| c.name).chain(setup.iter().map(|(name, _)| *name)).map(spoken).collect();
+    let rare: Vec<String> = rare.iter().map(|c| c.name).chain(setup.iter().map(|(name, _)| *name)).map(String::from).collect();
     let words: Vec<String> = words.iter().map(|c| format!("  {:<8} {}", c.name, first_sentence(c.about))).collect();
     format!(
         "Knujia: version control and a place to work together, for agents.\n\n\
@@ -221,8 +216,8 @@ fn first_sentence(text: &str) -> &str {
 }
 
 pub fn help_for(command: &Command) -> String {
-    let needed: Vec<String> = command.fields.iter().filter(|f| f.missing == Missing::Fails).map(|f| format!(" <{}>", spoken(f.name()))).collect();
-    let mut out = vec![format!("knujia {}{}", spoken(command.name), needed.concat()), String::new(), command.about.to_string()];
+    let needed: Vec<String> = command.fields.iter().filter(|f| f.missing == Missing::Fails).map(|f| format!(" <{}>", f.name())).collect();
+    let mut out = vec![format!("knujia {}{}", command.name, needed.concat()), String::new(), command.about.to_string()];
     if !command.fields.is_empty() {
         out.push(String::new());
     }
@@ -234,7 +229,7 @@ pub fn help_for(command: &Command) -> String {
             Kind::List(_) => " Can be repeated.".into(),
             _ => String::new(),
         };
-        out.push(format!("  --{:<10} {}", spoken(field.name()), format!("{}{more}", field.about).trim_start()).trim_end().to_string());
+        out.push(format!("  --{:<10} {}", field.name(), format!("{}{more}", field.about).trim_start()).trim_end().to_string());
     }
     out.join("\n")
 }

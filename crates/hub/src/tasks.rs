@@ -3,6 +3,7 @@
 use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
+use crate::show::change_line;
 use crate::{Topic, answers, crew, names, near, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
@@ -16,7 +17,7 @@ pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
             Some(id) => id,
             None if a.state.is_none() => return add_new(tx, ctx.who, a),
             // Whoever only says what state wants means the one they are on.
-            None => work::current(tx, &ctx.who.name)?.and_then(|w| w.task).ok_or_else(|| err!("bad_input", "You are on no task, so say with task which one."))?,
+            None => work::current(tx, &ctx.who.name)?.and_then(|w| w.task).ok_or_else(|| err!("bad_input", "You are on no task, so say which one: task <id>."))?,
         };
         change(tx, ctx.who, &tx.task(id)?, a)
     })
@@ -61,7 +62,7 @@ fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
     };
     let Some(title) = title else {
         if a.tasks.is_empty() {
-            return Err(err!("bad_input", "Give it a title, or say with task which one to change."));
+            return Err(err!("bad_input", "Give it a title, or say which one to change: task <id>."));
         }
         return Ok(reply! { "tasks": lines(tx, &add(tx, who, &a.tasks, &origin)?)? });
     };
@@ -291,11 +292,11 @@ fn change(tx: &Tx, who: &Caller, task: &Task, a: &Args) -> Result<Reply> {
 
 fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str) -> Result<()> {
     if state == TaskWord::Cancelled && task.is_goal() && !who.person {
-        return Err(err!("not_yours", "{} is what a person wishes for, and only a person gives that up.", task.id).status(403).next("Tell them why with say, to=person, and what you would do instead in options."));
+        return Err(err!("not_yours", "{} is what a person wishes for, and only a person gives that up.", task.id).status(403).next("Tell them why, and what you would do instead: say --to person --options <what you would do>."));
     }
     // What nobody is on belongs to everybody.
     if let Some(whose) = task.agent.as_ref().filter(|whose| !who.person && ![*whose, &task.made_by].contains(&&who.name)) {
-        return Err(err!("not_yours", "Only {whose} can say that {} is {state}.", task.id).status(403).next(format!("Tell them: say with to={}.", task.id)));
+        return Err(err!("not_yours", "Only {whose} can say that {} is {state}.", task.id).status(403).next(format!("Tell them: say --to {}.", task.id)));
     }
     if state == TaskWord::Done && note.is_empty() && task.state != TaskState::Done {
         return Err(err!("note_needed", "Say in \"note\" what came out of {}.", task.id).next("A task that changes files closes by itself when its work lands."));
@@ -362,7 +363,7 @@ pub fn cancel(tx: &Tx, by: &str, task: &Task, why: &str) -> Result<()> {
     }
     let stuck: Vec<Task> = tx.all("JOIN task_needs n ON n.task = tasks.id WHERE n.needs = ?1 AND tasks.state = 'open'", (task.id,))?;
     for t in stuck {
-        let text = format!("{} \"{}\" waits for {}, which was cancelled. Change its \"needs\" with task, or cancel it too.", t.id, t.title, task.id);
+        let text = format!("{0} \"{1}\" waits for {2}, which was cancelled. Say what it needs now: task {0} --needs <ids>. Or cancel it too: task {0} --state cancelled --note <why>.", t.id, t.title, task.id);
         talk::tell(tx, &[&t.made_by], &text, Some(t.id))?;
     }
     Ok(())
@@ -470,7 +471,8 @@ pub fn describe(view: &View, task: &Task) -> Result<Reply> {
         "spec": &task.spec,
         "wish": wish,
         "result": &task.result,
-        "builds_on": builds_on.iter().map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 300))).collect::<Vec<_>>(),
+        // Of many, what they did is enough. Why is in each.
+        "builds_on": builds_on.iter().map(|c| if builds_on.len() > 3 { change_line(c) } else { format!("{}. {}", change_line(c), short(&c.why, 300)) }).collect::<Vec<_>>(),
         "messages": talk::thread(view, task.id)?,
     })
 }

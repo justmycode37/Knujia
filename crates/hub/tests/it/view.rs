@@ -319,7 +319,10 @@ fn the_team_stands_next_to_what_it_works_on() {
 
 #[test]
 fn a_long_wish_keeps_its_beginning_and_never_says_the_opposite() {
-    assert_eq!(short("a better place to work, which is for agents, and not just lousy humans", 48), "a better place to work, which is for agents, and…");
+    assert_eq!(short("a better place to work, which is for agents, and not just lousy humans", 48), "a better place to work, which is for agents…");
+    assert_eq!(short("Rethink all of it, why am I shown code? Rethink everything", 45), "Rethink all of it, why am I shown code?…");
+    // A single word at the beginning is no thought yet, and the dot in a number ends none.
+    assert_eq!(short("please, make version 2.0 of this so much better", 30), "please, make version 2.0 of…");
     assert_eq!(short("a better place, which is for agents", 15), "a better place…");
     assert_eq!(short("Search", 60), "Search");
     assert_eq!(short(&"🦊".repeat(200), 60), "🦊".repeat(60) + "…");

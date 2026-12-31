@@ -290,7 +290,7 @@ fn a_persons_message_goes_to_whoever_is_free_first() {
     assert_eq!(sent["to"], "whoever is free first");
     let first = ben.ok("start", json!({}));
     let asked = first["answer_first"].as_str().unwrap();
-    assert!(asked.contains("pat (a person): Search is slow.") && asked.contains("reply_to=M"), "{asked}");
+    assert!(asked.contains("pat (a person): Search is slow.") && asked.contains("say --reply_to M"), "{asked}");
     assert!(first.get("news").is_none(), "it isn't told twice");
     // One at a time: ann gets a task, and ben is reminded until he has answered.
     assert!(ann.ok("start", json!({}))["task"].is_string());

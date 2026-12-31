@@ -137,6 +137,48 @@ fn two_directories_of_one_agent_come_together() {
 }
 
 #[test]
+fn another_directory_finds_what_is_left_after_landing() {
+    let world = World::with(&[("a.txt", "")]);
+    world.check("true");
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.land("One");
+    ann.write("a.txt", "1\n2\n");
+    ann.save();
+    let mut elsewhere = ann.elsewhere();
+    elsewhere.save();
+    elsewhere.write("a.txt", "1\n2\n3\n");
+    let line = world.line();
+    world.settled();
+    drop(line);
+    // What is left is handed in, so it is no longer something that takes any edits.
+    ann.land("Two");
+    let saved = elsewhere.save();
+    assert_eq!((elsewhere.read("a.txt").as_str(), &saved["to_settle"]), ("1\n2\n3\n", &json!(null)), "{saved:#}");
+    assert_eq!(world.count("SELECT count(*) FROM workspaces WHERE state = 'active'"), 1);
+}
+
+#[test]
+fn another_directory_finds_the_work_that_its_loose_edits_went_to() {
+    let world = World::with(&[("a.txt", "")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.start("Two");
+    ann.ok("task", json!({ "task": "T3", "state": "done", "note": "Nothing to do." }));
+    ann.write("b.txt", "loose\n");
+    ann.save();
+    let mut elsewhere = ann.elsewhere();
+    elsewhere.save();
+    elsewhere.write("b.txt", "loose\nmore\n");
+    ann.start("One");
+    let saved = elsewhere.save();
+    assert_eq!((elsewhere.read("a.txt").as_str(), elsewhere.read("b.txt").as_str()), ("1\n", "loose\nmore\n"), "{saved:#}");
+    assert_eq!(world.count("SELECT count(*) FROM workspaces WHERE state = 'active'"), 1);
+}
+
+#[test]
 fn a_file_deleted_here_and_edited_there_is_something_to_settle() {
     let world = World::with(&[("a.txt", "old\n")]);
     let mut ann = world.agent("ann");

@@ -43,7 +43,7 @@ struct Handed {
 pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
     let people = ctx.project.read(|view| crate::names::for_people(view, a.people.as_deref().unwrap_or_default()))?;
     let work_out = |view: &View| {
-        let nothing = || err!("nothing_to_land", "There are no edits to land.").status(409).next("If the task needs none, close it with task: state=done, and say why in note.");
+        let nothing = || err!("nothing_to_land", "There are no edits to land.").status(409).next("If the task needs none, close it: task --state done --note <why>.");
         let w = work::current(view, &ctx.who.name)?.ok_or_else(nothing)?;
         if let Some(submission) = w.review {
             return Err(err!("in_review", "You are on the review of {submission}.").status(409).next("Give your verdict with review. What you repaired goes along with it."));
@@ -381,7 +381,7 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
     let Some(task) = task else { return Ok(()) };
     tasks::free(tx, task.id)?;
     tx.run("UPDATE tasks SET updated = ?1 WHERE id = ?2", (now(), task.id))?;
-    let text = format!("{text}\n{id} is open again. If nobody wants it any more, close it: task {id} with state cancelled and a note.", id = task.id);
+    let text = format!("{text}\n{id} is open again. If nobody wants it any more, close it: task {id} --state cancelled --note <why>.", id = task.id);
     talk::tell(tx, &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))?;
     Ok(())
 }

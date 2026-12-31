@@ -757,12 +757,14 @@ fn times(n: u32) -> String {
     }
 }
 
-/// The beginning of a long wish, up to a whole word. Never its end too: a lost "not" in between
+/// The beginning of a long wish, up to where a thought ends, or else a whole word. Never its end too: a lost "not" in between
 /// would make it say the opposite.
 pub fn short(text: &str, most: usize) -> String {
     let Some((end, next)) = text.char_indices().nth(most) else { return text.into() };
     let start = &text[..end];
     let whole = if next.is_whitespace() { start } else { start.rsplit_once(char::is_whitespace).map_or(start, |(whole, _)| whole) };
+    let is_end = |(at, c): &(usize, char)| ",;:.!?".contains(*c) && whole[at + 1..].chars().next().is_none_or(char::is_whitespace) && at * 2 >= end;
+    let whole = whole.char_indices().rev().find(is_end).map_or(whole, |(at, _)| &whole[..=at]);
     format!("{}…", whole.trim_end_matches(|c: char| c.is_whitespace() || ",;:.".contains(c)))
 }
 

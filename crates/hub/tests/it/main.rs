@@ -7,6 +7,7 @@ mod care;
 mod desk;
 mod killed;
 mod guards;
+mod hints;
 mod landing;
 mod mirror;
 mod races;

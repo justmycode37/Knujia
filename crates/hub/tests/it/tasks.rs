@@ -134,6 +134,24 @@ fn a_goal_and_its_parts_are_one_call() {
 }
 
 #[test]
+fn of_many_parts_a_goal_says_only_what_they_did() {
+    let world = World::new();
+    let mut ann = world.agent("ann");
+    for parts in [3, 4] {
+        let tasks: Vec<Value> = (0..parts).map(|n| json!({ "title": format!("Part {n} of {parts}") })).collect();
+        ann.ok("task", json!({ "title": format!("All {parts}"), "tasks": tasks }));
+        for _ in 0..parts {
+            let part = next(&mut ann);
+            ann.write(&part, "done\n");
+            ann.land(&part);
+        }
+        let builds_on = ann.ok("start", json!({}))["builds_on"].clone();
+        assert_eq!((builds_on.as_array().unwrap().len(), builds_on.to_string().contains("Because.")), (parts, parts == 3), "{builds_on:#}");
+        ann.ok("task", json!({ "state": "done", "note": "All of it." }));
+    }
+}
+
+#[test]
 fn a_long_wish_keeps_all_its_words() {
     let mut ann = World::new().agent("ann");
     let words = "Search has to find umlauts, also when somebody writes them as two letters, and it must stay fast\nSee src/search.rs";

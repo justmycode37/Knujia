@@ -330,7 +330,7 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
     ctx.commit(|tx| {
         let (w, id) = match work::current(tx, &ctx.who.name)?.map(|w| (w.review, w)) {
             Some((Some(id), w)) => (w, id),
-            _ => return Err(err!("not_reviewing", "You are on no review.").status(409).next("Call start with S5 to review a certain submission, or without anything for the best next thing.")),
+            _ => return Err(err!("not_reviewing", "You are on no review.").status(409).next("start <submission> is the review of a certain one, and start alone the best next thing.")),
         };
         let s = tx.submission(id)?;
         merging::check_settled(tx, &w)?;
@@ -343,7 +343,7 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
                 let still = weaker(tx, &**tx, s.base_tree, w.tree)?;
                 let file = |line: &str| line.split([':', ',']).next().unwrap_or_default().to_string();
                 if let Some(less) = mine.iter().find(|m| still.iter().any(|s| file(s) == file(m))) {
-                    return Err(err!("weaker", "What you changed takes away something that keeps mistakes out: {less}.").status(409).next("Put it back and call review again. If it should go, call review with verdict=changes: its author gets your files, and somebody else looks at them."));
+                    return Err(err!("weaker", "What you changed takes away something that keeps mistakes out: {less}.").status(409).next("Put it back and call review again. If it should go, call review --verdict changes: its author gets your files, and somebody else looks at them."));
                 }
             }
             if !join(tx, &s, &w)? {

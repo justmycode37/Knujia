@@ -337,6 +337,9 @@ fn however_long_a_difference_is_all_of_it_can_be_read() {
     ann.start("Two places");
     ann.write("src/worker.rs", &WORKER.replace("Does the jobs", "Does all jobs").replace("is_none", "is_some"));
     ann.save();
+    ann.ok("save", json!({ "note": "A long story." }));
+    let whole = follow(&mut ben, "show ann --path src/worker.rs");
+    assert_eq!(whole.as_object().unwrap().keys().collect::<Vec<_>>(), ["agent", "on", "src/worker.rs"], "only whose it is, and the difference");
     let some = follow(&mut ben, "show W2 --path src/worker.rs:9-");
     let some = text(&some["src/worker.rs"]);
     assert!(some.contains("\n@@ 16 tests::it_works()\n") && !some.contains("all jobs"), "{some}");
@@ -358,6 +361,10 @@ fn everything_with_an_id() {
     has(show(&mut ben, "C3"), &["C3 by ann", "Fast", "T2 Fast jobs", "She wants it.", "src/queue.rs: body of Queue::next()"]);
     has(show(&mut ben, "S2"), &["landed as C3", "She wants it."]);
     assert_eq!(render(&show(&mut ben, "C3")).matches("T2 Fast jobs").count(), 1);
+    for id in ["C3", "S2"] {
+        let one = ben.ok("show", json!({ "what": id, "path": "src/queue.rs" }));
+        assert!(one.get("src/queue.rs").is_some() && one.get("why").is_none() && one.get("wished_for").is_none(), "{one:#}");
+    }
     has(show(&mut ben, "T2"), &["T2 Fast jobs (done", "Jobs should not wait for each other.", "C3 by ann"]);
     has(show(&mut ben, "W2"), &["T2 Fast jobs", "landed"]);
     has(show(&mut ben, &save), &["of ann (W2)", "src/worker.rs: body of work()"]);
@@ -541,7 +548,7 @@ fn everything_is_found_where_it_is() {
                 }
                 // It was there once, and the version before that change has it.
                 (None, Ok(reply)) => {
-                    let (path, before) = (text(&reply["it_was_in"]), text(&reply["it_was_in"]).rsplit('=').next().unwrap().to_string());
+                    let (path, before) = (text(&reply["it_was_in"]), text(&reply["it_was_in"]).rsplit(' ').next().unwrap().to_string());
                     let then = ann.ok("show", json!({ "what": format!("job_{name}"), "at": before }));
                     assert!(text(&then["at"]).starts_with(path.split(':').next().unwrap()), "seed {seed}, job_{name}: {reply:#} {then:#}");
                 }
@@ -587,10 +594,10 @@ fn what_is_gone_says_who_took_it_out() {
     ann.files.insert("src/jobs/queue.rs".into(), queue);
     ann.land("Move");
     let gone = show(&mut ann, "polish_it()");
-    assert!(text(&gone["gone"]).starts_with("C3 by ann") && text(&gone["it_was_in"]).ends_with("show src/old.rs:polish_it at=C2"), "{gone:#}");
+    assert!(text(&gone["gone"]).starts_with("C3 by ann") && text(&gone["it_was_in"]).ends_with("show src/old.rs:polish_it --at C2"), "{gone:#}");
     assert!(text(&ann.ok("show", json!({ "what": "src/old.rs:polish_it", "at": "C2" }))["code"]).contains("pub fn polish_it"));
     let file = show(&mut ann, "src/old.rs");
-    assert!(text(&file["gone"]).starts_with("C3 by ann") && file["it_was_in"] == "show src/old.rs at=C2" && file.get("now").is_none(), "{file:#}");
+    assert!(text(&file["gone"]).starts_with("C3 by ann") && file["it_was_in"] == "show src/old.rs --at C2" && file.get("now").is_none(), "{file:#}");
     let moved = show(&mut ann, "src/queue.rs");
     assert_eq!((text(&moved["gone"]).split(' ').next(), &moved["now"]), (Some("C4"), &json!("src/jobs/queue.rs")), "{moved:#}");
     assert!(ann.fails("show", json!({ "what": "never_was_there" })).is("not_found"));
@@ -604,7 +611,7 @@ fn what_somebody_is_just_writing_says_whose_it_is() {
     bob.save();
     for what in ["record", "record()"] {
         let error = ann.fails("show", json!({ "what": what }));
-        assert!(error.is("not_found") && error.next == ["bob is writing it: show src/ledger.py:record at=bob"], "{error:?}");
+        assert!(error.is("not_found") && error.next == ["bob is writing it: show src/ledger.py:record --at bob"], "{error:?}");
     }
     assert!(text(&ann.ok("show", json!({ "what": "src/ledger.py:record", "at": "bob" }))["code"]).contains("def record"));
 }

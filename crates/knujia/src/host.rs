@@ -16,6 +16,7 @@ use std::sync::Arc;
 /// `knujia serve [--host address] [--port number]`: is the hub, until somebody stops it. The first
 /// command that needs a hub on this computer starts it, so nobody has to.
 pub fn serve(words: &[String]) -> Result<()> {
+    local::let_go();
     let (mut host, mut port) = ("127.0.0.1", 7420);
     for pair in words.chunks(2) {
         match pair {

@@ -79,7 +79,8 @@ main > section > h2:first-child { margin-bottom: 1.25rem; }
 main > .part { display: flex; flex-direction: column; gap: inherit; } main > .part:empty { display: none; } main > .part:first-child, #news { flex: 1 0 auto; } main > #asks { flex: none; }
 main header { text-align: center; }
 
-.thing { text-align: center; }
+/* The product itself, right below the headline. It fills the space that is there anyway, so it moves nothing. */
+.thing { height: 2.5rem; margin: 1.5rem 0 -4rem; text-align: center; } .thing + .lines { margin-top: 8rem; } .quiet > .thing, .part > .thing { margin-bottom: 0; }
 
 /* What has nothing to show is a line */
 .lines { display: grid; justify-content: center; gap: .5rem; margin-top: 4rem; } .lines a { display: flex; align-items: center; gap: 1rem; padding: .375rem .75rem; border-radius: 16px; text-align: left; } .lines .mark { font-size: 2.25rem; } .lines b { font-size: 1.125rem; font-weight: 600; } .lines a:hover { background: var(--surface); }

@@ -723,11 +723,11 @@ fn land_answers_with_the_outcome_if_it_is_known_in_a_moment() {
     ann.start("Numbers");
     let waits = |answer: &knujia_hub::Answer| answer.until == [Topic::Landing];
     let land = json!({ "summary": "One", "why": "-" });
-    let line = world.line();
     // Nobody knows yet how long that check takes.
     ann.write("a.txt", &CODE.replace("one", "1"));
     let first = ann.send("first", "land", land.clone()).unwrap();
     assert!(!waits(&first), "{:?}", first.reply);
+    let line = world.line();
     world.settled();
     assert_eq!(ann.again("first", "land", land.clone())["landed"], "C3");
     drop(line);

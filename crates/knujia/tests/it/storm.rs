@@ -12,7 +12,7 @@ use std::fs;
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Random numbers that are the same every time. What happens at the same time isn't, so a seed
 /// only makes it likely to see something again.
@@ -55,10 +55,11 @@ struct Hand<'w> {
 
 impl Hand<'_> {
     fn call(&mut self, words: &[&str]) -> Said {
+        let begun = Instant::now();
         let said = self.player.say(words);
         let code = said.reply["error"]["code"].as_str().unwrap_or_default();
         if var("TALK").is_ok() {
-            eprintln!("{:?} {words:?} -> {}", self.player.dir.file_name(), said.reply);
+            eprintln!("{:?} {words:?} {:.1?} -> {}", self.player.dir.file_name(), begun.elapsed(), said.reply);
         }
         // Anything else would mean that a part of the storm never happens.
         assert!(said.ok || EXPECTED.contains(&code), "{:?} {words:?}: {:#}", self.player.name, said.reply);
@@ -71,8 +72,7 @@ impl Hand<'_> {
         self.said.push((word, to.into()));
     }
 
-    /// Settles all conflicts: what is on trunk stays where it is, and what is new comes after it. If
-    /// two agents moved the same line to different places, it would be in both of them.
+    /// Settles all conflicts: what is on trunk stays where it is, and what is new comes after it.
     fn keep_both(&self) {
         for (path, text) in self.player.files() {
             if !text.contains("\n>>>>>>> trunk: ") {
@@ -82,7 +82,10 @@ impl Hand<'_> {
             let mut part = 0;
             for line in text.lines() {
                 match line {
-                    _ if line.starts_with("<<<<<<< yours: ") => part = 1,
+                    _ if line.starts_with("<<<<<<< yours: ") => {
+                        assert_eq!(part, 0, "markers inside of markers: {text}");
+                        part = 1;
+                    }
                     "||||||| before" => part = 2,
                     "=======" => part = 3,
                     _ if line.starts_with(">>>>>>> trunk: ") => {
@@ -99,6 +102,9 @@ impl Hand<'_> {
                     },
                 }
             }
+            // Two directories may have settled the same collision in another order.
+            let mut seen = BTreeSet::new();
+            settled.retain(|line| seen.insert(*line));
             self.player.write(&path, &(settled.join("\n") + "\n"));
         }
     }
@@ -250,11 +256,13 @@ fn storm(seed: u64) {
 
     // The storm is over. Everybody finishes what they have, and what others have left behind.
     let mut hands: Vec<Hand> = hands.into_iter().map(|hand| hand.into_inner().unwrap()).collect();
-    let mut rounds = 0;
-    while hands.iter_mut().map(Hand::finish).filter(|more| *more).count() > 0 {
-        rounds += 1;
+    // All at the same time, because start waits as long as somebody else may still bring something.
+    let finish = |hand: &mut Hand| {
+        let rounds = (0..300).take_while(|_| hand.finish()).count();
         assert!(rounds < 300, "seed {seed}: this never ends");
-    }
+        rounds
+    };
+    while std::thread::scope(|scope| hands.iter_mut().map(|hand| scope.spawn(|| finish(hand))).collect::<Vec<_>>().into_iter().map(|hand| hand.join().unwrap()).sum::<usize>()) > 0 {}
     hands.iter_mut().for_each(|hand| _ = hand.call(&["save"]));
     for (word, to) in hands.iter().flat_map(|hand| &hand.said) {
         // Whoever has two directories hears it in one of them.

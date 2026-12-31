@@ -46,6 +46,9 @@
       range.value = at; range.setAttribute('aria-valuetext', frames[front].dataset.name);
       people.forEach((p, i) => p.classList.toggle('at', i === front));
       if (when.textContent !== frames[front].dataset.name) when.textContent = frames[front].dataset.name;
+      // Its name stands on the hand, and a long one stays above the ground.
+      const all = time.clientWidth, half = when.offsetWidth / 2 - 24;
+      when.style.left = `${100 * Math.max(half, Math.min(all - half, all * at / last)) / all}%`;
     }
   }
   /** Goes to a moment, and opens or closes the row behind it. Everything moves in one loop. */

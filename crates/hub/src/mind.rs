@@ -490,10 +490,10 @@ fn left_behind(ctx: &Ctx) -> Result<Option<String>> {
         let edited = near::footprint(view, &w)?.in_words(3);
         let text = match (w.review, w.task) {
             (Some(review), _) => format!("{review} waits for your review. Give it with review."),
-            (_, Some(task)) if edited.is_empty() => format!("{task} is still yours, and nothing is done. Give it back with task, state \"open\", or go on."),
-            (_, Some(task)) => format!("{task} hasn't landed: {edited}. Land it. If you can't, save with a note, so that the next one can go on."),
+            (_, Some(task)) if edited.is_empty() => format!("{task} is still yours, and nothing is done. Give it back: task {task} --state open. Or go on."),
+            (_, Some(task)) => format!("{task} hasn't landed: {edited}. Land it. If you can't, say what is left, so that the next one can go on: save --note <what is left>."),
             _ if edited.is_empty() => return Ok(None),
-            _ => format!("These edits belong to nothing yet: {edited}. Land them, or say with save and a note what they are."),
+            _ => format!("These edits belong to nothing yet: {edited}. Land them, or say what they are: save --note <what they are>."),
         };
         Ok(Some((w.id, text)))
     })?;

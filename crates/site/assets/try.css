@@ -22,7 +22,7 @@ main.trying { overflow: hidden; max-width: none; height: 100dvh; min-height: 0; 
 .ground { position: absolute; left: -1.5rem; right: -1.5rem; top: 3.25rem; height: .5rem; border-radius: 9px; background: linear-gradient(90deg, var(--step) calc(1.5rem + (100% - 3rem) * var(--now)), var(--step-open) 0); }
 .who { position: absolute; left: calc(100% * var(--x)); bottom: calc(100% - 3.25rem - 1px); margin-left: -1.125rem; height: 2.25rem; font-size: 1rem; } .who .mark { display: block; transition: scale .3s var(--ease), translate .3s var(--ease); transform-origin: 50% 100%; } .who.at .mark { scale: 1.3; translate: 0 -.3125rem; }
 .hand { position: absolute; left: calc(100% * var(--p, 0)); top: 2.875rem; width: 1.25rem; height: 1.25rem; margin-left: -.625rem; border-radius: 99px; background: var(--blue); box-shadow: 0 0 0 4px var(--canvas); transition: scale .2s var(--ease); pointer-events: none; }
-.when { position: absolute; left: calc(100% * var(--p, 0)); top: 4.5rem; width: max-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9375rem; font-weight: 500; translate: calc(-100% * var(--p, 0)) 0; pointer-events: none; }
+.when { position: absolute; left: calc(100% * var(--p, 0)); top: 4.5rem; width: max-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9375rem; font-weight: 500; translate: -50% 0; pointer-events: none; }
 .time input { position: absolute; z-index: 2; inset: .25rem -.625rem .5rem; width: calc(100% + 1.25rem); height: 6rem; opacity: 0; cursor: grab; margin: 0; touch-action: none; } .time input:active { cursor: grabbing; } .time:has(input:active) .hand { scale: 1.25; } .time:has(input:focus-visible) .hand { outline: 2px solid var(--blue); outline-offset: 6px; }
 
 .unfinished { flex: none; padding: 0 4rem 1.75rem; text-align: center; font-size: .9375rem; font-weight: 500; }
@@ -40,6 +40,6 @@ main.trying { overflow: hidden; max-width: none; height: 100dvh; min-height: 0; 
 @media (max-width: 47.99rem) {
   .trying > .part { padding: 0 .75rem; } .room { margin-top: .75rem; } .frame { --w: 100cqw; }
   /* The way out and what one can do stand below, so nothing covers the thing */
-  .time { width: calc(100% - 3rem); height: 6.25rem; } .when { left: 50%; translate: -50% 0; }
+  .time { width: calc(100% - 3rem); height: 6.25rem; }
   .part:has(> .tools) { padding-bottom: 4.25rem !important; } .out { top: auto; bottom: .75rem; left: .75rem; } .tools { right: .75rem; bottom: .75rem; }
 }

@@ -1,5 +1,6 @@
 //! A real hub without a server, and agents whose directories are in memory.
 
+use crate::hints;
 use knujia_core::commands::{Call, Mark, find};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::merge::has_markers;
@@ -325,7 +326,10 @@ impl Agent {
         let desk = find(command)?.is(Mark::Desk).then_some(desk);
         self.project.heard(&self.who.name, &self.got.iter().map(String::as_str).collect::<Vec<_>>())?;
         self.got.clear();
-        self.project.call(&self.who, id, &call, desk.as_ref(), &blobs)
+        let answer = self.project.call(&self.who, id, &call, desk.as_ref(), &blobs);
+        // Whatever an agent is told to call has to work.
+        hints::check(&answer.as_ref().map_or_else(Error::to_json, |answer| answer.reply.clone().into()));
+        answer
     }
 
     /// A call that no client makes.

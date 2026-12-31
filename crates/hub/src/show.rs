@@ -45,7 +45,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use things::change_line;
+pub use things::change_line;
 
 /// The first and the last of some lines. They count from 1.
 type Lines = std::ops::RangeInclusive<usize>;

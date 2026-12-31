@@ -1,6 +1,8 @@
 //! The real program, from the outside.
 
 mod attack;
+#[path = "../../../hub/tests/it/hints.rs"]
+mod hints;
 mod mcp;
 mod person;
 mod player;
@@ -43,10 +45,10 @@ fn help_names_every_word() {
     }
     assert!(!help.contains("recall") && !help.contains("  keep"));
     // What nobody needs by heart is only named, and tells about itself when asked.
-    assert!(help.contains(" bring-in, ") && help.contains(" connect, ") && help.lines().count() < 20, "{help}");
+    assert!(help.contains(" bring_in, ") && help.contains(" connect, ") && help.lines().count() < 20, "{help}");
     assert!(knujia(dir.path(), &["help", "connect"], "").0.starts_with("knujia connect\n\nTell "));
     let (land, _) = knujia(dir.path(), &["help", "land"], "");
-    assert!(land.starts_with("knujia land <summary> <why>\n") && land.contains("--ruled-out"), "{land}");
+    assert!(land.starts_with("knujia land <summary> <why>\n") && land.contains("--ruled_out"), "{land}");
     assert_eq!(knujia(dir.path(), &["land", "--help"], ""), (land, true));
 }
 

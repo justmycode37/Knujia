@@ -131,6 +131,21 @@ fn a_check_decides_what_lands() {
     assert_eq!(failed["not_landed"], "It fails the check \"whole\".", "{failed:#}");
 }
 
+/// On macOS a program that starts two at once can't keep the pipe of one from the other.
+#[test]
+fn a_hub_holds_nothing_of_whoever_has_started_it() {
+    let world = World::with(&[]);
+    world.kill();
+    let knujia = world.command();
+    let mut shell = std::process::Command::new("/bin/sh");
+    shell.args(["-c", r#""$0" show 3>&1 >/dev/null 2>&1"#]).arg(knujia.get_program()).current_dir(&world.dir).env_clear();
+    shell.envs(knujia.get_envs().filter_map(|(name, value)| Some((name, value?))));
+    let (done, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(shell.output()));
+    let out = end.recv_timeout(std::time::Duration::from_secs(30)).expect("the end of its output").unwrap();
+    assert!(out.status.success());
+}
+
 #[test]
 fn a_hub_that_an_agent_has_started_keeps_none_of_its_tools() {
     let world = World::with(&[("a.txt", "a\n"), (".gitignore", ".claude\n")]);
@@ -162,7 +177,7 @@ fn whoever_waits_wakes_up_when_what_a_task_needs_has_landed() {
         kim.write("a.txt", "b\n");
         kim.land("The first part");
         let begun = waiting.join().unwrap();
-        assert!(begun["task"].as_str().unwrap().ends_with("Second"), "{begun}");
+        assert!(begun["task"].as_str().is_some_and(|task| task.ends_with("Second")), "{begun}");
     });
     assert_eq!(ben.read("a.txt"), "b\n");
 }

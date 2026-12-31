@@ -449,7 +449,7 @@ fn before_it_stops_an_agent_hears_once_what_it_leaves_behind() {
     let mut ann = at_work(&world, "ann");
     replace(&mut ann, "src/main.rs", "hello", "bye");
     let end = |agent: &mut Agent| agent.ok("keep", json!({ "moment": "end" }))["before_you_stop"].clone();
-    assert_eq!(end(&mut ann), "T2 hasn't landed: start() in src/main.rs. Land it. If you can't, save with a note, so that the next one can go on.");
+    assert_eq!(end(&mut ann), "T2 hasn't landed: start() in src/main.rs. Land it. If you can't, say what is left, so that the next one can go on: save --note <what is left>.");
     assert_eq!(end(&mut ann), Value::Null);
     ann.land("Bye");
     assert_eq!(end(&mut ann), Value::Null);

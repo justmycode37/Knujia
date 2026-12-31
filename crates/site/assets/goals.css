@@ -24,7 +24,7 @@
 .goals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 4.5rem; margin-top: -2.5rem; }
 /* What stands next to each other stands on one line, whatever its height, and so do the words below */
 .goals > li:not(.lead-on), .goals > li:not(.lead-on) > .goal { display: grid; grid-row: span 2; grid-template-rows: subgrid; }
-.goals > li { margin-bottom: 3.5rem; } .goals > li:not(.lead-on) .goal > :not(h2) { order: -1; align-self: end; } .goal .card { padding-top: 3rem; } .goal .made > .on { gap: .25rem; } .goal .stage > .mark { display: none; }
+.goals > li { margin-bottom: 3.5rem; } .goals > li:not(.lead-on) .goal > :not(h2) { order: -1; align-self: end; } .goal .card { padding-top: 3rem; } .goal .made > .on { gap: .25rem; }
 .words.stage { place-content: center; padding: 1.5rem 2rem; text-align: center; } .words.stage p { font-size: 1.75rem; font-weight: 600; line-height: 1.15; letter-spacing: -.03em; text-wrap: balance; }
 .goal { gap: 1rem 0; border-radius: 1.5rem; outline-offset: .75rem; }
 .goal h2 { text-align: center; font-size: 1.125rem; text-wrap: balance; }

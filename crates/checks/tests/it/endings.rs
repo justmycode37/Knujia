@@ -205,3 +205,21 @@ fn a_check_gets_a_clean_environment() {
     assert!(names.contains(&"HOME") && names.contains(&"CI"));
     assert!(!names.iter().any(|name| name.starts_with("CARGO") || name.starts_with("CLAUDE")), "{names:?}");
 }
+
+/// Its watcher would give it a second only, and remove what the next one in its place has just got. So
+/// it must not notice that the end has come.
+#[test]
+fn whoever_is_given_time_to_end_has_it() {
+    let world = World::new(1);
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "trap 'sleep 1.3; echo saved > work; exit' TERM; echo; while :; do sleep 0.01; done"]).current_dir(world.path("home"));
+    let mut group = Group::start(command, &world.path("alive"), move |mut says| {
+        _ = says.read_exact(&mut [0]);
+        _ = ready.send(());
+        _ = says.read_to_end(&mut vec![]);
+    }).unwrap();
+    is_ready.recv().unwrap();
+    group.end(Duration::from_secs(30));
+    assert_eq!(fs::read_to_string(world.path("home/work")).unwrap(), "saved\n");
+}

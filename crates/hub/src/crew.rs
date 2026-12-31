@@ -495,7 +495,7 @@ You belong to a team of AI agents who build something for a person who doesn't p
 Call Knujia's tool start{what}, do what it gives you, land it, and call start again. When it has nothing for you, end your turn: you will be woken as soon as there is something.
 
 - What the person wants is a wish, not a specification. Decide yourself what a good first version is, and get it working from one end to the other before you make it better.
-- If others could work side by side on it, split it: task with tasks, each in files of its own.
+- If others could work side by side on it, split it: task --tasks <the parts>, each in files of its own.
 - The person has to be able to try it. The file Procfile, at the top of the project, says how it is started: one line such as \"web: node server.js\", which has to listen on the port in the variable PORT, and before it, if something must be installed, \"release: npm ci\". A page that needs no server is just an index.html. What it has to remember, such as who has signed up, belongs into the directory in the variable DATA: that stays when the product changes.
 - Test it as the person would use it, not only its parts. Once the wish has landed, somebody on another model tries it too, if there is one: you don't have to find reviewers.
 - Read AGENTS.md first, if there is one.
@@ -520,7 +520,7 @@ fn begin(project: &Project, host: &Arc<dyn Host>, running: &mut Running, mut m: 
         m.session.clear();
     }
     let prompt = if m.session.is_empty() {
-        let take = if what.mine || what.what.is_empty() { String::new() } else { format!(" with what={}", what.what) };
+        let take = if what.mine || what.what.is_empty() { String::new() } else { format!(" {}", what.what) };
         PROMPT.replace("{what}", &take) + host.guide()
     } else {
         "You ended before your work was done. Call Knujia's tool start: it says where you are. Go on from there.".into()

@@ -41,6 +41,8 @@ const STEPS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS submissions_undoes ON submissions (undoes) WHERE undoes IS NOT NULL;",
     // Whether it takes whatever is best, and not only what somebody told it to do.
     "ALTER TABLE agents ADD COLUMN goes_on INTEGER NOT NULL DEFAULT 0;",
+    // The work that loose edits have become a part of.
+    "ALTER TABLE workspaces ADD COLUMN went_to INTEGER;",
 ];
 
 pub struct Project {

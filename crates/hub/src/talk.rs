@@ -94,7 +94,7 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
             return Err(err!("yourself", "You are {}.", who.name).next("Say who else it is for."));
         }
         if to.target.is_empty() {
-            return Err(err!("no_reader", "Who is it for?").next("Say it with to, or answer a message with reply_to."));
+            return Err(err!("no_reader", "Who is it for?").next("say --to <name>, or to answer a message: say --reply_to <message>."));
         }
         let by_person = original.as_ref().map_or(Ok(false), |m| tx.is_person(&m.sender))?;
         // Asking back is no answer, except to a person: they see that somebody takes care of it, and
@@ -187,7 +187,7 @@ fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) ->
             }
             return Ok((id.to_string(), readers, rank::GROUP));
         }
-        Some(Ref::Message(id)) => return Err(err!("bad_reader", "{id} is a message.").next(format!("Answer it with reply_to={id}."))),
+        Some(Ref::Message(id)) => return Err(err!("bad_reader", "{id} is a message.").next(format!("Answer it: say --reply_to {id}."))),
         Some(id) => {
             if let Some(agent) = whose(tx, &id)? {
                 return Ok((name.into(), vec![agent], direct));
@@ -267,7 +267,7 @@ fn readers_of_answer(tx: &Tx, who: &Caller, m: &Message, asks: bool, to: &mut To
     if replaces || is_own {
         m.target.split(", ").filter(|name| !name.is_empty()).try_for_each(|name| add_readers(tx, who, name, asks, to))?;
     } else if m.sender.is_empty() {
-        return Err(err!("no_reader", "{} is from the hub, which reads no messages.", m.id).next("Say who it is for with to."));
+        return Err(err!("no_reader", "{} is from the hub, which reads no messages.", m.id).next("Say who it is for: say --to <name>."));
     }
     if replaces {
         to.reach([m.sender.clone()], rank::ANSWER);
@@ -568,7 +568,7 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
         line += &format!("\nTo choose from: {}", crate::show::one_line(&m.options.join(" | "), 1_000));
     }
     if person && m.state == Talk::Open && let Some(agent) = &m.agent {
-        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say with reply_to={0}, in plain words. If there is something to build, make it a goal: task with asked_in={0}.", m.id) };
+        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say --reply_to {0}, in plain words. If there is something to build, make it a goal: task --asked_in {0}.", m.id) };
     }
     Ok(line)
 }

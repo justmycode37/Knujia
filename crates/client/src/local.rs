@@ -210,6 +210,14 @@ fn path_of_a_person() -> Option<OsString> {
     std::env::join_paths(std::env::split_paths(&path).filter(|dir| !own.iter().any(|own| dir.starts_with(own)))).ok()
 }
 
+/// Closes what whoever started us had open. For what stays, before it opens anything: who reads the output
+/// of another program to its end would wait for us. On macOS nobody who starts two at once can prevent that.
+pub fn let_go() {
+    let open: Vec<i32> = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    // SAFETY: nothing in here has opened a file yet, so none of them belongs to anybody.
+    open.into_iter().filter(|fd| *fd > 2).for_each(|fd| _ = unsafe { libc::close(fd) });
+}
+
 /// How long a hub may take to begin, and to end.
 const SLOW: Duration = Duration::from_secs(20);
 

@@ -242,7 +242,7 @@ async fn a_look_at_the_page_gets_only_the_parts_that_changed() {
 
     // At first everything comes, in the version that the page already has.
     let first = next().await;
-    assert_eq!(first.as_object().unwrap().len(), 5);
+    assert_eq!(first.as_object().unwrap().len(), 4);
     for (_, html) in first.as_object().unwrap() {
         assert!(page.contains(html.as_str().unwrap()), "{html}");
     }
@@ -264,7 +264,9 @@ async fn the_product_runs_under_an_address_of_its_own_and_can_be_pulled_through_
     assert!(page.status == 200 && page.text.contains("<iframe") && !page.text.contains("class=\"time\""));
     let first = s.shows("opus-1", "A first page", "<h1>One</h1>");
     s.shows("opus-1", "A better page", "<h1>Two</h1>");
-    assert!(site.get("/p/p").await.text.contains("href=\"/p/p/try\""));
+    // It stands before the news, so nobody has to scroll for it.
+    let today = site.get("/p/p").await.text;
+    assert!(today.contains("href=\"/p/p/try\"") && today.find("Try it") < today.find("A better page"), "{}", seen(&today));
 
     let page = site.get("/p/p/try").await;
     let address = page.text.split("<iframe src=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();

@@ -83,24 +83,28 @@ pub fn agent(look: &Look, name: &str) -> Result<Reply> {
         None => reply.put("on", "nothing"),
     }
     let last: Vec<Change> = view.all("WHERE agent = ?1 ORDER BY id DESC LIMIT 3", (name,))?;
-    reply.put("landed", look.fit(last.iter().map(change_line), 3, ""));
+    reply.put("landed", look.fit(last.iter().filter(|_| look.within.is_empty()).map(change_line), 3, ""));
     Ok(reply)
 }
 
 /// What somebody is on, and their edits.
 fn workspace(look: &Look, w: &Workspace) -> Result<Reply> {
     let state = if w.state == WorkState::Active { String::new() } else { format!(", {}", w.state) };
-    let mut reply = reply! { "on": format!("{}: {}{state}", w.id, work::doing(look.view, w)?), "note": short(&w.note, 1200) };
-    let last = landing::last(look.view, w.id)?;
-    if last.as_ref().is_some_and(|s| s.state == Landing::Open) {
-        reply.put("held_up", checking::held_up(look.view, &w.agent)?);
+    let mut reply = reply! { "on": format!("{}: {}{state}", w.id, work::doing(look.view, w)?) };
+    // Whoever asks for a file wants the difference.
+    if look.within.is_empty() {
+        reply.put("note", short(&w.note, 1200));
+        let last = landing::last(look.view, w.id)?;
+        if last.as_ref().is_some_and(|s| s.state == Landing::Open) {
+            reply.put("held_up", checking::held_up(look.view, &w.agent)?);
+        }
+        reply.put("landing", last.and_then(|s| match s.state {
+            Landing::Open => Some(format!("{} is in line", s.id)),
+            Landing::Collided | Landing::Failed | Landing::Changes => Some(format!("{} came back ({}), start says why", s.id, s.state)),
+            _ => None,
+        }));
+        reply.put("to_settle", w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>());
     }
-    reply.put("landing", last.and_then(|s| match s.state {
-        Landing::Open => Some(format!("{} is in line", s.id)),
-        Landing::Collided | Landing::Failed | Landing::Changes => Some(format!("{} came back ({}), start says why", s.id, s.state)),
-        _ => None,
-    }));
-    reply.put("to_settle", w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>());
     edits(look, [w.base_tree, w.tree], &w.id.to_string(), &w.base.to_string(), &mut reply)?;
     Ok(reply)
 }
@@ -162,15 +166,15 @@ fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
         "submission": format!("{id} by {}, {} ago: {}", s.agent, ago(s.at), one_line(&s.summary, 160)),
         "state": s.change.map_or_else(|| s.state.to_string(), |c| format!("{} as {c}", s.state)),
         "waits_for": if s.state == Landing::Open { landing::gates(look.view, &s)? } else { vec![] },
-        "reviews": reviews::visible(look.view, look.who, &s)?.iter().map(|r| short(r, 600)).collect::<Vec<_>>(),
+        "reviews": reviews::visible(look.view, look.who, &s)?.iter().filter(|_| look.within.is_empty()).map(|r| short(r, 600)).collect::<Vec<_>>(),
     };
     told(look, reply, s.task, [&s.why, &s.ruled_out], &s.detail, [s.base_tree, s.tree], &id.to_string(), s.base)
 }
 
 /// What somebody landed or wants to land: for what, why, how it went, and the edits.
 fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [&str; 2], detail: &serde_json::Map<String, serde_json::Value>, trees: [Hash; 2], id: &str, before: ChangeId) -> Result<Reply> {
-    // Whoever reads on in a file knows them already.
-    if look.lines.is_none() {
+    // Whoever asks for a file wants the difference. The rest is the same for each of them.
+    if look.within.is_empty() {
         // A wish says itself what it is.
         reply.put("for", task.map(|t| look.view.task(t)).transpose()?.filter(|t| !t.is_goal()).map(|t| format!("{} {}", t.id, one_line(&t.title, 160))));
         reply.put("wished_for", wish(look.view, task)?);

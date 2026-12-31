@@ -46,7 +46,7 @@ pub fn search(look: &Look, what: &str) -> Result<Reply> {
         keys.extend(names.iter().map(|name| words::wanted(name)));
     }
     if keys.is_empty() && look.within.is_empty() {
-        return Err(err!("not_found", "There is no word in \"{}\" to look for.", short(what, 80)).status(404).next("Add a word that stands near it, or say where with path."));
+        return Err(err!("not_found", "There is no word in \"{}\" to look for.", short(what, 80)).status(404).next("Add a word that stands near it, or say where with --path."));
     }
     let mut wanted = Wanted { words: vec![], exact };
     for key in keys.into_iter().take(12) {
@@ -64,7 +64,7 @@ pub fn search(look: &Look, what: &str) -> Result<Reply> {
     let Some(best) = hits.first().map(|h| h.score) else { return gone(look, what)?.map_or_else(|| Err(nothing(look, what)?), Ok) };
     let mut seen = HashSet::new();
     hits.retain(|h| h.score > best * 0.35 && seen.insert(h.place.clone()));
-    let narrower = "narrow it with another word, or with path";
+    let narrower = "narrow it with another word, or with --path";
     Ok(reply! {
         "found": look.fit(hits.into_iter().map(|h| h.line), SHOWN, narrower),
         "and": more.then(|| format!("There are more files that have this: {narrower}")),
@@ -248,7 +248,7 @@ fn gone(look: &Look, what: &str) -> Result<Option<Reply>> {
             let is_part = |at: Option<&u8>| at.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
             if memmem::find_iter(&text, name).any(|at| !is_part(at.checked_sub(1).and_then(|at| text.get(at))) && !is_part(text.get(at + name.len()))) {
                 let c = look.view.get_change(id)?;
-                return Ok(Some(reply! { "gone": change_line(&c), "it_was_in": format!("{path}: show {path}:{name} at={}", ChangeId(id.0 - 1)) }));
+                return Ok(Some(reply! { "gone": change_line(&c), "it_was_in": format!("{path}: show {path}:{name} --at {}", ChangeId(id.0 - 1)) }));
             }
         }
     }
@@ -261,7 +261,7 @@ pub fn gone_path(look: &Look, path: &str) -> Result<Option<Reply>> {
     let (moved, touched) = (last("moved_from")?, last("path")?);
     let now = moved.as_ref().filter(|(id, _)| touched.as_ref().is_none_or(|(last, _)| last <= id)).map(|(_, now)| now.clone());
     let Some((id, _)) = moved.into_iter().chain(touched).max_by_key(|(id, _)| *id) else { return Ok(None) };
-    Ok(Some(reply! { "gone": change_line(&look.view.get_change(id)?), "now": now, "it_was_in": format!("show {path} at={}", ChangeId(id.0 - 1)) }))
+    Ok(Some(reply! { "gone": change_line(&look.view.get_change(id)?), "now": now, "it_was_in": format!("show {path} --at {}", ChangeId(id.0 - 1)) }))
 }
 
 /// There is nothing. What comes near it?
@@ -290,7 +290,7 @@ fn not_landed(look: &Look, what: &str) -> Result<Option<String>> {
     for w in near::others(look.view, &look.who.name, None)? {
         for file in near::footprint(look.view, &w)?.files.iter().filter(|f| f.path.starts_with(&look.within)) {
             if let Some(c) = file.changes.iter().find(|c| c.name == name || last(&c.name) == name) {
-                return Ok(Some(format!("{} is writing it: show {}:{} at={}", w.agent, file.path, c.name, w.agent)));
+                return Ok(Some(format!("{} is writing it: show {}:{} --at {}", w.agent, file.path, c.name, w.agent)));
             }
         }
     }

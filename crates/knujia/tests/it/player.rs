@@ -1,5 +1,6 @@
 //! Agents as they really are: a directory on a disk, a command line, and a program that speaks MCP.
 
+use crate::hints;
 use crate::world::World;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -91,6 +92,7 @@ impl Player<'_> {
         let out = self.command(words).arg("--json").output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         let reply = serde_json::from_str(&text).unwrap_or_else(|_| json!(text + &String::from_utf8_lossy(&out.stderr)));
+        hints::check(&reply);
         Said { reply, ok: out.status.success() }
     }
 

@@ -173,7 +173,8 @@ fn a_wish_brings_somebody_in() {
     until(&world, "somebody starts", || computer.starts().len() == 1);
     let (agent, _, words) = &computer.starts()[0];
     assert_eq!(agent, "claude");
-    for part in ["Call Knujia's tool start with what=T1", "THE GUIDE", "--permission-prompts none", "--mcp-config {\"servers\":0} --settings {\"hooks\":0}"] {
+    crate::hints::check_text(words);
+    for part in ["Call Knujia's tool start T1, ", "THE GUIDE", "--permission-prompts none", "--mcp-config {\"servers\":0} --settings {\"hooks\":0}"] {
         assert!(words.contains(part), "{part} isn't in {words}");
     }
     assert!(seat(&world, "claude").working);
@@ -271,7 +272,7 @@ fn a_question_of_a_person_wakes_one_agent_and_it_still_knows_what_it_said() {
     until(&world, "somebody comes to answer", || computer.starts().len() == 1);
     settle(&world);
     let (agent, _, words) = computer.starts().remove(0);
-    assert!(words.contains("what=M1"), "{words}");
+    assert!(words.contains("start M1,"), "{words}");
     assert_eq!(computer.starts().len(), 1, "one is enough");
     let mut answering = world.agent(&agent);
     let asked = answering.ok("start", json!({ "what": "M1" }));
@@ -310,7 +311,7 @@ fn a_big_wish_gets_several_models_and_never_two_for_the_same_task() {
     let titles: Vec<&str> = world.project.crew().unwrap().iter().map(|seat| seat.title).collect();
     assert!(["Claude", "GPT", "Gemini"].iter().all(|title| titles.contains(title)), "{titles:?}");
     // They start at the same time, so either may be the first.
-    for take in ["what=T3", "what=T4"] {
+    for take in ["start T3,", "start T4,"] {
         assert_eq!(starts[1..].iter().filter(|start| start.2.contains(take)).count(), 1, "{starts:?}");
     }
 }
@@ -331,7 +332,7 @@ fn what_was_wished_for_is_tried_by_somebody_who_has_not_built_it() {
     assert!(author.fails("start", json!({ "what": "T2" })).is("not_for_you"));
     until(&world, "the other one comes", || computer.starts().len() == 2);
     let (name, _, words) = &computer.starts()[1];
-    assert!(name == "codex" && words.contains("what=T2"), "{words}");
+    assert!(name == "codex" && words.contains("start T2,"), "{words}");
     let mut other = world.agent("codex");
     let job = other.ok("start", json!({ "what": "T2" }));
     assert!(job["spec"].as_str().unwrap().starts_with("A page for my friends\n"), "{job}");
@@ -636,7 +637,7 @@ fn a_person_brings_somebody_in_for_something_and_only_once() {
     assert_eq!(ann.again("x", "bring_in", args), first);
     until(&world, "it starts", || computer.starts().len() == 1);
     let words = &computer.starts()[0].2;
-    assert!(words.contains("what=T1") && words.contains("--model claude-opus-5-6"), "{words}");
+    assert!(words.contains("start T1,") && words.contains("--model claude-opus-5-6"), "{words}");
 }
 
 #[test]
@@ -893,7 +894,7 @@ fn work_that_makes_the_checks_weaker_brings_somebody_in_who_looks_at_it() {
     assert!(handed["checked_differently"].is_array(), "{handed:#}");
     until(&world, "somebody else starts", || computer.starts().len() == 2);
     let (second, _, words) = &computer.starts()[1];
-    assert!(*second != first && words.contains("what=S2"), "{second}: {words}");
+    assert!(*second != first && words.contains("start S2,"), "{second}: {words}");
     // If nobody comes, it doesn't wait for ever.
     world.project.write(|tx| tx.run("DELETE FROM agents WHERE name = ?1", (second,)).map(drop)).unwrap();
     world.project.write(|tx| tx.run("UPDATE submissions SET at = 0", ()).map(drop)).unwrap();

@@ -3,10 +3,11 @@
 //! it, the hub's data, other slots, agents' directories, other processes, and ways to have others act
 //! for it. The programs of the agents that the hub starts get the same walls.
 //!
-//! On macOS that is Seatbelt. It can't be put inside another one, so a hub that runs in one (our own
-//! tests do, as a check) starts its commands without: the outer one holds them. One gap is left,
-//! because no rule closes it: a process can read the arguments and variables of others of the same
-//! person. So nothing secret belongs in either.
+//! None can be put inside another one, so a hub that runs in one (our own tests do, as a check) starts
+//! its commands without: the outer one holds them.
+//!
+//! On macOS that is Seatbelt. One gap is left, because no rule closes it: a process can read the
+//! arguments and variables of others of the same person. So nothing secret belongs in either.
 //!
 //! On Linux it is Landlock, from Linux 5.13. Without it nothing runs. Signals to others are only
 //! refused from 6.12. Sockets that are files, such as Docker's, it can't refuse: a check may use
@@ -56,7 +57,9 @@ pub struct Walls {
 pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp: &str) -> Result<()> {
     // Both systems know only real paths.
     let real = |paths: &[PathBuf]| paths.iter().map(|path| path.canonicalize().unwrap_or_else(|_| path.clone())).collect();
-    let closed = [&walls.closed[..], &shared()].concat();
+    // On Linux, .NET keeps private keys next to its programs.
+    let keys: Vec<_> = walls.open.iter().filter(|path| path.ends_with(".dotnet")).map(|path| path.join("corefx")).collect();
+    let closed = [&walls.closed[..], &shared(), &keys].concat();
     let own = walls.own.iter().map(|path| itself(path)).collect::<Result<_>>()?;
     let alive = walls.alive.as_deref().map(real_file);
     if let Some(alive) = alive.as_ref().filter(|alive| !alive.exists()) {
@@ -66,6 +69,16 @@ pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp
     make_dir(dir, home)?;
     make_dir(dir, tmp)?;
     live_in(command, &dir.join(home), &dir.join(tmp), alive.as_deref())
+}
+
+/// Keeps what the hub has open from a program that it starts: one that runs for long would hold the output
+/// of another, whose reader then waits for it. Linux opens nothing that could be passed on.
+pub fn only_its_own(command: &mut Command) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: between fork and exec it makes system calls only. What isn't open is an error that harms nobody.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, || Ok((3..libc::getdtablesize()).for_each(|fd| _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))));
+    }
 }
 
 /// The real path of a file that may not be there yet.
@@ -206,7 +219,12 @@ mod system {
     /// The last rule that fits counts.
     fn profile(walls: &Walls) -> String {
         let below = |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<String>();
-        let (closed, open, own) = (below(&walls.closed), below(&walls.open), below(&walls.own));
+        let own = below(&walls.own);
+        // The last rule that fits counts, so whatever lies in something else comes after it.
+        let closed = walls.closed.iter().map(|path| (path, "(deny file-read* (subpath PATH)) (allow file-read-metadata (subpath PATH))"));
+        let mut read: Vec<_> = closed.chain(walls.open.iter().map(|path| (path, "(allow file-read* (subpath PATH))"))).collect();
+        read.sort_by_key(|(path, _)| path.components().count());
+        let read: String = read.iter().map(|(path, rule)| rule.replace("PATH", &quoted(path))).collect();
         let alive = walls.alive.iter().map(|path| format!("(allow file-write-data (literal {}))", quoted(path))).collect::<String>();
         let roots = walls.own.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
         let roots = if roots.is_empty() { roots } else { format!("(deny file-write-unlink file-write-create {roots})") };
@@ -217,9 +235,9 @@ mod system {
         // Sockets that are files belong to others: Docker, the SSH agent.
         format!(
             r#"(version 1) (allow default)
-            (deny file-read* {closed} (regex #"/\.knujia(/|$)"))
-            (allow file-read-metadata {closed})
-            (allow file-read* {open} (literal "/dev/null"))
+            (deny file-read* (regex #"/\.knujia(/|$)"))
+            {read}
+            (allow file-read* (literal "/dev/null"))
             (deny file-write*)
             (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/ptmx")
                 (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
@@ -302,7 +320,17 @@ mod system {
         check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0, 1) })
     }
 
+    /// Whether this is behind such a wall already. From in there `/` can't be listed, so nobody could
+    /// say what is to stay open, and nothing would start behind a second one.
+    fn inside() -> bool {
+        let marked = rustix::process::getrlimit(rustix::process::Resource::Locks).current.is_some();
+        marked && std::fs::read_dir("/").is_err()
+    }
+
     pub fn confine(command: &mut Command, walls: &Walls) -> Result<()> {
+        if inside() {
+            return Ok(());
+        }
         let rules = rules(walls).map_err(|error| {
             err!("no_walls", "This Linux can't keep programs in their place: {error}").next("It takes Linux 5.13 or newer, with Landlock turned on: \"landlock\" has to be in /sys/kernel/security/lsm. Until then nothing runs here.")
         })?;
@@ -313,7 +341,7 @@ mod system {
             command.pre_exec(move || {
                 if let Some(mark) = mark {
                     let limit = libc::rlimit { rlim_cur: mark, rlim_max: mark };
-                    // Inside of another one it can't be set, and the outer one ends everything.
+                    // It can't be more than an administrator allows. Then only the process group ends.
                     libc::setrlimit(libc::RLIMIT_LOCKS, &raw const limit);
                 }
                 check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
@@ -356,7 +384,9 @@ mod system {
         };
         let closed = [&walls.closed[..], &["/run/user".into(), "/dev".into()]].concat();
         around(Path::new("/"), &closed, &|path| allow(path, READ));
-        walls.open.iter().for_each(|path| allow(path, READ));
+        for open in &walls.open {
+            if closed.iter().any(|c| c.starts_with(open)) { around(open, &closed, &|path| allow(path, READ)) } else { allow(open, READ) }
+        }
         walls.own.iter().chain(&walls.alive).for_each(|path| allow(path, READ | WRITE));
         ["null", "zero", "full", "random", "urandom", "ptmx", "pts", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
         Ok(fd)

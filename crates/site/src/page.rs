@@ -157,8 +157,8 @@ pub fn feed(said: &[Said], quiet_about: bool) -> Html {
 }
 
 /// A character by itself: large, with something to say.
-pub fn alone(n: u32, state: &str, title: &str, lead: &str) -> Html {
-    html! { section class="quiet" { (mark(n, state, "huge", None)) h1 { (title) } @if !lead.is_empty() { p class="lead" { (lead) } } } }
+pub fn alone(n: u32, state: &str, title: &str, lead: &str, thing: &Html) -> Html {
+    html! { section class="quiet" { (mark(n, state, "huge", None)) h1 { (title) } @if !lead.is_empty() { p class="lead" { (lead) } } (thing) } }
 }
 
 /// "Three", for the beginning of a sentence.

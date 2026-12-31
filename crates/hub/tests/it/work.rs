@@ -96,7 +96,7 @@ fn undo_goes_back_to_what_was_saved_and_forward_again() {
     let mut ann = world.agent("ann");
     // Whoever wants something gone that has landed hears how.
     let nothing = ann.fails("undo", json!({}));
-    assert!(nothing.is("nothing_to_undo") && nothing.next[0].contains("what=C12"), "{nothing:?}");
+    assert!(nothing.is("nothing_to_undo") && nothing.next[0].contains("undo <change>"), "{nothing:?}");
     ann.start("One");
     assert!(ann.fails("undo", json!({})).is("nothing_to_undo"));
     ann.write("a.txt", "good\n");
@@ -236,7 +236,7 @@ fn undo_of_a_path_leaves_the_rest_alone() {
     ann.ok("undo", json!({ "what": "." }));
     assert_eq!(ann.read("a.txt"), "a\n");
     let nothing = ann.fails("undo", json!({ "what": "a.txt" }));
-    assert!(nothing.is("nothing_to_undo") && nothing.next[0].contains("at=C12"), "{nothing:?}");
+    assert!(nothing.is("nothing_to_undo") && nothing.next[0].contains("undo a.txt --at <change>"), "{nothing:?}");
     assert!(ann.fails("undo", json!({ "what": "b.txt" })).is("not_found"));
     assert!(ann.fails("undo", json!({ "at": "C2" })).is("bad_input"));
 }
