@@ -81,7 +81,8 @@ The client says with its next call which answers arrived (`x-knujia-got`). What 
 How things stand with a submission or a task replaces what the reader hasn't heard about it yet.
 
 The hub remembers for every agent which version of which file, and which lines, it has seen (`seen`): what the hub gave it, what it landed itself, and what its program read (the hook reports it).
-So it hears of a new signature, and of what is gone or moved, if it has read it or begun to call it; of a changed body only if it has looked at just that, or edits it, and then only when `save` has brought it; never of comments, formatting, or private parts of a file that it doesn't edit (`mind.rs`).
+When `save` brings a new trunk, it hears of a new signature, and of what is gone or moved, if it has read it or begun to call it; of a changed body only if it has looked at just that, or edits it; never of comments, formatting, or private parts of a file that it doesn't edit (`mind.rs`).
+Before that it hears only of what its own edits rely on. The rest may change again before it matters.
 `near.rs` does the same for work that hasn't landed: two agents in one function, or edits that won't merge. That one calls what the other changes is said once it is on trunk, as nobody ever did anything about it before ([the trial](../bench/trial/MINDS.md)).
 Both hear it once, and again only if it gets worse. The first note of the other one comes by itself, later ones along with other news. Silence means: as before.
 After `recall`, and when a new conversation begins, the hub forgets what the agent has read and been told, so it hears again what is still so.
@@ -190,6 +191,6 @@ Bodies are packets (`core/wire.rs`): a JSON head and file contents behind it. Pl
 
 *Fields that always say the same*: how long to wait, whether trunk may come in where it collides, numbers for urgency, keys for tasks of one call. 69 agents filled them in alike, or wrongly, so the hub does it by itself.
 
-## Performance
+## Speed
 
-Measured in `bench/`. Every command under 5 ms from process start to exit on a project with 100,000 files, any question to `show` under 10 ms in the hub, a hub that serves 1,000 agents, and storage smaller than a Git pack. A change that makes one of these worse needs a reason.
+With 100,000 files, 100,000 changes and 200 agents on a busy laptop, from the start of the process to its end, in the middle: a hook takes 6 to 12 ms, `say` 8, `show` 13, `save` 14, and `land` without checks 45 ([how it was measured](../bench/speed.md)). An empty program takes 4 there, `git status` 1,500, and a merge with Git 3,000. The hub needs 60 MB. A change that makes one of these worse needs a reason.
