@@ -303,11 +303,8 @@ fn whoever_comes_back_goes_on_from_the_last_one_who_had_the_task() {
 #[test]
 fn files_that_cannot_be_stored_stay_where_they_are() {
     let world = World::with(&[("a.txt", "a\n")]);
-    world.project.set_policy(knujia_core::policy::Policy { max_file_mb: 1, ..Default::default() }).unwrap();
     let mut ann = world.agent("ann");
     ann.start("One");
-    let big = "x".repeat((1 << 20) + 1);
-    ann.write("big.bin", &big);
     ann.write("A.TXT", "clash\n");
     ann.write("fine.txt", "fine\n");
     let deep = "d/".repeat(101) + "deep.txt";
@@ -315,14 +312,14 @@ fn files_that_cannot_be_stored_stay_where_they_are() {
     for _ in 0..2 {
         let saved = ann.save();
         let list = saved["not_saved"].to_string();
-        for why in ["big.bin: over the limit of 1 MB", "A.TXT: its name clashes", "deep.txt: its name lies in more than 100 directories"] {
+        for why in ["A.TXT: its name clashes", "deep.txt: its name lies in more than 100 directories"] {
             assert!(list.contains(why), "{saved:#}");
         }
-        assert_eq!((ann.read("big.bin").len(), ann.read("A.TXT").as_str()), (big.len(), "clash\n"));
+        assert_eq!(ann.read("A.TXT"), "clash\n");
     }
     ann.land("One");
     assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt", "fine.txt"]);
-    assert_eq!(ann.read("big.bin").len(), big.len());
+    assert_eq!(ann.read("A.TXT"), "clash\n");
 }
 
 #[test]

@@ -130,7 +130,7 @@ fn a_number_climbs_with_every_change_that_anybody_would_notice() {
     let world = World::new();
     let (goal, _) = wish(&world, "Opening it should take less than 100 ms", &[]);
     let measure = Some(Measure { unit: "ms".into(), goal: 100.0, more: false, wish: Some(goal) });
-    let check = Check { name: "open".into(), run: "./open".into(), timeout_s: 60, paths: vec![], measure, offline: false };
+    let check = Check { measure, ..Check::new("open", "./open") };
     world.project.set_policy(Policy { checks: vec![check], ..Policy::default() }).unwrap();
     let mut trees = vec![];
     for (i, (number, people)) in [(900.0, ""), (880.0, ""), (400.0, "Pictures load later"), (398.0, "Nobody notices this"), (120.0, "")].into_iter().enumerate() {
@@ -173,6 +173,24 @@ fn today_tells_what_is_new_since_the_last_visit() {
     made(&fresh, "ben", None, "", json!({}));
     sql(&fresh, "INSERT INTO tasks (title, spec, priority, state, made_by, wish, people, result, at, updated) VALUES ('As it was', '', 1, 'done', 'ben', '', '', '', 1, 1)");
     assert!(fresh.project.today(0).unwrap().untouched);
+}
+
+#[test]
+fn what_was_taken_back_and_brought_back_is_there_again() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("Faster");
+    ann.write("a.txt", "two\n");
+    ann.ok("land", json!({ "summary": "Two", "why": "Because.", "people": "Search is faster\nTwice as fast." }));
+    let better = || world.project.today(0).unwrap().better.into_iter().map(|o| o.id).collect::<Vec<_>>();
+    let id = better()[0];
+    let said = || world.project.outcome(id).unwrap().say;
+    let mut last = id.to_string();
+    for is_there in [false, true, false] {
+        ann.ok("undo", json!({ "what": last, "why": "Not like this." }));
+        last = world.project.read(|view| view.head()).unwrap().id.to_string();
+        assert_eq!((better().contains(&id), said().as_str()), (is_there, if is_there { "Twice as fast." } else { "This was taken back." }), "after {last}");
+    }
 }
 
 #[test]
@@ -303,12 +321,11 @@ fn the_team_stands_next_to_what_it_works_on() {
 }
 
 #[test]
-fn long_wishes_keep_their_beginning_and_their_end() {
-    let long = "I want to be able to look for a photo by what is on it without having to be online at all";
-    let cut = short(long, 60);
-    assert!(cut.chars().count() <= 60 && cut.starts_with("I want to be able") && cut.ends_with("online at all"), "{cut}");
+fn a_long_wish_keeps_its_beginning_and_never_says_the_opposite() {
+    assert_eq!(short("a better place to work, which is for agents, and not just lousy humans", 48), "a better place to work, which is for agents, and…");
+    assert_eq!(short("a better place, which is for agents", 15), "a better place…");
     assert_eq!(short("Search", 60), "Search");
-    short(&"🦊".repeat(200), 60);
+    assert_eq!(short(&"🦊".repeat(200), 60), "🦊".repeat(60) + "…");
 }
 
 #[test]

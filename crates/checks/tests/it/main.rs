@@ -1,6 +1,6 @@
-use knujia_checks::{Ended, Outcome, Products, Running, Slots, Stop, run, start};
+use knujia_checks::{Ended, Outcome, Preview, Products, Running, Slots, Stop, run, start};
 use knujia_core::objects::{Draft, FileRef, Kind, MemoryStore, EMPTY_TREE};
-use knujia_core::policy::{Check, Measure, Preview};
+use knujia_core::policy::{Check, Measure};
 use knujia_core::{Hash, Result};
 use std::fs;
 use std::io::{Read, Write};
@@ -56,11 +56,14 @@ impl World {
 }
 
 fn slots(dir: &std::path::Path, count: usize) -> Slots {
-    Slots::new(&dir.join("hub/slots"), count, &dir.join("home"), &[&dir.join("hub")]).unwrap()
+    let slots = Slots::new(&dir.join("hub/slots"), count, &dir.join("home"), &[&dir.join("hub")]).unwrap();
+    // These tests are about something else than the disk of whoever runs them.
+    slots.keep_free(0);
+    slots
 }
 
 fn check(line: &str) -> Check {
-    Check { name: "test".into(), run: line.into(), timeout_s: 100, paths: vec![], measure: None, offline: false }
+    Check { timeout_s: 100, ..Check::new("test", line) }
 }
 
 /// Our own checks run these tests in a sandbox, which on macOS can't hold another one.

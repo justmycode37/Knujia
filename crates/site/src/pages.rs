@@ -94,7 +94,11 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
         class: "wide",
         own: &["today", "outcome"],
         parts: vec![
-            ("news", if better > 0 { news(base, &t) } else { quiet(&t, getting_ready(project)?) }),
+            ("news", html! {
+                // What only the owner of this computer can do something about. It goes away by itself.
+                @if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
+                (if better > 0 { news(base, &t) } else { quiet(&t, getting_ready(project)?) })
+            }),
             ("asks", asks),
             ("thing", html! { @if t.can_try { section class="thing" { h2 { "This is how it is now." } a class="primary" href={ (base) "/try" } { "Try it" } } } }),
             ("said", feed(&project.said(view::Place::Today(since))?, false)),
@@ -159,7 +163,7 @@ fn quiet(t: &Today, ready: Option<String>) -> Html {
 fn begin(project: &Project, base: &str, t: &Today) -> Page {
     let n = t.next.as_ref().map_or(0, |f| f.n);
     let field = html! {
-        form class="begin" method="post" action={ (base) "/wish" } {
+        form class="begin" method="post" action={ (base) "/wish" } data-then={ (base) "/goals" } {
             (mark(n, "waiting", "huge", None))
             h1 { label for="wish" { "What do you want to have?" } }
             div class="shell" {

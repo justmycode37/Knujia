@@ -1,7 +1,7 @@
 // Going through time: the moments stand one behind the other, and pulling the hand lets the later ones fly past.
 // A moment only runs once somebody stops there.
 {
-  const room = $('.room'), time = $('.time'), tools = $('.tools'), when = $('.when'), [beside, take, point] = $$('button', tools);
+  const room = $('.room'), time = $('.time'), tools = $('.tools'), when = $('.when'), [beside, point] = $$('button', tools);
   const frames = $$('.frame', room), people = $$('.who', time ?? tools), last = frames.length - 1, now = +room.dataset.now;
   let at = +room.dataset.at, to = at, open = 0, wide = 0, run = 0, rest = 0, pulling = false, before = 0;
   const near = () => Math.round(at);
@@ -48,7 +48,7 @@
       people.forEach((p, i) => p.classList.toggle('at', i === front));
       if (when.textContent !== frames[front].dataset.name) when.textContent = frames[front].dataset.name;
     }
-    beside.hidden = wide > 0 || front === now; take.hidden = wide > 0 || front >= now;
+    beside.hidden = wide > 0 || front === now;
     if (front === now) { room.classList.remove('two'); beside.setAttribute('aria-pressed', false); }
   }
   /** Goes to a moment, and opens or closes the row behind it. Everything moves in one loop. */
@@ -81,13 +81,13 @@
   const pin = $('.pin'), field = $('textarea', pin), shell = $('.shell', pin), veil = make('<div class="veil"></div>');
   let ring;
   function quiet() { ring?.remove(); veil.remove(); pin.hidden = true; shell.hidden = false; $$('.bubble, [role=status], .trouble', pin).forEach((el) => el.remove()); point.setAttribute('aria-pressed', false); }
-  function tell(frame, x, y, spot, text = '') {
+  function tell(frame, x, y, spot) {
     ring?.remove(); $$('.bubble, [role=status]', pin).forEach((el) => el.remove()); shell.hidden = false; pin.hidden = false;
-    pin.elements.to.value = frame.dataset.who; pin.elements.about.value = frame.dataset.about; pin.elements.spot.value = spot; field.value = text;
+    pin.elements.to.value = frame.dataset.who; pin.elements.about.value = frame.dataset.about; pin.elements.spot.value = spot; field.value = '';
     const all = pin.parentElement.getBoundingClientRect(), up = y > all.height * .6;
     if (spot) { ring = make('<i class="ring"></i>'); Object.assign(ring.style, { left: `${x}px`, top: `${y}px` }); pin.before(ring); }
     Object.assign(pin.style, { left: `${Math.min(all.width - pin.offsetWidth - 8, Math.max(8, x - 28))}px`, top: up ? 'auto' : `${y + 32}px`, bottom: up ? `${all.height - y + 32}px` : 'auto' });
-    field.focus(); field.setSelectionRange(text.length, text.length);
+    field.focus();
   }
   point.onclick = (e) => {
     if (point.getAttribute('aria-pressed') === 'true') return quiet();
@@ -103,7 +103,6 @@
     const r = frame.getBoundingClientRect(), part = (n, of) => `${Math.round(100 * n / of)}%`;
     tell(frame, e.clientX - all.left, e.clientY - all.top, `${part(e.clientX - r.left, r.width)} from the left and ${part(e.clientY - r.top, r.height)} from the top of a window of ${Math.round(r.width)} by ${Math.round(r.height)}`);
   };
-  take.onclick = () => { quiet(); const all = pin.parentElement.getBoundingClientRect(); tell(frames[near()], all.width, all.height - 72, '', 'Please make it the way it was then.'); };
   pin.addEventListener('sent', () => { shell.hidden = true; ring?.remove(); veil.remove(); point.setAttribute('aria-pressed', false); setTimeout(() => { if (shell.hidden) quiet(); }, 5000); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !pin.hidden || veil.isConnected && e.key === 'Escape') { quiet(); point.focus(); } });
 

@@ -1,6 +1,6 @@
 //! A directory and its hub: what every command does before and after itself.
 
-use crate::connection::{Connection, new_id};
+use crate::connection::{Connection, at_once, new_id};
 use crate::slips::Slips;
 use crate::{Answer, local, project_of};
 use knujia_core::objects::{EMPTY_TREE, Edits};
@@ -89,7 +89,7 @@ impl Desk {
     /// A command that works on the directory: edits to the hub, the command, and the directory to
     /// where it should be then.
     pub fn trip(&self, command: &str, args: Value, id: &str, pace: Pace) -> Result<Answer> {
-        let mut folder = self.folder.lock(if pace == Pace::Quick { Duration::from_millis(500) } else { BUSY })?;
+        let mut folder = self.folder.lock(if pace == Pace::Quick { at_once() / 4 } else { BUSY })?;
         let (mut command, mut args, mut id) = (command, args, id.to_string());
         let mut answer: Option<Answer> = None;
         let mut problem = "Files in it keep changing.".to_string();

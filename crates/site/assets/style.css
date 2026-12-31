@@ -122,6 +122,8 @@ main header { text-align: center; }
   .fresh { animation: focus-in .24s var(--ease); }
 }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation: none !important; transition: none !important; } ::view-transition-group(*) { animation: none !important; } }
+/* Without the script nothing can be done here, so nothing looks as if it could. */
+@media (scripting: none) { form[method=post] button, .composer, .shell { display: none; } noscript .silent { margin: auto 0 2rem; text-align: center; } }
 @media (prefers-reduced-transparency: reduce) {
   :root { --glass: #f1f1f2; --glass-hover: #e6e6e8; } @media (prefers-color-scheme: dark) { :root { --glass: #262626; --glass-hover: #333; } }
   .glass, .shell, .composer::before { -webkit-backdrop-filter: none; backdrop-filter: none; }

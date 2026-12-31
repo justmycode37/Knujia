@@ -43,7 +43,7 @@ fn finish(who: &mut Agent) -> bool {
 }
 
 /// What has to be true at any moment.
-fn check(world: &World, seed: u64) {
+pub fn check(world: &World, seed: u64) {
     let bad: Vec<_> = world.trunk().into_iter().filter(|(_, text)| text.contains("bad-") || text.contains("<<<<<<<")).collect();
     assert!(bad.is_empty(), "seed {seed}: trunk fails its check: {bad:?}");
     for (what, sql) in [
@@ -52,6 +52,7 @@ fn check(world: &World, seed: u64) {
         ("told twice", "SELECT count(*) FROM submissions s WHERE (SELECT count(*) FROM messages m WHERE m.text LIKE 'S' || s.id || ' landed as%' OR m.text LIKE 'S' || s.id || ' \"%didn''t land%') > 1"),
         ("not told", "SELECT count(*) FROM submissions s JOIN workspaces w ON w.id = s.workspace WHERE s.state IN ('failed', 'collided', 'changes')
           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.text LIKE 'S' || s.id || ' \"%didn''t land%')"),
+        ("landed although something newer had replaced it", "SELECT count(*) FROM submissions s JOIN changes c ON c.submission = s.id WHERE EXISTS (SELECT 1 FROM submissions n WHERE n.workspace = s.workspace AND n.id > s.id AND n.at < c.at)"),
         ("two at once", "SELECT count(*) FROM (SELECT 1 FROM submissions WHERE state = 'open' GROUP BY workspace HAVING count(*) > 1)"),
     ] {
         assert_eq!(world.count(sql), 0, "seed {seed}: {what}");

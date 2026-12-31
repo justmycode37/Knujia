@@ -1,4 +1,4 @@
-use crate::{Stop, load, sandbox};
+use crate::{Stop, sandbox};
 use knujia_core::objects::{Node, Source, Tree};
 use knujia_core::{Hash, Result, fail};
 use knujia_folder::Folder;
@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The directories in which a project's commands run. They keep what git would ignore, such as
@@ -24,6 +24,8 @@ struct Inner {
     freed: Condvar,
     /// The disk can copy a directory without copying its contents, as far as we know.
     clones: AtomicBool,
+    /// So many bytes always stay free on the disk.
+    keep_free: AtomicU64,
 }
 
 #[derive(Default)]
@@ -45,7 +47,7 @@ struct State {
 /// alive    a file that only commands of this slot may write to, which is how they are found
 /// ```
 pub struct Slot {
-    slots: Slots,
+    pub(crate) slots: Slots,
     number: usize,
     dir: PathBuf,
     /// The files at the top of the snapshot. When they are the same, so are the dependencies.
@@ -74,10 +76,18 @@ impl Slots {
         }
         let closed = closed.iter().filter_map(|path| path.canonicalize().ok()).collect();
         let person = person.canonicalize()?;
-        Ok(Slots(Arc::new(Inner { dir, count: count.max(1), person, closed, state: Mutex::new(State { idle, ..State::default() }), freed: Condvar::new(), clones: AtomicBool::new(true) })))
+        let keep_free = AtomicU64::new(spare(&dir));
+        let state = Mutex::new(State { idle, ..State::default() });
+        Ok(Slots(Arc::new(Inner { dir, count: count.max(1), person, closed, state, freed: Condvar::new(), clones: AtomicBool::new(true), keep_free })))
     }
 
-    /// Waits for a free slot and puts a snapshot in it.
+    /// How many bytes always have to stay free, if it isn't [`spare`].
+    pub fn keep_free(&self, bytes: u64) {
+        self.0.keep_free.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Waits for a free slot and puts a snapshot in it. If there is hardly any room on the disk, that
+    /// is the error `disk_full`.
     pub fn take(&self, source: &dyn Source, tree: Hash, stop: &Stop) -> Result<Slot> {
         let mut slot = self.wait(stop)?;
         match slot.fill(source, tree) {
@@ -86,26 +96,30 @@ impl Slots {
             Err(_) => {
                 // Whatever is wrong with it, a new one is right.
                 remove(&slot.dir);
-                slot.fill(source, tree)?;
+                slot.fill(source, tree).inspect_err(|_| remove(&slot.dir))?;
                 Ok(slot)
             }
         }
     }
 
-    /// Whether a slot is free and the computer has some room, for work that isn't urgent. What is
-    /// urgent never waits for a quiet moment, because there may be none.
-    pub fn spare(&self) -> bool {
-        self.0.state.lock().busy.len() < self.0.count && !load::busy()
+    /// How much room there is on the disk, and how much there should be.
+    pub(crate) fn room(&self) -> (u64, u64) {
+        (rustix::fs::statvfs(&self.0.dir).map_or(u64::MAX, |disk| disk.f_bavail.saturating_mul(disk.f_frsize)), self.0.keep_free.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn count(&self) -> usize {
+    fn is_short(&self) -> bool {
+        let (free, wanted) = self.room();
+        free < wanted
+    }
+
+    /// How many snapshots can be worked on at the same time.
+    pub fn count(&self) -> usize {
         self.0.count
     }
 
     /// When the disk is nearly full, the idle slots go. They are only there to save time.
     fn make_space(&self) {
-        let free = rustix::fs::statvfs(&self.0.dir).map_or(u64::MAX, |disk| disk.f_bavail.saturating_mul(disk.f_frsize));
-        if free < SPARE_DISK {
+        if self.is_short() {
             // With the lock, so that nobody takes one of them meanwhile.
             let mut state = self.0.state.lock();
             state.idle.drain(..).for_each(|number| remove(&self.0.dir.join(number.to_string())));
@@ -151,6 +165,9 @@ impl Slot {
         }
         remove(&self.dir.join("tmp"));
         self.slots.make_space();
+        if self.slots.is_short() {
+            fail!("disk_full", "There is hardly any room on the disk.");
+        }
         for name in ["files", "home", "tmp", "state"] {
             fs::create_dir_all(self.dir.join(name))?;
         }
@@ -202,10 +219,17 @@ impl Drop for Slot {
         state.busy.remove(&self.number);
         state.idle.push(self.number);
         self.slots.0.freed.notify_all();
+        drop(state);
+        // Maybe it was this one that has filled the disk.
+        self.slots.make_space();
     }
 }
 
-const SPARE_DISK: u64 = 5 << 30;
+/// What has to stay free on the disk that a directory is on, because checks may write a lot, and so
+/// may the agents: 5 GB, or a twentieth of a small one.
+pub fn spare(dir: &Path) -> u64 {
+    rustix::fs::statvfs(dir).map_or(0, |disk| (disk.f_blocks.saturating_mul(disk.f_frsize) / 20).min(5 << 30))
+}
 
 /// Download caches of the person, and the files at the top of a project that say who needs them. A
 /// new slot gets copies, so that nothing is downloaded twice.
@@ -228,16 +252,22 @@ const CACHES: [(&str, &[&str]); 13] = [
 /// Makes a home for commands: links to the person's tools, and copies of download caches.
 fn furnish(home: &Path, person: &Path, project: &Tree) -> Result<()> {
     fs::create_dir_all(home)?;
-    let place = |name: &str, put: fn(&Path, &Path) -> bool| {
-        let (from, to) = (person.join(name), home.join(name));
-        if from.exists() && to.parent().is_some_and(|parent| fs::create_dir_all(parent).is_ok()) {
-            put(&from, &to);
-        }
-    };
-    sandbox::TOOLS.iter().for_each(|name| place(name, |from, to| std::os::unix::fs::symlink(from, to).is_ok()));
+    lay_out(home, person);
     let needed = CACHES.iter().filter(|(_, signs)| signs.iter().any(|sign| project.get(sign).is_some()));
-    needed.for_each(|(name, _)| place(name, clone));
+    needed.for_each(|(name, _)| place(home, person, name, clone));
     Ok(())
+}
+
+/// Links to the person's tools in a home that isn't theirs.
+pub fn lay_out(home: &Path, person: &Path) {
+    sandbox::TOOLS.iter().for_each(|name| place(home, person, name, |from, to| std::os::unix::fs::symlink(from, to).is_ok()));
+}
+
+fn place(home: &Path, person: &Path, name: &str, put: fn(&Path, &Path) -> bool) {
+    let (from, to) = (person.join(name), home.join(name));
+    if from.exists() && to.parent().is_some_and(|parent| fs::create_dir_all(parent).is_ok()) {
+        put(&from, &to);
+    }
 }
 
 /// Copies a directory without copying its contents, where the file system can do that. Otherwise

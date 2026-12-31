@@ -28,11 +28,11 @@ const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; kill -9 0";
 
 impl Group {
     /// Starts a line of shell in a slot. It has no input and no terminal.
-    pub fn spawn(slot: &Slot, line: &str, offline: bool, alone: bool, env: &[(&str, &str)]) -> Result<Group> {
+    pub fn spawn(slot: &Slot, line: &str, alone: bool, env: &[(&str, &str)]) -> Result<Group> {
         let mut watcher = Command::new("/bin/sh").args(["-c", WATCH]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
         let start = || -> Result<_> {
             let (mut read, write) = std::io::pipe()?;
-            let command = sandbox::command(slot, offline)
+            let command = sandbox::command(slot)
                 .args(["/bin/sh", "-c", line])
                 .envs(env.iter().copied())
                 .stdin(Stdio::null())

@@ -12,7 +12,7 @@ use hyper::http::request::Parts;
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Method, Request};
 use knujia_core::commands::{Call, Say, Start};
-use knujia_core::objects::{NewObjects, Source};
+use knujia_core::objects::{MAX_FILE, NewObjects, Source};
 use knujia_core::wire::{Blobs, Desk, Request as Asked, Response as Answered, pack, unpack};
 use knujia_core::{Hash, Result, VERSION, err, fail};
 use serde::Deserialize;
@@ -24,8 +24,9 @@ use tokio::time::{Instant, timeout};
 
 /// Memory for all bodies that are on their way in. One that doesn't fit now waits.
 pub const ROOM_KB: usize = 1 << 20;
-/// Besides one file as large as the project allows, a request has at most this.
+/// What a request can have at most, if it brings no files. With them there is room for the largest one.
 const BODY: usize = 16 << 20;
+const FILES: usize = MAX_FILE as usize + (1 << 20);
 /// From here on a body may only come in if the disk has room. What is small may tidy up.
 const LARGE: usize = 64 << 10;
 /// How long nothing at all may come in the middle of a body.
@@ -67,11 +68,15 @@ impl Server {
             return json(json!({ "knujia": VERSION, "pid": std::process::id() }));
         }
         if path[..] == ["login"] && head.method == Method::POST {
+            // Only browsers say this. A website may not guess the digits, or use them up.
+            if head.headers.contains_key("sec-fetch-site") {
+                return Err(err!("no_access", "A website can't use this hub.").status(403));
+            }
             let body = self.receive(head, body, 1000).await?;
             let server = self.clone();
             return self.work(&self.turns, move || server.login(&body)).await;
         }
-        let by = self.caller(head)?;
+        let by = self.caller(&head.headers)?;
         let _place = by.places.clone().try_acquire_owned().map_err(|_| err!("too_many", "{} asks for too much at the same time.", by.who.name).status(429).next("Wait for some of the answers first."))?;
         if head.method != Method::POST {
             return Err(nothing_here());
@@ -196,7 +201,7 @@ impl Server {
             Some(project) => project,
             None => self.work(&self.turns, move || server.hub.project(&name)).await?,
         };
-        let body = self.receive(head, body, BODY.max(((project.policy().max_file_mb as usize) << 20) + (1 << 20))).await?;
+        let body = self.receive(head, body, FILES).await?;
         match what.as_str() {
             "blobs" => self.work(&self.turns, move || keep(&project, &body)).await,
             "gone" => {

@@ -9,7 +9,6 @@ use crate::{Topic, checking, landing, merging, talk, work};
 use knujia_core::commands::{Review, Verdict};
 use knujia_core::ids::SubmissionId;
 use knujia_core::objects::{Draft, FileRef, Source, diff_trees};
-use knujia_core::policy::Reviewers;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, err, reply};
@@ -29,16 +28,16 @@ fn may(view: &View, name: &str, model: &str, s: &Submission) -> Result<bool> {
     if name == s.agent || session(me).is_some_and(|mine| Some(mine) == session(author)) {
         return Ok(false);
     }
-    Ok(view.project.policy().reviewers == Reviewers::Any || differs(model, &s.model) || !another_model_is_here(view, s)?)
+    Ok(differs(model, &s.model) || !another_model_is_here(view, s)?)
 }
 
 fn differs(model: &str, other: &str) -> bool {
     !model.is_empty() && !model.eq_ignore_ascii_case(other)
 }
 
-/// A team of one model still has to be able to land.
+/// Another model finds other mistakes, but a team of one model still has to be able to land.
 fn another_model_is_here(view: &View, s: &Submission) -> Result<bool> {
-    let team: Vec<Agent> = view.all("WHERE NOT person AND name <> ?1", (&s.agent,))?;
+    let team: Vec<Agent> = view.all("WHERE name <> ?1", (&s.agent,))?;
     Ok(team.iter().any(|a| differs(&a.model, &s.model) && view.project.is_here(&a.name)))
 }
 
@@ -52,26 +51,21 @@ pub fn approved(view: &View, s: &Submission) -> Result<bool> {
     Ok(approvals(view, s)?.is_none_or(|given| given >= wanted))
 }
 
-/// How many approvals count. `None` if a person is among them.
+/// How many approvals there are. `None` if a person is among them. Whoever gave one was allowed to,
+/// and that stays so whoever joins the team later.
 fn approvals(view: &View, s: &Submission) -> Result<Option<usize>> {
     let mut count = 0;
     for r in all(view, s.id)?.iter().filter(|r| r.verdict == Verdict::Approve) {
         if is_person(view, &r.agent)? {
             return Ok(None);
         }
-        count += may(view, &r.agent, &r.model, s)? as usize;
+        count += 1;
     }
     Ok(Some(count))
 }
 
 fn is_person(view: &View, name: &str) -> Result<bool> {
     Ok(view.agent(name)?.is_some_and(|a| a.person))
-}
-
-/// Those who are at it right now: with their directory on it, and not silent.
-fn at_it(view: &View, s: SubmissionId) -> Result<Vec<Workspace>> {
-    let all: Vec<Workspace> = view.all("JOIN agents a ON a.workspace = workspaces.id WHERE workspaces.review = ?1 AND workspaces.state = 'active'", (s,))?;
-    Ok(all.into_iter().filter(|w| view.project.is_here(&w.agent)).collect())
 }
 
 /// A submission that waits for a review which this agent may give: the one whose files it knows
@@ -88,7 +82,9 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
             continue;
         }
         let given = approvals(view, &s)?.unwrap_or(wanted);
-        if given + at_it(view, s.id)?.iter().filter(|w| w.agent != who.name).count() >= wanted {
+        // Those who have gone silent lose their workspace, and so their place.
+        let at_it: i64 = view.value("SELECT count(*) FROM workspaces WHERE review = ?1 AND state = 'active' AND agent <> ?2 AND id IN (SELECT workspace FROM agents)", (s.id, &who.name))?.unwrap_or(0);
+        if given + at_it as usize >= wanted {
             continue;
         }
         let knows = knowledge(view, &who.name, &s)?;
@@ -209,8 +205,7 @@ fn what_changed(view: &View, from: Hash, to: Hash) -> Result<Vec<String>> {
 pub fn visible(view: &View, who: &Caller, s: &Submission) -> Result<Vec<String>> {
     let all = all(view, s.id)?;
     let own = all.iter().any(|r| r.agent == who.name);
-    let hidden = view.project.policy().blind_reviews && s.state == Landing::Open && !own && !who.person;
-    if hidden && !all.is_empty() {
+    if s.state == Landing::Open && !own && !who.person && !all.is_empty() {
         return Ok(vec![format!("{} given. What they say is hidden until {} is decided.", all.len(), s.id)]);
     }
     Ok(all.iter().map(line).collect())
@@ -322,17 +317,37 @@ fn propose(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
     Ok(true)
 }
 
+/// The author gets what a reviewer has repaired, and hears of it. `false` if that isn't possible.
+fn hand_over(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
+    let fits = propose(tx, s, from)?;
+    let text = match fits {
+        true => format!("What {} has repaired in {} is in your files now: {}. With undo you get rid of it.", from.agent, s.id, some(work::edited(tx, from)?, 5)),
+        false => format!("What {} has repaired in {} doesn't fit to your files as they are now: show {}.", from.agent, s.id, from.id),
+    };
+    if tx.workspace(s.workspace)?.state == WorkState::Active {
+        talk::tell(tx, "", &[&s.agent], &text, s.task)?;
+    }
+    Ok(fits)
+}
+
 /// A submission is decided, so whoever is still at it can do something else. What they have
 /// repaired goes to its author, or if it has landed, it is work of their own now.
 pub fn over(tx: &Tx, s: &Submission, how: &str) -> Result<()> {
     let landed = tx.submission(s.id)?.state == Landing::Landed;
+    if !landed {
+        // What went along with an approval is nowhere else yet.
+        let approved = "WHERE review = ?1 AND state = 'closed' AND agent IN (SELECT agent FROM reviews WHERE submission = ?1 AND verdict = 'approve')";
+        for w in tx.all::<Workspace>(approved, (s.id,))?.iter().filter(|w| w.has_edits()) {
+            hand_over(tx, s, w)?;
+        }
+    }
     for w in tx.all::<Workspace>("WHERE review = ?1 AND state = 'active'", (s.id,))? {
         let rest = if !w.has_edits() {
             String::new()
         } else if landed {
             work::loosen(tx, &w)?;
             " What you have repaired is your own work now: land it.".into()
-        } else if propose(tx, s, &w)? {
+        } else if hand_over(tx, s, &w)? {
             format!(" {} gets what you have repaired.", s.agent)
         } else {
             format!(" What you have repaired is kept in {}.", w.id)

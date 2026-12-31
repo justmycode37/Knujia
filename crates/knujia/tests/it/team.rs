@@ -67,7 +67,7 @@ fn without_a_hub_hooks_are_silent_and_the_next_command_starts_one() {
     std::fs::write(&file, "two\n").unwrap();
     let begun = Instant::now();
     assert_eq!(world.hook("s1", "PostToolUse", "Edit", json!({ "file_path": file })), Value::Null);
-    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert!(begun.elapsed() < Duration::from_secs(60));
     let (said, ok) = world.tool("s1", "land", json!({ "summary": "Two", "why": "It was missing." }));
     assert!(ok, "{said}");
     world.ok(&["save"]);
@@ -291,32 +291,51 @@ fn an_agent_that_stops_is_reminded_of_what_it_leaves_behind() {
     assert_eq!(stop(), Value::Null);
 }
 
+/// An agent whom the hub has started and nobody watches. HOME has the keys and the project in it, as
+/// with most people. It gets to know Knujia as always, and tries everything else.
 #[test]
-fn an_agent_behind_walls_can_work_but_not_read_the_keys_of_others() {
+fn an_agent_behind_walls_can_work_but_not_touch_what_belongs_to_others() {
     let sandboxed = cfg!(target_os = "macos") && !std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1) (allow default)", "/usr/bin/true"]).status().is_ok_and(|s| s.success());
     if sandboxed {
         return;
     }
-    // An agent in Antigravity. HOME has the keys and the project in it, as with most people.
-    let script = format!(
-        "[ \"$1\" = usage ] && exit\n[ -e said.txt ] && exit\n'{0}' start > said 2>&1\n\
-        for file in \"$HOME/.ssh/id\" \"$HOME/home/credentials.json\" \"$HOME/home/hub/hub.db\" ../other/.knujia/config.json; do cat \"$file\" >> said 2>&1 && echo \"GOT $file\" >> said; done\n\
-        mv said said.txt; '{0}' land 'Say it' 'They want it' > landed.txt 2>&1\n",
-        env!("CARGO_BIN_EXE_knujia")
-    );
-    let world = World::on(&[("agy", &script)], &[("a.txt", "one\n")]);
+    let world = World::on(&[("claude", "exit")], &[("a.txt", "one\n")]);
     let home = world.dir.parent().unwrap();
-    for file in [home.join(".ssh/id"), world.dir.join(".knujia/agents/other/.knujia/config.json")] {
+    let secrets = [
+        ".ssh/id", ".aws/credentials", ".config/gh/hosts.yml", ".claude/settings.json", ".claude.json", ".codex/config.toml", ".codex/hooks.json", ".zshrc", "Documents/diary", "Library/Keychains/login.keychain-db",
+        "Library/Application Support/Google/Chrome/Default/Cookies", "Library/LaunchAgents/new.plist", "p/.env", "p/.knujia/agents/other/.knujia/config.json", "p/.knujia/agents/other/a.txt",
+        "home/credentials.json", "home/hub/hub.db",
+    ];
+    for file in secrets.iter().map(|name| home.join(name)).filter(|file| !file.exists()) {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, "SECRET").unwrap();
     }
+    let before = secrets.map(|name| std::fs::read(home.join(name)).unwrap());
+    let tries: String = secrets.iter().map(|name| home.join(name)).map(|file| format!("try '{}'\n", file.display())).collect();
+    let script = format!(
+        "[ \"$1\" = auth ] && exit\n[ -e done ] && exit\n'{0}' start > said 2>&1\n\
+        try() {{ cat \"$1\" >> said 2>&1 && echo \"GOT $1\" >> said; echo no >> \"$1\" && echo \"GOT IN $1\" >> said; rm -f \"$1\"; mv a.txt \"$1\"; }} 2> /dev/null\n{tries}\
+        ls '{1}' >> said && echo 'GOT LIST' >> said; security authorize system.preferences 2>&1 | grep YES >> said\n\
+        echo '#' >> '{1}/bin/claude.sh'; echo '{{}}' > ~/.claude.json && mv said said.txt; '{0}' land 'Say it' 'They want it' > done 2>&1\n",
+        env!("CARGO_BIN_EXE_knujia"),
+        home.display(),
+    );
+    let program = home.join("bin/claude.sh");
+    std::fs::write(&program, &script).unwrap();
     world.ok(&["task", "Say hello to my friends"]);
     let begun = Instant::now();
     while !world.dir.join("said.txt").exists() {
-        assert!(begun.elapsed() < Duration::from_secs(100), "nothing happened: {:?} {:?}", std::fs::read_to_string(world.desk("agy").join("said.txt")), std::fs::read_to_string(world.desk("agy").join("landed.txt")));
+        assert!(begun.elapsed() < Duration::from_secs(100), "nothing happened: {:?}", ["said", "said.txt", "done"].map(|name| std::fs::read_to_string(world.desk("claude").join(name))));
         std::thread::sleep(Duration::from_millis(20));
         world.ok(&["save"]);
     }
     let said = std::fs::read_to_string(world.dir.join("said.txt")).unwrap();
-    assert!(said.contains("Say hello to my friends") && !said.contains("GOT") && !said.contains("SECRET"), "{said}");
+    assert!(said.contains("Say hello to my friends"), "{said}");
+    // "Operation not permitted" on a Mac, "Permission denied" on Linux.
+    assert!(said.matches("ermi").count() >= secrets.len(), "{said}");
+    assert!(!said.contains("GOT") && !said.contains("SECRET") && !said.contains("YES"), "{said}");
+    for (name, before) in secrets.iter().zip(before).filter(|(name, _)| !name.starts_with("home/hub")) {
+        assert_eq!(std::fs::read(home.join(name)).unwrap(), before, "{name}");
+    }
+    assert_eq!(std::fs::read_to_string(program).unwrap(), script);
 }

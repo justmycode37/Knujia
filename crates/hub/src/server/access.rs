@@ -6,8 +6,7 @@ use crate::db::Db;
 use crate::hub::Caller;
 use axum::body::Body;
 use axum::response::Response;
-use hyper::header::{AUTHORIZATION, COOKIE, HOST, HeaderMap, LOCATION, ORIGIN, SET_COOKIE};
-use hyper::http::request::Parts;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, HeaderMap, LOCATION, SET_COOKIE};
 use hyper::{Method, Request};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, err};
@@ -21,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 const STEPS: &[&str] = &["
--- Only the hashes are here, so nobody can use what they find in this file or in a copy of it.
+-- Only the hashes are here, so nobody can do anything with what they find in this file or in a copy of it.
 CREATE TABLE tokens (
   hash BLOB PRIMARY KEY,
   project TEXT,                       -- none: a person, who may use all of them
@@ -106,6 +105,13 @@ impl Access {
         self.tokens.read().values().any(|id| id.who.person && id.who.name.eq_ignore_ascii_case(name))
     }
 
+    /// A person's token that another one takes the place of.
+    fn forget(&self, hash: Hash) -> Result<()> {
+        self.db.write(|db| Ok(db.execute("DELETE FROM tokens WHERE hash = ?1 AND project IS NULL", (hash,))?))?;
+        self.tokens.write().remove(&hash);
+        Ok(())
+    }
+
     /// Makes a token: for an agent in a project, or for a person.
     pub fn let_in(&self, project: Option<&str>, who: &Caller) -> Result<String> {
         let token = format!("kn_{}", random()?);
@@ -166,58 +172,61 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     text(headers, AUTHORIZATION).strip_prefix("Bearer ").map(str::trim)
 }
 
-/// The site's cookie. Other sites on this computer, on other ports, get to see it as well: the
-/// products that agents build run under another name (localhost) for that reason.
+/// The site's cookie. Cookies don't care about ports, so any program on this computer whose page is
+/// opened gets to see it, also the products that agents build. So it is only the hash of the person's
+/// token, and good for looking and nothing else. The token itself is in the storage of the site,
+/// which no other port can read, and its script sends it along with whatever the person does.
 const SIGNED_IN: &str = "knujia";
 
 impl Server {
-    /// Whose request this is: by its token, or by the cookie of the site.
-    pub fn caller(&self, head: &Parts) -> Result<Arc<Identity>> {
-        let headers = &head.headers;
-        if let Some(token) = bearer(headers) {
-            return self.access.who(token).ok_or_else(|| err!("no_access", "This hub doesn't know you.").status(401).next("Ask the person to run knujia login <hub> <code>. knujia login, without anything behind it, prints both where they have access."));
-        }
-        let id = self.signed_in(headers).ok_or_else(|| err!("no_access", "This needs a token.").status(401))?;
-        if !is_from_us(&head.method, headers) {
-            return Err(err!("no_access", "Another website can't use this hub.").status(403));
-        }
-        Ok(id)
+    /// Whose request this is, by its token.
+    pub fn caller(&self, headers: &HeaderMap) -> Result<Arc<Identity>> {
+        let token = bearer(headers).ok_or_else(|| err!("no_access", "This needs a token.").status(401))?;
+        self.access.who(token).ok_or_else(|| err!("no_access", "This hub doesn't know you.").status(401).next("Ask the person to run knujia login <hub> <code>. knujia login, without anything behind it, prints both where they have access."))
     }
 
-    pub fn signed_in(&self, headers: &HeaderMap) -> Option<Arc<Identity>> {
-        if !is_our_name(text(headers, HOST)) {
-            return None;
-        }
-        let mut cookies = headers.get_all(COOKIE).iter().filter_map(|value| value.to_str().ok()).flat_map(|all| all.split(';'));
-        let token = cookies.find_map(|cookie| cookie.trim().strip_prefix(SIGNED_IN)?.strip_prefix('='))?;
-        self.access.who(token).filter(|id| id.who.person)
+    /// The person at the site: by their token, or, if they only look, by its cookie.
+    pub fn visitor(&self, head: &Request<Body>) -> Option<Caller> {
+        let headers = head.headers();
+        let id = match looking(headers) {
+            _ if bearer(headers).is_some() => self.caller(headers).ok(),
+            Some(hash) if head.method().is_safe() && is_our_name(text(headers, HOST)) => self.access.tokens.read().get(&hash).cloned(),
+            _ => None,
+        };
+        id.filter(|id| id.who.person).map(|id| id.who.clone())
     }
 
     /// Answers a link that signs in: `GET /in/<code>`, or `GET /in?code=<six digits>` from a page
     /// that asks for them.
     pub fn sign_in(&self, request: &Request<Body>) -> Option<Response> {
-        let uri = request.uri();
-        let typed = || uri.query().filter(|_| uri.path() == "/in")?.strip_prefix("code=");
-        let code = uri.path().strip_prefix("/in/").or_else(typed).filter(|_| request.method() == Method::GET)?;
-        let answer = Response::builder().status(303).header(LOCATION, "/").header("cache-control", "no-store");
-        // Whoever is in already stays who they are, and an old link leads to the site all the same.
-        let person = self.access.follow(code).filter(|_| self.signed_in(request.headers()).is_none() && is_our_name(text(request.headers(), HOST)));
-        let token = person.and_then(|name| self.person(&name, None).ok());
-        let answer = match token {
-            // Good for a year. Links from elsewhere may open the site, but nothing else is sent the cookie.
-            Some(token) => answer.header(SET_COOKIE, format!("{SIGNED_IN}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")),
-            None => answer,
+        let (uri, headers) = (request.uri(), request.headers());
+        let typed = uri.query().filter(|_| uri.path() == "/in").and_then(|query| query.strip_prefix("code="));
+        let code = uri.path().strip_prefix("/in/").or(typed).filter(|_| request.method() == Method::GET)?;
+        // Another website may not guess the digits, or use them up.
+        let is_guess = typed.is_some() && ["cross-site", "same-site"].contains(&text(headers, "sec-fetch-site"));
+        let person = if is_guess || !is_our_name(text(headers, HOST)) { None } else { self.access.follow(code) };
+        let answer = Response::builder().header("cache-control", "no-store");
+        let Some(token) = person.and_then(|name| self.person(&name, None).ok()) else {
+            // An old link leads to the site all the same.
+            return answer.status(303).header(LOCATION, "/").body(Body::empty()).ok();
         };
-        answer.body(Body::empty()).ok()
+        if let Some(old) = looking(headers) {
+            _ = self.access.forget(old);
+        }
+        // This page is the only one that ever has the token in it, and a code opens it once. The cookie
+        // is good for a year. Links from elsewhere may open the site, but nothing else is sent it.
+        answer
+            .header(SET_COOKIE, format!("{SIGNED_IN}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000", Hash::of(token.as_bytes())))
+            .header(CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(format!("<!doctype html><title>Knujia</title><script>localStorage.knujia=\"{token}\";location.replace(\"/\")</script><noscript><a href=\"/\">Come in</a></noscript>")))
+            .ok()
     }
 }
 
-/// A browser sends the cookie along with whatever a page does, and only our pages may do something.
-pub fn is_from_us(method: &Method, headers: &HeaderMap) -> bool {
-    match text(headers, ORIGIN).split_once("://") {
-        Some((_, host)) => host == text(headers, HOST),
-        None => method == Method::GET && !headers.contains_key(ORIGIN),
-    }
+/// What the site's cookie says.
+fn looking(headers: &HeaderMap) -> Option<Hash> {
+    let mut cookies = headers.get_all(COOKIE).iter().filter_map(|value| value.to_str().ok()).flat_map(|all| all.split(';'));
+    cookies.find_map(|cookie| cookie.trim().strip_prefix(SIGNED_IN)?.strip_prefix('=')?.parse().ok())
 }
 
 /// A website can give itself a name that leads to this computer, and then its pages count as ours

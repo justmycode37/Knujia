@@ -2,6 +2,8 @@
 //! program itself does, and when the hub is gone, whatever the reason.
 
 use super::ending::Said;
+use super::programs::Ready;
+use super::signin::Keychain;
 use knujia_core::Result;
 use parking_lot::Mutex;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
@@ -19,6 +21,7 @@ pub struct Process {
     /// gone it ends the group: first politely, because programs know best what they have started.
     watcher: Child,
     program: Child,
+    _keychain: Option<Keychain>,
     mark: String,
     /// When it was started, in seconds since 1970.
     since: i64,
@@ -39,19 +42,15 @@ const PATIENCE: Duration = Duration::from_secs(1);
 const LINE: u64 = 1 << 20;
 
 impl Process {
-    pub fn start(mut command: Command, dir: &Path) -> Result<Process> {
+    pub fn start(ready: Ready, dir: &Path) -> Result<Process> {
+        let Ready { mut command, keychain } = ready;
         let since = knujia_core::time::now() / 1000;
         let mut watcher = Command::new("/bin/sh").args(["-c", WATCH]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
-        // A program behind our walls has its temporary files here.
-        _ = std::fs::create_dir_all(dir.join(".knujia/tmp"));
         let mut start = || -> Result<_> {
             let (read, write) = std::io::pipe()?;
             let program = command
                 .current_dir(dir)
                 .env(MARK, dir)
-                // Those in the person's home are closed to it.
-                .env("npm_config_cache", dir.join(".knujia/npm"))
-                .env("npm_config_userconfig", dir.join(".knujia/npmrc"))
                 .stdin(Stdio::null())
                 .stdout(write.try_clone()?)
                 .stderr(write)
@@ -82,7 +81,7 @@ impl Process {
             }
             _ = done.send(());
         });
-        Ok(Process { watcher, program, mark: mark(dir), since, said, all_heard })
+        Ok(Process { watcher, program, _keychain: keychain, mark: mark(dir), since, said, all_heard })
     }
 
     /// What it has told about itself so far.

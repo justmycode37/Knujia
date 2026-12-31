@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+knujia-checks.workspace = true
 knujia-client.workspace = true
 knujia-core.workspace = true
 knujia-git.workspace = true

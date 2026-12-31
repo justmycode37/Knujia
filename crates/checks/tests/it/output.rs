@@ -13,6 +13,12 @@ fn a_long_output_comes_down_to_the_lines_that_tell() {
 }
 
 #[test]
+fn files_have_the_names_they_have_in_the_project() {
+    let output = World::new(1).says("echo \"at mine (file://$PWD/src/a.js:1)\"; echo ' at theirs (node:internal/test:2)'; echo \"$PWD/b.rs:3\"");
+    assert_eq!(output, "at mine (src/a.js:1)\nb.rs:3");
+}
+
+#[test]
 fn an_output_can_be_anything() {
     let mut world = World::new(1);
     let output = world.says("head -c 3000000 /dev/zero | tr '\\0' 'x'; head -c 300000 /dev/urandom; yes error | head -c 3000000");

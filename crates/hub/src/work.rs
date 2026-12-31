@@ -203,7 +203,7 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
     if wanted || ctx.project.read(|view| next(view, ctx.who, &[]))?.is_some() {
         let begun = ctx.try_commit(|tx| {
             let next = match (&a.take, &a.title) {
-                (Some(what), _) => Some(taken(tx, what)?),
+                (Some(what), _) => Some(taken(tx, ctx.who, what)?),
                 (None, Some(title)) => Some(Next::Task(tasks::add_one(tx, ctx.who, title, "")?)),
                 (None, None) => next(tx, ctx.who, &[])?,
             };
@@ -212,7 +212,7 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
                 Some(Next::Mine(w)) => (w, true),
                 Some(Next::Answer(message)) => return crate::answers::hand_over(tx, ctx.who, message).map(Some),
                 Some(Next::Review(submission)) => (reviews::open(tx, ctx.who, submission)?, false),
-                Some(Next::Task(task)) => claim(tx, &ctx.who.name, &task)?,
+                Some(Next::Task(task)) => claim(tx, ctx.who, &task)?,
             };
             go_to(tx, &mut w)?;
             let mut reply = describe(tx, &w, mine)?;
@@ -226,16 +226,20 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
     if ctx.project.read(|view| crew::is_member(view, &ctx.who.name))? {
         return Ok(reply! { "nothing": "There is nothing for you now.", "next": "End your turn. You will be woken as soon as there is something." }.into());
     }
-    let reply = ctx.project.read(nothing)?;
+    let mut reply = ctx.project.read(nothing)?;
     let all_done = reply.get("in_progress").or(reply.get("waiting")).is_none();
-    Ok(Found { reply, until: vec![Topic::Tasks, Topic::Landing, Topic::Inbox(ctx.who.name.clone())], all_done })
+    let asked = ctx.project.read(|view| crate::answers::forgotten(view, &ctx.who.name))?;
+    // Whoever has an answer to give doesn't wait for something else to do.
+    let until = if asked.is_empty() { vec![Topic::Tasks, Topic::Landing, Topic::Inbox(ctx.who.name.clone())] } else { vec![] };
+    reply.put("you_were_asked", asked);
+    Ok(Found { reply, until, all_done })
 }
 
-fn taken(view: &View, what: &str) -> Result<Next> {
+fn taken(view: &View, who: &Caller, what: &str) -> Result<Next> {
     match parse_ref(what) {
         Some(Ref::Task(id)) => Ok(Next::Task(view.task(id)?)),
         Some(Ref::Submission(id)) => Ok(Next::Review(id)),
-        Some(Ref::Message(id)) => crate::answers::open(view, id).map(|()| Next::Answer(id)),
+        Some(Ref::Message(id)) => crate::answers::open(view, who, id).map(|()| Next::Answer(id)),
         _ => Err(err!("bad_id", "\"{}\" is neither a task such as T4 nor a submission such as S5.", short(what, 40))),
     }
 }
@@ -291,14 +295,18 @@ fn next(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Next>> {
     if let Some(submission) = reviews::next(view, who)?.filter(|id| !taken.contains(&&*id.to_string())) {
         return Ok(Some(Next::Review(submission)));
     }
-    if let Some(task) = tasks::pick(view, &who.name, taken)? {
+    if let Some(task) = tasks::pick(view, who, taken)? {
         return Ok(Some(Next::Task(task)));
     }
     Ok(here.into_iter().next().map(Next::Mine))
 }
 
 /// Gives a task to an agent. `true` if it had it already.
-fn claim(tx: &Tx, who: &str, task: &Task) -> Result<(Workspace, bool)> {
+fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace, bool)> {
+    if !tasks::may_take(tx, caller, task)? {
+        return Err(err!("not_for_you", "{} is for somebody who hasn't built it: another agent, on another model.", task.id).status(403).next("Call start for the next thing."));
+    }
+    let who = caller.name.as_str();
     let last: Option<Workspace> = tx.first("WHERE task = ?1 ORDER BY id DESC LIMIT 1", (task.id,))?;
     match (task.state, task.agent.as_deref().unwrap_or_default()) {
         (TaskState::Open, _) => {}
@@ -356,16 +364,14 @@ pub fn describe(view: &View, w: &Workspace, mine: bool) -> Result<Reply> {
         return Ok(reply! { "edits": edited(view, w)?, "next": "These edits belong to no task yet. Land them, or call start with a title." });
     };
     let edited = edited(view, w)?;
-    let about = tasks::about(view, &task, &edited)?;
+    let about = tasks::about(&task, &edited);
     let earlier: Option<Workspace> = view.first("WHERE task = ?1 AND id < ?2 ORDER BY id DESC LIMIT 1", (task.id, w.id))?;
     let mut reply = tasks::describe(view, &task)?;
     match earlier.filter(|_| !mine && !edited.is_empty()) {
         Some(last) => reply.put("goes_on_from", reply! { "agent": &last.agent, "note": &w.note, "edited": some(&edited, 20) }),
         None => reply.put("so_far", reply! { "note": &w.note, "edited": near::footprint(view, w)?.in_words(8) }),
     }
-    if mine {
-        reply.put("came_back", landing::outcome(view, w.id)?);
-    }
+    reply.put("came_back", landing::outcome(view, task.id)?);
     reply = reply.and(mind::diary(view, w)?);
     reply.put("to_settle", w.conflicts.iter().map(Open::line).collect::<Vec<_>>());
     reply.put("known_here", talk::about(view, &about)?);
@@ -478,7 +484,6 @@ pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
         }
         // The state is there already. This says that somebody may want to come back to it.
         tx.run("UPDATE checkpoints SET by_hand = 1, note = coalesce(?1, note) WHERE id = ?2", (&a.note, w.checkpoint))?;
-        tx.ring(Topic::Edits);
         reply.put("saved", w.checkpoint);
         if !collides.is_empty() && !a.merge {
             reply.put("next", "Trunk and you changed the same places. Your files are as they were. Call save with merge=true to get both versions into them, then settle it.");

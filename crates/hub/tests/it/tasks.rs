@@ -149,7 +149,7 @@ fn only_those_it_belongs_to_say_what_became_of_a_task() {
     let world = World::new();
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
     pat.ok("task", json!({ "title": "make it faster" }));
-    ann.ok("task", json!({ "title": "Tidy up" }));
+    ann.start("Tidy up");
     let says = |who: &mut Agent, task, state| who.call("task", json!({ "task": task, "state": state, "note": "-" })).map(drop);
     assert!(says(&mut ben, "T1", "cancelled").unwrap_err().is("not_yours"));
     assert!(says(&mut ben, "T2", "done").unwrap_err().is("not_yours"));
@@ -160,4 +160,28 @@ fn only_those_it_belongs_to_say_what_became_of_a_task() {
     assert!(says(&mut ben, "T1", "cancelled").unwrap_err().is("not_yours"));
     says(&mut ben, "T1", "done").unwrap();
     says(&mut pat, "T1", "cancelled").unwrap();
+    // Nor does whoever wrote it down for them.
+    let asked = pat.ok("say", json!({ "text": "It should have a dark mode." }))["sent"].clone();
+    ann.ok("task", json!({ "asked_in": asked, "title": "Dark mode" }));
+    assert!(says(&mut ann, "T3", "cancelled").unwrap_err().is("not_yours"));
+}
+
+#[test]
+fn what_a_person_asks_for_is_not_lost_in_a_task_that_was_there_already() {
+    let world = World::new();
+    let (mut ben, mut eva) = (world.agent("ben"), world.agent("eva"));
+    ben.ok("task", json!({ "title": "Export", "spec": "As CSV." }));
+    ben.ok("start", json!({ "take": "T1" }));
+    let words = "I want to take my guest list with me, as a table";
+    let mut ann = world.person("ann");
+    let sent = ann.ok("say", json!({ "text": words }))["sent"].clone();
+    eva.ok("task", json!({ "asked_in": sent, "title": "export", "spec": "With a button." }));
+    let row = || world.column("SELECT wish || '|' || spec || '|' || agent FROM tasks");
+    assert_eq!(row(), [format!("{words}|As CSV.\nWith a button.|ben")], "one task, and it is theirs");
+    assert!(ben.news().contains(words));
+    // The same again adds nothing, and another wish stands next to the first.
+    ann.ok("task", json!({ "title": "Export", "spec": "As CSV." }));
+    ann.ok("task", json!({ "title": "Export", "spec": "And for my phone" }));
+    let wish = world.column("SELECT wish FROM tasks").remove(0);
+    assert!(wish.starts_with(words) && wish.ends_with("And for my phone"), "{wish}");
 }

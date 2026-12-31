@@ -3,13 +3,21 @@ use crate::output::telling;
 use crate::run::run_in;
 use crate::{Slot, Slots, Stop, run};
 use knujia_core::objects::Source;
-use knujia_core::policy::{Check, Preview};
+use knujia_core::policy::Check;
 use knujia_core::{Hash, Result, err, fail};
 use parking_lot::Mutex;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-/// The project's product, running on this computer. It ends when this is dropped.
+/// How the project's product is started: a server that listens on the port in `PORT`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview {
+    pub run: String,
+    /// Runs before it, such as installing packages, but only when that is needed.
+    pub prepare: Option<String>,
+}
+
+/// The product, running on this computer. It ends when this is dropped.
 pub struct Running {
     pub port: u16,
     // Before the slot, so that the slot is only given back when nothing runs in it any more.
@@ -24,7 +32,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
     prepare(&slot, preview, stop)?;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-    let mut group = Group::spawn(&slot, &preview.run, false, true, &[("PORT", &port.to_string())])?;
+    let mut group = Group::spawn(&slot, &preview.run, true, &[("PORT", &port.to_string())])?;
     let started = Instant::now();
     let here: [SocketAddr; 2] = [(Ipv4Addr::LOCALHOST, port).into(), (Ipv6Addr::LOCALHOST, port).into()];
     while !here.iter().any(|at| TcpStream::connect_timeout(at, Duration::from_millis(200)).is_ok()) {
@@ -37,13 +45,13 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
                 continue;
             }
         };
-        return Err(failed(problem, telling(&group.finish())));
+        return Err(failed(problem, telling(&group.finish(), &slot.files())));
     }
     Ok(Running { port, group, slot })
 }
 
 fn failed(problem: String, output: String) -> knujia_core::Error {
-    err!("product_failed", "{problem}").with("output", output).next("It is started with `preview` in the project's policy, and has to listen on the port in the variable PORT.")
+    err!("product_failed", "{problem}").with("output", output).next("It is started with the line \"web:\" in the file Procfile, or else with the script \"dev\" or \"start\" in package.json, and has to listen on the port in the variable PORT.")
 }
 
 /// Runs `prepare` when it is needed: the first time in a slot, and when a file at the top of the
@@ -55,8 +63,7 @@ fn prepare(slot: &Slot, preview: &Preview, stop: &Stop) -> Result<()> {
     if std::fs::read_to_string(&mark).is_ok_and(|before| before == now) {
         return Ok(());
     }
-    let check = Check { name: "prepare".into(), run: line.clone(), timeout_s: 900, paths: vec![], measure: None, offline: false };
-    let outcome = run(slot, &check, stop);
+    let outcome = run(slot, &Check { timeout_s: 900, ..Check::new("prepare", line) }, stop);
     if !outcome.passed() {
         return Err(failed(format!("The product could not be prepared. {}", outcome.detail), outcome.output));
     }
@@ -85,8 +92,7 @@ impl Running {
             --window-size=1280,800 --force-device-scale-factor=2 --timeout=8000 --screenshot=\"$TMPDIR/picture.png\" http://localhost:{}/",
             self.port
         );
-        let check = Check { name: "picture".into(), run: line, timeout_s: 30, paths: vec![], measure: None, offline: false };
-        run_in(&self.slot, &check, &Stop::default(), false);
+        run_in(&self.slot, &Check { timeout_s: 30, ..Check::new("picture", &line) }, &Stop::default(), false);
         std::fs::read(file).ok()
     }
 }

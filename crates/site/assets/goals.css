@@ -7,12 +7,12 @@
 .stairs ol { position: relative; display: flex; justify-content: center; align-items: flex-end; height: 100%; }
 /* The width is shared. Whoever has something on it has room for it: a number, who is on it now, the flag. */
 .stairs li { --room: 0rem; position: relative; flex: 1 1 0; max-width: 24rem; min-width: max(var(--room), var(--n) * .62em + 2.5rem * min(var(--n), 1)); height: var(--h); container-type: inline-size; }
-.number li { font-size: 1.25rem; } .here:has(.main), .stairs li:last-child { --room: 6rem; } .here:last-child:has(.main) { --room: 11rem; } .failed { flex-grow: .4 !important; }
+.numbers li { font-size: 1.25rem; } .here:has(.main), .stairs li:last-child { --room: 6rem; } .here:last-child:has(.main) { --room: 11rem; } .failed { flex-grow: .4 !important; }
 /* What doesn't fit isn't there. The words of the step then stand below. */
 @container (width < 7.5rem) { .stairs.words b { display: none; } } @container (width < 3rem) { .on .mark:not(.main) { display: none; } }
 .stairs li > :is(a, button) { display: flex; width: 100%; height: 100%; align-items: flex-start; text-align: left; border-radius: 1.5rem; outline-offset: -4px; }
 .stairs b { display: block; padding: 1rem 1.25rem; font-weight: 500; line-height: 1.35; text-wrap: balance; transition: opacity .2s; }
-.number b { white-space: nowrap; font-weight: 600; letter-spacing: -.02em; }
+.numbers b { white-space: nowrap; font-weight: 600; letter-spacing: -.02em; }
 .stairs .open b { color: var(--muted); } .stairs .failed b { display: none; }
 /* Feet and pole stand on the line, not near it */
 .on { position: absolute; bottom: calc(100% - 1px); left: 0; right: 0; display: flex; align-items: flex-end; justify-content: center; gap: .5rem; pointer-events: none; }
@@ -55,7 +55,7 @@
   .goals { grid-template-columns: minmax(0, 1fr); gap: 0; margin-top: -1.5rem; } .goals > li { margin-bottom: 4rem; }
   .goals > .lead-on .goal { display: flex; flex-direction: column-reverse; } .goals > .lead-on h2 { position: static; width: auto; text-align: center !important; font-size: 1.125rem; }
   .goals > .lead-on .stairs { height: 13rem; } .goals > .lead-on .on .mark { font-size: 3.25rem; } .goals > .lead-on .flag { width: 2.25rem; height: 3.375rem; } .goals > .lead-on .on { gap: .25rem; }
-  .number li { font-size: 1.0625rem; } .stairs b { padding: .625rem .75rem; } .stairs li { min-width: max(var(--room), var(--n) * .6em + 1.375rem * min(var(--n), 1)); } .here:has(.main) { --room: 3.5rem; } .stairs li:last-child { --room: 3rem; } .here:last-child:has(.main) { --room: 6rem; }
+  .numbers li { font-size: 1.0625rem; } .stairs b { padding: .625rem .75rem; } .stairs li { min-width: max(var(--room), var(--n) * .6em + 1.375rem * min(var(--n), 1)); } .here:has(.main) { --room: 3.5rem; } .stairs li:last-child { --room: 3rem; } .here:last-child:has(.main) { --room: 6rem; }
   @container (width < 2.25rem) { .on .mark:not(.main) { display: none; } }
   .one { margin-top: 0; } .one .stairs { height: 17rem; } header:has(.long) + .one .stairs { height: 13rem; } .one .flag { width: 2.25rem; height: 3.375rem; margin-left: 0; }
   .one .on .mark { font-size: 2.125rem; } .one .on .main { font-size: 3.25rem; } .one .on { gap: .125rem; }
@@ -63,3 +63,5 @@
   .told { min-height: 5rem; }
   .hill .mark { font-size: 6.5rem; } .hill .flag { width: 4.5rem; height: 6.75rem; }
 }
+/* The script draws the steps that the numbers of a race stand on. */
+@media (scripting: none) { .stairs.numberss b { display: none; } }

@@ -1,12 +1,4 @@
-//! How busy the computer is. Checks that aren't urgent get what the agents don't need.
-
-pub fn busy() -> bool {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut load = [0f64];
-    // SAFETY: it writes at most the one number that there is room for.
-    let known = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1;
-    known && load[0] > 3.0 * cores as f64 || free_memory().is_some_and(|percent| percent < 15)
-}
+//! How much memory the computer has left.
 
 pub fn out_of_memory() -> bool {
     free_memory().is_some_and(|percent| percent < 5)

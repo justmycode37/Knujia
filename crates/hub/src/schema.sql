@@ -89,6 +89,7 @@ CREATE TABLE tasks (
   made_by TEXT NOT NULL,
   wish TEXT NOT NULL,                 -- a person's own words. A task that has some is a goal
   goal INTEGER REFERENCES tasks,      -- the goal it helps to reach
+  fresh INTEGER NOT NULL DEFAULT 0,   -- only for somebody who hasn't worked for its goal
   people TEXT NOT NULL DEFAULT '',     -- what they will notice when it is done, in their words
   result TEXT NOT NULL,
   at INTEGER NOT NULL,

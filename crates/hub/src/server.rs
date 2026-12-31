@@ -97,6 +97,11 @@ impl std::fmt::Display for NoAnswer {
 
 impl std::error::Error for NoAnswer {}
 
+/// How many checks of a project run at the same time. Most of them keep more than one core busy.
+fn at_once() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get() / 4).clamp(1, 8)
+}
+
 impl Server {
     /// Takes possession of the data in a home directory. Fails if another hub has it.
     pub fn open(home: &Path) -> Result<Server> {
@@ -210,7 +215,7 @@ impl Server {
         if let Some(answer) = self.sign_in(&request) {
             return answer;
         }
-        let who = self.signed_in(request.headers()).filter(|_| access::is_from_us(request.method(), request.headers())).map(|id| id.who.clone());
+        let who = self.visitor(&request);
         request.extensions_mut().insert(Person(who));
         let answer = TowerToHyperService::new(with.site.clone()).call(request).await.unwrap_or_else(|never| match never {});
         match access::text(answer.headers(), CONTENT_TYPE).starts_with("text/event-stream") {
@@ -272,31 +277,25 @@ impl Server {
     }
 
     /// The way to trunk has a thread of its own, because a check may take an hour. It begins again
-    /// if it breaks, and when there may be more or fewer checks at once.
+    /// if it breaks.
     async fn line(self: Arc<Self>, project: Arc<Project>) {
         let mut ends = self.ends.subscribe();
         let mut trouble = HashMap::new();
         while !*ends.borrow() {
-            let count = project.policy().parallel_checks;
             let stop = Stop::default();
             let (says, mut said_so) = oneshot::channel();
             let (this, until, home) = (project.clone(), stop.clone(), self.dir.clone());
             std::thread::spawn(move || {
                 let run = || {
                     let person = std::env::home_dir().unwrap_or_else(|| home.clone());
-                    let slots = Slots::new(&home.join("slots").join(&this.name), count as usize, &person, &[home.parent().unwrap_or(&home)])?;
+                    let slots = Slots::new(&home.join("slots").join(&this.name), at_once(), &person, &[home.parent().unwrap_or(&home)])?;
                     this.run_line(&slots, &until)
                 };
                 _ = says.send(run());
             });
-            let other_rules = async {
-                while project.policy().parallel_checks == count {
-                    tokio::time::sleep(TICK).await;
-                }
-            };
             let result = tokio::select! {
                 result = &mut said_so => result,
-                () = async { tokio::select! { () = other_rules => {}, _ = ends.wait_for(|ends| *ends) => {} } } => {
+                () = async { _ = ends.wait_for(|ends| *ends).await } => {
                     stop.stop();
                     project.bell.ring([Topic::Landing]);
                     said_so.await
@@ -313,7 +312,7 @@ impl Server {
     fn attend(self: &Arc<Self>, project: &Arc<Project>) {
         let again = |what, topics, first, pause, f| _ = tokio::spawn(self.clone().again(project.clone(), what, topics, first, pause, f));
         again("team", vec![Topic::Tasks], Duration::ZERO, TICK, |project, _| project.tick());
-        again("Git", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, _| project.reflect());
+        again("Git", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, _| project.keep_in_step());
         again("housekeeping", vec![], MINUTE, 10 * MINUTE, |project, stopped| project.care(stopped));
     }
 
@@ -338,7 +337,7 @@ impl Server {
             let (server, this) = (self.clone(), project.clone());
             let done = self.work(&self.beside, move || f(&this, &|| *server.ends.borrow())).await;
             failed = if done.is_ok() { 0 } else { failed + 1 };
-            wait = (pause * (1 << failed.min(5))).min(pause.max(10 * MINUTE));
+            wait = (pause * (1 << failed.min(5))).min((pause * 6).max(10 * MINUTE));
             match done {
                 Ok(()) => trouble.clear(),
                 Err(e) => said(&mut trouble, &format!("{}: {what}", project.name), &e),

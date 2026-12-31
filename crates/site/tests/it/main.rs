@@ -8,6 +8,9 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::Response;
 use axum::{Extension, Router};
 use futures_core::Stream;
+use knujia_checks::{Slots, Stop};
+use knujia_core::objects::EMPTY_TREE;
+use knujia_core::policy::{Check, Policy};
 use knujia_core::time::now;
 use knujia_hub::{Caller, Hub, Topic};
 use knujia_hub::server::Person;
@@ -141,7 +144,7 @@ async fn a_page_is_small_and_quick_and_stays_so_with_a_thousand_tasks() {
         let began = Instant::now();
         let page = site.get(&format!("/p/crowd{path}")).await;
         // Without optimizations, on a busy machine. For real it is a hundredth of that.
-        assert!(began.elapsed() < Duration::from_secs(2), "{path} took {:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(20), "{path} took {:?}", began.elapsed());
         assert!(page.status == 200 && page.text.len() < 100_000, "{path}: {} {}", page.status, page.text.len());
     }
 }
@@ -190,7 +193,7 @@ async fn the_first_sentence_is_a_wish_at_once() {
     Story::new(&site.hub, "tide-tables", &["opus-1"]);
     assert!(site.get("/p/tide-tables").await.text.contains("What do you want to have?"));
     let sent = site.post("/p/tide-tables/wish", "text=A+page+that+says+when+I+can+go+swimming").await;
-    assert_eq!((sent.status, sent.headers[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/p/tide-tables/goals"));
+    assert_eq!(sent.status, StatusCode::NO_CONTENT);
     let page = seen(&site.get("/p/tide-tables/goals").await.text);
     assert!(page.contains("“A page that says when I can go swimming”"), "{page}");
     // From now on there is something to look at.
@@ -206,7 +209,7 @@ async fn what_is_said_about_an_outcome_goes_to_its_maker_and_stands_there() {
     let about = format!("{made} “The tides, at a glance”");
     assert!(site.get(&path).await.text.contains(&format!("name=\"about\" value=\"{about}\"")));
     let encoded: String = about.bytes().map(|b| format!("%{b:02X}")).collect();
-    assert_eq!(site.post("/p/p/say", &format!("text=Bigger+please&to=&about={encoded}&spot=top+left")).await.status, StatusCode::SEE_OTHER);
+    assert_eq!(site.post("/p/p/say", &format!("text=Bigger+please&to=&about={encoded}&spot=top+left")).await.status, StatusCode::NO_CONTENT);
     let heard: String = s.project.read(|view| view.value("SELECT about FROM messages WHERE text = 'Bigger please'", ())).unwrap().unwrap();
     assert_eq!(heard, format!("{about}, top left"));
     for path in [path.as_str(), "/p/p"] {
@@ -305,4 +308,37 @@ async fn no_wish_that_came_true_is_an_empty_block() {
     }
     let page = seen(&site.get("/p/p/goals").await.text);
     assert!(["It finds", "2 ms", "It holds"].iter().all(|what| page.contains(what)), "{page}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_disk_is_said_once() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let page = s.shows("opus-1", "", "<h1>New</h1>");
+    let old = s.made("opus-1", None, "It finds", Value::Null, now());
+    s.sql("UPDATE changes SET tree = ?1 WHERE id = ?2", &[&*EMPTY_TREE, &old]);
+    s.project.set_policy(Policy { checks: vec![Check::new("tests", "true")], ..Policy::default() }).unwrap();
+    let part = s.part(None, "It flies", "open");
+    let work = s.work("opus-1", Some(part), None, &[]);
+    let new = s.handed_in("opus-1", work, part, "open", "It flies");
+    s.sql("UPDATE submissions SET tree = (SELECT tree FROM changes WHERE id = ?1) WHERE id = ?2", &[&page, &new]);
+    let home = tempfile::tempdir().unwrap();
+    let slots = Slots::new(&home.path().join("slots"), 1, home.path(), &[]).unwrap();
+    slots.keep_free(u64::MAX);
+    let stop = Stop::default();
+    let line = std::thread::spawn({
+        let (project, slots, stop) = (s.project.clone(), slots.clone(), stop.clone());
+        move || project.run_line(&slots, &stop)
+    });
+    let mut page = String::new();
+    for _ in 0..3000 {
+        page = seen(&site.get("/p/p").await.text);
+        if page.contains("Your disk is full") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(page.matches("disk").count() == 1 && page.contains("It finds"), "{page}");
+    stop.stop();
+    line.join().unwrap().unwrap();
 }

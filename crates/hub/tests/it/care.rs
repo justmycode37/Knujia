@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const NEVER: &dyn Fn() -> bool = &|| false;
 
@@ -48,6 +48,28 @@ fn what_nothing_refers_to_goes_and_everything_else_stays() {
     assert_eq!(ann.read("a/b.txt"), "one\n");
     let ben = world.agent("ben").start("Look at it");
     assert!(ben["task"].is_string());
+}
+
+/// Only the line knows what two pieces of work look like together, until they land.
+#[test]
+fn what_the_line_has_merged_outlives_the_sweep() {
+    let world = World::with(&[("a.txt", "a\nb\nc\nd\ne\nf\n")]);
+    let waits = "if grep -q A a.txt && grep -q F a.txt; then : > runs; until test -e go; do sleep 0.01; done; echo broken > a.txt; fi";
+    world.rules(json!({ "checks": [{ "name": "waits", "run": waits }, { "name": "reads", "run": "! grep broken a.txt" }] }));
+    for (name, from, to) in [("ann", "a\n", "A\n"), ("ben", "f\n", "F\n")] {
+        let mut who = world.agent(name);
+        who.start(name);
+        who.write("a.txt", &"a\nb\nc\nd\ne\nf\n".replace(from, to));
+        who.land(name);
+    }
+    let _line = world.line();
+    let slots = world.home().join("slots");
+    let running = || std::fs::read_dir(&slots).ok()?.flatten().map(|slot| slot.path().join("files")).find(|files| files.join("runs").exists());
+    world.wait_for("the check of both", || running().is_some());
+    assert!(sweep(&world) > 0);
+    std::fs::write(running().unwrap().join("go"), "").unwrap();
+    world.settled();
+    assert_eq!(world.trunk()["a.txt"], "A\nb\nc\nd\ne\nF\n");
 }
 
 #[test]
@@ -129,14 +151,17 @@ fn nothing_is_lost_when_it_is_swept_while_agents_work() {
 fn a_clock_that_was_wrong_does_not_stop_the_housekeeping() {
     let world = World::with(&[("a.txt", "one\n")]);
     let copy = world.home().join("hub/backups/projects/test.db");
-    let cared_for = |at: i64| Connection::open(file(&world)).unwrap().execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('cared_for', ?1)", [at.to_string()]).unwrap();
-    cared_for(now() - 3_600_000);
+    let made = || std::fs::metadata(&copy).unwrap().modified().unwrap();
+    let was_made = |at: SystemTime| std::fs::File::open(&copy).unwrap().set_modified(at).unwrap();
     world.project.care(NEVER).unwrap();
-    assert!(!copy.exists());
+    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    was_made(hour_ago);
+    world.project.care(NEVER).unwrap();
+    assert!(made() <= hour_ago);
     // For a moment it was ten years later.
-    cared_for(now() + 3650 * 86_400_000);
+    was_made(SystemTime::now() + Duration::from_secs(3650 * 86_400));
     world.project.care(NEVER).unwrap();
-    assert!(copy.exists());
+    assert!(made() <= SystemTime::now());
 }
 
 #[test]
@@ -171,4 +196,57 @@ fn a_copy_is_made_when_something_happened_and_all_is_well() {
     assert!(world.project.problems(NEVER).unwrap().iter().any(|p| p.starts_with("C2 ")));
     db.execute("DELETE FROM objects WHERE is_tree = 0", ()).unwrap();
     assert!(world.project.problems(NEVER).unwrap().iter().any(|p| p.contains("gone")));
+}
+
+#[test]
+fn a_copy_has_whatever_was_written_last() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let copy = world.home().join("hub/backups/test.db");
+    world.project.back_up(&copy, NEVER).unwrap();
+    world.rules(json!({ "approvals": 3 }));
+    world.project.back_up(&copy, NEVER).unwrap();
+    assert_eq!(knujia_hub::Project::open("copy", &copy, None).unwrap().policy().approvals, 3);
+}
+
+#[test]
+fn a_snapshot_that_is_gone_is_noticed_before_anything_else_goes() {
+    // What names it, and what has to be there for that to happen.
+    for named in ["tree FROM changes ORDER BY id DESC", "tree FROM workspaces ORDER BY id DESC", "base_tree FROM checkpoints ORDER BY id DESC", "handed FROM submissions"] {
+        let world = World::with(&[("a.txt", "one\n")]);
+        let copy = world.home().join("hub/backups/test.db");
+        world.check("true");
+        let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+        ann.start("Two");
+        ann.write("a.txt", "two\n");
+        ann.land("Two");
+        ben.start("Three");
+        ben.write("a.txt", "three\n");
+        ben.save();
+        world.project.back_up(&copy, NEVER).unwrap();
+        let good = std::fs::read(&copy).unwrap();
+        let db = Connection::open(file(&world)).unwrap();
+        assert_eq!(db.execute(&format!("DELETE FROM objects WHERE hash = (SELECT {named} LIMIT 1)"), ()).unwrap(), 1, "{named}");
+        world.rules(json!({ "approvals": 1 }));
+        assert!(world.project.back_up(&copy, NEVER).unwrap_err().is("damaged"), "{named}");
+        assert!(std::fs::read(&copy).unwrap() == good, "{named}");
+        let left = count(&world, "SELECT count(*) FROM objects");
+        assert!(world.project.sweep(Duration::ZERO, NEVER).unwrap_err().is("damaged"), "{named}");
+        assert_eq!(count(&world, "SELECT count(*) FROM objects"), left, "{named}");
+    }
+}
+
+#[test]
+fn a_restored_project_finds_what_is_said_from_then_on() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    world.project.care(NEVER).unwrap();
+    let find = |world: &World, word: &str| world.agent("ann").ok("show", json!({ "what": word })).to_string();
+    let say = |world: &World, text: &str| _ = world.agent("ben").ok("say", json!({ "to": "all", "text": text }));
+    for n in 0..5 {
+        say(&world, &format!("lost{n} zebra"));
+    }
+    assert!(find(&world, "zebra").contains("lost4"));
+    let world = world.restart_after(|home| _ = knujia_hub::server::restore(home, "test").unwrap());
+    say(&world, "The giraffe is new");
+    assert!(find(&world, "giraffe").contains("is new"));
+    assert!(world.agent("ann").fails("show", json!({ "what": "zebra" })).is("not_found"));
 }

@@ -11,13 +11,18 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// Whoever has been silent for so long has gone, and others go on with what it was on.
+pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
+
 /// When each agent was last heard from. A clock that jumps, or a night with the lid closed, must
 /// not make everybody look dead, so only the time counts in which the hub was awake.
 pub struct Presence {
     started: Instant,
+    /// Time that only a test says has passed.
+    skipped: Mutex<Duration>,
     heard: Mutex<HashMap<String, Heard>>,
-    /// Since when an agent's program is known to have ended.
-    ended: Mutex<HashMap<String, Instant>>,
+    /// Since when an agent's program is known to have ended, on the same clock.
+    ended: Mutex<HashMap<String, Duration>>,
 }
 
 /// A program that is asked again right after it has ended goes on with what it was doing.
@@ -25,14 +30,22 @@ const COMES_BACK: Duration = Duration::from_secs(60);
 
 struct Heard {
     who: Caller,
-    at: Instant,
+    /// On the hub's clock.
+    at: Duration,
     /// The database knows it too.
     written: bool,
 }
 
 impl Default for Presence {
     fn default() -> Presence {
-        Presence { started: Instant::now(), heard: Mutex::default(), ended: Mutex::default() }
+        Presence { started: Instant::now(), skipped: Mutex::default(), heard: Mutex::default(), ended: Mutex::default() }
+    }
+}
+
+impl Presence {
+    /// How long the hub has been awake since it started.
+    pub fn clock(&self) -> Duration {
+        self.started.elapsed() + *self.skipped.lock()
     }
 }
 
@@ -96,12 +109,12 @@ impl Project {
         match heard.get_mut(&who.name) {
             Some(known) if known.who == *who => {
                 if in_person {
-                    (known.at, known.written) = (Instant::now(), false);
+                    (known.at, known.written) = (self.presence.clock(), false);
                 }
             }
             // The first call since the hub started, or it has another model now.
             _ => {
-                let at = if in_person { Instant::now() } else { self.silent_since(&heard, &who.name) };
+                let at = if in_person { self.presence.clock() } else { last(&heard, &who.name) };
                 heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person });
                 drop(heard);
                 self.write(|tx| tx.meet(who))?;
@@ -111,35 +124,38 @@ impl Project {
         Ok(())
     }
 
-    fn silent_since(&self, heard: &HashMap<String, Heard>, agent: &str) -> Instant {
-        heard.get(agent).map_or(self.presence.started, |heard| heard.at)
-    }
-
     /// For how long an agent has been silent.
     pub fn silence(&self, agent: &str) -> Duration {
-        self.silent_since(&self.presence.heard.lock(), agent).elapsed()
+        // It may have called while we waited for the lock.
+        self.presence.clock().saturating_sub(last(&self.presence.heard.lock(), agent))
     }
 
     /// The keeper of its directory has seen that an agent's program has ended. The crew's agents
     /// end after every turn, and are woken again.
     pub fn has_ended(&self, who: &Caller) -> Result<()> {
         if !who.person && !self.read(|view| crate::crew::is_member(view, &who.name))? {
-            self.presence.ended.lock().entry(who.name.clone()).or_insert_with(Instant::now);
+            self.presence.ended.lock().entry(who.name.clone()).or_insert_with(|| self.presence.clock());
         }
         Ok(())
     }
 
     pub fn is_here(&self, agent: &str) -> bool {
-        let is_gone = self.presence.ended.lock().get(agent).is_some_and(|ended| ended.elapsed() >= COMES_BACK);
-        !is_gone && self.silence(agent) < Duration::from_secs(u64::from(self.policy().agent_timeout_min) * 60)
+        let is_gone = self.presence.ended.lock().get(agent).is_some_and(|ended| self.presence.clock().saturating_sub(*ended) >= COMES_BACK);
+        !is_gone && self.silence(agent) < PATIENCE
+    }
+
+    /// As if this much time had passed: no test waits for half an hour.
+    pub fn let_pass(&self, time: Duration) {
+        *self.presence.skipped.lock() += time;
     }
 
     /// What has to be looked after all the time. The server calls it every few seconds.
     pub fn tick(&self) -> Result<()> {
         let mut news = vec![];
+        let clock = self.presence.clock();
         for (name, heard) in self.presence.heard.lock().iter_mut().filter(|(_, heard)| !heard.written) {
             heard.written = true;
-            news.push((name.clone(), now() - heard.at.elapsed().as_millis() as i64));
+            news.push((name.clone(), now() - clock.saturating_sub(heard.at).as_millis() as i64));
         }
         if !news.is_empty() {
             self.write(|tx| news.iter().try_for_each(|(name, at)| tx.run("UPDATE agents SET seen = ?1 WHERE name = ?2", (at, name)).map(drop)))?;
@@ -150,6 +166,11 @@ impl Project {
         crate::crew::look(self)?;
         self.index.catch_up(self, Duration::from_secs(2))
     }
+}
+
+/// When an agent was last heard from. Everybody gets some time after the hub has started.
+fn last(heard: &HashMap<String, Heard>, agent: &str) -> Duration {
+    heard.get(agent).map_or(Duration::ZERO, |heard| heard.at)
 }
 
 impl crate::project::Tx<'_> {
@@ -216,9 +237,7 @@ mod tests {
         let (ann, bob) = (join("ann"), join("bob"));
         call(&ann, "start", json!({ "title": "One" }));
         let a_minute_later = || {
-            let mut ended = project.presence.ended.lock();
-            ended.values_mut().for_each(|at| *at = at.checked_sub(COMES_BACK).unwrap());
-            drop(ended);
+            project.let_pass(COMES_BACK);
             project.tick().unwrap();
         };
         project.has_ended(&ann).unwrap();

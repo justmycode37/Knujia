@@ -66,6 +66,7 @@ pub fn frame(page: &Page, at: &At) -> Html {
                 main id="main" class=(page.class) {
                     @for (name, html) in &page.parts { (part(name, html)) }
                     @if let Some(c) = &page.composer { (composer(&base, c)) }
+                    noscript { p class="silent" { "To say something here, this page needs its script." } }
                 }
             }
         }

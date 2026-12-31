@@ -1,5 +1,6 @@
 //! Names in what agents write: files, functions, ids. And what must not be in a text for people.
 
+use crate::project::View;
 use knujia_core::ids::{Ref, parse_ref};
 use knujia_core::reply::short;
 use knujia_core::{Result, err};
@@ -98,8 +99,25 @@ const CODE_PLACES: &[&str] = &["app", "bin", "build", "crates", "dist", "docs", 
 const MOST: usize = 1000;
 
 /// Refuses a text for people that has something of ours in it: ids, paths, code, or words that only
-/// those know who build software. It rather lets something through than being a nuisance.
-pub fn for_people(text: &str) -> Result<()> {
+/// those know who build software. It rather lets something through than being a nuisance, and what
+/// people here have said themselves they understand.
+pub fn for_people(view: &View, text: &str) -> Result<()> {
+    if plain(text, &HashSet::new()).is_ok() {
+        return Ok(());
+    }
+    let said: Vec<String> = view.column(
+        "SELECT * FROM (SELECT text FROM messages WHERE sender IN (SELECT name FROM agents WHERE person) ORDER BY id DESC LIMIT 100)
+         UNION ALL SELECT * FROM (SELECT wish FROM tasks WHERE wish <> '' ORDER BY id DESC LIMIT 100)",
+        (),
+    )?;
+    plain(text, &said.iter().flat_map(|text| text.split_whitespace()).map(|word| bare(word).to_lowercase()).collect())
+}
+
+fn bare(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '/')
+}
+
+fn plain(text: &str, known: &HashSet<String>) -> Result<()> {
     let refuse = |what: &str, instead: &str| {
         let what = short(what, 60);
         Err(err!("not_plain", "A person doesn't know what \"{what}\" is.").next(format!("Write it in their words: {instead}. They read this, not the code.")))
@@ -113,7 +131,11 @@ pub fn for_people(text: &str) -> Result<()> {
     }
     let mut before = "";
     for raw in text.split_whitespace() {
-        let word = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '/');
+        let word = bare(raw);
+        let small = word.to_lowercase();
+        if known.contains(&small) {
+            continue;
+        }
         let is_link = raw.contains("://");
         if !is_link && let Some(path) = path_in(word) {
             return refuse(path, "say which part of the product it is");
@@ -127,13 +149,12 @@ pub fn for_people(text: &str) -> Result<()> {
         if is_id(word) && !chip {
             return refuse(word, "say what it is about instead of its id");
         }
-        let small = word.to_lowercase();
         for (jargon, instead) in JARGON {
             let hit = match jargon.split_once(' ') {
                 Some((first, second)) => before == first && is_form_of(&small, second),
                 None => small.split('-').any(|part| is_form_of(part, jargon)),
             };
-            if hit {
+            if hit && !known.iter().any(|word| is_form_of(word, jargon)) {
                 return refuse(word, instead);
             }
         }
@@ -200,7 +221,7 @@ mod tests {
         assert_eq!((paths(&text).len(), functions(&text).len(), refs(&text).len()), (20_000, 20_000, 20));
         assert!(started.elapsed().as_secs() < 60);
         for text in ["", "(", "::", "/", "//", ".", "()", "ä()", "\u{0}", "a/", "T", "Ⅻ::ß"] {
-            _ = (paths(text), functions(text), refs(text), for_people(text));
+            _ = (paths(text), functions(text), refs(text), plain(text, &HashSet::new()));
         }
     }
 
@@ -212,7 +233,7 @@ mod tests {
             "Only here: nothing leaves your Mac", "Es gibt jetzt einen dunklen Modus. Größer/kleiner geht auch!", "Done on 30/12/2026.", "It runs on Node.js", "Emergency exits and committees",
             "Rapid replies, reported at once", "Meet at the T-junction in B4", "",
         ] {
-            assert!(for_people(text).is_ok(), "{text}: {:?}", for_people(text));
+            assert!(plain(text, &HashSet::new()).is_ok(), "{text}: {:?}", plain(text, &HashSet::new()));
         }
     }
 
@@ -224,10 +245,10 @@ mod tests {
             ("No more HubError", "HubError"), ("Calls land() twice", "()"), ("Set `x`", "`"), ("Opened a pull request", "request"), ("The API is stable", "API"),
             ("Merging is safe", "Merging"), ("Two new REST-APIs", "REST-APIs"), ("It is on trunk", "trunk"),
         ] {
-            let error = for_people(text).unwrap_err();
+            let error = plain(text, &HashSet::new()).unwrap_err();
             assert!(error.is("not_plain") && error.message.contains(&format!("\"{word}\"")) && !error.next.is_empty(), "{text}: {error:?}");
         }
-        assert!(for_people(&"word ".repeat(300)).unwrap_err().is("too_long"));
+        assert!(plain(&"word ".repeat(300), &HashSet::new()).unwrap_err().is("too_long"));
     }
 
     #[test]

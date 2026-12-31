@@ -36,17 +36,28 @@ pub fn next(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Message>
     Ok(all.into_iter().find(|m| m.agent.is_some() || !taken.contains(&&*m.id.to_string())))
 }
 
-/// Whether an agent may take this message to answer it.
-pub fn open(view: &View, id: MessageId) -> Result<()> {
-    match view.value::<i64>(&format!("SELECT 1 FROM messages WHERE id = ?1 AND {UNANSWERED}"), (id,))? {
-        Some(_) => Ok(()),
-        None => Err(err!("not_open", "{id} doesn't wait for an answer.").status(409).next("Call start for the next thing.")),
+/// Whether this agent may take a message to answer it.
+pub fn open(view: &View, who: &Caller, id: MessageId) -> Result<()> {
+    let m = view.first::<Message>(&format!("WHERE id = ?1 AND {UNANSWERED}"), (id,))?.ok_or_else(|| err!("not_open", "{id} doesn't wait for an answer.").status(409).next("Call start for the next thing."))?;
+    match m.agent.filter(|agent| *agent != who.name && is_awake(view.project, agent)) {
+        Some(agent) => Err(err!("taken", "{agent} answers {id}.").status(409).next(format!("Call start for the next thing. If you know something about it, say it to {agent}."))),
+        None => Ok(()),
+    }
+}
+
+/// Makes a message somebody's to answer. Whoever had it, and may still be at it, hears that.
+fn hand_to(tx: &Tx, id: MessageId, agent: Option<&str>) -> Result<()> {
+    let before = tx.message(id)?.agent;
+    tx.run("UPDATE messages SET agent = ?1, due = ?2 WHERE id = ?3", (agent, now() + MINUTE, id))?;
+    match before.filter(|before| agent.is_some_and(|agent| agent != before)) {
+        Some(before) => talk::give(tx, id, &before, talk::rank::PERSON),
+        None => Ok(()),
     }
 }
 
 /// The agent has the message in front of it now, so it doesn't come as news too.
 pub fn hand_over(tx: &Tx, who: &Caller, id: MessageId) -> Result<Reply> {
-    tx.run("UPDATE messages SET agent = ?1, due = ?2 WHERE id = ?3", (&who.name, now() + MINUTE, id))?;
+    hand_to(tx, id, Some(&who.name))?;
     tx.run("INSERT OR REPLACE INTO receipts (agent, message, rank, at, read) VALUES (?1, ?2, ?3, ?4, ?4)", (&who.name, id, talk::rank::PERSON, now()))?;
     Ok(reply! { "answer_first": talk::line(tx, &tx.message(id)?, &who.name, 4_000)?, "next": "Then call start again." })
 }
@@ -61,7 +72,7 @@ pub fn assign(tx: &Tx, id: MessageId, wanted: &[String]) -> Result<Option<String
             break;
         }
     }
-    tx.run("UPDATE messages SET agent = ?1, due = ?2 WHERE id = ?3", (&agent, now() + MINUTE, id))?;
+    hand_to(tx, id, agent.as_deref())?;
     match &agent {
         Some(name) => talk::give(tx, id, name, talk::rank::PERSON)?,
         None => tx.ring(Topic::Tasks),

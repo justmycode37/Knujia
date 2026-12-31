@@ -49,7 +49,9 @@ Try it runs the product: as it is now, as it was after each of the last few outc
 `crates/site` asks the hub directly (`Project::{today, goals, goal, outcome, moments, team, glance, said}` in `view.rs`, plain structs that are tested without HTML) and writes HTML with `maud`. Everything is in the binary.
 
 - A page consists of **parts**, each with a version. What is live comes as HTML over one event stream (`/p/<project>/live`), at most once a second, and replaces the parts that changed. In a part, whatever has a `data-key` and stayed the same isn't touched, so a scene goes on playing. A part in which somebody is writing waits.
-- Every page works without a script. Scripts draw the threads of the team, and make it quick.
+- What is wrong with the person's computer, such as a full disk, stands at the top of Today in one sentence, and goes away by itself.
+- Every page can be read without a script. Scripts draw the threads of the team and bring what is new, and only they can do something for the person.
+- Cookies don't care about ports, so every product that agents build can get to see the site's. That is why the cookie is only good for looking. The person's token is in the storage of the site, which other ports can't read, and the script sends it with whatever the person does. No page has it in it, except the one that a link opens once.
 - Dark or light, and calm (`prefers-reduced-motion`), are what the system says. There are no settings.
 - "New" means since the last visit. Coming back within half an hour is the same visit.
 - Of many, one sees the first few and a number. A page is the same size with a thousand tasks. Today shows six things: what can be seen is a picture, whatever has nothing to show is a line, and the rest is on the stairs.

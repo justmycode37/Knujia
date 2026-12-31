@@ -109,6 +109,12 @@ pub fn agent(look: &Look, name: &str) -> Result<Reply> {
 fn workspace(look: &Look, w: &Workspace) -> Result<Reply> {
     let state = if w.state == WorkState::Active { String::new() } else { format!(", {}", w.state) };
     let mut reply = reply! { "on": format!("{}: {}{state}", w.id, doing(look.view, w)?), "saved": format!("{} ago", ago(w.updated)), "note": short(&w.note, 1200) };
+    let last: Option<Submission> = look.view.first("WHERE workspace = ?1 ORDER BY id DESC LIMIT 1", (w.id,))?;
+    reply.put("landing", last.and_then(|s| match s.state {
+        Landing::Open => Some(format!("{} is in line", s.id)),
+        Landing::Collided | Landing::Failed | Landing::Changes => Some(format!("{} came back ({}), start says why", s.id, s.state)),
+        _ => None,
+    }));
     reply.put("to_settle", w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>());
     edits(look, w.base_tree, w.tree, &w.id.to_string(), &mut reply)?;
     Ok(reply)

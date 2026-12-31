@@ -8,7 +8,7 @@ use crate::rows::*;
 use crate::store::Packed;
 use crate::{merging, talk, work};
 use knujia_core::ids::WorkspaceId;
-use knujia_core::objects::{Draft, Edits, Kind, Source, diff_trees, find};
+use knujia_core::objects::{Draft, Edits, Kind, MAX_FILE, Source, diff_trees, find};
 use knujia_core::paths::{link_problem, path_problem};
 use knujia_core::reply::some;
 use knujia_core::time::now;
@@ -189,7 +189,6 @@ fn tell_new_owner(tx: &Tx, who: &str, before: &Workspace, after: &Workspace) -> 
 
 /// Puts the edits on top of the snapshot, except those that can't be stored.
 fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(Hash, BTreeMap<String, String>)> {
-    let mb = view.project.policy().max_file_mb;
     let mut left_out = BTreeMap::new();
     let mut missing = vec![];
     let mut edits = Edits::new();
@@ -208,8 +207,8 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(
                     continue;
                 }
             };
-            if size > u64::from(mb) << 20 {
-                left_out.insert(path.clone(), format!("over the limit of {mb} MB"));
+            if size > MAX_FILE {
+                left_out.insert(path.clone(), format!("over the limit of {} MB", MAX_FILE >> 20));
                 continue;
             }
             if file.kind == Kind::Link

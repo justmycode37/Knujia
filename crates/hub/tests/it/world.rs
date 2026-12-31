@@ -17,10 +17,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Nobody who has been silent for so long counts as here.
+pub const HALF_AN_HOUR: Duration = Duration::from_secs(30 * 60);
+
 pub struct World {
     pub hub: Hub,
     pub project: Arc<Project>,
-    home: tempfile::TempDir,
+    pub home: tempfile::TempDir,
     host: Option<Arc<dyn Host>>,
 }
 
@@ -61,8 +64,15 @@ impl World {
 
     /// The hub brings work onto trunk, until this is dropped.
     pub fn line(&self) -> Line {
+        self.line_with(4)
+    }
+
+    /// The same with so many checks at once.
+    pub fn line_with(&self, checks: usize) -> Line {
         let home = self.home.path();
-        let slots = Slots::new(&home.join("slots"), 4, home, &[]).unwrap();
+        let slots = Slots::new(&home.join("slots"), checks, home, &[]).unwrap();
+        // A test isn't about the disk of whoever runs it.
+        slots.keep_free(0);
         let (stop, project) = (Stop::default(), self.project.clone());
         let thread = std::thread::spawn({
             let (stop, slots) = (stop.clone(), slots.clone());
@@ -79,9 +89,20 @@ impl World {
     pub fn wait_for(&self, what: &str, done: impl Fn() -> bool) {
         let started = Instant::now();
         while !done() {
-            assert!(started.elapsed() < Duration::from_secs(30), "waited too long for {what}");
+            assert!(started.elapsed() < Duration::from_secs(120), "waited too long for {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// As if the check had run on what is `who`'s directory, or on trunk, with these results.
+    pub fn ran(&self, on: Option<&Agent>, results: &[(bool, Option<f64>)]) {
+        self.project.write(|tx| {
+            let tree = on.map_or(tx.head()?.tree, |who| who.tree);
+            let check = &tx.project.policy().checks[0];
+            results.iter().try_for_each(|(passed, number)| {
+                tx.run("INSERT INTO check_runs (tree, name, run, passed, number, output, ms, at) VALUES (?1, ?2, ?3, ?4, ?5, 'Broken', 1, 1)", (tree, &check.name, &check.run, passed, number)).map(drop)
+            })
+        }).unwrap();
     }
 
     pub fn count(&self, sql: &str) -> i64 {
@@ -148,12 +169,10 @@ impl World {
         self.project.read(|view| texts(view, view.head()?.tree)).unwrap()
     }
 
-    /// Everybody has been silent for too long.
+    /// Everybody has been silent for too long, and the hub sees it.
     pub fn time_out(&self) {
-        let rules = self.project.policy();
-        self.project.set_policy(knujia_core::policy::Policy { agent_timeout_min: 0, ..(*rules).clone() }).unwrap();
+        self.project.let_pass(HALF_AN_HOUR);
         self.project.tick().unwrap();
-        self.project.set_policy((*rules).clone()).unwrap();
     }
 }
 

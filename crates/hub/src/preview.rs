@@ -2,15 +2,14 @@
 //!
 //! Every state gets a door, which is a port of its own that stays. The product behind it runs only
 //! as long as somebody looks, and starts again when somebody comes back. The address has another
-//! host name than the site, because cookies don't care about ports: agents write the product, and
-//! it must not get to see what signs the person in.
+//! host name than the site, because cookies don't care about ports. Whoever writes a product can still
+//! get to see the site's, so that is only good for looking (server/access.rs).
 
 use crate::project::{Project, View};
 use crate::work;
-use knujia_checks::{Products, Slots, Stop};
+use knujia_checks::{Preview, Products, Slots, Stop, guess};
 use knujia_core::ids::{Ref, parse_ref};
 use knujia_core::objects::{Source, find};
-use knujia_core::policy::Preview;
 use knujia_core::reply::short;
 use knujia_core::{Hash, Result, err};
 use parking_lot::Mutex;
@@ -123,26 +122,11 @@ fn tree_at(view: &View, at: Option<&str>) -> Result<Hash> {
     }
 }
 
-/// What the project says itself comes first, because that belongs to this state of it.
+/// The state itself says how it is started, so an old one runs as it did then.
 fn way(view: &View, tree: Hash) -> Result<Way> {
-    let text = |path: &str| -> Result<Option<String>> {
-        let file = find(view, tree, path)?;
-        file.map(|file| Ok(String::from_utf8_lossy(&view.blob(file.hash)?).into_owned())).transpose()
-    };
-    if let Some(procfile) = text("Procfile")? {
-        let line = |name: &str| procfile.lines().find_map(|line| Some(line.trim().strip_prefix(name)?.trim_start().strip_prefix(':')?.trim().to_string())).filter(|line| !line.is_empty());
-        if let Some(run) = line("web") {
-            return Ok(Way::Run(Preview { run, prepare: line("release") }));
-        }
-    }
-    if let Some(preview) = &view.project.policy().preview {
-        return Ok(Way::Run(preview.clone()));
-    }
-    let package: Value = text("package.json")?.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    if package["scripts"]["start"].is_string() {
-        let needs = ["dependencies", "devDependencies"].iter().any(|key| package[key].as_object().is_some_and(|needs| !needs.is_empty()));
-        let install = if find(view, tree, "package-lock.json")?.is_some() { "npm ci" } else { "npm install" };
-        return Ok(Way::Run(Preview { run: "npm start".into(), prepare: needs.then(|| install.into()) }));
+    let file = |path: &str| Some(String::from_utf8_lossy(&view.blob(find(view, tree, path).ok()??.hash).ok()?).into_owned());
+    if let Some(preview) = guess::preview(&file) {
+        return Ok(Way::Run(preview));
     }
     for dir in ["", "public/"] {
         if find(view, tree, &format!("{dir}index.html"))?.is_some() {

@@ -6,6 +6,8 @@
 .better a:hover .mark { transform: translateY(-.5rem); }
 .better h2 { margin-top: 1.25rem; font-size: 1.125rem; text-align: center; text-wrap: balance; }
 
+.notice { width: fit-content; margin: 0 auto 2.5rem; padding: .625rem 1.25rem; border-radius: 1.25rem; background: var(--surface); text-align: center; text-wrap: balance; }
+
 .lines { display: grid; justify-content: center; gap: .5rem; margin-top: 4rem; } .lines a { display: flex; align-items: center; gap: 1rem; padding: .375rem .75rem; border-radius: 16px; text-align: left; } .lines .mark { font-size: 2.25rem; } .lines b { font-size: 1.125rem; font-weight: 600; } .lines a:hover { background: var(--surface); }
 .more { display: block; width: fit-content; margin: 3rem auto 0; padding: .375rem .75rem; color: var(--muted); } .more:hover { color: var(--text); }
 

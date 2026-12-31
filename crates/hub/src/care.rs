@@ -4,17 +4,16 @@
 use crate::db::damaged;
 use crate::project::{Project, View, chain};
 use crate::rows::Change;
-use knujia_core::objects::Node;
+use knujia_core::objects::{EMPTY_TREE, Node};
 use knujia_core::reply::Reply;
 use knujia_core::time::{Millis, ago, now};
 use knujia_core::{Hash, Result, err, reply};
 use parking_lot::Mutex;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags};
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HOUR: Millis = 3_600_000;
 const DAY: Millis = 24 * HOUR;
@@ -35,11 +34,17 @@ fn backup(dir: &Path, project: &str) -> PathBuf {
     dir.join("backups/projects").join(format!("{project}.db"))
 }
 
+/// When a copy was made.
+fn made(copy: &Path) -> Option<Millis> {
+    let at = std::fs::metadata(copy).and_then(|m| m.modified()).ok()?;
+    Some(at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis))
+}
+
 /// Puts the last good copy of a project in its place, while no hub runs. What was there stays next
 /// to it. The agents' directories have what they were doing, and bring it in again.
 pub fn restore(dir: &Path, project: &str) -> Result<Reply> {
     let copy = backup(dir, project);
-    let Ok(made) = std::fs::metadata(&copy).and_then(|m| m.modified()) else {
+    let Some(made) = made(&copy) else {
         return Err(err!("no_copy", "There is no copy of {project}.").status(404).next("There is one a day after a project has begun."));
     };
     let file = dir.join("projects").join(format!("{project}.db"));
@@ -49,16 +54,16 @@ pub fn restore(dir: &Path, project: &str) -> Result<Reply> {
     let aside = dir.join("damaged").join(format!("{project}-{}", now()));
     std::fs::create_dir_all(&aside)?;
     // The log goes first. The copy must never meet it.
-    for end in ["db-wal", "db-shm", "db"] {
+    // The search knows what the copy doesn't, and is made again.
+    for end in ["index-wal", "index-shm", "index", "db-wal", "db-shm", "db"] {
         let old = file.with_extension(end);
         if old.exists() {
             std::fs::rename(&old, aside.join(format!("{project}.{end}")))?;
         }
     }
-    std::fs::rename(new, file)?;
+    std::fs::rename(new, &file)?;
     // Git may know more than the copy. It grows back out of it.
     _ = std::fs::rename(dir.join("git").join(format!("{project}.git")), aside.join("git"));
-    let made = made.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis);
     Ok(reply! { "restored": project, "as_it_was": format!("{} ago", ago(made)), "damaged": aside.display().to_string() })
 }
 
@@ -66,6 +71,8 @@ pub fn restore(dir: &Path, project: &str) -> Result<Reply> {
 pub struct Care {
     /// Objects up to this one may go, and up to which one tomorrow.
     old: Mutex<(i64, i64, Instant)>,
+    /// How much had been written when it was copied last. A hub that has just begun doesn't know.
+    copied: Mutex<Option<u64>>,
     /// While it is worked out what can go: objects that came into use meanwhile.
     used: Mutex<Option<Vec<Hash>>>,
 }
@@ -74,7 +81,7 @@ impl Care {
     /// `newest` is the newest object. Whoever wanted to use it is gone with the hub before this one,
     /// or sends it again.
     pub fn new(newest: i64) -> Care {
-        Care { old: Mutex::new((newest, newest, Instant::now())), used: Mutex::default() }
+        Care { old: Mutex::new((newest, newest, Instant::now())), copied: Mutex::default(), used: Mutex::default() }
     }
 
     /// Somebody relies on these from now on.
@@ -86,19 +93,20 @@ impl Care {
 }
 
 impl Project {
-    /// Does what is due. `stopped` says that there is no more time. Everything is done in steps
-    /// that can be interrupted anywhere, also by `kill -9`.
+    /// Does what is due, once a day: as old as the copy is. `stopped` says that there is no more
+    /// time. Everything is done in steps that can be interrupted anywhere, also by `kill -9`.
     pub fn care(&self, stopped: &dyn Fn() -> bool) -> Result<()> {
-        let last: i64 = self.read(|view| view.value("SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'cared_for'", ()))?.unwrap_or(0);
+        let copy = backup(&self.dir, &self.name);
         // A clock that was wrong for a while must not stop this for years.
-        if (0..DAY).contains(&(now() - last)) {
+        if made(&copy).is_some_and(|at| (0..DAY).contains(&(now() - at))) {
             return Ok(());
         }
         self.forget(now(), stopped)?;
         self.sweep(FRESH, stopped)?;
-        self.back_up(&backup(&self.dir, &self.name), stopped)?;
+        self.back_up(&copy, stopped)?;
         if !stopped() {
-            self.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('cared_for', ?1)", (now().to_string(),)))?;
+            // Also if nothing has happened, and so it is the one from before.
+            File::open(&copy)?.set_modified(SystemTime::now())?;
         }
         Ok(())
     }
@@ -156,7 +164,11 @@ impl Project {
             *self.care.used.lock() = Some(vec![]);
             Ok(())
         })?;
-        let swept = self.read(Marks::new).and_then(|marks| self.sweep_unmarked(marks, up_to, stopped));
+        let swept = self.read(Marks::new).and_then(|marks| match marks.gone {
+            0 => self.sweep_unmarked(marks, up_to, stopped),
+            // What is below a directory that is gone looks as if nobody needed it.
+            gone => Err(damaged(&[are_gone(gone)])),
+        });
         *self.care.used.lock() = None;
         self.cache.clear();
         swept
@@ -198,7 +210,7 @@ impl Project {
             }
             let gone = Marks::new(view)?.gone;
             if gone > 0 {
-                found.push(format!("{gone} files or directories are gone"));
+                found.push(are_gone(gone));
             }
             Ok(found)
         })?;
@@ -220,14 +232,19 @@ impl Project {
 
     /// Makes sure that everything is fine, and copies it. The copy before stays if it isn't.
     pub fn back_up(&self, to: &Path, stopped: &dyn Fn() -> bool) -> Result<()> {
-        if self.read(|view| view.value::<String>(STATE, ()))? == state_of(to).ok() {
+        let written = self.db.written();
+        if *self.care.copied.lock() == Some(written) && to.exists() {
             return Ok(());
         }
         let problems = self.problems(stopped)?;
         if !problems.is_empty() {
             return Err(damaged(&problems));
         }
-        if stopped() { Ok(()) } else { self.copy_to(to) }
+        if !stopped() {
+            self.db.copy_to(to)?;
+            *self.care.copied.lock() = Some(written);
+        }
+        Ok(())
     }
 }
 
@@ -250,7 +267,7 @@ struct Marks {
     kept: Vec<bool>,
     /// Hashes of nothing, and of what has come in since.
     others: HashSet<Hash>,
-    /// How many are missing in a directory that is there.
+    /// How many are missing: of those that work and trunk stand on, and below any directory.
     gone: usize,
 }
 
@@ -266,7 +283,8 @@ impl Marks {
             Ok(())
         })?;
         objects.sort_unstable_by_key(|o| o.key);
-        let mut marks = Marks { kept: vec![false; objects.len()], objects, others: HashSet::new(), gone: 0 };
+        let gone = view.value::<i64>(NAMED_AND_GONE, (*EMPTY_TREE,))?.unwrap_or(0) as usize;
+        let mut marks = Marks { kept: vec![false; objects.len()], objects, others: HashSet::new(), gone };
         // Every hash that stands anywhere counts, whatever it is there for. So nobody who adds a
         // table can forget to say so here.
         let tables: Vec<String> = view.column("SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'objects' AND sql NOT LIKE 'CREATE VIRTUAL%'", ())?;
@@ -324,10 +342,15 @@ fn hashes_in(text: &[u8], found: &mut Vec<Hash>) {
     }
 }
 
-/// Whether something has happened since a project was copied: the newest of what comes in.
-const STATE: &str = "SELECT coalesce((SELECT max(id) FROM events), 0) || ' ' || coalesce((SELECT max(id) FROM checkpoints), 0)
-    || ' ' || coalesce((SELECT max(id) FROM messages), 0) || ' ' || (SELECT max(id) FROM changes)";
-
-fn state_of(copy: &Path) -> rusqlite::Result<String> {
-    Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_one(STATE, (), |row| row.get(0))
+fn are_gone(count: usize) -> String {
+    format!("{count} files or directories are gone")
 }
+
+/// The snapshots that something stands on, as far as they aren't there. Every other table only
+/// remembers hashes.
+const NAMED_AND_GONE: &str = "SELECT count(*) FROM (
+    SELECT tree FROM changes
+    UNION SELECT tree FROM workspaces UNION SELECT base_tree FROM workspaces
+    UNION SELECT tree FROM checkpoints UNION SELECT base_tree FROM checkpoints
+    UNION SELECT tree FROM submissions UNION SELECT base_tree FROM submissions UNION SELECT handed FROM submissions
+  ) AS named WHERE tree <> ?1 AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = named.tree AND is_tree)";

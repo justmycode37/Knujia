@@ -1,12 +1,13 @@
 //! From nothing to agents that work together: a project, and the programs that know about it.
 
+use knujia_checks::guess;
 use knujia_client::local;
 use knujia_client::{Client, Person, Who};
 use crate::guide::SECTION;
 use crate::programs::{self, Edit, Launch, PROGRAMS, Program};
 use knujia_core::reply::{Reply, some};
 use knujia_core::{Result, err, fail, reply};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 const BEGIN: &str = "<!-- knujia: written by \"knujia connect\", removed by \"knujia disconnect\" -->\n";
@@ -61,12 +62,12 @@ pub fn init(words: &[String]) -> Result<Reply> {
     }
     // What isn't in Git yet, or everything if there is no Git.
     land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet.")?;
-    let rules = guess(&dir);
-    if rules.as_object().is_some_and(|rules| !rules.is_empty()) {
-        client.call("policy", json!({ "set": rules }))?;
+    let checks = guess::checks(&|file| Some(String::from_utf8_lossy(&std::fs::read(dir.join(file)).ok()?).into_owned()));
+    if !checks.is_empty() {
+        client.call("policy", json!({ "set": { "checks": checks } }))?;
     }
     let here = PROGRAMS.iter().filter(|p| p.is_here()).map(|p| p.title).collect::<Vec<_>>();
-    let mut reply = reply! { "project": name, "history": history, "rules": rules };
+    let mut reply = reply! { "project": name, "history": history, "checks": some(checks.iter().map(|check| &check.run), 9) };
     if here.is_empty() {
         reply.put("next", ["No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp."]);
     } else if yes {
@@ -178,83 +179,14 @@ fn install() -> Result<()> {
     Ok(())
 }
 
-/// How a project seems to test and run itself, as settings of its policy.
-fn guess(dir: &Path) -> Value {
-    let has = |file: &str| dir.join(file).exists();
-    let check = |name: &str, run: String| json!({ "name": name, "run": run });
-    let mut checks = vec![];
-    let mut preview = None;
-    let package: Value = std::fs::read(dir.join("package.json")).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
-    if package.is_object() {
-        let (install, run) = match () {
-            () if has("pnpm-lock.yaml") => ("pnpm install --frozen-lockfile --silent", "pnpm"),
-            () if has("yarn.lock") => ("yarn install --silent", "yarn"),
-            () if has("bun.lock") || has("bun.lockb") => ("bun install --silent", "bun"),
-            () => ("npm install --no-audit --no-fund --silent --prefer-offline", "npm"),
-        };
-        let needs_install = ["dependencies", "devDependencies"].iter().any(|key| package[key].as_object().is_some_and(|d| !d.is_empty()));
-        let script = |name: &str| package["scripts"][name].as_str().filter(|s| !s.contains("no test specified"));
-        for name in ["typecheck", "lint", "test"] {
-            if script(name).is_some() {
-                let first = if needs_install && checks.is_empty() { format!("{install} && ") } else { String::new() };
-                checks.push(check(name, format!("{first}{run} run {name}")));
-            }
-        }
-        preview = ["dev", "start"].into_iter().find(|name| script(name).is_some()).map(|name| {
-            // Vite is the one that doesn't look at PORT.
-            let port = if script(name).is_some_and(|s| s.split_whitespace().any(|w| w == "vite")) { " -- --port $PORT --strictPort" } else { "" };
-            let mut preview = json!({ "run": format!("{run} run {name}{port}") });
-            if needs_install {
-                preview["prepare"] = install.into();
-            }
-            preview
-        });
-    }
-    if has("Cargo.toml") {
-        checks.push(check("tests", "cargo test --quiet".into()));
-    }
-    if has("go.mod") {
-        checks.push(check("tests", "go test ./...".into()));
-    }
-    if ["pytest.ini", "conftest.py", "tests/conftest.py"].into_iter().any(has) {
-        checks.push(check("tests", if has("uv.lock") { "uv run pytest -q" } else { "python3 -m pytest -q" }.into()));
-    }
-    if has("Package.swift") {
-        checks.push(check("tests", "swift test --quiet".into()));
-    }
-    let is_make_test = |line: &str| line.starts_with("test:") || line.starts_with("check:");
-    if checks.is_empty() && let Some(line) = std::fs::read_to_string(dir.join("Makefile")).unwrap_or_default().lines().find(|l| is_make_test(l)) {
-        checks.push(check("tests", format!("make {}", line.split(':').next().unwrap_or("test"))));
-    }
-    reply! { "checks": checks, "preview": preview }.into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn guessed(files: &[(&str, &str)]) -> String {
-        let dir = tempfile::tempdir().unwrap();
-        files.iter().for_each(|(name, text)| std::fs::write(dir.path().join(name), text).unwrap());
-        let guess = guess(dir.path());
-        // Whatever we guess must be a valid policy.
-        knujia_core::policy::Policy::default().with(guess.as_object().unwrap()).unwrap();
-        guess.to_string()
-    }
 
     #[test]
     fn a_directory_gives_its_name() {
         for (dir, name) in [("/x/My app", "my-app"), ("/x/.config", "config"), ("/", "project"), ("/x/über", "ber")] {
             assert_eq!(project_name(Path::new(dir)), name);
         }
-    }
-
-    #[test]
-    fn it_guesses_checks_and_how_to_run_it() {
-        let vite = guessed(&[("package.json", r#"{"scripts":{"test":"vitest","dev":"vite"},"devDependencies":{"vite":"1"}}"#), ("pnpm-lock.yaml", "")]);
-        assert_eq!(vite, r#"{"checks":[{"name":"test","run":"pnpm install --frozen-lockfile --silent && pnpm run test"}],"preview":{"run":"pnpm run dev -- --port $PORT --strictPort","prepare":"pnpm install --frozen-lockfile --silent"}}"#);
-        assert_eq!(guessed(&[("package.json", r#"{"scripts":{"test":"echo \"Error: no test specified\""}}"#)]), "{}");
-        assert_eq!(guessed(&[("package.json", "nope"), ("Cargo.toml", "")]), r#"{"checks":[{"name":"tests","run":"cargo test --quiet"}]}"#);
-        assert_eq!(guessed(&[("Makefile", "all:\n\ntest: all\n"), ("index.html", "")]), r#"{"checks":[{"name":"tests","run":"make test"}]}"#);
     }
 }

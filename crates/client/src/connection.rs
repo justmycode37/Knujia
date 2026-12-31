@@ -10,9 +10,13 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a hub may be away before we give up. It takes a second or two to start again.
-const AWAY: Duration = Duration::from_secs(15);
+const AWAY: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 15_000 });
+/// How often it may end while it has our call. More than that, and our call may be the reason.
+const ENDS: u32 = 20;
 /// How long the hub may think about something, on top of what the call wants to wait.
 const THINK: Duration = Duration::from_secs(180);
+/// The first pause before we ask again.
+const SHORT: Duration = Duration::from_millis(5);
 /// Longer lines than this are no HTTP.
 const LINE: u64 = 64 << 10;
 
@@ -25,6 +29,13 @@ pub struct Connection {
     idle: Mutex<Vec<BufReader<TcpStream>>>,
     /// The hub was there once, and it isn't older than we are.
     is_ready: AtomicBool,
+}
+
+/// How long to wait for somebody who wants an answer at once: an agent's program stands still
+/// meanwhile. Tests have more time, because there a busy computer must not look like silence.
+pub fn at_once() -> Duration {
+    let set = std::env::var("KNUJIA_PATIENCE_MS").ok().and_then(|ms| ms.parse().ok());
+    Duration::from_millis(set.unwrap_or(2000))
 }
 
 impl Connection {
@@ -42,8 +53,9 @@ impl Connection {
 
     /// Asks until there is an answer. `wait` is how long the call itself may take to answer.
     pub fn post(&self, path: &str, headers: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>> {
-        let until = Instant::now() + AWAY;
-        let mut nap = Duration::from_millis(5);
+        let mut until = Instant::now() + AWAY;
+        let mut nap = SHORT;
+        let mut ends = 0;
         loop {
             if !self.is_ready.load(Ordering::Relaxed) && local::is_local(&self.hub) {
                 local::ensure(&self.hub)?;
@@ -54,6 +66,10 @@ impl Connection {
                 Err(e) => e,
             };
             self.is_ready.store(false, Ordering::Relaxed);
+            // It was there, perhaps for as long as the call wanted to wait, so the next one gets time too.
+            if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) && ends < ENDS {
+                (ends, until, nap) = (ends + 1, Instant::now() + AWAY, SHORT);
+            }
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || Instant::now() > until {
                 return Err(self.down(&error));
             }
@@ -64,7 +80,7 @@ impl Connection {
 
     /// Asks once, for someone who can't wait.
     pub fn post_quickly(&self, path: &str, headers: &str, body: &[u8]) -> Result<Vec<u8>> {
-        let (status, answer) = self.send(path, headers, body, Duration::from_secs(2)).map_err(|e| self.down(&e))?;
+        let (status, answer) = self.send(path, headers, body, at_once()).map_err(|e| self.down(&e))?;
         read(status, answer)
     }
 
@@ -208,6 +224,25 @@ mod tests {
         for text in ["SSH-2.0-OpenSSH\r\n", "HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200 OK\r\ncontent-length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nxyz\r\n", &long] {
             assert!(got(text).is_err(), "{}", &text[..40.min(text.len())]);
         }
+    }
+
+    #[test]
+    fn a_hub_that_ends_while_we_wait_is_asked_again() {
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The name of another computer, or a real hub would be started.
+        let link = Connection { hub: "http://10.0.0.5:7420".into(), address: hub.local_addr().unwrap().to_string(), ..Connection::new("http://10.0.0.5:7420", "t").unwrap() };
+        let ends = std::thread::spawn(move || {
+            let heard = |stream: &TcpStream| BufReader::new(stream).lines().map_while(io::Result::ok).take_while(|line| !line.is_empty()).count();
+            let (first, _) = hub.accept().unwrap();
+            heard(&first);
+            std::thread::sleep(AWAY * 5 / 4);
+            drop(first);
+            let (mut next, _) = hub.accept().unwrap();
+            heard(&next);
+            next.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi").unwrap();
+        });
+        assert_eq!(link.post("p/x/start", "", b"", Duration::from_secs(50)).unwrap(), b"hi");
+        ends.join().unwrap();
     }
 
     #[test]

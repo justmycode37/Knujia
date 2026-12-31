@@ -78,6 +78,7 @@ rows! {
         made_by: String,
         wish: String,
         goal: Option<TaskId>,
+        fresh: bool,
         people: String,
         result: String,
         at: Millis,

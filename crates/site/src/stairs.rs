@@ -49,7 +49,7 @@ fn heights(goal: &Goal) -> Vec<f64> {
 /// are a small picture with only who is on it now.
 pub fn stairs(goal: &Goal, way: Option<Way>) -> Html {
     let (high, at, hero, last) = (heights(goal), here(goal), hero(goal), goal.steps.len().saturating_sub(1));
-    let kind = if goal.unit.is_some() { "number" } else { "words" };
+    let kind = if goal.unit.is_some() { "numbers" } else { "words" };
     let slope = if high.first() > high.last() { "down" } else { "up" };
     let step = |i: usize, s: &Step| {
         let is_here = at == Some(i);

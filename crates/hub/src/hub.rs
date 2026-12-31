@@ -190,6 +190,17 @@ impl Project {
         answer.reply = reply;
         Ok(answer)
     }
+
+    /// What a person does on the website, with what it is about. Nobody reads the reply there, so their
+    /// news waits for a call that is read.
+    pub fn on_the_site(&self, who: &Caller, call: &Call, about: &str) -> Result<Reply> {
+        self.meet(who, true)?;
+        let ctx = Ctx { project: self, who, id: "" };
+        match call {
+            Call::Say(a) => talk::send(&ctx, a, about),
+            _ => Ok(ctx.run(call)?.reply),
+        }
+    }
 }
 
 impl Ctx<'_> {

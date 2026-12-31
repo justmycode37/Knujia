@@ -73,10 +73,17 @@ impl Folder {
     }
 
     /// Copies what is ignored in the other directory, such as `node_modules`, if this one doesn't have
-    /// it. That can take a while, and doesn't keep anybody from working.
+    /// it, once. That can take a while, and doesn't keep anybody from working.
     pub fn bring(&self) -> Result<()> {
         let Some(other) = &self.other else { return Ok(()) };
-        bring::bring(other, &self.root, &self.state).map_err(|e| disk_error(&self.root, e))
+        // Held on to, because by the end a link may be in its place.
+        let state = open_real(&self.state)?;
+        if disk::stat(state.as_fd(), "brought").map_err(|e| disk_error(&self.state, e.into()))?.is_some() {
+            return Ok(());
+        }
+        let done = bring::bring(other, &self.root, &self.state).map_err(|e| disk_error(&self.root, e));
+        _ = disk::create(state.as_fd(), "brought", objects::Kind::File, b"");
+        done
     }
 
     /// Everything else needs the lock. It is gone when it is dropped, or when the process dies, and

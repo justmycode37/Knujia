@@ -2,19 +2,23 @@
 //! here and wherever the person wants it. Leaving Knujia is `git clone`.
 
 use crate::hub::Ctx;
-use crate::{landing, work};
+use crate::{landing, tasks, work};
 use crate::project::{NewChange, Project, Tx, View};
 use crate::rows::{Change, ChangeKind, Landing, Submission, TaskState, Workspace};
 use knujia_core::commands::Import;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, NewObjects, Source, Tree, files};
 use knujia_core::reply::{Reply, some};
+use knujia_core::time::{Millis, span};
 use knujia_core::{Hash, Result, err, reply};
 use knujia_git::{Commit, Incoming, Mirror, Origin};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// So many changes go to Git at once.
 const STEP: u32 = 200;
+/// How long Git may fail before people hear of it.
+const LONG: Duration = Duration::from_secs(3600);
 /// Under this name a change remembers the commit it came from.
 const ORIGIN: &str = "origin";
 
@@ -54,18 +58,41 @@ impl Project {
         Ok(())
     }
 
+    /// [`Project::reflect`], and remembers since when it fails.
+    pub fn keep_in_step(&self) -> Result<()> {
+        let result = self.reflect();
+        let mut behind = self.behind.lock();
+        *behind = result.as_ref().err().map(|e| (behind.take().map_or_else(Instant::now, |(since, _)| since), e.message.clone()));
+        result
+    }
+
+    /// What people should know about their copy in Git, if it has been behind for long. A computer in
+    /// a train is nothing to talk about.
+    pub fn behind(&self) -> Option<String> {
+        let behind = self.behind.lock();
+        let (since, why) = behind.as_ref().filter(|(since, _)| since.elapsed() >= LONG)?;
+        let remote = self.policy().mirror.as_ref().map_or("the copy in Git".into(), |rule| rule.remote.clone());
+        Some(format!("For {} nothing has reached {remote}: {why} Everything here goes on, only that copy is behind.", span(since.elapsed().as_millis() as Millis)))
+    }
+
     /// What people have pushed goes the way of all work. One push after the other, because the
     /// next one builds on this one.
     fn take_in(&self, mirror: &Mirror, commit: &str) -> Result<()> {
+        let mut given_up = None;
         let of_git = "json_extract(detail, '$.origin') IS NOT NULL";
         let last: Option<Submission> = self.read(|view| view.first(&format!("WHERE {of_git} ORDER BY id DESC LIMIT 1"), ()))?;
         if let Some(last) = last.filter(|s| s.state != Landing::Landed) {
             let done = self.read(|view| view.value::<i64>(&format!("SELECT 1 FROM changes WHERE task = ?1 AND {of_git}"), (last.task,)))?.is_some();
-            let task = self.read(|view| last.task.map(|id| view.task(id)).transpose())?;
-            if last.state == Landing::Open || !done && task.is_some_and(|task| matches!(task.state, TaskState::Open | TaskState::Taken)) {
-                return Ok(());
+            let task = self.read(|view| last.task.map(|id| view.task(id)).transpose())?.filter(|_| !done);
+            let is_newer = last.detail.get(ORIGIN).and_then(|origin| origin["commit"].as_str()) != Some(commit);
+            match task {
+                _ if last.state == Landing::Open => return Ok(()),
+                // It didn't get through, and they have pushed something on top of it, maybe to repair it.
+                Some(task) if task.state == TaskState::Open && is_newer => given_up = Some(task),
+                Some(task) if matches!(task.state, TaskState::Open | TaskState::Taken) => return Ok(()),
+                _ => {}
             }
-            if !done {
+            if !done && given_up.is_none() {
                 // Somebody has decided against it. Git has to hear that trunk knows it, or it would
                 // come again and again.
                 let detail = [(ORIGIN.to_string(), last.detail.get(ORIGIN).cloned().unwrap_or_default())].into_iter().collect();
@@ -78,7 +105,13 @@ impl Project {
             |view| view.pack(objects.clone()),
             |tx, packed| {
                 let detail = [(ORIGIN.to_string(), serde_json::to_value(&commit.origin)?)].into_iter().collect();
-                Ok(if tx.put(&packed)? { Some(landing::import(tx, &commit.author, base, commit.tree, &commit.summary, &commit.why, detail)?) } else { None })
+                if !tx.put(&packed)? {
+                    return Ok(None);
+                }
+                if let Some(task) = &given_up {
+                    tasks::cancel(tx, "", task, "Whoever pushed this has pushed something newer.")?;
+                }
+                landing::import(tx, &commit.author, base, commit.tree, &commit.summary, &commit.why, detail).map(Some)
             },
         )?;
         Ok(())

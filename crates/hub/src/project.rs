@@ -10,7 +10,7 @@ use crate::show::index::Index;
 use crate::store::Cache;
 use crate::team::Presence;
 use crate::versions::Versions;
-use crate::{mind, near};
+use crate::{checking, mind, near};
 use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, diff_trees};
 use knujia_core::policy::{Policy, Remote};
@@ -27,19 +27,22 @@ use std::fmt::Display;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 /// Everything that ever changed about the tables. New steps go to the end.
 const STEPS: &[&str] = &[include_str!("schema.sql")];
 
 pub struct Project {
     pub name: String,
-    db: Db,
+    pub(crate) db: Db,
     pub(crate) cache: Cache,
     pub(crate) care: Care,
     /// Where the hub has the data of all projects.
     pub(crate) dir: PathBuf,
     /// Opened when it is needed first, with the rule that it follows.
     pub(crate) mirror: Mutex<Option<(Option<Remote>, Arc<Mirror>)>>,
+    /// Since when Git can't be kept in step, and why.
+    pub(crate) behind: Mutex<Option<(Instant, String)>>,
     pub bell: Bell,
     policy: RwLock<Arc<Policy>>,
     pub(crate) presence: Presence,
@@ -48,6 +51,8 @@ pub struct Project {
     pub(crate) told: mind::Told,
     pub(crate) crew: Crew,
     pub(crate) previews: Previews,
+    /// Why no check can run right now.
+    pub(crate) pause: Mutex<Option<checking::Pause>>,
     /// For what goes on in a thread of its own.
     pub(crate) me: Weak<Project>,
     pub(crate) index: Index,
@@ -67,6 +72,7 @@ impl Project {
             care: Care::new(newest),
             dir: path.ancestors().nth(2).unwrap_or(Path::new("")).into(),
             mirror: Mutex::default(),
+            behind: Mutex::default(),
             bell: Bell::default(),
             policy: RwLock::default(),
             presence: Presence::default(),
@@ -76,6 +82,7 @@ impl Project {
             index,
             crew: Crew::new(host),
             previews: Previews::new(home),
+            pause: Mutex::default(),
             me: me.clone(),
         });
         let policy = project.write(|tx| {
@@ -118,11 +125,6 @@ impl Project {
         }
         // Nobody can come between now.
         self.write(|tx| write(tx, work_out(tx)?))?.ok_or_else(|| err!("busy", "Others kept changing the same thing.").status(503).next("Try again."))
-    }
-
-    /// Writes everything into one new file, in one step.
-    pub fn copy_to(&self, file: &Path) -> Result<()> {
-        self.db.copy_to(file)
     }
 
     pub fn policy(&self) -> Arc<Policy> {

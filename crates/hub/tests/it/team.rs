@@ -27,6 +27,16 @@ fn everybody_gets_a_name_that_says_what_they_are() {
 }
 
 #[test]
+fn whoever_calls_right_now_is_here() {
+    let world = World::new();
+    let who = world.agent("ann").who;
+    std::thread::scope(|scope| {
+        scope.spawn(|| (0..50_000).for_each(|_| world.project.meet(&who, true).unwrap()));
+        (0..50_000).for_each(|_| assert!(world.project.is_here("ann")));
+    });
+}
+
+#[test]
 fn whoever_is_silent_is_gone_and_the_keeper_does_not_count() {
     let world = World::new();
     let mut ann = world.agent("ann");

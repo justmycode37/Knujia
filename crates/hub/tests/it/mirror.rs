@@ -162,3 +162,27 @@ fn a_push_that_nobody_wants_does_not_come_again() {
     world.settled();
     assert_eq!(world.count("SELECT count(*) FROM changes"), changes);
 }
+
+#[test]
+fn a_push_that_did_not_get_through_can_be_repaired_with_the_next() {
+    let (world, dir) = shared();
+    let _line = world.line();
+    // Somebody here has the same name, but it is Git that they use now.
+    world.person("Kim");
+    let mut ann = world.agent("ann");
+    ann.start("Say uno");
+    ann.write("a.txt", "uno\n2\n3\n4\n5\n");
+    ann.land("Say uno");
+    world.settled();
+    push(dir.path(), "one\n2\n3\n4\n5\n", "Say one");
+    world.project.reflect().unwrap();
+    world.settled();
+    assert_eq!(world.column("SELECT state FROM tasks ORDER BY id DESC LIMIT 1"), ["open"]);
+    let commit = push(dir.path(), "1\n2\n3\n4\nfive\n", "Say five, and one as it was");
+    world.project.reflect().unwrap();
+    world.settled();
+    world.project.reflect().unwrap();
+    assert_eq!(world.trunk()["a.txt"], "uno\n2\n3\n4\nfive\n");
+    assert_eq!(world.column("SELECT state FROM tasks ORDER BY id DESC LIMIT 1"), ["cancelled"]);
+    git(&dir.path().join("there.git"), &["merge-base", "--is-ancestor", &commit, "main"]);
+}

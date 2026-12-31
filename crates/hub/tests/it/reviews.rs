@@ -40,6 +40,53 @@ fn what_a_reviewer_repairs_goes_along() {
 }
 
 #[test]
+fn a_repair_is_not_lost_when_its_author_lands_again() {
+    // Whether ann has something new, and whether ben is done.
+    for (new, approved) in [(false, true), (true, true), (true, false)] {
+        let (world, mut ann) = waiting(json!({ "approvals": 1 }));
+        let mut ben = world.agent("ben");
+        ben.ok("start", json!({}));
+        ben.write("fix.txt", "missing\n");
+        if approved {
+            ben.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
+        } else {
+            ben.ok("keep", json!({}));
+        }
+        if new {
+            ann.write("b.txt", "more\n");
+        }
+        let handed = ann.land("One is a number now");
+        assert!(handed["handed_in"].is_string(), "it isn't what was worked out any more: {handed:#}");
+        if new {
+            let news = handed["news"].to_string();
+            assert!(news.contains("What ben has repaired in S2 is in your files now: fix.txt."), "{handed:#}");
+            assert_eq!(ann.read("fix.txt"), "missing\n");
+            ben.ok("start", json!({ "take": "S3" }));
+            assert_eq!((&*ben.read("fix.txt"), &*ben.read("b.txt")), ("missing\n", "more\n"));
+            ben.ok("review", json!({ "verdict": "approve", "text": "Now it is complete." }));
+        }
+        let _line = world.line();
+        world.settled();
+        assert_eq!((&*world.trunk()["fix.txt"], world.trunk().contains_key("b.txt")), ("missing\n", new));
+    }
+}
+
+#[test]
+fn a_repair_is_not_lost_when_the_work_fails() {
+    let (world, mut ann) = waiting(json!({ "approvals": 1 }));
+    world.rules(json!({ "checks": [{ "name": "test", "run": "! test -e fix.txt" }] }));
+    let mut ben = world.agent("ben");
+    ben.ok("start", json!({}));
+    ben.write("fix.txt", "missing\n");
+    ben.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
+    let _line = world.line();
+    world.settled();
+    let news = ann.news();
+    assert!(news.contains("fails the check") && news.contains("What ben has repaired in S2"), "{news}");
+    assert_eq!(ann.read("fix.txt"), "missing\n");
+}
+
+#[test]
 fn wanted_changes_arrive_as_a_proposal() {
     let (world, mut ann) = waiting(json!({ "approvals": 1 }));
     let mut ben = world.agent("ben");
@@ -61,7 +108,7 @@ fn wanted_changes_arrive_as_a_proposal() {
 
 #[test]
 fn nobody_reviews_themselves_also_not_under_another_name() {
-    let (world, mut ann) = waiting(json!({ "approvals": 1, "reviewers": "other_model" }));
+    let (world, mut ann) = waiting(json!({ "approvals": 1 }));
     assert!(ann.fails("start", json!({ "take": "S2" })).is("cannot_review"));
     let mut twin = world.agent("twin");
     twin.who.session = ann.who.session.clone();
@@ -77,7 +124,7 @@ fn nobody_reviews_themselves_also_not_under_another_name() {
 
 #[test]
 fn a_team_of_one_model_can_land() {
-    let (world, ann) = waiting(json!({ "approvals": 1, "reviewers": "other_model" }));
+    let (world, ann) = waiting(json!({ "approvals": 1 }));
     let mut dan = world.agent("dan");
     dan.who.model = ann.who.model.clone();
     // The first files came from an agent with another model.

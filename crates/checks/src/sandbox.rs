@@ -1,7 +1,7 @@
 //! What a command may touch. It can read the system and the tools it needs, write only to what is its
 //! own, such as its slot, and reach the network. Closed to it: the person's home with all that is in
 //! it, the hub's data, other slots, agents' directories, other processes, and ways to have others act
-//! for it. An agent's program that has no walls of its own gets the same ones.
+//! for it. The programs of the agents that the hub starts get the same walls.
 //!
 //! On macOS that is Seatbelt. It can't be put inside another one, so a hub that runs in one (our own
 //! tests do, as a check) starts its commands without: the outer one holds them. One gap is left,
@@ -35,7 +35,6 @@ pub struct Walls {
     pub own: Vec<PathBuf>,
     /// Can only be written: whoever may do that belongs to this.
     pub alive: Option<PathBuf>,
-    pub offline: bool,
 }
 
 /// Puts a program behind walls. Call it before the program is added as an argument. Whoever is in a
@@ -46,32 +45,36 @@ pub fn confine(command: &mut Command, walls: &Walls) {
     system::confine(command, &Walls { closed: real(&walls.closed), open: real(&walls.open), own: real(&walls.own), ..walls.clone() });
 }
 
-fn walls_of(slot: &Slot, offline: bool) -> Walls {
+fn walls_of(slot: &Slot) -> Walls {
     Walls {
         closed: [&[slot.person().into(), slot.dir().into()], slot.closed()].concat(),
         open: tools(slot.person()),
         own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into(),
         alive: Some(slot.dir().join("alive")),
-        offline,
     }
 }
 
 /// The command for a slot, to which the program and its arguments are added.
-pub fn command(slot: &Slot, offline: bool) -> Command {
+pub fn command(slot: &Slot) -> Command {
     let mut command = Command::new("nice");
     command.args(["-n", "10"]);
-    confine(&mut command, &walls_of(slot, offline));
-    let home = slot.dir().join("home");
-    command.current_dir(slot.files()).env_clear();
-    // Xcode's tools keep their paths here, and otherwise complain that they can't write elsewhere.
-    command.env("xcrun_db", home.join(".xcrun_db"));
-    command.envs(PASSED_ON.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
-    // Apple's libraries don't look at HOME.
-    command.env("CFFIXED_USER_HOME", &home);
-    command.env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()));
-    command.env("HOME", home).env("TMPDIR", slot.dir().join("tmp")).env("SHELL", "/bin/sh").env(MARK, slot.dir());
-    command.envs([("CI", "1"), ("TERM", "dumb"), ("NO_COLOR", "1"), ("TZ", "UTC"), ("LANG", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })]);
+    confine(&mut command, &walls_of(slot));
+    live_in(&mut command, &slot.dir().join("home"), &slot.dir().join("tmp"));
+    command.current_dir(slot.files()).env(MARK, slot.dir()).envs([("CI", "1"), ("TZ", "UTC")]);
     command
+}
+
+/// Gives a program a home that isn't the person's, and of the hub's variables only the harmless ones.
+pub fn live_in(command: &mut Command, home: &Path, tmp: &Path) {
+    command.env_clear();
+    command.envs(PASSED_ON.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+    command.env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()));
+    // Apple's libraries don't look at HOME. Xcode's tools keep their paths in a file, and otherwise
+    // complain that they can't write elsewhere.
+    command.env("HOME", home).env("CFFIXED_USER_HOME", home).env("xcrun_db", home.join(".xcrun_db")).env("TMPDIR", tmp).env("SHELL", "/bin/sh");
+    // Without it, zsh has no here-documents.
+    command.env("TMPPREFIX", tmp.join("zsh"));
+    command.envs([("TERM", "dumb"), ("NO_COLOR", "1"), ("LANG", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })]);
 }
 
 /// Says which slot a process belongs to.
@@ -88,6 +91,11 @@ mod system {
         fn sandbox_check(pid: c_int, operation: *const c_char, kind: c_int, ...) -> c_int;
     }
 
+    /// Whether this system has walls at all.
+    pub fn holds() -> bool {
+        true
+    }
+
     pub fn confine(command: &mut Command, walls: &Walls) {
         // SAFETY: asks about this process, with no operation and so without further arguments.
         let already = unsafe { sandbox_check(std::process::id() as c_int, std::ptr::null(), 0) } != 0;
@@ -101,25 +109,20 @@ mod system {
         let below = |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<String>();
         let (closed, open, own) = (below(&walls.closed), below(&walls.open), below(&walls.own));
         let alive = walls.alive.iter().map(|path| format!("(allow file-write-data (literal {}))", quoted(path))).collect::<String>();
-        let network = match walls.offline {
-            true => format!(
-                r#"(deny network*) (allow network-inbound network-bind (local ip "localhost:*")) (allow network-bind {own})
-                (allow network-outbound (remote ip "localhost:*") {own})"#
-            ),
-            // Sockets that are files belong to others: Docker, the SSH agent.
-            false => format!(r#"(deny network-outbound (subpath "/")) (allow network-outbound (literal "/private/var/run/mDNSResponder") {own})"#),
-        };
         let random = "[A-Za-z0-9]".repeat(10);
         // `ps` belongs to root, and nothing like that starts in a sandbox. Tests ask it whether their
         // server has ended. It tells them nothing that they couldn't find out themselves.
         // `mktemp` and Apple's libraries ignore TMPDIR, so their names are allowed where they put them.
+        // Some programs need the keychain's service to check certificates. It only gives away what is
+        // in files that one can read, and those of the person are closed.
+        // Sockets that are files belong to others: Docker, the SSH agent.
         format!(
             r#"(version 1) (allow default)
             (deny file-read* {closed} (regex #"/\.knujia(/|$)"))
             (allow file-read-metadata {closed})
             (allow file-read* {open} (literal "/dev/null"))
             (deny file-write*)
-            (allow file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/([^/]*\.{random}|TemporaryItems/NSIRD_[^/]*)(/|$)"))
+            (allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/([^/]*\.{random}|TemporaryItems/NSIRD_[^/]*)(/|$)"))
             (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/ptmx")
                 (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
             (allow pseudo-tty)
@@ -128,9 +131,9 @@ mod system {
             {alive}
             (deny signal) (allow signal (target same-sandbox))
             (allow process-exec (with no-sandbox) (literal "/bin/ps"))
-            (deny appleevent-send) (deny lsopen) (deny job-creation)
-            (deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.pasteboard.1"))
-            {network}"#
+            (deny appleevent-send) (deny lsopen) (deny job-creation) (deny authorization-right-obtain)
+            (deny mach-lookup (global-name "com.apple.pasteboard.1"))
+            (deny network-outbound (subpath "/")) (allow network-outbound (literal "/private/var/run/mDNSResponder") {own})"#
         )
     }
 
@@ -194,14 +197,22 @@ mod system {
         beneath: i32,
     }
 
+    /// Which Landlock this Linux has, if any.
+    fn version() -> Option<i64> {
+        // SAFETY: with this flag it only asks for the version and takes no memory.
+        check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0, 1) }).ok()
+    }
+
+    /// Whether this system has walls at all.
+    pub fn holds() -> bool {
+        version().is_some()
+    }
+
     pub fn confine(command: &mut Command, walls: &Walls) {
-        let (rules, offline) = (rules(walls), walls.offline);
+        let rules = rules(walls);
         // SAFETY: between fork and exec it makes system calls only, and allocates nothing.
         unsafe {
             command.pre_exec(move || {
-                if offline {
-                    leave_network()?;
-                }
                 if let Some(rules) = &rules {
                     check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
                     check(libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0))?;
@@ -217,8 +228,7 @@ mod system {
 
     /// `None` if this Linux has no Landlock.
     fn rules(walls: &Walls) -> Option<OwnedFd> {
-        // SAFETY: with this flag it only asks for the version and takes no memory.
-        let version = check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0, 1) }).ok()?;
+        let version = version()?;
         let known = match version {
             ..=1 => (1 << 13) - 1,
             2 => (1 << 14) - 1,
@@ -256,21 +266,6 @@ mod system {
         }
     }
 
-    /// Into a network of its own, where only this computer's own address exists.
-    fn leave_network() -> Result<()> {
-        // SAFETY: plain system calls. `request` is zeroed, big enough, and starts with the name.
-        unsafe {
-            check(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET).into())?;
-            let socket = check(libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0).into())? as i32;
-            let mut request: libc::ifreq = std::mem::zeroed();
-            request.ifr_name[0] = b'l' as _;
-            request.ifr_name[1] = b'o' as _;
-            request.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as _;
-            check(libc::ioctl(socket, libc::SIOCSIFFLAGS as _, &raw mut request).into())?;
-        }
-        Ok(())
-    }
-
     /// Whatever was started in a slot has inherited its mark.
     pub fn belongs(pid: i32, slot: &Path) -> bool {
         let mark = format!("{MARK}={}", slot.display());
@@ -282,6 +277,7 @@ mod system {
     }
 }
 
+pub use system::holds;
 use system::{belongs, processes};
 
 /// Ends everything that still runs in a slot, also what has left its process group.

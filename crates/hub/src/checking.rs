@@ -11,7 +11,7 @@ use knujia_core::paths::Pattern;
 use knujia_core::policy::{Check, Measure};
 use knujia_core::reply::Reply;
 use knujia_core::time::now;
-use knujia_core::{Error, Hash, Result, reply};
+use knujia_core::{Error, Hash, Result, err, reply};
 use std::time::{Duration, Instant};
 
 /// Checks that have to run on a snapshot.
@@ -114,7 +114,7 @@ fn failed(tree: Hash, trunk: Hash, run: CheckRun, check: Check, trunk_number: Op
     if !trunk_known {
         doubts.push(Job { tree: trunk, checks: vec![check.clone()] });
     }
-    if !sure && !red {
+    if !sure {
         doubts.push(Job { tree, checks: vec![check.clone()] });
     }
     Verdict::Failed(Box::new(Failure { check, run, trunk_number, red, doubts }))
@@ -169,12 +169,32 @@ pub fn results(view: &View, trunk: Hash, tree: Hash) -> Result<Reply> {
 
 // --- Running them ---
 
-/// How often something is tried that couldn't even be started.
-const TRIES: u32 = 5;
+/// How often something is tried on a snapshot that can't be run, on a computer that can run trunk.
+const TRIES: u32 = 3;
 
-/// Runs checks on a snapshot, up to the first one that fails, and writes down what came out.
-pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Result<()> {
+/// Why nothing can be found out right now. It is about the computer, and never about any work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Trouble {
+    Disk,
+    Memory,
+    Other,
+}
+
+impl Trouble {
+    /// What kept the hub from running or writing something.
+    pub fn of(error: &Error) -> Trouble {
+        if error.is("disk_full") || ["disk is full", "No space left"].iter().any(|sign| error.message.contains(sign)) { Trouble::Disk } else { Trouble::Other }
+    }
+}
+
+/// Runs checks on a snapshot, up to the first one that fails, and writes down what came out: only
+/// what says something about the snapshot. If the computer is in the way, it says why.
+pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Result<(), Trouble> {
     let mut slot = None;
+    let trouble = |error: Error| {
+        eprintln!("{}: a check could not run: {error}", project.name);
+        Trouble::of(&error)
+    };
     for check in &job.checks {
         let mut tries = 0;
         let outcome = loop {
@@ -184,34 +204,93 @@ pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Res
                 None => slots.take(view, job.tree, stop).map(|new| slot = Some(new)),
                 Some(slot) => slot.fill(view, job.tree),
             });
-            let outcome = match (&ready, &slot) {
+            let outcome = match (ready, &slot) {
                 (Ok(()), Some(slot)) => run(slot, check, stop),
-                (Err(error), _) if error.is("missing_object") => return ready,
-                _ => not_run(ready.err()),
+                (Err(error), _) if error.is("missing_object") => return Err(trouble(error)),
+                (ready, _) => not_run(ready.err()),
             };
-            if stop.stopped() || outcome.ended == Ended::Stopped {
+            if stop.stopped() {
+                // Whatever came out, it is because of that.
                 return Ok(());
             }
-            if outcome.ended != Ended::NotRun || tries == TRIES {
-                break outcome;
-            }
-            slot = None;
-            let until = Instant::now() + Duration::from_secs(1 << tries);
-            while Instant::now() < until && !stop.stopped() {
-                std::thread::sleep(Duration::from_millis(50));
+            match outcome.ended {
+                Ended::NoDisk => return Err(Trouble::Disk),
+                Ended::NoMemory => return Err(Trouble::Memory),
+                Ended::NotRun => {
+                    // Is it this snapshot, or can nothing run here?
+                    slot = None;
+                    can_run(project, slots, stop).map_err(trouble)?;
+                    if tries == TRIES {
+                        break outcome;
+                    }
+                }
+                Ended::Passed | Ended::Failed | Ended::TimedOut | Ended::Stopped => break outcome,
             }
         };
-        if !write_down(project, job.tree, check, &outcome)? {
+        let passed = write_down(project, job.tree, check, &outcome).map_err(trouble)?;
+        project.pause.lock().take();
+        if !passed {
             return Ok(());
         }
     }
     Ok(())
 }
 
+/// Whether this computer can run anything at all: nothing, on trunk.
+fn can_run(project: &Project, slots: &Slots, stop: &Stop) -> Result<()> {
+    let nothing = Check { timeout_s: 60, ..Check::new("", "true") };
+    let slot = project.read(|view| slots.take(view, view.head()?.tree, stop))?;
+    let outcome = run(&slot, &nothing, stop);
+    if outcome.passed() || stop.stopped() { Ok(()) } else { Err(err!("internal", "{} {}", outcome.detail, outcome.output)) }
+}
+
 fn not_run(error: Option<Error>) -> Outcome {
     let why = error.map_or_else(String::new, |e| e.message.clone());
     Outcome { ended: Ended::NotRun, seconds: 0.0, detail: format!("The hub could not run it: {why}"), output: String::new(), number: None }
 }
+
+/// The computer is in the way, so checks wait, and one of them tries again after a while.
+#[derive(Clone, Copy, Debug)]
+pub struct Pause {
+    why: Trouble,
+    tries: u32,
+    until: Instant,
+}
+
+impl Project {
+    /// Waits longer each time, but never much longer than a person who has just made room.
+    pub fn pause_for(&self, why: Trouble) {
+        let mut pause = self.pause.lock();
+        let tries = match *pause {
+            // Several checks met the same trouble at the same time.
+            Some(now) if now.why == why && now.until > Instant::now() => return,
+            Some(now) => now.tries + 1,
+            None => 1,
+        };
+        let wait = Duration::from_millis(FIRST_PAUSE << tries.min(6)).min(Duration::from_secs(60));
+        *pause = Some(Pause { why, tries, until: Instant::now() + wait });
+    }
+
+    /// How long checks still have to wait. Zero means that one may try if it works again.
+    pub fn paused(&self) -> Option<Duration> {
+        self.pause.lock().map(|pause| pause.until.saturating_duration_since(Instant::now()))
+    }
+
+    /// What is wrong with this computer, for the person it belongs to. Nobody else can help.
+    pub fn trouble(&self) -> Option<String> {
+        let pause = (*self.pause.lock())?;
+        let says = match pause.why {
+            Trouble::Disk => "Your disk is full. Work goes on by itself when there is more room, best 5 GB.",
+            // These often pass in a moment.
+            _ if pause.tries < 3 => return None,
+            Trouble::Memory => "Your computer has no memory left. Work goes on by itself when you close something.",
+            Trouble::Other => "Your computer can't try out what the team makes at the moment. It goes on trying, and work goes on when it can.",
+        };
+        Some(says.into())
+    }
+}
+
+const FIRST_PAUSE: u64 = if cfg!(debug_assertions) { 50 } else { 5_000 };
 
 fn write_down(project: &Project, tree: Hash, check: &Check, outcome: &Outcome) -> Result<bool> {
     let passed = outcome.passed();
@@ -248,23 +327,25 @@ fn flaky(tx: &Tx, check: &Check, output: &str) -> Result<()> {
 }
 
 /// Trunk itself fails a check, so work can't land until somebody has repaired it. Returns the task
-/// for that, or `None` if the team has decided that it stays as it is.
+/// for that, and whether it is still to be done. `None` if there is none yet. It is known by its
+/// number, because anybody can give any task any title.
 pub fn repair(view: &View, check: &Check) -> Result<Option<(i64, bool)>> {
     view.row(
-        "SELECT id, state IN ('open', 'taken') FROM tasks WHERE made_by = '' AND title = ?1
-         AND (state IN ('open', 'taken') OR at >= (SELECT at FROM changes ORDER BY id DESC LIMIT 1)) ORDER BY id DESC LIMIT 1",
-        (repair_title(check),),
+        "SELECT id, state IN ('open', 'taken') FROM tasks WHERE id = (SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?1)
+         AND (state IN ('open', 'taken') OR at >= (SELECT at FROM changes ORDER BY id DESC LIMIT 1))",
+        (repairs(check),),
     )
 }
 
 pub fn ask_for_repair(tx: &Tx, check: &Check, run: &CheckRun) -> Result<()> {
     let spec = format!("`{}` fails on trunk itself. Work that has to pass it waits until this lands, so it comes first.\n\n{}", check.run, run.output);
-    let task = tasks::add_one(tx, &hub(), &repair_title(check), &spec)?;
+    let task = tasks::add_one(tx, &hub(), &format!("Trunk fails the check \"{}\"", check.name), &spec)?;
+    tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", (repairs(check), task.id.0.to_string()))?;
     tasks::is_urgent(tx, task.id)
 }
 
-fn repair_title(check: &Check) -> String {
-    format!("Trunk fails the check \"{}\"", check.name)
+fn repairs(check: &Check) -> String {
+    format!("repairs {}", check.name)
 }
 
 /// The same snapshot is handed in again after it failed: somebody thinks that it wasn't its fault.
@@ -281,4 +362,26 @@ pub fn explain(failure: &Failure) -> Reply {
         format!("{now} {unit}, and trunk has {before} {unit}. The goal is {} {unit} or {}.", m.goal, if m.more { "more" } else { "less" })
     });
     reply! { "check": &check.name, "run": &check.run, "number": number, "output": if run.passed { "" } else { &run.output }, "on_trunk": failure.red.then_some("Trunk fails it too.") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_person_hears_of_trouble_that_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("test", &dir.path().join("test.db"), None).unwrap();
+        // Four checks at once meet the same trouble. That is one try.
+        (0..4).for_each(|_| project.pause_for(Trouble::Memory));
+        assert_eq!(project.trouble(), None);
+        for _ in 0..2 {
+            std::thread::sleep(project.paused().unwrap());
+            project.pause_for(Trouble::Memory);
+        }
+        assert!(project.trouble().unwrap().contains("no memory"));
+        // Nothing passes by itself on a full disk.
+        project.pause_for(Trouble::Disk);
+        assert!(project.trouble().unwrap().contains("disk"));
+    }
 }

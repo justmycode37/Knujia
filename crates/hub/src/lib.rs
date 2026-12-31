@@ -54,7 +54,6 @@ mod versions;
 mod work;
 
 pub use bell::Topic;
-pub use names::for_people;
 pub use hub::{Answer, Caller, Hub};
 pub use project::Project;
 pub use team::Newcomer;

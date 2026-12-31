@@ -17,8 +17,9 @@ mod stairs;
 mod team;
 mod trying;
 
+use axum::body::to_bytes;
 use axum::extract::{Form, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
@@ -26,7 +27,6 @@ use knujia_core::commands::{BringIn, Call, Say, SendHome};
 use knujia_core::ids::{ChangeId, MessageId};
 use knujia_core::objects::Source;
 use knujia_core::time::now;
-use knujia_core::wire::Blobs;
 use knujia_core::{Result, err};
 use knujia_hub::server::Person;
 use knujia_hub::view::{Proof, clock};
@@ -42,6 +42,7 @@ use std::sync::Arc;
 pub fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/in", get(async || answer(StatusCode::OK, &pages::sign_in(), &OUTSIDE)))
         .route("/p/{project}/say", post(say))
         .route("/p/{project}/wish", post(wish))
         .route("/p/{project}/bring", post(bring))
@@ -77,6 +78,8 @@ fn missing() -> Response {
 
 async fn only_people(Extension(Person(who)): Extension<Person>, mut request: axum::extract::Request, next: middleware::Next) -> Response {
     let Some(who) = who.filter(|who| who.person) else {
+        // Whoever is refused in the middle of a sentence would see a broken connection, and not why.
+        _ = to_bytes(request.into_body(), 64 << 10).await;
         return answer(StatusCode::UNAUTHORIZED, &pages::sign_in(), &OUTSIDE);
     };
     request.extensions_mut().insert(who);
@@ -183,10 +186,10 @@ struct Words {
     spot: String,
 }
 
-async fn say(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, headers: HeaderMap, Form(words): Form<Words>) -> Response {
+async fn say(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(words): Form<Words>) -> Response {
     let about = [words.about, words.spot].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
-    let say = Say { to: Some(words.to).filter(|to| !to.is_empty()), text: words.text, reply_to: words.reply.map(MessageId), options: vec![], wait_s: None };
-    done(ask(move || hub.project(&name)?.say(&who, "", &say, &about).map(drop)).await, &headers)
+    let say = Call::Say(Say { to: Some(words.to).filter(|to| !to.is_empty()), text: words.text, reply_to: words.reply.map(MessageId), options: vec![], wait_s: None });
+    done(ask(move || command(&*hub.project(&name)?, &who, &say, &about)).await)
 }
 
 #[derive(Deserialize)]
@@ -194,33 +197,27 @@ struct Who {
     agent: String,
 }
 
-async fn bring(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, headers: HeaderMap, Form(Who { agent }): Form<Who>) -> Response {
-    done(ask(move || command(&*hub.project(&name)?, &who, &Call::BringIn(BringIn { agent, task: None }))).await, &headers)
+async fn bring(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(Who { agent }): Form<Who>) -> Response {
+    done(ask(move || command(&*hub.project(&name)?, &who, &Call::BringIn(BringIn { agent, task: None }), "")).await)
 }
 
-async fn home(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, headers: HeaderMap, Form(Who { agent }): Form<Who>) -> Response {
-    done(ask(move || command(&*hub.project(&name)?, &who, &Call::SendHome(SendHome { agent }))).await, &headers)
+async fn home(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(Who { agent }): Form<Who>) -> Response {
+    done(ask(move || command(&*hub.project(&name)?, &who, &Call::SendHome(SendHome { agent }), "")).await)
 }
 
 /// The first wish. It is a goal at once, in their words.
 async fn wish(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(words): Form<Words>) -> Response {
-    let (text, to) = (words.text.trim(), name.clone());
-    let (title, spec) = text.split_once('\n').unwrap_or((text, ""));
+    let (title, spec) = words.text.trim().split_once('\n').unwrap_or((words.text.trim(), ""));
     let task = json!({ "title": title, "spec": spec.trim() });
-    let went = ask(move || command(&*hub.project(&name)?, &who, &Call::read("task", task)?)).await;
-    or_missing(went.map(|()| Redirect::to(&format!("/p/{to}/goals")).into_response()))
+    done(ask(move || command(&*hub.project(&name)?, &who, &Call::read("task", task)?, "")).await)
 }
 
-fn command(project: &Project, who: &Caller, call: &Call) -> Result<()> {
-    project.call(who, "", call, None, &Blobs::default()).map(drop)
+fn command(project: &Project, who: &Caller, call: &Call, about: &str) -> Result<()> {
+    project.on_the_site(who, call, about).map(drop)
 }
 
-/// Back to where they were. A script gets a status instead, and what changed comes over the stream.
-fn done(result: Result<()>, headers: &HeaderMap) -> Response {
-    let text = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok()).unwrap_or_default();
-    if headers.contains_key("x-quick") {
-        return result.map_or_else(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message.clone()).into_response(), |()| StatusCode::NO_CONTENT.into_response());
-    }
-    let from = text(header::REFERER).parse::<Uri>().ok().map_or_else(|| "/".into(), |uri| uri.path().to_string());
-    or_missing(result.map(|()| Redirect::to(if from.starts_with("//") { "/" } else { &from }).into_response()))
+/// Only the script does something, because only it can say who the person is. What changed comes over
+/// the stream.
+fn done(result: Result<()>) -> Response {
+    result.map_or_else(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message.clone()).into_response(), |()| StatusCode::NO_CONTENT.into_response())
 }

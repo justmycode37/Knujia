@@ -86,7 +86,8 @@ impl View<'_> {
         self.object(hash, true)?.map(|data| Tree::decode(&data)).transpose()
     }
 
-    fn sweeps(&self) -> Result<i64> {
+    /// How often objects have been deleted.
+    pub fn sweeps(&self) -> Result<i64> {
         Ok(self.value("SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'sweeps'", ())?.unwrap_or(0))
     }
 }

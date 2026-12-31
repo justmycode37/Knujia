@@ -14,14 +14,6 @@ pub struct Computer {
     pub hub: String,
 }
 
-/// Where people keep the keys to other things, and where their browsers are signed in.
-const KEYS: &[&str] = &[
-    ".ssh", ".aws", ".gnupg", ".netrc", ".git-credentials", ".npmrc", ".pypirc", ".azure", ".kube", ".docker", ".config/gh", ".config/gcloud", ".config/op", ".password-store",
-    "Library/Keychains", "Library/Cookies", "Library/Safari", "Library/Containers/com.apple.Safari", "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
-    "Library/Application Support/BraveSoftware", "Library/Application Support/Microsoft Edge", "Library/Application Support/Arc", "Library/Application Support/Chromium",
-    "Library/Application Support/Vivaldi", ".local/share/keyrings", ".mozilla", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", "snap/firefox",
-];
-
 fn me() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| "knujia".into())
 }
@@ -55,12 +47,16 @@ impl Host for Computer {
         GUIDE
     }
 
+    fn person(&self) -> PathBuf {
+        // Without a home there is nothing that would have to be closed.
+        std::env::home_dir().and_then(|home| home.canonicalize().ok()).unwrap_or_else(|| "/nowhere".into())
+    }
+
     fn walls(&self, dir: &Path) -> Walls {
-        let person = std::env::home_dir().unwrap_or_default();
-        let mut closed: Vec<PathBuf> = KEYS.iter().map(|name| person.join(name)).filter(|path| path.exists()).collect();
-        closed.push(self.home.clone());
         // <project>/.knujia/agents/<name>: the others have tokens of their own.
-        closed.extend(dir.ancestors().nth(2).filter(|above| above.ends_with(".knujia")).map(Path::to_path_buf));
+        let project = dir.ancestors().nth(2).filter(|above| above.ends_with(".knujia")).map(Path::to_path_buf);
+        let shared = ["/tmp", if cfg!(target_os = "macos") { "/Volumes" } else { "/media" }, "/mnt"].map(PathBuf::from);
+        let closed = [self.person(), self.home.clone(), std::env::temp_dir()].into_iter().chain(project).chain(shared).collect();
         Walls { closed, open: vec![self.home.join("bin"), me()], own: vec![dir.into()], ..Walls::default() }
     }
 }

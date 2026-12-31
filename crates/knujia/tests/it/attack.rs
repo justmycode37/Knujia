@@ -34,37 +34,30 @@ fn whoever_is_refused_hears_why_however_late_the_rest_comes() {
     }
 }
 
+/// Every program on this computer can get the cookie of the site, because cookies don't care about ports.
 #[test]
-fn another_website_can_do_nothing_with_the_cookie_of_ours() {
+fn nobody_can_do_anything_with_the_cookie_of_the_site() {
     let world = World::with(&[("a.txt", "a\n")]);
     let host = world.address.strip_prefix("http://").unwrap();
     let link = world.ok(&["open", "--print"]);
     let path = link.trim().rsplit_once(host).unwrap().1;
     let signed_in = raw(&world, "GET", path, &format!("host: {host}\r\n"), "");
     let cookie = signed_in.split_once("knujia=").unwrap().1.split_once(';').unwrap().0;
-    let create = |headers: &str| raw(&world, "POST", "/api/projects", &format!("cookie: knujia={cookie}\r\n{headers}"), "{\"create\":\"theirs\"}");
-    let evil = "http://evil.example";
-    for headers in [
-        format!("host: {host}\r\norigin: {evil}\r\n"),
-        format!("host: {host}\r\norigin: null\r\n"),
-        format!("host: {host}\r\n"),
-        format!("host: {host}\r\norigin: http://localhost:1\r\ncontent-type: text/plain\r\n"),
-        // A name that leads to this computer for a moment.
-        format!("host: evil.example\r\norigin: {evil}\r\n"),
-        format!("origin: {evil}\r\n"),
-    ] {
-        let answer = create(&headers);
-        assert!(["400", "401", "403"].contains(&&answer[9..12]), "{headers}{answer}");
-        assert!(!answer.to_lowercase().contains("access-control-"), "{answer}");
+    let token = signed_in.split('"').find(|part| part.starts_with("kn_")).unwrap();
+    let ours = format!("host: {host}\r\norigin: http://{host}\r\nsec-fetch-site: same-origin\r\ncontent-type: application/x-www-form-urlencoded\r\n");
+    let wish = |who: &str| raw(&world, "POST", "/p/p/wish", &format!("{ours}{who}"), "text=Hello");
+    for who in ["", &format!("cookie: knujia={cookie}\r\n"), &format!("cookie: knujia={cookie}\r\nauthorization: Bearer {cookie}\r\n"), &format!("cookie: knujia={token}\r\n")] {
+        let answer = wish(who);
+        assert!(answer.starts_with("HTTP/1.1 401") && !answer.to_lowercase().contains("access-control-"), "{who}{answer}");
     }
-    let projects = || list(&world, cookie, host);
-    assert!(!projects().contains("theirs"));
-    let ours = create(&format!("host: {host}\r\norigin: http://{host}\r\n"));
-    assert!(ours.starts_with("HTTP/1.1 200") && projects().contains("theirs"), "{ours}");
-}
-
-fn list(world: &World, cookie: &str, host: &str) -> String {
-    raw(world, "POST", "/api/projects", &format!("host: {host}\r\norigin: http://{host}\r\ncookie: knujia={cookie}\r\n"), "{}")
+    let said = wish(&format!("authorization: Bearer {token}\r\n"));
+    assert!(said.starts_with("HTTP/1.1 204"), "{said}");
+    // No page tells the rest to whoever may look.
+    for page in ["/", "/p/p", "/p/p/goals", "/p/p/team", "/p/p/try", "/in"] {
+        let answer = raw(&world, "GET", page, &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "");
+        assert!(!answer.contains("kn_"), "{page}");
+    }
+    assert!(raw(&world, "GET", "/p/p/goals", &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "").contains("Hello"));
 }
 
 #[test]

@@ -493,12 +493,15 @@ fn beside(view: &View, active: &[Workspace], all: &mut Vec<Worker>) -> Result<()
 
 // --- What got better ---
 
-/// Without what was taken back since.
+/// Without what was taken back since. From the newest on, so that what was taken back by something
+/// that is gone itself is there again.
 fn still_there(view: &View, changes: Vec<Change>) -> Result<Vec<Change>> {
-    let undone: HashSet<ChangeId> = view
-        .column("SELECT s.undoes FROM changes c JOIN submissions s ON s.id = c.submission WHERE c.kind = 'undo' AND s.undoes IS NOT NULL", ())?
-        .into_iter()
-        .collect();
+    let mut undone = HashSet::new();
+    for (undo, id) in view.rows::<(ChangeId, ChangeId)>("SELECT c.id, s.undoes FROM changes c JOIN submissions s ON s.id = c.submission WHERE c.kind = 'undo' AND s.undoes IS NOT NULL ORDER BY c.id DESC", ())? {
+        if !undone.contains(&undo) {
+            undone.insert(id);
+        }
+    }
     Ok(changes.into_iter().filter(|c| c.kind != ChangeKind::Undo && !undone.contains(&c.id)).collect())
 }
 
@@ -816,18 +819,13 @@ fn times(n: u32) -> String {
     }
 }
 
-/// A long wish loses its middle: beginning and end tell two apart that start with the same words.
+/// The beginning of a long wish, up to a whole word. Never its end too: a lost "not" in between
+/// would make it say the opposite.
 pub fn short(text: &str, most: usize) -> String {
-    let letters: Vec<char> = text.chars().collect();
-    if letters.len() <= most {
-        return text.into();
-    }
-    let (head, tail) = (most * 6 / 10, most * 4 / 10 - 3);
-    let start: String = letters[..head].iter().collect();
-    let end: String = letters[letters.len() - tail..].iter().collect();
-    let start = start.rsplit_once(char::is_whitespace).map_or(start.as_str(), |(whole, _)| whole);
-    let end = end.split_once(char::is_whitespace).map_or(end.as_str(), |(_, whole)| whole);
-    format!("{start} … {end}")
+    let Some((end, next)) = text.char_indices().nth(most) else { return text.into() };
+    let start = &text[..end];
+    let whole = if next.is_whitespace() { start } else { start.rsplit_once(char::is_whitespace).map_or(start, |(whole, _)| whole) };
+    format!("{}…", whole.trim_end_matches(|c: char| c.is_whitespace() || ",;:.".contains(c)))
 }
 
 impl Since {

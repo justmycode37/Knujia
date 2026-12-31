@@ -1,6 +1,6 @@
 //! The way to trunk: merged, checked, and told how it went.
 
-use crate::world::World;
+use crate::world::{Agent, World};
 use knujia_core::objects::EMPTY_TREE;
 use knujia_hub::project::chain;
 use knujia_hub::rows::Change;
@@ -53,6 +53,62 @@ fn a_key_that_opens_something_never_lands() {
     let mut person = world.person("Benaja");
     person.write("old.js", &format!("const key = \"{key}\";\n"));
     assert!(person.land("What was there")["landed"].is_string());
+}
+
+#[test]
+fn whoever_goes_on_with_it_hears_why_it_failed() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("! grep '^1' a.txt || { echo Only words; exit 1; }");
+    let line = world.line();
+    let mut ann = world.agent("ann");
+    ann.start("Numbers");
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    ann.land("Numbers");
+    world.settled();
+    drop(line);
+    world.time_out();
+    let mut ben = world.agent("ben");
+    let begun = ben.ok("start", json!({}));
+    assert!(begun["came_back"]["output"].as_str().is_some_and(|says| says.contains("Only words")), "{begun:#}");
+    assert!(ben.read("a.txt").starts_with("1\n"));
+}
+
+/// The disk is failing, or a copy that was brought back lacks something.
+#[test]
+fn work_that_cannot_be_read_goes_back_and_the_others_land() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    for (who, path) in [(&mut ann, "ann.txt"), (&mut ben, "ben.txt")] {
+        who.start(path);
+        who.write(path, "x\n");
+        who.land(path);
+    }
+    world.project.write(|tx| tx.run("UPDATE submissions SET tree = ?1 WHERE agent = 'ann'", (Hash::of(b"gone"),))).unwrap();
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.column("SELECT state FROM submissions WHERE id > 1"), ["failed", "landed"]);
+    let news = ann.news();
+    assert!(news.contains("can't be read") && news.contains("is not in the store"), "{news}");
+    ann.land("ann.txt");
+    world.settled();
+    assert!(world.trunk().contains_key("ann.txt"));
+}
+
+#[test]
+fn two_who_take_the_same_change_back_do_it_once() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ann.start("Numbers");
+    ann.write("a.txt", "1\n");
+    ann.land("Numbers");
+    world.check("true");
+    let why = json!({ "what": "C3", "why": "No." });
+    let (first, second) = (ben.ok("undo", why.clone()), cid.ok("undo", why));
+    assert_eq!((&first["handed_in"], second["next"].as_str().unwrap().contains("ben")), (&second["handed_in"], true));
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.count("SELECT count(*) FROM changes WHERE kind = 'undo'"), 1);
 }
 
 #[test]
@@ -111,6 +167,8 @@ fn nobody_is_blamed_for_a_trunk_that_fails_itself() {
     ann.write("a.txt", "1\n");
     ann.land("One");
     world.wait_for("a task", || world.count("SELECT count(*) FROM tasks WHERE made_by = ''") == 1);
+    let line = |who: &mut Agent| who.ok("show", json!({ "what": "me" }))["landing"].as_str().unwrap().to_string();
+    assert_eq!(line(&mut ann), "S2 is in line");
     let repair = ben.ok("start", json!({}));
     assert!(repair["task"].as_str().unwrap().contains("Trunk fails the check \"test\""), "{repair:#}");
     // Whoever repairs it hears it if that wasn't enough.
@@ -118,6 +176,7 @@ fn nobody_is_blamed_for_a_trunk_that_fails_itself() {
     ben.land("Repairs b.txt");
     world.wait_for("the answer", || world.count("SELECT count(*) FROM submissions WHERE state = 'failed'") == 1);
     assert!(ben.news().contains("Trunk fails it too."));
+    assert_eq!(line(&mut ben), "S3 came back (failed), start says why");
     ben.write("b.txt", "repaired\n");
     ben.land("Repairs b.txt");
     world.settled();
@@ -130,12 +189,11 @@ fn a_flaky_check_blames_nobody() {
     let world = World::with(&[("a.txt", CODE)]);
     // Fails the first time it sees a certain file.
     world.check("[ -f $HOME/seen ] || { touch $HOME/seen; echo the moon is full; exit 1; }");
-    world.rules(json!({ "parallel_checks": 1 }));
     let mut ann = world.agent("ann");
     ann.start("One");
     ann.write("a.txt", "1\n");
     ann.land("One");
-    let _line = world.line();
+    let _line = world.line_with(1);
     world.settled();
     assert!(ann.news().contains("S2 landed as C3"));
     let spec = world.column("SELECT spec FROM tasks WHERE title = 'The check \"test\" is flaky'");
@@ -269,15 +327,39 @@ fn a_change_goes_out_and_comes_back() {
     ben.write("b.txt", "Something of his own.\n");
     let undone = ben.ok("undo", json!({ "what": "C3", "why": "It broke counting." }));
     assert_eq!(undone["landed"], "C5", "{undone:#}");
+    for news in [undone["news"].to_string(), ann.save()["news"].to_string()] {
+        assert!(news.contains("ben has taken C3 out of trunk again (C5): It broke counting.\\nT2 is open again."), "{news}");
+    }
     ben.save();
     assert_eq!((world.trunk()["a.txt"].clone(), ben.read("a.txt")), (CODE.replace("seven", "7"), CODE.replace("seven", "7")));
     assert!(ben.read("b.txt").starts_with("Something") && !world.trunk().contains_key("b.txt"));
-    assert!(ann.news().contains("C3 is out of trunk again (C5), so T2 is open again. It broke counting."));
     let state = || world.column("SELECT state FROM tasks WHERE id = 2").remove(0);
     assert_eq!(state(), "open");
     assert!(ann.fails("undo", json!({ "what": "C3", "why": "Again." })).is("nothing_to_undo"));
     ann.ok("undo", json!({ "what": "C5", "why": "Counting was fine." }));
     assert_eq!((world.trunk()["a.txt"].clone(), state()), (CODE.replace("one", "1").replace("seven", "7"), "done".into()));
+}
+
+#[test]
+fn what_nobody_wants_is_not_built_again() {
+    let world = World::with(&[("a.txt", CODE)]);
+    let (mut ann, mut ben, mut boss) = (world.agent("ann"), world.agent("ben"), world.person("boss"));
+    let states = || world.column("SELECT state FROM tasks WHERE id > 1 ORDER BY id");
+    for (task, digit) in [("One", "1"), ("Seven", "7")] {
+        ann.start(task);
+        ann.write("a.txt", &ann.read("a.txt").replace(&task.to_lowercase(), digit));
+        ann.land(task);
+    }
+    boss.ok("undo", json!({ "what": "C3", "why": "I don't like digits." }));
+    assert_eq!(states(), ["cancelled", "done"]);
+    // An agent may have found a mistake, or a person has asked it to. It knows, and says so.
+    ben.ok("undo", json!({ "what": "C4", "why": "No digits, as the boss says." }));
+    assert_eq!(states(), ["cancelled", "open"]);
+    ben.ok("task", json!({ "task": "T3", "state": "cancelled", "note": "No digits." }));
+    assert_eq!(ann.ok("start", json!({}))["nothing"], "No task is ready for you.");
+    // Whoever changes their mind gets it back.
+    boss.ok("undo", json!({ "what": "C5", "why": "They look good after all." }));
+    assert_eq!(states(), ["done", "cancelled"]);
 }
 
 #[test]
@@ -306,8 +388,63 @@ fn whoever_undoes_settles_what_stands_on_it() {
     assert!(ann.ok("start", json!({}))["to_settle"][0] == "a.txt");
 }
 
+/// Something is wrong with the computer until `well` puts it right.
+fn trouble_with_the_computer(run: &str, sick: impl Fn(&World, &knujia_checks::Slots), says: &str, well: impl Fn(&World, &knujia_checks::Slots)) {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check(run);
+    let line = world.line();
+    sick(&world, &line.slots);
+    let mut ann = world.agent("ann");
+    ann.write("b.txt", "b\n");
+    ann.land("More");
+    world.wait_for("the trouble", || world.project.trouble().is_some());
+    assert!(world.project.trouble().unwrap().contains(says));
+    let mut ben = world.agent("ben");
+    ben.write("c.txt", "c\n");
+    assert!(ben.land("Even more")["held_up"].as_str().unwrap().contains(says));
+    // Nobody is blamed, nobody is asked to repair anything, and nobody hears about it.
+    assert_eq!(world.count("SELECT count(*) FROM submissions WHERE state = 'open'"), 2);
+    assert_eq!(world.count("SELECT count(*) FROM check_runs WHERE NOT passed"), 0);
+    assert_eq!(world.count("SELECT count(*) FROM tasks WHERE made_by = ''"), 0);
+    assert_eq!(ann.news(), "");
+    well(&world, &line.slots);
+    world.settled();
+    assert_eq!(world.count("SELECT count(*) FROM changes WHERE kind = 'land'"), 3);
+    assert_eq!(world.project.trouble(), None);
+}
+
+#[test]
+fn a_full_disk_holds_the_line_up_and_blames_nobody() {
+    trouble_with_the_computer("true", |_, slots| slots.keep_free(u64::MAX), "Your disk is full.", |_, slots| slots.keep_free(0));
+}
+
+#[test]
+fn a_computer_that_can_run_nothing_blames_nobody() {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |mode| move |world: &World, _: &knujia_checks::Slots| std::fs::set_permissions(world.home.path().join("slots"), std::fs::Permissions::from_mode(mode)).unwrap();
+    trouble_with_the_computer("true", allow(0o500), "can't try out", allow(0o700));
+}
+
+#[test]
+fn what_only_one_snapshot_cannot_run_counts_against_it() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("test ! -e bomb || kill -9 $$");
+    let _line = world.line();
+    let mut ann = world.agent("ann");
+    ann.write("bomb", "!\n");
+    ann.land("A bomb");
+    world.settled();
+    assert_eq!(world.column("SELECT state FROM submissions ORDER BY id DESC LIMIT 1"), ["failed"]);
+    let news = ann.news();
+    assert!(news.contains("Something killed it."), "{news}");
+}
+
 /// What somebody pushed with Git: `path` with `text` in it, on top of a change.
-fn push(world: &World, on: i64, path: &str, text: &str, sha: &str) {
+pub fn push(world: &World, on: i64, path: &str, text: &str, sha: &str) {
+    push_by(world, "Grace", on, path, text, sha);
+}
+
+pub fn push_by(world: &World, author: &str, on: i64, path: &str, text: &str, sha: &str) {
     let detail = json!({ "origin": { "sha": sha } }).as_object().unwrap().clone();
     let pushed = world.project.write(|tx| {
         let base = tx.get_change(ChangeId(on))?.tree;
@@ -317,7 +454,7 @@ fn push(world: &World, on: i64, path: &str, text: &str, sha: &str) {
         draft.new.blobs.insert(file.hash, data);
         let tree = draft.apply(base, &Edits::from([(path.into(), Some(file))]))?.tree;
         tx.put(&tx.pack(draft.new)?)?;
-        knujia_hub::landing::import(tx, "Grace", base, tree, "From Git", "It was pushed.", detail)
+        knujia_hub::landing::import(tx, author, base, tree, "From Git", "It was pushed.", detail)
     });
     pushed.unwrap();
 }
@@ -373,33 +510,6 @@ fn proof_is_kept_by_its_contents() {
 }
 
 #[test]
-fn a_failure_is_known_before_landing_and_so_is_a_success() {
-    let world = World::with(&[("a.txt", CODE)]);
-    world.check("! grep -q wrong a.txt");
-    let line = world.line();
-    let mut ann = world.agent("ann");
-    ann.start("One");
-    let runs = || world.count("SELECT count(*) FROM check_runs WHERE tree <> (SELECT tree FROM changes ORDER BY id DESC LIMIT 1)");
-    // On a computer that is busy with something else nothing runs early.
-    let checked = |n| {
-        world.wait_for("an early check", || runs() == n || !line.slots.spare());
-        runs() == n
-    };
-    ann.write("a.txt", "wrong\n");
-    ann.save();
-    if !checked(1) {
-        return;
-    }
-    world.wait_for("the news", || world.count("SELECT count(*) FROM receipts WHERE agent = 'ann' AND read IS NULL") == 1);
-    assert!(ann.news().contains("so far fails a check"));
-    ann.write("a.txt", "right\n");
-    ann.save();
-    if checked(2) {
-        assert_eq!(ann.land("One")["landed"], "C3");
-    }
-}
-
-#[test]
 fn what_calls_something_that_is_not_on_trunk_any_more_does_not_land_unseen() {
     let world = World::with(&[
         ("src/queue.py", "def drain(queue):\n    return len(queue)\n\ndef fill(queue):\n    return queue\n"),
@@ -439,9 +549,8 @@ fn numbers() {
     }
     println!("{:.0} landings per second without checks, one agent after its own answer", n as f64 / started.elapsed().as_secs_f64());
     world.check("sleep 1");
-    world.rules(json!({ "parallel_checks": 2 }));
     let mut team: Vec<_> = (0..50).map(|i| world.agent(&format!("a{i}"))).collect();
-    let _line = world.line();
+    let _line = world.line_with(2);
     let started = Instant::now();
     for (i, who) in team.iter_mut().enumerate() {
         who.write(&format!("t{i}"), "x\n");
@@ -499,4 +608,20 @@ fn nobody_changes_the_history_without_a_trace() {
     }
     // What came before can't be changed either.
     assert_ne!(chain(None, last).unwrap(), last.hash);
+}
+
+#[test]
+fn a_check_that_is_not_in_the_rules_any_more_holds_nothing_up() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("sleep 100");
+    let _line = world.line();
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "1\n");
+    ann.land("One");
+    let sleeping = || std::fs::read_dir(world.home().join("slots")).is_ok_and(|mut slots| slots.next().is_some());
+    world.wait_for("the check", sleeping);
+    world.check("true");
+    world.settled();
+    assert_eq!(world.trunk()["a.txt"], "1\n");
 }

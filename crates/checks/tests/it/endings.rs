@@ -19,6 +19,75 @@ fn a_check_that_fails_says_why() {
 }
 
 #[test]
+fn a_check_that_something_killed_says_nothing_about_the_snapshot() {
+    let mut world = World::new(1);
+    for line in ["kill -9 $$", "sh -c 'kill -9 $$'; exit $?"] {
+        assert_eq!(world.check(&check(line)).ended, Ended::NotRun, "{line}");
+    }
+}
+
+#[test]
+fn without_room_nothing_begins_and_the_idle_slots_go() {
+    let mut world = World::new(2);
+    let tree = world.tree(&[("a", "1")]);
+    assert!(world.check(&check("true")).passed());
+    let slots = world.path("hub/slots");
+    let there = || fs::read_dir(&slots).unwrap().count();
+    assert!(there() > 0);
+    world.slots.keep_free(u64::MAX);
+    assert!(world.slots.take(&world.store, tree, &Stop::default()).err().unwrap().is("disk_full"));
+    assert_eq!(there(), 0);
+    world.slots.keep_free(0);
+    assert!(world.check(&check("true")).passed());
+}
+
+/// A disk of its own, in memory. Gone when dropped.
+#[cfg(target_os = "macos")]
+struct SmallDisk {
+    device: String,
+    dir: tempfile::TempDir,
+}
+
+#[cfg(target_os = "macos")]
+impl SmallDisk {
+    fn new(mb: usize) -> SmallDisk {
+        let out = Command::new("hdiutil").args(["attach", "-nomount", &format!("ram://{}", mb * 2048)]).output().unwrap();
+        let disk = SmallDisk { device: String::from_utf8(out.stdout).unwrap().trim().into(), dir: tempfile::tempdir().unwrap() };
+        assert!(Command::new("newfs_hfs").arg(&disk.device).output().unwrap().status.success());
+        assert!(Command::new("mount").args(["-t", "hfs", "-o", "nobrowse", &disk.device]).arg(disk.dir.path()).status().unwrap().success());
+        disk
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SmallDisk {
+    fn drop(&mut self) {
+        _ = Command::new("umount").arg("-f").arg(self.dir.path()).status();
+        _ = Command::new("hdiutil").args(["detach", "-quiet", &self.device]).status();
+    }
+}
+
+/// Whatever it says itself, and also if it has cleaned up behind itself.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_check_that_fills_the_disk_is_not_the_works_fault() {
+    let disk = SmallDisk::new(40);
+    let mut world = World::new(1);
+    world.slots = Slots::new(&disk.dir.path().join("slots"), 1, &world.path("home"), &[]).unwrap();
+    let outcome = world.check(&check("dd if=/dev/zero of=big bs=1m; echo the test failed; exit 1"));
+    assert_eq!((outcome.ended, &*outcome.detail), (Ended::NoDisk, "The disk was full."), "{outcome:?}");
+    let outcome = world.check(&check("dd if=/dev/zero of=big bs=1m; sleep 0.1; rm big; exit 1"));
+    assert_eq!(outcome.ended, Ended::NoDisk, "{outcome:?}");
+    // Its slot went at once, so there is room again, and what really fails still counts.
+    assert_eq!(world.check(&check("exit 1")).ended, Ended::Failed);
+    // Somebody else has filled it.
+    let mut films = fs::File::create(disk.dir.path().join("films")).unwrap();
+    while films.write_all(&[0; 1 << 20]).is_ok() {}
+    let tree = world.tree(&[("a", "1")]);
+    assert!(world.slots.take(&world.store, tree, &Stop::default()).err().unwrap().is("disk_full"));
+}
+
+#[test]
 fn a_check_that_takes_too_long_is_ended_with_everything_it_started() {
     let mut world = World::new(1);
     let outcome = world.check(&Check { timeout_s: 1, ..check("sleep 60 & echo $!; echo so far; wait") });

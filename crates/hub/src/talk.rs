@@ -42,15 +42,6 @@ pub fn say(ctx: &Ctx, a: &Say) -> Result<Found> {
     Ok(Found { until: if waits { vec![Topic::Inbox(ctx.who.name.clone())] } else { vec![] }, ..reply.into() })
 }
 
-impl Project {
-    /// What a person says on the website. `about` is what they had in front of them, or what they
-    /// pointed at, in a few words. An id or a path in it decides who answers.
-    pub fn say(&self, who: &Caller, id: &str, a: &Say, about: &str) -> Result<Reply> {
-        self.meet(who, true)?;
-        send(&Ctx { project: self, who, id }, a, about)
-    }
-}
-
 const MOST_NAMES: usize = 20;
 
 /// Who gets a message.
@@ -68,7 +59,10 @@ struct To {
 
 impl To {
     fn add(&mut self, target: impl ToString, readers: impl IntoIterator<Item = String>, rank: i64) {
-        self.target.push(target.to_string());
+        let target = target.to_string();
+        if !self.target.contains(&target) {
+            self.target.push(target);
+        }
         for name in readers {
             let known = self.readers.entry(name).or_insert(rank);
             *known = rank.min(*known);
@@ -76,7 +70,9 @@ impl To {
     }
 }
 
-fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
+/// `about` is what a person had in front of them, or what they pointed at, in a few words. An id or a
+/// path in it decides who answers.
+pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
     let who = ctx.who;
     let text = a.text.trim();
     if text.is_empty() {
@@ -101,19 +97,23 @@ fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
         if to.target.is_empty() {
             return Err(err!("no_reader", "Who is it for?").next("Say it with to, or answer a message with reply_to."));
         }
+        let asker = original.as_ref().map(|m| tx.agent(&m.sender)).transpose()?.flatten();
+        // Asking back is no answer, except to a person: they see that somebody takes care of it, and
+        // what they say next goes on from there.
+        let is_answer = !asks || to.person && asker.is_some_and(|asker| asker.person);
+        let answered = original.as_ref().filter(|m| m.sender != who.name && matches!(m.state, Talk::Open | Talk::Decided) && is_answer);
+        if let Some(m) = answered {
+            // Whoever asked gets the answer, whoever else it goes to.
+            asker_of(tx, m, &mut to)?;
+            answers::close(tx, m.id)?;
+        }
         to.readers.remove(&who.name);
         if to.person && !who.person {
-            names::for_people(text)?;
-            a.options.iter().try_for_each(|option| names::for_people(option))?;
+            names::for_people(tx, text)?;
+            a.options.iter().try_for_each(|option| names::for_people(tx, option))?;
             if asks && a.options.is_empty() {
                 return Err(err!("options_needed", "A person may be asleep, so a question to them needs options.").next("Give the answers to choose from in options, first the one you go on with. One is enough: what you will do if they say nothing."));
             }
-        }
-        // Whoever asked has got what they wanted. Asking back is no answer, except to a person: they
-        // see that somebody takes care of it, and what they say next goes on from there.
-        let answered = original.as_ref().filter(|m| m.sender != who.name && matches!(m.state, Talk::Open | Talk::Decided) && (!asks || to.person));
-        if let Some(m) = answered {
-            answers::close(tx, m.id)?;
         }
         // What a person says needs somebody who does something about it, also if whoever asked is gone.
         let wants_answer = if who.person { answered.is_none() || !to.readers.keys().any(|name| tx.project.is_here(name)) } else { asks };
@@ -276,20 +276,26 @@ fn readers_of_answer(tx: &Tx, who: &Caller, m: &Message, asks: bool, to: &mut To
         return Err(err!("no_reader", "{} is from the hub, which reads no messages.", m.id).next("Say who it is for with to."));
     }
     if m.sender != who.name && !m.sender.is_empty() {
-        let mut readers = vec![m.sender.clone()];
-        // Whoever goes on with their work needs it now.
-        if !by_person && !tx.project.is_here(&m.sender) {
-            readers.extend(m.task.map(|id| tx.task(id)).transpose()?.and_then(|task| task.agent));
-        }
-        to.person |= by_person;
         let known = std::mem::take(&mut to.target);
-        to.add(if by_person { "person" } else { &m.sender }, readers, rank::ANSWER);
+        asker_of(tx, m, to)?;
         if replaces {
             to.target = known;
         }
     }
     to.places = if replaces { places } else { vec![] };
     Ok(replaces.then_some(m.id))
+}
+
+/// An answer reaches whoever asked, and whoever goes on with their work if they are gone.
+fn asker_of(tx: &Tx, m: &Message, to: &mut To) -> Result<()> {
+    let by_person = tx.agent(&m.sender)?.is_some_and(|agent| agent.person);
+    let mut readers = vec![m.sender.clone()];
+    if !by_person && !tx.project.is_here(&m.sender) {
+        readers.extend(m.task.map(|id| tx.task(id)).transpose()?.and_then(|task| task.agent));
+    }
+    to.person |= by_person;
+    to.add(if by_person { "person" } else { &m.sender }, readers, rank::ANSWER);
+    Ok(())
 }
 
 /// What the sender can't know: who gets it, who is gone, and who could answer instead.
@@ -574,8 +580,8 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
     if !m.options.is_empty() {
         line += &format!("\nTo choose from: {}", one_line(&m.options.join(" | "), 1_000));
     }
-    if person && m.state == Talk::Open && m.agent.as_deref() == Some(reader) {
-        line += &format!("\nYou answer them: say with reply_to={0}, in plain words. If there is something to build, make it a goal: task with asked_in={0}.", m.id);
+    if person && m.state == Talk::Open && let Some(agent) = &m.agent {
+        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say with reply_to={0}, in plain words. If there is something to build, make it a goal: task with asked_in={0}.", m.id) };
     }
     Ok(line)
 }

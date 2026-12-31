@@ -106,7 +106,7 @@ impl Story {
     /// What was measured at each change that has `number`.
     pub fn measured(&self, goal: TaskId, unit: &str, target: f64, numbers: &[(ChangeId, f64)]) {
         let measure = Some(Measure { unit: unit.into(), goal: target, more: false, wish: Some(goal) });
-        let check = Check { name: "speed".into(), run: "./speed.sh".into(), timeout_s: 60, paths: vec![], measure, offline: false };
+        let check = Check { measure, ..Check::new("speed", "./speed.sh") };
         self.project.set_policy(Policy { checks: vec![check], ..Policy::default() }).unwrap();
         for (change, number) in numbers {
             let tree = Hash::of(&change.0.to_le_bytes());

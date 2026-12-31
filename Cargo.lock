@@ -398,6 +398,7 @@ dependencies = [
 name = "knujia"
 version = "0.2.0"
 dependencies = [
+ "knujia-checks",
  "knujia-client",
  "knujia-core",
  "knujia-git",
@@ -418,6 +419,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "rustix",
+ "serde_json",
  "tempfile",
 ]
 
@@ -532,6 +534,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "futures-core",
+ "knujia-checks",
  "knujia-core",
  "knujia-hub",
  "maud",

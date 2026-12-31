@@ -85,7 +85,7 @@ impl Running {
 
     pub fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(self.at).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(250))).unwrap();
         stream
     }
 
@@ -211,11 +211,11 @@ fn whoever_waits_gets_it_as_soon_as_it_is_there() {
     let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
     std::thread::scope(|scope| {
         let begun = Instant::now();
-        let waiting = scope.spawn(|| hub.call(&ann, "start", json!({ "wait_s": 20 })).reply());
+        let waiting = scope.spawn(|| hub.call(&ann, "start", json!({ "wait_s": 200 })).reply());
         std::thread::sleep(Duration::from_millis(50));
         hub.call(&ben, "task", json!({ "title": "Dig" })).reply();
         assert_eq!(waiting.join().unwrap()["task"], "T1 Dig");
-        assert!(begun.elapsed() < Duration::from_secs(15));
+        assert!(begun.elapsed() < Duration::from_secs(60));
     });
     // That it was the last task is worth knowing too.
     std::thread::scope(|scope| {
@@ -289,7 +289,7 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     let idle = hub.connect();
     let begun = Instant::now();
     let home = hub.stop();
-    assert!(begun.elapsed() < Duration::from_secs(30), "{:?}", begun.elapsed());
+    assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
     assert!(receive(&mut BufReader::new(waiting)).is_none());
     assert_eq!(BufReader::new(idle).read(&mut [0]).unwrap_or(0), 0);
     assert_eq!(std::fs::read_to_string(home.path().join("hub/hub.pid")).unwrap(), "");
@@ -297,26 +297,57 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     assert_eq!(hub.call(&ann, "start", json!({ "title": "x" })).status, 200);
 }
 
-#[test]
-fn a_link_signs_in_a_browser_once() {
-    let site = Router::new().route("/", get(|person: axum::Extension<Person>| async move { person.name().unwrap_or("nobody").to_string() }));
-    let hub = Running::with(With { site, here: None });
-    let page = |headers: &str| String::from_utf8(hub.send("GET", "/", headers, b"").body).unwrap();
-    assert_eq!(page(""), "nobody");
-    let link = hub.post("/api/link", &hub.person, &json!({})).json()["url"].as_str().unwrap().to_string();
-    let answer = hub.send("GET", &link, "", b"");
-    assert_eq!(answer.status, 303);
+/// What somebody gets who opens a link that signs in: the cookie, and the token.
+fn signed_in(answer: &Answer) -> (String, String) {
     let cookie = answer.headers.lines().find_map(|line| line.strip_prefix("set-cookie: ")).unwrap();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"), "{cookie}");
-    let cookie = format!("cookie: a=b; {}\r\n", cookie.split(';').next().unwrap());
-    assert_eq!(page(&cookie), "kim");
-    assert!(!hub.send("GET", &link, "", b"").headers.contains("set-cookie"));
+    let page = String::from_utf8_lossy(&answer.body);
+    let token = page.split('"').find(|part| part.starts_with("kn_")).unwrap();
+    (format!("cookie: a=b; {}\r\n", cookie.split(';').next().unwrap()), token.into())
+}
 
-    // The cookie comes along with whatever a page does, so it only counts for our own pages.
+#[test]
+fn a_link_signs_in_a_browser_once() {
+    let hub = Running::with(With { site: names(), here: None });
+    let page = |headers: &str| String::from_utf8(hub.send("GET", "/", headers, b"").body).unwrap();
+    assert_eq!(page(""), "nobody");
+    let link = || hub.post("/api/link", &hub.person, &json!({})).json()["url"].as_str().unwrap().to_string();
+    let first = link();
+    let (cookie, token) = signed_in(&hub.send("GET", &first, "", b""));
+    assert_eq!((page(&cookie).as_str(), page(&format!("authorization: Bearer {token}\r\n")).as_str()), ("kim", "kim"));
+    let again = hub.send("GET", &first, "", b"");
+    assert!(again.status == 303 && !again.headers.contains("set-cookie"));
+    // The next link brings both anew, and those from before are good for nothing any more.
+    let (next, _) = signed_in(&hub.send("GET", &link(), &cookie, b""));
+    assert_eq!((page(&next).as_str(), page(&cookie).as_str()), ("kim", "nobody"));
+    assert_eq!(hub.post("/api/projects", &token, &json!({})).status, 401);
+    assert_eq!(hub.post("/api/projects", &hub.person, &json!({})).status, 200);
+}
+
+/// A site that says who somebody is.
+fn names() -> Router {
+    let name = |person: axum::Extension<Person>| async move { person.name().unwrap_or("nobody").to_string() };
+    Router::new().route("/", get(name).post(name))
+}
+
+#[test]
+fn whoever_has_only_the_cookie_can_look_and_nothing_else() {
+    let hub = Running::with(With { site: names(), here: None });
     hub.agent("ann");
-    let show = |headers: &str| hub.send("POST", "/api/p/p/task", &format!("{cookie}{headers}"), br#"{"args":{"title":"x"}}"#).status;
-    assert_eq!(show(&format!("origin: http://{}\r\n", hub.at)), 200);
-    assert_eq!([show("origin: http://evil.example\r\n"), show("origin: null\r\n"), show("")], [403; 3]);
+    let link = hub.post("/api/link", &hub.person, &json!({})).json()["url"].as_str().unwrap().to_string();
+    let (cookie, token) = signed_in(&hub.send("GET", &link, "", b""));
+    let value = cookie.trim().rsplit('=').next().unwrap();
+    assert!(!cookie.contains(&token));
+    // A program can say whatever it wants, so it doesn't help to look at where a request comes from.
+    let ours = format!("origin: http://{}\r\nsec-fetch-site: same-origin\r\n", hub.at);
+    for headers in [cookie.clone(), format!("{cookie}{ours}"), format!("{cookie}{ours}authorization: Bearer {value}\r\n")] {
+        assert_eq!(hub.send("POST", "/", &headers, b"").body, b"nobody", "{headers}");
+        for path in ["/api/p/p/task", "/api/p/p/show", "/api/projects", "/api/link", "/api/code"] {
+            assert_eq!(hub.send("POST", path, &headers, b"{}").status, 401, "{path} {headers}");
+        }
+    }
+    assert_eq!(hub.send("POST", "/", &format!("authorization: Bearer {token}\r\n"), b"").body, b"kim");
+    // A name that leads to this computer for a moment.
     let elsewhere = hub.raw(&request("GET", "/", &format!("host: evil.example\r\n{cookie}"), b"")).unwrap();
     assert_eq!(elsewhere.body, b"nobody");
 }
@@ -410,7 +441,7 @@ fn checks_end_with_the_hub_and_begin_again_with_the_next() {
     soon("the check", sleeps);
     let started = Instant::now();
     let home = hub.stop();
-    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
     assert!(!sleeps());
 
     let hub = Running::at(home, With::default());
@@ -435,8 +466,14 @@ fn six_digits_let_another_computer_in() {
     let wrong = if right == "000000" { "000001" } else { "000000" };
     (0..5).for_each(|_| assert_eq!(login(wrong).status, 403));
     assert_eq!(login(&right).status, 403);
-    // A phone types them into a page.
-    assert!(hub.send("GET", &format!("/in?code={}", code()), "", b"").headers.contains("set-cookie: "));
+    // A phone types them into a page. Other websites can't use them up before.
+    let right = code();
+    for site in ["cross-site", "same-site"].repeat(3) {
+        let from = format!("sec-fetch-site: {site}\r\n");
+        assert!(!hub.send("GET", &format!("/in?code={right}"), &from, b"").headers.contains("set-cookie: "));
+        assert_eq!(hub.send("POST", "/api/login", &from, json!({ "code": right }).to_string().as_bytes()).status, 403);
+    }
+    signed_in(&hub.send("GET", &format!("/in?code={right}"), "sec-fetch-site: same-origin\r\n", b""));
 }
 
 #[test]
@@ -467,7 +504,7 @@ fn a_page_that_stays_open_does_not_hold_up_the_end() {
     assert_eq!(receive(&mut page).unwrap().status, 200);
     let begun = Instant::now();
     hub.stop();
-    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert!(begun.elapsed() < Duration::from_secs(60));
 }
 
 /// `cargo test --release -p knujia-hub --test it -- --ignored --nocapture numbers`

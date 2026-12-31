@@ -16,8 +16,6 @@ pub enum Topic {
     Tasks,
     /// A submission may be reviewed, or go on.
     Landing,
-    /// An agent has saved something on purpose.
-    Edits,
     /// Anything at all.
     Events,
 }

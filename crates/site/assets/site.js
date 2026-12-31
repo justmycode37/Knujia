@@ -1,4 +1,5 @@
-// Every page works without this. It makes them quicker, and live.
+// Every page can be read without this. It makes them live, and it is the only one that can do something:
+// the person's token is in the storage of this site, where no other page gets at it.
 const $ = (sel, el = document) => el.querySelector(sel), $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const still = calm || new URLSearchParams(location.search).has('still');
@@ -61,13 +62,16 @@ const composer = $('.composer'), box = $('.composer textarea');
 document.addEventListener('submit', async (e) => {
   const form = e.target, field = $('[name=text]:not(button)', form);
   if (field && !field.value.trim()) { e.preventDefault(); return field.focus(); }
-  if (form.matches('.begin')) return stream?.close();   // it leads to another page
+  if (form.method === 'get') return;
   e.preventDefault();
   $('.trouble', form)?.remove();
+  if (form.dataset.then) stream?.close();   // what comes of it is on another page
   const words = new URLSearchParams(new FormData(form, e.submitter)), text = field?.value.trim();
-  const answer = await fetch(form.action, { method: 'POST', body: words, headers: { 'x-quick': '1' } }).catch(() => {});
+  const answer = await fetch(form.action, { method: 'POST', body: words, headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
+  if (answer?.ok && form.dataset.then) return location.assign(form.dataset.then);
   if (!answer?.ok) {
     const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Send it again.</p>');
+    if (answer?.status === 401) trouble.innerHTML = 'This browser has to <a href="/in">come in</a> again.';
     // Where one only presses a button, the reason is one that a person can do something about.
     if (answer?.status === 409 && form.matches('.plain')) trouble.textContent = await answer.text();
     return form.prepend(trouble);

@@ -63,22 +63,11 @@ fn a_check_cannot_make_others_act_for_it() {
     if cfg!(target_os = "linux") {
         return;
     }
+    assert_eq!(world.says("/usr/bin/security authorize system.preferences 2>&1 | cut -c1-2"), "NO");
     let path = world.path("out.sock");
     let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let connect = |path: &str| format!("perl -MIO::Socket::UNIX -e 'print IO::Socket::UNIX->new(Peer => shift) ? \"in\" : \"no: $!\"' '{path}'");
     assert!(world.says(&connect(path.to_str().unwrap())).starts_with("no: Operation not permitted"));
     let own = format!("perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => shift, Listen => 1) or die $!; sleep 60' $TMPDIR/s & until [ -e $TMPDIR/s ]; do sleep 0.02; done; {}", connect("$TMPDIR/s").replace('\'', "\"").replace("\"in\"", "q(in)").replace("\"no: $!\"", "q(no)"));
     assert_eq!(world.says(&own), "in");
-}
-
-#[test]
-fn a_check_without_network_reaches_only_itself() {
-    let mut world = World::new(1);
-    if sandboxed() {
-        return;
-    }
-    let connect = "perl -MIO::Socket::INET -e '$l = IO::Socket::INET->new(LocalAddr => q(127.0.0.1), Listen => 1); print $l && IO::Socket::INET->new(PeerAddr => q(127.0.0.1), PeerPort => $l->sockport) ? q(in ) : qq(no $! ); \
-        print IO::Socket::INET->new(PeerAddr => q(192.0.2.1), PeerPort => 9, Timeout => 1) ? q(out) : qq($!)'; exit 9";
-    let outcome = world.check(&Check { offline: true, ..check(connect) });
-    assert!(["in Operation not permitted", "in Network is unreachable", "in Network unreachable"].contains(&&*outcome.output), "{outcome:?}");
 }

@@ -17,8 +17,8 @@ words! {
     }
 }
 
-/// No file in a project can be larger, whatever its policy says. Everybody who has the project holds
-/// it, and most of what is done with a file has all of it in memory.
+/// No file in a project can be larger. Everybody who has the project holds it, and most of what is
+/// done with a file has all of it in memory.
 pub const MAX_FILE: u64 = 64 << 20;
 
 /// A file in a snapshot. Travels as `["f", "<hash>"]`.

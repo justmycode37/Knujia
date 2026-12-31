@@ -2,6 +2,7 @@
 //! reason is rarely at the very end.
 
 use knujia_core::reply::short;
+use std::path::Path;
 
 const LINES: usize = 40;
 
@@ -13,10 +14,16 @@ const WEAK: [&str; 10] = ["error", "fail", "expected", "actual", "cannot", "can'
 /// What a summary of a success looks like.
 const FINE: [&str; 6] = ["0 failed", "0 failures", "0 errors", "no errors", "... ok", "warning"];
 
-/// The lines of an output that tell the most, in their order, with gaps marked.
-pub fn telling(output: &[u8]) -> String {
-    let text = String::from_utf8_lossy(output);
-    let mut lines: Vec<String> = text.split('\n').map(plain).collect();
+/// Where languages and packages call each other. Nobody can change anything there.
+const FOREIGN: [&str; 5] = ["node:internal/", "/node_modules/", "/rustc/", "java.base/", "/usr/local/go/src/"];
+
+/// The lines of an output that tell the most, in their order, with gaps marked. Files in `dir`, where
+/// the command ran, are named as they are in the project.
+pub fn telling(output: &[u8], dir: &Path) -> String {
+    let dir = format!("{}/", dir.display());
+    let text = String::from_utf8_lossy(output).replace(&format!("file://{dir}"), "").replace(&dir, "");
+    let foreign = |line: &str| line.trim_start().starts_with("at ") && FOREIGN.iter().any(|place| line.contains(place));
+    let mut lines: Vec<String> = text.split('\n').filter(|line| !foreign(line)).map(plain).collect();
     lines.dedup_by(|a, b| a == b && a.is_empty());
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();

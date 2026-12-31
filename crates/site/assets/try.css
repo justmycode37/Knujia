@@ -31,7 +31,7 @@ main.trying { overflow: hidden; max-width: none; height: 100dvh; min-height: 0; 
 
 /* ---------- Telling it something, right at the spot ---------- */
 .tools { position: absolute; z-index: 12; right: 1.5rem; bottom: 1.75rem; display: flex; gap: .625rem; align-items: center; } .tools[hidden] { display: none; }
-.tools .btn, .tools .primary { min-height: 2.75rem; } .beside[aria-pressed=true] { background: var(--soft-hover); } .point[aria-pressed=true] { background: var(--blue-fill, var(--blue)); color: #fff; }
+.tools .btn { min-height: 2.75rem; } .beside[aria-pressed=true] { background: var(--soft-hover); } .point[aria-pressed=true] { background: var(--blue-fill, var(--blue)); color: #fff; }
 .veil { position: absolute; inset: 0; z-index: 19; cursor: crosshair; }
 .ring { position: absolute; z-index: 20; width: 2.5rem; height: 2.5rem; margin: -1.25rem; border-radius: 99px; background: var(--blue-tint); box-shadow: 0 0 0 2.5px var(--blue); pointer-events: none; animation: focus-in .2s var(--ease); }
 .pin { position: absolute; z-index: 21; width: min(22rem, 100% - 1rem); } .pin[hidden] { display: none; }

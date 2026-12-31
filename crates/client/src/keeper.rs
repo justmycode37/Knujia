@@ -161,7 +161,6 @@ impl Kept {
         let is_new = self.me.agent.is_some() && !done.exists() && self.me.desk.folder.lock(Duration::ZERO).is_ok_and(|folder| folder.workspace().is_some());
         if is_new {
             _ = self.me.desk.folder.bring();
-            _ = std::fs::File::create_new(done);
         }
     }
 

@@ -53,7 +53,6 @@ fn tools(base: &str) -> Html {
     html! {
         div class="tools" hidden {
             button class="btn soft beside" type="button" aria-pressed="false" hidden { "Next to now" }
-            button class="primary take" type="button" hidden { "Take this one" }
             button class="glass point" type="button" aria-label="Point at something" aria-pressed="false" { (icon("point")) }
         }
         form class="pin" method="post" action={ (base) "/say" } hidden {
