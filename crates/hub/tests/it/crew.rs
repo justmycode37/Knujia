@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-/// A computer with some programs. Each start of one is a line in the file "starts": who, its
+/// A computer with some programs. Each start of one is a line in the file "log/starts": who, its
 /// process, and its arguments. What it then does stands in the file "does", or "does-<program>".
 struct Computer {
     root: PathBuf,
@@ -30,7 +30,7 @@ impl Host for Computer {
     fn seat(&self, _: &str, program: &str, model: &str) -> Result<(String, PathBuf)> {
         let project = self.project.lock().upgrade().unwrap();
         let who = project.join(&Newcomer { model: model.into(), program: program.into(), ..Newcomer::default() })?;
-        let dir = self.root.join(&who.name);
+        let dir = self.desk(&who.name);
         fs::create_dir(&dir)?;
         Ok((who.name, dir))
     }
@@ -57,7 +57,7 @@ impl Host for Computer {
         self.secrets.path().into()
     }
     fn walls(&self, dir: &Path) -> Walls {
-        Walls { closed: vec![self.person()], own: vec![dir.into(), self.root.clone()], ..Walls::default() }
+        Walls { closed: vec![self.person()], open: vec![self.root.clone()], own: vec![dir.into(), self.root.join("log")], ..Walls::default() }
     }
     fn find(&self, program: &str) -> Option<PathBuf> {
         Some(self.root.join("bin").join(program)).filter(|file| file.exists())
@@ -68,7 +68,7 @@ impl Computer {
     fn with(programs: &[&str]) -> Arc<Computer> {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        fs::create_dir(root.join("bin")).unwrap();
+        ["bin", "log", "agents"].iter().for_each(|name| fs::create_dir(root.join(name)).unwrap());
         fs::write(root.join("does"), WORKS).unwrap();
         for program in programs {
             std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/program.sh"), root.join("bin").join(program)).unwrap();
@@ -95,7 +95,7 @@ impl Computer {
 
     /// Agent, process and arguments of every start.
     fn starts(&self) -> Vec<(String, i32, String)> {
-        let all = fs::read_to_string(self.root.join("starts")).unwrap_or_default();
+        let all = fs::read_to_string(self.root.join("log/starts")).unwrap_or_default();
         let start = |line: &str| {
             let mut parts = line.splitn(3, ' ');
             (parts.next().unwrap().into(), parts.next().unwrap().parse().unwrap(), parts.next().unwrap_or_default().into())
@@ -103,8 +103,13 @@ impl Computer {
         all.lines().map(start).collect()
     }
 
+    /// The directory of an agent.
+    fn desk(&self, agent: &str) -> PathBuf {
+        self.root.join("agents").join(agent)
+    }
+
     fn tell_to_end(&self, agent: &str) {
-        fs::write(self.root.join(agent).join("end"), "").unwrap();
+        fs::write(self.desk(agent).join("end"), "").unwrap();
     }
 }
 
@@ -174,6 +179,18 @@ fn a_wish_brings_somebody_in() {
     assert!(seat(&world, "claude").working);
     settle(&world);
     assert_eq!(computer.starts().len(), 1);
+}
+
+/// It ended before its first word in every project that has Git, because it wanted to read the
+/// `.codex` in the person's folder, too.
+#[test]
+fn codex_looks_for_settings_in_its_own_directory_only() {
+    let computer = Computer::with(&["codex"]);
+    let world = computer.world();
+    computer.does("codex", &format!("cp ~/.codex/config.toml settings\n{WORKS}"));
+    wish(&world, "A page");
+    let settings = computer.desk("codex").join("settings");
+    until(&world, "it has settings", || fs::read_to_string(&settings).is_ok_and(|text| text == "project_root_markers = []\nknujia = 0\n"));
 }
 
 #[test]
@@ -351,7 +368,7 @@ fn when_an_account_is_used_up_somebody_else_goes_on() {
     let mut agent = at_work(&world, "claude");
     agent.write("a.txt", "half\n");
     agent.save();
-    fs::write(computer.root.join("claude/saved-work"), "").unwrap();
+    fs::write(computer.desk("claude").join("saved-work"), "").unwrap();
     until(&world, "another one starts", || computer.starts().len() == 2);
     let claude = seat(&world, "claude");
     assert_eq!((claude.working, claude.asleep_until), (false, Some(at * 1000)));
@@ -447,13 +464,85 @@ fn without_a_connection_it_tries_until_there_is_one() {
     }
 }
 
+/// Puts a file into the person's home.
+fn theirs(computer: &Computer, name: &str, text: &str) {
+    let file = computer.secrets.path().join(name);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+#[test]
+fn the_crew_works_with_the_model_that_the_person_has_chosen_and_nothing_else_of_their_settings() {
+    let computer = Computer::with(&["claude", "codex"]);
+    theirs(&computer, ".claude/settings.json", r#"{"model":"opus[1m]","env":{"A":"THEIRS"},"hooks":{"Stop":"THEIRS"}}"#);
+    theirs(&computer, ".codex/config.toml", "model = \"gpt-6.2-sol\"\nmodel_reasoning_effort = \"high\"\nnotify = [\"THEIRS\"]\n[mcp_servers.x]\ncommand = \"THEIRS\"\n");
+    computer.does("", &format!("env > env; cat ~/.codex/config.toml > config; echo > there\n{WORKS}"));
+    let world = computer.world();
+    for (program, model) in [("claude", "--model opus[1m]"), ("codex", "--model gpt-6.2-sol"), ("claude haiku", "--model haiku")] {
+        let n = computer.starts().len();
+        world.person("ann").ok("bring_in", json!({ "agent": program, "task": program }));
+        until(&world, "it starts", || computer.starts().len() > n && computer.desk(&computer.starts()[n].0).join("there").exists());
+        let (agent, _, words) = computer.starts().remove(n);
+        let has = |name: &str| fs::read_to_string(computer.desk(&agent).join(name)).unwrap_or_default();
+        assert!(words.contains(model) && words.matches("--model").count() == 1, "{words}");
+        assert!(!(words + &has("env") + &has("config")).contains("THEIRS"));
+        assert_eq!(has("config"), if program == "codex" { "project_root_markers = []\nmodel_reasoning_effort = \"high\"\nknujia = 0\n" } else { "" });
+        assert_eq!(seat(&world, &agent).trouble, "");
+    }
+}
+
+#[test]
+fn a_model_that_is_no_plain_word_is_left_out() {
+    let computer = Computer::with(&["claude"]);
+    theirs(&computer, ".claude/settings.json", r#"{"model":"--settings {}"}"#);
+    let world = computer.world();
+    wish(&world, "One");
+    until(&world, "it starts", || computer.starts().len() == 1);
+    assert!(!computer.starts()[0].2.contains("--model"));
+}
+
+#[test]
+fn whoever_can_not_use_the_chosen_model_works_without_it_and_the_person_hears_why() {
+    let computer = Computer::with(&["claude"]);
+    theirs(&computer, ".claude/settings.json", r#"{"model":"claude-nope-9"}"#);
+    let refuses = r#"echo '{"type":"result","is_error":true,"result":"There is an issue with the selected model. It may not exist."}'; exit 1"#;
+    computer.does("", &format!("case \"$*\" in *--model*) {refuses};; esac\n{WORKS}"));
+    let world = computer.world();
+    wish(&world, "One");
+    until(&world, "it goes on without it", || computer.starts().len() == 2);
+    assert!(!computer.starts()[1].2.contains("--model"));
+    let why = "Claude can't use the model chosen for it (claude-nope-9), so it works with its usual one.";
+    assert_eq!((seat(&world, "claude").working, &*seat(&world, "claude").trouble), (true, why));
+    // It isn't tried every time, but another one is.
+    computer.tell_to_end("claude");
+    until(&world, "it goes on", || { time_passes(&world); computer.starts().len() == 3 });
+    assert!(!computer.starts()[2].2.contains("--model"));
+    theirs(&computer, ".claude/settings.json", r#"{"model":"claude-opus-5-6"}"#);
+    computer.does("", WORKS);
+    computer.tell_to_end("claude");
+    until(&world, "it takes the new one", || { time_passes(&world); computer.starts().len() == 4 });
+    assert!(computer.starts()[3].2.contains("--model claude-opus-5-6"));
+    assert_eq!(seat(&world, "claude").trouble, "");
+    // What can't work without a model either is given up as always.
+    computer.does("", refuses);
+    computer.tell_to_end("claude");
+    for _ in 0..200 {
+        time_passes(&world);
+        settle(&world);
+        if seat(&world, "claude").trouble.contains("as soon as it starts") {
+            return;
+        }
+    }
+    panic!("it never gives up: {:?}", seat(&world, "claude"));
+}
+
 /// What the keychain has. Whoever is asked "Say ok." renews it, and everybody else says what they got.
 const RENEWS: &str = r#"
 case "$*" in *"Say ok."*)
     echo x >> "$root/asked"; [ -e "$root/gone" ] || : > "$root/keys"; sleep 0.1; [ -e "$root/gone" ] && { echo "Not logged in"; exit 1; }
     n=$(wc -l < "$root/asked"); echo '{"claudeAiOauth":{"accessToken":"pass-'$((n))'","refreshToken":"KEEP","expiresAt":9000000000000}}' > "$root/keys"; exit
 esac
-env >> "$root/env"; echo "$(echo "$CLAUDE_CODE_OAUTH_TOKEN $*" | tr '\n' ' ')" >> "$root/passes"
+env >> "$root/log/env"; echo "$(echo "$CLAUDE_CODE_OAUTH_TOKEN $*" | tr '\n' ' ')" >> "$root/log/passes"
 echo '{"type":"system","session_id":"talk-of-'$me'"}'
 while [ ! -e end ]; do sleep 0.01; done; rm end
 echo '{"type":"result","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth access token has expired."}'; exit 1"#;
@@ -467,17 +556,17 @@ fn a_sign_in_that_runs_out_is_renewed_outside_and_the_agent_goes_on() {
     computer.does("claude", RENEWS);
     let world = computer.world();
     wish(&world, "One");
-    until(&world, "it starts", || file("passes").lines().count() == 1);
-    assert!(file("passes").starts_with("pass-1 "));
+    until(&world, "it starts", || file("log/passes").lines().count() == 1);
+    assert!(file("log/passes").starts_with("pass-1 "));
     at_work(&world, "claude");
     // Its time isn't over, but it is refused all the same.
     computer.tell_to_end("claude");
-    until(&world, "it goes on", || file("passes").lines().count() == 2);
-    let passes = file("passes");
+    until(&world, "it goes on", || file("log/passes").lines().count() == 2);
+    let passes = file("log/passes");
     let again = passes.lines().nth(1).unwrap();
     assert!(again.starts_with("pass-2 ") && again.contains("--resume talk-of-claude"), "{again}");
     assert_eq!((file("asked").lines().count(), seat(&world, "claude").trouble), (2, String::new()));
-    assert!(!file("env").contains("KEEP") && !file("env").contains("EXPIRED"));
+    assert!(!file("log/env").contains("KEEP") && !file("log/env").contains("EXPIRED"));
     // One that is refused at once, twice, isn't helped by a third.
     computer.tell_to_end("claude");
     until(&world, "it ends", || !seat(&world, "claude").working);
@@ -500,7 +589,7 @@ fn a_sign_in_that_cannot_be_renewed_is_said_and_starts_nobody() {
     assert_eq!(seat(&world, "claude").trouble, "Nobody is signed in to Claude Code: open it on this computer and sign in.");
     assert_eq!(fs::read_to_string(computer.root.join("asked")).unwrap().lines().count(), 1);
     assert_eq!(world.project.crew().unwrap().len(), 1);
-    assert!(!computer.root.join("passes").exists());
+    assert!(!computer.root.join("log/passes").exists());
 }
 
 #[test]
@@ -553,22 +642,30 @@ fn a_person_brings_somebody_in_for_something_and_only_once() {
 #[test]
 fn whoever_is_sent_home_ends_at_once_and_its_work_stays() {
     let computer = Computer::with(&["claude", "codex"]);
-    // It doesn't want to go, and has started something in a process group of its own.
-    computer.does("claude", "trap '' TERM\nset -m\nsleep 100 &\necho $! > child\necho '{\"session_id\":\"s\"}'\nwhile :; do sleep 0.01; done");
+    // It doesn't want to go, and has started something that hides: in a session of its own, without
+    // a parent, and without any variable that says where it comes from.
+    let hides = "exit if fork; setsid; exit if fork; $|=1; open F, q(>new); print F $$; close F; rename qw(new child); exec qw(env -i sleep 100)";
+    computer.does("claude", &format!("trap '' TERM\nenv -i perl -MPOSIX -e '{hides}'\necho '{{\"session_id\":\"s\"}}'\nwhile :; do sleep 0.01; done"));
     let world = computer.world();
     until(&world, "both are known", || world.project.candidates().len() == 2);
     wish(&world, "One");
-    until(&world, "it starts", || computer.root.join("claude/child").exists());
+    until(&world, "it starts", || computer.desk("claude").join("child").exists());
     let mut agent = at_work(&world, "claude");
     agent.write("a.txt", "half\n");
     agent.save();
-    let child = fs::read_to_string(computer.root.join("claude/child")).unwrap().trim().parse().unwrap();
+    let child = fs::read_to_string(computer.desk("claude").join("child")).unwrap().trim().parse().unwrap();
     assert!(lives(child));
 
     let mut ann = world.person("ann");
     assert_eq!(ann.ok("send_home", json!({ "agent": "claude" })), json!({ "home": "claude", "back_to_the_team": ["T1"] }));
-    assert!(gone(computer.starts()[0].1) && gone(child));
-    assert!(computer.root.join("claude/saved").exists());
+    assert!(gone(computer.starts()[0].1));
+    if sandboxed() {
+        // Nobody can be found by a sandbox of their own.
+        rustix::process::kill_process(rustix::process::Pid::from_raw(child).unwrap(), rustix::process::Signal::KILL).unwrap();
+    } else {
+        assert!(gone(child));
+    }
+    assert!(computer.desk("claude").join("saved").exists());
     assert!(ann.fails("send_home", json!({ "agent": "claude" })).is("not_ours"));
     settle(&world);
     assert_eq!((computer.starts().len(), world.project.crew().unwrap().len()), (1, 0), "nobody takes the place of somebody who was sent home");
@@ -711,8 +808,8 @@ fn every_program_runs_behind_the_same_walls() {
         ));
         let world = computer.world();
         wish(&world, "One");
-        until(&world, "it has tried", || computer.starts().first().is_some_and(|start| computer.root.join(&start.0).join("allowed").exists()));
-        let desk = computer.root.join(&computer.starts()[0].0);
+        until(&world, "it has tried", || computer.starts().first().is_some_and(|start| computer.desk(&start.0).join("allowed").exists()));
+        let desk = computer.desk(&computer.starts()[0].0);
         let got = fs::read_to_string(desk.join("got")).unwrap();
         assert!(got.contains("denied") || got.contains("not permitted"), "{got}");
         assert!(!got.contains("SECRET") && !got.contains("KEEP"), "{program}: {got}");
@@ -724,6 +821,43 @@ fn every_program_runs_behind_the_same_walls() {
         assert_eq!(fs::read_to_string(&theirs).unwrap(), sign_in);
         assert_eq!(fs::read_to_string(key).unwrap(), "SECRET");
     }
+}
+
+#[test]
+fn nobody_follows_a_link_that_an_agent_left_behind() {
+    if sandboxed() {
+        return;
+    }
+    let computer = Computer::with(&["claude"]);
+    let theirs = computer.secrets.path().canonicalize().unwrap();
+    // Its own directory can't be replaced, but what is in there can.
+    computer.does("", &format!("rm -rf .knujia/tmp; mv .knujia/home .knujia/old; ln -s '{0}' .knujia/home; ln -s '{0}' .knujia/tmp; mv ../$me old; rm -rf ../$me; ln -s '{0}' ../$me; exit 1", theirs.display()));
+    let world = computer.world();
+    wish(&world, "One");
+    until(&world, "it was there", || computer.starts().len() == 1);
+    let desk = computer.desk("claude");
+    until(&world, "it has ended", || !lives(computer.starts()[0].1));
+    assert!(fs::symlink_metadata(&desk).unwrap().is_dir());
+    computer.does("", &format!("cat ~/key > got 2>&1; echo mine > ~/mine; touch done; {WORKS}"));
+    until(&world, "it starts again", || {
+        time_passes(&world);
+        desk.join("done").exists()
+    });
+    assert!(!fs::read_to_string(desk.join("got")).unwrap().contains("SECRET"));
+    assert_eq!(fs::read_dir(&theirs).unwrap().count(), 1, "nothing of it is outside");
+
+    // Even if somebody else has done it.
+    computer.tell_to_end("claude");
+    until(&world, "it ends", || !seat(&world, "claude").working);
+    let before = computer.starts().len();
+    fs::rename(&desk, computer.root.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&theirs, &desk).unwrap();
+    wish(&world, "Two");
+    until(&world, "it is said", || {
+        time_passes(&world);
+        !seat(&world, "claude").trouble.is_empty()
+    });
+    assert_eq!((computer.starts().len(), fs::read_dir(&theirs).unwrap().count()), (before, 1));
 }
 
 #[test]
@@ -756,7 +890,7 @@ fn work_that_makes_the_checks_weaker_brings_somebody_in_who_looks_at_it() {
     agent.ok("land", json!({ "summary": "Adds", "why": "Wished for.", "more": true }));
     agent.remove("test_a.py");
     let handed = agent.land("Nothing slow any more");
-    assert_eq!(handed["waits_for"], "a review", "{handed:#}");
+    assert!(handed["checked_differently"].is_array(), "{handed:#}");
     until(&world, "somebody else starts", || computer.starts().len() == 2);
     let (second, _, words) = &computer.starts()[1];
     assert!(*second != first && words.contains("what=S2"), "{second}: {words}");

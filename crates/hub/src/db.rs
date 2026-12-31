@@ -61,11 +61,6 @@ impl Db {
         Ok(result)
     }
 
-    /// How many rows have changed since it was opened. So nobody has to know which ones matter.
-    pub fn written(&self) -> u64 {
-        self.writer.lock().total_changes()
-    }
-
     /// Writes everything into one new file, in one step, while others go on.
     pub fn copy_to(&self, file: &Path) -> Result<()> {
         let dir = file.parent().unwrap_or(Path::new("."));

@@ -295,7 +295,7 @@ mod tests {
     fn mistakes_are_explained() {
         let error = |line: &[&str]| parse(line).unwrap_err().message.clone();
         assert_eq!(error(&["land", "a", "--why", "--more"]), "--why needs a value.");
-        assert_eq!(error(&["undo", "K1", "--form=x"]), "undo has no option --form. Options: --what, --why.");
-        assert_eq!(error(&["undo", "a", "b", "c"]), "\"c\" is one word too many for undo. Put longer texts in quotes.");
+        assert_eq!(error(&["undo", "K1", "--form=x"]), "undo has no option --form. Options: --what, --why, --at.");
+        assert_eq!(error(&["undo", "a", "b", "c", "d"]), "\"d\" is one word too many for undo. Put longer texts in quotes.");
     }
 }

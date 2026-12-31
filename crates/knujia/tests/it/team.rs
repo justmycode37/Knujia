@@ -234,12 +234,12 @@ fn a_person_brings_a_damaged_project_back_with_one_button() {
     let press = |world: &World| raw(world, "POST", "/p/p/back", &format!("host: {host}\r\norigin: http://{host}\r\nauthorization: Bearer {token}\r\n"), "");
     let pid = |world: &World| look(world, "/api").split_once("\"pid\":").unwrap().1.to_string();
     let page = look(&world, "/p/p");
-    assert!(page.contains("The last good copy is from") && page.contains("/p/p/back"), "{page}");
+    assert!(page.contains("less than an hour ago") && page.contains("/p/p/back"), "{page}");
     let before = pid(&world);
     let said = press(&world);
     assert!(said.starts_with("HTTP/1.1 204"), "{said}");
     // A command would start a hub of its own if it came in between.
-    wait_for("the way back", || !world.home().join("hub/projects/p.back").exists() && TcpStream::connect(&host).is_ok());
+    wait_for("the way back", || !world.home().join("hub/projects/p.new").exists() && TcpStream::connect(&host).is_ok());
     let page = look(&world, "/p/p");
     assert!(page.starts_with("HTTP/1.1 200") && !page.contains("/p/p/back"), "{page}");
     assert_eq!(pid(&world), before);

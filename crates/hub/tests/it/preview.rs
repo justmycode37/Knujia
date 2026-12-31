@@ -95,10 +95,12 @@ fn whoever_prepares_holds_up_nobody() {
 }
 
 #[test]
-fn what_does_not_start_says_so_in_one_sentence() {
+fn what_does_not_start_says_so_in_one_sentence_and_is_not_offered_again() {
     let world = World::with(&[("Procfile", "web: echo the port is taken; exit 1\n")]);
+    assert_eq!(world.project.moments().unwrap().len(), 1);
     let said = get(&address(&world, None), "/");
     assert!(said.starts_with("HTTP/1.1 503") && said.contains("<p>This doesn't start right now.</p>") && said.contains("the port is taken"), "{said}");
+    assert!(world.project.moments().unwrap().is_empty());
 }
 
 #[test]

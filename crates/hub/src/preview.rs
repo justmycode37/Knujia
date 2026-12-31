@@ -7,27 +7,40 @@
 
 use crate::project::{Project, View};
 use crate::work;
+use axum::body::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use knujia_checks::{Preview, Products, Slots, Stop, guess};
 use knujia_core::ids::{Ref, parse_ref};
 use knujia_core::objects::{Source, find};
 use knujia_core::reply::short;
 use knujia_core::{Error, Hash, Result, err};
 use parking_lot::Mutex;
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
-use std::io::{self, Read, Write};
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::time::timeout;
 
 pub struct Previews {
     /// The home of the hub. Products run in `hub/previews/<project>`, and must not read the rest.
     home: PathBuf,
-    products: OnceLock<Products>,
+    products: Mutex<Option<Arc<Products>>>,
     /// The one asked for last is at the end.
     doors: Mutex<Vec<Arc<Door>>>,
+    /// What didn't start, and when.
+    broken: Mutex<HashMap<Hash, Instant>>,
 }
 
 struct Door {
@@ -57,21 +70,27 @@ enum Way {
 /// As many run at the same time: now, and two next to each other.
 const AT_ONCE: usize = 3;
 const DOORS: usize = 20;
+/// How long a visitor may take to say what they want.
+const PATIENCE: Duration = Duration::from_secs(10);
 /// How long a product runs on when nobody looks any more.
 const IDLE: Duration = Duration::from_secs(600);
+/// How long nobody is offered what didn't start. The computer may only have been busy.
+const REST: Duration = Duration::from_secs(600);
 
 impl Previews {
     pub fn new(home: PathBuf) -> Previews {
-        Previews { home, products: OnceLock::new(), doors: Mutex::default() }
+        Previews { home, products: Mutex::default(), doors: Mutex::default(), broken: Mutex::default() }
     }
 
-    fn products(&self, project: &str) -> Result<&Products> {
-        if let Some(products) = self.products.get() {
-            return Ok(products);
+    fn products(&self, project: &str) -> Result<Arc<Products>> {
+        // Making the slots tidies up there, so nobody may have one before that is over.
+        let mut products = self.products.lock();
+        if let Some(products) = &*products {
+            return Ok(products.clone());
         }
         let person = std::env::home_dir().ok_or_else(|| err!("no_home", "There is no home directory."))?;
         let slots = Slots::new(&self.home.join("hub/previews").join(project), AT_ONCE, &person, &[&self.home])?;
-        Ok(self.products.get_or_init(|| Products::new(slots)))
+        Ok(products.insert(Arc::new(Products::new(slots))).clone())
     }
 
     /// What the product of now remembers. It belongs to the person, and outlives every version.
@@ -86,11 +105,12 @@ impl Previews {
 
     /// Ends what nobody looks at any more.
     pub fn tick(&self) {
-        let Some(products) = self.products.get() else { return };
+        let Some(products) = self.products.lock().clone() else { return };
         for door in self.doors.lock().iter().filter(|door| door.busy.swap(false, Ordering::Relaxed)) {
             door.shown.lock().iter().for_each(|tree| products.touch(*tree, &door.data));
         }
         products.close_idle(IDLE);
+        self.broken.lock().retain(|_, at| at.elapsed() < REST);
     }
 }
 
@@ -140,9 +160,13 @@ impl Project {
     }
 }
 
-/// Whether there is anything to try. Pages ask it all the time, so it starts nothing.
+/// What has to be there so that something can be tried.
+pub const TO_TRY: &str = "a file Procfile at the top with a line such as \"web: node server.js\" starts it on the port in PORT. A page without a server is an index.html.";
+
+/// Whether there is anything to try, as far as anybody knows. Pages ask it all the time, so it starts
+/// nothing.
 pub fn can_try(view: &View, at: Option<&str>) -> bool {
-    tree_at(view, at).and_then(|tree| way(view, tree)).is_ok()
+    tree_at(view, at).is_ok_and(|tree| !view.project.previews.broken.lock().contains_key(&tree) && way(view, tree).is_ok())
 }
 
 fn tree_at(view: &View, at: Option<&str>) -> Result<Hash> {
@@ -158,8 +182,7 @@ fn tree_at(view: &View, at: Option<&str>) -> Result<Hash> {
 
 /// The state itself says how it is started, so an old one runs as it did then.
 fn way(view: &View, tree: Hash) -> Result<Way> {
-    let file = |path: &str| Some(String::from_utf8_lossy(&view.blob(find(view, tree, path).ok()??.hash).ok()?).into_owned());
-    if let Some(preview) = guess::preview(&file) {
+    if let Some(preview) = guess::preview(&|path| view.text(tree, path)) {
         return Ok(Way::Run(preview));
     }
     for dir in ["", "public/"] {
@@ -167,7 +190,7 @@ fn way(view: &View, tree: Hash) -> Result<Way> {
             return Ok(Way::Pages(dir));
         }
     }
-    Err(err!("nothing_to_try", "There is nothing to try yet.").status(409).next("It takes an index.html, or a file Procfile at the top with a line such as \"web: node server.js\" that starts it on the port in PORT."))
+    Err(err!("nothing_to_try", "There is nothing to try yet.").status(409).next(format!("For that, {TO_TRY}")))
 }
 
 // --- At the door ---
@@ -207,7 +230,10 @@ fn attend(listener: &TcpListener, door: &Arc<Door>, project: &Weak<Project>) {
                 })
             });
             _ = match found {
-                Some(Ok((tree, Way::Pages(dir)))) => page(visitor, dir, tree, &project),
+                Some(Ok((tree, Way::Pages(dir)))) => answer(visitor, |path| match project.upgrade().and_then(|project| find_page(&project, tree, dir, path)) {
+                    Some((kind, page)) => (200, kind, page),
+                    None => (404, "text/plain; charset=utf-8", b"There is no such page.".as_slice().into()),
+                }),
                 Some(Ok((tree, Way::Run(preview)))) => product(visitor, &preview, tree, &door, &project),
                 Some(Err(error)) => not_now(visitor, &error),
                 None => Ok(()),
@@ -230,6 +256,11 @@ fn product(visitor: TcpStream, preview: &Preview, tree: Hash, door: &Arc<Door>, 
         let take = |slots: &Slots| project.read(|view| slots.take(view, tree, &Stop::default()));
         products.open(tree, preview, Some(&door.data), &Stop::default(), take, |running| running.port)
     };
+    if let Some(project) = project.upgrade() {
+        let mut broken = project.previews.broken.lock();
+        // Somebody may have repaired it on their side, such as with a program that was missing.
+        if port.is_ok() { broken.remove(&tree) } else { broken.insert(tree, Instant::now()) };
+    }
     let product = port.and_then(|port| Ok(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).or_else(|_| TcpStream::connect((Ipv6Addr::LOCALHOST, port)))?));
     let product = match product {
         Ok(product) => product,
@@ -253,11 +284,10 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// The person gets a sentence, and an agent who looks at the source the reason.
-fn not_now(mut visitor: TcpStream, error: &Error) -> Result<()> {
+fn not_now(visitor: TcpStream, error: &Error) -> Result<()> {
     let why = format!("{} {}", error.message, error.data.get("output").and_then(Value::as_str).unwrap_or_default()).replace("--", "- -");
     let text = format!("<!doctype html><meta charset=utf-8><title>Not now</title><body style=\"font:17px system-ui;display:grid;place-items:center;height:90vh\"><p>This doesn't start right now.</p><!-- {why} -->");
-    request(&mut visitor)?;
-    answer(&mut visitor, "503 Service Unavailable", "text/html; charset=utf-8", text.as_bytes(), true)
+    answer(visitor, |_| (503, "text/html; charset=utf-8", text.as_bytes().into()))
 }
 
 /// Hands everything on, until one side has nothing more to say.
@@ -271,74 +301,40 @@ fn pass_on(mut from: TcpStream, mut to: TcpStream, door: &Door) {
     _ = to.shutdown(Shutdown::Write);
 }
 
-/// What somebody asks for, without what they send along.
-fn request(visitor: &mut TcpStream) -> Result<String> {
-    visitor.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let mut request = vec![];
-    let mut data = [0; 4096];
-    let mut seen = 0;
-    while !request[seen..].windows(4).any(|end| end == b"\r\n\r\n") && request.len() < 64 << 10 {
-        seen = request.len().saturating_sub(3);
-        match visitor.read(&mut data)? {
-            0 => break,
-            n => request.extend_from_slice(&data[..n]),
+/// Answers one request without a program: `page` knows what is at a path.
+fn answer(visitor: TcpStream, page: impl Fn(&str) -> (u16, &'static str, Arc<[u8]>)) -> Result<()> {
+    visitor.set_nonblocking(true)?;
+    let answer = service_fn(|request: Request<Incoming>| {
+        let (status, kind, body) = page(&percent_decode_str(request.uri().path()).decode_utf8_lossy());
+        async move {
+            // If the connection ends while they still send, the answer is lost on the way.
+            _ = timeout(PATIENCE, Limited::new(request.into_body(), 16 << 20).collect()).await;
+            Response::builder().status(status).header(CONTENT_TYPE, kind).header(CACHE_CONTROL, "no-store").body(Full::new(Bytes::from_owner(body)))
         }
-    }
-    Ok(String::from_utf8_lossy(&request).into_owned())
+    });
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let visitor = TokioIo::new(tokio::net::TcpStream::from_std(visitor)?);
+        // What goes wrong here is on the other side.
+        _ = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(PATIENCE).keep_alive(false).serve_connection(visitor, answer).await;
+        Ok(())
+    })
 }
 
-fn answer(to: &mut TcpStream, status: &str, kind: &str, body: &[u8], with_body: bool) -> Result<()> {
-    write!(to, "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n", body.len())?;
-    if with_body {
-        to.write_all(body)?;
-    }
-    // If the connection ends while they still send, the answer is lost on the way.
-    to.shutdown(Shutdown::Write)?;
-    to.set_read_timeout(Some(Duration::from_secs(2)))?;
-    _ = io::copy(&mut to.take(16 << 20), &mut io::sink());
-    Ok(())
-}
-
-/// Pages come straight out of the snapshot, so nothing has to run for them.
-fn page(mut visitor: TcpStream, dir: &str, tree: Hash, project: &Weak<Project>) -> Result<()> {
-    let request = request(&mut visitor)?;
-    let Some(project) = project.upgrade() else { return Ok(()) };
-    let mut words = request.split(' ');
-    let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or("/"));
-    let path = decoded(path.split(['?', '#']).next().unwrap_or_default());
+/// What is at a path in the snapshot, so nothing has to run for it.
+fn find_page(project: &Project, tree: Hash, dir: &str, path: &str) -> Option<(&'static str, Arc<[u8]>)> {
     let path = format!("{dir}{}", path.trim_start_matches('/'));
-    let found = project.read(|view| {
-        let inside = path.trim_end_matches('/');
-        let index = if inside.is_empty() { "index.html".to_string() } else { format!("{inside}/index.html") };
-        for name in [&path, &index, &format!("{path}.html")] {
+    let index = format!("{}/index.html", path.trim_end_matches('/'));
+    project.read(|view| {
+        for name in [&path, index.trim_start_matches('/'), &format!("{path}.html")] {
             if !name.is_empty() && let Some(file) = find(view, tree, name)? {
                 return Ok(Some((kind(name), view.blob(file.hash)?)));
             }
         }
         Ok(None)
-    })?;
-    let with_body = method != "HEAD";
-    match found {
-        Some((kind, body)) => answer(&mut visitor, "200 OK", kind, &body, with_body),
-        None => answer(&mut visitor, "404 Not Found", "text/plain; charset=utf-8", b"There is no such page.", with_body),
-    }
+    }).ok()?
 }
 
-/// "a%20b" is "a b".
-fn decoded(path: &str) -> String {
-    let mut out = vec![];
-    let mut rest = path.as_bytes();
-    while let [first, after @ ..] = rest {
-        let hex = |c: Option<&u8>| char::from(*c?).to_digit(16);
-        (rest, _) = match (first, hex(after.first()), hex(after.get(1))) {
-            (b'%', Some(high), Some(low)) => (&after[2..], out.push((high * 16 + low) as u8)),
-            _ => (after, out.push(*first)),
-        };
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn kind(path: &str) -> &'static str {
+pub fn kind(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or_default().to_lowercase().as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -352,11 +348,42 @@ fn kind(path: &str) -> &'static str {
         "avif" => "image/avif",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
-        "mp4" => "video/mp4",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
         "pdf" => "application/pdf",
         "wasm" => "application/wasm",
         "txt" | "md" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn the_first_visitors_leave_each_other_what_they_have_begun() {
+        for round in 0..20 {
+            let home = tempfile::tempdir().unwrap();
+            let (previews, together) = (Previews::new(home.path().into()), Barrier::new(4));
+            std::thread::scope(|threads| {
+                for visitor in 0..4 {
+                    let (previews, together) = (&previews, &together);
+                    threads.spawn(move || {
+                        together.wait();
+                        previews.products("p").unwrap();
+                        std::fs::create_dir(home_of(previews).join(format!("data-{visitor}"))).unwrap();
+                    });
+                }
+            });
+            assert_eq!(std::fs::read_dir(home_of(&previews)).unwrap().count(), 4, "round {round}");
+        }
+    }
+
+    fn home_of(previews: &Previews) -> PathBuf {
+        previews.home.join("hub/previews/p")
     }
 }

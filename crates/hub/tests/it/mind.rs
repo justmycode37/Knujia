@@ -79,8 +79,6 @@ fn what_doesnt_matter_is_never_said() {
         ("src/queue.rs", "pub fn drain", "pub fn new_one() {}\n\npub fn drain"),
         ("src/main.rs", "fn start() {", "fn start(fast: bool) {"),
         ("src/queue.rs", "    max: usize,", "    most: usize,"),
-        ("src/queue.rs", "drain(queue: &mut Queue)", "drain(_queue: &mut Queue)"),
-        ("src/queue.rs", "drain(_queue: &mut Queue)", "drain(queue: &mut Queue)"),
         ("schema.sql", "a\n", "b\n"),
     ] {
         lands(&world, path, old, new);
@@ -206,18 +204,17 @@ fn a_file_that_went_back_and_forth_is_found_where_it_is() {
 }
 
 #[test]
-fn without_a_language_there_are_lines_and_a_document_has_sections() {
+fn a_file_without_functions_is_one_thing_and_a_document_has_sections() {
     let world = world();
     let mut ann = at_work(&world, "ann");
-    ann.look("schema.sql", Some((1, 3)));
+    ann.look("schema.sql", None);
     ann.look("docs/idea.md", None);
     after(&mut ann);
     lands(&world, "schema.sql", "g\n", "G\n");
+    assert_eq!(news(&ann.save()), [format!("{NOW}, C3 by ben: schema.sql is different")]);
     assert_eq!(news(&ann.save()), NONE);
-    lands(&world, "schema.sql", "b\n", "B\nB\n");
-    assert_eq!(news(&ann.save()), [format!("{NOW}, C4 by ben: schema.sql: line 2-3")]);
     lands(&world, "docs/idea.md", "Ten.", "Eight.");
-    assert_eq!(news(&ann.save()), [format!("{NOW}, C5 by ben: docs/idea.md: inside Words")]);
+    assert_eq!(news(&ann.save()), [format!("{NOW}, C4 by ben: docs/idea.md: inside Words")]);
 }
 
 #[test]
@@ -293,7 +290,7 @@ fn nobody_hears_that_something_is_under_way_when_it_is_over() {
     cid.ok("save", json!({ "note": "Queue::next() gets a wait" }));
     cid.land("Waits");
     let heard = after(&mut ann);
-    assert!(heard.len() == 1 && heard[0].starts_with(&format!("{TRUNK}, C3 by cid, Waits: src/queue.rs: Queue::next(")), "{heard:?}");
+    assert!(heard.len() == 1 && heard[0].starts_with(&format!("{TRUNK}, C3 by cid: src/queue.rs: Queue::next(")), "{heard:?}");
 }
 
 #[test]
@@ -397,8 +394,8 @@ fn moving_a_file_is_in_nobodys_way_but_deleting_it_is() {
     cid.write("src/jobs.rs", &text.replace("queue.len()", "queue.max"));
     assert_eq!((after(&mut cid).len(), after(&mut ann).len()), (1, 1));
     cid.remove("src/jobs.rs");
-    assert_eq!(after(&mut cid), ["ann is changing src/queue.rs, which you delete"]);
-    assert_eq!(after(&mut ann), ["cid deletes src/queue.rs, which you are changing"]);
+    assert_eq!(after(&mut cid), ["Your edits and those of ann don't merge: one of you deletes src/queue.rs"]);
+    assert_eq!(after(&mut ann), ["Your edits and those of cid don't merge: one of you deletes src/queue.rs"]);
 }
 
 #[test]

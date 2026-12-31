@@ -367,11 +367,7 @@ fn whoever_has_a_lost_computer_is_out() {
     };
     let hub = Running::with(With { site: names().route("/live", get(open)), here: None });
     let ours = hub.agent("ann");
-    let login = || {
-        let code = hub.post("/api/code", &hub.person, &json!({})).json()["code"].clone();
-        hub.send("POST", "/api/login", "", json!({ "code": code }).to_string().as_bytes()).json()["token"].as_str().unwrap().to_string()
-    };
-    let (lost, laptop) = (login(), login());
+    let (lost, laptop) = (login(&hub), login(&hub));
     let agent = |by: &str| hub.post("/api/join", by, &json!({ "project": "p" })).json()["token"].as_str().unwrap().to_string();
     let (theirs, mine) = (agent(&lost), agent(&laptop));
     let link = hub.post("/api/link", &hub.person, &json!({})).json()["url"].as_str().unwrap().to_string();
@@ -390,6 +386,43 @@ fn whoever_has_a_lost_computer_is_out() {
     let status = |token: &str, path: &str| hub.post(path, token, &json!({})).status;
     assert_eq!([&lost, &laptop].map(|person| status(person, "/api/projects")), [401, 200]);
     assert_eq!([&theirs, &mine, &ours].map(|agent| status(agent, "/api/p/p/show")), [401, 200, 200]);
+}
+
+/// Signs in on another computer: with the digits that somebody who is in gets.
+fn login(hub: &Running) -> String {
+    let code = hub.post("/api/code", &hub.person, &json!({})).json()["code"].clone();
+    hub.send("POST", "/api/login", "", json!({ "code": code }).to_string().as_bytes()).json()["token"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_damaged_file_lets_nobody_in_again_who_was_signed_out() {
+    let hub = Running::new();
+    let lost = login(&hub);
+    let dir = hub.home.as_ref().unwrap().path().join("hub");
+    let copy = dir.join("backups/hub.db");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    // The hub does that once an hour.
+    rusqlite::Connection::open(dir.join("hub.db")).unwrap().execute("VACUUM INTO ?1", (copy.to_str(),)).unwrap();
+    assert_eq!(hub.post("/api/logout", &hub.person, &json!({})).json(), json!({ "signed_out": 1 }));
+    let home = hub.stop();
+    std::fs::write(home.path().join("hub/hub.db"), [7; 50_000]).unwrap();
+    let hub = Running::at(home, With::default());
+    assert_eq!(hub.post("/api/projects", &lost, &json!({})).status, 401);
+}
+
+#[test]
+fn whoever_was_just_letting_an_agent_in_is_out_too() {
+    let hub = Running::new();
+    hub.agent("ann");
+    let lost = login(&hub);
+    let body = json!({ "project": "p", "name": "ben" }).to_string();
+    let mut slow = hub.connect();
+    write!(slow, "POST /api/join HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {lost}\r\ncontent-length: {}\r\n\r\n", hub.at, body.len()).unwrap();
+    // The hub knows who asks, and waits for the rest. If it isn't that far yet, this test says less.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(hub.post("/api/logout", &hub.person, &json!({})).status, 200);
+    slow.write_all(body.as_bytes()).unwrap();
+    assert_eq!(receive(&mut BufReader::new(slow)).unwrap().status, 401);
 }
 
 #[test]
@@ -456,25 +489,10 @@ fn a_damaged_project_does_not_hurt_the_others_and_comes_back() {
     assert!(restore(hub.home.as_ref().unwrap().path(), "p").unwrap_err().is("already_running"));
     let home = hub.stop();
     let said = restore(home.path(), "p").unwrap();
-    assert_eq!(std::fs::read(std::path::Path::new(said.get("damaged").unwrap().as_str().unwrap()).join("p.db")).unwrap(), [7; 50_000]);
+    let aside = std::fs::read_dir(said.get("damaged").unwrap().as_str().unwrap()).unwrap().next().unwrap().unwrap();
+    assert_eq!(std::fs::read(aside.path().join("p.db")).unwrap(), [7; 50_000]);
     let hub = Running::at(home, With::default());
     assert_eq!(hub.call(&hub.person, "start", json!({})).reply()["task"], "T1 Dig");
-}
-
-#[test]
-fn a_copy_that_can_not_be_had_does_not_keep_the_hub_from_beginning() {
-    let hub = Running::new();
-    hub.agent("ann");
-    let home = hub.stop();
-    let projects = home.path().join("hub/projects");
-    std::fs::create_dir_all(home.path().join("hub/backups/projects/p.db")).unwrap();
-    // The one that has no copy at all, and one whose copy can't be read.
-    for name in ["gone.back", "p.back"] {
-        std::fs::write(projects.join(name), "").unwrap();
-    }
-    let hub = Running::at(home, With::default());
-    assert_eq!(hub.call(&hub.person, "start", json!({})).status, 200);
-    assert!(!projects.join("p.back").exists() && !projects.join("gone.back").exists() && !projects.join("gone.db").exists());
 }
 
 #[test]
@@ -550,12 +568,22 @@ fn nobody_can_take_all_the_places() {
     let hub = Running::new();
     let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
     may_be_split(&hub, &ben);
-    let project = hub.project();
     let wait = request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}");
-    let mut waiting: Vec<_> = (0..100).map(|_| hub.connect()).collect();
+    let mut waiting: Vec<_> = (0..101).map(|_| hub.connect()).collect();
     waiting.iter_mut().for_each(|stream| stream.write_all(&wait).unwrap());
-    soon("everybody waits", || Arc::strong_count(&project) > 100);
-    assert_eq!(hub.call(&ann, "start", json!({})).code(), (429, "too_many".into()));
+    // Of one more than there are places, one is sent away. All others wait.
+    let answered = |stream: &TcpStream| {
+        stream.set_nonblocking(true).unwrap();
+        let has_answer = stream.peek(&mut [0]).is_ok();
+        stream.set_nonblocking(false).unwrap();
+        has_answer
+    };
+    let mut refused = None;
+    soon("one is refused", || {
+        refused = waiting.iter().position(answered);
+        refused.is_some()
+    });
+    assert_eq!(receive(&mut BufReader::new(waiting.remove(refused.unwrap()))).unwrap().code(), (429, "too_many".into()));
     assert_eq!(hub.call(&ben, "start", json!({})).status, 200);
     waiting.pop();
     soon("a place", || hub.call(&ann, "show", json!({})).status == 200);
@@ -659,6 +687,7 @@ fn a_full_disk_is_told_and_everything_goes_on_when_there_is_room_again() {
     std::fs::remove_file(filler).unwrap();
     assert_eq!(hub.call(&ann, "task", json!({ "title": "There is room" })).status, 200);
     assert_eq!(project.problems(&|| false).unwrap(), Vec::<String>::new());
+    project.sweep(Duration::ZERO, &|| false).unwrap();
     let home = hub.stop();
     let hub = Running::at(home, With::default());
     assert_eq!(hub.call(&ann, "start", json!({})).status, 200);

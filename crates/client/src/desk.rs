@@ -2,19 +2,19 @@
 
 use crate::connection::{Connection, at_once, new_id};
 use crate::slips::Slips;
-use crate::{Answer, local, project_of};
+use crate::{Answer, project_of};
 use knujia_core::commands::PATIENCE;
-use knujia_core::objects::{EMPTY_TREE, Edits};
+use knujia_core::objects::{EMPTY_TREE, Edits, MAX_FILE};
 use knujia_core::reply::Reply;
 use knujia_core::wire::{Blobs, Move, Read, Request, Response, pack, unpack};
 use knujia_core::time::now;
-use knujia_core::{Hash, Result, err};
+use knujia_core::{Hash, Result, err, fail};
 use knujia_folder::{Folder, Locked, Put, Scan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How much of the contents travels with a request.
@@ -29,7 +29,7 @@ pub struct Desk {
     /// Answers that the agent has seen, and files that it has read.
     got: Slips,
     read: Slips,
-    left_out: PathBuf,
+    left_out: Mutex<LeftOut>,
 }
 
 /// A command, and what goes with it. This is also how another process gives it to the keeper.
@@ -41,8 +41,8 @@ pub struct Errand {
     pub args: Value,
     /// Somebody wants the answer at once or not at all.
     pub quick: bool,
-    /// Nobody has asked. Edits are saved, and the directory stays as it is, because an agent works
-    /// in it.
+    /// Nobody has asked. Edits are saved, but not if somebody has the directory: they do that too. And
+    /// that of an agent stays as it is, because it works in it.
     #[serde(skip)]
     pub aside: bool,
     /// Files that the agent has just read.
@@ -76,7 +76,7 @@ const REFUSED: i64 = 10 * 60 * 1000;
 const SMALL: usize = 1 << 20;
 
 /// What was left out before, so that it is neither sent nor said again with every command.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default)]
 struct LeftOut {
     /// Large files, and when the hub refused them.
     refused: BTreeMap<Hash, i64>,
@@ -86,12 +86,11 @@ struct LeftOut {
 
 impl Desk {
     pub fn new(dir: &Path, project: &str, link: Connection) -> Result<Desk> {
-        let own = dir.join(".knujia/desk");
-        let mut folder = Folder::open(dir, &own)?;
+        let mut folder = Folder::open(dir, dir.join(".knujia/desk"))?;
         if let Some(project) = project_of(dir) {
             folder = folder.beside(project);
         }
-        Ok(Desk { folder, link, project: project.into(), got: Slips::new(own.join("got")), read: Slips::new(own.join("read")), left_out: own.join("left_out.json") })
+        Ok(Desk { folder, link, project: project.into(), got: Slips::new(dir, ".knujia/desk/got"), read: Slips::new(dir, ".knujia/desk/read"), left_out: Mutex::default() })
     }
 
     pub fn handed_over(&self, id: &str) {
@@ -117,16 +116,12 @@ impl Desk {
     /// A command that works on the directory: edits to the hub, the command, and the directory to
     /// where it should be then.
     pub fn trip(&self, mut errand: Errand, id: &str) -> Result<Answer> {
-        let mut folder = self.folder.lock(if errand.quick { at_once() / 4 } else { BUSY })?;
-        if errand.command == "land" {
-            errand.args = self.with_proof(folder.root(), errand.args)?;
-        }
+        let mut folder = self.folder.lock(if errand.aside { Duration::ZERO } else if errand.quick { at_once() / 4 } else { BUSY })?;
         let mut id = id.to_string();
         let mut answer: Option<Answer> = None;
         let mut problem = "Files in it keep changing.".to_string();
-        let known: LeftOut = std::fs::read(&self.left_out).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
+        let mut left_out = self.left_out.lock().unwrap_or_else(PoisonError::into_inner);
         for _ in 0..8 {
-            let mut left_out = known.clone();
             left_out.refused.retain(|_, at| (0..REFUSED).contains(&(now() - *at)));
             let Scan { mut edits, left_out: unfit } = folder.scan(errand.touched.take().as_deref())?;
             let untold: Vec<String> = edits.iter().filter(|(_, file)| file.is_some_and(|file| left_out.refused.contains_key(&file.hash))).map(|(path, _)| path.clone()).collect();
@@ -160,10 +155,6 @@ impl Desk {
                     left_out.refused.insert(file.hash, now());
                 }
             }
-            if left_out != known {
-                // Without it, only something is said or sent twice.
-                _ = local::write_private(&self.left_out, &left_out);
-            }
             let answer = answer.get_or_insert_with(|| Answer { reply, id: id.clone(), later: response.later });
             let Some(to) = response.desk else { return Ok(std::mem::take(answer)) };
             match self.put(&mut folder, &to, &untold, blobs) {
@@ -172,7 +163,7 @@ impl Desk {
                     return Ok(std::mem::take(answer));
                 }
                 // Somebody is editing. The command is done, only the directory isn't there yet.
-                Ok(Put::Changed(_)) => (errand, id) = (Errand { quick: errand.quick, aside: errand.aside, ..Errand::keep() }, new_id()),
+                Ok(Put::Changed) => (errand, id) = (Errand { quick: errand.quick, aside: errand.aside, ..Errand::keep() }, new_id()),
                 Err(e) => {
                     problem = format!("{} {}", e.message, e.next.join(" "));
                     break;
@@ -186,9 +177,10 @@ impl Desk {
     }
 
     /// What proves something is often a screenshot that doesn't belong into the project. So files that
-    /// are named as proof go to the hub from wherever they are, and it knows them by their hash.
-    fn with_proof(&self, root: &Path, mut args: Value) -> Result<Value> {
-        let proof = match args.get_mut("proof") {
+    /// are named as proof go to the hub from wherever they are, and it knows them by their hash. This
+    /// is for the program of whoever names them: the keeper can read more than an agent may.
+    pub fn with_proof(&self, root: &Path, mut errand: Errand) -> Result<Errand> {
+        let proof = match errand.args.get_mut("proof").filter(|_| errand.command == "land") {
             Some(Value::Array(all)) => all.iter_mut().collect(),
             Some(one) => vec![one],
             None => vec![],
@@ -202,6 +194,9 @@ impl Desk {
                     sides.push(side.to_string());
                     continue;
                 }
+                if file.metadata()?.len() > MAX_FILE {
+                    fail!("bad_input", "{side} is too large to prove something: at most {} MB.", MAX_FILE >> 20);
+                }
                 let data = std::fs::read(file)?;
                 let hash = Hash::of(&data);
                 self.post("blobs", "", &pack(&json!({}), &[(hash, data.into())])?, Some(Duration::ZERO))?;
@@ -209,13 +204,13 @@ impl Desk {
             }
             *one = sides.join(" -> ").into();
         }
-        Ok(args)
+        Ok(errand)
     }
 
     /// Sends what the directory holds, with the contents that the hub may not have.
     fn exchange(&self, folder: &Locked, edits: &Edits, errand: &Errand, id: &str) -> Result<(Response, Blobs)> {
         let mut desk = folder.desk(edits.clone());
-        desk.stays = errand.aside;
+        desk.stays = errand.aside && project_of(folder.root()).is_some();
         let slips = self.read.names();
         let before = slips.iter().filter_map(|name| serde_json::from_slice::<Vec<Read>>(&self.read.read(name)?).ok()).flatten();
         let read: BTreeSet<_> = before.chain(errand.read.iter().cloned()).map(|r| (r.path, r.hash, r.lines)).collect();
@@ -253,19 +248,21 @@ impl Desk {
     }
 
     fn upload(&self, folder: &Locked, hashes: &[Hash]) -> Result<()> {
+        let send = |batch: &[_]| self.post("blobs", "", &pack(&json!({}), batch)?, Some(Duration::ZERO)).map(drop);
         let mut batch = vec![];
         let mut size = 0;
-        for (i, hash) in hashes.iter().enumerate() {
+        for hash in hashes {
             let data = folder.read(*hash)?;
-            size += data.len();
-            batch.push((*hash, data));
-            if size > ALONG || i + 1 == hashes.len() {
-                self.post("blobs", "", &pack(&json!({}), &batch)?, Some(Duration::ZERO))?;
+            // The largest file fills a request on its own.
+            if size + data.len() > ALONG && !batch.is_empty() {
+                send(&batch)?;
                 batch.clear();
                 size = 0;
             }
+            size += data.len();
+            batch.push((*hash, data));
         }
-        Ok(())
+        send(&batch)
     }
 
     fn put(&self, folder: &mut Locked, to: &Move, untold: &[String], mut have: Blobs) -> Result<Put> {

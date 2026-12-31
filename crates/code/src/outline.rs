@@ -11,13 +11,13 @@ use tree_sitter::Node;
 /// A signature is one line. What is longer has to be looked up.
 const MAX_SIGNATURE: usize = 240;
 
-struct Item<'t> {
+pub struct Item<'t> {
     pub symbol: Symbol,
-    node: Node<'t>,
+    pub node: Node<'t>,
     body: Option<Node<'t>>,
 }
 
-fn items<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
+pub fn items<'t>(parsed: &'t Parsed) -> Vec<Item<'t>> {
     let root = parsed.tree.root_node();
     let mut walk = Walk { parsed, exported: exported(parsed, root), out: vec![] };
     walk.inside(root, &Place { prefix: String::new(), level: 1, depth: 0, public: true, says: true }, None);
@@ -164,6 +164,7 @@ impl<'t> Walk<'t, '_> {
 fn signature(p: &Parsed, node: Node, body: Option<Node>, whole: Range<usize>, kind: Kind) -> String {
     let start = whole.start;
     let mut text = match body {
+        _ if node.kind() == "table_array_element" => p.name(node).unwrap_or_default(),
         // `type Run interface {`: the word belongs to what comes before.
         Some(body) => p.flat(start..body.child(0).filter(|c| !c.is_named() && p.text[c.start_byte()].is_ascii_alphabetic()).map_or(body.start_byte(), |c| c.end_byte()).max(start)),
         None if kind == Kind::Section => p.str(whole).lines().next().unwrap_or_default().trim().to_string(),

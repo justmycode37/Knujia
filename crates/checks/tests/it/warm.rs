@@ -87,3 +87,17 @@ fn whatever_a_check_leaves_the_next_one_finds_the_snapshot() {
         }
     });
 }
+
+#[test]
+fn a_python_project_can_get_another_python_than_the_person_has() {
+    let mut world = World::new(1);
+    // Only where a copy costs nothing.
+    if sandboxed() || !cfg!(target_os = "macos") {
+        return;
+    }
+    let tree = world.tree(&[("requirements.txt", "flask")]);
+    let slot = world.slots.take(&world.store, tree, &Stop::default()).unwrap();
+    let outcome = run(&slot, &check("cd ~/.local/share/uv/python && echo new > 3.10 && cat 3.10 3.11; exit 1"), &Stop::default());
+    assert_eq!(outcome.output, "new\nTOOL");
+    assert!(!world.path("home/.local/share/uv/python/3.10").exists());
+}

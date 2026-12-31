@@ -12,7 +12,6 @@ use crate::rows::*;
 use knujia_core::ids::*;
 use knujia_core::time::{Millis, now};
 use knujia_core::{Hash, Result, words};
-use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
 const MINUTE: Millis = 60_000;
@@ -57,11 +56,8 @@ pub struct Outcome {
     pub say: String,
     pub who: Face,
     pub proof: Option<Proof>,
-    /// The wish it belongs to.
-    pub wish: Option<TaskId>,
     /// Another way that was possible. The person can still have it.
     pub instead: Option<String>,
-    pub at: Millis,
 }
 
 /// What shows that something is better.
@@ -136,25 +132,22 @@ pub struct Today {
     /// The newest first.
     pub better: Vec<Outcome>,
     pub questions: Vec<Question>,
-    /// Who is at work right now.
-    pub at_work: Vec<Face>,
-    /// Whoever would take the next wish.
-    pub next: Option<Face>,
     /// Nobody has wished for anything yet, and nothing was made.
     pub untouched: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepState {
     Done,
     /// They tried, and it didn't hold.
     Failed,
     Now,
+    #[default]
     Open,
 }
 
 /// One step on the way to a wish.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Step {
     pub state: StepState,
     /// What it is, or nothing if nobody has found words for it yet.
@@ -190,8 +183,6 @@ pub struct Worker {
     pub face: Face,
     /// What it does, to be read behind its name.
     pub does: String,
-    /// `does` is what will be there in the end.
-    pub is_named: bool,
     /// What it has to say when somebody turns to it, or nothing.
     pub says: String,
     /// The question it has for the person.
@@ -261,23 +252,16 @@ impl Project {
     pub fn today(&self, since: Millis) -> Result<Today> {
         self.read(|view| {
             let people = Faces::read(view)?;
+            let gone = taken_back(view)?;
             let changes: Vec<Change> = view.all("WHERE people <> '' AND at > ?1 ORDER BY id DESC", (since,))?;
-            let better = still_there(view, changes)?.iter().map(|c| outcome(view, &people, c)).collect::<Result<Vec<_>>>()?;
-            let workers = workers(view, &people)?;
+            let better = changes.iter().filter(|c| !gone.contains(&c.id)).map(|c| outcome(&people, c)).collect();
             // What a project brings along from before is nothing that anybody made here.
             let is_begun = view.value::<i64>(
                 "SELECT EXISTS (SELECT 1 FROM tasks WHERE wish <> '' OR made_by NOT IN (SELECT name FROM agents WHERE person))
                  OR EXISTS (SELECT 1 FROM changes WHERE kind <> 'start' AND agent NOT IN (SELECT name FROM agents WHERE person))",
                 (),
             )?;
-            Ok(Today {
-                since: Since::from(since, now()),
-                better,
-                questions: questions(view, &people, since)?,
-                next: people.free(&workers).into_iter().next().or_else(|| workers.first().map(|w| w.face.clone())),
-                at_work: workers.into_iter().map(|w| w.face).collect(),
-                untouched: is_begun == Some(0),
-            })
+            Ok(Today { since: Since::from(since, now()), better, questions: questions(&people, since)?, untouched: is_begun == Some(0) })
         })
     }
 
@@ -286,7 +270,8 @@ impl Project {
     pub fn goals(&self, since: Millis) -> Result<Vec<Goal>> {
         self.read(|view| {
             let all: Vec<Task> = view.all("WHERE wish <> '' AND state <> 'cancelled' ORDER BY state = 'done', CASE WHEN state = 'done' THEN -updated ELSE -priority END, id", ())?;
-            goals(view, &Faces::read(view)?, all, since)
+            let (people, gone) = (Faces::read(view)?, taken_back(view)?);
+            all.into_iter().map(|task| goal(&people, &gone, task, since)).collect()
         })
     }
 
@@ -294,9 +279,9 @@ impl Project {
         self.read(|view| {
             let task = view.task(id)?;
             if !task.is_goal() {
-                return Err(gone());
+                return Err(nothing());
             }
-            goals(view, &Faces::read(view)?, vec![task], since)?.pop().ok_or_else(gone)
+            goal(&Faces::read(view)?, &taken_back(view)?, task, since)
         })
     }
 
@@ -304,10 +289,10 @@ impl Project {
         self.read(|view| {
             let change = view.get_change(id)?;
             if change.people.is_empty() {
-                return Err(gone());
+                return Err(nothing());
             }
-            let mut found = outcome(view, &Faces::read(view)?, &change)?;
-            if still_there(view, vec![change])?.is_empty() {
+            let mut found = outcome(&Faces::read(view)?, &change);
+            if taken_back(view)?.contains(&id) {
                 found.say = "This was taken back.".into();
             }
             Ok(found)
@@ -316,13 +301,13 @@ impl Project {
 
     /// What the person said there and what they were told, without questions and their answers.
     pub fn said(&self, place: Place) -> Result<Vec<Said>> {
-        self.read(|view| said(view, &Faces::read(view)?, place))
+        self.read(|view| said(&Faces::read(view)?, place))
     }
 
     pub fn team(&self) -> Result<Team> {
         self.read(|view| {
             let people = Faces::read(view)?;
-            let at_work = workers(view, &people)?;
+            let at_work = workers(&people)?;
             let mut wishes = vec![];
             for id in at_work.iter().filter_map(|w| w.goal) {
                 if !wishes.iter().any(|(known, _)| *known == id) {
@@ -335,20 +320,21 @@ impl Project {
         })
     }
 
-    /// What one can go back to and look ahead at, as far as it can be tried, the oldest first. Each is called by what was new
-    /// then, or will be.
+    /// What one can go back to and look ahead at, as far as it can be tried, the oldest first. Each is
+    /// called by what was new then, or will be.
     pub fn moments(&self) -> Result<Vec<Moment>> {
         self.read(|view| {
             let people = Faces::read(view)?;
-            let mut past = still_there(view, view.all("WHERE people <> '' ORDER BY id DESC LIMIT 20", ())?)?;
-            past.truncate(MOMENTS + 1);
-            let mut found: Vec<Moment> =
-                past.iter().map(|c| Moment { at: Some(c.id.to_string()), name: title_and_say(&c.people).0.into(), who: people.face(&c.agent, Mood::Landed) }).collect();
-            // Whoever made the newest one stands at now.
-            let last = if found.is_empty() { people.face("", Mood::Waiting) } else { found.remove(0).who };
-            found.insert(0, Moment { at: None, name: "Now".into(), who: last });
+            let gone = taken_back(view)?;
+            let mut past: Vec<Change> = view.all("WHERE people <> '' ORDER BY id DESC LIMIT 20", ())?;
+            past.retain(|c| !gone.contains(&c.id));
+            let moment = |c: &Change| Moment { at: Some(c.id.to_string()), name: title_and_say(&c.people).0.into(), who: people.face(&c.agent, Mood::Landed) };
+            let mut found: Vec<Moment> = past.iter().take(MOMENTS + 1).skip(1).map(moment).collect();
             found.reverse();
-            let making = workers(view, &people)?.into_iter().filter(|w| w.face.mood != Mood::Reading && (w.is_named || w.goal.is_some()));
+            // Whoever made the newest one stands at now.
+            let who = past.first().map_or_else(|| people.face("", Mood::Waiting), |c| people.face(&c.agent, Mood::Landed));
+            found.push(Moment { at: None, name: "Now".into(), who });
+            let making = workers(&people)?.into_iter().filter(|w| w.face.mood != Mood::Reading && w.does != UNSEEN);
             found.extend(making.take(MOMENTS / 2).map(|w| Moment { at: Some(w.face.name.clone()), name: format!("{}, not finished yet", w.does.trim_end_matches('.')), who: w.face }));
             found.retain(|m| can_try(view, m.at.as_deref()));
             Ok(found)
@@ -373,8 +359,9 @@ impl Project {
         self.read(|view| {
             let since = view.value::<Millis>("SELECT at FROM looks WHERE person = ?1", (person,))?.unwrap_or(0);
             let people = Faces::read(view)?;
-            let at_work = workers(view, &people)?;
-            let better = still_there(view, view.all("WHERE people <> '' AND at > ?1", (since,))?)?.len();
+            let at_work = workers(&people)?;
+            let gone = taken_back(view)?;
+            let better = view.column::<ChangeId>("SELECT id FROM changes WHERE people <> '' AND at > ?1", (since,))?.iter().filter(|id| !gone.contains(id)).count();
             let mut team: Vec<Face> = at_work.iter().map(|w| w.face.clone()).collect();
             team.extend(people.free(&at_work));
             let seen = view.value("SELECT max(seen) FROM agents", ())?.flatten().unwrap_or(0);
@@ -383,7 +370,7 @@ impl Project {
     }
 }
 
-fn gone() -> knujia_core::Error {
+fn nothing() -> knujia_core::Error {
     knujia_core::err!("not_found", "There is nothing here.").status(404)
 }
 
@@ -414,80 +401,72 @@ impl Faces<'_> {
     }
 }
 
+/// What somebody does whose work no person will notice.
+const UNSEEN: &str = "looks after what nobody sees";
+
 /// Everybody who is on something, in the order in which they stand: who began first stands first,
 /// two who work together stand side by side, and whoever is almost done stands last.
-fn workers(view: &View, people: &Faces) -> Result<Vec<Worker>> {
-    let active: Vec<Workspace> = view.all(
-        "WHERE state = 'active' AND (task IS NOT NULL OR review IS NOT NULL) AND id = (SELECT max(id) FROM workspaces w WHERE w.agent = workspaces.agent AND w.state = 'active') ORDER BY id",
-        (),
-    )?;
-    let asking: HashMap<String, (MessageId, String)> =
-        questions(view, people, now())?.into_iter().filter(|q| q.answer.is_none()).map(|q| (q.who.name, (q.id, q.text))).collect();
+fn workers(people: &Faces) -> Result<Vec<Worker>> {
+    let view = people.view;
+    let active: Vec<Workspace> = view.all("JOIN agents ON agents.workspace = workspaces.id WHERE workspaces.state = 'active' ORDER BY workspaces.id", ())?;
+    let asking: HashMap<String, (MessageId, String)> = questions(people, now())?.into_iter().map(|q| (q.who.name, (q.id, q.text))).collect();
     let (mut found, mut tested) = (vec![], vec![]);
-    let mut placed = HashSet::new();
     for (w, task) in active.iter().filter_map(|w| Some((w, w.task?))) {
-        if !placed.insert(w.agent.clone()) {
-            continue;
-        }
         let task = view.task(task)?;
         let last: Option<Submission> = view.first("WHERE workspace = ?1 ORDER BY id DESC LIMIT 1", (w.id,))?;
         let tries = view.value::<u32>("SELECT count(*) FROM submissions WHERE workspace = ?1 AND state IN ('failed', 'changes')", (w.id,))?.unwrap_or(0);
         let asks = asking.get(&w.agent);
-        let handed_in = last.as_ref().is_some_and(|s| s.state == Landing::Open);
-        let stuck = last.as_ref().is_some_and(|s| matches!(s.state, Landing::Failed | Landing::Collided | Landing::Changes));
-        let mood = if asks.is_some() || handed_in { Mood::Waiting } else if stuck { Mood::Stuck } else { Mood::Writing };
-        let says = match asks {
-            Some((_, text)) => text.clone(),
-            None if handed_in => "I’m done. It’s being tried out before you get it.".into(),
-            None if stuck => "My last way didn’t hold, so I’m trying another.".into(),
-            None if tries > 0 => format!("I had to start over {}.", times(tries)),
-            None => String::new(),
+        let (mood, says) = match (asks, last.as_ref().map(|s| s.state)) {
+            (Some((_, text)), _) => (Mood::Waiting, text.clone()),
+            (_, Some(Landing::Open)) => (Mood::Waiting, "I’m done. It’s being tried out before you get it.".into()),
+            (_, Some(Landing::Failed | Landing::Collided | Landing::Changes)) => (Mood::Stuck, "My last way didn’t hold, so I’m trying another.".into()),
+            _ if tries > 0 => (Mood::Writing, format!("I had to start over {}.", times(tries))),
+            _ => (Mood::Writing, String::new()),
         };
         let goal = task.goal();
         let does = match goal {
             _ if !task.people.is_empty() => first_line(&task.people).to_string(),
             Some(goal) => format!("“{}”", short(first_line(&view.task(goal)?.wish), 60)),
-            None => "looks after what nobody sees".into(),
+            None => UNSEEN.into(),
         };
-        let mut both = vec![Worker { face: people.face(&w.agent, mood), does, is_named: !task.people.is_empty(), says, asks: asks.map(|(id, _)| *id), goal, tries, tested: false, side: None }];
-        if let Some(s) = last.filter(|_| handed_in) {
-            let readers: Vec<&Workspace> = active.iter().filter(|r| r.review == Some(s.id)).collect();
-            for r in readers {
-                if placed.insert(r.agent.clone()) {
-                    let says = format!("If I can’t break what {} made, it’s yours.", w.agent);
-                    both.push(Worker { face: people.face(&r.agent, Mood::Reading), does: format!("tries to break what {} made", w.agent), is_named: false, says, asks: None, goal, tries: 0, tested: false, side: None });
-                    both[0].tested = true;
-                }
-            }
-        }
-        if both[0].tested {
-            both[0].side = Some(Side::Right);
-            both[1].side = Some(Side::Left);
-            tested.append(&mut both);
+        let mut maker = Worker { face: people.face(&w.agent, mood), does, says, asks: asks.map(|(id, _)| *id), goal, tries, tested: false, side: None };
+        let handed_in = last.filter(|s| s.state == Landing::Open).map(|s| s.id);
+        let mut readers: Vec<Worker> = active
+            .iter()
+            .filter(|r| r.review.is_some() && r.review == handed_in)
+            .map(|r| Worker {
+                face: people.face(&r.agent, Mood::Reading),
+                does: format!("tries to break what {} made", w.agent),
+                says: format!("If I can’t break what {} made, it’s yours.", w.agent),
+                asks: None,
+                tries: 0,
+                ..maker.clone()
+            })
+            .collect();
+        if let Some(reader) = readers.first_mut() {
+            (maker.tested, maker.side, reader.side) = (true, Some(Side::Right), Some(Side::Left));
+            tested.push(maker);
+            tested.append(&mut readers);
         } else {
-            found.append(&mut both);
+            found.push(maker);
         }
     }
-    beside(view, &active, &mut found)?;
+    beside(view, &mut found)?;
     found.append(&mut tested);
     Ok(found)
 }
 
 /// Two who are in the same files right now stand side by side.
-fn beside(view: &View, active: &[Workspace], all: &mut Vec<Worker>) -> Result<()> {
-    if all.len() < 2 {
-        return Ok(());
-    }
-    let mut near = view.db().prepare_cached(
-        "SELECT a.workspace, b.workspace FROM edits a JOIN edits b ON b.path = a.path AND b.workspace > a.workspace
-         GROUP BY a.workspace, b.workspace ORDER BY count(*) DESC, a.workspace LIMIT 20",
+fn beside(view: &View, all: &mut Vec<Worker>) -> Result<()> {
+    let near = view.rows::<(String, String)>(
+        "SELECT x.agent, y.agent FROM edits a JOIN edits b ON b.path = a.path AND b.workspace > a.workspace JOIN workspaces x ON x.id = a.workspace JOIN workspaces y ON y.id = b.workspace
+         GROUP BY x.id, y.id ORDER BY count(*) DESC, x.id LIMIT 20",
+        (),
     )?;
-    let near = near.query_map(params![], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(WorkspaceId, WorkspaceId)>>>()?;
-    let agent = |id: WorkspaceId| active.iter().find(|w| w.id == id).map(|w| w.agent.as_str());
     for (a, b) in near {
-        let at = |id| agent(id).and_then(|name| all.iter().position(|w| w.face.name == name && w.side.is_none()));
-        let (Some(first), Some(second)) = (at(a), at(b)) else { continue };
-        let (first, second) = (first.min(second), first.max(second));
+        let at = |name| all.iter().position(|w| w.face.name == name && w.side.is_none());
+        let (Some(a), Some(b)) = (at(a), at(b)) else { continue };
+        let (first, second) = (a.min(b), a.max(b));
         let mut other = all.remove(second);
         other.side = Some(Side::Left);
         all[first].side = Some(Side::Right);
@@ -498,31 +477,28 @@ fn beside(view: &View, active: &[Workspace], all: &mut Vec<Worker>) -> Result<()
 
 // --- What got better ---
 
-/// Without what was taken back since. From the newest on, so that what was taken back by something
-/// that is gone itself is there again.
-fn still_there(view: &View, changes: Vec<Change>) -> Result<Vec<Change>> {
-    let mut undone = HashSet::new();
-    for (undo, id) in view.rows::<(ChangeId, ChangeId)>("SELECT c.id, s.undoes FROM changes c JOIN submissions s ON s.id = c.submission WHERE c.kind = 'undo' AND s.undoes IS NOT NULL ORDER BY c.id DESC", ())? {
-        if !undone.contains(&undo) {
-            undone.insert(id);
+/// What isn't there any more, and what only took something back. From the newest on, so that what was
+/// taken back by something that is gone itself is there again.
+pub fn taken_back(view: &View) -> Result<HashSet<ChangeId>> {
+    let mut gone = HashSet::new();
+    for (undo, id) in view.rows::<(ChangeId, ChangeId)>("SELECT change, undoes FROM submissions WHERE undoes IS NOT NULL AND change IS NOT NULL ORDER BY change DESC", ())? {
+        if gone.insert(undo) {
+            gone.insert(id);
         }
     }
-    Ok(changes.into_iter().filter(|c| c.kind != ChangeKind::Undo && !undone.contains(&c.id)).collect())
+    Ok(gone)
 }
 
-fn outcome(view: &View, people: &Faces, c: &Change) -> Result<Outcome> {
+fn outcome(people: &Faces, c: &Change) -> Outcome {
     let (title, say) = title_and_say(&c.people);
-    let task = c.task.map(|id| view.task(id)).transpose()?;
-    Ok(Outcome {
+    Outcome {
         id: c.id,
         title: title.into(),
         say,
         who: people.face(&c.agent, Mood::Landed),
         proof: c.detail.get("proof").and_then(|all| Proof::read(all.as_array()?.first()?)),
-        wish: task.and_then(|task| task.goal()),
         instead: c.people.lines().find_map(|line| line.trim().strip_prefix(INSTEAD)).map(|way| way.trim().into()),
-        at: c.at,
-    })
+    }
 }
 
 impl Proof {
@@ -549,110 +525,82 @@ impl Proof {
 }
 
 /// Nothing else is ever served to a person's browser from what agents made.
-const KINDS: &[&str] = &["text/html", "image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm"];
+pub const KINDS: &[&str] = &["text/html", "image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm"];
 
 // --- Wishes ---
 
-fn goals(view: &View, people: &Faces, all: Vec<Task>, since: Millis) -> Result<Vec<Goal>> {
-    let one = if let [only] = &all[..] { Some(only.id) } else { None };
-    let which = if one.is_some() { "goal = ?1" } else { "goal IS NOT NULL AND ?1 IS NULL" };
-    let mut parts: HashMap<Option<TaskId>, Vec<Task>> = HashMap::new();
-    for part in view.all::<Task>(&format!("WHERE {which} AND wish = '' AND state <> 'cancelled' ORDER BY id"), (one,))? {
-        parts.entry(part.goal).or_default().push(part);
-    }
-    let which = if one.is_some() { "(tasks.id = ?1 OR tasks.goal = ?1)" } else { "?1 IS NULL" };
-    let mut made: HashMap<Option<TaskId>, Vec<Change>> = HashMap::new();
-    for change in still_there(view, view.all(&format!("JOIN tasks ON tasks.id = changes.task WHERE changes.people <> '' AND {which} ORDER BY changes.id"), (one,))?)? {
-        made.entry(change.task).or_default().push(change);
-    }
-    let mut failed: HashMap<Option<TaskId>, Vec<Submission>> = HashMap::new();
-    for s in view.all::<Submission>(
-        &format!("JOIN tasks ON tasks.id = submissions.task WHERE submissions.people <> '' AND submissions.state IN ('failed', 'changes', 'withdrawn') AND {which} ORDER BY submissions.id"),
-        (one,),
-    )? {
-        failed.entry(s.task).or_default().push(s);
-    }
-    let busy: HashMap<Option<TaskId>, String> = view
-        .all::<Workspace>("WHERE state = 'active' AND task IS NOT NULL ORDER BY updated", ())?
-        .into_iter()
-        .map(|w| (w.task, w.agent))
-        .collect();
-    all.into_iter().map(|task| goal(view, people, task, &mut parts, &made, &failed, &busy, since)).collect()
-}
-
-fn goal(
-    view: &View,
-    people: &Faces,
-    task: Task,
-    parts: &mut HashMap<Option<TaskId>, Vec<Task>>,
-    made: &HashMap<Option<TaskId>, Vec<Change>>,
-    failed: &HashMap<Option<TaskId>, Vec<Submission>>,
-    busy: &HashMap<Option<TaskId>, String>,
-    since: Millis,
-) -> Result<Goal> {
-    let reached = task.state == TaskState::Done;
-    let parts = parts.remove(&Some(task.id)).unwrap_or_default();
-    let mut on: Vec<&Task> = std::iter::once(&task).chain(&parts).filter(|t| t.state == TaskState::Taken && busy.contains_key(&Some(t.id))).collect();
+fn goal(people: &Faces, gone: &HashSet<ChangeId>, task: Task, since: Millis) -> Result<Goal> {
+    let parts: Vec<Task> = people.view.all("WHERE goal = ?1 AND wish = '' AND state <> 'cancelled' ORDER BY id", (task.id,))?;
+    let is_taken = |t: &&Task| t.state == TaskState::Taken;
     // The one that something happened to last is what they are making. The goal itself only counts
     // if nobody is on a part of it.
-    on.sort_by_key(|t| (t.id != task.id, t.updated));
-    let current = on.last().copied();
-    let who = current.map(|t| people.face(&busy[&Some(t.id)], Mood::Writing));
-
-    let measured = measured(view, &task)?;
-    let mut steps = vec![];
-    if let Some(measured) = &measured {
-        steps = measured.steps(view, people, since)?;
-    } else {
-        let mut events: Vec<(Millis, Step)> = vec![];
-        for t in std::iter::once(&task).chain(&parts) {
-            let done = made.get(&Some(t.id)).map(Vec::as_slice).unwrap_or_default();
-            for (i, c) in done.iter().enumerate() {
-                // The last thing that landed for a part is that part. What came before were steps.
-                let planned = if i + 1 == done.len() && t.state == TaskState::Done { first_line(&t.people) } else { "" };
-                let step = landed(people, c, planned, since);
-                events.push((c.at, step));
-            }
-            if let Some(fell) = failed.get(&Some(t.id)) {
-                // However often they tried, it is one hole, and it is only there until it works.
-                let last = &fell[fell.len() - 1];
-                let since_then = done.last().is_some_and(|c| c.at > last.at);
-                if !since_then {
-                    let tried = if fell.len() == 1 { "tried it, but it didn’t hold".into() } else { format!("tried it {}, and it didn’t hold", times(fell.len() as u32)) };
-                    let say = format!("{} {tried}. So you didn’t get it.", last.agent);
-                    let step = Step { state: StepState::Failed, text: title_and_say(&last.people).0.into(), value: None, say, who: Some(people.face(&last.agent, Mood::Stuck)), change: None, is_new: false };
-                    events.push((last.updated, step));
-                }
-            }
-        }
-        events.sort_by_key(|(at, _)| *at);
-        steps.extend(events.into_iter().map(|(_, step)| step));
-    }
-    let blank = |state, say: String| Step { state, text: String::new(), value: None, say, who: None, change: None, is_new: false };
+    let current = parts.iter().filter(is_taken).max_by_key(|t| t.updated).or(Some(&task).filter(is_taken));
+    let who = current.and_then(|t| t.agent.as_ref()).map(|name| people.face(name, Mood::Writing));
+    let (unit, mut steps) = match measured(people, &task, since)? {
+        Some((unit, steps)) => (Some(unit), steps),
+        None => (None, tried(people, gone, &task, &parts, since)?),
+    };
+    let reached = task.state == TaskState::Done;
     if reached {
         if !steps.iter().any(|s| s.state == StepState::Done) {
-            steps.push(made_elsewhere(view, people, &task, since)?.unwrap_or_else(|| blank(StepState::Done, String::new())));
+            steps.push(made_elsewhere(people, gone, &task, since)?.unwrap_or_else(|| Step { state: StepState::Done, ..Step::default() }));
         }
         // What didn't hold on the way is over. The last thing that worked made the wish come true.
         while steps.last().is_some_and(|s| s.state != StepState::Done) {
             steps.pop();
         }
-    } else if measured.is_none() {
-        if let Some(t) = current {
-            steps.push(Step { text: first_line(&t.people).into(), ..blank(StepState::Now, format!("{} is at it.", busy[&Some(t.id)])) });
-        }
-        for t in parts.iter().filter(|t| !t.is_over() && !t.people.is_empty() && current.is_none_or(|c| c.id != t.id)) {
-            let say = busy.get(&Some(t.id)).map_or_else(String::new, |agent| format!("{agent} is at it."));
-            steps.push(Step { text: first_line(&t.people).into(), ..blank(StepState::Open, say) });
-        }
-        if !steps.iter().any(|s| matches!(s.state, StepState::Now | StepState::Open)) {
-            steps.push(blank(StepState::Open, String::new()));
+    } else if unit.is_none() {
+        let is_current = |t: &Task| current.is_some_and(|c| c.id == t.id);
+        let open = parts.iter().filter(|t| !t.is_over() && !t.people.is_empty() && !is_current(t));
+        let behind = steps.len();
+        steps.extend(current.into_iter().chain(open).map(|t| Step {
+            state: if is_current(t) { StepState::Now } else { StepState::Open },
+            text: first_line(&t.people).into(),
+            say: t.agent.as_ref().map_or_else(String::new, |agent| format!("{agent} is at it.")),
+            ..Step::default()
+        }));
+        if steps.len() == behind {
+            steps.push(Step::default());
         }
     }
-    let is_quick = reached && measured.is_none() && steps.len() <= FEW;
-    let made = steps.iter().rev().filter(|_| is_quick).filter_map(|s| s.change).map(|id| outcome(view, people, &view.get_change(id)?)).collect::<Result<Vec<_>>>()?;
-    let shown = made.iter().find(|o| o.proof.is_some()).or(made.first()).cloned();
-    Ok(Goal { id: task.id, wish: task.wish.trim().into(), unit: measured.map(|m| m.unit), who, steps, reached, shown })
+    // The last one that can be seen, or else the last one.
+    let mut shown: Option<Outcome> = None;
+    for id in steps.iter().filter(|_| reached && unit.is_none() && steps.len() <= FEW).filter_map(|s| s.change) {
+        let next = outcome(people, &people.view.get_change(id)?);
+        if next.proof.is_some() || shown.as_ref().is_none_or(|o| o.proof.is_none()) {
+            shown = Some(next);
+        }
+    }
+    Ok(Goal { id: task.id, wish: task.wish.trim().into(), unit, who, steps, reached, shown })
+}
+
+/// Everything that was made for a wish and its parts, and what didn't hold, in the order in which it
+/// happened.
+fn tried(people: &Faces, gone: &HashSet<ChangeId>, task: &Task, parts: &[Task], since: Millis) -> Result<Vec<Step>> {
+    let mut made: Vec<Change> = people.view.all("WHERE people <> '' AND task IN (SELECT id FROM tasks WHERE id = ?1 OR goal = ?1) ORDER BY id", (task.id,))?;
+    made.retain(|c| !gone.contains(&c.id));
+    let failed: Vec<Submission> = people.view.all(
+        "WHERE workspace IN (SELECT w.id FROM tasks t JOIN workspaces w ON w.task = t.id WHERE t.id = ?1 OR t.goal = ?1) AND people <> '' AND state IN ('failed', 'changes', 'withdrawn') ORDER BY id",
+        (task.id,),
+    )?;
+    let mut events: Vec<(Millis, Step)> = vec![];
+    for t in std::iter::once(task).chain(parts) {
+        let done: Vec<&Change> = made.iter().filter(|c| c.task == Some(t.id)).collect();
+        for (i, c) in done.iter().enumerate() {
+            // The last thing that landed for a part is that part. What came before were steps.
+            let planned = if i + 1 == done.len() && t.state == TaskState::Done { first_line(&t.people) } else { "" };
+            events.push((c.at, landed(people, c, planned, since)));
+        }
+        // However often they tried, it is one hole, and it is only there until it works.
+        let fell: Vec<&Submission> = failed.iter().filter(|s| s.task == Some(t.id)).collect();
+        if let Some(last) = fell.last().filter(|s| done.last().is_none_or(|c| c.at <= s.at)) {
+            let often = if fell.len() == 1 { String::new() } else { format!(" {}", times(fell.len() as u32)) };
+            let say = format!("{} tried it{often}, but it didn’t hold. So you didn’t get it.", last.agent);
+            events.push((last.updated, Step { state: StepState::Failed, text: title_and_say(&last.people).0.into(), say, who: Some(people.face(&last.agent, Mood::Stuck)), ..Step::default() }));
+        }
+    }
+    events.sort_by_key(|(at, _)| *at);
+    Ok(events.into_iter().map(|(_, step)| step).collect())
 }
 
 /// The step that a change was. If it was planned, the plan says what it is, and the change how it came.
@@ -663,73 +611,57 @@ fn landed(people: &Faces, c: &Change, planned: &str, since: Millis) -> Step {
 }
 
 /// Work for another wish can make this one come true too. Then its result begins with that change.
-fn made_elsewhere(view: &View, people: &Faces, task: &Task, since: Millis) -> Result<Option<Step>> {
+fn made_elsewhere(people: &Faces, gone: &HashSet<ChangeId>, task: &Task, since: Millis) -> Result<Option<Step>> {
     let first = task.result.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
-    let Some(Ref::Change(id)) = parse_ref(first) else { return Ok(None) };
-    let found = still_there(view, view.all("WHERE id = ?1 AND people <> ''", (id,))?)?;
-    Ok(found.first().map(|c| landed(people, c, first_line(&task.people), since)))
+    let Some(Ref::Change(id)) = parse_ref(first).filter(|r| !matches!(r, Ref::Change(id) if gone.contains(id))) else { return Ok(None) };
+    let found: Option<Change> = people.view.first("WHERE id = ?1 AND people <> ''", (id,))?;
+    Ok(found.map(|c| landed(people, &c, first_line(&task.people), since)))
 }
 
-/// The number that a wish is about, over time.
-struct Measured {
-    unit: String,
-    target: f64,
-    /// More is better.
-    more: bool,
-    numbers: Vec<(ChangeId, f64)>,
-    asked: Millis,
-}
-
-fn measured(view: &View, task: &Task) -> Result<Option<Measured>> {
-    let policy = view.project.policy();
+/// If a wish is a number: its unit, where it was when they asked, every change that anybody could
+/// notice, and where it has to go.
+fn measured(people: &Faces, task: &Task, since: Millis) -> Result<Option<(String, Vec<Step>)>> {
+    let policy = people.view.project.policy();
     let Some((name, m)) = policy.checks.iter().find_map(|check| check.measure.as_ref().filter(|m| m.wish == Some(task.id)).map(|m| (&check.name, m))) else {
         return Ok(None);
     };
-    let mut query = view.db().prepare_cached(
+    let numbers = people.view.rows::<(ChangeId, f64)>(
         "SELECT c.id, r.number FROM changes c JOIN check_runs r ON r.tree = c.tree WHERE r.name = ?1 AND r.number IS NOT NULL GROUP BY c.id ORDER BY c.id",
+        (name,),
     )?;
-    let numbers = query.query_map((name,), |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(if numbers.is_empty() { None } else { Some(Measured { unit: m.unit.clone(), target: m.goal, more: m.more, numbers, asked: task.at }) })
-}
-
-impl Measured {
-    /// Where it was when they asked, every change that anybody could notice, and where it has to go.
-    fn steps(&self, view: &View, people: &Faces, since: Millis) -> Result<Vec<Step>> {
-        let mut steps: Vec<Step> = vec![];
-        for (id, number) in &self.numbers {
-            let c = view.get_change(*id)?;
-            let before = steps.last().and_then(|s| s.value);
-            let step = match before {
-                Some(before) if c.at > self.asked => {
-                    if (number - before).abs() < before.abs() * 0.05 {
-                        continue;
-                    }
-                    let (title, say) = title_and_say(&c.people);
-                    let better = (number < &before) != self.more;
-                    let say = if !say.is_empty() { say } else if !title.is_empty() { title.into() } else if better { "A little better.".into() } else { "Something else made it worse.".into() };
-                    let open = if c.people.is_empty() { None } else { Some(c.id) };
-                    Step { state: StepState::Done, text: String::new(), value: Some(*number), say, who: Some(people.face(&c.agent, Mood::Landed)), change: open, is_new: c.at > since }
-                }
-                _ => {
-                    // Everything before they asked is where it began.
-                    steps.clear();
-                    Step { state: StepState::Done, text: String::new(), value: Some(*number), say: "That is where it was when you asked.".into(), who: None, change: None, is_new: false }
-                }
-            };
-            steps.push(step);
+    let mut steps: Vec<Step> = vec![];
+    for (id, number) in numbers {
+        let c = people.view.get_change(id)?;
+        let Some(before) = steps.last().and_then(|s| s.value).filter(|_| c.at > task.at) else {
+            // Everything before they asked is where it began.
+            steps = vec![Step { state: StepState::Done, value: Some(number), say: "That is where it was when you asked.".into(), ..Step::default() }];
+            continue;
+        };
+        if (number - before).abs() < before.abs() * 0.05 {
+            continue;
         }
-        let there = steps.last().and_then(|s| s.value).is_some_and(|v| if self.more { v >= self.target } else { v <= self.target });
-        if !there {
-            steps.push(Step { state: StepState::Open, text: String::new(), value: Some(self.target), say: "That is where you want it.".into(), who: None, change: None, is_new: false });
+        let mut step = Step { value: Some(number), ..landed(people, &c, "", since) };
+        let title = std::mem::take(&mut step.text);
+        if c.people.is_empty() {
+            step.change = None;
+            step.say = if (number < before) != m.more { "A little better." } else { "Something else made it worse." }.into();
+        } else if step.say.is_empty() {
+            step.say = title;
         }
-        Ok(steps)
+        steps.push(step);
     }
+    let Some(last) = steps.last().and_then(|s| s.value) else { return Ok(None) };
+    if if m.more { last < m.goal } else { last > m.goal } {
+        steps.push(Step { value: Some(m.goal), say: "That is where you want it.".into(), ..Step::default() });
+    }
+    Ok(Some((m.unit.clone(), steps)))
 }
 
 // --- Talking ---
 
 /// Questions with something to choose from: those that wait, and those that were answered since.
-fn questions(view: &View, people: &Faces, since: Millis) -> Result<Vec<Question>> {
+fn questions(people: &Faces, since: Millis) -> Result<Vec<Question>> {
+    let view = people.view;
     let all: Vec<Message> = view.all(
         "WHERE options <> '[]' AND (target = 'person' OR target IN (SELECT name FROM agents WHERE person)) AND at > ?1 ORDER BY id DESC LIMIT 20",
         (now() - 48 * HOUR,),
@@ -758,7 +690,8 @@ fn theirs(view: &View, id: MessageId) -> Result<String> {
     Ok(view.value("SELECT text FROM messages WHERE id = ?1 AND sender IN (SELECT name FROM agents WHERE person)", (id,))?.unwrap_or_default())
 }
 
-fn said(view: &View, people: &Faces, place: Place) -> Result<Vec<Said>> {
+fn said(people: &Faces, place: Place) -> Result<Vec<Said>> {
+    let view = people.view;
     let (task, since) = match place {
         Place::Today(since) => (None, since.max(now() - 12 * HOUR)),
         Place::Goal(id) => (Some(id), 0),

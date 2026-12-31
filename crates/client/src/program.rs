@@ -1,7 +1,7 @@
 //! The program that an agent runs in, such as Claude Code, as a process of this computer. When it
 //! is gone, so is the agent, and nobody has to wait for it to be silent for long enough.
 
-use crate::local::write_private;
+use knujia_folder::Own;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,20 +48,18 @@ impl Program {
 
     /// The one that an agent was in last.
     pub fn of(dir: &Path) -> Option<Program> {
-        serde_json::from_slice(&std::fs::read(file(dir)).ok()?).ok()
+        serde_json::from_slice(&Own::open(dir, DESK.as_ref()).ok()?.read("program").ok()?).ok()
     }
 
     pub fn remember(&self, dir: &Path) {
         if Program::of(dir).as_ref() != Some(self) {
             // Without it, the hub waits for longer before it gives the work to others.
-            _ = write_private(&file(dir), self);
+            _ = Own::make(dir, DESK.as_ref()).map(|own| own.write("program", &serde_json::to_vec(self).unwrap_or_default()));
         }
     }
 }
 
-fn file(dir: &Path) -> PathBuf {
-    dir.join(".knujia/desk/program")
-}
+const DESK: &str = ".knujia/desk";
 
 fn space() -> Option<PathBuf> {
     std::fs::read_link("/proc/self/ns/pid").ok()

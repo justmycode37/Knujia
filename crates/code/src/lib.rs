@@ -11,7 +11,7 @@ mod read;
 mod tree;
 mod weaker;
 
-pub use weaker::weaker;
+pub use weaker::{tests_less, weaker};
 
 pub use outline::{changes, outline};
 pub use read::uses;
@@ -196,5 +196,9 @@ impl Syntax for Meaning {
 
     fn merge(&self, path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
         meaning::merge(path, base, yours, trunk)
+    }
+
+    fn is_sound(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
+        meaning::is_sound(path, versions, merged, collided)
     }
 }

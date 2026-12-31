@@ -31,7 +31,7 @@ import tasks  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 TESTS = ["python3", "-B", "-m", "unittest", "-q"]
-WAITS = re.compile(r"\bsleep\b|\bnews\b|\bwait.s\b")
+WAITS = re.compile(r"\bsleep\b|\bnews\b|knujia start\b")
 NO_CACHE = shutil.ignore_patterns("__pycache__")
 NAMES = ["ann", "ben", "cem", "dan", "eve", "fay", "gus", "hal", "ida", "jon"]
 # Nothing of the person who runs this may leak in: not their rules, their accounts, or their hub.
@@ -219,11 +219,11 @@ With the others: look at their branches and pull requests (`gh pr list`, `git di
 
 
 class Knujia:
-    """Knujia as it is after `knujia init` and `knujia connect`."""
+    """Knujia as it is after `knujia init` and `knujia connect`: they tell the agents all there is to know."""
 
     TOOLS = re.compile(r"(^|[\s/])knujia\s")
-    GUIDE = "This project is versioned with Knujia. Its tool `start` gives you a task and a directory of your own."
-    ALL_DONE = "until `start` says that everything is done. If it has nothing for you now, call it with wait_s"
+    GUIDE = ""
+    ALL_DONE = "until `start` says that nothing is left"
 
     def __init__(self, dir, knujia):
         self.dir, self.repo, self.knujia = dir, dir / "split", knujia
@@ -298,17 +298,17 @@ class Knujia:
         kn = lambda *args, **more: json.loads(agent.sh(self.knujia, *args, *me, **more) or "{}")
         agent.dir = self.repo / ".knujia/agents" / agent.name
         while not agent.is_dead:
-            begun = kn("start", "--wait-s", "5", cwd=self.repo)
+            begun = kn("start", cwd=self.repo)
             if "answer_first" in begun:
                 kn("say", "--reply-to", re.search(r"M\d+", begun["answer_first"])[0], "--text", "Your accountant can read it now.")
                 continue
             if "task" not in begun:
-                if "Everything is done" in str(begun.get("next")):
+                if "Stop" in str(begun.get("next")):
                     return
                 continue
             task = int(begun["task"].split()[0][1:])
             if "came_back" in begun or "edited" in begun.get("so_far", {}):
-                kn("save", "--merge")
+                kn("save")
                 run("sh", "-c", f"cd '{self.repo}' && {self.knujia} save && cp -R split tests '{agent.dir}/'", env=self.env)
             if not agent.do(task):
                 kn("task", f"T{task}", "--state", "open", "--needs", f"T{task - 1}", "--note", "It needs the code of the one before it.")
@@ -353,6 +353,8 @@ class Agent:
 
     def task(self, number):
         """Which of the tasks this is, with its title and its reason."""
+        while number not in self.side.numbers:
+            time.sleep(0.01)  # It is quicker than the person who adds it.
         at = self.side.numbers.index(number)
         return at, *[*tasks.TASKS, tasks.TAKE_BACK][at]
 
@@ -379,12 +381,12 @@ class Agent:
 
     def ask(self, prompt):
         """Runs Claude Code, and writes down everything that happens with the time. Returns the last answer."""
-        args = ["claude", "-p", prompt, "--model", self.model, "--append-system-prompt", self.side.GUIDE.format(dir=self.dir), "--output-format", "stream-json", "--verbose",
+        args = ["claude", "-p", prompt, "--model", self.model, *(["--append-system-prompt", self.side.GUIDE.format(dir=self.dir)] if self.side.GUIDE else []), "--output-format", "stream-json", "--verbose",
                 "--setting-sources", "project", "--strict-mcp-config", *self.options, "--no-session-persistence", "--session-id", self.session, "--disable-slash-commands", "--dangerously-skip-permissions",
                 # No others: some of them could reach the person's other conversations.
                 "--tools", "Bash,Read,Edit,Write"]
         self.process = subprocess.Popen(args, cwd=self.dir, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        answer, usage, waiting, said = "", {}, {}, 0
+        answer, ends, usage, waiting, said = "", [], {}, {}, 0
         with open(self.log / f"{self.name}.jsonl", "a") as log:
             for line in self.process.stdout:
                 log.write(f"{time.time():.3f} {line}")
@@ -405,13 +407,18 @@ class Agent:
                         call = waiting.pop(part["tool_use_id"])
                         call.update(output=part["content"] if isinstance(part["content"], str) else json.dumps(part["content"]), s=time.time() - call["at"])
                 if event["type"] == "result":
-                    answer, usage = event.get("result", ""), {"all": event["usage"]}
+                    # More than one if something it had left running woke it up again: each counts for itself.
+                    answer, ends = event.get("result", ""), [*ends, event["usage"]]
         self.process.wait()
-        if "all" not in usage:
+        if not ends:
             # Killed. What it had written until then is only known by its length.
-            usage["written"] = {"output_tokens": said // 4}
-        self.usage = [*getattr(self, "usage", []), *usage.values()]
+            ends = [*usage.values(), {"output_tokens": said // 4}]
+        self.usage = [*getattr(self, "usage", []), *ends]
         return answer
+
+
+def waits(call):
+    return call["tool"].endswith("__start") or bool(WAITS.search(call["input"]))
 
 
 def tokens(agents):
@@ -434,6 +441,11 @@ def trial(side_of, a):
     finally:
         side_of.close(dir)
         time.sleep(1)
+        if a.save:
+            to = Path(a.save)
+            shutil.copytree(log, to, dirs_exist_ok=True)
+            for kept in [*dir.glob("github/*.git"), *dir.glob("home/hub/git/*.git"), *dir.glob("home/hub/projects/*.db")]:
+                shutil.copytree(kept, to / kept.name, dirs_exist_ok=True) if kept.is_dir() else shutil.copy(kept, to)
         if a.keep:
             print(f"kept: {dir}", file=sys.stderr)
         else:
@@ -525,7 +537,7 @@ def watch(side, dir, trees, log, a):
         "passed": f"{len(passed & wanted)}/{len(wanted)}", "missing": sorted(wanted - passed), "open_tasks": side.open_tasks(),
         "landed": len(steps), "broken_on_trunk": broken, "sent_back": side.kicked, "attempts": side.attempts(),
         "calls": len(calls), "calls_about_versions": len(about),
-        "seconds_about_versions": round(sum(c["s"] for c in about if not WAITS.search(c["input"])), 1), "seconds_waited": round(sum(c["s"] for c in calls if WAITS.search(c["input"])), 1),
+        "seconds_about_versions": round(sum(c["s"] for c in about if not waits(c)), 1), "seconds_waited": round(sum(c["s"] for c in calls if waits(c)), 1),
         "text_about_versions": sum(len(c["input"]) + len(c["output"]) for c in about),
         **tokens(agents), "whoever_went_on": tokens(agents[a.agents:]), "crash": story.get("crash"), "edits_of_the_dead_on_trunk": f"{sum(line in trunk for line in lost)}/{len(lost)}", "story": story, "steps": steps,
     }
@@ -550,6 +562,7 @@ def main():
     p.add_argument("--no-crash", dest="crash", action="store_false")
     p.add_argument("--half", action="store_true", help="one task, whose agent dies in the middle of it, and one that goes on")
     p.add_argument("--keep", action="store_true", help="don't delete the directory, to look at what happened")
+    p.add_argument("--save", metavar="DIR", help="where to put the conversations and the repository of the last run")
     p.add_argument("--knujia", default=str(HERE.parents[1] / "target/debug/knujia"))
     a = p.parse_args()
     if a.half:

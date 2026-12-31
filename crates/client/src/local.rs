@@ -3,17 +3,19 @@
 
 use crate::connection::new_id;
 use knujia_core::{Result, VERSION, err, fail, plug};
-use knujia_folder::open_own;
+use knujia_folder::Own;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use rustix::fs::OFlags;
 use serde_json::{Map, Value};
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Where everything is that belongs to this person and not to a project.
@@ -27,9 +29,8 @@ pub fn home() -> Result<PathBuf> {
 // --- Files that are whole or not there ---
 
 fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
-    let mut text = vec![];
-    match open_own(file, File::options().read(true)).and_then(|mut file| file.read_to_end(&mut text)) {
-        Ok(_) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display())),
+    match fs::read(file) {
+        Ok(text) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display())),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -90,23 +91,20 @@ impl Config {
     }
 
     pub fn write(&self, dir: &Path) -> Result<()> {
-        write_private(&dir.join(".knujia/config.json"), self)
+        private_dir(dir)?;
+        let own = Own::make(dir, ".knujia".as_ref())?;
+        own.write("config.json", format!("{}\n", serde_json::to_string_pretty(self)?).as_bytes())?;
+        Ok(own.file("config.json", OFlags::RDONLY)?.sync_all()?)
     }
 }
 
-/// The token in the directory of an agent. The agent may be locked in there while we aren't, so no
-/// link leads out, not even `.knujia` itself: with the token of another agent it would be that one.
+/// The token in the directory of an agent. No link leads to that of another: it would be that one.
 pub fn agent_token(dir: &Path) -> Result<Option<String>> {
-    use rustix::fs::{Mode, OFlags, open, openat};
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = open(dir.join(".knujia"), flags | OFlags::DIRECTORY, Mode::empty()).and_then(|at| openat(at, "config.json", flags, Mode::empty()));
     let name = dir.join(".knujia/config.json");
-    let file = match file {
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        file => File::from(file.map_err(|e| err!("damaged", "{} can't be read: {e}.", name.display()))?),
+    let text = match Own::open(dir, ".knujia".as_ref()).map_err(Into::into).and_then(|own| own.read("config.json")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        text => text.map_err(|e| err!("damaged", "{} can't be read: {e}.", name.display()))?,
     };
-    let mut text = vec![];
-    file.take(64 << 10).read_to_end(&mut text)?;
     let config: Option<Config> = serde_json::from_slice(&text).ok();
     config.and_then(|config| config.token).map(Some).ok_or_else(|| err!("damaged", "{} has no token.", name.display()))
 }
@@ -199,10 +197,18 @@ fn about(hub: &str) -> Option<About> {
 
 /// Set in the shells of agents. The hub isn't part of anyone's conversation, and neither are the
 /// agents it starts.
-const CONVERSATION: [&str; 9] = [
-    "AI_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID",
-    "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
+const CONVERSATION: [&str; 12] = [
+    "AI_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_TASK_LIST_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
 ];
+
+/// The PATH without the tools that the program of an agent has put in front for itself. Checks get the PATH of
+/// the hub, and can't read there.
+fn path_of_a_person() -> Option<OsString> {
+    let own = [".claude", ".codex", ".gemini"].map(|name| std::env::home_dir().unwrap_or_default().join(name));
+    let path = std::env::var_os("PATH")?;
+    std::env::join_paths(std::env::split_paths(&path).filter(|dir| !own.iter().any(|own| dir.starts_with(own)))).ok()
+}
 
 /// How long a hub may take to begin, and to end.
 const SLOW: Duration = Duration::from_secs(20);
@@ -220,6 +226,11 @@ pub fn ensure(hub: &str) -> Result<()> {
         return Err(err!("hub_down", "The hub can't be started or reached from inside this sandbox.").status(503).next("Use Knujia's tools instead of the command line: they run outside of it."));
     }
     let home = home()?;
+    // The hub itself, whose keeper still looks after a directory while it ends. It can't wait for itself, and
+    // whoever needs the next one starts it.
+    if running(&home) == Some(std::process::id()) {
+        fail!("hub_down", "The hub ends.");
+    }
     let data = home.join("hub");
     let lock = DirBuilder::new().recursive(true).mode(0o700).create(&data).and_then(|()| File::create(home.join("start.lock")));
     let lock = match lock {
@@ -241,24 +252,33 @@ pub fn ensure(hub: &str) -> Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
     CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
+    command.envs(path_of_a_person().map(|path| ("PATH", path)));
     // A group of its own, so that it doesn't end with the shell of whoever needed it first.
     command.current_dir(&home).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).process_group(0);
-    let mut child = command.spawn()?;
+    let mut child: Option<Child> = None;
     let until = Instant::now() + SLOW;
-    let ended = loop {
+    let mut ended = String::new();
+    while Instant::now() < until {
         if about(hub).is_some() {
             // If it ends before we do, somebody has to take note, or it seems to be there still.
-            std::thread::spawn(move || child.wait());
+            child.map(|mut child| std::thread::spawn(move || child.wait()));
             return Ok(());
         }
-        match child.try_wait()? {
-            _ if Instant::now() > until => break String::new(),
-            None => std::thread::sleep(Duration::from_millis(10)),
-            // Somebody stopped it before it could answer. That says nothing about the next one.
-            Some(status) if matches!(status.signal(), Some(9 | 15)) => child = command.spawn()?,
-            Some(status) => break format!(" ({status})"),
+        match child.as_mut().map(Child::try_wait).transpose()? {
+            Some(None) => {}
+            // On a busy computer one can be there, and take long to begin or to answer. Another one would only fail.
+            status => match (running(&home), status.flatten()) {
+                (Some(pid), _) => ended = format!(": process {pid} is the hub of this home, but doesn't answer at {hub}"),
+                // Somebody stopped it before it could answer. That says nothing about the next one.
+                (None, Some(status)) if !matches!(status.signal(), Some(9 | 15)) => {
+                    ended = format!(" ({status})");
+                    break;
+                }
+                _ => child = Some(command.spawn()?),
+            },
         }
-    };
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);

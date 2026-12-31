@@ -1,5 +1,5 @@
-use crate::group::Group;
-use crate::output::{last_number, telling};
+use crate::group::Line;
+use crate::output::{last_number, ran, telling};
 use crate::{Slot, load};
 use knujia_core::policy::Check;
 use std::os::unix::process::ExitStatusExt;
@@ -36,6 +36,8 @@ pub struct Outcome {
     pub output: String,
     /// What a check with `measure` printed last. It is up to the hub whether it is good enough.
     pub number: Option<f64>,
+    /// How many tests its runner says it ran, if it passed and says so.
+    pub ran: Option<u64>,
 }
 
 impl Outcome {
@@ -61,16 +63,15 @@ impl Stop {
 /// Runs one check and waits for it. Nothing that it started is left when this returns.
 pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
     let started = Instant::now();
-    let end = |ended, detail: String, output, number| Outcome { ended, seconds: started.elapsed().as_secs_f64(), detail, output, number };
-    let mut group = match Group::spawn(slot, &check.run, &[]) {
-        Ok(group) => group,
+    let end = |ended, detail: String, output, number| Outcome { ended, seconds: started.elapsed().as_secs_f64(), detail, output, number, ran: None };
+    let mut line = match Line::start(slot, &check.run, &[]) {
+        Ok(line) => line,
         Err(error) => return end(Ended::NotRun, format!("It could not be started: {error}"), String::new(), None),
     };
     let limit = Duration::from_secs(check.timeout_s.into());
     let mut short_of_memory = 0;
-    let mut least_free = u64::MAX;
     let (ended, detail) = loop {
-        match group.ended() {
+        match line.group.ended() {
             Ok(Some(status)) if status.success() => break (Ended::Passed, String::new()),
             // The kernel does that when there is no memory, and a shell passes it on as 137.
             Ok(Some(status)) if status.signal() == Some(9) || status.code() == Some(137) => break (Ended::NotRun, "Something killed it.".into()),
@@ -91,25 +92,25 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
         if short_of_memory > 50 {
             break (Ended::NoMemory, "Stopped, because the computer ran out of memory.".into());
         }
-        least_free = least_free.min(slot.slots.room().0);
+        if slot.slots.is_full() {
+            break (Ended::NoDisk, FULL.into());
+        }
         std::thread::sleep(nap);
     };
-    // Before anything is cleaned up. If there was hardly any room at some point, that explains any
-    // failure, whatever the command says itself.
-    let (free, wanted) = slot.slots.room();
-    let full = matches!(ended, Ended::Failed | Ended::TimedOut | Ended::NotRun) && least_free.min(free) < wanted / 10;
-    let (ended, detail) = if full { (Ended::NoDisk, "The disk was full.".into()) } else { (ended, detail) };
-    let text = group.finish();
+    // A full disk explains any failure, whatever the command says itself. Before anything is cleaned up.
+    let full = matches!(ended, Ended::Failed | Ended::TimedOut | Ended::NotRun) && slot.slots.is_full();
+    let (ended, detail) = if full { (Ended::NoDisk, FULL.into()) } else { (ended, detail) };
+    let text = line.finish();
     let telling = || telling(&text, &slot.files());
     if ended == Ended::Passed {
         slot.warm.store(true, Ordering::Relaxed);
     }
     match ended {
         Ended::Passed if check.measure.is_some() => match last_number(&text) {
-            Some(number) => end(ended, detail, String::new(), Some(number)),
+            Some(number) => Outcome { ran: ran(&text), ..end(ended, detail, String::new(), Some(number)) },
             None => end(Ended::Failed, "It passed, but printed no number to measure.".into(), telling(), None),
         },
-        Ended::Passed => end(ended, detail, String::new(), None),
+        Ended::Passed => Outcome { ran: ran(&text), ..end(ended, detail, String::new(), None) },
         _ => {
             let output = telling();
             // Works for the agent and not here: without a word about the sandbox that is a riddle.
@@ -120,7 +121,9 @@ pub fn run(slot: &Slot, check: &Check, stop: &Stop) -> Outcome {
     }
 }
 
+/// The fastest disks take about 100 MB meanwhile, and [`crate::spare`] leaves room for more.
 const NAP: Duration = Duration::from_millis(20);
+const FULL: &str = "The disk was full.";
 
 /// How a command that didn't pass has ended, for an agent who has to find out why.
 fn how(status: std::process::ExitStatus) -> String {

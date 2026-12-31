@@ -5,16 +5,16 @@
 //! count, and another process that knows the beginning only reads what is new.
 
 use crate::disk::Stat;
-use crate::open_own;
+use crate::own::Own;
 use crate::watch::Dirty;
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
-use knujia_core::{Hash, Result};
+use knujia_core::{Hash, Result, fail};
 use std::collections::BTreeMap;
-use std::fs::File;
+use rustix::fs::OFlags;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 /// A directory, or a change to one: then it has only the entries that are different.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -170,7 +170,8 @@ pub struct Index {
     pub intent: Option<Intent>,
     /// Where nobody has looked since something happened there.
     pub dirty: Dirty,
-    path: PathBuf,
+    /// Where the file is. Whoever has the lock has opened it.
+    own: Option<Arc<Own>>,
     /// Which file this was read from, and how far.
     inode: u64,
     read: u64,
@@ -180,10 +181,17 @@ pub struct Index {
 
 const FORMAT: u8 = 1;
 const HEAD: usize = 12;
+/// Room for some million files. More than that isn't from us, and all of it would be in memory.
+const MOST: u64 = 512 << 20;
 
 impl Index {
-    pub fn new(path: PathBuf) -> Index {
-        Index { path, dirty: Dirty::everything(), ..Index::default() }
+    /// Knows nothing yet.
+    fn new(own: Arc<Own>) -> Index {
+        Index { own: Some(own), dirty: Dirty::everything(), ..Index::default() }
+    }
+
+    fn own(&self) -> Arc<Own> {
+        self.own.clone().expect("nobody gets the lock without a refresh")
     }
 
     pub fn files(&self) -> &Dir {
@@ -204,18 +212,22 @@ impl Index {
 
     /// Reads what others have written since the last time. A damaged file is like none at all: then
     /// every file counts as an edit, and the hub finds out which ones it knows.
-    pub fn refresh(&mut self) -> Result<()> {
-        let mut file = match open_own(&self.path, File::options().read(true)) {
+    pub fn refresh(&mut self, own: Arc<Own>) -> Result<()> {
+        self.own = Some(own.clone());
+        let mut file = match own.file("index", OFlags::RDONLY) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                *self = Index::new(std::mem::take(&mut self.path));
+                *self = Index::new(own);
                 return Ok(());
             }
             file => file?,
         };
         let meta = file.metadata()?;
+        if meta.len() > MOST {
+            fail!("damaged", "The file \"index\" can't be this large.");
+        }
         // Nothing was read yet, or the last change couldn't be written down: then the file knows less.
         if meta.ino() != self.inode || meta.len() < self.read || self.read == 0 {
-            *self = Index { inode: meta.ino(), ..Index::new(std::mem::take(&mut self.path)) };
+            *self = Index { inode: meta.ino(), ..Index::new(own) };
         }
         if meta.len() == self.read {
             return Ok(());
@@ -269,17 +281,16 @@ impl Index {
             files.apply(change);
             record = encode(place, intent.as_ref(), &files)?;
             drop(files);
-            let new = self.path.with_extension("new");
             crate::step()?;
-            let mut file = open_own(&new, File::options().write(true).create(true).truncate(true))?;
+            let mut file = self.own().file("index.new", OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC)?;
             file.write_all(&record)?;
             self.inode = file.metadata()?.ino();
             crate::step()?;
-            std::fs::rename(&new, &self.path)?;
+            self.own().rename("index.new", "index")?;
             (self.read, self.full) = (record.len() as u64, record.len() as u64);
         } else {
             crate::step()?;
-            let mut file = open_own(&self.path, File::options().write(true))?;
+            let mut file = self.own().file("index", OFlags::WRONLY)?;
             // Whatever comes after the last good record was cut off by a crash.
             file.set_len(self.read)?;
             file.seek(SeekFrom::Start(self.read))?;

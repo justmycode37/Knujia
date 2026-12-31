@@ -15,6 +15,7 @@
 use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
+use crate::view::taken_back;
 use crate::{answers, near, talk, work};
 use knujia_code::{Change as What, Kind, SymbolChange};
 use knujia_core::commands::{Keep, Moment};
@@ -52,12 +53,7 @@ pub fn read(ctx: &Ctx, read: &[Read]) -> Result<()> {
                 // Anything else is no part of the project, such as what a build has made.
                 continue;
             };
-            let (first, last) = r.lines.unwrap_or((0, 0));
-            let same = view.value::<i64>(
-                "SELECT 1 FROM seen s JOIN paths p ON p.id = s.path WHERE s.agent = ?1 AND p.path = ?2 AND s.first = ?3 AND s.last = ?4 AND s.hash = ?5 AND s.at >= ?6 AND s.heard = 0",
-                (&ctx.who.name, &r.path, first, last, r.hash, at),
-            )?;
-            if same.is_none() {
+            if !view.seen(&ctx.who.name, &r.path)?.iter().any(|s| (s.lines, s.hash, s.heard) == (r.lines, r.hash, false) && s.at >= at) {
                 new.push((r, at));
             }
         }
@@ -115,7 +111,7 @@ impl UpToDate {
 
 struct Seen {
     /// `None` for the whole file.
-    lines: Option<(usize, usize)>,
+    lines: Option<(u32, u32)>,
     hash: Hash,
     at: ChangeId,
     heard: bool,
@@ -138,10 +134,7 @@ impl Concern {
     fn wants(self, change: &SymbolChange) -> bool {
         match (self, &change.change) {
             (_, What::Added { .. }) => false,
-            (_, What::Removed) => true,
-            // A stub that was filled in: `_view` is `view` now.
-            (_, What::Signature { before, after }) if without_underscores(before) == without_underscores(after) => matches!(self, Concern::Edits | Concern::Read),
-            (_, What::Signature { .. }) => true,
+            (_, What::Removed | What::Signature { .. }) => true,
             // What is in a function is no matter for those who call it.
             (Concern::Edits | Concern::Read, What::Body) => true,
             // A section of a document is all there is to it.
@@ -149,10 +142,6 @@ impl Concern {
             (Concern::Calls, What::Body) => false,
         }
     }
-}
-
-fn without_underscores(signature: &str) -> String {
-    signature.split_inclusive(|c: char| !c.is_alphanumeric() && c != '_').map(|word| word.trim_start_matches('_')).collect()
 }
 
 /// One file with what an agent has to hear about it.
@@ -163,10 +152,8 @@ struct Item {
 }
 
 /// Puts into an agent's inbox what is no longer as it believes. `base` is what its directory was
-/// based on before this call. What the answer says about places that collide needs no second telling.
-pub fn outdated(ctx: &Ctx, base: Option<ChangeId>, answer: &Reply) -> Result<()> {
-    let collides = answer.get("collides").and_then(|all| all.as_array()).into_iter().flatten().filter_map(|c| c["path"].as_str());
-    let collides: Vec<&str> = collides.map(|path| path.rsplit_once(':').map_or(path, |(path, _)| path)).collect();
+/// based on before this call.
+pub fn outdated(ctx: &Ctx, base: Option<ChangeId>) -> Result<()> {
     let who = &ctx.who.name;
     if ctx.who.person {
         return Ok(());
@@ -180,12 +167,10 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>, answer: &Reply) -> Result<()>
         if *up_to_date == Some(now) {
             return Ok(None);
         }
-        // With what has just come into its directory, it gets the summaries anyway.
-        let brought = base..w.as_ref().map(|w| w.base);
         let base = base.into_iter().chain(w.as_ref().map(|w| w.base)).min().unwrap_or(head.id);
-        Ok(Some((now, w.is_none_or(|w| w.base == head.id), brought, look(view, who, base, &head, &collides)?)))
+        Ok(Some((now, look(view, who, w.as_ref(), base, &head)?)))
     })?;
-    let Some((now, has_it, brought, found)) = found else { return Ok(()) };
+    let Some((now, found)) = found else { return Ok(()) };
     if !found.is_empty() {
         ctx.project.write(|tx| {
             for (from, to) in &found.moved {
@@ -195,8 +180,8 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>, answer: &Reply) -> Result<()>
                 tx.run("UPDATE seen SET at = ?1 WHERE agent = ?2 AND path = ?3", (now.0, who, tx.path_id(path)?))?;
             }
             found.learned.iter().try_for_each(|r| remember(tx, who, r, now.0, true))?;
-            if let Some(text) = say(&found.items, has_it, |id| brought.start.is_some_and(|start| id > start) && brought.end.is_some_and(|end| id <= end)) {
-                talk::tell(tx, "", &[who], &text, None)?;
+            if !found.items.is_empty() {
+                talk::tell(tx, &[who], &say(&found), None)?;
             }
             Ok(())
         })?;
@@ -213,6 +198,8 @@ struct Found {
     moved: Vec<(String, String)>,
     /// What the agent knows once it has heard this.
     learned: Vec<Read>,
+    /// Its directory doesn't have the newest trunk.
+    is_behind: bool,
 }
 
 impl Found {
@@ -224,13 +211,12 @@ impl Found {
 /// A landing with this many files is a new project. Nobody wants to hear about each of them.
 const MANY: usize = 300;
 
-fn look(view: &View, who: &str, base: ChangeId, head: &Change, collides: &[&str]) -> Result<Found> {
-    let mut found = Found { paths: stale(view, who)?, ..Found::default() };
+fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, head: &Change) -> Result<Found> {
+    let is_behind = w.is_some_and(|w| w.base != head.id);
+    let mut found = Found { paths: stale(view, who)?, is_behind, ..Found::default() };
     let mut paths: BTreeSet<String> = found.paths.iter().cloned().collect();
     // Its own edits rely on things too, also on some it hasn't read.
-    let w = work::current(view, who)?;
-    let is_behind = w.as_ref().is_some_and(|w| w.base != head.id);
-    let mine = w.map(|w| near::footprint(view, &w)).transpose()?;
+    let mine = w.map(|w| near::footprint(view, w)).transpose()?;
     if base < head.id && mine.as_ref().is_some_and(|mine| !mine.files.is_empty()) {
         let changed = diff_trees(view, view.get_change(base)?.tree, head.tree)?;
         if changed.len() <= MANY {
@@ -241,7 +227,7 @@ fn look(view: &View, who: &str, base: ChangeId, head: &Change, collides: &[&str]
     while let Some((path, seen)) = todo.pop() {
         let since = seen.iter().map(|s| s.at).chain(mine.is_some().then_some(base)).min().unwrap_or(base);
         let steps = steps(view, &path, who, since)?;
-        let concerns = Concerns { view, path: &path, seen: &seen, mine: mine.as_deref(), base, is_behind, collides: collides.contains(&&*path) };
+        let concerns = Concerns { view, path: &path, seen: &seen, mine: mine.as_deref(), base, is_behind, collides: w.is_some_and(|w| w.conflicts.iter().any(|c| c.path == path)) };
         // The last time, as it may have come back in between.
         if let Some(gone) = steps.iter().rev().find(|s| s.after.is_none())
             && find(view, head.tree, &path)?.is_none()
@@ -288,7 +274,7 @@ impl View<'_> {
     fn seen(&self, who: &str, path: &str) -> Result<Vec<Seen>> {
         let rows: Vec<(u32, u32, Hash, ChangeId, bool)> =
             self.rows("SELECT first, last, hash, at, heard FROM seen WHERE agent = ?1 AND path = (SELECT id FROM paths WHERE path = ?2)", (who, path))?;
-        Ok(rows.into_iter().map(|(first, last, hash, at, heard)| Seen { lines: (first > 0).then_some((first as usize, last as usize)), hash, at, heard }).collect())
+        Ok(rows.into_iter().map(|(first, last, hash, at, heard)| Seen { lines: (first > 0).then_some((first, last)), hash, at, heard }).collect())
     }
 }
 
@@ -331,7 +317,7 @@ struct Concerns<'a> {
     base: ChangeId,
     /// Its directory doesn't have the newest trunk.
     is_behind: bool,
-    /// The agent has just been shown both versions of the places that collide.
+    /// Both versions are in its file.
     collides: bool,
 }
 
@@ -339,33 +325,20 @@ impl Concerns<'_> {
     /// What has to be said about the file, and what the agent learns from it.
     fn about(&self, steps: &[Step], head: &Change) -> Result<Option<(Item, Vec<Read>)>> {
         let Some(now) = find(self.view, head.tree, self.path)?.map(|f| f.hash) else { return Ok(None) };
+        // Without functions or sections a file is one thing.
+        if self.view.outline(self.path, Some(now))?.is_empty() {
+            let new = steps.last().filter(|step| !self.is_behind && self.seen.iter().any(|s| s.at < step.change.id));
+            return Ok(new.map(|step| (Item { concern: Concern::Read, text: format!("{} is different", self.path), by: step.change.clone() }, vec![])));
+        }
         // For each name: the first and the last step that matters, and why.
         let mut names: BTreeMap<String, (usize, usize, Concern)> = BTreeMap::new();
-        let mut lines: Option<(usize, usize, Concern)> = None;
         for (i, step) in steps.iter().enumerate() {
-            let changes = self.view.changes_between(self.path, step.before, step.after)?;
-            for change in changes.iter() {
-                if let Some(concern) = self.concern(change, step)?.filter(|c| c.wants(change) && !(self.collides && change.change == What::Body)) {
-                    let steps = names.entry(change.name.clone()).or_insert((i, i, concern));
+            for change in self.view.changes_between(self.path, step.before, step.after)? {
+                if let Some(concern) = self.concern(&change, step)?.filter(|c| c.wants(&change) && !(self.collides && change.change == What::Body)) {
+                    let steps = names.entry(change.name).or_insert((i, i, concern));
                     (steps.1, steps.2) = (i, steps.2.min(concern));
                 }
             }
-            if changes.is_empty()
-                && self.view.outline(self.path, Some(now))?.is_empty()
-                && let Some(concern) = self.lines_concern(step)?
-            {
-                lines = Some(lines.map_or((i, i, concern), |(first, _, before)| (first, i, before.min(concern))));
-            }
-        }
-        if let Some((first, latest, concern)) = lines {
-            let Some(before) = steps[first].before else { return Ok(None) };
-            let changed = self.view.changed_lines(before, now)?;
-            if changed.is_empty() {
-                return Ok(None);
-            }
-            let places = changed.iter().map(|(_, r)| if r.start() >= r.end() { r.start().to_string() } else { format!("{}-{}", r.start(), r.end()) });
-            let text = format!("{}: line {}", self.path, some(places, 4));
-            return Ok(Some((Item { concern, text, by: steps[latest].change.clone() }, vec![])));
         }
         let mut said: Vec<Said> = vec![];
         let mut by = 0;
@@ -398,7 +371,7 @@ impl Concerns<'_> {
         let body = change.change == What::Body;
         let (mut knows, mut why) = (None, None);
         for s in self.seen {
-            let names = s.lines.map(|lines| near::names_at(self.view, self.path, s.hash, lines)).transpose()?;
+            let names = s.lines.map(|lines| near::names_at(self.view, self.path, s.hash, (lines.0 as usize, lines.1 as usize))).transpose()?;
             let concern = match &names {
                 Some(names) if !names.contains(&change.name) => continue,
                 Some(names) if names.len() <= JUST_THIS => Concern::Read,
@@ -454,24 +427,6 @@ impl Concerns<'_> {
             _ => text,
         })
     }
-
-    /// The same where only lines are known.
-    fn lines_concern(&self, step: &Step) -> Result<Option<Concern>> {
-        let mut concern = None;
-        if self.is_behind && !self.mine.is_some_and(|mine| mine.has(self.path)) {
-            return Ok(None);
-        }
-        for s in self.seen.iter().filter(|s| s.at < step.change.id) {
-            let hit = match (s.lines, step.after) {
-                (None, _) | (_, None) => true,
-                (Some((first, last)), Some(after)) => self.view.changed_lines(s.hash, after)?.iter().any(|(old, _)| *old.start() <= last && (*old.end()).max(*old.start()) >= first),
-            };
-            if hit {
-                concern = Some(if s.lines.is_some() { Concern::Read } else { concern.unwrap_or(Concern::Skimmed) });
-            }
-        }
-        Ok(concern)
-    }
 }
 
 struct Said {
@@ -497,68 +452,53 @@ fn in_words(said: &[Said]) -> String {
 /// More than this isn't read any more.
 const LINES: usize = 6;
 
-/// `Changed on trunk (save brings it in), C41 by opus-land, People see proof: src/land.rs: land() …`
-fn say(items: &[Item], has_it: bool, is_introduced: impl Fn(ChangeId) -> bool) -> Option<String> {
-    let how = if has_it { "Not as you know it any more" } else { "Changed on trunk (save brings it in)" };
-    let mut changes: Vec<&Change> = vec![];
-    for item in items.iter().take(LINES) {
-        if !changes.iter().any(|c| c.id == item.by.id) {
-            changes.push(&item.by);
-        }
+/// `Not as you know it any more, C41 by opus-land: src/land.rs: land() …`
+fn say(found: &Found) -> String {
+    let how = if found.is_behind { "Changed on trunk (save brings it in)" } else { "Not as you know it any more" };
+    let (first, more) = found.items.split_at(found.items.len().min(LINES));
+    let mut changes: BTreeMap<ChangeId, (&str, Vec<&str>)> = BTreeMap::new();
+    for item in first {
+        changes.entry(item.by.id).or_insert((&item.by.agent, vec![])).1.push(&item.text);
     }
-    // The reason is said once, however many files it is about.
-    let parts = changes.iter().map(|c| {
-        let texts: Vec<&str> = items.iter().take(LINES).filter(|i| i.by.id == c.id).map(|i| i.text.as_str()).collect();
-        let what = if is_introduced(c.id) { String::new() } else { format!(", {}", short(&c.summary, 100)) };
-        let head = format!("{how}, {} by {}{what}:", c.id, c.agent);
-        if let [one] = texts[..] { format!("{head} {one}") } else { format!("{head}\n- {}", texts.join("\n- ")) }
-    });
+    let parts = changes.iter().map(|(id, (agent, texts))| format!("{how}, {id} by {agent}:{}{}", if texts.len() > 1 { "\n- " } else { " " }, texts.join("\n- ")));
     let mut text = parts.collect::<Vec<_>>().join("\n");
-    if let Some(more) = items.get(LINES..).filter(|more| !more.is_empty()) {
+    if !more.is_empty() {
         text += &format!("\nAlso changed: {}", some(more.iter().map(|i| i.text.split([':', ' ']).next().unwrap_or_default()), 6));
     }
-    (!text.is_empty()).then_some(text)
+    text
 }
 
 // --- What a hook may say ---
 
-/// Usually nothing. What there is to say has been put into the inbox by those who found out.
+/// Only at the end there is something. Everything else has been put into the inbox by those who found out.
 pub fn moment(ctx: &Ctx, a: &Keep) -> Result<Reply> {
-    let mut reply = Reply::default();
-    match a.moment {
-        None => return Ok(reply),
-        Some(Moment::After) => {}
-        Some(Moment::End) => {
-            reply.put("before_you_stop", left_behind(ctx)?);
-            reply.put("you_were_asked", unanswered(ctx)?);
-        }
+    if a.moment != Some(Moment::End) {
+        return Ok(Reply::default());
     }
-    Ok(reply)
+    Ok(reply! { "before_you_stop": left_behind(ctx)?, "you_were_asked": unanswered(ctx)? })
 }
 
 /// What an agent should settle before it stops. It hears that once for each piece of work: maybe it
 /// has a reason to stop here, such as a question to its person.
 fn left_behind(ctx: &Ctx) -> Result<Option<String>> {
     let who = &ctx.who.name;
-    let text = ctx.project.read(|view| {
+    let left = ctx.project.read(|view| {
         let Some(w) = work::current(view, who)? else { return Ok(None) };
-        let handed_in = view.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 AND state = 'open'", (w.id,))?.is_some();
-        let told = view.value::<i64>("SELECT 1 FROM told WHERE workspace = ?1 AND other = ?1 AND what = 'end'", (w.id,))?.is_some();
-        if handed_in || told {
+        if view.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 AND state = 'open'", (w.id,))?.is_some() {
             return Ok(None);
         }
         let edited = near::footprint(view, &w)?.in_words(3);
-        Ok(match (w.review, w.task) {
-            (Some(review), _) => Some((w.id, format!("{review} waits for your review. Give it with review."))),
-            (_, Some(task)) if edited.is_empty() => Some((w.id, format!("{task} is still yours, and nothing is done. Give it back with task, state \"open\", or go on."))),
-            (_, Some(task)) => Some((w.id, format!("{task} hasn't landed: {edited}. Land it. If you can't, save with a note, so that the next one can go on."))),
-            (_, None) if edited.is_empty() => None,
-            (_, None) => Some((w.id, format!("These edits belong to nothing yet: {edited}. Land them, or say with save and a note what they are."))),
-        })
+        let text = match (w.review, w.task) {
+            (Some(review), _) => format!("{review} waits for your review. Give it with review."),
+            (_, Some(task)) if edited.is_empty() => format!("{task} is still yours, and nothing is done. Give it back with task, state \"open\", or go on."),
+            (_, Some(task)) => format!("{task} hasn't landed: {edited}. Land it. If you can't, save with a note, so that the next one can go on."),
+            _ if edited.is_empty() => return Ok(None),
+            _ => format!("These edits belong to nothing yet: {edited}. Land them, or say with save and a note what they are."),
+        };
+        Ok(Some((w.id, text)))
     })?;
-    let Some((w, text)) = text else { return Ok(None) };
-    let is_first = ctx.project.write(|tx| near::first_time(tx, w, w, "end"))?;
-    Ok(is_first.then_some(text))
+    let Some((w, text)) = left else { return Ok(None) };
+    Ok(ctx.project.write(|tx| near::first_time(tx, w, w, "end"))?.then_some(text))
 }
 
 /// Others may be waiting for an answer. While the agent is on something it hears that once.
@@ -586,14 +526,7 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
     ctx.project.read(|view| {
         let mut reply = reply! { "you": who };
         match work::current(view, who)? {
-            Some(w) => {
-                let mut there = work::describe(view, &w, true)?;
-                if let Some(spec) = there.get("spec").and_then(|s| s.as_str()).filter(|s| s.chars().count() > SPEC) {
-                    let rest = w.task.map(|id| format!("\n(show {id} has the rest)")).unwrap_or_default();
-                    there.put("spec", short(spec, SPEC) + &rest);
-                }
-                reply = reply.and(there);
-            }
+            Some(w) => reply = reply.and(work::describe(view, &w, true)?),
             None => {
                 let done: Vec<Change> = view.all("WHERE agent = ?1 ORDER BY id DESC LIMIT 3", (who,))?;
                 reply.put("you_landed", done.iter().map(landed).collect::<Vec<_>>());
@@ -603,8 +536,6 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
         Ok(reply)
     })
 }
-
-const SPEC: usize = 700;
 
 fn landed(c: &Change) -> String {
     format!("{} {} ago: {}", c.id, knujia_core::time::ago(c.at), c.summary)
@@ -623,6 +554,14 @@ pub fn diary(view: &View, w: &Workspace) -> Result<Reply> {
     )?;
     notes.reverse();
     let mut wrong: Vec<String> = done.iter().filter(|c| !c.ruled_out.is_empty()).map(|c| short(&c.ruled_out, 200)).collect();
+    let (gone, mut stands) = (taken_back(view)?, vec![]);
+    for c in done {
+        let by: Option<Change> = if gone.contains(&c.id) { view.first("JOIN submissions s ON s.change = changes.id WHERE s.undoes = ?1 ORDER BY changes.id DESC LIMIT 1", (c.id,))? } else { None };
+        match by {
+            Some(by) => wrong.push(format!("{} ({}, taken back by {}: {})", c.summary, c.id, by.agent, short(&by.why, 200))),
+            None => stands.push(landed(&c)),
+        }
+    }
     let undone: Vec<String> = view.column(
         "SELECT e.text FROM events e JOIN checkpoints k ON k.id = CAST(substr(e.about, 2) AS INTEGER) JOIN workspaces w ON w.id = k.workspace
          WHERE e.id > (SELECT max(id) FROM events) - 5000 AND e.kind = 'undone' AND e.text <> '' AND e.about LIKE 'K%' AND w.task = ?1 ORDER BY e.id DESC LIMIT 4",
@@ -630,7 +569,7 @@ pub fn diary(view: &View, w: &Workspace) -> Result<Reply> {
     )?;
     wrong.extend(undone.iter().rev().map(|why| format!("{} (undone)", short(why, 200))));
     Ok(reply! {
-        "landed_for_it": done.iter().map(landed).collect::<Vec<_>>(),
+        "landed_for_it": stands,
         "earlier": notes.iter().map(|k| format!("{} ago: {}", knujia_core::time::ago(k.at), short(&k.note, 200))).collect::<Vec<_>>(),
         "didnt_work": wrong,
     })

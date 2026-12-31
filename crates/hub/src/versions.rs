@@ -108,11 +108,6 @@ impl View<'_> {
             Ok(uses)
         })
     }
-
-    /// Which lines became which. Lines count from 1.
-    pub fn changed_lines(&self, before: Hash, after: Hash) -> Result<Vec<(RangeInclusive<usize>, RangeInclusive<usize>)>> {
-        Ok(differing(&self.blob(before)?, &self.blob(after)?))
-    }
 }
 
 fn differing(before: &[u8], after: &[u8]) -> Vec<(RangeInclusive<usize>, RangeInclusive<usize>)> {

@@ -3,8 +3,8 @@
 
 use crate::hub::Ctx;
 use crate::{landing, tasks, work};
-use crate::project::{NewChange, Project, Tx, View};
-use crate::rows::{Change, ChangeKind, Landing, Submission, TaskState, Workspace};
+use crate::project::{Project, Tx, View};
+use crate::rows::{Change, ChangeKind, Json, Landing, Submission, TaskState, Workspace};
 use knujia_core::commands::Import;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, NewObjects, Source, Tree, files};
@@ -144,7 +144,7 @@ pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
             tx.put(&tx.pack(new)?)?;
             if let Some(Commit { author, at, summary, why, tree, origin }) = commit {
                 let detail = [(ORIGIN.to_string(), serde_json::to_value(origin)?)].into_iter().collect();
-                tx.add_change(NewChange { kind: ChangeKind::Import, tree, agent: author, summary, why, detail, at: Some(at), ..NewChange::default() })?;
+                tx.add_change(Change { agent: author, summary, why, detail: Json(detail), at, ..Change::new(ChangeKind::Import, tree) })?;
             }
             Ok(())
         };

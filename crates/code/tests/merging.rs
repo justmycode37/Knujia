@@ -1,7 +1,8 @@
 //! What two agents do to one file, and what has to come out.
 
 use knujia_code::Meaning;
-use knujia_core::merge::Syntax;
+use knujia_core::merge::{FileMerge, Options, Syntax, merge_file};
+use knujia_core::objects::{Draft, FileRef, Kind, MemoryStore};
 
 fn merge(path: &str, base: &str, yours: &str, trunk: &str) -> Option<String> {
     let text = |text: Option<Vec<u8>>| text.map(|t| String::from_utf8(t).unwrap());
@@ -16,6 +17,95 @@ fn becomes(path: &str, [base, yours, trunk, result]: [&str; 4]) {
 #[track_caller]
 fn conflicts(path: &str, [base, yours, trunk]: [&str; 3]) {
     assert_eq!(merge(path, base, yours, trunk), None);
+}
+
+/// Lines first and then the meaning, as the hub does it, both ways round. The result if there is one.
+#[track_caller]
+fn whole(path: &str, versions: [&str; 3]) -> Option<String> {
+    let one = |[base, yours, trunk]: [&str; 3]| {
+        let mut store = MemoryStore::default();
+        let mut draft = Draft::new(&store);
+        let [base, yours, trunk] = [base, yours, trunk].map(|text| FileRef { kind: Kind::File, hash: draft.put_blob(text.as_bytes()) });
+        let new = draft.new;
+        store.keep(new);
+        match merge_file(&store, path, Some(base), yours, trunk, &Options { labels: None, syntax: Some(&Meaning) }).unwrap() {
+            FileMerge::Text(_, merged) => merged.regions.is_empty().then(|| String::from_utf8(merged.text).unwrap()),
+            _ => None,
+        }
+    };
+    let [base, yours, trunk] = versions;
+    let result = one(versions);
+    assert_eq!(result.is_some(), one([base, trunk, yours]).is_some());
+    result
+}
+
+#[test]
+fn what_both_added_in_different_places_does_not_come_twice() {
+    // The same method, and one of them says more about it. There is another one of that name.
+    let class = |new: &str| format!("class A {{\n    void see(B b) {{\n        b.see();\n    }}\n{new}\n    class C {{\n        int c;\n    }}\n}}\n");
+    let new = |note: &str| class(&format!("\n{note}    void see(Object o) {{\n        if (o instanceof B)\n            see((B) o);\n    }}\n"));
+    assert_eq!(whole("A.java", [&class(""), &new(""), &new("    @Restricted\n")]), None);
+    // The same import. The lines only collide at the end of the imports.
+    let file = |a: &str, b: &str| format!("import a.A;\n{a}import b.B;\nimport c.C;\n{b}\nclass X {{}}\n");
+    let versions = [file("", ""), file("import n.N;\n", "import d.D;\n"), file("", "import e.E;\nimport n.N;\n")];
+    let merged = whole("X.java", versions.each_ref().map(String::as_str));
+    assert!(merged.as_ref().is_none_or(|text| text.matches("n.N").count() == 1), "{merged:?}");
+}
+
+#[test]
+fn an_import_that_one_side_still_needs_is_not_missing() {
+    let file = |imports: &str, a: &str, b: &str| format!("{imports}\n\ndef a():\n{a}\n\ndef b():\n    return 1\n{b}");
+    let base = file("import os\nimport sys", "    return os.path.join(1)\n", "");
+    let yours = file("import sys\nimport pathlib", "    return pathlib.Path(1)\n", "\n\ndef yours():\n    pass\n");
+    let trunk = file("import os\nimport sys\nimport re", "    return os.path.join(1)\n", "\n\ndef trunk():\n    return os.getcwd()\n");
+    assert_eq!(whole("a.py", [&base, &yours, &trunk]), None);
+    // `self.os` isn't what was imported.
+    let trunk = trunk.replace("os.getcwd", "self.os");
+    assert!(whole("a.py", [&base, &yours, &trunk]).is_some());
+}
+
+#[test]
+fn a_dependency_is_not_there_in_two_versions() {
+    let list = |new: &str| format!("dependencies:\n  - meson-python\n{new}  - wxpython\n");
+    conflicts("env.yml", [&list(""), &list("  - python\n"), &list("  - python>=3.10\n")]);
+    becomes("env.yml", [&list(""), &list("  - python\n"), &list("  - rust>=1.9\n"), &list("  - rust>=1.9\n  - python\n")]);
+}
+
+#[test]
+fn what_git_would_say_twice_without_a_word_is_there_once() {
+    // Both add the same function in different places, so no lines collide.
+    let file = |a: &str, b: &str| format!("fn one() {{\n    a();\n}}\n{a}\nfn two() {{\n    b();\n}}\n\nfn six() {{\n    c();\n}}\n{b}");
+    let new = "\nfn new() {\n    d();\n}\n";
+    let merged = whole("a.rs", [&file("", ""), &file(new, ""), &file("", new)]);
+    assert!(merged.as_ref().is_none_or(|text| text.matches("new").count() == 1), "{merged:?}");
+    // Entries of the same name are something else, and so are lines that many have.
+    let entry = |name: &str| format!("[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n");
+    let lock = |names: &[&str]| names.iter().map(|name| entry(name)).collect::<String>();
+    let [y, t] = [["b", "c", "m", "x"].as_slice(), &["b", "m", "x", "z"]].map(lock);
+    assert_eq!(whole("Cargo.lock", [&lock(&["b", "m", "x"]), &y, &t]), Some(lock(&["b", "c", "m", "x", "z"])));
+}
+
+#[test]
+fn two_new_packages_at_one_place_are_both_in_the_lock_file() {
+    let entry = |name: &str, version: &str| format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\ndependencies = [\n \"colorama\",\n]\n\n");
+    let lock = |new: &str| format!("version = 3\n\n{new}{}", entry("click", "8.4.2"));
+    let (a, b) = (entry("aaa", "1.0"), entry("aab", "1.0"));
+    let both = whole("uv.lock", [&lock(""), &lock(&a), &lock(&b)]).unwrap();
+    assert!([lock(&format!("{a}{b}")), lock(&format!("{b}{a}"))].contains(&both), "{both}");
+    // Far from each other, nothing collides.
+    let far = whole("uv.lock", [&lock(""), &lock(&a), &(lock("") + &b)]);
+    assert_eq!(far, Some(lock(&a) + &b));
+    // One package in two versions is for them to decide.
+    assert_eq!(whole("uv.lock", [&lock(""), &lock(&a), &lock(&entry("aaa", "2.0"))]), None);
+}
+
+#[test]
+fn what_an_import_of_everything_brought_is_not_missing() {
+    let file = |imports: &str, more: &str| format!("{imports}\nclass X {{\n    void a() {{\n        assertNull(x);\n    }}\n{more}}}\n");
+    let base = file("import static t.Assert.*;\nimport a.A;\n", "");
+    let yours = file("import a.A;\nimport static t.Assert.assertNull;\nimport b.B;\n", "");
+    let trunk = file("import static t.Assert.*;\nimport a.A;\nimport c.C;\n", "\n    void b() {\n        assertThat(y);\n    }\n");
+    assert_eq!(whole("X.java", [&base, &yours, &trunk]), None);
 }
 
 #[test]
@@ -128,6 +218,31 @@ fn what_is_not_certain_is_a_conflict() {
     conflicts("a.js", ["f(a, [1]);\n", "f(b, [1]);\n", "f(c, [1, 2]);\n"]);
     // Can't be read.
     conflicts("a.rs", ["fn a() {\n", "fn a() {\n1\n", "fn a() {\n2\n"]);
+}
+
+#[test]
+fn a_new_call_of_a_function_with_another_signature_is_a_conflict() {
+    let file = |parameter: &str, extra: &str, other: &str| format!("fn f({parameter}) {{}}\n\nfn a() {{\n    f(1);\n{extra}}}\n{other}");
+    let [base, trunk] = [file("n: i32", "", ""), file("n: &str", "", "\nfn c() {}\n")];
+    conflicts("a.rs", [&base, &file("n: i32", "    f(2);\n", "\nfn b() {}\n"), &trunk]);
+    conflicts("a.rs", [&base, &trunk, &file("n: i32", "    f(2);\n", "\nfn b() {}\n")]);
+    becomes("a.rs", [&base, &file("n: i32", "    g(2);\n", "\nfn b() {}\n"), &trunk, &file("n: &str", "    g(2);\n", "\nfn c() {}\n\nfn b() {}\n")]);
+}
+
+#[test]
+fn an_element_does_not_join_a_list_that_became_another() {
+    let go = |list: &str| format!("package a\n\nfunc a() {{\n\tequal(t, {list}, got)\n}}\n");
+    let [base, yours, trunk] = ["[]L{f(1, 3)}", "[]L{f(1, 3), f(1, 4)}", "[]T{{l: f(1, 3)}}"].map(go);
+    conflicts("a.go", [&base, &yours, &trunk]);
+    conflicts("a.go", [&base, &trunk, &yours]);
+}
+
+#[test]
+fn what_one_side_did_to_all_of_them_is_missing_on_a_new_one() {
+    let class = |mark: &str, more: &str| format!("class T {{\n{}{more}}}\n", ["one", "two", "six"].map(|name| format!("{mark}    void {name}() {{\n        go();\n    }}\n\n")).concat());
+    let [base, yours, trunk] = [class("", ""), class("    @Test\n", "    @Test\n    void ten() {}\n"), class("", "    void testNew() {}\n")];
+    conflicts("T.java", [&base, &yours, &trunk]);
+    conflicts("T.java", [&base, &trunk, &yours]);
 }
 
 #[test]

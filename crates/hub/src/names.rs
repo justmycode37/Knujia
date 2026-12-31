@@ -1,4 +1,4 @@
-//! Names in what agents write: files, functions, ids. And what must not be in a text for people.
+//! Names in what agents write: files and ids. And what must not be in a text for people.
 
 use crate::project::View;
 use crate::rows::Task;
@@ -33,16 +33,6 @@ fn is_file(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(name, end)| !name.is_empty() && ending(end))
 }
 
-/// Everything that looks like the name of a function or a type: `land()`, `Queue::next`, `wait_s`,
-/// `WorkState`. Each as it is written, without what is called with it.
-pub fn functions(text: &str) -> Vec<String> {
-    once(words(text).filter_map(|word| {
-        let name = word.split('(').next().unwrap_or_default().trim_end_matches(')');
-        let is_name = !name.is_empty() && name.split("::").all(|part| part.starts_with(|c: char| c.is_alphabetic() || c == '_') && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
-        (is_name && (word.contains('(') || name.contains("::") || name.trim_matches('_').contains('_') || humps(name) > 1)).then(|| name.to_string())
-    }))
-}
-
 /// Everything that looks like an id: T4, C12.
 pub fn refs(text: &str) -> Vec<Ref> {
     let ids = text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.starts_with(|c: char| c.is_ascii_uppercase()));
@@ -52,12 +42,6 @@ pub fn refs(text: &str) -> Vec<Ref> {
         }
         found
     })
-}
-
-/// Of how many words a name consists that shows them with capitals: 2 for `WorkState` and `wordCount`.
-fn humps(name: &str) -> usize {
-    let starts = name.chars().zip(name.chars().skip(1)).filter(|(a, b)| a.is_lowercase() && b.is_uppercase());
-    starts.count() + usize::from(!name.is_empty())
 }
 
 // --- Words for people ---
@@ -158,7 +142,7 @@ fn is_form_of(word: &str, jargon: &str) -> bool {
 
 fn is_camel(word: &str) -> bool {
     let first = word.chars().take_while(|c| c.is_lowercase()).count();
-    if humps(word) < 2 {
+    if !word.chars().zip(word.chars().skip(1)).any(|(a, b)| a.is_lowercase() && b.is_uppercase()) {
         return false;
     }
     // "iPhone" and "eBay" begin with one small letter, "macOS" ends with two capitals.
@@ -191,24 +175,18 @@ mod tests {
     }
 
     #[test]
-    fn functions_are_found_in_sentences() {
-        let text = "I make `Queue::next(wait: u64)` async, land() stays. See WorkState, wait_s, tell(tx, x) and Paris (nice), v1.2, _, a::";
-        assert_eq!(functions(text), ["Queue::next", "land", "WorkState", "wait_s", "tell"]);
-    }
-
-    #[test]
     fn ids_are_found_in_sentences() {
         assert_eq!(refs("After T4 (not t5) comes C12, T4, X9 and K3."), [Ref::Task(TaskId(4)), Ref::Change(ChangeId(12)), Ref::Checkpoint(CheckpointId(3))]);
     }
 
     #[test]
     fn long_texts_take_no_time() {
-        let text: String = (0..20_000).map(|i| format!("src/f{i}.rs f{i}() T{i} ")).collect();
+        let text: String = (0..20_000).map(|i| format!("src/f{i}.rs T{i} ")).collect();
         let started = std::time::Instant::now();
-        assert_eq!((paths(&text).len(), functions(&text).len(), refs(&text).len()), (20_000, 20_000, 20));
+        assert_eq!((paths(&text).len(), refs(&text).len()), (20_000, 20));
         assert!(started.elapsed().as_secs() < 60);
         for text in ["", "(", "::", "/", "//", ".", "()", "ä()", "\u{0}", "a/", "T", "Ⅻ::ß"] {
-            _ = (paths(text), functions(text), refs(text), plain(text, &HashSet::new()));
+            _ = (paths(text), refs(text), plain(text, &HashSet::new()));
         }
     }
 
@@ -236,11 +214,5 @@ mod tests {
             assert!(error.is("not_plain") && error.message.contains(&format!("\"{word}\"")) && !error.next.is_empty(), "{text}: {error:?}");
         }
         assert!(plain(&"word ".repeat(300), &HashSet::new()).unwrap_err().is("too_long"));
-    }
-
-    #[test]
-    fn functions_are_told_from_words() {
-        let text = "I change land(ctx) and Queue::next in work_out.rs, then `mergeFile`: a new T5 of merge_trees, at 10:30. Save it (now).";
-        assert_eq!(functions(text), ["land", "Queue::next", "mergeFile", "merge_trees"]);
     }
 }

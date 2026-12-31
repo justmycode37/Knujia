@@ -5,9 +5,10 @@
 //! Everything that counts is in the database, and each step is one transaction that first makes
 //! sure of what it relies on. So the hub can stop at any moment and simply begins again.
 
-use crate::checking::{self, Job, Trouble, Verdict};
-use crate::hub::Ctx;
-use crate::project::{NewChange, Project, Tx, View};
+use crate::checking::{self, Failure, Job, Trouble, Verdict};
+use crate::hub::{Ctx, Found};
+use crate::preview::{TO_TRY, can_try};
+use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
 use crate::{Topic, merging, near, proof, reviews, talk, tasks, work};
@@ -17,8 +18,8 @@ use knujia_core::ids::*;
 use knujia_core::merge::Merged;
 use knujia_core::objects::{Draft, files};
 use knujia_core::policy::Check;
-use knujia_core::reply::{Reply, short, some};
-use knujia_core::time::now;
+use knujia_core::reply::{Reply, short};
+use knujia_core::time::{Millis, now, span};
 use knujia_core::{Hash, Result, err, fail, reply};
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
@@ -39,7 +40,7 @@ struct Handed {
     ready: bool,
 }
 
-pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
+pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
     let people = ctx.project.read(|view| crate::names::for_people(view, a.people.as_deref().unwrap_or_default()))?;
     let work_out = |view: &View| {
         let nothing = || err!("nothing_to_land", "There are no edits to land.").status(409).next("If the task needs none, close it with task: state=done, and say why in note.");
@@ -54,11 +55,11 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
         let head = view.head()?;
         let mut draft = Draft::new(view);
         let (tree, merged) = merging::merge(view, &mut draft, &w, w.base_tree, w.tree, head.tree)?;
-        let ready = matches!(checking::judge(view, &draft, head.tree, tree)?, Verdict::Passed) && !somebody_waits(view, &w)?;
+        let ready = matches!(checking::judge(view, &draft, head.tree, tree)?, Verdict::Passed) && !somebody_waits(view, &w)? && checking::fewer(view, &draft, head.tree, tree)?.is_empty();
         let outdated = near::outdated_calls(view, &w, head.tree)?;
         Ok(Handed { w, tree, merged, outdated, ready, head, packed: view.pack(draft.new)? })
     };
-    ctx.settle(work_out, |tx, plan| {
+    let reply = ctx.settle(work_out, |tx, plan| {
         let Handed { mut w, head, tree, merged, packed, outdated, ready } = plan;
         if work::current(tx, &ctx.who.name)?.as_ref() != Some(&w) || tx.head()?.id != head.id || !tx.put(&packed)? {
             return Ok(None);
@@ -96,18 +97,53 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
         let s = hand_in(tx, &w, &ctx.who.model, words, a.more, Map::new())?;
         // With what a reviewer has repaired in it, it is no longer what was worked out here.
         if !ready || s.tree != w.tree || !reviews::approved(tx, &s)? {
-            return waiting(tx, &s, head.tree, tree).map(Some);
+            return waiting(tx, &s).map(Some);
         }
-        let detail = checking::results(tx, head.tree, tree)?.and(reply! { "merged": &merged.merged });
-        let change = put_on_trunk(tx, &s, tree, detail)?;
-        let left = work::current(tx, &ctx.who.name)?.is_some_and(|w| w.has_edits());
-        Ok(Some(reply! {
-            "landed": change.id,
-            "merged_with_others": merged.merged,
-            "less_is_checked": s.detail.get(reviews::WEAKER),
-            "next": if left || a.more { "" } else { "Call start for the next thing." },
-        }))
-    })
+        let change = put_on_trunk(tx, &s, tree, checking::results(tx, head.tree, tree)?)?;
+        Ok(Some(reply! { "landed": change.id, "next": to_try(tx, &change)? }))
+    })?;
+    match reply.get("handed_in").and_then(Value::as_str).and_then(|id| id.parse().ok()) {
+        Some(id) => outcome_of(ctx, id, reply),
+        None => Ok(reply.into()),
+    }
+}
+
+/// If it is known by now how it went, that is the answer. If it will be in a moment, it is worth
+/// waiting for: the same call finds it then.
+fn outcome_of(ctx: &Ctx, id: SubmissionId, handed: Reply) -> Result<Found> {
+    let (s, soon) = ctx.project.read(|view| {
+        let s = view.submission(id)?;
+        let soon = s.state == Landing::Open && soon(view, &s)?;
+        Ok((s, soon))
+    })?;
+    let detail = Reply(s.detail.0.clone());
+    let reply = match (s.state, s.change) {
+        (Landing::Open | Landing::Withdrawn, _) => handed,
+        (_, Some(change)) => ctx.project.read(|view| Ok(reply! { "landed": change, "reviews": reviews::words(view, &s)?.trim(), "next": to_try(view, &view.get_change(change)?)? }))?,
+        (state, None) => reply! { "not_landed": format!("It {}.", what_happened(state, &detail)) }.and(told(state, &detail)),
+    };
+    if s.state != Landing::Open {
+        ctx.project.write(|tx| talk::settled(tx, &ctx.who.name, id))?;
+    }
+    Ok(Found { until: if soon { vec![Topic::Landing] } else { vec![] }, ..reply.into() })
+}
+
+/// Whether the checks will have spoken in a moment, going by how long they took the last time.
+fn soon(view: &View, s: &Submission) -> Result<bool> {
+    if view.project.paused().is_some() || !reviews::approved(view, s)? || checking::red(view, view.head()?.tree)?.is_some() {
+        return Ok(false);
+    }
+    let took = checking::needed(view, view, s.base_tree, s.tree)?.iter().map(|check| checking::took(view, check)).collect::<Result<Option<Vec<_>>>>()?;
+    Ok(took.is_some_and(|ms| ms.iter().sum::<i64>() <= A_MOMENT))
+}
+
+const A_MOMENT: Millis = 20_000;
+
+/// The first that lands for a wish says so if nobody can see anything of it.
+fn to_try(view: &View, c: &Change) -> Result<Option<String>> {
+    let Some(goal) = c.task.map(|id| view.task(id)).transpose()?.and_then(|t| t.goal()) else { return Ok(None) };
+    let before = view.value::<i64>("SELECT 1 FROM changes JOIN tasks ON tasks.id = changes.task WHERE changes.id < ?1 AND coalesce(tasks.goal, tasks.id) = ?2 LIMIT 1", (c.id, goal))?;
+    Ok((before.is_none() && !can_try(view, None)).then(|| format!("Nobody can try it yet: {TO_TRY}")))
 }
 
 fn not_landed(why: &str, w: &Workspace) -> Reply {
@@ -186,14 +222,22 @@ pub fn import(tx: &Tx, author: &str, base: Hash, tree: Hash, summary: &str, why:
     Ok(hand_in(tx, &w, "", words, false, detail)?.id)
 }
 
-/// What work that was handed in waits for.
-fn waiting(view: &View, s: &Submission, trunk: Hash, tree: Hash) -> Result<Reply> {
-    let mut gates: Vec<String> = checking::needed(view, view, trunk, tree)?.into_iter().map(|c| format!("the check {}", c.name)).collect();
+/// What has to happen before something in line can land.
+pub fn gates(view: &View, s: &Submission) -> Result<Vec<String>> {
+    let mut gates = vec![];
+    for check in checking::needed(view, view, s.base_tree, s.tree)? {
+        let took = checking::took(view, &check)?.map_or(String::new(), |ms| format!(", which took {} the last time", span(ms)));
+        gates.push(format!("the check {}{took}", check.name));
+    }
     if !reviews::approved(view, s)? {
         gates.push("a review".into());
     }
-    let weaker = s.detail.get(reviews::WEAKER);
-    Ok(reply! { "handed_in": s.id, "waits_for": some(gates, 6), "less_is_checked": weaker, "held_up": view.project.trouble(), "next": "Don't wait for it: call start for the next thing. You will hear how it went." })
+    gates.extend(checking::held_up(view, &s.agent)?);
+    Ok(gates)
+}
+
+fn waiting(view: &View, s: &Submission) -> Result<Reply> {
+    Ok(reply! { "handed_in": s.id, "checked_differently": s.detail.get(reviews::WEAKER), "held_up": checking::held_up(view, &s.agent)? })
 }
 
 /// The work is over, or there is something newer, so what was handed in of it doesn't count.
@@ -208,6 +252,9 @@ pub fn withdraw(tx: &Tx, w: WorkspaceId) -> Result<()> {
 
 // --- Taking back ---
 
+const TAKES: &str = "Takes back ";
+const BRINGS: &str = "Brings back ";
+
 /// Takes a change back out of trunk, and keeps what came after it. That is work like any other: it
 /// is checked, and where later changes stand on it, whoever wants it undone settles that.
 pub fn take_back(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
@@ -220,7 +267,7 @@ pub fn take_back(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
             fail!("bad_input", "Say in \"why\" what is wrong with {id}. Whoever comes after gets to read it.");
         }
         if let Some(s) = tx.first::<Submission>("WHERE undoes = ?1 AND state = 'open'", (id,))? {
-            return Ok(reply! { "handed_in": s.id, "next": format!("{} takes {id} back already. Call start for the next thing.", s.agent) });
+            return Ok(reply! { "handed_in": s.id, "next": format!("{} takes {id} back already.", s.agent) });
         }
         let before = tx.get_change(ChangeId(id.0 - 1))?;
         let mut w = Workspace { undoes: Some(id), base: before.id, base_tree: c.tree, tree: before.tree, note: why.into(), ..work::blank(tx, &ctx.who.name)? };
@@ -229,7 +276,12 @@ pub fn take_back(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
         if !w.has_edits() {
             return Err(err!("nothing_to_undo", "Nothing of {id} is on trunk any more.").status(409));
         }
-        let summary = if c.kind == ChangeKind::Undo { format!("Brings back what {id} took out: {}", c.summary) } else { format!("Takes back {id}: {}", c.summary) };
+        // Taken back again, it is about the first one.
+        let summary = match (c.summary.strip_prefix(TAKES), c.summary.strip_prefix(BRINGS)) {
+            (Some(first), _) if c.kind == ChangeKind::Undo => format!("{BRINGS}{first}"),
+            (_, Some(first)) if c.kind == ChangeKind::Undo => format!("{TAKES}{first}"),
+            _ => format!("{TAKES}{id}: {}", c.summary),
+        };
         if !collides.is_empty() {
             let task = tasks::found(tx, ctx.who, &short(&summary, 80))?;
             work::adopt(tx, &mut w, &task)?;
@@ -246,9 +298,10 @@ pub fn take_back(ctx: &Ctx, id: ChangeId, why: &str) -> Result<Reply> {
         let head = tx.head()?;
         let words = Words { summary, why: why.trim().into(), ruled_out: String::new(), people: String::new(), proof: vec![] };
         let s = hand_in(tx, &w, &ctx.who.model, words, false, Map::new())?;
-        let ready = matches!(checking::judge(tx, &**tx, head.tree, s.tree)?, Verdict::Passed) && !somebody_waits(tx, &w)?;
+        // If it is known to be fine, it doesn't stand in line: trunk is broken until then.
+        let ready = matches!(checking::judge(tx, &**tx, head.tree, s.tree)?, Verdict::Passed) && checking::fewer(tx, &**tx, head.tree, s.tree)?.is_empty();
         if !ready || !reviews::approved(tx, &s)? {
-            return waiting(tx, &s, head.tree, s.tree);
+            return waiting(tx, &s);
         }
         let detail = checking::results(tx, head.tree, s.tree)?;
         Ok(reply! { "landed": put_on_trunk(tx, &s, s.tree, detail)?.id })
@@ -274,13 +327,13 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
         if let Some(task) = task.filter(|_| more.is_none()) {
             tasks::cancel(tx, &s.agent, &task, &s.why)?;
         }
-        return talk::tell(tx, "", &[&c.agent], &text, c.task).map(drop);
+        return talk::tell(tx, &[&c.agent], &text, c.task);
     }
     let Some(task) = task else { return Ok(()) };
     tasks::free(tx, task.id)?;
     tx.run("UPDATE tasks SET updated = ?1 WHERE id = ?2", (now(), task.id))?;
     let text = format!("{text}\n{id} is open again. If nobody wants it any more, close it: task {id} with state cancelled and a note.", id = task.id);
-    talk::tell(tx, "", &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))?;
+    talk::tell(tx, &BTreeSet::from([&c.agent, &s.agent]).into_iter().collect::<Vec<_>>(), &text, Some(task.id))?;
     Ok(())
 }
 
@@ -290,9 +343,8 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
 fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Change> {
     let origin = origin(tx, s)?;
     let detail = detail.and(reply! { "reviews": reviews::given(tx, s)?, "proof": &*s.proof, "origin": &origin, "undoes": s.undoes, "weaker": s.detail.get(reviews::WEAKER) });
-    let change = tx.add_change(NewChange {
-        kind: if s.undoes.is_some() { ChangeKind::Undo } else if s.detail.contains_key("origin") { ChangeKind::Import } else { ChangeKind::Land },
-        tree,
+    let kind = if s.undoes.is_some() { ChangeKind::Undo } else if s.detail.contains_key("origin") { ChangeKind::Import } else { ChangeKind::Land };
+    let change = tx.add_change(Change {
         agent: s.agent.clone(),
         model: s.model.clone(),
         task: s.task,
@@ -301,8 +353,8 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
         why: s.why.clone(),
         ruled_out: s.ruled_out.clone(),
         people: reviews::for_people(tx, s)?,
-        detail: detail.0,
-        at: None,
+        detail: Json(detail.0),
+        ..Change::new(kind, tree)
     })?;
     tx.run("UPDATE submissions SET state = 'landed', change = ?1, updated = ?2 WHERE id = ?3", (change.id, now(), s.id))?;
     work::landed(tx, s, &change)?;
@@ -357,19 +409,22 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
         work::close(tx, &w, WorkState::Lost)?;
         return w.task.map_or(Ok(()), |task| tasks::free(tx, task));
     }
-    let what = match state {
-        Landing::Collided => format!("collides with what landed meanwhile: {}", some(w.conflicts.iter().map(|c| &c.path), 5)),
-        Landing::Failed => detail.get("check").and_then(Value::as_str).map_or("can't be read any more".into(), |check| format!("fails the check \"{check}\"")),
-        _ => format!("needs something: {}", detail.get("text").and_then(Value::as_str).unwrap_or_default()),
-    };
     let there = work::current(tx, &s.agent)?.is_some_and(|now| now.id == w.id);
     let rest = match (there, w.task) {
         (true, _) => knujia_core::reply::render(&told(state, &detail).and(reply! { "collides": collides }).into()),
         (false, Some(task)) => format!("Go back to it with start {task}, or it comes up when you are done with what you do now."),
         (false, None) => String::new(),
     };
-    talk::update(tx, &[&s.agent], s.id, &format!("{} \"{}\" didn't land. It {what}\n{rest}", s.id, short(&s.summary, 80)), w.task)?;
+    talk::update(tx, &[&s.agent], s.id, &format!("{} \"{}\" didn't land. It {}.\n{rest}", s.id, short(&s.summary, 80), what_happened(state, &detail)), w.task)?;
     Ok(())
+}
+
+fn what_happened(state: Landing, detail: &Reply) -> String {
+    match state {
+        Landing::Collided => "collides with what landed meanwhile".into(),
+        Landing::Failed => detail.get("check").and_then(Value::as_str).map_or("can't be read any more".into(), |check| format!("fails the check \"{check}\"")),
+        _ => "needs something".into(),
+    }
 }
 
 /// What the author has to know to go on.
@@ -384,242 +439,217 @@ fn told(state: Landing, detail: &Reply) -> Reply {
     Reply(detail).and(reply! { "next": next })
 }
 
+/// The last landing of a task, if it didn't land.
+pub fn came_back(view: &View, task: TaskId) -> Result<Option<Submission>> {
+    let last: Option<Submission> = view.first("WHERE workspace IN (SELECT id FROM workspaces WHERE task = ?1) AND task = ?1 ORDER BY id DESC LIMIT 1", (task,))?;
+    Ok(last.filter(|s| matches!(s.state, Landing::Collided | Landing::Failed | Landing::Changes)))
+}
+
 /// How the last landing of a task went, if it didn't land. Whoever goes on with it may be somebody
 /// else.
 pub fn outcome(view: &View, task: TaskId) -> Result<Option<Reply>> {
-    let last: Option<Submission> = view.first("WHERE workspace IN (SELECT id FROM workspaces WHERE task = ?1) AND task = ?1 ORDER BY id DESC LIMIT 1", (task,))?;
-    let back = last.filter(|s| matches!(s.state, Landing::Collided | Landing::Failed | Landing::Changes));
-    Ok(back.map(|s| reply! { "submission": format!("{} {}", s.id, s.state) }.and(told(s.state, &Reply(s.detail.0)))))
+    Ok(came_back(view, task)?.map(|s| reply! { "submission": format!("{} {}", s.id, s.state) }.and(told(s.state, &Reply(s.detail.0)))))
 }
 
 // --- The line ---
 
-/// What is in line, merged with trunk and everything before it.
-#[derive(Clone)]
+/// One submission merged onto trunk, or onto what is before it in line.
 struct Step {
     s: Submission,
     tree: Hash,
-    collides: bool,
-    /// Files that others changed too.
-    merged: Vec<String>,
 }
 
-/// Something that is certain, and can be done.
+/// What comes next.
+enum Next {
+    /// Something that is certain.
+    Do(Act),
+    /// What has to be found out first, most urgent first.
+    Find(Vec<Job>),
+}
+
 enum Act {
     Land(Vec<Step>),
-    GiveBack(Box<Step>, Landing, Reply),
+    GiveBack(Box<Submission>, Landing, Reply),
+    /// It passes, and ran fewer tests.
+    Fewer(Box<Submission>, Vec<String>),
     AskForRepair(Check, Box<CheckRun>),
+    /// Whoever did it, nobody else has to any more.
+    IsRepaired(TaskId),
 }
 
-struct Plan {
-    head: Change,
-    packed: Packed,
-    act: Option<Act>,
-    /// What has to be found out, most urgent first.
-    jobs: Vec<Job>,
+/// Does everything that is certain by now, and returns what has to be found out next.
+fn advance(project: &Project, running: &HashSet<Hash>) -> Result<Vec<Job>> {
+    // What only came from Git isn't all of the project yet.
+    if project.read(|view| view.value::<i64>("SELECT 1 FROM submissions WHERE state = 'landed' LIMIT 1", ()))?.is_some() {
+        checking::find(project)?;
+    }
+    loop {
+        let (head, packed, next) = project.read(|view| {
+            let (head, mut draft) = (view.head()?, Draft::new(view));
+            let next = look(view, &mut draft, &head, running)?;
+            Ok((head, view.pack(draft.new)?, next))
+        })?;
+        // Also if somebody was faster, the next look is at what is there then.
+        match next {
+            Next::Do(act) => _ = project.write(|tx| Ok(tx.put(&packed)? && perform(tx, &head, act)?))?,
+            Next::Find(jobs) if project.write(|tx| tx.put(&packed))? => return Ok(jobs),
+            Next::Find(_) => {}
+        }
+    }
 }
 
-/// What the thread that brings work onto trunk remembers. All of it can be worked out again.
-#[derive(Default)]
-struct Line {
-    /// By submission, its snapshot, and what it was merged onto.
-    merges: HashMap<(SubmissionId, Hash, Hash), Step>,
-    /// How often objects had been deleted then.
-    sweeps: i64,
-}
-
-impl Line {
-    /// Does everything that can be done now, and returns what has to be found out next.
-    fn advance(&mut self, project: &Project, running: &HashSet<Hash>) -> Result<Vec<Job>> {
-        loop {
-            let done = project.read(|view| self.plan(view, running)).and_then(|plan| {
-                let Plan { head, packed, act, jobs } = plan;
-                if act.is_none() && packed.is_empty() {
-                    return Ok((jobs, true, true));
+/// First each one for itself: does it fit on trunk, and what do the checks say? Then all that fit,
+/// one on top of the other.
+fn look(view: &View, draft: &mut Draft, head: &Change, running: &HashSet<Hash>) -> Result<Next> {
+    let trunk = head.tree;
+    let mut repair = None;
+    if let Some((check, run)) = checking::red(view, trunk)? {
+        match checking::repair(view, &check)? {
+            None => return Ok(Next::Do(Act::AskForRepair(check, Box::new(run)))),
+            Some((task, open)) => repair = open.then_some(TaskId(task)),
+        }
+    } else if let Some(task) = checking::is_repaired(view, trunk)? {
+        return Ok(Next::Do(Act::IsRepaired(TaskId(task))));
+    }
+    let mut line: Vec<Step> = vec![];
+    let (mut doubts, mut alone) = (vec![], vec![]);
+    for s in view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())? {
+        let (step, verdict) = match on_trunk(view, draft, &s, trunk) {
+            Ok(Some(known)) => known,
+            Ok(None) => return Ok(Next::Do(Act::GiveBack(Box::new(s), Landing::Collided, Reply::default()))),
+            // Whatever is wrong with one of them must not stop the others.
+            Err(e) if (e.is("missing_object") || e.is("damaged")) && files(view, trunk).is_ok() => {
+                return Ok(Next::Do(Act::GiveBack(Box::new(s), Landing::Failed, reply! { "error": e.message.clone() })));
+            }
+            Err(e) => return Err(e),
+        };
+        if matches!(verdict, Verdict::Passed) {
+            let fewer = checking::fewer(view, draft, trunk, step.tree)?;
+            if reviews::is_new(view, &s, &fewer)? {
+                return Ok(Next::Do(Act::Fewer(Box::new(s), fewer)));
+            }
+        }
+        let approved = reviews::approved(view, &s)?;
+        match verdict {
+            // Until trunk is repaired, only those who repair it can be told anything. The others
+            // stay in line, and maybe it takes what several of them did.
+            Verdict::Failed(failure) if !failure.red || repair.is_none() || s.task == repair => {
+                if failure.doubts.is_empty() {
+                    let detail = why_it_failed(view, &step, trunk, &failure)?;
+                    return Ok(Next::Do(Act::GiveBack(Box::new(s), Landing::Failed, detail)));
                 }
-                project.write(|tx| {
-                    if !tx.put(&packed)? {
-                        return Ok((vec![], false, false));
-                    }
-                    // If it couldn't be done, something has changed, and that has rung the bell.
-                    // To plan again right here could go on for ever.
-                    let done = act.map_or(Ok(false), |act| perform(tx, &head, act))?;
-                    Ok((jobs, !done, true))
-                })
+                doubts.extend(failure.doubts);
+                continue;
+            }
+            Verdict::Passed if approved && (line.is_empty() || repair.is_some()) => return Ok(Next::Do(Act::Land(vec![step]))),
+            // The newest first: what repairs trunk comes after what broke it.
+            Verdict::Open(jobs) if !approved || repair.is_some() => _ = alone.splice(0..0, jobs),
+            _ => {}
+        }
+        if approved {
+            // If it collides with something before it that may not make it, it has to wait.
+            line.extend(match line.last() {
+                None => Some(step),
+                Some(last) => fit(view, draft, &s, last.tree)?,
             });
-            // What was merged isn't stored if something went wrong.
-            if !matches!(done, Ok((_, _, true))) || self.merges.len() > 2000 {
-                self.merges.clear();
-            }
-            let (jobs, last, _) = done?;
-            if last {
-                return Ok(jobs);
-            }
         }
     }
-
-    fn merge(&mut self, view: &View, draft: &mut Draft, s: &Submission, onto: Hash) -> Result<Step> {
-        let key = (s.id, s.tree, onto);
-        if let Some(known) = self.merges.get(&key) {
-            return Ok(Step { s: s.clone(), ..known.clone() });
-        }
-        let (tree, merged) = merging::merge(view, draft, &view.workspace(s.workspace)?, s.base_tree, s.tree, onto)?;
-        let step = Step { s: s.clone(), tree, collides: !merged.conflicts.is_empty(), merged: merged.merged };
-        self.merges.insert(key, step.clone());
-        Ok(step)
-    }
-
-    /// How it fits on trunk, and what the checks say about that.
-    fn judge(&mut self, view: &View, draft: &mut Draft, s: &Submission, trunk: Hash) -> Result<(Step, Verdict)> {
-        let mut look = |line: &mut Line| {
-            let step = line.merge(view, draft, s, trunk)?;
-            let verdict = if step.collides { Verdict::Passed } else { checking::judge(view, draft, trunk, step.tree)? };
-            Ok((step, verdict))
-        };
-        look(self).or_else(|_: knujia_core::Error| {
-            // Maybe what was merged before is only gone from the store by now.
-            self.merges.clear();
-            look(self)
-        })
-    }
-
-    fn plan(&mut self, view: &View, running: &HashSet<Hash>) -> Result<Plan> {
-        let (head, sweeps) = (view.head()?, view.sweeps()?);
-        if self.sweeps != sweeps {
-            // No table says what was merged here, so it may be gone. Now it is stored again.
-            *self = Line { sweeps, ..Line::default() };
-        }
-        let mut draft = Draft::new(view);
-        let (act, jobs) = self.look(view, &mut draft, &head, running)?;
-        Ok(Plan { head, packed: view.pack(draft.new)?, act, jobs })
-    }
-
-    fn look(&mut self, view: &View, draft: &mut Draft, head: &Change, running: &HashSet<Hash>) -> Result<(Option<Act>, Vec<Job>)> {
-        let trunk = head.tree;
-        let mut repair = None;
-        if let Some((check, run)) = checking::red(view, trunk)? {
-            match checking::repair(view, &check)? {
-                None => return Ok((Some(Act::AskForRepair(check, Box::new(run))), vec![])),
-                Some((task, open)) => repair = open.then_some(TaskId(task)),
-            }
-        }
-        // First each one for itself: does it fit, and is it known to fail?
-        let mut line: Vec<Step> = vec![];
-        let (mut doubts, mut later) = (vec![], vec![]);
-        for s in view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())? {
-            let (step, verdict) = match self.judge(view, draft, &s, trunk) {
-                Ok(judged) => judged,
-                // Whatever is wrong with one of them must not stop the others.
-                Err(e) if (e.is("missing_object") || e.is("damaged")) && files(view, trunk).is_ok() => {
-                    let step = Step { tree: s.tree, s, collides: false, merged: vec![] };
-                    return Ok((Some(Act::GiveBack(Box::new(step), Landing::Failed, reply! { "error": e.message.clone() })), vec![]));
-                }
-                Err(e) => return Err(e),
-            };
-            if step.collides {
-                return Ok((Some(Act::GiveBack(Box::new(step), Landing::Collided, Reply::default())), vec![]));
-            }
-            let approved = reviews::approved(view, &s)?;
-            if let Verdict::Open(jobs) = &verdict && (!approved || repair.is_some()) {
-                // The newest first: what repairs trunk comes after what broke it.
-                later.splice(0..0, jobs.iter().cloned());
-            }
-            match verdict {
-                // Until trunk is repaired, only those who repair it can be told anything. The others
-                // stay, and maybe it takes what several of them did.
-                Verdict::Failed(failure) if !failure.red || repair.is_none() || s.task == repair => {
-                    if !failure.doubts.is_empty() {
-                        doubts.extend(failure.doubts);
-                        continue;
-                    }
-                    let others: Vec<Change> = if step.tree == s.tree { vec![] } else { view.all("WHERE id > ?1 ORDER BY id DESC LIMIT 5", (s.base,))? };
-                    let merged_with = others.iter().map(|c| format!("{} by {}: {}", c.id, c.agent, c.summary)).collect::<Vec<_>>();
-                    let detail = checking::explain(&failure).and(checking::results(view, trunk, step.tree)?).and(reply! { "merged_with": merged_with, "tested": step.tree });
-                    return Ok((Some(Act::GiveBack(Box::new(step), Landing::Failed, detail)), vec![]));
-                }
-                Verdict::Passed if approved && (line.is_empty() || repair.is_some()) => return Ok((Some(Act::Land(vec![step])), vec![])),
-                // If it collides with something before it that may not make it, it has to wait.
-                _ if approved => {
-                    let step = match line.last() {
-                        None => step,
-                        Some(last) => {
-                            let onto = last.tree;
-                            self.merge(view, draft, &s, onto)?
-                        }
-                    };
-                    if !step.collides {
-                        line.push(step);
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Then the longest beginning of the line that passes.
-        let verdicts = line.iter().map(|step| checking::judge(view, draft, trunk, step.tree)).collect::<Result<Vec<_>>>()?;
-        if let Some(last) = verdicts.iter().rposition(|v| matches!(v, Verdict::Passed)) {
+    let verdicts = line.iter().map(|step| checking::judge(view, draft, trunk, step.tree)).collect::<Result<Vec<_>>>()?;
+    for last in (0..line.len()).rev().filter(|at| matches!(verdicts[*at], Verdict::Passed)) {
+        // Together they may run fewer tests. Only of the first one it is clear that it isn't new.
+        if last == 0 || line[..=last].iter().any(|step| reviews::knows_fewer(&step.s)) || checking::fewer(view, draft, trunk, line[last].tree)?.is_empty() {
             line.truncate(last + 1);
-            return Ok((Some(Act::Land(line)), vec![]));
+            return Ok(Next::Do(Act::Land(line)));
         }
-        let mut jobs = doubts;
-        let mut open = |at: usize| {
-            if let Some(Verdict::Open(more)) = verdicts.get(at) {
-                jobs.extend(more.iter().cloned());
-            }
-        };
-        match verdicts.iter().position(|v| matches!(v, Verdict::Failed(_))) {
-            // Somebody in there is to blame, or it was only the check. Half of them tell where to
-            // go on looking. If trunk fails, they only tell that they don't repair it.
-            Some(bad) if repair.is_none() => open(bad.div_ceil(2) - 1),
-            _ => {
-                // What runs already goes on: otherwise nobody would ever land while others arrive.
-                (0..line.len()).filter(|at| running.contains(&line[*at].tree)).for_each(&mut open);
-                open(line.len().wrapping_sub(1));
-            }
-        }
-        jobs.extend(later);
-        if jobs.is_empty() {
-            jobs.extend(checking::untested(view, trunk)?);
-        }
-        Ok((None, jobs))
     }
+    let mut jobs = doubts;
+    jobs.extend(in_line(&line, verdicts, repair.is_some(), running));
+    jobs.extend(alone);
+    if jobs.is_empty() {
+        jobs.extend(checking::untested(view, trunk)?);
+    }
+    Ok(Next::Find(jobs))
+}
+
+/// `None` if it collides.
+fn fit(view: &View, draft: &mut Draft, s: &Submission, onto: Hash) -> Result<Option<Step>> {
+    let (tree, merged) = merging::merge(view, draft, &view.workspace(s.workspace)?, s.base_tree, s.tree, onto)?;
+    Ok(merged.conflicts.is_empty().then(|| Step { s: s.clone(), tree }))
+}
+
+/// The same with what the checks say about it.
+fn on_trunk(view: &View, draft: &mut Draft, s: &Submission, trunk: Hash) -> Result<Option<(Step, Verdict)>> {
+    let Some(step) = fit(view, draft, s, trunk)? else { return Ok(None) };
+    let verdict = checking::judge(view, draft, trunk, step.tree)?;
+    Ok(Some((step, verdict)))
+}
+
+fn why_it_failed(view: &View, step: &Step, trunk: Hash, failure: &Failure) -> Result<Reply> {
+    let others: Vec<Change> = if step.tree == step.s.tree { vec![] } else { view.all("WHERE id > ?1 ORDER BY id DESC LIMIT 5", (step.s.base,))? };
+    let merged_with = others.iter().map(|c| format!("{} by {}: {}", c.id, c.agent, c.summary)).collect::<Vec<_>>();
+    Ok(checking::explain(view, failure, &step.s.agent)?.and(checking::results(view, trunk, step.tree)?).and(reply! { "merged_with": merged_with, "tested": step.tree }))
+}
+
+/// What to find out about the line, of which no part has passed yet.
+fn in_line(line: &[Step], verdicts: Vec<Verdict>, red: bool, running: &HashSet<Hash>) -> Vec<Job> {
+    // The whole line, as that is all of the work at once. But what runs already goes on: otherwise
+    // nobody would ever land while others arrive.
+    let mut wanted: Vec<usize> = (0..line.len()).filter(|at| running.contains(&line[*at].tree)).chain(line.len().checked_sub(1)).collect();
+    if let Some(bad) = verdicts.iter().position(|v| !matches!(v, Verdict::Open(_))).filter(|_| !red) {
+        // Somebody in there is to blame, or it was only the check. Half of them tell where to go on
+        // looking. If trunk itself fails, they would only tell that they don't repair it.
+        wanted = vec![bad.saturating_sub(1) / 2];
+    }
+    let jobs = |at: usize| if let Verdict::Open(jobs) = &verdicts[at] { jobs.clone() } else { vec![] };
+    wanted.into_iter().flat_map(jobs).collect()
 }
 
 /// Does what a plan says. `false` if something it relied on is different by now: then nothing.
 fn perform(tx: &Tx, head: &Change, act: Act) -> Result<bool> {
-    let holds = |step: &Step| -> Result<bool> {
-        let now = tx.submission(step.s.id)?;
-        Ok(now.state == Landing::Open && now.tree == step.s.tree)
+    let holds = |s: &Submission| -> Result<bool> {
+        let now = tx.submission(s.id)?;
+        Ok(now.state == Landing::Open && now.tree == s.tree)
     };
     if tx.head()?.id != head.id {
         return Ok(false);
     }
     match act {
         Act::AskForRepair(check, run) => checking::ask_for_repair(tx, &check, &run)?,
-        Act::GiveBack(step, state, detail) => {
-            if !holds(&step)? {
+        Act::IsRepaired(task) => {
+            let text = format!("Trunk passes the check again, so {task} is done. What you have edited for it is still yours to land.");
+            work::tell_those_on(tx, task, "", &text)?;
+            tasks::finish(tx, task, "", &format!("Trunk passes the check since {}.", head.id))?;
+        }
+        Act::GiveBack(s, state, detail) => {
+            if !holds(&s)? {
                 return Ok(false);
             }
-            give_back(tx, &tx.submission(step.s.id)?, state, detail)?;
+            give_back(tx, &s, state, detail)?;
+        }
+        Act::Fewer(mut s, fewer) => {
+            if !holds(&s)? {
+                return Ok(false);
+            }
+            reviews::note_fewer(tx, &mut s, &fewer)?;
         }
         Act::Land(steps) => {
             for step in &steps {
-                if !holds(step)? || !reviews::approved(tx, &step.s)? {
+                if !holds(&step.s)? || !reviews::approved(tx, &step.s)? {
                     return Ok(false);
                 }
             }
             let Some(last) = steps.last() else { return Ok(false) };
             let results = checking::results(tx, head.tree, last.tree)?;
             for step in &steps {
-                let mut detail = results.clone().and(reply! { "merged": &step.merged });
+                let mut detail = results.clone();
                 if step.s.id != last.s.id {
                     // Only the last snapshot was measured.
                     detail.0.shift_remove("numbers");
                 }
                 let s = tx.submission(step.s.id)?;
                 let change = put_on_trunk(tx, &s, step.tree, detail)?;
-                let merged = if step.merged.is_empty() { String::new() } else { format!(" Others had changed {} too, both are in it.", some(&step.merged, 5)) };
-                let reviews: String = reviews::words(tx, &s)?;
-                talk::update(tx, &[&s.agent], s.id, &format!("{} landed as {}: {}.{merged}{reviews}", s.id, change.id, short(&s.summary, 80).trim_end_matches('.')), s.task)?;
+                let to_try = to_try(tx, &change)?.map(|text| format!("\n{text}")).unwrap_or_default();
+                talk::update(tx, &[&s.agent], s.id, &format!("{} landed as {}: {}.{}{to_try}", s.id, change.id, short(&s.summary, 80).trim_end_matches('.'), reviews::words(tx, &s)?), s.task)?;
             }
         }
     }
@@ -682,16 +712,10 @@ impl Project {
         std::thread::scope(|threads| {
             // Also if this ends in an error or a panic, nobody waits for a check of an hour.
             let end = Ending(&runs);
-            let mut line = Line::default();
             while !stop.stopped() {
                 let since = self.bell.now();
                 let running = runs.0.lock().keys().copied().collect();
-                let trying_again = self.paused().is_some_and(|wait| wait.is_zero());
-                if trying_again {
-                    // Maybe something was gone from the store. This puts it back.
-                    line.merges.clear();
-                }
-                let jobs = match line.advance(self, &running) {
+                let jobs = match advance(self, &running) {
                     // Nothing can be written, so nothing can land, and nobody can be told.
                     Err(error) if Trouble::of(&error) == Trouble::Disk => {
                         self.pause_for(Trouble::Disk);
@@ -699,18 +723,12 @@ impl Project {
                     }
                     jobs => jobs?,
                 };
-                let chosen = match self.paused() {
-                    // One is enough to see if it works again. If nobody waits, nothing is held up.
-                    Some(wait) if wait.is_zero() => {
-                        if jobs.is_empty() {
-                            self.pause.lock().take();
-                        }
-                        runs.choose(jobs, 1)
-                    }
-                    Some(_) => vec![],
-                    None => runs.choose(jobs, slots.count()),
-                };
-                for (job, stop) in chosen {
+                let pause = self.paused().filter(|wait| !wait.is_zero());
+                if pause.is_none() && jobs.is_empty() {
+                    // Nobody waits, so nothing is held up.
+                    self.pause.lock().take();
+                }
+                for (job, stop) in runs.choose(jobs, if pause.is_some() { 0 } else { slots.count() }) {
                     let place = Place { project: self, runs: &runs, tree: job.tree };
                     threads.spawn(move || {
                         let _place = place;
@@ -719,7 +737,7 @@ impl Project {
                         }
                     });
                 }
-                let wait = self.paused().filter(|wait| !wait.is_zero()).unwrap_or(Duration::from_secs(60));
+                let wait = pause.unwrap_or(Duration::from_secs(60));
                 clock.block_on(self.bell.wait(&[Topic::Landing], since, (Instant::now() + wait).into()));
             }
             drop(end);
@@ -741,6 +759,19 @@ mod tests {
     use super::*;
     use knujia_core::objects::EMPTY_TREE;
 
+    #[test]
+    fn the_most_urgent_begins_and_what_nobody_needs_ends() {
+        let job = |n: u8| Job { tree: Hash::of(&[n]), checks: vec![Check::new("test", "true")] };
+        let runs = Runs::default();
+        let begins = |jobs: &[u8], limit| runs.choose(jobs.iter().map(|n| job(*n)).collect(), limit).into_iter().map(|(job, _)| job).collect::<Vec<_>>();
+        let stopped = |n| runs.0.lock()[&job(n).tree].stop.stopped();
+        assert_eq!(begins(&[1, 2, 3], 2), [job(1), job(2)]);
+        assert_eq!(begins(&[3, 2], 2), []);
+        assert!(stopped(1) && !stopped(2));
+        assert_eq!(begins(&[4, 2], 0), []);
+        assert!(!stopped(2));
+    }
+
     /// Between looking and doing others go on, for a millisecond or so. No storm meets that often
     /// enough to rely on it.
     #[test]
@@ -751,12 +782,12 @@ mod tests {
         let other = Hash::of(b"other");
         let begin = |tx: &Tx| {
             let id = import(tx, "ann", *EMPTY_TREE, *EMPTY_TREE, "One", "-", Map::new())?;
-            Ok::<_, knujia_core::Error>(Step { s: tx.submission(id)?, tree: *EMPTY_TREE, collides: false, merged: vec![] })
+            Ok::<_, knujia_core::Error>(Step { s: tx.submission(id)?, tree: *EMPTY_TREE })
         };
         let set = |sql: &'static str| move |tx: &Tx, step: &Step| tx.run(sql, (step.s.id,)).map(drop);
         let taken_back = set("UPDATE submissions SET state = 'withdrawn' WHERE id = ?1");
         let repaired = move |tx: &Tx, step: &Step| tx.run("UPDATE submissions SET tree = ?2 WHERE id = ?1", (step.s.id, other)).map(drop);
-        let faster = |tx: &Tx, _: &Step| tx.add_change(NewChange { summary: "Faster".into(), tree: *EMPTY_TREE, ..NewChange::default() }).map(drop);
+        let faster = |tx: &Tx, _: &Step| tx.add_change(Change { summary: "Faster".into(), ..Change::new(ChangeKind::Land, *EMPTY_TREE) }).map(drop);
         let nothing = |_: &Tx, _: &Step| Ok(());
         let changes: [(&str, bool, &dyn Fn(&Tx, &Step) -> Result<()>); 4] = [("nothing", true, &nothing), ("taken back", false, &taken_back), ("repaired", false, &repaired), ("trunk", false, &faster)];
         for (what, holds, change) in changes {
@@ -764,7 +795,7 @@ mod tests {
                 let undone: Result<()> = project.write(|tx| {
                     let step = begin(tx)?;
                     change(tx, &step)?;
-                    let act = if land { Act::Land(vec![step]) } else { Act::GiveBack(Box::new(step), Landing::Failed, Reply::default()) };
+                    let act = if land { Act::Land(vec![step]) } else { Act::GiveBack(Box::new(step.s), Landing::Failed, Reply::default()) };
                     assert_eq!(perform(tx, &head, act)?, holds, "{what}, {land}");
                     Err(err!("undone", "The next one begins where this one did."))
                 });

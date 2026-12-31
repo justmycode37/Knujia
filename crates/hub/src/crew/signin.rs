@@ -59,7 +59,8 @@ pub fn read(program: &Program, host: &dyn Host) -> Option<Pass> {
     }
 }
 
-fn file(host: &dyn Host, name: &str) -> Option<String> {
+/// A file in the person's home.
+pub fn file(host: &dyn Host, name: &str) -> Option<String> {
     let mut text = String::new();
     File::open(host.person().join(name)).ok()?.take(LIMIT).read_to_string(&mut text).ok()?;
     Some(text)
@@ -191,18 +192,30 @@ pub fn access(program: &'static Program, path: &Path, host: &Arc<dyn Host>) -> A
             return Access::Not(ending.clone());
         }
         known.is_renewed = true;
-        let (path, host) = (path.to_path_buf(), host.clone());
+        let (path, host, ran_out) = (path.to_path_buf(), host.clone(), pass.until <= now() + TOO_SHORT);
         std::thread::spawn(move || {
+            let begun = Instant::now();
             let ending = renew(program, &path);
             let new = read(program, &*host);
             self::known(host.person(), program, |known| {
                 known.is_renewed = false;
                 let failed = !new.is_some_and(|pass| is_good(&pass, known));
                 known.failed = failed.then(|| (if ending == Ending::Fine { Ending::SignedOut } else { ending }, now()));
+                eprintln!("{}", report(program, ran_out, begun.elapsed(), known.failed.as_ref().map(|(ending, _)| ending)));
             });
         });
         Access::Soon
     })
+}
+
+/// How a renewal went, for the log. What the program said stays out of it: nobody knows what is in there.
+fn report(program: &Program, ran_out: bool, took: Duration, failed: Option<&Ending>) -> String {
+    let how = match failed {
+        None => "it was renewed".into(),
+        Some(Ending::Broken(_) | Ending::NoModel(_)) => "it wasn't renewed, because the program failed".into(),
+        Some(ending) => format!("it wasn't renewed ({ending:?})"),
+    };
+    format!("The sign-in for {} {}: after {:.1} s {how}.", program.product, if ran_out { "ran out" } else { "was refused" }, took.as_secs_f32())
 }
 
 /// Notes that a pass was refused. Says whether a new one may help.
@@ -327,5 +340,14 @@ mod tests {
         let mut quick = Command::new("/bin/sh");
         quick.args(["-c", "echo yes; exit 3"]);
         assert_eq!(ask(quick, Duration::from_secs(60)), Some((false, "yes\n".into())));
+    }
+
+    #[test]
+    fn the_log_says_how_a_renewal_went_and_never_what_the_program_said() {
+        let claude = super::super::programs::find("claude").unwrap();
+        let says = |ran_out, failed: Option<Ending>| report(claude, ran_out, Duration::from_millis(3440), failed.as_ref());
+        assert_eq!(says(true, None), "The sign-in for Claude Code ran out: after 3.4 s it was renewed.");
+        assert_eq!(says(false, Some(Ending::SignedOut)), "The sign-in for Claude Code was refused: after 3.4 s it wasn't renewed (SignedOut).");
+        assert_eq!(says(true, Some(Ending::Broken("a-token".into()))), "The sign-in for Claude Code ran out: after 3.4 s it wasn't renewed, because the program failed.");
     }
 }

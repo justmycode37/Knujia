@@ -16,7 +16,7 @@ use knujia_core::objects::{Draft, FileRef, Source};
 use knujia_core::reply::{short, some};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// What some work changes, and what it has begun to call.
@@ -139,7 +139,7 @@ pub fn names_at(view: &View, path: &str, version: Hash, (first, end): (usize, us
 }
 
 /// The work of everybody else who is here.
-fn others(view: &View, who: &str) -> Result<Vec<Workspace>> {
+pub fn others(view: &View, who: &str) -> Result<Vec<Workspace>> {
     let mut all: Vec<Workspace> = view.all("WHERE state = 'active' AND review IS NULL AND agent <> ?1 ORDER BY id", (who,))?;
     all.retain(|w| view.project.is_here(&w.agent));
     Ok(all)
@@ -147,18 +147,23 @@ fn others(view: &View, who: &str) -> Result<Vec<Workspace>> {
 
 // --- Who is in whose way ---
 
-/// Something that two agents should know of each other.
+/// One place that two agents change, which both have to know.
 struct Meeting {
-    other: Workspace,
-    facts: Vec<Fact>,
+    path: String,
+    /// `store(), set() in src/work.rs`
+    place: String,
+    merges: bool,
 }
 
-/// The same fact, as each side has to hear it. The keys say when it is another one: nothing for
-/// "you are at the same place", which is said once however many places there are.
-struct Fact {
-    key: String,
-    to_me: String,
-    to_them: String,
+impl Meeting {
+    /// What is said only once. That they are at the same place is, however many places there are.
+    fn key(&self) -> String {
+        if self.merges { String::new() } else { format!("lines {}", self.path) }
+    }
+
+    fn in_words(&self, other: &str) -> String {
+        if self.merges { format!("{other} is changing {} too", self.place) } else { format!("Your edits and those of {other} don't merge: {}", self.place) }
+    }
 }
 
 /// Whoever is settling a conflict has both versions in their files, which says nothing about what
@@ -167,7 +172,7 @@ fn is_readable(w: &Workspace) -> bool {
     w.has_edits() && !w.conflicts.iter().any(|c| c.marked)
 }
 
-fn meetings(view: &View, w: &Workspace) -> Result<Vec<Meeting>> {
+fn meetings(view: &View, w: &Workspace) -> Result<Vec<(Workspace, Vec<Meeting>)>> {
     if w.review.is_some() || !is_readable(w) {
         return Ok(vec![]);
     }
@@ -175,43 +180,24 @@ fn meetings(view: &View, w: &Workspace) -> Result<Vec<Meeting>> {
     let mut found = vec![];
     for other in others(view, &w.agent)?.into_iter().filter(is_readable) {
         let theirs = footprint(view, &other)?;
-        let mut facts = vec![];
+        let mut places = vec![];
         for f in &mine.files {
             let Some(g) = theirs.file(&f.path).or_else(|| theirs.file(f.was.as_deref()?)) else { continue };
+            let path = f.path.clone();
             if f.after.is_some() != g.after.is_some() {
-                let keeps = |who: &str| format!("{who} is changing {}, which you delete", f.path);
-                let deletes = |who: &str| format!("{who} deletes {}, which you are changing", f.path);
-                let (to_me, to_them) = if f.after.is_none() { (keeps(&other.agent), deletes(&w.agent)) } else { (deletes(&other.agent), keeps(&w.agent)) };
-                facts.push(Fact { key: format!("lines {}", f.path), to_me, to_them });
-                continue;
-            }
-            if let Some(place) = collision(view, w, f, &other, g)? {
-                let say = |who: &str| format!("Your edits and those of {who} don't merge: {place}");
-                facts.push(Fact { key: format!("lines {}", f.path), to_me: say(&other.agent), to_them: say(&w.agent) });
-                continue;
-            }
-            let same = f.changes.iter().filter(|c| c.kind == Kind::Function && g.changes.iter().any(|d| d.name == c.name && d.kind == c.kind));
-            let same = some(same.map(|c| called(&c.name, c.kind)), 4);
-            if !same.is_empty() {
-                let say = |who: &str| format!("{who} is changing {same} in {} too", f.path);
-                facts.push(Fact { key: String::new(), to_me: say(&other.agent), to_them: say(&w.agent) });
+                places.push(Meeting { place: format!("one of you deletes {path}"), path, merges: false });
+            } else if let Some(place) = collision(view, w, f, &other, g)? {
+                places.push(Meeting { place, path, merges: false });
+            } else {
+                let both = f.changes.iter().filter(|c| c.kind == Kind::Function && g.changes.iter().any(|d| (&d.name, d.kind) == (&c.name, c.kind)));
+                let both = some(both.map(|c| called(&c.name, c.kind)), 4);
+                if !both.is_empty() {
+                    places.push(Meeting { place: format!("{both} in {path}"), path, merges: true });
+                }
             }
         }
-        if !facts.is_empty() {
-            found.push(Meeting { other, facts });
-        }
-    }
-    Ok(found)
-}
-
-/// What one changes, in which file, and where the other has begun to call it.
-fn calls<'a>(view: &View, changer: &'a Footprint, caller: &Footprint) -> Result<Vec<(&'a str, &'a SymbolChange, String)>> {
-    let mut found = vec![];
-    for g in &changer.files {
-        for c in g.changes.iter().filter(|c| matches!(c.kind, Kind::Function | Kind::Type) && matches!(c.change, What::Signature { .. } | What::Removed)) {
-            if let Some(place) = caller.calls(view, &g.path, c)? {
-                found.push((&*g.path, c, place));
-            }
+        if !places.is_empty() {
+            found.push((other, places));
         }
     }
     Ok(found)
@@ -224,12 +210,19 @@ pub fn outdated_calls(view: &View, w: &Workspace, trunk: Hash) -> Result<Vec<Str
         return Ok(vec![]);
     }
     let landed = footprint(view, &Workspace { id: WorkspaceId(0), tree: trunk, ..w.clone() })?;
-    let moved = |c: &SymbolChange| landed.files.iter().find(|f| f.changes.iter().any(|new| new.name == c.name && matches!(new.change, What::Added { .. })));
-    let line = |(path, c, place): (&str, &SymbolChange, String)| match moved(c).filter(|_| c.change == What::Removed) {
-        Some(to) => format!("{place}: {} is in {} now, not in {path}", called(&c.name, c.kind), to.path),
-        None => format!("{place}: {c} ({path})"),
-    };
-    Ok(calls(view, &landed, &*footprint(view, w)?)?.into_iter().map(line).collect())
+    let mine = footprint(view, w)?;
+    let mut found = vec![];
+    for g in &landed.files {
+        for c in g.changes.iter().filter(|c| matches!(c.kind, Kind::Function | Kind::Type) && matches!(c.change, What::Signature { .. } | What::Removed)) {
+            let Some(place) = mine.calls(view, &g.path, c)? else { continue };
+            let moved = landed.files.iter().find(|f| f.changes.iter().any(|new| new.name == c.name && matches!(new.change, What::Added { .. })));
+            found.push(match moved.filter(|_| c.change == What::Removed) {
+                Some(to) => format!("{place}: {} is in {} now, not in {}", called(&c.name, c.kind), to.path, g.path),
+                None => format!("{place}: {c} ({})", g.path),
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// Where the edits of two agents to one file don't merge, if so.
@@ -276,33 +269,11 @@ pub fn first_time(tx: &Tx, w: WorkspaceId, other: WorkspaceId, what: &str) -> Re
     Ok(tx.run("INSERT OR IGNORE INTO told (workspace, other, what) VALUES (?1, ?2, ?3)", (w, other, what))? > 0)
 }
 
-/// What is news of a meeting for one of the two.
-fn news<'a>(tx: &Tx, w: WorkspaceId, other: WorkspaceId, facts: &'a [Fact], side: fn(&Fact) -> &str) -> Result<Vec<&'a str>> {
-    let mut news = vec![];
-    for fact in facts {
-        if first_time(tx, w, other, &fact.key)? {
-            news.push(side(fact));
-        }
-    }
-    if !news.is_empty() {
-        // Whoever knows that much needn't hear of the other's next function in the same file.
-        first_time(tx, w, other, "")?;
-    }
-    Ok(news)
-}
-
 /// `T5 Faster saves: store() keeps what it has`
 fn doing(view: &View, w: &Workspace) -> Result<String> {
     let note = short(w.note.lines().next().unwrap_or_default(), 160);
     let on = work::doing(view, w)?;
     Ok(if note.is_empty() { on } else { format!("{on}: {note}") })
-}
-
-/// Tells the agent of some work about other work that is under way.
-fn tell(tx: &Tx, me: &Workspace, other: &Workspace, text: &str) -> Result<()> {
-    let id = talk::tell(tx, "", &[&me.agent], text, None)?;
-    tx.run("UPDATE messages SET target = ?1 WHERE id = ?2", (format!("{} for {}", other.id, me.id), id))?;
-    Ok(())
 }
 
 /// This work has landed or was given up. What nobody has heard yet about it and other work, nobody
@@ -325,29 +296,38 @@ fn is_handed_in(view: &View, w: &Workspace) -> Result<bool> {
 /// Edits came in. Tells both sides what they should know of each other, each thing once. It goes
 /// into their inboxes and nowhere else, so nobody hears it in two places.
 pub fn watch(ctx: &Ctx) -> Result<()> {
-    let (w, meetings) = ctx.project.read(|view| {
-        let Some(w) = work::current(view, &ctx.who.name)? else { return Ok((None, vec![])) };
+    let found = ctx.project.read(|view| {
+        let Some(w) = work::current(view, &ctx.who.name)? else { return Ok(None) };
         let meetings = meetings(view, &w)?;
-        Ok((Some(w), meetings))
+        Ok((!meetings.is_empty()).then_some((w, meetings)))
     })?;
-    let Some(w) = w.filter(|_| !meetings.is_empty()) else { return Ok(()) };
+    let Some((w, meetings)) = found else { return Ok(()) };
     ctx.project.write(|tx| {
-        for Meeting { other, facts } in &meetings {
-            let sides: [(&Workspace, &Workspace, fn(&Fact) -> &str); 2] = [(&w, other, |f| &f.to_me), (other, &w, |f| &f.to_them)];
-            for (me, them, side) in sides {
+        for (other, places) in &meetings {
+            for (me, them) in [(&w, other), (other, &w)] {
                 if is_handed_in(tx, me)? {
                     continue;
                 }
-                let mut news = news(tx, me.id, them.id, facts, side)?;
+                let is_new = |what: &str| first_time(tx, me.id, them.id, what);
+                let mut news = vec![];
+                for meeting in places {
+                    if is_new(&meeting.key())? {
+                        news.push(meeting.in_words(&them.agent));
+                    }
+                }
+                if !news.is_empty() {
+                    // Whoever knows that much needn't hear of the other's next function too.
+                    is_new("")?;
+                }
                 // What the other one is on comes along if it is new. Only their first note is worth
                 // a message of its own: many write another one with every save.
                 let on = format!("{} is on {}", them.agent, doing(tx, them)?);
-                let is_first_note = !them.note.is_empty() && first_time(tx, me.id, them.id, "note")?;
-                if (is_first_note || !news.is_empty()) && first_time(tx, me.id, them.id, &format!("on {}", Hash::of(on.as_bytes()).short()))? {
-                    news.push(&on);
+                let is_first_note = !them.note.is_empty() && is_new("note")?;
+                if (is_first_note || !news.is_empty()) && is_new(&format!("on {}", Hash::of(on.as_bytes()).short()))? {
+                    news.push(on);
                 }
                 if !news.is_empty() {
-                    tell(tx, me, them, &news.join(". "))?;
+                    talk::tell_about(tx, &[&me.agent], format!("{} for {}", them.id, me.id), &news.join(". "), None)?;
                 }
             }
         }
@@ -357,51 +337,29 @@ pub fn watch(ctx: &Ctx) -> Result<()> {
 
 // --- Around a task ---
 
+/// Whether a path is this file, or lies in this directory.
+pub fn is_in(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl Footprint {
+    /// What it changes of these files and directories.
+    pub fn at(&self, paths: &[String]) -> Vec<&Touched> {
+        self.files.iter().filter(|f| paths.iter().any(|path| is_in(&f.path, path))).collect()
+    }
+}
+
+/// Others who work on these files, and what they do there. One line for each:
 /// `ben edits store(), set() in src/work.rs, for T5 Faster saves: they skip what is there`
-fn at_work(view: &View, w: &Workspace, files: &[&Touched]) -> Result<String> {
-    let edits = files.iter().take(3).map(|f| f.in_words()).collect::<Vec<_>>().join("; ");
-    let doing = doing(view, w)?;
-    Ok(if edits.is_empty() { format!("{} is on {doing}", w.agent) } else { format!("{} edits {edits}, for {doing}", w.agent) })
-}
-
-/// Which files others are editing.
-pub type Crowd = BTreeMap<String, BTreeSet<WorkspaceId>>;
-
-pub fn crowd(view: &View, who: &str) -> Result<Crowd> {
-    let rows: Vec<(String, WorkspaceId)> = view.rows(
-        "SELECT p.path, e.workspace FROM edits e JOIN paths p ON p.id = e.path JOIN workspaces w ON w.id = e.workspace
-         WHERE w.state = 'active' AND w.review IS NULL AND w.agent <> ?1",
-        (who,),
-    )?;
-    let mut crowd = Crowd::new();
-    for (path, w) in rows {
-        crowd.entry(path).or_default().insert(w);
-    }
-    Ok(crowd)
-}
-
-/// Who of them edits these files, or something in these directories.
-pub fn who_is_at(crowd: &Crowd, paths: &[String]) -> BTreeSet<WorkspaceId> {
-    let mut there = BTreeSet::new();
-    for path in paths {
-        let below = format!("{path}/");
-        there.extend(crowd.get(path).into_iter().flatten());
-        there.extend(crowd.range(below.clone()..).take_while(|(p, _)| p.starts_with(&below)).flat_map(|(_, w)| w));
-    }
-    there
-}
-
-/// Others who work on these files, and what they do there. One line for each.
 pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
     let mut lines = vec![];
-    for id in who_is_at(&crowd(view, who)?, paths) {
-        let w = view.workspace(id)?;
-        if !view.project.is_here(&w.agent) {
-            continue;
-        }
+    for w in others(view, who)? {
         let print = footprint(view, &w)?;
-        let files: Vec<&Touched> = print.files.iter().filter(|f| paths.iter().any(|p| f.path == *p || f.path.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('/')))).collect();
-        lines.push(at_work(view, &w, &files)?);
+        let files = print.at(paths);
+        if !files.is_empty() {
+            let edits: Vec<String> = files.iter().take(3).map(|f| f.in_words()).collect();
+            lines.push(format!("{} edits {}, for {}", w.agent, edits.join("; "), doing(view, &w)?));
+        }
     }
     let more = lines.len().saturating_sub(5);
     lines.truncate(5);

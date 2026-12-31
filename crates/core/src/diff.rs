@@ -229,47 +229,6 @@ fn way_back(trace: &[Vec<i32>], mut x: isize, mut y: isize) -> Vec<(usize, usize
     out
 }
 
-/// The hunks of a unified diff, without a file header. Empty when nothing changed.
-pub fn unified(before: &[u8], after: &[u8], context: usize) -> String {
-    let (a, b) = (lines(before), lines(after));
-    let mut groups: Vec<Vec<Hunk>> = vec![];
-    for hunk in hunks(&a, &b) {
-        match groups.last_mut() {
-            Some(group) if hunk.a.start - group[group.len() - 1].a.end <= 2 * context => group.push(hunk),
-            _ => groups.push(vec![hunk]),
-        }
-    }
-    let mut out = String::new();
-    let mut write = |sign: &str, line: &[u8]| {
-        out.push_str(sign);
-        out.push_str(&String::from_utf8_lossy(line));
-        if !line.ends_with(b"\n") {
-            out.push_str("\n\\ No newline at end of file\n");
-        }
-    };
-    for group in groups {
-        let (first, last) = (&group[0], &group[group.len() - 1]);
-        let from = first.a.start.saturating_sub(context);
-        let to = (last.a.end + context).min(a.len());
-        let range = |start: usize, len: usize| match len {
-            1 => format!("{}", start + 1),
-            0 => format!("{start},0"),
-            _ => format!("{},{len}", start + 1),
-        };
-        let (b_from, b_to) = (first.b.start - (first.a.start - from), last.b.end + (to - last.a.end));
-        write("", format!("@@ -{} +{} @@\n", range(from, to - from), range(b_from, b_to - b_from)).as_bytes());
-        let mut at = from;
-        for hunk in &group {
-            a[at..hunk.a.start].iter().for_each(|line| write(" ", line));
-            a[hunk.a.clone()].iter().for_each(|line| write("-", line));
-            b[hunk.b.clone()].iter().for_each(|line| write("+", line));
-            at = hunk.a.end;
-        }
-        a[at..to].iter().for_each(|line| write(" ", line));
-    }
-    out
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -334,14 +293,5 @@ pub(crate) mod tests {
         let same: Vec<u8> = b"x\n".repeat(200_000);
         check(&same, &[&same[..100_000], b"y\n", &same].concat());
         check(&a, &same);
-    }
-
-    #[test]
-    fn a_unified_diff_reads_as_usual() {
-        assert_eq!(unified(b"a\nb\nc\n", b"a\nB\nc", 1), "@@ -1,3 +1,3 @@\n a\n-b\n-c\n+B\n+c\n\\ No newline at end of file\n");
-        assert_eq!(unified(b"", b"a\n", 3), "@@ -0,0 +1 @@\n+a\n");
-        assert_eq!(unified(b"a\n", b"a\n", 3), "");
-        let text = |n: usize| (0..40).map(|i| format!("{}\n", if i == n || i == n + 20 { 100 + i } else { i })).collect::<String>();
-        assert_eq!(unified(text(99).as_bytes(), text(5).as_bytes(), 3).matches("@@ -").count(), 2);
     }
 }

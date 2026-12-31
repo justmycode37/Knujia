@@ -27,7 +27,7 @@
 mod answers;
 pub mod bell;
 pub mod care;
-mod checking;
+pub mod checking;
 pub mod crew;
 mod db;
 mod desk;

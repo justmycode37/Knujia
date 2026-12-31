@@ -406,12 +406,12 @@ async fn a_damaged_project_is_not_hidden_and_offers_its_copy() {
     }
     std::fs::write(site.home.path().join("hub/projects/r.db"), [7; 50_000]).unwrap();
     let all = site.get("/").await.text;
-    assert!(all.contains("/p/p") && all.contains("/p/r") && seen(&all).contains("Something is wrong with it"), "{all}");
+    assert!(all.contains("/p/p") && all.contains("/p/r") && seen(&all).contains("It can’t be opened"), "{all}");
     // Without a copy there is nothing to press.
     let page = site.get("/p/r").await.text;
-    assert!(seen(&page).contains("There is no copy of it yet") && !page.contains("/p/r/back"), "{page}");
+    assert!(seen(&page).contains("too new to have an earlier state") && !page.contains("/p/r/back"), "{page}");
     let said = site.post("/p/r/back", "").await;
-    assert_eq!((said.status, &*said.text), (StatusCode::CONFLICT, "There is no copy of it yet."));
+    assert_eq!((said.status, &*said.text), (StatusCode::CONFLICT, "There is no copy of r."));
 
     let copies = site.home.path().join("hub/backups/projects");
     std::fs::create_dir_all(&copies).unwrap();

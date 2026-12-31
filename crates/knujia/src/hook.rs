@@ -199,7 +199,7 @@ impl Hook {
         let whose = other.map_or("the person's folder".to_string(), |name| format!("the directory of {}", name.as_os_str().display()));
         Some(match &self.desk {
             Some(desk) => format!("This is {whose}. Yours has the same file: {}", desk.join(same).display()),
-            None => format!("This is {whose}. Call Knujia's tool start first, with what you are about to do: it gives you a directory of your own."),
+            None => format!("This is {whose}. Call Knujia's tool start first: it gives you a directory of your own."),
         })
     }
 

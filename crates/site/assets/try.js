@@ -9,7 +9,7 @@
   // --- What runs. The hub keeps a few of them awake, so no more than those stay here. ---
   const awake = [at];
   /** Until the product is there, whoever made it stands there. The browser knows what has come already. */
-  const starts = (page) => { if (performance.getEntriesByName(page.src).length) return; page.classList.add('starts'); page.onload = () => page.classList.remove('starts'); };
+  const starts = (page) => { if (performance.getEntriesByName(page.src).length) return; page.classList.add('starts'); const wait = make('<p class="told late">The first time takes a minute.</p>'); page.before(wait); page.onload = () => { page.classList.remove('starts'); wait.remove(); }; };
   $$('iframe', room).forEach(starts);
   async function wake(i) {
     const frame = frames[i], known = awake.indexOf(i);
@@ -24,7 +24,7 @@
     if (!awake.includes(i)) return;
     if (!answer) return frame.append(make('<p class="told">This doesn’t start right now.</p>'));
     const page = Object.assign(document.createElement('iframe'), { title: frame.dataset.name });
-    page.setAttribute('sandbox', room.dataset.may); page.src = answer; starts(page); frame.append(page);
+    page.setAttribute('sandbox', room.dataset.may); page.src = answer; frame.append(page); starts(page);
   }
 
   function draw() {

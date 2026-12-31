@@ -4,10 +4,11 @@
 use crate::care::LONG;
 use crate::hub::Caller;
 use crate::project::{Project, Tx, View};
-use crate::rows::CheckRun;
-use crate::{Topic, tasks};
-use knujia_checks::{Ended, Outcome, Slots, Stop, run};
+use crate::rows::{CheckRun, Task};
+use crate::{Topic, reviews, tasks};
+use knujia_checks::{Ended, Outcome, Slots, Stop, guess, run};
 use knujia_core::objects::{EMPTY_TREE, Source, diff_trees};
+use knujia_core::ids::TaskId;
 use knujia_core::paths::Pattern;
 use knujia_core::policy::{Check, Measure};
 use knujia_core::reply::Reply;
@@ -52,6 +53,23 @@ pub fn runs(view: &View, check: &Check, tree: Hash) -> Result<Vec<CheckRun>> {
     view.all("WHERE tree = ?1 AND name = ?2 AND run = ?3 AND NOT forgotten ORDER BY id", (tree, &check.name, &check.run))
 }
 
+/// **A check counts from its first pass on.** Projects come with tests that fail since years, or that
+/// need something this computer hasn't got. That says nothing about anybody's work, so it holds up
+/// nobody, and nobody has to repair it first. It gets its chance when nothing else is to be done.
+fn never_passed(view: &View, check: &Check) -> Result<bool> {
+    let (passed, failed) = record(view, check)?;
+    // Twice, as the first time may have been a bad moment, and on what was trunk then, or it is
+    // somebody's fault.
+    let on_trunk = "SELECT 1 FROM check_runs r WHERE name = ?1 AND run = ?2 AND tree = (SELECT tree FROM changes WHERE at <= r.at ORDER BY id DESC LIMIT 1) LIMIT 1";
+    Ok(passed == 0 && failed > 1 && view.value::<i64>(on_trunk, (&check.name, &check.run))?.is_some())
+}
+
+/// How often a check has passed here, and how often it has failed.
+fn record(view: &View, check: &Check) -> Result<(u32, u32)> {
+    let record = view.row("SELECT coalesce(sum(passed), 0), coalesce(sum(NOT passed), 0) FROM check_runs WHERE name = ?1 AND run = ?2", (&check.name, &check.run))?;
+    Ok(record.unwrap_or_default())
+}
+
 /// The checks that a snapshot has to pass after another one: those that care about what differs.
 pub fn needed(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Result<Vec<Check>> {
     let mut checks = view.project.policy().checks.clone();
@@ -71,6 +89,9 @@ pub fn judge(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Resul
     let mut unknown = vec![];
     let mut on_trunk = vec![];
     for check in needed(view, source, trunk, tree)? {
+        if never_passed(view, &check)? {
+            continue;
+        }
         let here = runs(view, &check, tree)?;
         let Some(last) = here.last() else {
             unknown.push(check);
@@ -131,24 +152,50 @@ fn worst(measure: &Measure, runs: &[CheckRun]) -> Option<f64> {
     numbers.reduce(if measure.more { f64::min } else { f64::max })
 }
 
-/// What a check that is new says about trunk itself, before it holds anybody up.
+/// What a check that is new, or has never passed, says about trunk itself.
 pub fn untested(view: &View, trunk: Hash) -> Result<Option<Job>> {
     let mut checks = vec![];
     for check in &view.project.policy().checks {
-        let ever: Option<i64> = view.value("SELECT 1 FROM check_runs WHERE name = ?1 AND run = ?2 LIMIT 1", (&check.name, &check.run))?;
+        let (passed, failed) = record(view, check)?;
         let here = runs(view, check, trunk)?;
-        if ever.is_none() || here.len() == 1 && !here[0].passed {
+        if passed == 0 && (here.is_empty() || failed < 2) || here.len() == 1 && !here[0].passed && passed > 0 {
             checks.push(check.clone());
         }
     }
     Ok((trunk != *EMPTY_TREE && !checks.is_empty()).then_some(Job { tree: trunk, checks }))
 }
 
+/// How long it took the last time, on whatever it was. `None` if it never ran.
+pub fn took(view: &View, check: &Check) -> Result<Option<i64>> {
+    view.value("SELECT ms FROM check_runs WHERE name = ?1 AND run = ?2 ORDER BY id DESC LIMIT 1", (&check.name, &check.run))
+}
+
+/// The first trunk that shows how it is tested decides what has to pass from then on. Afterwards
+/// that is up to people, also if they want no checks.
+pub fn find(project: &Project) -> Result<()> {
+    let found = project.read(|view| {
+        if view.value::<i64>("SELECT 1 FROM settings WHERE key = 'guessed'", ())?.is_some() {
+            return Ok(None);
+        }
+        let mut policy = (*project.policy()).clone();
+        if policy.checks.is_empty() {
+            let trunk = view.head()?.tree;
+            policy.checks = guess::checks(&|path| view.text(trunk, path));
+        }
+        Ok(Some(policy).filter(|policy| !policy.checks.is_empty()))
+    })?;
+    let Some(policy) = found else { return Ok(()) };
+    if policy != *project.policy() {
+        project.set_policy(policy)?;
+    }
+    project.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('guessed', '1')", ()).map(drop))
+}
+
 /// A check that trunk fails for sure.
 pub fn red(view: &View, trunk: Hash) -> Result<Option<(Check, CheckRun)>> {
     for check in &view.project.policy().checks {
         let mut here = runs(view, check, trunk)?;
-        if here.len() > 1 && here.iter().all(|r| !r.passed) {
+        if here.len() > 1 && !never_passed(view, check)? && here.iter().all(|r| !r.passed) {
             return Ok(here.pop().map(|run| (check.clone(), run)));
         }
     }
@@ -166,6 +213,28 @@ pub fn results(view: &View, trunk: Hash, tree: Hash) -> Result<Reply> {
         numbers.put(&check.name, check.measure.as_ref().and_then(|m| best(m, &runs)));
     }
     Ok(reply! { "checks": checks, "numbers": numbers })
+}
+
+/// The checks that ran fewer tests than on trunk, although the tests still stand in their files.
+/// However somebody turns a test off, with a word in front of it, by the settings of its runner or
+/// by a script that ends too soon: it shows here, in any language.
+pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Result<Vec<String>> {
+    let mut found = vec![];
+    for check in needed(view, source, trunk, tree)? {
+        let most = |tree| Ok::<_, Error>(runs(view, &check, tree)?.iter().filter(|r| r.passed).map(|r| r.ran).max());
+        let (Some(here), Some(Some(before))) = (most(tree)?, most(trunk)?) else { continue };
+        let here = here.unwrap_or(0);
+        if here >= before {
+            continue;
+        }
+        let changed: Vec<String> = diff_trees(source, trunk, tree)?.into_iter().map(|d| d.path).collect();
+        let read = |tree| move |path: &str| reviews::read(source, tree, path);
+        // What went with its text is told by its text.
+        if before - here > knujia_code::tests_less(&changed.iter().map(|p| &**p).collect::<Vec<_>>(), &read(trunk), &read(tree))? {
+            found.push(format!("The check {} ran {here} tests. Without this work it runs {before}", check.name));
+        }
+    }
+    Ok(found)
 }
 
 // --- Running them ---
@@ -207,7 +276,6 @@ pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Res
             });
             let outcome = match (ready, &slot) {
                 (Ok(()), Some(slot)) => run(slot, check, stop),
-                (Err(error), _) if error.is("missing_object") => return Err(trouble(error)),
                 (ready, _) => not_run(ready.err()),
             };
             if stop.stopped() {
@@ -247,10 +315,10 @@ fn can_run(project: &Project, slots: &Slots, stop: &Stop) -> Result<()> {
 
 fn not_run(error: Option<Error>) -> Outcome {
     let why = error.map_or_else(String::new, |e| e.message.clone());
-    Outcome { ended: Ended::NotRun, seconds: 0.0, detail: format!("The hub could not run it: {why}"), output: String::new(), number: None }
+    Outcome { ended: Ended::NotRun, seconds: 0.0, detail: format!("The hub could not run it: {why}"), output: String::new(), number: None, ran: None }
 }
 
-/// The computer is in the way, so checks wait, and one of them tries again after a while.
+/// The computer is in the way, so checks wait, and try again after a while.
 #[derive(Clone, Copy, Debug)]
 pub struct Pause {
     why: Trouble,
@@ -272,20 +340,21 @@ impl Project {
         *pause = Some(Pause { why, tries, until: Instant::now() + wait });
     }
 
-    /// How long checks still have to wait. Zero means that one may try if it works again.
+    /// How long checks still have to wait. Zero means that they may try if it works again.
     pub fn paused(&self) -> Option<Duration> {
         self.pause.lock().map(|pause| pause.until.saturating_duration_since(Instant::now()))
     }
 
     /// What is wrong with this computer, for the person it belongs to. Nobody else can help.
     pub fn trouble(&self) -> Option<String> {
-        self.damage().map(|damage| damage.says).or_else(|| self.no_checks()).or_else(|| self.failing(LONG))
+        self.is_damaged().then(|| "The data of this project are damaged. Its page has a button that goes back to the last good copy.".into()).or_else(|| self.no_checks()).or_else(|| self.failing(LONG))
     }
 
-    fn no_checks(&self) -> Option<String> {
+    /// The same, if nothing can land because of it.
+    pub fn no_checks(&self) -> Option<String> {
         let pause = (*self.pause.lock())?;
         let says = match pause.why {
-            Trouble::Disk => "Your disk is full. Work goes on by itself when there is more room, best 5 GB.",
+            Trouble::Disk => "Your disk is full. Work goes on by itself when there is more room: 2 GB are enough.",
             // These often pass in a moment.
             _ if pause.tries < 3 => return None,
             Trouble::Memory => "Your computer has no memory left. Work goes on by itself when you close something.",
@@ -302,8 +371,8 @@ fn write_down(project: &Project, tree: Hash, check: &Check, outcome: &Outcome) -
     project.write(|tx| {
         let output = [&*outcome.detail, &*outcome.output].join("\n");
         tx.run(
-            "INSERT INTO check_runs (tree, name, run, passed, number, output, ms, forgotten, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
-            (tree, &check.name, &check.run, passed, outcome.number, output.trim(), (outcome.seconds * 1000.0) as i64, now()),
+            "INSERT INTO check_runs (tree, name, run, passed, number, output, ms, forgotten, at, ran) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
+            (tree, &check.name, &check.run, passed, outcome.number, output.trim(), (outcome.seconds * 1000.0) as i64, now(), outcome.ran.map(|n| n as i64)),
         )?;
         tx.ring(Topic::Landing);
         let other: Option<String> = tx.value("SELECT output FROM check_runs WHERE tree = ?1 AND name = ?2 AND run = ?3 AND passed <> ?4 LIMIT 1", (tree, &check.name, &check.run, passed))?;
@@ -322,7 +391,7 @@ fn hub() -> Caller {
 
 /// It failed and passed on the very same files. Nobody is to blame, but somebody should repair it.
 fn flaky(tx: &Tx, check: &Check, output: &str) -> Result<()> {
-    let title = format!("The check \"{}\" is flaky", check.name);
+    let title = is_flaky(check);
     // If the team said that it doesn't matter, it doesn't come up again.
     if tx.value::<i64>("SELECT 1 FROM tasks WHERE made_by = '' AND title = ?1 AND state <> 'done'", (&title,))?.is_none() {
         let spec = format!("`{}` failed and passed on the very same files. Nothing was held up by it, but everybody waits longer. This is how it failed:\n\n{output}", check.run);
@@ -349,6 +418,22 @@ pub fn ask_for_repair(tx: &Tx, check: &Check, run: &CheckRun) -> Result<()> {
     tasks::is_urgent(tx, task.id)
 }
 
+/// The task to repair trunk, if it is still there although trunk passes.
+pub fn is_repaired(view: &View, trunk: Hash) -> Result<Option<i64>> {
+    for check in &view.project.policy().checks {
+        if let Some((task, true)) = repair(view, check)?
+            && runs(view, check, trunk)?.iter().any(|r| r.passed)
+        {
+            return Ok(Some(task));
+        }
+    }
+    Ok(None)
+}
+
+fn is_flaky(check: &Check) -> String {
+    format!("The check \"{}\" is flaky", check.name)
+}
+
 fn repairs(check: &Check) -> String {
     format!("repairs {}", check.name)
 }
@@ -359,14 +444,42 @@ pub fn forget(tx: &Tx, tree: Hash) -> Result<()> {
     Ok(())
 }
 
+/// Who else is mending a check that trunk fails, or that is flaky. Two are one too many.
+fn on_it(view: &View, check: &Check, but: &str) -> Result<Option<String>> {
+    let task: Option<Task> = view.first(
+        "WHERE state = 'taken' AND made_by = '' AND agent <> ?3 AND (title = ?1 OR id = (SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?2)) ORDER BY id DESC LIMIT 1",
+        (is_flaky(check), repairs(check), but),
+    )?;
+    Ok(task.and_then(|t| Some(format!("{} {}: {} is on it already.", t.id, t.title, t.agent?))))
+}
+
+/// Why nothing lands at the moment, for somebody who can't do anything about it.
+pub fn held_up(view: &View, who: &str) -> Result<Option<String>> {
+    if let Some(trouble) = view.project.no_checks() {
+        return Ok(Some(trouble));
+    }
+    let Some((check, _)) = red(view, view.head()?.tree)? else { return Ok(None) };
+    let Some((task, true)) = repair(view, &check)? else { return Ok(None) };
+    let task = view.task(TaskId(task))?;
+    let on_it = task.agent.as_deref().unwrap_or("nobody");
+    Ok((on_it != who).then(|| format!("Trunk fails the check \"{}\": {on_it} is on {}.", check.name, task.id)))
+}
+
 /// A failed check as its author needs it.
-pub fn explain(failure: &Failure) -> Reply {
+pub fn explain(view: &View, failure: &Failure, author: &str) -> Result<Reply> {
     let Failure { check, run, trunk_number, .. } = failure;
     let number = trunk_number.zip(run.number).zip(check.measure.as_ref()).map(|((before, now), m)| {
         let unit = &m.unit;
         format!("{now} {unit}, and trunk has {before} {unit}. The goal is {} {unit} or {}.", m.goal, if m.more { "more" } else { "less" })
     });
-    reply! { "check": &check.name, "run": &check.run, "number": number, "output": if run.passed { "" } else { &run.output }, "on_trunk": failure.red.then_some("Trunk fails it too.") }
+    Ok(reply! {
+        "check": &check.name,
+        "run": &check.run,
+        "number": number,
+        "output": if run.passed { "" } else { &run.output },
+        "on_trunk": failure.red.then_some("Trunk fails it too."),
+        "repair": on_it(view, check, author)?,
+    })
 }
 
 #[cfg(test)]

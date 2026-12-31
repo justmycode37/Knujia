@@ -14,13 +14,12 @@ use crate::{checking, mind};
 use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, diff_trees};
 use knujia_core::policy::{Policy, Remote};
-use knujia_core::time::{Millis, now};
+use knujia_core::time::now;
 use knujia_core::{Error, Hash, Result, err};
 use knujia_git::Mirror;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Params, ToSql};
-use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -37,6 +36,9 @@ const STEPS: &[&str] = &[
      CREATE INDEX IF NOT EXISTS submissions_task ON submissions (task) WHERE task IS NOT NULL;
      CREATE INDEX IF NOT EXISTS tasks_wish ON tasks (id) WHERE wish <> '' AND state IN ('open', 'taken');
      CREATE INDEX IF NOT EXISTS changes_agent ON changes (agent, id DESC);",
+    // How many tests its runner said it ran.
+    "ALTER TABLE check_runs ADD COLUMN ran INTEGER;",
+    "CREATE INDEX IF NOT EXISTS submissions_undoes ON submissions (undoes) WHERE undoes IS NOT NULL;",
 ];
 
 pub struct Project {
@@ -67,7 +69,7 @@ pub struct Project {
 impl Project {
     pub fn open(name: &str, path: &Path, host: Option<Arc<dyn Host>>) -> Result<Arc<Project>> {
         let db = Db::open(path, STEPS)?;
-        let newest = db.read(|db| Ok(db.query_one("SELECT coalesce(max(id), 0) FROM objects", (), |row| row.get(0))?))?;
+        let care = Care::new(&db)?;
         // <home>/hub/projects/<name>.db
         let home = path.ancestors().nth(3).unwrap_or(Path::new("")).to_path_buf();
         let index = Index::open(path)?;
@@ -75,7 +77,7 @@ impl Project {
             name: name.into(),
             db,
             cache: Cache::default(),
-            care: Care::new(newest),
+            care,
             dir: path.ancestors().nth(2).unwrap_or(Path::new("")).into(),
             mirror: Mutex::default(),
             failing: Mutex::default(),
@@ -92,10 +94,11 @@ impl Project {
         });
         let policy = project.write(|tx| {
             if tx.value::<i64>("SELECT 1 FROM changes LIMIT 1", ())?.is_none() {
-                tx.add_change(NewChange { kind: ChangeKind::Start, summary: format!("The beginning of {name}"), ..NewChange::default() })?;
+                tx.add_change(Change { summary: format!("The beginning of {name}"), ..Change::new(ChangeKind::Start, *EMPTY_TREE) })?;
             }
             tx.value::<Json<Policy>>("SELECT value FROM settings WHERE key = 'policy'", ())
         })?;
+        project.presence.goes_on(project.read(|view| view.all("", ()))?);
         *project.policy.write() = Arc::new(policy.unwrap_or_default().0);
         Ok(project)
     }
@@ -152,10 +155,6 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    pub(crate) fn db(&self) -> &Connection {
-        self.db
-    }
-
     /// Rows of a table: `view.all::<Task>("WHERE state = 'open' ORDER BY id", ())`.
     pub fn all<T: Row>(&self, rest: &str, params: impl Params) -> Result<Vec<T>> {
         let mut statement = self.db.prepare_cached(&select::<T>(rest))?;
@@ -234,6 +233,10 @@ impl View<'_> {
         self.first("WHERE name = ?1", (name,))
     }
 
+    pub fn is_person(&self, name: &str) -> Result<bool> {
+        Ok(self.agent(name)?.is_some_and(|agent| agent.person))
+    }
+
     /// The newest change on trunk.
     pub fn head(&self) -> Result<Change> {
         self.first("ORDER BY id DESC LIMIT 1", ())?.ok_or_else(|| err!("damaged", "This project has no beginning.").status(500))
@@ -249,7 +252,7 @@ impl View<'_> {
     }
 }
 
-fn select<T: Row>(rest: &str) -> String {
+pub(crate) fn select<T: Row>(rest: &str) -> String {
     format!("SELECT {} FROM {} {rest}", T::COLUMNS, T::TABLE)
 }
 
@@ -300,25 +303,10 @@ impl Tx<'_> {
     }
 
     /// Adds a change to the end of trunk.
-    pub fn add_change(&self, new: NewChange) -> Result<Change> {
+    pub fn add_change(&self, mut change: Change) -> Result<Change> {
         let before: Option<Change> = self.first("ORDER BY id DESC LIMIT 1", ())?;
         let (parent, old_tree) = before.as_ref().map_or((ChangeId(0), *EMPTY_TREE), |c| (c.id, c.tree));
-        let mut change = Change {
-            id: ChangeId(parent.0 + 1),
-            hash: *EMPTY_TREE,
-            tree: new.tree,
-            kind: new.kind,
-            agent: new.agent,
-            model: new.model,
-            task: new.task,
-            submission: new.submission,
-            summary: new.summary,
-            why: new.why,
-            ruled_out: new.ruled_out,
-            people: new.people,
-            detail: Json(new.detail),
-            at: new.at.unwrap_or_else(now),
-        };
+        change.id = ChangeId(parent.0 + 1);
         change.hash = chain(before.as_ref().map(|c| c.hash), &change)?;
         let c = &change;
         self.run(
@@ -335,43 +323,6 @@ impl Tx<'_> {
             self.run("INSERT INTO change_paths (path, change, moved_from) VALUES (?1, ?2, ?3)", (self.path_id(&delta.path)?, change.id, from))?;
         }
         Ok(change)
-    }
-}
-
-/// What [`Tx::add_change`] needs to know. The rest it finds out.
-#[derive(Clone, Debug)]
-pub struct NewChange {
-    pub kind: ChangeKind,
-    pub tree: Hash,
-    pub agent: String,
-    pub model: String,
-    pub task: Option<TaskId>,
-    pub submission: Option<SubmissionId>,
-    pub summary: String,
-    pub why: String,
-    pub ruled_out: String,
-    pub people: String,
-    pub detail: serde_json::Map<String, Value>,
-    /// The default is now.
-    pub at: Option<Millis>,
-}
-
-impl Default for NewChange {
-    fn default() -> NewChange {
-        NewChange {
-            kind: ChangeKind::Land,
-            tree: *EMPTY_TREE,
-            agent: String::new(),
-            model: String::new(),
-            task: None,
-            submission: None,
-            summary: String::new(),
-            why: String::new(),
-            ruled_out: String::new(),
-            people: String::new(),
-            detail: serde_json::Map::new(),
-            at: None,
-        }
     }
 }
 

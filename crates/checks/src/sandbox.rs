@@ -5,12 +5,19 @@
 //!
 //! On macOS that is Seatbelt. It can't be put inside another one, so a hub that runs in one (our own
 //! tests do, as a check) starts its commands without: the outer one holds them. One gap is left,
-//! because there is no rule for it: a process can read the environment of others of the same person.
+//! because no rule closes it: a process can read the arguments and variables of others of the same
+//! person. So nothing secret belongs in either.
 //!
-//! On Linux it is Landlock, from Linux 5.13. Signals to others are only refused from 6.12. Sockets
-//! that are files, such as Docker's, it can't refuse: a check may use them, an agent gets none at all.
+//! On Linux it is Landlock, from Linux 5.13. Without it nothing runs. Signals to others are only
+//! refused from 6.12. Sockets that are files, such as Docker's, it can't refuse: a check may use
+//! them, an agent gets none at all.
 
 use crate::Slot;
+use crate::slots::make_dir;
+use knujia_core::{Hash, Result, fail};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,9 +25,10 @@ use std::process::Command;
 const PASSED_ON: [&str; 10] =
     ["USER", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JAVA_HOME", "DEVELOPER_DIR", "SDKROOT"];
 
-/// Where tools live in a person's home. Commands see them in theirs, but can't change them.
-pub const TOOLS: [&str; 24] = [
-    ".asdf", ".bun/bin", ".cargo/bin", ".deno/bin", ".dotnet", ".local/bin", ".local/share/fnm", ".local/share/mise", ".local/share/uv", ".nvm", ".opam", ".pyenv", ".rbenv",
+/// Where tools live in a person's home. Commands see them in theirs, but can't change them. Named
+/// closely, because some keep sign-ins next to them.
+pub const TOOLS: [&str; 25] = [
+    ".asdf", ".bun/bin", ".cargo/bin", ".deno/bin", ".dotnet", ".local/bin", ".local/share/fnm", ".local/share/mise", ".local/share/uv/python", ".local/share/uv/tools", ".nvm", ".opam", ".pyenv", ".rbenv",
     ".rustup", ".sdkman", ".swiftly", ".volta", "Android/Sdk", "Library/Android/sdk", "Library/Java", "go/bin", "go/pkg/mod/golang.org", "miniconda3", "sdk",
 ];
 
@@ -31,21 +39,54 @@ pub struct Walls {
     pub closed: Vec<PathBuf>,
     /// Lies in what is closed, and can be read.
     pub open: Vec<PathBuf>,
-    /// Can be read and written.
+    /// Directories that can be read and written, but not removed or replaced: the next one to work
+    /// there would follow whatever stands in their place.
     pub own: Vec<PathBuf>,
-    /// Can only be written: whoever may do that belongs to this.
+    /// A file next to what is its own, that it can only write to. Whoever may do that belongs to
+    /// this, and that is how [`sweep`] finds it.
     pub alive: Option<PathBuf>,
     /// No sockets that are files on Linux, not even its own, because they can't be told from those
     /// of others. Behind some of them somebody starts whatever they are asked to, without walls.
     pub no_sockets: bool,
 }
 
-/// Puts a program behind walls. Call it before the program is added as an argument. Whoever is in a
+/// Puts a program behind walls, with a home and a place for temporary files below `dir`, which are
+/// made if they aren't there. Call it before the program is added as an argument. Whoever is in a
 /// sandbox already stays in that one.
-pub fn confine(command: &mut Command, walls: &Walls) {
+pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp: &str) -> Result<()> {
     // Both systems know only real paths.
     let real = |paths: &[PathBuf]| paths.iter().map(|path| path.canonicalize().unwrap_or_else(|_| path.clone())).collect();
-    system::confine(command, &Walls { closed: real(&walls.closed), open: real(&walls.open), own: real(&walls.own), ..walls.clone() });
+    let closed = [&walls.closed[..], &shared()].concat();
+    let own = walls.own.iter().map(|path| itself(path)).collect::<Result<_>>()?;
+    let alive = walls.alive.as_deref().map(real_file);
+    if let Some(alive) = alive.as_ref().filter(|alive| !alive.exists()) {
+        fs::write(alive, "")?;
+    }
+    system::confine(command, &Walls { closed: real(&closed), open: real(&walls.open), own, alive: alive.clone(), ..walls.clone() })?;
+    make_dir(dir, home)?;
+    make_dir(dir, tmp)?;
+    live_in(command, &dir.join(home), &dir.join(tmp), alive.as_deref())
+}
+
+/// The real path of a file that may not be there yet.
+fn real_file(path: &Path) -> PathBuf {
+    path.parent().and_then(|dir| dir.canonicalize().ok()).map_or_else(|| path.into(), |dir| dir.join(path.file_name().unwrap_or_default()))
+}
+
+/// The real path of a directory that is no link itself. Whoever was in there before may have put one
+/// in its place, and its target would be open to the next.
+fn itself(path: &Path) -> Result<PathBuf> {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        fail!("not_a_directory", "Something else is where the directory {} should be, or a link.", path.display());
+    }
+    Ok(path.canonicalize()?)
+}
+
+/// Where everybody leaves files for a while, and other disks. Nobody knows what others have there.
+fn shared() -> Vec<PathBuf> {
+    let others: &[&str] = if cfg!(target_os = "macos") { &["/Volumes"] } else { &["/media", "/mnt"] };
+    let temporary = [Some(std::env::temp_dir()), system::temporary()].into_iter().flatten();
+    ["/tmp", "/var/tmp"].iter().chain(others).map(PathBuf::from).chain(temporary).collect()
 }
 
 fn walls_of(slot: &Slot) -> Walls {
@@ -53,27 +94,25 @@ fn walls_of(slot: &Slot) -> Walls {
         closed: [&[slot.person().into(), slot.dir().into()], slot.closed()].concat(),
         open: tools(slot.person()),
         own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into_iter().chain(slot.data.clone()).collect(),
-        alive: Some(slot.dir().join("alive")),
+        alive: Some(slot.alive()),
         no_sockets: false,
     }
 }
 
 /// The command for a slot, to which the program and its arguments are added.
-pub fn command(slot: &Slot) -> Command {
+pub fn command(slot: &Slot) -> Result<Command> {
     let mut command = Command::new("nice");
     command.args(["-n", "10"]);
-    confine(&mut command, &walls_of(slot));
-    live_in(&mut command, &slot.dir().join("home"), &slot.dir().join("tmp"));
-    command.current_dir(slot.files()).env(MARK, slot.dir()).envs([("CI", "1"), ("TZ", "UTC")]);
+    confine(&mut command, &walls_of(slot), slot.dir(), "home", "tmp")?;
+    command.current_dir(slot.files()).envs([("CI", "1"), ("TZ", "UTC")]);
     command.envs(slot.data.iter().map(|data| ("DATA", data)));
-    command
+    Ok(command)
 }
 
 /// Gives a program a home that isn't the person's, and of the hub's variables only the harmless ones.
-pub fn live_in(command: &mut Command, home: &Path, tmp: &Path) {
+fn live_in(command: &mut Command, home: &Path, tmp: &Path, alive: Option<&Path>) -> Result<()> {
     command.env_clear();
     command.envs(PASSED_ON.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
-    command.env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()));
     // Apple's libraries don't look at HOME. Xcode's tools keep their paths in a file, and otherwise
     // complain that they can't write elsewhere.
     command.env("HOME", home).env("CFFIXED_USER_HOME", home).env("xcrun_db", home.join(".xcrun_db")).env("TMPDIR", tmp).env("SHELL", "/bin/sh");
@@ -82,10 +121,59 @@ pub fn live_in(command: &mut Command, home: &Path, tmp: &Path) {
     // Chrome doesn't look at TMPDIR, and agents try pages in it.
     command.env("MAC_CHROMIUM_TMPDIR", tmp);
     command.envs([("TERM", "dumb"), ("NO_COLOR", "1"), ("LANG", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })]);
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+    if !cfg!(target_os = "macos") {
+        command.env("PATH", path);
+        return Ok(());
+    }
+    make_dir(home, "bin")?;
+    let bin = home.join("bin");
+    // Shells that people log in with, and Codex uses, put the system's directories first again.
+    let first = "PATH=\"$HOME/bin:$PATH\"\n";
+    for (name, text) in [("bin/mktemp", MKTEMP), (".zprofile", first), (".profile", first)] {
+        let path = home.join(name);
+        crate::slots::remove(&path);
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o755).open(path)?.write_all(text.as_bytes())?;
+    }
+    let path = std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&path))).unwrap_or(path);
+    command.env("PATH", path);
+    // Neither do they look at TMPDIR, but they can be given a name below where they put their files.
+    // Whoever is in a sandbox already can't, and may not know it: a hub drops most variables.
+    let outer = std::env::var_os(SUFFIX);
+    let link = alive.and_then(temporary_link).filter(|link| {
+        _ = fs::remove_file(link);
+        outer.is_none() && std::os::unix::fs::symlink(tmp, link).is_ok()
+    });
+    if let Some(name) = link.as_deref().and_then(Path::file_name).or(outer.as_deref()) {
+        command.env(SUFFIX, name);
+    }
+    if let Some(link) = &link {
+        // Also much shorter: a socket's path may have 104 letters, and the directory of an agent can
+        // take most of them. With a slash, because that of the system has one, and for `find`.
+        // Chrome wants to be told apart from all others.
+        ["TMPDIR", "MAC_CHROMIUM_TMPDIR"].iter().for_each(|name| _ = command.env(name, link.join("")));
+    }
+    Ok(())
 }
 
-/// Says which slot a process belongs to.
-const MARK: &str = "KNUJIA_SLOT";
+/// Leads Apple's libraries to the TMPDIR of whoever belongs to this file.
+pub fn temporary_link(alive: &Path) -> Option<PathBuf> {
+    Some(system::temporary()?.join(format!("kn-{}", &Hash::of(real_file(alive).as_os_str().as_encoded_bytes()).to_string()[..8])))
+}
+
+const SUFFIX: &str = "DIRHELPER_USER_DIR_SUFFIX";
+
+/// That of macOS doesn't look at TMPDIR. Whoever names a place gets it.
+const MKTEMP: &str = r#"#!/bin/sh
+for word; do
+    case $word in
+    -*t*) break ;;
+    -*) ;;
+    *) exec /usr/bin/mktemp "$@" ;;
+    esac
+done
+exec /usr/bin/mktemp -p "${TMPDIR%/}" "$@"
+"#;
 
 #[cfg(target_os = "macos")]
 mod system {
@@ -98,17 +186,21 @@ mod system {
         fn sandbox_check(pid: c_int, operation: *const c_char, kind: c_int, ...) -> c_int;
     }
 
-    /// Whether this system has walls at all.
-    pub fn holds() -> bool {
-        true
-    }
-
-    pub fn confine(command: &mut Command, walls: &Walls) {
+    pub fn confine(command: &mut Command, walls: &Walls) -> Result<()> {
         // SAFETY: asks about this process, with no operation and so without further arguments.
         let already = unsafe { sandbox_check(std::process::id() as c_int, std::ptr::null(), 0) } != 0;
         if !already {
             command.args(["/usr/bin/sandbox-exec", "-p", &profile(walls)]);
         }
+        Ok(())
+    }
+
+    /// Where Apple's libraries put temporary files, whatever TMPDIR says.
+    pub fn temporary() -> Option<PathBuf> {
+        let mut text = [0u8; 1024];
+        // SAFETY: it writes no more than the size it is given, and ends the text with a zero.
+        let length = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, text.as_mut_ptr().cast(), text.len()) };
+        CStr::from_bytes_until_nul(&text).ok().filter(|_| length > 0).map(|text| Path::new(std::ffi::OsStr::from_bytes(text.to_bytes())).into())
     }
 
     /// The last rule that fits counts.
@@ -116,10 +208,10 @@ mod system {
         let below = |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<String>();
         let (closed, open, own) = (below(&walls.closed), below(&walls.open), below(&walls.own));
         let alive = walls.alive.iter().map(|path| format!("(allow file-write-data (literal {}))", quoted(path))).collect::<String>();
-        let random = "[A-Za-z0-9]".repeat(10);
+        let roots = walls.own.iter().map(|path| format!("(literal {})", quoted(path))).collect::<String>();
+        let roots = if roots.is_empty() { roots } else { format!("(deny file-write-unlink file-write-create {roots})") };
         // `ps` belongs to root, and nothing like that starts in a sandbox. Tests ask it whether their
         // server has ended. It tells them nothing that they couldn't find out themselves.
-        // `mktemp` and Apple's libraries ignore TMPDIR, so their names are allowed where they put them.
         // Some programs need the keychain's service to check certificates. It only gives away what is
         // in files that one can read, and those of the person are closed.
         // Sockets that are files belong to others: Docker, the SSH agent.
@@ -129,12 +221,11 @@ mod system {
             (allow file-read-metadata {closed})
             (allow file-read* {open} (literal "/dev/null"))
             (deny file-write*)
-            (allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/([^/]*\.{random}|TemporaryItems/NSIRD_[^/]*)(/|$)"))
             (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/ptmx")
                 (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
             (allow pseudo-tty)
             (deny file-read* file-write* (literal "/dev/tty"))
-            (allow file-read* file-write* {own})
+            (allow file-read* file-write* {own}) {roots}
             {alive}
             (deny signal) (allow signal (target same-sandbox))
             (allow process-exec (with no-sandbox) (literal "/bin/ps"))
@@ -151,18 +242,18 @@ mod system {
 
     /// Whatever was started in a slot can't leave its sandbox, so that is how it is found, even when
     /// it has left its process group and its parent is gone.
-    pub fn belongs(pid: i32, slot: &Path) -> bool {
-        let may_write = |name: &str| {
-            let path = CString::new(slot.join(name).as_os_str().as_bytes()).unwrap_or_default();
+    pub fn belongs(pid: i32, alive: &Path) -> bool {
+        let may_write = |path: &Path| {
+            let path = CString::new(path.as_os_str().as_bytes()).unwrap_or_default();
             let operation: &CStr = c"file-write-data";
             const PATH: c_int = 1;
             // SAFETY: a path is what this kind of question takes, and both texts live until it is answered.
             unsafe { sandbox_check(pid, operation.as_ptr(), PATH, path.as_ptr()) == 0 }
         };
-        // SAFETY: as above, a question without further arguments. Without it, a slot that vanishes
+        // SAFETY: as above, a question without further arguments. Without it, a file that vanishes
         // between the two others would make every process look as if it belonged to it.
         let confined = unsafe { sandbox_check(pid, std::ptr::null(), 0) } == 1;
-        confined && may_write("alive") && !may_write("")
+        confined && may_write(alive) && !alive.parent().is_some_and(may_write)
     }
 
     pub fn processes() -> Vec<i32> {
@@ -179,9 +270,10 @@ mod system {
 #[cfg(target_os = "linux")]
 mod system {
     use super::*;
+    use knujia_core::err;
     use rustix::fd::{AsRawFd, FromRawFd, OwnedFd};
     use rustix::fs::{Mode, OFlags};
-    use std::io::{Error, Result};
+    use std::io::Error;
     use std::os::unix::process::CommandExt;
 
     const READ: u64 = 0b1101;
@@ -205,39 +297,45 @@ mod system {
     }
 
     /// Which Landlock this Linux has, if any.
-    fn version() -> Option<i64> {
+    fn version() -> std::io::Result<i64> {
         // SAFETY: with this flag it only asks for the version and takes no memory.
-        check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0, 1) }).ok()
+        check(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0, 1) })
     }
 
-    /// Whether this system has walls at all.
-    pub fn holds() -> bool {
-        version().is_some()
-    }
-
-    pub fn confine(command: &mut Command, walls: &Walls) {
-        let (rules, no_sockets) = (rules(walls), walls.no_sockets);
+    pub fn confine(command: &mut Command, walls: &Walls) -> Result<()> {
+        let rules = rules(walls).map_err(|error| {
+            err!("no_walls", "This Linux can't keep programs in their place: {error}").next("It takes Linux 5.13 or newer, with Landlock turned on: \"landlock\" has to be in /sys/kernel/security/lsm. Until then nothing runs here.")
+        })?;
+        let mut steps = filter(walls.no_sockets);
+        let mark = walls.alive.as_deref().map(mark);
         // SAFETY: between fork and exec it makes system calls only, and allocates nothing.
         unsafe {
             command.pre_exec(move || {
-                if let Some(rules) = &rules {
-                    check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
-                    check(libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0))?;
+                if let Some(mark) = mark {
+                    let limit = libc::rlimit { rlim_cur: mark, rlim_max: mark };
+                    // Inside of another one it can't be set, and the outer one ends everything.
+                    libc::setrlimit(libc::RLIMIT_LOCKS, &raw const limit);
                 }
-                if no_sockets {
-                    refuse_sockets()?;
-                }
+                check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
+                check(libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0))?;
+                let filter = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
+                check(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const filter).into())?;
                 Ok(())
             });
         }
+        Ok(())
     }
 
-    fn check(result: i64) -> Result<i64> {
+    /// TMPDIR counts for everybody here.
+    pub fn temporary() -> Option<PathBuf> {
+        None
+    }
+
+    fn check(result: i64) -> std::io::Result<i64> {
         if result < 0 { Err(Error::last_os_error()) } else { Ok(result) }
     }
 
-    /// `None` if this Linux has no Landlock.
-    fn rules(walls: &Walls) -> Option<OwnedFd> {
+    fn rules(walls: &Walls) -> std::io::Result<OwnedFd> {
         let version = version()?;
         let known = match version {
             ..=1 => (1 << 13) - 1,
@@ -248,9 +346,9 @@ mod system {
         let rules = Rules { files: known, network: 0, scoped: if version >= 6 { 3 } else { 0 } };
         let size = if version >= 6 { size_of::<Rules>() } else { size_of::<u64>() };
         // SAFETY: `rules` is what the call expects, at least `size` long. The result is a new descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(check(libc::syscall(libc::SYS_landlock_create_ruleset, &raw const rules, size, 0)).ok()? as i32) };
+        let fd = unsafe { OwnedFd::from_raw_fd(check(libc::syscall(libc::SYS_landlock_create_ruleset, &raw const rules, size, 0))? as i32) };
         let allow = |path: &Path, rights: u64| {
-            let Ok(at) = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) else { return };
+            let Ok(at) = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty()) else { return };
             let rights = if path.is_dir() { rights } else { rights & FILE };
             let rule = Rule { allowed: rights & known, beneath: at.as_raw_fd() };
             // SAFETY: a rule of kind 1 is what `Rule` is, and `at` is open until the call returns.
@@ -260,8 +358,8 @@ mod system {
         around(Path::new("/"), &closed, &|path| allow(path, READ));
         walls.open.iter().for_each(|path| allow(path, READ));
         walls.own.iter().chain(&walls.alive).for_each(|path| allow(path, READ | WRITE));
-        ["null", "zero", "full", "random", "urandom", "ptmx", "pts", "shm", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
-        Some(fd)
+        ["null", "zero", "full", "random", "urandom", "ptmx", "pts", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
+        Ok(fd)
     }
 
     /// Calls `each` for everything below a directory that neither is closed nor has something closed in it.
@@ -283,43 +381,60 @@ mod system {
         _ => 0,
     };
 
-    /// From now on the kernel makes no sockets of the kind that are files. Pairs of them, with which
-    /// a program talks to those it has started, are something else.
-    fn refuse_sockets() -> Result<()> {
-        const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
-        const EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
-        const FROM: u32 = libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K;
-        const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
-        // The numbers after a comparison say how many steps to skip if it is so, and if not. What is
-        // looked at is the number of the call (at 0), the architecture (4) and the first argument (16).
-        let step = |code: u32, k: u32, so: u8, not: u8| libc::sock_filter { code: code as u16, jt: so, jf: not, k };
-        let mut steps = [
-            // Programs for other architectures have other numbers.
-            step(LOAD, 4, 0, 0),
-            step(EQUAL, ARCHITECTURE, 0, 7),
-            step(LOAD, 0, 0, 0),
-            step(FROM, 0x4000_0000, 5, 0),
-            // It makes sockets too, in its own way.
-            step(EQUAL, libc::SYS_io_uring_setup as u32, 4, 0),
-            step(EQUAL, libc::SYS_socket as u32, 0, 2),
-            step(LOAD, 16, 0, 0),
-            step(EQUAL, libc::AF_UNIX as u32, 1, 0),
-            step(RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
-            step(RETURN, libc::SECCOMP_RET_ERRNO | libc::EACCES as u32, 0, 0),
-        ];
-        let filter = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
-        // SAFETY: the filter points to its steps, which live until the kernel has copied them.
-        unsafe {
-            check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
-            check(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const filter).into())?;
+    /// What the kernel refuses from now on: calls of other architectures, which have other numbers,
+    /// changing the mark ([`mark`]), or the limits of others, and if so, sockets that are files. Pairs
+    /// of them, with which a program talks to those it has started, are something else.
+    fn filter(no_sockets: bool) -> Vec<libc::sock_filter> {
+        // Where the number of the call is, the architecture, and the lower half of each argument.
+        const CALL: u32 = 0;
+        const KIND: u32 = 4;
+        const FIRST: u32 = 16;
+        const SECOND: u32 = 24;
+        const THIRD: u32 = 32;
+        let step = |code: u32, k: u32, so: usize, not: usize| libc::sock_filter { code: code as u16, jt: so as u8, jf: not as u8, k };
+        let mut steps = vec![];
+        // Refuses a call if everything is as it says: what is there, whether it is that.
+        let mut refuse = |tests: &[(u32, u32, bool)]| {
+            for (i, (at, value, is)) in tests.iter().enumerate() {
+                // The numbers after a comparison say how many steps to skip if it is so, and if not.
+                let out = 2 * (tests.len() - i) - 1;
+                steps.push(step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, *at, 0, 0));
+                steps.push(step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, *value, if *is { 0 } else { out }, if *is { out } else { 0 }));
+            }
+            steps.push(step(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ERRNO | libc::EACCES as u32, 0, 0));
+        };
+        refuse(&[(KIND, ARCHITECTURE, false)]);
+        // On x86, every call has a second number.
+        for second in [0, 0x4000_0000] {
+            let call = |number: i64| (CALL, number as u32 | second, true);
+            let mark = libc::RLIMIT_LOCKS as u32;
+            refuse(&[call(libc::SYS_setrlimit), (FIRST, mark, true)]);
+            refuse(&[call(libc::SYS_prlimit64), (FIRST, 0, false)]);
+            // Without a third argument it only asks. That is an address, and so has two halves.
+            refuse(&[call(libc::SYS_prlimit64), (SECOND, mark, true), (THIRD, 0, false)]);
+            refuse(&[call(libc::SYS_prlimit64), (SECOND, mark, true), (THIRD + 4, 0, false)]);
+            if no_sockets {
+                refuse(&[call(libc::SYS_socket), (FIRST, libc::AF_UNIX as u32, true)]);
+                // It makes sockets too, in its own way.
+                refuse(&[call(libc::SYS_io_uring_setup)]);
+            }
         }
-        Ok(())
+        steps.push(step(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0));
+        steps
     }
 
-    /// Whatever was started in a slot has inherited its mark.
-    pub fn belongs(pid: i32, slot: &Path) -> bool {
-        let mark = format!("{MARK}={}", slot.display());
-        std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| env.split(|c| *c == 0).any(|entry| entry == mark.as_bytes()))
+    /// Whatever a program starts inherits its limits, and one of them has meant nothing since Linux
+    /// 2.4: how many locks it may have. So it says to whom a process belongs, even when that has left
+    /// its process group and its parent is gone. Variables would do, but anybody can drop those.
+    fn mark(alive: &Path) -> u64 {
+        let hash = Hash::of(alive.as_os_str().as_encoded_bytes()).0;
+        u64::from_le_bytes(std::array::from_fn(|i| hash[i])) >> 2
+    }
+
+    pub fn belongs(pid: i32, alive: &Path) -> bool {
+        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap_or_default();
+        let mark = mark(alive).to_string();
+        limits.lines().find_map(|line| line.strip_prefix("Max file locks")).is_some_and(|line| line.split_whitespace().nth(1) == Some(&mark))
     }
 
     pub fn processes() -> Vec<i32> {
@@ -327,20 +442,21 @@ mod system {
     }
 }
 
-pub use system::holds;
 use system::{belongs, processes};
 
-/// Ends everything that still runs in a slot, also what has left its process group.
-pub fn sweep(slot: &Path) {
+/// Ends everything that belongs to a file ([`Walls::alive`]), also what has left its process group.
+pub fn sweep(alive: &Path) {
+    let alive = &real_file(alive);
     // Until nobody is found: a signal takes a moment, and one of them may just have started another.
     for _ in 0..1000 {
-        let left: Vec<_> = processes().into_iter().filter(|pid| *pid > 1 && belongs(*pid, slot)).filter_map(rustix::process::Pid::from_raw).collect();
+        let left: Vec<_> = processes().into_iter().filter(|pid| *pid > 1 && belongs(*pid, alive)).filter_map(rustix::process::Pid::from_raw).collect();
         if left.is_empty() {
             break;
         }
         left.iter().for_each(|pid| _ = rustix::process::kill_process(*pid, rustix::process::Signal::KILL));
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    _ = temporary_link(alive).map(fs::remove_file);
 }
 
 /// What a command may read in the person's home: tools, and what is on the PATH.

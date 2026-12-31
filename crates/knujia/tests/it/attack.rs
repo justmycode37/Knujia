@@ -3,6 +3,7 @@
 use crate::player::{Player, wait_for};
 use crate::truth;
 use crate::world::World;
+use knujia_core::Hash;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -137,14 +138,14 @@ fn the_keeper_follows_no_link_that_an_agent_has_laid() {
     ben.start("Lead it out");
     let outside = world.dir.with_file_name("outside");
     let own = ben.dir.join(".knujia/desk");
-    for name in ["", "got", "read", "lock", "index", "index.new", "moving", "moving/new", "kept", "left_out.json"] {
+    for name in ["", "got", "read", "lock", "index", "index.new", "moving", "moving/new", "kept"] {
         _ = fs::remove_dir_all(&outside);
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("letter"), "dear\n").unwrap();
         let link = if name.is_empty() { own.clone() } else { own.join(name) };
         let before = ben.dir.join(".knujia/before");
         let was_there = fs::rename(&link, &before).is_ok();
-        let is_file = ["lock", "index", "index.new", "left_out.json"].contains(&name);
+        let is_file = ["lock", "index", "index.new"].contains(&name);
         symlink(if is_file { outside.join("letter") } else { outside.clone() }, &link).unwrap();
         ben.write("a.txt", &format!("{name}\n"));
         // They may say that something is wrong.
@@ -171,11 +172,18 @@ fn an_agent_who_lays_pipes_holds_up_only_itself() {
     kim.start("Go on");
     // The next hub has nothing open yet.
     world.kill_hub();
-    for name in ["config.json", "desk/index", "desk/lock"] {
+    let pipe = |name: &str| {
         let path = ben.dir.join(".knujia").join(name);
-        fs::remove_file(&path).unwrap();
+        _ = fs::remove_file(&path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert!(Command::new("/usr/bin/mkfifo").arg(path).status().unwrap().success());
-    }
+    };
+    ["desk/program", "desk/got/0123456789abcdef01234567", "desk/read/0123456789abcdef01234567"].iter().for_each(|name| pipe(name));
+    kim.ok(&["save"]);
+    let (status, said) = world.post(&token(&ben), "here/save", &json!({ "dir": ben.dir, "args": {}, "quick": false }).to_string());
+    assert_eq!(status, 200, "{said}");
+    world.kill_hub();
+    ["config.json", "desk/index", "desk/lock"].iter().for_each(|name| pipe(name));
     kim.ok(&["save"]);
     kim.write("a.txt", "b\n");
     wait_for("the keeper", || truth::holds(&world, &kim)["a.txt"] == "b\n");
@@ -204,6 +212,30 @@ fn strange_files_are_said_and_hold_nobody_up() {
     world.person().ok(&["save"]);
     assert_eq!(world.person().read("a.txt"), "b\n");
     fs::set_permissions(at("locked"), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The agent's own program reads what is to prove something, with the rights that it has.
+#[test]
+fn the_keeper_reads_no_proof_for_an_agent() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let ben = world.agent("ben");
+    ben.start("Read their letters");
+    ben.write("a.txt", "b\n");
+    let letter = world.dir.with_file_name("letter.png");
+    fs::write(&letter, "dear").unwrap();
+    symlink(&letter, ben.dir.join(".knujia/link.png")).unwrap();
+    ben.write("p.png", "");
+    // Its hash stood in what the last one answers, and with it anybody gets the contents.
+    let hash = Hash::of(b"dear");
+    for proof in [letter.to_str().unwrap(), "../../../../letter.png", ".knujia/link.png", ".knujia/link.png -> p.png", "letter -> p.png"] {
+        _ = symlink(&letter, ben.dir.join("letter"));
+        let args = json!({ "summary": "x", "why": "y", "proof": [proof] });
+        let (status, said) = world.post(&token(&ben), "here/land", &json!({ "dir": ben.dir, "args": args, "quick": false }).to_string());
+        assert!(status >= 400 && !said.to_string().contains(&hash.to_string()), "{proof}: {said}");
+        let (status, said) = world.post(&token(&ben), "p/p/fetch", &json!({ "blobs": [hash] }).to_string());
+        assert_eq!((status, &said["code"]), (404, &json!("missing_object")), "{proof}");
+    }
+    ben.ok(&["land", "Proven", "Because.", "--proof", letter.to_str().unwrap()]);
 }
 
 /// Somebody downloads a repository with its `.git` directory, and says knujia in there.

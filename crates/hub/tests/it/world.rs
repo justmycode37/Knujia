@@ -57,6 +57,13 @@ impl World {
         self.project.set_policy(self.project.policy().with(set.as_object().unwrap()).unwrap()).unwrap();
     }
 
+    /// Only a check that has passed here before says something when it fails.
+    pub fn once_it_passed(&self) {
+        let check = &self.project.policy().checks[0];
+        let before = knujia_core::Hash::of(b"before");
+        self.project.write(|tx| tx.run("INSERT INTO check_runs (tree, name, run, passed, output, ms, at) VALUES (?1, ?2, ?3, 1, '', 1, 0)", (before, &check.name, &check.run)).map(drop)).unwrap();
+    }
+
     /// Every snapshot has to pass this command, with sh.
     pub fn check(&self, run: &str) {
         self.rules(json!({ "checks": [{ "name": "test", "run": run }] }));

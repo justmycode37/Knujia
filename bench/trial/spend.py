@@ -26,7 +26,7 @@ def sort_call(name, given, output, is_error, state):
             return {"learning": 1}
         if state.pop("refused", None) == word:
             return {"learning": 1}
-        if word == "start" and "nothing:" in output[:60]:
+        if word == "start" and "nothing:" in output[:300]:
             return {"waiting": 1}
         return {"versions": 1}
     if name != "Bash":
@@ -66,7 +66,8 @@ def spend(file):
                 elif part["type"] == "text" and order:
                     feedback.append((len(order), part["text"]))
         elif e["type"] == "result":
-            final = e["usage"]
+            # More than one if something it had left running woke it up again.
+            final = Counter(final or {}) + Counter({k: v for k, v in e["usage"].items() if isinstance(v, int)})
     size = lambda usage: sum(usage.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
     cost, count, tools = Counter(), Counter(), defaultdict(lambda: [0, 0, 0])
     if not order:
@@ -96,6 +97,13 @@ def spend(file):
                 kinds[kind] += share
             word = part["name"].removeprefix("mcp__knujia__") if part["name"].startswith("mcp") else " ".join(re.sub(r"^cd [^&]*&& ", "", part["input"].get("command", part["name"])).split()[:2])
             tool = tools[word if set(shares) - {"work", "again"} else "work"]
+            # What a reply brings about others came along with it, whatever the call was.
+            news = len(output.partition("\nnews:")[2]) / 3.5 if part["name"].startswith("mcp") else 0
+            if news:
+                price_of_news = news * (2 + 0.1 * max(0, left - 1))
+                told = tools["(news)"]
+                told[0], told[1], told[2] = told[0] + 1, told[1] + news, told[2] + price_of_news
+                came, price = came - news, price - price_of_news
             tool[0], tool[1], tool[2] = tool[0] + 1, tool[1] + came, tool[2] + price
         total = sum(kinds.values())
         kinds = Counter({k: v / total for k, v in kinds.items()}) if total else Counter(work=1)
@@ -128,7 +136,7 @@ def main():
         for kind in KINDS:
             print(f"  {kind:9} {count[kind]:5.0f} turns {cost[kind]:9,.0f} {cost[kind] / max(real, 1):4.0%}")
         for word, (calls, came, price) in sorted(tools.items(), key=lambda t: -t[1][2])[:14]:
-            print(f"    {word[:30]:30} {calls:3} calls, {came / max(calls, 1):6,.0f} tokens each, {price:8,.0f}")
+            print(f"    {word[:30]:30} {calls:3} calls, {came / max(calls, 1):6,.0f} tokens each, {price:8,.0f} {price / max(real, 1):4.0%}")
 
 
 if __name__ == "__main__":

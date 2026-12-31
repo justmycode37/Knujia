@@ -82,6 +82,7 @@ fn worker(base: &str, w: &Worker, alone: bool, crew: &[Seat]) -> Html {
             div class="with" id=(id) popover aria-label=(w.face.name) {
                 @if !alone { p { b { (w.face.name) } " " (w.does) } }
                 @if !w.says.is_empty() { p { (w.says) } }
+                @if let Some(why) = trouble(&w.face, crew) { p { (why) } }
                 (tell(base, &w.face, w.asks.map(|id| id.0), if w.asks.is_some() { "Your answer" } else { "Say something" }))
                 (home(base, &w.face, crew))
             }
@@ -89,16 +90,20 @@ fn worker(base: &str, w: &Worker, alone: bool, crew: &[Seat]) -> Html {
     }
 }
 
+/// What keeps somebody from working, or from working as the person has chosen.
+fn trouble<'a>(face: &Face, crew: &'a [Seat]) -> Option<&'a str> {
+    crew.iter().find(|seat| seat.agent == face.name).map(|seat| &*seat.trouble).filter(|why| !why.is_empty())
+}
+
 fn free(base: &str, face: &Face, crew: &[Seat]) -> Html {
     let id = format!("with-{}", face.name);
     let seat = crew.iter().find(|seat| seat.agent == face.name);
     let rests = seat.and_then(|seat| seat.asleep_until).map_or_else(|| "has nothing to do".into(), |until| format!("sleeps until {}", time(until)));
-    let trouble = seat.map(|seat| seat.trouble.as_str()).filter(|why| !why.is_empty());
     html! {
         li data-who=(face.name) {
             button type="button" popovertarget=(id) aria-label={ (face.name) " " (rests) } { (mark(face.n, if seat.is_some_and(|seat| seat.asleep_until.is_some()) { "asleep" } else { face.mood.word() }, "stands", None)) }
             div class="with" id=(id) popover aria-label=(face.name) {
-                @match trouble { Some(why) => { p { b { (face.name) } } p { (why) } }, None => p { b { (face.name) } " " (rests) "." } }
+                @match trouble(face, crew) { Some(why) => { p { b { (face.name) } } p { (why) } }, None => p { b { (face.name) } " " (rests) "." } }
                 (home(base, face, crew))
             }
         }

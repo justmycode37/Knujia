@@ -1,5 +1,5 @@
-use crate::group::Group;
-use crate::output::telling;
+use crate::group::Line;
+use crate::output::{plain, telling};
 use crate::{Slot, Slots, Stop, run};
 use knujia_core::policy::Check;
 use knujia_core::{Hash, Result, err, fail};
@@ -9,7 +9,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// How the project's product is started: a server that listens on the port in `PORT`.
+/// How the project's product is started: a server that listens on the port in `PORT`, or says where.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preview {
     pub run: String,
@@ -21,7 +21,7 @@ pub struct Preview {
 pub struct Running {
     pub port: u16,
     // Before the slot, so that the slot is only given back when nothing runs in it any more.
-    group: Group,
+    line: Line,
     _slot: Slot,
     _right: UdpSocket,
 }
@@ -33,21 +33,37 @@ const PATIENCE: Duration = Duration::from_secs(60);
 pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
     prepare(&slot, preview, stop)?;
     let (port, right) = free_port()?;
-    let mut group = Group::spawn(&slot, &preview.run, &[("PORT", &port.to_string())])?;
+    let mut line = Line::start(&slot, &preview.run, &[("PORT", &port.to_string())])?;
     let started = Instant::now();
+    // Many have a port of their own, and all of those print an address to click on.
+    let mut port = port;
     while !answers(port) {
-        let problem = match group.ended()? {
+        if let Some(other) = addresses(&line.first_words()).into_iter().find(|port| answers(*port)) {
+            port = other;
+            break;
+        }
+        let problem = match line.group.ended()? {
             Some(_) => "The product ended before it answered.".to_string(),
-            None if started.elapsed() > PATIENCE => format!("The product didn't answer on port {port} within {} s.", PATIENCE.as_secs()),
+            None if started.elapsed() > PATIENCE => format!("The product didn't answer on port {port} within {} s, and printed no other address.", PATIENCE.as_secs()),
             None if stop.stopped() => fail!("stopped", "Nobody needs it any more."),
             None => {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
         };
-        return Err(failed(problem, telling(&group.finish(), &slot.files())));
+        return Err(failed(problem, telling(&line.finish(), &slot.files())));
     }
-    Ok(Running { port, group, _slot: slot, _right: right })
+    Ok(Running { port, line, _slot: slot, _right: right })
+}
+
+/// The ports of this computer in what a server prints, such as "Local: http://localhost:5173/".
+fn addresses(output: &str) -> Vec<u16> {
+    let text: Vec<_> = output.lines().map(plain).collect();
+    let port = |rest: &str| {
+        let (host, port) = rest.split(|c: char| c == '/' || c.is_whitespace()).next()?.rsplit_once(':')?;
+        ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"].contains(&host).then(|| port.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok())?
+    };
+    text.iter().flat_map(|line| line.split("http://").skip(1)).filter_map(port).collect()
 }
 
 /// Whether anybody does on this port. Some programs take only one of the two addresses.
@@ -71,7 +87,7 @@ fn free_port() -> Result<(u16, UdpSocket)> {
 }
 
 fn failed(problem: String, output: String) -> knujia_core::Error {
-    err!("product_failed", "{problem}").with("output", output).next("It is started with the line \"web:\" in the file Procfile, or else with the script \"dev\" or \"start\" in package.json, and has to listen on the port in the variable PORT.")
+    err!("product_failed", "{problem}").with("output", output).next("It is started with the line \"web:\" in the file Procfile, or else with the script \"dev\" or \"start\" in package.json, and has to listen on the port in the variable PORT, or print its address.")
 }
 
 /// Runs `prepare` when it is needed: the first time in a slot, and when a file at the top of the
@@ -79,7 +95,8 @@ fn failed(problem: String, output: String) -> knujia_core::Error {
 fn prepare(slot: &Slot, preview: &Preview, stop: &Stop) -> Result<()> {
     let Some(line) = &preview.prepare else { return Ok(()) };
     let mark = slot.dir().join("state/prepared");
-    let now = format!("{line}\n{}", slot.top);
+    // A slot may be the copy of another one, and what was installed there may know where it was.
+    let now = format!("{line}\n{}\n{}", slot.dir().display(), slot.top);
     if std::fs::read_to_string(&mark).is_ok_and(|before| before == now) {
         return Ok(());
     }
@@ -94,7 +111,7 @@ fn prepare(slot: &Slot, preview: &Preview, stop: &Stop) -> Result<()> {
 impl Running {
     /// Whether it still runs.
     pub fn alive(&mut self) -> bool {
-        matches!(self.group.ended(), Ok(None))
+        matches!(self.line.group.ended(), Ok(None))
     }
 }
 
@@ -153,8 +170,7 @@ impl Products {
         let mut slot = take(&self.slots)?;
         if let Some(data) = data {
             std::fs::create_dir_all(data)?;
-            // The sandbox knows only real paths.
-            slot.data = Some(data.canonicalize()?);
+            slot.data = Some(data.into());
         }
         let running = start(slot, preview, stop)?;
         let out = with(&running);
@@ -178,6 +194,12 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    #[test]
+    fn addresses_are_found_in_what_servers_print() {
+        let said = "  VITE v8  ready\n  Local:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\n  Network: http://192.168.1.2:5173/\nServing on http://[::]:8000 or https://x.org:1, http://127.0.0.1:81. http://localhost:99999 http://localhost";
+        assert_eq!(addresses(said), [5173, 8000, 81]);
+    }
 
     #[test]
     fn a_free_port_is_free_also_while_other_programs_are_being_started() {

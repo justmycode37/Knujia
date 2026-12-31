@@ -2,6 +2,7 @@
 
 use super::edits::{between, in_words};
 use super::*;
+use crate::checking;
 use knujia_core::time::span;
 
 /// Agents, ids and ranges of changes. What looks like one but isn't there may be something else.
@@ -39,14 +40,6 @@ pub fn glance(look: &Look) -> Result<Reply> {
     let (mut team, mut free) = (vec![], vec![]);
     for a in agents.iter().filter(|a| view.project.is_here(&a.name)) {
         let name = if a.name == look.who.name { format!("{} (you)", a.name) } else { a.name.clone() };
-        if a.workspace.is_none() {
-            free.push(name);
-            continue;
-        }
-        if team.len() >= 20 {
-            team.push(String::new());
-            continue;
-        }
         let Some(w) = work::current(view, &a.name)? else {
             free.push(name);
             continue;
@@ -58,16 +51,14 @@ pub fn glance(look: &Look) -> Result<Reply> {
         team.push(format!("free: {}", some(&free, 10)));
     }
     let landing: Vec<Submission> = view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())?;
-    let goals: Vec<Task> = view.all("WHERE wish <> '' AND state IN ('open', 'taken') ORDER BY id LIMIT 50", ())?;
+    // What one agent asks another is between the two.
+    let asked: Vec<Message> = view.all("WHERE state = 'open' AND (target = 'all' OR sender IN (SELECT name FROM agents WHERE person)) ORDER BY id LIMIT 50", ())?;
     let open: Vec<Task> = view.all("WHERE state = 'open' ORDER BY priority DESC, id LIMIT 100", ())?;
     let last: Vec<Change> = view.all("ORDER BY id DESC LIMIT 5", ())?;
-    let asked: Vec<Message> = view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())?;
-    let open_lines: Vec<String> = open.iter().enumerate().map(|(i, t)| if i < 10 { tasks::line(view, t, false) } else { Ok(String::new()) }).collect::<Result<_>>()?;
     Ok(reply! {
         "landing": look.fit(landing.iter().map(|s| format!("{} by {}: {}", s.id, s.agent, one_line(&s.summary, 120))), 8, ""),
         "not_answered": look.fit(asked.iter().map(|m| said(m, |text| one_line(text, 160))), 6, ""),
-        "wished_for": look.fit(goals.iter().map(|t| format!("{} {}", t.id, one_line(&t.title, 120))), 8, ""),
-        "open": look.fit(open_lines, 10, ""),
+        "open": look.fit(open.iter().map(|t| tasks::line(view, t, false)).collect::<Result<Vec<_>>>()?, 10, ""),
         "trunk": look.fit(last.iter().map(change_line), 5, "show C1.."),
         // The longest comes last, so that it takes no room from what waits for somebody.
         "team": look.fit(team, 20, ""),
@@ -101,42 +92,68 @@ fn workspace(look: &Look, w: &Workspace) -> Result<Reply> {
     let state = if w.state == WorkState::Active { String::new() } else { format!(", {}", w.state) };
     let mut reply = reply! { "on": format!("{}: {}{state}", w.id, work::doing(look.view, w)?), "note": short(&w.note, 1200) };
     let last: Option<Submission> = look.view.first("WHERE workspace = ?1 ORDER BY id DESC LIMIT 1", (w.id,))?;
+    if last.as_ref().is_some_and(|s| s.state == Landing::Open) {
+        reply.put("held_up", checking::held_up(look.view, &w.agent)?);
+    }
     reply.put("landing", last.and_then(|s| match s.state {
         Landing::Open => Some(format!("{} is in line", s.id)),
         Landing::Collided | Landing::Failed | Landing::Changes => Some(format!("{} came back ({}), start says why", s.id, s.state)),
         _ => None,
     }));
     reply.put("to_settle", w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>());
-    edits(look, w.base_tree, w.tree, &w.id.to_string(), &mut reply)?;
+    edits(look, [w.base_tree, w.tree], &w.id.to_string(), &w.base.to_string(), &mut reply)?;
     Ok(reply)
 }
 
-/// The difference between two snapshots: in words, or line by line if it is about certain files.
-fn edits(look: &Look, from: Hash, to: Hash, of: &str, reply: &mut Reply) -> Result<()> {
+/// The difference between two snapshots: in words, or line by line if it is about a certain file or
+/// directory, as far as there is room. `of` is what has these edits, and `before` what it had been.
+fn edits(look: &Look, [from, to]: [Hash; 2], of: &str, before: &str, reply: &mut Reply) -> Result<()> {
     let mut edits = between(look.view, from, to, |path| look.is_within(path))?;
-    if !look.within.is_empty() && edits.len() <= 3 {
-        for e in &edits {
-            let lines = e.lines(look.view, look.room.get().max(1500) / edits.len())?;
-            reply.put(&e.path, quoted(&lines));
-        }
+    edits.sort_by_key(|e| is_test(&e.path, "") || e.path.ends_with(".lock"));
+    let mut shown = 0;
+    if !look.within.is_empty() {
         if edits.is_empty() {
             reply.put("edits", format!("none in {}", look.within));
         }
-        return Ok(());
+        // The others are at least named.
+        let mut left = if edits.len() > 1 { look.room.get() * 3 / 4 } else { look.room.get() }.max(1500);
+        let wanted = look.lines.clone().unwrap_or(1..=usize::MAX);
+        for e in &edits {
+            let (text, next) = e.lines(look.view, &wanted, left, before)?;
+            left = left.saturating_sub(text.len());
+            look.room.set(look.room.get().saturating_sub(text.len()));
+            reply.put(&e.path, if text.is_empty() { "no changed lines".into() } else { quoted(&text) });
+            shown += 1;
+            if let Some(next) = next {
+                let end = if *wanted.end() == usize::MAX { String::new() } else { wanted.end().to_string() };
+                reply.put("more", format!("show {of} --path {}:{next}-{end}", e.path));
+            }
+            if next.is_some() || left < 500 {
+                break;
+            }
+        }
     }
+    let edits = &edits[shown..];
     // Working it all out for a thousand files would only be thrown away.
-    edits.sort_by_key(|e| is_test(&e.path, "") || e.path.ends_with(".lock"));
     let list = in_words(look.view, &edits[..edits.len().min(40)])?.into_iter().chain(edits.iter().skip(40).map(|e| e.path.clone()));
-    reply.put("edits", look.fit(list, 40, &format!("show {of} path={}", edits.last().map_or("", |e| &e.path))));
+    reply.put("edits", look.fit(list, 40, &format!("show {of} --path {}", edits.last().map_or("", |e| &e.path))));
     Ok(())
 }
 
-fn change(look: &Look, id: ChangeId) -> Result<Reply> {
+/// The change that came from a commit. Its hash stands in old texts, and can be cut short as in Git.
+pub fn from_commit(view: &View, hash: &str) -> Result<Option<Change>> {
+    if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    view.first("WHERE json_extract(detail, '$.origin.commit') LIKE ?1 || '%' ORDER BY id LIMIT 1", (hash,))
+}
+
+pub fn change(look: &Look, id: ChangeId) -> Result<Reply> {
     let c = look.view.get_change(id)?;
     let before: Option<Hash> = look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))?;
     let kind = if c.kind == ChangeKind::Land { String::new() } else { format!(" ({})", c.kind) };
     let reply = reply! { "change": format!("{}{kind}", change_line(&c)) };
-    told(look, reply, c.task, [&c.why, &c.ruled_out], &c.detail, [before.unwrap_or(*EMPTY_TREE), c.tree], &id.to_string())
+    told(look, reply, c.task, [&c.why, &c.ruled_out], &c.detail, [before.unwrap_or(*EMPTY_TREE), c.tree], &id.to_string(), ChangeId(id.0 - 1))
 }
 
 fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
@@ -144,20 +161,29 @@ fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
     let reply = reply! {
         "submission": format!("{id} by {}, {} ago: {}", s.agent, ago(s.at), one_line(&s.summary, 160)),
         "state": s.change.map_or_else(|| s.state.to_string(), |c| format!("{} as {c}", s.state)),
+        "waits_for": if s.state == Landing::Open { landing::gates(look.view, &s)? } else { vec![] },
         "reviews": reviews::visible(look.view, look.who, &s)?.iter().map(|r| short(r, 600)).collect::<Vec<_>>(),
     };
-    told(look, reply, s.task, [&s.why, &s.ruled_out], &s.detail, [s.base_tree, s.tree], &id.to_string())
+    told(look, reply, s.task, [&s.why, &s.ruled_out], &s.detail, [s.base_tree, s.tree], &id.to_string(), s.base)
 }
 
 /// What somebody landed or wants to land: for what, why, how it went, and the edits.
-fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [&str; 2], detail: &serde_json::Map<String, serde_json::Value>, [from, to]: [Hash; 2], id: &str) -> Result<Reply> {
-    reply.put("for", task.map(|t| look.view.task(t)).transpose()?.map(|t| format!("{} {}", t.id, one_line(&t.title, 160))));
-    reply.put("wished_for", wish(look.view, task)?);
-    reply.put("why", short(why, 1500));
-    reply.put("ruled_out", short(ruled_out, 1000));
-    reply.put("how_it_went", short(&render(&serde_json::Value::Object(detail.clone())), 600));
+fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [&str; 2], detail: &serde_json::Map<String, serde_json::Value>, trees: [Hash; 2], id: &str, before: ChangeId) -> Result<Reply> {
+    // Whoever reads on in a file knows them already.
+    if look.lines.is_none() {
+        // A wish says itself what it is.
+        reply.put("for", task.map(|t| look.view.task(t)).transpose()?.filter(|t| !t.is_goal()).map(|t| format!("{} {}", t.id, one_line(&t.title, 160))));
+        reply.put("wished_for", wish(look.view, task)?);
+        reply.put("why", short(why, 1500));
+        reply.put("ruled_out", short(ruled_out, 1000));
+        // Somebody who asks how it went wants the failure, and not the command that found it.
+        let mut detail = detail.clone();
+        detail.shift_remove("run");
+        let most = if detail.contains_key("output") { 3000 } else { 600 };
+        reply.put("how_it_went", short(&render(&serde_json::Value::Object(detail)), most));
+    }
     look.room.set(look.room.get().saturating_sub(render(&reply.clone().into()).len()));
-    edits(look, from, to, id, &mut reply)?;
+    edits(look, trees, id, &before.to_string(), &mut reply)?;
     Ok(reply)
 }
 
@@ -182,7 +208,7 @@ fn range(look: &Look, from: ChangeId, to: ChangeId) -> Result<Reply> {
     let all = if look.within.is_empty() { look.view.all("WHERE id > ?1 AND id <= ?2 ORDER BY id DESC LIMIT 500", (from, to))? } else { changes_in(look.view, &look.within, from, to, 500)? };
     // What is different in the end needs room, too.
     let mut reply = reply! { "changes": look.fit(all.iter().map(change_line), 20, &format!("show {from}..{}", ChangeId(to.0 - 20).max(from))) };
-    edits(look, a, b, &format!("{from}..{to}"), &mut reply)?;
+    edits(look, [a, b], &format!("{from}..{to}"), &from.to_string(), &mut reply)?;
     Ok(reply)
 }
 
@@ -223,6 +249,6 @@ fn checkpoint(look: &Look, id: CheckpointId) -> Result<Reply> {
     let k = look.view.checkpoint(id)?;
     let w = look.view.workspace(k.workspace)?;
     let mut reply = reply! { "save": format!("{id} of {} ({}), {} ago. The edits are those since then.", w.agent, w.id, ago(k.at)), "note": short(&k.note, 1200) };
-    edits(look, k.tree, w.tree, &id.to_string(), &mut reply)?;
+    edits(look, [k.tree, w.tree], &id.to_string(), &id.to_string(), &mut reply)?;
     Ok(reply)
 }

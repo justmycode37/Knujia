@@ -74,7 +74,8 @@ impl Client {
         let Some((project_dir, config)) = desk.map(|(project, config, _)| (project, config)).map_or_else(|| local::find(dir), |found| Ok(Some(found)))? else {
             return Err(err!("no_project", "{} is not part of a Knujia project.", dir.display()).next("knujia init makes it one."));
         };
-        let client = Client { project_dir, config, who, me: OnceLock::new() };
+        // They may have come through a link, and that can go away.
+        let client = Client { project_dir: project_dir.canonicalize()?, config, who, me: OnceLock::new() };
 
         let known = match (&client.who.name, &client.who.session) {
             (Some(name), _) => Some(name.clone()),
@@ -94,8 +95,7 @@ impl Client {
             }
             None if client.who.session.is_none() => {
                 let token = person_token(&client.config.hub)?;
-                // A folder takes no link as its root, but a person may well have come through one.
-                Some(Me::new(None, client.project_dir.canonicalize()?, &client.config, &token)?)
+                Some(Me::new(None, client.project_dir.clone(), &client.config, &token)?)
             }
             None => None,
         };
@@ -141,6 +141,7 @@ impl Client {
     /// The hub on this computer watches the directory, so it is quicker with everything than a
     /// process that has just begun. If there is nobody who does that, this process does the work.
     fn run(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
+        let errand = &me.desk.with_proof(&me.dir, errand.clone())?;
         if local::is_local(&self.config.hub) && commands::find(&errand.command)?.is(Mark::Desk) {
             match keeper::ask(&me.desk.link, &me.dir, errand, id) {
                 Err(e) if e.is("no_keeper") => {}
@@ -382,7 +383,7 @@ impl Person {
 
     /// From now on this directory belongs to the project.
     pub fn settle_in(&self, name: &str, dir: &Path) -> Result<()> {
-        Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(dir)?;
+        Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(&dir.canonicalize()?)?;
         keeper::remember(dir, &self.hub)
     }
 }

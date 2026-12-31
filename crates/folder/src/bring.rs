@@ -9,6 +9,8 @@ use knujia_core::Result;
 use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::io::Errno;
+#[cfg(not(target_os = "macos"))]
+use rustix::path::Arg;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -24,15 +26,16 @@ struct Wanted<'a> {
 ///
 /// The clones take no space, and they keep their times, so what was built from them in the other
 /// directory needn't be built again in this one.
-pub fn files(from: &Path, to: &Path, files: &HashMap<&str, FileRef>) -> Result<HashMap<String, Stat>> {
+pub fn files(from: &Path, to: BorrowedFd, files: &HashMap<&str, FileRef>) -> Result<HashMap<String, Stat>> {
     let dirs = files.keys().flat_map(|path| path.match_indices('/').map(|(end, _)| &path[..end])).collect();
     let wanted = Wanted { files, dirs };
-    let (source, target) = (disk::open_root(from)?, disk::open_root(to)?);
+    let source = disk::open_root(from)?;
     let there: Vec<Vec<_>> = wanted.find(source.as_fd(), "")?.1.into_par_iter().map(|path| {
-        let mut way = Way::new(target.as_fd());
-        way.make(&path)?;
-        copy(&from.join(&path), &to.join(&path))?;
-        way.to(&path)?.map_or(Ok(vec![]), |(dir, name)| wanted.check(dir, name, &path))
+        let (mut theirs, mut ours) = (Way::new(source.as_fd()), Way::new(to));
+        ours.make(&path)?;
+        let (Some((from, name)), Some((to, _))) = (theirs.to(&path)?, ours.to(&path)?) else { return Ok(vec![]) };
+        copy(from, name, to, name)?;
+        wanted.check(to, name, &path)
     }).collect::<Result<_>>()?;
     Ok(there.into_iter().flatten().collect())
 }
@@ -83,21 +86,21 @@ impl Wanted<'_> {
 
 /// Copies what is ignored in `from` to the same places in `to`, unless something is there already.
 /// Each thing appears in one step, so nobody finds half of a `node_modules`. It is first made in
-/// `state`, on the same disk.
+/// `own`, on the same disk.
 ///
 /// That includes files with secrets, such as `.env`: it is the same person on the same computer, and
 /// without them the product doesn't start here. They are ignored here too, so no hub ever gets them.
-pub fn bring(from: &Path, to: &Path, state: &Path) -> Result<()> {
-    let work = state.join("bringing");
-    _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
+pub fn bring(from: &Path, to: &Path, own: BorrowedFd) -> Result<()> {
     let (source, target) = (disk::open_root(from)?, disk::open_root(to)?);
-    let done = below(source.as_fd(), target.as_fd(), from, "", &Ignore::defaults(), &work, 0);
-    _ = std::fs::remove_dir_all(&work);
+    let done = below(source.as_fd(), target.as_fd(), "", &Ignore::defaults(), own, 0);
+    _ = disk::remove_all(own, NEXT);
     done
 }
 
-fn below(source: BorrowedFd, target: BorrowedFd, from: &Path, path: &str, ignore: &Arc<Ignore>, work: &Path, depth: usize) -> Result<()> {
+/// What is about to appear.
+const NEXT: &str = "bringing";
+
+fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore>, own: BorrowedFd, depth: usize) -> Result<()> {
     let rules = disk::read(source, ".gitignore").ok().flatten();
     let ignore = rules.map_or_else(|| ignore.clone(), |(_, text)| ignore.with(path, &text));
     for (name, what, _) in disk::list(source)? {
@@ -109,24 +112,23 @@ fn below(source: BorrowedFd, target: BorrowedFd, from: &Path, path: &str, ignore
         if ignore.ignores(&path, what == What::Dir) {
             // The programs in a Python environment point to where it was made. Whatever an agent
             // installs with them would end up in somebody else's.
-            if disk::stat(target, &name)?.is_some() || from.join(&path).join("pyvenv.cfg").exists() {
+            let is_python = || Ok::<_, Errno>(disk::open_dir(source, &name)?.is_some_and(|dir| matches!(disk::stat(dir.as_fd(), "pyvenv.cfg"), Ok(Some(_)))));
+            if disk::stat(target, &name)?.is_some() || is_python()? {
                 continue;
             }
+            _ = disk::remove_all(own, NEXT);
             // Only a head start. Whoever needs it can still make it.
-            if copy(&from.join(&path), &work.join("next")).is_ok() {
-                let work = disk::open_root(work)?;
-                match disk::move_to(work.as_fd(), "next", target, &name) {
+            if copy(source, &name, own, NEXT).is_ok() {
+                match disk::move_to(own, NEXT, target, &name) {
                     Err(Errno::EXIST | Errno::NOTEMPTY) => {}
                     moved => moved?,
                 }
             }
-            _ = std::fs::remove_dir_all(work.join("next"));
-            _ = std::fs::remove_file(work.join("next"));
         } else if what == What::Dir
             && depth < 100
             && let (Some(source), Some(target)) = (disk::open_dir(source, &name)?, disk::open_dir(target, &name)?)
         {
-            below(source.as_fd(), target.as_fd(), from, &format!("{path}/"), &ignore, work, depth + 1)?;
+            below(source.as_fd(), target.as_fd(), &format!("{path}/"), &ignore, own, depth + 1)?;
         }
     }
     Ok(())
@@ -134,38 +136,46 @@ fn below(source: BorrowedFd, target: BorrowedFd, from: &Path, path: &str, ignore
 
 /// APFS copies a whole directory in one call, and the copy takes no space until it changes.
 #[cfg(target_os = "macos")]
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy(from: BorrowedFd, name: &str, to: BorrowedFd, new: &str) -> rustix::io::Result<()> {
+    use rustix::fd::AsRawFd;
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
     // From sys/clonefile.h.
     const CLONE_NOFOLLOW: u32 = 1;
-    let (from, to) = (CString::new(from.as_os_str().as_bytes())?, CString::new(to.as_os_str().as_bytes())?);
-    // SAFETY: both are texts that end with a zero, and nothing else is passed.
-    match unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), CLONE_NOFOLLOW) } {
+    let text = |name: &str| CString::new(name).map_err(|_| Errno::INVAL);
+    let (name, new) = (text(name)?, text(new)?);
+    // SAFETY: both are texts that end with a zero, and the directories are open until it returns.
+    match unsafe { libc::clonefileat(from.as_raw_fd(), name.as_ptr(), to.as_raw_fd(), new.as_ptr(), CLONE_NOFOLLOW) } {
         0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
+        _ => Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO)),
     }
 }
 
 /// Files share their space on Btrfs and XFS. They keep their times, because build tools compare
 /// them.
 #[cfg(not(target_os = "macos"))]
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(from)?;
-    if meta.is_symlink() {
-        return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
-    }
-    if meta.is_file() {
-        std::fs::copy(from, to)?;
-        return std::fs::File::options().append(true).open(to)?.set_modified(meta.modified()?);
-    }
-    if meta.is_dir() {
-        std::fs::create_dir(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let name = entry?.file_name();
-            copy(&from.join(&name), &to.join(&name))?;
+fn copy(from: BorrowedFd, name: impl Arg + Copy, to: BorrowedFd, new: impl Arg + Copy) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, openat, readlinkat, symlinkat};
+    use std::fs::File;
+    if let Some(dir) = disk::open_dir(from, name)? {
+        rustix::fs::mkdirat(to, new, Mode::from_raw_mode(0o777))?;
+        let made = openat(to, new, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+        for (name, ..) in disk::list(dir.as_fd())? {
+            copy(dir.as_fd(), &*name, made.as_fd(), &*name)?;
         }
-        return std::fs::File::open(to)?.set_modified(meta.modified()?);
+        return File::from(made).set_modified(File::from(dir).metadata()?.modified()?);
+    }
+    let mut file = match openat(from, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+        Err(Errno::LOOP) => return Ok(symlinkat(readlinkat(from, name, vec![])?, to, new)?),
+        // A socket.
+        Err(Errno::NXIO) => return Ok(()),
+        file => File::from(file?),
+    };
+    let meta = file.metadata()?;
+    if meta.is_file() {
+        let mut copy = File::from(openat(to, new, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?);
+        std::io::copy(&mut file, &mut copy)?;
+        copy.set_permissions(meta.permissions())?;
+        copy.set_modified(meta.modified()?)?;
     }
     Ok(())
 }

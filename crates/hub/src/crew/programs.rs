@@ -6,11 +6,13 @@
 //! what is good for a while ([`signin`]). Its own rules and sandboxes are off: they would be second ones, and each
 //! has another idea of what to guard.
 
+use super::Host;
 use super::signin::{self, Pass};
-use knujia_checks::Walls;
+use knujia_checks::{Group, Walls};
 use knujia_core::Result;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub struct Program {
@@ -32,30 +34,36 @@ pub struct Program {
     words: fn(&Launch) -> Vec<String>,
 }
 
+/// What an agent thinks with, in the words of its program. Empty is what the program itself takes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Model {
+    pub name: String,
+    /// How hard it thinks.
+    pub effort: String,
+}
+
 /// One start of a program.
 pub struct Launch<'a> {
-    pub model: &'a str,
+    pub model: &'a Model,
     /// The conversation to go on with, or empty.
     pub session: &'a str,
     pub prompt: &'a str,
-    /// [`super::Host::settings`]
+    /// [`Host::settings`]
     pub settings: &'a [String],
 }
 
-/// Where a program works.
-pub struct Place {
-    /// The home of the person.
-    pub person: PathBuf,
-    /// The directory of its agent.
-    pub dir: PathBuf,
-    /// The directory that `knujia` is in.
-    pub bin: PathBuf,
-    pub walls: Walls,
-    pub pass: Option<Pass>,
+/// The file by which everything is found that runs for the agent in this directory
+/// ([`Walls::alive`]). It lies next to it, where agents can't change anything.
+pub fn alive(dir: &Path) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".alive");
+    dir.with_file_name(name)
 }
 
 /// The home of a program, in the directory of its agent.
 const HOME: &str = ".knujia/home";
+/// And its temporary files.
+const TMP: &str = ".knujia/tmp";
 
 const ASK_CLAUDE: &[&str] = &["-p", "Say ok.", "--output-format", "json", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"];
 const ASK_CODEX: &[&str] = &[
@@ -79,6 +87,10 @@ fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|word| word.to_string()).collect()
 }
 
+fn option(name: &str, value: &str) -> Vec<String> {
+    if value.is_empty() { vec![] } else { words(&[name, value]) }
+}
+
 fn claude(l: &Launch) -> Vec<String> {
     let mut all = words(&["-p", l.prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", "--permission-prompts", "none"]);
     // Agents in the cloud and messages to the person's phone go past the walls.
@@ -87,12 +99,8 @@ fn claude(l: &Launch) -> Vec<String> {
     if let [servers, settings] = l.settings {
         all.extend(words(&["--mcp-config", servers, "--settings", settings]));
     }
-    if !l.model.is_empty() {
-        all.extend(words(&["--model", l.model]));
-    }
-    if !l.session.is_empty() {
-        all.extend(words(&["--resume", l.session]));
-    }
+    all.extend(option("--model", &l.model.name));
+    all.extend(option("--resume", l.session));
     all
 }
 
@@ -102,13 +110,8 @@ fn codex(l: &Launch) -> Vec<String> {
     all.extend(words(&["--json", "--skip-git-repo-check", "--dangerously-bypass-hook-trust", "--dangerously-bypass-approvals-and-sandbox"]));
     // What the person has connected to their account, or lets it do on their screen, is for them.
     ["apps", "plugins", "browser_use", "browser_use_external", "computer_use"].iter().for_each(|feature| all.extend(words(&["--disable", feature])));
-    if !l.model.is_empty() {
-        all.extend(words(&["--model", l.model]));
-    }
-    if !l.session.is_empty() {
-        all.push(l.session.into());
-    }
-    all.push(l.prompt.into());
+    all.extend(option("--model", &l.model.name));
+    all.extend([l.session, l.prompt].into_iter().filter(|word| !word.is_empty()).map(String::from));
     all
 }
 
@@ -116,54 +119,67 @@ fn codex(l: &Launch) -> Vec<String> {
 /// that it shares with others would be outside of the walls.
 fn antigravity(l: &Launch) -> Vec<String> {
     let mut all = words(&["--print", l.prompt, "--output-format", "json", "--no-server", "--dangerously-skip-permissions"]);
-    if !l.model.is_empty() {
-        all.extend(words(&["--model", l.model]));
-    }
-    if !l.session.is_empty() {
-        all.extend(words(&["--conversation", l.session]));
-    }
+    all.extend(option("--model", &l.model.name));
+    all.extend(option("--conversation", l.session));
     all
 }
 
 impl Program {
-    pub fn start(&self, path: &Path, launch: &Launch, place: &Place) -> Result<Command> {
+    /// `dir` is the directory of its agent.
+    pub fn start(&self, path: &Path, launch: &Launch, host: &dyn Host, dir: &Path, pass: Option<&Pass>) -> Result<Command> {
         // A computer that falls asleep because nobody touches it would do nothing all night.
         let mut command = Command::new(if cfg!(target_os = "macos") { "/usr/bin/caffeinate" } else { "/usr/bin/env" });
         if cfg!(target_os = "macos") {
             command.arg("-i");
         }
-        let mut command = self.settle_in(command, path, place)?;
+        let mut command = self.settle_in(command, path, host, dir, pass)?;
         command.args((self.words)(launch));
-        // It has no word for all of its settings.
+        // It has no word for all of its settings. In a Git repository it would also look for some in
+        // all directories above, and end because the person's folder is closed to it.
         if let ("codex", [settings]) = (self.name, launch.settings) {
-            signin::put(&place.dir, &Path::new(HOME).join(".codex/config.toml"), settings)?;
+            let effort = &launch.model.effort;
+            let effort = if effort.is_empty() { String::new() } else { format!("model_reasoning_effort = \"{effort}\"\n") };
+            signin::put(dir, &Path::new(HOME).join(".codex/config.toml"), &format!("project_root_markers = []\n{effort}{settings}"))?;
         }
         Ok(command)
     }
 
     /// Gives it a home, its sign-in and the walls. `command` is what starts it.
-    fn settle_in(&self, mut command: Command, path: &Path, place: &Place) -> Result<Command> {
-        let (home, tmp) = (place.dir.join(HOME), place.dir.join(".knujia/tmp"));
-        std::fs::create_dir_all(&home)?;
-        std::fs::create_dir_all(&tmp)?;
-        knujia_checks::lay_out(&home, &place.person);
-        let mut walls = Walls { no_sockets: true, ..place.walls.clone() };
-        walls.open.extend(knujia_checks::tools(&place.person));
+    fn settle_in(&self, mut command: Command, path: &Path, host: &dyn Host, dir: &Path, pass: Option<&Pass>) -> Result<Command> {
+        let mut walls = Walls { alive: Some(alive(dir)), no_sockets: true, ..host.walls(dir) };
+        walls.open.extend(knujia_checks::tools(&host.person()));
         let real = path.canonicalize()?;
         // One that npm has installed is in several packages next to each other.
         walls.open.push(real.ancestors().filter(|dir| dir.ends_with("node_modules")).last().unwrap_or(&real).into());
-        knujia_checks::confine(&mut command, &walls);
-        command.arg(path);
-        knujia_checks::live_in(&mut command, &home, &tmp);
+        knujia_checks::confine(&mut command, &walls, dir, HOME, TMP)?;
+        knujia_checks::lay_out(&dir.join(HOME), &host.person());
+        command.arg(path).current_dir(dir);
         command.envs(self.variables.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
-        signin::hand_over(&mut command, &place.dir, HOME, place.pass.as_ref())?;
+        signin::hand_over(&mut command, dir, HOME, pass)?;
         // It would put them where all users have theirs, and renew itself in this home.
-        command.env("CLAUDE_CODE_TMPDIR", &tmp).env("DISABLE_AUTOUPDATER", "1");
+        command.env("CLAUDE_CODE_TMPDIR", dir.join(TMP)).env("DISABLE_AUTOUPDATER", "1");
         // So that agents can run knujia themselves, such as for its guides.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = std::env::split_paths(&path).chain([place.bin.clone()]);
+        let path = command.get_envs().find(|(name, _)| *name == "PATH").and_then(|(_, path)| path).unwrap_or_default().to_os_string();
+        let dirs = std::env::split_paths(&path).chain([host.bin()]);
         command.env("PATH", std::env::join_paths(dirs).unwrap_or(path));
         Ok(command)
+    }
+
+    /// The model that the person has chosen in their own program. Nothing else of their settings
+    /// comes along: hooks and servers would run behind the walls, where they don't belong.
+    pub fn chosen(&self, host: &dyn Host) -> Model {
+        let word = |word: Option<&str>| word.filter(|word| is_plain(word)).unwrap_or_default().to_string();
+        match self.name {
+            "claude" => {
+                let all: Value = signin::file(host, ".claude/settings.json").and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+                Model { name: word(all["model"].as_str()), effort: String::new() }
+            }
+            "codex" => {
+                let all = signin::file(host, ".codex/config.toml").unwrap_or_default();
+                Model { name: word(top(&all, "model")), effort: word(top(&all, "model_reasoning_effort")) }
+            }
+            _ => Model::default(),
+        }
     }
 
     /// The person signs it in with a variable, which is all it takes.
@@ -173,13 +189,11 @@ impl Program {
 
     /// Whether it can work here: somebody is signed in, and it gets along behind the walls. Takes
     /// up to a few seconds.
-    pub fn readiness(&self, path: &Path, place: &Place) -> Readiness {
-        let inside = self.settle_in(Command::new("/usr/bin/env"), path, place);
-        let inside = match inside {
-            Ok(mut command) if knujia_checks::holds() => self.answers(command.current_dir(&place.dir)),
-            _ => Some(false),
-        };
-        match (inside, || self.answers(&mut Command::new(path))) {
+    pub fn readiness(&self, path: &Path, host: &dyn Host, dir: &Path) -> Readiness {
+        let inside = self.settle_in(Command::new("/usr/bin/env"), path, host, dir, signin::read(self, host).as_ref());
+        let alive = alive(dir);
+        let inside = inside.ok().and_then(|command| self.answers(command, &alive));
+        match (inside, || self.answers(Command::new(path), &alive)) {
             (Some(true), _) => Readiness::Ready,
             (None, _) => Readiness::Silent,
             (Some(false), outside) => outside().map_or(Readiness::Silent, |is_in| if is_in { Readiness::Exposed } else { Readiness::SignedOut }),
@@ -187,18 +201,17 @@ impl Program {
     }
 
     /// None if it says nothing, as on a computer that is too busy. That isn't a no.
-    fn answers(&self, command: &mut Command) -> Option<bool> {
-        let Ok(mut asked) = command.args(self.signed_in).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return None };
+    fn answers(&self, mut command: Command, alive: &Path) -> Option<bool> {
+        command.args(self.signed_in);
+        let mut asked = Group::start(command, alive, |mut read| _ = std::io::copy(&mut read, &mut std::io::sink())).ok()?;
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_secs(20) {
-            match asked.try_wait() {
+            match asked.ended() {
                 Ok(Some(status)) => return Some(status.success()),
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(_) => break,
             }
         }
-        _ = asked.kill();
-        _ = asked.wait();
         None
     }
 }
@@ -213,17 +226,41 @@ pub enum Readiness {
     Exposed,
 }
 
+/// It becomes a word of a command, and a part of a file.
+fn is_plain(word: &str) -> bool {
+    word.len() <= 100 && word.starts_with(|c: char| c.is_ascii_alphanumeric()) && word.chars().all(|c| c.is_ascii_alphanumeric() || ".-[]".contains(c))
+}
+
+/// A text in TOML that belongs to no table.
+fn top<'a>(all: &'a str, key: &str) -> Option<&'a str> {
+    let mut lines = all.lines().map(str::trim).take_while(|line| !line.starts_with('['));
+    let value = lines.find_map(|line| line.strip_prefix(key)?.trim_start().strip_prefix('='))?.trim_start();
+    let quote = value.chars().next().filter(|c| ['"', '\''].contains(c))?;
+    value[1..].split_once(quote).map(|(text, _)| text)
+}
+
 /// Where a command is.
 pub fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     // Where some of them install themselves, whether a shell knows it or not.
-    let own = std::env::home_dir().unwrap_or_default().join(".local/bin");
-    std::env::split_paths(&path).chain([own]).map(|dir| dir.join(name)).find(|file| file.is_file())
+    let own = [".local/bin", ".claude/local"].map(|dir| std::env::home_dir().unwrap_or_default().join(dir));
+    std::env::split_paths(&path).chain(own).map(|dir| dir.join(name)).find(|file| file.is_file())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_a_file_in_toml_only_the_top_counts() {
+        let all = "# model = \"a\"\nmodel_reasoning_effort='high' # hard\n  model = \"gpt-6.2\"\n\n[profiles.x]\nmodel = \"b\"\nother = \"c\"";
+        assert_eq!((top(all, "model"), top(all, "model_reasoning_effort"), top(all, "other")), (Some("gpt-6.2"), Some("high"), None));
+        for odd in ["", "model", "model =", "model = 5", "model = \"open", "model = é", "[model]"] {
+            assert_eq!(top(odd, "model"), None, "{odd}");
+        }
+        assert!(["opus[1m]", "claude-opus-5-6", "gpt-6.2"].iter().all(|word| is_plain(word)));
+        assert!(!["", "--settings", "a b", "a\"\nb", "é", &"a".repeat(101)].iter().any(|word| is_plain(word)));
+    }
 
     #[test]
     fn people_are_found_by_every_name() {

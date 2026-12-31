@@ -129,3 +129,18 @@ fn a_file_that_cannot_be_read_stops_everything_before_it_begins() {
     assert_eq!(std::fs::read(dir.join("AGENTS.md")).unwrap(), text);
     assert!(!dir.join(".knujia").exists());
 }
+
+#[test]
+fn a_project_is_ready_before_anybody_knows_if_its_tests_work() {
+    let world = World::with(&[]);
+    let dir = world.dir.with_file_name("old");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("Makefile"), "test:\n\tsleep 60\n").unwrap();
+    for words in ["init -q", "add .", "-c user.name=Eve -c user.email=eve@example.com commit -q -m Begin"] {
+        assert!(Command::new("/usr/bin/git").current_dir(&dir).env("HOME", &dir).args(words.split(' ')).status().unwrap().success());
+    }
+    let (said, ok) = world.run_in("old", &["init", "--yes", "--hub", &world.address]);
+    assert!(ok && said.contains("make test"), "{said}");
+    let (said, _) = world.run_in("old", &["show"]);
+    assert!(said.contains("old as it was when it came to Knujia") && !said.contains("landing"), "{said}");
+}

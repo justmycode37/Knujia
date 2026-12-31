@@ -4,93 +4,121 @@
 use crate::{Slot, sandbox};
 use knujia_core::Result;
 use parking_lot::Mutex;
-use std::io::Read;
+use rustix::process::{Pid, Signal, kill_process_group};
+use std::io::{PipeReader, Read};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Group {
     /// Leads the process group. It reads from a pipe that only the hub holds, so when the hub is
-    /// gone, whatever the reason, it takes the group with it. The command can't touch it: the
-    /// sandbox lets it send signals only to its own processes.
+    /// gone, whatever the reason, it takes the group with it: first politely, because programs know
+    /// best what they have started. The command can't touch it: the sandbox lets it send signals
+    /// only to its own processes.
     watcher: Child,
     command: Child,
-    /// Whatever is left there belongs to the command.
-    slot: PathBuf,
-    output: Arc<Mutex<Kept>>,
-    all_read: Receiver<()>,
+    alive: PathBuf,
+    all_heard: Receiver<()>,
 }
 
-const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; kill -9 0";
+/// Its argument is a file that goes too.
+const WATCH: &str = "trap '' HUP INT QUIT TERM; read _; rm -f \"$0\"; kill -TERM 0; sleep 1; kill -9 0";
 
 impl Group {
-    /// Starts a line of shell in a slot. It has no input and no terminal.
-    pub fn spawn(slot: &Slot, line: &str, env: &[(&str, &str)]) -> Result<Group> {
-        let mut watcher = Command::new("/bin/sh").args(["-c", WATCH]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
-        let start = || -> Result<_> {
-            let (mut read, write) = std::io::pipe()?;
-            let command = sandbox::command(slot)
-                .args(["/bin/sh", "-c", line])
-                .envs(env.iter().copied())
-                .stdin(Stdio::null())
-                .stdout(write.try_clone()?)
-                .stderr(write)
-                .process_group(watcher.id() as i32)
-                .spawn()?;
-            let output = Arc::new(Mutex::new(Kept::default()));
-            let (done, all_read) = channel();
-            let kept = output.clone();
-            std::thread::spawn(move || {
-                let mut buffer = [0; 16 << 10];
-                while let Ok(n @ 1..) = read.read(&mut buffer) {
-                    kept.lock().add(&buffer[..n]);
-                }
-                _ = done.send(());
-            });
-            Ok((command, output, all_read))
+    /// Starts a command that was put behind walls with this file ([`Walls::alive`](crate::Walls::alive)),
+    /// without any input. `hears` reads what it prints, in a thread of its own.
+    pub fn start(mut command: Command, alive: &Path, hears: impl FnOnce(PipeReader) + Send + 'static) -> Result<Group> {
+        let link = sandbox::temporary_link(alive).unwrap_or_default();
+        let mut watcher = Command::new("/bin/sh").args(["-c", WATCH]).arg(link).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()?;
+        let mut start = || -> Result<_> {
+            let (read, write) = std::io::pipe()?;
+            Ok((read, command.stdin(Stdio::null()).stdout(write.try_clone()?).stderr(write).process_group(watcher.id() as i32).spawn()?))
         };
-        match start() {
-            Ok((command, output, all_read)) => Ok(Group { watcher, command, slot: slot.dir().into(), output, all_read }),
-            Err(error) => {
-                _ = watcher.kill();
-                _ = watcher.wait();
-                Err(error)
-            }
-        }
+        let started = start();
+        // It holds the other end of the pipe.
+        drop(command);
+        let (read, command) = started.inspect_err(|_| {
+            _ = watcher.kill();
+            _ = watcher.wait();
+        })?;
+        let (done, all_heard) = channel();
+        std::thread::spawn(move || {
+            hears(read);
+            _ = done.send(());
+        });
+        Ok(Group { watcher, command, alive: alive.into(), all_heard })
     }
 
+    /// How it ended, if it has.
     pub fn ended(&mut self) -> std::io::Result<Option<ExitStatus>> {
         self.command.try_wait()
     }
 
-    /// Ends what is still running and gives what was printed.
-    pub fn finish(mut self) -> Vec<u8> {
-        self.kill();
-        // With everybody gone the pipe is closed. The limit is for a process that got away.
-        _ = self.all_read.recv_timeout(Duration::from_secs(2));
-        std::mem::take(&mut *self.output.lock()).join()
-    }
-
-    fn kill(&mut self) {
+    /// Ends whatever still runs of it, and waits until all it has printed was heard. It is asked to
+    /// end first, if it has this long to do so.
+    pub fn end(&mut self, patience: Duration) {
         // As long as the watcher isn't waited for, its number can't belong to anyone else.
-        if let Some(group) = rustix::process::Pid::from_raw(self.watcher.id() as i32) {
-            _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        if self.watcher.stdin.take().is_none() {
+            return;
         }
+        let group = Pid::from_raw(self.watcher.id() as i32);
+        let signal = |signal| _ = group.map(|group| kill_process_group(group, signal));
+        if !patience.is_zero() {
+            signal(Signal::TERM);
+            let asked = Instant::now();
+            while asked.elapsed() < patience && matches!(self.ended(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        signal(Signal::KILL);
         _ = self.command.wait();
         _ = self.watcher.wait();
-        sandbox::sweep(&self.slot);
+        sandbox::sweep(&self.alive);
+        // With everybody gone the pipe is closed. The limit is for a process that got away.
+        _ = self.all_heard.recv_timeout(Duration::from_secs(2));
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        // A second time does nothing: std remembers that a child was waited for.
-        if self.watcher.stdin.take().is_some() {
-            self.kill();
-        }
+        self.end(Duration::ZERO);
+    }
+}
+
+/// A line of shell in a slot, and what it prints.
+pub struct Line {
+    pub group: Group,
+    output: Arc<Mutex<Kept>>,
+}
+
+impl Line {
+    pub fn start(slot: &Slot, line: &str, env: &[(&str, &str)]) -> Result<Line> {
+        let mut command = sandbox::command(slot)?;
+        command.args(["/bin/sh", "-c", line]).envs(env.iter().copied());
+        let output = Arc::new(Mutex::new(Kept::default()));
+        let kept = output.clone();
+        let group = Group::start(command, &slot.alive(), move |mut read| {
+            let mut buffer = [0; 16 << 10];
+            while let Ok(n @ 1..) = read.read(&mut buffer) {
+                kept.lock().add(&buffer[..n]);
+            }
+        })?;
+        Ok(Line { group, output })
+    }
+
+    /// What it has printed first, up to now.
+    pub fn first_words(&self) -> String {
+        let output = self.output.lock();
+        String::from_utf8_lossy(&output.head[..output.head.len().min(16 << 10)]).into_owned()
+    }
+
+    /// Ends what is still running and gives what was printed.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.group.end(Duration::ZERO);
+        std::mem::take(&mut *self.output.lock()).join()
     }
 }
 

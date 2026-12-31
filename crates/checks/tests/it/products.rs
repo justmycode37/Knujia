@@ -37,6 +37,14 @@ fn two_states_of_the_product_run_side_by_side() {
 }
 
 #[test]
+fn a_product_with_a_port_of_its_own_is_found_by_the_address_it_prints() {
+    let mut world = World::new(1);
+    let own = SERVER.replace("$ENV{PORT}", "0").replace("or die $!;", "or die $!; $| = 1; print q(Local: http://localhost:), $s->sockport, qq(/\\n);");
+    let running = product(&mut world, "mine", &Preview { run: own, prepare: None }).unwrap();
+    assert_eq!(get(running.port), Some("mine".into()));
+}
+
+#[test]
 fn a_product_that_does_not_start_says_why() {
     let mut world = World::new(1);
     let error = product(&mut world, "", &Preview { run: "echo no database; exit 1".into(), prepare: None }).err().unwrap();

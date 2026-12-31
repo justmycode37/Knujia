@@ -120,6 +120,8 @@ struct Kept {
     asked: Option<Instant>,
     /// The hub knows that this one has ended.
     gone: Option<Program>,
+    /// It has got, or is getting, what is installed in the person's folder.
+    brought: bool,
 }
 
 fn run(all: &All, stopped: &Receiver<()>) {
@@ -136,13 +138,12 @@ fn run(all: &All, stopped: &Receiver<()>) {
             if !kept.contains_key(&dir)
                 && let Ok(me) = all.get(&dir)
             {
-                kept.insert(dir.clone(), Kept { me, next: Instant::now(), seen: Edits::new(), since: None, sent: Edits::new(), asked: None, gone: None });
+                kept.insert(dir.clone(), Kept { me, next: Instant::now(), seen: Edits::new(), since: None, sent: Edits::new(), asked: None, gone: None, brought: false });
             }
             if let Some(kept) = kept.get_mut(&dir)
                 && kept.next <= Instant::now()
             {
                 let start = Instant::now();
-                kept.bring();
                 let looked = kept.look().and_then(|()| kept.is_anybody_there());
                 kept.next = Instant::now() + if looked.is_ok() { PAUSE.min(start.elapsed() * SHARE) } else { PAUSE };
             }
@@ -151,22 +152,18 @@ fn run(all: &All, stopped: &Receiver<()>) {
 }
 
 impl Kept {
-    /// Gives a new directory what is installed in the person's folder, once.
-    fn bring(&self) {
-        let done = self.me.dir.join(".knujia/desk/brought");
-        // Not before its files are there: that says where things go.
-        if self.me.agent.is_some() && !done.exists() && self.me.desk.folder.lock(Duration::ZERO).is_ok_and(|folder| folder.workspace().is_some()) {
-            _ = self.me.desk.folder.bring();
-        }
-    }
-
     fn look(&mut self) -> Result<()> {
         let desk = &self.me.desk;
-        let edits = {
+        let (edits, has_files) = {
             // If somebody has the directory, a command is about to save it.
             let Ok(mut folder) = desk.folder.lock(Duration::ZERO) else { return Ok(()) };
-            folder.scan(None)?.edits
+            (folder.scan(None)?.edits, folder.workspace().is_some())
         };
+        // Its files say where things go. This can take minutes, and the others can't wait for it.
+        if has_files && self.me.agent.is_some() && !std::mem::replace(&mut self.brought, true) {
+            let me = self.me.clone();
+            std::thread::spawn(move || me.desk.folder.bring());
+        }
         let recently = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < PAUSE);
         if edits == self.sent && (self.me.agent.is_some() || recently(self.asked)) {
             return Ok(());
@@ -178,7 +175,7 @@ impl Kept {
             return Ok(());
         }
         // A person's folder without edits follows trunk.
-        desk.trip(Errand { aside: self.me.agent.is_some(), ..Errand::keep() }, &new_id())?;
+        desk.trip(Errand { aside: true, ..Errand::keep() }, &new_id())?;
         (self.sent, self.since, self.asked) = (std::mem::take(&mut self.seen), None, Some(Instant::now()));
         // To the hub, edits are a sign of life. These may be the last ones of somebody who is gone.
         self.gone = None;

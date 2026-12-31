@@ -26,11 +26,12 @@ use knujia_core::time::{Millis, now};
 use knujia_core::{Result, err, reply};
 use parking_lot::Mutex;
 use process::Process;
-use programs::{Launch, PROGRAMS, Place, Program, Readiness};
+use programs::{Launch, Model, PROGRAMS, Program, Readiness};
 use signin::{Access, Pass};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// What the crew needs of the computer it is on, and only the whole program can do.
@@ -77,13 +78,15 @@ struct Running {
     /// What a hub that was killed has left behind is gone.
     clean: bool,
     runs: BTreeMap<String, Run>,
+    /// The models that a program can't use. The next hub tries them again.
+    refused: HashSet<(&'static str, Model)>,
 }
 
 impl Running {
     /// Before anybody is started, or it would be taken for something left behind.
     fn clean_up(&mut self, project: &Project) -> Result<()> {
         if !std::mem::replace(&mut self.clean, true) {
-            project.read(members)?.iter().for_each(|m| process::clean_up(m.dir()));
+            project.read(members)?.iter().for_each(|m| knujia_checks::sweep(&programs::alive(m.dir())));
         }
         Ok(())
     }
@@ -100,6 +103,9 @@ struct Run {
     process: Process,
     /// What it was let in with.
     pass: Option<Pass>,
+    model: Model,
+    /// What the person should know, though it works.
+    note: String,
     began: Millis,
     /// What it was woken for, until it has done something.
     takes: String,
@@ -116,7 +122,8 @@ pub struct Seat {
     pub working: bool,
     /// It can't go on before then.
     pub asleep_until: Option<Millis>,
-    /// Why it doesn't work, in words for people. Empty if there simply is nothing to do.
+    /// Why it doesn't work, or not as the person has chosen, in words for people. Empty if there
+    /// simply is nothing to do.
     pub trouble: String,
 }
 
@@ -219,12 +226,13 @@ impl Project {
     pub fn crew(&self) -> Result<Vec<Seat>> {
         let running = self.crew.running.lock();
         let seat = |m: Member| {
-            let working = running.runs.contains_key(&m.agent);
+            let run = running.runs.get(&m.agent);
+            let working = run.is_some();
             Ok(Seat {
                 title: m.program()?.title,
                 working,
                 asleep_until: Some(m.until).filter(|until| !working && (now()..NEVER).contains(until)),
-                trouble: if working { String::new() } else { m.trouble },
+                trouble: run.map_or(m.trouble, |run| run.note.clone()),
                 agent: m.agent,
             })
         };
@@ -267,16 +275,14 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
     if running.runs.len() >= host.room() {
         return Err(err!("full", "This computer has no room for another one at work.").status(409).next("Send somebody home first."));
     }
-    let mut m = join(project, host, program, model.trim())?;
+    let m = join(project, host, program, model.trim())?;
     let (takes, reply) = project.write(|tx| {
         let takes = match a.task.as_deref().map(|what| (what, parse_ref(what))) {
             None => String::new(),
             Some((_, Some(Ref::Task(id)))) => tx.task(id)?.id.to_string(),
             Some((what, _)) => tasks::wish(tx, ctx.who, what)?.id.to_string(),
         };
-        (m.until, m.strikes, m.trouble) = (0, 0, String::new());
         m.store(tx)?;
-        tx.event("came", &m.agent, &takes, program.title)?;
         let reply = ctx.once(tx, |_| Ok(Some(reply! { "agent": &m.agent, "task": &takes })))?;
         Ok((takes, reply.unwrap_or_default()))
     })?;
@@ -291,15 +297,13 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
 
 /// Whether a program can work here. It is asked in an empty directory, behind the walls it would have.
 fn readiness(host: &Arc<dyn Host>, program: &Program, path: &Path) -> Readiness {
-    let lobby = std::env::temp_dir().join(format!("knujia-{}-{}-{}", program.name, std::process::id(), now()));
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let lobby = std::env::temp_dir().join(format!("knujia-{}-{}-{}", program.name, std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     _ = std::fs::create_dir_all(&lobby);
-    let answer = program.readiness(path, &place(host, &lobby, signin::read(program, &**host)));
+    let answer = program.readiness(path, &**host, &lobby);
+    _ = std::fs::remove_file(programs::alive(&lobby));
     _ = std::fs::remove_dir_all(lobby);
     answer
-}
-
-fn place(host: &Arc<dyn Host>, dir: &Path, pass: Option<Pass>) -> Place {
-    Place { person: host.person(), dir: dir.into(), bin: host.bin(), walls: host.walls(dir), pass }
 }
 
 /// Why a program can't be used here, in one sentence for people.
@@ -358,8 +362,16 @@ pub fn look(project: &Project) -> Result<()> {
         if let Some(run) = running.runs.get_mut(&m.agent)
             && let Some(mut ending) = attend(project, &m, run)?
         {
-            let began = run.began;
-            if ending == Ending::SignedOut && run.pass.as_ref().is_some_and(|pass| m.program().is_ok_and(|program| signin::refuse(program, &**host, pass))) {
+            let (program, began) = (m.program()?, run.began);
+            let has_another = match &ending {
+                Ending::SignedOut => run.pass.as_ref().is_some_and(|pass| signin::refuse(program, &**host, pass)),
+                Ending::NoModel(_) if run.model != Model::default() => {
+                    running.refused.insert((program.name, run.model.clone()));
+                    true
+                }
+                _ => false,
+            };
+            if has_another {
                 ending = Ending::Refused;
             }
             running.runs.remove(&m.agent);
@@ -402,37 +414,21 @@ pub fn can_grow(view: &View) -> Result<bool> {
 /// Brings somebody in, if a person waits for something that nobody here can take.
 fn grow(project: &Project, host: &Arc<dyn Host>, running: &mut Running) -> Result<()> {
     let all = project.read(members)?;
-    let programs = choose(project, &all);
-    let (found, waits) = project.read(|view| {
-        // As long as the person has agents of their own at work, those do it.
-        let others = view.value::<i64>("SELECT 1 FROM agents WHERE NOT person AND seen > ?1 AND name NOT IN (SELECT agent FROM crew)", (now() - NAP,))?;
-        let ours = |what: &work::Waiting| !all.is_empty() || what.wished && others.is_none();
-        let mut found = None;
-        for program in programs {
-            let what = waiting(view, &newcomer(program), running)?.filter(ours);
-            if let Some(what) = what {
-                found = Some((program, what));
-                break;
-            }
+    // As long as the person has agents of their own at work, those do it.
+    let others = project.read(|view| view.value::<i64>("SELECT 1 FROM agents WHERE NOT person AND seen > ?1 AND name NOT IN (SELECT agent FROM crew)", (now() - NAP,)))?;
+    let waiting_for = |who: Caller| project.read(|view| Ok(waiting(view, &who, running)?.filter(|what| !all.is_empty() || what.wished && others.is_none())));
+    for program in choose(project, &all) {
+        if let Some(what) = waiting_for(newcomer(program))? {
+            let m = join(project, host, program, "")?;
+            project.write(|tx| m.store(tx))?;
+            return begin(project, host, running, m, what).map(drop);
         }
-        let anybody = Caller { model: "anybody".into(), ..Caller::default() };
-        let waits = found.is_none() && waiting(view, &anybody, running)?.is_some_and(|what| ours(&what));
-        Ok((found, waits))
-    })?;
-    let Some((program, what)) = found else {
-        if waits {
-            // Somebody may have signed in by now, or was only slow to answer.
-            project.crew.ask_around(host, host.soon());
-        }
-        return Ok(());
-    };
-    let mut m = join(project, host, program, "")?;
-    (m.until, m.strikes, m.trouble) = (0, 0, String::new());
-    project.write(|tx| {
-        m.store(tx)?;
-        tx.event("came", &m.agent, &what.what, program.title)
-    })?;
-    begin(project, host, running, m, what).map(drop)
+    }
+    if waiting_for(Caller { model: "anybody".into(), ..Caller::default() })?.is_some() {
+        // Somebody may have signed in by now, or was only slow to answer.
+        project.crew.ask_around(host, host.soon());
+    }
+    Ok(())
 }
 
 /// Who can be brought in, the best first. Different models find each other's mistakes, so that is
@@ -454,7 +450,7 @@ pub(crate) fn at_home(view: &View, program: &str, model: &str) -> Result<Option<
 /// An agent in this program: one that was here before, or a new one.
 fn join(project: &Project, host: &Arc<dyn Host>, program: &Program, model: &str) -> Result<Member> {
     if let Some(m) = project.read(|view| at_home(view, program.name, model))? {
-        return Ok(m);
+        return Ok(Member { until: 0, strikes: 0, ..m });
     }
     let (agent, dir) = host.seat(&project.name, program.name, model)?;
     let dir = dir.to_str().ok_or_else(|| err!("bad_path", "The name of the project's folder can't be read."))?.to_string();
@@ -529,11 +525,17 @@ fn begin(project: &Project, host: &Arc<dyn Host>, running: &mut Running, mut m: 
     } else {
         "You ended before your work was done. Call Knujia's tool start: it says where you are. Go on from there.".into()
     };
-    let launch = Launch { model: &m.model, session: &m.session, prompt: &prompt, settings: &host.settings(program.name) };
-    match program.start(&path, &launch, &place(host, m.dir(), pass.clone())).and_then(|command| Process::start(command, m.dir())) {
+    let mut model = if m.model.is_empty() { program.chosen(&**host) } else { Model { name: m.model.clone(), ..Model::default() } };
+    let mut note = String::new();
+    if running.refused.contains(&(program.name, model.clone())) {
+        note = format!("{} can't use the model chosen for it ({}), so it works with its usual one.", program.title, format!("{} {}", model.name, model.effort).trim());
+        model = Model::default();
+    }
+    let launch = Launch { model: &model, session: &m.session, prompt: &prompt, settings: &host.settings(program.name) };
+    match program.start(&path, &launch, &**host, m.dir(), pass.as_ref()).and_then(|command| Process::start(command, m.dir())) {
         Ok(process) => {
             project.write(|tx| m.store(tx))?;
-            running.runs.insert(m.agent, Run { process, pass, began, takes: what.what, heard: project.presence.clock() });
+            running.runs.insert(m.agent, Run { process, pass, model, note, began, takes: what.what, heard: project.presence.clock() });
             Ok(true)
         }
         Err(error) => ended(project, m, began, Ending::Broken(error.message.clone())).map(|()| true),
@@ -568,7 +570,7 @@ fn attend(project: &Project, m: &Member, run: &mut Run) -> Result<Option<Ending>
 /// Whether an agent has got anywhere since then.
 fn has_done(view: &View, agent: &str, since: Millis) -> Result<bool> {
     let done = view.value::<i64>(
-        "SELECT 1 FROM events WHERE id > coalesce((SELECT max(id) FROM events WHERE at < ?2), 0) AND agent = ?1 AND kind NOT IN ('joined', 'came', 'lost')
+        "SELECT 1 FROM events WHERE id > coalesce((SELECT max(id) FROM events WHERE at < ?2), 0) AND agent = ?1 AND kind NOT IN ('joined', 'lost')
          UNION SELECT 1 FROM checkpoints k JOIN workspaces w ON w.id = k.workspace WHERE w.agent = ?1 AND w.updated >= ?2 AND k.at >= ?2",
         (agent, since),
     )?;
@@ -611,7 +613,7 @@ fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Res
             m.session.clear();
             (pause, if pause == NEVER { format!("{} can't begin a new conversation.", program.title) } else { String::new() })
         }
-        Ending::Broken(words) => {
+        Ending::Broken(words) | Ending::NoModel(words) => {
             detail = words;
             (pause, format!("{} stops as soon as it starts. An update of {} may help.", program.title, program.product))
         }
@@ -621,9 +623,6 @@ fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Res
     }
     project.write(|tx| {
         m.store(tx)?;
-        if !m.trouble.is_empty() {
-            tx.event("stuck", &m.agent, "", &m.trouble)?;
-        }
         // Others may be able to go on where it couldn't twice.
         if m.until > now() + NAP || m.strikes >= 2 || again && !m.trouble.is_empty() {
             work::leave(tx, &m.agent)?;

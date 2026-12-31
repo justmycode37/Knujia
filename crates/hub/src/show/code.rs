@@ -89,16 +89,22 @@ pub fn is_test(path: &str, name: &str) -> bool {
 
 // --- Answers ---
 
-/// `40-60`, or `40:7` from a compiler.
-pub fn lines(look: &Look, path: &str, which: &str) -> Result<Option<Reply>> {
+/// `40-60`, `40-` for all from there on, or `40:7` from a compiler.
+pub fn range(which: &str) -> Option<Lines> {
     let mut numbers = which.split(['-', ':']).map(|n| n.trim_start_matches('L').parse::<usize>().ok());
-    let (Some(Some(from)), to) = (numbers.next(), numbers.next().flatten().filter(|_| which.contains('-'))) else { return Ok(None) };
+    let from = numbers.next()??.max(1);
+    let to = if which.contains('-') { numbers.next()?.unwrap_or(usize::MAX) } else { from };
+    Some(from..=to.max(from))
+}
+
+pub fn lines(look: &Look, path: &str, which: &str) -> Result<Option<Reply>> {
+    let Some(wanted) = range(which) else { return Ok(None) };
     let Some(f) = look.file(path)?.filter(|f| is_text(&f.text)) else { return place(look, path, vec![]).map(Some) };
     let count = f.text.split_inclusive(|c| *c == b'\n').count();
-    if from > count {
+    if *wanted.start() > count {
         return Err(err!("not_found", "{path} has only {count} lines.").status(404));
     }
-    part(look, &f, &(from.max(1)..=to.unwrap_or(from).clamp(from.max(1), count)), None, vec![]).map(Some)
+    part(look, &f, &(*wanted.start()..=count.min(*wanted.end())), None, vec![]).map(Some)
 }
 
 /// Some lines, which may be those of a function or a type that was asked for, and all that one has
@@ -139,7 +145,7 @@ fn code(look: &Look, f: &File, lines: &Lines, reply: &mut Reply) {
         next += 1;
     }
     if next <= to {
-        reply.put("cut", format!("{} more lines: show {}:{next}-{to}", to + 1 - next, f.path));
+        reply.put("cut", format!("{} more lines: show {}:{next}-{to}{}", to + 1 - next, f.path, look.at));
     }
     look.saw(f, (from, next - 1));
     reply.put("code", quoted(&text));

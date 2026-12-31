@@ -64,7 +64,10 @@ impl Connection {
                     let is_old = !self.is_checked.swap(true, Ordering::Relaxed) && version.is_some_and(|version| local::is_older(&version, VERSION));
                     if is_old && local::is_local(&self.hub) {
                         local::ensure(&self.hub)?;
-                        continue;
+                        // What was done, and has no id that says so, would be done twice.
+                        if status >= 300 || headers.contains("x-knujia-call") {
+                            continue;
+                        }
                     }
                     return read(status, answer);
                 }
@@ -94,7 +97,7 @@ impl Connection {
         read(status, answer)
     }
 
-    /// Asks once, for someone who can't wait.    /// Asks for one field of an answer.
+    /// Asks for one field of an answer.
     pub fn ask<T: DeserializeOwned>(&self, what: &str, body: Value, field: &str) -> Result<T> {
         let mut answer: Value = serde_json::from_slice(&self.post(what, "", &serde_json::to_vec(&body)?, Duration::ZERO)?)?;
         Ok(serde_json::from_value(answer.get_mut(field).map(Value::take).unwrap_or_default())?)

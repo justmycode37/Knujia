@@ -48,13 +48,22 @@ pub fn children(node: Node) -> Vec<Node> {
     node.children(&mut node.walk()).collect()
 }
 
+/// Some grammars have only the quotes of a string as its children, so what is in it would be missed.
+fn is_whole(node: Node) -> bool {
+    match node.kind() {
+        "double_quote_scalar" | "single_quote_scalar" | "block_scalar" | "raw_string_literal" => true,
+        "string" => children(node).iter().all(|kid| !kid.is_named() || kid.kind() == "escape_sequence"),
+        _ => false,
+    }
+}
+
 /// Calls `see` for every node without children, from first to last, with its parent.
 pub fn leaves<'t>(root: Node<'t>, mut see: impl FnMut(Node<'t>, Option<Node<'t>>)) {
     let mut cursor = root.walk();
     let mut above = vec![];
     loop {
         let node = cursor.node();
-        if cursor.goto_first_child() {
+        if !is_whole(node) && cursor.goto_first_child() {
             above.push(node);
             continue;
         }
@@ -143,6 +152,14 @@ impl<'a> Parsed<'a> {
                 let end = self.body(node).map_or(node.end_byte(), |b| b.start_byte());
                 return Some(self.flat(node.start_byte()..end));
             }
+            // All of them are a `[[package]]`, and the first line says which one: `package serde`.
+            "table_array_element" => {
+                let kids = children(node);
+                let key = kids.iter().find(|k| k.kind().ends_with("_key"))?;
+                let first = kids.iter().find(|k| k.kind() == "pair").and_then(|pair| children(*pair).pop()).filter(|value| value.kind() == "string");
+                let which = first.map(|value| self.flat(value.byte_range())).filter(|value| value.len() <= 100).unwrap_or_default();
+                return Some(format!("{} {}", self.flat(key.byte_range()), which.trim_matches(['"', '\''])).trim_end().into());
+            }
             _ => return None,
         };
         Some(known.into())
@@ -190,5 +207,41 @@ impl<'a> Parsed<'a> {
             }
         }
         kind
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_that_is_written_is_missed() {
+        for (path, text) in [
+            ("a.toml", "a = \"1\"\nb = '2'\nc = \"\"\"3\n4\"\"\"\nd = \"\"\n"),
+            ("a.json", "{\"a\": \"1\"}"),
+            ("a.yaml", "a: \"1\"\nb: '2'\nc: d e\nf: |\n  g\n"),
+            ("a.css", "a { b: \"1\"; c: url(d.png) }\n@import '2';\n"),
+            ("a.py", "a = \"1\" + f'2{b}3'\n"),
+            ("a.js", "a = \"1\" + '2' + `3${b}4` + /5/g\n"),
+            ("a.ts", "let a: 'b' = '2'\n"),
+            ("a.tsx", "let a = <b c=\"1\">2</b>\n"),
+            ("a.go", "package a\nvar b = \"1\" + `2` + '3'\n"),
+            ("a.rs", "const A: &str = concat!(\"1\", r#\"2\"#, '3', b\"4\");\n"),
+            ("a.c", "#include <b.h>\n#define C \"0\"\nchar *a = \"1\" \"2\"; char b = '3';\n"),
+            ("a.cpp", "auto a = R\"(1)\"; auto b = \"2\";\n"),
+            ("a.java", "class A { String a = \"1\"; char b = '2'; }\n"),
+            ("a.cs", "class A { string a = \"1\" + @\"2\" + $\"3{b}\"; }\n"),
+            ("a.kt", "val a = \"1$b\" + \"\"\"2\"\"\"\n"),
+            ("a.swift", "let a = \"1\\(b)2\"\n"),
+            ("a.rb", "a = \"1#{b}\" + '2' + :c.to_s\n"),
+            ("a.php", "<?php $a = \"1$b\" . '2';\n"),
+            ("a.sh", "a=\"1$b\"; c='2'; echo d-e\n"),
+        ] {
+            let parsed = parse(path, text.as_bytes()).unwrap();
+            let mut read = String::new();
+            leaves(parsed.tree.root_node(), |leaf, _| read += &parsed.str(leaf.byte_range()));
+            let bare = |text: &str| text.split_whitespace().collect::<String>();
+            assert_eq!(bare(&read), bare(text), "{path}");
+        }
     }
 }

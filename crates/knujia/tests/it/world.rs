@@ -2,6 +2,7 @@
 
 use crate::command;
 use serde_json::{Value, json};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -43,7 +44,7 @@ impl World {
             std::fs::write(file, text).unwrap();
         }
         std::fs::create_dir_all(&dir).unwrap();
-        let (hub, address) = hub(root.path(), "0", "");
+        let (hub, address) = first_hub(root.path());
         let world = World { dir, address, hub: Mutex::new(hub), root, lag: Duration::ZERO };
         world.ok(&["init", "--hub", &world.address]);
         world
@@ -129,7 +130,7 @@ impl World {
     /// Starts the hub again, one whose plug is pulled at some moment (core/plug.rs).
     pub fn serve(&self, plug: &str) {
         let port = self.address.rsplit_once(':').unwrap().1;
-        *self.hub.lock().unwrap() = hub(self.root.path(), port, plug).0;
+        *self.hub.lock().unwrap() = hub(self.root.path(), port, plug).unwrap().0;
     }
 
     /// How the hub has ended, if it has.
@@ -164,18 +165,26 @@ impl Drop for World {
     }
 }
 
-fn hub(root: &std::path::Path, port: &str, plug: &str) -> (Child, String) {
+/// A new hub. Its port isn't one that the system gives to whoever asks for any: when it starts again
+/// it needs the same one, and somebody else could have it by then.
+fn first_hub(root: &std::path::Path) -> (Child, String) {
+    let ports = (0..10).map(|_| 10_000 + RandomState::new().hash_one(()) % 10_000);
+    ports.map(|port| hub(root, &port.to_string(), "")).find_map(Result::ok).expect("a hub")
+}
+
+/// If it doesn't start, it says why.
+fn hub(root: &std::path::Path, port: &str, plug: &str) -> Result<(Child, String), String> {
     let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
     let mut child = command(root).env("USER", "Ann").env("PATH", path).env("KNUJIA_PLUG", plug).args(["serve", "--port", port]).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     if line.is_empty() && !plug.is_empty() {
         // Its plug was pulled before it was there.
-        return (child, String::new());
+        return Ok((child, String::new()));
     }
     let Some(address) = line.trim().strip_prefix("The hub is at ") else {
         let out = child.wait_with_output().unwrap();
-        panic!("{line} {}", String::from_utf8_lossy(&out.stderr));
+        return Err(format!("{line} {}", String::from_utf8_lossy(&out.stderr)));
     };
-    (child, address.into())
+    Ok((child, address.into()))
 }

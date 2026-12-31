@@ -189,7 +189,7 @@ queue.toml
   2-4 Section package = [package]
   3-3 Section package::version = version = "1"
   4-4 Section package::a.b = a.b = 2
-  5-6 Section bin = [[bin]]
+  5-6 Section bin = bin
   6-6 Section bin::list = list = [1, 2]
 queue.ts
   3-4 Function load = export async function load<T>(x: string, y = 2): Promise<T>  (Loads.)

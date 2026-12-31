@@ -7,8 +7,8 @@ use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::wire::{Blobs, Desk, Read};
 use knujia_core::Hash;
-use knujia_hub::project::NewChange;
 use knujia_hub::{Caller, Hub, Project};
+use knujia_hub::rows::{Change, ChangeKind};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -151,7 +151,7 @@ fn lookups() {
             let edits: Edits = (0..FILES).map(|i| { let text = format!("//! {}\n\n{}", sentence(i), text(i, "", &format!("take_{}(count);", i / 2))); (path(i), Some(FileRef { kind: Kind::File, hash: draft.put_blob(text.into_bytes()) })) }).collect();
             let tree = draft.apply(*EMPTY_TREE, &edits)?.tree;
             tx.put(&tx.pack(draft.new)?)?;
-            let first = tx.add_change(NewChange { tree, summary: "Everything".into(), ..NewChange::default() })?;
+            let first = tx.add_change(Change { summary: "Everything".into(), ..Change::new(ChangeKind::Land, tree) })?;
             for i in 0..FILES {
                 tx.run(
                     "INSERT INTO changes (id, hash, tree, kind, agent, model, summary, why, ruled_out, people, detail, at) VALUES (?1, ?2, ?3, 'land', ?4, '', ?5, ?6, '', '', '{}', 0)",

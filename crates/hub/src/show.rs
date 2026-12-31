@@ -25,7 +25,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::View;
 use crate::rows::*;
 use crate::versions::Versions;
-use crate::{mind, near, reviews, talk, tasks, work};
+use crate::{landing, mind, near, reviews, talk, tasks, work};
 use code::is_test;
 use edits::call;
 use index::{Index, Kind as Rows};
@@ -62,6 +62,9 @@ const BEHIND: &str = "The hub is still finding out what is in all the files, so 
 
 pub fn show(ctx: &Ctx, a: &Show) -> Result<Reply> {
     let project = ctx.project;
+    // Trunk is no agent and has no id, so this can only mean the file as it is there.
+    let on_trunk = Show { what: a.path.clone(), at: Some("trunk".into()), path: None };
+    let a = if a.path.is_some() && a.what.as_deref() == Some("trunk") { &on_trunk } else { a };
     let what = a.what.as_deref().or(a.path.as_deref()).or(a.at.as_deref()).unwrap_or_default().trim();
     // Glance and `show me` never read the search index.
     if !matches!(what, "" | "." | "/" | "me") {
@@ -92,8 +95,12 @@ struct Look<'a> {
     tree: Hash,
     /// The newest change that is in it.
     upto: ChangeId,
+    /// The same version for another call: ` --at C5`, or nothing.
+    at: String,
     /// Only this file or directory, or everything if it is empty.
     within: String,
+    /// Only these lines of it.
+    lines: Option<Lines>,
     /// Files that differ from what the index knows: the edits of whose version this is, and what
     /// landed since. Or as many as one can look at.
     fresh: Vec<String>,
@@ -123,14 +130,19 @@ impl File {
 
 impl<'a> Look<'a> {
     fn new(view: &'a View<'a>, who: &'a Caller, a: &Show) -> Result<Look<'a>> {
-        let (tree, upto) = version(view, a.at.as_deref().unwrap_or(&who.name))?;
+        let Version { tree, upto, .. } = version(view, a.at.as_deref().unwrap_or(&who.name))?;
         let (index, versions) = (&view.project.index, &view.project.versions);
         let known = index.tree()?;
         let differ = if view.has(known, true)? { diff_trees(view, known, tree)? } else { vec![] };
         let fresh = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
-        let mut look = Look { view, index, versions, who, tree, upto, within: String::new(), fresh, seen: RefCell::default(), room: Cell::new(ROOM) };
+        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, fresh, seen: RefCell::default(), room: Cell::new(ROOM) };
         if let Some(path) = a.path.as_deref().filter(|_| a.what.is_some()) {
-            let clean = path.trim().trim_start_matches("./").trim_matches('/');
+            let mut clean = path.trim().trim_start_matches("./").trim_matches('/');
+            if let Some((path, lines)) = clean.split_once(':').and_then(|(path, which)| Some((path, code::range(which)?))) {
+                (clean, look.lines) = (path, Some(lines));
+                // They want to read all of it, so it doesn't take ten calls.
+                look.room.set(4 * ROOM);
+            }
             // It may be there only for somebody else.
             look.within = code::named(&look, clean)?.into_iter().next().unwrap_or_else(|| clean.into());
         }
@@ -224,17 +236,34 @@ impl<'a> Look<'a> {
     }
 }
 
-/// The snapshot that somebody has, or that something is about, and the newest change in it.
-fn version(view: &View, what: &str) -> Result<(Hash, ChangeId)> {
+pub struct Version {
+    pub tree: Hash,
+    /// The newest change in it.
+    pub upto: ChangeId,
+    /// What it was made from, if it is somebody's work.
+    pub since: Option<Hash>,
+}
+
+/// The snapshot that somebody has, or that something is about.
+pub fn version(view: &View, what: &str) -> Result<Version> {
     let what = what.trim();
     let work = things::agent_named(view, what)?.map(|agent| work::current(view, &agent.name)).transpose()?;
     Ok(match (parse_ref(what), work) {
-        (_, Some(Some(w))) => (w.tree, w.base),
-        (Some(Ref::Change(id)), _) => (view.get_change(id)?.tree, id),
-        (Some(Ref::Submission(id)), _) => view.submission(id).map(|s| (s.tree, s.base))?,
-        (Some(Ref::Checkpoint(id)), _) => view.checkpoint(id).map(|k| (k.tree, k.base))?,
-        (_, work) if work.is_some() || what.eq_ignore_ascii_case("trunk") => view.head().map(|head| (head.tree, head.id))?,
-        _ => return Err(err!("not_found", "\"{}\" is no version of the project.", short(what, 60)).status(404).next("at takes the name of an agent, trunk, or an id such as C6, S5 or K12.")),
+        (_, Some(Some(w))) => Version { tree: w.tree, upto: w.base, since: Some(w.base_tree) },
+        (Some(Ref::Submission(id)), _) => view.submission(id).map(|s| Version { tree: s.tree, upto: s.base, since: Some(s.base_tree) })?,
+        (Some(Ref::Checkpoint(id)), _) => view.checkpoint(id).map(|k| Version { tree: k.tree, upto: k.base, since: None })?,
+        (found, work) => {
+            let change = match found {
+                Some(Ref::Change(id)) => view.get_change(id)?,
+                _ if work.is_some() || what.eq_ignore_ascii_case("trunk") => view.head()?,
+                _ => things::from_commit(view, what)?.ok_or_else(|| {
+                    err!("not_found", "\"{}\" is no version of the project.", short(what, 60)).status(404)
+                        .next("at takes the name of an agent, trunk, a commit, or an id such as C6, S5 or K12.")
+                        .next(format!("If it is a release, show \"{}\" finds the change that made it.", short(what, 60)))
+                })?,
+            };
+            Version { tree: change.tree, upto: change.id, since: None }
+        }
     })
 }
 
@@ -266,6 +295,8 @@ fn answer(look: &mut Look, what: &str) -> Result<Reply> {
     }
     match code::called(look, bare)? {
         Some(found) => Ok(found),
+        None if let Some(change) = things::from_commit(look.view, bare)? => things::change(look, change.id),
+        None if let Some(gone) = search::gone_path(look, bare)? => Ok(gone),
         None if parse_ref(what).is_some() => Err(unknown(what)),
         None => search::search(look, what),
     }

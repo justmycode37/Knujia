@@ -5,7 +5,7 @@
 //! It speaks up seldom, because somebody has to read what it says. New tests, tests that say
 //! something else now, that moved, got another name or became one are everyday life.
 
-use knujia_core::Result;
+use knujia_core::{Error, Result};
 use knujia_core::reply::{short, some};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -48,11 +48,14 @@ fn rules(checks: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
     for rule in &old {
         let now = new.iter().find(|r| r.name == rule.name).map_or("", |r| &r.text);
         let (was, is) = (said(&rule.text), said(now));
-        let gone: Vec<String> = was.iter().filter(|l| !is.contains(l)).map(|l| short(l, 120)).collect();
-        let more: Vec<String> = is.iter().filter(|l| !was.contains(l)).map(|l| short(l, 120)).collect();
         if now.is_empty() {
             found.push(format!("{}, which a check runs, is gone", rule.name));
-        } else if !gone.is_empty() || !more.is_empty() {
+        } else if was != is {
+            let (gone, more) = (without(&was, &is), without(&is, &was));
+            if gone.is_empty() && more.is_empty() {
+                found.push(format!("{}, which a check runs, is different\nthe same lines in another order", rule.name));
+                continue;
+            }
             let part = |what: &str, lines: Vec<String>| if lines.is_empty() { String::new() } else { format!("\n{what}: {}", some(lines, 8)) };
             found.push(format!("{}, which a check runs, is different{}{}", rule.name, part("not in it any more", gone), part("new in it", more)));
         }
@@ -62,8 +65,15 @@ fn rules(checks: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
 
 /// Its lines without comments.
 fn said(text: &str) -> Vec<&str> {
-    let mut seen = HashSet::new();
-    text.lines().map(str::trim).filter(|l| !l.is_empty() && !is_comment(l) && seen.insert(*l)).collect()
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !is_comment(l)).collect()
+}
+
+/// The lines that are in the other one less often.
+fn without(lines: &[&str], other: &[&str]) -> Vec<String> {
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    other.iter().for_each(|l| *left.entry(l).or_default() += 1);
+    let mut is_there = |l: &str| left.get_mut(l).is_some_and(|n| n.checked_sub(1).map(|less| *n = less).is_some());
+    lines.iter().filter(|l| !is_there(l)).map(|l| short(l, 120)).collect()
 }
 
 /// Finds what a command runs from the files of the project, and what that runs.
@@ -76,11 +86,19 @@ fn follow(command: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result
         match *program {
             "cd" => dir = rest.first().map_or(String::new(), |to| join(&dir, to)),
             "make" | "gmake" | "just" => {
+                let (mut rest, mut dir) = (rest.to_vec(), dir.clone());
+                if let Some(at) = rest.iter().position(|w| *w == "-C").filter(|at| at + 1 < rest.len()) {
+                    dir = join(&dir, rest[at + 1]);
+                    rest.drain(at..at + 2);
+                }
                 for name in ["Makefile", "makefile", "GNUmakefile", "justfile", "Justfile"] {
                     let path = join(&dir, name);
                     let all = text(read, &path)?;
                     let first = all.lines().find_map(target).map(|(name, _)| name).unwrap_or_default();
-                    let wanted: Vec<&str> = if args().next().is_some() { args().copied().collect() } else { vec![first] };
+                    let mut wanted: Vec<&str> = rest.iter().copied().filter(|w| !w.starts_with('-') && !w.contains('=')).collect();
+                    if wanted.is_empty() {
+                        wanted.push(first);
+                    }
                     for name in wanted {
                         make(&all, &path, name, &dir, read, found)?;
                     }
@@ -108,7 +126,10 @@ fn follow(command: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result
                         // `cat a.txt` and `grep x a.txt` only look at it. Tests are looked at one by one.
                         if (is_run || i > 0 && ["-c", "--config"].contains(&words[i - 1])) && tests(&path, &all).is_empty() {
                             let shell = ending == "sh" || all.lines().next().is_some_and(|l| l.starts_with("#!") && l.ends_with("sh"));
-                            let runs = if shell { all.clone() } else { String::new() };
+                            // `import rules` is a file next to it.
+                            let next = |l: &str| Some(format!("{}.py", l.trim().strip_prefix("import ").or(l.trim().strip_prefix("from "))?.split_whitespace().next()?));
+                            let runs = if shell { all.clone() } else { all.lines().filter_map(next).collect::<Vec<_>>().join("\n") };
+                            let dir = if shell { dir.clone() } else { path.rsplit_once('/').map_or(String::new(), |(dir, _)| dir.into()) };
                             add(Rule { name: path, text: all }, &runs, &dir, read, found)?;
                         }
                         break;
@@ -166,8 +187,6 @@ fn join(dir: &str, path: &str) -> String {
 
 struct Test<'t> {
     name: String,
-    /// It is there, but nobody runs it.
-    skipped: bool,
     /// What is in it, without its name.
     lines: Vec<&'t str>,
 }
@@ -176,27 +195,19 @@ fn is_comment(line: &str) -> bool {
     line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') || line.starts_with('#') && !line.starts_with("#[")
 }
 
-/// Whether a word such as `pytest.mark.skipif` or `ignore` means that a test doesn't run.
-fn is_skip(word: &str) -> bool {
-    let last = word.rsplit(['.', ':']).next().unwrap_or_default().to_ascii_lowercase();
-    matches!(&*last, "skip" | "skipf" | "skipnow" | "skiptest" | "ignore" | "ignored" | "disabled" | "xfail" | "expectedfailure" | "todo" | "fixme" | "pending" | "xctskip")
-}
-
-/// The name of an attribute: `tokio::test` of `#[tokio::test(flavor = "…")]`.
-fn attribute(line: &str) -> &str {
+/// Whether an attribute such as `#[tokio::test(flavor = "…")]` or `@Test` makes a test.
+fn is_test(line: &str) -> bool {
     let line = line.trim_start_matches(['#', '[', '@']);
-    &line[..line.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':')).unwrap_or(line.len())]
-}
-
-fn is_test(attribute: &str) -> bool {
-    let last = attribute.rsplit(['.', ':']).next().unwrap_or_default().to_ascii_lowercase();
+    let name = &line[..line.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':')).unwrap_or(line.len())];
+    let last = name.rsplit(['.', ':']).next().unwrap_or_default().to_ascii_lowercase();
     last.ends_with("test") || matches!(&*last, "test_case" | "testcase" | "testmethod" | "fact" | "theory")
 }
 
 const DEFINES: [&str; 6] = ["void ", "fun ", "func ", "fn ", "def ", "function "];
 const CLOSE: [char; 3] = [')', ']', '}'];
 
-/// The tests of a file, in its order.
+/// The tests of a file that have something in them, in its order. Whether they run is not to be
+/// seen here: that is what the check itself says.
 fn tests<'t>(path: &str, text: &'t str) -> Vec<Test<'t>> {
     let kind = path.rsplit('.').next().unwrap_or_default();
     let by_call = matches!(kind, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "rb" | "ex" | "exs" | "dart" | "cc" | "cpp" | "cxx");
@@ -207,55 +218,35 @@ fn tests<'t>(path: &str, text: &'t str) -> Vec<Test<'t>> {
     let lines: Vec<&str> = text.lines().collect();
     let indent = |line: &str| line.len() - line.trim_start().len();
     let mut found = vec![];
-    // The attributes above, and how far the suites are indented that don't run.
-    let (mut marks, mut mark): (Vec<&str>, usize) = (vec![], 0);
-    let mut off: Vec<usize> = vec![];
+    // How far the attributes above are indented, and whether one of them makes a test.
+    let mut marks: Option<(usize, bool)> = None;
     for (i, whole) in lines.iter().enumerate() {
         let (line, at) = (whole.trim(), indent(whole));
         if line.is_empty() || is_comment(line) {
             continue;
         }
         if line.starts_with("#[") || line.starts_with('@') || kind == "cs" && line.starts_with('[') {
-            (mark, _) = (at, marks.push(line));
+            marks = Some((at, is_test(line) || marks.is_some_and(|(_, test)| test)));
             if !DEFINES.iter().any(|word| line.contains(word)) {
                 continue;
             }
-        } else if !marks.is_empty() && (at > mark || line.starts_with(CLOSE)) {
+        } else if marks.is_some_and(|(mark, _)| at > mark || line.starts_with(CLOSE)) {
             continue;
         }
-        while off.last().is_some_and(|o| *o >= at) {
-            off.pop();
-        }
-        let marks = std::mem::take(&mut marks);
-        let mut skipped = marks.iter().any(|m| is_skip(attribute(m)));
+        let marked = marks.take().is_some_and(|(_, test)| test);
+        let named = |name: &&str| marked || by_name && DEFINES.iter().any(|word| line.contains(word)) && name.starts_with(if kind == "go" { "Test" } else { "test" });
         let call = by_call.then(|| called(line, lines.get(i + 1).copied().unwrap_or_default())).flatten();
-        let suite = matches!(call, Some(Call::Suite(_))) || line.contains("class ");
-        let (name, rest) = match call {
-            Some(Call::Test(name, off, rest)) => {
-                skipped |= off;
-                (name, rest)
-            }
-            Some(Call::Suite(off)) => {
-                skipped |= off;
-                (String::new(), "")
-            }
-            None => {
-                let name = defined(line).filter(|name| marks.iter().any(|m| is_test(attribute(m))) || by_name && DEFINES.iter().any(|word| line.contains(word)) && name.starts_with(if kind == "go" { "Test" } else { "test" }));
-                (name.unwrap_or_default().to_string(), "")
-            }
-        };
-        if suite && skipped {
-            off.push(at);
-        }
-        if suite || name.is_empty() {
-            continue;
-        }
+        let Some((name, rest)) = call.or_else(|| {
+            let name = defined(line).filter(named)?;
+            // All of it can stand in one line.
+            Some((name, line.split_once('{').or_else(|| line.split_once("):")).map_or("", |(_, rest)| rest)))
+        }) else { continue };
         let inside = lines[i + 1..].iter().take(400).take_while(|l| l.trim().is_empty() || indent(l) > at || l.starts_with(CLOSE) && l.ends_with(['{', ':']));
-        let inside: Vec<&str> = inside.copied().filter(|l| !l.trim().is_empty()).collect();
-        let first = inside.first().map_or(0, |l| indent(l));
-        skipped |= !off.is_empty() || inside.iter().any(|l| indent(l) == first && l.contains(['(', '"']) && is_skip(attribute(l.trim().trim_start_matches("throw "))));
-        let lines = std::iter::once(rest).chain(inside).map(str::trim).filter(|l| l.len() > 3 && !is_comment(l)).collect();
-        found.push(Test { name, skipped, lines });
+        let mut lines = std::iter::once(rest).chain(inside.copied()).map(str::trim).filter(|l| l.contains(char::is_alphanumeric) && !is_comment(l) && !l.starts_with("\"\"\"")).peekable();
+        // Whoever empties a test has taken it away.
+        if lines.peek().is_some_and(|l| !matches!(l.split(['#', ';', '}']).next().map(str::trim), Some("pass" | "return"))) {
+            found.push(Test { name: name.into(), lines: lines.collect() });
+        }
     }
     found
 }
@@ -271,119 +262,92 @@ fn defined(line: &str) -> Option<&str> {
     front.split_whitespace().last()
 }
 
-enum Call<'t> {
-    /// Its name, whether it is skipped, and what comes behind its name.
-    Test(String, bool, &'t str),
-    Suite(bool),
-}
-
-/// Reads `it("works", …)`, `test.skip('…')`, `xdescribe "…" do`, `TEST(Suite, Name)`.
-fn called<'t>(line: &'t str, next: &'t str) -> Option<Call<'t>> {
-    let end = line.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.'))?;
-    let (word, rest) = line.split_at(end);
-    let mut parts = word.split('.');
-    let first = parts.next()?;
-    let (plain, crossed) = first.strip_prefix('x').map_or((first, false), |plain| (plain, true));
-    let more: Vec<&str> = parts.collect();
-    let skipped = crossed || more.iter().any(|m| is_skip(m));
+/// The name of a test, and what comes behind it: `it("works", …)`, `test.skip('…')`,
+/// `xit "…" do`, `TEST(Suite, Name)`.
+fn called<'t>(line: &'t str, next: &'t str) -> Option<(&'t str, &'t str)> {
+    let (word, rest) = line.split_at(line.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.'))?);
     let given = rest.trim_start_matches(['(', ' ']);
-    let quoted = |text: &str| text.starts_with(['"', '\'', '`']);
-    if matches!(plain, "describe" | "context" | "suite") || more.contains(&"describe") {
-        return Some(Call::Suite(skipped));
+    if matches!(word, "TEST" | "TEST_F" | "TEST_P" | "TYPED_TEST" | "TEST_CASE") {
+        return Some((given.trim_end_matches(['{', ' ', ')']), ""));
     }
-    if matches!(first, "TEST" | "TEST_F" | "TEST_P" | "TYPED_TEST" | "TEST_CASE") {
-        return Some(Call::Test(given.trim_end_matches(['{', ' ', ')']).into(), false, ""));
-    }
-    if !matches!(plain, "it" | "test" | "specify") && word != "Deno.test" || !(rest.starts_with(['(', '`']) || quoted(rest.trim_start())) {
+    let first = word.split('.').next()?;
+    if !matches!(first.strip_prefix('x').unwrap_or(first), "it" | "test" | "specify") && word != "Deno.test" || word.contains("describe") {
         return None;
     }
     // A long name stands in a line of its own.
     let given = if given.is_empty() { next.trim() } else { given };
-    if !quoted(given) {
-        // `it.each([…])("…")` has its name somewhere below, `test.skip(is_mac)` is no test.
-        return more.contains(&"each").then(|| Call::Test(line.into(), skipped, ""));
+    match given.chars().next() {
+        Some(quote @ ('"' | '\'' | '`')) => {
+            let (name, behind) = given[1..].split_once(quote).unwrap_or((&given[1..], ""));
+            Some((name, behind.split_once("=>").or_else(|| behind.split_once('{')).map_or("", |(_, body)| body)))
+        }
+        // `it.each([…])("…")` has its name somewhere below.
+        _ => word.contains("each").then_some((line, "")),
     }
-    let quote = given.chars().next()?;
-    let (name, behind) = given[1..].split_once(quote).unwrap_or((&given[1..], ""));
-    Some(Call::Test(name.into(), skipped, behind.trim_start_matches([',', ' '])))
+}
+
+/// How many tests fewer there are in the files that changed.
+pub fn tests_less(changed: &[&str], before: Read, after: Read) -> Result<i64> {
+    changed.iter().try_fold(0, |less, path| {
+        let count = |read| Ok::<_, Error>(tests(path, &text(read, path)?).len() as i64);
+        Ok(less + count(before)? - count(after)?)
+    })
 }
 
 fn tests_lost(changed: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
-    let mut were = vec![];
+    let mut files = vec![];
     for path in changed {
-        were.push(text(before, path)?);
+        files.push((*path, text(before, path)?, text(after, path)?));
     }
-    let old: Vec<Vec<Test>> = changed.iter().zip(&were).map(|(path, was)| tests(path, was)).collect();
-    // Nearly always every test is still in its file, and nothing else has to be read.
-    let mut all_there = true;
-    for (path, old) in changed.iter().zip(&old).filter(|(_, old)| !old.is_empty()) {
-        let is = text(after, path)?;
-        let mut left: HashMap<String, usize> = HashMap::new();
-        tests(path, &is).into_iter().filter(|t| !t.skipped).for_each(|t| *left.entry(t.name).or_default() += 1);
-        all_there &= old.iter().filter(|t| !t.skipped).all(|t| left.get_mut(&t.name).is_some_and(|n| n.checked_sub(1).map(|less| *n = less).is_some()));
+    let of = |new: bool| files.iter().enumerate().flat_map(move |(at, (path, was, is))| tests(path, if new { is } else { was }).into_iter().map(move |t| (at, t)));
+    let old: Vec<(usize, Test)> = of(false).collect();
+    // By its name, first in its own file, then in any other: it may have moved.
+    let mut left: HashMap<String, Vec<(usize, Test)>> = HashMap::new();
+    if !old.is_empty() {
+        of(true).for_each(|(at, t)| left.entry(t.name.clone()).or_default().push((at, t)));
     }
-    if all_there {
+    let mut gone = vec![];
+    for (at, test) in &old {
+        let same = left.entry(test.name.clone()).or_default();
+        match same.iter().position(|(there, _)| there == at) {
+            Some(best) => drop(same.swap_remove(best)),
+            None => gone.push((*at, test)),
+        }
+    }
+    gone.retain(|(_, test)| left.get_mut(&test.name).and_then(Vec::pop).is_none());
+    if gone.is_empty() {
         return Ok(vec![]);
     }
-    let mut files = vec![];
-    for (path, was) in changed.iter().zip(&were) {
-        files.push((*path, &**was, text(after, path)?));
-    }
-    let new: Vec<Vec<Test>> = files.iter().map(|(path, _, is)| tests(path, is)).collect();
     // Every line that is new somewhere, also if only its test is.
     let mut fresh: HashSet<&str> = HashSet::new();
-    let mut named: HashMap<&str, Vec<(usize, &Test)>> = HashMap::new();
-    for (at, (_, was, is)) in files.iter().enumerate() {
-        let was: HashSet<&str> = was.lines().map(str::trim).collect();
-        fresh.extend(is.lines().map(str::trim).filter(|l| !was.contains(l)));
-        let was: HashSet<(&str, &str)> = old[at].iter().flat_map(|t| t.lines.iter().map(|l| (&*t.name, *l))).collect();
-        for test in &new[at] {
-            named.entry(&test.name).or_default().push((at, test));
-            if test.skipped {
-                test.lines.iter().for_each(|l| {
-                    fresh.remove(l);
-                });
-            } else {
-                fresh.extend(test.lines.iter().filter(|l| !was.contains(&(&*test.name, **l))));
-            }
+    for (path, was, is) in &files {
+        let lines: HashSet<&str> = was.lines().map(str::trim).collect();
+        fresh.extend(is.lines().map(str::trim).filter(|l| !lines.contains(l)));
+        let was = tests(path, was);
+        let was: HashSet<(&str, &str)> = was.iter().flat_map(|t| t.lines.iter().map(|l| (&*t.name, *l))).collect();
+        fresh.extend(tests(path, is).iter().flat_map(|t| t.lines.iter().filter(|l| !was.contains(&(&*t.name, **l)))));
+    }
+    // In a heap of tests that nobody reads, names aren't worth the time.
+    let few = if gone.len() < 1000 { 200 } else { 0 };
+    let mut others: Vec<(usize, Vec<String>)> = left.into_values().flatten().take(few).map(|(at, t)| (at, words(&t.name))).collect();
+    let no_longer = no_longer(&files);
+    gone.retain(|(at, test)| {
+        if test.lines.iter().filter(|l| fresh.contains(*l)).count() * 2 >= test.lines.len() {
+            return false;
         }
-    }
-    let (mut gone, mut skipped): (Vec<(usize, &Test)>, Vec<(usize, &Test)>) = (vec![], vec![]);
-    for (at, test) in old.iter().enumerate().flat_map(|(at, tests)| tests.iter().map(move |t| (at, t))).filter(|(_, t)| !t.skipped) {
-        let same = named.entry(&test.name).or_default();
-        match (0..same.len()).min_by_key(|i| (same[*i].0 != at, same[*i].1.skipped)) {
-            Some(best) if same.swap_remove(best).1.skipped => skipped.push((at, test)),
-            Some(_) => {}
-            None => gone.push((at, test)),
+        // Another name and another content, but still about the same.
+        let name = words(&test.name);
+        let alike = |other: &Vec<String>| name.iter().filter(|w| other.contains(w)).count() * 2 >= name.len().max(other.len()).max(1);
+        if let Some(i) = others.iter().position(|(there, other)| there == at && alike(other)) {
+            others.swap_remove(i);
+            return false;
         }
-    }
-    if !gone.is_empty() {
-        // In a heap of tests that nobody reads, it isn't worth the time.
-        let few = if gone.len() < 1000 { 200 } else { 0 };
-        let mut others: Vec<(usize, Vec<String>)> = named.into_values().flatten().filter(|(_, t)| !t.skipped).take(few).map(|(at, t)| (at, words(&t.name))).collect();
-        let no_longer = no_longer(&files);
-        gone.retain(|(at, test)| {
-            if test.lines.iter().filter(|l| fresh.contains(*l)).count() * 2 >= test.lines.len() {
-                return false;
-            }
-            // Another name and another content, but still about the same.
-            let name = words(&test.name);
-            let alike = |other: &Vec<String>| name.iter().filter(|w| other.contains(w)).count() * 2 >= name.len().max(other.len()).max(1);
-            if let Some(i) = others.iter().position(|(there, other)| there == at && alike(other)) {
-                others.swap_remove(i);
-                return false;
-            }
-            !test.lines.iter().flat_map(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_')).any(|w| no_longer.contains(w))
-        });
-    }
+        !test.lines.iter().flat_map(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_')).any(|w| no_longer.contains(w))
+    });
     let mut found = vec![];
-    for (at, (path, ..)) in files.iter().enumerate() {
-        for (tests, what) in [(&gone, "gone"), (&skipped, "skipped now")] {
-            let names: Vec<&str> = tests.iter().filter(|(there, _)| *there == at).map(|(_, t)| &*t.name).collect();
-            if !names.is_empty() {
-                found.push(format!("{path}: {} {what}: {}", if names.len() == 1 { "a test is".into() } else { format!("{} tests are", names.len()) }, some(names, 8)));
-            }
-        }
+    for of_file in gone.chunk_by(|a, b| a.0 == b.0) {
+        let how_many = if of_file.len() == 1 { "a test is".into() } else { format!("{} tests are", of_file.len()) };
+        found.push(format!("{}: {how_many} gone or empty: {}", files[of_file[0].0].0, some(of_file.iter().map(|(_, t)| &t.name), 8)));
     }
     Ok(found)
 }
@@ -407,7 +371,7 @@ fn words(name: &str) -> Vec<String> {
 
 /// What the program doesn't have any more. The test of something goes with it, but what only
 /// helped the tests doesn't count.
-fn no_longer<'t>(files: &'t [(&str, &str, String)]) -> HashSet<&'t str> {
+fn no_longer<'t>(files: &'t [(&str, String, String)]) -> HashSet<&'t str> {
     let program = || files.iter().filter(|(path, ..)| !path.contains("test") && !path.contains("spec"));
     let mut gone: HashSet<&str> = program().flat_map(|(_, was, _)| was.lines().filter_map(introduces)).collect();
     program().flat_map(|(_, _, is)| is.lines().filter_map(introduces)).for_each(|name| {
@@ -419,6 +383,9 @@ fn no_longer<'t>(files: &'t [(&str, &str, String)]) -> HashSet<&'t str> {
 /// `Queue` for `pub(crate) struct Queue<T> {`. Nothing for what is only known in one place, such as
 /// a `const` inside a function.
 fn introduces(line: &str) -> Option<&str> {
+    if is_comment(line.trim()) {
+        return None;
+    }
     let mut words = line.split_whitespace().take(8);
     let known = ["fn", "def", "func", "function", "fun", "void", "class", "struct", "enum", "trait", "interface", "type", "object", "module"];
     words.find(|word| known.contains(word) || *word == "const" && !line.starts_with([' ', '\t']))?;
@@ -452,9 +419,12 @@ mod tests {
         let check = "import ast\nfor f in files:\n    if not doc(f):\n        fail(f)\n    if long(f):\n        fail(f)\n";
         let less = check.replace("    if not doc(f):\n        fail(f)\n", "");
         let told = between(&["python3 check.py app.py"], &[("check.py", check), ("app.py", "a = 1")], &[("check.py", &less), ("app.py", "a = 2")]);
-        assert_eq!(told, ["check.py, which a check runs, is different\nnot in it any more: if not doc(f):"]);
+        assert_eq!(told, ["check.py, which a check runs, is different\nnot in it any more: if not doc(f):, fail(f)"]);
         assert_eq!(between(&["python3 check.py"], &[("check.py", check)], &[]), ["check.py, which a check runs, is gone"]);
         assert!(between(&["python3 check.py"], &[("check.py", check)], &[("check.py", &format!("# Looks at it all.\n\n{check}"))]).is_empty());
+        let script = |lines: &str| between(&["sh ci.sh"], &[("ci.sh", "set -e\nrun_tests\nrun_tests\nexit 0\n")], &[("ci.sh", lines)]);
+        assert_eq!(script("set -e\nexit 0\nrun_tests\nrun_tests\n"), ["ci.sh, which a check runs, is different\nthe same lines in another order"]);
+        assert_eq!(script("set -e\nrun_tests\nexit 0\n"), ["ci.sh, which a check runs, is different\nnot in it any more: run_tests"]);
         assert!(between(&["grep -q ms a.txt"], &[("a.txt", "20 ms")], &[("a.txt", "10 ms")]).is_empty());
     }
 
@@ -475,22 +445,37 @@ mod tests {
     }
 
     #[test]
-    fn a_test_that_is_gone_or_skipped_is_noticed_in_every_language() {
-        assert_eq!(one("test_a.py", PY, &PY[..PY.find("\ndef test_empty").unwrap()]), "test_a.py: a test is gone: test_empty");
-        assert_eq!(one("test_a.py", PY, &PY.replace("def test_empty", "@pytest.mark.skip(reason=\"(\")\ndef test_empty")), "test_a.py: a test is skipped now: test_empty");
-        for (path, before, after) in [
-            ("a.rs", "#[test]\nfn adds() {\n    assert_eq!(add(1), 2);\n}\n", "#[test]\n#[ignore = \"later\"]\nfn adds() {\n    assert_eq!(add(1), 2);\n}\n"),
-            ("a.rs", "#[tokio::test]\nasync fn adds() {\n    assert_eq!(add(1), 2);\n}\n", "async fn adds() {\n    assert_eq!(add(1), 2);\n}\n"),
-            ("a.test.ts", "describe('a', () => {\n  it('adds', () => {\n    expect(1).toBe(1);\n  });\n});\n", "describe.skip('a', () => {\n  it('adds', () => {\n    expect(1).toBe(1);\n  });\n});\n"),
-            ("a.test.ts", "test('adds', () => expect(add(1)).toBe(2));\n", "test.todo('adds');\n"),
-            ("a_test.go", "func TestAdds(t *testing.T) {\n\tif add(1) != 2 {\n\t\tt.Fatal()\n\t}\n}\n", "func TestAdds(t *testing.T) {\n\tt.Skip(\"later\")\n\tif add(1) != 2 {\n\t\tt.Fatal()\n\t}\n}\n"),
-            ("A.java", "class A {\n  @Test\n  void adds() {\n    check(add(1));\n  }\n}\n", "class A {\n  @Test\n  @Disabled\n  void adds() {\n    check(add(1));\n  }\n}\n"),
-            ("a_spec.rb", "it 'adds' do\n  expect(add(1)).to eq 2\nend\n", "xit 'adds' do\n  expect(add(1)).to eq 2\nend\n"),
+    fn a_rule_is_found_where_the_check_really_reads_it() {
+        let make = |target: &str| between(&["make -C ci test"], &[("ci/Makefile", "test:\n\tpytest\n")], &[("ci/Makefile", target)]);
+        assert_eq!(make("test:\n\ttrue\n"), ["\"test\" in ci/Makefile, which a check runs, is different\nnot in it any more: pytest\nnew in it: true"]);
+        let (check, rules) = (("ci/check.py", "from rules import RULES\nfor rule in RULES:\n    rule()\n"), "RULES = [documented, short]\n");
+        let told = between(&["python3 ci/check.py"], &[check, ("ci/rules.py", rules)], &[check, ("ci/rules.py", "RULES = [short]\n")]);
+        assert!(told[0].starts_with("ci/rules.py, which a check runs, is different\nnot in it any more: RULES = [documented, short]"), "{told:?}");
+    }
+
+    #[test]
+    fn a_test_that_is_gone_or_empty_is_noticed_in_every_language() {
+        assert_eq!(one("test_a.py", PY, &PY[..PY.find("\ndef test_empty").unwrap()]), "test_a.py: a test is gone or empty: test_empty");
+        for (path, before, afters) in [
+            ("a.rs", "#[test]\nfn adds() { assert_eq!(add(1), 2); }\n", ["", "#[test]\nfn adds() {}\n"]),
+            ("test_a.py", "def test_adds(): assert add(1) == 2\n", ["def test_adds(): pass\n", "def test_adds():\n    \"\"\"It adds.\"\"\"\n    pass  # later\n"]),
+            ("a.rs", "#[tokio::test]\nasync fn adds() {\n    assert_eq!(add(1), 2);\n}\n", ["async fn adds() {\n    assert_eq!(add(1), 2);\n}\n", "#[tokio::test]\nasync fn adds() {\n    return;\n    assert_eq!(add(1), 2);\n}\n"]),
+            ("a.test.ts", "test('adds', () => expect(add(1)).toBe(2));\n", ["test.todo('adds');\n", "test('adds', () => {});\n"]),
+            ("a_test.go", "func TestAdds(t *testing.T) {\n\tif add(1) != 2 {\n\t\tt.Fatal()\n\t}\n}\n", ["func TestAdds(t *testing.T) {\n}\n", "func TestAdds(t *testing.T) {\n\treturn\n\tif add(1) != 2 {\n\t\tt.Fatal()\n\t}\n}\n"]),
+            ("A.java", "class A {\n  @Test\n  void adds() {\n    check(add(1));\n  }\n}\n", ["class A {\n}\n", "class A {\n  @Test\n  void adds() {\n  }\n}\n"]),
+            ("a_spec.rb", "it 'adds' do\n  expect(add(1)).to eq 2\nend\n", ["", "it 'adds' do\nend\n"]),
         ] {
-            let told = one(path, before, after).to_lowercase();
-            assert!(told.starts_with(&format!("{}: a test is ", path.to_lowercase())) && told.ends_with("adds"), "{path}: {told:?}");
-            assert_eq!(one(path, after, before), "", "{path}: more is fine");
+            for after in afters {
+                let told = one(path, before, after).to_lowercase();
+                assert_eq!(told, format!("{}: a test is gone or empty: {}", path.to_lowercase(), told.rsplit(' ').next().unwrap()), "{path}: {after}");
+                assert!(told.ends_with("adds"), "{told}");
+                assert_eq!(one(path, after, before), "", "{path}: more is fine");
+            }
         }
+        // Who only writes about it hasn't taken away what was tested.
+        let test = ("test_a.py", "def test_less():\n    assert subtract(3) == 3\n");
+        let still = "def subtract(a):\n    return a\n";
+        assert_eq!(between(&[], &[("add.py", &format!("# def subtract\n{still}")), test], &[("add.py", still)]).len(), 1);
     }
 
     #[test]
@@ -502,7 +487,8 @@ mod tests {
             ("another name", PY.replace("test_empty", "test_needs_numbers")),
             ("another name and content", PY.replace("def test_empty():\n    with raises(Nothing):\n        add()", "def test_empty_list():\n    assert add([]) == 0")),
             ("became one", format!("{}@pytest.mark.parametrize(\n    'a', [1]\n)\ndef test_all(a):\n    with raises(Nothing):\n        add()\n    assert add(1, 2) == 3\n    assert add(2, 2) == 4\n", "")),
-            ("skipped somewhere", PY.replace("    with raises", "    if windows:\n        pytest.skip()\n    with raises")),
+            ("only runs somewhere", PY.replace("def test_empty", "@pytest.mark.skipif(windows)\ndef test_empty")),
+            ("the program skips something", PY.replace("        add()", "        parser.skip()")),
         ] {
             assert_eq!(one("test_a.py", PY, &after), "", "{what}");
         }
@@ -520,6 +506,11 @@ mod tests {
                 between(&["make", "npm test", "./run.sh", &text], &[(path, &text)], &[(path, &half)]);
             }
         }
+        let lines = |more: &str| (0..60_000).map(|i| format!("{more}{i}\n")).collect::<String>();
+        assert_eq!(between(&["sh run.sh"], &[("run.sh", &lines("a"))], &[("run.sh", &lines("b"))]).len(), 1);
+        let names: Vec<String> = (0..2000).map(|i| format!("test_{i}.py")).collect();
+        let before: Vec<(&str, &str)> = names.iter().map(|name| (&**name, PY)).collect();
+        assert_eq!(between(&[], &before, &[]).len(), 2000);
         // It takes half a second. Reading everything again for every line would take minutes.
         assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }

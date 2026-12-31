@@ -60,7 +60,7 @@ addEventListener('pagehide', () => stream?.close());
 // The hub begins again. Until then there is no page, or still the old one.
 async function back(form) {
   stream?.close();
-  form.innerHTML = '<p role="status">It’s on its way back. This takes a moment.</p>';
+  form.parentElement.innerHTML = '<p role="status">It’s coming back. This takes a few seconds.</p>';
   for (let tries = 0, page = ''; tries < 40 && (!page || page.includes(' data-again=""')); tries++) {
     await new Promise((done) => setTimeout(done, 1000));
     page = await fetch(location.href).then((answer) => answer.text(), () => '');

@@ -4,7 +4,7 @@ use crate::world::{Agent, World};
 use knujia_core::objects::{Draft, Edits, FileRef, Kind};
 use knujia_core::reply::render;
 use knujia_core::time::Millis;
-use knujia_hub::project::NewChange;
+use knujia_hub::rows::{Change, ChangeKind};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -109,6 +109,8 @@ fn a_function_comes_with_everything_about_it() {
     let first = ann.ok("show", json!({ "what": "next", "at": "C2" }));
     assert!(text(&first["code"]).contains("self.jobs.remove(0)"));
     assert_eq!(reasons(&first), ["C2"]);
+    let trunk = ben.ok("show", json!({ "what": "trunk", "path": "src/queue.rs" }));
+    assert!(text(&trunk["code"]).contains("next(&mut self)"), "{trunk:#}");
 }
 
 #[test]
@@ -219,6 +221,21 @@ fn however_many_are_at_work_what_waits_is_seen() {
 }
 
 #[test]
+fn the_glance_says_each_thing_once_and_only_what_waits_for_whoever_reads_it() {
+    let world = world();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    world.person("pia").ok("task", json!({ "title": "Fast jobs" }));
+    ben.save();
+    ann.ok("say", json!({ "to": "ben", "text": "Between the two of us?" }));
+    let glance = show(&mut ann, "");
+    assert_eq!((&glance["open"], glance.get("not_answered")), (&json!(["T2 Fast jobs (ready)"]), None), "{glance:#}");
+    // Whoever is on it says so, and that is enough.
+    ann.ok("start", json!({ "what": "T2" }));
+    let glance = render(&show(&mut ben, ""));
+    assert_eq!(glance.matches("T2 Fast jobs").count(), 1, "{glance}");
+}
+
+#[test]
 fn an_agent_and_its_edits() {
     let world = world();
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
@@ -240,6 +257,92 @@ fn an_agent_and_its_edits() {
     assert_eq!(glance["team"], json!(["ben: T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first"]), "{glance:#}");
 }
 
+/// Does what an answer says: `show W2 --path src/a.rs:100-`.
+fn follow(agent: &mut Agent, call: &str) -> Value {
+    let words: Vec<&str> = call.split(' ').collect();
+    let mut args = json!({ "what": words[1] });
+    words[2..].chunks(2).for_each(|option| args[option[0].trim_start_matches("--")] = json!(option[1]));
+    let reply = agent.ok("show", args);
+    assert!(render(&reply).len() < 5 * LONGEST, "{call}");
+    reply
+}
+
+/// Text from an answer, without the fence around it.
+fn inside(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[1..lines.len() - 1].to_vec()
+}
+
+#[test]
+fn however_long_a_difference_is_all_of_it_can_be_read() {
+    for seed in 1..=4u64 {
+        let mut state = seed;
+        let mut random = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let old: Vec<(String, String)> = (0..4).map(|f| (format!("src/f{f}.txt"), (0..900).map(|i| format!("{f} has line {i} in the beginning\n")).collect())).collect();
+        let world = World::with(&old.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>());
+        let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+        ann.start("Much");
+        let mut expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (f, (path, text)) in old.iter().enumerate() {
+            let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+            for n in 0..30 * (random(4) + 1) {
+                let at = random(lines.len() as u64) as usize;
+                match random(3) {
+                    0 => _ = lines.remove(at),
+                    1 => lines[at] = format!("another line {n}\n"),
+                    _ => (0..random(9)).for_each(|i| lines.insert(at, format!("new line {n}, {i}\n"))),
+                }
+            }
+            // More is gone in one place than fits in an answer, and one file is gone.
+            let at = random(100) as usize;
+            lines.drain(at..at + 500);
+            let new = if f == 3 { String::new() } else { lines.concat() };
+            if f == 3 { ann.remove(path) } else { ann.write(path, &new) };
+            let (a, b): (Vec<&str>, Vec<&str>) = (text.lines().collect(), new.lines().collect());
+            let all = knujia_core::diff::hunks(&a, &b).into_iter().flat_map(|h| a[h.a].iter().map(|l| format!("-{l}")).chain(b[h.b].iter().map(|l| format!("+{l}"))).collect::<Vec<_>>());
+            expected.insert(path.clone(), all.collect());
+        }
+        ann.save();
+        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut calls = vec!["show W2 --path src".to_string()];
+        while let Some(call) = calls.pop() {
+            let reply = follow(&mut ben, &call);
+            for (path, _) in &old {
+                for line in reply.get(path).map(|part| inside(part.as_str().unwrap())).unwrap_or_default() {
+                    let known = found.entry(path.clone()).or_default();
+                    if line.starts_with(['-', '+']) {
+                        known.push(line.into());
+                    }
+                    let mut next = line.split_once("gone here: ").map(|(_, call)| call.to_string());
+                    while let Some(call) = next {
+                        let part = follow(&mut ben, &call);
+                        known.extend(inside(part["code"].as_str().unwrap()).iter().map(|line| format!("-{line}")));
+                        next = part.get("cut").map(|cut| text(cut).split_once(": ").unwrap().1.into());
+                    }
+                }
+            }
+            // The others are named, and each can be asked for.
+            calls.extend(reply["edits"].as_array().into_iter().flatten().map(|line| format!("show W2 --path {}", text(line).split(':').next().unwrap())));
+            calls.extend(reply.get("more").map(text));
+        }
+        for (path, lines) in &expected {
+            assert!(found.get(path) == Some(lines), "seed {seed}: {path} is not the whole difference");
+        }
+    }
+    let world = world();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Two places");
+    ann.write("src/worker.rs", &WORKER.replace("Does the jobs", "Does all jobs").replace("is_none", "is_some"));
+    ann.save();
+    let some = follow(&mut ben, "show W2 --path src/worker.rs:9-");
+    let some = text(&some["src/worker.rs"]);
+    assert!(some.contains("\n@@ 16 tests::it_works()\n") && !some.contains("all jobs"), "{some}");
+    assert_eq!(follow(&mut ben, "show W2 --path src/worker.rs:4-9")["src/worker.rs"], "no changed lines");
+}
+
 #[test]
 fn everything_with_an_id() {
     let world = world();
@@ -254,6 +357,7 @@ fn everything_with_an_id() {
     let has = |reply: Value, all: &[&str]| all.iter().for_each(|part| assert!(render(&reply).contains(part), "no {part} in\n{}", render(&reply)));
     has(show(&mut ben, "C3"), &["C3 by ann", "Fast", "T2 Fast jobs", "She wants it.", "src/queue.rs: body of Queue::next()"]);
     has(show(&mut ben, "S2"), &["landed as C3", "She wants it."]);
+    assert_eq!(render(&show(&mut ben, "C3")).matches("T2 Fast jobs").count(), 1);
     has(show(&mut ben, "T2"), &["T2 Fast jobs (done", "Jobs should not wait for each other.", "C3 by ann"]);
     has(show(&mut ben, "W2"), &["T2 Fast jobs", "landed"]);
     has(show(&mut ben, &save), &["of ann (W2)", "src/worker.rs: body of work()"]);
@@ -384,7 +488,7 @@ fn put(world: &World, files: &BTreeMap<String, Option<String>>, at: Millis) {
             let edits: Edits = files.iter().map(|(path, text)| (path.clone(), text.as_ref().map(|t| FileRef { kind: Kind::File, hash: draft.put_blob(t.as_bytes()) }))).collect();
             let tree = draft.apply(tx.head()?.tree, &edits)?.tree;
             tx.put(&tx.pack(draft.new)?)?;
-            tx.add_change(NewChange { tree, agent: "first".into(), summary: format!("Change {at}"), at: Some(at), ..NewChange::default() })
+            tx.add_change(Change { agent: "first".into(), summary: format!("Change {at}"), at, ..Change::new(ChangeKind::Land, tree) })
         })
         .unwrap();
 }
@@ -435,6 +539,12 @@ fn everything_is_found_where_it_is() {
                     assert!(text(&reply["at"]).starts_with(path.as_str()) && text(&reply["code"]).contains(&body.to_string()), "seed {seed}, job_{name}: {reply:#}");
                     assert_eq!(reasons(&reply)[0], format!("C{change}"), "seed {seed}, job_{name}: {reply:#}");
                 }
+                // It was there once, and the version before that change has it.
+                (None, Ok(reply)) => {
+                    let (path, before) = (text(&reply["it_was_in"]), text(&reply["it_was_in"]).rsplit('=').next().unwrap().to_string());
+                    let then = ann.ok("show", json!({ "what": format!("job_{name}"), "at": before }));
+                    assert!(text(&then["at"]).starts_with(path.split(':').next().unwrap()), "seed {seed}, job_{name}: {reply:#} {then:#}");
+                }
                 (None, Err(e)) => assert!(e.is("not_found"), "{e:?}"),
                 (there, found) => panic!("seed {seed}, job_{name}: {there:?}, but {found:?}"),
             }
@@ -448,4 +558,69 @@ fn a_damaged_index_is_made_anew() {
     show(&mut world.agent("ann"), "next");
     let world = world.restart_after(|home| std::fs::write(home.join(INDEX), "This is no database.").unwrap());
     assert_eq!(show(&mut world.agent("ann"), "next")["at"], "src/queue.rs:7-13 Queue::next()");
+}
+
+#[test]
+fn every_line_has_its_own_reason() {
+    let world = World::with(&[("a.txt", "1\n2\n3\n\n4\n5\n")]);
+    let mut ann = world.agent("ann");
+    land(&mut ann, "a.txt", "1\n2\nthree\n\n4\n5\n", "Three", "C3 is about the third.");
+    land(&mut ann, "a.txt", "0\n1\n2\nthree\n\n4\n5\n", "Zero", "C4 moves all others.");
+    land(&mut ann, "a.txt", "0\n1\n2\nthree\n\n4\nfive\n", "Five", "C5 is about the last.");
+    assert_eq!(reasons(&show(&mut ann, "a.txt:2-7")), ["C5", "C3", "C2"]);
+    assert_eq!(reasons(&show(&mut ann, "a.txt:4-5")), ["C3"]);
+    // Its own edits have no reason yet, and move the others.
+    ann.start("More");
+    ann.write("a.txt", "new\n0\n1\n2\nthree\n\n4\nfive\n");
+    assert_eq!(reasons(&show(&mut ann, "a.txt:1-2")), ["C4"]);
+    assert_eq!(show(&mut ann, "a.txt:1").get("why"), None);
+}
+
+#[test]
+fn what_is_gone_says_who_took_it_out() {
+    let world = World::with(&[("src/queue.rs", QUEUE), ("src/old.rs", "pub fn polish_it() {}\n")]);
+    let mut ann = world.agent("ann");
+    ann.save();
+    ann.remove("src/old.rs");
+    land(&mut ann, "src/other.rs", "pub fn other() {}\n", "Nothing old", "C3 needs none.");
+    let queue = ann.files.remove("src/queue.rs").unwrap();
+    ann.files.insert("src/jobs/queue.rs".into(), queue);
+    ann.land("Move");
+    let gone = show(&mut ann, "polish_it()");
+    assert!(text(&gone["gone"]).starts_with("C3 by ann") && text(&gone["it_was_in"]).ends_with("show src/old.rs:polish_it at=C2"), "{gone:#}");
+    assert!(text(&ann.ok("show", json!({ "what": "src/old.rs:polish_it", "at": "C2" }))["code"]).contains("pub fn polish_it"));
+    let file = show(&mut ann, "src/old.rs");
+    assert!(text(&file["gone"]).starts_with("C3 by ann") && file["it_was_in"] == "show src/old.rs at=C2" && file.get("now").is_none(), "{file:#}");
+    let moved = show(&mut ann, "src/queue.rs");
+    assert_eq!((text(&moved["gone"]).split(' ').next(), &moved["now"]), (Some("C4"), &json!("src/jobs/queue.rs")), "{moved:#}");
+    assert!(ann.fails("show", json!({ "what": "never_was_there" })).is("not_found"));
+}
+
+#[test]
+fn what_somebody_is_just_writing_says_whose_it_is() {
+    let world = world();
+    let (mut ann, mut bob) = (world.agent("ann"), world.agent("bob"));
+    bob.write("src/ledger.py", "def record(entry):\n    return entry\n");
+    bob.save();
+    for what in ["record", "record()"] {
+        let error = ann.fails("show", json!({ "what": what }));
+        assert!(error.is("not_found") && error.next == ["bob is writing it: show src/ledger.py:record at=bob"], "{error:?}");
+    }
+    assert!(text(&ann.ok("show", json!({ "what": "src/ledger.py:record", "at": "bob" }))["code"]).contains("def record"));
+}
+
+#[test]
+fn a_commit_is_the_change_it_became() {
+    let world = world();
+    let mut ann = world.agent("ann");
+    land(&mut ann, "a.txt", "a\n", "A", "It needs one.");
+    let commit = "ff92750af29fb1f07666cb3ab46a842a45286933";
+    world.project.write(|tx| tx.run("UPDATE changes SET detail = json_object('origin', json_object('commit', ?1)) WHERE id = 3", (commit,))).unwrap();
+    for hash in [commit, "ff92750", "FF92750AF"] {
+        assert!(text(&show(&mut ann, hash)["change"]).starts_with("C3 by ann"), "{hash}");
+        assert_eq!(text(&ann.ok("show", json!({ "what": "a.txt", "at": hash }))["code"]), "```\na\n```");
+    }
+    assert!(ann.fails("show", json!({ "what": "ff92751" })).is("not_found"));
+    let release = ann.fails("show", json!({ "what": "a.txt", "at": "3.5" }));
+    assert!(release.next[1].contains("show \"3.5\""), "{release:?}");
 }

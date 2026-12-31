@@ -16,9 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
 
-/// A file changed this recently may change once more and look the same. Clocks of file systems
-/// don't tick more often than every ten milliseconds everywhere.
-const TICK: i64 = 20_000_000;
 /// Contents that are kept until they are sent. What is beyond is read again.
 const KEEP: u64 = 64 << 20;
 
@@ -50,7 +47,7 @@ enum Seen {
 
 /// Looks only where `dirty` says, and what isn't looked at counts as unchanged.
 pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty) -> Result<Found> {
-    let look = Look { settled: disk::now() - TICK, kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default() };
+    let look = Look { settled: disk::settled(), kept: AtomicU64::new(0), contents: Mutex::default(), left_out: Mutex::default() };
     let change = match look.dir(root.as_fd(), "", known, &Ignore::defaults(), false, dirty) {
         Ok(change) => change,
         Err(e) => fail!("unreadable", "The directory can't be read: {e}."),
@@ -178,7 +175,7 @@ impl Look {
                 self.leave_out(&path[..path.len() - 1], &problem);
                 return (name, Ok(Some(nothing.clone())));
             }
-            let change = match disk::open_dir(dir, &name) {
+            let change = match disk::open_dir(dir, &*name) {
                 Ok(Some(dir)) => self.dir(dir.as_fd(), &path, known, &ignore, ignored, inside).map(Some),
                 Ok(None) => Ok(None),
                 Err(e) => Err(e),

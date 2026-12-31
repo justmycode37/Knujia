@@ -1,18 +1,17 @@
 //! Every call goes through here: the edits come in, the command does its work, and the directory
 //! gets what it should hold.
 
-use crate::care::Damage;
 use crate::crew::{self, Host};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, care, db, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
+use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
 use knujia_core::reply::{Reply, short};
+use knujia_core::time::Millis;
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err, fail, reply};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -70,7 +69,7 @@ impl Hub {
     pub fn open(home: &Path) -> Result<Hub> {
         let dir = home.join("hub/projects");
         std::fs::create_dir_all(&dir)?;
-        care::finish_restoring(&home.join("hub"))?;
+        care::change_places(&home.join("hub"))?;
         Ok(Hub { dir, open: Mutex::default(), host: OnceLock::new(), goes_back: AtomicBool::new(false) })
     }
 
@@ -115,36 +114,32 @@ impl Hub {
         open.iter().filter_map(|project| project.mirror.lock().clone()).for_each(|(_, mirror)| mirror.stop());
     }
 
-    /// What a person hears instead of an error that comes from damaged data.
-    pub fn damage(&self, name: &str, error: &Error) -> Option<Damage> {
-        if !db::is_damaged(error) {
-            return None;
-        }
-        // A page may be the first that comes across it.
-        if let Some(project) = self.open.lock().get(name) {
+    /// Whether an error comes from damaged data. A page may be the first that comes across them, so
+    /// the project knows it from then on.
+    pub fn is_damage(&self, name: &str, error: &Error) -> bool {
+        let is_damaged = db::is_damaged(error);
+        if is_damaged && let Some(project) = self.is_open(name) {
             project.went("reading", &Err(error.clone()));
         }
-        Some(care::damage(self.dir.parent()?, name))
+        is_damaged
     }
 
-    /// A person wants the last good copy of a damaged project. Too many have it open to do that now,
-    /// so it is noted, and the hub begins again.
+    /// When the last good copy of a project was made.
+    pub fn copied(&self, name: &str) -> Option<Millis> {
+        care::copied(self.dir.parent()?, name)
+    }
+
+    /// A person wants the last good copy of a damaged project, and the hub begins again for it.
     pub fn go_back(&self, name: &str) -> Result<()> {
-        let damage = match self.project(name) {
-            Ok(project) => project.damage(),
-            Err(e) => Some(self.damage(name, &e).ok_or(e)?),
-        };
-        match damage {
-            None => return Err(err!("not_damaged", "This project is well.").status(409)),
-            Some(damage) if !damage.has_copy => return Err(err!("no_copy", "There is no copy of it yet.").status(409)),
-            Some(_) => {}
+        match self.project(name) {
+            Ok(project) if !project.is_damaged() => return Err(err!("not_damaged", "This project is well.").status(409)),
+            Err(e) if !db::is_damaged(&e) => return Err(e),
+            _ => care::go_back(self.dir.parent().unwrap_or(&self.dir), name)?,
         }
-        File::create(care::note(&self.dir, name))?.sync_all()?;
         self.goes_back.store(true, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Whether the hub has to begin again for that.
     pub fn goes_back(&self) -> bool {
         self.goes_back.load(Ordering::Relaxed)
     }
@@ -209,7 +204,7 @@ impl Project {
         }
         // A keeper has no head, and nobody reads what it is told.
         if !keeper {
-            _ = mind::outdated(&ctx, base, &reply);
+            _ = mind::outdated(&ctx, base);
             let wants_news = match call {
                 Call::Keep(keep) => keep.moment != Some(Moment::End) || !reply.is_empty(),
                 _ => true,
@@ -244,8 +239,8 @@ impl Ctx<'_> {
         Ok(match call {
             Call::Start(a) => return work::start(self, a),
             Call::Say(a) => talk::send(self, a, "")?,
+            Call::Land(a) => return landing::land(self, a),
             Call::Save(a) => work::save(self, a)?,
-            Call::Land(a) => landing::land(self, a)?,
             Call::Undo(a) => work::undo(self, a)?,
             Call::Task(a) => tasks::task(self, a)?,
             Call::Review(a) => reviews::review(self, a)?,
@@ -257,6 +252,7 @@ impl Ctx<'_> {
             Call::SendHome(a) => crew::send_home(self, a)?,
             Call::Preview(a) => reply! { "address": self.project.preview(a.at.as_deref())? },
             Call::Policy(a) => {
+                checking::find(self.project)?;
                 if let Some(set) = &a.set {
                     self.project.set_policy(self.project.policy().with(set)?)?;
                 }

@@ -3,10 +3,11 @@
 use super::*;
 use crate::near::called;
 use knujia_code::Change as What;
-use knujia_core::diff::{hunks, lines, unified};
+use knujia_core::diff::{hunks, lines};
 use knujia_core::merge::renames;
 use knujia_core::objects::{Delta, FileRef};
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// One edited file.
 pub struct Edit {
@@ -44,6 +45,8 @@ pub fn in_words(source: &dyn Source, edits: &[Edit]) -> Result<Vec<String>> {
 
 /// A longer line is cut.
 const LONGEST: usize = 300;
+/// So many lines around a change are shown with it.
+const AROUND: usize = 2;
 
 impl Edit {
     fn texts(&self, source: &dyn Source) -> Result<[Option<Arc<[u8]>>; 2]> {
@@ -51,31 +54,65 @@ impl Edit {
         Ok([text(self.before)?, text(self.after)?])
     }
 
-    /// The changed lines, each part under the name of the function it is in.
-    pub fn lines(&self, source: &dyn Source, most: usize) -> Result<String> {
-        let [before, after] = self.texts(source)?.map(Option::unwrap_or_default);
-        if !is_text(&before) || !is_text(&after) {
-            return Ok(words(&self.path, Some(&before), Some(&after)));
+    /// The changed lines among those that are wanted, each part under the name of the function it is
+    /// in. If there is no room for all of them, also the line where the rest begins. Lines count as in
+    /// the new file, and what is gone belongs to the line behind it. `before` is the version that
+    /// still has it.
+    pub fn lines(&self, source: &dyn Source, wanted: &Lines, most: usize, before: &str) -> Result<(String, Option<usize>)> {
+        let [old, new] = self.texts(source)?.map(Option::unwrap_or_default);
+        if !is_text(&old) || !is_text(&new) {
+            return Ok((words(&self.path, Some(&old), Some(&new)), None));
         }
-        let symbols = knujia_code::outline(&self.path, &after);
-        let diff = unified(&before, &after, 2);
-        let Some(diff) = diff.strip_prefix("@@ ") else { return Ok(diff) };
-        let mut out = String::new();
-        // `-7,5 +7,5 @@` and the lines, which all begin with a sign.
-        for part in diff.split("\n@@ ") {
-            let (head, body) = part.split_once('\n').unwrap_or_default();
-            let start: usize = head.split('+').nth(1).and_then(|new| new.split([',', ' ']).next()?.parse().ok()).unwrap_or(1);
-            let at = start + body.lines().take_while(|line| line.starts_with(' ')).count();
-            let name = knujia_code::at(&symbols, at).map_or(String::new(), |s| format!(" {}", call(s)));
-            let body: String = body.lines().map(|line| format!("{}\n", &line[..line.floor_char_boundary(LONGEST)])).collect();
-            if out.len() + body.len() > most {
-                out += &format!("… more changes from line {at} on\n");
-                break;
+        let (a, b) = (lines(&old), lines(&new));
+        // What to show: at each line, which ones are gone before it, and whether it is new.
+        let mut shown: BTreeMap<usize, (Range<usize>, bool)> = BTreeMap::new();
+        for h in hunks(&a, &b) {
+            for n in h.b.start.saturating_sub(AROUND)..(h.b.end + AROUND).min(b.len()) {
+                shown.entry(n + 1).or_default().1 |= h.b.contains(&n);
             }
-            out += &format!("@@ {at}{name}\n{body}");
+            shown.entry(h.b.start + 1).or_default().0 = h.a;
         }
-        Ok(out)
+        let from = |n: usize| shown.range(n..).take_while(|(n, _)| *n <= wanted.end());
+        let change = |n: usize| from(n).find(|(_, (gone, is_new))| *is_new || !gone.is_empty()).map(|(n, _)| *n);
+        // Where to begin, so that the next change comes with what is around it.
+        let begin = |n: usize| change(n).map(|at| at.saturating_sub(AROUND).max(n));
+        let Some(first) = begin(*wanted.start()) else { return Ok((String::new(), None)) };
+        let symbols = knujia_code::outline(&self.path, &new);
+        let (mut out, mut last, mut has_change) = (String::new(), 0, false);
+        for (n, (gone, is_new)) in from(first) {
+            let mut part = String::new();
+            if out.is_empty() || *n > last + 1 {
+                let Some(at) = change(*n) else { break };
+                part = format!("@@ {at}{}\n", knujia_code::at(&symbols, at).map_or(String::new(), |s| format!(" {}", call(s))));
+            }
+            for i in gone.clone() {
+                // However much is gone at once, it goes on behind it.
+                if !has_change && part.len() > most {
+                    part += &format!("… {} more lines are gone here: show {}:{}-{} --at {before}\n", gone.end - i, self.from.as_ref().unwrap_or(&self.path), i + 1, gone.end);
+                    break;
+                }
+                write(&mut part, '-', a[i]);
+            }
+            if let Some(line) = b.get(n - 1) {
+                write(&mut part, if *is_new { '+' } else { ' ' }, line);
+            }
+            if has_change && out.len() + part.len() > most {
+                return Ok((out, begin(*n)));
+            }
+            out += &part;
+            last = *n;
+            has_change |= *is_new || !gone.is_empty();
+        }
+        Ok((out, None))
     }
+}
+
+fn write(out: &mut String, sign: char, line: &[u8]) {
+    let text = String::from_utf8_lossy(line);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let cut = if text.len() > LONGEST { "…" } else { "" };
+    let end = if line.ends_with(b"\n") { "" } else { "\\ No newline at end of file\n" };
+    *out += &format!("{sign}{}{cut}\n{end}", &text[..text.floor_char_boundary(LONGEST)]);
 }
 
 /// The most things that are told about one file.

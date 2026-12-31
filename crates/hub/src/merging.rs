@@ -2,13 +2,13 @@
 //! of what is left to settle.
 
 use crate::project::View;
-use crate::rows::{Open, Workspace};
+use crate::rows::{Change, Open, Workspace};
 use knujia_core::ids::ChangeId;
 use knujia_core::merge::{Conflict, Labels, Merged, Options, has_markers, merge_trees};
 use knujia_core::objects::{Draft, FileRef, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short};
 use knujia_core::{Hash, Result, err, keys, reply};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Merges two states that both come from `base`. In the files, `yours` gets the name of the work,
 /// and `trunk` that of whoever landed there since its base.
@@ -73,12 +73,19 @@ fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {
 /// Collisions as an agent needs them: where, what to do, and what the other side wanted. The two
 /// versions themselves stand in the files.
 pub fn describe(view: &View, conflicts: &[Conflict], since: ChangeId) -> Result<Vec<Reply>> {
+    // Whoever takes back something large collides with many, and often with the same ones.
+    let (mut said, mut room) = (BTreeSet::new(), 3000);
+    let mut reason = |c: Change| {
+        let why = if said.insert(c.id) { short(&c.why, room.min(400)) } else { String::new() };
+        room -= why.len().min(room);
+        format!("{} by {}: {}. {why}", c.id, c.agent, c.summary).trim_end().to_string()
+    };
     conflicts
         .iter()
         .map(|c| {
             // Both versions of a file whose name clashed are there, one of them with this ending.
             let theirs = c.path.trim_end_matches(".yours");
-            let reasons = view.changes_of(theirs, since, 3)?.iter().map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 400))).collect::<Vec<_>>();
+            let reasons = view.changes_of(theirs, since, 3)?.into_iter().map(&mut reason).collect::<Vec<_>>();
             let lines = c.regions.iter().map(|r| r.line.to_string()).collect::<Vec<_>>();
             Ok(reply! {
                 "path": if lines.is_empty() { c.path.clone() } else { format!("{}:{}", c.path, lines.join(",")) },

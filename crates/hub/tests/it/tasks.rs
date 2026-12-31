@@ -83,6 +83,11 @@ fn one_idea_is_one_task() {
     let added = ben.ok("task", json!({ "title": "fix the QUEUE" }));
     assert_eq!(added["task"], "T1 Fix the queue (ann is on it, was there already)");
     assert_eq!(ben.ok("start", json!({ "what": "Fix the queue" }))["nothing"], "T1 Fix the queue (ann is on it)");
+    // Also if the words are so long that only their beginning is the title.
+    let long = "Find out why the queue forgets what was put into it while another one empties it, and repair that";
+    ann.start(long);
+    let nothing = ben.ok("start", json!({ "what": long }))["nothing"].to_string();
+    assert!(nothing.contains("ann is on it"), "{nothing}");
 }
 
 #[test]
@@ -91,9 +96,8 @@ fn whoever_wants_what_somebody_has_gets_a_part_of_it() {
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
     pat.ok("task", json!({ "title": "a shop" }));
     assert_eq!(next(&mut ann), "a shop");
-    // She has split nothing yet, and may still.
-    let answer = ben.send("", "start", json!({ "what": "T1" })).unwrap();
-    assert!(!answer.until.is_empty());
+    // She has split nothing yet.
+    assert_eq!(ben.ok("start", json!({ "what": "T1" }))["nothing"], "T1 a shop (ann is on it)");
     ann.ok("task", json!({ "task": "T1", "tasks": [{ "title": "Shelves" }, { "title": "Till", "needs": ["Shelves"] }] }));
     assert_eq!(next(&mut ann), "Shelves");
     let text = |who: &mut Agent, what: &str| who.ok("start", json!({ "what": what }));
@@ -223,4 +227,90 @@ fn what_a_person_asks_for_is_not_lost_in_a_task_that_was_there_already() {
     ann.ok("task", json!({ "title": "Export", "spec": "And for my phone" }));
     let wish = world.column("SELECT wish FROM tasks").remove(0);
     assert!(wish.starts_with(words) && wish.ends_with("And for my phone"), "{wish}");
+}
+
+#[test]
+fn naming_a_task_never_waits_and_nothing_is_begun_twice() {
+    let world = World::new();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Fix totals");
+    let answer = ben.send("", "start", json!({ "what": "fix totals" })).unwrap();
+    assert!(answer.until.is_empty(), "once it is done, another look would begin it anew");
+    assert_eq!(answer.reply.get("nothing"), Some(&json!("T1 Fix totals (ann is on it)")));
+    ann.write("a.txt", "a\n");
+    ann.land("Totals are right");
+    let over = ben.fails("start", json!({ "what": "T1" }));
+    assert!(over.is("task_closed") && over.message.contains("Totals are right"), "{over:?}");
+    assert_eq!(world.count("SELECT count(*) FROM tasks"), 1);
+}
+
+#[test]
+fn a_task_that_somebody_only_looked_at_is_free_for_the_others() {
+    let world = World::new();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ben.ok("task", json!({ "title": "Left alone" }));
+    for title in ["Left alone", "Only an idea", "Has a note", "Has edits", "Has landed a step", "A goal"] {
+        ann.start(title);
+        match title {
+            "Has a note" => _ = ann.ok("save", json!({ "note": "I begin with a.txt" })),
+            "Has edits" => ann.write("b.txt", "b\n"),
+            "Has landed a step" => {
+                ann.write("c.txt", "c\n");
+                ann.ok("land", json!({ "summary": "A step", "why": "-", "more": true }));
+            }
+            _ => {}
+        }
+    }
+    // What she begins while she is on it is a part of it.
+    ann.ok("task", json!({ "title": "The first part" }));
+    world.project.write(|tx| tx.run("UPDATE tasks SET goal = 6 WHERE id = 7", ()).map(drop)).unwrap();
+    ann.start("T7");
+    assert_eq!(world.column("SELECT title FROM tasks WHERE state = 'open'"), ["Left alone"]);
+    assert_eq!(world.column("SELECT title FROM tasks WHERE state = 'cancelled'"), ["Only an idea"]);
+    assert_eq!(next(&mut ben), "Left alone");
+}
+
+#[test]
+fn a_note_is_for_whoever_is_on_the_task_now_or_later() {
+    let world = World::new();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ben.ok("task", json!({ "title": "Fix totals", "note": "Since yesterday." }));
+    ben.ok("task", json!({ "task": "T1", "note": "Only in euros." }));
+    let begun = ann.ok("start", json!({}));
+    assert!(begun["spec"] == "Since yesterday." && begun["messages"].to_string().contains("Only in euros."), "{begun:#}");
+    ben.ok("task", json!({ "task": "T1", "needs": [], "note": "In francs too." }));
+    let news = ann.save()["news"].to_string();
+    assert!(news.contains("In francs too."), "{news}");
+}
+
+#[test]
+fn what_was_taken_back_has_no_result_any_more() {
+    let world = World::new();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Faster");
+    ann.write("a.txt", "a\n");
+    let landed = ann.land("Twice as fast")["landed"].clone();
+    ben.ok("undo", json!({ "what": landed, "why": "It is slower." }));
+    let again = ben.ok("start", json!({ "what": "T1" }));
+    assert!(again["result"].is_null() && again["landed_for_it"].is_null(), "{again:#}");
+    assert_eq!(again["didnt_work"], json!(["Twice as fast (C2, taken back by ben: It is slower.)"]));
+}
+
+/// Tasks for somebody who hasn't built what they are about.
+#[test]
+fn what_is_for_others_neither_hides_a_task_nor_is_closed_by_accident() {
+    let world = World::new();
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    pat.ok("task", json!({ "title": "a shop" }));
+    ann.start("T1");
+    ann.write("a.txt", "a\n");
+    ann.land("Shop");
+    let for_others = "INSERT INTO tasks (title, spec, priority, state, made_by, wish, goal, people, result, fresh, at, updated) VALUES (?1, '', 1, 'open', '', '', 1, '', '', 1, 1, 1)";
+    world.project.write(|tx| (0..40).try_for_each(|i| tx.run(for_others, (format!("Try it {i}"),)).map(drop))).unwrap();
+    ann.write("b.txt", "b\n");
+    ann.land("Try it 7");
+    assert_eq!(world.count("SELECT count(*) FROM tasks WHERE fresh AND state = 'open'"), 40);
+    pat.ok("task", json!({ "title": "a sign", "tasks": [] }));
+    world.project.write(|tx| tx.run("UPDATE tasks SET goal = 1, wish = '' WHERE title = 'a sign'", ()).map(drop)).unwrap();
+    assert_eq!(next(&mut ann), "a sign");
 }

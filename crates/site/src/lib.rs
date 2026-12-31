@@ -134,10 +134,8 @@ async fn show(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Pa
             };
             let (page, since) = match page() {
                 Ok(page) => page,
-                Err(e) => {
-                    let damage = hub.damage(&name, &e).ok_or(e)?;
-                    return Ok(answer(StatusCode::INTERNAL_SERVER_ERROR, &pages::damaged(&name, &damage), &OUTSIDE));
-                }
+                Err(e) if hub.is_damage(&name, &e) => return Ok(answer(StatusCode::INTERNAL_SERVER_ERROR, &pages::damaged(&name, hub.copied(&name)), &OUTSIDE)),
+                Err(e) => return Err(e),
             };
             let at = At { project: &name, place: (page.class != "room").then_some(place.word()), live: Some(format!("/p/{name}/live?place={rest}&since={since}")) };
             Ok(answer(StatusCode::OK, &page, &at))

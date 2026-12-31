@@ -5,6 +5,7 @@ use crate::truth;
 use crate::world::World;
 use serde_json::json;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
 
@@ -120,9 +121,34 @@ fn a_check_decides_what_lands() {
     kim.land("Broke it");
     wait_for("the check", || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
     assert_eq!(world.trunk()["a.txt"], "a\n");
+    // It is known by now that the check takes a moment, so land says how it went.
     kim.write("a.txt", "b\n");
-    kim.land("Repaired it");
-    wait_for("the landing", || world.trunk()["a.txt"] == "b\n");
+    let landed = kim.land("Repaired it");
+    assert_eq!((landed["landed"].as_str(), &*world.trunk()["a.txt"]), (Some("C3"), "b\n"), "{landed:#}");
+    kim.start("Change it again");
+    kim.write("a.txt", "broken\n");
+    let failed = kim.land("Broke it again");
+    assert_eq!(failed["not_landed"], "It fails the check \"whole\".", "{failed:#}");
+}
+
+#[test]
+fn a_hub_that_an_agent_has_started_keeps_none_of_its_tools() {
+    let world = World::with(&[("a.txt", "a\n"), (".gitignore", ".claude\n")]);
+    world.person().ok(&["policy", "--set", r#"{"checks":[{"name":"whole","run":"cat a.txt"}]}"#]);
+    let kim = world.agent("kim");
+    kim.start("Change it");
+    world.kill();
+    // As it is in the shell of an agent: the home of the person is the folder here.
+    let guard = world.dir.join(".claude/guard");
+    fs::create_dir_all(&guard).unwrap();
+    fs::write(guard.join("cat"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(guard.join("cat"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", guard.display());
+    assert!(kim.command(&["save"]).env("PATH", path).output().unwrap().status.success());
+    kim.write("a.txt", "b\n");
+    kim.land("Changed it");
+    wait_for("the landing", || world.trunk()["a.txt"] == "b\n" || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
+    assert_eq!(world.trunk()["a.txt"], "b\n");
 }
 
 #[test]

@@ -216,3 +216,71 @@ fn a_file_with_both_versions_in_it_does_not_land_under_another_name() {
     ben.land("Two");
     assert_eq!(world.trunk(), [("b.txt".to_string(), "ann and ben\n".to_string())].into());
 }
+
+#[test]
+fn undo_of_a_path_leaves_the_rest_alone() {
+    let world = World::with(&[("a.txt", "a\n"), ("src/b.txt", "b\n"), ("src/c.txt", "c\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    for (path, text) in [("a.txt", "mine\n"), ("src/b.txt", "mine\n"), ("src/new.txt", "new\n")] {
+        ann.write(path, text);
+    }
+    ann.remove("src/c.txt");
+    // As agents write it: the whole path, with their directory in front.
+    let undone = ann.ok("undo", json!({ "what": "/home/p/.knujia/agents/ann/src/" }));
+    assert_eq!(undone["changed"], "src/b.txt, src/c.txt, src/new.txt");
+    assert_eq!((ann.read("a.txt").as_str(), ann.read("src/b.txt").as_str(), ann.files.len()), ("mine\n", "b\n", 3));
+    let back = undone["to_go_back"].as_str().unwrap().strip_prefix("undo ").unwrap();
+    ann.ok("undo", json!({ "what": back }));
+    assert_eq!((ann.read("src/new.txt").as_str(), ann.files.contains_key("src/c.txt")), ("new\n", false));
+    ann.ok("undo", json!({ "what": "." }));
+    assert_eq!(ann.read("a.txt"), "a\n");
+    let nothing = ann.fails("undo", json!({ "what": "a.txt" }));
+    assert!(nothing.is("nothing_to_undo") && nothing.next[0].contains("at=C12"), "{nothing:?}");
+    assert!(ann.fails("undo", json!({ "what": "b.txt" })).is("not_found"));
+    assert!(ann.fails("undo", json!({ "at": "C2" })).is("bad_input"));
+}
+
+#[test]
+fn a_path_becomes_what_it_was_or_gets_what_somebody_else_did_to_it() {
+    let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n"), ("b.txt", "b\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ben.start("Two");
+    ben.write("a.txt", "1\n2\n3\n4\nben\n");
+    ben.write("b.txt", "ben\n");
+    ben.save();
+    ann.start("One");
+    ann.write("a.txt", "ann\n2\n3\n4\n5\n");
+    ann.land("One");
+    // It has nothing to do yet, and wants a part of what ben hasn't landed: on top of trunk, not
+    // instead of it, though ben began before.
+    ann.ok("undo", json!({ "what": "a.txt", "at": "ben" }));
+    assert_eq!((ann.read("a.txt").as_str(), ann.read("b.txt").as_str()), ("ann\n2\n3\n4\nben\n", "b\n"));
+    // As it was before.
+    ann.ok("undo", json!({ "what": "a.txt", "at": "C2" }));
+    assert_eq!(ann.read("a.txt"), "1\n2\n3\n4\n5\n");
+    assert!(ann.fails("undo", json!({ "what": "a.txt", "at": "C2" })).is("nothing_to_undo"));
+    // Where both have edited the same, nothing is chosen in silence.
+    ann.write("b.txt", "ann\n");
+    let both = ann.ok("undo", json!({ "what": "b.txt", "at": "ben" }));
+    assert_eq!(both["to_settle"], json!(["b.txt"]));
+    assert!(ann.fails("land", json!({ "summary": "One", "why": "-" })).is("unsettled"));
+    ann.keep_both();
+    ann.land("Both");
+    assert_eq!(world.trunk()["b.txt"], "ann\nben\n");
+}
+
+#[test]
+fn whoever_begins_something_else_hears_where_their_edits_are() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    assert_eq!(ann.start("Two").get("put_aside"), None);
+    ann.write("a.txt", "two\n");
+    assert!(ann.start("Urgent")["put_aside"].as_str().unwrap().starts_with("T3 Two, with your edits."));
+    assert_eq!(ann.read("a.txt"), "a\n");
+    ann.write("b.txt", "b\n");
+    ann.land("Urgent");
+    assert_eq!(ann.ok("start", json!({}))["task"], "T3 Two");
+    assert_eq!(ann.read("a.txt"), "two\n");
+}

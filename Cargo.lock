@@ -398,7 +398,6 @@ dependencies = [
 name = "knujia"
 version = "0.2.0"
 dependencies = [
- "knujia-checks",
  "knujia-client",
  "knujia-core",
  "knujia-git",
@@ -519,6 +518,7 @@ dependencies = [
  "libc",
  "memchr",
  "parking_lot",
+ "percent-encoding",
  "rayon",
  "rusqlite",
  "rustix",

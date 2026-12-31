@@ -75,7 +75,7 @@ pub fn telling(output: &[u8], dir: &Path) -> String {
 }
 
 /// A line as it would look on a terminal in the end, without colours.
-fn plain(line: &str) -> String {
+pub fn plain(line: &str) -> String {
     let line = line.trim_end();
     let line = line.rsplit('\r').next().unwrap_or(line);
     let mut out = String::new();
@@ -103,4 +103,67 @@ pub fn last_number(output: &[u8]) -> Option<f64> {
     lines.into_iter().find_map(|line| {
         line.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).rev().find_map(|word| word.trim_end_matches('.').parse().ok())
     })
+}
+
+/// How many tests a command says it has run, all its summaries together. Nearly every runner says
+/// it, as "57 passed", "# pass 57" or "Tests run: 57, Skipped: 2". `None` if it says nothing.
+pub fn ran(output: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(output).to_lowercase();
+    let (mut passed, mut all, mut left_out) = (None, None, 0);
+    let add = |sum: &mut Option<u64>, more: Option<u64>| *sum = more.map(|n| sum.unwrap_or(0).saturating_add(n)).or(*sum);
+    // Files are no tests, and what is announced hasn't run yet.
+    for line in text.lines().filter(|l| l.len() < 300 && !["files", "suites", "running", "collected"].iter().any(|w| l.contains(w))) {
+        let line = plain(line);
+        add(&mut passed, beside(&line, &["passed", "passing", "pass"]));
+        add(&mut all, beside(&line, &["tests", "test", "examples", "runs", "run"]));
+        left_out = beside(&line, &["skipped", "pending", "ignored", "skips", "disabled", "incomplete"]).unwrap_or(0).saturating_add(left_out);
+    }
+    passed.or(all.map(|n| n.saturating_sub(left_out)))
+}
+
+/// The number that stands next to one of these words: before it, or behind it in "Skipped: 2".
+fn beside(line: &str, names: &[&str]) -> Option<u64> {
+    let words: Vec<&str> = line.split([' ', ',', ';', '(', ')', '|', '\t']).filter(|w| !w.is_empty()).collect();
+    let number = |at: usize| words.get(at)?.trim_end_matches('.').parse().ok();
+    words.iter().enumerate().find_map(|(i, word)| {
+        let (name, value) = word.split_once(['=', ':']).unwrap_or((word, ""));
+        if !names.contains(&name.trim_end_matches('.')) {
+            return None;
+        }
+        let behind = || value.parse().ok().or_else(|| number(i + 1));
+        if name.len() < word.len() { behind() } else { i.checked_sub(1).and_then(number).or_else(behind) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_runner_says_how_many_tests_ran() {
+        for (output, wanted) in [
+            ("18446744073709551615 tests, 18446744073709551615 skipped\n9 tests, 9 skipped", Some(0)),
+            ("running 7 tests\ntest a ... ok\ntest result: ok. 6 passed; 0 failed; 1 ignored\n\ntest result: ok. 4 passed; 0 failed", Some(10)),
+            ("collected 60 items\n\x1b[32m===== 57 passed, 2 skipped, 1 xfailed in 1.20s =====\x1b[0m", Some(57)),
+            ("Ran 12 tests in 0.001s\n\nOK (skipped=3)", Some(9)),
+            (" Test Files  3 passed (3)\n      Tests  40 passed | 1 skipped (41)\n   Duration  1.20s", Some(40)),
+            ("Test Suites: 3 passed, 3 total\nTests:       1 skipped, 40 passed, 41 total", Some(40)),
+            ("  12 passing (30ms)\n  1 pending", Some(12)),
+            ("# tests 12\n# suites 2\n# pass 11\n# skipped 1", Some(11)),
+            ("ℹ tests 12\nℹ pass 12", Some(12)),
+            ("12 examples, 0 failures, 1 pending", Some(11)),
+            ("12 runs, 30 assertions, 0 failures, 0 errors, 1 skips", Some(11)),
+            ("OK (12 tests, 30 assertions)", Some(12)),
+            ("Tests: 12, Assertions: 30, Skipped: 1.", Some(11)),
+            ("[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 1", Some(11)),
+            ("Passed!  - Failed:     0, Passed:    11, Skipped:     1, Total:    12", Some(11)),
+            ("Executed 12 tests, with 0 failures (0 unexpected)", Some(12)),
+            ("ok | 12 passed | 0 failed (30ms)", Some(12)),
+            ("ok  \texample.com/a\t0.1s\nBUILD SUCCESSFUL in 3s", None),
+            ("", None),
+        ] {
+            assert_eq!(ran(output.as_bytes()), wanted, "{output}");
+        }
+        ran(&b"99999999999999999999999 passed = : ( 7 passed".repeat(10_000));
+    }
 }

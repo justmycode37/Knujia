@@ -115,4 +115,5 @@ fn a_hub_that_is_killed_loses_nothing_and_does_nothing_twice() {
         project.read(|view| view.blob(Hash::of(title.repeat(50).as_bytes()))).unwrap();
     }
     assert_eq!(project.problems(&|| false).unwrap(), Vec::<String>::new());
+    project.sweep(Duration::ZERO, &|| false).unwrap();
 }

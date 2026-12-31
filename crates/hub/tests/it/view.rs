@@ -5,7 +5,7 @@ use knujia_core::ids::*;
 use knujia_core::policy::{Check, Measure, Policy};
 use knujia_core::time::{Millis, now};
 use knujia_core::{Hash, objects::EMPTY_TREE};
-use knujia_hub::project::NewChange;
+use knujia_hub::rows::{Change, ChangeKind, Json};
 use knujia_hub::view::*;
 use serde_json::{Value, json};
 
@@ -18,7 +18,7 @@ fn made(world: &World, agent: &str, task: Option<TaskId>, people: &str, detail: 
 
 fn made_at(world: &World, agent: &str, task: Option<TaskId>, people: &str, detail: Value, at: Millis, tree: Hash) -> ChangeId {
     let detail = detail.as_object().cloned().unwrap_or_default();
-    world.project.write(|tx| Ok(tx.add_change(NewChange { agent: agent.into(), task, people: people.into(), detail, at: Some(at), tree, ..NewChange::default() })?.id)).unwrap()
+    world.project.write(|tx| Ok(tx.add_change(Change { agent: agent.into(), task, people: people.into(), detail: Json(detail), at, ..Change::new(ChangeKind::Land, tree) })?.id)).unwrap()
 }
 
 fn sql(world: &World, sql: &str) {

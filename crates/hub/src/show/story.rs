@@ -6,6 +6,7 @@
 
 use super::*;
 use knujia_code::became;
+use knujia_core::diff::{hunks, lines as split};
 
 pub struct Step {
     pub change: Change,
@@ -40,9 +41,64 @@ impl Part {
 /// another answer whenever the computer is busy.
 const MOST: usize = 500;
 
+/// The newest change to a file before another one, the state before it, and where the file was then.
+fn last_change(look: &Look, path: &str, below: ChangeId) -> Result<Option<(Change, Hash, String)>> {
+    let row = "SELECT c.change, m.path FROM change_paths c JOIN paths p ON p.id = c.path LEFT JOIN paths m ON m.id = c.moved_from WHERE p.path = ?1 AND c.change < ?2 ORDER BY c.change DESC LIMIT 1";
+    let Some((id, moved_from)) = look.view.row::<(ChangeId, Option<String>)>(row, (path, below))? else { return Ok(None) };
+    let before: Hash = look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))?.unwrap_or(*EMPTY_TREE);
+    Ok(Some((look.view.get_change(id)?, before, moved_from.unwrap_or_else(|| path.into()))))
+}
+
+/// The changes that these lines come from, each line from the last one that touched it.
+fn of_lines(look: &Look, f: &File, lines: &Lines) -> Result<Vec<Step>> {
+    let mut story = vec![];
+    let mut now = f.clone();
+    let mut left: Vec<usize> = split(&f.text).iter().enumerate().take(*lines.end()).skip(lines.start().saturating_sub(1)).filter(|(_, line)| !line.trim_ascii().is_empty()).map(|(at, _)| at).collect();
+    // The agent's own edits aren't on trunk yet, and have no reason that it doesn't know.
+    let trunk = look.view.get_change(look.upto)?.tree;
+    if let Some(edit) = edits::between(look.view, trunk, look.tree, |_| true)?.into_iter().find(|e| e.path == f.path) {
+        let Some(before) = look.file_in(trunk, edit.from.as_ref().unwrap_or(&edit.path))? else { return Ok(story) };
+        _ = go_back(&before, &now, &mut left);
+        now = before;
+    }
+    let mut below = ChangeId(look.upto.0 + 1);
+    for _ in 0..MOST {
+        if left.is_empty() {
+            break;
+        }
+        let Some((change, before, path)) = last_change(look, &now.path, below)? else { break };
+        below = change.id;
+        let Some(before) = look.file_in(before, &path)? else {
+            story.push(Step { change, was: None });
+            break;
+        };
+        if go_back(&before, &now, &mut left) {
+            story.push(Step { change, was: None });
+        }
+        now = before;
+    }
+    Ok(story)
+}
+
+/// Finds lines in the version before. Those that aren't there are new, and dropped. Says whether
+/// there were any.
+fn go_back(before: &File, after: &File, lines: &mut Vec<usize>) -> bool {
+    let hunks = hunks(&split(&before.text), &split(&after.text));
+    let count = lines.len();
+    lines.retain_mut(|line| match hunks.iter().rfind(|h| h.b.start <= *line) {
+        Some(h) if h.b.contains(line) => false,
+        Some(h) => { *line = *line - h.b.end + h.a.end; true }
+        None => true,
+    });
+    lines.len() < count
+}
+
 /// The story of these lines, which may be a symbol, as of the newest change in the version that
 /// is looked at. The newest step comes first.
 pub fn story(look: &Look, f: &File, symbol: Option<&Symbol>, lines: &Lines) -> Result<Vec<Step>> {
+    if symbol.is_none() {
+        return of_lines(look, f, lines);
+    }
     let mut story = vec![];
     let mut part = Part::new(f, symbol, lines);
     // The agent's own edits aren't on trunk yet, so the story begins with what they were made from.
@@ -57,13 +113,10 @@ pub fn story(look: &Look, f: &File, symbol: Option<&Symbol>, lines: &Lines) -> R
     }
     let mut below = ChangeId(look.upto.0 + 1);
     for _ in 0..MOST {
-        let row = "SELECT c.change, m.path FROM change_paths c JOIN paths p ON p.id = c.path LEFT JOIN paths m ON m.id = c.moved_from WHERE p.path = ?1 AND c.change < ?2 ORDER BY c.change DESC LIMIT 1";
-        let Some((id, moved_from)) = look.view.row::<(ChangeId, Option<String>)>(row, (&part.path, below))? else { break };
-        below = id;
-        let change = look.view.get_change(id)?;
-        let before: Hash = look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))?.unwrap_or(*EMPTY_TREE);
-        let touched = look.view.column("SELECT p.path FROM change_paths c JOIN paths p ON p.id = c.path WHERE c.change = ?1 LIMIT 100", (id,))?;
-        let Some(was) = earlier(look, (before, change.tree), moved_from.as_ref().unwrap_or(&part.path), touched, &part)? else {
+        let Some((change, before, path)) = last_change(look, &part.path, below)? else { break };
+        below = change.id;
+        let touched = look.view.column("SELECT p.path FROM change_paths c JOIN paths p ON p.id = c.path WHERE c.change = ?1 LIMIT 100", (change.id,))?;
+        let Some(was) = earlier(look, (before, change.tree), &path, touched, &part)? else {
             story.push(Step { change, was: None });
             break;
         };

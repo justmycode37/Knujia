@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 /// One disagreement in a file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,6 +98,9 @@ fn push_unique(list: &mut Vec<String>, note: &str) {
     }
 }
 
+/// How many collisions of a document are worth a look. Each look reads all of it.
+const DOC_COLLISIONS: usize = 100;
+
 fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, allow_moved: bool, doc: bool) -> TextMerge {
     let base = lines(base);
     let (mut y, mut t) = (Side::new(&base, yours), Side::new(&base, trunk));
@@ -117,6 +121,7 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, al
     let mut resolved = vec![];
     // Everything in the base before this is dealt with.
     let mut done = 0;
+    let mut asked = 0..DOC_COLLISIONS;
     let mut last_side = None;
     let mut last_hunk_nonblank: Vec<&[u8]> = vec![];
     while let Some(start) = [y.next(), t.next()].into_iter().flatten().map(|h| h.a.start).min() {
@@ -183,7 +188,7 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, al
         } else if let Some((lines_out, why)) = resolve_certain(old, mine, theirs) {
             push_unique(&mut resolved, why);
             out.extend_owned(&lines_out);
-        } else if doc && let Some((lines_out, why)) = resolve_doc(&base, start, old, mine, theirs) {
+        } else if doc && asked.next().is_some() && let Some((lines_out, why)) = resolve_doc(&base, start..end, [(&y.lines, y_start..y.position(end)), (&t.lines, t_start..t.position(end))]) {
             push_unique(&mut resolved, why);
             out.extend_owned(&lines_out);
         } else {
@@ -1489,11 +1494,44 @@ fn first_nonblank<'a>(ls: &[&'a [u8]]) -> Option<&'a [u8]> {
     ls.iter().map(|l| l.trim_ascii()).find(|l| !l.is_empty())
 }
 
+/// The headings that what comes next is under, the nearest first.
+fn doc_under<'a>(before: &[&'a [u8]]) -> Vec<&'a [u8]> {
+    let mut level = usize::MAX;
+    let mut under = vec![];
+    for line in before.iter().rev() {
+        if let Some(outer) = doc_heading_level(line).filter(|outer| *outer < level) {
+            level = outer;
+            under.push(line.trim_ascii());
+        }
+    }
+    under
+}
+
+/// Whether the last item or section in `ls` ends there, and doesn't go on in what is `after` it. A
+/// blank line that was there before can cut a new entry in two, and its first half looks whole.
+fn doc_whole(ls: &[&[u8]], after: &[&[u8]]) -> bool {
+    let Some(next) = after.iter().find(|l| !l.trim_ascii().is_empty()) else { return true };
+    let next_level = doc_heading_level(next);
+    if let Some(level) = doc_section_level(ls) {
+        return next_level.is_some_and(|next| next <= level);
+    }
+    let indent = |l: &[u8]| l.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    match ls.iter().rev().find_map(|l| doc_bullet_indent(l)) {
+        Some(bullet) => next_level.is_some() || indent(next) <= bullet,
+        None => true,
+    }
+}
+
+/// The lines that begin something: an item, a section, or that are all there is to it.
+fn doc_openings<'a>(ls: &[&'a [u8]]) -> HashSet<&'a [u8]> {
+    ls.iter().filter(|l| doc_bullet_indent(l).is_some() || doc_heading_level(l).is_some() || is_adoc_include(l)).map(|l| l.trim_ascii()).collect()
+}
+
 fn doc_distinct(base: &[&[u8]], a: &[&[u8]], b: &[&[u8]]) -> bool {
     let (Some(fa), Some(fb)) = (first_nonblank(a), first_nonblank(b)) else {
         return false;
     };
-    if fa == fb {
+    if fa == fb || !doc_openings(a).is_disjoint(&doc_openings(b)) {
         return false;
     }
     // Never duplicate an entry whose opening line still exists in `base` unless one side moved it
@@ -1576,9 +1614,16 @@ fn table_row_key(line: &[u8]) -> Option<&[u8]> {
 /// Resolves conflicts in structured documentation files (Markdown, AsciiDoc, reStructuredText)
 /// when both sides add or edit independent bullet items, heading sections, table rows, or
 /// AsciiDoc includes.
-fn resolve_doc(base: &[&[u8]], start: usize, old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<(Vec<Vec<u8>>, &'static str)> {
+fn resolve_doc(base: &[&[u8]], at: Range<usize>, sides: [(&[&[u8]], Range<usize>); 2]) -> Option<(Vec<Vec<u8>>, &'static str)> {
+    let old = &base[at.clone()];
+    let [mine, theirs] = sides.each_ref().map(|(ls, at)| &ls[at.clone()]);
     // Never auto-merge into an empty document or inside a fenced code block.
-    if base.iter().all(|l| l.trim_ascii().is_empty()) || !fences_balanced(&base[..start]) {
+    if base.iter().all(|l| l.trim_ascii().is_empty()) || !fences_balanced(&base[..at.start]) {
+        return None;
+    }
+    // What was unreleased when one side wrote about it is under a release now.
+    let [under_mine, under_theirs] = sides.each_ref().map(|(ls, at)| doc_under(&ls[..at.start]));
+    if under_mine != under_theirs || sides.iter().any(|(ls, at)| !doc_whole(&ls[at.clone()], &ls[at.end..])) {
         return None;
     }
     if old.is_empty() {
@@ -1746,6 +1791,9 @@ pub trait Syntax {
     fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool>;
     /// Merges three versions by what they mean, or gives up.
     fn merge(&self, path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>>;
+    /// Whether what the lines came to says nothing twice. If any of them collided it also has to have
+    /// all it needs from both sides.
+    fn is_sound(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], collided: bool) -> bool;
 }
 
 /// Merges one file that both sides changed.
@@ -1774,10 +1822,30 @@ pub fn merge_file(source: &dyn Source, path: &str, base: Option<FileRef>, yours:
     {
         merged = with_syntax(syntax, path, &b, &y, &t, base.is_some(), &labels, merged);
     }
+    if !doc && !merged.resolved.is_empty() && rests_on_what_is_gone(&b, &y, &t) {
+        merged = whole_conflict(&b, &y, &t, &labels);
+    }
     Ok(FileMerge::Text(kind, merged))
 }
 
-/// Gives `syntax` a turn when line merging conflicted, or broke a file that parsed on both sides.
+/// Whether one side has done away with a word everywhere, and the other uses it in new places: a
+/// function that is gone, a type with another name. No lines have to collide for that to be broken.
+fn rests_on_what_is_gone(base: &[u8], yours: &[u8], trunk: &[u8]) -> bool {
+    fn count(text: &[u8]) -> HashMap<&[u8], usize> {
+        let mut count = HashMap::new();
+        for word in text.split(|c| !c.is_ascii_alphanumeric() && *c != b'_' && c.is_ascii()).filter(|word| word.len() > 4) {
+            *count.entry(word).or_default() += 1;
+        }
+        count
+    }
+    let (yours, trunk) = (count(yours), count(trunk));
+    count(base).into_iter().filter(|(_, was)| *was > 2).any(|(word, was)| {
+        let now = [&yours, &trunk].map(|side| side.get(word).copied().unwrap_or(0));
+        now.contains(&0) && now.iter().any(|now| *now > was)
+    })
+}
+
+/// Gives `syntax` a turn when line merging conflicted, or broke what was right on both sides.
 fn with_syntax(
     syntax: &dyn Syntax,
     path: &str,
@@ -1802,10 +1870,8 @@ fn with_syntax(
     if !merged.regions.is_empty() {
         return try_merge().unwrap_or(merged);
     }
-    if syntax.is_valid(path, &merged.text) == Some(false)
-        && syntax.is_valid(path, yours) == Some(true)
-        && syntax.is_valid(path, trunk) == Some(true)
-    {
+    let broke = syntax.is_valid(path, &merged.text) == Some(false) && [yours, trunk].iter().all(|side| syntax.is_valid(path, side) == Some(true));
+    if broke || !syntax.is_sound(path, [base, yours, trunk], &merged.text, !merged.resolved.is_empty()) {
         if let Some(clean) = try_merge() {
             return clean;
         }
@@ -2653,6 +2719,10 @@ mod tests {
     }
 
     impl Syntax for StubSyntax {
+        fn is_sound(&self, _: &str, _: [&[u8]; 3], _: &[u8], _: bool) -> bool {
+            true
+        }
+
         fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool> {
             if !path.ends_with(".rs") {
                 return None;
@@ -2935,6 +3005,49 @@ mod tests {
         for p in files.keys() {
             assert!(crate::paths::path_problem(p).is_none(), "invalid deep path len={}: {:?}", p.len(), crate::paths::path_problem(p));
         }
+    }
+
+    #[test]
+    fn a_new_entry_stays_whole_and_comes_once() {
+        let merge = |base, yours, trunk, path| {
+            let conflicts = |yours, trunk| merge_one(Some(base), yours, trunk, path, &Options::default()).regions.len();
+            (conflicts(yours, trunk), conflicts(trunk, yours))
+        };
+        // The blank line that was there is the one inside your entry, so only its first half is new.
+        let yours = "* Yours.\n\n    *Ann*\n\nSee 7.0.\n";
+        assert_eq!(merge("\n\nSee 7.0.\n", yours, "* Theirs.\n\n\nSee 7.0.\n", "CHANGELOG.md"), (1, 1));
+        // Both add 5.6, and each adds another one.
+        let base = "= Notes\n\ninclude::5.4.adoc[]\n";
+        let yours = "= Notes\n\ninclude::5.7.adoc[]\n\ninclude::5.6.adoc[]\n\ninclude::5.4.adoc[]\n";
+        let trunk = "= Notes\n\ninclude::5.6.adoc[]\n\ninclude::5.5.adoc[]\n\ninclude::5.4.adoc[]\n";
+        let merged = merge_one(Some(base), yours, trunk, "index.adoc", &Options::default());
+        assert!(!merged.regions.is_empty() || String::from_utf8(merged.text).unwrap().matches("5.6").count() == 1);
+    }
+
+    #[test]
+    fn a_new_entry_does_not_end_up_in_a_release_it_was_not_in() {
+        let base = "# Log\n\n## Unreleased\n\n### Fixed\n\n- One.\n\n## 1.0\n";
+        let yours = base.replace("- One.\n", "- One.\n- Two.\n");
+        let trunk = base.replace("- One.\n", "- One.\n- Three.\n").replace("## Unreleased\n", "## Unreleased\n\n### Fixed\n\n## 1.1\n");
+        for (yours, trunk) in [(&yours, &trunk), (&trunk, &yours)] {
+            assert_eq!(merge_one(Some(base), yours, trunk, "CHANGELOG.md", &Options::default()).regions.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_document_with_too_many_collisions_is_not_looked_at_again_for_each() {
+        let entries = |entry: &str| (0..DOC_COLLISIONS + 50).map(|i| format!("Part {i}\n\nof it\n\n{entry}")).collect::<String>();
+        let merged = merge_one(Some(&entries("")), &entries("- Yours.\n\n"), &entries("- Theirs.\n\n"), "notes.md", &Options::default());
+        assert_eq!(merged.regions.len(), 50);
+    }
+
+    #[test]
+    fn what_one_side_does_away_with_is_not_used_anew() {
+        let syntax = StubSyntax { balanced: true, answer: Some(b"merged\n".to_vec()) };
+        let options = Options { syntax: Some(&syntax), ..Options::default() };
+        let conflicts = |yours: &str| merge_one(Some("old_loop(1)\nold_loop(2)\nold_loop(3)\n"), yours, "new_loop(1)\nnew_loop(2)\nnew_loop(3)\n", "a.rs", &options).regions.len();
+        assert_eq!(conflicts("old_loop(1)\nold_loop(2)\nold_loop(3)\nold_loop(4)\n"), 1);
+        assert_eq!(conflicts("old_loop(1)\nold_loop(2)\nold_loop(4)\n"), 0);
     }
 
     #[test]

@@ -149,6 +149,9 @@ fn a_file_deleted_here_and_edited_there_is_something_to_settle() {
     let saved = elsewhere.save();
     assert!(saved["to_settle"][0].as_str().is_some_and(|open| open.starts_with("a.txt: ")), "{saved:#}");
     assert_eq!(elsewhere.read("a.txt"), "new\n");
+    // Nothing in the file shows it, so she hears it before it can land.
+    let back = elsewhere.land("One");
+    assert!(back["not_landed"].as_str().is_some_and(|why| why.contains("not decided")) && back["to_settle"][0] == "a.txt", "{back:#}");
     // Whatever she does with it now is her decision.
     elsewhere.remove("a.txt");
     assert_eq!(elsewhere.save().get("to_settle"), None);

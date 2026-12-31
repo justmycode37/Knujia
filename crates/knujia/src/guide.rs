@@ -2,7 +2,7 @@
 pub const GUIDE: &str = "\
 Knujia versions this project and lets its agents work together. It replaces Git here: there is nothing to commit, branch, push or rebase.
 
-1. start comes before the first edit: with what your person has just asked for, or with nothing for the best next thing. You get a directory of your own. Work only in there, with absolute paths. When you have lost track, start tells you where you were.
+1. start comes before the first edit: with nothing for the next open task, or with a title for something new that your person has just asked for. You get a directory of your own. Work only in there, with absolute paths. When you have lost track, start tells you where you were.
 2. Edit and test as usual. Every edit is saved by itself.
 3. Before you change something others may be near, call save with a note that names the files and functions. They hear it, you hear about them, and if you stop, the next agent goes on from your note.
 4. land when it is done and tested. The hub merges, runs the checks and gets a review. Then start again, until there is nothing left. If your person is here, do only what they asked for, and tell them whether it has landed.
@@ -23,7 +23,7 @@ pub const PROOF: &str = include_str!("proof.md").trim_ascii_end();
 pub const SECTION: &str = "\
 ## Knujia
 
-This project is versioned with Knujia instead of Git: before the first edit, call its tool `start` with what you are about to do, and `land` when it is done. \"Take that back\" is `undo`. Without these tools: `~/.knujia/bin/knujia guide`.";
+This project is versioned with Knujia instead of Git: before the first edit, call its tool `start`, with a title if your person wants something new, and `land` when it is done. \"Take that back\" is `undo`. Without these tools: `~/.knujia/bin/knujia guide`.";
 
 #[cfg(test)]
 mod tests {

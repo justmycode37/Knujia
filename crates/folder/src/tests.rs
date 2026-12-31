@@ -465,6 +465,23 @@ fn only_one_at_a_time() {
 }
 
 #[test]
+fn many_can_open_a_new_directory_at_once() {
+    for _ in 0..20 {
+        let dir = TempDir::new().unwrap();
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    ready.wait();
+                    let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+                    drop(folder.lock(Duration::from_secs(60)).unwrap());
+                });
+            }
+        });
+    }
+}
+
+#[test]
 fn processes_see_what_others_did() {
     let mut w = World::new();
     let (a, b) = (w.folder(), w.folder());
@@ -496,6 +513,112 @@ fn the_hub_can_tell_requests_apart() {
     assert!(edited.0 == first.0 && edited.1 > first.1);
     w.go(&files(&[("a", "2")]));
     assert!(desk(&w).0 != first.0);
+}
+
+/// Everything that lies in the directory or was kept, but not what waits for being cleaned up.
+fn all_there(w: &World) -> Vec<String> {
+    fn below(at: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(at).into_iter().flatten().map(Result::unwrap) {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() && entry.file_name() != "moving" {
+                below(&entry.path(), out);
+            } else if kind.is_file() {
+                out.push(String::from_utf8_lossy(&fs::read(entry.path()).unwrap()).into());
+            } else if kind.is_symlink() {
+                out.push(fs::read_link(entry.path()).unwrap().to_str().unwrap().into());
+            } else if !kind.is_dir() {
+                out.push("no file".into());
+            }
+        }
+    }
+    let mut out = vec![];
+    below(w.dir.path(), &mut out);
+    out
+}
+
+/// The moves that a file can be part of: it gets other contents, goes, comes, or becomes a directory.
+const MOVES: [(&[(&str, &str)], &[(&str, &str)]); 4] =
+    [(&[("a", "old!"), ("b", "b")], &[("a", "hub!"), ("b", "c")]), (&[("a", "old!"), ("b", "b")], &[("b", "c")]), (&[("b", "b")], &[("a", "hub!"), ("b", "c")]), (&[("a", "old!")], &[("a/b", "hub!")])];
+
+#[test]
+fn an_edit_that_looks_like_nothing_is_found_at_any_moment() {
+    for (before, after) in MOVES {
+        for at in 0.. {
+            let mut w = World::new();
+            w.go(&files(before));
+            let path = w.at("a");
+            let edited = std::rc::Rc::new(std::cell::Cell::new(false));
+            let edits = edited.clone();
+            let hook = move |n| {
+                if n == at && let Ok(meta) = fs::symlink_metadata(&path) && meta.is_file() {
+                    // As long as before, in the same file, and with its time set back.
+                    fs::write(&path, "mine").unwrap();
+                    fs::File::options().write(true).open(&path).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+                    edits.set(true);
+                }
+                Ok(())
+            };
+            let (steps, _) = hooked(hook, || w.go(&files(after)));
+            if steps <= at {
+                break;
+            }
+            assert!(!edited.get() || all_there(&w).contains(&"mine".to_string()), "{after:?} step {at}");
+            // Whoever looks next finds it.
+            w.check();
+        }
+    }
+}
+
+#[test]
+fn whatever_takes_the_place_of_a_file_is_not_thrown_away() {
+    let kinds: [(&str, fn(&Path)); 4] = [
+        ("mine", |path| fs::write(path, "mine").unwrap()),
+        ("mine", |path| { fs::create_dir(path).unwrap(); fs::write(path.join("work"), "mine").unwrap() }),
+        ("mine", |path| symlink("mine", path).unwrap()),
+        ("no file", |path| _ = std::os::unix::net::UnixListener::bind(path).unwrap()),
+    ];
+    for ((before, after), (kind, (text, make))) in MOVES.into_iter().flat_map(|m| kinds.into_iter().enumerate().map(move |k| (m, k))) {
+        for at in 0.. {
+            let mut last = 0;
+            // It lives, or dies some steps later, and then somebody writes one more file.
+            // All of these at every step would take seconds.
+            let ends = [(None, false), (Some(1), false), (Some(1), true), (Some(0), false), (Some(2), false), (Some(2), true)];
+            for (dies, again) in ends.into_iter().skip((at + kind) % 3).step_by(3) {
+                let mut w = World::new();
+                w.go(&files(before));
+                let path = w.at("a");
+                let made = std::rc::Rc::new(std::cell::Cell::new(false));
+                let makes = made.clone();
+                let hook = move |n| {
+                    if n == at {
+                        // A name for a socket has to be short, and it is one all the same after it moved.
+                        let new = std::env::temp_dir().join(format!("kn{}", Random(at as u64 + 100 * kind as u64 + std::process::id() as u64 * 1000).below(1 << 40)));
+                        make(&new);
+                        _ = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+                        fs::rename(&new, &path).unwrap();
+                        makes.set(true);
+                    }
+                    if dies.is_some_and(|more| n == at + more) { resume_unwind(Box::new(Died)) }
+                    Ok(())
+                };
+                let (steps, result) = hooked(hook, || w.go(&files(after)));
+                last = last.max(steps);
+                let again = again && result.is_none() && w.at("a").symlink_metadata().is_err();
+                if again {
+                    w.write("a", "last");
+                }
+                drop(w.folder().lock(Duration::ZERO).unwrap());
+                let there = all_there(&w);
+                assert!(!made.get() || there.contains(&text.to_string()), "{after:?} kind {kind} step {at} dies {dies:?}: {there:?}");
+                assert!(!again || there.contains(&"last".to_string()), "{after:?} kind {kind} step {at} dies {dies:?}: {there:?}");
+                // And the next one goes on.
+                w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
+            }
+            if last <= at {
+                break;
+            }
+        }
+    }
 }
 
 // --- Finding edits ---
@@ -659,6 +782,46 @@ fn a_link_in_the_place_of_the_directory_changes_nothing_behind_it() {
     }
 }
 
+/// The one who works in there can do that at any moment, also after we have looked.
+#[test]
+fn a_link_that_appears_in_the_middle_leads_nowhere() {
+    let ours = [("index", "theirs"), ("lock", "theirs"), ("desk/index", "theirs"), ("moving/new/a", "theirs"), ("desk/moving/new/a", "theirs")];
+    for (from, to) in MOVES.iter().chain([&(&[][..], &[("a", "a"), ("b", "b"), ("src/c", "c")][..])]) {
+        for link in ["slot/.knujia", "slot/.knujia/desk", "slot/src"] {
+            for at in 0.. {
+                let mut w = World::new();
+                ours.iter().for_each(|(path, text)| w.write(&format!("docs/{path}"), text));
+                w.write("project/src/c", "c");
+                let open = |w: &World| Folder::open(w.at("slot"), w.at("slot/.knujia/desk")).unwrap().beside(&w.at("project"));
+                let go = |w: &mut World, files: &[(&str, &str)]| {
+                    let to = w.snapshot(&self::files(files));
+                    let folder = open(w);
+                    let mut folder = folder.lock(Duration::ZERO)?;
+                    let from = w.send(&mut folder);
+                    let (to, blobs) = w.answer(from, to);
+                    put(&mut folder, &to, &blobs)
+                };
+                go(&mut w, from).unwrap();
+                let before = read_dir(&w.at("docs"));
+                let (link, away, docs) = (w.at(link), w.at("away"), w.at("docs"));
+                let swap = move |n| {
+                    if n == at {
+                        _ = fs::rename(&link, &away);
+                        symlink(&docs, &link).unwrap();
+                    }
+                    Ok(())
+                };
+                let mut w = w;
+                let steps = hooked(swap, || _ = go(&mut w, to)).0;
+                assert_eq!(show(&read_dir(&w.at("docs"))), show(&before), "step {at}");
+                if at >= steps {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Whatever happens to the files, looking only where something happened finds the same.
 #[test]
 fn a_watched_folder_misses_nothing() {
@@ -740,7 +903,7 @@ fn nothing_is_written_over_a_new_edit() {
     w.write("b", "mine");
     w.write("c", "mine");
     w.write("new", "mine");
-    assert_eq!(put(&mut folder, &to, &blobs).unwrap(), Put::Changed(vec!["c".into(), "b".into(), "new".into()]));
+    assert_eq!(put(&mut folder, &to, &blobs).unwrap(), Put::Changed);
     assert_eq!(show(&w.on_disk()), ["a File 1", "b File mine", "c File mine", "new File mine"]);
     assert_eq!(folder.scan(None).unwrap().edits.len(), 3);
 }
@@ -886,6 +1049,7 @@ fn starting_over_makes_every_file_an_edit() {
     w.folder().lock(Duration::ZERO).unwrap().start_over().unwrap();
     assert_eq!(edits(&w), ["a f", "d/b f"]);
     assert_eq!(w.check(), *objects::EMPTY_TREE);
+    assert_eq!(w.folder().lock(Duration::ZERO).unwrap().workspace(), Some(WorkspaceId(7)), "it is still for the same work");
 }
 
 #[test]

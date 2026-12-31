@@ -6,7 +6,7 @@ use crate::world::{Agent, World};
 use knujia_core::objects::{Source, files};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Does what an agent does with whatever `start` gives it.
 fn go_on(who: &mut Agent, dice: &mut Dice) {
@@ -103,14 +103,17 @@ fn storm(seed: u64) {
         }
     }
     world.check("! grep -rq bad- .");
-    for round in 0.. {
-        assert!(round < 200, "seed {seed}: this never ends: {:?}", world.column("SELECT 'S' || id || ' of ' || agent FROM submissions WHERE state = 'open'"));
+    let (mut rounds, started) = (0, Instant::now());
+    loop {
+        assert!(rounds < 200 && started.elapsed() < Duration::from_secs(120), "seed {seed}: this never ends: {:?}", world.column("SELECT 'S' || id || ' of ' || agent FROM submissions WHERE state = 'open'"));
         // Asked first: what comes back while they look would otherwise go unseen.
         let quiet = world.count("SELECT count(*) FROM submissions WHERE state = 'open'") == 0;
         let more = team.iter_mut().map(finish).filter(|more| *more).count();
         if more == 0 && quiet {
             break;
         }
+        // Those in which the line was only slow don't count.
+        rounds += u32::from(quiet);
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(line);

@@ -24,12 +24,13 @@ pub fn serve(words: &[String]) -> Result<()> {
             _ => fail!("bad_input", "serve takes --host <address> and --port <number>."),
         }
     }
-    let listener = TcpListener::bind((host, port)).map_err(|e| err!("no_port", "Port {port} can't be used: {e}.").next("Choose another with --port."))?;
     let home = local::home()?;
     local::private_dir(&home.join("hub"))?;
+    // First the home, then the port: whoever finds the port taken knows by then whose hub that is.
+    let server = Arc::new(Server::open(&home)?);
+    let listener = TcpListener::bind((host, port)).map_err(|e| err!("no_port", "Port {port} can't be used: {e}.").next("Choose another with --port."))?;
     let port = listener.local_addr()?.port().to_string();
     let address = format!("http://127.0.0.1:{port}");
-    let server = Arc::new(Server::open(&home)?);
     server.hub.host(Arc::new(Computer { home: home.clone(), hub: address.clone() }));
     let before = local::person_token(&address)?;
     let token = server.person(&user(), before.as_deref())?;

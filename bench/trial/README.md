@@ -40,14 +40,33 @@ Written down before the first comparison. Knujia loses if, in the middle of all 
 
 It has won only if none of that is true and it needs at least 20 % less time or tokens. Anything else is a draw, and a draw is not enough to leave Git for.
 
-## Results so far
+## Results
 
-31 December 2026, claude-haiku-5-5, three agents, nobody killed, on a laptop where fifteen others were working (load 45 to 130, so the seconds say little). Both sides took turns, three runs each. Knujia as it was at C69.
+31 December 2026, claude-haiku-5-5, on a laptop where fifteen other agents were working (load 30 to 185, so seconds are to be read with care). Both sides took turns. Each series was run once and is shown whole: nothing was added until it looked better.
+
+### Three agents, nobody dies, C120
 
 | Three runs each | Git | Knujia |
 |---|---|---|
 | Hidden tests in the end | 9 of 9, each time | 9 of 9, each time |
-| Tokens, weighted like their price | 1,004,000 · 1,174,000 · 1,557,000 | 602,000 · 980,000 · 1,147,000 |
+| Something broken on trunk in between | never | never |
+| Tokens, weighted like their price | 1,001,000 · 1,035,000 · 1,370,000 | 895,000 · 1,313,000 · 1,207,000 |
+| Tool calls | 131 · 139 · 166 | 151 · 188 · 170 |
+| Until everything was on trunk | 203 · 163 · 206 s | 357 · 367 · 179 s |
+| Sent back for conflicts | 5 · 8 · 6 | 0 · 0 · 0 |
+| Sent back by tests | 0 · 1 · 4 | 1 · 4 · 3 |
+| Reasons the new one found | 3 of 3, each time | 3 of 3, each time |
+
+**By the rule above Knujia loses this series:** in the middle it needs 17 % more tokens and 76 % more time. On average the tokens are the same (1,135,000 and 1,138,000), and the runs differ more among themselves than the two sides do.
+
+The time has a reason. In the first two runs one agent called `start` with "work through the open tasks until nothing is left", as our own guide told it to. That became a task of its own, so `start` had nothing else for it any more. It went through the others by number, and waited 50 seconds each time to hear that "T9" was done: 264 and 352 seconds. In the third run nobody did that.
+
+### Three agents, nobody dies, C69
+
+| Three runs each | Git | Knujia |
+|---|---|---|
+| Hidden tests in the end | 9 of 9, each time | 9 of 9, each time |
+| Tokens, weighted like their price | 1,004,000 · 1,174,000 · 1,873,000 | 602,000 · 980,000 · 1,147,000 |
 | Tool calls | 119 · 153 · 200 | 104 · 147 · 176 |
 | Until everything was on trunk | 204 · 219 · 702 s | 117 · 197 · 209 s |
 | Sent back for conflicts | 2 · 7 · 7 | 0 · 0 · 0 |
@@ -56,7 +75,7 @@ It has won only if none of that is true and it needs at least 20 % less time or 
 
 **In the middle Knujia needs 17 % fewer tokens and 10 % less time. By the rule above that is a draw.** Two of its three runs ended with a task that nobody could close: the undo of the rounding had opened it again.
 
-Two things were wrong with the trial itself in this series. The hidden tests gave up after 20 seconds, and the third run of Git shows three states where one of them failed and worked again one state later. That was most likely the load, so it doesn't count against Git, but its 702 seconds may be wrong, too. The limit is 300 seconds now, and the repositories are kept.
+Three things were wrong with the trial itself in this series. The tokens of an agent that something it had left running woke up again were only counted from there on: Git's third run was first reported here as 1,557,000. All numbers here are counted again from the logs. The hidden tests gave up after 20 seconds, and the third run of Git shows three states where one of them failed and worked again one state later. That was most likely the load, so it doesn't count against Git, but its 702 seconds may be wrong, too. The limit is 300 seconds now, and the repositories are kept.
 
 With scripted agents, which need no time to think, the tools alone take 7 to 10 s with Knujia (49 to 52 calls) and 35 to 39 s with Git (255 to 271 calls). Both are complete.
 
@@ -66,10 +85,10 @@ With scripted agents, which need no time to think, the tools alone take 7 to 10 
 
 | | Git | Knujia |
 |---|---|---|
-| The work itself | 443 | 449 |
-| Versions and messages | 417 | 137 |
-| Settling conflicts, repairing what came back | 147 | 34 |
-| Waiting | 25 | 3 |
+| The work itself | 492 | 449 |
+| Versions and messages | 439 | 137 |
+| Settling conflicts, repairing what came back | 148 | 34 |
+| Waiting | 27 | 3 |
 | Calls that were refused, and the next try | not counted apart | 32 |
 | What a conversation carries from its first turn | 158 | 229 |
 

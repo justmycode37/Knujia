@@ -9,6 +9,7 @@ use knujia_core::wire::Read;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -101,12 +102,12 @@ fn a_new_agent_joins_with_its_first_call() {
     let w = World::new();
     w.hub.edit("a", Some("1"));
     fs::write(w.dir.path().join("a"), "1").unwrap();
-    let agent = w.session("s1");
-    assert_eq!((agent.agent(), agent.dir()), (None, w.dir.path()));
+    let (agent, dir) = (w.session("s1"), w.dir.path().canonicalize().unwrap());
+    assert_eq!((agent.agent(), agent.dir()), (None, &*dir));
     assert!(agent.hook(json!({}), vec![], None).unwrap_err().is("not_joined"));
     agent.call("save", json!({ "note": "x" })).unwrap();
     assert_eq!(agent.agent(), Some("agent-1"));
-    assert_eq!(agent.dir(), w.dir.path().join(".knujia/agents/agent-1"));
+    assert_eq!(agent.dir(), dir.join(".knujia/agents/agent-1"));
     assert_eq!(on_disk(&agent), [("a".into(), "1".into())].into());
     if cfg!(target_os = "macos") {
         // A clone of the person's file, so what they have built from it is still good.
@@ -120,7 +121,7 @@ fn a_new_agent_joins_with_its_first_call() {
     fs::create_dir(&deep).unwrap();
     for who in [Who::default(), Who { session: Some("resumed elsewhere".into()), ..Who::default() }] {
         let found = Client::find(&deep, who).unwrap();
-        assert_eq!((found.agent(), found.project_dir()), (Some("agent-1"), w.dir.path()));
+        assert_eq!((found.agent(), found.project_dir()), (Some("agent-1"), &*dir));
     }
     // A helper is somebody else, also in the directory of its agent.
     assert_eq!(Client::find(&deep, Who { session: Some("s1/helper".into()), ..Who::default() }).unwrap().agent(), None);
@@ -200,6 +201,8 @@ fn a_picture_that_proves_something_need_not_be_part_of_the_project() {
     write(&agent, "shots/new.png", "new");
     let land = |proof: &str| agent.call("land", json!({ "summary": "s", "why": "w", "proof": proof }));
     assert!(land("shots/none.png").unwrap_err().is("no_proof"));
+    fs::File::create(w.dir.path().join("film.mov")).unwrap().set_len(65 << 20).unwrap();
+    assert!(land(w.dir.path().join("film.mov").to_str().unwrap()).unwrap_err().message.contains("at most 64 MB"));
     land(&format!("{} -> shots/new.png", elsewhere.display())).unwrap();
     let proof = project.read(|view| view.column::<String>("SELECT json_extract(detail, '$.proof') FROM changes WHERE id = 2", ())).unwrap().remove(0);
     assert!(["old", "new"].iter().all(|text| proof.contains(&Hash::of(text.as_bytes()).to_string())), "{proof}");
@@ -249,6 +252,54 @@ fn large_files_travel_on_their_own() {
     assert!(on_disk(&agent) == w.hub.files());
     let sizes = std::mem::take(&mut w.hub.state().sizes);
     assert!(sizes.iter().all(|size| *size < 13 << 20), "{sizes:?}");
+}
+
+#[test]
+fn the_largest_file_travels_alone() {
+    let w = World::new();
+    let agent = w.agent("ann");
+    let largest = 64 << 20;
+    // Whichever of them comes first.
+    for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+        write(&agent, name, &name.repeat(if i == 1 { largest } else { 2 << 20 }));
+    }
+    w.hub.state().sizes.clear();
+    agent.call("save", json!({})).unwrap();
+    assert_eq!(w.hub.files().len(), 4);
+    let sizes = std::mem::take(&mut w.hub.state().sizes);
+    assert!(sizes.iter().all(|size| *size < largest + (1 << 20)), "{sizes:?}");
+}
+
+#[test]
+fn an_older_hub_is_not_asked_twice_for_what_it_has_done() {
+    home();
+    let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", hub.local_addr().unwrap());
+    local::save_token(&address, "person").unwrap();
+    let posts = std::thread::spawn(move || {
+        let mut posts = 0;
+        loop {
+            let (mut stream, _) = hub.accept().unwrap();
+            let mut said = BufReader::new(&stream);
+            let head: Vec<String> = said.by_ref().lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+            // Closing before all of it was read takes the answer away from them.
+            let size = head.iter().find_map(|line| line.strip_prefix("content-length: ")).map_or(0, |size| size.parse().unwrap());
+            said.read_exact(&mut vec![0; size]).unwrap();
+            // It isn't from our home, so nobody starts another one.
+            let body = r#"{"knujia":"0.0.1","pid":1,"created":"p"}"#;
+            // In one piece: who only wants the head hangs up after it.
+            let answer = format!("HTTP/1.1 200 OK\r\nx-knujia-version: 0.0.1\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            stream.write_all(answer.as_bytes()).unwrap();
+            match head[0].split(' ').nth(1).unwrap() {
+                "/api/projects" => posts += 1,
+                "/api/end" => return posts,
+                _ => {}
+            }
+        }
+    });
+    Person::at(&address).unwrap().create_project("p").unwrap();
+    std::net::TcpStream::connect(address.strip_prefix("http://").unwrap()).unwrap().write_all(b"GET /api/end HTTP/1.1\r\n\r\n").unwrap();
+    assert_eq!(posts.join().unwrap(), 1);
 }
 
 #[test]
@@ -474,6 +525,7 @@ fn a_project_can_be_reached_through_a_link() {
     fs::remove_file(&link).unwrap();
     person.unwrap().call("save", json!({})).unwrap();
     agent.unwrap().call("save", json!({})).unwrap();
+    assert!(!link.exists(), "both are where the link led to");
 }
 
 #[test]

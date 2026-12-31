@@ -15,6 +15,7 @@ main.trying { overflow: hidden; max-width: none; height: 100dvh; min-height: 0; 
 /* White, as in every browser: a product that says nothing about its paper expects it */
 .frame iframe { position: relative; width: 100%; height: 100%; border: 0; background: #fff; color-scheme: light; animation: focus-in .3s var(--ease); }
 .frame iframe.starts { opacity: 0; animation: none; }
+.frame > .late { animation: late .3s 5s backwards; } @keyframes late { from { opacity: 0; } }
 
 /* ---------- The ground: solid until now, pale where it isn't yet ---------- */
 .time { position: relative; z-index: 11; flex: none; width: calc(100% - 3rem); max-width: 40rem; height: 6.75rem; margin: 0 auto; }

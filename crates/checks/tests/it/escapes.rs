@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 #[test]
 fn a_check_reads_no_secrets() {
@@ -10,7 +11,7 @@ fn a_check_reads_no_secrets() {
     }
     // Landlock knows no patterns, so what agents have outside of a home is only closed on macOS.
     let agent = if cfg!(target_os = "macos") { "shop/.knujia/agents/ann/a" } else { "hub/shop.db" };
-    for path in ["home/.ssh/id", "home/Documents/diary", "hub/shop.db", agent, "hub/slots/1/files/other"] {
+    for path in ["home/.ssh/id", "home/.local/share/uv/credentials/a", "home/Documents/diary", "hub/shop.db", agent, "hub/slots/1/files/other"] {
         let path = world.path(path);
         assert_eq!(fs::read_to_string(&path).unwrap(), "SECRET");
         let output = world.says(&format!("cat '{}'", path.display()));
@@ -35,6 +36,86 @@ fn a_check_writes_only_to_its_slot() {
         assert_eq!(fs::read(&path).ok(), before, "{path:?}");
     }
     assert_eq!(world.says("echo 1 > new && echo 2 > ~/new && echo 3 > $TMPDIR/new && cat new ~/new $TMPDIR/new && f=$(mktemp) && echo 4 > $f && cat $f && rm $f"), "1\n2\n3\n4");
+}
+
+/// The next one would follow it to wherever it leads.
+#[test]
+fn a_check_leaves_no_link_where_the_next_one_works() {
+    let mut world = World::new(1);
+    if sandboxed() {
+        return;
+    }
+    let (hub, home) = (world.path("hub"), world.path("hub/slots/1/home"));
+    for name in ["files", "home", "tmp"] {
+        let place = world.path("hub/slots/1").join(name);
+        world.says(&format!("mv '{0}' ~/gone; mv '{0}' ../files/gone; rm -rf '{0}'; ln -s '{1}' '{0}'", place.display(), hub.display()));
+        assert!(fs::symlink_metadata(&place).unwrap().is_dir(), "{name}");
+    }
+    assert!(!world.says("cat ~/shop.db $TMPDIR/shop.db shop.db").contains("SECRET"));
+    // Even if there is one, nobody follows it.
+    fs::remove_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&hub, &home).unwrap();
+    assert!(!world.says("cat ~/shop.db; echo mine > ~/new").contains("SECRET"));
+    assert!(!hub.join("new").exists() && home.join("new").exists());
+}
+
+#[test]
+fn what_others_leave_for_a_while_is_closed() {
+    let mut world = World::new(1);
+    if sandboxed() {
+        return;
+    }
+    let mut places = vec!["/tmp".into(), std::env::temp_dir()];
+    places.extend(cfg!(target_os = "linux").then(|| "/dev/shm".into()));
+    for place in places {
+        // The name is one that `mktemp` would give.
+        let theirs = tempfile::Builder::new().prefix("tmp.").rand_bytes(10).tempfile_in(place).unwrap();
+        fs::write(theirs.path(), "SECRET").unwrap();
+        let output = world.says(&format!("cat '{0}'; echo gone > '{0}'", theirs.path().display()));
+        assert!(output.contains(REFUSED) && !output.contains("SECRET"), "{output}");
+        assert_eq!(fs::read_to_string(theirs.path()).unwrap(), "SECRET");
+    }
+    let tmp = world.path("hub/slots/1/tmp");
+    for words in ["", "-d", "-dt name.XXXXXX", "-q", "-p $TMPDIR", "$TMPDIR/name.XXXXXX"] {
+        let made = world.says(&format!("mktemp {words}"));
+        assert!(tmp.join(Path::new(&made).file_name().unwrap()).exists(), "mktemp {words}: {made}");
+    }
+    for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"].into_iter().filter(|shell| Path::new(shell).exists()) {
+        let made = world.says(&format!("{shell} -lc mktemp"));
+        assert!(tmp.join(Path::new(&made).file_name().unwrap()).exists(), "{shell}: {made}");
+    }
+    let made = world.says("mktemp name.XXXXXX");
+    assert!(made.starts_with("name."), "{made}");
+    // A browser makes a socket there, whose path may have only 104 letters.
+    let made = world.says("mkdir $TMPDIR/com.google.Chrome.AbCdEf; perl -MIO::Socket::UNIX -e 'print IO::Socket::UNIX->new(Local => shift, Listen => 1) ? q(made) : $!' $TMPDIR/com.google.Chrome.AbCdEf/SingletonSocket");
+    assert_eq!(made, "made");
+}
+
+/// Such as the checks of our own hub, in our own checks. It knows from no variable where it is.
+#[test]
+fn a_hub_behind_a_wall_runs_checks_too() {
+    let me = std::env::current_exe().unwrap();
+    let output = World::new(1).says(&format!("env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"$TMPDIR\" '{}' --exact endings::a_check_that_passes_says_nothing", me.display()));
+    assert!(output.contains("1 passed"), "{output}");
+}
+
+/// Apple's libraries ask the system where temporary files go.
+#[cfg(target_os = "macos")]
+#[test]
+fn files_that_apples_libraries_put_aside_stay_in_the_slot() {
+    if std::env::var_os("KNUJIA_TEST_APPLE").is_some() {
+        let mut text = [0u8; 1024];
+        unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, text.as_mut_ptr().cast(), text.len()) };
+        fs::write(Path::new(std::ffi::CStr::from_bytes_until_nul(&text).unwrap().to_str().unwrap()).join("aside"), "").unwrap();
+        return;
+    }
+    let mut world = World::new(1);
+    if sandboxed() {
+        return;
+    }
+    let me = std::env::current_exe().unwrap();
+    let output = world.says(&format!("KNUJIA_TEST_APPLE=1 '{}' --exact escapes::files_that_apples_libraries_put_aside_stay_in_the_slot > ~/log 2>&1 || cat ~/log; cd $TMPDIR; ls", me.display()));
+    assert_eq!(output, "aside");
 }
 
 #[test]
@@ -92,9 +173,37 @@ fn an_agent_gets_no_sockets_that_are_files_on_linux() {
     let _bus = UnixListener::bind(&path).unwrap();
     for no_sockets in [false, true] {
         let mut command = Command::new(std::env::current_exe().unwrap());
-        knujia_checks::confine(&mut command, &knujia_checks::Walls { own: vec!["/tmp".into()], no_sockets, ..Default::default() });
+        knujia_checks::confine(&mut command, &knujia_checks::Walls { own: vec!["/tmp".into()], no_sockets, ..Default::default() }, dir.path(), "home", "tmp").unwrap();
         command.args(["--exact", "escapes::an_agent_gets_no_sockets_that_are_files_on_linux"]).env("KNUJIA_TEST_BUS", &path);
         let out = command.output().unwrap();
         assert_eq!(out.status.success(), no_sockets, "{}", String::from_utf8_lossy(&out.stdout));
     }
+}
+
+/// Better no check than one that may do everything.
+#[cfg(target_os = "linux")]
+#[test]
+fn without_walls_nothing_runs() {
+    if std::env::var_os("KNUJIA_TEST_OPEN").is_none() {
+        let out = Command::new(std::env::current_exe().unwrap()).args(["--exact", "escapes::without_walls_nothing_runs"]).env("KNUJIA_TEST_OPEN", "1").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        return;
+    }
+    // From now on this thread is on a Linux without Landlock.
+    let step = |code: u32, k: u32, so: u8, not: u8| libc::sock_filter { code: code as u16, jt: so, jf: not, k };
+    let mut steps = [
+        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, libc::SYS_landlock_create_ruleset as u32, 0, 1),
+        step(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32, 0, 0),
+        step(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
+    ];
+    let filter = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
+    unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const filter), 0);
+    }
+    let mut world = World::new(1);
+    let outcome = world.check(&check("echo ran > ~/ran"));
+    assert!(outcome.ended == Ended::NotRun && outcome.detail.contains("in their place"), "{outcome:?}");
+    assert!(!world.path("hub/slots/1/home/ran").exists());
 }

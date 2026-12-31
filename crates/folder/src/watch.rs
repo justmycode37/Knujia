@@ -57,7 +57,7 @@ mod system {
             None
         }
 
-        pub fn take(&self) -> Dirty {
+        pub fn take(&self, _own: &crate::Own) -> Dirty {
             Dirty::everything()
         }
 
@@ -71,9 +71,10 @@ mod system {
 #[cfg(target_os = "macos")]
 mod system {
     use super::Dirty;
+    use rustix::fs::OFlags;
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
@@ -156,7 +157,6 @@ mod system {
         queue: Ref,
         /// Boxed, because the system holds its address.
         shared: Box<Shared>,
-        state: PathBuf,
     }
 
     struct Shared {
@@ -214,20 +214,20 @@ mod system {
                 let attr = dispatch_queue_attr_make_with_qos_class(null(), QOS_USER_INTERACTIVE, 0);
                 let queue = dispatch_queue_create(c"knujia.folder".as_ptr(), attr);
                 (system.FSEventStreamSetDispatchQueue)(stream, queue);
-                let watch = Watch { system, stream, queue, shared, state };
+                let watch = Watch { system, stream, queue, shared };
                 ((watch.system.FSEventStreamStart)(stream) != 0).then_some(watch)
             }
         }
 
         /// Where something happened since the last time, up to this moment.
-        pub fn take(&self) -> Dirty {
+        pub fn take(&self, own: &crate::Own) -> Dirty {
             let sign = {
                 let mut seen = self.shared.seen();
                 seen.asked += 1;
                 seen.asked
             };
-            let file = self.state.join(format!("{SIGN}{sign}"));
-            let made = crate::open_own(&file, std::fs::File::options().write(true).create_new(true));
+            let file = format!("{SIGN}{sign}");
+            let made = own.file(&file, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL);
             if made.is_ok() {
                 // SAFETY: `stream` is live until `drop`.
                 unsafe { (self.system.FSEventStreamFlushAsync)(self.stream) };
@@ -235,7 +235,7 @@ mod system {
             let (mut seen, late) = self.shared.came.wait_timeout_while(self.shared.seen(), PATIENCE, |seen| made.is_ok() && seen.sign < sign).unwrap_or_else(PoisonError::into_inner);
             let dirty = std::mem::take(&mut seen.dirty);
             drop(seen);
-            _ = std::fs::remove_file(file);
+            own.remove(&file);
             if made.is_err() || late.timed_out() { Dirty::everything() } else { dirty }
         }
 

@@ -3,6 +3,7 @@
 use super::users::is_import;
 use super::*;
 use crate::talk::distance;
+use crate::versions::last;
 use memchr::memmem;
 
 /// What somebody looks for: words, or a text in quotes that has to be there exactly.
@@ -60,7 +61,7 @@ pub fn search(look: &Look, what: &str) -> Result<Reply> {
     }
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     // One line for one thing is enough, and what has only one common word of five isn't an answer.
-    let Some(best) = hits.first().map(|h| h.score) else { return Err(nothing(look, what)?) };
+    let Some(best) = hits.first().map(|h| h.score) else { return gone(look, what)?.map_or_else(|| Err(nothing(look, what)?), Ok) };
     let mut seen = HashSet::new();
     hits.retain(|h| h.score > best * 0.35 && seen.insert(h.place.clone()));
     let narrower = "narrow it with another word, or with path";
@@ -220,6 +221,49 @@ fn in_texts(look: &Look, wanted: &Wanted) -> Result<Vec<Hit>> {
     Ok(hits)
 }
 
+/// So many of the last changes are looked through for something that is gone.
+const BACK: i64 = 1000;
+
+/// A name that nothing has any more: which change took it out, and where one can still read it.
+fn gone(look: &Look, what: &str) -> Result<Option<Reply>> {
+    let Some(name) = what.trim().trim_end_matches("()").rsplit(['.', ':']).next().filter(|name| name.len() > 3 && name.chars().all(words::is_letter)) else { return Ok(None) };
+    let (mut below, mut left) = (look.upto.0 + 1, MOST_BYTES * 16);
+    let until = below - BACK;
+    while below > until.max(1) {
+        let touched: Vec<(ChangeId, String)> = look.view.rows("SELECT c.change, coalesce(m.path, p.path) FROM change_paths c JOIN paths p ON p.id = c.path LEFT JOIN paths m ON m.id = c.moved_from WHERE c.change < ?1 AND c.change >= ?2 ORDER BY c.change DESC", (below, below - 50))?;
+        below -= 50;
+        for (id, path) in touched {
+            let Some(before) = look.view.value::<Hash>("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))? else { continue };
+            let Some(file) = find(look.view, before, &path)?.filter(|_| look.is_within(&path)) else { continue };
+            let size = look.view.size(file.hash)?;
+            // What is that large was made by a program.
+            if size > MOST_BYTES / 4 {
+                continue;
+            }
+            if size > left {
+                return Ok(None);
+            }
+            left -= size;
+            let text = look.view.blob(file.hash)?;
+            let is_part = |at: Option<&u8>| at.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+            if memmem::find_iter(&text, name).any(|at| !is_part(at.checked_sub(1).and_then(|at| text.get(at))) && !is_part(text.get(at + name.len()))) {
+                let c = look.view.get_change(id)?;
+                return Ok(Some(reply! { "gone": change_line(&c), "it_was_in": format!("{path}: show {path}:{name} at={}", ChangeId(id.0 - 1)) }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The same for a path.
+pub fn gone_path(look: &Look, path: &str) -> Result<Option<Reply>> {
+    let last = |column: &str| look.view.row::<(ChangeId, String)>(&format!("SELECT c.change, n.path FROM paths p JOIN change_paths c ON c.{column} = p.id JOIN paths n ON n.id = c.path WHERE p.path = ?1 AND c.change <= ?2 ORDER BY c.change DESC LIMIT 1"), (path, look.upto));
+    let (moved, touched) = (last("moved_from")?, last("path")?);
+    let now = moved.as_ref().filter(|(id, _)| touched.as_ref().is_none_or(|(last, _)| last <= id)).map(|(_, now)| now.clone());
+    let Some((id, _)) = moved.into_iter().chain(touched).max_by_key(|(id, _)| *id) else { return Ok(None) };
+    Ok(Some(reply! { "gone": change_line(&look.view.get_change(id)?), "now": now, "it_was_in": format!("show {path} at={}", ChangeId(id.0 - 1)) }))
+}
+
 /// There is nothing. What comes near it?
 fn nothing(look: &Look, what: &str) -> Result<Error> {
     let mut near: BTreeSet<(usize, String)> = BTreeSet::new();
@@ -233,6 +277,22 @@ fn nothing(look: &Look, what: &str) -> Result<Error> {
             }
         }
     }
+    if let Some(theirs) = not_landed(look, what)? {
+        return Ok(err!("not_found", "\"{}\" is not on trunk yet.", short(what, 80)).status(404).next(theirs));
+    }
     let hint = if near.is_empty() { "Try another word for it. show without anything tells what there is.".into() } else { format!("There is {}.", some(near.into_iter().map(|(_, name)| name), 5)) };
     Ok(err!("not_found", "Nothing here has \"{}\".", short(what, 80)).status(404).next(hint))
+}
+
+/// Who is just writing something of this name.
+fn not_landed(look: &Look, what: &str) -> Result<Option<String>> {
+    let name = what.trim_end_matches("()");
+    for w in near::others(look.view, &look.who.name)? {
+        for file in near::footprint(look.view, &w)?.files.iter().filter(|f| f.path.starts_with(&look.within)) {
+            if let Some(c) = file.changes.iter().find(|c| c.name == name || last(&c.name) == name) {
+                return Ok(Some(format!("{} is writing it: show {}:{} at={}", w.agent, file.path, c.name, w.agent)));
+            }
+        }
+    }
+    Ok(None)
 }

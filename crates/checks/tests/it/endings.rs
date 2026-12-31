@@ -7,6 +7,13 @@ fn a_check_that_passes_says_nothing() {
 }
 
 #[test]
+fn a_check_that_passes_tells_how_many_tests_ran() {
+    let mut world = World::new(1);
+    assert_eq!(world.check(&check("echo 'test result: ok. 12 passed; 1 ignored'")).ran, Some(12));
+    assert_eq!(world.check(&check("echo fine")).ran, None);
+}
+
+#[test]
 fn a_check_that_fails_says_why() {
     let mut world = World::new(1);
     let outcome = world.check(&check("echo out; echo err >&2; exit 3"));
@@ -39,6 +46,17 @@ fn without_room_nothing_begins_and_the_idle_slots_go() {
     assert_eq!(there(), 0);
     world.slots.keep_free(0);
     assert!(world.check(&check("true")).passed());
+}
+
+/// It may go on writing, and the hub needs the last of it.
+#[test]
+fn a_check_ends_before_the_disk_is_full() {
+    let mut world = World::new(1);
+    let tree = world.tree(&[("a", "1")]);
+    let slot = world.slots.take(&world.store, tree, &Stop::default()).unwrap();
+    world.slots.keep_free(u64::MAX);
+    let outcome = run(&slot, &check("sleep 60"), &Stop::default());
+    assert_eq!((outcome.ended, &*outcome.detail), (Ended::NoDisk, "The disk was full."));
 }
 
 /// A disk of its own, in memory. Gone when dropped.
@@ -94,11 +112,13 @@ fn a_check_that_fills_the_disk_is_not_the_works_fault() {
 #[test]
 fn a_check_that_takes_too_long_is_ended_with_everything_it_started() {
     let mut world = World::new(1);
-    let outcome = world.check(&Check { timeout_s: 1, ..check("sleep 60 & echo $!; echo so far; wait") });
-    assert_eq!((outcome.ended, &*outcome.detail), (Ended::TimedOut, "Stopped after 1 s, the limit for this check."));
-    let (pid, rest) = outcome.output.split_once('\n').unwrap();
-    assert_eq!(rest, "so far");
-    assert!(gone(pid));
+    // On a busy computer a second can be over before its first word.
+    let says = [1, 5, 30].into_iter().find_map(|limit| {
+        let outcome = world.check(&Check { timeout_s: limit, ..check("sleep 60 & echo $!; echo so far; wait") });
+        assert_eq!((outcome.ended, outcome.detail), (Ended::TimedOut, format!("Stopped after {limit} s, the limit for this check.")));
+        outcome.output.strip_suffix("\nso far").map(String::from)
+    });
+    assert!(gone(&says.unwrap()));
 }
 
 #[test]
@@ -127,6 +147,9 @@ fn what_a_check_leaves_running_ends_with_it() {
     if !sandboxed() {
         // It gets away from its process group and holds on to the output, and is found anyway.
         let output = world.says("perl -e 'use POSIX; exit if fork; setsid; exit if fork; $|=1; open F, q(>pid); print F $$; close F; exec qw(sleep 60)'; until [ -s pid ]; do sleep 0.02; done; cat pid");
+        assert!(!output.is_empty() && gone(&output), "{output}");
+        // Nor does it help to forget where it comes from.
+        let output = world.says("env -i PATH=$PATH perl -e 'use POSIX; exit if fork; setsid; exit if fork; $|=1; open F, q(>pid2); print F $$; close F; exec qw(env -i sleep 60)'; until [ -s pid2 ]; do sleep 0.02; done; cat pid2");
         assert!(!output.is_empty() && gone(&output), "{output}");
     }
 }

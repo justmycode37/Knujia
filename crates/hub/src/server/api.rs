@@ -1,7 +1,7 @@
 //! Everything under /api. Bodies are packets (core/wire.rs), errors are JSON with their status.
 
 use super::access::{Identity, bearer, text};
-use super::{NoAnswer, Server, With, tell};
+use super::{Server, With, tell};
 use crate::project::Project;
 use crate::team::Newcomer;
 use crate::{Topic, db};
@@ -18,6 +18,7 @@ use knujia_core::{Hash, Result, VERSION, err, fail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
@@ -38,7 +39,7 @@ const FETCHED: usize = 8 << 20;
 
 impl Server {
     /// `Err` only when the hub ends and somebody waits.
-    pub(super) async fn api(self: Arc<Self>, request: Request<Body>, with: &Arc<With>) -> Result<Response, NoAnswer> {
+    pub(super) async fn api(self: Arc<Self>, request: Request<Body>, with: &Arc<With>) -> io::Result<Response> {
         let (head, mut body) = request.into_parts();
         let answer = self.route(&head, &mut body, with).await;
         if answer.is_err() {
@@ -47,7 +48,8 @@ impl Server {
         }
         let (status, body) = match answer {
             Ok(Some(body)) => (200, body),
-            Ok(None) => return Err(NoAnswer),
+            // The caller hangs up without an answer. The client asks again then, and finds the next hub.
+            Ok(None) => return Err(io::Error::other("the hub ends")),
             Err(error) => {
                 let error = tell(error);
                 (error.status, error.to_json().to_string().into_bytes())
@@ -88,26 +90,29 @@ impl Server {
             }
             _ if !by.who.person => Err(err!("only_people", "This needs the token of a person.").status(403)),
             ["link"] => {
-                let code = self.access.link(&by.who.name)?;
+                let code = self.access.link(&by.who.name, token)?;
                 json(json!({ "url": format!("/in/{code}") }))
             }
-            ["code"] => json(json!({ "code": self.access.code(&by.who.name)? })),
+            ["code"] => json(json!({ "code": self.access.code(&by.who.name, token)? })),
             ["logout"] => {
-                let server = self.clone();
-                self.work(&self.turns, move || json(json!({ "signed_out": server.access.sign_out(&by.who.name, token)? }))).await
+                self.turn(move |server| json(json!({ "signed_out": server.access.sign_out(&by.who.name, token)? }))).await
             }
             ["projects"] => {
                 let body = self.receive(head, body, BODY).await?;
-                let server = self.clone();
-                self.work(&self.turns, move || server.projects(&body)).await
+                self.turn(move |server| server.projects(&body)).await
             }
             ["join"] => {
                 let body = self.receive(head, body, BODY).await?;
-                let server = self.clone();
-                self.work(&self.turns, move || server.join(&body, token)).await
+                self.turn(move |server| server.join(&body, token)).await
             }
             _ => Err(nothing_here()),
         }
+    }
+
+    /// Does something with the disk when it is its turn.
+    async fn turn<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Server) -> Result<T> + Send + 'static) -> Result<T> {
+        let server = self.clone();
+        self.work(&self.turns, move || f(&server)).await
     }
 
     /// Reads a body, but not more of all of them together than there is memory for.
@@ -132,17 +137,14 @@ impl Server {
     }
 
     async fn at_home(&self, command: &str, head: &Parts, body: &mut Body, with: &Arc<With>) -> Result<Option<Vec<u8>>> {
-        if with.here.is_none() {
-            return Err(err!("no_keeper", "Nobody looks after directories here.").status(404));
-        }
         let (command, headers) = (command.to_string(), head.headers.clone());
         let body = self.receive(head, body, BODY).await?;
         let with = with.clone();
-        let work = move || match &with.here {
-            Some(here) => here(&command, bearer(&headers).unwrap_or_default(), text(&headers, "x-knujia-call"), &body),
-            None => fail!("no_keeper", "Nobody looks after directories here."),
+        let work = move || {
+            let here = with.here.as_ref().ok_or_else(|| err!("no_keeper", "Nobody looks after directories here.").status(404))?;
+            here(&command, bearer(&headers).unwrap_or_default(), text(&headers, "x-knujia-call"), &body).map(Some)
         };
-        self.work(&self.here, work).await.map(Some)
+        self.work(&self.here, work).await
     }
 
     /// Lets a person in on another computer, with the six digits that this one shows.
@@ -152,9 +154,8 @@ impl Server {
             code: String,
         }
         let Args { code } = read(body)?;
-        let person = self.access.digits(&code).await.ok_or_else(|| err!("wrong_code", "This code is wrong, or it is too old.").status(403).next("Get a new one with knujia login on the computer that has access. It is good for two minutes."))?;
-        let server = self.clone();
-        self.work(&self.turns, move || json(json!({ "token": server.access.let_in_person(&person)? }))).await
+        let invited = self.access.digits(&code).await.ok_or_else(|| err!("wrong_code", "This code is wrong, or it is too old.").status(403).next("Get a new one with knujia login on the computer that has access. It is good for two minutes."))?;
+        self.turn(move |server| json(json!({ "token": server.access.let_in_invited(&invited)? }))).await
     }
 
     fn projects(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -168,7 +169,7 @@ impl Server {
         }
     }
 
-    fn join(&self, body: &[u8], via: Hash) -> Result<Option<Vec<u8>>> {
+    fn join(&self, body: &[u8], by: Hash) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Args {
             project: String,
@@ -189,7 +190,7 @@ impl Server {
         }
         let project = self.hub.project(&project)?;
         let who = project.join(&Newcomer { name, model, program: client, session, person: false })?;
-        let token = self.access.let_in(Some(&project.name), &who, Some(via))?;
+        let token = self.access.let_in(Some(&project.name), &who, Some(by))?;
         json(json!({ "agent": who.name, "model": who.model, "token": token }))
     }
 
@@ -198,22 +199,16 @@ impl Server {
         if id.len() > 100 {
             fail!("bad_input", "The id of a call has up to 100 letters.");
         }
-        let (server, name, what) = (self.clone(), project.to_string(), what.to_string());
+        let (name, what) = (project.to_string(), what.to_string());
         let project = match self.hub.is_open(project) {
             Some(project) => project,
-            None => self.work(&self.turns, move || server.hub.project(&name)).await?,
+            None => self.turn(move |server| server.hub.project(&name)).await?,
         };
         let body = self.receive(head, body, FILES).await?;
         match what.as_str() {
-            "blobs" => self.work(&self.turns, move || keep(&project, &body)).await,
-            "gone" => {
-                let ended = move || {
-                    project.has_ended(&by.who)?;
-                    json(json!({}))
-                };
-                self.work(&self.turns, ended).await
-            }
-            "fetch" => self.work(&self.turns, move || fetch(&project, &body)).await,
+            "blobs" => self.turn(move |_| keep(&project, &body)).await,
+            "gone" => self.turn(move |_| project.has_ended(&by.who).and_then(|()| json(json!({})))).await,
+            "fetch" => self.turn(move |_| fetch(&project, &body)).await,
             _ => {
                 let got = text(&head.headers, "x-knujia-got").to_string();
                 self.command(by, project, what, id, got, body).await
@@ -223,13 +218,13 @@ impl Server {
 
     /// Whoever asks without a directory has time. No thread waits with them: the call is made again when
     /// something has happened.
-    async fn command(&self, by: Arc<Identity>, project: Arc<Project>, name: String, id: String, got: String, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        let first = move || {
+    async fn command(self: Arc<Self>, by: Arc<Identity>, project: Arc<Project>, name: String, id: String, got: String, body: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        let first = move |_: &Server| {
             let calls: Vec<&str> = got.split(',').map(str::trim).filter(|id| !id.is_empty()).take(200).collect();
             project.heard(&by.who.name, &calls)?;
             Asking::new(by, project, &name, id, &body)?.call()
         };
-        let (mut answer, mut asking) = self.work(&self.turns, first).await?;
+        let (mut answer, mut asking) = self.turn(first).await?;
         let until = Instant::now() + PATIENCE;
         let mut ends = self.ends.subscribe();
         while asking.desk.is_none() && !answer.until.is_empty() && Instant::now() < until {
@@ -237,7 +232,7 @@ impl Server {
                 () = asking.project.bell.wait(&answer.until, answer.since, until) => {}
                 _ = ends.wait_for(|ends| *ends) => return Ok(None),
             }
-            (answer, asking) = self.work(&self.turns, move || asking.call()).await?;
+            (answer, asking) = self.turn(move |_| asking.call()).await?;
         }
         Ok(Some(answer.body))
     }

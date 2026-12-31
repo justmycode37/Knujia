@@ -19,7 +19,7 @@ struct World {
 impl World {
     fn new(count: usize) -> World {
         let dir = tempfile::tempdir().unwrap();
-        for (path, text) in [("home/.ssh/id", "SECRET"), ("home/Documents/diary", "SECRET"), ("hub/shop.db", "SECRET"), ("shop/.knujia/agents/ann/a", "SECRET"), ("home/.nvm/node", "TOOL")] {
+        for (path, text) in [("home/.ssh/id", "SECRET"), ("home/Documents/diary", "SECRET"), ("hub/shop.db", "SECRET"), ("shop/.knujia/agents/ann/a", "SECRET"), ("home/.nvm/node", "TOOL"), ("home/.local/share/uv/python/3.11", "TOOL"), ("home/.local/share/uv/credentials/a", "SECRET")] {
             let path = dir.path().join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
@@ -66,10 +66,14 @@ fn check(line: &str) -> Check {
     Check { timeout_s: 100, ..Check::new("test", line) }
 }
 
-/// Our own checks run these tests in a sandbox, which on macOS can't hold another one.
+/// Our own checks run these tests in a sandbox. On macOS it can't hold another one, and on Linux those
+/// inside look as if they belonged to the outer one.
 fn sandboxed() -> bool {
     static KNOWN: OnceLock<bool> = OnceLock::new();
-    let works = || !cfg!(target_os = "macos") || Command::new("sandbox-exec").args(["-p", "(version 1) (allow default) (deny file-write* (literal \"/nowhere\"))", "true"]).status().unwrap().success();
+    if let Ok(limits) = fs::read_to_string("/proc/self/limits") {
+        return !limits.lines().any(|line| line.starts_with("Max file locks") && line.contains("unlimited"));
+    }
+    let works = || Command::new("sandbox-exec").args(["-p", "(version 1) (allow default) (deny file-write* (literal \"/nowhere\"))", "true"]).status().unwrap().success();
     !*KNOWN.get_or_init(works)
 }
 

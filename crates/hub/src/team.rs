@@ -18,7 +18,7 @@ pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
 /// not make everybody look dead, so only the time counts in which the hub was awake.
 pub struct Presence {
     started: Instant,
-    /// Time that only a test says has passed.
+    /// What the clock showed then, and time that only a test says has passed.
     skipped: Mutex<Duration>,
     heard: Mutex<HashMap<String, Heard>>,
     /// Since when an agent's program is known to have ended, on the same clock.
@@ -26,7 +26,7 @@ pub struct Presence {
 }
 
 /// A program that is asked again right after it has ended goes on with what it was doing.
-const COMES_BACK: Duration = Duration::from_secs(60);
+const COMES_BACK: Duration = Duration::from_secs(10);
 
 struct Heard {
     who: Caller,
@@ -36,16 +36,29 @@ struct Heard {
     written: bool,
 }
 
+/// What the clock shows when the hub starts, so that there is room for what was before.
+const START: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 impl Default for Presence {
     fn default() -> Presence {
-        Presence { started: Instant::now(), skipped: Mutex::default(), heard: Mutex::default(), ended: Mutex::default() }
+        Presence { started: Instant::now(), skipped: Mutex::new(START), heard: Mutex::default(), ended: Mutex::default() }
     }
 }
 
 impl Presence {
-    /// How long the hub has been awake since it started.
+    /// The time in which the hub was awake, as it goes on now.
     pub fn clock(&self) -> Duration {
         self.started.elapsed() + *self.skipped.lock()
+    }
+
+    /// The hub has started again. Its agents couldn't call while it was gone, but who was silent
+    /// before that still is: the last one that was heard from shows when that was.
+    pub fn goes_on(&self, agents: Vec<Agent>) {
+        let latest = agents.iter().map(|a| a.seen).max().unwrap_or_default();
+        self.heard.lock().extend(agents.into_iter().map(|Agent { name, person, model, session, seen, .. }| {
+            let at = START.saturating_sub(Duration::from_millis((latest - seen) as u64));
+            (name.clone(), Heard { who: Caller { name, model, session, person }, at, written: true })
+        }));
     }
 }
 
@@ -168,9 +181,9 @@ impl Project {
     }
 }
 
-/// When an agent was last heard from. Everybody gets some time after the hub has started.
+/// When an agent was last heard from. Whoever is new gets some time to say something.
 fn last(heard: &HashMap<String, Heard>, agent: &str) -> Duration {
-    heard.get(agent).map_or(Duration::ZERO, |heard| heard.at)
+    heard.get(agent).map_or(START, |heard| heard.at)
 }
 
 impl crate::project::Tx<'_> {
@@ -229,14 +242,14 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_whose_program_has_ended_is_gone_after_a_minute() {
+    fn an_agent_whose_program_has_ended_is_gone_unless_it_comes_right_back() {
         let home = tempfile::tempdir().unwrap();
         let project = crate::Hub::open(home.path()).unwrap().create("p").unwrap();
         let call = |who: &Caller, command, args| Value::from(project.call(who, "", &Call::read(command, args).unwrap(), None, &Default::default()).unwrap().reply);
         let join = |name: &str| project.join(&Newcomer { name: Some(name.into()), ..Newcomer::default() }).unwrap();
         let (ann, bob) = (join("ann"), join("bob"));
         call(&ann, "start", json!({ "what": "One" }));
-        let a_minute_later = || {
+        let soon_after = || {
             project.let_pass(COMES_BACK);
             project.tick().unwrap();
         };
@@ -244,10 +257,10 @@ mod tests {
         project.tick().unwrap();
         assert!(project.is_here("ann"), "she may come back");
         call(&ann, "show", json!({}));
-        a_minute_later();
+        soon_after();
         assert!(project.is_here("ann"), "she has come back");
         project.has_ended(&ann).unwrap();
-        a_minute_later();
+        soon_after();
         assert!(!project.is_here("ann") && project.is_here("bob"));
         let next = call(&bob, "start", json!({}));
         assert!(next["task"].as_str().unwrap().contains("One"), "{next}");

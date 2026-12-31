@@ -52,6 +52,10 @@ fn changes_are_told_in_few_words() {
     told("a.json", "{\"a\": 1, \"b\": {\"c\": 1}}", "{\n  \"a\": 1,\n  \"b\": {\"c\": 2}\n}", &["b::c: 2, was c: 1"]);
     told("a.md", "# A\n\none\n\n## B\n", "# A\n\ntwo\n\n## C\n", &["A: body", "new: C", "B is gone"]);
     told("a.xyz", "a", "b", &[]);
+    // Every entry of a lock file is a `[[package]]`: what matters is which.
+    let package = |name: &str, version: &str| format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\n");
+    told("Cargo.lock", &package("syn", "1.0"), &(package("serde", "1.0") + &package("syn", "2.0")), &["new: package serde", "package syn::version = \"2.0\", was version = \"1.0\""]);
+    told("ci.yml", "jobs:\n  test:\n    run: |\n      a\n", "jobs:\n  test:\n    run: |\n      b\n", &["jobs::test: body"]);
 }
 
 #[test]

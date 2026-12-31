@@ -182,7 +182,8 @@ commands! {
     /// Get the next thing to do, and a directory of your own that is ready for it: your unfinished
     /// work, a question, a review or a task. If there is nothing yet, it waits a while.
     start [Desk] Start {
-        /// T4, S5 or M7: a certain one. Any other words begin something new: "Faster search".
+        /// Leave it out for the next open task. T4, S5 or M7: a certain one. Any other words begin a
+        /// new task with this title: "Faster search".
         what: Option<String>,
     }
 
@@ -216,13 +217,16 @@ commands! {
         more: bool,
     }
 
-    /// Take something back: your files to an earlier save, or a change out of trunk (what came after
-    /// it stays). An undo can be undone.
+    /// Take something back: your files to an earlier save, your edits in one file, or a change out of
+    /// trunk (what came after it stays). An undo can be undone.
     undo [Desk] Undo {
-        /// K12 or C12. The default is your last save that differs from now.
+        /// K12, C12, or a path: your edits there. The default is your last save that differs from now.
         what: Option<String>,
         /// What was wrong with it. A change needs this.
         why: Option<String>,
+        /// With a path: make it what it was in C6 or K12. Of an agent or S5 you get what they changed
+        /// there, merged with yours.
+        at: Option<String>,
     }
 
     /// Send a message. It arrives with whatever the reader does next, so go on working. To a path it
@@ -285,7 +289,8 @@ commands! {
         what: Option<String>,
         /// See a path or function as it is somewhere else: an agent, S5, C6, "trunk".
         at: Option<String>,
-        /// Only this file or directory.
+        /// Only this file, lines of it (src/a.rs:40-60) or directory. Of an agent or an id: each
+        /// changed line there.
         path: Option<String>,
     }
 
@@ -431,8 +436,10 @@ impl Kind {
                 let list = list.into_iter().filter(|v| !says_nothing(v)).enumerate();
                 list.map(|(i, v)| item.clean(v, &format!("{at}[{i}]"))).collect::<Result<Vec<Value>>>().map(Value::Array)
             }
-            (Kind::Object | Kind::Fields(_), Value::String(text)) => match serde_json::from_str(&text) {
-                Ok(value @ Value::Object(_)) => self.clean(value, at),
+            (Kind::Object | Kind::Fields(_), Value::String(text)) => match (serde_json::from_str(&text), self) {
+                (Ok(value @ Value::Object(_)), _) => self.clean(value, at),
+                // Whoever only says a few words means what it is about: a task is its title.
+                (_, Kind::Fields([first, ..])) => self.clean(json!({ first.name(): text }), at),
                 _ => bad("must be an object"),
             },
             (Kind::Object, value @ Value::Object(_)) => Ok(value),
@@ -452,7 +459,38 @@ fn says_nothing(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty())
 }
 
-fn clean_fields(fields: &[Field], map: Map<String, Value>, at: &str) -> Result<Map<String, Value>> {
+/// Small models sometimes close one text and open the next one inside of it, as in
+/// `Add a flag.</summary>\n<parameter name="why">It was asked for.` There is only one way to read
+/// that, and what they hear otherwise is that "why" is missing, though they wrote it.
+fn take_apart(fields: &[Field], map: &mut Map<String, Value>) {
+    for field in fields {
+        let Some(text) = map.get(field.name()).and_then(Value::as_str) else { continue };
+        let mut parts = text.split("<parameter name=\"");
+        let first = parts.next().and_then(|text| closed(text, field.name()));
+        let others = parts.map(|part| {
+            let (name, text) = part.split_once("\">")?;
+            let is_free = fields.iter().any(|f| f.name() == name) && map.get(name).is_none_or(says_nothing);
+            is_free.then(|| (name.to_string(), closed(text, name).unwrap_or(text).into()))
+        });
+        if let (Some(first), Some(others)) = (first, others.collect::<Option<Map<String, Value>>>())
+            && !others.is_empty()
+        {
+            let first = first.into();
+            map.extend(others);
+            map.insert(field.name().into(), first);
+        }
+    }
+}
+
+/// The text before the mark that ends it, if there is one.
+fn closed<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let text = text.trim_end();
+    let text = text.strip_suffix("</invoke>").unwrap_or(text).trim_end();
+    text.strip_suffix("</parameter>").or_else(|| text.strip_suffix(&format!("</{name}>")))
+}
+
+fn clean_fields(fields: &[Field], mut map: Map<String, Value>, at: &str) -> Result<Map<String, Value>> {
+    take_apart(fields, &mut map);
     let path = |name: &str| if at.is_empty() { name.to_string() } else { format!("{at}.{name}") };
     let mut out = Map::new();
     for (name, value) in map {
@@ -499,13 +537,27 @@ mod tests {
         assert_eq!(save.note.as_deref(), Some("1"));
         let task: Task = read(json!({ "tasks": "[{\"title\": \"a\", \"needs\": \"T1\"}]" })).unwrap();
         assert_eq!((task.tasks[0].title.as_str(), &task.tasks[0].needs), ("a", &vec!["T1".to_string()]));
+        let titles: Task = read(json!({ "tasks": ["Left", { "title": "Right" }] })).unwrap();
+        assert_eq!(titles.tasks.iter().map(|t| &*t.title).collect::<Vec<_>>(), ["Left", "Right"]);
+    }
+
+    #[test]
+    fn two_texts_in_one_field_are_two_fields() {
+        let land = |args| read::<Land>(args).map(|l| (l.summary, l.why, l.people, l.ruled_out)).map_err(|e| e.message.clone());
+        let text = "a</summary>\n<parameter name=\"why\">b <x>\nc</why>\n<parameter name=\"people\">d</parameter>\n</invoke>\n";
+        let read = land(json!({ "summary": text, "people": "", "ruled_out": "e" }));
+        assert_eq!(read, Ok(("a".into(), "b <x>\nc".into(), Some("d".into()), Some("e".into()))));
+        // What only talks about it, names no field, or names one that has its own text stays as it is.
+        for text in ["Reads <parameter name=\"why\"> too", "a</summary><parameter name=\"x\">b", "a</summary><parameter name=\"why\">b"] {
+            assert_eq!(land(json!({ "summary": text, "why": "w" })), Ok((text.into(), "w".into(), None, None)));
+        }
     }
 
     #[test]
     fn errors_name_the_field() {
         assert_eq!(error::<Land>(json!({ "summary": "a" })), "\"why\" is missing.");
         assert_eq!(error::<Recall>(json!({ "x": 1 })), "There is no field \"x\". It takes none.");
-        assert_eq!(error::<Undo>(json!({ "from": "K1" })), "There is no field \"from\". Fields: what, why.");
+        assert_eq!(error::<Undo>(json!({ "from": "K1" })), "There is no field \"from\". Fields: what, why, at.");
         assert_eq!(error::<Land>(json!({ "summary": "a", "why": "b", "more": 1 })), "more must be true or false.");
         assert_eq!(error::<Task>(json!({ "task": "K1" })), "\"K1\" is not a task id. They look like T12.");
         assert_eq!(error::<Review>(json!({ "text": "x", "verdict": "ok" })), "verdict must be one of: approve, changes.");

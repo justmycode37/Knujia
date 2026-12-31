@@ -7,10 +7,9 @@ use crate::stairs::{flag, stairs, title, told};
 use crate::team::team;
 use knujia_core::Result;
 use knujia_core::ids::{ChangeId, TaskId};
-use knujia_core::time::Millis;
+use knujia_core::time::{Millis, now};
 use knujia_hub::Project;
-use knujia_hub::care::Damage;
-use knujia_hub::view::{self, Face, Glance, Goal, Moment, Outcome, Proof, Question, Since, Step, Team, Today};
+use knujia_hub::view::{self, Glance, Goal, Moment, Outcome, Proof, Question, Since, Step, Team, Today};
 use maud::{Html, html};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,7 +58,7 @@ pub fn page(project: &Project, place: Place, since: Millis) -> Result<Page> {
             let mut all = project.goals(since)?;
             // With a single wish, Goals is that wish.
             match all.len() {
-                0 => Ok(Page { class: "wide", ..begin(project, &base, project.today(since)?.next.as_ref()) }),
+                0 => Ok(Page { class: "wide", ..begin(project, &base, &project.team()?) }),
                 1 => goal(project, &base, &all.remove(0), NEXT, ""),
                 _ => Ok(goals(project, &base, &all)),
             }
@@ -100,7 +99,7 @@ fn at_it(project: &Project, team: &Team) -> Result<String> {
 /// Why nobody can be at it, if that is so.
 fn hindrance(project: &Project, team: &Team) -> Result<Option<String>> {
     let crew = project.crew()?;
-    if !team.at_work.is_empty() || crew.iter().any(|seat| seat.trouble.is_empty()) {
+    if !team.at_work.is_empty() || crew.iter().any(|seat| seat.working || seat.trouble.is_empty()) {
         return Ok(None);
     }
     // Whoever wakes up first goes on first.
@@ -125,13 +124,13 @@ fn thing(base: &str, moment: Option<&Moment>) -> Html {
 
 fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
     let t = project.today(since)?;
+    let found = project.team()?;
     if t.untouched {
-        return Ok(begin(project, base, t.next.as_ref()));
+        return Ok(begin(project, base, &found));
     }
     let (open, answered): (Vec<_>, Vec<_>) = t.questions.iter().partition(|q| q.answer.is_none());
     let asks = |all: &[&Question]| html! { @for q in all { (ask(base, q)) } };
     let moments = project.moments()?;
-    let found = project.team()?;
     let why = hindrance(project, &found)?;
     let (is_stopped, lead) = (why.is_some(), why.map_or_else(|| at_it(project, &found), Ok)?);
     Ok(Page {
@@ -142,9 +141,9 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
             ("asks", asks(&open)),
             ("news", html! {
                 // What only the owner of this computer can do something about. It goes away by itself.
-                @if let Some(damage) = project.damage() { div class="notice" { (go_back(&project.name, &damage)) } }
+                @if project.is_damaged() { div class="notice" { p { "Something in " (project.name) " is damaged." } (go_back(&project.name, project.copied())) } }
                 @else if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
-                @if !t.better.is_empty() { (news(base, &t)) } @else if open.is_empty() { (quiet(&t, is_stopped, &lead)) }
+                @if !t.better.is_empty() { (news(base, &t)) } @else if open.is_empty() { (quiet(&found, is_stopped, &lead)) }
             }),
             ("answered", asks(&answered)),
             ("thing", thing(base, moments.iter().find(|m| m.at.is_none()).or(moments.first()))),
@@ -186,14 +185,14 @@ fn card(base: &str, o: &Outcome) -> Html {
     }
 }
 
-fn quiet(t: &Today, is_stopped: bool, lead: &str) -> Html {
-    let who = t.at_work.first().or(t.next.as_ref());
+fn quiet(team: &Team, is_stopped: bool, lead: &str) -> Html {
+    let who = team.at_work.first().map(|w| &w.face).or(team.free.first());
     alone(who.map_or(0, |f| f.n), who.map_or("gone", |f| if is_stopped { "asleep" } else { f.mood.word() }), "Nothing new yet.", lead)
 }
 
 /// The first minute: one field, and someone waiting for it.
-fn begin(project: &Project, base: &str, next: Option<&Face>) -> Page {
-    let n = next.map_or(0, |f| f.n);
+fn begin(project: &Project, base: &str, team: &Team) -> Page {
+    let n = team.free.first().or(team.at_work.first().map(|w| &w.face)).map_or(0, |f| f.n);
     let field = html! {
         form class="begin" method="post" action={ (base) "/wish" } data-then={ (base) "/goals" } {
             (mark(n, "waiting", "huge", None))
@@ -339,7 +338,7 @@ pub fn projects(all: &[(Option<Glance>, String)], hour: i32) -> Page {
         _ => "Good evening.",
     };
     let news = |g: &Option<Glance>| match g {
-        None => "Something is wrong with it".to_string(),
+        None => "It can’t be opened".to_string(),
         Some(g) if g.asks => "There is a question for you".into(),
         Some(g) => match g.better {
             0 => String::new(),
@@ -376,16 +375,23 @@ pub fn sign_in() -> Page {
 }
 
 /// The hub begins again for it. The script waits for that, and then loads the page.
-fn go_back(name: &str, damage: &Damage) -> Html {
+fn go_back(name: &str, copied: Option<Millis>) -> Html {
+    let Some(at) = copied else { return html! { p { "It is too new to have an earlier state. Your agents still have their files: ask one of them to begin it again." } } };
+    let ago = match (now() - at) / 3_600_000 {
+        ..1 => "less than an hour ago".to_string(),
+        1 => "an hour ago".into(),
+        hours @ 2..48 => format!("{hours} hours ago"),
+        hours => format!("{} days ago", hours / 24),
+    };
     html! {
-        p role="status" { (damage.says) }
-        @if damage.has_copy { form class="plain" method="post" action={ "/p/" (name) "/back" } data-again="" { button class="btn soft" { "Go back to it" } } }
+        p { "It can go back to how it was " (ago) ". What was done since then may have to be done again." }
+        form class="plain" method="post" action={ "/p/" (name) "/back" } data-again="" { button class="primary" { "Bring it back" } }
     }
 }
 
 /// For a project that can't be opened any more.
-pub fn damaged(name: &str, damage: &Damage) -> Page {
-    let door = html! { section class="quiet" { (mark(0, "stuck", "huge", None)) h1 { "Something broke." } div class="lead" { (go_back(name, damage)) } } };
+pub fn damaged(name: &str, copied: Option<Millis>) -> Page {
+    let door = html! { section class="quiet" { (mark(0, "stuck", "huge", None)) h1 { (name) " can’t be opened." } div class="lead" { (go_back(name, copied)) } } };
     Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", door)], composer: None }
 }
 
