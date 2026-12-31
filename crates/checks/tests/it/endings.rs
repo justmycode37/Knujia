@@ -71,6 +71,10 @@ impl Drop for SmallDisk {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_check_that_fills_the_disk_is_not_the_works_fault() {
+    // Behind a wall nobody formats a disk.
+    if sandboxed() {
+        return;
+    }
     let disk = SmallDisk::new(40);
     let mut world = World::new(1);
     world.slots = Slots::new(&disk.dir.path().join("slots"), 1, &world.path("home"), &[]).unwrap();

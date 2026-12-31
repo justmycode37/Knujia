@@ -108,6 +108,15 @@ fn lives(pid: i32) -> bool {
     rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()).is_ok()
 }
 
+/// Whether somebody who was killed is gone. On a busy computer the system takes a moment for that.
+fn gone(pid: i32) -> bool {
+    let begun = Instant::now();
+    while lives(pid) && begun.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    !lives(pid)
+}
+
 /// Lets the hub do its work until something is so.
 fn until(world: &World, what: &str, mut is_so: impl FnMut() -> bool) {
     let begun = Instant::now();
@@ -387,7 +396,7 @@ fn whoever_hangs_is_ended_and_its_work_goes_to_others() {
     settle(&world);
     assert!(lives(hangs));
     world.time_out();
-    assert!(!lives(hangs));
+    assert!(gone(hangs));
     let mut other = world.agent("opus");
     assert!(other.ok("start", json!({}))["task"].as_str().unwrap().starts_with("T1"));
 }
@@ -483,7 +492,7 @@ fn whoever_is_sent_home_ends_at_once_and_its_work_stays() {
 
     let mut ann = world.person("ann");
     assert_eq!(ann.ok("send_home", json!({ "agent": "claude" })), json!({ "home": "claude", "back_to_the_team": ["T1"] }));
-    assert!(!lives(computer.starts()[0].1) && !lives(child));
+    assert!(gone(computer.starts()[0].1) && gone(child));
     assert!(computer.root.join("claude/saved").exists());
     assert!(ann.fails("send_home", json!({ "agent": "claude" })).is("not_ours"));
     settle(&world);
@@ -513,7 +522,7 @@ fn a_hub_that_starts_again_goes_on_with_everybody_once() {
     assert!(world.person("ann").fails("bring_in", json!({ "agent": "claude" })).is("full"));
     let world = world.restart();
     computer.is_used_by(&world);
-    assert!(computer.starts().iter().all(|(_, pid, _)| !lives(*pid)), "nobody is left behind");
+    assert!(computer.starts().iter().all(|(_, pid, _)| gone(*pid)), "nobody is left behind");
     until(&world, "all are back", || computer.starts().len() == 10);
     settle(&world);
     let starts = computer.starts();

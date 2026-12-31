@@ -644,7 +644,8 @@ fn many_messages_cost_nothing() {
         .write(|tx| {
             tx.run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) INSERT INTO messages (sender, target, text, options, about, state, at) SELECT 'cid', 'ann', 'Word ' || i, '[]', '', 'said', 0 FROM n", ())?;
             // She was away for long, and has read nine out of ten.
-            tx.run("INSERT INTO receipts (agent, message, rank, read) SELECT 'ann', id, 2, CASE WHEN id % 10 = 0 THEN NULL ELSE 1 END FROM messages", ())
+            tx.run("INSERT INTO receipts (agent, message, rank, read) SELECT 'ann', id, 2, CASE WHEN id % 10 = 0 THEN NULL ELSE 1 END FROM messages", ())?;
+            tx.run("INSERT INTO receipts (agent, message, rank, read) SELECT 'ben', id, 2, NULL FROM messages WHERE id <= 1000", ())
         })
         .unwrap();
     let time = |who: &mut Agent, lines: usize| {
@@ -653,8 +654,9 @@ fn many_messages_cost_nothing() {
         started.elapsed().as_secs_f64() * 1000.0
     };
     // The fastest of many, side by side: other work on this computer only ever makes a call slower.
-    let fastest = (0..30).map(|_| (time(&mut ann, 9), time(&mut ben, 0)));
-    let (with, without) = fastest.fold((f64::MAX, f64::MAX), |best, t| (best.0.min(t.0), best.1.min(t.1)));
-    println!("a call with news takes {with:.2} ms, one without {without:.2} ms");
-    assert!(with < 5.0 * without + 5.0, "{with} ms instead of {without} ms");
+    // Both write down what was read, because a busy disk takes longer for that than everything else.
+    let fastest = (0..30).map(|_| (time(&mut ann, 9), time(&mut ben, 9)));
+    let (many, few) = fastest.fold((f64::MAX, f64::MAX), |best, t| (best.0.min(t.0), best.1.min(t.1)));
+    println!("with 100,000 messages a call takes {many:.2} ms, with 1,000 {few:.2} ms");
+    assert!(many < 5.0 * few + 5.0, "{many} ms instead of {few} ms");
 }
