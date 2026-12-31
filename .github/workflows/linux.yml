@@ -1,0 +1,54 @@
+# Knujia on Linux. Everything else is checked by its own hub, on a Mac.
+#
+# Minutes are limited, so it runs once for each state of a pull request, and not for texts alone.
+# Pull requests only find caches that were saved on main: after Cargo.lock has changed there, one
+# run by hand on main makes the next ones quick.
+name: Linux
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # A newer Clippy knows new warnings, and those are for whoever updates it.
+  RUSTUP_TOOLCHAIN: 1.100.1
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component clippy
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-1.100.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: linux-1.100.1-
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --quiet --no-fail-fast
+        # Also after a warning, so that one run tells everything.
+        if: ${{ !cancelled() }}
+      # Also when a test fails: the dependencies are built all the same.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-1.100.1-${{ hashFiles('Cargo.lock') }}
