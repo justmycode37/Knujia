@@ -358,6 +358,81 @@ fn a_message_arrives_once_with_whatever_an_agent_does_next() {
     assert_eq!(hook(), Value::Null);
 }
 
+/// What somebody types in the directory of an agent.
+fn typed_at(world: &World, agent: &str, session: Option<&str>, words: &[&str]) -> String {
+    let mut command = world.command();
+    if let Some(session) = session {
+        command.env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", session);
+    }
+    let out = command.current_dir(world.desk(agent)).args(words).output().unwrap();
+    String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn a_new_conversation_that_looks_into_a_directory_does_not_become_its_agent() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    begin(&world, "s1", "One");
+    let said = typed_at(&world, "claude", Some("s2"), &["show", "a.txt"]);
+    assert!(said.contains("you: claude-2, in the directory of claude"), "{said}");
+    let (said, ok) = world.run(Some("s2"), &["start", "Two"], "");
+    assert!(ok && said.contains("you: claude-2\n") && said.contains("agents/claude-2"), "{said}");
+    // The first one still has its own, and whoever really goes on as it only has to say so.
+    assert!(typed_at(&world, "claude", Some("s1"), &["show", "me"]).contains("One"));
+    assert!(typed_at(&world, "claude", Some("s3"), &["show", "me", "--as", "claude"]).contains("One"));
+    let said = typed_at(&world, "claude", Some("s3"), &["show", "me"]);
+    assert!(said.contains("One") && !said.contains("in the directory of"), "{said}");
+}
+
+#[test]
+fn whoever_types_in_the_directory_of_another_leaves_them_their_news() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    begin(&world, "s1", "One");
+    begin(&world, "s2", "Two");
+    let got = world.desk("claude-2").join(".knujia/desk/got");
+    let is_heard = || std::fs::read_dir(&got).is_ok_and(|got| got.count() > 0);
+    assert!(world.tool("s1", "say", json!({ "to": "claude-2", "text": "Mind the gap." })).1);
+    _ = std::fs::remove_dir_all(&got);
+    let said = typed_at(&world, "claude-2", Some("s1"), &["show", "a.txt"]);
+    assert!(said.contains("you: claude, in the directory of claude-2") && !said.contains("Mind the gap."), "{said}");
+    // The person, or an agent whose shell doesn't tell.
+    let said = typed_at(&world, "claude-2", None, &["show", "me"]);
+    assert!(said.contains("Two") && said.contains("Mind the gap.") && !is_heard(), "{said}");
+    world.tool("s2", "say", json!({ "to": "claude", "text": "I do." }));
+    assert!(world.tool("s1", "say", json!({ "to": "claude-2", "text": "Good." })).1);
+    let said = typed_at(&world, "claude-2", Some("s2"), &["show", "me"]);
+    assert!(said.contains("Two") && said.contains("Good.") && is_heard(), "{said}");
+}
+
+#[test]
+fn only_a_program_that_begins_in_the_directory_of_an_agent_goes_on_as_it() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    begin(&world, "s1", "One");
+    begin(&world, "s2", "Two");
+    assert!(world.tool("s2", "say", json!({ "to": "claude", "text": "Mind the gap." })).1);
+    let desk = world.desk("claude");
+    // This one began in the project's folder.
+    let said = world.hook_at(&desk, "s3", "PostToolUse", "Bash", json!({ "command": "ls" })).to_string();
+    assert!(!said.contains("Mind the gap."), "{said}");
+    let said = world.hook_at(&desk, "s4", "SessionStart", "", json!({})).to_string();
+    assert!(said.contains("One"), "{said}");
+    let said = typed_at(&world, "claude", Some("s4"), &["show", "me"]);
+    assert!(said.contains("One") && !said.contains("in the directory of"), "{said}");
+}
+
+#[test]
+fn a_helper_with_a_name_is_itself_in_its_directory() {
+    let world = World::with(&[]);
+    begin(&world, "s1", "One");
+    let (said, ok) = world.run(Some("s1"), &["start", "Two", "--as", "ben"], "");
+    assert!(ok, "{said}");
+    begin(&world, "s2", "Three");
+    for (session, title) in [("s1", "Two"), ("s2", "Three")] {
+        let said = typed_at(&world, "ben", Some(session), &["show", "me"]);
+        assert!(said.contains(title), "{session}: {said}");
+    }
+    assert!(typed_at(&world, "claude", Some("s1"), &["show", "me"]).contains("One"));
+}
+
 #[test]
 fn news_that_nobody_could_hear_does_not_count_as_heard() {
     let world = World::with(&[]);
@@ -400,8 +475,7 @@ fn an_agent_that_stops_is_reminded_of_what_it_leaves_behind() {
 /// with most people. It gets to know Knujia as always, and tries everything else.
 #[test]
 fn an_agent_behind_walls_can_work_but_not_touch_what_belongs_to_others() {
-    let sandboxed = cfg!(target_os = "macos") && !std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1) (allow default)", "/usr/bin/true"]).status().is_ok_and(|s| s.success());
-    if sandboxed {
+    if knujia_checks::inside() {
         return;
     }
     let world = World::on(&[("claude", "exit")], &[("a.txt", "one\n")]);

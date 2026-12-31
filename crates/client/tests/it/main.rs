@@ -120,10 +120,11 @@ fn a_new_agent_joins_with_its_first_call() {
     let deep = agent.dir().join("deep");
     fs::create_dir(&deep).unwrap();
     for who in [Who::default(), Who { session: Some("resumed elsewhere".into()), ..Who::default() }] {
-        let found = Client::find(&deep, who).unwrap();
+        let found = Client::begin(&deep, who).unwrap();
         assert_eq!((found.agent(), found.project_dir()), (Some("agent-1"), &*dir));
     }
-    // A helper is somebody else, also in the directory of its agent.
+    // Whoever only comes by isn't that agent, and a helper is somebody else too.
+    assert_eq!(Client::find(&deep, Who { session: Some("s2".into()), ..Who::default() }).unwrap().agent(), None);
     assert_eq!(Client::find(&deep, Who { session: Some("s1/helper".into()), ..Who::default() }).unwrap().agent(), None);
     assert_eq!(w.hub.state().joined.len(), 1);
 }

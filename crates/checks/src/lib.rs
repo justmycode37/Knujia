@@ -21,5 +21,5 @@ mod slots;
 pub use product::{Preview, Products, Running, start};
 pub use run::{Ended, Outcome, Stop, run};
 pub use group::Group;
-pub use sandbox::{Walls, confine, sweep, tools};
+pub use sandbox::{Walls, confine, inside, sweep, tools};
 pub use slots::{Slot, Slots, lay_out, spare};

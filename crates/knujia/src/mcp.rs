@@ -175,7 +175,7 @@ impl Server {
         let client = match known {
             Some(client) => client,
             None => {
-                let client = Arc::new(Client::find(&self.dir, who.clone())?);
+                let client = Arc::new(Client::begin(&self.dir, who.clone())?);
                 lock(&self.clients).entry(caller(who)).or_insert(client).clone()
             }
         };

@@ -130,15 +130,27 @@ pub fn save_token(hub: &str, token: &str) -> Result<()> {
     change(&home()?.join("credentials.json"), |all| _ = all.insert(hub.into(), token.into()))
 }
 
-/// Which agent a conversation is. Conversations outlive processes: a resumed one is the same agent.
-///
-/// Whoever is behind walls must not read that, and is known by the directory it is in.
-pub fn session_agent(project_dir: &Path, session: &str) -> Result<Option<String>> {
+/// Which agent each conversation is. Those behind walls must not read that, and are known by the
+/// directory they are in.
+fn sessions(project_dir: &Path) -> Result<Map<String, Value>> {
     let file = project_dir.join(".knujia/sessions.json");
     if File::open(&file).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
-        return Ok(None);
+        return Ok(Map::new());
     }
-    text(&file, session)
+    Ok(read(&file)?.unwrap_or_default())
+}
+
+/// Which agent a conversation is. Conversations outlive processes: a resumed one is the same agent.
+pub fn session_agent(project_dir: &Path, session: &str) -> Result<Option<String>> {
+    Ok(sessions(project_dir)?.get(session).and_then(Value::as_str).map(String::from))
+}
+
+/// Whether an agent works in this conversation, also as a helper in it. `None` if it isn't known in
+/// which one it works.
+pub fn works_in(project_dir: &Path, agent: &str, session: Option<&str>) -> Result<Option<bool>> {
+    let all = sessions(project_dir)?;
+    let mut own = all.iter().filter(|(_, name)| *name == agent).map(|(own, _)| own).peekable();
+    Ok(own.peek().is_some().then(|| own.any(|own| own.split('/').next() == session)))
 }
 
 /// More than anyone can have open. The oldest are forgotten.

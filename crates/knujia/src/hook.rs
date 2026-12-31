@@ -102,7 +102,9 @@ struct Hook {
 
 impl Hook {
     fn new(event: &Event) -> Result<Hook> {
-        let find = |session: String| Client::find(&event.cwd, Who { session: Some(session), ..Who::default() });
+        // Later the agent may only look around in the directory of another.
+        let by_directory = if event.moment == Moment::Begin { Client::begin } else { Client::find };
+        let find = |session: String| by_directory(&event.cwd, Who { session: Some(session), ..Who::default() });
         let own = find(event.session())?;
         own.lives_in_what_started_us();
         if own.agent().is_some() || event.helper.is_none() {

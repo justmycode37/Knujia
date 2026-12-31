@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -120,7 +120,12 @@ impl World {
 
     /// What Claude Code gets back when it tells us about one of its tools.
     pub fn hook(&self, session: &str, event: &str, tool: &str, input: Value) -> Value {
-        let event = json!({ "hook_event_name": event, "session_id": session, "cwd": self.dir, "model": "claude-opus-5-6", "tool_name": tool, "tool_input": input });
+        self.hook_at(&self.dir, session, event, tool, input)
+    }
+
+    /// The same, when its shell stands in `dir`.
+    pub fn hook_at(&self, dir: &Path, session: &str, event: &str, tool: &str, input: Value) -> Value {
+        let event = json!({ "hook_event_name": event, "session_id": session, "cwd": dir, "model": "claude-opus-5-6", "tool_name": tool, "tool_input": input });
         let (said, ok) = self.run(Some(session), &["hook"], &event.to_string());
         assert!(ok, "{said}");
         if said.is_empty() { Value::Null } else { serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}")) }
@@ -168,6 +173,10 @@ impl Drop for World {
         self.kill();
         // Somebody may have started another one meanwhile.
         self.run(None, &["stop"], "");
+        if std::thread::panicking() && std::env::var_os("KEEP").is_some() {
+            self.root.disable_cleanup(true);
+            eprintln!("Everything is still in {}", self.root.path().display());
+        }
     }
 }
 

@@ -5,11 +5,12 @@ use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::show::version;
 use crate::store::Packed;
-use crate::{Topic, crew, landing, merging, mind, near, reviews, talk, tasks};
+use crate::{Topic, crew, landing, merging, mind, names, near, reviews, talk, tasks};
 use knujia_core::commands::{Save, Start, Undo};
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
-use knujia_core::objects::{Draft, Edits, diff_trees, find};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, diff_trees, find};
+use knujia_core::paths::fold_name;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{ago, now};
 use knujia_core::{Error, Result, err, fail, reply};
@@ -98,7 +99,7 @@ fn give_back_untouched(tx: &Tx, left: &Workspace, next: &Workspace) -> Result<()
     }
     // Not lost: edits that another directory of this agent still brings are loose, and not somebody else's.
     close(tx, left, WorkState::Closed)?;
-    if task.priority == 0 { tasks::cancel(tx, &left.agent, &task, "It was left before anything was done.") } else { tasks::free(tx, task.id) }
+    if task.priority == 0 { tasks::cancel(tx, &left.agent, &task, "It was left before anything was done.").map(drop) } else { tasks::free(tx, task.id) }
 }
 
 /// Writes the new state of work, and a checkpoint to come back to. `by_hand` if somebody wanted it.
@@ -155,7 +156,6 @@ pub fn close(tx: &Tx, w: &Workspace, state: WorkState) -> Result<()> {
     tx.run("UPDATE agents SET workspace = NULL WHERE workspace = ?1", (w.id,))?;
     if state != WorkState::Landed {
         near::over(tx, w.id)?;
-        landing::withdraw(tx, w.id, SubmissionId(0))?;
     }
     Ok(())
 }
@@ -181,9 +181,9 @@ pub fn revive(tx: &Tx, w: &mut Workspace) -> Result<()> {
     Ok(())
 }
 
-/// Work that somebody is on and hasn't handed in.
+/// Work that somebody is on and hasn't handed in, or only the first steps of it.
 const UNFINISHED: &str = "state = 'active' AND (task IS NOT NULL OR review IS NOT NULL)
-    AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.workspace = workspaces.id AND s.state = 'open')";
+    AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.workspace = workspaces.id AND s.state = 'open' AND NOT s.more)";
 
 /// Agents that have gone silent lose their tasks to the others, who go on from their last edits.
 pub fn sweep(project: &Project) -> Result<()> {
@@ -249,7 +249,7 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
                 reply.put("put_aside", format!("{}, with your edits. start gives it back when this is done.", doing(tx, &aside)?));
             }
             // All of it is in `came_back`.
-            if let Some(s) = w.task.map(|task| landing::came_back(tx, task)).transpose()?.flatten() {
+            for s in w.task.map_or(Ok(vec![]), |task| landing::came_back(tx, task))? {
                 talk::settled(tx, &who.name, s.id)?;
             }
             reply.put("you_were_asked", crate::answers::forgotten(tx, &who.name)?);
@@ -383,6 +383,8 @@ fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace, bool)> {
         (Some(left), _) => {
             let mut w = Workspace { id: WorkspaceId(0), agent: who.into(), state: WorkState::Active, checkpoint: None, at: now(), ..left.clone() };
             open(tx, &mut w)?;
+            // With the steps of it that are on their way: what is new comes on top of them.
+            tx.run("UPDATE submissions SET workspace = ?1 WHERE workspace = ?2 AND state = 'open'", (w.id, left.id))?;
             w
         }
         // What it has edited already was the beginning of this.
@@ -647,11 +649,10 @@ pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Reply> {
 /// some version, or with what somebody else has done to it.
 fn undo_path(ctx: &Ctx, path: &str, at: Option<&str>) -> Result<Reply> {
     let who = &ctx.who.name;
-    // Agents write whole paths, and theirs begin with their directory.
-    let path = path.trim().rsplit_once(&format!("/agents/{who}/")).map_or(path.trim(), |(_, rest)| rest);
-    let path = path.trim_start_matches("./").trim_end_matches('/');
-    let path = if path == "." { "" } else { path };
-    let is_there = |other: &str| other.strip_prefix(path).is_some_and(|rest| path.is_empty() || rest.is_empty() || rest.starts_with('/'));
+    let path = names::in_project(who, path);
+    // Names that differ only by case are the same: whoever undoes `Foo` has renamed it to `foo`.
+    let wanted = fold_name(path);
+    let is_there = |other: &str| fold_name(other).strip_prefix(&*wanted).is_some_and(|rest| path.is_empty() || rest.is_empty() || rest.starts_with('/'));
     ctx.commit(|tx| {
         let mut w = match current(tx, who)? {
             Some(w) => w,
@@ -669,13 +670,25 @@ fn undo_path(ctx: &Ctx, path: &str, at: Option<&str>) -> Result<Reply> {
             Some(from) => (from.since.unwrap_or(w.tree), from.tree),
             None => (w.tree, w.base_tree),
         };
-        let edits: Edits = diff_trees(&**tx, base, target)?.into_iter().filter(|d| is_there(&d.path)).map(|d| (d.path, d.after)).collect();
+        let (edits, rest): (Vec<_>, Vec<_>) = diff_trees(&**tx, base, target)?.into_iter().partition(|d| is_there(&d.path));
+        let edits: Edits = edits.into_iter().map(|d| (d.path, d.after)).collect();
         if edits.is_empty() {
             return Err(no_edits(tx, &w, path, at, from.is_some_and(|from| from.since.is_some()))?);
         }
         let mut draft = Draft::new(&**tx);
-        let theirs = draft.apply(base, &edits)?.tree;
-        let (tree, merged) = merging::merge(tx, &mut draft, &w, base, w.tree, theirs)?;
+        let theirs = draft.apply(base, &edits)?;
+        if let Some(path) = theirs.collisions.first() {
+            let alone = draft.apply(*EMPTY_TREE, &Edits::from([(path.clone(), edits[path])]))?.tree;
+            let others = rest.into_iter().filter(|d| d.after.is_none()).map(|d| (d.path, d.before)).collect();
+            if let Some(other) = draft.apply(alone, &others)?.collisions.first() {
+                // As far as both go the same way, and one further.
+                let same = path.split('/').zip(other.split('/')).take_while(|(a, b)| a == b).count();
+                let both = path.split('/').take(other.split('/').count().min(same + 1)).collect::<Vec<_>>().join("/");
+                let at = at.map_or(String::new(), |at| format!(" --at {at}"));
+                return Err(err!("in_the_way", "{path} can't come back alone: {other} is in the way.").status(409).next(format!("Undo both: undo {both}{at}.")));
+            }
+        }
+        let (tree, merged) = merging::merge(tx, &mut draft, &w, base, w.tree, theirs.tree)?;
         w.tree = tree;
         w.conflicts.0 = merging::unsettled(&draft, tree, &before.conflicts, &merged.conflicts)?;
         w.conflicts.iter_mut().for_each(|c| c.told = true);

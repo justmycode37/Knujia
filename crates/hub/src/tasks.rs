@@ -4,7 +4,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::show::change_line;
-use crate::{Topic, answers, crew, names, near, talk, work};
+use crate::{Topic, answers, crew, landing, names, near, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
@@ -283,14 +283,13 @@ fn change(tx: &Tx, who: &Caller, task: &Task, a: &Args) -> Result<Reply> {
         }
     }
     let parts = split(tx, who, task, &a.tasks)?;
-    if let Some(state) = a.state {
-        change_state(tx, who, task, state, note)?;
-    }
+    let steps = a.state.map(|state| change_state(tx, who, task, state, note)).transpose()?.unwrap_or_default();
     tx.ring(Topic::Tasks);
-    Ok(reply! { "task": line(tx, &tx.task(task.id)?, false)?, "parts": parts })
+    Ok(reply! { "task": line(tx, &tx.task(task.id)?, false)?, "parts": parts }.and(steps))
 }
 
-fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str) -> Result<()> {
+/// What of it is on its way to trunk still lands, unless nobody wants it any more. The reply says so.
+fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str) -> Result<Reply> {
     if state == TaskWord::Cancelled && task.is_goal() && !who.person {
         return Err(err!("not_yours", "{} is what a person wishes for, and only a person gives that up.", task.id).status(403).next("Tell them why, and what you would do instead: say --to person --options <what you would do>."));
     }
@@ -301,26 +300,54 @@ fn change_state(tx: &Tx, who: &Caller, task: &Task, state: TaskWord, note: &str)
     if state == TaskWord::Done && note.is_empty() && task.state != TaskState::Done {
         return Err(err!("note_needed", "Say in \"note\" what came out of {}.", task.id).next("A task that changes files closes by itself when its work lands."));
     }
-    for w in tx.all::<Workspace>("WHERE task = ?1 AND state = 'active'", (task.id,))? {
+    let steps: Vec<Submission> = tx.all("WHERE task = ?1 AND state = 'open' ORDER BY id", (task.id,))?;
+    let at_work: Vec<Workspace> = tx.all("WHERE task = ?1 AND state = 'active'", (task.id,))?;
+    if state == TaskWord::Done {
+        // Nobody would ever look for them again.
+        for w in at_work.iter().filter(|w| w.agent == who.name) {
+            let files = landing::not_handed_in(tx, w)?;
+            if !files.is_empty() {
+                return Err(err!("not_landed", "{} has edits of yours that aren't on their way to trunk: {}.", task.id, some(&files, 10)).status(409).next("Land them, which closes the task too. Or take back what nobody needs: undo <path>."));
+            }
+        }
+    }
+    let kept: Vec<WorkspaceId> = at_work.iter().filter(|w| w.has_edits()).map(|w| w.id).collect();
+    // Whoever says that it is done has handed in the last of it, so it ends when that has landed.
+    let last = steps.last().filter(|last| state == TaskWord::Done && at_work.iter().any(|w| w.id == last.workspace));
+    tx.run("UPDATE submissions SET more = id IS NOT ?2 WHERE task = ?1 AND state = 'open'", (task.id, last.map(|s| s.id)))?;
+    let ends = last.map(|last| format!("The task is done when {} has landed.", last.id));
+    for w in at_work {
         if !note.is_empty() {
             tx.run("UPDATE workspaces SET note = ?1 WHERE id = ?2", (note, w.id))?;
         }
-        work::close(tx, &w, WorkState::Closed)?;
+        let goes_on = last.is_some_and(|last| last.workspace == w.id);
+        if !goes_on {
+            work::close(tx, &w, WorkState::Closed)?;
+        }
         if w.agent != who.name {
             let what = if state == TaskWord::Open { "gave it back to the team".into() } else { format!("closed it as {state}") };
             let why = if note.is_empty() { String::new() } else { format!(": {note}") };
-            let text = format!("{} \"{}\" isn't yours any more. {} {what}{why}. Your edits are kept in {}.", task.id, task.title, who.name, w.id);
+            let text = match &ends {
+                Some(ends) if goes_on => format!("{} \"{}\" needs nothing more. {} {what}{why}. {ends}", task.id, task.title, who.name),
+                _ => format!("{} \"{}\" isn't yours any more. {} {what}{why}. Your edits are kept in {}.", task.id, task.title, who.name, w.id),
+            };
             talk::tell(tx, &[&w.agent], &text, Some(task.id))?;
         }
     }
     match state {
+        TaskWord::Cancelled => {
+            let back = cancel(tx, &who.name, task, note)?;
+            return Ok(reply! { "taken_back": some(&back, 10), "edits_kept_in": some(&kept, 10) });
+        }
         TaskWord::Open => {
             free(tx, task.id)?;
-            tx.event("given_back", &who.name, task.id, note)
+            tx.event("given_back", &who.name, task.id, note)?;
         }
-        TaskWord::Done => finish(tx, task.id, &who.name, note),
-        TaskWord::Cancelled => cancel(tx, &who.name, task, note),
+        TaskWord::Done if ends.is_none() => finish(tx, task.id, &who.name, note)?,
+        TaskWord::Done => {}
     }
+    let ids: Vec<SubmissionId> = steps.iter().map(|s| s.id).collect();
+    Ok(reply! { "on_the_way": some(&ids, 10), "next": ends })
 }
 
 /// Somebody is on it now. That is nothing new about the task itself: whoever has given it back
@@ -353,20 +380,25 @@ pub fn finish(tx: &Tx, id: TaskId, agent: &str, result: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn cancel(tx: &Tx, by: &str, task: &Task, why: &str) -> Result<()> {
+/// Nobody wants it any more, nor what of it is on its way: that is taken back, and returned.
+pub fn cancel(tx: &Tx, by: &str, task: &Task, why: &str) -> Result<Vec<SubmissionId>> {
     tx.run("UPDATE tasks SET state = 'cancelled', agent = NULL, result = ?1, updated = ?2 WHERE id = ?3", (why, now(), task.id))?;
     answers::over(tx, task.id)?;
     tx.event("cancelled", by, task.id, why)?;
+    let mut back = vec![];
+    for w in tx.column("SELECT DISTINCT workspace FROM submissions WHERE task = ?1 AND state = 'open'", (task.id,))? {
+        back.extend(landing::withdraw(tx, w, SubmissionId(0))?.iter().map(|s| s.id));
+    }
     // What was only there for this goal goes with it, unless somebody is on it.
     for part in tx.all::<Task>("WHERE goal = ?1 AND state = 'open'", (task.id,))? {
-        cancel(tx, by, &part, why)?;
+        back.extend(cancel(tx, by, &part, why)?);
     }
     let stuck: Vec<Task> = tx.all("JOIN task_needs n ON n.task = tasks.id WHERE n.needs = ?1 AND tasks.state = 'open'", (task.id,))?;
     for t in stuck {
         let text = format!("{0} \"{1}\" waits for {2}, which was cancelled. Say what it needs now: task {0} --needs <ids>. Or cancel it too: task {0} --state cancelled --note <why>.", t.id, t.title, task.id);
         talk::tell(tx, &[&t.made_by], &text, Some(t.id))?;
     }
-    Ok(())
+    Ok(back)
 }
 
 // --- Choosing ---
@@ -424,7 +456,8 @@ pub fn pick(view: &View, who: &Caller, taken: &[&str], below: Option<TaskId>) ->
 }
 
 /// Whether something may come up for an agent that has nothing to do: a task waits for others who are
-/// at it, somebody may still split a goal, or what it has handed in, or others will, needs it.
+/// at it, somebody may still split a goal, what it has handed in, or others will, needs it, or whoever
+/// is on a task seems to be gone and leaves it to the others in a moment.
 pub fn more_may_come(view: &View, who: &Caller) -> Result<bool> {
     let found: bool = view.value(
         "SELECT EXISTS (SELECT 1 FROM tasks t JOIN task_needs n ON n.task = t.id JOIN tasks needed ON needed.id = n.needs WHERE t.state = 'open' AND needed.state IN ('open', 'taken'))
@@ -433,7 +466,8 @@ pub fn more_may_come(view: &View, who: &Caller) -> Result<bool> {
              OR ?2 AND EXISTS (SELECT 1 FROM tasks WHERE state = 'taken')",
         (&who.name, view.project.policy().approvals > 0),
     )?.unwrap_or_default();
-    Ok(found)
+    let busy: Vec<String> = view.column("SELECT agent FROM tasks WHERE state = 'taken' AND agent IS NOT NULL", ())?;
+    Ok(found || busy.iter().any(|agent| view.project.seems_gone(agent)))
 }
 
 /// Some tasks are only for fresh eyes.
@@ -456,20 +490,23 @@ pub fn line(view: &View, task: &Task, was_there: bool) -> Result<String> {
     Ok(format!("{} {} ({state}{})", task.id, task.title, if was_there { ", was there already" } else { "" }))
 }
 
-/// Everything about a task, for someone who is about to work on it.
-pub fn describe(view: &View, task: &Task) -> Result<Reply> {
-    let goal = task.goal.map(|id| view.task(id)).transpose()?;
-    let wish = match goal {
+/// What a person wants from it, in their words.
+pub fn wished(view: &View, task: &Task) -> Result<String> {
+    Ok(match task.goal.map(|id| view.task(id)).transpose()? {
         Some(goal) => format!("{} {}", goal.id, goal.wish),
         // Nobody has to read the same twice.
-        None if task.is_goal() && task.wish.trim() == format!("{}\n{}", task.title, task.spec).trim() => "The task and its spec are in the words of the person who asked for them.".into(),
+        None if task.is_goal() && task.wish.trim() == format!("{}\n{}", task.title, task.spec).trim() => "These are the person's own words.".into(),
         None => task.wish.clone(),
-    };
+    })
+}
+
+/// Everything about a task, for someone who is about to work on it.
+pub fn describe(view: &View, task: &Task) -> Result<Reply> {
     let builds_on: Vec<Change> = view.all("JOIN task_needs n ON n.needs = changes.task WHERE n.task = ?1 ORDER BY changes.id DESC LIMIT 10", (task.id,))?;
     Ok(reply! {
         "task": format!("{} {}", task.id, task.title),
         "spec": &task.spec,
-        "wish": wish,
+        "wish": wished(view, task)?,
         "result": &task.result,
         // Of many, what they did is enough. Why is in each.
         "builds_on": builds_on.iter().map(|c| if builds_on.len() > 3 { change_line(c) } else { format!("{}. {}", change_line(c), short(&c.why, 300)) }).collect::<Vec<_>>(),

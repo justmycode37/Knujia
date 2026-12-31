@@ -274,6 +274,46 @@ fn inside(text: &str) -> Vec<&str> {
 }
 
 #[test]
+fn what_a_step_deletes_is_read_from_the_step_before_it() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.check("true");
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    let lines: Vec<String> = (0..2000).map(|i| format!("line {i} of a file that never lands alone")).collect();
+    ann.start("Two steps");
+    ann.write("b.txt", &(lines.join("\n") + "\n"));
+    ann.ok("land", json!({ "summary": "Adds it", "why": "-", "more": true }));
+    ann.remove("b.txt");
+    ann.write("c.txt", "c\n");
+    ann.ok("land", json!({ "summary": "Takes it out", "why": "-", "more": true }));
+    let shown = follow(&mut ben, "show S3 --path b.txt");
+    let mut found: Vec<String> = inside(&text(&shown["b.txt"])).iter().filter_map(|line| line.strip_prefix('-')).map(String::from).collect();
+    let mut next = text(&shown["b.txt"]).split_once("gone here: ").map(|(_, call)| call.lines().next().unwrap().to_string());
+    while let Some(call) = next {
+        let part = follow(&mut ben, &call);
+        found.extend(inside(&text(&part["code"])).into_iter().map(String::from));
+        next = part.get("cut").map(|cut| text(cut).split_once(": ").unwrap().1.into());
+    }
+    assert!(found == lines, "{} of {} lines, {shown:#}", found.len(), lines.len());
+    assert!(ben.fails("show", json!({ "what": "a.txt", "at": format!("{}S3", "before:".repeat(100_000)) })).is("not_found"));
+}
+
+#[test]
+fn two_versions_between_markers_are_no_code() {
+    let world = World::with(&[("calc.py", "def add(a, b):\n    return a + b\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("One");
+    ann.write("calc.py", "def add(a, b):\n    return b + a\n");
+    ben.start("Two");
+    ben.write("calc.py", "def add(a, b):\n    return sum([a, b])\n");
+    ben.land("Two");
+    ann.save();
+    assert!(ann.read("calc.py").contains("<<<<<<< yours"));
+    assert_eq!(show(&mut ann, "me")["edits"], json!(["calc.py: still has both versions in it"]));
+    let lines = ann.ok("show", json!({ "what": "me", "path": "calc.py" }));
+    assert!(!text(&lines["calc.py"]).lines().any(|line| line.starts_with("@@") && line.contains("yours")), "{lines:#}");
+}
+
+#[test]
 fn however_long_a_difference_is_all_of_it_can_be_read() {
     for seed in 1..=4u64 {
         let mut state = seed;
@@ -361,9 +401,14 @@ fn everything_with_an_id() {
     has(show(&mut ben, "C3"), &["C3 by ann", "Fast", "T2 Fast jobs", "She wants it.", "src/queue.rs: body of Queue::next()"]);
     has(show(&mut ben, "S2"), &["landed as C3", "She wants it."]);
     assert_eq!(render(&show(&mut ben, "C3")).matches("T2 Fast jobs").count(), 1);
-    for id in ["C3", "S2"] {
-        let one = ben.ok("show", json!({ "what": id, "path": "src/queue.rs" }));
+    for id in ["C3", "S2", "W2"] {
+        let look = |ben: &mut Agent, path: &str| ben.ok("show", json!({ "what": id, "path": path }));
+        let one = look(&mut ben, "src/queue.rs");
         assert!(one.get("src/queue.rs").is_some() && one.get("why").is_none() && one.get("wished_for").is_none(), "{one:#}");
+        // A dot is everything.
+        let all = look(&mut ben, ".");
+        assert_eq!(all["src/queue.rs"], one["src/queue.rs"]);
+        assert!(all.get("src/worker.rs").is_some() && all.get("why").is_none(), "{all:#}");
     }
     has(show(&mut ben, "T2"), &["T2 Fast jobs (done", "Jobs should not wait for each other.", "C3 by ann"]);
     has(show(&mut ben, "W2"), &["T2 Fast jobs", "landed"]);
@@ -601,6 +646,43 @@ fn what_is_gone_says_who_took_it_out() {
     let moved = show(&mut ann, "src/queue.rs");
     assert_eq!((text(&moved["gone"]).split(' ').next(), &moved["now"]), (Some("C4"), &json!("src/jobs/queue.rs")), "{moved:#}");
     assert!(ann.fails("show", json!({ "what": "never_was_there" })).is("not_found"));
+}
+
+#[test]
+fn what_is_asked_about_changes_never_reads_all_of_them() {
+    let world = world();
+    for part in ["change_paths WHERE change = 9", "change_paths WHERE moved_from = 9 AND change < 9 ORDER BY change DESC", "changes WHERE json_extract(detail, '$.origin.commit') BETWEEN 'a' AND 'b'"] {
+        let plan: Vec<(i64, i64, i64, String)> = world.project.read(|view| view.rows(&format!("EXPLAIN QUERY PLAN SELECT 1 FROM {part}"), ())).unwrap();
+        assert!(plan[0].3.starts_with("SEARCH"), "{part}: {plan:?}");
+    }
+}
+
+#[test]
+fn a_directory_has_the_same_story_however_much_is_in_it() {
+    let world = World::with(&[("src/a.rs", "pub fn a() {}\n"), ("b.txt", "1\n")]);
+    let mut ann = world.agent("ann");
+    land(&mut ann, "src/a.rs", "pub fn a() -> u32 { 1 }\n", "One", "-");
+    land(&mut ann, "b.txt", "2\n", "Two", "-");
+    let ask = |ann: &mut Agent| [show(ann, "src")["changes"].clone(), ann.ok("show", json!({ "what": "C1..C4", "path": "src" }))["changes"].clone()];
+    let few = ask(&mut ann);
+    assert!(text(&few[0]).contains("C3 by ann") && !text(&few[0]).contains("C4") && text(&few[1]).contains("C2"), "{few:?}");
+    let many = "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10001) INSERT INTO paths (path) SELECT 'src/' || i FROM n";
+    world.project.write(|tx| tx.run(many, ()).map(drop)).unwrap();
+    assert_eq!(ask(&mut ann), few);
+}
+
+#[test]
+fn a_glance_counts_those_that_it_has_no_room_for() {
+    let world = world();
+    let mut ann = world.agent("ann");
+    let titles: Vec<Value> = (0..13).map(|i| json!({ "title": format!("Job {i}") })).collect();
+    ann.ok("task", json!({ "tasks": titles }));
+    for i in 0..22 {
+        world.agent(&format!("a{i}")).start(&format!("Work {i}"));
+    }
+    let glance = show(&mut ann, "");
+    let last = |key: &str| (glance[key].as_array().unwrap().len(), glance[key].as_array().unwrap().last().unwrap().clone());
+    assert_eq!((last("open"), last("team")), ((11, json!("3 more")), (21, json!("3 more"))), "{glance:#}");
 }
 
 #[test]

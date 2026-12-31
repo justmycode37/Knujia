@@ -3,8 +3,9 @@
 //! it, the hub's data, other slots, agents' directories, other processes, and ways to have others act
 //! for it. The programs of the agents that the hub starts get the same walls.
 //!
-//! None can be put inside another one, so a hub that runs in one (our own tests do, as a check) starts
-//! its commands without: the outer one holds them.
+//! None can be put inside another one. A hub that runs in one of ours (our own tests do, as a check)
+//! starts its commands without: the outer one holds them. In a sandbox of somebody else, who may allow
+//! everything, nothing runs.
 //!
 //! On macOS that is Seatbelt. One gap is left, because no rule closes it: a process can read the
 //! arguments and variables of others of the same person. So nothing secret belongs in either.
@@ -52,8 +53,7 @@ pub struct Walls {
 }
 
 /// Puts a program behind walls, with a home and a place for temporary files below `dir`, which are
-/// made if they aren't there. Call it before the program is added as an argument. Whoever is in a
-/// sandbox already stays in that one.
+/// made if they aren't there. Call it before the program is added as an argument.
 pub fn confine(command: &mut Command, walls: &Walls, dir: &Path, home: &str, tmp: &str) -> Result<()> {
     // Both systems know only real paths.
     let real = |paths: &[PathBuf]| paths.iter().map(|path| path.canonicalize().unwrap_or_else(|_| path.clone())).collect();
@@ -191,6 +191,7 @@ exec /usr/bin/mktemp -p "${TMPDIR%/}" "$@"
 #[cfg(target_os = "macos")]
 mod system {
     use super::*;
+    use knujia_core::err;
     use std::ffi::{CStr, CString, c_char, c_int};
     use std::os::unix::ffi::OsStrExt;
 
@@ -199,12 +200,28 @@ mod system {
         fn sandbox_check(pid: c_int, operation: *const c_char, kind: c_int, ...) -> c_int;
     }
 
+    const PATH: c_int = 1;
+
+    /// Whether these are walls like ours, and not just any sandbox: whoever is in ours can't send others a
+    /// signal, and neither read nor write where everybody leaves files.
+    pub fn inside() -> bool {
+        let me = std::process::id() as c_int;
+        // SAFETY: a question about signals takes nothing further, one about files takes a path.
+        let signals = unsafe { sandbox_check(me, c"signal".as_ptr(), 0) };
+        let files = [c"file-read-data", c"file-write-create"].map(|operation| unsafe { sandbox_check(me, operation.as_ptr(), PATH, c"/private/tmp".as_ptr()) });
+        signals == 1 && files == [1, 1]
+    }
+
     pub fn confine(command: &mut Command, walls: &Walls) -> Result<()> {
-        // SAFETY: asks about this process, with no operation and so without further arguments.
-        let already = unsafe { sandbox_check(std::process::id() as c_int, std::ptr::null(), 0) } != 0;
-        if !already {
-            command.args(["/usr/bin/sandbox-exec", "-p", &profile(walls)]);
+        if inside() {
+            return Ok(());
         }
+        // SAFETY: asks about this process, with no operation and so without further arguments.
+        if unsafe { sandbox_check(std::process::id() as c_int, std::ptr::null(), 0) } != 0 {
+            return Err(err!("no_walls", "This hub was started in the sandbox of another program, where it can't keep what it starts in its place. So nothing runs here.")
+                .next(format!("End this hub, process {}. The next command that is typed outside of that sandbox starts another one.", std::process::id())));
+        }
+        command.args(["/usr/bin/sandbox-exec", "-p", &profile(walls)]);
         Ok(())
     }
 
@@ -264,7 +281,6 @@ mod system {
         let may_write = |path: &Path| {
             let path = CString::new(path.as_os_str().as_bytes()).unwrap_or_default();
             let operation: &CStr = c"file-write-data";
-            const PATH: c_int = 1;
             // SAFETY: a path is what this kind of question takes, and both texts live until it is answered.
             unsafe { sandbox_check(pid, operation.as_ptr(), PATH, path.as_ptr()) == 0 }
         };
@@ -322,7 +338,7 @@ mod system {
 
     /// Whether this is behind such a wall already. From in there `/` can't be listed, so nobody could
     /// say what is to stay open, and nothing would start behind a second one.
-    fn inside() -> bool {
+    pub fn inside() -> bool {
         let marked = rustix::process::getrlimit(rustix::process::Resource::Locks).current.is_some();
         marked && std::fs::read_dir("/").is_err()
     }
@@ -472,6 +488,7 @@ mod system {
     }
 }
 
+pub use system::inside;
 use system::{belongs, processes};
 
 /// Ends everything that belongs to a file ([`Walls::alive`]), also what has left its process group.

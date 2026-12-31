@@ -398,6 +398,7 @@ dependencies = [
 name = "knujia"
 version = "0.2.0"
 dependencies = [
+ "knujia-checks",
  "knujia-client",
  "knujia-core",
  "knujia-git",

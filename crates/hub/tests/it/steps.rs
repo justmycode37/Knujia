@@ -24,6 +24,7 @@ fn review(who: &mut Agent, what: &str, verdict: &str) -> Value {
 fn three_steps_land_in_order_after_one_check_of_all() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("true");
+    world.ran(None, &[(true, None)]);
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ann.start("Three steps");
     let first = step(&mut ann, "a.txt", &CODE.replace("one", "1"), true);
@@ -68,7 +69,7 @@ fn what_stands_on_a_step_that_fails_comes_back_with_it_in_one_message() {
     assert_eq!(states(&world), ["2 failed", "3 withdrawn", "4 withdrawn"]);
     let news = ann.news();
     assert!(news.contains("S2 \"a.txt\" didn't land. It fails the check") && news.contains("S3 and S4 stood on it") && !news.contains("S3 \""), "{news}");
-    assert_eq!(ann.ok("start", json!({}))["came_back"]["submission"], "S2 failed");
+    assert_eq!(ann.ok("start", json!({}))["came_back"][0]["submission"], "S2 failed");
     // The next one has all of it.
     ann.write("a.txt", "good\n");
     assert!(ann.land("All of it").get("stands_on").is_none());
@@ -161,6 +162,192 @@ fn changes_that_a_review_wants_bring_back_the_step_and_what_stands_on_it() {
 }
 
 #[test]
+fn a_repair_of_a_step_goes_along_whatever_becomes_of_the_one_before_it_meanwhile() {
+    for repaired in [false, true] {
+        let world = World::with(&[("a.txt", CODE)]);
+        world.rules(json!({ "approvals": 1 }));
+        let (mut ann, mut ben, mut cal) = (world.agent("ann"), world.agent("ben"), world.agent("cal"));
+        ann.start("Steps");
+        step(&mut ann, "b.txt", "2\n", true);
+        step(&mut ann, "c.txt", "3\n", false);
+        let _line = world.line();
+        ben.ok("start", json!({ "what": "S3" }));
+        ben.write("fix.txt", "repaired\n");
+        cal.ok("start", json!({ "what": "S2" }));
+        if repaired {
+            cal.write("b.txt", "two\n");
+        }
+        cal.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+        world.wait_for("the first one", || states(&world) == ["2 landed", "3 open"]);
+        let given = ben.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
+        assert!(given.get("your_repair").is_none(), "{given:#}");
+        world.settled();
+        let trunk = world.trunk();
+        let b = if repaired { "two\n" } else { "2\n" };
+        assert_eq!((&*trunk["b.txt"], &*trunk["c.txt"], trunk.get("fix.txt").map(|text| &**text)), (b, "3\n", Some("repaired\n")));
+    }
+}
+
+#[test]
+fn whatever_came_back_is_told_until_something_newer_is_handed_in() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.rules(json!({ "approvals": 1 }));
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Steps");
+    for path in ["a.txt", "b.txt", "c.txt"] {
+        step(&mut ann, path, "new\n", true);
+    }
+    let _line = world.line();
+    let back = |who: &mut Agent| who.ok("start", json!({ "what": "Steps" }))["came_back"].as_array().into_iter().flatten().map(|s| s["submission"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    review(&mut ben, "S4", "changes");
+    ann.news();
+    // The one before it lands or comes back too: that doesn't make it any better.
+    review(&mut ben, "S2", "approve");
+    world.wait_for("the first one", || states(&world)[0] == "2 landed");
+    assert_eq!(back(&mut ann), ["S4 changes"]);
+    review(&mut ben, "S3", "changes");
+    assert_eq!(back(&mut ann), ["S3 changes", "S4 changes"]);
+    step(&mut ann, "c.txt", "better\n", true);
+    assert_eq!(back(&mut ann), [""; 0]);
+}
+
+/// Two steps of ann that wait for a review, and what she then says about the task.
+fn closed_as(state: &str) -> (World, Agent, Value) {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.rules(json!({ "approvals": 1 }));
+    let mut ann = world.agent("ann");
+    ann.start("Steps");
+    step(&mut ann, "b.txt", "2\n", true);
+    step(&mut ann, "c.txt", "3\n", true);
+    let reply = ann.ok("task", json!({ "state": state, "note": "That was it." }));
+    (world, ann, reply)
+}
+
+const TASK: &str = "SELECT state || ' ' || coalesce(agent, '-') FROM tasks WHERE title = 'Steps'";
+
+#[test]
+fn a_task_that_is_said_to_be_done_ends_with_the_last_step_on_its_way() {
+    let (world, mut ann, reply) = closed_as("done");
+    assert_eq!((&reply["on_the_way"], &reply["next"]), (&json!("S2, S3"), &json!("The task is done when S3 has landed.")));
+    assert_eq!(world.column(TASK), ["taken ann"]);
+    let _line = world.line();
+    let mut ben = world.agent("ben");
+    review(&mut ben, "S2", "approve");
+    review(&mut ben, "S3", "approve");
+    world.settled();
+    assert_eq!((states(&world), world.column(TASK)), (vec!["2 landed".to_string(), "3 landed".into()], vec!["done ann".into()]));
+    assert!(world.trunk().contains_key("b.txt") && world.trunk().contains_key("c.txt"));
+    ann.news();
+    assert!(ann.workspace.is_none());
+}
+
+#[test]
+fn a_task_that_is_given_back_leaves_its_steps_in_line_and_the_next_one_goes_on_from_there() {
+    let (world, _ann, reply) = closed_as("open");
+    assert_eq!(reply["on_the_way"], "S2, S3");
+    let (mut ben, mut cal) = (world.agent("ben"), world.agent("cal"));
+    ben.ok("start", json!({ "what": "Steps" }));
+    assert_eq!((&*ben.read("b.txt"), &*ben.read("c.txt")), ("2\n", "3\n"));
+    let _line = world.line();
+    // What is repaired in it, and what is wrong with it, goes to whoever is on it now.
+    cal.ok("start", json!({ "what": "S2" }));
+    cal.write("fix.txt", "missing\n");
+    cal.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
+    world.wait_for("the first one", || states(&world) == ["2 landed", "3 open"]);
+    assert_eq!(world.column(TASK), ["taken ben"]);
+    cal.ok("start", json!({ "what": "S3" }));
+    cal.write("more.txt", "missing too\n");
+    cal.ok("review", json!({ "verdict": "changes", "text": "Three is a word." }));
+    let news = ben.news();
+    assert!(news.contains("S3 \"c.txt\" didn't land") && news.contains("Three is a word."), "{news}");
+    assert_eq!((&*ben.read("more.txt"), world.column(TASK)), ("missing too\n", vec!["taken ben".into()]));
+    ben.land("The rest");
+    cal.ok("start", json!({}));
+    cal.ok("review", json!({ "verdict": "approve", "text": "Good." }));
+    world.settled();
+    assert_eq!(world.trunk().into_keys().collect::<Vec<_>>(), ["a.txt", "b.txt", "c.txt", "fix.txt", "more.txt"]);
+    assert_eq!(world.column(TASK), ["done ben"]);
+}
+
+#[test]
+fn what_comes_back_of_a_task_that_nobody_is_on_is_there_for_whoever_takes_it() {
+    for done_since in [false, true] {
+        let (world, mut ann, _) = closed_as("open");
+        if done_since {
+            // Nobody was on it, so it was over at once.
+            assert_eq!(world.person("eva").ok("task", json!({ "task": "T2", "state": "done", "note": "Enough." }))["on_the_way"], "S2, S3");
+            assert_eq!(world.column(TASK), ["done eva"]);
+        }
+        let mut cal = world.agent("cal");
+        cal.ok("start", json!({ "what": "S2" }));
+        cal.write("more.txt", "missing\n");
+        cal.ok("review", json!({ "verdict": "changes", "text": "Two is a word." }));
+        assert!(ann.news().contains("Nobody is on it. Whoever takes it with start T2 goes on from there."));
+        assert_eq!((states(&world), world.column(TASK)), (vec!["2 changes".to_string(), "3 withdrawn".into()], vec!["open -".into()]));
+        let begun = ann.ok("start", json!({ "what": "Steps" }));
+        assert_eq!(begun["came_back"][0]["submission"], "S2 changes", "{begun:#}");
+        assert_eq!((&*ann.read("c.txt"), &*ann.read("more.txt")), ("3\n", "missing\n"));
+    }
+}
+
+#[test]
+fn nobody_closes_a_task_while_edits_of_their_own_are_not_on_their_way() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.rules(json!({ "approvals": 1 }));
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    let done = || json!({ "task": "T2", "state": "done", "note": "Nothing to change." });
+    ann.start("Steps");
+    ann.write("a.txt", "new\n");
+    ann.save();
+    // Also from a directory that has seen none of it.
+    let refused = ann.elsewhere().fails("task", done());
+    assert!(refused.is("not_landed") && refused.message.contains("a.txt"), "{refused:?}");
+    step(&mut ann, "b.txt", "2\n", true);
+    ann.write("c.txt", "3\n");
+    let refused = ann.fails("task", done());
+    assert!(refused.message.contains("c.txt") && !refused.message.contains("b.txt"), "{refused:?}");
+    assert_eq!(world.column(TASK), ["taken ann"]);
+    // What was taken back is no edit any more.
+    ann.ok("undo", json!({ "what": "c.txt" }));
+    assert_eq!(ann.ok("task", done())["on_the_way"], "S2");
+    // Whoever else closes it can't land them, and says where they are.
+    ben.start("Other");
+    ben.write("d.txt", "4\n");
+    ben.save();
+    world.person("eva").ok("task", json!({ "task": "T3", "state": "done", "note": "Enough." }));
+    assert!(ben.news().contains("Your edits are kept in W3."));
+}
+
+#[test]
+fn a_task_that_is_cancelled_takes_its_steps_back_and_says_which() {
+    let (world, _, reply) = closed_as("cancelled");
+    assert_eq!((&reply["taken_back"], &reply["edits_kept_in"]), (&json!("S2, S3"), &json!("W2")));
+    assert_eq!(states(&world), ["2 withdrawn", "3 withdrawn"]);
+}
+
+#[test]
+fn a_person_who_closes_a_goal_does_the_same_to_what_is_on_its_way() {
+    for state in ["done", "cancelled"] {
+        let world = World::with(&[("a.txt", CODE)]);
+        world.rules(json!({ "approvals": 1 }));
+        let (mut ann, mut ben, mut eva) = (world.agent("ann"), world.agent("ben"), world.person("eva"));
+        eva.ok("task", json!({ "title": "Steps" }));
+        ann.ok("start", json!({ "what": "T2" }));
+        ann.ok("task", json!({ "task": "T2", "tasks": [{ "title": "One part" }, { "title": "Another part" }] }));
+        // One part is given back with a step on its way, and somebody is on the other one.
+        ann.ok("start", json!({ "what": "T3" }));
+        step(&mut ann, "b.txt", "2\n", true);
+        ann.ok("task", json!({ "state": "open", "note": "Not all of it." }));
+        ben.ok("start", json!({ "what": "T4" }));
+        step(&mut ben, "c.txt", "3\n", false);
+        let reply = eva.ok("task", json!({ "task": "T2", "state": state, "note": "Enough." }));
+        let kept = state == "done";
+        assert_eq!(reply["taken_back"].as_str(), (!kept).then_some("S2"));
+        assert_eq!(states(&world), [if kept { "2 open" } else { "2 withdrawn" }, "3 open"]);
+    }
+}
+
+#[test]
 fn trunk_that_fails_is_never_repaired_by_half_of_the_steps() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("test -e b.txt && test -e c.txt");
@@ -194,7 +381,8 @@ fn a_step_that_does_not_fit_any_more_lands_as_one_with_the_next_and_keeps_its_wo
 #[test]
 fn only_the_step_that_turns_tests_off_waits_for_a_yes() {
     let world = World::with(&[("t/a.txt", "1\n2\n")]);
-    world.check("[ -f off ] || echo $(cat t/* | grep -c .) passed");
+    // What the second step does is known before the first one has been counted.
+    world.check("[ -f off ] || { sleep 0.3; echo $(cat t/* | grep -c .) passed; }");
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ben.save();
     let _line = world.line();

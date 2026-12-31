@@ -111,7 +111,7 @@ pub fn close(tx: &Tx, id: MessageId) -> Result<()> {
 pub fn over(tx: &Tx, task: TaskId) -> Result<()> {
     tx.run(
         "UPDATE messages SET state = 'said' WHERE state = 'open' AND due IS NULL AND sender IN (SELECT name FROM agents WHERE NOT person)
-           AND ?1 IN (task, (SELECT w.task FROM workspaces w WHERE w.agent = messages.sender AND w.at <= messages.at ORDER BY w.id DESC LIMIT 1))",
+           AND ?1 IN (task, (SELECT w.task FROM workspaces w WHERE w.id = messages.workspace))",
         (task,),
     )
     .map(drop)

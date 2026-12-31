@@ -233,7 +233,7 @@ class Knujia:
         self.env = {**CLEAN, "KNUJIA_HOME": str(dir / "home"), "PATH": f"{dir / 'home/bin'}:{CLEAN['PATH']}"}
         shutil.copytree(HERE / "product", self.repo, ignore=NO_CACHE)
         self.pat("init", "split", "--hub", self.hub)
-        self.pat("connect", "claude")
+        self.pat("connect")
         self.pat("land", "Tell the agents about Knujia", "--why", "So that they find it.")
         self.pat("policy", "--set", json.dumps({"checks": [{"name": "tests", "run": " ".join(TESTS)}], "agents": 0}))
 

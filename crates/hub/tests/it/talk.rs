@@ -550,6 +550,21 @@ fn a_question_is_over_with_the_work_it_was_asked_for() {
 }
 
 #[test]
+fn a_question_belongs_to_the_work_its_asker_was_on_and_not_to_the_newest() {
+    let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
+    let roof = ann.start("Roof")["task"].as_str().unwrap().split(' ').next().unwrap().to_string();
+    ann.write("roof.txt", "red\n");
+    ann.start("Door");
+    ann.write("door.txt", "blue\n");
+    ann.ok("start", json!({ "what": roof }));
+    say(&mut ann, "ben", "Which red?");
+    news(&mut ben);
+    assert!(has(&lines(&ben.start("Tree"), "you_were_asked"), "Which red?"));
+    ann.land("Roof");
+    assert!(!ben.ok("start", json!({})).to_string().contains("Which red?"));
+}
+
+#[test]
 fn when_everything_is_done_nobody_is_reminded_of_a_question() {
     let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
     // It belongs to no work of hers, so it isn't over with any.

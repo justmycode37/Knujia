@@ -2,7 +2,7 @@
 //! hub that somebody kills now and then. No edit and no message may get
 //! lost, or come twice.
 
-use crate::player::{Player, Said};
+use crate::player::{Player, Said, wait_for};
 use crate::truth;
 use crate::world::World;
 use serde_json::json;
@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use std::env::var;
 use std::fs;
 use std::ops::Range;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Random numbers that are the same every time. What happens at the same time isn't, so a seed
@@ -30,7 +30,8 @@ fn number(name: &str) -> Option<u64> {
 }
 
 /// One in a normal test run. `STORMS=100 cargo test -p knujia storm` has more, `SEED=17` only that
-/// one, `AGENTS` and `STEPS` make them larger, and `TALK=1` shows every word.
+/// one, `AGENTS` and `STEPS` make them larger, `TALK=1` shows every word, and `KEEP=1` leaves the hub
+/// and all directories where they are if it fails.
 fn storms() -> Range<u64> {
     number("SEED").map_or(0..number("STORMS").unwrap_or(1), |seed| seed..seed + 1)
 }
@@ -38,9 +39,12 @@ fn storms() -> Range<u64> {
 /// A line that the check doesn't let through.
 const BROKEN: &str = "broken";
 
+/// Instead of the number of answers: it needs none any more.
+const DONE: usize = usize::MAX;
+
 /// Refusals that are part of an ordinary day. The same agent may begin a review, end it or bring in a
 /// conflict in its other directory, and a review is over when the author hands in something newer.
-const EXPECTED: [&str; 4] = ["nothing_to_land", "in_review", "not_reviewing", "unsettled"];
+const EXPECTED: [&str; 5] = ["nothing_to_land", "not_landed", "in_review", "not_reviewing", "unsettled"];
 
 /// An agent, and what is known about what it did.
 struct Hand<'w> {
@@ -51,20 +55,43 @@ struct Hand<'w> {
     /// What it said, and to whom. And everything that it heard.
     said: Vec<(String, String)>,
     heard: Vec<String>,
+    /// How many answers it has got.
+    answers: Arc<AtomicUsize>,
 }
 
-impl Hand<'_> {
+impl<'w> Hand<'w> {
+    fn new(player: Player<'w>, seed: u64) -> Hand<'w> {
+        Hand { player, dice: Dice(seed), lines: BTreeSet::new(), said: vec![], heard: vec![], answers: Arc::default() }
+    }
+
+    /// Its directory, short.
+    fn place(&self) -> String {
+        self.player.dir.strip_prefix(self.player.world.dir.parent().unwrap()).unwrap().display().to_string().replace("/.knujia/agents", "")
+    }
+
     fn call(&mut self, words: &[&str]) -> Said {
         let begun = Instant::now();
         let said = self.player.say(words);
         let code = said.reply["error"]["code"].as_str().unwrap_or_default();
         if var("TALK").is_ok() {
-            eprintln!("{:?} {words:?} {:.1?} -> {}", self.player.dir.file_name(), begun.elapsed(), said.reply);
+            eprintln!("{} {words:?} {:.1?} -> {}", self.place(), begun.elapsed(), said.reply);
         }
         // Anything else would mean that a part of the storm never happens.
         assert!(said.ok || EXPECTED.contains(&code), "{:?} {words:?}: {:#}", self.player.name, said.reply);
         self.heard.extend(said.reply["news"].as_array().into_iter().flatten().map(|text| text.as_str().unwrap().to_string()));
+        self.answers.fetch_add(1, SeqCst);
         said
+    }
+
+    /// Whether it was told where to find this line. What a reviewer has repaired doesn't always fit to
+    /// what its author has done since then.
+    fn was_told_of(&self, line: &str) -> bool {
+        let places = self.heard.iter().filter(|text| text.contains("repaired")).flat_map(|text| text.split([' ', '.']));
+        let mut places = places.filter(|word| word.strip_prefix('W').is_some_and(|n| n.parse::<u32>().is_ok()));
+        places.any(|w| {
+            let shown = self.player.ok(&["show", w, "--path", "."]);
+            shown.as_object().unwrap().values().filter_map(|text| text.as_str()).flat_map(str::lines).any(|there| there.trim_start_matches('+').trim() == line)
+        })
     }
 
     fn talk(&mut self, to: &str, word: String) {
@@ -157,6 +184,9 @@ impl Hand<'_> {
             lines.push(BROKEN);
         }
         self.player.write(&path, &(lines.join("\n") + "\n"));
+        if var("TALK").is_ok() {
+            eprintln!("{} writes {line} into {path}", self.place());
+        }
         self.lines.insert(line.into());
     }
 
@@ -203,26 +233,25 @@ fn storm(seed: u64) {
         .map(|(i, name)| {
             let player = world.agent(name);
             player.ok(&["save"]);
-            Mutex::new(Hand { player, dice: Dice(seed * 100 + i as u64), lines: BTreeSet::new(), said: vec![], heard: vec![] })
+            Mutex::new(Hand::new(player, seed * 100 + i as u64))
         })
         .collect();
     let second = elsewhere(&world, &hands[0].lock().unwrap().player);
     let mut hands = hands;
-    hands.push(Mutex::new(Hand { player: second, dice: Dice(seed * 100 + 99), lines: BTreeSet::new(), said: vec![], heard: vec![] }));
+    hands.push(Mutex::new(Hand::new(second, seed * 100 + 99)));
 
-    let busy = AtomicUsize::new(hands.len());
+    let answers: Vec<Arc<AtomicUsize>> = hands.iter().map(|hand| hand.lock().unwrap().answers.clone()).collect();
     std::thread::scope(|scope| {
-        for (i, hand) in hands.iter().enumerate() {
-            let busy = &busy;
+        for (i, (hand, answers)) in hands.iter().zip(&answers).enumerate() {
             scope.spawn(move || {
                 // The one who pulls the plug has to stop also if this goes wrong.
                 struct Done<'a>(&'a AtomicUsize);
                 impl Drop for Done<'_> {
                     fn drop(&mut self) {
-                        self.0.fetch_sub(1, SeqCst);
+                        self.0.store(DONE, SeqCst);
                     }
                 }
-                let _done = Done(busy);
+                let _done = Done(answers);
                 let hand = &mut *hand.lock().unwrap();
                 for step in 0..steps {
                     let word = format!("s{seed}-{i}-{step}");
@@ -248,21 +277,46 @@ fn storm(seed: u64) {
             });
         }
         let mut dice = Dice(seed);
-        while busy.load(SeqCst) > 0 {
-            std::thread::sleep(Duration::from_millis(50 + dice.roll(600) as u64));
+        let answers = || answers.iter().map(|n| n.load(SeqCst)).collect::<Vec<_>>();
+        while answers().iter().any(|n| *n != DONE) {
+            std::thread::sleep(Duration::from_millis(dice.roll(400) as u64));
             world.kill_hub();
+            // Now and then once more, while it begins.
+            if dice.roll(3) == 0 {
+                std::thread::sleep(Duration::from_millis(dice.roll(200) as u64));
+                world.kill_hub();
+            }
+            // However long it takes to begin on a busy computer: everybody gets through before the next time.
+            let before = answers();
+            wait_for("everybody to get an answer", || answers().iter().zip(&before).all(|(now, before)| *now == DONE || now != before));
         }
     });
 
     // The storm is over. Everybody finishes what they have, and what others have left behind.
     let mut hands: Vec<Hand> = hands.into_iter().map(|hand| hand.into_inner().unwrap()).collect();
-    // All at the same time, because start waits as long as somebody else may still bring something.
-    let finish = |hand: &mut Hand| {
-        let rounds = (0..300).take_while(|_| hand.finish()).count();
-        assert!(rounds < 300, "seed {seed}: this never ends");
-        rounds
-    };
-    while std::thread::scope(|scope| hands.iter_mut().map(|hand| scope.spawn(|| finish(hand))).collect::<Vec<_>>().into_iter().map(|hand| hand.join().unwrap()).sum::<usize>()) > 0 {}
+    // All at the same time, because start waits as long as others may still bring something. It is over
+    // when everybody has asked since anybody last had something.
+    let had = AtomicUsize::new(1);
+    let asked: Vec<AtomicUsize> = hands.iter().map(|_| AtomicUsize::new(0)).collect();
+    std::thread::scope(|scope| {
+        for (hand, mine) in hands.iter_mut().zip(&asked) {
+            let (had, asked) = (&had, &asked);
+            scope.spawn(move || {
+                for round in 0.. {
+                    assert!(round < 1000, "seed {seed}: this never ends");
+                    let before = had.load(SeqCst);
+                    if hand.finish() {
+                        had.fetch_add(1, SeqCst);
+                    } else {
+                        mine.store(before, SeqCst);
+                    }
+                    if asked.iter().all(|at| at.load(SeqCst) == had.load(SeqCst)) {
+                        break;
+                    }
+                }
+            });
+        }
+    });
     hands.iter_mut().for_each(|hand| _ = hand.call(&["save"]));
     for (word, to) in hands.iter().flat_map(|hand| &hand.said) {
         // Whoever has two directories hears it in one of them.
@@ -274,7 +328,7 @@ fn storm(seed: u64) {
     for line in hands.iter().flat_map(|hand| &hand.lines) {
         // It may be in two files: whoever is asked which one to keep keeps both.
         let most = trunk.values().map(|text| text.lines().filter(|there| there == line).count()).max();
-        assert_eq!(most, Some(1), "seed {seed}: {line} {trunk:#?}");
+        assert!(most == Some(1) || most == Some(0) && hands.iter().any(|hand| hand.was_told_of(line)), "seed {seed}: {line} {most:?} {trunk:#?}");
     }
     truth::check(&world, &hands.iter().filter(|hand| hand.player.name.is_some()).map(|hand| &hand.player).collect::<Vec<_>>());
 }

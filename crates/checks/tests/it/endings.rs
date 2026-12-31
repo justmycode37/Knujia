@@ -90,7 +90,7 @@ impl Drop for SmallDisk {
 #[test]
 fn a_check_that_fills_the_disk_is_not_the_works_fault() {
     // Behind a wall nobody formats a disk.
-    if sandboxed() {
+    if inside() {
         return;
     }
     let disk = SmallDisk::new(40);
@@ -144,7 +144,7 @@ fn what_a_check_leaves_running_ends_with_it() {
     let mut world = World::new(1);
     let output = world.says("sleep 60 & echo $!");
     assert!(gone(&output), "{output}");
-    if !sandboxed() {
+    if !inside() {
         // It gets away from its process group and holds on to the output, and is found anyway.
         let output = world.says("perl -e 'use POSIX; exit if fork; setsid; exit if fork; $|=1; open F, q(>pid); print F $$; close F; exec qw(sleep 60)'; until [ -s pid ]; do sleep 0.02; done; cat pid");
         assert!(!output.is_empty() && gone(&output), "{output}");
@@ -189,7 +189,7 @@ fn a_killed_hub_leaves_nothing_running() {
     hub.kill().unwrap();
     hub.wait().unwrap();
     assert!(gone(child.trim()));
-    if sandboxed() {
+    if inside() {
         _ = Command::new("kill").args(["-9", daemon.trim()]).status();
     } else {
         // What has left its group ends when the next hub begins.

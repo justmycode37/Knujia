@@ -553,7 +553,8 @@ fn a_sign_in_that_runs_out_is_renewed_outside_and_the_agent_goes_on() {
     let computer = Computer::with(&["claude", "security"]);
     let file = |name: &str| fs::read_to_string(computer.root.join(name)).unwrap_or_default();
     fs::write(computer.root.join("keys"), r#"{"claudeAiOauth":{"accessToken":"EXPIRED","refreshToken":"KEEP","expiresAt":1}}"#).unwrap();
-    computer.does("security", "cat \"$root/keys\"");
+    // Whoever looks while there is nothing says so only when it is there again.
+    computer.does("security", "keys=$(cat \"$root/keys\"); [ -n \"$keys\" ] || sleep 0.5; echo \"$keys\"");
     computer.does("claude", RENEWS);
     let world = computer.world();
     wish(&world, "One");
@@ -660,7 +661,7 @@ fn whoever_is_sent_home_ends_at_once_and_its_work_stays() {
     let mut ann = world.person("ann");
     assert_eq!(ann.ok("send_home", json!({ "agent": "claude" })), json!({ "home": "claude", "back_to_the_team": ["T1"] }));
     assert!(gone(computer.starts()[0].1));
-    if sandboxed() {
+    if knujia_checks::inside() {
         // Nobody can be found by a sandbox of their own.
         rustix::process::kill_process(rustix::process::Pid::from_raw(child).unwrap(), rustix::process::Signal::KILL).unwrap();
     } else {
@@ -781,14 +782,9 @@ fn nobody_outlives_a_hub_that_is_killed() {
     }
 }
 
-/// In a sandbox already, as in the checks of this project, nobody can get another one.
-fn sandboxed() -> bool {
-    cfg!(target_os = "macos") && !std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1) (allow default)", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
-}
-
 #[test]
 fn every_program_runs_behind_the_same_walls() {
-    if sandboxed() {
+    if knujia_checks::inside() {
         return;
     }
     let theirs = [
@@ -826,7 +822,7 @@ fn every_program_runs_behind_the_same_walls() {
 
 #[test]
 fn nobody_follows_a_link_that_an_agent_left_behind() {
-    if sandboxed() {
+    if knujia_checks::inside() {
         return;
     }
     let computer = Computer::with(&["claude"]);
@@ -863,7 +859,7 @@ fn nobody_follows_a_link_that_an_agent_left_behind() {
 
 #[test]
 fn a_program_that_needs_to_read_the_keys_stays_out() {
-    if sandboxed() {
+    if knujia_checks::inside() {
         return;
     }
     let computer = Computer::with(&["agy"]);

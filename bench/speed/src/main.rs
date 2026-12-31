@@ -7,8 +7,7 @@ use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::time::now;
 use knujia_core::wire::{Blobs, Desk, Read};
 use knujia_core::{Hash, Result};
-use knujia_hub::project::NewChange;
-use knujia_hub::rows::ChangeKind;
+use knujia_hub::rows::{Change, ChangeKind};
 use knujia_hub::{Hub, Newcomer};
 use serde_json::json;
 use std::collections::HashMap;
@@ -123,14 +122,12 @@ fn setup(dir: &Path, bin: &Path) -> Result<()> {
         })?;
         project.write(|tx| {
             assert!(tx.put(&packed0)?);
-            tx.add_change(NewChange {
-                kind: ChangeKind::Land,
-                tree: tree0,
+            tx.add_change(Change {
                 agent: "seed".into(),
                 model: "m".into(),
                 summary: "Seed 100,000 files".into(),
                 why: "Initial benchmark tree".into(),
-                ..NewChange::default()
+                ..Change::new(ChangeKind::Land, tree0)
             })?;
             Ok(())
         })?;
@@ -167,15 +164,13 @@ fn setup(dir: &Path, bin: &Path) -> Result<()> {
             project.write(|tx| {
                 assert!(tx.put(&packed)?);
                 for (idx, (c, tree, fi)) in batch_changes.iter().enumerate() {
-                    tx.add_change(NewChange {
-                        kind: ChangeKind::Land,
-                        tree: *tree,
+                    tx.add_change(Change {
                         agent: format!("agent-{}", c % AGENTS),
                         model: "gemini-4-neon".into(),
                         summary: format!("Update module {fi} rev {c}"),
                         why: format!("Benchmark history entry {c} for take_{fi}"),
-                        at: Some(base_time + idx as i64 * 1000),
-                        ..NewChange::default()
+                        at: base_time + idx as i64 * 1000,
+                        ..Change::new(ChangeKind::Land, *tree)
                     })?;
                 }
                 Ok(())
@@ -253,7 +248,7 @@ fn setup(dir: &Path, bin: &Path) -> Result<()> {
                 Read { path: file_path(ri), hash: initial_hashes[ri], lines: Some((1, 10)) }
             })
             .collect();
-        let start_call = Call::read("start", json!({ "take": format!("T{}", 7_501 + i) }))?;
+        let start_call = Call::read("start", json!({ "what": format!("T{}", 7_501 + i) }))?;
         let desk = Desk { workspace: None, tree: cur_tree, stamp: i as u64 + 1, turn: 1, edits, read: reads, stays: false };
         project.call(who, "", &start_call, Some(&desk), &blobs)?;
     }
@@ -690,11 +685,11 @@ fn run_profile(dir: &Path, bin: &Path, runs: usize) -> Result<()> {
     folder.watch();
     {
         let mut locked = folder.lock(Duration::from_secs(5))?;
-        let _ = locked.scan()?;
+        let _ = locked.scan(None)?;
     }
     measure("folder.scan() [warm FSEvents]", runs, |_| {
         let mut locked = folder.lock(Duration::from_secs(5)).unwrap();
-        let _ = locked.scan().unwrap();
+        let _ = locked.scan(None).unwrap();
     });
 
     // 3. Direct in-process Hub calls (no exec, no HTTP, no FSEvents!)

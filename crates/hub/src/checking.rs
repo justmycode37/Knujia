@@ -109,6 +109,10 @@ pub fn judge(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Resul
                 let red = fails > 1 && fails == base.len();
                 return Ok(failed(tree, trunk, last.clone(), check, None, red, here.len() > 1, trunk_known));
             }
+            // Nobody could say whether it runs fewer tests than before.
+            if base.is_empty() && trunk != *EMPTY_TREE && last_passed(view, &check)?.is_none() {
+                on_trunk.push(check);
+            }
             continue;
         };
         let good = |number: f64| if measure.more { number >= measure.goal } else { number <= measure.goal };
@@ -143,6 +147,13 @@ fn failed(tree: Hash, trunk: Hash, run: CheckRun, check: Check, trunk_number: Op
         doubts.push(Job { tree, checks: vec![check.clone()] });
     }
     Verdict::Failed(Box::new(Failure { check, run, trunk_number, red, doubts }))
+}
+
+/// The newest trunk that passed it. What landed since was none of its business, so what it said there
+/// still holds.
+fn last_passed(view: &View, check: &Check) -> Result<Option<Hash>> {
+    let has_passed = "SELECT 1 FROM check_runs WHERE tree = c.tree AND name = ?1 AND run = ?2 AND passed AND NOT forgotten";
+    view.value(&format!("SELECT tree FROM changes c WHERE EXISTS ({has_passed}) ORDER BY id DESC LIMIT 1"), (&check.name, &check.run))
 }
 
 fn best(measure: &Measure, runs: &[CheckRun]) -> Option<f64> {
@@ -223,9 +234,15 @@ pub fn results(view: &View, trunk: Hash, tree: Hash) -> Result<Reply> {
 /// by a script that ends too soon: it shows here, in any language.
 pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Result<Vec<String>> {
     let mut found = vec![];
+    // Work that this stands on and that hasn't landed: its own count comes when it is tested.
+    let not_landed = needed(view, source, view.head()?.tree, trunk)?;
     for check in needed(view, source, trunk, tree)? {
         let most = |tree| Ok::<_, Error>(runs(view, &check, tree)?.iter().filter(|r| r.passed).map(|r| r.ran).max());
-        let (Some(here), Some(Some(before))) = (most(tree)?, most(trunk)?) else { continue };
+        let before = match most(trunk)? {
+            None if !not_landed.contains(&check) => last_passed(view, &check)?.map(most).transpose()?.flatten(),
+            known => known,
+        };
+        let (Some(here), Some(Some(before))) = (most(tree)?, before) else { continue };
         let here = here.unwrap_or(0);
         if here >= before {
             continue;
@@ -375,7 +392,7 @@ fn write_down(project: &Project, tree: Hash, check: &Check, outcome: &Outcome) -
         let output = [&*outcome.detail, &*outcome.output].join("\n");
         tx.run(
             "INSERT INTO check_runs (tree, name, run, passed, number, output, ms, forgotten, at, ran) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
-            (tree, &check.name, &check.run, passed, outcome.number, output.trim(), (outcome.seconds * 1000.0) as i64, now(), outcome.ran.map(|n| n as i64)),
+            (tree, &check.name, &check.run, passed, outcome.number, output.trim(), (outcome.seconds * 1000.0) as i64, now(), outcome.ran),
         )?;
         tx.ring(Topic::Landing);
         let other: Option<String> = tx.value("SELECT output FROM check_runs WHERE tree = ?1 AND name = ?2 AND run = ?3 AND passed <> ?4 LIMIT 1", (tree, &check.name, &check.run, passed))?;

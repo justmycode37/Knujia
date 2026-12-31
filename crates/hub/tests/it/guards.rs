@@ -520,6 +520,7 @@ fn a_flaky_check_is_one_task_and_none_if_the_team_leaves_it() {
 fn one_pass_counts_whatever_comes_after_it() {
     let world = begin();
     world.check("true");
+    world.ran(None, &[PASS]);
     let mut ann = joins(&world, "ann");
     ann.write("x", "x\n");
     ann.save();

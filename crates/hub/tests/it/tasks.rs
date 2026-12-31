@@ -54,7 +54,7 @@ fn a_wish_keeps_its_words_and_its_parts() {
     let (mut ann, mut ben, mut pat) = (world.agent("ann"), world.agent("ben"), world.person("pat"));
     pat.ok("task", json!({ "title": "it must never lose anything", "spec": "even if my Mac dies" }));
     let begun = ann.ok("start", json!({}));
-    assert!(begun["spec"] == "even if my Mac dies" && begun["wish"].as_str().unwrap().contains("in the words of the person"), "{begun:#}");
+    assert!(begun["spec"] == "even if my Mac dies" && begun["wish"].as_str().unwrap().contains("own words"), "{begun:#}");
     // She splits it, and takes the first part herself.
     let split = ann.ok("task", json!({ "task": "T1", "tasks": [{ "title": "Write it down" }, { "title": "Read it again" }] }));
     assert_eq!(split["parts"], json!(["T2 Write it down (ready)", "T3 Read it again (ready)"]), "{split:#}");

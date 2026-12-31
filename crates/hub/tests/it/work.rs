@@ -242,6 +242,45 @@ fn undo_of_a_path_leaves_the_rest_alone() {
 }
 
 #[test]
+fn undo_of_a_path_says_what_is_in_the_way_and_a_new_name_goes_with_the_old_one() {
+    let world = World::with(&[("Foo", "foo\n"), ("dir/a", "a\n"), ("dir/b", "b\n"), ("Src/a", "a\n"), ("Src/b", "b\n")]);
+    let before = world.trunk();
+    let mut ann = world.agent("ann");
+    ann.start("Other names");
+    before.keys().for_each(|path| ann.remove(path));
+    for path in ["foo", "dir", "src/a", "src/b"] {
+        ann.write(path, "mine\n");
+    }
+    // One name on a Mac, so one of them can't come back beside the other.
+    assert_eq!(ann.ok("undo", json!({ "what": "Foo" }))["changed"], "Foo, foo");
+    // Nothing goes that nobody has named, and nothing is said to be done that isn't.
+    for (path, other, both) in [("dir/a", "dir", "dir"), ("Src/a", "src/b", "Src"), ("src/a", "src/b", "Src")] {
+        let error = ann.fails("undo", json!({ "what": path }));
+        assert!(error.is("in_the_way") && error.message.ends_with(&format!("alone: {other} is in the way.")) && error.next == [format!("Undo both: undo {both}.")], "{error:?}");
+        assert!(ann.fails("undo", json!({ "what": path, "at": "C2" })).next[0].ends_with(&format!("undo {both} --at C2.")));
+    }
+    ann.ok("undo", json!({ "what": "dir" }));
+    ann.ok("undo", json!({ "what": "Src" }));
+    assert_eq!(ann.files.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn only_a_whole_path_loses_the_directory_of_its_agent() {
+    let world = World::with(&[("x", "1\n"), ("src/agents/ann/x", "1\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("Two of a name");
+    let whole = |path: &str| format!("/home/p/.knujia/agents/ann/{path}");
+    for (named, path) in [("src/agents/ann/x".into(), "src/agents/ann/x"), (whole("src/agents/ann/x"), "src/agents/ann/x"), (whole("x"), "x")] {
+        ann.write("x", "2\n");
+        ann.write("src/agents/ann/x", "2\n");
+        assert_eq!(ann.ok("undo", json!({ "what": named }))["changed"], path);
+        assert!(ann.ok("show", json!({ "what": named }))["at"].as_str().unwrap().starts_with(path));
+        ann.ok("say", json!({ "to": named, "text": "Take care." }));
+        assert_eq!(world.column("SELECT target FROM messages ORDER BY id DESC LIMIT 1"), [path]);
+    }
+}
+
+#[test]
 fn a_path_becomes_what_it_was_or_gets_what_somebody_else_did_to_it() {
     let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n"), ("b.txt", "b\n")]);
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));

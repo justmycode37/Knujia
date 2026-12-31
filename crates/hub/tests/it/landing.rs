@@ -70,11 +70,11 @@ fn whoever_goes_on_with_it_hears_why_it_failed() {
     drop(line);
     // Whoever made it reads it once, not in the news as well.
     let back = ann.ok("start", json!({}));
-    assert!(back["came_back"]["output"].is_string() && back.get("news").is_none(), "{back:#}");
+    assert!(back["came_back"][0]["output"].is_string() && back.get("news").is_none(), "{back:#}");
     world.time_out();
     let mut ben = world.agent("ben");
     let begun = ben.ok("start", json!({}));
-    assert!(begun["came_back"]["output"].as_str().is_some_and(|says| says.contains("Only words")), "{begun:#}");
+    assert!(begun["came_back"][0]["output"].as_str().is_some_and(|says| says.contains("Only words")), "{begun:#}");
     assert!(ben.read("a.txt").starts_with("1\n"));
 }
 
@@ -277,8 +277,8 @@ fn a_collision_in_the_line_goes_back_with_both_sides() {
     assert!(news.contains("collides with what landed meanwhile") && news.contains("start T3"), "{news}");
     assert_eq!(ben.read("a.txt"), CODE.replace("one", "1"));
     let back = ben.ok("start", json!({ "what": "T3" }));
-    assert_eq!(back["came_back"]["submission"], "S3 collided", "{back:#}");
-    assert!(back["came_back"]["collides"][0]["trunk_side"][0].as_str().unwrap().contains("They are shorter."));
+    assert_eq!(back["came_back"][0]["submission"], "S3 collided", "{back:#}");
+    assert!(back["came_back"][0]["collides"][0]["trunk_side"][0].as_str().unwrap().contains("They are shorter."));
     let text = ben.read("a.txt");
     assert!(text.contains("uno\n") && text.contains("1\n") && text.contains("<<<<<<<"), "{text}");
     ben.keep_both();
@@ -819,7 +819,7 @@ fn a_project_that_begins_empty_gets_its_check_with_the_first_trunk_that_has_one(
 }
 
 #[test]
-fn the_first_that_lands_for_a_wish_says_if_nobody_can_try_it() {
+fn the_first_that_lands_says_if_nobody_can_try_it_and_nothing_after_it_does() {
     let world = World::new();
     let wish = |title: &str| world.person("eva").ok("task", json!({ "title": title }));
     wish("A page about chairs");
@@ -831,8 +831,7 @@ fn the_first_that_lands_for_a_wish_says_if_nobody_can_try_it() {
     };
     assert!(land("chairs.txt").contains("Procfile"));
     assert_eq!(land("more.txt"), "");
-    land("index.html");
-    // For the next wish there is something to try from the beginning.
+    // A tool for the command line has nothing to look at, and hears that once, not for every wish.
     ann.ok("task", json!({ "state": "done", "note": "It is there." }));
     wish("A page about tables");
     ann.ok("start", json!({}));

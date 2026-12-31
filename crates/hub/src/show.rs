@@ -25,7 +25,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::View;
 use crate::rows::*;
 use crate::versions::Versions;
-use crate::{landing, mind, near, reviews, talk, tasks, work};
+use crate::{landing, mind, names, near, reviews, talk, tasks, work};
 use code::is_test;
 use edits::call;
 use index::{Index, Kind as Rows};
@@ -101,6 +101,9 @@ struct Look<'a> {
     within: String,
     /// Only these lines of it.
     lines: Option<Lines>,
+    /// They have named a place, if only `.` for everything. Then they want each changed line there,
+    /// and nothing else.
+    closely: bool,
     /// Files that differ from what the index knows: the edits of whose version this is, and what
     /// landed since. Or as many as one can look at.
     fresh: Vec<String>,
@@ -135,7 +138,7 @@ impl<'a> Look<'a> {
         let known = index.tree()?;
         let differ = if view.has(known, true)? { diff_trees(view, known, tree)? } else { vec![] };
         let fresh = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
-        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, fresh, seen: RefCell::default(), room: Cell::new(ROOM) };
+        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, closely: false, fresh, seen: RefCell::default(), room: Cell::new(ROOM) };
         if let Some(path) = a.path.as_deref().filter(|_| a.what.is_some()) {
             let mut clean = path.trim().trim_start_matches("./").trim_matches('/');
             if let Some((path, lines)) = clean.split_once(':').and_then(|(path, which)| Some((path, code::range(which)?))) {
@@ -143,8 +146,11 @@ impl<'a> Look<'a> {
                 // They want to read all of it, so it doesn't take ten calls.
                 look.room.set(4 * ROOM);
             }
-            // It may be there only for somebody else.
-            look.within = code::named(&look, clean)?.into_iter().next().unwrap_or_else(|| clean.into());
+            look.closely = true;
+            if clean != "." {
+                // It may be there only for somebody else.
+                look.within = code::named(&look, clean)?.into_iter().next().unwrap_or_else(|| clean.into());
+            }
         }
         Ok(look)
     }
@@ -247,10 +253,17 @@ pub struct Version {
 /// The snapshot that somebody has, or that something is about.
 pub fn version(view: &View, what: &str) -> Result<Version> {
     let what = what.trim();
+    // What it was made from may never have been on trunk, such as the step before it.
+    if let Some(work) = what.strip_prefix("before:").filter(|work| parse_ref(work).is_some())
+        && let Version { since: Some(tree), upto, .. } = version(view, work)?
+    {
+        return Ok(Version { tree, upto, since: None });
+    }
     let work = things::agent_named(view, what)?.map(|agent| work::current(view, &agent.name)).transpose()?;
     Ok(match (parse_ref(what), work) {
         (_, Some(Some(w))) => Version { tree: w.tree, upto: w.base, since: Some(w.base_tree) },
         (Some(Ref::Submission(id)), _) => view.submission(id).map(|s| Version { tree: s.tree, upto: s.base, since: Some(s.base_tree) })?,
+        (Some(Ref::Workspace(id)), _) => view.workspace(id).map(|w| Version { tree: w.tree, upto: w.base, since: Some(w.base_tree) })?,
         (Some(Ref::Checkpoint(id)), _) => view.checkpoint(id).map(|k| Version { tree: k.tree, upto: k.base, since: None })?,
         (found, work) => {
             let change = match found {
@@ -270,7 +283,7 @@ pub fn version(view: &View, what: &str) -> Result<Version> {
 /// Finds out what is meant. The first that fits counts, and what else has the same name is
 /// mentioned in the answer.
 fn answer(look: &mut Look, what: &str) -> Result<Reply> {
-    let bare = what.trim_start_matches("./").trim_end_matches('/');
+    let bare = names::in_project(&look.who.name, what);
     match what {
         "" | "." | "/" => return things::glance(look),
         "me" => return things::agent(look, &look.who.name),

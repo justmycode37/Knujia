@@ -4,15 +4,16 @@
 
 use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
-use crate::rows::{Agent, Json, Landing, MADE_ON, Review as Given, Submission, WorkState, Workspace};
+use crate::rows::{Agent, Json, Landing, MADE_ON, Review as Given, Submission, TaskState, WorkState, Workspace};
 use crate::show::edits;
-use crate::{Topic, checking, crew, landing, merging, talk, work};
+use crate::{Topic, checking, crew, landing, merging, talk, tasks, work};
 use knujia_core::commands::{Review, Verdict};
 use knujia_core::ids::{ChangeId, SubmissionId};
 use knujia_core::objects::{Draft, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, err, reply};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -123,6 +124,27 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
     Ok(None)
 }
 
+/// What a reviewer looks at. Others go on meanwhile: the step before it lands, somebody else repairs
+/// something, the checks find something out.
+#[derive(Default, Serialize, Deserialize)]
+struct Seen {
+    /// The submission goes from this snapshot to that one, and its result stands on the third: trunk
+    /// with the steps before it.
+    snapshots: Option<[Hash; 3]>,
+    /// What it takes away from the checks.
+    weaker: Value,
+}
+
+/// Nothing, if an older hub has opened it.
+fn seen(view: &View, w: &Workspace) -> Result<Seen> {
+    let seen: Option<Option<Json<Seen>>> = view.value("SELECT seen FROM workspaces WHERE id = ?1", (w.id,))?;
+    Ok(seen.flatten().unwrap_or_default().0)
+}
+
+fn sees(tx: &Tx, w: &Workspace, seen: Seen) -> Result<()> {
+    tx.run("UPDATE workspaces SET seen = ?1 WHERE id = ?2", (Json(seen), w.id)).map(drop)
+}
+
 /// Gives an agent a workspace that holds the result of a submission, merged with trunk.
 pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
     let s = tx.submission(id)?;
@@ -140,14 +162,16 @@ pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
     let head = tx.head()?;
     let result = result(tx, &mut draft, &s, head.tree)?;
     let mut w = Workspace { review: Some(id), ..work::blank(tx, &who.name)? };
-    if let Some((_, tree)) = result {
+    let mut before = s.base_tree;
+    if let Some((on, tree)) = result {
         tx.put(&tx.pack(draft.new)?)?;
-        (w.base_tree, w.tree) = (tree, tree);
+        (before, w.base_tree, w.tree) = (on, tree, tree);
     } else {
         // The line will notice in a moment. Until then its own state is good enough.
         (w.base, w.base_tree, w.tree) = (s.base, s.tree, s.tree);
     }
     work::open(tx, &mut w)?;
+    sees(tx, &w, Seen { snapshots: Some([s.base_tree, s.tree, before]), weaker: s.detail.get(WEAKER).cloned().unwrap_or_default() })?;
     tx.event("reviewing", &who.name, id, &s.summary)?;
     Ok(w)
 }
@@ -248,7 +272,6 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
     let trunk = view.get_change(w.base)?.tree;
     let files: Vec<String> = diff_trees(view, s.base_tree, s.tree)?.into_iter().map(|d| d.path).collect();
     let task = s.task.map(|id| view.task(id)).transpose()?;
-    let goal = task.as_ref().and_then(|t| t.goal).map(|id| view.task(id)).transpose()?;
     // Whoever looks a second time only needs what is new since the first. What others have landed
     // meanwhile isn't.
     let earlier: Option<Submission> = view.first(
@@ -269,13 +292,14 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         Some(format!("{} {}", c.get("name")?.as_str()?, if c.get("failed").is_some() { "failed" } else { "passed" }))
     }).collect();
     let undone = s.undoes.map(|id| view.get_change(id)).transpose()?;
-    let read = format!("Every changed line: show {} --path <file or directory>.", s.id);
+    let read = format!("show {} --path . has every changed line.", s.id);
     Ok(reply! {
         "review": format!("{} by {}: {}", s.id, s.agent, s.summary),
         "stands_on": landing::stands_on(view, &s)?.map(|before| format!("{before}, which lands before it. It is in your directory too, and has a review of its own.")),
         "checked_differently": s.detail.get(WEAKER),
-        "task": task.as_ref().map(|t| format!("{} {}", t.id, t.title)),
-        "wish": goal.as_ref().or(task.as_ref()).map(|t| &t.wish),
+        // A "task" would be the reader's own.
+        "for": task.as_ref().map(|t| format!("{} {}", t.id, t.title)),
+        "wish": task.as_ref().map(|t| tasks::wished(view, t)).transpose()?,
         "spec": task.as_ref().map(|t| &t.spec),
         "why": &s.why,
         "ruled_out": &s.ruled_out,
@@ -334,7 +358,15 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
         };
         let s = tx.submission(id)?;
         merging::check_settled(tx, &w)?;
-        let repaired = work::edited(tx, &w)?;
+        let mut seen = seen(tx, &w)?;
+        let weaker_now = s.detail.get(WEAKER).cloned().unwrap_or_default();
+        if a.verdict == Verdict::Approve && seen.weaker != weaker_now && !weaker_now.is_null() {
+            let reply = reply! { "not_given": format!("{id} changes what keeps mistakes out, and that wasn't known when you opened it."), "checked_differently": &weaker_now, "next": "Say yes only if nothing is lost, or if whoever wished for this wants that. Then call review again." };
+            seen.weaker = weaker_now;
+            sees(tx, &w, seen)?;
+            return Ok(reply);
+        }
+        let mut repaired = work::edited(tx, &w)?;
         let mut left_out = String::new();
         if a.verdict == Verdict::Approve && !repaired.is_empty() {
             if !ctx.who.person {
@@ -346,9 +378,13 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
                     return Err(err!("weaker", "What you changed takes away something that keeps mistakes out: {less}.").status(409).next("Put it back and call review again. If it should go, call review --verdict changes: its author gets your files, and somebody else looks at them."));
                 }
             }
-            if !join(tx, &s, &w)? {
-                hand_over(tx, &s, &w)?;
-                left_out = format!("Another reviewer has repaired something too, so {} gets your changes as a proposal.", s.agent);
+            match seen.snapshots {
+                Some([from, to, before]) if [from, to] == [s.base_tree, s.tree] => join(tx, &s, &w, before)?,
+                _ => {
+                    hand_over(tx, &s, &w)?;
+                    left_out = format!("{id} isn't what you have opened any more, as another reviewer has repaired it too. So {} gets your changes as a proposal.", s.agent);
+                    repaired.clear();
+                }
             }
         }
         tx.run(
@@ -375,25 +411,23 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
     })
 }
 
-/// What a reviewer has repaired becomes part of the submission. `false` if somebody else has
-/// repaired something meanwhile.
-fn join(tx: &Tx, s: &Submission, w: &Workspace) -> Result<bool> {
-    let trunk = tx.get_change(w.base)?.tree;
-    let mut draft = Draft::new(&**tx);
-    let Some((before, _)) = result(tx, &mut draft, s, trunk)?.filter(|(_, as_opened)| *as_opened == w.base_tree) else { return Ok(false) };
-    tx.put(&tx.pack(draft.new)?)?;
+/// What a reviewer has repaired becomes part of the submission, which stands on the snapshot that
+/// they had in front of them from now on.
+fn join(tx: &Tx, s: &Submission, w: &Workspace, before: Hash) -> Result<()> {
     let mut detail = s.detail.clone();
     detail.entry(MADE_ON).or_insert_with(|| s.base_tree.to_string().into());
     tx.run("UPDATE submissions SET base = ?1, base_tree = ?2, tree = ?3, detail = ?4, updated = ?5 WHERE id = ?6", (w.base, before, w.tree, detail, now(), s.id))?;
-    note_weaker(tx, &mut tx.submission(s.id)?)?;
-    Ok(true)
+    tx.run("UPDATE workspaces SET joined = 1 WHERE id = ?1", (w.id,))?;
+    note_weaker(tx, &mut tx.submission(s.id)?)
 }
 
-/// Puts what a reviewer would change into the work of the author, who can undo it. `false` if that
+/// Puts what a reviewer would change into the work it is about, and whoever is on that can undo it. `false` if that
 /// has moved on, or doesn't go together with it.
 fn propose(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
     let before = tx.workspace(s.workspace)?;
-    if before.state != WorkState::Active || before.conflicts.iter().any(|c| c.marked) {
+    // What was given back to the team goes on, and what was cancelled doesn't.
+    let goes_on = before.state == WorkState::Active || before.task.map(|id| tx.task(id)).transpose()?.is_some_and(|task| task.state != TaskState::Cancelled);
+    if !goes_on || before.conflicts.iter().any(|c| c.marked) {
         return Ok(false);
     }
     let mut draft = Draft::new(&**tx);
@@ -416,8 +450,9 @@ fn hand_over(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
         true => format!("What {} has repaired in {} is in your files now: {}. With undo you get rid of it.", from.agent, s.id, some(work::edited(tx, from)?, 5)),
         false => format!("What {} has repaired in {} doesn't fit to your files as they are now: show {}.", from.agent, s.id, from.id),
     };
-    if tx.workspace(s.workspace)?.state == WorkState::Active {
-        talk::tell(tx, &[&s.agent], &text, s.task)?;
+    let to = tx.workspace(s.workspace)?;
+    if to.state == WorkState::Active {
+        talk::tell(tx, &[&to.agent], &text, s.task)?;
     }
     Ok(fits)
 }
@@ -427,10 +462,9 @@ fn hand_over(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
 pub fn over(tx: &Tx, s: &Submission, how: &str) -> Result<()> {
     let landed = tx.submission(s.id)?.state == Landing::Landed;
     if !landed {
-        // What went along with an approval is nowhere else yet.
-        let approved = "WHERE review = ?1 AND state = 'closed' AND agent IN (SELECT agent FROM reviews WHERE submission = ?1 AND verdict = 'approve')";
-        for w in tx.all::<Workspace>(approved, (s.id,))?.iter().filter(|w| w.has_edits()) {
-            hand_over(tx, s, w)?;
+        // What is a part of it is nowhere else yet.
+        for w in tx.all::<Workspace>("WHERE review = ?1 AND joined ORDER BY id", (s.id,))? {
+            hand_over(tx, s, &w)?;
         }
     }
     for w in tx.all::<Workspace>("WHERE review = ?1 AND state = 'active'", (s.id,))? {

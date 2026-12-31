@@ -32,6 +32,24 @@ in a temporary directory).
 | Hub RSS (sustained) | < 150 MB | 42.0 -> 35.2 MB | 49.5 -> 83.1 MB | **56.9 -> 62.4 MB** (75.6 MB on `land`) | — | Well under 150 MB after 2,450+ calls & 100k checkout |
 | Release binary | < 12 MB | 37.88 MB | 38.69 MB | 38.69 MB | — | 30.91 MB is tree-sitter grammar tables (breakdown below) |
 
+## What `show` costs in the hub
+
+The same project, asked inside of the hub without a process around it, optimized, best of up to 40 runs,
+before and after T109, one after the other (load avg 12 to 21). Every changed file costs a landing about
+2 µs for the index that makes this possible, and the database is 1 % larger.
+
+| `show` | Before | After |
+|---|---|---|
+| a function | 112 ms | 0.34 ms |
+| a name that nothing has | 196 ms | 22 ms |
+| a path that has moved or is gone | 7.1 ms | 0.09 ms |
+| a commit hash / one that isn't there | 15 / 171 ms | 0.14 / 9.9 ms |
+| `src`, with all 100,000 files in it | 150 to 260 ms | 26 ms |
+| without words, with 200 agents at work | 0.88 ms | 0.40 ms |
+
+What is left for a name that nothing has: the files of the last 1,000 changes are read, to say who took
+it out. For `src` it is the search for who else edits something in there.
+
 ## Git comparison (same 100,000-file tree)
 
 | Git command | Git min / p50 / p95 (cpu) | Runs | Knujia equivalent (Step 2) | Speedup (p50 / p95) |

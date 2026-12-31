@@ -177,14 +177,13 @@ fn known<T>(person: PathBuf, program: &Program, look: impl FnOnce(&mut Known) ->
 /// A pass that is good for now. If there is none any more it is renewed, which takes some seconds,
 /// so nobody waits here.
 pub fn access(program: &'static Program, path: &Path, host: &Arc<dyn Host>) -> Access {
-    let pass = read(program, &**host);
     let is_good = |pass: &Pass, known: &Known| pass.until > now() + TOO_SHORT && known.refused.as_ref().is_none_or(|(text, _)| *text != pass.text);
     known(host.person(), program, |known| {
-        // Until that is over, there may be nothing where the pass was.
+        // Until that is over, there may be nothing where the pass was. So nobody looks before it is.
         if known.is_renewed {
             return Access::Soon;
         }
-        let Some(pass) = pass else { return Access::Now(None) };
+        let Some(pass) = read(program, &**host) else { return Access::Now(None) };
         if is_good(&pass, known) {
             return Access::Now(Some(pass));
         }

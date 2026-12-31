@@ -6,7 +6,7 @@ fn a_check_reads_no_secrets() {
     let mut world = World::new(2);
     let tree = world.tree(&[("other", "SECRET")]);
     let _neighbour = world.slots.take(&world.store, tree, &Stop::default()).unwrap();
-    if sandboxed() {
+    if inside() {
         return;
     }
     // Landlock knows no patterns, so what agents have outside of a home is only closed on macOS.
@@ -26,7 +26,7 @@ fn a_check_reads_no_secrets() {
 #[test]
 fn a_check_writes_only_to_its_slot() {
     let mut world = World::new(1);
-    if sandboxed() {
+    if inside() {
         return;
     }
     for path in ["home/new", "home/.nvm/node", "hub/shop.db", "hub/slots/1/state/x", "hub/slots/1/new", "new"] {
@@ -42,7 +42,7 @@ fn a_check_writes_only_to_its_slot() {
 #[test]
 fn a_check_leaves_no_link_where_the_next_one_works() {
     let mut world = World::new(1);
-    if sandboxed() {
+    if inside() {
         return;
     }
     let (hub, home) = (world.path("hub"), world.path("hub/slots/1/home"));
@@ -62,7 +62,7 @@ fn a_check_leaves_no_link_where_the_next_one_works() {
 #[test]
 fn what_others_leave_for_a_while_is_closed() {
     let mut world = World::new(1);
-    if sandboxed() {
+    if inside() {
         return;
     }
     let mut places = vec!["/tmp".into(), std::env::temp_dir()];
@@ -84,6 +84,9 @@ fn what_others_leave_for_a_while_is_closed() {
         let made = world.says(&format!("{shell} -lc mktemp"));
         assert!(tmp.join(Path::new(&made).file_name().unwrap()).exists(), "{shell}: {made}");
     }
+    // It goes with the check, also if it is a link to somewhere else.
+    let place = PathBuf::from(world.says("echo $TMPDIR").trim_end_matches('/'));
+    assert!(place == tmp || fs::symlink_metadata(&place).is_err(), "{place:?}");
     let made = world.says("mktemp name.XXXXXX");
     assert!(made.starts_with("name."), "{made}");
     // A browser makes a socket there, whose path may have only 104 letters.
@@ -110,7 +113,7 @@ fn files_that_apples_libraries_put_aside_stay_in_the_slot() {
         return;
     }
     let mut world = World::new(1);
-    if sandboxed() {
+    if inside() {
         return;
     }
     let me = std::env::current_exe().unwrap();
@@ -133,7 +136,7 @@ fn a_check_gets_nothing_that_the_hub_has_open() {
 #[test]
 fn a_check_can_ask_whether_its_server_still_runs() {
     let mut world = World::new(1);
-    if sandboxed() {
+    if inside() {
         return;
     }
     assert_eq!(world.says("/bin/ps -p $$ > /dev/null && echo it runs"), "it runs");
@@ -144,13 +147,14 @@ fn a_check_cannot_make_others_act_for_it() {
     let mut world = World::new(1);
     let linux = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or("99".into());
     let version: Vec<u32> = linux.split(['.', '-']).filter_map(|part| part.trim().parse().ok()).collect();
-    if sandboxed() || version < vec![6, 12] {
+    if inside() || version < vec![6, 12] {
         return;
     }
     let mut other = Command::new("sleep").arg("60").spawn().unwrap();
-    // It only gets itself.
-    let outcome = world.check(&check(&format!("kill -9 {}; kill -9 -1", other.id())));
-    assert!(other.try_wait().unwrap().is_none(), "{outcome:?}");
+    // Only ever at a process of this test. Aimed at everybody it would end all that the person has open
+    // if the walls weren't there, and once they weren't.
+    let said = world.says(&format!("kill -9 {}", other.id()));
+    assert!(said.contains(REFUSED) && other.try_wait().unwrap().is_none(), "{said}");
     other.kill().unwrap();
     other.wait().unwrap();
     if cfg!(target_os = "linux") {
@@ -218,4 +222,25 @@ fn without_walls_nothing_runs() {
     let outcome = world.check(&check("echo ran > ~/ran"));
     assert!(outcome.ended == Ended::NotRun && outcome.detail.contains("in their place"), "{outcome:?}");
     assert!(!world.path("hub/slots/1/home/ran").exists());
+}
+
+/// Most sandboxes allow more than ours, and it can't be put up inside of them.
+#[cfg(target_os = "macos")]
+#[test]
+fn nothing_runs_in_a_sandbox_of_somebody_else() {
+    if inside() {
+        return;
+    }
+    let lax = r#"(version 1) (allow default) (deny file-write* (literal "/nowhere"))"#;
+    let hub = Command::new("/usr/bin/sandbox-exec").args(["-p", lax]).arg(std::env::current_exe().unwrap()).args(["--exact", "escapes::hub_in_a_sandbox", "--ignored", "--nocapture"]).output().unwrap();
+    let said = String::from_utf8_lossy(&hub.stdout);
+    assert!(said.contains("NotRun") && said.contains("sandbox of another program"), "{said}");
+}
+
+/// Not a test of its own: the hub of the one above.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "started by another test"]
+fn hub_in_a_sandbox() {
+    println!("{:?}", World::new(1).check(&check("true")));
 }

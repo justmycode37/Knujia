@@ -61,7 +61,10 @@ fn finish_something(who: &mut Agent) -> bool {
         && begun["so_far"].get("edited").is_none()
         && begun.get("goes_on_from").is_none()
     {
-        who.ok("task", json!({ "task": task, "state": "done", "note": "Nothing to change." }));
+        // In her other directory ann may have edited something for it since. Then the next round lands that.
+        if let Err(e) = who.call("task", json!({ "task": task, "state": "done", "note": "Nothing to change." })) {
+            assert!(e.is("not_landed"), "{e:?}");
+        }
     }
     begun.get("nothing").is_none()
 }

@@ -83,7 +83,11 @@ fn storm(seed: u64) {
             }
             8 | 9 => go_on(who, &mut dice),
             10 => _ = who.save(),
-            11..=14 => {
+            11 => {
+                let state = ["done", "open", "cancelled"][dice.roll(3)];
+                _ = who.call("task", json!({ "state": state, "note": word }));
+            }
+            12..=14 => {
                 who.ok("save", json!({}));
                 who.keep_both();
                 _ = who.call("land", json!({ "summary": word, "why": "-", "more": dice.roll(2) == 0 }));

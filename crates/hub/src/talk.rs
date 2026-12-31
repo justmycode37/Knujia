@@ -201,7 +201,7 @@ fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) ->
     if let (Some(agent), None) = (fits.next(), fits.next()) {
         return Ok((agent.clone(), vec![agent.clone()], direct));
     }
-    let Some(path) = known_path(tx, name)? else { return Err(unknown_reader(tx, wanted, here)?) };
+    let Some(path) = known_path(tx, who, name)? else { return Err(unknown_reader(tx, wanted, here)?) };
     let mut readers = if path == "." { here } else { workers(tx, &path)? };
     if asks && readers.iter().all(|reader| *reader == who.name) {
         // Nobody is at it now, but somebody knows it.
@@ -354,8 +354,8 @@ fn those_in(view: &View, task: &Task) -> Result<Vec<String>> {
 
 /// A path that is there or was, as it is written in the database. "." is the whole project. Of a
 /// pattern it is the directory that everything lies in: "src/**/*.rs" is src.
-fn known_path(view: &View, text: &str) -> Result<Option<String>> {
-    let parts = text.split(':').next().unwrap_or_default().split('/').filter(|part| !["", "."].contains(part));
+fn known_path(view: &View, who: &Caller, text: &str) -> Result<Option<String>> {
+    let parts = names::in_project(&who.name, text).split(':').next().unwrap_or_default().split('/').filter(|part| !["", "."].contains(part));
     let path = parts.take_while(|part| !part.contains(['*', '?', '{'])).collect::<Vec<_>>().join("/");
     if path.is_empty() {
         return Ok(text.starts_with(['.', '/', '*']).then(|| ".".into()));
@@ -410,7 +410,8 @@ pub fn message(from: &str) -> Message {
 
 pub fn deliver(tx: &Tx, m: &Message, readers: &[(&str, i64)]) -> Result<MessageId> {
     let id = MessageId(tx.insert(
-        "INSERT INTO messages (sender, target, text, task, reply_to, options, about, state, agent, due, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO messages (sender, target, text, task, reply_to, options, about, state, agent, due, at, workspace)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, (SELECT workspace FROM agents WHERE name = ?1))",
         (&m.sender, &m.target, &m.text, m.task, m.reply_to, &m.options, &m.about, m.state, &m.agent, m.due, m.at),
     )?);
     readers.iter().try_for_each(|(name, rank)| give(tx, id, name, *rank))?;

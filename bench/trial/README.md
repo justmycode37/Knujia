@@ -44,6 +44,35 @@ It has won only if none of that is true and it needs at least 20 % less time or 
 
 31 December 2026, claude-haiku-5-5, on a laptop where fifteen other agents were working (load 30 to 185, so seconds are to be read with care). Both sides took turns. Each series was run once and is shown whole: nothing was added until it looked better.
 
+### Three agents, nobody dies, C157
+
+After the three things at the end of this page were repaired.
+
+| Three runs each | Git | Knujia |
+|---|---|---|
+| Hidden tests in the end | 9 of 9, each time | 9 of 9, each time |
+| Something broken on trunk in between | never | never |
+| Tokens, weighted like their price | 812,000 · 932,000 · 1,016,000 | 672,000 · 723,000 · 853,000 |
+| Tool calls | 100 · 121 · 127 | 111 · 115 · 135 |
+| Until everything was on trunk | 129 · 162 · 230 s | 132 · 132 · 177 s |
+| Sent back for conflicts | 4 · 5 · 6 | 0 · 1 · 0 |
+| Sent back by tests | 1 · 3 · 2 | 0 · 0 · 2 |
+| Reasons the new one found | 3 of 3, each time | 3 · 2 · 3 of 3 |
+
+**In the middle Knujia needs 22 % fewer tokens and 19 % less time. By the rule above it wins,** but only just: the difference (209,000) is hardly larger than what Git's own runs differ by (203,000). Git needed 10 % fewer tokens in the middle than in the series before, although nothing had changed for it. So only the two sides of one series can be compared, never one series with another. The missing reason is one of words again: a 0.00 "looked like a debt to someone who was already even".
+
+The series was begun twice. The first time the trial itself called `knujia connect` in a way that no longer exists, after one run of Git was through (1,325,000 tokens, 192 s, 9 of 9). That run isn't counted.
+
+### What another left half done, C157
+
+| Three runs each | Git | Knujia |
+|---|---|---|
+| Tokens, weighted like their price | 127,000 · 128,000 · 130,000 | 105,000 · 107,000 · 121,000 |
+| Until it was on trunk | 80 · 84 · 150 s | 63 · 73 · 78 s |
+| Lines of the dead one that got to trunk | 30 of 161 | 92 of 92 |
+
+**17 % fewer tokens and 13 % less time: a draw.** And in two of Knujia's three runs the trial had to call another agent: the one who came was told "Nothing is left for you. Stop." while the dead one still held the task. See 4 below.
+
 ### Three agents, nobody dies, C120
 
 | Three runs each | Git | Knujia |
@@ -153,7 +182,9 @@ With scripted agents, which need no time to think, the tools alone take 7 to 10 
 | Finding out how it works, refused calls and the next try | not counted apart | 26 |
 | What a conversation carries from its first turn | 156 | 197 |
 
-What isn't work costs less than half with Knujia. A part of that is given back: a conversation begins with 9,700 tokens instead of 7,300, mostly because of the tool definitions, and the work itself took more. Agents changed files with single calls of their editor, where those with Git put several changes into one shell command. Why is not known.
+What isn't work costs less than half with Knujia. A part of that is given back: a conversation begins with 9,700 tokens instead of 7,300, mostly because of the tool definitions, and the work itself took more. 
+
+On C157 we looked closer. Long paths are not the reason: they make up about 1.5 % of the tokens (estimated from their length), and 15 of 117 shell commands had a `cd` in them. Agents with Knujia changed files with 90 calls of their editor, in 57 steps, 39 of which held a single edit, and each step reads the whole conversation again: 23 % of all tokens. Those with Git made 12 such calls, and otherwise put edits, tests, commit and push into one shell command. So a part of their work is counted under versions here, and the first two rows are best read together. Why the same model edits differently is not known.
 
 ## What cost agents the most with Knujia, and what became of it
 
@@ -161,11 +192,15 @@ What isn't work costs less than half with Knujia. A part of that is given back: 
 2. **Calls of `start` with nothing new in them.** 58 of 68 landings were followed by one, 4.3 % of all tokens; now `land` brings the next task along. And 52 calls heard that nothing is ready, 4.2 %, most of them woken by news that didn't concern them.
 3. **A `land` that was refused although everything was there.** 16 calls, 2.4 %: small models write the reason inside of the summary. It is read as what it is now (C131).
 
+4. **Sent home too early.** Whoever asked for work in the seconds after a crash heard that nothing was left, and stopped, although the task of the dead one came back a moment later. Now they hear that nothing is ready yet. What remains are the few seconds, five at most when all is well, until the hub notices that a program has ended.
+
 After a crash the hub also waited 60 seconds before others could go on. It is 10 now (C154).
+
+With the first three repaired (C157) the calls of `start` cost 5.4 % of all tokens instead of 7.5 %, no `land` was refused, and nobody began a task called "Go through the open tasks". `land` brought the next task along 18 times; 8 of those agents called `start` all the same, as the guide still told them to, and got the same task again.
 
 ## Where Git is better today
 
 - **One agent alone.** There is nobody to stand in its way, every model knows Git by heart, and its conversation begins 2,400 tokens lighter. Knujia needed 11 % more tokens for the same eight tasks.
-- **A small team where nobody dies** was no better off with Knujia on C120.
+- **A small team where nobody dies** was no better off with Knujia on C120, and is only just on C157.
 
-Knujia is better the more agents there are, and when one of them disappears.
+Knujia is better the more agents there are, and when one of them disappears. One agent alone, six agents and the crash were not measured again after C120.

@@ -16,7 +16,7 @@ use knujia_checks::{Slots, Stop};
 use knujia_core::commands::Land;
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
-use knujia_core::objects::{Draft, files};
+use knujia_core::objects::{Draft, diff_trees, files};
 use knujia_core::policy::Check;
 use knujia_core::reply::{Reply, short};
 use knujia_core::time::{Millis, now, span};
@@ -43,8 +43,10 @@ struct Handed {
 pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
     let people = ctx.project.read(|view| crate::names::for_people(view, a.people.as_deref().unwrap_or_default()))?;
     let work_out = |view: &View| {
-        let nothing = || err!("nothing_to_land", "There are no edits to land.").status(409).next("If the task needs none, close it: task --state done --note <why>.");
-        let w = work::current(view, &ctx.who.name)?.ok_or_else(nothing)?;
+        let w = work::current(view, &ctx.who.name)?;
+        let next = if w.as_ref().is_some_and(|w| w.task.is_some()) { "If the task needs none, close it: task --state done --note <why>." } else { "You are on no task. Call start for the next one." };
+        let nothing = || err!("nothing_to_land", "There are no edits to land.").status(409).next(next);
+        let w = w.ok_or_else(nothing)?;
         if let Some(submission) = w.review {
             return Err(err!("in_review", "You are on the review of {submission}.").status(409).next("Give your verdict with review. What you repaired goes along with it."));
         }
@@ -145,8 +147,8 @@ fn soon(view: &View, s: &Submission) -> Result<bool> {
 
 const A_MOMENT: Millis = 20_000;
 
-/// What landing alone doesn't tell: that a check says nothing yet, and, for the first that lands for a
-/// wish, that nobody can see anything of it.
+/// What landing alone doesn't tell: that a check says nothing yet, and, for the first task that lands,
+/// that nobody can see anything of it. Only once: many things are nothing to look at.
 fn but(view: &View, c: &Change) -> Result<Option<String>> {
     let mut says = vec![];
     for check in &view.project.policy().checks {
@@ -154,11 +156,8 @@ fn but(view: &View, c: &Change) -> Result<Option<String>> {
             says.push(format!("The check \"{}\" says nothing about it: it has never passed on this computer. It runs {}.", check.name, short(&check.run, 200)));
         }
     }
-    if let Some(goal) = c.task.map(|id| view.task(id)).transpose()?.and_then(|t| t.goal()) {
-        let before = view.value::<i64>("SELECT 1 FROM changes JOIN tasks ON tasks.id = changes.task WHERE changes.id < ?1 AND coalesce(tasks.goal, tasks.id) = ?2 LIMIT 1", (c.id, goal))?;
-        if before.is_none() && !can_try(view, None) {
-            says.push(format!("Nobody can try it yet: {TO_TRY}"));
-        }
+    if c.task.is_some() && view.value::<i64>("SELECT 1 FROM changes WHERE id < ?1 AND task IS NOT NULL LIMIT 1", (c.id,))?.is_none() && !can_try(view, None) {
+        says.push(format!("Nobody can try it yet: {TO_TRY}"));
     }
     Ok(Some(says.join("\n")).filter(|says| !says.is_empty()))
 }
@@ -207,11 +206,36 @@ pub fn with_steps(view: &View, draft: &mut Draft, w: &Workspace, until: Submissi
     Ok(Some(tree))
 }
 
+/// The files with edits that aren't on their way to trunk.
+pub fn not_handed_in(view: &View, w: &Workspace) -> Result<Vec<String>> {
+    let mut draft = Draft::new(view);
+    let handed = with_steps(view, &mut draft, w, SubmissionId(i64::MAX), w.base_tree, Submission::as_handed)?;
+    Ok(diff_trees(&draft, handed.unwrap_or(w.base_tree), w.tree)?.into_iter().map(|d| d.path).collect())
+}
+
 /// From here on the work is on its way, whatever happens to its agent. After a step it lines up
 /// behind it, with only what is new since then. Anything else that is on its way is replaced.
 fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, detail: Map<String, Value>) -> Result<Submission> {
+    let on_steps = |draft: &mut Draft, w: &Workspace| with_steps(tx, draft, w, SubmissionId(i64::MAX), w.base_tree, Submission::as_handed);
+    let mut draft = Draft::new(&**tx);
+    let mut before = on_steps(&mut draft, w)?;
+    // As it is now, also if a reviewer's repair of the one before comes into it.
+    let mut w = w.clone();
     match last(tx, w.id)? {
-        Some(last) if last.state == Landing::Open && !last.more && last.handed != w.tree => _ = withdraw(tx, w.id, last.id)?,
+        // Landing the same change again changes nothing but the words, and it keeps its place and its
+        // reviews. The same files on a newer trunk may be another one.
+        Some(same) if same.state == Landing::Open && before == Some(w.tree) => {
+            tx.run(
+                "UPDATE submissions SET summary = ?2, why = ?3, ruled_out = ?4, people = ?5, proof = ?6, more = ?7, updated = ?8 WHERE id = ?1",
+                (same.id, words.summary, words.why, words.ruled_out, words.people, Json(words.proof), more, now()),
+            )?;
+            return tx.submission(same.id);
+        }
+        Some(last) if last.state == Landing::Open && !last.more => {
+            withdraw(tx, w.id, last.id)?;
+            w = tx.workspace(w.id)?;
+            before = on_steps(&mut draft, &w)?;
+        }
         // It failed. If it comes again without a change, whoever says so gets another try.
         Some(last) if last.state == Landing::Failed => {
             if let Some(tested) = last.detail.get("tested").and_then(|t| serde_json::from_value(t.clone()).ok()) {
@@ -219,18 +243,6 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
             }
         }
         _ => {}
-    }
-    let mut draft = Draft::new(&**tx);
-    // As it is now: what a reviewer has repaired in the one before is in it.
-    let mut w = tx.workspace(w.id)?;
-    let before = with_steps(tx, &mut draft, &w, SubmissionId(i64::MAX), w.base_tree, Submission::as_handed)?;
-    // Landing the same again changes nothing but the words, and it keeps its place.
-    if let Some(same) = last(tx, w.id)?.filter(|s| s.state == Landing::Open && (s.handed == w.tree || before == Some(w.tree))) {
-        tx.run(
-            "UPDATE submissions SET summary = ?2, why = ?3, ruled_out = ?4, people = ?5, proof = ?6, more = ?7, updated = ?8 WHERE id = ?1",
-            (same.id, words.summary, words.why, words.ruled_out, words.people, Json(words.proof), more, now()),
-        )?;
-        return tx.submission(same.id);
     }
     if let Some(before) = before {
         tx.put(&tx.pack(draft.new)?)?;
@@ -287,7 +299,7 @@ fn waiting(view: &View, s: &Submission) -> Result<Reply> {
     Ok(reply! { "handed_in": s.id, "stands_on": stands_on(view, s)?, "checked_differently": s.detail.get(reviews::WEAKER), "held_up": checking::held_up(view, &s.agent)? })
 }
 
-/// The work is over, or there is something newer, so what was handed in of it doesn't count, from
+/// Nobody wants it any more, or there is something newer, so what was handed in of it doesn't count, from
 /// `first` on.
 pub fn withdraw(tx: &Tx, w: WorkspaceId, first: SubmissionId) -> Result<Vec<Submission>> {
     let open: Vec<Submission> = tx.all("WHERE workspace = ?1 AND id >= ?2 AND state = 'open' ORDER BY id", (w, first))?;
@@ -455,20 +467,28 @@ pub fn give_back(tx: &Tx, s: &Submission, state: Landing, detail: Reply) -> Resu
     }
     tx.ring(Topic::Tasks);
     tx.ring(Topic::Landing);
-    // Whoever pushed it with Git isn't here, even if somebody here has the same name.
-    let author = tx.agent(&s.agent)?.filter(|a| (!a.person || s.undoes.is_none()) && !s.detail.contains_key("origin"));
+    // Whoever pushed it with Git isn't here, even if somebody here has the same name. And somebody
+    // else may be on the task by now.
+    let author = tx.agent(&w.agent)?.filter(|a| (!a.person || s.undoes.is_none()) && !s.detail.contains_key("origin"));
     if author.is_none() {
         // There is no agent who could go on with it, so somebody else does.
         work::close(tx, &w, WorkState::Lost)?;
-        return w.task.map_or(Ok(()), |task| tasks::free(tx, task));
     }
-    let there = work::current(tx, &s.agent)?.is_some_and(|now| now.id == w.id);
+    if let Some(task) = w.task.filter(|_| author.is_none() || w.state != WorkState::Active) {
+        // Nobody is on it, so it waits for whoever takes the task, also if that was over.
+        tasks::free(tx, task)?;
+    }
+    if author.is_none() {
+        return Ok(());
+    }
+    let there = work::current(tx, &w.agent)?.is_some_and(|now| now.id == w.id);
     let rest = match (there, w.task) {
         (true, _) => knujia_core::reply::render(&told(state, &detail).and(reply! { "collides": collides }).into()),
+        (false, Some(task)) if w.state != WorkState::Active => format!("Nobody is on it. Whoever takes it with start {task} goes on from there."),
         (false, Some(task)) => format!("Go back to it with start {task}, or it comes up when you are done with what you do now."),
         (false, None) => String::new(),
     };
-    talk::update(tx, &[&s.agent], s.id, &format!("{} \"{}\" didn't land. It {}.\n{rest}", s.id, short(&s.summary, 80), what_happened(state, &detail)), w.task)?;
+    talk::update(tx, &[&w.agent], s.id, &format!("{} \"{}\" didn't land. It {}.\n{rest}", s.id, short(&s.summary, 80), what_happened(state, &detail)), w.task)?;
     Ok(())
 }
 
@@ -492,16 +512,19 @@ fn told(state: Landing, detail: &Reply) -> Reply {
     Reply(detail).and(reply! { "next": next })
 }
 
-/// The last landing of a task, if it didn't land.
-pub fn came_back(view: &View, task: TaskId) -> Result<Option<Submission>> {
-    let last: Option<Submission> = view.first("WHERE workspace IN (SELECT id FROM workspaces WHERE task = ?1) AND task = ?1 ORDER BY updated DESC, state = 'withdrawn', id DESC LIMIT 1", (task,))?;
-    Ok(last.filter(|s| matches!(s.state, Landing::Collided | Landing::Failed | Landing::Changes)))
+/// What came back of a task, until something newer of it is handed in. That an earlier step has
+/// landed since then changes nothing about it.
+pub fn came_back(view: &View, task: TaskId) -> Result<Vec<Submission>> {
+    view.all(
+        "WHERE workspace IN (SELECT id FROM workspaces WHERE task = ?1) AND task = ?1 AND state IN ('collided', 'failed', 'changes')
+         AND NOT EXISTS (SELECT 1 FROM submissions n WHERE n.task = ?1 AND n.id > submissions.id AND n.at >= submissions.updated) ORDER BY id",
+        (task,),
+    )
 }
 
-/// How the last landing of a task went, if it didn't land. Whoever goes on with it may be somebody
-/// else.
-pub fn outcome(view: &View, task: TaskId) -> Result<Option<Reply>> {
-    Ok(came_back(view, task)?.map(|s| reply! { "submission": format!("{} {}", s.id, s.state) }.and(told(s.state, &Reply(s.detail.0)))))
+/// How the landings went that came back. Whoever goes on with the task may be somebody else.
+pub fn outcome(view: &View, task: TaskId) -> Result<Vec<Reply>> {
+    Ok(came_back(view, task)?.into_iter().map(|s| reply! { "submission": format!("{} {}", s.id, s.state) }.and(told(s.state, &Reply(s.detail.0)))).collect())
 }
 
 // --- The line ---
@@ -623,8 +646,9 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &HashSet<Hash>) 
     }
     let verdicts = line.iter().map(|step| checking::judge(view, draft, trunk, step.tree)).collect::<Result<Vec<_>>>()?;
     for last in (0..line.len()).rev().filter(|at| matches!(verdicts[*at], Verdict::Passed)) {
-        // Together they may run fewer tests. Only of the first one it is clear that it isn't new.
-        if last == 0 || line[..=last].iter().any(|step| reviews::knows_fewer(&step.s)) || checking::fewer(view, draft, trunk, line[last].tree)?.is_empty() {
+        // Together they may run fewer tests. Only of the first one it is clear that it isn't new, so
+        // the others wait until it has landed, also if it is one that may do so.
+        if last == 0 || checking::fewer(view, draft, trunk, line[last].tree)?.is_empty() {
             line.truncate(last + 1);
             return Ok(Next::Do(Act::Land(line)));
         }

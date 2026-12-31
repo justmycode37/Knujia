@@ -33,6 +33,17 @@ fn is_file(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(name, end)| !name.is_empty() && ending(end))
 }
 
+/// The path that an agent means, as the project has it. Agents write whole paths too, and theirs
+/// begin with their directory. Any other path is what it says.
+pub fn in_project<'a>(who: &str, path: &'a str) -> &'a str {
+    let path = path.trim();
+    let own = path.starts_with('/').then(|| path.rsplit_once(&format!("/.knujia/agents/{who}/"))).flatten();
+    match own.map_or(path, |(_, rest)| rest).trim_start_matches("./").trim_end_matches('/') {
+        "." => "",
+        path => path,
+    }
+}
+
 /// Everything that looks like an id: T4, C12.
 pub fn refs(text: &str) -> Vec<Ref> {
     let ids = text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.starts_with(|c: char| c.is_ascii_uppercase()));

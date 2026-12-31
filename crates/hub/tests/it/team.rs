@@ -67,3 +67,27 @@ fn whoever_was_gone_before_the_hub_started_is_still_gone() {
     ann.ok("show", json!({}));
     assert!(world.project.is_here("ann"), "she has come back");
 }
+
+#[test]
+fn a_hub_that_was_gone_twice_makes_nobody_silent() {
+    let world = World::new();
+    let (mut ann, mut bob) = (world.agent("ann"), world.agent("bob"));
+    ann.start("One");
+    bob.ok("show", json!({}));
+    world.project.tick().unwrap();
+    // Two hours without a hub: what the database knows is that much older by then.
+    world.project.write(|tx| tx.run("UPDATE agents SET seen = seen - 7200000", ()).map(drop)).unwrap();
+    let world = world.restart();
+    bob.follow(&world);
+    bob.ok("show", json!({}));
+    world.project.tick().unwrap();
+    let world = world.restart();
+    assert!(world.project.is_here("ann") && world.project.is_here("bob"), "{:?}", world.project.silence("ann"));
+    // Who falls silent now is still seen to be gone after the next one.
+    world.project.let_pass(knujia_hub::team::PATIENCE);
+    bob.follow(&world);
+    bob.ok("show", json!({}));
+    world.project.tick().unwrap();
+    let world = world.restart();
+    assert!(!world.project.is_here("ann") && world.project.is_here("bob"));
+}

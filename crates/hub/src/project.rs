@@ -43,6 +43,22 @@ const STEPS: &[&str] = &[
     "ALTER TABLE agents ADD COLUMN goes_on INTEGER NOT NULL DEFAULT 0;",
     // The work that loose edits have become a part of.
     "ALTER TABLE workspaces ADD COLUMN went_to INTEGER;",
+    // The work that its sender was on.
+    "ALTER TABLE messages ADD COLUMN workspace INTEGER;",
+    // When it was last heard from, on the hub's own clock, which stands still while the hub is gone.
+    "ALTER TABLE agents ADD COLUMN heard INTEGER NOT NULL DEFAULT 0;
+     UPDATE agents SET heard = seen;",
+    // What a change touched, where a path went, and what came from a commit. The last two have no
+    // rows for most changes.
+    "CREATE INDEX IF NOT EXISTS change_paths_change ON change_paths (change);
+     CREATE INDEX IF NOT EXISTS change_paths_moved ON change_paths (moved_from, change) WHERE moved_from IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS changes_commit ON changes (json_extract(detail, '$.origin.commit')) WHERE json_extract(detail, '$.origin.commit') IS NOT NULL;",
+    // Of a review: what the reviewer has seen, as JSON, and whether what they have repaired is a part
+    // of the submission. Until now, every approval meant that.
+    "ALTER TABLE workspaces ADD COLUMN seen TEXT;
+     ALTER TABLE workspaces ADD COLUMN joined INTEGER NOT NULL DEFAULT 0;
+     UPDATE workspaces SET joined = 1 WHERE review IS NOT NULL AND state = 'closed'
+       AND EXISTS (SELECT 1 FROM reviews r WHERE r.submission = workspaces.review AND r.agent = workspaces.agent AND r.verdict = 'approve');",
 ];
 
 pub struct Project {

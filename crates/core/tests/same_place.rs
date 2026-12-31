@@ -1,6 +1,7 @@
 //! What the hub does with one file, without the hub: agents write at the same place of a file that
-//! was empty, save, land, go on while that is under way, and have a second directory. Every line has
-//! to be on trunk exactly once in the end, in whatever order all of that happens.
+//! was empty, move what is there, leave half of a marker, save, land, go on while that is under way, and
+//! have a second directory. Every line has to be on trunk exactly once in the end, in whatever order all
+//! of that happens.
 
 use std::collections::HashSet;
 use knujia_core::merge::{Labels, has_markers, merge_text};
@@ -26,18 +27,42 @@ fn merge(base: &str, yours: &str, trunk: &str) -> (String, bool) {
     (String::from_utf8(merged.text).unwrap(), !merged.regions.is_empty())
 }
 
-/// Whether a collision is inside the markers of another one.
-fn is_nested(text: &str) -> bool {
-    let mut open = 0;
-    text.lines().any(|line| {
-        open += i32::from(line.starts_with("<<<<<<< yours: ")) - i32::from(line.starts_with(">>>>>>> trunk: "));
-        open > 1
-    })
+const OPEN: &str = "<<<<<<< yours: ";
+const CLOSE: &str = ">>>>>>> trunk: ";
+
+/// The text in pieces: lines outside of collisions, and of every collision trunk's lines and then
+/// yours. Half of one is text.
+fn pieces(text: &str) -> Vec<(bool, Vec<&str>)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut pieces, mut done) = (vec![], 0);
+    for close in (0..lines.len()).filter(|i| lines[*i].starts_with(CLOSE)) {
+        let block = &lines[done..close];
+        let last = |marker: &str, before: usize| block[..before].iter().rposition(|line| line.starts_with(marker));
+        let whole = (0..block.len()).rev().filter(|split| block[*split] == "=======").find_map(|split| {
+            let base = last("||||||| before", split)?;
+            Some((last(OPEN, base)?, base, split))
+        });
+        let Some((open, base, split)) = whole else { continue };
+        pieces.push((false, block[..open].to_vec()));
+        pieces.push((true, [&block[split + 1..], &block[open + 1..base]].concat()));
+        done = close + 1;
+    }
+    pieces.push((false, lines[done..].to_vec()));
+    pieces
 }
 
-fn has_twice(text: &str) -> bool {
+/// Whether a line is there twice outside of collisions, or a collision is inside the markers of another
+/// one: then an end is left over, and nobody writes only that. With half of a marker about, nobody can
+/// tell what is outside.
+fn is_wrong(text: &str) -> bool {
+    let outside: Vec<&str> = pieces(text).into_iter().filter(|(collided, _)| !collided).flat_map(|(_, lines)| lines).collect();
     let mut seen = HashSet::new();
-    !text.lines().all(|line| seen.insert(line))
+    let twice = outside.iter().any(|line| !is_marker(line) && !seen.insert(*line));
+    outside.iter().any(|line| line.starts_with(CLOSE)) || twice && !outside.iter().any(|line| line.starts_with(OPEN))
+}
+
+fn is_marker(line: &str) -> bool {
+    line.starts_with(OPEN) || line.starts_with(CLOSE) || line == "||||||| before" || line == "======="
 }
 
 fn is_marked(text: &str) -> bool {
@@ -202,34 +227,11 @@ impl Agent {
 }
 
 /// What an agent makes of a collision: both, trunk's first. If two directories settled one collision in
-/// another order, a line is in two places, and it keeps one of them.
+/// another order, or a line has moved, it is in two places, and the agent keeps one of them.
 fn keep_both(text: &str) -> String {
-    let (mut settled, mut yours, mut trunk) = (vec![], vec![], vec![]);
-    let mut part = 0;
-    for line in text.lines() {
-        match line {
-            _ if line.starts_with("<<<<<<< yours: ") => part = 1,
-            "||||||| before" => part = 2,
-            "=======" => part = 3,
-            _ if line.starts_with(">>>>>>> trunk: ") => {
-                yours.retain(|line| !trunk.contains(line));
-                settled.append(&mut trunk);
-                settled.append(&mut yours);
-                part = 0;
-            }
-            _ => match part {
-                0 => settled.push(line),
-                1 => yours.push(line),
-                2 => {}
-                _ => trunk.push(line),
-            },
-        }
-    }
-    if is_marked(text) {
-        let mut seen = HashSet::new();
-        settled.retain(|line| seen.insert(*line));
-    }
-    settled.iter().map(|line| format!("{line}\n")).collect()
+    let mut seen = HashSet::new();
+    let lines = pieces(text).into_iter().flat_map(|(_, lines)| lines).filter(|line| !is_marker(line) && seen.insert(*line));
+    lines.map(|line| format!("{line}\n")).collect()
 }
 
 /// A day of three agents, of which one has two directories. What went wrong, if anything.
@@ -256,7 +258,15 @@ fn day(seed: u64, tell: bool) -> Result<(), String> {
                 let line = format!("{who}-{desk}-{step}");
                 let text = keep_both(&agent.desks[desk].text);
                 let mut all: Vec<&str> = text.lines().collect();
-                all.insert(dice.roll(all.len() + 1), &line);
+                if !all.is_empty() && dice.roll(4) == 0 {
+                    let moved = all.remove(dice.roll(all.len()));
+                    all.insert(dice.roll(all.len() + 1), moved);
+                }
+                let at = dice.roll(all.len() + 1);
+                all.insert(at, &line);
+                if dice.roll(32) == 0 {
+                    all.splice(at..at, ["<<<<<<< yours: Ann", "||||||| before"]);
+                }
                 agent.desks[desk].text = all.iter().map(|line| format!("{line}\n")).collect();
                 lines.push(line);
             }
@@ -302,7 +312,7 @@ fn day(seed: u64, tell: bool) -> Result<(), String> {
         }
         let agent = &agents[who];
         let mut texts = agent.works.iter().filter(|w| !w.over).map(|w| &w.tree).chain(agent.desks.iter().map(|d| &d.text)).chain([&trunk]);
-        if let Some(text) = texts.find(|text| if is_marked(text) { is_nested(text) } else { has_twice(text) }) {
+        if let Some(text) = texts.find(|text| is_wrong(text)) {
             return Err(format!("seed {seed}: something is there twice, or in markers inside of markers\n{text}{}", log[log.len().saturating_sub(tail)..].join("\n")));
         }
     }

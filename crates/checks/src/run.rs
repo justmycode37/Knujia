@@ -37,7 +37,7 @@ pub struct Outcome {
     /// What a check with `measure` printed last. It is up to the hub whether it is good enough.
     pub number: Option<f64>,
     /// How many tests its runner says it ran, if it passed and says so.
-    pub ran: Option<u64>,
+    pub ran: Option<i64>,
 }
 
 impl Outcome {

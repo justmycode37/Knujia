@@ -31,6 +31,9 @@ fn what_a_reviewer_repairs_goes_along() {
     assert_eq!(given["now"], "It goes on to trunk.");
     world.settled();
     assert_eq!(world.trunk()["a.txt"], CODE.replace("one", "1").replace("two", "2"));
+    // It was never a task of the reviewer's: one took it for that, and tried four calls to finish it.
+    assert_eq!((job["for"].as_str(), job.get("task")), (Some("T2 Numbers"), None));
+    assert!(ben.fails("land", json!({ "summary": "One", "why": "-" })).next[0].contains("Call start"));
     assert!(ben.workspace.is_none());
     let news = ann.news();
     assert!(news.contains("S2 landed as C3") && news.contains("ben approves (repaired a.txt): Two was missing."), "{news}");
@@ -244,6 +247,7 @@ const RULES: &str = "if not documented(f):\n    fail(f)\nif too_long(f):\n    fa
 fn weaker(ben_is_here: bool, people: &str) -> (World, crate::world::Agent, serde_json::Value) {
     let world = World::with(&[("check.py", RULES), ("a.txt", CODE)]);
     world.check("true check.py");
+    world.ran(None, &[(true, None)]);
     world.time_out();
     if ben_is_here {
         world.agent("ben").save();
@@ -349,6 +353,186 @@ fn fewer_tests_need_a_yes_whatever_turned_them_off() {
     world.settled();
     assert!(world.trunk().contains_key("off"));
     assert_eq!(told_to_people(&world), ["What we check has changed\nThis changes what keeps mistakes out, and ben agreed."]);
+}
+
+/// ann hands in what turns the tests off. The line hasn't seen it yet.
+fn turned_off() -> (World, crate::world::Agent) {
+    let world = World::with(&[("t/a.txt", "1\n2\n")]);
+    world.check(COUNT);
+    let mut ann = world.agent("ann");
+    ann.start("One more");
+    ann.write("t/b.txt", "3\n");
+    ann.land("One more");
+    let line = world.line();
+    world.settled();
+    drop(line);
+    world.rules(json!({ "approvals": 1 }));
+    ann.start("Faster");
+    ann.write("off", "");
+    ann.land("Faster");
+    (world, ann)
+}
+
+const RAN_FEWER: &str = "SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests%'";
+
+#[test]
+fn a_repair_outlives_the_approval_that_it_came_with() {
+    // It may be ben himself who says no the second time, and with something else.
+    for second in ["cal", "ben"] {
+        let (world, mut ann) = turned_off();
+        let mut ben = world.agent("ben");
+        ben.ok("start", json!({ "what": "S3" }));
+        ben.write("fix.txt", "missing\n");
+        ben.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
+        let _line = world.line();
+        world.wait_for("the count", || world.count(RAN_FEWER) == 1);
+        let mut who = if second == "ben" { ben } else { world.agent(second) };
+        who.ok("start", json!({ "what": "S3" }));
+        who.write("more.txt", "missing too\n");
+        who.ok("review", json!({ "verdict": "changes", "text": "Turn them on again." }));
+        let news = ann.news();
+        assert_eq!((&*ann.read("fix.txt"), &*ann.read("more.txt")), ("missing\n", "missing too\n"), "{news}");
+        assert_eq!(news.matches("What ben has repaired in S3 is in your files now: fix.txt.").count(), 1, "{news}");
+    }
+}
+
+#[test]
+fn nobody_approves_what_the_checks_found_out_after_they_had_looked() {
+    let (world, _ann) = turned_off();
+    let mut ben = world.agent("ben");
+    assert!(ben.ok("start", json!({ "what": "S3" })).get("checked_differently").is_none());
+    let _line = world.line();
+    world.wait_for("the count", || world.count(RAN_FEWER) == 1);
+    let yes = json!({ "verdict": "approve", "text": "Fine." });
+    let first = ben.ok("review", yes.clone());
+    assert!(first["not_given"].is_string() && first["checked_differently"].to_string().contains("ran 0 tests"), "{first:#}");
+    assert_eq!(world.count("SELECT count(*) FROM reviews WHERE submission = 3"), 0);
+    // Now they know.
+    assert_eq!(ben.ok("review", yes)["now"], "It goes on to trunk.");
+    world.settled();
+    assert!(world.trunk().contains_key("off"));
+}
+
+#[test]
+fn an_approval_is_for_a_change_and_not_for_the_files_it_led_to() {
+    let (world, mut ann) = waiting(json!({ "approvals": 1 }));
+    let (mut ben, mut eva) = (world.agent("ben"), world.person("eva"));
+    ben.ok("start", json!({ "what": "S2" }));
+    eva.start("One file more");
+    eva.write("x.txt", "of eva\n");
+    assert!(eva.land("One file more")["landed"].is_string());
+    ben.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+    // Without the file of eva, her directory is again what was approved. The change is another one.
+    ann.save();
+    assert_eq!(ann.read("x.txt"), "of eva\n");
+    ann.remove("x.txt");
+    let handed = ann.land("Without the file of eva");
+    assert!(handed["handed_in"].is_string(), "{handed:#}");
+    let _line = world.line();
+    ben.ok("start", json!({}));
+    assert!(world.trunk().contains_key("x.txt"));
+    ben.ok("review", json!({ "verdict": "approve", "text": "Nobody needs it." }));
+    world.settled();
+    assert_eq!((world.trunk().contains_key("x.txt"), &*world.trunk()["a.txt"]), (false, &*CODE.replace("one", "1")));
+}
+
+#[test]
+fn the_same_change_keeps_its_approval_on_a_newer_trunk() {
+    let (world, mut ann) = waiting(json!({ "approvals": 1 }));
+    let (mut ben, mut eva) = (world.agent("ben"), world.person("eva"));
+    eva.start("One file more");
+    eva.write("x.txt", "of eva\n");
+    assert!(eva.land("One file more")["landed"].is_string());
+    ben.ok("start", json!({ "what": "S2" }));
+    ben.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+    ann.save();
+    assert_eq!(ann.land("In other words")["handed_in"], "S2");
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.column("SELECT summary FROM changes ORDER BY id DESC LIMIT 1"), ["In other words"]);
+}
+
+/// Between the two, trunk went on without this check, which had nothing to do with it.
+#[test]
+fn fewer_tests_are_noticed_also_after_work_that_the_check_did_not_run_on() {
+    let world = World::with(&[("t/a.txt", "1\n2\n")]);
+    world.rules(json!({ "checks": [{ "name": "test", "run": COUNT, "paths": ["t", "off"] }] }));
+    let mut ann = world.agent("ann");
+    world.agent("ben").save();
+    let _line = world.line();
+    for (path, text) in [("t/b.txt", "3\n"), ("README.md", "Hello\n"), ("NEWS.md", "New\n")] {
+        ann.start(path);
+        ann.write(path, text);
+        ann.land(path);
+        world.settled();
+    }
+    ann.start("Faster");
+    ann.write("off", "");
+    ann.land("Faster");
+    world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests. Without this work it runs 3%'") == 1);
+}
+
+/// The very first work here, or the first after somebody has changed the check.
+#[test]
+fn fewer_tests_are_noticed_also_if_trunk_was_never_tested() {
+    let world = World::with(&[("t/a.txt", "1\n2\n")]);
+    world.check(COUNT);
+    let mut ann = world.agent("ann");
+    world.agent("ben").save();
+    ann.start("Faster");
+    ann.write("off", "");
+    ann.land("Faster");
+    let _line = world.line();
+    world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests. Without this work it runs 2%'") == 1);
+}
+
+/// One that somebody has agreed to says nothing about the others that land with it.
+#[test]
+fn whoever_turns_tests_off_does_not_slip_through_with_others() {
+    let world = World::with(&[("t/a.txt", "1\n2\n3\n")]);
+    world.rules(json!({ "checks": [{ "name": "test", "run": "[ -f off ] || echo $(($(cat t/* | grep -c .) - $(cat less | grep -c .))) passed", "paths": ["t", "off", "less"] }] }));
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ben.save();
+    let line = world.line();
+    ann.start("One less");
+    ann.write("less", "1\n");
+    ann.land("One less");
+    world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE detail LIKE '%ran 2 tests. Without this work it runs 3%'") == 1);
+    drop(line);
+    // Trunk goes on, so both have to be tried again, and that happens at once.
+    cid.start("Read me");
+    cid.write("README.md", "Hello\n");
+    assert!(cid.land("Read me")["landed"].is_string());
+    ben.start("S2");
+    ben.ok("review", json!({ "verdict": "approve", "text": "It was a double." }));
+    cid.start("Faster");
+    cid.write("off", "");
+    cid.land("Faster");
+    let _line = world.line();
+    world.wait_for("the first", || world.trunk().contains_key("less"));
+    world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests. Without this work it runs 2%'") == 1);
+}
+
+/// It ended the thread that lands everybody's work.
+#[test]
+fn a_check_may_print_any_number() {
+    let world = World::with(&[("says", "2 passed")]);
+    world.check("cat says");
+    let mut ann = world.agent("ann");
+    world.agent("ben").save();
+    let _line = world.line();
+    ann.start("One more");
+    ann.write("says", "3 passed");
+    ann.land("One more");
+    world.settled();
+    for (name, number) in [("cid", "9223372036854775808"), ("dot", "-9223372036854775808"), ("eli", "99999999999999999999999")] {
+        let mut agent = world.agent(name);
+        agent.start(number);
+        agent.write("says", &format!("{number} passed"));
+        agent.land(number);
+    }
+    // None of these is one.
+    world.wait_for("the counts", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests. Without this work it runs 3%'") == 3);
 }
 
 const ADDS: &str = "def test_adds():\n    assert add(1) == 2\n";

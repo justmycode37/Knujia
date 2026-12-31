@@ -4,7 +4,7 @@ use super::*;
 use crate::near::called;
 use knujia_code::Change as What;
 use knujia_core::diff::{hunks, lines};
-use knujia_core::merge::renames;
+use knujia_core::merge::{has_markers, renames};
 use knujia_core::objects::{Delta, FileRef};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -77,7 +77,7 @@ impl Edit {
         // Where to begin, so that the next change comes with what is around it.
         let begin = |n: usize| change(n).map(|at| at.saturating_sub(AROUND).max(n));
         let Some(first) = begin(*wanted.start()) else { return Ok((String::new(), None)) };
-        let symbols = knujia_code::outline(&self.path, &new);
+        let symbols = if has_markers(&new) { vec![] } else { knujia_code::outline(&self.path, &new) };
         let (mut out, mut last, mut has_change) = (String::new(), 0, false);
         for (n, (gone, is_new)) in from(first) {
             let mut part = String::new();
@@ -123,11 +123,13 @@ fn words(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
     let size = |text: &[u8]| if is_text(text) { format!("{} lines", lines(text).len()) } else { format!("{} bytes", text.len()) };
     let (a, b) = match (before, after) {
         (_, None) => return "gone".into(),
+        // Whoever reads that as code finds things that nobody has written.
+        (_, Some(text)) if has_markers(text) => return "still has both versions in it".into(),
         (None, Some(text)) => {
             let names: Vec<String> = knujia_code::outline(path, text).iter().filter(|s| !s.name.contains("::") || s.kind == Kind::Function).map(call).collect();
             return format!("new, {}{}", size(text), if names.is_empty() { String::new() } else { format!(": {}", some(names, 8)) });
         }
-        (Some(a), Some(b)) if !is_text(a) || !is_text(b) => return format!("{}, was {}", size(b), size(a)),
+        (Some(a), Some(b)) if !is_text(a) || !is_text(b) || has_markers(a) => return format!("{}, was {}", size(b), size(a)),
         (Some(a), Some(b)) => (a, b),
     };
     let changes = knujia_code::changes(&knujia_code::outline(path, a), &knujia_code::outline(path, b));

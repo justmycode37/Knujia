@@ -46,7 +46,9 @@ rows! {
         model: String,
         session: String,
         workspace: Option<WorkspaceId>,
+        /// When it was last heard from, for people and for the hub: see [`crate::team::Presence`].
         seen: Millis,
+        heard: Millis,
     }
 
     Change in changes {

@@ -1,4 +1,4 @@
-use knujia_checks::{Ended, Group, Outcome, Preview, Products, Running, Slots, Stop, run, start};
+use knujia_checks::{Ended, Group, Outcome, Preview, Products, Running, Slots, Stop, inside, run, start};
 use knujia_core::objects::{Draft, FileRef, Kind, MemoryStore, EMPTY_TREE};
 use knujia_core::policy::{Check, Measure};
 use knujia_core::{Hash, Result};
@@ -6,7 +6,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// A hub's data, a person's home and a store, all in a temporary directory.
@@ -64,17 +63,6 @@ fn slots(dir: &std::path::Path, count: usize) -> Slots {
 
 fn check(line: &str) -> Check {
     Check { timeout_s: 100, ..Check::new("test", line) }
-}
-
-/// Our own checks run these tests in a sandbox. On macOS it can't hold another one, and on Linux those
-/// inside look as if they belonged to the outer one.
-fn sandboxed() -> bool {
-    static KNOWN: OnceLock<bool> = OnceLock::new();
-    if let Ok(limits) = fs::read_to_string("/proc/self/limits") {
-        return !limits.lines().any(|line| line.starts_with("Max file locks") && line.contains("unlimited"));
-    }
-    let works = || Command::new("sandbox-exec").args(["-p", "(version 1) (allow default) (deny file-write* (literal \"/nowhere\"))", "true"]).status().unwrap().success();
-    !*KNOWN.get_or_init(works)
 }
 
 /// What the system says when the sandbox refuses something.

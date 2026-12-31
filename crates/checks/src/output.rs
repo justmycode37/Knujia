@@ -101,36 +101,38 @@ pub fn last_number(output: &[u8]) -> Option<f64> {
     let text = String::from_utf8_lossy(output);
     let lines = text.lines().rev().map(plain);
     lines.into_iter().find_map(|line| {
-        line.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).rev().find_map(|word| word.trim_end_matches('.').parse().ok())
+        line.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).rev().find_map(|word| word.trim_end_matches('.').parse().ok().filter(|n: &f64| n.is_finite()))
     })
 }
 
 /// How many tests a command says it has run, all its summaries together. Nearly every runner says
 /// it, as "57 passed", "# pass 57" or "Tests run: 57, Skipped: 2". `None` if it says nothing.
-pub fn ran(output: &[u8]) -> Option<u64> {
+pub fn ran(output: &[u8]) -> Option<i64> {
     let text = String::from_utf8_lossy(output).to_lowercase();
     let (mut passed, mut all, mut left_out) = (None, None, 0);
-    let add = |sum: &mut Option<u64>, more: Option<u64>| *sum = more.map(|n| sum.unwrap_or(0).saturating_add(n)).or(*sum);
+    let add = |sum: &mut Option<i64>, more: Option<i64>| *sum = more.map(|n| sum.unwrap_or(0) + n).or(*sum);
     // Files are no tests, and what is announced hasn't run yet.
     for line in text.lines().filter(|l| l.len() < 300 && !["files", "suites", "running", "collected"].iter().any(|w| l.contains(w))) {
         let line = plain(line);
         add(&mut passed, beside(&line, &["passed", "passing", "pass"]));
         add(&mut all, beside(&line, &["tests", "test", "examples", "runs", "run"]));
-        left_out = beside(&line, &["skipped", "pending", "ignored", "skips", "disabled", "incomplete"]).unwrap_or(0).saturating_add(left_out);
+        left_out += beside(&line, &["skipped", "pending", "ignored", "skips", "disabled", "incomplete"]).unwrap_or(0);
     }
-    passed.or(all.map(|n| n.saturating_sub(left_out)))
+    passed.or(all.map(|n| (n - left_out).max(0)))
 }
 
-/// The number that stands next to one of these words: before it, or behind it in "Skipped: 2".
-fn beside(line: &str, names: &[&str]) -> Option<u64> {
+/// The number that stands next to one of these words: before it, or behind it in "Skipped: 2". What
+/// is below zero or above four billion counts no tests, and is none. So no sum of them is too big.
+fn beside(line: &str, names: &[&str]) -> Option<i64> {
     let words: Vec<&str> = line.split([' ', ',', ';', '(', ')', '|', '\t']).filter(|w| !w.is_empty()).collect();
-    let number = |at: usize| words.get(at)?.trim_end_matches('.').parse().ok();
+    let count = |word: &str| word.parse::<u32>().ok().map(i64::from);
+    let number = |at: usize| count(words.get(at)?.trim_end_matches('.'));
     words.iter().enumerate().find_map(|(i, word)| {
         let (name, value) = word.split_once(['=', ':']).unwrap_or((word, ""));
         if !names.contains(&name.trim_end_matches('.')) {
             return None;
         }
-        let behind = || value.parse().ok().or_else(|| number(i + 1));
+        let behind = || count(value).or_else(|| number(i + 1));
         if name.len() < word.len() { behind() } else { i.checked_sub(1).and_then(number).or_else(behind) }
     })
 }
@@ -142,7 +144,7 @@ mod tests {
     #[test]
     fn every_runner_says_how_many_tests_ran() {
         for (output, wanted) in [
-            ("18446744073709551615 tests, 18446744073709551615 skipped\n9 tests, 9 skipped", Some(0)),
+            ("4294967295 tests, 4294967295 skipped\n9 tests, 9 skipped", Some(0)),
             ("running 7 tests\ntest a ... ok\ntest result: ok. 6 passed; 0 failed; 1 ignored\n\ntest result: ok. 4 passed; 0 failed", Some(10)),
             ("collected 60 items\n\x1b[32m===== 57 passed, 2 skipped, 1 xfailed in 1.20s =====\x1b[0m", Some(57)),
             ("Ran 12 tests in 0.001s\n\nOK (skipped=3)", Some(9)),
@@ -160,6 +162,8 @@ mod tests {
             ("Executed 12 tests, with 0 failures (0 unexpected)", Some(12)),
             ("ok | 12 passed | 0 failed (30ms)", Some(12)),
             ("ok  \texample.com/a\t0.1s\nBUILD SUCCESSFUL in 3s", None),
+            ("9223372036854775808 passed", None),
+            ("-3 passed, 4 passing", Some(4)),
             ("", None),
         ] {
             assert_eq!(ran(output.as_bytes()), wanted, "{output}");

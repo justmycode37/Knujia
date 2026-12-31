@@ -55,6 +55,19 @@ pub struct Client {
     who: Who,
     /// Empty until an agent that is new has joined.
     me: OnceLock<Me>,
+    /// Whose directory the caller stands in, if it is somebody else.
+    visits: Option<String>,
+    /// The caller may not be who has to hear the news.
+    overhears: bool,
+}
+
+/// A conversation that nobody knows yet is this agent's, also when it goes on from the project's folder.
+fn goes_on_as(project_dir: &Path, session: &str, agent: &str) -> Result<()> {
+    if local::session_agent(project_dir, session)?.is_none() {
+        // Behind walls that can't be written, and there the directory is enough.
+        _ = local::remember_session(project_dir, session, agent);
+    }
+    Ok(())
 }
 
 struct Me {
@@ -66,8 +79,9 @@ struct Me {
 
 impl Client {
     /// Finds the project that a directory belongs to, and who is calling: by name, by conversation,
-    /// or because the directory is an agent's. An agent that is new joins with its first call, and
-    /// whoever gives neither name nor conversation is the person.
+    /// or because the directory is an agent's, unless that one is known to have another conversation.
+    /// An agent that is new joins with its first call, and whoever gives neither name nor
+    /// conversation is the person.
     pub fn find(dir: &Path, who: Who) -> Result<Client> {
         // An agent can write anything into its directory, so nothing in there says who it is.
         let desk = desk_of(dir)?;
@@ -76,12 +90,16 @@ impl Client {
             return Err(err!("no_project", "{} is not part of a Knujia project.", dir.display()).next("knujia init makes it one."));
         };
         // They may have come through a link, and that can go away.
-        let client = Client { project_dir: project_dir.canonicalize()?, config, who, me: OnceLock::new() };
+        let client = Client { project_dir: project_dir.canonicalize()?, config, who, me: OnceLock::new(), visits: None, overhears: false };
 
         let known = match (&client.who.name, &client.who.session) {
             (Some(name), _) => Some(name.clone()),
             (None, Some(session)) => local::session_agent(&client.project_dir, session)?,
             (None, None) => None,
+        };
+        let owner = match (owner, &client.who.session) {
+            (Some(name), Some(session)) if local::works_in(&client.project_dir, &name, Some(session))? == Some(false) => None,
+            (owner, _) => owner,
         };
         let is_helper = client.who.session.as_ref().is_some_and(|session| session.contains('/'));
         let me = match known {
@@ -106,17 +124,43 @@ impl Client {
         Ok(client)
     }
 
-    /// For a command that somebody types. The directory they stand in says more than what their
-    /// conversation is known as: helpers share the one of their agent, and work somewhere else.
-    pub fn here(dir: &Path, who: Who) -> Result<Client> {
-        let Some((project_dir, _, name)) = desk_of(dir)?.filter(|_| who.name.is_none()) else { return Client::find(dir, who) };
-        // If it goes on from the project's folder, it isn't somebody new.
-        if let Some(session) = &who.session
-            && local::session_agent(&project_dir, session)?.is_none()
+    /// For a program that begins in `dir`. If somebody opens one in an agent's directory, it goes on
+    /// as that agent, in whatever conversation.
+    pub fn begin(dir: &Path, who: Who) -> Result<Client> {
+        if let (None, Some(session)) = (&who.name, &who.session)
+            && !session.contains('/')
+            && let Some((project_dir, _, owner)) = desk_of(dir)?
         {
-            _ = local::remember_session(&project_dir, session, &name);
+            goes_on_as(&project_dir, session, &owner)?;
         }
-        Client::find(dir, Who { name: Some(name), ..who })
+        Client::find(dir, who)
+    }
+
+    /// Whoever types a command in an agent's directory is that agent, unless both have a conversation
+    /// and it isn't the same one.
+    ///
+    /// Helpers share the conversation of their agent, so there the directory says more. Somebody who
+    /// doesn't say which conversation they are in may be the person. Then the news still have to
+    /// reach the agent itself.
+    pub fn here(dir: &Path, who: Who) -> Result<Client> {
+        let Some((project_dir, _, owner)) = desk_of(dir)?.filter(|_| who.name.is_none()) else {
+            let client = Client::find(dir, who)?;
+            // From now on its directory is enough, and it needn't give its name again.
+            if let (Some(name), Some(session)) = (client.agent(), &client.who.session)
+                && local::works_in(&client.project_dir, name, Some(session))? != Some(true)
+            {
+                _ = local::remember_session(&client.project_dir, &format!("{session}/{name}"), name);
+            }
+            return Ok(client);
+        };
+        let is_same = local::works_in(&project_dir, &owner, who.session.as_deref())?;
+        if is_same == Some(false) && who.session.is_some() {
+            return Ok(Client { visits: Some(owner), ..Client::find(dir, who)? });
+        }
+        if let Some(session) = &who.session {
+            goes_on_as(&project_dir, session, &owner)?;
+        }
+        Ok(Client { overhears: is_same == Some(false), ..Client::find(dir, Who { name: Some(owner), ..who })? })
     }
 
     /// `None` for the person, and for somebody who hasn't joined yet.
@@ -138,9 +182,19 @@ impl Client {
     /// it should be then.
     pub fn call(&self, command: &str, args: Value) -> Result<Answer> {
         let (me, errand, id) = (self.me()?, Errand::new(command, args), new_id());
-        match self.run(me, &errand, &id) {
+        let answer = match self.run(me, &errand, &id) {
             Err(e) if e.status == 401 && let Some(name) = &me.agent => self.run(&self.come_back(me, name)?, &errand, &id),
             answer => answer,
+        };
+        // An agent whose program has begun a new conversation has to notice.
+        let (Some(owner), Some(name)) = (&self.visits, &me.agent) else { return answer };
+        let who = format!("{name}, in the directory of {owner}. If you are {owner}, say so once with --as {owner}.");
+        match answer {
+            Ok(mut answer) => {
+                answer.reply.put("you", who);
+                Ok(answer)
+            }
+            Err(error) => Err(error.next(format!("You are {who}"))),
         }
     }
 
@@ -167,7 +221,7 @@ impl Client {
 
     /// The agent has this answer in front of it. News in others is given again.
     pub fn handed_over(&self, id: &str) {
-        if let Some(me) = self.me.get() {
+        if let Some(me) = self.me.get().filter(|_| !self.overhears) {
             me.desk.handed_over(id);
         }
     }
@@ -226,10 +280,9 @@ impl Client {
         let config = Config { hub: hub.clone(), project: project.clone(), agent: Some(agent.clone()), token: Some(token.clone()) };
         config.write(&dir)?;
         // The first one is most likely the main agent, and helpers with names come later.
-        if let Some(session) = session
-            && (name.is_none() || known.is_none())
-        {
-            local::remember_session(&self.project_dir, session, &agent)?;
+        if let Some(session) = session {
+            let is_first = name.is_none() || known.is_none();
+            local::remember_session(&self.project_dir, &if is_first { session.clone() } else { format!("{session}/{agent}") }, &agent)?;
         }
         keeper::remember(&self.project_dir, hub)?;
         Me::new(Some(agent), dir, &self.config, &token)
