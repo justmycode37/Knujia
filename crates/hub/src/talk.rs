@@ -1,17 +1,17 @@
 //! Messages between agents, and between agents and people. News rides along with every reply.
 //! Who answers a person, and what happens if a person doesn't answer, is in `answers`.
 
-use crate::hub::{Caller, Ctx, Found};
+use crate::hub::{Caller, Ctx};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
-use crate::{Topic, answers, names, work};
+use crate::{Topic, answers, names, near, work};
 use knujia_core::commands::{Call, Say};
 use knujia_core::ids::*;
-use knujia_core::objects::{Source, find};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{Millis, ago, now};
 use knujia_core::{Error, Result, err, fail, reply};
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 /// How much a message matters to one of its readers. If there are too many, the smallest come first.
@@ -30,17 +30,6 @@ pub mod rank {
 }
 
 // --- Saying something ---
-
-pub fn say(ctx: &Ctx, a: &Say) -> Result<Found> {
-    let reply = send(ctx, a, "")?;
-    // The answer comes as news, like everything else. Waiting only makes sense if there can be one.
-    let sent = reply.get("sent").and_then(|id| id.as_str()).and_then(|id| id.parse::<MessageId>().ok());
-    let waits = match sent.filter(|_| a.wait_s.is_some()) {
-        Some(id) => ctx.project.read(|view| Ok(view.message(id)?.state == Talk::Open && reply.get("away").is_none()))?,
-        None => false,
-    };
-    Ok(Found { until: if waits { vec![Topic::Inbox(ctx.who.name.clone())] } else { vec![] }, ..reply.into() })
-}
 
 const MOST_NAMES: usize = 20;
 
@@ -63,6 +52,10 @@ impl To {
         if !self.target.contains(&target) {
             self.target.push(target);
         }
+        self.reach(readers, rank);
+    }
+
+    fn reach(&mut self, readers: impl IntoIterator<Item = String>, rank: i64) {
         for name in readers {
             let known = self.readers.entry(name).or_insert(rank);
             *known = rank.min(*known);
@@ -78,9 +71,9 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
     if text.is_empty() {
         fail!("bad_input", "\"text\" is missing.");
     }
-    let asks = asks(text) || !a.options.is_empty() || a.wait_s.is_some();
+    let asks = asks(text) || !a.options.is_empty();
     ctx.commit(|tx| {
-        let original = a.reply_to.map(|id| tx.message(id)).transpose()?;
+        let mut original = a.reply_to.map(|id| tx.message(id)).transpose()?;
         let mut to = To::default();
         let mut replaces = None;
         match (&a.to, &original) {
@@ -88,29 +81,36 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
                 if names.split(',').count() > MOST_NAMES {
                     fail!("too_many", "More than {MOST_NAMES} readers. Say it to a task, a path or \"all\".");
                 }
-                names.split(',').map(str::trim).filter(|name| !name.is_empty()).try_for_each(|name| find_readers(tx, who, name, asks, &mut to))?;
+                names.split(',').map(str::trim).filter(|name| !name.is_empty()).try_for_each(|name| add_readers(tx, who, name, asks, &mut to))?;
             }
             (None, Some(m)) => replaces = readers_of_answer(tx, who, m, asks, &mut to)?,
             (None, None) if who.person => to.target.push("team".into()),
             (None, None) => {}
         }
-        if to.target.is_empty() {
-            return Err(err!("no_reader", "Who is it for?").next("Say it with to, or answer a message with reply_to."));
+        if original.is_none() && !asks && !who.person {
+            original = answers::meant(tx, who, to.readers.keys())?;
         }
-        let asker = original.as_ref().map(|m| tx.agent(&m.sender)).transpose()?.flatten();
+        if to.target == [&*who.name] {
+            return Err(err!("yourself", "You are {}.", who.name).next("Say who else it is for."));
+        }
+        if to.target.is_empty() {
+            return Err(err!("no_reader", "Who is it for?").next("say --to <name>, or to answer a message: say --reply_to <message>."));
+        }
+        let by_person = original.as_ref().map_or(Ok(false), |m| tx.is_person(&m.sender))?;
         // Asking back is no answer, except to a person: they see that somebody takes care of it, and
         // what they say next goes on from there.
-        let is_answer = !asks || to.person && asker.is_some_and(|asker| asker.person);
+        let is_answer = !asks || to.person && by_person;
         let answered = original.as_ref().filter(|m| m.sender != who.name && matches!(m.state, Talk::Open | Talk::Decided) && is_answer);
         if let Some(m) = answered {
             // Whoever asked gets the answer, whoever else it goes to.
-            asker_of(tx, m, &mut to)?;
+            add_asker(tx, m, &mut to)?;
             answers::close(tx, m.id)?;
         }
         to.readers.remove(&who.name);
+        let (mut text, mut options) = (text.to_string(), a.options.clone());
         if to.person && !who.person {
-            names::for_people(tx, text)?;
-            a.options.iter().try_for_each(|option| names::for_people(tx, option))?;
+            text = names::for_people(tx, &text)?;
+            options = options.iter().map(|option| names::for_people(tx, option)).collect::<Result<_>>()?;
             if asks && a.options.is_empty() {
                 return Err(err!("options_needed", "A person may be asleep, so a question to them needs options.").next("Give the answers to choose from in options, first the one you go on with. One is enough: what you will do if they say nothing."));
             }
@@ -119,10 +119,10 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
         let wants_answer = if who.person { answered.is_none() || !to.readers.keys().any(|name| tx.project.is_here(name)) } else { asks };
         let m = Message {
             target: to.target.join(", "),
-            text: text.into(),
+            text,
             task: to.task.or(original.as_ref().and_then(|m| m.task)),
-            reply_to: a.reply_to,
-            options: Json(a.options.clone()),
+            reply_to: original.as_ref().map(|m| m.id),
+            options: Json(options),
             about: about.trim().into(),
             state: if wants_answer { Talk::Open } else { Talk::Said },
             due: (to.person && asks && !who.person).then(|| now() + answers::HOUR),
@@ -142,7 +142,7 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
             if to.target != ["all"] {
                 first.extend(to.readers.into_keys());
             }
-            first.extend(answers::behind(tx, &format!("{about} {text}"))?);
+            first.extend(answers::behind(tx, &format!("{about} {}", m.text))?);
             let agent = answers::assign(tx, id, &first)?;
             reply.put("to", agent.unwrap_or_else(|| "whoever is free first".into()));
             return Ok(reply);
@@ -152,79 +152,76 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
     })
 }
 
-/// Whom one part of `to` means.
-fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) -> Result<()> {
+/// Adds whom one part of `to` means.
+fn add_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) -> Result<()> {
+    let (target, readers, rank) = find_readers(tx, who, wanted, asks, to)?;
+    to.add(target, readers, rank);
+    Ok(())
+}
+
+/// How others see them, who they are, and how much it matters to them.
+fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) -> Result<(String, Vec<String>, i64)> {
     let name = wanted.trim_start_matches('@');
+    let name = name.strip_prefix("task:").unwrap_or(name).trim();
     let direct = if asks { rank::ANSWER } else { rank::DIRECT };
     match name.to_lowercase().as_str() {
-        "team" if who.person => {
-            to.target.push("team".into());
-            return Ok(());
-        }
-        "all" | "everyone" | "team" => {
-            to.add("all", here(tx)?, rank::ALL);
-            return Ok(());
-        }
+        "team" if who.person => return Ok(("team".into(), vec![], direct)),
+        "all" | "everyone" | "team" | "agents" => return Ok(("all".into(), here(tx)?, rank::ALL)),
         "person" | "human" | "user" => {
             to.person = true;
-            to.add("person", tx.column::<String>("SELECT name FROM agents WHERE person", ())?, rank::ANSWER);
-            return Ok(());
+            return Ok(("person".into(), tx.column("SELECT name FROM agents WHERE person", ())?, rank::ANSWER));
         }
         _ => {}
     }
     if let Some(agent) = tx.first::<Agent>("WHERE lower(name) = lower(?1)", (name,))? {
         to.person |= agent.person;
-        to.add(if agent.person { "person" } else { &agent.name }, [agent.name.clone()], direct);
-        return Ok(());
+        return Ok((if agent.person { "person".into() } else { agent.name.clone() }, vec![agent.name], direct));
     }
     match parse_ref(name) {
         Some(Ref::Task(id)) => {
             let task = tx.task(id)?;
             to.task = Some(task.id);
-            to.add(id, those_in(tx, &task)?, rank::GROUP);
-            return Ok(());
+            let mut readers = those_in(tx, &task)?;
+            if task.state == TaskState::Taken {
+                readers.extend(work::free(tx)?);
+            }
+            return Ok((id.to_string(), readers, rank::GROUP));
         }
-        Some(Ref::Workspace(id)) => {
-            to.add(id, [tx.workspace(id)?.agent], direct);
-            return Ok(());
+        Some(Ref::Message(id)) => return Err(err!("bad_reader", "{id} is a message.").next(format!("Answer it: say --reply_to {id}."))),
+        Some(id) => {
+            if let Some(agent) = whose(tx, &id)? {
+                return Ok((name.into(), vec![agent], direct));
+            }
         }
-        Some(Ref::Submission(id)) => {
-            to.add(id, [tx.submission(id)?.agent], direct);
-            return Ok(());
-        }
-        Some(Ref::Change(id)) => {
-            to.add(id, [tx.get_change(id)?.agent], direct);
-            return Ok(());
-        }
-        Some(Ref::Message(id)) => return Err(err!("bad_reader", "{id} is a message.").next(format!("Answer it with reply_to={id}."))),
-        Some(Ref::Checkpoint(_)) | None => {}
+        None => {}
     }
     // Part of a name is enough if it can only be one: "mirror" is opus-mirror.
     let here = here(tx)?;
     let mut fits = here.iter().filter(|agent| agent.split(['-', '_', '.']).any(|part| part.eq_ignore_ascii_case(name)));
     if let (Some(agent), None) = (fits.next(), fits.next()) {
-        to.add(agent, [agent.clone()], direct);
-        return Ok(());
+        return Ok((agent.clone(), vec![agent.clone()], direct));
     }
-    if let Some(path) = known_path(tx, name)? {
-        let mut readers = if path == "." { here } else { workers(tx, &path)? };
-        if asks && readers.iter().all(|reader| *reader == who.name) {
-            // Nobody is at it now, but somebody knows it.
-            readers.extend(tx.changes_of(&path, ChangeId(0), 1)?.pop().map(|c| c.agent).filter(|agent| tx.project.is_here(agent)));
-        }
-        to.add(&path, readers, rank::GROUP);
-        to.places.push(path);
-        return Ok(());
+    let Some(path) = known_path(tx, who, name)? else { return Err(unknown_reader(tx, wanted, here)?) };
+    let mut readers = if path == "." { here } else { workers(tx, &path)? };
+    if asks && readers.iter().all(|reader| *reader == who.name) {
+        // Nobody is at it now, but somebody knows it.
+        readers.extend(tx.changes_of(&path, ChangeId(0), 1)?.pop().map(|c| c.agent).filter(|agent| tx.project.is_here(agent)));
     }
-    if let [function] = &names::functions(name)[..] {
-        let at = definitions(tx, function)?;
-        if !at.is_empty() {
-            to.places.extend(at.iter().map(|(_, path)| path.clone()));
-            to.add(name, at.into_iter().map(|(agent, _)| agent), rank::GROUP);
-            return Ok(());
-        }
-    }
-    Err(unknown_reader(tx, wanted, here)?)
+    to.places.push(path.clone());
+    Ok((path, readers, rank::GROUP))
+}
+
+/// Who has made something, or is on it.
+pub fn whose(view: &View, id: &Ref) -> Result<Option<String>> {
+    let agent: Option<Option<String>> = match id {
+        Ref::Task(id) => view.value("SELECT coalesce(agent, (SELECT agent FROM workspaces WHERE task = ?1 ORDER BY id DESC LIMIT 1)) FROM tasks WHERE id = ?1", (id,))?,
+        Ref::Change(id) => view.value("SELECT agent FROM changes WHERE id = ?1", (id,))?,
+        Ref::Submission(id) => view.value("SELECT agent FROM submissions WHERE id = ?1", (id,))?,
+        Ref::Workspace(id) => view.value("SELECT agent FROM workspaces WHERE id = ?1", (id,))?,
+        Ref::Message(id) => view.value("SELECT sender FROM messages WHERE id = ?1", (id,))?,
+        Ref::Checkpoint(_) => None,
+    };
+    Ok(agent.flatten())
 }
 
 fn unknown_reader(view: &View, wanted: &str, mut here: Vec<String>) -> Result<Error> {
@@ -237,8 +234,8 @@ fn unknown_reader(view: &View, wanted: &str, mut here: Vec<String>) -> Result<Er
     }
     let like = wanted.to_lowercase();
     here.sort_by_cached_key(|name| distance(&name.to_lowercase(), &like));
-    let doing = here.iter().take(6).map(|name| Ok(match work::current(view, name)?.and_then(|w| w.task).map(|id| view.task(id)).transpose()? {
-        Some(task) => format!("{name} ({} {})", task.id, short(&task.title, 40)),
+    let doing = here.iter().take(6).map(|name| Ok(match work::current(view, name)? {
+        Some(w) => format!("{name} ({})", work::doing(view, &w)?),
         None => name.clone(),
     }));
     let doing = doing.collect::<Result<Vec<_>>>()?;
@@ -247,7 +244,7 @@ fn unknown_reader(view: &View, wanted: &str, mut here: Vec<String>) -> Result<Er
 }
 
 /// How many letters differ between two names.
-fn distance(a: &str, b: &str) -> usize {
+pub fn distance(a: &str, b: &str) -> usize {
     let mut row: Vec<usize> = (0..=b.chars().count()).collect();
     for (i, x) in a.chars().enumerate() {
         let mut corner = std::mem::replace(&mut row[0], i + 1);
@@ -263,67 +260,71 @@ fn distance(a: &str, b: &str) -> usize {
 /// Whom an answer reaches. If it corrects something that was said to a file or directory, it takes
 /// its place there, and the id of the old one comes back.
 fn readers_of_answer(tx: &Tx, who: &Caller, m: &Message, asks: bool, to: &mut To) -> Result<Option<MessageId>> {
-    let places: Vec<String> = tx.column("SELECT path FROM places WHERE message = ?1", (m.id,))?;
-    let by_person = tx.agent(&m.sender)?.is_some_and(|agent| agent.person);
+    let is_at_place = tx.value::<i64>("SELECT 1 FROM places WHERE message = ?1 LIMIT 1", (m.id,))?.is_some();
     // What a person said stays until a person says something else.
-    let replaces = !places.is_empty() && !asks && !is_question(m) && (who.person || !by_person);
-    if replaces || m.sender == who.name {
-        for name in m.target.split(", ").filter(|name| !name.is_empty()) {
-            find_readers(tx, who, name, asks, to)?;
+    let replaces = is_at_place && !asks && !is_question(m) && (who.person || !tx.is_person(&m.sender)?);
+    let is_own = m.sender == who.name;
+    if replaces || is_own {
+        m.target.split(", ").filter(|name| !name.is_empty()).try_for_each(|name| add_readers(tx, who, name, asks, to))?;
+    } else if m.sender.is_empty() {
+        return Err(err!("no_reader", "{} is from the hub, which reads no messages.", m.id).next("Say who it is for: say --to <name>."));
+    }
+    if replaces {
+        to.reach([m.sender.clone()], rank::ANSWER);
+    } else {
+        to.places.clear();
+        if !is_own {
+            add_asker(tx, m, to)?;
         }
     }
-    if m.sender.is_empty() && !replaces {
-        return Err(err!("no_reader", "{} is from the hub, which reads no messages.", m.id).next("Say who it is for with to."));
-    }
-    if m.sender != who.name && !m.sender.is_empty() {
-        let known = std::mem::take(&mut to.target);
-        asker_of(tx, m, to)?;
-        if replaces {
-            to.target = known;
-        }
-    }
-    to.places = if replaces { places } else { vec![] };
     Ok(replaces.then_some(m.id))
 }
 
-/// An answer reaches whoever asked, and whoever goes on with their work if they are gone.
-fn asker_of(tx: &Tx, m: &Message, to: &mut To) -> Result<()> {
-    let by_person = tx.agent(&m.sender)?.is_some_and(|agent| agent.person);
+fn add_asker(tx: &Tx, m: &Message, to: &mut To) -> Result<()> {
+    let by_person = tx.is_person(&m.sender)?;
+    to.person |= by_person;
+    // "all" had them in it already.
+    if !to.readers.contains_key(&m.sender) {
+        to.target.push(if by_person { "person".into() } else { m.sender.clone() });
+    }
+    to.reach(asker(tx, m)?, rank::ANSWER);
+    Ok(())
+}
+
+/// Whoever wants to know, and whoever goes on with their work if they are gone.
+pub fn asker(tx: &Tx, m: &Message) -> Result<Vec<String>> {
     let mut readers = vec![m.sender.clone()];
-    if !by_person && !tx.project.is_here(&m.sender) {
+    if !tx.project.is_here(&m.sender) && !tx.is_person(&m.sender)? {
         readers.extend(m.task.map(|id| tx.task(id)).transpose()?.and_then(|task| task.agent));
     }
-    to.person |= by_person;
-    to.add(if by_person { "person" } else { &m.sender }, readers, rank::ANSWER);
-    Ok(())
+    Ok(readers)
 }
 
 /// What the sender can't know: who gets it, who is gone, and who could answer instead.
 fn tell_sender(tx: &Tx, a: &Say, to: &To, asks: bool, reply: &mut Reply) -> Result<()> {
+    if to.person {
+        return Ok(());
+    }
     let readers: Vec<&String> = to.readers.keys().collect();
-    let as_asked = readers.len() == 1 && (a.to.as_deref() == Some(readers[0]) || a.to.is_none());
-    if !as_asked && !to.person {
+    if readers.len() != 1 || a.to.as_ref().is_some_and(|to| to != readers[0]) {
         reply.put("to", some(&readers, 10));
     }
     let mut away = vec![];
-    if !to.person {
-        for name in readers.iter().copied().filter(|name| !tx.project.is_here(name)).take(3) {
-            let seen = tx.agent(name)?.map_or(0, |agent| agent.seen);
-            let task = tx.value::<TaskId>("SELECT task FROM workspaces WHERE agent = ?1 AND task IS NOT NULL ORDER BY id DESC LIMIT 1", (name,))?.map(|id| tx.task(id)).transpose()?;
-            let next = task.and_then(|task| Some((task.id, task.agent.filter(|agent| agent != name && task.state == TaskState::Taken)?)));
-            let instead = match next {
-                Some((task, agent)) => format!("{agent} goes on with their {task}"),
-                None => format!("Here now: {}", some(here(tx)?, 5)),
-            };
-            away.push(format!("{name} was last here {} ago. {instead}.", ago(seen)));
-        }
+    for name in readers.iter().copied().filter(|name| !tx.project.is_here(name)).take(3) {
+        let last = tx.agent(name)?.map_or(0, |agent| agent.seen);
+        let next: Option<(TaskId, String)> = tx.row("SELECT t.id, t.agent FROM workspaces w JOIN tasks t ON t.id = w.task WHERE w.agent = ?1 AND t.state = 'taken' AND t.agent <> ?1 ORDER BY w.id DESC LIMIT 1", (name,))?;
+        let instead = match next {
+            Some((task, agent)) => format!("{agent} goes on with their {task}"),
+            None => format!("Here now: {}", some(here(tx)?, 5)),
+        };
+        away.push(format!("{name} was last here {} ago. {instead}.", ago(last)));
     }
     reply.put("away", away);
-    if readers.is_empty() && !to.person {
-        reply.put("next", match (asks, to.task) {
-            (_, Some(task)) => format!("Nobody is on {task}. Whoever takes it will read this."),
-            (false, None) if !to.places.is_empty() => "Nobody is there now. Whoever works there later gets this.".into(),
-            _ => "Nobody is there who could answer. Decide yourself, and go on.".to_string(),
+    if readers.is_empty() {
+        reply.put("next", match to.task {
+            Some(task) => format!("Nobody is on {task}. Whoever takes it will read this."),
+            None if !asks && !to.places.is_empty() => "Nobody is there now. Whoever works there later gets this.".into(),
+            None => "Nobody is there who could answer. Decide yourself, and go on.".into(),
         });
     }
     Ok(())
@@ -338,12 +339,14 @@ pub fn here(view: &View) -> Result<Vec<String>> {
     Ok(agents)
 }
 
-/// Everyone in a task: who is on it, who made it, who has talked about it, and who reviews it.
+/// Everyone in a task: who is on it or on a part of it, who made it, who has talked about it, and
+/// who reviews it.
 fn those_in(view: &View, task: &Task) -> Result<Vec<String>> {
     view.column(
         "SELECT name FROM agents WHERE NOT person AND name IN (
            SELECT ?2 UNION SELECT ?3 UNION SELECT sender FROM messages WHERE task = ?1
            UNION SELECT agent FROM workspaces WHERE task = ?1 AND state = 'active'
+           UNION SELECT t.agent FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = ?1 AND t.state = 'taken'
            UNION SELECT r.agent FROM submissions s JOIN reviews r ON r.submission = s.id WHERE s.task = ?1 AND s.state = 'open')",
         (task.id, &task.agent, &task.made_by),
     )
@@ -351,8 +354,8 @@ fn those_in(view: &View, task: &Task) -> Result<Vec<String>> {
 
 /// A path that is there or was, as it is written in the database. "." is the whole project. Of a
 /// pattern it is the directory that everything lies in: "src/**/*.rs" is src.
-fn known_path(view: &View, text: &str) -> Result<Option<String>> {
-    let parts = text.split(':').next().unwrap_or_default().split('/').filter(|part| !["", "."].contains(part));
+fn known_path(view: &View, who: &Caller, text: &str) -> Result<Option<String>> {
+    let parts = names::in_project(&who.name, text).split(':').next().unwrap_or_default().split('/').filter(|part| !["", "."].contains(part));
     let path = parts.take_while(|part| !part.contains(['*', '?', '{'])).collect::<Vec<_>>().join("/");
     if path.is_empty() {
         return Ok(text.starts_with(['.', '/', '*']).then(|| ".".into()));
@@ -375,33 +378,14 @@ fn workers(view: &View, path: &str) -> Result<Vec<String>> {
          WHERE (p.path = ?1 OR (p.path > ?2 AND p.path < ?3)) AND w.state = 'active'",
         (path, from, to),
     )?;
-    let within = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
     for task in view.all::<Task>("WHERE state = 'taken'", ())? {
-        if names::paths(&format!("{} {}", task.title, task.spec)).iter().any(|named| within(named, path) || within(path, named)) {
+        if names::paths(&format!("{} {}", task.title, task.spec)).iter().any(|named| near::is_in(named, path) || near::is_in(path, named)) {
             agents.extend(task.agent);
         }
     }
     agents.sort_unstable();
     agents.dedup();
     Ok(agents)
-}
-
-/// Who edits a file that has this function or type, and which file that is.
-fn definitions(view: &View, name: &str) -> Result<Vec<(String, String)>> {
-    let last = name.rsplit("::").next().unwrap_or(name).as_bytes();
-    let mut found = vec![];
-    for w in view.all::<Workspace>("WHERE id IN (SELECT workspace FROM edits)", ())? {
-        for path in view.column::<String>("SELECT p.path FROM edits e JOIN paths p ON p.id = e.path WHERE e.workspace = ?1 ORDER BY p.path", (w.id,))? {
-            let Some(file) = find(view, w.tree, &path)? else { continue };
-            let text = view.blob(file.hash)?;
-            let has_it = text.windows(last.len()).any(|part| part == last)
-                && knujia_code::outline(&path, &text).iter().any(|s| s.name == name || s.name.strip_suffix(name).is_some_and(|rest| rest.ends_with("::")));
-            if has_it {
-                found.push((w.agent.clone(), path));
-            }
-        }
-    }
-    Ok(found)
 }
 
 // --- Delivering ---
@@ -426,7 +410,8 @@ pub fn message(from: &str) -> Message {
 
 pub fn deliver(tx: &Tx, m: &Message, readers: &[(&str, i64)]) -> Result<MessageId> {
     let id = MessageId(tx.insert(
-        "INSERT INTO messages (sender, target, text, task, reply_to, options, about, state, agent, due, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO messages (sender, target, text, task, reply_to, options, about, state, agent, due, at, workspace)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, (SELECT workspace FROM agents WHERE name = ?1))",
         (&m.sender, &m.target, &m.text, m.task, m.reply_to, &m.options, &m.about, m.state, &m.agent, m.due, m.at),
     )?);
     readers.iter().try_for_each(|(name, rank)| give(tx, id, name, *rank))?;
@@ -443,31 +428,43 @@ pub fn give(tx: &Tx, id: MessageId, name: &str, rank: i64) -> Result<()> {
     Ok(())
 }
 
-/// Tells some agents something. `from` is empty if the hub itself says it.
-pub fn tell(tx: &Tx, from: &str, to: &[impl AsRef<str>], text: &str, task: Option<TaskId>) -> Result<Option<MessageId>> {
-    if to.is_empty() {
-        return Ok(None);
+/// Something to know about a task: for those in it now, and for whoever takes it later.
+pub fn note(tx: &Tx, who: &Caller, task: &Task, text: &str) -> Result<()> {
+    let readers = those_in(tx, task)?;
+    let readers: Vec<_> = readers.iter().filter(|name| **name != who.name).map(|name| (name.as_str(), rank::DIRECT)).collect();
+    deliver(tx, &Message { target: task.id.to_string(), text: text.into(), task: Some(task.id), ..message(&who.name) }, &readers).map(drop)
+}
+
+/// Tells some agents something, from the hub itself.
+pub fn tell(tx: &Tx, to: &[impl AsRef<str>], text: &str, task: Option<TaskId>) -> Result<()> {
+    tell_about(tx, to, String::new(), text, task)
+}
+
+/// `target` says what it is about, for whoever looks for it later. Nobody reads that.
+pub fn tell_about(tx: &Tx, to: &[impl AsRef<str>], target: String, text: &str, task: Option<TaskId>) -> Result<()> {
+    let readers: Vec<_> = to.iter().map(|name| (name.as_ref(), rank::HUB)).collect();
+    if !readers.is_empty() {
+        deliver(tx, &Message { target, text: text.into(), task, ..message("") }, &readers)?;
     }
-    let target = if from.is_empty() { String::new() } else { to.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(", ") };
-    let rank = if from.is_empty() { rank::HUB } else { rank::GROUP };
-    let readers: Vec<_> = to.iter().map(|name| (name.as_ref(), rank)).collect();
-    deliver(tx, &Message { target, text: text.into(), task, ..message(from) }, &readers).map(Some)
+    Ok(())
 }
 
 /// Tells how things stand with something, such as S5. What the readers haven't heard about it yet
 /// is worthless now, so they never will.
 pub fn update(tx: &Tx, to: &[impl AsRef<str>], thing: impl Display, text: &str, task: Option<TaskId>) -> Result<()> {
     let target = thing.to_string();
-    for name in to {
-        tx.run(
-            "UPDATE receipts SET read = ?1 WHERE agent = ?2 AND read IS NULL
-             AND message IN (SELECT m.id FROM receipts r INDEXED BY receipts_unread JOIN messages m ON m.id = r.message WHERE r.agent = ?2 AND r.read IS NULL AND r.rank = ?3 AND m.target = ?4)",
-            (now(), name.as_ref(), rank::HUB, &target),
-        )?;
-    }
-    let readers: Vec<_> = to.iter().map(|name| (name.as_ref(), rank::HUB)).collect();
-    deliver(tx, &Message { target, text: text.into(), task, ..message("") }, &readers)?;
-    Ok(())
+    to.iter().try_for_each(|name| settled(tx, name.as_ref(), &target))?;
+    tell_about(tx, to, target, text, task)
+}
+
+/// They know how things stand with it, so no news about it comes any more.
+pub fn settled(tx: &Tx, name: &str, thing: impl Display) -> Result<()> {
+    tx.run(
+        "UPDATE receipts SET read = ?1 WHERE agent = ?2 AND read IS NULL
+         AND message IN (SELECT m.id FROM receipts r INDEXED BY receipts_unread JOIN messages m ON m.id = r.message WHERE r.agent = ?2 AND r.read IS NULL AND r.rank = ?3 AND m.target = ?4)",
+        (now(), name, rank::HUB, thing.to_string()),
+    )
+    .map(drop)
 }
 
 // --- News ---
@@ -483,19 +480,14 @@ const MOST_TEXT: usize = 6_000;
 impl Project {
     /// The answers to these calls have arrived, and so has the news in them.
     pub fn heard(&self, who: &str, calls: &[&str]) -> Result<()> {
-        let news = self.read(|view| {
-            let mut news = vec![];
-            for call in calls {
-                if view.value::<i64>("SELECT 1 FROM receipts INDEXED BY receipts_given WHERE agent = ?1 AND given = ?2 AND read IS NULL LIMIT 1", (who, call))?.is_some() {
-                    news.push(*call);
-                }
-            }
-            Ok(news)
-        })?;
-        if news.is_empty() {
+        const GIVEN: &str = "receipts INDEXED BY receipts_given";
+        const IN_IT: &str = "WHERE agent = ?1 AND given = ?2 AND read IS NULL";
+        // Nearly always there was nothing in them, and reading is free.
+        let has_news = |call: &str| self.read(|view| Ok(view.value::<i64>(&format!("SELECT 1 FROM {GIVEN} {IN_IT} LIMIT 1"), (who, call))?.is_some())).unwrap_or(true);
+        if !calls.iter().any(|call| has_news(call)) {
             return Ok(());
         }
-        self.write(|tx| news.iter().try_for_each(|call| tx.run("UPDATE receipts INDEXED BY receipts_given SET read = ?1 WHERE agent = ?2 AND given = ?3 AND read IS NULL", (now(), who, call)).map(drop)))
+        self.write(|tx| calls.iter().try_for_each(|call| tx.run(&format!("UPDATE {GIVEN} SET read = ?3 {IN_IT}"), (who, call, now())).map(drop)))
     }
 }
 
@@ -504,8 +496,8 @@ impl Project {
 pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
     let me = &ctx.who.name;
     let wakes = match waiting {
-        // It waits for a certain answer, and not for gossip.
-        Some(Call::Say(_)) => rank::DIRECT,
+        // It waits for how it went, and not for gossip.
+        Some(Call::Land(_)) => rank::DIRECT,
         _ => i64::MAX,
     };
     const NEW: &str = "r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2)";
@@ -521,22 +513,18 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     ctx.project.write(|tx| {
-        let since = now() - ON_ITS_WAY;
-        let next: Vec<Message> = tx.all(&format!("JOIN receipts r ON r.message = messages.id WHERE {NEW} ORDER BY r.rank, r.message LIMIT ?3"), (me, since, MOST as i64))?;
+        let next: Vec<Message> = tx.all(&format!("JOIN receipts r ON r.message = messages.id WHERE {NEW} ORDER BY r.rank, r.message LIMIT ?3"), (me, now() - ON_ITS_WAY, MOST as i64 + 1))?;
         let mut lines: Vec<String> = vec![];
         for m in &next {
             let line = line(tx, m, me, MOST_OF_ONE)?;
-            if !lines.is_empty() && lines.iter().map(String::len).sum::<usize>() + line.len() > MOST_TEXT {
+            if lines.len() == MOST || !lines.is_empty() && lines.iter().map(String::len).sum::<usize>() + line.len() > MOST_TEXT {
+                lines.push("There is more with your next call.".into());
                 break;
             }
             // Without an id there is no way to know whether it arrives.
             let read = ctx.id.is_empty().then(now);
             tx.run("UPDATE receipts SET given = ?1, at = ?2, read = ?3 WHERE agent = ?4 AND message = ?5", (ctx.id, now(), read, me, m.id))?;
             lines.push(line);
-        }
-        let more = tx.value::<i64>(&format!("SELECT count(*) FROM (SELECT 1 FROM receipts r WHERE {NEW} LIMIT 100)"), (me, since))?.unwrap_or_default();
-        if more > 0 {
-            lines.push(format!("{} more with your next call.", if more < 100 { more.to_string() } else { "Over 99".into() }));
         }
         Ok(lines)
     })
@@ -552,13 +540,13 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
     if m.sender.is_empty() {
         return Ok(m.text.clone());
     }
-    let person = view.agent(&m.sender)?.is_some_and(|agent| agent.person);
+    let person = view.is_person(&m.sender)?;
     let mut line = format!("{} from {}{}", m.id, m.sender, if person { " (a person)" } else { "" });
     // What isn't true any more is better forgotten than quoted.
     match m.reply_to.map(|id| view.message(id)).transpose()?.filter(|original| !original.sender.is_empty() && original.state != Talk::Replaced) {
         Some(original) => {
             let whose = if original.sender == reader { "your".into() } else { format!("{}'s", original.sender) };
-            line += &format!(" to {whose} {} \"{}\"", original.id, one_line(&original.text, 60));
+            line += &format!(" to {whose} {} \"{}\"", original.id, crate::show::one_line(&original.text, 60));
             // The team went on without them, with the first option.
             if person && view.value::<i64>("SELECT 1 FROM messages WHERE reply_to = ?1 AND sender = ''", (original.id,))?.is_some() {
                 line += ", which had gone on without an answer. This one counts";
@@ -571,23 +559,19 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
         line += &format!(", {} ago", ago(m.at));
     }
     if !m.about.is_empty() {
-        line += &format!(", about {}", one_line(&m.about, 500));
+        line += &format!(", about {}", crate::show::one_line(&m.about, 500));
     }
     line += &format!(": {}", short(&m.text, most).replace('\n', "\n> "));
     if m.text.chars().nth(most).is_some() {
         line += &format!(" (all of it: show {})", m.id);
     }
     if !m.options.is_empty() {
-        line += &format!("\nTo choose from: {}", one_line(&m.options.join(" | "), 1_000));
+        line += &format!("\nTo choose from: {}", crate::show::one_line(&m.options.join(" | "), 1_000));
     }
     if person && m.state == Talk::Open && let Some(agent) = &m.agent {
-        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say with reply_to={0}, in plain words. If there is something to build, make it a goal: task with asked_in={0}.", m.id) };
+        line += &if agent != reader { format!("\n{agent} answers them.") } else { format!("\nYou answer them: say --reply_to {0}, in plain words. If there is something to build, make it a goal: task --asked_in {0}.", m.id) };
     }
     Ok(line)
-}
-
-fn one_line(text: &str, most: usize) -> String {
-    short(text, most).replace('\n', " ")
 }
 
 // --- What was said before ---
@@ -605,39 +589,27 @@ pub fn thread(view: &View, task: TaskId) -> Result<Vec<String>> {
 }
 
 /// What whoever works on these files should know: what was said to them, and to the directories they
-/// are in. The most fitting first.
+/// are in. What people said first, and then what was said to the longest path, which fits best.
 pub fn about(view: &View, paths: &[String]) -> Result<Vec<String>> {
-    // How far away from one of the files something was said.
-    let mut near: HashMap<MessageId, usize> = HashMap::new();
-    let mut looked_at: HashMap<&str, usize> = HashMap::new();
-    for path in paths.iter().take(200) {
+    let paths = || paths.iter().take(200).map(String::as_str);
+    let above = paths().flat_map(|path| std::iter::successors(Some(path), |path| path.rsplit_once('/').map(|(above, _)| above)));
+    let mut said: Vec<(MessageId, usize)> = vec![];
+    for path in above.chain(["."]).collect::<BTreeSet<_>>() {
+        said.extend(view.column("SELECT message FROM places WHERE path = ?1 ORDER BY message DESC LIMIT 20", (path,))?.into_iter().map(|id| (id, path.len())));
+    }
+    for path in paths() {
         let (from, to) = below(path);
-        for id in view.column("SELECT message FROM places WHERE path > ?1 AND path < ?2 LIMIT 20", (from, to))? {
-            near.insert(id, 0);
-        }
-        let above = std::iter::successors(Some(path.as_str()), |path| path.rsplit_once('/').map(|(above, _)| above));
-        for (steps, path) in above.enumerate() {
-            let known = looked_at.entry(path).or_insert(steps);
-            *known = steps.min(*known);
-        }
+        said.extend(view.column("SELECT message FROM places WHERE path > ?1 AND path < ?2 LIMIT 20", (from, to))?.into_iter().map(|id| (id, usize::MAX)));
     }
-    looked_at.insert(".", usize::MAX);
-    for (path, steps) in looked_at {
-        for id in view.column("SELECT message FROM places WHERE path = ?1 ORDER BY message DESC LIMIT 20", (path,))? {
-            let known = near.entry(id).or_insert(steps);
-            *known = steps.min(*known);
-        }
-    }
-    let mut found = vec![];
-    for (id, steps) in near {
+    let mut found = BTreeMap::new();
+    for (id, length) in said {
         let m = view.message(id)?;
         if m.state != Talk::Replaced && !is_question(&m) {
-            let person = view.agent(&m.sender)?.is_some_and(|agent| agent.person);
-            found.push((!person, steps, std::cmp::Reverse(id), m));
+            found.insert((!view.is_person(&m.sender)?, Reverse(length), Reverse(id)), m);
         }
     }
-    found.sort_by_key(|(person, steps, id, _)| (*person, *steps, *id));
-    found.iter().take(5).map(|(.., m)| line(view, m, "", MOST_OF_OLD)).collect()
+    let mut told = BTreeSet::new();
+    found.values().filter(|m| told.insert(m.id)).take(5).map(|m| line(view, m, "", MOST_OF_OLD)).collect()
 }
 
 /// Somebody wants to know something. Questions are no use to those who come later.

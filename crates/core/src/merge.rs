@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 /// One disagreement in a file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,13 +74,6 @@ const BASE: &str = "||||||| before";
 const SPLIT: &str = "=======";
 const CLOSE: &str = ">>>>>>> trunk: ";
 
-fn is_marker(line: &[u8]) -> bool {
-    line.starts_with(OPEN.as_bytes())
-        || line.starts_with(CLOSE.as_bytes())
-        || line.trim_ascii_end() == BASE.as_bytes()
-        || line.trim_ascii_end() == SPLIT.as_bytes()
-}
-
 pub fn has_markers(text: &[u8]) -> bool {
     lines(text).iter().any(|line| line.starts_with(OPEN.as_bytes()) || line.starts_with(CLOSE.as_bytes()) || line.trim_ascii_end() == BASE.as_bytes())
 }
@@ -91,20 +85,83 @@ pub fn merge_text(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels) -> T
     merge_text_inner(base, yours, trunk, labels, true, false)
 }
 
+/// An older collision that nobody has settled: where its four markers stand.
+struct Block {
+    open: usize,
+    base: usize,
+    split: usize,
+    close: usize,
+}
+
+/// All that are complete. Anything else that looks like a marker is text: half of one that somebody
+/// left, or an example in a document. If one marker could be two lines, more of it counts as written by
+/// somebody, and less as what was there before.
+fn marker_blocks(lines: &[&[u8]]) -> Vec<Block> {
+    let mut blocks = vec![];
+    // The last line that may begin one, the last two that may be its first half, and what only lacks its
+    // end. The other half of whatever begins after that may never come.
+    let (mut open, mut half, mut nearly) = (None, None, None);
+    for (i, line) in lines.iter().enumerate() {
+        match line.trim_ascii_end() {
+            _ if line.starts_with(OPEN.as_bytes()) => open = Some(i),
+            l if l == BASE.as_bytes() => half = open.map(|open| (open, i)).or(half),
+            l if l == SPLIT.as_bytes() && let Some((open_at, base)) = half => {
+                nearly = Some(Block { open: open_at, base, split: i, close: i });
+                (open, half) = (None, None);
+            }
+            _ if line.starts_with(CLOSE.as_bytes()) => {
+                blocks.extend(nearly.take().map(|block| Block { close: i, ..block }));
+                (open, half) = (None, None);
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// Three versions of the same lines without the markers of older collisions: of the first what was there
+/// before, and of the others both of the versions between them. A collision inside the markers of another
+/// one would have the same lines in it several times, and nobody could tell which of them count.
+fn without_markers<'a>(versions: [&[&'a [u8]]; 3]) -> [Vec<&'a [u8]>; 3] {
+    let blocks = versions.map(marker_blocks);
+    let texts = [0, 1, 2].map(|i| blocks[i].iter().map(|b| &versions[i][b.open..=b.close]).collect::<HashSet<_>>());
+    [0, 1, 2].map(|i| {
+        let (mut left, mut done) = (vec![], 0);
+        for b in &blocks[i] {
+            // What all three have has nothing to do with this.
+            if texts.iter().all(|texts| texts.contains(&versions[i][b.open..=b.close])) {
+                continue;
+            }
+            left.extend_from_slice(&versions[i][done..b.open]);
+            if i == 0 {
+                left.extend_from_slice(&versions[i][b.base + 1..b.split]);
+            } else {
+                left.extend_from_slice(&versions[i][b.open + 1..b.base]);
+                left.extend_from_slice(&versions[i][b.split + 1..b.close]);
+            }
+            done = b.close + 1;
+        }
+        left.extend_from_slice(&versions[i][done..]);
+        left
+    })
+}
+
 fn push_unique(list: &mut Vec<String>, note: &str) {
     if !list.iter().any(|s| s == note) {
         list.push(note.to_string());
     }
 }
 
+/// How many collisions of a document are worth a look. Each look reads all of it.
+const DOC_COLLISIONS: usize = 100;
+
 fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, allow_moved: bool, doc: bool) -> TextMerge {
     let base = lines(base);
     let (mut y, mut t) = (Side::new(&base, yours), Side::new(&base, trunk));
-    if has_markers(yours) {
-        y.keep_marker_blocks_whole();
-    }
-    if has_markers(trunk) {
-        t.keep_marker_blocks_whole();
+    let blocks = marker_blocks(&base);
+    for side in [&mut y, &mut t] {
+        side.keep_whole(&marker_blocks(&side.lines), |h| Hunk { a: h.b, b: h.a });
+        side.keep_whole(&blocks, |h| h);
     }
     // If one side moved a unique block (>= 4 non-blank lines) elsewhere in the file while the
     // other side edited inside that block, carry the edit to the block's new location first.
@@ -117,6 +174,7 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, al
     let mut resolved = vec![];
     // Everything in the base before this is dealt with.
     let mut done = 0;
+    let mut asked = 0..DOC_COLLISIONS;
     let mut last_side = None;
     let mut last_hunk_nonblank: Vec<&[u8]> = vec![];
     while let Some(start) = [y.next(), t.next()].into_iter().flatten().map(|h| h.a.start).min() {
@@ -183,7 +241,7 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, al
         } else if let Some((lines_out, why)) = resolve_certain(old, mine, theirs) {
             push_unique(&mut resolved, why);
             out.extend_owned(&lines_out);
-        } else if doc && let Some((lines_out, why)) = resolve_doc(&base, start, old, mine, theirs) {
+        } else if doc && asked.next().is_some() && let Some((lines_out, why)) = resolve_doc(&base, start..end, [(&y.lines, y_start..y.position(end)), (&t.lines, t_start..t.position(end))]) {
             push_unique(&mut resolved, why);
             out.extend_owned(&lines_out);
         } else {
@@ -191,7 +249,36 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, al
         }
     }
     out.extend(&base[done..]);
+    if moved_apart([&base, &y.lines, &t.lines], &out.text) {
+        return whole_conflict(&base.concat(), yours, trunk, labels);
+    }
     TextMerge { text: out.text, regions, resolved }
+}
+
+/// Whether both sides moved the same line, but to different places: every version has it once, and the
+/// result twice. What is between markers is looked at anyway.
+fn moved_apart(versions: [&[&[u8]]; 3], merged: &[u8]) -> bool {
+    let mut twice = count(&lines(merged), |line| !line.trim_ascii().is_empty());
+    twice.retain(|_, count| *count == 2);
+    !twice.is_empty() && {
+        let counts = versions.map(|version| count(version, |line| twice.contains_key(line)));
+        twice.keys().any(|line| counts.iter().all(|count| count.get(line) == Some(&1)))
+    }
+}
+
+/// How often each of the lines asked for is there outside of markers. Only between them counts as once.
+fn count<'a>(lines: &[&'a [u8]], wanted: impl Fn(&[u8]) -> bool) -> HashMap<&'a [u8], usize> {
+    let mut count = HashMap::new();
+    let blocks = marker_blocks(lines);
+    let mut from = 0;
+    for (open, next) in blocks.iter().map(|b| (b.open, b.close + 1)).chain([(lines.len(), 0)]) {
+        lines[from..open].iter().filter(|line| wanted(line)).for_each(|line| *count.entry(*line).or_insert(0) += 1);
+        from = next;
+    }
+    for line in blocks.iter().flat_map(|b| &lines[b.open..b.close]).filter(|line| wanted(line)) {
+        count.entry(*line).or_insert(1);
+    }
+    count
 }
 
 /// Emits a conflict minimizing its scope zealously: lines common to both sides at the edges OR
@@ -206,14 +293,14 @@ fn emit_conflict_zealous(
     out: &mut Out,
     regions: &mut Vec<Region>,
 ) {
-    let mut head = mine.iter().zip(theirs).take_while(|(a, b)| a == b).count();
-    let mut tail = mine[head..].iter().rev().zip(theirs[head..].iter().rev()).take_while(|(a, b)| a == b).count();
-    // Never trim into or split across existing conflict markers: keep every older marker block whole.
-    let marked = old.iter().chain(mine).chain(theirs).any(|l| is_marker(l));
-    if marked {
-        head = mine[..head].iter().take_while(|l| !is_marker(l)).count();
-        tail = mine[mine.len() - tail..].iter().rev().take_while(|l| !is_marker(l)).count();
+    let marked = mine;
+    let [old, mine, theirs] = &without_markers([old, mine, theirs]);
+    if mine == theirs && mine.len() < marked.len() {
+        // The same collision on both sides, under other names. Nobody has settled it.
+        return out.extend(marked);
     }
+    let head = mine.iter().zip(theirs).take_while(|(a, b)| a == b).count();
+    let tail = mine[head..].iter().rev().zip(theirs[head..].iter().rev()).take_while(|(a, b)| a == b).count();
     out.extend(&mine[..head]);
     let old_head = old.iter().zip(&mine[..head]).take_while(|(a, b)| a == b).count();
     let old_tail = old[old_head..]
@@ -227,25 +314,6 @@ fn emit_conflict_zealous(
     let t = &theirs[head..theirs.len() - tail];
 
     let text = |ls: &[&[u8]]| String::from_utf8_lossy(&ls.concat()).into_owned();
-    if marked {
-        regions.push(Region {
-            line: out.count + 1,
-            your_line: y_start + head + 1,
-            base: text(o),
-            yours: text(m),
-            trunk: text(t),
-        });
-        out.marker(OPEN, &labels.yours);
-        out.extend(m);
-        out.marker(BASE, "");
-        out.extend(o);
-        out.marker(SPLIT, "");
-        out.extend(t);
-        out.marker(CLOSE, &labels.trunk);
-        out.extend(&mine[mine.len() - tail..]);
-        return;
-    }
-
     let (first, swapped) = if m <= t { (m, false) } else { (t, true) };
     let second = if swapped { m } else { t };
     let raw = hunks(first, second);
@@ -344,36 +412,25 @@ impl<'a> Side<'a> {
         }
     }
 
-    /// Coalesces any hunks that overlap an existing `<<<<<<< ... >>>>>>>` block so a merge never
-    /// cuts through older conflict markers.
-    fn keep_marker_blocks_whole(&mut self) {
-        let mut spans = vec![];
-        let mut depth = 0usize;
-        let mut start = 0usize;
-        for (i, line) in self.lines.iter().enumerate() {
-            if line.starts_with(OPEN.as_bytes()) {
-                if depth == 0 {
-                    start = i;
-                }
-                depth += 1;
-            } else if line.starts_with(CLOSE.as_bytes()) && depth > 0 {
-                depth -= 1;
-                if depth == 0 {
-                    spans.push((start, i + 1));
-                }
+    /// Makes one change of all that touch a block, and of the whole block. `turn` gives a change with the
+    /// range first in which the blocks are, and back.
+    fn keep_whole(&mut self, blocks: &[Block], turn: fn(Hunk) -> Hunk) {
+        let mut blocks = blocks.iter().peekable();
+        let mut whole: Vec<Hunk> = vec![];
+        for mut h in std::mem::take(&mut self.hunks).into_iter().map(turn) {
+            // The last one has grown over a block that this one is in too.
+            if let Some(last) = whole.pop_if(|last| last.a.end > h.a.start) {
+                let end = last.a.end.max(h.a.end);
+                h = Hunk { a: last.a.start..end, b: last.b.start..h.b.end + (end - h.a.end) };
             }
+            while blocks.next_if(|block| block.close < h.a.start).is_some() {}
+            while let Some(block) = blocks.next_if(|block| block.open < h.a.end) {
+                let (start, end) = (h.a.start.min(block.open), h.a.end.max(block.close + 1));
+                h = Hunk { a: start..end, b: h.b.start - (h.a.start - start)..h.b.end + (end - h.a.end) };
+            }
+            whole.push(h);
         }
-        for (ms, me) in spans {
-            let Some(first) = self.hunks.iter().position(|h| h.b.end > ms && h.b.start < me) else {
-                continue;
-            };
-            let last = self.hunks.iter().rposition(|h| h.b.end > ms && h.b.start < me).expect("first exists");
-            let b_start = self.hunks[first].b.start.min(ms);
-            let a_start = self.hunks[first].a.start - (self.hunks[first].b.start - b_start);
-            let b_end = self.hunks[last].b.end.max(me);
-            let a_end = self.hunks[last].a.end + (b_end - self.hunks[last].b.end);
-            self.hunks.splice(first..=last, [Hunk { a: a_start..a_end, b: b_start..b_end }]);
-        }
+        self.hunks = whole.into_iter().map(turn).collect();
     }
 
     /// Takes the changes in or touching a range of the base that ends at `end`.
@@ -1489,11 +1546,44 @@ fn first_nonblank<'a>(ls: &[&'a [u8]]) -> Option<&'a [u8]> {
     ls.iter().map(|l| l.trim_ascii()).find(|l| !l.is_empty())
 }
 
+/// The headings that what comes next is under, the nearest first.
+fn doc_under<'a>(before: &[&'a [u8]]) -> Vec<&'a [u8]> {
+    let mut level = usize::MAX;
+    let mut under = vec![];
+    for line in before.iter().rev() {
+        if let Some(outer) = doc_heading_level(line).filter(|outer| *outer < level) {
+            level = outer;
+            under.push(line.trim_ascii());
+        }
+    }
+    under
+}
+
+/// Whether the last item or section in `ls` ends there, and doesn't go on in what is `after` it. A
+/// blank line that was there before can cut a new entry in two, and its first half looks whole.
+fn doc_whole(ls: &[&[u8]], after: &[&[u8]]) -> bool {
+    let Some(next) = after.iter().find(|l| !l.trim_ascii().is_empty()) else { return true };
+    let next_level = doc_heading_level(next);
+    if let Some(level) = doc_section_level(ls) {
+        return next_level.is_some_and(|next| next <= level);
+    }
+    let indent = |l: &[u8]| l.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    match ls.iter().rev().find_map(|l| doc_bullet_indent(l)) {
+        Some(bullet) => next_level.is_some() || indent(next) <= bullet,
+        None => true,
+    }
+}
+
+/// The lines that begin something: an item, a section, or that are all there is to it.
+fn doc_openings<'a>(ls: &[&'a [u8]]) -> HashSet<&'a [u8]> {
+    ls.iter().filter(|l| doc_bullet_indent(l).is_some() || doc_heading_level(l).is_some() || is_adoc_include(l)).map(|l| l.trim_ascii()).collect()
+}
+
 fn doc_distinct(base: &[&[u8]], a: &[&[u8]], b: &[&[u8]]) -> bool {
     let (Some(fa), Some(fb)) = (first_nonblank(a), first_nonblank(b)) else {
         return false;
     };
-    if fa == fb {
+    if fa == fb || !doc_openings(a).is_disjoint(&doc_openings(b)) {
         return false;
     }
     // Never duplicate an entry whose opening line still exists in `base` unless one side moved it
@@ -1576,9 +1666,16 @@ fn table_row_key(line: &[u8]) -> Option<&[u8]> {
 /// Resolves conflicts in structured documentation files (Markdown, AsciiDoc, reStructuredText)
 /// when both sides add or edit independent bullet items, heading sections, table rows, or
 /// AsciiDoc includes.
-fn resolve_doc(base: &[&[u8]], start: usize, old: &[&[u8]], mine: &[&[u8]], theirs: &[&[u8]]) -> Option<(Vec<Vec<u8>>, &'static str)> {
+fn resolve_doc(base: &[&[u8]], at: Range<usize>, sides: [(&[&[u8]], Range<usize>); 2]) -> Option<(Vec<Vec<u8>>, &'static str)> {
+    let old = &base[at.clone()];
+    let [mine, theirs] = sides.each_ref().map(|(ls, at)| &ls[at.clone()]);
     // Never auto-merge into an empty document or inside a fenced code block.
-    if base.iter().all(|l| l.trim_ascii().is_empty()) || !fences_balanced(&base[..start]) {
+    if base.iter().all(|l| l.trim_ascii().is_empty()) || !fences_balanced(&base[..at.start]) {
+        return None;
+    }
+    // What was unreleased when one side wrote about it is under a release now.
+    let [under_mine, under_theirs] = sides.each_ref().map(|(ls, at)| doc_under(&ls[..at.start]));
+    if under_mine != under_theirs || sides.iter().any(|(ls, at)| !doc_whole(&ls[at.clone()], &ls[at.end..])) {
         return None;
     }
     if old.is_empty() {
@@ -1746,6 +1843,9 @@ pub trait Syntax {
     fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool>;
     /// Merges three versions by what they mean, or gives up.
     fn merge(&self, path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>>;
+    /// Whether what the lines came to says nothing twice. If any of them collided it also has to have
+    /// all it needs from both sides.
+    fn is_sound(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], collided: bool) -> bool;
 }
 
 /// Merges one file that both sides changed.
@@ -1774,10 +1874,30 @@ pub fn merge_file(source: &dyn Source, path: &str, base: Option<FileRef>, yours:
     {
         merged = with_syntax(syntax, path, &b, &y, &t, base.is_some(), &labels, merged);
     }
+    if !doc && !merged.resolved.is_empty() && rests_on_what_is_gone(&b, &y, &t) {
+        merged = whole_conflict(&b, &y, &t, &labels);
+    }
     Ok(FileMerge::Text(kind, merged))
 }
 
-/// Gives `syntax` a turn when line merging conflicted, or broke a file that parsed on both sides.
+/// Whether one side has done away with a word everywhere, and the other uses it in new places: a
+/// function that is gone, a type with another name. No lines have to collide for that to be broken.
+fn rests_on_what_is_gone(base: &[u8], yours: &[u8], trunk: &[u8]) -> bool {
+    fn count(text: &[u8]) -> HashMap<&[u8], usize> {
+        let mut count = HashMap::new();
+        for word in text.split(|c| !c.is_ascii_alphanumeric() && *c != b'_' && c.is_ascii()).filter(|word| word.len() > 4) {
+            *count.entry(word).or_default() += 1;
+        }
+        count
+    }
+    let (yours, trunk) = (count(yours), count(trunk));
+    count(base).into_iter().filter(|(_, was)| *was > 2).any(|(word, was)| {
+        let now = [&yours, &trunk].map(|side| side.get(word).copied().unwrap_or(0));
+        now.contains(&0) && now.iter().any(|now| *now > was)
+    })
+}
+
+/// Gives `syntax` a turn when line merging conflicted, or broke what was right on both sides.
 fn with_syntax(
     syntax: &dyn Syntax,
     path: &str,
@@ -1802,10 +1922,8 @@ fn with_syntax(
     if !merged.regions.is_empty() {
         return try_merge().unwrap_or(merged);
     }
-    if syntax.is_valid(path, &merged.text) == Some(false)
-        && syntax.is_valid(path, yours) == Some(true)
-        && syntax.is_valid(path, trunk) == Some(true)
-    {
+    let broke = syntax.is_valid(path, &merged.text) == Some(false) && [yours, trunk].iter().all(|side| syntax.is_valid(path, side) == Some(true));
+    if broke || !syntax.is_sound(path, [base, yours, trunk], &merged.text, !merged.resolved.is_empty()) {
         if let Some(clean) = try_merge() {
             return clean;
         }
@@ -2472,14 +2590,61 @@ mod tests {
         assert!(has_markers(&outside.text));
         assert!(String::from_utf8_lossy(&outside.text).ends_with("d\nE\n"));
 
-        // Edits touching the marked lines never split or cut through the older marker block.
+        // What touches them collides with all of them, and there are no markers inside of markers.
         let other = merge_text(b"a\nb\nc\nd\ne\n", b"a\nother\nc\nd\ne\n", b"a\ntheirs\nc\nd\ne\n", &Labels::default());
         let both = merge_text(b"a\nb\nc\nd\ne\n", &first.text, &other.text, &Labels::default());
-        assert_eq!(both.regions.len(), 1);
-        assert!(both.regions[0].yours.starts_with(OPEN));
-        assert!(both.regions[0].yours.contains(CLOSE));
-        assert!(both.regions[0].trunk.starts_with(OPEN));
-        assert!(both.regions[0].trunk.contains(CLOSE));
+        let all: Vec<_> = both.regions.iter().map(|r| [&*r.base, &*r.yours, &*r.trunk]).collect();
+        assert_eq!(all, [["b\n", "mine\n", "other\n"]]);
+        // The same collision under another name is still there.
+        let labels = Labels { trunk: "C7".into(), ..Labels::default() };
+        let renamed = merge_text(b"a\nb\nc\nd\ne\n", b"a\nmine\nc\nd\ne\n", b"a\ntheirs\nc\nd\ne\n", &labels);
+        assert_eq!(merge_text(b"a\nb\nc\nd\ne\n", &first.text, &renamed.text, &labels).text, first.text);
+        // Two that settled the same collision in different ways began with what was there before it.
+        let settled = merge_text(&first.text, b"a\nmine\ntheirs\nc\nd\ne\n", b"a\ntheirs\nmine\nc\nd\ne\n", &Labels::default());
+        assert!(!settled.regions.is_empty() && settled.regions.iter().all(|r| [&r.base, &r.yours, &r.trunk].iter().all(|text| !has_markers(text.as_bytes()))), "{settled:?}");
+    }
+
+    #[test]
+    fn a_line_that_both_moved_to_different_places_is_a_conflict() {
+        let m = merge_text(b"moved\na\nb\nc\nd\ne\nf\n", b"a\nb\nmoved\nc\nd\ne\nf\n", b"a\nb\nc\nd\ne\nmoved\nf\n", &Labels::default());
+        assert!(!m.regions.is_empty(), "{}", String::from_utf8_lossy(&m.text));
+        // Two new ones that are the same may both be meant.
+        let new = merge_text(b"a\nb\nc\nd\ne\nf\n", b"a\nnew\nb\nc\nd\ne\nf\n", b"a\nb\nc\nd\ne\nnew\nf\n", &Labels::default());
+        assert!(new.regions.is_empty());
+    }
+
+    #[test]
+    fn a_line_that_both_moved_does_not_hide_behind_another_conflict() {
+        let m = merge_text(b"A\nB\nC\nD\nE\nF\nG\nH\nI\nJ\n", b"A\nD\nB\nC\nE\nF\nG\nH\nI\nX\n", b"A\nB\nC\nE\nF\nD\nG\nH\nI\nY\n", &Labels::default());
+        let text = String::from_utf8(m.text).unwrap();
+        let merged: Vec<&[u8]> = lines(text.as_bytes());
+        let inside = |i: usize| marker_blocks(&merged).iter().any(|b| b.open < i && i < b.close);
+        assert!((0..merged.len()).filter(|i| merged[*i] == b"D\n" && !inside(*i)).count() < 2, "{text}");
+    }
+
+    #[test]
+    fn what_only_looks_like_a_marker_is_text() {
+        // Half of a collision, in a place that collides.
+        let half = b"<<<<<<< yours: Ann\nleft\n||||||| before\nimportant new work\n";
+        let m = merge_text(b"old\n", half, b"right\n", &Labels::default());
+        assert_eq!(m.regions[0].yours.as_bytes(), half);
+        // An example next to a line that both changed.
+        let example = |line: &str| format!("a\n{OPEN}x\n1\n{BASE}\n0\n{SPLIT}\n2\n{CLOSE}y\n{line}\nb\n");
+        let m = merge_text(example("old").as_bytes(), example("mine").as_bytes(), example("theirs").as_bytes(), &Labels::default());
+        assert!(String::from_utf8(m.text).unwrap().starts_with(example("").trim_end_matches("\nb\n")));
+        assert_eq!((m.regions.len(), &*m.regions[0].yours), (1, "mine\n"));
+    }
+
+    #[test]
+    fn many_older_collisions_do_not_make_it_slow() {
+        let block = |i: usize| format!("{OPEN}a\n{i}\n{BASE}\n{SPLIT}\n{CLOSE}b\nx{i}\n");
+        let text = |change: usize| (0..10_000).map(|i| if i % 3 == change { block(i).replace('x', "y") } else { block(i) }).collect::<String>();
+        let begun = std::time::Instant::now();
+        merge_text(text(3).as_bytes(), text(0).as_bytes(), text(1).as_bytes(), &Labels::default());
+        // Nor do many that begin and don't end.
+        let open = |line: &str| format!("{}{line}{}", format!("{OPEN}a\n").repeat(30_000), (0..30_000).map(|i| format!("{i}\n")).collect::<String>());
+        merge_text(open("").as_bytes(), open("x\n").as_bytes(), open("y\n").as_bytes(), &Labels::default());
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
     }
 
     #[test]
@@ -2653,6 +2818,10 @@ mod tests {
     }
 
     impl Syntax for StubSyntax {
+        fn is_sound(&self, _: &str, _: [&[u8]; 3], _: &[u8], _: bool) -> bool {
+            true
+        }
+
         fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool> {
             if !path.ends_with(".rs") {
                 return None;
@@ -2935,6 +3104,49 @@ mod tests {
         for p in files.keys() {
             assert!(crate::paths::path_problem(p).is_none(), "invalid deep path len={}: {:?}", p.len(), crate::paths::path_problem(p));
         }
+    }
+
+    #[test]
+    fn a_new_entry_stays_whole_and_comes_once() {
+        let merge = |base, yours, trunk, path| {
+            let conflicts = |yours, trunk| merge_one(Some(base), yours, trunk, path, &Options::default()).regions.len();
+            (conflicts(yours, trunk), conflicts(trunk, yours))
+        };
+        // The blank line that was there is the one inside your entry, so only its first half is new.
+        let yours = "* Yours.\n\n    *Ann*\n\nSee 7.0.\n";
+        assert_eq!(merge("\n\nSee 7.0.\n", yours, "* Theirs.\n\n\nSee 7.0.\n", "CHANGELOG.md"), (1, 1));
+        // Both add 5.6, and each adds another one.
+        let base = "= Notes\n\ninclude::5.4.adoc[]\n";
+        let yours = "= Notes\n\ninclude::5.7.adoc[]\n\ninclude::5.6.adoc[]\n\ninclude::5.4.adoc[]\n";
+        let trunk = "= Notes\n\ninclude::5.6.adoc[]\n\ninclude::5.5.adoc[]\n\ninclude::5.4.adoc[]\n";
+        let merged = merge_one(Some(base), yours, trunk, "index.adoc", &Options::default());
+        assert!(!merged.regions.is_empty() || String::from_utf8(merged.text).unwrap().matches("5.6").count() == 1);
+    }
+
+    #[test]
+    fn a_new_entry_does_not_end_up_in_a_release_it_was_not_in() {
+        let base = "# Log\n\n## Unreleased\n\n### Fixed\n\n- One.\n\n## 1.0\n";
+        let yours = base.replace("- One.\n", "- One.\n- Two.\n");
+        let trunk = base.replace("- One.\n", "- One.\n- Three.\n").replace("## Unreleased\n", "## Unreleased\n\n### Fixed\n\n## 1.1\n");
+        for (yours, trunk) in [(&yours, &trunk), (&trunk, &yours)] {
+            assert_eq!(merge_one(Some(base), yours, trunk, "CHANGELOG.md", &Options::default()).regions.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_document_with_too_many_collisions_is_not_looked_at_again_for_each() {
+        let entries = |entry: &str| (0..DOC_COLLISIONS + 50).map(|i| format!("Part {i}\n\nof it\n\n{entry}")).collect::<String>();
+        let merged = merge_one(Some(&entries("")), &entries("- Yours.\n\n"), &entries("- Theirs.\n\n"), "notes.md", &Options::default());
+        assert_eq!(merged.regions.len(), 50);
+    }
+
+    #[test]
+    fn what_one_side_does_away_with_is_not_used_anew() {
+        let syntax = StubSyntax { balanced: true, answer: Some(b"merged\n".to_vec()) };
+        let options = Options { syntax: Some(&syntax), ..Options::default() };
+        let conflicts = |yours: &str| merge_one(Some("old_loop(1)\nold_loop(2)\nold_loop(3)\n"), yours, "new_loop(1)\nnew_loop(2)\nnew_loop(3)\n", "a.rs", &options).regions.len();
+        assert_eq!(conflicts("old_loop(1)\nold_loop(2)\nold_loop(3)\nold_loop(4)\n"), 1);
+        assert_eq!(conflicts("old_loop(1)\nold_loop(2)\nold_loop(4)\n"), 0);
     }
 
     #[test]

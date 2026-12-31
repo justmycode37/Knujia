@@ -81,43 +81,29 @@ fn an_answer_says_what_it_answers() {
 }
 
 #[test]
-fn whoever_waits_wakes_up_for_an_answer_but_not_for_gossip() {
+fn whoever_waits_for_work_wakes_up_for_what_somebody_says() {
     let (world, [ann, mut ben]) = team(["ann", "ben"]);
-    let who = ann.who.clone();
-    let args = json!({ "to": "ben", "text": "Which port?", "wait_s": 20 });
-    let call = knujia_core::commands::Call::read("say", args).unwrap();
+    world.person("pat").ok("task", json!({ "title": "a shop" }));
+    ben.ok("start", json!({}));
     // The server asks again whenever the bell rings.
-    let ask = || world.project.call(&who, "1", &call, None, &Default::default()).unwrap();
+    let start = knujia_core::commands::Call::read("start", json!({})).unwrap();
+    let ask = || world.project.call(&ann.who, "", &start, None, &Default::default()).unwrap();
     let first = ask();
-    assert_eq!(first.until, [Topic::Inbox("ann".into())]);
-    let sent: Value = first.reply.into();
-    say(&mut ben, "all", "Good morning.");
-    let still: Value = { let answer = ask(); assert!(!answer.until.is_empty()); answer.reply.into() };
-    assert_eq!(still, sent, "it is still the same message");
-    ben.ok("say", json!({ "reply_to": sent["sent"], "text": "7420" }));
+    assert!(first.until.contains(&Topic::Inbox("ann".into())) && first.reply.get("news").is_none());
+    say(&mut ben, "ann", "Can you do the shelves?");
     let last = ask();
-    assert!(last.until.is_empty());
-    let last = lines(&last.reply.into(), "news");
-    assert!(last[0].ends_with(": 7420") && has(&last, "Good morning."), "{last:?}");
-}
-
-#[test]
-fn two_who_wait_for_each_other_both_wake_up() {
-    let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
-    ann.ok("say", json!({ "to": "ben", "text": "Which port?", "wait_s": 20 }));
-    let asked = ben.ok("say", json!({ "to": "ann", "text": "Which host?", "wait_s": 20 }));
-    assert!(has(&lines(&asked, "news"), "Which port?"));
+    assert!(last.until.is_empty() && has(&lines(&last.reply.into(), "news"), "the shelves?"));
 }
 
 #[test]
 fn a_message_reaches_everyone_it_concerns() {
     let (_world, [mut ann, mut ben, mut cid]) = team(["ann", "ben", "cid"]);
-    ann.ok("start", json!({ "title": "Better a.txt" }));
+    ann.ok("start", json!({ "what": "Better a.txt" }));
     ann.write("src/a.txt", "better\n");
     ann.save();
-    ben.ok("start", json!({ "title": "Look at docs/c.txt" }));
+    ben.ok("start", json!({ "what": "Look at docs/c.txt" }));
     let to = |cid: &mut Agent, to: &str| say(cid, to, "Hello.")["to"].as_str().unwrap_or_default().to_string();
-    assert_eq!(to(&mut cid, "T2"), "ann");
+    assert_eq!(to(&mut cid, "T2"), "ann, first", "whoever is free may help");
     assert_eq!(to(&mut cid, "src/a.txt"), "ann");
     assert_eq!(to(&mut cid, "./src/"), "ann");
     assert_eq!(to(&mut cid, "src/**/*.txt"), "ann");
@@ -130,28 +116,19 @@ fn a_message_reaches_everyone_it_concerns() {
 }
 
 #[test]
-fn a_message_can_go_to_a_function() {
-    let world = World::with(&[("src/queue.rs", "impl Queue {\n    fn next(&self) {}\n}\n")]);
-    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    ann.ok("start", json!({ "title": "One" }));
-    ann.write("src/queue.rs", "impl Queue {\n    fn next(&self) { wait() }\n}\n");
-    ann.save();
-    for name in ["Queue::next", "next()"] {
-        assert_eq!(say(&mut ben, name, "Mind the lock.")["to"], "ann");
-    }
-    assert!(has(&news(&mut ann), "to Queue::next: Mind the lock."));
-}
-
-#[test]
 fn names_are_close_to_right() {
     let (_world, [mut ann, mut mirror, _]) = team(["ann", "opus-mirror", "opus-land"]);
     assert_eq!(say(&mut ann, "mirror", "Hi.")["to"], "opus-mirror");
     say(&mut ann, "Opus-Mirror", "Hi.");
     assert_eq!(news(&mut mirror).len(), 2);
-    mirror.ok("start", json!({ "title": "Copy to GitHub" }));
+    mirror.ok("start", json!({ "what": "Copy to GitHub" }));
     let error = ann.fails("say", json!({ "to": "opus-miror", "text": "Hi." }));
     assert!(error.is("unknown_reader") && error.next[0].starts_with("Here now: opus-mirror (T2 Copy to GitHub), opus-land"), "{error:?}");
     assert!(ann.fails("say", json!({ "to": "opus", "text": "Hi." })).is("unknown_reader"), "that could be two");
+    // As people write it who have only read the description.
+    for (one, other) in [("agents", "all"), ("task:T2", "T2")] {
+        assert_eq!(say(&mut ann, one, "Hi.")["to"], say(&mut ann, other, "Hi.")["to"], "{one}");
+    }
     let error = ann.fails("say", json!({ "to": "lib/a.txt", "text": "Hi." }));
     assert!(error.is("no_such_path") && error.next[0].contains("src/a.txt"), "{error:?}");
     assert!(ann.fails("say", json!({ "text": "Hi." })).is("no_reader"));
@@ -161,11 +138,11 @@ fn names_are_close_to_right() {
 #[test]
 fn whoever_talks_to_somebody_who_is_gone_hears_who_goes_on() {
     let (world, [mut ann, mut ben, mut cid]) = team(["ann", "ben", "cid"]);
-    ann.ok("start", json!({ "title": "One" }));
+    ann.ok("start", json!({ "what": "One" }));
     ann.write("src/a.txt", "half\n");
     ann.save();
     world.time_out();
-    ben.ok("start", json!({ "take": "T2" }));
+    ben.ok("start", json!({ "what": "T2" }));
     world.project.let_pass(HALF_AN_HOUR);
     let sent = say(&mut cid, "ann", "Why the lock?");
     assert!(lines(&sent, "away")[0].contains("ben goes on with their T2"), "{sent}");
@@ -177,7 +154,7 @@ fn a_question_that_was_read_and_forgotten_comes_up_with_start() {
     let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
     let asked = say(&mut ann, "ben", "Which port?");
     news(&mut ben);
-    for next in [json!({}), json!({ "title": "One" })] {
+    for next in [json!({}), json!({ "what": "One" })] {
         let begun = ben.ok("start", next);
         assert!(has(&lines(&begun, "you_were_asked"), "Which port?"), "{begun}");
     }
@@ -191,7 +168,7 @@ fn what_was_said_about_a_task_waits_for_whoever_takes_it() {
     ann.ok("task", json!({ "title": "One" }));
     let sent = say(&mut ann, "T2", "The parser is lazy.");
     assert!(sent["next"].as_str().unwrap().contains("Whoever takes it"), "{sent}");
-    let begun = ben.ok("start", json!({ "take": "T2" }));
+    let begun = ben.ok("start", json!({ "what": "T2" }));
     assert!(has(&lines(&begun, "messages"), "The parser is lazy."), "{begun}");
     // What comes later is news, and not told twice in one answer.
     say(&mut ann, "T2", "And it is slow.");
@@ -211,7 +188,7 @@ fn what_is_said_to_a_file_is_there_for_whoever_comes_later() {
     say(&mut ann, "docs", "Written for children.");
     say(&mut ann, "src/a.txt", "Is anybody here?");
     news(&mut ben);
-    let known = lines(&ben.ok("start", json!({ "title": "Change src/a.txt" })), "known_here");
+    let known = lines(&ben.ok("start", json!({ "what": "Change src/a.txt" })), "known_here");
     let order = ["generated", "public", "Tabs"];
     assert!(known.len() == 3 && known.iter().zip(order).all(|(line, word)| line.contains(word)), "{known:?}");
     // Somebody corrects it, in one step.
@@ -233,7 +210,7 @@ fn a_question_about_something_at_a_file_does_not_replace_it() {
     let word = say(&mut pat, "src/a.txt", "Never touch this.");
     let answer = ben.ok("say", json!({ "reply_to": word["sent"], "text": "Alright." }));
     assert!(answer.get("replaces").is_none());
-    let known = lines(&ben.ok("start", json!({ "title": "Change src/a.txt" })), "known_here");
+    let known = lines(&ben.ok("start", json!({ "what": "Change src/a.txt" })), "known_here");
     assert!(known[0].contains("Never touch this."), "{known:?}");
 }
 
@@ -243,7 +220,7 @@ fn only_a_few_things_are_told_about_a_file() {
     for i in 0..30 {
         say(&mut ann, if i % 2 == 0 { "src/a.txt" } else { "." }, &format!("Fact {i}."));
     }
-    let known = lines(&ben.ok("start", json!({ "title": "Change src/a.txt" })), "known_here");
+    let known = lines(&ben.ok("start", json!({ "what": "Change src/a.txt" })), "known_here");
     assert_eq!(known.iter().map(|line| line.rsplit(' ').next().unwrap()).collect::<Vec<_>>(), ["28.", "26.", "24.", "22.", "20."]);
 }
 
@@ -282,7 +259,7 @@ fn a_flood_begins_with_what_matters_most() {
     let first = news(&mut ben);
     assert_eq!(first.len(), 9);
     assert!(first[0].contains("pat (a person): Please stop.") && first[1].contains("Which port?") && first[2].contains("Gossip 0."), "{first:?}");
-    assert_eq!(first[8], "14 more with your next call.");
+    assert_eq!(first[8], "There is more with your next call.");
     let rest = [news(&mut ben), news(&mut ben), news(&mut ben)];
     assert_eq!(rest.each_ref().map(Vec::len), [9, 6, 0]);
     // A long text doesn't fill anybody's head.
@@ -295,7 +272,7 @@ fn a_flood_begins_with_what_matters_most() {
 fn a_task_that_changes_three_times_is_news_once() {
     let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
     ann.ok("task", json!({ "title": "One" }));
-    ben.ok("start", json!({ "take": "T2" }));
+    ben.ok("start", json!({ "what": "T2" }));
     for spec in ["a", "b", "c"] {
         ann.ok("task", json!({ "task": "T2", "spec": spec }));
     }
@@ -313,7 +290,7 @@ fn a_persons_message_goes_to_whoever_is_free_first() {
     assert_eq!(sent["to"], "whoever is free first");
     let first = ben.ok("start", json!({}));
     let asked = first["answer_first"].as_str().unwrap();
-    assert!(asked.contains("pat (a person): Search is slow.") && asked.contains("reply_to=M"), "{asked}");
+    assert!(asked.contains("pat (a person): Search is slow.") && asked.contains("say --reply_to M"), "{asked}");
     assert!(first.get("news").is_none(), "it isn't told twice");
     // One at a time: ann gets a task, and ben is reminded until he has answered.
     assert!(ann.ok("start", json!({}))["task"].is_string());
@@ -328,7 +305,7 @@ fn a_persons_message_goes_to_whoever_is_free_first() {
 fn a_persons_message_goes_to_whoever_made_what_it_is_about() {
     let (world, [mut ann, mut ben]) = team(["ann", "ben"]);
     let pat = world.person("pat");
-    ann.ok("start", json!({ "title": "One" }));
+    ann.ok("start", json!({ "what": "One" }));
     ann.write("src/a.txt", "blue\n");
     ann.land("It is blue now");
     ben.save();
@@ -380,7 +357,7 @@ fn a_persons_message_goes_on_to_the_next_one() {
 fn nobody_is_free_so_somebody_is_asked_while_they_work() {
     let (world, [mut ann]) = team(["ann"]);
     let mut pat = world.person("pat");
-    ann.ok("start", json!({ "title": "A long one" }));
+    ann.ok("start", json!({ "what": "A long one" }));
     pat.ok("say", json!({ "text": "Hello, anybody there?" }));
     assert!(news(&mut ann).is_empty());
     world.later(2 * MINUTE);
@@ -489,7 +466,7 @@ fn whoever_asked_gets_the_answer_whoever_else_it_goes_to() {
     say(&mut pat, "ann", "Is it quick now?");
     let asked = news(&mut ann).remove(0);
     let id = asked.split(' ').next().unwrap();
-    assert_eq!(ann.fails("say", json!({ "reply_to": id, "to": "ben", "text": "See T4." })).code, "not_plain");
+    assert_eq!(ann.fails("say", json!({ "reply_to": id, "to": "ben", "text": "See src/a.txt." })).code, "not_plain");
     ann.ok("say", json!({ "reply_to": id, "to": "ben", "text": "Yes, since today." }));
     assert!(has(&news(&mut pat), "Yes, since today.") && has(&news(&mut ben), "Yes, since today."));
 }
@@ -500,11 +477,11 @@ fn a_persons_message_is_a_job_for_one() {
     let mut pat = world.person("pat");
     let asked = say(&mut pat, "ann", "Can you help?");
     // She is there, so nobody takes it from her.
-    let error = ben.fails("start", json!({ "take": asked["sent"] }));
+    let error = ben.fails("start", json!({ "what": asked["sent"] }));
     assert!(error.code == "taken" && error.message.contains("ann answers"), "{error:?}");
     // She is gone for a while. What she hasn't read yet then isn't her job any more.
     world.project.let_pass(HALF_AN_HOUR);
-    ben.ok("start", json!({ "take": asked["sent"] }));
+    ben.ok("start", json!({ "what": asked["sent"] }));
     let late = news(&mut ann);
     assert!(late[0].ends_with("Can you help?\nben answers them.") && !has(&late, "You answer"), "{late:?}");
 
@@ -512,7 +489,7 @@ fn a_persons_message_is_a_job_for_one() {
     let asked = say(&mut pat, "ann", "And with this?");
     assert!(has(&news(&mut ann), "You answer them"));
     world.project.let_pass(HALF_AN_HOUR);
-    ben.ok("start", json!({ "take": asked["sent"] }));
+    ben.ok("start", json!({ "what": asked["sent"] }));
     assert!(news(&mut ann)[0].ends_with("ben answers them."));
 
     // Nor do two answer who are asked at the same time.
@@ -522,12 +499,113 @@ fn a_persons_message_is_a_job_for_one() {
 }
 
 #[test]
+fn everybody_knows_who_they_are() {
+    let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
+    assert_eq!(ann.ok("start", json!({ "what": "Paint" }))["you"], "ann");
+    assert_eq!(ben.ok("start", json!({}))["you"], "ben");
+    assert!(has(&lines(&ben.ok("show", json!({})), "team"), "ben (you)"));
+    let error = ben.fails("say", json!({ "to": "ben", "text": "You take the roof." }));
+    assert!(error.code == "yourself" && error.message.contains("You are ben"), "{error:?}");
+}
+
+#[test]
+fn what_is_said_about_a_task_reaches_its_parts_and_whoever_is_free() {
+    let (world, [mut ann, mut ben, mut cam]) = team(["ann", "ben", "cam"]);
+    world.person("pat").ok("task", json!({ "title": "Paint the house" }));
+    let begun = ann.ok("start", json!({}));
+    let task = begun["task"].as_str().unwrap().split(' ').next().unwrap().to_string();
+    // Only one of them plans, and it knows for whom.
+    assert!(begun["free"].as_str().unwrap().contains("ben") && ben.ok("start", json!({}))["task"].is_null());
+    say(&mut ann, &task, "I paint the walls, ben the roof.");
+    assert!(has(&news(&mut ben), "ben the roof") && has(&news(&mut cam), "ben the roof"));
+    // Whoever is on a part of it is in it, and whoever does something else isn't.
+    ann.ok("task", json!({ "task": &task, "tasks": [{ "title": "The roof" }] }));
+    ben.ok("start", json!({}));
+    cam.start("Plant a tree");
+    news(&mut cam);
+    say(&mut ann, &task, "The roof is red.");
+    assert!(has(&news(&mut ben), "red") && news(&mut cam).is_empty());
+}
+
+#[test]
+fn a_question_is_over_with_the_work_it_was_asked_for() {
+    let (world, [mut ann, mut ben, mut cam]) = team(["ann", "ben", "cam"]);
+    cam.start("Goes on");
+    for end in ["done", "cancelled"] {
+        ann.start(&format!("To be {end}"));
+        let asked = say(&mut ann, "ben", "Which red?");
+        say(&mut cam, "ben", "Which roof?");
+        let person = ann.ok("say", json!({ "to": "person", "text": "Red or blue?", "options": ["red"] }));
+        news(&mut ben);
+        assert!(has(&lines(&ben.ok("start", json!({})), "you_were_asked"), "Which red?"));
+        ann.ok("task", json!({ "state": end, "note": "No red needed." }));
+        // Cam is still on it, and a person hasn't answered yet.
+        let left = lines(&ben.ok("start", json!({})), "you_were_asked");
+        assert!(has(&left, "Which roof?") && !has(&left, "Which red?"), "{end}: {left:?}");
+        assert_eq!(world.count(&format!("SELECT count(*) FROM messages WHERE state = 'open' AND 'M' || id = '{}'", person["sent"].as_str().unwrap())), 1);
+        // Whoever answers all the same is heard.
+        ben.ok("say", json!({ "reply_to": asked["sent"], "text": "The dark one." }));
+        assert!(has(&news(&mut ann), "The dark one."));
+    }
+}
+
+#[test]
+fn a_question_belongs_to_the_work_its_asker_was_on_and_not_to_the_newest() {
+    let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
+    let roof = ann.start("Roof")["task"].as_str().unwrap().split(' ').next().unwrap().to_string();
+    ann.write("roof.txt", "red\n");
+    ann.start("Door");
+    ann.write("door.txt", "blue\n");
+    ann.ok("start", json!({ "what": roof }));
+    say(&mut ann, "ben", "Which red?");
+    news(&mut ben);
+    assert!(has(&lines(&ben.start("Tree"), "you_were_asked"), "Which red?"));
+    ann.land("Roof");
+    assert!(!ben.ok("start", json!({})).to_string().contains("Which red?"));
+}
+
+#[test]
+fn when_everything_is_done_nobody_is_reminded_of_a_question() {
+    let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
+    // It belongs to no work of hers, so it isn't over with any.
+    say(&mut ann, "ben", "Which red?");
+    news(&mut ben);
+    assert!(has(&lines(&ben.start("Plant a tree"), "you_were_asked"), "Which red?"));
+    ben.ok("task", json!({ "state": "done", "note": "Done." }));
+    assert!(ben.ok("start", json!({ "what": "Something else" }))["you_were_asked"].is_array(), "work goes on");
+    ben.ok("task", json!({ "state": "done", "note": "Done." }));
+    assert!(!ben.ok("start", json!({})).to_string().contains("Which red?"));
+}
+
+#[test]
+fn an_answer_is_one_also_without_naming_the_question() {
+    let (world, [mut ann, mut ben, mut cam]) = team(["ann", "ben", "cam"]);
+    let first = say(&mut ann, "ben", "Which port?");
+    // Before he has heard it, nothing he says is an answer.
+    say(&mut ben, "ann", "Hello.");
+    assert_eq!(world.state(&first["sent"]), "open");
+    news(&mut ben);
+    say(&mut ben, "cam", "I go on with the roof.");
+    say(&mut ben, "ann", "Why do you ask?");
+    assert_eq!(world.state(&first["sent"]), "open");
+    say(&mut ben, "all", "Everything is on port 80.");
+    assert_eq!(world.state(&first["sent"]), "answered");
+    assert!(has(&news(&mut ann), "ben to your M") && has(&news(&mut cam), "port 80"));
+
+    // Of two questions nobody can tell which one it answers.
+    let two = ["Red?", "Blue?"].map(|text| say(&mut ann, "ben", text)["sent"].clone());
+    news(&mut ben);
+    say(&mut ben, "ann", "Yes.");
+    assert!(two.iter().all(|id| world.state(id) == "open"));
+}
+
+#[test]
 fn a_word_that_people_use_themselves_is_plain() {
     let (world, [mut ann]) = team(["ann"]);
     let mut pat = world.person("pat");
-    ann.fails("say", json!({ "to": "person", "text": "It is JSON already." }));
-    say(&mut pat, "ann", "Make it JSON, and call it list.json.");
-    ann.ok("say", json!({ "to": "person", "text": "It is JSON already, in list.json." }));
+    ann.fails("say", json!({ "to": "person", "text": "It is a commit already." }));
+    say(&mut pat, "ann", "Make it a commit, and call it list.json.");
+    ann.ok("say", json!({ "to": "person", "text": "It is a commit already, in list.json." }));
     assert_eq!(ann.fails("say", json!({ "to": "person", "text": "It is on trunk." })).code, "not_plain");
 }
 
@@ -539,17 +617,21 @@ fn people_get_plain_words() {
     for args in [
         json!({ "to": "person", "text": "I merged T4." }),
         json!({ "to": "pat", "text": "See src/a.txt." }),
-        json!({ "reply_to": sent["sent"], "text": "The API is done." }),
+        json!({ "reply_to": sent["sent"], "text": "The refactoring is done." }),
         json!({ "to": "person", "text": "Which one?", "options": ["Fast", "The one in src/a.txt"] }),
     ] {
         assert!(ann.fails("say", args.clone()).is("not_plain"), "{args}");
     }
     ann.write("src/a.txt", "blue\n");
-    assert!(ann.fails("land", json!({ "summary": "Blue", "why": "They asked.", "people": "a.txt is `blue` now" })).is("not_plain"));
-    assert!(ann.fails("task", json!({ "title": "Red", "people": "The API is red" })).is("not_plain"));
+    assert!(ann.fails("land", json!({ "summary": "Blue", "why": "They asked.", "people": "src/a.txt is blue now" })).is("not_plain"));
+    assert!(ann.fails("task", json!({ "title": "Red", "people": "The backend is red" })).is("not_plain"));
     // Nothing of that went out, and the question is still open.
     assert!(news(&mut pat).is_empty());
     assert_eq!(world.state(&sent["sent"]), "open");
+    // What only looks like ours is no reason to refuse it.
+    ann.start("Paint it blue");
+    ann.ok("say", json!({ "to": "person", "text": "T2 is next, and `export` gives you JSON." }));
+    assert!(news(&mut pat)[0].ends_with(": \"Paint it blue\" is next, and export gives you JSON."));
 }
 
 #[test]
@@ -644,7 +726,8 @@ fn many_messages_cost_nothing() {
         .write(|tx| {
             tx.run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) INSERT INTO messages (sender, target, text, options, about, state, at) SELECT 'cid', 'ann', 'Word ' || i, '[]', '', 'said', 0 FROM n", ())?;
             // She was away for long, and has read nine out of ten.
-            tx.run("INSERT INTO receipts (agent, message, rank, read) SELECT 'ann', id, 2, CASE WHEN id % 10 = 0 THEN NULL ELSE 1 END FROM messages", ())
+            tx.run("INSERT INTO receipts (agent, message, rank, read) SELECT 'ann', id, 2, CASE WHEN id % 10 = 0 THEN NULL ELSE 1 END FROM messages", ())?;
+            tx.run("INSERT INTO receipts (agent, message, rank, read) SELECT 'ben', id, 2, NULL FROM messages WHERE id <= 1000", ())
         })
         .unwrap();
     let time = |who: &mut Agent, lines: usize| {
@@ -653,8 +736,9 @@ fn many_messages_cost_nothing() {
         started.elapsed().as_secs_f64() * 1000.0
     };
     // The fastest of many, side by side: other work on this computer only ever makes a call slower.
-    let fastest = (0..30).map(|_| (time(&mut ann, 9), time(&mut ben, 0)));
-    let (with, without) = fastest.fold((f64::MAX, f64::MAX), |best, t| (best.0.min(t.0), best.1.min(t.1)));
-    println!("a call with news takes {with:.2} ms, one without {without:.2} ms");
-    assert!(with < 5.0 * without + 5.0, "{with} ms instead of {without} ms");
+    // Both write down what was read, because a busy disk takes longer for that than everything else.
+    let fastest = (0..30).map(|_| (time(&mut ann, 9), time(&mut ben, 9)));
+    let (many, few) = fastest.fold((f64::MAX, f64::MAX), |best, t| (best.0.min(t.0), best.1.min(t.1)));
+    println!("with 100,000 messages a call takes {many:.2} ms, with 1,000 {few:.2} ms");
+    assert!(many < 5.0 * few + 5.0, "{many} ms instead of {few} ms");
 }

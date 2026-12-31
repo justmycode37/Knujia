@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "bench-speed"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+knujia-core = { path = "../../crates/core" }
+knujia-hub = { path = "../../crates/hub" }
+knujia-client = { path = "../../crates/client" }
+knujia-folder = { path = "../../crates/folder" }
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }

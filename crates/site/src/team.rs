@@ -14,42 +14,37 @@ const GROUPS: usize = 5;
 /// Of a crowd one sees so many, first whoever needs an answer. The rest is a number.
 const SEEN: usize = 12;
 
+/// A number in the place of a single row would save nothing.
+fn seen(all: usize) -> usize {
+    if all <= SEEN + 4 { all } else { SEEN }
+}
+
 /// The team, and which of them the hub itself has started: only those can be sent home.
-pub fn team(base: &str, team: &Team, crew: &[Seat], candidates: &[Candidate], ready: Option<String>) -> Html {
+pub fn team(base: &str, team: &Team, crew: &[Seat], newcomers: &[(Candidate, Face)], headline: &str, why: Option<&str>) -> Html {
     let all = &team.at_work;
     let alone = all.len() <= ROOM;
-    let headline = match all.len() {
-        0 if team.free.is_empty() => "Nobody is here yet.".to_string(),
-        0 => ready.unwrap_or_else(|| "Nobody is at work.".into()),
-        1 => "One is at work.".into(),
-        n => format!("{} are at work.", count(n)),
-    };
     // It grows with everything that got better.
     let thick = (4 + 2 * team.better.len()).min(16);
     let better = team.better.iter().map(|face| colour(face.n)).collect::<Vec<_>>().join(" ");
     html! {
-        header class=[(!all.is_empty()).then_some("unseen")] { h1 { (headline) } }
+        header class=[(!all.is_empty()).then_some("unseen")] { h1 { (headline) } @if let Some(why) = why { p class="lead" { (why) } } }
         section class="weave" aria-label="The team" {
             div class="words" {
                 @if alone && !all.is_empty() {
                     ol class="team" { @for w in all { (worker(base, w, true, crew)) } }
                 } @else if !all.is_empty() {
                     ol class="team many" {
-                        @for (title, them) in groups(team) { li class="group" { h2 { (title) } ol { @for w in them.iter().take(SEEN) { (worker(base, w, false, crew)) } } (others(them.len())) } }
+                        @for (title, them) in groups(team) { li class="group" { h2 { (title) } @if seen(them.len()) < them.len() { p class="others" { (them.len()) " are at it" } } ol { @for w in them.iter().take(seen(them.len())) { (worker(base, w, false, crew)) } } } }
                     }
                 }
                 div class={ "shore" @if all.is_empty() { " all" } } style={ "--thick:" (thick) "px" } data-better=(better) {
-                    ul aria-label="Free" { @for face in team.free.iter().take(SEEN) { (free(base, face, crew)) } }
-                    (others(team.free.len()))
-                    (bring(base, candidates))
+                    ul aria-label="Free" { @for face in team.free.iter().take(seen(team.free.len())) { (free(base, face, crew)) } }
+                    @if let more @ 1.. = team.free.len() - seen(team.free.len()) { p class="others" { "and " (more) " more" } }
+                    ul class="newcomers" aria-label="Who could come" { @for (c, face) in newcomers { (newcomer(base, c, face)) } }
                 }
             }
         }
     }
-}
-
-fn others(all: usize) -> Html {
-    html! { @if all > SEEN { p class="others" { "and " (all - SEEN) " more" } } }
 }
 
 /// Many stand together by what they work for.
@@ -59,7 +54,7 @@ fn groups(team: &Team) -> Vec<(String, Vec<&Worker>)> {
         .iter()
         .map(|(id, wish)| (format!("“{}”", short(wish, 60)), team.at_work.iter().filter(|w| w.goal == Some(*id)).collect()))
         .collect();
-    groups.push(("What nobody sees".into(), team.at_work.iter().filter(|w| w.goal.is_none()).collect()));
+    groups.push(("Behind the scenes".into(), team.at_work.iter().filter(|w| w.goal.is_none()).collect()));
     groups.retain(|(_, them)| !them.is_empty());
     if groups.len() > GROUPS + 1 {
         groups.sort_by_key(|(_, them)| std::cmp::Reverse(them.len()));
@@ -87,7 +82,8 @@ fn worker(base: &str, w: &Worker, alone: bool, crew: &[Seat]) -> Html {
             }
             div class="with" id=(id) popover aria-label=(w.face.name) {
                 @if !alone { p { b { (w.face.name) } " " (w.does) } }
-                p { (w.says) }
+                @if !w.says.is_empty() { p { (w.says) } }
+                @if let Some(why) = trouble(&w.face, crew) { p { (why) } }
                 (tell(base, &w.face, w.asks.map(|id| id.0), if w.asks.is_some() { "Your answer" } else { "Say something" }))
                 (home(base, &w.face, crew))
             }
@@ -95,18 +91,20 @@ fn worker(base: &str, w: &Worker, alone: bool, crew: &[Seat]) -> Html {
     }
 }
 
+/// What keeps somebody from working, or from working as the person has chosen.
+fn trouble<'a>(face: &Face, crew: &'a [Seat]) -> Option<&'a str> {
+    crew.iter().find(|seat| seat.agent == face.name).map(|seat| &*seat.trouble).filter(|why| !why.is_empty())
+}
+
 fn free(base: &str, face: &Face, crew: &[Seat]) -> Html {
     let id = format!("with-{}", face.name);
     let seat = crew.iter().find(|seat| seat.agent == face.name);
     let rests = seat.and_then(|seat| seat.asleep_until).map_or_else(|| "has nothing to do".into(), |until| format!("sleeps until {}", time(until)));
-    let trouble = seat.map(|seat| &seat.trouble).filter(|why| !why.is_empty());
     html! {
         li data-who=(face.name) {
-            button type="button" popovertarget=(id) aria-label={ (face.name) " " (rests) } { (mark(face.n, face.mood.word(), "stands", None)) }
+            button type="button" popovertarget=(id) aria-label={ (face.name) " " (rests) } { (mark(face.n, if seat.is_some_and(|seat| seat.asleep_until.is_some()) { "asleep" } else { face.mood.word() }, "stands", None)) }
             div class="with" id=(id) popover aria-label=(face.name) {
-                p { b { (face.name) } " " (rests) "." }
-                @if let Some(why) = trouble { p { (why) } }
-                (tell(base, face, None, "Give it something to do"))
+                @match trouble(face, crew) { Some(why) => { p { b { (face.name) } } p { (why) } }, None => p { b { (face.name) } " " (rests) "." } }
                 (home(base, face, crew))
             }
         }
@@ -122,17 +120,17 @@ fn home(base: &str, face: &Face, crew: &[Seat]) -> Html {
     }
 }
 
-/// Whoever could come, by the program they live in.
-fn bring(base: &str, candidates: &[Candidate]) -> Html {
+/// Whoever could come stands there pale. Pressing them brings them in, or says why they can't.
+fn newcomer(base: &str, c: &Candidate, face: &Face) -> Html {
+    let id = format!("could-{}", c.agent);
+    let look = html! { span { (c.title) } (mark(face.n, face.mood.word(), "stands", None)) };
     html! {
-        @if !candidates.is_empty() {
-            div class="bring" {
-                button type="button" popovertarget="newcomers" { "Bring someone in" }
-                form class="newcomers plain" id="newcomers" popover method="post" action={ (base) "/bring" } {
-                    @for c in candidates {
-                        button name="agent" value=(c.agent) disabled[!c.ready] { b { (c.title) } @if !c.ready { small { "Open it on this computer and sign in first." } } }
-                    }
-                }
+        li data-who=(id) {
+            @if c.ready {
+                form class="plain" method="post" action={ (base) "/bring" } { button name="agent" value=(c.agent) aria-label={ "Bring in " (c.title) } { (look) } }
+            } @else {
+                button type="button" popovertarget=(id) aria-label={ (c.title) " can’t come" } { (look) }
+                div class="with" id=(id) popover aria-label=(c.title) { p { (c.trouble) } }
             }
         }
     }

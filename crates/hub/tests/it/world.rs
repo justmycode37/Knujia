@@ -1,5 +1,6 @@
 //! A real hub without a server, and agents whose directories are in memory.
 
+use crate::hints;
 use knujia_core::commands::{Call, Mark, find};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::merge::has_markers;
@@ -55,6 +56,13 @@ impl World {
     /// The rules of the project, some of them changed.
     pub fn rules(&self, set: Value) {
         self.project.set_policy(self.project.policy().with(set.as_object().unwrap()).unwrap()).unwrap();
+    }
+
+    /// Only a check that has passed here before says something when it fails.
+    pub fn once_it_passed(&self) {
+        let check = &self.project.policy().checks[0];
+        let before = knujia_core::Hash::of(b"before");
+        self.project.write(|tx| tx.run("INSERT INTO check_runs (tree, name, run, passed, output, ms, at) VALUES (?1, ?2, ?3, 1, '', 1, 0)", (before, &check.name, &check.run)).map(drop)).unwrap();
     }
 
     /// Every snapshot has to pass this command, with sh.
@@ -318,7 +326,10 @@ impl Agent {
         let desk = find(command)?.is(Mark::Desk).then_some(desk);
         self.project.heard(&self.who.name, &self.got.iter().map(String::as_str).collect::<Vec<_>>())?;
         self.got.clear();
-        self.project.call(&self.who, id, &call, desk.as_ref(), &blobs)
+        let answer = self.project.call(&self.who, id, &call, desk.as_ref(), &blobs);
+        // Whatever an agent is told to call has to work.
+        hints::check(&answer.as_ref().map_or_else(Error::to_json, |answer| answer.reply.clone().into()));
+        answer
     }
 
     /// A call that no client makes.
@@ -399,7 +410,7 @@ impl Agent {
     // --- What tests do all the time ---
 
     pub fn start(&mut self, title: &str) -> Value {
-        self.ok("start", json!({ "title": title }))
+        self.ok("start", json!({ "what": title }))
     }
 
     pub fn save(&mut self) -> Value {

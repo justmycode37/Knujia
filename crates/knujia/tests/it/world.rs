@@ -1,10 +1,12 @@
 //! A real hub, a person's folder with a project, and agents who only have the program.
 
-use crate::command;
+use crate::{command, hints};
+use knujia_core::plug::PULLED;
 use serde_json::{Value, json};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::path::PathBuf;
+use std::net::{TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -14,6 +16,8 @@ pub struct World {
     pub dir: PathBuf,
     pub address: String,
     hub: Mutex<Child>,
+    /// Whoever has its number for UDP has the hub's port, also while the hub is gone for a moment.
+    _port: UdpSocket,
     root: tempfile::TempDir,
     /// How long the body of a request takes after its head.
     pub lag: Duration,
@@ -28,7 +32,8 @@ impl World {
     /// The same on a computer with these programs, each a shell script.
     pub fn on(programs: &[(&str, &str)], files: &[(&str, &str)]) -> World {
         let root = tempfile::tempdir().unwrap();
-        for (name, script) in programs {
+        // Nobody ever asks for the real keys of whoever runs this.
+        for (name, script) in [("security", "exit 44")].iter().chain(programs) {
             let file = root.path().join("bin").join(name);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             // Not a new program, because macOS examines every one of those, which takes long.
@@ -42,8 +47,8 @@ impl World {
             std::fs::write(file, text).unwrap();
         }
         std::fs::create_dir_all(&dir).unwrap();
-        let (hub, address) = hub(root.path(), "0", "");
-        let world = World { dir, address, hub: Mutex::new(hub), root, lag: Duration::ZERO };
+        let (hub, address, port) = first_hub(root.path());
+        let world = World { dir, address, hub: Mutex::new(hub), _port: port, root, lag: Duration::ZERO };
         world.ok(&["init", "--hub", &world.address]);
         world
     }
@@ -65,7 +70,9 @@ impl World {
         let mut child = self.begin(session, words);
         _ = child.stdin.take().unwrap().write_all(input.as_bytes());
         let out = child.wait_with_output().unwrap();
-        (String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(), out.status.success())
+        let said = String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap();
+        hints::check_text(&said);
+        (said, out.status.success())
     }
 
     fn begin(&self, session: Option<&str>, words: &[&str]) -> Child {
@@ -107,12 +114,18 @@ impl World {
         server.wait().unwrap();
         let answer: Value = serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}"));
         let result = &answer["result"];
+        hints::check(result);
         (result["content"][0]["text"].as_str().unwrap().into(), result["isError"] != true)
     }
 
     /// What Claude Code gets back when it tells us about one of its tools.
     pub fn hook(&self, session: &str, event: &str, tool: &str, input: Value) -> Value {
-        let event = json!({ "hook_event_name": event, "session_id": session, "cwd": self.dir, "model": "claude-opus-5-6", "tool_name": tool, "tool_input": input });
+        self.hook_at(&self.dir, session, event, tool, input)
+    }
+
+    /// The same, when its shell stands in `dir`.
+    pub fn hook_at(&self, dir: &Path, session: &str, event: &str, tool: &str, input: Value) -> Value {
+        let event = json!({ "hook_event_name": event, "session_id": session, "cwd": dir, "model": "claude-opus-5-6", "tool_name": tool, "tool_input": input });
         let (said, ok) = self.run(Some(session), &["hook"], &event.to_string());
         assert!(ok, "{said}");
         if said.is_empty() { Value::Null } else { serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}")) }
@@ -128,7 +141,7 @@ impl World {
     /// Starts the hub again, one whose plug is pulled at some moment (core/plug.rs).
     pub fn serve(&self, plug: &str) {
         let port = self.address.rsplit_once(':').unwrap().1;
-        *self.hub.lock().unwrap() = hub(self.root.path(), port, plug).0;
+        *self.hub.lock().unwrap() = hub(self.root.path(), port, plug).unwrap().0;
     }
 
     /// How the hub has ended, if it has.
@@ -160,21 +173,38 @@ impl Drop for World {
         self.kill();
         // Somebody may have started another one meanwhile.
         self.run(None, &["stop"], "");
+        if std::thread::panicking() && std::env::var_os("KEEP").is_some() {
+            self.root.disable_cleanup(true);
+            eprintln!("Everything is still in {}", self.root.path().display());
+        }
     }
 }
 
-fn hub(root: &std::path::Path, port: &str, plug: &str) -> (Child, String) {
+/// A new hub. Its port isn't one that the system gives to whoever asks for any: when it starts again
+/// it needs the same one, and somebody else could have it by then.
+fn first_hub(root: &std::path::Path) -> (Child, String, UdpSocket) {
+    let mut ports = (0..10).map(|_| 10_000 + (RandomState::new().hash_one(()) % 10_000) as u16);
+    let hub = |port| {
+        let ours = UdpSocket::bind(("127.0.0.1", port)).ok()?;
+        let (hub, address) = hub(root, &port.to_string(), "").ok()?;
+        Some((hub, address, ours))
+    };
+    ports.find_map(hub).expect("a hub")
+}
+
+/// If it doesn't start, it says why.
+fn hub(root: &std::path::Path, port: &str, plug: &str) -> Result<(Child, String), String> {
     let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
     let mut child = command(root).env("USER", "Ann").env("PATH", path).env("KNUJIA_PLUG", plug).args(["serve", "--port", port]).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    if line.is_empty() && !plug.is_empty() {
-        // Its plug was pulled before it was there.
-        return (child, String::new());
-    }
     let Some(address) = line.trim().strip_prefix("The hub is at ") else {
+        if child.wait().unwrap().code() == Some(PULLED) {
+            // Before it was there.
+            return Ok((child, String::new()));
+        }
         let out = child.wait_with_output().unwrap();
-        panic!("{line} {}", String::from_utf8_lossy(&out.stderr));
+        return Err(format!("{line} {}", String::from_utf8_lossy(&out.stderr)));
     };
-    (child, address.into())
+    Ok((child, address.into()))
 }

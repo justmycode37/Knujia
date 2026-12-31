@@ -134,7 +134,7 @@ impl World {
 
     /// The snapshot a scan leads to, with the contents it can read. This is what the hub would have.
     fn send(&mut self, folder: &mut Locked) -> Hash {
-        let edits = folder.scan().unwrap().edits;
+        let edits = folder.scan(None).unwrap().edits;
         let mut draft = Draft::new(&self.store);
         for file in edits.values().flatten() {
             assert_eq!(draft.put_blob(folder.read(file.hash).unwrap()), file.hash);
@@ -221,6 +221,24 @@ fn show(files: &Files) -> Vec<String> {
 const DONE: Put = Put::Done { kept: None };
 
 // --- Moving ---
+
+#[test]
+fn whoever_comes_first_together_with_others_gets_in() {
+    let w = World::new();
+    let together = std::sync::Barrier::new(4);
+    let come = || {
+        let come = |n: usize| {
+            together.wait();
+            let root = w.at(&n.to_string());
+            Folder::open(&root, root.join(".knujia"))?.lock(Duration::from_secs(60)).map(drop)
+        };
+        (0..50).map(come).filter_map(Result::err).collect::<Vec<_>>()
+    };
+    std::thread::scope(|s| {
+        let all = [(); 4].map(|()| s.spawn(come));
+        all.into_iter().for_each(|one| assert_eq!(one.join().unwrap().first().map(ToString::to_string), None));
+    });
+}
 
 #[test]
 fn a_move_ends_at_exactly_the_snapshot() {
@@ -465,6 +483,23 @@ fn only_one_at_a_time() {
 }
 
 #[test]
+fn many_can_open_a_new_directory_at_once() {
+    for _ in 0..20 {
+        let dir = TempDir::new().unwrap();
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    ready.wait();
+                    let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+                    drop(folder.lock(Duration::from_secs(60)).unwrap());
+                });
+            }
+        });
+    }
+}
+
+#[test]
 fn processes_see_what_others_did() {
     let mut w = World::new();
     let (a, b) = (w.folder(), w.folder());
@@ -475,7 +510,7 @@ fn processes_see_what_others_did() {
         let (to, blobs) = w.answer(from, to);
         assert_eq!(put(&mut folder, &to, &blobs).unwrap(), DONE);
         assert_eq!(folder.workspace(), Some(WorkspaceId(7)));
-        assert!(folder.scan().unwrap().edits.is_empty());
+        assert!(folder.scan(None).unwrap().edits.is_empty());
     }
 }
 
@@ -485,7 +520,7 @@ fn the_hub_can_tell_requests_apart() {
     let desk = |w: &World| {
         let folder = w.folder();
         let mut folder = folder.lock(Duration::ZERO).unwrap();
-        folder.scan().unwrap();
+        folder.scan(None).unwrap();
         let desk = folder.desk(Edits::new());
         (desk.stamp, desk.turn)
     };
@@ -498,11 +533,117 @@ fn the_hub_can_tell_requests_apart() {
     assert!(desk(&w).0 != first.0);
 }
 
+/// Everything that lies in the directory or was kept, but not what waits for being cleaned up.
+fn all_there(w: &World) -> Vec<String> {
+    fn below(at: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(at).into_iter().flatten().map(Result::unwrap) {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() && entry.file_name() != "moving" {
+                below(&entry.path(), out);
+            } else if kind.is_file() {
+                out.push(String::from_utf8_lossy(&fs::read(entry.path()).unwrap()).into());
+            } else if kind.is_symlink() {
+                out.push(fs::read_link(entry.path()).unwrap().to_str().unwrap().into());
+            } else if !kind.is_dir() {
+                out.push("no file".into());
+            }
+        }
+    }
+    let mut out = vec![];
+    below(w.dir.path(), &mut out);
+    out
+}
+
+/// The moves that a file can be part of: it gets other contents, goes, comes, or becomes a directory.
+const MOVES: [(&[(&str, &str)], &[(&str, &str)]); 4] =
+    [(&[("a", "old!"), ("b", "b")], &[("a", "hub!"), ("b", "c")]), (&[("a", "old!"), ("b", "b")], &[("b", "c")]), (&[("b", "b")], &[("a", "hub!"), ("b", "c")]), (&[("a", "old!")], &[("a/b", "hub!")])];
+
+#[test]
+fn an_edit_that_looks_like_nothing_is_found_at_any_moment() {
+    for (before, after) in MOVES {
+        for at in 0.. {
+            let mut w = World::new();
+            w.go(&files(before));
+            let path = w.at("a");
+            let edited = std::rc::Rc::new(std::cell::Cell::new(false));
+            let edits = edited.clone();
+            let hook = move |n| {
+                if n == at && let Ok(meta) = fs::symlink_metadata(&path) && meta.is_file() {
+                    // As long as before, in the same file, and with its time set back.
+                    fs::write(&path, "mine").unwrap();
+                    fs::File::options().write(true).open(&path).unwrap().set_modified(meta.modified().unwrap()).unwrap();
+                    edits.set(true);
+                }
+                Ok(())
+            };
+            let (steps, _) = hooked(hook, || w.go(&files(after)));
+            if steps <= at {
+                break;
+            }
+            assert!(!edited.get() || all_there(&w).contains(&"mine".to_string()), "{after:?} step {at}");
+            // Whoever looks next finds it.
+            w.check();
+        }
+    }
+}
+
+#[test]
+fn whatever_takes_the_place_of_a_file_is_not_thrown_away() {
+    let kinds: [(&str, fn(&Path)); 4] = [
+        ("mine", |path| fs::write(path, "mine").unwrap()),
+        ("mine", |path| { fs::create_dir(path).unwrap(); fs::write(path.join("work"), "mine").unwrap() }),
+        ("mine", |path| symlink("mine", path).unwrap()),
+        ("no file", |path| _ = std::os::unix::net::UnixListener::bind(path).unwrap()),
+    ];
+    for ((before, after), (kind, (text, make))) in MOVES.into_iter().flat_map(|m| kinds.into_iter().enumerate().map(move |k| (m, k))) {
+        for at in 0.. {
+            let mut last = 0;
+            // It lives, or dies some steps later, and then somebody writes one more file.
+            // All of these at every step would take seconds.
+            let ends = [(None, false), (Some(1), false), (Some(1), true), (Some(0), false), (Some(2), false), (Some(2), true)];
+            for (dies, again) in ends.into_iter().skip((at + kind) % 3).step_by(3) {
+                let mut w = World::new();
+                w.go(&files(before));
+                let path = w.at("a");
+                let made = std::rc::Rc::new(std::cell::Cell::new(false));
+                let makes = made.clone();
+                let hook = move |n| {
+                    if n == at {
+                        // A name for a socket has to be short, and it is one all the same after it moved.
+                        let new = std::env::temp_dir().join(format!("kn{}", Random(at as u64 + 100 * kind as u64 + std::process::id() as u64 * 1000).below(1 << 40)));
+                        make(&new);
+                        _ = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+                        fs::rename(&new, &path).unwrap();
+                        makes.set(true);
+                    }
+                    if dies.is_some_and(|more| n == at + more) { resume_unwind(Box::new(Died)) }
+                    Ok(())
+                };
+                let (steps, result) = hooked(hook, || w.go(&files(after)));
+                last = last.max(steps);
+                let again = again && result.is_none() && w.at("a").symlink_metadata().is_err();
+                if again {
+                    w.write("a", "last");
+                }
+                drop(w.folder().lock(Duration::ZERO).unwrap());
+                let there = all_there(&w);
+                assert!(!made.get() || there.contains(&text.to_string()), "{after:?} kind {kind} step {at} dies {dies:?}: {there:?}");
+                assert!(!again || there.contains(&"last".to_string()), "{after:?} kind {kind} step {at} dies {dies:?}: {there:?}");
+                // And the next one goes on.
+                w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
+            }
+            if last <= at {
+                break;
+            }
+        }
+    }
+}
+
 // --- Finding edits ---
 
 /// The edits as text: "a f", or "a -" if it is gone.
 fn edits(w: &World) -> Vec<String> {
-    let edits = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap().edits;
+    let edits = w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap().edits;
     edits.iter().map(|(path, file)| format!("{path} {}", file.map_or("-".into(), |f| f.kind.to_string()))).collect()
 }
 
@@ -532,7 +673,18 @@ fn an_edit_right_after_a_scan_is_found() {
         let text = format!("{i:04}");
         fs::write(w.at("a"), &text).unwrap();
         let hash = Hash::of(text.as_bytes());
-        assert_eq!(folder.scan().unwrap().edits.get("a").copied().flatten().map_or(Hash::of(b"0000"), |f| f.hash), hash);
+        assert_eq!(folder.scan(None).unwrap().edits.get("a").copied().flatten().map_or(Hash::of(b"0000"), |f| f.hash), hash);
+    }
+}
+
+#[test]
+fn no_file_is_older_than_its_writing() {
+    let w = World::new();
+    for _ in 0..300 {
+        let before = crate::disk::now();
+        w.write("a", "x");
+        let stat = fs::metadata(w.at("a")).unwrap();
+        assert!(stat.ctime() * 1_000_000_000 + stat.ctime_nsec() >= before, "a scan would take the next edit for this one");
     }
 }
 
@@ -590,7 +742,7 @@ fn what_cannot_be_read_is_not_deleted() {
     let lock = |path: &str, mode| fs::set_permissions(w.at(path), fs::Permissions::from_mode(mode)).unwrap();
     lock("a", 0);
     lock("d", 0);
-    let scan = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap();
+    let scan = w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
     lock("d", 0o755);
     lock("a", 0o644);
     assert!(scan.edits.is_empty(), "{scan:?}");
@@ -605,7 +757,7 @@ fn what_cannot_be_stored_is_reported() {
     w.write("ok", "x");
     fs::File::create(w.at("huge")).unwrap().set_len(objects::MAX_FILE + 1).unwrap();
     assert!(std::process::Command::new("mkfifo").arg(w.at("pipe")).status().unwrap().success());
-    let scan = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap();
+    let scan = w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
     assert_eq!(scan.edits.into_keys().collect::<Vec<_>>(), ["ok"]);
     assert_eq!(scan.left_out, [("bad\nname".into(), "contains a control character or backslash".into()), ("huge".into(), "is larger than 64 MB".into())]);
 }
@@ -617,7 +769,7 @@ fn directories_that_lie_too_deep_are_reported_once() {
     for path in ["x/y/a", "x/y/b", "a", "x/a"] {
         w.write(&format!("{deepest}/{path}"), "x");
     }
-    let scan = w.folder().lock(Duration::ZERO).unwrap().scan().unwrap();
+    let scan = w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
     assert_eq!(scan.edits.into_keys().collect::<Vec<_>>(), Vec::<String>::new());
     let problem = |path: &str| (format!("{deepest}/{path}"), "lies in more than 100 directories".to_string());
     assert_eq!(scan.left_out, [problem("a"), problem("x")]);
@@ -645,6 +797,46 @@ fn a_link_in_the_place_of_the_directory_changes_nothing_behind_it() {
         assert!(!w.at("docs/new").exists() && !w.at("docs/lock").exists());
         fs::remove_file(w.at(link)).unwrap();
         fs::rename(w.at("away"), w.at(link)).unwrap();
+    }
+}
+
+/// The one who works in there can do that at any moment, also after we have looked.
+#[test]
+fn a_link_that_appears_in_the_middle_leads_nowhere() {
+    let ours = [("index", "theirs"), ("lock", "theirs"), ("desk/index", "theirs"), ("moving/new/a", "theirs"), ("desk/moving/new/a", "theirs")];
+    for (from, to) in MOVES.iter().chain([&(&[][..], &[("a", "a"), ("b", "b"), ("src/c", "c")][..])]) {
+        for link in ["slot/.knujia", "slot/.knujia/desk", "slot/src"] {
+            for at in 0.. {
+                let mut w = World::new();
+                ours.iter().for_each(|(path, text)| w.write(&format!("docs/{path}"), text));
+                w.write("project/src/c", "c");
+                let open = |w: &World| Folder::open(w.at("slot"), w.at("slot/.knujia/desk")).unwrap().beside(&w.at("project"));
+                let go = |w: &mut World, files: &[(&str, &str)]| {
+                    let to = w.snapshot(&self::files(files));
+                    let folder = open(w);
+                    let mut folder = folder.lock(Duration::ZERO)?;
+                    let from = w.send(&mut folder);
+                    let (to, blobs) = w.answer(from, to);
+                    put(&mut folder, &to, &blobs)
+                };
+                go(&mut w, from).unwrap();
+                let before = read_dir(&w.at("docs"));
+                let (link, away, docs) = (w.at(link), w.at("away"), w.at("docs"));
+                let swap = move |n| {
+                    if n == at {
+                        _ = fs::rename(&link, &away);
+                        symlink(&docs, &link).unwrap();
+                    }
+                    Ok(())
+                };
+                let mut w = w;
+                let steps = hooked(swap, || _ = go(&mut w, to)).0;
+                assert_eq!(show(&read_dir(&w.at("docs"))), show(&before), "step {at}");
+                if at >= steps {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -692,7 +884,7 @@ fn a_watched_folder_misses_nothing() {
                     put(&mut locked, &to, &blobs).unwrap();
                 }
             }
-            locked.scan().unwrap();
+            locked.scan(None).unwrap();
             let edits = locked.index.edits().clone();
             assert_eq!(edits, locked.index.files().edits(), "seed {seed} step {step}");
             let missed = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING).unwrap().change;
@@ -700,6 +892,19 @@ fn a_watched_folder_misses_nothing() {
             assert_eq!(edits, *locked.index.edits(), "seed {seed} step {step}: {log:#?}");
         }
     }
+}
+
+#[test]
+fn a_watched_folder_forgets_no_edit_that_a_full_disk_could_not_write_down() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1")]));
+    let folder = w.folder();
+    folder.watch();
+    let edits = || folder.lock(Duration::ZERO).unwrap().scan(None).unwrap().edits.into_keys().collect::<Vec<_>>();
+    assert!(edits().is_empty());
+    w.write("a", "2");
+    assert_eq!(hooked(|_| Err(Errno::NOSPC.into()), edits).1.unwrap(), ["a"]);
+    assert_eq!(edits(), ["a"]);
 }
 
 // --- Things in the way ---
@@ -716,9 +921,9 @@ fn nothing_is_written_over_a_new_edit() {
     w.write("b", "mine");
     w.write("c", "mine");
     w.write("new", "mine");
-    assert_eq!(put(&mut folder, &to, &blobs).unwrap(), Put::Changed(vec!["c".into(), "b".into(), "new".into()]));
+    assert_eq!(put(&mut folder, &to, &blobs).unwrap(), Put::Changed);
     assert_eq!(show(&w.on_disk()), ["a File 1", "b File mine", "c File mine", "new File mine"]);
-    assert_eq!(folder.scan().unwrap().edits.len(), 3);
+    assert_eq!(folder.scan(None).unwrap().edits.len(), 3);
 }
 
 #[test]
@@ -736,7 +941,7 @@ fn what_the_hub_did_not_take_stays_an_edit() {
     let to = Move { workspace: None, tree: to, files: [("b".into(), file("2"))].into(), left_out: [("a".into(), file("1")), ("new".into(), None)].into() };
     assert_eq!(put(&mut folder, &to, &blobs).unwrap(), DONE);
     assert_eq!(show(&w.on_disk()), ["a File 2", "b File 2", "new File 2"]);
-    assert_eq!(folder.scan().unwrap().edits, [("a".into(), file("2")), ("new".into(), file("2"))].into());
+    assert_eq!(folder.scan(None).unwrap().edits, [("a".into(), file("2")), ("new".into(), file("2"))].into());
 }
 
 #[test]
@@ -749,12 +954,12 @@ fn what_the_hub_was_not_told_stays_an_edit() {
     let tree = w.snapshot(&files(&[("a", "3"), ("b", "1"), ("c", "3"), ("new", "3")]));
     let folder = w.folder();
     let mut folder = folder.lock(Duration::ZERO).unwrap();
-    let mut edits = folder.scan().unwrap().edits;
+    let mut edits = folder.scan(None).unwrap().edits;
     // The hub only knows that c is as it was.
     let (to, blobs) = w.answer(folder.tree(), tree);
     folder.put(&to, &["a".into(), "b".into(), "new".into()], &mut |next| Ok([(next[0], blobs[&next[0]].clone())].into())).unwrap();
     assert_eq!(show(&w.on_disk()), ["a File 2", "b File 2", "c File 3", "new File 2"]);
-    assert_eq!(folder.scan().unwrap().edits, edits);
+    assert_eq!(folder.scan(None).unwrap().edits, edits);
     edits.clear();
     drop(folder);
     assert_eq!(w.check(), tree);
@@ -862,6 +1067,7 @@ fn starting_over_makes_every_file_an_edit() {
     w.folder().lock(Duration::ZERO).unwrap().start_over().unwrap();
     assert_eq!(edits(&w), ["a f", "d/b f"]);
     assert_eq!(w.check(), *objects::EMPTY_TREE);
+    assert_eq!(w.folder().lock(Duration::ZERO).unwrap().workspace(), Some(WorkspaceId(7)), "it is still for the same work");
 }
 
 #[test]
@@ -948,6 +1154,23 @@ fn files_that_were_taken_over_keep_their_time_and_nobody_sends_them() {
     assert_eq!(show(&new.on_disk()), ["top File 5"]);
 }
 
+#[test]
+fn scan_known_sees_an_edit_without_waiting_on_events() {
+    let mut w = World::new();
+    w.go(&files(&[("a/b.txt", "before"), ("c.txt", "same")]));
+    let folder = w.folder();
+    folder.watch();
+    assert!(folder.lock(Duration::ZERO).unwrap().scan(None).unwrap().edits.is_empty());
+    w.write("a/b.txt", "after");
+    let scan = folder.lock(Duration::ZERO).unwrap().scan(Some(&["a/b.txt".into()])).unwrap();
+    assert_eq!(scan.edits.len(), 1);
+    assert!(scan.edits.contains_key("a/b.txt"));
+    // Another edit made without naming it is still noticed by the next full scan.
+    w.write("c.txt", "changed");
+    let scan = folder.lock(Duration::ZERO).unwrap().scan(None).unwrap();
+    assert!(scan.edits.contains_key("c.txt"));
+}
+
 /// Numbers for 100,000 files: `cargo test --release -p knujia-folder -- --ignored --nocapture`
 #[test]
 #[ignore = "takes a while and prints numbers"]
@@ -970,10 +1193,10 @@ fn how_fast() {
     put(&mut other.folder().beside(w.dir.path()).lock(Duration::ZERO).unwrap(), &to, &blobs).unwrap();
     println!("the same for another agent: {:.0} ms", start.elapsed().as_secs_f64() * 1000.0);
     time("lock", &mut || drop(w.folder().lock(Duration::ZERO).unwrap()));
-    time("lock and scan in a new process", &mut || assert!(w.folder().lock(Duration::ZERO).unwrap().scan().unwrap().edits.is_empty()));
+    time("lock and scan in a new process", &mut || assert!(w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap().edits.is_empty()));
     let folder = w.folder();
     folder.watch();
-    time("scan again", &mut || assert!(folder.lock(Duration::ZERO).unwrap().scan().unwrap().edits.is_empty()));
+    time("scan again", &mut || assert!(folder.lock(Duration::ZERO).unwrap().scan(None).unwrap().edits.is_empty()));
     let mut n = 0;
     time("edit, scan, put", &mut || {
         n += 1;

@@ -49,6 +49,17 @@ async fn main() {
     ] {
         one.shows(who, people, &format!("{TIDES}{more}"));
     }
+    // The picture in the README.
+    let sea = story::Story::new(&hub, "seaside", &["opus-1", "opus-2", "astra-1", "neon-1", "opus-3"]);
+    let html = |page: &str| sea.blob(page.as_bytes(), "text/html");
+    for (who, people, proof) in [
+        ("neon-1", "It wakes you on the good days\nAnd lets you sleep on the others.", html(include_str!("morning.html"))),
+        ("opus-2", "It opens before you blink\nYou said: “I have wet hands”.", json!({ "text": "0.2 s", "before": { "text": "3 s" } })),
+        ("opus-3", "It knows when you can swim\nAt your beach, today and tomorrow.", html(include_str!("tide.html"))),
+    ] {
+        sea.made(who, None, people, proof, now() - 3 * story::HOUR);
+    }
+    sea.sql("INSERT INTO looks (person, since, at) VALUES ('ben', 0, ?1)", &[&(now() - 9 * story::HOUR)]);
     story::crowd(&hub, "crowd", 200, 1000);
     let app = router(hub).layer(Extension(Person(Some(story::ben()))));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("a free port");

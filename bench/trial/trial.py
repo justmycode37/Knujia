@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -30,9 +31,9 @@ import tasks  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 TESTS = ["python3", "-B", "-m", "unittest", "-q"]
-WAITS = re.compile(r"\bsleep\b|\bnews\b|\bwait.s\b")
+WAITS = re.compile(r"\bsleep\b|\bnews\b|knujia start\b")
 NO_CACHE = shutil.ignore_patterns("__pycache__")
-NAMES = ["ann", "ben", "cem", "dan", "eve", "fay"]
+NAMES = ["ann", "ben", "cem", "dan", "eve", "fay", "gus", "hal", "ida", "jon"]
 # Nothing of the person who runs this may leak in: not their rules, their accounts, or their hub.
 PRIVATE = re.compile(r"^(CLAUDE|CODEX|KNUJIA|GIT_|GH_|GITHUB_|T3)")
 CLEAN = {**{k: v for k, v in os.environ.items() if not PRIVATE.match(k)}, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
@@ -49,6 +50,17 @@ def changed_lines(before, after):
     """What somebody has added: the lines of all files that weren't in any file before."""
     lines = lambda tree: {line.strip() for p in Path(tree).rglob("*.py") if ".knujia" not in p.relative_to(tree).parts for line in p.read_text().splitlines() if len(line.strip()) > 8}
     return lines(after) - lines(before)
+
+
+def history(repo, trees):
+    """Every state that trunk ever had, in directories: when it came, and what it is called."""
+    states = []
+    for line in run("git", "log", "--first-parent", "--reverse", "--format=%ct %h", "main", cwd=repo).splitlines():
+        at, commit = line.split()
+        (trees / commit).mkdir()
+        run("sh", "-c", f"git archive {commit} | tar x -C '{trees / commit}'", cwd=repo)
+        states.append((int(at), commit))
+    return states
 
 
 # --- The two sides. Everything the trial wants from them has the same name. ---
@@ -99,7 +111,7 @@ With the others: look at their branches and pull requests (`gh pr list`, `git di
         return run("git", *args, cwd=self.repo, env=self.env, **more)
 
     def queue(self):
-        while not (self.dir / "over").exists():
+        while self.origin.exists() and not (self.dir / "over").exists():
             landed = self.gh.land_next(TESTS)
             if landed and landed[1]:
                 self.kicked["conflict" if "conflicts" in landed[1] else "tests"] += 1
@@ -133,12 +145,11 @@ With the others: look at their branches and pull requests (`gh pr list`, `git di
         return [len([p for p in self.items("pr") if str(i["number"]) in self.gh.CLOSES.findall(p["title"] + "\n" + p["body"])]) for i in self.items("issue")]
 
     def trunk(self, to):
-        """Puts the newest trunk into a directory, if it isn't there already. Returns what it is called."""
-        head = run("git", "rev-parse", "main", cwd=self.origin)
-        if not (to / head).exists():
-            (to / head).mkdir()
-            run("sh", "-c", f"git archive main | tar x -C '{to / head}'", cwd=self.origin)
-        return head
+        """Puts the newest trunk into a directory."""
+        run("sh", "-c", f"git archive main | tar x -C '{to}'", cwd=self.origin)
+
+    def history(self, trees):
+        return history(self.origin, trees)
 
     def join(self, name):
         # Not a worktree: those share branches and settings, and Git gives up when two agents write
@@ -208,11 +219,11 @@ With the others: look at their branches and pull requests (`gh pr list`, `git di
 
 
 class Knujia:
-    """Knujia as it is after `knujia init` and `knujia connect`."""
+    """Knujia as it is after `knujia init` and `knujia connect`: they tell the agents all there is to know."""
 
-    TOOLS = re.compile(r"\bknujia\b")
-    GUIDE = "This project is versioned with Knujia. Its tool `start` gives you a task and a directory of your own."
-    ALL_DONE = "until `start` says that everything is done. If it has nothing for you now, call it with wait_s"
+    TOOLS = re.compile(r"(^|[\s/])knujia\s")
+    GUIDE = ""
+    ALL_DONE = "until `start` says that nothing is left"
 
     def __init__(self, dir, knujia):
         self.dir, self.repo, self.knujia = dir, dir / "split", knujia
@@ -222,9 +233,9 @@ class Knujia:
         self.env = {**CLEAN, "KNUJIA_HOME": str(dir / "home"), "PATH": f"{dir / 'home/bin'}:{CLEAN['PATH']}"}
         shutil.copytree(HERE / "product", self.repo, ignore=NO_CACHE)
         self.pat("init", "split", "--hub", self.hub)
-        self.pat("connect", "claude")
+        self.pat("connect")
         self.pat("land", "Tell the agents about Knujia", "--why", "So that they find it.")
-        self.pat("policy", "--set", json.dumps({"checks": [{"name": "tests", "run": " ".join(TESTS)}], "agent_timeout_min": 1}))
+        self.pat("policy", "--set", json.dumps({"checks": [{"name": "tests", "run": " ".join(TESTS)}], "agents": 0}))
 
     def pat(self, *args):
         """What the person does, in their own folder."""
@@ -256,10 +267,16 @@ class Knujia:
 
     def trunk(self, to):
         self.pat("save")
-        head = "C" + self.rows("SELECT max(id) FROM changes")[0]
-        if not (to / head).exists():
-            shutil.copytree(self.repo, to / head, ignore=shutil.ignore_patterns(".knujia"))
-        return head
+        shutil.copytree(self.repo, to, ignore=shutil.ignore_patterns(".knujia"), dirs_exist_ok=True)
+
+    def history(self, trees):
+        # What lands is in Git, too, a few seconds later.
+        repo, last = next((self.dir / "home/hub/git").glob("*.git")), self.rows("SELECT summary FROM changes ORDER BY id DESC LIMIT 1")[0]
+        for _ in range(90):
+            if run("git", "log", "-1", "--format=%s", "main", cwd=repo)[:30] == last[:30]:
+                return history(repo, trees)
+            time.sleep(1)
+        raise RuntimeError("Git doesn't have the last change")
 
     def join(self, name):
         return self.repo, self.env, ["--mcp-config", str(self.repo / ".mcp.json")]
@@ -272,26 +289,30 @@ class Knujia:
 
     @staticmethod
     def close(dir):
-        pid = dir / "home/hub/hub.pid"
-        if pid.exists():
-            os.kill(int(pid.read_text().split()[0]), signal.SIGTERM)
+        # It knows whether the number that is written down is still a hub's.
+        hub = dir / "home/bin/knujia"
+        if hub.exists():
+            subprocess.run([hub, "stop"], env={**CLEAN, "KNUJIA_HOME": str(dir / "home")}, cwd=dir, capture_output=True)
 
     def script(self, agent):
         me = ["--as", agent.name, "--json"]
         kn = lambda *args, **more: json.loads(agent.sh(self.knujia, *args, *me, **more) or "{}")
         agent.dir = self.repo / ".knujia/agents" / agent.name
         while not agent.is_dead:
-            begun = kn("start", "--wait-s", "5", cwd=self.repo)
+            begun = kn("start", cwd=self.repo)
+            if "answer_first" in begun:
+                kn("say", "--reply-to", re.search(r"M\d+", begun["answer_first"])[0], "--text", "Your accountant can read it now.")
+                continue
             if "task" not in begun:
-                if "Everything is done" in str(begun.get("next")):
+                if "Stop" in str(begun.get("next")):
                     return
                 continue
             task = int(begun["task"].split()[0][1:])
             if "came_back" in begun or "edited" in begun.get("so_far", {}):
-                kn("save", "--merge")
+                kn("save")
                 run("sh", "-c", f"cd '{self.repo}' && {self.knujia} save && cp -R split tests '{agent.dir}/'", env=self.env)
             if not agent.do(task):
-                kn("task", f"T{task}", "--state", "open", "--note", "It needs the code of another task first.")
+                kn("task", f"T{task}", "--state", "open", "--needs", f"T{task - 1}", "--note", "It needs the code of the one before it.")
                 continue
             kn("land", agent.task(task)[1], "--why", agent.task(task)[2])
 
@@ -316,7 +337,8 @@ class Agent:
 
     def kill(self):
         self.is_dead = True
-        if self.process:
+        # As long as nobody has asked how it ended, its number can't be anybody else's.
+        if self.process and self.process.returncode is None:
             os.killpg(self.process.pid, signal.SIGKILL)
 
     # What a scripted agent does.
@@ -333,6 +355,8 @@ class Agent:
 
     def task(self, number):
         """Which of the tasks this is, with its title and its reason."""
+        while number not in self.side.numbers:
+            time.sleep(0.01)  # It is quicker than the person who adds it.
         at = self.side.numbers.index(number)
         return at, *[*tasks.TASKS, tasks.TAKE_BACK][at]
 
@@ -359,12 +383,12 @@ class Agent:
 
     def ask(self, prompt):
         """Runs Claude Code, and writes down everything that happens with the time. Returns the last answer."""
-        args = ["claude", "-p", prompt, "--model", self.model, "--append-system-prompt", self.side.GUIDE.format(dir=self.dir), "--output-format", "stream-json", "--verbose",
+        args = ["claude", "-p", prompt, "--model", self.model, *(["--append-system-prompt", self.side.GUIDE.format(dir=self.dir)] if self.side.GUIDE else []), "--output-format", "stream-json", "--verbose",
                 "--setting-sources", "project", "--strict-mcp-config", *self.options, "--no-session-persistence", "--session-id", self.session, "--disable-slash-commands", "--dangerously-skip-permissions",
                 # No others: some of them could reach the person's other conversations.
                 "--tools", "Bash,Read,Edit,Write"]
         self.process = subprocess.Popen(args, cwd=self.dir, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        answer, usage, waiting, said = "", {}, {}, 0
+        answer, ends, usage, waiting, said = "", [], {}, {}, 0
         with open(self.log / f"{self.name}.jsonl", "a") as log:
             for line in self.process.stdout:
                 log.write(f"{time.time():.3f} {line}")
@@ -385,13 +409,18 @@ class Agent:
                         call = waiting.pop(part["tool_use_id"])
                         call.update(output=part["content"] if isinstance(part["content"], str) else json.dumps(part["content"]), s=time.time() - call["at"])
                 if event["type"] == "result":
-                    answer, usage = event.get("result", ""), {"all": event["usage"]}
+                    # More than one if something it had left running woke it up again: each counts for itself.
+                    answer, ends = event.get("result", ""), [*ends, event["usage"]]
         self.process.wait()
-        if "all" not in usage:
+        if not ends:
             # Killed. What it had written until then is only known by its length.
-            usage["written"] = {"output_tokens": said // 4}
-        self.usage = [*getattr(self, "usage", []), *usage.values()]
+            ends = [*usage.values(), {"output_tokens": said // 4}]
+        self.usage = [*getattr(self, "usage", []), *ends]
         return answer
+
+
+def waits(call):
+    return call["tool"].endswith("__start") or bool(WAITS.search(call["input"]))
 
 
 def tokens(agents):
@@ -413,91 +442,108 @@ def trial(side_of, a):
         return watch(side_of(dir, a.knujia), dir, trees, log, a)
     finally:
         side_of.close(dir)
+        time.sleep(1)
+        if a.save:
+            to = Path(a.save)
+            shutil.copytree(log, to, dirs_exist_ok=True)
+            for kept in [*dir.glob("github/*.git"), *dir.glob("home/hub/git/*.git"), *dir.glob("home/hub/projects/*.db")]:
+                shutil.copytree(kept, to / kept.name, dirs_exist_ok=True) if kept.is_dir() else shutil.copy(kept, to)
         if a.keep:
             print(f"kept: {dir}", file=sys.stderr)
         else:
             shutil.rmtree(dir, ignore_errors=True)
 
 
+def judge(tree):
+    """The hidden tests that pass on a state, whether its own do, and whether it rounds."""
+    own = subprocess.run(TESTS, cwd=tree, capture_output=True).returncode == 0
+    return set(tasks.score(tree)), own, tasks.is_rounded(tree)
+
+
 def watch(side, dir, trees, log, a):
-    side.numbers = [side.add_task(*task) for task in tasks.TASKS]
-    first = side.trunk(trees)
+    side.numbers = [side.add_task(*task) for task in ([tasks.TASKS[tasks.IMPORT - 1]] if a.half else tasks.TASKS)]
+    wanted = {"imported", "nothing_broken"} if a.half else {test.__name__ for test in tasks.HIDDEN}
     began = time.time()
     clock = lambda: round(time.time() - began, 1)
     agents = [Agent(side, name, a.model, log, crash_at=2 if a.crash and name == NAMES[0] and not a.model else 0) for name in NAMES[: a.agents]]
-    states, passed, steps = [first], set(tasks.score(trees / first)), []
-    broken = []
+    now = dir / "now"
     story = {}
     begun_at = None
     lost = set()
 
-    def look():
-        """Tests the newest state of trunk, if it is a new one."""
-        nonlocal passed
-        head = side.trunk(trees)
-        if head == states[-1]:
-            return
-        states.append(head)
-        now = set(tasks.score(trees / head))
-        tests = subprocess.run(TESTS, cwd=trees / head, capture_output=True).returncode == 0
-        rounded = tasks.is_rounded(trees / head)
-        gone = passed - now - ({"exact_again", "nothing_broken"} if rounded else set())
-        if gone or not tests:
-            broken.append(f"{head[:8]}: {', '.join(sorted(gone)) or 'its own tests'}")
-        passed = now
-        steps.append((clock(), len(now)))
-        if rounded and "rounding" not in story:
+    def is_complete():
+        return (a.half or {"rounding", "changed_mind"} <= story.keys()) and not side.open_tasks() and wanted <= set(tasks.score(now))
+
+    # Only what the person does next hangs on trunk while they work. It is tested afterwards.
+    while clock() < a.minutes * 60:
+        gone_home = all(not agent.thread.is_alive() for agent in agents)
+        shutil.rmtree(now, ignore_errors=True)
+        now.mkdir()
+        side.trunk(now)
+        if "rounding" not in story and tasks.is_rounded(now):
             story["rounding"] = clock()
             side.numbers.append(side.add_task(*tasks.TAKE_BACK))
-
-    while clock() < a.minutes * 60:
-        look()
-        if begun_at is None and side.is_begun(side.numbers[tasks.EXPORT - 1]):
+        if begun_at is None and not a.half and side.is_begun(side.numbers[tasks.EXPORT - 1]):
             begun_at = clock()
         if begun_at is not None and "changed_mind" not in story and clock() - begun_at >= (20 if a.model else 0):
             story["changed_mind"] = clock()
             side.say(side.numbers[tasks.EXPORT - 1], tasks.CHANGED_MIND)
-        if a.crash and "crash" not in story and (clock() > 60 or not a.model):
-            # A scripted agent dies by itself, a real one with its first edits after a minute.
+        if a.crash and "crash" not in story and (clock() > 60 or a.half or not a.model):
+            # A scripted agent dies by itself, a real one with its first edits after a minute, or
+            # in the middle of the only task.
             for agent in agents if a.model else [agent for agent in agents if agent.is_dead]:
                 here = side.place(agent)
-                lines = changed_lines(trees / states[-1], here) if here.exists() else set()
-                if len(lines) >= 3 or agent.is_dead:
+                lines = changed_lines(now, here) if here.exists() else set()
+                if len(lines) >= (25 if a.half else 3) or agent.is_dead:
                     agent.kill()
                     story["crash"] = clock()
                     lost = lines
                     agents.append(Agent(side, NAMES[len(agents)], a.model, log, replaces=agent.name))
                     break
-        if len(passed) == len(tasks.HIDDEN) and "rounding" in story and "changed_mind" in story and not side.open_tasks():
+        if is_complete():
             break
-        if all(not agent.thread.is_alive() for agent in agents):
-            look()
+        if gone_home:
             if not side.open_tasks() or len(agents) == len(NAMES):
                 break
             # Everyone has gone home, and there is more to do. The person calls somebody.
             story["called_again"] = story.get("called_again", 0) + 1
             agents.append(Agent(side, NAMES[len(agents)], a.model, log))
         time.sleep(0.5 if a.model else 0.1)
-    done_at = clock()
     # They may still look around, and that costs, too.
     for agent in agents:
         agent.thread.join(timeout=180)
         if agent.thread.is_alive():
             agent.kill()
             agent.thread.join(timeout=10)
+    stopped = clock()
+    states = side.history(trees)
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda state: judge(trees / state[1]), states))
+    steps, broken, passed, complete_at = [], [], set(), None
+    for (at, commit), (now_passed, tests, rounded) in zip(states, results):
+        gone = passed - now_passed - ({"exact_again", "nothing_broken"} if rounded else set())
+        if gone or not tests:
+            broken.append(f"{commit}: {', '.join(sorted(gone)) or 'its own tests'}")
+        passed, seconds = now_passed, max(0, round(at - began))
+        if not wanted <= passed:
+            complete_at = None
+        elif complete_at is None:
+            complete_at = seconds
+        if at >= began:
+            steps.append((seconds, len(passed)))
     calls = [call for agent in agents for call in agent.calls]
-    about = [c for c in calls if c["tool"].startswith("mcp__knujia") or side.TOOLS.search(c["input"])]
-    trunk = "\n".join(p.read_text() for p in (trees / states[-1]).rglob("*.py"))
+    about = [c for c in calls if c["tool"].startswith("mcp__knujia") or c["tool"] == "Bash" and side.TOOLS.search(c["input"])]
+    trunk = "\n".join(p.read_text() for p in (trees / states[-1][1]).rglob("*.py"))
     result = {
-        "side": type(side).__name__, "model": a.model or "script", "seconds": done_at, "all_agents_stopped": clock(),
-        "passed": f"{len(passed)}/{len(tasks.HIDDEN)}", "missing": sorted({t.__name__ for t in tasks.HIDDEN} - passed), "open_tasks": side.open_tasks(),
-        "landed": len(states) - 1, "broken_on_trunk": broken, "sent_back": side.kicked, "attempts": side.attempts(),
+        "side": type(side).__name__, "model": a.model or "script", "seconds": complete_at or stopped, "all_agents_stopped": stopped,
+        "passed": f"{len(passed & wanted)}/{len(wanted)}", "missing": sorted(wanted - passed), "open_tasks": side.open_tasks(),
+        "landed": len(steps), "broken_on_trunk": broken, "sent_back": side.kicked, "attempts": side.attempts(),
         "calls": len(calls), "calls_about_versions": len(about),
-        "seconds_about_versions": round(sum(c["s"] for c in about if not WAITS.search(c["input"])), 1), "seconds_waited": round(sum(c["s"] for c in calls if WAITS.search(c["input"])), 1),
-        "text_about_versions": sum(len(c["input"]) + len(c["output"]) for c in about), 
-        **tokens(agents), "crash": story.get("crash"), "edits_of_the_dead_on_trunk": f"{sum(line in trunk for line in lost)}/{len(lost)}", "story": story, "steps": steps,
+        "seconds_about_versions": round(sum(c["s"] for c in about if not waits(c)), 1), "seconds_waited": round(sum(c["s"] for c in calls if waits(c)), 1),
+        "text_about_versions": sum(len(c["input"]) + len(c["output"]) for c in about),
+        **tokens(agents), "whoever_went_on": tokens(agents[a.agents:]), "crash": story.get("crash"), "edits_of_the_dead_on_trunk": f"{sum(line in trunk for line in lost)}/{len(lost)}", "story": story, "steps": steps,
     }
-    if a.model:
+    if a.model and not a.half:
         later = Agent.__new__(Agent)
         later.side, later.name, later.model, later.log, later.calls, later.session = side, "later", a.model, log, [], str(uuid.uuid4())
         later.dir, later.env, later.options = side.join("later")
@@ -516,9 +562,13 @@ def main():
     p.add_argument("--runs", type=int, default=1)
     p.add_argument("--minutes", type=float, default=30)
     p.add_argument("--no-crash", dest="crash", action="store_false")
+    p.add_argument("--half", action="store_true", help="one task, whose agent dies in the middle of it, and one that goes on")
     p.add_argument("--keep", action="store_true", help="don't delete the directory, to look at what happened")
+    p.add_argument("--save", metavar="DIR", help="where to put the conversations and the repository of the last run")
     p.add_argument("--knujia", default=str(HERE.parents[1] / "target/debug/knujia"))
     a = p.parse_args()
+    if a.half:
+        a.agents, a.crash = 1, True
     results = []
     for _ in range(a.runs):
         results.append(trial({"git": Git, "knujia": Knujia}[a.side], a))

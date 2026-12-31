@@ -32,7 +32,7 @@ enum Moment {
 #[derive(Debug, PartialEq)]
 enum Tool {
     Read { path: PathBuf, lines: Option<(u32, u32)> },
-    Edit { paths: Vec<PathBuf>, old: Option<String> },
+    Edit(Vec<PathBuf>),
     Shell(String),
     /// One of our own, with its arguments.
     Knujia(Value),
@@ -102,7 +102,9 @@ struct Hook {
 
 impl Hook {
     fn new(event: &Event) -> Result<Hook> {
-        let find = |session: String| Client::find(&event.cwd, Who { session: Some(session), ..Who::default() });
+        // Later the agent may only look around in the directory of another.
+        let by_directory = if event.moment == Moment::Begin { Client::begin } else { Client::find };
+        let find = |session: String| by_directory(&event.cwd, Who { session: Some(session), ..Who::default() });
         let own = find(event.session())?;
         own.lives_in_what_started_us();
         if own.agent().is_some() || event.helper.is_none() {
@@ -147,35 +149,34 @@ impl Hook {
                     None => Ok(None),
                 }
             }
-            Moment::Before(Tool::Edit { paths, old }) => {
-                if let Some(reason) = paths.iter().find_map(|path| self.wrong_place(path)) {
-                    return just(Say::Stop(reason));
-                }
-                let (true, Some(path)) = (self.is_agent && event.dialect.listens_before_a_tool(), paths.iter().find_map(|p| Some((p, self.inside(p)?)))) else { return Ok(None) };
-                let about = match old.as_ref().and_then(|old| lines_of(path.0, old)) {
-                    Some((from, to)) => format!("{}:{from}-{to}", path.1),
-                    None => path.1,
-                };
-                self.ask(json!({ "moment": "before", "about": about }), Say::Tell)
-            }
+            Moment::Before(Tool::Edit(paths)) => match paths.iter().find_map(|path| self.wrong_place(path)) {
+                Some(reason) => just(Say::Stop(reason)),
+                None => Ok(None),
+            },
             Moment::After(Tool::Knujia(_)) if self.is_agent => Ok(None),
             Moment::After(tool) if self.is_agent => {
-                self.client.has_read(&self.reads(tool, &event.cwd));
-                self.ask(json!({ "moment": "after" }), Say::Tell)
+                let read = self.reads(tool, &event.cwd);
+                let touched = match tool {
+                    Tool::Read { .. } | Tool::Other => Some(vec![]),
+                    Tool::Edit(paths) => Some(paths.iter().filter_map(|p| self.inside(p)).collect()),
+                    Tool::Shell(_) | Tool::Knujia(_) => None,
+                };
+                self.ask(json!({ "moment": "after" }), read, touched, Say::Tell)
             }
-            Moment::End { again: false } if self.is_agent => self.ask(json!({ "moment": "end" }), Say::Stop),
+            Moment::End { again: false } if self.is_agent => self.ask(json!({ "moment": "end" }), vec![], None, Say::Stop),
             Moment::Before(_) | Moment::After(_) | Moment::End { .. } => Ok(None),
         }
     }
 
-    fn ask(self, args: Value, say: fn(String) -> Say) -> Result<Option<Said>> {
-        let answer = self.client.hook(args)?;
+    fn ask(self, args: Value, read: Vec<Read>, touched: Option<Vec<String>>, say: fn(String) -> Say) -> Result<Option<Said>> {
+        let answer = self.client.hook(args, read, touched)?;
         self.tell(answer.reply, answer.id, say)
     }
 
     fn tell(self, reply: Reply, id: String, say: fn(String) -> Say) -> Result<Option<Said>> {
+        let has_news = reply.get("news").is_some();
         let text = render(&reply.into());
-        Ok((!text.is_empty()).then(|| Said { say: say(text), from: Some((self.client, id)) }))
+        Ok((!text.is_empty()).then(|| Said { say: say(text), from: has_news.then_some((self.client, id)) }))
     }
 
     /// A path in the caller's own directory, as the project knows it.
@@ -200,7 +201,7 @@ impl Hook {
         let whose = other.map_or("the person's folder".to_string(), |name| format!("the directory of {}", name.as_os_str().display()));
         Some(match &self.desk {
             Some(desk) => format!("This is {whose}. Yours has the same file: {}", desk.join(same).display()),
-            None => format!("This is {whose}. Call Knujia's tool start first, with a title for what you are about to do: it gives you a directory of your own."),
+            None => format!("This is {whose}. Call Knujia's tool start first: it gives you a directory of your own."),
         })
     }
 
@@ -213,14 +214,6 @@ impl Hook {
         let read = |(path, lines): (PathBuf, _)| Some(Read { path: self.inside(&path)?, hash: Hash::of(&std::fs::read(&path).ok()?), lines });
         files.into_iter().filter_map(read).collect()
     }
-}
-
-/// The lines a piece of text has in a file.
-fn lines_of(path: &Path, piece: &str) -> Option<(usize, usize)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let at = text.find(piece).filter(|_| !piece.is_empty())?;
-    let from = text[..at].matches('\n').count() + 1;
-    Some((from, from + piece.trim_end_matches('\n').matches('\n').count()))
 }
 
 // --- The dialects ---
@@ -274,11 +267,9 @@ fn read_tool(input: &Value, cwd: &Path) -> Tool {
         // Antigravity calls them all through one tool.
         ("call_mcp_tool", _) if args["ServerName"] == "knujia" => Tool::Knujia(args["Arguments"].clone()),
         (name, _) if name.starts_with("mcp__knujia__") => Tool::Knujia(args.clone()),
-        ("apply_patch", _) => Tool::Edit { paths: patched(text(&["command", "patch", "input"]).unwrap_or_default(), cwd), old: None },
+        ("apply_patch", _) => Tool::Edit(patched(text(&["command", "patch", "input"]).unwrap_or_default(), cwd)),
         ("Read" | "read_file", Some(path)) => Tool::Read { path, lines: lines_read(input, args) },
-        ("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "edit_file", Some(path)) => {
-            Tool::Edit { paths: vec![path], old: text(&["old_string", "Target"]).map(str::to_string) }
-        }
+        ("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "write_file" | "edit_file", Some(path)) => Tool::Edit(vec![path]),
         ("Bash" | "run_command", _) => Tool::Shell(text(&["command", "CommandLine"]).unwrap_or_default().into()),
         _ => Tool::Other,
     }
@@ -308,10 +299,6 @@ impl Dialect {
     /// Whether the program itself tells the MCP server which conversation a call comes from.
     fn names_caller(self) -> bool {
         self == Dialect::Codex
-    }
-
-    fn listens_before_a_tool(self) -> bool {
-        matches!(self, Dialect::Claude | Dialect::Codex)
     }
 
     fn write(self, event: &Event, say: Say) -> Value {
@@ -364,7 +351,7 @@ mod tests {
         assert_eq!(read(json!({ "file_path": "/p/a.txt", "offset": 10, "limit": 5 }), Value::Null), Some((10, 14)));
 
         let edit = claude("PreToolUse", json!({ "tool_name": "Edit", "tool_input": { "file_path": "/p/a.txt", "old_string": "x", "new_string": "y" } }));
-        assert_eq!(edit.moment, Moment::Before(Tool::Edit { paths: vec!["/p/a.txt".into()], old: Some("x".into()) }));
+        assert_eq!(edit.moment, Moment::Before(Tool::Edit(vec!["/p/a.txt".into()])));
         let helper = claude("PreToolUse", json!({ "agent_id": "a91", "tool_name": "mcp__knujia__start", "tool_input": { "title": "x" } }));
         assert_eq!((helper.session().as_str(), helper.dialect, helper.moment), ("b246/a91", Dialect::Claude, Moment::Before(Tool::Knujia(json!({ "title": "x" })))));
         assert_eq!(claude("Stop", json!({ "stop_hook_active": true })).moment, Moment::End { again: true });
@@ -375,7 +362,7 @@ mod tests {
         let codex = |name: &str, tool: &str, command: &str| event(json!({ "session_id": "01a2", "turn_id": "01a3", "cwd": "/p", "model": "gpt-6.3-astra", "hook_event_name": name, "tool_name": tool, "tool_input": { "command": command } }));
         let patch = codex("PreToolUse", "apply_patch", "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b/c.txt\n@@\n hello\n+world\n*** Add File: /q/d\n+x\n*** End Patch");
         assert_eq!(patch.dialect, Dialect::Codex);
-        assert_eq!(patch.moment, Moment::Before(Tool::Edit { paths: vec!["/p/a.txt".into(), "/p/b/c.txt".into(), "/q/d".into()], old: None }));
+        assert_eq!(patch.moment, Moment::Before(Tool::Edit(vec!["/p/a.txt".into(), "/p/b/c.txt".into(), "/q/d".into()])));
         assert_eq!(codex("PostToolUse", "Bash", "cat a.txt").moment, Moment::After(Tool::Shell("cat a.txt".into())));
     }
 
@@ -399,14 +386,5 @@ mod tests {
         for name in ["Notification", "BeforeTool", "preToolUse"] {
             assert_eq!(read(&json!({ "hook_event_name": name, "session_id": "x", "cwd": "/" })), None);
         }
-    }
-
-    #[test]
-    fn a_piece_of_text_has_lines() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), "a\nb\nc\nd\n").unwrap();
-        assert_eq!(lines_of(file.path(), "b\nc\n"), Some((2, 3)));
-        assert_eq!(lines_of(file.path(), "d"), Some((4, 4)));
-        assert_eq!((lines_of(file.path(), "x"), lines_of(file.path(), "")), (None, None));
     }
 }

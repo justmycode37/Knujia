@@ -5,7 +5,9 @@ use knujia_core::objects::{FileRef, Kind, MAX_FILE};
 use knujia_core::{Hash, Result, fail};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
+use rustix::path::Arg;
 use rustix::io::{Errno, Result as Io};
+use rustix::time::ClockId;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -20,13 +22,6 @@ pub struct Stat {
     pub mtime: i64,
     pub ctime: i64,
     pub inode: u64,
-}
-
-impl Stat {
-    /// The same, except that it may have been moved here.
-    pub fn moved(&self, other: &Stat) -> bool {
-        Stat { ctime: 0, ..*self } == Stat { ctime: 0, ..*other }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,7 +40,7 @@ pub fn open_root(path: &Path) -> Io<OwnedFd> {
 }
 
 /// Opens a directory. `None` if there is none under that name.
-pub fn open_dir(at: BorrowedFd, name: &str) -> Io<Option<OwnedFd>> {
+pub fn open_dir(at: BorrowedFd, name: impl Arg) -> Io<Option<OwnedFd>> {
     match rustix::fs::openat(at, name, DIR, Mode::empty()) {
         Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
         found => found.map(Some),
@@ -213,8 +208,31 @@ fn kind(mode: u32) -> Kind {
     if mode & 0o100 != 0 { Kind::Executable } else { Kind::File }
 }
 
+/// The time by the clock that stamps files. On Linux that is a slower one, which was 200 ms behind
+/// the usual one on a busy machine: long enough for an edit to look like the one before it.
+pub fn now() -> i64 {
+    #[cfg(target_os = "linux")]
+    let clock = ClockId::RealtimeCoarse;
+    #[cfg(not(target_os = "linux"))]
+    let clock = ClockId::Realtime;
+    let now = rustix::time::clock_gettime(clock);
+    nanos(now.tv_sec, now.tv_nsec as _)
+}
+
+/// A file changed after this may change once more and look the same. Clocks of file systems don't
+/// tick more often than every ten milliseconds everywhere.
+pub fn settled() -> i64 {
+    now() - 20_000_000
+}
+
 fn nanos(s: i64, ns: i64) -> i64 {
     s.saturating_mul(1_000_000_000).saturating_add(ns)
+}
+
+/// Whether something else lies there than one of these files: an edit, a directory, or what can't be
+/// read. How a file looks says nothing here: being moved changes that too.
+pub fn is_strange(at: BorrowedFd, name: &str, known: &[Option<FileRef>]) -> Io<bool> {
+    Ok(stat(at, name)?.is_some() && !matches!(read(at, name), Ok(Some((file, _))) if known.contains(&Some(file))))
 }
 
 /// Reads a file. `None` if there is no file or link under that name.
@@ -289,7 +307,7 @@ pub fn swap(a: BorrowedFd, name: &str, b: BorrowedFd, other: &str) -> Io<bool> {
     }
 }
 
-pub fn remove(at: BorrowedFd, name: &str) -> Io<()> {
+pub fn remove(at: BorrowedFd, name: impl Arg) -> Io<()> {
     match rustix::fs::unlinkat(at, name, AtFlags::empty()) {
         Err(Errno::NOENT) => Ok(()),
         gone => gone,
@@ -297,18 +315,16 @@ pub fn remove(at: BorrowedFd, name: &str) -> Io<()> {
 }
 
 /// Removes a directory if nothing is in it. Says whether it is gone.
-pub fn remove_dir(at: BorrowedFd, name: &str) -> bool {
+pub fn remove_dir(at: BorrowedFd, name: impl Arg) -> bool {
     matches!(rustix::fs::unlinkat(at, name, AtFlags::REMOVEDIR), Ok(()) | Err(Errno::NOENT))
 }
 
 /// Removes everything that has this name, and doesn't mind if there is nothing.
-pub fn remove_all(at: BorrowedFd, name: &str) -> Io<()> {
+pub fn remove_all(at: BorrowedFd, name: impl Arg + Copy) -> Io<()> {
     let Some(dir) = open_dir(at, name)? else { return remove(at, name) };
     open_up(dir.as_fd())?;
     for (below, what, _) in list(dir.as_fd())? {
-        // Only what we made ourselves is removed like this, and its names are fine.
-        let below = String::from_utf8(below).map_err(|_| Errno::ILSEQ)?;
-        if what == What::Dir { remove_all(dir.as_fd(), &below)? } else { remove(dir.as_fd(), &below)? }
+        if what == What::Dir { remove_all(dir.as_fd(), &*below)? } else { remove(dir.as_fd(), &*below)? }
     }
     if remove_dir(at, name) { Ok(()) } else { Err(Errno::NOTEMPTY) }
 }

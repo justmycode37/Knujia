@@ -4,14 +4,18 @@
 
 use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
-use crate::rows::{Agent, Json, Landing, Review as Given, Submission, WorkState, Workspace};
-use crate::{Topic, checking, landing, merging, talk, work};
+use crate::rows::{Agent, Json, Landing, MADE_ON, Review as Given, Submission, TaskState, WorkState, Workspace};
+use crate::show::edits;
+use crate::{Topic, checking, crew, landing, merging, talk, tasks, work};
 use knujia_core::commands::{Review, Verdict};
-use knujia_core::ids::SubmissionId;
-use knujia_core::objects::{Draft, FileRef, Source, diff_trees};
+use knujia_core::ids::{ChangeId, SubmissionId};
+use knujia_core::objects::{Draft, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, err, reply};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
 
 fn all(view: &View, s: SubmissionId) -> Result<Vec<Given>> {
     view.all("WHERE submission = ?1 ORDER BY at", (s,))
@@ -28,24 +32,53 @@ fn may(view: &View, name: &str, model: &str, s: &Submission) -> Result<bool> {
     if name == s.agent || session(me).is_some_and(|mine| Some(mine) == session(author)) {
         return Ok(false);
     }
-    Ok(differs(model, &s.model) || !another_model_is_here(view, s)?)
+    Ok(differs(view, name, model, s)? || !another_model_is_here(view, s)?)
 }
 
-fn differs(model: &str, other: &str) -> bool {
-    !model.is_empty() && !model.eq_ignore_ascii_case(other)
+/// Whether an agent runs on another model than the author. In the crew, whoever takes the model that
+/// its program is set to doesn't say which. Then the program tells them apart.
+fn differs(view: &View, name: &str, model: &str, s: &Submission) -> Result<bool> {
+    let known = |name: &str, model: &str| match model {
+        "" => crew::program_of(view, &Caller { name: name.into(), ..Caller::default() }),
+        _ => Ok(Some(model.to_lowercase())),
+    };
+    let mine = known(name, model)?;
+    Ok(mine.is_some() && mine != known(&s.agent, &s.model)?)
 }
 
 /// Another model finds other mistakes, but a team of one model still has to be able to land.
 fn another_model_is_here(view: &View, s: &Submission) -> Result<bool> {
-    let team: Vec<Agent> = view.all("WHERE name <> ?1", (&s.agent,))?;
-    Ok(team.iter().any(|a| differs(&a.model, &s.model) && view.project.is_here(&a.name)))
+    for a in view.all::<Agent>("WHERE name <> ?1", (&s.agent,))? {
+        if differs(view, &a.name, &a.model, s)? && (view.project.is_here(&a.name) || crew::can_wake(view, &a.name)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// Whether it has all the approvals that the project wants. The word of a person is enough.
-pub fn approved(view: &View, s: &Submission) -> Result<bool> {
+/// How long work that makes the checks weaker waits for somebody else to come.
+const FOR_SOMEBODY: i64 = 10 * 60_000;
+
+/// How many approvals it needs. Whoever makes the checks weaker needs one in any project, if there
+/// is anybody who could give it.
+fn wanted(view: &View, s: &Submission) -> Result<usize> {
     let wanted = view.project.policy().approvals as usize;
-    // Anybody can write any name into a commit.
-    if wanted == 0 || !s.detail.contains_key("origin") && is_person(view, &s.agent)? {
+    if wanted > 0 || !s.detail.contains_key(WEAKER) {
+        return Ok(wanted);
+    }
+    for a in view.all::<Agent>("WHERE NOT person AND name <> ?1", (&s.agent,))? {
+        if view.project.is_here(&a.name) && may(view, &a.name, &a.model, s)? {
+            return Ok(1);
+        }
+    }
+    // The hub brings somebody in for it, unless that takes too long.
+    Ok((now() - s.at < FOR_SOMEBODY && crew::can_grow(view)?) as usize)
+}
+
+/// Whether it has all the approvals that it needs. The word of a person is enough.
+pub fn approved(view: &View, s: &Submission) -> Result<bool> {
+    let wanted = wanted(view, s)?;
+    if wanted == 0 || by_person(view, s)? {
         return Ok(true);
     }
     Ok(approvals(view, s)?.is_none_or(|given| given >= wanted))
@@ -64,48 +97,52 @@ fn approvals(view: &View, s: &Submission) -> Result<Option<usize>> {
     Ok(Some(count))
 }
 
+/// Anybody can write any name into a commit.
+fn by_person(view: &View, s: &Submission) -> Result<bool> {
+    Ok(!s.detail.contains_key("origin") && is_person(view, &s.agent)?)
+}
+
 fn is_person(view: &View, name: &str) -> Result<bool> {
     Ok(view.agent(name)?.is_some_and(|a| a.person))
 }
 
-/// A submission that waits for a review which this agent may give: the one whose files it knows
-/// best, and of those the oldest.
+/// The oldest submission that waits for a review which this agent may give.
 pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
-    let wanted = view.project.policy().approvals as usize;
-    if wanted == 0 {
-        return Ok(None);
-    }
-    let mut best: Option<(i64, SubmissionId)> = None;
     for s in view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())? {
         let done = all(view, s.id)?.iter().any(|r| r.agent == who.name);
         if done || approved(view, &s)? || !may(view, &who.name, &who.model, &s)? {
             continue;
         }
+        let wanted = wanted(view, &s)?;
         let given = approvals(view, &s)?.unwrap_or(wanted);
-        // Those who have gone silent lose their workspace, and so their place.
-        let at_it: i64 = view.value("SELECT count(*) FROM workspaces WHERE review = ?1 AND state = 'active' AND agent <> ?2 AND id IN (SELECT workspace FROM agents)", (s.id, &who.name))?.unwrap_or(0);
-        if given + at_it as usize >= wanted {
-            continue;
-        }
-        let knows = knowledge(view, &who.name, &s)?;
-        if best.is_none_or(|(most, _)| knows > most) {
-            best = Some((knows, s.id));
+        // Whoever has gone silent, or does something else, isn't at it any more.
+        let at_it: i64 = view.value("SELECT count(*) FROM workspaces WHERE review = ?1 AND id IN (SELECT workspace FROM agents)", (s.id,))?.unwrap_or(0);
+        if given + (at_it as usize) < wanted {
+            return Ok(Some(s.id));
         }
     }
-    Ok(best.map(|(_, id)| id))
+    Ok(None)
 }
 
-/// How often somebody has changed the files of a submission.
-fn knowledge(view: &View, who: &str, s: &Submission) -> Result<i64> {
-    let mut sum = 0;
-    for d in diff_trees(view, s.base_tree, s.tree)?.iter().take(50) {
-        let times: Option<i64> = view.value(
-            "SELECT count(*) FROM paths JOIN change_paths ON change_paths.path = paths.id JOIN changes ON changes.id = change_paths.change WHERE paths.path = ?1 AND changes.agent = ?2",
-            (&d.path, who),
-        )?;
-        sum += times.unwrap_or(0);
-    }
-    Ok(sum)
+/// What a reviewer looks at. Others go on meanwhile: the step before it lands, somebody else repairs
+/// something, the checks find something out.
+#[derive(Default, Serialize, Deserialize)]
+struct Seen {
+    /// The submission goes from this snapshot to that one, and its result stands on the third: trunk
+    /// with the steps before it.
+    snapshots: Option<[Hash; 3]>,
+    /// What it takes away from the checks.
+    weaker: Value,
+}
+
+/// Nothing, if an older hub has opened it.
+fn seen(view: &View, w: &Workspace) -> Result<Seen> {
+    let seen: Option<Option<Json<Seen>>> = view.value("SELECT seen FROM workspaces WHERE id = ?1", (w.id,))?;
+    Ok(seen.flatten().unwrap_or_default().0)
+}
+
+fn sees(tx: &Tx, w: &Workspace, seen: Seen) -> Result<()> {
+    tx.run("UPDATE workspaces SET seen = ?1 WHERE id = ?2", (Json(seen), w.id)).map(drop)
 }
 
 /// Gives an agent a workspace that holds the result of a submission, merged with trunk.
@@ -123,18 +160,112 @@ pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
     }
     let mut draft = Draft::new(&**tx);
     let head = tx.head()?;
-    let (tree, merged) = merging::merge(tx, &mut draft, &tx.workspace(s.workspace)?, s.base_tree, s.tree, head.tree)?;
+    let result = result(tx, &mut draft, &s, head.tree)?;
     let mut w = Workspace { review: Some(id), ..work::blank(tx, &who.name)? };
-    if merged.conflicts.is_empty() {
+    let mut before = s.base_tree;
+    if let Some((on, tree)) = result {
         tx.put(&tx.pack(draft.new)?)?;
-        (w.base_tree, w.tree) = (tree, tree);
+        (before, w.base_tree, w.tree) = (on, tree, tree);
     } else {
         // The line will notice in a moment. Until then its own state is good enough.
         (w.base, w.base_tree, w.tree) = (s.base, s.tree, s.tree);
     }
     work::open(tx, &mut w)?;
+    sees(tx, &w, Seen { snapshots: Some([s.base_tree, s.tree, before]), weaker: s.detail.get(WEAKER).cloned().unwrap_or_default() })?;
     tx.event("reviewing", &who.name, id, &s.summary)?;
     Ok(w)
+}
+
+/// What a submission makes of trunk, and what it stands on there: the steps before it land first.
+/// `None` if that collides.
+fn result(view: &View, draft: &mut Draft, s: &Submission, trunk: Hash) -> Result<Option<(Hash, Hash)>> {
+    let author = view.workspace(s.workspace)?;
+    let Some(before) = landing::with_steps(view, draft, &author, s.id, trunk, |step| [step.base_tree, step.tree])? else { return Ok(None) };
+    let (tree, merged) = merging::merge(view, draft, &author, s.base_tree, s.tree, before)?;
+    Ok(merged.conflicts.is_empty().then_some((before, tree)))
+}
+
+// --- Work that makes the checks weaker ---
+
+/// Where a submission has what it takes away from the checks.
+pub const WEAKER: &str = "weaker";
+
+/// Finds out what a submission takes away from the checks, and keeps that with it. A person may do
+/// that.
+pub fn note_weaker(tx: &Tx, s: &mut Submission) -> Result<()> {
+    let known = s.detail.shift_remove(WEAKER);
+    if !by_person(tx, s)? {
+        let mut draft = Draft::new(&**tx);
+        // What is taken back takes its tests along. What somebody did by hand after that doesn't.
+        let before = match s.undoes {
+            None => s.base_tree,
+            Some(id) => {
+                let (undone, kept) = (tx.get_change(id)?, tx.get_change(ChangeId(id.0 - 1))?);
+                merging::merge(tx, &mut draft, &tx.workspace(s.workspace)?, undone.tree, kept.tree, s.base_tree)?.0
+            }
+        };
+        let found = weaker(tx, &draft, before, s.tree)?;
+        if !found.is_empty() {
+            s.detail.insert(WEAKER.into(), found.into_iter().take(20).collect());
+        }
+    }
+    if known.as_ref() != s.detail.get(WEAKER) {
+        tx.run("UPDATE submissions SET detail = ?1 WHERE id = ?2", (&s.detail, s.id))?;
+    }
+    Ok(())
+}
+
+fn weaker(view: &View, source: &dyn Source, before: Hash, after: Hash) -> Result<Vec<String>> {
+    let changed: Vec<String> = diff_trees(source, before, after)?.into_iter().map(|d| d.path).collect();
+    let policy = view.project.policy();
+    let checks: Vec<&str> = policy.checks.iter().map(|c| &*c.run).collect();
+    knujia_code::weaker(&checks, &changed.iter().map(|p| &**p).collect::<Vec<_>>(), &|path| read(source, before, path), &|path| read(source, after, path))
+}
+
+pub fn read(source: &dyn Source, tree: Hash, path: &str) -> Result<Option<Vec<u8>>> {
+    find(source, tree, path)?.map(|file| Ok(source.blob(file.hash)?.to_vec())).transpose()
+}
+
+/// Whether somebody still has to hear that fewer tests ran on this.
+pub fn is_new(view: &View, s: &Submission, fewer: &[String]) -> Result<bool> {
+    Ok(!fewer.is_empty() && !knows_fewer(s) && !by_person(view, s)?)
+}
+
+/// Whether an agent has repaired something in it as a reviewer.
+pub fn is_repaired(view: &View, s: &Submission) -> Result<bool> {
+    Ok(view.value::<i64>("SELECT 1 FROM workspaces w JOIN agents a ON a.name = w.agent WHERE w.review = ?1 AND w.joined AND NOT a.person LIMIT 1", (s.id,))?.is_some())
+}
+
+/// Whether it was noted that fewer tests ran.
+pub fn knows_fewer(s: &Submission) -> bool {
+    let all = s.detail.get(WEAKER).and_then(|w| w.as_array());
+    all.is_some_and(|all| all.iter().any(|l| l.as_str().is_some_and(|l| l.starts_with("The check "))))
+}
+
+/// The checks have passed and ran fewer tests. Whoever said yes before didn't know that.
+pub fn note_fewer(tx: &Tx, s: &mut Submission, fewer: &[String]) -> Result<()> {
+    let mut all: Vec<Value> = s.detail.get(WEAKER).and_then(|w| w.as_array()).cloned().unwrap_or_default();
+    all.extend(fewer.iter().cloned().map(Value::from));
+    s.detail.insert(WEAKER.into(), all.into());
+    tx.run("UPDATE submissions SET detail = ?1 WHERE id = ?2", (&s.detail, s.id))?;
+    tx.run("DELETE FROM reviews WHERE submission = ?1", (s.id,))?;
+    if !approved(tx, s)? {
+        talk::update(tx, &[&s.agent], s.id, &format!("{} waits for a review: {}.", s.id, some(fewer, 3)), s.task)?;
+    }
+    tx.ring(Topic::Landing);
+    Ok(())
+}
+
+/// What people read about a change: what its agent wrote for them, and in the words of the hub if
+/// less is checked since then. Nobody else would tell them.
+pub fn for_people(view: &View, s: &Submission) -> Result<String> {
+    if !s.detail.contains_key(WEAKER) {
+        return Ok(s.people.clone());
+    }
+    let title = if s.people.trim().is_empty() { "What we check has changed" } else { s.people.trim() };
+    let yes = all(view, s.id)?.into_iter().find(|r| r.verdict == Verdict::Approve);
+    let who = yes.map_or("nobody else was there to say if that is right".into(), |r| format!("{} agreed", r.agent));
+    Ok(format!("{title}\nThis changes what keeps mistakes out, and {who}."))
 }
 
 // --- What a reviewer gets to read ---
@@ -146,60 +277,54 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
     let trunk = view.get_change(w.base)?.tree;
     let files: Vec<String> = diff_trees(view, s.base_tree, s.tree)?.into_iter().map(|d| d.path).collect();
     let task = s.task.map(|id| view.task(id)).transpose()?;
-    let goal = task.as_ref().and_then(|t| t.goal).map(|id| view.task(id)).transpose()?;
-    // Whoever looks a second time only needs what is new since the first.
+    // Whoever looks a second time only needs what is new since the first. What others have landed
+    // meanwhile isn't.
     let earlier: Option<Submission> = view.first(
-        "JOIN reviews r ON r.submission = submissions.id WHERE submissions.workspace = ?1 AND submissions.id < ?2 AND r.agent = ?3 ORDER BY submissions.id DESC LIMIT 1",
+        "JOIN reviews r ON r.submission = submissions.id WHERE submissions.workspace = ?1 AND submissions.id < ?2 AND submissions.state NOT IN ('open', 'landed') AND r.agent = ?3
+         ORDER BY submissions.id DESC LIMIT 1",
         (s.workspace, s.id, &w.agent),
     )?;
     let mine = earlier.as_ref().map(|e| all(view, e.id)).transpose()?.and_then(|all| all.into_iter().find(|r| r.agent == w.agent));
-    let since = earlier.map(|e| what_changed(view, e.tree, s.tree)).transpose()?;
+    let before = earlier.as_ref().map_or(Ok(vec![]), |e| diff_trees(view, e.base_tree, e.tree))?;
+    let theirs: HashSet<&str> = files.iter().map(String::as_str).chain(before.iter().map(|d| &*d.path)).collect();
+    let edits = edits::between(view, earlier.map_or(s.base_tree, |e| e.tree), s.tree, |path| theirs.contains(path))?;
+    let mut changed = edits::in_words(view, &edits[..edits.len().min(FILES)])?;
+    if edits.len() > FILES {
+        changed.push(format!("and {} more files", edits.len() - FILES));
+    }
     let known = checking::results(view, trunk, w.base_tree)?;
     let checks: Vec<String> = known.get("checks").and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| {
         Some(format!("{} {}", c.get("name")?.as_str()?, if c.get("failed").is_some() { "failed" } else { "passed" }))
     }).collect();
     let undone = s.undoes.map(|id| view.get_change(id)).transpose()?;
+    let read = format!("show {} --path . has every changed line.", s.id);
     Ok(reply! {
         "review": format!("{} by {}: {}", s.id, s.agent, s.summary),
-        "task": task.as_ref().map(|t| format!("{} {}", t.id, t.title)),
-        "wish": goal.as_ref().or(task.as_ref()).map(|t| &t.wish),
+        "stands_on": landing::stands_on(view, &s)?.map(|before| format!("{before}, which lands before it. It is in your directory too, and has a review of its own.")),
+        "checked_differently": s.detail.get(WEAKER),
+        // A "task" would be the reader's own.
+        "for": task.as_ref().map(|t| format!("{} {}", t.id, t.title)),
+        "wish": task.as_ref().map(|t| tasks::wished(view, t)).transpose()?,
         "spec": task.as_ref().map(|t| &t.spec),
         "why": &s.why,
         "ruled_out": &s.ruled_out,
         "people_will_notice": &s.people,
         "takes_back": undone.map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 300))),
         "your_last_review": mine.map(|r| format!("{}: {}", r.verdict, r.text)),
-        "changed": match since { Some(since) => since, None => what_changed(view, s.base_tree, s.tree)? },
+        "changed": changed,
         "checks": some(checks, 20),
         "known_here": talk::about(view, &files)?,
         "you_repaired": some(work::edited(view, w)?, 20),
-        "next": "Your directory holds the result. Run it and try to break it. What you can repair, repair right there. Then call review.",
+        "next": if s.detail.contains_key(WEAKER) {
+            format!("It changes what keeps mistakes out: see checked_differently. Say yes only if nothing is lost, or if whoever wished for this wants that. If not, put it back right there. Then look at the rest, and call review. {read}")
+        } else {
+            format!("Your directory holds the result. Run it and try to break it. What you can repair, repair right there. Then call review. {read}")
+        },
     })
 }
 
-/// The most lines a reviewer reads before it opens the files.
-const LINES: usize = 60;
-
-/// What differs between two snapshots, function by function.
-fn what_changed(view: &View, from: Hash, to: Hash) -> Result<Vec<String>> {
-    let outline = |path: &str, file: Option<FileRef>| file.map_or(Ok(vec![]), |f| view.blob(f.hash).map(|text| knujia_code::outline(path, &text)));
-    let mut lines = vec![];
-    let deltas = diff_trees(view, from, to)?;
-    for (i, d) in deltas.iter().enumerate() {
-        if lines.len() >= LINES {
-            lines.push(format!("and {} more files", deltas.len() - i));
-            break;
-        }
-        let changes = knujia_code::changes(&outline(&d.path, d.before)?, &outline(&d.path, d.after)?);
-        let what = match (d.before, d.after) {
-            (_, None) => "is gone".into(),
-            (None, _) if changes.is_empty() => "new".into(),
-            _ => some(changes, 12),
-        };
-        lines.push(if what.is_empty() { d.path.clone() } else { format!("{}: {what}", d.path) });
-    }
-    Ok(lines)
-}
+/// How many files a reviewer reads about before it opens them.
+const FILES: usize = 60;
 
 /// The verdicts that somebody may see. Whoever could still give one only learns that there are some.
 pub fn visible(view: &View, who: &Caller, s: &Submission) -> Result<Vec<String>> {
@@ -232,19 +357,40 @@ pub fn words(view: &View, s: &Submission) -> Result<String> {
 pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
     let text = a.text.trim();
     ctx.commit(|tx| {
-        let (mut w, id) = match work::current(tx, &ctx.who.name)?.map(|w| (w.review, w)) {
+        let (w, id) = match work::current(tx, &ctx.who.name)?.map(|w| (w.review, w)) {
             Some((Some(id), w)) => (w, id),
-            _ => return Err(err!("not_reviewing", "You are on no review.").status(409).next("Call start with take=S5 to review a certain submission, or without anything for the best next thing.")),
+            _ => return Err(err!("not_reviewing", "You are on no review.").status(409).next("start <submission> is the review of a certain one, and start alone the best next thing.")),
         };
         let s = tx.submission(id)?;
         merging::check_settled(tx, &w)?;
-        let repaired = work::edited(tx, &w)?;
-        if a.verdict == Verdict::Approve && !repaired.is_empty() && !join(tx, &s, &mut w)? {
-            return Ok(reply! {
-                "not_given": "Another reviewer has repaired the same places. Both versions are in your files now.",
-                "to_settle": w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>(),
-                "next": "Settle them, then call review again.",
-            });
+        let mut seen = seen(tx, &w)?;
+        let weaker_now = s.detail.get(WEAKER).cloned().unwrap_or_default();
+        if a.verdict == Verdict::Approve && seen.weaker != weaker_now && !weaker_now.is_null() {
+            let reply = reply! { "not_given": format!("{id} changes what keeps mistakes out, and that wasn't known when you opened it."), "checked_differently": &weaker_now, "next": "Say yes only if nothing is lost, or if whoever wished for this wants that. Then call review again." };
+            seen.weaker = weaker_now;
+            sees(tx, &w, seen)?;
+            return Ok(reply);
+        }
+        let mut repaired = work::edited(tx, &w)?;
+        let mut left_out = String::new();
+        if a.verdict == Verdict::Approve && !repaired.is_empty() {
+            if !ctx.who.person {
+                // Nobody would look at that any more: whoever repairs also says yes.
+                let mine = weaker(tx, &**tx, w.base_tree, w.tree)?;
+                let still = weaker(tx, &**tx, s.base_tree, w.tree)?;
+                let file = |line: &str| line.split([':', ',']).next().unwrap_or_default().to_string();
+                if let Some(less) = mine.iter().find(|m| still.iter().any(|s| file(s) == file(m))) {
+                    return Err(err!("weaker", "What you changed takes away something that keeps mistakes out: {less}.").status(409).next("Put it back and call review again. If it should go, call review --verdict changes: its author gets your files, and somebody else looks at them."));
+                }
+            }
+            match seen.snapshots {
+                Some([from, to, before]) if [from, to] == [s.base_tree, s.tree] => join(tx, &s, &w, before)?,
+                _ => {
+                    hand_over(tx, &s, &w)?;
+                    left_out = format!("{id} isn't what you have opened any more, as another reviewer has repaired it too. So {} gets your changes as a proposal.", s.agent);
+                    repaired.clear();
+                }
+            }
         }
         tx.run(
             "INSERT OR REPLACE INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -263,45 +409,30 @@ pub fn review(ctx: &Ctx, a: &Review) -> Result<Reply> {
                 "see": (!proposed && !repaired.is_empty()).then(|| format!("What they would change doesn't fit to your files as they are now: show {}.", w.id)),
             };
             landing::give_back(tx, &s, Landing::Changes, detail)?;
-            return Ok(reply! { "submission": id, "now": format!("{} gets it back, with your words{}.", s.agent, if proposed { " and your changes" } else { "" }), "next": "Call start for the next thing." });
+            return Ok(reply! { "now": format!("{} gets it back, with your words{}.", s.agent, if proposed { " and your changes" } else { "" }) });
         }
         let now = if approved(tx, &tx.submission(id)?)? { "It goes on to trunk." } else { "It needs another review." };
-        Ok(reply! { "submission": id, "now": now, "next": "Call start for the next thing." })
+        Ok(reply! { "now": now, "your_repair": left_out })
     })
 }
 
-/// What a reviewer has repaired becomes part of the submission. `false` if somebody else has
-/// repaired the same places meanwhile: then its directory gets both.
-fn join(tx: &Tx, s: &Submission, w: &mut Workspace) -> Result<bool> {
-    let trunk = tx.get_change(w.base)?.tree;
-    let author = tx.workspace(s.workspace)?;
-    let mut draft = Draft::new(&**tx);
-    let (as_opened, _) = merging::merge(tx, &mut draft, &author, s.base_tree, s.tree, trunk)?;
-    if as_opened == w.base_tree {
-        tx.run("UPDATE submissions SET base = ?1, base_tree = ?2, tree = ?3, updated = ?4 WHERE id = ?5", (w.base, trunk, w.tree, now(), s.id))?;
-        return Ok(true);
-    }
-    // Another repair was faster. This one goes on top of it.
-    let mut draft = Draft::new(&**tx);
-    let (tree, merged) = merging::merge(tx, &mut draft, w, w.base_tree, w.tree, s.tree)?;
-    let fits = merged.conflicts.is_empty();
-    let conflicts = merging::unsettled(&draft, s.base_tree, tree, &[], &merged.conflicts)?;
-    tx.put(&tx.pack(draft.new)?)?;
-    if fits {
-        tx.run("UPDATE submissions SET tree = ?1, updated = ?2 WHERE id = ?3", (tree, now(), s.id))?;
-        return Ok(true);
-    }
-    let before = w.clone();
-    (w.base, w.base_tree, w.tree, w.conflicts) = (s.base, s.tree, tree, Json(conflicts));
-    work::store(tx, Some(&before), w, "", true)?;
-    Ok(false)
+/// What a reviewer has repaired becomes part of the submission, which stands on the snapshot that
+/// they had in front of them from now on.
+fn join(tx: &Tx, s: &Submission, w: &Workspace, before: Hash) -> Result<()> {
+    let mut detail = s.detail.clone();
+    detail.entry(MADE_ON).or_insert_with(|| s.base_tree.to_string().into());
+    tx.run("UPDATE submissions SET base = ?1, base_tree = ?2, tree = ?3, detail = ?4, updated = ?5 WHERE id = ?6", (w.base, before, w.tree, detail, now(), s.id))?;
+    tx.run("UPDATE workspaces SET joined = 1 WHERE id = ?1", (w.id,))?;
+    note_weaker(tx, &mut tx.submission(s.id)?)
 }
 
-/// Puts what a reviewer would change into the work of the author, who can undo it. `false` if that
+/// Puts what a reviewer would change into the work it is about, and whoever is on that can undo it. `false` if that
 /// has moved on, or doesn't go together with it.
 fn propose(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
     let before = tx.workspace(s.workspace)?;
-    if before.state != WorkState::Active || before.conflicts.iter().any(|c| c.marked) {
+    // What was given back to the team goes on, and what was cancelled doesn't.
+    let goes_on = before.state == WorkState::Active || before.task.map(|id| tx.task(id)).transpose()?.is_some_and(|task| task.state != TaskState::Cancelled);
+    if !goes_on || before.conflicts.iter().any(|c| c.marked) {
         return Ok(false);
     }
     let mut draft = Draft::new(&**tx);
@@ -324,8 +455,9 @@ fn hand_over(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
         true => format!("What {} has repaired in {} is in your files now: {}. With undo you get rid of it.", from.agent, s.id, some(work::edited(tx, from)?, 5)),
         false => format!("What {} has repaired in {} doesn't fit to your files as they are now: show {}.", from.agent, s.id, from.id),
     };
-    if tx.workspace(s.workspace)?.state == WorkState::Active {
-        talk::tell(tx, "", &[&s.agent], &text, s.task)?;
+    let to = tx.workspace(s.workspace)?;
+    if to.state == WorkState::Active {
+        talk::tell(tx, &[&to.agent], &text, s.task)?;
     }
     Ok(fits)
 }
@@ -335,10 +467,9 @@ fn hand_over(tx: &Tx, s: &Submission, from: &Workspace) -> Result<bool> {
 pub fn over(tx: &Tx, s: &Submission, how: &str) -> Result<()> {
     let landed = tx.submission(s.id)?.state == Landing::Landed;
     if !landed {
-        // What went along with an approval is nowhere else yet.
-        let approved = "WHERE review = ?1 AND state = 'closed' AND agent IN (SELECT agent FROM reviews WHERE submission = ?1 AND verdict = 'approve')";
-        for w in tx.all::<Workspace>(approved, (s.id,))?.iter().filter(|w| w.has_edits()) {
-            hand_over(tx, s, w)?;
+        // What is a part of it is nowhere else yet.
+        for w in tx.all::<Workspace>("WHERE review = ?1 AND joined ORDER BY id", (s.id,))? {
+            hand_over(tx, s, &w)?;
         }
     }
     for w in tx.all::<Workspace>("WHERE review = ?1 AND state = 'active'", (s.id,))? {

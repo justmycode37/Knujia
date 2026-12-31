@@ -1,7 +1,7 @@
 //! Contents of files, and directories: compressed, each only once, and checked when they are read.
 
 use crate::project::{Tx, View};
-use knujia_core::objects::{EMPTY_TREE, NewObjects, Source, Tree, missing};
+use knujia_core::objects::{EMPTY_TREE, NewObjects, Source, Tree, find, missing};
 use knujia_core::{Hash, Result, err};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -58,11 +58,16 @@ fn compress(data: &[u8]) -> Result<Vec<u8>> {
     if data.len() < 100 {
         return Ok(data.into());
     }
-    let small = zstd::bulk::compress(data, 3)?;
+    let small = zstd::bulk::compress(data, 1)?;
     Ok(if small.len() < data.len() / 10 * 9 { small } else { data.into() })
 }
 
 impl View<'_> {
+    /// A file of a snapshot as text, if it is there.
+    pub fn text(&self, tree: Hash, path: &str) -> Option<String> {
+        Some(String::from_utf8_lossy(&self.blob(find(self, tree, path).ok()??.hash).ok()?).into_owned())
+    }
+
     pub fn has(&self, hash: Hash, is_tree: bool) -> Result<bool> {
         if is_tree && hash == *EMPTY_TREE {
             return Ok(true);

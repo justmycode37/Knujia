@@ -3,15 +3,17 @@
 
 use crate::crew::{self, Host};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
+use crate::{Topic, care, checking, db, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
 use knujia_core::reply::{Reply, short};
+use knujia_core::time::Millis;
 use knujia_core::wire::{Blobs, Desk, Move};
-use knujia_core::{Hash, Result, err, fail, reply};
+use knujia_core::{Error, Hash, Result, err, fail, reply};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub struct Hub {
@@ -21,6 +23,7 @@ pub struct Hub {
     open: Mutex<BTreeMap<String, Arc<Project>>>,
     /// What the crew needs. Without it, nobody is started.
     host: OnceLock<Arc<dyn Host>>,
+    goes_back: AtomicBool,
 }
 
 /// Who calls. The server knows it from their token.
@@ -44,15 +47,13 @@ pub struct Ctx<'a> {
 /// What a command found.
 pub struct Found {
     pub reply: Reply,
-    /// There was nothing yet. Whoever has time calls again when one of these rings.
+    /// There is nothing yet. Whoever has time calls again when one of these rings.
     pub until: Vec<Topic>,
-    /// And nobody is at anything. If that wasn't so when the waiting began, it is worth waking for.
-    pub all_done: bool,
 }
 
 impl From<Reply> for Found {
     fn from(reply: Reply) -> Found {
-        Found { reply, until: vec![], all_done: false }
+        Found { reply, until: vec![] }
     }
 }
 
@@ -62,14 +63,14 @@ pub struct Answer {
     /// Contents of the files in `desk`, up to a certain size.
     pub blobs: Vec<(Hash, Arc<[u8]>)>,
     pub until: Vec<Topic>,
-    pub all_done: bool,
 }
 
 impl Hub {
     pub fn open(home: &Path) -> Result<Hub> {
         let dir = home.join("hub/projects");
         std::fs::create_dir_all(&dir)?;
-        Ok(Hub { dir, open: Mutex::default(), host: OnceLock::new() })
+        care::change_places(&home.join("hub"))?;
+        Ok(Hub { dir, open: Mutex::default(), host: OnceLock::new(), goes_back: AtomicBool::new(false) })
     }
 
     /// From now on the hub can start agents. Before the first project is used.
@@ -113,6 +114,36 @@ impl Hub {
         open.iter().filter_map(|project| project.mirror.lock().clone()).for_each(|(_, mirror)| mirror.stop());
     }
 
+    /// Whether an error comes from damaged data. A page may be the first that comes across them, so
+    /// the project knows it from then on.
+    pub fn is_damage(&self, name: &str, error: &Error) -> bool {
+        let is_damaged = db::is_damaged(error);
+        if is_damaged && let Some(project) = self.is_open(name) {
+            project.went("reading", &Err(error.clone()));
+        }
+        is_damaged
+    }
+
+    /// When the last good copy of a project was made.
+    pub fn copied(&self, name: &str) -> Option<Millis> {
+        care::copied(self.dir.parent()?, name)
+    }
+
+    /// A person wants the last good copy of a damaged project, and the hub begins again for it.
+    pub fn go_back(&self, name: &str) -> Result<()> {
+        match self.project(name) {
+            Ok(project) if !project.is_damaged() => return Err(err!("not_damaged", "This project is well.").status(409)),
+            Err(e) if !db::is_damaged(&e) => return Err(e),
+            _ => care::go_back(self.dir.parent().unwrap_or(&self.dir), name)?,
+        }
+        self.goes_back.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn goes_back(&self) -> bool {
+        self.goes_back.load(Ordering::Relaxed)
+    }
+
     fn load(&self, name: &str) -> Result<Arc<Project>> {
         let mut open = self.open.lock();
         if let Some(project) = open.get(name) {
@@ -153,13 +184,13 @@ impl Project {
             mind::read(&ctx, &desk.read)?;
         }
         let base = self.read(|view| Ok(work::current(view, &who.name)?.map(|w| w.base)))?;
-        let Found { mut reply, until, all_done } = ctx.run(call)?;
+        let Found { mut reply, until } = ctx.run(call)?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
         // A save may have brought in what they no longer merge with.
-        if held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_)) {
+        if (held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_))) && reply.get("landed").is_none() {
             _ = near::watch(&ctx);
         }
-        let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until, all_done };
+        let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until };
         if let Some(held) = held {
             let (to, blobs) = self.read(|view| {
                 let to = desk::place(view, &who.name, &held, desk.is_some_and(|desk| desk.stays))?;
@@ -173,7 +204,7 @@ impl Project {
         }
         // A keeper has no head, and nobody reads what it is told.
         if !keeper {
-            _ = mind::outdated(&ctx, base, &reply);
+            _ = mind::outdated(&ctx, base);
             let wants_news = match call {
                 Call::Keep(keep) => keep.moment != Some(Moment::End) || !reply.is_empty(),
                 _ => true,
@@ -207,9 +238,9 @@ impl Ctx<'_> {
     fn run(&self, call: &Call) -> Result<Found> {
         Ok(match call {
             Call::Start(a) => return work::start(self, a),
-            Call::Say(a) => return talk::say(self, a),
+            Call::Say(a) => talk::send(self, a, "")?,
+            Call::Land(a) => return landing::land(self, a),
             Call::Save(a) => work::save(self, a)?,
-            Call::Land(a) => landing::land(self, a)?,
             Call::Undo(a) => work::undo(self, a)?,
             Call::Task(a) => tasks::task(self, a)?,
             Call::Review(a) => reviews::review(self, a)?,
@@ -221,6 +252,7 @@ impl Ctx<'_> {
             Call::SendHome(a) => crew::send_home(self, a)?,
             Call::Preview(a) => reply! { "address": self.project.preview(a.at.as_deref())? },
             Call::Policy(a) => {
+                checking::find(self.project)?;
                 if let Some(set) = &a.set {
                     self.project.set_policy(self.project.policy().with(set)?)?;
                 }

@@ -78,7 +78,7 @@ function draw() {
   const spot = new Map();
   for (const p of strands()) {
     const { li } = p, group = li.closest('.group'), from = (narrow && group || li).querySelector('.mark'), m = box(from);
-    const y = group && !narrow ? box(group).bottom + 2 : m.bottom - edge(from, false) * m.h - 3;
+    const y = m.bottom - edge(from, false) * m.h - 3;
     spot.set(p.id, { ...p, group, u: narrow ? m.y : m.x, v: narrow ? m.x - m.h / 2 + edge(from, true) * m.h + 3 - EDGE : T - y });
   }
   const busy_ = [...spot.values()];
@@ -93,7 +93,7 @@ function draw() {
       const middle = [], side = [];
       for (let k = 0; k <= 72; k++) {
         const t = k / 72, q = 1 - t;
-        middle.push([u0 * (q * q * q + 3 * q * q * t) + (u0 + far * .3) * 3 * q * t * t + (u0 + far) * t * t * t, v0 * q * q * q + v0 * .4 * 3 * q * q * t]);
+        middle.push([u0 * (q * q * q + 3 * q * q * t) + (u0 + far * .3) * 3 * q * t * t + (u0 + far) * t * t * t, p.v * q * q * q + p.v * .4 * 3 * q * q * t]);
         const twist = (narrow ? 4 : 8) * (i ? 1 : -1) * cos((narrow ? 2 : 4) * PI * max(0, t - .36) / .64) * (1 - ease((t - .85) / .15));
         side.push(mix(away, twined ? twist : lane * (1 - ease((t - .7) / .3)), ease(t / (twined ? .4 : .55))));
       }
@@ -169,7 +169,7 @@ document.addEventListener('toggle', (e) => {
 }, true);
 // Left and right go from one to the next
 document.addEventListener('keydown', (e) => {
-  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key], all = $$('.words [popovertarget]');
+  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key], all = $$('.words [popovertarget], .newcomers button');
   const next = step && all.includes(e.target) && all[all.indexOf(e.target) + step];
   if (next) { e.preventDefault(); next.focus(); }
 });

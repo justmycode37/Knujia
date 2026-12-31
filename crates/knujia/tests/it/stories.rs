@@ -5,6 +5,7 @@ use crate::truth;
 use crate::world::World;
 use serde_json::json;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 const LINES: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
 
@@ -31,9 +32,9 @@ fn agents_on_one_connection_are_told_apart_by_their_threads() {
     let world = World::with(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
     let thread = |id: &str| json!({ "x-codex-turn-metadata": { "thread_id": id, "model": "gpt-6.3-astra" } });
     let mut codex = Mcp::new(&world, "codex-mcp-client");
-    let (one, ok) = codex.tool("start", json!({ "title": "One" }), thread("t1"));
+    let (one, ok) = codex.tool("start", json!({ "what": "One" }), thread("t1"));
     assert!(ok, "{one}");
-    let (two, _) = codex.tool("start", json!({ "title": "Two" }), thread("t2"));
+    let (two, _) = codex.tool("start", json!({ "what": "Two" }), thread("t2"));
     assert_ne!(work_in(&one), work_in(&two));
     fs::write(work_in(&two).join("b.txt"), "B\n").unwrap();
     // The program ends, and another one goes on with the same conversation.
@@ -51,9 +52,70 @@ fn stopping_the_hub_never_ends_a_program_of_somebody_else() {
     let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
     std::fs::write(world.home().join("hub/hub.pid"), format!("{}\n", other.id())).unwrap();
     let (said, _) = world.run(None, &["stop"], "");
+    // Neither do these tests.
+    let hub = world.hub_process();
     let ended = other.try_wait().unwrap();
     _ = other.kill().and_then(|()| other.wait());
-    assert!(ended.is_none() && said.contains("wasn't running"), "{ended:?} {said}");
+    assert!(ended.is_none() && hub.is_none() && said.contains("wasn't running"), "{ended:?} {hub:?} {said}");
+}
+
+/// A program that ends what its conversation has started finds it by who started whom.
+#[test]
+fn the_hub_is_nobodys_child_also_while_the_one_who_started_it_goes_on() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.kill();
+    let mut mcp = Mcp::new(&world, "claude-code");
+    mcp.ask("tools/call", json!({ "name": "start", "arguments": { "what": "One" } }));
+    let hub = world.hub_process().unwrap().to_string();
+    let out = std::process::Command::new("/bin/ps").args(["-o", "ppid=", "-p", &hub]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+}
+
+/// Whoever copies its data does that next.
+#[test]
+fn a_hub_that_was_stopped_changes_nothing_any_more() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let files = || {
+        let list = ["hub", "hub/projects"].into_iter().flat_map(|dir| fs::read_dir(world.home().join(dir)).unwrap()).map(Result::unwrap);
+        list.map(|file| (file.path(), file.metadata().unwrap().modified().unwrap())).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    for _ in 0..5 {
+        world.ok(&["show"]);
+        world.ok(&["stop"]);
+        let before = files();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(files(), before);
+    }
+}
+
+#[test]
+fn a_hub_that_cannot_begin_says_why_at_once() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    world.kill();
+    let hub = world.home().join("hub");
+    fs::write(hub.join("hub.log"), "").unwrap();
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o500)).unwrap();
+    let begun = std::time::Instant::now();
+    let (said, ok) = world.run(None, &["save"], "");
+    let took = begun.elapsed();
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!ok && said.contains("did not start") && said.contains("denied"), "{said}");
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
+
+/// Somebody deletes the home to start over.
+#[test]
+fn a_hub_whose_home_is_gone_ends_and_the_next_one_has_the_new_home_for_itself() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    fs::rename(world.home(), world.dir.with_file_name("trash")).unwrap();
+    // Another hub is in its place before the old one has noticed.
+    let new = ["hub.pid", "hub.db-wal", "projects/p.db", "projects/p.db-wal"].map(|file| world.home().join("hub").join(file));
+    fs::create_dir_all(world.home().join("hub/projects")).unwrap();
+    new.iter().for_each(|file| fs::write(file, "new").unwrap());
+    wait_for("the end of the old hub", || world.has_ended().is_some());
+    assert!(new.iter().all(|file| fs::read_to_string(file).unwrap() == "new"));
+    fs::remove_dir_all(world.home()).unwrap();
+    assert!(world.ok(&["open", "--print"]).contains("/in/"));
 }
 
 #[test]
@@ -98,30 +160,70 @@ fn edits_are_saved_without_a_word() {
 #[test]
 fn a_check_decides_what_lands() {
     let world = World::with(&[("a.txt", "a\n")]);
-    world.person().ok(&["policy", "--set", r#"{"checks":[{"name":"whole","run":"! grep -q broken a.txt"}]}"#]);
+    world.person().ok(&["policy", "--set", r#"{"checks":[{"name":"whole","run":"grep -q broken a.txt; [ $? = 1 ]"}]}"#]);
     let kim = world.agent("kim");
     kim.start("Change it");
     kim.write("a.txt", "broken\n");
     kim.land("Broke it");
     wait_for("the check", || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
     assert_eq!(world.trunk()["a.txt"], "a\n");
+    // It is known by now that the check takes a moment, so land says how it went.
     kim.write("a.txt", "b\n");
-    kim.land("Repaired it");
-    wait_for("the landing", || world.trunk()["a.txt"] == "b\n");
+    let landed = kim.land("Repaired it");
+    assert_eq!((landed["landed"].as_str(), &*world.trunk()["a.txt"]), (Some("C3"), "b\n"), "{landed:#}");
+    kim.start("Change it again");
+    kim.write("a.txt", "broken\n");
+    let failed = kim.land("Broke it again");
+    assert_eq!(failed["not_landed"], "It fails the check \"whole\".", "{failed:#}");
+}
+
+/// On macOS a program that starts two at once can't keep the pipe of one from the other.
+#[test]
+fn a_hub_holds_nothing_of_whoever_has_started_it() {
+    let world = World::with(&[]);
+    world.kill();
+    let knujia = world.command();
+    let mut shell = std::process::Command::new("/bin/sh");
+    shell.args(["-c", r#""$0" show 3>&1 >/dev/null 2>&1"#]).arg(knujia.get_program()).current_dir(&world.dir).env_clear();
+    shell.envs(knujia.get_envs().filter_map(|(name, value)| Some((name, value?))));
+    let (done, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(shell.output()));
+    let out = end.recv_timeout(std::time::Duration::from_secs(30)).expect("the end of its output").unwrap();
+    assert!(out.status.success());
+}
+
+#[test]
+fn a_hub_that_an_agent_has_started_keeps_none_of_its_tools() {
+    let world = World::with(&[("a.txt", "a\n"), (".gitignore", ".claude\n")]);
+    world.person().ok(&["policy", "--set", r#"{"checks":[{"name":"whole","run":"cat a.txt"}]}"#]);
+    let kim = world.agent("kim");
+    kim.start("Change it");
+    world.kill();
+    // As it is in the shell of an agent: the home of the person is the folder here.
+    let guard = world.dir.join(".claude/guard");
+    fs::create_dir_all(&guard).unwrap();
+    fs::write(guard.join("cat"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(guard.join("cat"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", guard.display());
+    assert!(kim.command(&["save"]).env("PATH", path).output().unwrap().status.success());
+    kim.write("a.txt", "b\n");
+    kim.land("Changed it");
+    wait_for("the landing", || world.trunk()["a.txt"] == "b\n" || kim.ok(&["save"])["news"].to_string().contains("didn't land"));
+    assert_eq!(world.trunk()["a.txt"], "b\n");
 }
 
 #[test]
 fn whoever_waits_wakes_up_when_what_a_task_needs_has_landed() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (kim, ben) = (world.agent("kim"), world.agent("ben"));
-    kim.ok(&["task", "--tasks", r#"[{"title":"First","key":"first"},{"title":"Second","needs":["first"]}]"#]);
+    kim.ok(&["task", "--tasks", r#"[{"title":"First"},{"title":"Second","needs":["First"]}]"#]);
     assert!(kim.start("First")["task"].as_str().unwrap().ends_with("First"));
     std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| ben.ok(&["start", "--wait_s", "50"]));
+        let waiting = scope.spawn(|| ben.ok(&["start"]));
         kim.write("a.txt", "b\n");
         kim.land("The first part");
         let begun = waiting.join().unwrap();
-        assert!(begun["task"].as_str().unwrap().ends_with("Second"), "{begun}");
+        assert!(begun["task"].as_str().is_some_and(|task| task.ends_with("Second")), "{begun}");
     });
     assert_eq!(ben.read("a.txt"), "b\n");
 }

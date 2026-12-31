@@ -8,12 +8,13 @@ mod program;
 mod slips;
 
 use connection::{Connection, new_id};
-use desk::{Desk, Pace};
+use desk::{Desk, Errand};
 use knujia_core::commands::{self, Mark};
 use knujia_core::paths::check_path;
 use knujia_core::reply::Reply;
 use knujia_core::wire::Read;
 use knujia_core::{Result, err, fail};
+use knujia_folder::open_or_make;
 use local::Config;
 use program::Program;
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,9 @@ pub struct Who {
 pub struct Answer {
     pub reply: Reply,
     pub id: String,
+    /// There is nothing yet, and waiting helps.
+    #[serde(skip)]
+    later: bool,
 }
 
 /// One agent, or the person, in one project. Can be used by many threads at once.
@@ -51,6 +55,19 @@ pub struct Client {
     who: Who,
     /// Empty until an agent that is new has joined.
     me: OnceLock<Me>,
+    /// Whose directory the caller stands in, if it is somebody else.
+    visits: Option<String>,
+    /// The caller may not be who has to hear the news.
+    overhears: bool,
+}
+
+/// A conversation that nobody knows yet is this agent's, also when it goes on from the project's folder.
+fn goes_on_as(project_dir: &Path, session: &str, agent: &str) -> Result<()> {
+    if local::session_agent(project_dir, session)?.is_none() {
+        // Behind walls that can't be written, and there the directory is enough.
+        _ = local::remember_session(project_dir, session, agent);
+    }
+    Ok(())
 }
 
 struct Me {
@@ -62,36 +79,42 @@ struct Me {
 
 impl Client {
     /// Finds the project that a directory belongs to, and who is calling: by name, by conversation,
-    /// or because the directory is an agent's. An agent that is new joins with its first call, and
-    /// whoever gives neither name nor conversation is the person.
+    /// or because the directory is an agent's, unless that one is known to have another conversation.
+    /// An agent that is new joins with its first call, and whoever gives neither name nor
+    /// conversation is the person.
     pub fn find(dir: &Path, who: Who) -> Result<Client> {
-        let Some((found, config)) = local::find(dir)? else {
+        // An agent can write anything into its directory, so nothing in there says who it is.
+        let desk = desk_of(dir)?;
+        let owner = desk.as_ref().map(|(_, _, name)| name.clone());
+        let Some((project_dir, config)) = desk.map(|(project, config, _)| (project, config)).map_or_else(|| local::find(dir), |found| Ok(Some(found)))? else {
             return Err(err!("no_project", "{} is not part of a Knujia project.", dir.display()).next("knujia init makes it one."));
         };
-        let above = config.agent.as_ref().and_then(|_| project_of(&found));
-        let main = above.and_then(|above| Some((above.to_path_buf(), Config::read(above).ok()??)));
-        // On another computer, an agent's directory may stand alone.
-        let (project_dir, main) = main.unwrap_or_else(|| (found.clone(), config.clone()));
-        let client = Client { project_dir, config: main, who, me: OnceLock::new() };
+        // They may have come through a link, and that can go away.
+        let client = Client { project_dir: project_dir.canonicalize()?, config, who, me: OnceLock::new(), visits: None, overhears: false };
 
         let known = match (&client.who.name, &client.who.session) {
             (Some(name), _) => Some(name.clone()),
             (None, Some(session)) => local::session_agent(&client.project_dir, session)?,
             (None, None) => None,
         };
+        let owner = match (owner, &client.who.session) {
+            (Some(name), Some(session)) if local::works_in(&client.project_dir, &name, Some(session))? == Some(false) => None,
+            (owner, _) => owner,
+        };
         let is_helper = client.who.session.as_ref().is_some_and(|session| session.contains('/'));
         let me = match known {
             Some(name) => {
                 check_name(&name)?;
-                let dir = agents_dir(&client.project_dir).join(&name);
-                Config::read(&dir)?.map(|config| Me::agent(dir, config)).transpose()?
+                Me::agent(&client.project_dir, &client.config, &name)?
             }
             None if is_helper => None,
-            None if config.agent.is_some() => Some(Me::agent(found, config)?),
+            None if let Some(name) = owner => {
+                let me = Me::agent(&client.project_dir, &client.config, &name)?;
+                Some(me.ok_or_else(|| err!("damaged", "The directory of {name} has lost its .knujia/config.json.").next("Start a new conversation: it gets a directory of its own."))?)
+            }
             None if client.who.session.is_none() => {
                 let token = person_token(&client.config.hub)?;
-                // A folder takes no link as its root, but a person may well have come through one.
-                Some(Me::new(None, client.project_dir.canonicalize()?, &client.config, &token)?)
+                Some(Me::new(None, client.project_dir.clone(), &client.config, &token)?)
             }
             None => None,
         };
@@ -99,6 +122,45 @@ impl Client {
             _ = client.me.set(me);
         }
         Ok(client)
+    }
+
+    /// For a program that begins in `dir`. If somebody opens one in an agent's directory, it goes on
+    /// as that agent, in whatever conversation.
+    pub fn begin(dir: &Path, who: Who) -> Result<Client> {
+        if let (None, Some(session)) = (&who.name, &who.session)
+            && !session.contains('/')
+            && let Some((project_dir, _, owner)) = desk_of(dir)?
+        {
+            goes_on_as(&project_dir, session, &owner)?;
+        }
+        Client::find(dir, who)
+    }
+
+    /// Whoever types a command in an agent's directory is that agent, unless both have a conversation
+    /// and it isn't the same one.
+    ///
+    /// Helpers share the conversation of their agent, so there the directory says more. Somebody who
+    /// doesn't say which conversation they are in may be the person. Then the news still have to
+    /// reach the agent itself.
+    pub fn here(dir: &Path, who: Who) -> Result<Client> {
+        let Some((project_dir, _, owner)) = desk_of(dir)?.filter(|_| who.name.is_none()) else {
+            let client = Client::find(dir, who)?;
+            // From now on its directory is enough, and it needn't give its name again.
+            if let (Some(name), Some(session)) = (client.agent(), &client.who.session)
+                && local::works_in(&client.project_dir, name, Some(session))? != Some(true)
+            {
+                _ = local::remember_session(&client.project_dir, &format!("{session}/{name}"), name);
+            }
+            return Ok(client);
+        };
+        let is_same = local::works_in(&project_dir, &owner, who.session.as_deref())?;
+        if is_same == Some(false) && who.session.is_some() {
+            return Ok(Client { visits: Some(owner), ..Client::find(dir, who)? });
+        }
+        if let Some(session) = &who.session {
+            goes_on_as(&project_dir, session, &owner)?;
+        }
+        Ok(Client { overhears: is_same == Some(false), ..Client::find(dir, Who { name: Some(owner), ..who })? })
     }
 
     /// `None` for the person, and for somebody who hasn't joined yet.
@@ -119,39 +181,47 @@ impl Client {
     /// The whole round trip of a command: edits to the hub, the command, and the directory to where
     /// it should be then.
     pub fn call(&self, command: &str, args: Value) -> Result<Answer> {
-        let me = self.me()?;
-        let is_desk = commands::find(command)?.is(Mark::Desk);
-        let id = new_id();
-        if is_desk && let Some(answer) = self.by_keeper(me, command, &args, &id, Pace::Patient) {
-            return answer;
+        let (me, errand, id) = (self.me()?, Errand::new(command, args), new_id());
+        let answer = match self.run(me, &errand, &id) {
+            Err(e) if e.status == 401 && let Some(name) = &me.agent => self.run(&self.come_back(me, name)?, &errand, &id),
+            answer => answer,
+        };
+        // An agent whose program has begun a new conversation has to notice.
+        let (Some(owner), Some(name)) = (&self.visits, &me.agent) else { return answer };
+        let who = format!("{name}, in the directory of {owner}. If you are {owner}, say so once with --as {owner}.");
+        match answer {
+            Ok(mut answer) => {
+                answer.reply.put("you", who);
+                Ok(answer)
+            }
+            Err(error) => Err(error.next(format!("You are {who}"))),
         }
-        me.call(command, args, &id)
     }
 
     /// Asks for news in the middle of an agent's work, and saves on the way. Fails at once if the
-    /// hub doesn't answer, because the agent waits.
-    pub fn hook(&self, args: Value) -> Result<Answer> {
+    /// hub doesn't answer, because the agent waits. `touched` are the only files that were just
+    /// edited, if that is known.
+    pub fn hook(&self, args: Value, read: Vec<Read>, touched: Option<Vec<String>>) -> Result<Answer> {
         let Some(me) = self.me.get() else { fail!("not_joined", "This agent hasn't joined yet.") };
-        let id = new_id();
-        match self.by_keeper(me, "keep", &args, &id, Pace::Quick) {
-            Some(answer) => answer,
-            None => me.desk.trip("keep", args, &id, Pace::Quick),
-        }
+        self.run(me, &Errand { quick: true, read, touched, ..Errand::new("keep", args) }, &new_id())
     }
 
     /// The hub on this computer watches the directory, so it is quicker with everything than a
-    /// process that has just begun. `None` if there is nobody who does that.
-    fn by_keeper(&self, me: &Me, command: &str, args: &Value, id: &str, pace: Pace) -> Option<Result<Answer>> {
-        if !local::is_local(&self.config.hub) {
-            return None;
+    /// process that has just begun. If there is nobody who does that, this process does the work.
+    fn run(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
+        let errand = &me.desk.with_proof(&me.dir, errand.clone())?;
+        if local::is_local(&self.config.hub) && commands::find(&errand.command)?.is(Mark::Desk) {
+            match keeper::ask(&me.desk.link, &me.dir, errand, id) {
+                Err(e) if e.is("no_keeper") => {}
+                answer => return answer,
+            }
         }
-        let answer = keeper::ask(&me.desk.link, &me.dir, command, args, id, pace);
-        (!answer.as_ref().is_err_and(|e| e.is("no_keeper"))).then_some(answer)
+        me.call(errand.clone(), id)
     }
 
     /// The agent has this answer in front of it. News in others is given again.
     pub fn handed_over(&self, id: &str) {
-        if let Some(me) = self.me.get() {
+        if let Some(me) = self.me.get().filter(|_| !self.overhears) {
             me.desk.handed_over(id);
         }
     }
@@ -181,7 +251,7 @@ impl Client {
         // The first calls of a conversation may come at the same time, from several processes.
         let agents = agents_dir(&self.project_dir);
         std::fs::create_dir_all(&agents)?;
-        let lock = File::create(agents.join(".join"))?;
+        let lock = open_or_make(|| File::create(agents.join(".join")))?;
         lock.lock()?;
         if let Some(me) = self.me.get() {
             return Ok(me);
@@ -193,49 +263,68 @@ impl Client {
 
     /// Lets a new agent in: a name, a token, and a directory.
     fn join(&self) -> Result<Me> {
-        let Who { name, model, client, session } = &self.who;
+        let Who { name, session, .. } = &self.who;
         let agents = agents_dir(&self.project_dir);
         let known = session.as_ref().map(|session| local::session_agent(&self.project_dir, session)).transpose()?.flatten();
         // Another process may have been here first. A name says more than the conversation, which
         // an agent shares with its helpers.
         if let Some(name) = name.as_ref().or(known.as_ref())
-            && let Some(config) = Config::read(&agents.join(name))?
+            && let Some(me) = Me::agent(&self.project_dir, &self.config, name)?
         {
-            return Me::agent(agents.join(name), config);
-        }
-        #[derive(Deserialize)]
-        struct Joined {
-            agent: String,
-            token: String,
+            return Ok(me);
         }
         let Config { hub, project, .. } = &self.config;
+        let Joined { agent, token } = self.let_in(name.as_deref())?;
+        check_name(&agent)?;
+        let dir = agents.join(&agent);
+        let config = Config { hub: hub.clone(), project: project.clone(), agent: Some(agent.clone()), token: Some(token.clone()) };
+        config.write(&dir)?;
+        // The first one is most likely the main agent, and helpers with names come later.
+        if let Some(session) = session {
+            let is_first = name.is_none() || known.is_none();
+            local::remember_session(&self.project_dir, &if is_first { session.clone() } else { format!("{session}/{agent}") }, &agent)?;
+        }
+        keeper::remember(&self.project_dir, hub)?;
+        Me::new(Some(agent), dir, &self.config, &token)
+    }
+
+    /// The hub doesn't know this agent's token any more, because the person has signed out this
+    /// computer, or the hub has lost its tokens. When the person has access again, the agent has too.
+    fn come_back(&self, me: &Me, name: &str) -> Result<Me> {
+        // Another process of this agent may have been quicker.
+        if local::agent_token(&me.dir)?.is_none_or(|token| token == me.token) {
+            let token = self.let_in(Some(name))?.token;
+            Config { agent: Some(name.into()), token: Some(token), ..self.config.clone() }.write(&me.dir)?;
+        }
+        Me::agent(&self.project_dir, &self.config, name)?.ok_or_else(|| err!("no_access", "{name} has no token.").status(401))
+    }
+
+    fn let_in(&self, name: Option<&str>) -> Result<Joined> {
+        let (Config { hub, project, .. }, Who { model, client, session, .. }) = (&self.config, &self.who);
         let mut args = json!({ "project": project });
-        for (key, value) in [("name", name), ("model", model), ("client", client), ("session", session)] {
+        for (key, value) in [("name", name), ("model", model.as_deref()), ("client", client.as_deref()), ("session", session.as_deref())] {
             if let Some(value) = value {
-                args[key] = value.as_str().into();
+                args[key] = value.into();
             }
         }
         let link = Connection::new(hub, &person_token(hub)?)?;
-        let Joined { agent, token } = serde_json::from_slice(&link.post("join", "", &serde_json::to_vec(&args)?, Duration::ZERO)?)?;
-        check_name(&agent)?;
-        let dir = agents.join(&agent);
-        let config = Config { hub: hub.clone(), project: project.clone(), agent: Some(agent.clone()), token: Some(token) };
-        config.write(&dir)?;
-        // The first one is most likely the main agent, and helpers with names come later.
-        if let Some(session) = session
-            && (name.is_none() || known.is_none())
-        {
-            local::remember_session(&self.project_dir, session, &agent)?;
-        }
-        keeper::remember(&self.project_dir, hub)?;
-        Me::agent(dir, config)
+        Ok(serde_json::from_slice(&link.post("join", "", &serde_json::to_vec(&args)?, Duration::ZERO)?)?)
     }
 }
 
+#[derive(Deserialize)]
+struct Joined {
+    agent: String,
+    token: String,
+}
+
 impl Me {
-    fn agent(dir: PathBuf, config: Config) -> Result<Me> {
-        let token = config.token.clone().ok_or_else(|| err!("damaged", "{} has no token.", dir.join(".knujia/config.json").display()))?;
-        Me::new(config.agent.clone(), dir, &config, &token)
+    /// An agent of this project, if it has a directory. Only its token comes from there, and with
+    /// that it can be nobody else.
+    fn agent(project_dir: &Path, project: &Config, name: &str) -> Result<Option<Me>> {
+        let dir = agents_dir(project_dir).join(name);
+        let Some(token) = local::agent_token(&dir)? else { return Ok(None) };
+        Me::new(Some(name.into()), dir, project, &token).map(Some)
     }
 
     fn new(agent: Option<String>, dir: PathBuf, config: &Config, token: &str) -> Result<Me> {
@@ -243,29 +332,27 @@ impl Me {
         Ok(Me { agent, dir, token: token.into(), desk })
     }
 
-    fn call(&self, command: &str, args: Value, id: &str) -> Result<Answer> {
+    fn call(&self, errand: Errand, id: &str) -> Result<Answer> {
         let desk = &self.desk;
-        let wait = wait_of(&args);
-        if !commands::find(command)?.is(Mark::Desk) {
-            return desk.ask(command, args, id, wait);
+        if !commands::find(&errand.command)?.is(Mark::Desk) {
+            return desk.ask(errand, id);
         }
-        if wait.is_zero() {
-            return desk.trip(command, args, id, Pace::Patient);
+        let first = desk.trip(errand.clone(), id)?;
+        if !first.later {
+            return Ok(first);
         }
-        // Nobody else could use the directory while this waits, so it waits without it.
-        desk.trip("keep", json!({}), &new_id(), Pace::Patient)?;
-        let mut answer = desk.ask(command, args, id, wait)?;
-        match desk.trip("keep", json!({}), &new_id(), Pace::Patient) {
-            Ok(after) => answer.reply = answer.reply.and(after.reply),
-            Err(e) => answer.reply.put("directory", format!("It is not up to date yet, the next command tries again. {}", e.message)),
+        // Nobody else could use the directory while this waits, so it waits without it. It is still the
+        // same call: what it has done already isn't done again.
+        let mut answer = desk.ask(errand, id)?;
+        answer.reply.put("not_saved", first.reply.get("not_saved"));
+        if !answer.later {
+            match desk.trip(Errand::keep(), &new_id()) {
+                Ok(after) => answer.reply = answer.reply.and(after.reply),
+                Err(e) => answer.reply.put("directory", format!("It is not up to date yet, the next command tries again. {}", e.message)),
+            }
         }
         Ok(answer)
     }
-}
-
-/// How long a command wants to wait for something to happen.
-fn wait_of(args: &Value) -> Duration {
-    Duration::from_secs(args.get("wait_s").and_then(Value::as_u64).unwrap_or_default().min(3600))
 }
 
 /// Where the directories of a project's agents are.
@@ -276,6 +363,23 @@ fn agents_dir(project_dir: &Path) -> PathBuf {
 /// The person's folder, if this is an agent's directory in it.
 fn project_of(dir: &Path) -> Option<&Path> {
     dir.ancestors().nth(3).filter(|above| dir.parent() == Some(&agents_dir(above)))
+}
+
+/// Whose directory this is in: the person's folder, its project, and the name of the agent. The
+/// outermost counts, because an agent can make more of them in its own.
+fn desk_of(dir: &Path) -> Result<Option<(PathBuf, Config, String)>> {
+    let real = dir.canonicalize().unwrap_or_default();
+    for dir in [dir, &real] {
+        for at in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            if let Some(above) = project_of(at)
+                && let Some(config) = Config::read(above)?
+                && let Some(name) = at.file_name().and_then(|name| name.to_str())
+            {
+                return Ok(Some((above.into(), config, name.into())));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A name becomes a directory, so it must be nothing but a name.
@@ -312,49 +416,41 @@ impl Person {
 
     /// Lets the person use this hub from here, with the code that `code` gave them elsewhere.
     pub fn log_in(hub: &str, code: &str) -> Result<Person> {
-        #[derive(Deserialize)]
-        struct Known {
-            token: String,
-        }
-        let Known { token } = serde_json::from_slice(&Person::with(hub, "")?.link.post("login", "", &serde_json::to_vec(&json!({ "code": code }))?, Duration::ZERO)?)?;
+        let token: String = Person::with(hub, "")?.link.ask("login", json!({ "code": code }), "token")?;
         local::save_token(hub, &token)?;
         Person::with(hub, &token)
     }
 
     /// Six digits that let this person in on another computer, once and soon.
     pub fn code(&self) -> Result<String> {
+        self.link.ask("code", json!({}), "code")
+    }
+
+    /// Every other computer and browser of this person has to come in again. Says how many it were.
+    pub fn sign_out_others(&self) -> Result<usize> {
         #[derive(Deserialize)]
-        struct Code {
-            code: String,
+        struct Done {
+            signed_out: usize,
         }
-        Ok(serde_json::from_slice::<Code>(&self.link.post("code", "", b"{}", Duration::ZERO)?)?.code)
+        Ok(serde_json::from_slice::<Done>(&self.link.post("logout", "", b"{}", Duration::ZERO)?)?.signed_out)
     }
 
     pub fn projects(&self) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Projects {
-            projects: Vec<String>,
-        }
-        Ok(serde_json::from_slice::<Projects>(&self.link.post("projects", "", b"{}", Duration::ZERO)?)?.projects)
+        self.link.ask("projects", json!({}), "projects")
     }
 
     /// An address that shows the website to this person, once and soon.
     pub fn link(&self) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Link {
-            url: String,
-        }
-        Ok(self.hub.clone() + &serde_json::from_slice::<Link>(&self.link.post("link", "", b"{}", Duration::ZERO)?)?.url)
+        Ok(self.hub.clone() + &self.link.ask::<String>("link", json!({}), "url")?)
     }
 
     pub fn create_project(&self, name: &str) -> Result<()> {
-        self.link.post("projects", "", &serde_json::to_vec(&json!({ "create": name }))?, Duration::ZERO)?;
-        Ok(())
+        self.link.ask::<Value>("projects", json!({ "create": name }), "").map(drop)
     }
 
     /// From now on this directory belongs to the project.
     pub fn settle_in(&self, name: &str, dir: &Path) -> Result<()> {
-        Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(dir)?;
+        Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(&dir.canonicalize()?)?;
         keeper::remember(dir, &self.hub)
     }
 }

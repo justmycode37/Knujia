@@ -42,6 +42,8 @@ pub fn trying(project: &str, moments: &[Moment], at: usize, address: Option<&str
                 i class="hand" {}
                 p class="when" { (moments[at].name) }
             }
+        } @else if moments[at].at.is_some() {
+            p class="unfinished" { (moments[at].name) }
         }
         (tools(&base))
     };
@@ -52,7 +54,6 @@ pub fn trying(project: &str, moments: &[Moment], at: usize, address: Option<&str
 fn tools(base: &str) -> Html {
     html! {
         div class="tools" hidden {
-            button class="btn soft beside" type="button" aria-pressed="false" hidden { "Next to now" }
             button class="glass point" type="button" aria-label="Point at something" aria-pressed="false" { (icon("point")) }
         }
         form class="pin" method="post" action={ (base) "/say" } hidden {

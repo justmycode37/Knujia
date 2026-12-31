@@ -6,7 +6,6 @@ members = ["crates/*"]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT"
 publish = false
 
 [workspace.dependencies]
@@ -29,6 +28,7 @@ libc = "0.2"
 maud = { version = "0.28", features = ["axum"] }
 memchr = "2"
 parking_lot = "0.13"
+percent-encoding = "2"
 rayon = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "process", "time"] }

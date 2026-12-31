@@ -44,7 +44,6 @@ fn value(takes: &Takes, dice: &mut Dice) -> Value {
         (0, _) => [json!(null), json!(-1), json!(1e300), json!([]), json!({}), json!([[[]]]), json!(true), json!("")][dice.roll(8)].clone(),
         (1, _) => text(dice),
         (_, Takes::Text) => text(dice),
-        (_, Takes::Number) => json!([0, 1, 7, u32::MAX][dice.roll(4)]),
         (_, Takes::Flag) => json!(dice.roll(2) == 0),
         (_, Takes::Word(words)) => json!(words[dice.roll(words.len())]),
         (_, Takes::List(item)) => (0..dice.roll(4)).map(|_| value(item, dice)).collect(),
@@ -124,7 +123,7 @@ fn nobody_works_in_the_name_of_another() {
     assert_eq!(ann.read("a.txt"), "a by ann\n");
     // What she saved, and her task.
     assert!(eve.call("undo", json!({ "what": hers.checkpoint.unwrap().to_string() })).is_err());
-    assert!(eve.fails("start", json!({ "take": hers.task.unwrap().to_string() })).is("task_taken"));
+    assert_eq!(eve.ok("start", json!({ "what": hers.task.unwrap().to_string() }))["nothing"], "T2 Honest work (ann is on it)");
     for command in ["policy", "bring_in", "send_home", "preview", "import"] {
         let args = json!({ "agent": "ann", "from": "/", "set": { "approvals": 0 } });
         let fields = COMMANDS.iter().find(|c| c.name == command).unwrap().fields;

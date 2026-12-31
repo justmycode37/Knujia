@@ -1,43 +1,32 @@
 //! The project at a glance, agents, and everything that has an id.
 
-use super::code::is_test;
-use super::edits::{Edit, between, in_words};
-use super::{Look, one_line, quoted};
-use crate::project::View;
-use crate::rows::*;
-use crate::{near, reviews, tasks, work};
-use knujia_core::ids::*;
-use knujia_core::reply::{Reply, render, short, some};
-use knujia_core::time::ago;
-use knujia_core::{Hash, Result, reply};
+use super::edits::{between, in_words};
+use super::*;
+use crate::checking;
+use knujia_core::time::span;
 
 /// Agents, ids and ranges of changes. What looks like one but isn't there may be something else.
 pub fn by_name(look: &Look, what: &str) -> Result<Option<Reply>> {
-    if let Some((from, to)) = what.split_once("..") {
-        let id = |text: &str| match parse_ref(text) { Some(Ref::Change(id)) => Some(id), _ => None };
-        let end = if to.is_empty() || to == "trunk" { Some(look.view.head()?.id) } else { id(to) };
-        if let (Some(from), Some(to)) = (id(from), end) {
-            return range(look, from.min(to), from.max(to)).map(Some);
-        }
-    }
     if let Some(agent) = agent_named(look.view, what)? {
         return self::agent(look, &agent.name).map(Some);
     }
-    let Some(id) = parse_ref(what) else { return Ok(None) };
-    let found = match id {
-        Ref::Task(id) => task(look, id),
-        Ref::Workspace(id) => look.view.workspace(id).and_then(|w| workspace(look, &w)),
-        Ref::Submission(id) => submission(look, id),
-        Ref::Change(id) => change(look, id),
-        Ref::Message(id) => message(look, id),
-        Ref::Checkpoint(id) => checkpoint(look, id),
-    };
-    match found {
-        // `t1` can be the name of a variable. If nothing has it, this is the answer.
-        Err(e) if e.is("not_found") && look.index.find(super::Kind::File, &[super::words::defines(what)], 1)?.is_empty() => Err(e),
-        Err(e) if e.is("not_found") => Ok(None),
-        found => found.map(Some),
+    if let Some((from, to)) = what.split_once("..")
+        && let Some(Ref::Change(from)) = parse_ref(from)
+        && let Some(Ref::Change(to)) = if to.is_empty() { Some(Ref::Change(look.view.head()?.id)) } else { parse_ref(to) }
+    {
+        return range(look, from.min(to), from.max(to)).map(Some);
     }
+    let found = match parse_ref(what) {
+        Some(Ref::Task(id)) => task(look, id),
+        Some(Ref::Workspace(id)) => look.view.workspace(id).and_then(|w| workspace(look, &w)),
+        Some(Ref::Submission(id)) => submission(look, id),
+        Some(Ref::Change(id)) => change(look, id),
+        Some(Ref::Message(id)) => message(look, id),
+        Some(Ref::Checkpoint(id)) => checkpoint(look, id),
+        None => return Ok(None),
+    };
+    // `t1` can be the name of a variable.
+    found.map(Some).or_else(|e| if e.is("not_found") { Ok(None) } else { Err(e) })
 }
 
 pub fn agent_named(view: &View, name: &str) -> Result<Option<Agent>> {
@@ -48,38 +37,38 @@ pub fn agent_named(view: &View, name: &str) -> Result<Option<Agent>> {
 pub fn glance(look: &Look) -> Result<Reply> {
     let view = look.view;
     let agents: Vec<Agent> = view.all("WHERE NOT person ORDER BY seen DESC LIMIT 200", ())?;
+    // What isn't shown is only counted, so nothing has to be worked out for it.
+    const TEAM: usize = 20;
+    const OPEN: usize = 10;
     let (mut team, mut free) = (vec![], vec![]);
     for a in agents.iter().filter(|a| view.project.is_here(&a.name)) {
+        let name = if a.name == look.who.name { format!("{} (you)", a.name) } else { a.name.clone() };
         let Some(w) = work::current(view, &a.name)? else {
-            free.push(&a.name);
+            free.push(name);
             continue;
         };
+        if team.len() >= TEAM {
+            team.push(String::new());
+            continue;
+        }
         let edits = near::footprint(view, &w)?.in_words(3);
-        team.push(format!("{}: {}{}", a.name, doing(view, &w)?, if edits.is_empty() { String::new() } else { format!(". Edits {}", one_line(&edits, 300)) }));
+        team.push(format!("{name}: {}{}", work::doing(view, &w)?, if edits.is_empty() { String::new() } else { format!(". Edits {}", one_line(&edits, 300)) }));
     }
     if !free.is_empty() {
-        team.push(format!("free: {}", some(free, 10)));
+        team.push(format!("free: {}", some(&free, 10)));
     }
     let landing: Vec<Submission> = view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())?;
-    let goals: Vec<Task> = view.all("WHERE wish <> '' AND state IN ('open', 'taken') ORDER BY id LIMIT 50", ())?;
+    // What one agent asks another is between the two.
+    let asked: Vec<Message> = view.all("WHERE state = 'open' AND (target = 'all' OR sender IN (SELECT name FROM agents WHERE person)) ORDER BY id LIMIT 50", ())?;
     let open: Vec<Task> = view.all("WHERE state = 'open' ORDER BY priority DESC, id LIMIT 100", ())?;
     let last: Vec<Change> = view.all("ORDER BY id DESC LIMIT 5", ())?;
-    let asked: Vec<Message> = view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())?;
     Ok(reply! {
-        "team": look.fit(team, 20, ""),
-        "landing": look.fit(landing.iter().map(|s| format!("{} by {}: {}", s.id, s.agent, one_line(&s.summary, 120))).collect(), 8, ""),
-        "not_answered": look.fit(asked.iter().map(|m| said(m, |text| one_line(text, 160))).collect(), 6, ""),
-        "wished_for": look.fit(goals.iter().map(|t| format!("{} {}", t.id, one_line(&t.title, 120))).collect(), 8, ""),
-        "open": look.fit(open.iter().map(|t| tasks::line(view, t, false)).collect::<Result<_>>()?, 10, ""),
-        "trunk": look.fit(last.iter().map(change_line).collect(), 5, "show C1.."),
-    })
-}
-
-fn doing(view: &View, w: &Workspace) -> Result<String> {
-    Ok(match (w.review, w.task) {
-        (Some(s), _) => format!("reviews {s} {}", one_line(&view.submission(s)?.summary, 100)),
-        (None, Some(t)) => format!("{t} {}", one_line(&view.task(t)?.title, 100)),
-        (None, None) => "edits that belong to no task yet".into(),
+        "landing": look.fit(landing.iter().map(|s| format!("{} by {}: {}", s.id, s.agent, one_line(&s.summary, 120))), 8, ""),
+        "not_answered": look.fit(asked.iter().map(|m| said(m, |text| one_line(text, 160))), 6, ""),
+        "open": look.fit(open.iter().enumerate().map(|(i, t)| if i < OPEN { tasks::line(view, t, false) } else { Ok(String::new()) }).collect::<Result<Vec<_>>>()?, OPEN, ""),
+        "trunk": look.fit(last.iter().map(change_line), 5, "show C1.."),
+        // The longest comes last, so that it takes no room from what waits for somebody.
+        "team": look.fit(team, TEAM, ""),
     })
 }
 
@@ -94,116 +83,147 @@ pub fn agent(look: &Look, name: &str) -> Result<Reply> {
     let silent = view.project.silence(name).as_millis() as i64;
     let mut reply = Reply::default();
     if name != look.who.name {
-        reply.put("agent", format!("{name}{}", if view.project.is_here(name) { String::new() } else { format!(", silent for {}", knujia_core::time::span(silent)) }));
+        reply.put("agent", format!("{name}{}", if view.project.is_here(name) { String::new() } else { format!(", silent for {}", span(silent)) }));
     }
     match work::current(view, name)? {
         Some(w) => reply = reply.and(workspace(look, &w)?),
         None => reply.put("on", "nothing"),
     }
     let last: Vec<Change> = view.all("WHERE agent = ?1 ORDER BY id DESC LIMIT 3", (name,))?;
-    reply.put("landed", look.fit(last.iter().map(change_line).collect(), 3, ""));
+    reply.put("landed", look.fit(last.iter().filter(|_| !look.closely).map(change_line), 3, ""));
     Ok(reply)
 }
 
 /// What somebody is on, and their edits.
 fn workspace(look: &Look, w: &Workspace) -> Result<Reply> {
     let state = if w.state == WorkState::Active { String::new() } else { format!(", {}", w.state) };
-    let mut reply = reply! { "on": format!("{}: {}{state}", w.id, doing(look.view, w)?), "saved": format!("{} ago", ago(w.updated)), "note": short(&w.note, 1200) };
-    let last: Option<Submission> = look.view.first("WHERE workspace = ?1 ORDER BY id DESC LIMIT 1", (w.id,))?;
-    reply.put("landing", last.and_then(|s| match s.state {
-        Landing::Open => Some(format!("{} is in line", s.id)),
-        Landing::Collided | Landing::Failed | Landing::Changes => Some(format!("{} came back ({}), start says why", s.id, s.state)),
-        _ => None,
-    }));
-    reply.put("to_settle", w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>());
-    edits(look, w.base_tree, w.tree, &w.id.to_string(), &mut reply)?;
+    let mut reply = reply! { "on": format!("{}: {}{state}", w.id, work::doing(look.view, w)?) };
+    if !look.closely {
+        reply.put("note", short(&w.note, 1200));
+        let last = landing::last(look.view, w.id)?;
+        if last.as_ref().is_some_and(|s| s.state == Landing::Open) {
+            reply.put("held_up", checking::held_up(look.view, &w.agent)?);
+        }
+        reply.put("landing", last.and_then(|s| match s.state {
+            Landing::Open => Some(format!("{} is in line", s.id)),
+            Landing::Collided | Landing::Failed | Landing::Changes => Some(format!("{} came back ({}), start says why", s.id, s.state)),
+            _ => None,
+        }));
+        reply.put("to_settle", w.conflicts.iter().map(|c| &c.path).collect::<Vec<_>>());
+    }
+    edits(look, [w.base_tree, w.tree], &w.id.to_string(), &format!("before:{}", w.id), &mut reply)?;
     Ok(reply)
 }
 
-/// The difference between two snapshots: in words, or line by line if it is about certain files.
-fn edits(look: &Look, from: Hash, to: Hash, of: &str, reply: &mut Reply) -> Result<()> {
-    let mut edits: Vec<Edit> = between(look.view, from, to, |path| look.is_within(path))?;
-    if !look.within.is_empty() && edits.len() <= 3 {
-        for e in &edits {
-            let lines = e.lines(look.view, look.room.get().max(1500) / edits.len())?;
-            reply.put(&e.path, quoted(&lines));
-        }
-        if edits.is_empty() {
-            reply.put("edits", format!("none in {}", look.within));
-        }
-        return Ok(());
-    }
-    // Working it all out for a thousand files would only be thrown away.
+/// The difference between two snapshots: in words, or line by line if somebody looks closely, as far
+/// as there is room. `of` is what has these edits, and `before` what it had been.
+fn edits(look: &Look, [from, to]: [Hash; 2], of: &str, before: &str, reply: &mut Reply) -> Result<()> {
+    let mut edits = between(look.view, from, to, |path| look.is_within(path))?;
     edits.sort_by_key(|e| is_test(&e.path, "") || e.path.ends_with(".lock"));
-    let mut list = in_words(look.view, &edits[..edits.len().min(40)])?;
-    list.extend(edits.iter().skip(40).map(|e| e.path.clone()));
-    let example = edits.last().map_or("", |e| &e.path);
-    reply.put("edits", look.fit(list, 40, &format!("show {of} path={example}")));
+    let mut shown = 0;
+    if look.closely {
+        if edits.is_empty() {
+            reply.put("edits", if look.within.is_empty() { "none".into() } else { format!("none in {}", look.within) });
+        }
+        // The others are at least named.
+        let mut left = if edits.len() > 1 { look.room.get() * 3 / 4 } else { look.room.get() }.max(1500);
+        let wanted = look.lines.clone().unwrap_or(1..=usize::MAX);
+        for e in &edits {
+            let (text, next) = e.lines(look.view, &wanted, left, before)?;
+            left = left.saturating_sub(text.len());
+            look.room.set(look.room.get().saturating_sub(text.len()));
+            reply.put(&e.path, if text.is_empty() { "no changed lines".into() } else { quoted(&text) });
+            shown += 1;
+            if let Some(next) = next {
+                let end = if *wanted.end() == usize::MAX { String::new() } else { wanted.end().to_string() };
+                reply.put("more", format!("show {of} --path {}:{next}-{end}", e.path));
+            }
+            if next.is_some() || left < 500 {
+                break;
+            }
+        }
+    }
+    let edits = &edits[shown..];
+    // Working it all out for a thousand files would only be thrown away.
+    let list = in_words(look.view, &edits[..edits.len().min(40)])?.into_iter().chain(edits.iter().skip(40).map(|e| e.path.clone()));
+    reply.put("edits", look.fit(list, 40, &format!("show {of} --path {}", edits.last().map_or("", |e| &e.path))));
     Ok(())
 }
 
-fn change(look: &Look, id: ChangeId) -> Result<Reply> {
+/// The change that came from a commit. Its hash stands in old texts, and can be cut short as in Git.
+pub fn from_commit(view: &View, hash: &str) -> Result<Option<Change>> {
+    if !(7..=64).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    // In these words, so that the index finds it.
+    view.first("WHERE json_extract(detail, '$.origin.commit') BETWEEN ?1 AND ?1 || 'g' ORDER BY id LIMIT 1", (hash.to_ascii_lowercase(),))
+}
+
+pub fn change(look: &Look, id: ChangeId) -> Result<Reply> {
     let c = look.view.get_change(id)?;
-    let mut reply = reply! {
-        "change": format!("{}{}", change_line(&c), if c.kind == ChangeKind::Land { String::new() } else { format!(" ({})", c.kind) }),
-        "for": c.task.map(|t| look.view.task(t)).transpose()?.map(|t| format!("{} {}", t.id, one_line(&t.title, 160))),
-        "wished_for": wish(look.view, c.task)?,
-        "why": short(&c.why, 1500),
-        "ruled_out": short(&c.ruled_out, 1000),
-        "how_it_went": detail(&c.detail),
-    };
-    look.room.set(look.room.get().saturating_sub(render(&reply.clone().into()).len()));
     let before: Option<Hash> = look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))?;
-    edits(look, before.unwrap_or(*knujia_core::objects::EMPTY_TREE), c.tree, &id.to_string(), &mut reply)?;
+    let kind = if c.kind == ChangeKind::Land { String::new() } else { format!(" ({})", c.kind) };
+    let reply = reply! { "change": format!("{}{kind}", change_line(&c)) };
+    told(look, reply, c.task, [&c.why, &c.ruled_out], &c.detail, [before.unwrap_or(*EMPTY_TREE), c.tree], &id.to_string(), &ChangeId(id.0 - 1).to_string())
+}
+
+fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
+    let s = look.view.submission(id)?;
+    let reply = reply! {
+        "submission": format!("{id} by {}, {} ago: {}", s.agent, ago(s.at), one_line(&s.summary, 160)),
+        "state": s.change.map_or_else(|| s.state.to_string(), |c| format!("{} as {c}", s.state)),
+        "waits_for": if s.state == Landing::Open { landing::gates(look.view, &s)? } else { vec![] },
+        "reviews": reviews::visible(look.view, look.who, &s)?.iter().filter(|_| !look.closely).map(|r| short(r, 600)).collect::<Vec<_>>(),
+    };
+    told(look, reply, s.task, [&s.why, &s.ruled_out], &s.detail, [s.base_tree, s.tree], &id.to_string(), &format!("before:{id}"))
+}
+
+/// What somebody landed or wants to land: for what, why, how it went, and the edits.
+fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [&str; 2], detail: &serde_json::Map<String, serde_json::Value>, trees: [Hash; 2], id: &str, before: &str) -> Result<Reply> {
+    if !look.closely {
+        // A wish says itself what it is.
+        reply.put("for", task.map(|t| look.view.task(t)).transpose()?.filter(|t| !t.is_goal()).map(|t| format!("{} {}", t.id, one_line(&t.title, 160))));
+        reply.put("wished_for", wish(look.view, task)?);
+        reply.put("why", short(why, 1500));
+        reply.put("ruled_out", short(ruled_out, 1000));
+        // Somebody who asks how it went wants the failure, and not the command that found it.
+        let mut detail = detail.clone();
+        ["run", MADE_ON].iter().for_each(|key| _ = detail.shift_remove(*key));
+        let most = if detail.contains_key("output") { 3000 } else { 600 };
+        reply.put("how_it_went", short(&render(&serde_json::Value::Object(detail)), most));
+    }
+    look.room.set(look.room.get().saturating_sub(render(&reply.clone().into()).len()));
+    edits(look, trees, id, before, &mut reply)?;
     Ok(reply)
 }
 
-/// What the hub remembers about how something went.
-fn detail(detail: &Json<serde_json::Map<String, serde_json::Value>>) -> String {
-    short(&render(&serde_json::Value::Object(detail.0.clone())), 600)
+/// The words of the person who wanted what a task is for.
+pub fn wish(view: &View, task: Option<TaskId>) -> Result<Option<String>> {
+    let Some(goal) = task.map(|t| view.task(t)).transpose()?.and_then(|t| t.goal()) else { return Ok(None) };
+    Ok(Some(format!("{goal} {}", one_line(&view.task(goal)?.wish, 600))))
 }
 
-/// The words of the person who wanted what a task is for.
-fn wish(view: &View, task: Option<TaskId>) -> Result<Option<String>> {
-    let Some(goal) = task.map(|t| view.task(t)).transpose()?.and_then(|t| t.goal()) else { return Ok(None) };
-    Ok(Some(format!("{goal} {}", short(&view.task(goal)?.wish, 600))))
+/// The last changes to a file or a directory, after one and up to another.
+pub fn changes_in(view: &View, path: &str, after: ChangeId, upto: ChangeId, most: usize) -> Result<Vec<Change>> {
+    const IN: &str = "(p.path = ?1 OR p.path > ?1 || '/' AND p.path < ?1 || '0')";
+    // In a large directory something happens all the time, so it is found soon by going back. In a
+    // small one that could take all of history, but its paths are few.
+    let is_large = view.value::<i64>(&format!("SELECT 1 FROM paths p WHERE {IN} LIMIT 1 OFFSET 10000"), (path,))?.is_some();
+    let touched = if is_large {
+        format!("EXISTS (SELECT 1 FROM change_paths c CROSS JOIN paths p ON p.id = c.path WHERE c.change = changes.id AND {IN})")
+    } else {
+        format!("id IN (SELECT c.change FROM paths p CROSS JOIN change_paths c ON c.path = p.id WHERE {IN})")
+    };
+    view.all(&format!("WHERE {touched} AND id > ?2 AND id <= ?3 ORDER BY id DESC LIMIT ?4"), (path, after, upto, most as i64))
 }
 
 /// What happened in between.
 fn range(look: &Look, from: ChangeId, to: ChangeId) -> Result<Reply> {
-    let (a, b) = (look.view.get_change(from)?, look.view.get_change(to)?);
-    let mut all: Vec<Change> = look.view.all("WHERE id > ?1 AND id <= ?2 ORDER BY id DESC LIMIT 500", (from, to))?;
-    if !look.within.is_empty() {
-        let end = format!("{}0", look.within);
-        let ids: Vec<ChangeId> = look.view.column(
-            "SELECT DISTINCT c.change FROM paths p CROSS JOIN change_paths c ON c.path = p.id WHERE c.change > ?1 AND c.change <= ?2 AND (p.path = ?3 OR p.path > ?3 || '/' AND p.path < ?4)",
-            (from, to, &look.within, end),
-        )?;
-        all.retain(|c| ids.contains(&c.id));
-    }
-    // Half of the room is for what is different in the end.
-    look.room.set(look.room.get() / 2);
-    let mut reply = reply! { "changes": look.fit(all.iter().map(change_line).collect(), 40, &format!("show {from}..{}", ChangeId(to.0 - 20).max(from))) };
-    look.room.set(look.room.get() + super::ROOM / 2);
-    edits(look, a.tree, b.tree, &format!("{from}..{to}"), &mut reply)?;
-    Ok(reply)
-}
-
-fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
-    let view = look.view;
-    let s = view.submission(id)?;
-    let mut reply = reply! {
-        "submission": format!("{id} by {}, {} ago: {}", s.agent, ago(s.at), one_line(&s.summary, 160)),
-        "state": s.change.map_or_else(|| s.state.to_string(), |c| format!("{} as {c}", s.state)),
-        "for": s.task.map(|t| view.task(t)).transpose()?.map(|t| format!("{} {}", t.id, one_line(&t.title, 160))),
-        "wished_for": wish(view, s.task)?,
-        "why": short(&s.why, 1500),
-        "ruled_out": short(&s.ruled_out, 1000),
-        "how_it_goes": detail(&s.detail),
-        "reviews": reviews::visible(view, look.who, &s)?.iter().map(|r| short(r, 600)).collect::<Vec<_>>(),
-    };
-    look.room.set(look.room.get().saturating_sub(render(&reply.clone().into()).len()));
-    edits(look, s.base_tree, s.tree, &id.to_string(), &mut reply)?;
+    let (a, b) = (look.view.get_change(from)?.tree, look.view.get_change(to)?.tree);
+    let all = if look.within.is_empty() { look.view.all("WHERE id > ?1 AND id <= ?2 ORDER BY id DESC LIMIT 500", (from, to))? } else { changes_in(look.view, &look.within, from, to, 500)? };
+    // What is different in the end needs room, too.
+    let mut reply = reply! { "changes": look.fit(all.iter().map(change_line), 20, &format!("show {from}..{}", ChangeId(to.0 - 20).max(from))) };
+    edits(look, [a, b], &format!("{from}..{to}"), &from.to_string(), &mut reply)?;
     Ok(reply)
 }
 
@@ -212,16 +232,11 @@ fn task(look: &Look, id: TaskId) -> Result<Reply> {
     let t = view.task(id)?;
     let mut reply = tasks::describe(view, &t)?;
     reply.put("task", format!("{}, {} ago", tasks::line(view, &t, false)?, ago(t.at)));
-    if let Some(spec) = reply.get("spec").and_then(|s| s.as_str()).map(|s| short(s, 3000)) {
-        reply.put("spec", spec);
-    }
-    let parts: Vec<Task> = view.all("JOIN task_needs n ON n.needs = tasks.id WHERE n.task = ?1 ORDER BY tasks.id LIMIT 50", (id,))?;
-    reply.put("needs", look.fit(parts.iter().map(|t| tasks::line(view, t, false)).collect::<Result<_>>()?, 12, ""));
-    let work: Vec<Workspace> = view.all("WHERE task = ?1 ORDER BY id DESC LIMIT 5", (id,))?;
-    let line = |w: &Workspace| Ok(format!("{} by {}, {}, {} ago{}", w.id, w.agent, w.state, ago(w.updated), if w.note.is_empty() { String::new() } else { format!(": {}", one_line(&w.note, 200)) }));
-    reply.put("work", look.fit(work.iter().map(line).collect::<Result<_>>()?, 5, ""));
+    reply.put("spec", short(&t.spec, 3000));
+    let needs: Vec<Task> = view.all("JOIN task_needs n ON n.needs = tasks.id WHERE n.task = ?1 ORDER BY tasks.id LIMIT 50", (id,))?;
+    reply.put("needs", look.fit(needs.iter().map(|t| tasks::line(view, t, false)).collect::<Result<Vec<_>>>()?, 12, ""));
     let landed: Vec<Change> = view.all("WHERE task = ?1 ORDER BY id DESC LIMIT 20", (id,))?;
-    reply.put("landed", look.fit(landed.iter().map(change_line).collect(), 8, ""));
+    reply.put("landed", look.fit(landed.iter().map(change_line), 8, ""));
     Ok(reply)
 }
 
@@ -240,7 +255,7 @@ fn message(look: &Look, id: MessageId) -> Result<Reply> {
         "message": line(&m, 4000),
         "options": &m.options.0,
         "about": m.task,
-        "replies": look.fit(replies.iter().map(|m| line(m, 600)).collect(), 20, ""),
+        "replies": look.fit(replies.iter().map(|m| line(m, 600)), 20, ""),
     })
 }
 
@@ -248,9 +263,7 @@ fn message(look: &Look, id: MessageId) -> Result<Reply> {
 fn checkpoint(look: &Look, id: CheckpointId) -> Result<Reply> {
     let k = look.view.checkpoint(id)?;
     let w = look.view.workspace(k.workspace)?;
-    let mut reply = reply! { "save": format!("{id} of {} ({}), {} ago", w.agent, w.id, ago(k.at)), "note": short(&k.note, 1200), "go_back": (w.agent == look.who.name).then(|| format!("undo {id}")) };
-    let mut since = Reply::default();
-    edits(look, k.tree, w.tree, &id.to_string(), &mut since)?;
-    reply.put("since_then", since);
+    let mut reply = reply! { "save": format!("{id} of {} ({}), {} ago. The edits are those since then.", w.agent, w.id, ago(k.at)), "note": short(&k.note, 1200) };
+    edits(look, [k.tree, w.tree], &id.to_string(), &id.to_string(), &mut reply)?;
     Ok(reply)
 }

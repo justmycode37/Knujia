@@ -1,10 +1,11 @@
 //! Agents as they really are: a directory on a disk, a command line, and a program that speaks MCP.
 
+use crate::hints;
 use crate::world::World;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -35,9 +36,16 @@ impl World {
         self.person().files()
     }
 
-    /// The process that is the hub now, whoever started it.
+    /// The process that is the hub now, whoever started it. Only whoever has the file locked is a hub: the
+    /// number that a killed one leaves behind may be anybody's, such as a program of the person.
     pub fn hub_process(&self) -> Option<u32> {
-        fs::read_to_string(self.home().join("hub/hub.pid")).ok()?.trim().parse().ok()
+        let mut file = fs::File::open(self.home().join("hub/hub.pid")).ok()?;
+        if !matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+            return None;
+        }
+        let mut pid = String::new();
+        file.read_to_string(&mut pid).ok()?;
+        pid.trim().parse().ok().filter(|pid| *pid > 1)
     }
 
     /// Pulls the plug: the hub has no chance to do anything any more.
@@ -91,6 +99,7 @@ impl Player<'_> {
         let out = self.command(words).arg("--json").output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         let reply = serde_json::from_str(&text).unwrap_or_else(|_| json!(text + &String::from_utf8_lossy(&out.stderr)));
+        hints::check(&reply);
         Said { reply, ok: out.status.success() }
     }
 

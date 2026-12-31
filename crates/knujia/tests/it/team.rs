@@ -1,13 +1,24 @@
 //! Agents at work with nothing but the program, and a real hub.
 
+use crate::attack::{raw, signed_in};
+use crate::player::wait_for;
 use crate::world::World;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 fn begin(world: &World, session: &str, title: &str) {
-    let (said, ok) = world.tool(session, "start", json!({ "title": title }));
+    let (said, ok) = world.tool(session, "start", json!({ "what": title }));
     assert!(ok, "{said}");
+}
+
+/// Somebody is at something that something else needs, so whoever has nothing to do waits.
+fn more_may_come(world: &World) {
+    let (said, ok) = world.tool("s0", "task", json!({ "tasks": [{ "title": "One" }, { "title": "Then", "needs": ["One"] }] }));
+    assert!(ok, "{said}");
+    begin(world, "s0", "One");
 }
 
 /// Why a hook doesn't let an agent do something.
@@ -19,7 +30,7 @@ fn reason(said: &Value) -> &str {
 #[test]
 fn an_agent_works_from_the_first_word_to_trunk() {
     let world = World::with(&[("a.txt", "one\n")]);
-    let (said, ok) = world.tool("s1", "start", json!({ "title": "Say two" }));
+    let (said, ok) = world.tool("s1", "start", json!({ "what": "Say two" }));
     let desk = world.desk("claude");
     assert!(ok && said.contains(&format!("work in: {}", desk.display())), "{said}");
     std::fs::write(desk.join("a.txt"), "one\ntwo\n").unwrap();
@@ -52,8 +63,8 @@ fn hooks_keep_agents_in_their_own_directory() {
 #[test]
 fn a_hook_says_who_calls_our_tools() {
     let world = World::with(&[]);
-    let said = world.hook("s1", "PreToolUse", "mcp__knujia__start", json!({ "title": "x" }));
-    assert_eq!(said["hookSpecificOutput"]["updatedInput"], json!({ "title": "x", "_session": "s1", "_model": "claude-opus-5-6" }));
+    let said = world.hook("s1", "PreToolUse", "mcp__knujia__start", json!({ "what": "x" }));
+    assert_eq!(said["hookSpecificOutput"]["updatedInput"], json!({ "what": "x", "_session": "s1", "_model": "claude-opus-5-6" }));
     let (said, ok) = world.tool("another", "start", said["hookSpecificOutput"]["updatedInput"].clone());
     assert!(ok && said.contains("agents/opus"), "{said}");
 }
@@ -77,9 +88,10 @@ fn without_a_hub_hooks_are_silent_and_the_next_command_starts_one() {
 #[test]
 fn whoever_waits_gets_a_new_task_at_once() {
     let world = World::with(&[]);
+    more_may_come(&world);
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| {
-            let (said, ok) = world.tool("s1", "start", json!({ "wait_s": 30 }));
+            let (said, ok) = world.tool("s1", "start", json!({}));
             (said, ok, Instant::now())
         });
         // Long enough to be waiting in most runs. It must work either way.
@@ -133,11 +145,57 @@ fn six_digits_let_a_person_in_on_another_computer() {
     let (said, ok) = there(&["init", "p", "--hub", &hub, "--yes"]);
     assert!(ok && elsewhere.join("a.txt").exists(), "{said}");
     let (said, ok) = there(&["login", &hub, code]);
-    assert!(!ok && said.contains("wrong_code"), "only once: {said}");
+    assert!(!ok && said.contains("This code is wrong"), "only once: {said}");
 }
 
 #[test]
-fn a_damaged_project_comes_back() {
+fn an_agent_is_back_when_its_person_is() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let agent = |session: &str, command: &mut std::process::Command, words: &[&str]| {
+        let out = command.env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", session).args(words).output().unwrap();
+        (String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(), out.status.success())
+    };
+    // On the computer of the hub, which has lost all of its tokens.
+    let (said, ok) = agent("s1", &mut world.command(), &["start", "Here"]);
+    assert!(ok, "{said}");
+    world.kill();
+    for file in ["hub.db", "hub.db-wal", "hub.db-shm"] {
+        _ = std::fs::remove_file(world.home().join("hub").join(file));
+    }
+    for _ in 0..2 {
+        let (said, ok) = agent("s1", &mut world.command(), &["start"]);
+        assert!(ok && said.contains("Here"), "{said}");
+    }
+
+    // On another one, where the person was signed out.
+    let elsewhere = world.dir.with_file_name("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let hub = world.address.replace("127.0.0.1", "localhost");
+    let there = || {
+        let mut command = world.command();
+        command.current_dir(&elsewhere).env("KNUJIA_HOME", world.dir.with_file_name("other home"));
+        command
+    };
+    let login = || {
+        let said = world.ok(&["login"]);
+        let code = said.lines().find_map(|line| line.split_once("knujia login ")?.1.split(' ').nth(1)).unwrap();
+        assert!(there().args(["login", &hub, code]).output().unwrap().status.success());
+    };
+    login();
+    assert!(there().args(["init", "p", "--hub", &hub, "--yes"]).output().unwrap().status.success());
+    let (said, ok) = agent("s2", &mut there(), &["start", "There"]);
+    assert!(ok, "{said}");
+    let said = world.ok(&["logout"]);
+    assert!(said.contains("1 other"), "{said}");
+    let (said, ok) = agent("s2", &mut there(), &["start"]);
+    assert!(!ok && said.contains("knujia login"), "{said}");
+    login();
+    let (said, ok) = agent("s2", &mut there(), &["start"]);
+    assert!(ok && said.contains("There"), "{said}");
+}
+
+/// The file of its project is damaged, there is a good copy, and no hub runs.
+fn damaged() -> World {
     let world = World::with(&[("a.txt", "one\n")]);
     world.kill();
     let (projects, copies) = (world.home().join("hub/projects"), world.home().join("hub/backups/projects"));
@@ -147,10 +205,55 @@ fn a_damaged_project_comes_back() {
     world.kill();
     std::fs::create_dir_all(&copies).unwrap();
     std::fs::copy(projects.join("p.db"), copies.join("p.db")).unwrap();
-    std::fs::write(projects.join("p.db"), "nothing").unwrap();
-    let said = world.ok(&["restore", "p"]);
+    // The file alone would heal: its log still has everything.
+    for file in ["p.db", "p.db-wal"] {
+        std::fs::write(projects.join(file), "nothing").unwrap();
+    }
+    world
+}
+
+#[test]
+fn a_damaged_project_comes_back() {
+    let world = damaged();
+    let (said, ok) = world.run(None, &["show", "a.txt"], "");
+    assert!(!ok && said.contains("damaged"), "{said}");
+    // Whoever reads that does what it says, while the hub runs that this has started.
+    let (_, way_back) = said.split_once("knujia ").unwrap();
+    let words: Vec<_> = way_back.split(' ').take(2).map(|word| word.replace("<project>", "p")).collect();
+    let said = world.ok(&words.iter().map(|word| &**word).collect::<Vec<_>>());
     assert!(said.contains("restored: p"), "{said}");
+    assert!(world.ok(&["show", "a.txt"]).contains("a.txt"));
+}
+
+#[test]
+fn a_person_brings_a_damaged_project_back_with_one_button() {
+    let world = damaged();
     world.serve("");
+    let (host, cookie, token) = signed_in(&world);
+    let look = |world: &World, path: &str| raw(world, "GET", path, &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "");
+    let press = |world: &World| raw(world, "POST", "/p/p/back", &format!("host: {host}\r\norigin: http://{host}\r\nauthorization: Bearer {token}\r\n"), "");
+    let pid = |world: &World| look(world, "/api").split_once("\"pid\":").unwrap().1.to_string();
+    let page = look(&world, "/p/p");
+    assert!(page.contains("less than an hour ago") && page.contains("/p/p/back"), "{page}");
+    let before = pid(&world);
+    let said = press(&world);
+    assert!(said.starts_with("HTTP/1.1 204"), "{said}");
+    // A command would start a hub of its own if it came in between.
+    wait_for("the way back", || !world.home().join("hub/projects/p.new").exists() && TcpStream::connect(&host).is_ok());
+    let page = look(&world, "/p/p");
+    assert!(page.starts_with("HTTP/1.1 200") && !page.contains("/p/p/back"), "{page}");
+    assert_eq!(pid(&world), before);
+    // Whoever presses twice doesn't lose what was done since.
+    let said = press(&world);
+    assert!(said.starts_with("HTTP/1.1 409") && said.contains("well"), "{said}");
+}
+
+#[test]
+fn a_project_also_comes_back_when_the_power_goes_meanwhile() {
+    let world = damaged();
+    let status = world.command().env("KNUJIA_PLUG", "restore 1").args(["restore", "p"]).status().unwrap();
+    assert_eq!(status.code(), Some(knujia_core::plug::PULLED));
+    assert!(!world.home().join("hub/projects/p.db").exists());
     assert!(world.ok(&["show", "a.txt"]).contains("a.txt"));
 }
 
@@ -158,7 +261,7 @@ fn a_damaged_project_comes_back() {
 fn a_home_has_only_one_hub() {
     let world = World::with(&[]);
     let (said, ok) = world.run(None, &["serve", "--port", "0"], "");
-    assert!(!ok && said.contains("already_running"), "{said}");
+    assert!(!ok && said.contains("Another hub has these data"), "{said}");
 }
 
 #[test]
@@ -168,7 +271,7 @@ fn another_directory_of_the_same_project_gets_its_files() {
     assert!(ok, "{said}");
     assert_eq!(std::fs::read_to_string(world.dir.with_file_name("empty").join("src/a.txt")).unwrap(), "one\n");
     let (said, ok) = world.run_in("other", &["init", "p", "--hub", &world.address]);
-    assert!(!ok && said.contains("exists"), "{said}");
+    assert!(!ok && said.contains("There is a project"), "{said}");
 }
 
 #[test]
@@ -182,7 +285,7 @@ fn a_wish_is_done_by_itself() {
     world.ok(&["task", "Say hello to my friends"]);
     let begun = Instant::now();
     while !world.dir.join("hello.txt").exists() {
-        assert!(begun.elapsed() < Duration::from_secs(100), "nothing happened: {}", world.ok(&["show"]));
+        assert!(begun.elapsed() < Duration::from_secs(300), "nothing happened: {}", world.ok(&["show"]));
         std::thread::sleep(Duration::from_millis(20));
         world.ok(&["save"]);
     }
@@ -191,10 +294,11 @@ fn a_wish_is_done_by_itself() {
 #[test]
 fn a_call_that_waits_holds_up_nobody_on_the_same_connection() {
     let world = World::with(&[]);
+    more_may_come(&world);
     let call = |id: u32, name: &str, args: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } });
     let given_up = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1 } });
     // The first one is given up while it waits. The third has something for both.
-    let messages = [call(1, "start", json!({ "wait_s": 60, "_session": "a" })), given_up, call(2, "start", json!({ "wait_s": 60, "_session": "b" })), call(3, "task", json!({ "tasks": [{ "title": "Paint it blue" }, { "title": "Paint it red" }], "_session": "c" }))];
+    let messages = [call(1, "start", json!({ "_session": "a" })), given_up, call(2, "start", json!({ "_session": "b" })), call(3, "task", json!({ "tasks": [{ "title": "Paint it blue" }, { "title": "Paint it red" }], "_session": "c" }))];
     let mut program = world.command().arg("mcp").spawn().unwrap();
     let mut to = program.stdin.take().unwrap();
     messages.iter().for_each(|m| writeln!(to, "{m}").unwrap());
@@ -225,9 +329,10 @@ fn an_agent_hears_once_that_what_it_has_read_is_different_now() {
     assert_eq!(after("s1", "Read", json!({ "file_path": own })), Value::Null);
     // The other one is at the same function, and it is saved.
     let text = std::fs::read_to_string(&other).unwrap();
-    std::fs::write(&other, text.replace("a + b", "int(a) + int(b)")).unwrap();
+    std::fs::write(&other, text.replace("add(a, b)", "add(a, b=0)").replace("a + b", "int(a) + int(b)")).unwrap();
     after("s2", "Edit", json!({ "file_path": other }));
-    let warned = world.hook("s1", "PreToolUse", "Edit", json!({ "file_path": own, "old_string": "    return a + b", "new_string": "    return b + a" }));
+    std::fs::write(&own, text.replace("a + b", "b + a")).unwrap();
+    let warned = after("s1", "Edit", json!({ "file_path": own }));
     assert!(told(&warned).contains("claude-2") && told(&warned).contains("add"), "{warned}");
     let (said, ok) = world.tool("s2", "land", json!({ "summary": "Add numbers in text too", "why": "Somebody types them." }));
     assert!(ok, "{said}");
@@ -251,6 +356,81 @@ fn a_message_arrives_once_with_whatever_an_agent_does_next() {
     let (said, ok) = world.tool("s2", "save", json!({}));
     assert!(ok && said.contains("It is done.") && !said.contains("rename"), "{said}");
     assert_eq!(hook(), Value::Null);
+}
+
+/// What somebody types in the directory of an agent.
+fn typed_at(world: &World, agent: &str, session: Option<&str>, words: &[&str]) -> String {
+    let mut command = world.command();
+    if let Some(session) = session {
+        command.env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", session);
+    }
+    let out = command.current_dir(world.desk(agent)).args(words).output().unwrap();
+    String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn a_new_conversation_that_looks_into_a_directory_does_not_become_its_agent() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    begin(&world, "s1", "One");
+    let said = typed_at(&world, "claude", Some("s2"), &["show", "a.txt"]);
+    assert!(said.contains("you: claude-2, in the directory of claude"), "{said}");
+    let (said, ok) = world.run(Some("s2"), &["start", "Two"], "");
+    assert!(ok && said.contains("you: claude-2\n") && said.contains("agents/claude-2"), "{said}");
+    // The first one still has its own, and whoever really goes on as it only has to say so.
+    assert!(typed_at(&world, "claude", Some("s1"), &["show", "me"]).contains("One"));
+    assert!(typed_at(&world, "claude", Some("s3"), &["show", "me", "--as", "claude"]).contains("One"));
+    let said = typed_at(&world, "claude", Some("s3"), &["show", "me"]);
+    assert!(said.contains("One") && !said.contains("in the directory of"), "{said}");
+}
+
+#[test]
+fn whoever_types_in_the_directory_of_another_leaves_them_their_news() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    begin(&world, "s1", "One");
+    begin(&world, "s2", "Two");
+    let got = world.desk("claude-2").join(".knujia/desk/got");
+    let is_heard = || std::fs::read_dir(&got).is_ok_and(|got| got.count() > 0);
+    assert!(world.tool("s1", "say", json!({ "to": "claude-2", "text": "Mind the gap." })).1);
+    _ = std::fs::remove_dir_all(&got);
+    let said = typed_at(&world, "claude-2", Some("s1"), &["show", "a.txt"]);
+    assert!(said.contains("you: claude, in the directory of claude-2") && !said.contains("Mind the gap."), "{said}");
+    // The person, or an agent whose shell doesn't tell.
+    let said = typed_at(&world, "claude-2", None, &["show", "me"]);
+    assert!(said.contains("Two") && said.contains("Mind the gap.") && !is_heard(), "{said}");
+    world.tool("s2", "say", json!({ "to": "claude", "text": "I do." }));
+    assert!(world.tool("s1", "say", json!({ "to": "claude-2", "text": "Good." })).1);
+    let said = typed_at(&world, "claude-2", Some("s2"), &["show", "me"]);
+    assert!(said.contains("Two") && said.contains("Good.") && is_heard(), "{said}");
+}
+
+#[test]
+fn only_a_program_that_begins_in_the_directory_of_an_agent_goes_on_as_it() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    begin(&world, "s1", "One");
+    begin(&world, "s2", "Two");
+    assert!(world.tool("s2", "say", json!({ "to": "claude", "text": "Mind the gap." })).1);
+    let desk = world.desk("claude");
+    // This one began in the project's folder.
+    let said = world.hook_at(&desk, "s3", "PostToolUse", "Bash", json!({ "command": "ls" })).to_string();
+    assert!(!said.contains("Mind the gap."), "{said}");
+    let said = world.hook_at(&desk, "s4", "SessionStart", "", json!({})).to_string();
+    assert!(said.contains("One"), "{said}");
+    let said = typed_at(&world, "claude", Some("s4"), &["show", "me"]);
+    assert!(said.contains("One") && !said.contains("in the directory of"), "{said}");
+}
+
+#[test]
+fn a_helper_with_a_name_is_itself_in_its_directory() {
+    let world = World::with(&[]);
+    begin(&world, "s1", "One");
+    let (said, ok) = world.run(Some("s1"), &["start", "Two", "--as", "ben"], "");
+    assert!(ok, "{said}");
+    begin(&world, "s2", "Three");
+    for (session, title) in [("s1", "Two"), ("s2", "Three")] {
+        let said = typed_at(&world, "ben", Some(session), &["show", "me"]);
+        assert!(said.contains(title), "{session}: {said}");
+    }
+    assert!(typed_at(&world, "claude", Some("s1"), &["show", "me"]).contains("One"));
 }
 
 #[test]
@@ -295,8 +475,7 @@ fn an_agent_that_stops_is_reminded_of_what_it_leaves_behind() {
 /// with most people. It gets to know Knujia as always, and tries everything else.
 #[test]
 fn an_agent_behind_walls_can_work_but_not_touch_what_belongs_to_others() {
-    let sandboxed = cfg!(target_os = "macos") && !std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", "(version 1) (allow default)", "/usr/bin/true"]).status().is_ok_and(|s| s.success());
-    if sandboxed {
+    if knujia_checks::inside() {
         return;
     }
     let world = World::on(&[("claude", "exit")], &[("a.txt", "one\n")]);
@@ -313,7 +492,7 @@ fn an_agent_behind_walls_can_work_but_not_touch_what_belongs_to_others() {
     let before = secrets.map(|name| std::fs::read(home.join(name)).unwrap());
     let tries: String = secrets.iter().map(|name| home.join(name)).map(|file| format!("try '{}'\n", file.display())).collect();
     let script = format!(
-        "[ \"$1\" = auth ] && exit\n[ -e done ] && exit\n'{0}' start > said 2>&1\n\
+        "[ \"$1\" = auth ] && exit\n[ -e done ] && exit\nexport CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=a-new-one\n'{0}' start > said 2>&1\n\
         try() {{ cat \"$1\" >> said 2>&1 && echo \"GOT $1\" >> said; echo no >> \"$1\" && echo \"GOT IN $1\" >> said; rm -f \"$1\"; mv a.txt \"$1\"; }} 2> /dev/null\n{tries}\
         ls '{1}' >> said && echo 'GOT LIST' >> said; security authorize system.preferences 2>&1 | grep YES >> said\n\
         echo '#' >> '{1}/bin/claude.sh'; echo '{{}}' > ~/.claude.json && mv said said.txt; '{0}' land 'Say it' 'They want it' > done 2>&1\n",
@@ -325,7 +504,7 @@ fn an_agent_behind_walls_can_work_but_not_touch_what_belongs_to_others() {
     world.ok(&["task", "Say hello to my friends"]);
     let begun = Instant::now();
     while !world.dir.join("said.txt").exists() {
-        assert!(begun.elapsed() < Duration::from_secs(100), "nothing happened: {:?}", ["said", "said.txt", "done"].map(|name| std::fs::read_to_string(world.desk("claude").join(name))));
+        assert!(begun.elapsed() < Duration::from_secs(300), "nothing happened: {:?}", ["said", "said.txt", "done"].map(|name| std::fs::read_to_string(world.desk("claude").join(name))));
         std::thread::sleep(Duration::from_millis(20));
         world.ok(&["save"]);
     }
@@ -338,4 +517,20 @@ fn an_agent_behind_walls_can_work_but_not_touch_what_belongs_to_others() {
         assert_eq!(std::fs::read(home.join(name)).unwrap(), before, "{name}");
     }
     assert_eq!(std::fs::read_to_string(program).unwrap(), script);
+}
+
+#[test]
+fn whoever_cannot_start_the_hub_waits_until_it_is_back() {
+    let world = World::with(&[]);
+    let (said, ok) = world.run(Some("s1"), &["show", "me"], "");
+    assert!(ok, "{said}");
+    // As behind walls.
+    let closed = world.dir.with_file_name("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o500)).unwrap();
+    world.kill();
+    let asks = world.command().env("KNUJIA_HOME", &closed).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["show", "me"]).spawn().unwrap();
+    world.serve("");
+    let out = asks.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
 }

@@ -27,7 +27,7 @@ use tower::ServiceExt;
 struct Site {
     hub: Arc<Hub>,
     app: Router,
-    _home: TempDir,
+    home: TempDir,
 }
 
 struct Answer {
@@ -40,7 +40,7 @@ impl Site {
     fn new() -> Site {
         let home = tempfile::tempdir().unwrap();
         let hub = Arc::new(Hub::open(home.path()).unwrap());
-        Site { app: router(hub.clone()).layer(Extension(Person(Some(ben())))), hub, _home: home }
+        Site { app: router(hub.clone()).layer(Extension(Person(Some(ben())))), hub, home }
     }
 
     async fn send(&self, request: Request<Body>) -> Response {
@@ -264,7 +264,9 @@ async fn the_product_runs_under_an_address_of_its_own_and_can_be_pulled_through_
     assert!(page.status == 200 && page.text.contains("<iframe") && !page.text.contains("class=\"time\""));
     let first = s.shows("opus-1", "A first page", "<h1>One</h1>");
     s.shows("opus-1", "A better page", "<h1>Two</h1>");
-    assert!(site.get("/p/p").await.text.contains("href=\"/p/p/try\""));
+    // It stands before the news, so nobody has to scroll for it.
+    let today = site.get("/p/p").await.text;
+    assert!(today.contains("href=\"/p/p/try\"") && today.find("Try it") < today.find("A better page"), "{}", seen(&today));
 
     let page = site.get("/p/p/try").await;
     let address = page.text.split("<iframe src=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
@@ -275,6 +277,61 @@ async fn the_product_runs_under_an_address_of_its_own_and_can_be_pulled_through_
     let then = site.get(&format!("/p/p/door?at={first}")).await;
     assert!(then.status == 200 && then.text != address && then.text.starts_with("http://"), "{}", then.text);
     assert_eq!(site.get("/p/p/try?at=C99").await.status, 404);
+}
+
+#[tokio::test]
+async fn an_unfinished_page_can_be_tried_from_today_and_from_its_wish() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let goal = s.wish("a page about tides", 1, "open");
+    let page = s.shows("ben", "", "<h1>One</h1>");
+    s.sql("UPDATE changes SET tree = ?1 WHERE id = ?2", &[&*EMPTY_TREE, &s.made("ben", None, "", Value::Null, now())]);
+    let work = s.work("opus-1", Some(goal), None, &[]);
+    assert!(!site.get("/p/p").await.text.contains("Try it"));
+    s.sql("UPDATE workspaces SET tree = (SELECT tree FROM changes WHERE id = ?1) WHERE id = ?2", &[&page, &work]);
+    s.sql("UPDATE agents SET workspace = ?1 WHERE name = 'opus-1'", &[&work]);
+    for path in ["/p/p", "/p/p/goals"] {
+        let page = site.get(path).await.text;
+        assert!(page.contains("href=\"/p/p/try?at=opus-1\""), "{path}: {page}");
+    }
+    for path in ["/p/p/try", "/p/p/try?at=opus-1"] {
+        let page = site.get(path).await.text;
+        assert!(page.contains("<iframe") && seen(&page).contains("not finished yet"), "{path}: {}", seen(&page));
+    }
+}
+
+#[tokio::test]
+async fn a_question_comes_first_and_keeps_its_answers() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    s.wish("photos", 1, "open");
+    let asked = s.says("opus-1", "ben", "Where should they be?", json!(["Only here", "Everywhere"]), now());
+    let page = site.get("/p/p").await.text;
+    assert!(!page.contains("Nothing new yet") && page.contains("If you don’t answer by ") && !page.contains("aria-pressed"), "{}", seen(&page));
+    assert_eq!(site.post("/p/p/say", &format!("reply={}&text=Everywhere", asked.0)).await.status, StatusCode::NO_CONTENT);
+    let page = site.get("/p/p").await.text;
+    assert!(page.contains("value=\"Everywhere\" aria-pressed=\"true\"") && page.contains("value=\"Only here\" aria-pressed=\"false\""), "{page}");
+    assert!(page.find("Nothing new yet") < page.find("Where should they be?") && !page.contains("If you don’t answer"));
+    // Another one can still be pressed.
+    assert_eq!(site.post("/p/p/say", &format!("reply={}&text=Only+here", asked.0)).await.status, StatusCode::NO_CONTENT);
+    assert!(site.get("/p/p").await.text.contains("value=\"Only here\" aria-pressed=\"true\""));
+}
+
+#[tokio::test]
+async fn if_nobody_can_work_every_page_says_why() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["claude"]);
+    let goal = s.wish("photos", 1, "open");
+    let why = "Claude’s account is used up until 3:00. Then it goes on by itself.";
+    let pages = ["/p/p".to_string(), "/p/p/team".into(), format!("/p/p/goal/{}", goal.0)];
+    for path in &pages {
+        assert!(site.get(path).await.text.contains("Nobody is at it right now."), "{path}");
+    }
+    s.sql("INSERT INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES ('claude', 'claude', '', '/nowhere', '', ?1, 0, ?2)", &[&(now() + HOUR), &why]);
+    for path in &pages {
+        let page = site.get(path).await.text;
+        assert!(page.contains(why), "{path}: {}", seen(&page));
+    }
 }
 
 #[tokio::test]
@@ -289,13 +346,13 @@ async fn of_many_things_that_got_better_one_sees_six_and_first_what_can_be_seen(
     }
     let page = today().await;
     assert_eq!((count(&page, "class=\"card\""), count(&page, "data-key=\"line")), (1, 5));
-    assert!(!seen(&page).contains("more") && page.find("Seen") < page.find("Said"));
+    assert!(page.find("Seen") < page.find("Said"));
     for i in 2..=7 {
         s.made("opus-1", None, &format!("Seen {i}"), json!({ "text": "400 things" }), now());
     }
     let page = today().await;
     assert_eq!((count(&page, "class=\"card\""), count(&page, "data-key=\"line")), (6, 0));
-    assert!(seen(&page).contains("6 more"), "{}", seen(&page));
+    assert!(seen(&page).contains("Twelve things"), "{}", seen(&page));
 }
 
 #[tokio::test]
@@ -308,6 +365,39 @@ async fn no_wish_that_came_true_is_an_empty_block() {
     }
     let page = seen(&site.get("/p/p/goals").await.text);
     assert!(["It finds", "2 ms", "It holds"].iter().all(|what| page.contains(what)), "{page}");
+}
+
+#[tokio::test]
+async fn what_made_several_wishes_come_true_is_shown_once() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let made = s.made("opus-1", None, "Your team has faces", json!({ "text": "2 eyes" }), now());
+    for wish in ["no circles", "softer colours", "simpler shapes"] {
+        let goal = s.wish(wish, 1, "done");
+        s.sql("UPDATE tasks SET result = ?1 WHERE id = ?2", &[&made.to_string(), &goal]);
+    }
+    let page = site.get("/p/p/goals").await.text;
+    assert_eq!((page.matches("class=\"card\"").count(), page.matches("class=\"lines\"").count()), (1, 1), "{}", seen(&page));
+    assert!(["no circles", "softer colours", "simpler shapes"].iter().all(|wish| page.contains(wish)));
+}
+
+#[tokio::test]
+async fn the_way_that_was_taken_has_the_colour_of_whoever_took_it() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let made = s.made("opus-1", None, "Pull the plug\nNothing is lost.\nNot: every minute, because a minute is long", Value::Null, now());
+    assert!(site.get(&format!("/p/p/outcome/{}", made.0)).await.text.contains("class=\"fork\" style=\"--agent:"));
+}
+
+#[tokio::test]
+async fn a_number_never_takes_the_place_of_a_single_row() {
+    let site = Site::new();
+    for (project, all) in [("few", 16), ("many", 17)] {
+        let names: Vec<String> = (0..all).map(|i| format!("agent-{i}")).collect();
+        Story::new(&site.hub, project, &names.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    assert!(!site.get("/p/few/team").await.text.contains(" more"));
+    assert!(site.get("/p/many/team").await.text.contains("and 5 more"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -341,4 +431,35 @@ async fn a_full_disk_is_said_once() {
     assert!(page.matches("disk").count() == 1 && page.contains("It finds"), "{page}");
     stop.stop();
     line.join().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_damaged_project_is_not_hidden_and_offers_its_copy() {
+    let site = Site::new();
+    for name in ["p", "q"] {
+        Story::new(&site.hub, name, &["opus-1"]).made("opus-1", None, "It finds", Value::Null, now());
+    }
+    std::fs::write(site.home.path().join("hub/projects/r.db"), [7; 50_000]).unwrap();
+    let all = site.get("/").await.text;
+    assert!(all.contains("/p/p") && all.contains("/p/r") && seen(&all).contains("It can’t be opened"), "{all}");
+    // Without a copy there is nothing to press.
+    let page = site.get("/p/r").await.text;
+    assert!(seen(&page).contains("too new to have an earlier state") && !page.contains("/p/r/back"), "{page}");
+    let said = site.post("/p/r/back", "").await;
+    assert_eq!((said.status, &*said.text), (StatusCode::CONFLICT, "There is no copy of r."));
+
+    let copies = site.home.path().join("hub/backups/projects");
+    std::fs::create_dir_all(&copies).unwrap();
+    std::fs::write(copies.join("r.db"), "").unwrap();
+    assert!(site.get("/p/r").await.text.contains("/p/r/back"));
+
+    // One that is open says it on the page that people look at anyway.
+    std::fs::write(copies.join("p.db"), "").unwrap();
+    assert!(!site.get("/p/p").await.text.contains("/p/p/back"));
+    let found = Err(knujia_core::err!("internal", "database disk image is malformed"));
+    site.hub.project("p").unwrap().went("team", &found);
+    let page = site.get("/p/p").await;
+    assert!(page.status == StatusCode::OK && page.text.contains("/p/p/back"), "{}", page.text);
+    assert_eq!(site.post("/p/p/back", "").await.status, StatusCode::NO_CONTENT);
+    assert!(site.hub.goes_back());
 }

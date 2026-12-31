@@ -8,9 +8,10 @@
 //!
 //! Units carry the space in front of them, so what comes out looks like what somebody wrote.
 
-use crate::Kind;
 use crate::languages::Role;
+use crate::outline::items;
 use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
+use crate::{Kind, last};
 use knujia_core::diff::{hunks, lines};
 use knujia_core::merge::{Labels, merge_text};
 use std::cell::{Cell, RefCell};
@@ -27,43 +28,193 @@ pub fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<
     // that nothing got worse.
     let result = parse(path, &out)?;
     let whole = errors(&result) <= errors(&b).min(errors(&y)).min(errors(&t));
-    let twice = imported_twice(&result);
-    let clear = twice.is_empty() || twice.is_subset(&(&imported_twice(&y) | &imported_twice(&t)));
-    (whole && clear && merger.keeps_all(&out)).then_some(out)
+    (whole && merger.keeps_all(&out) && !Twice::of(&result, true).is_new([&b, &y, &t]) && has_all_it_needs([&b, &y, &t], &result)).then_some(out)
+}
+
+/// Whether a merge says nothing twice, and has all it needs if anything `collided`. `true` if nobody
+/// here can read it.
+pub fn is_sound(path: &str, [base, yours, trunk]: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
+    let Some(merged) = parse(path, merged) else { return true };
+    let twice = Twice::of(&merged, collided);
+    if !collided && twice.is_nothing() {
+        return true;
+    }
+    let (Some(b), Some(y), Some(t)) = (parse(path, base), parse(path, yours), parse(path, trunk)) else { return true };
+    !twice.is_new([&b, &y, &t]) && (!collided || has_all_it_needs([&b, &y, &t], &merged))
+}
+
+fn has_all_it_needs([b, y, t]: [&Parsed; 3], merged: &Parsed) -> bool {
+    !calls_what_changed([b, y, t]) && !misses_an_import([b, y, t], merged) && !misses_a_wildcard(b, y, t) && !misses_a_wildcard(b, t, y)
+}
+
+/// What is there more than once: names that are imported, and how often something is defined.
+struct Twice<'a> {
+    imports: HashSet<&'a [u8]>,
+    defined: HashMap<Definition<'a>, usize>,
+    by_name: bool,
+}
+
+/// A name, and all of it if the name alone isn't enough: overloads share it. Then a single line says
+/// too little: many have `version = "1.0.0"`.
+type Definition<'a> = (String, &'a [u8]);
+
+fn definitions<'a>(p: &Parsed<'a>, by_name: bool) -> HashMap<Definition<'a>, usize> {
+    let mut count = HashMap::new();
+    for item in items(p) {
+        let text: &[u8] = if by_name { b"" } else { p.text[item.node.byte_range()].trim_ascii() };
+        if by_name || text.contains(&b'\n') {
+            *count.entry((item.symbol.name, text)).or_default() += 1;
+        }
+    }
+    count
+}
+
+impl<'a> Twice<'a> {
+    fn of(p: &Parsed<'a>, by_name: bool) -> Twice<'a> {
+        let mut defined = definitions(p, by_name);
+        defined.retain(|_, count| *count > 1);
+        Twice { imports: imported_twice(p), defined, by_name }
+    }
+
+    fn is_nothing(&self) -> bool {
+        self.imports.is_empty() && self.defined.is_empty()
+    }
+
+    /// Whether both sides added the same, and now it is there from each.
+    fn is_new(&self, versions: [&Parsed; 3]) -> bool {
+        if self.is_nothing() {
+            return false;
+        }
+        let [b, y, t] = versions.map(|p| {
+            let count = definitions(p, self.by_name);
+            move |one: &Definition<'_>| count.get(one).copied().unwrap_or(0)
+        });
+        !self.imports.is_subset(&(&imported_twice(versions[1]) | &imported_twice(versions[2])))
+            || self.defined.iter().any(|(one, now)| y(one) > b(one) && t(one) > b(one) && *now > y(one).max(t(one)))
+    }
+}
+
+/// Whether one side did away with an import because it had no use for it any more, and the other has.
+fn misses_an_import([b, y, t]: [&Parsed; 3], merged: &Parsed) -> bool {
+    let names = |p| imported(p).into_iter().map(|(_, name)| name.to_vec()).collect::<HashSet<_>>();
+    let gone = &names(b) - &names(merged);
+    // `a.name` is something else.
+    let used = |p: &Parsed| {
+        let mut used = HashSet::new();
+        let mut last: &[u8] = b"";
+        let mut inside = 0..0;
+        let imports: HashMap<usize, usize> = imports(p).into_iter().map(|node| (node.start_byte(), node.end_byte())).collect();
+        leaves(p.tree.root_node(), |leaf, _| {
+            if let Some(end) = imports.get(&leaf.start_byte()) {
+                inside = leaf.start_byte()..*end;
+            }
+            let text = &p.text[leaf.byte_range()];
+            if !inside.contains(&leaf.start_byte()) && !matches!(last, b"." | b"->" | b"::" | b"?.") && gone.contains(text) {
+                used.insert(text.to_vec());
+            }
+            last = text;
+        });
+        used
+    };
+    !gone.is_empty() && {
+        let now = used(merged);
+        [y, t].into_iter().any(|side| !now.is_subset(&(&used(side) | &names(side))))
+    }
+}
+
+/// Whether one side did away with an import of everything (`import a.*`), and the other wrote
+/// something new, which may need it: nobody sees where a name of its comes from.
+fn misses_a_wildcard(base: &Parsed, gone: &Parsed, other: &Parsed) -> bool {
+    let wildcards = |p: &Parsed| -> HashSet<Vec<u8>> {
+        let text = |import: &Node| p.text[import.byte_range()].split(u8::is_ascii_whitespace).collect::<Vec<_>>().concat();
+        imports(p).iter().map(text).filter(|text| text.trim_ascii_end().strip_suffix(b";").unwrap_or(text).ends_with(b"*")).collect()
+    };
+    wildcards(base).difference(&wildcards(gone)).next().is_some() && {
+        let known: HashSet<&[u8]> = words(base.text).collect();
+        let told: HashSet<&[u8]> = imports(other).into_iter().flat_map(|import| words(&other.text[import.byte_range()])).collect();
+        words(other.text).any(|word| !known.contains(word) && !told.contains(word))
+    }
+}
+
+/// Whether one side gives a function another signature, and the other begins to call it.
+fn calls_what_changed(versions: [&Parsed; 3]) -> bool {
+    /// What tells of their signatures. Of functions with the same name nobody knows which is meant.
+    fn functions(p: &Parsed) -> HashMap<String, Option<u64>> {
+        let mut found = HashMap::new();
+        for symbol in items(p).into_iter().map(|item| item.symbol).filter(|symbol| symbol.kind == Kind::Function) {
+            found.entry(last(&symbol.name).to_string()).and_modify(|usage| *usage = None).or_insert(Some(symbol.usage));
+        }
+        found
+    }
+    let [b, y, t] = versions.map(functions);
+    let changed = |now: &HashMap<String, Option<u64>>| -> HashSet<&[u8]> {
+        b.iter().filter(|(name, was)| was.is_some() && now.get(*name).is_some_and(|now| now.is_some() && now != *was)).map(|(name, _)| name.as_bytes()).collect()
+    };
+    [(changed(&y), &t, versions[2]), (changed(&t), &y, versions[1])].into_iter().any(|(changed, same, caller)| {
+        let count = |p: &Parsed| {
+            let mut count: HashMap<Vec<u8>, usize> = HashMap::new();
+            if !changed.is_empty() {
+                leaves(p.tree.root_node(), |leaf, _| if let Some(name) = changed.get(&p.text[leaf.byte_range()]) { *count.entry(name.to_vec()).or_default() += 1 });
+            }
+            count
+        };
+        let before = count(versions[0]);
+        count(caller).into_iter().any(|(name, now)| {
+            let as_before = std::str::from_utf8(&name).is_ok_and(|name| same.get(name) == b.get(name));
+            as_before && now > before.get(&name).copied().unwrap_or(0)
+        })
+    })
 }
 
 /// Names that two imports in one place both bring in. `use a::{B, C}` and `use a::B` each make sense
 /// alone, and so do `B` from here and `B` from there.
 fn imported_twice<'a>(p: &Parsed<'a>) -> HashSet<&'a [u8]> {
-    let (mut seen, mut twice) = (HashSet::new(), HashSet::new());
+    let mut seen = HashSet::new();
+    imported(p).into_iter().filter(|one| !seen.insert(*one)).map(|(_, name)| name).collect()
+}
+
+/// The names that imports bring in, each with the place it is there for.
+fn imported<'a>(p: &Parsed<'a>) -> Vec<(Option<usize>, &'a [u8])> {
+    let mut found = vec![];
     let mut within = |import: Node| {
         let place = import.parent().map(|n| n.id());
         let mut last: Option<&[u8]> = None;
         let mut see = |next: &'a [u8]| {
             let name = last.replace(next).filter(|name| is_word(name) && *name != b"self" && *name != b"_");
-            if let Some(name) = name.filter(|_| matches!(next, b"," | b"}" | b")" | b";" | b"from" | b""))
-                && !seen.insert((place, name))
-            {
-                twice.insert(name);
-            }
+            found.extend(name.filter(|_| matches!(next, b"," | b"}" | b")" | b";" | b"from" | b"")).map(|name| (place, name)));
         };
         leaves(import, |leaf, _| see(&p.text[leaf.byte_range()]));
         see(b"");
     };
     // What C# imports are the names in a namespace, not its own.
+    imports(p).into_iter().filter(|node| node.kind() != "using_directive").for_each(&mut within);
+    found
+}
+
+fn imports<'t>(p: &'t Parsed) -> Vec<Node<'t>> {
+    let mut found = vec![];
     let mut open = vec![(p.tree.root_node(), 0)];
     while let Some((node, depth)) = open.pop() {
         match p.role(node) {
-            Role::Import if node.kind() != "using_directive" => within(node),
+            Role::Import => found.push(node),
             _ if depth < MAX_DEPTH => open.extend(children(node).into_iter().map(|kid| (kid, depth + 1))),
             _ => {}
         }
     }
-    twice
+    found
 }
 
 fn is_word(text: &[u8]) -> bool {
     !text.is_empty() && text.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80)
+}
+
+/// What an entry like `- python>=3.10` is about, without its version.
+fn package(entry: &[u8]) -> Option<&[u8]> {
+    let entry = entry.trim_ascii().strip_prefix(b"- ").unwrap_or(entry).trim_ascii();
+    let entry = entry.strip_prefix(b"\"").or(entry.strip_prefix(b"'")).unwrap_or(entry);
+    let end = entry.iter().position(|c| !is_word(&[*c]) && !matches!(c, b'-' | b'.' | b'/')).unwrap_or(entry.len());
+    let rest = entry[end..].trim_ascii_start();
+    (end > 0 && (rest.is_empty() || matches!(rest[0], b'=' | b'<' | b'>' | b'~' | b'^' | b'!' | b'@' | b'"' | b'\''))).then_some(&entry[..end])
 }
 
 /// The words of a text that say something.
@@ -206,7 +357,7 @@ impl<'a> Merger<'a> {
         let y_pairs = pair(self.b, rows_b, self.y, rows_y);
         let t_pairs = pair(self.b, rows_b, self.t, rows_t);
         let order = self.order(&rows, &y_pairs, &t_pairs)?;
-        if self.says_twice(&rows, &order) || self.became_another(&rows, &order) || matches!(self.b.role(b), Role::List | Role::Import) && self.one_in_two_versions(&rows, &order, &rb) {
+        if self.says_twice(&rows, &order) || missed_what_all_got([self.b, self.y, self.t], &rows, &order) || self.became_another(&rows, &order) || matches!(self.b.role(b), Role::List | Role::Import) && self.one_in_two_versions(&rows, &order, &rb) {
             self.disagree.set(true);
             return None;
         }
@@ -364,14 +515,19 @@ impl<'a> Merger<'a> {
     }
 
     /// Whether what one added to a list and what the other added share a word that nobody used there
-    /// before. Then they are probably the same thing, said differently.
+    /// before. Then they are probably the same thing, said differently. `python` and `python>=3` are.
     fn one_in_two_versions(&self, rows: &[Row; 3], order: &[Place], base: &Range<usize>) -> bool {
         let new = |side: usize, at: fn(&Place) -> Option<usize>| {
             let units = order.iter().filter(|from| from.b.is_none() && (from.y.is_none() || from.t.is_none())).filter_map(at).map(move |n| &rows[side].units[n]);
-            units.filter(|unit| unit.key.as_ref().is_some_and(|key| key.starts_with("text "))).flat_map(move |unit| words(self.p(side).text(&unit.range)))
+            units.filter(|unit| unit.key.as_ref().is_some_and(|key| key.starts_with("text "))).map(move |unit| self.p(side).text(&unit.range))
         };
-        let yours: HashSet<&[u8]> = new(1, |from| from.y).collect();
-        let mut shared = new(2, |from| from.t).filter(|word| yours.contains(word)).peekable();
+        let (yours, trunk) = (|| new(1, |from| from.y), || new(2, |from| from.t));
+        let packages: HashSet<&[u8]> = yours().filter_map(package).collect();
+        if trunk().filter_map(package).any(|name| packages.contains(name)) {
+            return true;
+        }
+        let yours: HashSet<&[u8]> = yours().flat_map(words).collect();
+        let mut shared = trunk().flat_map(words).filter(|word| yours.contains(word)).peekable();
         shared.peek().is_some() && {
             let known: HashSet<&[u8]> = words(self.b.text(base)).collect();
             shared.any(|word| !known.contains(word))
@@ -486,16 +642,7 @@ impl<'a> Merger<'a> {
         out.extend(match text {
             Some(text) => text.to_vec(),
             None => {
-                let whole = || {
-                    let text = by_lines(self.b.text(&ranges[0]), self.y.text(&ranges[1]), self.t.text(&ranges[2]))?;
-                    // A line-level merge inside a node (e.g. disjoint tokens or re-indentation)
-                    // combines lines from both sides into new lines, so `keeps_all` should not
-                    // expect the unmerged originals verbatim.
-                    let mut inline = self.inline.borrow_mut();
-                    inline[0].extend(self.y.line(ranges[1].start)..=self.y.line(ranges[1].end));
-                    inline[1].extend(self.t.line(ranges[2].start)..=self.t.line(ranges[2].end));
-                    Some(text)
-                };
+                let whole = || by_lines(self.b.text(&ranges[0]), self.y.text(&ranges[1]), self.t.text(&ranges[2]));
                 self.node([b.node, y.node, t.node], ranges.clone(), b.opens, depth + 1)
                     .or_else(|| if b.opens || self.disagree.get() { None } else { whole() })?
             }
@@ -542,6 +689,38 @@ impl<'a> Merger<'a> {
             })
         })
     }
+}
+
+/// Whether one side has gone over all there was of a kind, and the other added one more, which it
+/// didn't get to see: every method became a test with `@Test`, every `f(1)` in a list `{x: f(1)}`.
+fn missed_what_all_got(versions: [&Parsed; 3], rows: &[Row; 3], order: &[Place]) -> bool {
+    fn kind(unit: &Unit) -> u16 {
+        let mut node = unit.node;
+        while let Some(inner) = node.named_child(0).filter(|inner| inner.byte_range() == node.byte_range()) {
+            node = inner;
+        }
+        node.kind_id()
+    }
+    let named = |side: usize| rows[side].units.iter().filter(|unit| unit.node.is_named());
+    let text = |side: usize, unit: &Unit| &versions[side].text[unit.range.clone()];
+    [(1, 2), (2, 1)].into_iter().any(|(all, one): (usize, usize)| {
+        let now: HashSet<&[u8]> = named(all).map(|unit| text(all, unit)).collect();
+        let kinds: HashSet<u16> = named(all).map(kind).collect();
+        // How many there were of each kind, or none if one of them is as before.
+        let mut were: HashMap<u16, Option<usize>> = HashMap::new();
+        for unit in named(0) {
+            let count = were.entry(kind(unit)).or_insert(Some(0));
+            *count = count.filter(|_| !now.contains(text(0, unit))).map(|count| count + 1);
+        }
+        let added = order.iter().filter(|from| from.b.is_none()).filter_map(|from| match one {
+            1 => from.y.filter(|_| from.t.is_none()),
+            _ => from.t.filter(|_| from.y.is_none()),
+        });
+        added.map(|n| &rows[one].units[n]).filter(|unit| unit.node.is_named()).any(|unit| {
+            let count = were.get(&kind(unit)).copied().flatten().unwrap_or(0);
+            count > 2 || count > 0 && unit.element && !kinds.is_empty() && !kinds.contains(&kind(unit))
+        })
+    })
 }
 
 /// A line without what depends on its neighbours.

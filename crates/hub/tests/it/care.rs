@@ -1,7 +1,7 @@
 //! Housekeeping: what is needed stays, whatever happens at the same time.
 
 use crate::world::{Agent, World};
-use knujia_core::Hash;
+use knujia_core::{Hash, err};
 use knujia_core::objects::{self, NewObjects, Source};
 use knujia_core::time::now;
 use rusqlite::Connection;
@@ -43,6 +43,7 @@ fn what_nothing_refers_to_goes_and_everything_else_stays() {
     assert_eq!(sweep(&world), 1);
     assert!(world.project.read(|view| view.blob(Hash::of(&data))).is_err());
     assert_eq!(world.project.problems(NEVER).unwrap(), Vec::<String>::new());
+    world.project.sweep(Duration::ZERO, NEVER).unwrap();
     // The state before the edit is still there to go back to.
     ann.ok("undo", json!({}));
     assert_eq!(ann.read("a/b.txt"), "one\n");
@@ -55,7 +56,7 @@ fn what_nothing_refers_to_goes_and_everything_else_stays() {
 fn what_the_line_has_merged_outlives_the_sweep() {
     let world = World::with(&[("a.txt", "a\nb\nc\nd\ne\nf\n")]);
     let waits = "if grep -q A a.txt && grep -q F a.txt; then : > runs; until test -e go; do sleep 0.01; done; echo broken > a.txt; fi";
-    world.rules(json!({ "checks": [{ "name": "waits", "run": waits }, { "name": "reads", "run": "! grep broken a.txt" }] }));
+    world.rules(json!({ "checks": [{ "name": "waits", "run": waits }, { "name": "reads", "run": "grep broken a.txt; [ $? = 1 ]" }] }));
     for (name, from, to) in [("ann", "a\n", "A\n"), ("ben", "f\n", "F\n")] {
         let mut who = world.agent(name);
         who.start(name);
@@ -124,7 +125,7 @@ fn nothing_is_lost_when_it_is_swept_while_agents_work() {
             };
             scope.spawn(move || {
                 for round in 0..12 {
-                    ask(&mut agent, "start", json!({ "title": format!("Round {who} {round}") }));
+                    ask(&mut agent, "start", json!({ "what": format!("Round {who} {round}") }));
                     let path = format!("d/{who}.txt");
                     // Back and forth, so that what was just let go is needed again.
                     for text in ["x\n", "y\n", "x\n"] {
@@ -143,6 +144,7 @@ fn nothing_is_lost_when_it_is_swept_while_agents_work() {
         assert!(sweeper.join().unwrap() > 0);
     });
     assert_eq!(world.project.problems(NEVER).unwrap(), Vec::<String>::new());
+    world.project.sweep(Duration::ZERO, NEVER).unwrap();
     let trunk = world.trunk();
     assert!((0..4).all(|who| trunk[&format!("d/{who}.txt")] == "11\n"), "{trunk:?}");
 }
@@ -165,14 +167,12 @@ fn a_clock_that_was_wrong_does_not_stop_the_housekeeping() {
 }
 
 #[test]
-fn a_copy_is_made_when_something_happened_and_all_is_well() {
+fn a_copy_is_made_when_all_is_well() {
     let world = World::with(&[("a.txt", "one\n")]);
     let copy = world.home().join("hub/backups/test.db");
     let made = || std::fs::metadata(&copy).unwrap().modified().unwrap();
     world.project.back_up(&copy, NEVER).unwrap();
     let first = made();
-    world.project.back_up(&copy, NEVER).unwrap();
-    assert_eq!(made(), first);
     let mut ann = world.agent("ann");
     ann.save();
     ann.write("a.txt", "two\n");
@@ -195,7 +195,29 @@ fn a_copy_is_made_when_something_happened_and_all_is_well() {
     db.execute("UPDATE changes SET why = 'Because I say so.' WHERE id = 2", ()).unwrap();
     assert!(world.project.problems(NEVER).unwrap().iter().any(|p| p.starts_with("C2 ")));
     db.execute("DELETE FROM objects WHERE is_tree = 0", ()).unwrap();
-    assert!(world.project.problems(NEVER).unwrap().iter().any(|p| p.contains("gone")));
+    assert!(world.project.sweep(Duration::ZERO, NEVER).unwrap_err().message.contains("gone"));
+}
+
+#[test]
+fn people_hear_what_does_not_get_well_by_itself() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let project = &world.project;
+    let full = || Err(err!("disk_full", "The disk is full."));
+    assert_eq!(project.failing(Duration::ZERO), None);
+    project.went("Git", &Err(err!("git", "Nobody answers.")));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("in Git"));
+    // The copy here counts more than the one elsewhere, but not even that is worth a word at once.
+    project.went("housekeeping", &full());
+    assert!(project.failing(Duration::ZERO).unwrap().contains("no copy"));
+    assert_eq!(project.trouble(), None);
+
+    project.care(NEVER).unwrap();
+    project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("in Git"));
+    Connection::open(file(&world)).unwrap().execute("DELETE FROM objects", ()).unwrap();
+    project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
+    let said = project.trouble().unwrap();
+    assert!(said.contains("damaged") && project.copied().is_some(), "{said}");
 }
 
 #[test]
@@ -213,7 +235,7 @@ fn a_snapshot_that_is_gone_is_noticed_before_anything_else_goes() {
     // What names it, and what has to be there for that to happen.
     for named in ["tree FROM changes ORDER BY id DESC", "tree FROM workspaces ORDER BY id DESC", "base_tree FROM checkpoints ORDER BY id DESC", "handed FROM submissions"] {
         let world = World::with(&[("a.txt", "one\n")]);
-        let copy = world.home().join("hub/backups/test.db");
+        let copy = world.home().join("hub/backups/projects/test.db");
         world.check("true");
         let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
         ann.start("Two");
@@ -222,12 +244,13 @@ fn a_snapshot_that_is_gone_is_noticed_before_anything_else_goes() {
         ben.start("Three");
         ben.write("a.txt", "three\n");
         ben.save();
-        world.project.back_up(&copy, NEVER).unwrap();
+        world.project.care(NEVER).unwrap();
+        std::fs::File::open(&copy).unwrap().set_modified(SystemTime::now() - Duration::from_secs(2 * 86_400)).unwrap();
         let good = std::fs::read(&copy).unwrap();
         let db = Connection::open(file(&world)).unwrap();
         assert_eq!(db.execute(&format!("DELETE FROM objects WHERE hash = (SELECT {named} LIMIT 1)"), ()).unwrap(), 1, "{named}");
         world.rules(json!({ "approvals": 1 }));
-        assert!(world.project.back_up(&copy, NEVER).unwrap_err().is("damaged"), "{named}");
+        assert!(world.project.care(NEVER).unwrap_err().is("damaged"), "{named}");
         assert!(std::fs::read(&copy).unwrap() == good, "{named}");
         let left = count(&world, "SELECT count(*) FROM objects");
         assert!(world.project.sweep(Duration::ZERO, NEVER).unwrap_err().is("damaged"), "{named}");

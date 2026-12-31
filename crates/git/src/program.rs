@@ -25,14 +25,16 @@ const ALWAYS: [&str; 8] = [
     "fastimport.unpackLimit=1",
 ];
 
-/// On a Mac `git` first looks for the real one, every time. That takes three times as long as most
-/// of what we ask it.
+/// On a Mac `/usr/bin/git` only looks for the real one, every time. That takes three times as long as
+/// most of what we ask it, and many seconds where it can't write down what it has found.
 fn program() -> &'static Path {
     static FOUND: OnceLock<PathBuf> = OnceLock::new();
     FOUND.get_or_init(|| {
-        let out = Command::new("git").arg("--exec-path").stdin(Stdio::null()).output();
-        let real = out.ok().map(|out| Path::new(String::from_utf8_lossy(&out.stdout).trim()).join("git"));
-        real.filter(|path| ["/Applications/", "/Library/Developer/"].iter().any(|dir| path.starts_with(dir)) && path.exists()).unwrap_or_else(|| "git".into())
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let first = std::env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.exists()).unwrap_or_else(|| "git".into());
+        let tools = ["/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"];
+        let real = tools.iter().map(|dir| Path::new(dir).join("usr/bin/git")).find(|git| git.exists());
+        real.filter(|_| first == Path::new("/usr/bin/git")).unwrap_or(first)
     })
 }
 

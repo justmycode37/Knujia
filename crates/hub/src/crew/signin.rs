@@ -1,280 +1,352 @@
-//! How a program behind walls gets the person's sign-in for it, and nothing else of theirs.
+//! What a program behind walls gets of the person's sign-in for it: what lets it in for some time,
+//! and never what renews that. So nothing has to come back out of the walls.
 //!
-//! Programs renew their sign-in, and the one before stops working then. So whatever is new inside
-//! has to come out again, or the person would find themselves signed out.
+//! When it runs out, the person's own program renews it, outside of the walls, in the way it always
+//! does. All that needs is a question.
 
+use super::Host;
+use super::ending::{Ending, Said};
+use super::programs::Program;
 use knujia_core::Result;
+use knujia_core::time::{Millis, now};
+use parking_lot::Mutex;
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, renameat, unlinkat};
-use std::fs::{File, Permissions};
-use std::io::{Error, ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Lets a program in until its time is over.
+#[derive(Clone)]
+pub struct Pass {
+    text: String,
+    until: Millis,
+    /// Where the program looks for it, in its home. Otherwise it is in a variable.
+    file: Option<&'static str>,
+}
+
+/// Where a program finds what lets it in, or did in an earlier version of ours.
+const FILES: [&str; 3] = [CLAUDE, CODEX, ".gemini/antigravity-cli/antigravity-oauth-token"];
+const CLAUDE: &str = ".claude/.credentials.json";
+const CODEX: &str = ".codex/auth.json";
 
 /// No sign-in is longer.
 const LIMIT: u64 = 1 << 20;
+/// The programs renew what is good for less than five minutes, and leave everything else as it is.
+const TOO_SHORT: Millis = 4 * 60_000;
+/// Whoever is refused again so soon isn't helped by a new pass. And what couldn't be renewed isn't
+/// tried again for each agent.
+const AGAIN: Millis = 10 * 60_000;
+const SOON: Millis = 60_000;
 
-/// Makes two copies of a sign-in the same: the one that changed last counts. `name` is below the
-/// person's home, and below `home` in the directory of the agent.
-pub fn share(person: &Path, dir: &Path, home: &str, name: &str) -> Result<()> {
-    // Their dotfiles may be links. What the agent has may not: it could lead to other keys.
-    let Ok(theirs) = person.join(name).canonicalize() else { return Ok(()) };
-    let (at, own) = below(dir, Path::new(home).join(name).as_path())?;
-    let mut outside = File::open(&theirs)?;
-    let inside = openat(&at, &*own, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).ok().map(File::from);
-    let time = |file: &File| file.metadata().and_then(|meta| meta.modified());
-    match inside {
-        Some(inside) if inside.metadata()?.is_file() && time(&inside)? == time(&outside)? => Ok(()),
-        Some(mut inside) if inside.metadata()?.is_file() && time(&inside)? > time(&outside)? => {
-            let (at, name) = below(theirs.parent().unwrap_or(person), Path::new(theirs.file_name().unwrap_or_default()))?;
-            copy(&mut inside, &at, &name)
-        }
-        _ => copy(&mut outside, &at, &own),
+/// What the person's sign-in gives a program. Nothing, if there is none, or if it could only be had
+/// with what renews it. The program itself may still know a way.
+pub fn read(program: &Program, host: &dyn Host) -> Option<Pass> {
+    if program.has_key() {
+        return None;
+    }
+    match program.name {
+        "claude" => claude(&keychain(host).or_else(|| file(host, CLAUDE))?),
+        "codex" => codex(&file(host, CODEX)?),
+        // It has nothing for a while only.
+        _ => None,
     }
 }
 
-/// Opens the directory that a file is in, and makes it if necessary, without following any link.
-fn below(dir: &Path, name: &Path) -> Result<(OwnedFd, PathBuf)> {
+/// A file in the person's home.
+pub fn file(host: &dyn Host, name: &str) -> Option<String> {
+    let mut text = String::new();
+    File::open(host.person().join(name)).ok()?.take(LIMIT).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// On a Mac, Claude Code keeps it among the person's other keys. It is only asked for this one.
+fn keychain(host: &dyn Host) -> Option<String> {
+    let mut command = Command::new(host.find("security")?);
+    command.args(["find-generic-password", "-w", "-s", "Claude Code-credentials"]);
+    if let Ok(user) = std::env::var("USER") {
+        command.args(["-a", &user]);
+    }
+    // It may ask the person to unlock their keys, who isn't there.
+    let (went_well, said) = ask(command, Duration::from_secs(30))?;
+    went_well.then_some(said)
+}
+
+fn claude(text: &str) -> Option<Pass> {
+    let all: Value = serde_json::from_str(text).ok()?;
+    let own = &all["claudeAiOauth"];
+    Some(Pass { text: own["accessToken"].as_str().filter(|token| !token.is_empty() && !token.contains('\0'))?.into(), until: own["expiresAt"].as_i64().unwrap_or(Millis::MAX), file: None })
+}
+
+fn codex(text: &str) -> Option<Pass> {
+    let all: Value = serde_json::from_str(text).ok()?;
+    let own = &all["tokens"];
+    let token = own["access_token"].as_str().filter(|token| !token.is_empty())?;
+    // It doesn't read the file if a field is missing.
+    let tokens = json!({ "id_token": own["id_token"], "access_token": token, "account_id": own["account_id"], "refresh_token": "" });
+    let text = json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": null, "tokens": tokens, "last_refresh": all["last_refresh"] }).to_string();
+    Some(Pass { text, until: expires(token).unwrap_or(Millis::MAX), file: Some(CODEX) })
+}
+
+/// When a token of the kind that says so itself runs out: three texts in base64 with dots between
+/// them, and the second is JSON.
+fn expires(token: &str) -> Option<Millis> {
+    let mut bytes = vec![];
+    let (mut bits, mut count) = (0u32, 0);
+    for c in token.split('.').nth(1)?.bytes() {
+        let six = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".iter().position(|known| *known == c)?;
+        (bits, count) = (bits << 6 | six as u32, count + 6);
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    serde_json::from_slice::<Value>(&bytes).ok()?["exp"].as_i64()?.checked_mul(1000)
+}
+
+/// Gives a program its pass, and takes away what an earlier start has left. `home` is below `dir`,
+/// the directory of its agent.
+pub fn hand_over(command: &mut Command, dir: &Path, home: &str, pass: Option<&Pass>) -> Result<()> {
+    for name in FILES {
+        if let Ok((at, name)) = below(dir, &Path::new(home).join(name), false) {
+            _ = unlinkat(at, &*name, AtFlags::empty());
+        }
+    }
+    let Some(pass) = pass else { return Ok(()) };
+    let Some(file) = pass.file else {
+        command.env("CLAUDE_CODE_OAUTH_TOKEN", &pass.text);
+        return Ok(());
+    };
+    put(dir, &Path::new(home).join(file), &pass.text)
+}
+
+/// Writes a file into the directory of an agent, in one step.
+pub fn put(dir: &Path, name: &Path, text: &str) -> Result<()> {
+    let (at, name) = below(dir, name, true)?;
+    let new = format!(".{}.knujia", name.display());
+    _ = unlinkat(&at, &*new, AtFlags::empty());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    File::from(openat(&at, &*new, flags, Mode::RUSR | Mode::WUSR)?).write_all(text.as_bytes())?;
+    Ok(renameat(&at, &*new, &at, &*name)?)
+}
+
+/// Opens the directory that a file is in without following any link: the agent could have made one
+/// that leads out of its directory.
+fn below(dir: &Path, name: &Path, make: bool) -> Result<(OwnedFd, PathBuf)> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut at = openat(CWD, dir, flags, Mode::empty())?;
     for part in name.parent().into_iter().flatten() {
-        _ = rustix::fs::mkdirat(&at, part, Mode::RWXU);
+        if make {
+            _ = rustix::fs::mkdirat(&at, part, Mode::RWXU);
+        }
         at = openat(&at, part, flags, Mode::empty())?;
     }
     Ok((at, name.file_name().unwrap_or_default().into()))
 }
 
-/// Replaces a file in one step, with the time of the one it is a copy of.
-fn copy(from: &mut File, at: &OwnedFd, name: &Path) -> Result<()> {
-    let mut text = vec![];
-    from.take(LIMIT + 1).read_to_end(&mut text)?;
-    if text.is_empty() || text.len() as u64 > LIMIT {
-        // Half written, or not what it says it is.
-        return Ok(());
-    }
-    let new = format!(".{}.knujia", name.display());
-    _ = unlinkat(at, &*new, AtFlags::empty());
-    let mut file = File::from(openat(at, &*new, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)?);
-    file.write_all(&text)?;
-    file.set_modified(from.metadata()?.modified()?)?;
-    Ok(renameat(at, &*new, at, name)?)
+/// Whether a program can start.
+pub enum Access {
+    Now(Option<Pass>),
+    /// Its pass is being renewed.
+    Soon,
+    /// It couldn't be renewed.
+    Not(Ending),
 }
 
-/// Claude Code has its sign-in in the Mac's keychain, among the person's keys to everything else,
-/// and asks for it with the command `security`. This is a directory with a command of that name,
-/// which asks us, and gets only what is Claude Code's own.
-pub struct Keychain {
-    pub dir: PathBuf,
-    over: Arc<AtomicBool>,
+#[derive(Default)]
+struct Known {
+    is_renewed: bool,
+    failed: Option<(Ending, Millis)>,
+    /// The last pass that was refused.
+    refused: Option<(String, Millis)>,
 }
 
-const COMMAND: &str = r#"#!/bin/sh
-{ printf '%s\n' "$@"; [ "$1" != -i ] || cat; } | /usr/bin/nc -U "${0%/*}/ask" | { read code; cat; exit "${code:-1}"; }
-"#;
+/// For each person and program, because all projects of a hub share them.
+static KNOWN: Mutex<BTreeMap<(PathBuf, &'static str), Known>> = Mutex::new(BTreeMap::new());
 
-impl Keychain {
-    /// `security` is the real one.
-    pub fn open(security: PathBuf) -> Result<Keychain> {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        // The path of a socket can't be longer than about a hundred characters, so it can't be with the agent.
-        let dir = std::env::temp_dir().join(format!("knujia-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
-        _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir)?;
-        let over = Arc::new(AtomicBool::new(false));
-        let keychain = Keychain { dir, over: over.clone() };
-        std::fs::set_permissions(&keychain.dir, Permissions::from_mode(0o700))?;
-        std::fs::write(keychain.dir.join("security"), COMMAND)?;
-        std::fs::set_permissions(keychain.dir.join("security"), Permissions::from_mode(0o755))?;
-        let listener = UnixListener::bind(keychain.dir.join("ask"))?;
-        std::thread::spawn(move || {
-            for asked in listener.incoming() {
-                if over.load(Ordering::Relaxed) {
-                    break;
-                }
-                _ = asked.and_then(|asked| answer(asked, &security));
-            }
-        });
-        Ok(keychain)
-    }
+fn known<T>(person: PathBuf, program: &Program, look: impl FnOnce(&mut Known) -> T) -> T {
+    look(KNOWN.lock().entry((person, program.name)).or_default())
 }
 
-impl Drop for Keychain {
-    fn drop(&mut self) {
-        self.over.store(true, Ordering::Relaxed);
-        // Wakes the thread up.
-        _ = UnixStream::connect(self.dir.join("ask"));
-        _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn answer(mut asked: UnixStream, security: &Path) -> std::io::Result<()> {
-    asked.set_read_timeout(Some(Duration::from_secs(5)))?;
-    asked.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut text = String::new();
-    (&asked).take(LIMIT).read_to_string(&mut text)?;
-    let Some(words) = allowed(&text) else { return asked.write_all(b"1\n") };
-    // As words of a command, everybody on this computer could read a new sign-in.
-    let mut tool = Command::new(security).arg("-i").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let line = words.iter().map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" ") + "\n";
-    tool.stdin.take().ok_or(Error::from(ErrorKind::BrokenPipe))?.write_all(line.as_bytes())?;
-    let out = tool.wait_with_output()?;
-    asked.write_all(format!("{}\n", out.status.code().unwrap_or(1)).as_bytes())?;
-    asked.write_all(&out.stdout)
-}
-
-/// The words of a call of `security`, if it is one that Claude Code needs for its own sign-in.
-fn allowed(text: &str) -> Option<Vec<String>> {
-    let mut lines: Vec<&str> = text.lines().collect();
-    let words = if lines.first() == Some(&"-i") {
-        lines.retain(|line| !line.is_empty());
-        let [_, line] = lines[..] else { return None };
-        split(line)?
-    } else {
-        lines.into_iter().map(String::from).collect()
-    };
-    let (with_value, alone): (&[&str], &[&str]) = match words.first()?.as_str() {
-        "find-generic-password" => (&["-a", "-s"], &["-w"]),
-        "add-generic-password" => (&["-a", "-s", "-X"], &["-U"]),
-        _ => return None,
-    };
-    let mut rest = words[1..].iter();
-    let mut is_its_own = false;
-    while let Some(word) = rest.next() {
-        if with_value.contains(&&**word) {
-            let value = rest.next()?;
-            is_its_own |= word == "-s";
-            if word == "-s" && value != "Claude Code" && !value.starts_with("Claude Code-") || value.contains(['"', '\\']) || value.contains(char::is_control) {
-                return None;
-            }
-        } else if !alone.contains(&&**word) {
-            return None;
+/// A pass that is good for now. If there is none any more it is renewed, which takes some seconds,
+/// so nobody waits here.
+pub fn access(program: &'static Program, path: &Path, host: &Arc<dyn Host>) -> Access {
+    let is_good = |pass: &Pass, known: &Known| pass.until > now() + TOO_SHORT && known.refused.as_ref().is_none_or(|(text, _)| *text != pass.text);
+    known(host.person(), program, |known| {
+        // Until that is over, there may be nothing where the pass was. So nobody looks before it is.
+        if known.is_renewed {
+            return Access::Soon;
         }
-    }
-    is_its_own.then_some(words)
+        let Some(pass) = read(program, &**host) else { return Access::Now(None) };
+        if is_good(&pass, known) {
+            return Access::Now(Some(pass));
+        }
+        if let Some((ending, _)) = known.failed.as_ref().filter(|(_, at)| *at > now() - SOON) {
+            return Access::Not(ending.clone());
+        }
+        known.is_renewed = true;
+        let (path, host, ran_out) = (path.to_path_buf(), host.clone(), pass.until <= now() + TOO_SHORT);
+        std::thread::spawn(move || {
+            let begun = Instant::now();
+            let ending = renew(program, &path);
+            let new = read(program, &*host);
+            self::known(host.person(), program, |known| {
+                known.is_renewed = false;
+                let failed = !new.is_some_and(|pass| is_good(&pass, known));
+                known.failed = failed.then(|| (if ending == Ending::Fine { Ending::SignedOut } else { ending }, now()));
+                eprintln!("{}", report(program, ran_out, begun.elapsed(), known.failed.as_ref().map(|(ending, _)| ending)));
+            });
+        });
+        Access::Soon
+    })
 }
 
-/// Words, some of them in quotes.
-fn split(line: &str) -> Option<Vec<String>> {
-    let mut words = vec![];
-    let mut rest = line.trim();
-    while !rest.is_empty() {
-        let (word, after) = match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split_once('"')?,
-            None => rest.split_once(' ').unwrap_or((rest, "")),
-        };
-        words.push(word.to_string());
-        rest = after.trim_start();
+/// How a renewal went, for the log. What the program said stays out of it: nobody knows what is in there.
+fn report(program: &Program, ran_out: bool, took: Duration, failed: Option<&Ending>) -> String {
+    let how = match failed {
+        None => "it was renewed".into(),
+        Some(Ending::Broken(_) | Ending::NoModel(_)) => "it wasn't renewed, because the program failed".into(),
+        Some(ending) => format!("it wasn't renewed ({ending:?})"),
+    };
+    format!("The sign-in for {} {}: after {:.1} s {how}.", program.product, if ran_out { "ran out" } else { "was refused" }, took.as_secs_f32())
+}
+
+/// Notes that a pass was refused. Says whether a new one may help.
+pub fn refuse(program: &Program, host: &dyn Host, pass: &Pass) -> bool {
+    known(host.person(), program, |known| {
+        if known.refused.as_ref().is_some_and(|(text, _)| *text == pass.text) {
+            return true;
+        }
+        let last = known.refused.replace((pass.text.clone(), now()));
+        last.is_none_or(|(_, at)| at < now() - AGAIN)
+    })
+}
+
+/// Has the person's own program renew its sign-in.
+fn renew(program: &Program, path: &Path) -> Ending {
+    let dir = std::env::temp_dir().join(format!("knujia-asks-{}-{}-{}", program.name, std::process::id(), now()));
+    _ = std::fs::create_dir(&dir);
+    let mut command = Command::new(path);
+    command.args(program.question).current_dir(&dir);
+    let answer = ask(command, Duration::from_secs(120));
+    _ = std::fs::remove_dir_all(dir);
+    let Some((went_well, said)) = answer else { return Ending::Unreachable };
+    let mut all = Said::default();
+    said.lines().for_each(|line| all.hear(line));
+    all.ending(went_well)
+}
+
+/// What a program of the person says outside of the walls, and whether it went well. `None` if it
+/// takes too long.
+fn ask(mut command: Command, limit: Duration) -> Option<(bool, String)> {
+    let (read, write) = std::io::pipe().ok()?;
+    let mut asked = command.stdin(Stdio::null()).stdout(write.try_clone().ok()?).stderr(write).process_group(0).spawn().ok()?;
+    // It holds the other end of the pipe.
+    drop(command);
+    let (say, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = vec![];
+        _ = read.take(LIMIT).read_to_end(&mut text);
+        _ = say.send(String::from_utf8_lossy(&text).into_owned());
+    });
+    let begun = Instant::now();
+    while begun.elapsed() < limit {
+        if let Ok(Some(status)) = asked.try_wait() {
+            // Something that it has left running may still hold the pipe.
+            return Some((status.success(), said.recv_timeout(Duration::from_secs(5)).unwrap_or_default()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    Some(words)
+    _ = rustix::process::Pid::from_raw(asked.id() as i32).map(|group| rustix::process::kill_process_group(group, rustix::process::Signal::KILL));
+    _ = asked.wait();
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    /// Says that it runs out in the year 2100.
+    const TOKEN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2ln";
 
     #[test]
-    fn only_the_sign_in_of_claude_code_leaves_the_keychain() {
-        for fine in [
-            "find-generic-password\n-a\nann\n-w\n-s\nClaude Code-credentials\n",
-            "find-generic-password\n-a\nann\n-w\n-s\nClaude Code\n",
-            "-i\nadd-generic-password -U -a \"ann\" -s \"Claude Code-credentials\" -X \"7b7d\"\n",
-        ] {
-            assert!(allowed(fine).is_some(), "{fine}");
+    fn a_pass_has_nothing_that_renews_it_or_never_runs_out() {
+        let theirs = json!({ "auth_mode": "chatgpt", "OPENAI_API_KEY": "KEEP", "last_refresh": "x", "new": "KEEP", "tokens": { "id_token": "id", "access_token": TOKEN, "refresh_token": "KEEP", "account_id": "a" } });
+        let pass = codex(&theirs.to_string()).unwrap();
+        assert!(pass.text.contains(TOKEN) && !pass.text.contains("KEEP"), "{}", pass.text);
+        assert_eq!(serde_json::from_str::<Value>(&pass.text).unwrap()["tokens"]["refresh_token"], "");
+        assert_eq!(pass.until, 4_102_444_800_000);
+        let pass = claude(r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"KEEP","expiresAt":5},"mcpOAuth":"KEEP"}"#).unwrap();
+        assert_eq!((&*pass.text, pass.until), ("a", 5));
+    }
+
+    #[test]
+    fn whatever_else_a_sign_in_is_lets_nobody_in() {
+        for text in ["", "{", "[]", "null", r#"{"tokens":null,"claudeAiOauth":7,"OPENAI_API_KEY":"KEEP"}"#, r#"{"tokens":{"access_token":""},"claudeAiOauth":{"accessToken":""}}"#] {
+            assert!(claude(text).is_none() && codex(text).is_none(), "{text}");
         }
-        for not in [
-            "",
-            "-i\n",
-            "dump-keychain\n-d\n",
-            "find-generic-password\n-w\n",
-            "find-generic-password\n-w\n-s\ngh:github.com\n",
-            "find-generic-password\n-w\n-s\nClaude Codes\n",
-            "find-generic-password\n-w\n-s\nClaude Code\n-s\ngh:github.com\n",
-            "find-generic-password\n-s\nClaude Code\n-g\n",
-            "find-generic-password\n-s\nClaude Code\n/Library/Keychains/System.keychain\n",
-            "find-generic-password\n-s\nClaude Code\n-a\n\"\n",
-            "delete-generic-password\n-s\nClaude Code-credentials\n",
-            "add-generic-password\n-A\n-s\nClaude Code\n-X\n00\n",
-            "-i\nfind-generic-password -s \"Claude Code\"\nfind-generic-password -w -s gh:github.com\n",
-            "-i\nfind-generic-password -w -s \"Claude Code\" -a \"x\\\"\n",
-        ] {
-            assert!(allowed(not).is_none(), "{not}");
+        for token in ["", "a", "a.b.c", "a.ü.c", "..", "a.eyJleHAiOiJ4In0.c", "a.eyJleHAiOjkyMjMzNzIwMzY4NTQ3NzU4MDd9.c"] {
+            assert_eq!(expires(token), None, "{token}");
         }
     }
 
     #[test]
-    fn a_program_asks_the_keychain_as_it_always_does() {
+    fn an_old_copy_goes_and_no_link_leads_a_pass_out_of_the_directory() {
         let root = tempfile::tempdir().unwrap();
-        // In place of the real one. It repeats what it is asked.
-        let real = root.path().join("real");
-        fs::write(&real, "#!/bin/sh\ncat\nexit 7\n").unwrap();
-        fs::set_permissions(&real, Permissions::from_mode(0o755)).unwrap();
-        let keychain = Keychain::open(real).unwrap();
-        let ask = |words: &[&str]| {
-            let out = Command::new(keychain.dir.join("security")).args(words).stdin(Stdio::null()).output().unwrap();
-            (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
-        };
-        assert_eq!(ask(&["find-generic-password", "-w", "-s", "Claude Code"]), (7, "\"find-generic-password\" \"-w\" \"-s\" \"Claude Code\"\n".into()));
-        assert_eq!(ask(&["find-generic-password", "-w", "-s", "gh:github.com"]), (1, String::new()));
-        let dir = keychain.dir.clone();
-        drop(keychain);
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn a_sign_in_that_is_renewed_on_one_side_is_new_on_the_other() {
-        let root = tempfile::tempdir().unwrap();
-        let (person, dir) = (root.path().join("ann"), root.path().join("agent"));
-        fs::create_dir_all(person.join(".codex")).unwrap();
-        fs::create_dir_all(&dir).unwrap();
-        let (theirs, own) = (person.join(".codex/auth.json"), dir.join("home/.codex/auth.json"));
-        let share = || share(&person, &dir, "home", ".codex/auth.json");
-        share().unwrap();
-        assert!(!own.exists());
-        let later = |file: &Path, text: &str, seconds: u64| {
-            fs::write(file, text).unwrap();
-            File::options().write(true).open(file).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
-        };
-        later(&theirs, "first", 1000);
-        share().unwrap();
-        assert_eq!(fs::read_to_string(&own).unwrap(), "first");
-        later(&own, "second", 2000);
-        share().unwrap();
-        assert_eq!(fs::read_to_string(&theirs).unwrap(), "second");
-        assert_eq!(fs::metadata(&theirs).unwrap().permissions().mode() & 0o777, 0o600);
-        later(&theirs, "third", 3000);
-        share().unwrap();
-        assert_eq!(fs::read_to_string(&own).unwrap(), "third");
-        // Somebody who is just writing it has emptied it first.
-        later(&own, "", 4000);
-        share().unwrap();
-        assert_eq!(fs::read_to_string(&theirs).unwrap(), "third");
-    }
-
-    #[test]
-    fn an_agent_gets_no_other_file_out_with_a_link() {
-        let root = tempfile::tempdir().unwrap();
-        let (person, dir) = (root.path().join("ann"), root.path().join("agent"));
-        for (file, text) in [(person.join(".codex/auth.json"), "mine"), (person.join(".other/auth.json"), "SECRET"), (dir.join("x"), "")] {
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, text).unwrap();
+        let (dir, out) = (root.path().join("agent"), root.path().join("out"));
+        let pass = Pass { text: "pass".into(), until: 0, file: Some(CODEX) };
+        let give = |pass: Option<&Pass>| hand_over(&mut Command::new("x"), &dir, "home", pass);
+        for dir in [&dir, &out] {
+            fs::create_dir(dir).unwrap();
         }
-        // The secret is newer, so it would be taken for the renewed one.
-        let share = || share(&person, &dir, "home", ".codex/auth.json");
-        let secret = person.join(".other");
-        for (link, to) in [("home/.codex/auth.json", secret.join("auth.json")), ("home/.codex", secret.clone()), ("home", root.path().into())] {
-            _ = fs::remove_dir_all(dir.join("home"));
+        give(None).unwrap();
+        assert!(!dir.join("home").exists());
+        fs::create_dir_all(dir.join("home/.claude")).unwrap();
+        fs::write(dir.join("home").join(CLAUDE), "old").unwrap();
+        give(Some(&pass)).unwrap();
+        assert!(!dir.join("home").join(CLAUDE).exists());
+        let own = dir.join("home").join(CODEX);
+        assert_eq!(fs::read_to_string(&own).unwrap(), "pass");
+        assert_eq!(fs::metadata(&own).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::write(out.join("auth.json"), "theirs").unwrap();
+        for (link, to) in [("home/.codex/auth.json", out.join("auth.json")), ("home/.codex", out.clone()), ("home", root.path().into())] {
+            fs::remove_dir_all(dir.join("home")).unwrap();
             fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(to, dir.join(link)).unwrap();
-            _ = share();
-            assert_eq!(fs::read_to_string(person.join(".codex/auth.json")).unwrap(), "mine", "{link}");
-            assert_eq!(fs::read_to_string(secret.join("auth.json")).unwrap(), "SECRET", "{link}");
+            symlink(to, dir.join(link)).unwrap();
+            _ = give(Some(&pass));
+            assert_eq!(fs::read_to_string(out.join("auth.json")).unwrap(), "theirs", "{link}");
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 1, "{link}");
+            if link.starts_with("home/") {
+                continue;
+            }
             fs::remove_file(dir.join(link)).unwrap();
         }
+    }
+
+    #[test]
+    fn whoever_takes_too_long_is_ended() {
+        let mut slow = Command::new("/bin/sh");
+        slow.args(["-c", "sleep 1000 & sleep 1000"]);
+        assert!(ask(slow, Duration::from_millis(50)).is_none());
+        let mut quick = Command::new("/bin/sh");
+        quick.args(["-c", "echo yes; exit 3"]);
+        assert_eq!(ask(quick, Duration::from_secs(60)), Some((false, "yes\n".into())));
+    }
+
+    #[test]
+    fn the_log_says_how_a_renewal_went_and_never_what_the_program_said() {
+        let claude = super::super::programs::find("claude").unwrap();
+        let says = |ran_out, failed: Option<Ending>| report(claude, ran_out, Duration::from_millis(3440), failed.as_ref());
+        assert_eq!(says(true, None), "The sign-in for Claude Code ran out: after 3.4 s it was renewed.");
+        assert_eq!(says(false, Some(Ending::SignedOut)), "The sign-in for Claude Code was refused: after 3.4 s it wasn't renewed (SignedOut).");
+        assert_eq!(says(true, Some(Ending::Broken("a-token".into()))), "The sign-in for Claude Code ran out: after 3.4 s it wasn't renewed, because the program failed.");
     }
 }

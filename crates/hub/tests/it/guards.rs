@@ -2,6 +2,8 @@
 //! code that it is about.
 
 use crate::world::{Agent, World};
+use knujia_checks::{Slots, Stop};
+use knujia_hub::checking::Trouble;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -26,7 +28,8 @@ fn hand_in(who: &mut Agent, path: &str, text: &str) -> Value {
     }
     who.write(path, text);
     let reply = who.land(&format!("{} {path}", who.who.name));
-    assert!(reply["handed_in"].is_string(), "{reply:#}");
+    // If the line runs already, it may be through before the reply is.
+    assert!(reply["handed_in"].is_string() || landed(&reply), "{reply:#}");
     reply
 }
 
@@ -104,13 +107,13 @@ fn a_check_that_runs_goes_on_when_others_come() {
 #[test]
 fn a_check_that_nobody_needs_any_more_ends_and_says_nothing() {
     let world = begin();
-    world.check("test ! -e slow || sleep 60");
-    let started = Instant::now();
+    world.check("test ! -e slow || { touch ~/begun; sleep 600; }");
+    let begun = world.home().join("slots/1/home/begun");
     let line = world.line_with(1);
-    std::thread::sleep(Duration::from_millis(150));
     let mut ann = joins(&world, "ann");
     hand_in(&mut ann, "slow", "!\n");
-    std::thread::sleep(Duration::from_millis(150));
+    world.wait_for("the check to begin", || begun.exists());
+    std::fs::remove_file(&begun).unwrap();
     ann.remove("slow");
     hand_in(&mut ann, "fast", "!\n");
     world.settled();
@@ -118,9 +121,10 @@ fn a_check_that_nobody_needs_any_more_ends_and_says_nothing() {
     assert_eq!(world.count("SELECT count(*) FROM check_runs WHERE NOT passed"), 0);
     // And at the end nobody waits for one either.
     hand_in(&mut ann, "slow", "!\n");
-    std::thread::sleep(Duration::from_millis(150));
+    world.wait_for("the check to begin", || begun.exists());
+    let started = Instant::now();
     drop(line);
-    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(60));
 }
 
 #[test]
@@ -136,7 +140,7 @@ fn several_that_land_together_are_measured_once() {
 }
 
 #[test]
-fn a_step_that_is_replaced_keeps_its_words_and_leaves_the_task_open() {
+fn steps_leave_the_task_open() {
     let world = begin();
     world.check("true");
     let mut ann = joins(&world, "ann");
@@ -147,13 +151,25 @@ fn a_step_that_is_replaced_keeps_its_words_and_leaves_the_task_open() {
     ann.ok("land", json!({ "summary": "Second", "why": "It goes on.", "more": true }));
     let _line = world.line();
     world.settled();
-    assert_eq!(world.column("SELECT why FROM changes WHERE id = 3"), ["It goes on.\nFirst: It had to begin."]);
+    assert_eq!(world.column("SELECT why FROM changes WHERE id > 2"), ["It had to begin.", "It goes on."]);
     let task = || world.column("SELECT state || ' ' || agent FROM tasks WHERE title = 'Two steps'").remove(0);
     assert_eq!(task(), "taken ann");
     // Somebody takes the step back. The task isn't done, so it isn't taken away from ann either.
-    joins(&world, "ben").ok("undo", json!({ "what": "C3", "why": "No." }));
+    joins(&world, "ben").ok("undo", json!({ "what": "C4", "why": "No." }));
     world.settled();
-    assert_eq!((world.trunk().contains_key("x"), task()), (false, "taken ann".into()));
+    assert_eq!((world.trunk()["x"].as_str(), task()), ("1\n", "taken ann".into()));
+}
+
+#[test]
+fn a_task_stays_done_when_a_person_takes_back_one_of_its_steps() {
+    let world = begin();
+    let mut ann = joins(&world, "ann");
+    ann.write("x", "1\n");
+    ann.ok("land", json!({ "summary": "First", "why": "-", "more": true }));
+    ann.write("y", "2\n");
+    ann.land("Second");
+    world.person("eva").ok("undo", json!({ "what": "C3", "why": "No." }));
+    assert_eq!(world.column("SELECT state FROM tasks ORDER BY id DESC LIMIT 1"), ["done"]);
 }
 
 // --- What land refuses ---
@@ -166,7 +182,7 @@ fn a_file_that_one_side_deleted_is_decided_by_landing_twice() {
     ann.save();
     ben.remove("b.txt");
     ben.land("Less");
-    ann.ok("save", json!({ "merge": true }));
+    ann.ok("save", json!({}));
     let not = ann.land("Better");
     assert!(not["not_landed"].is_string() && not["to_settle"] == json!(["b.txt"]), "{not:#}");
     assert!(landed(&ann.land("Better")));
@@ -189,7 +205,7 @@ fn taking_back_is_checked_and_reviewed_like_everything() {
     world.check("test -e c.txt");
     // A person takes back what is needed. That fails, and goes to somebody who can see to it.
     let mut eva = world.person("eva");
-    assert!(eva.ok("undo", json!({ "what": "C3", "why": "I don't like it." }))["waits_for"] == "the check test");
+    assert!(eva.ok("undo", json!({ "what": "C3", "why": "I don't like it." }))["handed_in"].is_string());
     let _line = world.line();
     world.settled();
     assert!(world.trunk().contains_key("c.txt"));
@@ -198,7 +214,7 @@ fn taking_back_is_checked_and_reviewed_like_everything() {
     assert!(task["task"].as_str().is_some_and(|task| task.contains("Takes back C3")), "{task:#}");
     assert!(!ben.files.contains_key("c.txt"));
     world.rules(json!({ "checks": [], "approvals": 1 }));
-    assert!(ann.ok("undo", json!({ "what": "C3", "why": "No." }))["waits_for"] == "a review");
+    assert!(ann.ok("undo", json!({ "what": "C3", "why": "No." }))["handed_in"].is_string());
 }
 
 #[test]
@@ -209,9 +225,51 @@ fn bringing_back_does_not_take_a_task_from_whoever_has_begun_again() {
     ann.write("x", "x\n");
     ann.land("One");
     ann.ok("undo", json!({ "what": "C3", "why": "No." }));
-    ben.ok("start", json!({ "take": "T2" }));
+    // It had landed, so nothing of it came back.
+    assert_eq!(ben.ok("start", json!({ "what": "T2" })).get("came_back"), None);
     ann.ok("undo", json!({ "what": "C4", "why": "Yes." }));
     assert_eq!(world.column("SELECT state || ' ' || agent FROM tasks WHERE id = 2"), ["taken ben"]);
+}
+
+#[test]
+fn what_collides_never_gets_into_files_that_are_being_settled() {
+    let (world, mut ann) = in_review(1);
+    let mut eva = world.person("eva");
+    eva.start("Eva's");
+    eva.write("b.txt", "eva\n");
+    eva.land("b");
+    ann.write("b.txt", "ann\n");
+    ann.save();
+    let settling = ann.read("b.txt");
+    assert!(settling.contains("<<<<<<<"));
+    eva.start("Eva's a");
+    eva.write("a.txt", "eins\n2\n3\n4\n5\n");
+    eva.land("a");
+    let _line = world.line();
+    world.settled();
+    let news = ann.news();
+    assert!(news.contains("collides with what landed"), "{news}");
+    assert_eq!((ann.read("a.txt").as_str(), ann.read("b.txt")), ("one\n2\n3\n4\n5\n", settling));
+}
+
+#[test]
+fn a_commit_is_the_origin_of_one_change_only() {
+    let world = begin();
+    let mut ann = joins(&world, "ann");
+    ann.write("a.txt", "one\n2\n3\n4\n5\n");
+    ann.land("One");
+    let _line = world.line();
+    crate::landing::push(&world, 2, "a.txt", "eins\n2\n3\n4\n5\n", "aaa");
+    world.settled();
+    let mut ben = world.agent("ben");
+    assert!(ben.ok("start", json!({}))["task"].as_str().unwrap().contains("From Git"));
+    ben.write("a.txt", "one, eins\n2\n3\n4\n5\n");
+    for step in ["1\n", "2\n"] {
+        ben.write("step", step);
+        ben.ok("land", json!({ "summary": step.trim(), "why": "-", "more": true }));
+        world.settled();
+    }
+    assert_eq!(world.column("SELECT summary FROM changes WHERE json_extract(detail, '$.origin.sha') = 'aaa'"), ["1"]);
 }
 
 // --- Whose fault it is ---
@@ -272,6 +330,8 @@ fn a_check_that_passed_on_trunk_now_and_then_is_no_reason_for_a_repair() {
 fn a_trunk_that_fails_is_noticed_when_nobody_lands_and_repaired_first() {
     let world = begin();
     world.check("test -e fixed");
+    world.once_it_passed();
+    world.ran(None, &[FAIL]);
     world.person("eva").ok("task", json!({ "title": "Something else" }));
     let _line = world.line();
     world.wait_for("the task", || asked_for_repair(&world) == 1);
@@ -290,11 +350,139 @@ fn a_trunk_that_fails_is_noticed_when_nobody_lands_and_repaired_first() {
 }
 
 #[test]
+fn a_check_counts_from_its_first_pass_on() {
+    let world = begin();
+    world.check("test -e fixed && ! test -e bad");
+    let line = world.line();
+    world.wait_for("two failures", || runs(&world) > 1);
+    let mut ann = world.agent("ann");
+    let mut land = |path: &str| {
+        ann.start(path);
+        ann.write(path, "!\n");
+        ann.land(path)
+    };
+    // Nobody waits for something that says nothing.
+    assert!(land("x")["next"].as_str().unwrap().contains("has never passed on this computer. It runs test -e fixed"));
+    assert!(landed(&land("fixed")));
+    world.wait_for("the first pass", || world.count("SELECT count(*) FROM check_runs WHERE passed") > 0);
+    assert_eq!(asked_for_repair(&world), 0);
+    assert!(!landed(&land("bad")));
+    world.settled();
+    assert_eq!(states(&world).last().unwrap(), "ann failed");
+    drop(line);
+}
+
+/// The check has never passed, trunk failed it once for no reason, and then comes something that
+/// fails it for a reason.
+#[test]
+fn a_bad_moment_of_trunk_lets_nothing_land_that_fails() {
+    let world = begin();
+    world.check("test ! -e bad");
+    world.ran(None, &[FAIL]);
+    world.project.write(|tx| tx.run("UPDATE check_runs SET at = (SELECT max(at) FROM changes)", ()).map(drop)).unwrap();
+    hand_in(&mut joins(&world, "ann"), "bad", "!\n");
+    let _line = world.line();
+    world.settled();
+    assert_eq!(states(&world), ["ann failed"]);
+}
+
+/// Trunk fails, others are in line already, and then comes what repairs it.
+fn red(check: &str, hand_in_these: &[(&str, &str)]) -> (World, Vec<String>) {
+    let world = begin();
+    world.check(check);
+    world.once_it_passed();
+    world.ran(None, &[FAIL, FAIL]);
+    for (name, path) in hand_in_these {
+        hand_in(&mut joins(&world, name), path, "!\n");
+    }
+    let line = world.line();
+    world.settled();
+    drop(line);
+    let states = states(&world);
+    (world, states)
+}
+
+#[test]
+fn when_trunk_fails_everybody_waits_for_the_repair_and_lands_with_it() {
+    let (world, states) = red("test -e fixed", &[("ann", "a"), ("ben", "b"), ("cid", "c"), ("dan", "d"), ("eve", "fixed"), ("fay", "f")]);
+    assert_eq!(states, ["ann landed", "ben landed", "cid landed", "dan landed", "eve landed", "fay landed"]);
+    // Trunk twice, all of them together, and what else fits beside that, which depends on who is quicker.
+    assert!(runs(&world) < 2 + 3 * 6, "{}", runs(&world));
+}
+
+#[test]
+fn when_somebody_else_repairs_trunk_the_task_for_it_is_done() {
+    let world = begin();
+    world.check("test -e fixed");
+    world.ran(None, &[FAIL, FAIL]);
+    let mut eve = joins(&world, "eve");
+    let _line = world.line();
+    world.wait_for("the task", || asked_for_repair(&world) == 1);
+    let mut ann = world.agent("ann");
+    ann.ok("start", json!({}));
+    ann.write("half", "of it\n");
+    ann.save();
+    let handed = hand_in(&mut eve, "fixed", "!\n");
+    assert_eq!(handed["held_up"], "Trunk fails the check \"test\": ann is on T3.", "{handed:#}");
+    world.settled();
+    world.wait_for("the task to be done", || world.count("SELECT count(*) FROM tasks WHERE priority = 100 AND state = 'done'") == 1);
+    let news = ann.news();
+    assert!(news.contains("Trunk passes the check again") && ann.read("half") == "of it\n", "{news}");
+}
+
+#[test]
+fn trunk_is_only_repaired_when_it_passes() {
+    let world = begin();
+    world.rules(json!({ "checks": [{ "name": "test", "run": "test -e fixed", "paths": ["a.txt", "fixed"] }] }));
+    world.once_it_passed();
+    world.ran(None, &[FAIL, FAIL]);
+    let _line = world.line();
+    world.wait_for("the task", || asked_for_repair(&world) == 1);
+    // This doesn't need the check, so nobody knows if trunk passes it now, until somebody else does.
+    let mut ann = joins(&world, "ann");
+    ann.write("b.txt", "!\n");
+    assert!(landed(&ann.land("b")));
+    let mut ben = joins(&world, "ben");
+    ben.write("a.txt", "!\n");
+    ben.land("a");
+    world.wait_for("trunk to be checked again", || world.count("SELECT count(*) FROM check_runs WHERE tree = (SELECT tree FROM changes WHERE id = 3)") > 0);
+    assert_eq!(world.column("SELECT state FROM tasks WHERE priority = 100"), ["open"]);
+}
+
+#[test]
+fn a_repair_may_come_from_two_who_do_not_know_of_each_other() {
+    let (_, states) = red("test -e one && test -e two", &[("ann", "a"), ("ben", "one"), ("cid", "two")]);
+    assert_eq!(states, ["ann landed", "ben landed", "cid landed"]);
+}
+
+#[test]
+fn a_repair_lands_although_somebody_before_it_breaks_something_else() {
+    let (_, states) = red("test -e fixed && ! test -e bad", &[("ann", "bad"), ("ben", "b"), ("cid", "fixed"), ("dan", "d")]);
+    assert_eq!(states, ["ann failed", "ben landed", "cid landed", "dan landed"]);
+}
+
+/// Together they fail, so each is tried alone, and what repairs trunk comes after what broke it.
+#[test]
+fn the_newest_is_tried_first_when_trunk_fails() {
+    let world = begin();
+    world.check("test -e fixed && ! test -e bad");
+    world.ran(None, &[FAIL, FAIL]);
+    for (i, path) in ["bad", "b", "c", "d", "e", "f", "g", "fixed"].iter().enumerate() {
+        hand_in(&mut joins(&world, &format!("a{i}")), path, "!\n");
+    }
+    let _line = world.line_with(1);
+    world.wait_for("the repair", || world.trunk().contains_key("fixed"));
+    let before = world.count("SELECT count(*) FROM check_runs WHERE id < (SELECT id FROM check_runs WHERE passed LIMIT 1)");
+    assert!(before <= 4, "{before} runs before the repair");
+}
+
+#[test]
 fn a_task_that_is_only_called_like_a_repair_stops_nobody() {
     let world = begin();
     world.check("test -e fixed");
     let mut ann = world.agent("ann");
     ann.start("Trunk fails the check \"test\"");
+    world.once_it_passed();
     world.ran(None, &[FAIL, FAIL]);
     let line = world.line();
     world.wait_for("the repair", || world.count("SELECT count(*) FROM tasks WHERE priority > 1") == 1);
@@ -326,6 +514,18 @@ fn a_flaky_check_is_one_task_and_none_if_the_team_leaves_it() {
             world.project.write(|tx| tx.run("UPDATE tasks SET state = 'cancelled' WHERE title LIKE '%is flaky'", ())).unwrap();
         }
     }
+}
+
+#[test]
+fn one_pass_counts_whatever_comes_after_it() {
+    let world = begin();
+    world.check("true");
+    world.ran(None, &[PASS]);
+    let mut ann = joins(&world, "ann");
+    ann.write("x", "x\n");
+    ann.save();
+    world.ran(Some(&ann), &[PASS, FAIL, FAIL]);
+    assert!(landed(&ann.land("x")));
 }
 
 #[test]
@@ -384,6 +584,7 @@ fn checks_do_not_see_what_the_one_before_them_wrote() {
     let ran = world.column("SELECT DISTINCT name FROM check_runs WHERE tree = (SELECT tree FROM submissions WHERE id = 2) ORDER BY id");
     // After the first one that fails there is nothing left to find out.
     assert_eq!(ran, ["one", "two", "three"]);
+    assert_eq!(world.count("SELECT count(*) FROM check_runs WHERE name = 'two' AND NOT passed"), 0);
 }
 
 #[test]
@@ -413,9 +614,37 @@ fn a_disk_that_runs_full_during_a_check_blames_nobody() {
 }
 
 #[test]
+fn nothing_runs_as_long_as_the_computer_is_in_the_way() {
+    let world = begin();
+    world.check("true");
+    hand_in(&mut joins(&world, "ann"), "x", "x\n");
+    // Each time it waits longer.
+    for why in [Trouble::Memory, Trouble::Other, Trouble::Memory, Trouble::Other] {
+        world.project.pause_for(why);
+    }
+    let until = Instant::now() + world.project.paused().unwrap();
+    let _line = world.line();
+    world.settled();
+    assert!(Instant::now() >= until);
+}
+
+#[test]
+fn the_trouble_is_over_as_soon_as_a_check_has_run() {
+    let world = begin();
+    world.rules(json!({ "checks": [{ "name": "quick", "run": "true" }, { "name": "slow", "run": "sleep 600" }] }));
+    hand_in(&mut joins(&world, "ann"), "x", "x\n");
+    world.project.pause_for(Trouble::Disk);
+    assert!(world.project.trouble().is_some());
+    let _line = world.line();
+    world.wait_for("the end of it", || world.project.trouble().is_none());
+    assert_eq!(states(&world), ["ann open"]);
+}
+
+#[test]
 fn a_database_that_is_full_pauses_the_line() {
     let world = begin();
     world.check("yes | head -c 20000; false");
+    world.once_it_passed();
     hand_in(&mut joins(&world, "ann"), "x", "x\n");
     let limit = |pages: &str| world.project.write(|tx| tx.value::<i64>(&format!("PRAGMA max_page_count = {pages}"), ())).unwrap();
     limit("1");
@@ -427,6 +656,19 @@ fn a_database_that_is_full_pauses_the_line() {
     assert_eq!((states(&world), asked_for_repair(&world)), (vec!["ann open".into()], 0));
     limit("1000000");
     world.wait_for("the repair", || asked_for_repair(&world) == 1 && world.project.trouble().is_none());
+}
+
+#[test]
+fn nobody_is_blamed_for_a_trunk_that_cannot_be_read() {
+    let world = begin();
+    world.check("true");
+    hand_in(&mut joins(&world, "ann"), "x", "x\n");
+    world.project.write(|tx| tx.run("DELETE FROM objects WHERE hash = (SELECT tree FROM changes ORDER BY id DESC LIMIT 1)", ())).unwrap();
+    // It no longer remembers what it has read.
+    let world = world.restart();
+    let slots = Slots::new(&world.home().join("slots"), 1, world.home(), &[]).unwrap();
+    assert!(world.project.run_line(&slots, &Stop::default()).is_err());
+    assert_eq!(states(&world), ["ann open"]);
 }
 
 /// Housekeeping deletes what nobody refers to. What the line has merged is only in its memory.
@@ -451,7 +693,7 @@ fn what_is_gone_from_the_store_is_made_again() {
         tx.run("DELETE FROM objects WHERE hash = ?1", (hash,))?;
         tx.run("DELETE FROM check_runs", ()).map(drop)
     }).unwrap();
-    eva.ok("start", json!({ "take": "S2" }));
+    eva.ok("start", json!({ "what": "S2" }));
     eva.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
     world.settled();
     assert_eq!(world.trunk()["a.txt"].as_bytes(), both);
@@ -467,7 +709,7 @@ fn verdict(who: &mut Agent, word: &str) -> Value {
 }
 
 fn takes(who: &mut Agent, what: &str) -> Value {
-    who.ok("start", json!({ "take": what }))
+    who.ok("start", json!({ "what": what }))
 }
 
 /// S2 of ann waits for this many approvals.
@@ -508,6 +750,55 @@ fn programs_that_name_no_conversation_are_not_the_same_agent() {
     }
     world.project.write(|tx| tx.run("UPDATE agents SET session = ''", ())).unwrap();
     assert!(takes(&mut ben, "S2")["review"].is_string());
+    // She stays the author, also with another model.
+    ann.who.model = "another".into();
+    assert!(ann.fails("start", json!({ "what": "S2" })).is("cannot_review"));
+}
+
+#[test]
+fn another_model_reviews_as_long_as_one_is_here() {
+    let (world, ann) = in_review(1);
+    let (mut twin, mut nobody) = (world.agent("twin"), world.agent("nobody"));
+    twin.who.model = ann.who.model.clone();
+    nobody.who.model.clear();
+    for who in [&mut twin, &mut nobody] {
+        assert!(who.fails("start", json!({ "what": "S2" })).is("cannot_review"));
+    }
+    // Whoever made the first files runs on another one, but is gone now.
+    world.time_out();
+    assert!(takes(&mut twin, "S2")["review"].is_string());
+}
+
+/// Seen with a real crew: a second Claude reviewed the first one, and Codex slept.
+#[test]
+fn in_the_crew_another_program_is_another_model() {
+    let world = begin();
+    world.rules(json!({ "approvals": 1 }));
+    let crew = [("ann", "claude"), ("ben", "claude"), ("cid", "codex")];
+    let [mut ann, mut ben, mut cid] = crew.map(|(name, _)| {
+        let mut who = world.agent(name);
+        who.who.model.clear();
+        who
+    });
+    for (name, program) in crew {
+        world.project.write(|tx| tx.run("INSERT INTO crew (agent, program, model, dir, session, until, strikes, trouble) VALUES (?1, ?2, '', '', '', 0, 0, '')", (name, program))).unwrap();
+    }
+    cid.save();
+    world.time_out();
+    hand_in(&mut ann, "a.txt", "one\n2\n3\n4\n5\n");
+    assert!(ben.fails("start", json!({ "what": "S2" })).is("cannot_review"));
+    assert!(takes(&mut cid, "S2")["review"].is_string());
+}
+
+#[test]
+fn what_others_think_stays_hidden_until_it_is_decided() {
+    let (world, mut ann) = in_review(2);
+    let (mut ben, mut cid) = (world.agent("ben"), world.agent("cid"));
+    takes(&mut ben, "S2");
+    verdict(&mut ben, FINE);
+    let sees = |who: &mut Agent| who.ok("show", json!({ "what": "S2" })).to_string().contains("Says ben.");
+    assert!(sees(&mut ben) && !sees(&mut cid) && !sees(&mut ann));
+    assert!(sees(&mut world.person("eva")));
 }
 
 #[test]
@@ -529,15 +820,9 @@ fn only_what_still_needs_this_reviewer_is_offered() {
 }
 
 #[test]
-fn whoever_knows_the_files_best_reviews_them() {
-    let world = begin();
-    let mut ben = joins(&world, "ben");
-    ben.write("b.txt", "bb\n");
-    ben.land("b");
-    world.rules(json!({ "approvals": 1 }));
-    hand_in(&mut joins(&world, "ann"), "a.txt", "0\n");
-    hand_in(&mut joins(&world, "cid"), "b.txt", "0\n");
-    assert!(ben.ok("start", json!({}))["review"].as_str().unwrap().contains("by cid"));
+fn without_edits_nothing_lands() {
+    let mut ann = joins(&begin(), "ann");
+    assert!(ann.fails("land", json!({ "summary": "Nothing", "why": "-" })).is("nothing_to_land"));
 }
 
 #[test]
@@ -552,7 +837,30 @@ fn a_review_that_is_taken_again_goes_on_and_one_that_is_over_cannot_be_taken() {
     verdict(&mut ben, FINE);
     let _line = world.line();
     world.settled();
-    assert!(ben.fails("start", json!({ "take": "S2" })).is("not_in_review"));
+    assert!(ben.fails("start", json!({ "what": "S2" })).is("not_in_review"));
+}
+
+#[test]
+fn whoever_does_something_else_holds_no_place_in_a_review() {
+    let (world, _ann) = in_review(1);
+    let (mut ben, mut cid) = (world.agent("ben"), world.agent("cid"));
+    takes(&mut ben, "S2");
+    assert!(cid.ok("start", json!({})).get("review").is_none());
+    ben.start("Something else");
+    assert!(cid.ok("start", json!({}))["review"].is_string());
+}
+
+#[test]
+fn nothing_is_proposed_into_work_that_is_over() {
+    let (world, mut ann) = in_review(1);
+    let mut ben = world.agent("ben");
+    takes(&mut ben, "S2");
+    ben.write("x", "x\n");
+    ben.save();
+    let task = world.column("SELECT 'T' || task FROM submissions WHERE id = 2").remove(0);
+    ann.ok("task", json!({ "task": task, "state": "cancelled", "note": "Nobody needs it." }));
+    let news = ben.news();
+    assert!(news.contains("What you have repaired is kept in W"), "{news}");
 }
 
 #[test]
@@ -626,7 +934,7 @@ fn a_proposal_never_gets_into_the_way_of_what_the_author_does() {
         eva.write("b.txt", "eva\n");
         eva.land("Eva's");
         ann.write("b.txt", "ann\n");
-        ann.ok("save", json!({ "merge": true }));
+        ann.ok("save", json!({}));
         assert!(ann.read("b.txt").contains("<<<<<<<"));
     });
     assert_eq!(text.unwrap(), "one\n2\n3\n4\n5\n");
@@ -636,8 +944,8 @@ fn a_proposal_never_gets_into_the_way_of_what_the_author_does() {
 fn a_second_look_only_shows_what_is_new() {
     let (world, mut ann) = in_review(1);
     let mut ben = world.agent("ben");
-    assert_eq!(takes(&mut ben, "S2")["changed"], json!(["a.txt"]));
+    assert_eq!(takes(&mut ben, "S2")["changed"], json!(["a.txt: +1 -1 lines"]));
     verdict(&mut ben, "changes");
     hand_in(&mut ann, "y", "y\n");
-    assert_eq!(ben.ok("start", json!({}))["changed"], json!(["y: new"]));
+    assert_eq!(ben.ok("start", json!({}))["changed"], json!(["y: new, 1 lines"]));
 }

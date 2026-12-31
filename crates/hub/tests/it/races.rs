@@ -3,7 +3,9 @@
 
 use crate::crash::check;
 use crate::world::{Agent, World};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 /// Four agents at once, each of whom does something again and again.
 fn at_once(world: &World, times: usize, turn: impl Fn(&mut Agent, usize) + Sync) {
@@ -51,4 +53,26 @@ fn landing_again_while_the_line_moves_replaces_or_follows() {
     drop(line);
     check(&world, 0);
     all_there(&world, 12);
+}
+
+#[test]
+fn whoever_asks_at_the_same_moment_gets_another_task() {
+    let world = World::new();
+    let tasks: Vec<_> = (0..32).map(|i| json!({ "title": format!("Build part {i}") })).collect();
+    world.person("eve").ok("task", json!({ "tasks": tasks }));
+    let got = Mutex::new(BTreeSet::new());
+    at_once(&world, 8, |who, i| {
+        let gets = |who: &Agent, task: &Value| task.is_string() && got.lock().unwrap().insert((task.to_string(), who.who.name.clone()));
+        let task = who.ok("start", json!({}))["task"].clone();
+        gets(who, &task);
+        // Whoever was quicker has the last ones already.
+        if task.is_string() {
+            who.write(&file(who, i), "x\n");
+            let next = who.land("One")["yours_now"]["task"].clone();
+            gets(who, &next);
+        }
+    });
+    let got = got.into_inner().unwrap();
+    let tasks: BTreeSet<_> = got.iter().map(|(task, _)| task).collect();
+    assert_eq!((got.len(), tasks.len()), (32, 32), "{got:#?}");
 }

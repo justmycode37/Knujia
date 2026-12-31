@@ -24,7 +24,7 @@
 .goals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 4.5rem; margin-top: -2.5rem; }
 /* What stands next to each other stands on one line, whatever its height, and so do the words below */
 .goals > li:not(.lead-on), .goals > li:not(.lead-on) > .goal { display: grid; grid-row: span 2; grid-template-rows: subgrid; }
-.goals > li { margin-bottom: 3.5rem; } .goals > li:not(.lead-on) .goal > :not(h2) { order: -1; align-self: end; } .goal .card { padding-top: 3rem; } .goal .made > .on { gap: .25rem; } .goal .stage > .mark { display: none; }
+.goals > li { margin-bottom: 3.5rem; } .goals > li:not(.lead-on) .goal > :not(h2) { order: -1; align-self: end; } .goal .card { padding-top: 3rem; } .goal .made > .on { gap: .25rem; }
 .words.stage { place-content: center; padding: 1.5rem 2rem; text-align: center; } .words.stage p { font-size: 1.75rem; font-weight: 600; line-height: 1.15; letter-spacing: -.03em; text-wrap: balance; }
 .goal { gap: 1rem 0; border-radius: 1.5rem; outline-offset: .75rem; }
 .goal h2 { text-align: center; font-size: 1.125rem; text-wrap: balance; }
@@ -36,6 +36,8 @@
 .goals > .lead-on .on .mark { font-size: 5rem; } .goals > .lead-on .flag { width: 3.25rem; height: 4.875rem; } .goals > .lead-on .on { gap: .5rem; }
 .goals > li:not(.lead-on) .stairs b { display: none; } .goals > li:not(.lead-on) .stairs li { --n: 0 !important; --room: 0rem; } .goals > li:not(.lead-on) .here:has(.main), .goals > li:not(.lead-on) .stairs li:last-child { --room: 3rem; } .goals > li:not(.lead-on) .here:last-child:has(.main) { --room: 5.5rem; }
 
+.goals + .lines { margin-top: -5rem; }
+
 /* ---------- One wish ---------- */
 .one { margin-top: -1.5rem; } .one .stairs { height: 24rem; } h1.long { max-width: 45rem; margin-inline: auto; font-size: 1.25rem; line-height: 1.4; letter-spacing: -.015em; text-wrap: balance; } h1, h2 { overflow-wrap: anywhere; }
 .one .on .mark { font-size: 3.5rem; } .one .on .main { font-size: 5.5rem; } 
@@ -44,12 +46,6 @@
 
 /* It came true at once: then this is what it is, and the flag stands on it */
 .wished { position: relative; margin-top: -2.5rem; } .proof.wished .stage { --tall: clamp(18rem, 100dvh - 34rem, 27rem); margin-top: 5.25rem; } .wished > .flag { position: absolute; top: 0; right: 1.5rem; } .wished .stage > .maker { right: 6rem; } .wished:has(.broken) > .flag { position: static; display: block; margin: 0 auto; } .told a { color: inherit; }
-
-/* ---------- No wish yet ---------- */
-.none { margin: auto; text-align: center; }
-.hill { display: flex; justify-content: center; align-items: flex-end; gap: 1.25rem; margin-bottom: 2.5rem; } .hill .flag { width: 5.5rem; height: 8.25rem; clip-path: inset(-2rem -2rem 0); }
-/* The page belongs to whoever sleeps while a wish rests */
-.rests h1, .rests .told { color: var(--muted); }
 
 @media (max-width: 47.99rem) {
   .goals { grid-template-columns: minmax(0, 1fr); gap: 0; margin-top: -1.5rem; } .goals > li { margin-bottom: 4rem; }
@@ -61,7 +57,6 @@
   .one .on .mark { font-size: 2.125rem; } .one .on .main { font-size: 3.25rem; } .one .on { gap: .125rem; }
   .one[data-play] .on .mark:not(.main) { font-size: 1.625rem; } .one[data-play] .on .main { font-size: 3rem; }
   .told { min-height: 5rem; }
-  .hill .mark { font-size: 6.5rem; } .hill .flag { width: 4.5rem; height: 6.75rem; }
 }
 /* The script draws the steps that the numbers of a race stand on. */
-@media (scripting: none) { .stairs.numberss b { display: none; } }
+@media (scripting: none) { .stairs.numbers b { display: none; } }

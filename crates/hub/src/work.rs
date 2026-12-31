@@ -3,15 +3,26 @@
 use crate::hub::{Caller, Ctx, Found};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
+use crate::show::version;
 use crate::store::Packed;
-use crate::{Topic, crew, landing, merging, mind, near, reviews, talk, tasks};
+use crate::{Topic, crew, landing, merging, mind, names, near, reviews, talk, tasks};
 use knujia_core::commands::{Save, Start, Undo};
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
-use knujia_core::objects::{Draft, diff_trees, find};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, diff_trees, find};
+use knujia_core::paths::fold_name;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{ago, now};
 use knujia_core::{Error, Result, err, fail, reply};
+
+/// What somebody is on, in a few words: `T5 Faster saves`
+pub fn doing(view: &View, w: &Workspace) -> Result<String> {
+    Ok(match (w.review, w.task) {
+        (Some(id), _) => format!("the review of {id} {}", short(&view.submission(id)?.summary, 80)),
+        (None, Some(id)) => format!("{id} {}", short(&view.task(id)?.title, 80)),
+        (None, None) => "edits without a task".into(),
+    })
+}
 
 /// The active work that an agent's directory follows, if it is on anything.
 pub fn current(view: &View, who: &str) -> Result<Option<Workspace>> {
@@ -52,9 +63,12 @@ pub fn open(tx: &Tx, w: &mut Workspace) -> Result<()> {
 /// From now on the directory of its agent follows this work. Edits that belong to nothing yet go
 /// along if they fit. Otherwise they wait until this is done, and so they do during a review.
 pub fn go_to(tx: &Tx, w: &mut Workspace) -> Result<()> {
-    let loose = current(tx, &w.agent)?.filter(|now| now.is_loose() && now.id != w.id && w.review.is_none());
+    let left = current(tx, &w.agent)?.filter(|now| now.id != w.id && w.review.is_none());
     tx.run("UPDATE agents SET workspace = ?1 WHERE name = ?2", (w.id, &w.agent))?;
-    let Some(loose) = loose else { return Ok(()) };
+    let Some(loose) = left else { return Ok(()) };
+    if !loose.is_loose() {
+        return give_back_untouched(tx, &loose, w);
+    }
     let (to, from) = (renew(tx, w)?, renew(tx, &loose)?);
     if !tx.put(&to.packed)? || !tx.put(&from.packed)? {
         return Err(err!("damaged", "Parts of {} are gone.", w.id).status(500));
@@ -66,10 +80,26 @@ pub fn go_to(tx: &Tx, w: &mut Workspace) -> Result<()> {
     }
     tx.put(&tx.pack(draft.new)?)?;
     close(tx, &loose, WorkState::Closed)?;
+    tx.run("UPDATE workspaces SET went_to = ?1 WHERE id = ?2", (w.id, loose.id))?;
     let before = std::mem::replace(w, to.w);
     w.tree = tree;
     w.conflicts.0.extend(from.w.conflicts.0);
     store(tx, Some(&before), w, "", false)
+}
+
+/// A task that its agent has only looked at, and leaves for something else, is free for the others.
+/// Unless what comes now is a part of it. What was only this agent's idea is over: nobody else could
+/// know what it was about.
+fn give_back_untouched(tx: &Tx, left: &Workspace, next: &Workspace) -> Result<()> {
+    let Some(task) = left.task.map(|id| tx.task(id)).transpose()? else { return Ok(()) };
+    let was_handed_in = tx.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 LIMIT 1", (left.id,))?.is_some();
+    let is_part = next.task.map(|id| tx.task(id)).transpose()?.is_some_and(|next| next.goal == Some(task.id));
+    if left.has_edits() || !left.note.is_empty() || was_handed_in || is_part {
+        return Ok(());
+    }
+    // Not lost: edits that another directory of this agent still brings are loose, and not somebody else's.
+    close(tx, left, WorkState::Closed)?;
+    if task.priority == 0 { tasks::cancel(tx, &left.agent, &task, "It was left before anything was done.").map(drop) } else { tasks::free(tx, task.id) }
 }
 
 /// Writes the new state of work, and a checkpoint to come back to. `by_hand` if somebody wanted it.
@@ -126,7 +156,6 @@ pub fn close(tx: &Tx, w: &Workspace, state: WorkState) -> Result<()> {
     tx.run("UPDATE agents SET workspace = NULL WHERE workspace = ?1", (w.id,))?;
     if state != WorkState::Landed {
         near::over(tx, w.id)?;
-        landing::withdraw(tx, w.id)?;
     }
     Ok(())
 }
@@ -147,14 +176,14 @@ pub fn revive(tx: &Tx, w: &mut Workspace) -> Result<()> {
     if let Some(loose) = now.filter(Workspace::has_edits) {
         let what = w.task.map_or(w.id.to_string(), |task| task.to_string());
         let text = format!("You are on {what} again. What you edited meanwhile ({}) doesn't belong to it, so it waits in {}. You get it back with start when you are done here.", some(edited(tx, &loose)?, 5), loose.id);
-        talk::tell(tx, "", &[&w.agent], &text, None)?;
+        talk::tell(tx, &[&w.agent], &text, None)?;
     }
     Ok(())
 }
 
-/// Work that somebody is on and hasn't handed in.
+/// Work that somebody is on and hasn't handed in, or only the first steps of it.
 const UNFINISHED: &str = "state = 'active' AND (task IS NOT NULL OR review IS NOT NULL)
-    AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.workspace = workspaces.id AND s.state = 'open')";
+    AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.workspace = workspaces.id AND s.state = 'open' AND NOT s.more)";
 
 /// Agents that have gone silent lose their tasks to the others, who go on from their last edits.
 pub fn sweep(project: &Project) -> Result<()> {
@@ -196,52 +225,87 @@ enum Next {
 }
 
 pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
-    if a.take.is_some() && a.title.is_some() {
-        fail!("bad_input", "Use take for something that is there already, or title for something new, not both.");
-    }
-    let wanted = a.take.is_some() || a.title.is_some();
-    if wanted || ctx.project.read(|view| next(view, ctx.who, &[]))?.is_some() {
+    let (who, what) = (ctx.who, a.what.as_deref().unwrap_or_default());
+    // Whoever waits looks again and again, so looking writes nothing.
+    if !what.is_empty() || ctx.project.read(|view| next(view, who, &[]))?.is_some() {
         let begun = ctx.try_commit(|tx| {
-            let next = match (&a.take, &a.title) {
-                (Some(what), _) => Some(taken(tx, ctx.who, what)?),
-                (None, Some(title)) => Some(Next::Task(tasks::add_one(tx, ctx.who, title, "")?)),
-                (None, None) => next(tx, ctx.who, &[])?,
-            };
+            let next = if what.is_empty() { next(tx, who, &[])? } else { wanted(tx, who, what)? };
             let (mut w, mine) = match next {
                 None => return Ok(None),
                 Some(Next::Mine(w)) => (w, true),
-                Some(Next::Answer(message)) => return crate::answers::hand_over(tx, ctx.who, message).map(Some),
-                Some(Next::Review(submission)) => (reviews::open(tx, ctx.who, submission)?, false),
-                Some(Next::Task(task)) => claim(tx, ctx.who, &task)?,
+                Some(Next::Answer(message)) => return crate::answers::hand_over(tx, who, message).map(Some),
+                Some(Next::Review(submission)) => (reviews::open(tx, who, submission)?, false),
+                Some(Next::Task(task)) => claim(tx, who, &task)?,
             };
+            let aside: Option<Workspace> = tx.first(&format!("WHERE {UNFINISHED} AND id = (SELECT workspace FROM agents WHERE name = ?1) AND id <> ?2"), (&who.name, w.id))?;
+            let on_its_way: Option<SubmissionId> = tx.value("SELECT max(s.id) FROM submissions s JOIN agents a ON a.workspace = s.workspace WHERE a.name = ?1 AND s.workspace <> ?2 AND s.state = 'open' HAVING count(*) > 0", (&who.name, w.id))?;
             go_to(tx, &mut w)?;
+            // Looking up where it was says nothing about how it came there.
+            if !mine || !what.is_empty() {
+                tx.run("UPDATE agents SET goes_on = ?1 WHERE name = ?2", (what.is_empty(), &who.name))?;
+            }
             let mut reply = describe(tx, &w, mine)?;
-            reply.put("you_were_asked", crate::answers::forgotten(tx, &ctx.who.name)?);
-            Ok(Some(reply))
+            // Its files are gone from the directory, and that looks like a loss: one agent did its work
+            // twice, the second time in the middle of a review.
+            if let Some(aside) = aside.filter(Workspace::has_edits) {
+                reply.put("put_aside", format!("{}, with your edits. start gives it back when this is done.", doing(tx, &aside)?));
+            } else if let Some(id) = on_its_way {
+                reply.put("on_its_way", format!("{id}, what you did before. It isn't in these files until it has landed, so don't do it again."));
+            }
+            // All of it is in `came_back`.
+            for s in w.task.map_or(Ok(vec![]), |task| landing::came_back(tx, task))? {
+                talk::settled(tx, &who.name, s.id)?;
+            }
+            reply.put("you_were_asked", crate::answers::forgotten(tx, &who.name)?);
+            Ok(Some(you(who).and(reply)))
         })?;
         if let Some(reply) = begun {
             return Ok(reply.into());
         }
     }
-    if ctx.project.read(|view| crew::is_member(view, &ctx.who.name))? {
-        return Ok(reply! { "nothing": "There is nothing for you now.", "next": "End your turn. You will be woken as soon as there is something." }.into());
-    }
-    let mut reply = ctx.project.read(nothing)?;
-    let all_done = reply.get("in_progress").or(reply.get("waiting")).is_none();
-    let asked = ctx.project.read(|view| crate::answers::forgotten(view, &ctx.who.name))?;
-    // Whoever has an answer to give doesn't wait for something else to do.
-    let until = if asked.is_empty() { vec![Topic::Tasks, Topic::Landing, Topic::Inbox(ctx.who.name.clone())] } else { vec![] };
-    reply.put("you_were_asked", asked);
-    Ok(Found { reply, until, all_done })
+    ctx.project.read(|view| nothing(view, who, what))
 }
 
-fn taken(view: &View, who: &Caller, what: &str) -> Result<Next> {
-    match parse_ref(what) {
-        Some(Ref::Task(id)) => Ok(Next::Task(view.task(id)?)),
-        Some(Ref::Submission(id)) => Ok(Next::Review(id)),
-        Some(Ref::Message(id)) => crate::answers::open(view, who, id).map(|()| Next::Answer(id)),
-        _ => Err(err!("bad_id", "\"{}\" is neither a task such as T4 nor a submission such as S5.", short(what, 40))),
+/// What an agent has next, when its work is on the way: the reply of `start`, which it would call
+/// anyway. Only if it takes whatever is best: who was told what to do has a person who comes next.
+/// It is a step of its own, so whoever disappears before it has taken nothing from the others.
+pub fn go_on(ctx: &Ctx) -> Result<Reply> {
+    let who = &ctx.who.name;
+    let takes_all = ctx.project.read(|view| view.value::<bool>("SELECT goes_on FROM agents WHERE name = ?1", (who,)))?;
+    if takes_all != Some(true) {
+        return Ok(Reply::default());
     }
+    let id = if ctx.id.is_empty() { String::new() } else { format!("{}, next", ctx.id) };
+    let mut next = start(&Ctx { id: &id, ..*ctx }, &Start { what: None })?.reply;
+    // Whoever calls start itself may wait for something.
+    let is_idle = next.0.remove("nothing").is_some();
+    next.0.remove("you");
+    Ok(if is_idle { Reply::default() } else { next })
+}
+
+/// Agents of one model take each other's names if nobody tells them their own.
+fn you(who: &Caller) -> Reply {
+    reply! { "you": &who.name }
+}
+
+/// What somebody names, or a part of it if it isn't free itself. What nobody knows yet is new.
+fn wanted(tx: &Tx, who: &Caller, what: &str) -> Result<Option<Next>> {
+    let task = match parse_ref(what) {
+        Some(Ref::Submission(id)) => return Ok(Some(Next::Review(id))),
+        Some(Ref::Message(id)) => return crate::answers::open(tx, who, id).map(|()| Some(Next::Answer(id))),
+        Some(Ref::Task(id)) => tx.task(id)?,
+        _ => match tasks::named(tx, what)? {
+            Some(task) => task,
+            None => tasks::begin(tx, who, what)?,
+        },
+    };
+    let is_free = match task.state {
+        TaskState::Open => tasks::unmet(tx, task.id)?.is_empty(),
+        TaskState::Taken => task.agent.as_ref() == Some(&who.name),
+        // It is over, and [`claim`] says how it went.
+        _ => true,
+    };
+    if is_free { Ok(Some(Next::Task(task))) } else { Ok(tasks::pick(tx, who, &[], Some(task.id))?.map(Next::Task)) }
 }
 
 /// What `start` would give an agent.
@@ -295,7 +359,7 @@ fn next(view: &View, who: &Caller, taken: &[&str]) -> Result<Option<Next>> {
     if let Some(submission) = reviews::next(view, who)?.filter(|id| !taken.contains(&&*id.to_string())) {
         return Ok(Some(Next::Review(submission)));
     }
-    if let Some(task) = tasks::pick(view, who, taken)? {
+    if let Some(task) = tasks::pick(view, who, taken, None)? {
         return Ok(Some(Next::Task(task)));
     }
     Ok(here.into_iter().next().map(Next::Mine))
@@ -314,16 +378,7 @@ fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace, bool)> {
             let own: Option<Workspace> = tx.first("WHERE task = ?1 AND agent = ?2 AND state = 'active' ORDER BY id DESC LIMIT 1", (task.id, who))?;
             return Ok((own.ok_or_else(|| err!("damaged", "{} is taken, but nobody works on it.", task.id).status(500))?, true));
         }
-        (TaskState::Taken, agent) => {
-            return Err(err!("task_taken", "{agent} is on {}.", task.id).status(409).next(format!("Call start for another one, or offer help with say to {}.", task.id)));
-        }
-        (state, _) => return Err(err!("task_closed", "{} is {state}.", task.id).status(409).next("Call start for the next one.")),
-    }
-    let waits_for = tasks::unmet(tx, task.id)?;
-    if !waits_for.is_empty() {
-        return Err(err!("task_waiting", "{} waits for {}.", task.id, some(waits_for.iter().map(|t| format!("{} {}", t.id, t.title)), 4))
-            .status(409)
-            .next("Call start for one that is ready. If it doesn't really have to wait, change its \"needs\" with task."));
+        (state, _) => return Err(err!("task_closed", "{} is {state}: {}", task.id, task.result).status(409).next("Call start for the next one.")),
     }
     let left = last.filter(|w| matches!(w.state, WorkState::Closed | WorkState::Lost) && w.has_edits());
     let loose = current(tx, who)?.filter(Workspace::is_loose);
@@ -332,6 +387,8 @@ fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace, bool)> {
         (Some(left), _) => {
             let mut w = Workspace { id: WorkspaceId(0), agent: who.into(), state: WorkState::Active, checkpoint: None, at: now(), ..left.clone() };
             open(tx, &mut w)?;
+            // With the steps of it that are on their way: what is new comes on top of them.
+            tx.run("UPDATE submissions SET workspace = ?1 WHERE workspace = ?2 AND state = 'open'", (w.id, left.id))?;
             w
         }
         // What it has edited already was the beginning of this.
@@ -350,7 +407,7 @@ fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace, bool)> {
     }
     if let Some(left) = left.filter(|left| left.state == WorkState::Lost && left.agent != who) {
         let text = format!("You were silent for a long time, so {} \"{}\" went back to the team, and {who} goes on from your last save, {}.", task.id, task.title, left.id);
-        talk::tell(tx, "", &[left.agent], &text, Some(task.id))?;
+        talk::tell(tx, &[left.agent], &text, Some(task.id))?;
     }
     Ok((w, false))
 }
@@ -361,7 +418,7 @@ pub fn describe(view: &View, w: &Workspace, mine: bool) -> Result<Reply> {
         return reviews::describe(view, w, submission);
     }
     let Some(task) = w.task.map(|id| view.task(id)).transpose()? else {
-        return Ok(reply! { "edits": edited(view, w)?, "next": "These edits belong to no task yet. Land them, or call start with a title." });
+        return Ok(reply! { "edits": edited(view, w)?, "next": "These edits belong to no task yet. Land them, or call start and say what they are for." });
     };
     let edited = edited(view, w)?;
     let about = tasks::about(&task, &edited);
@@ -376,20 +433,42 @@ pub fn describe(view: &View, w: &Workspace, mine: bool) -> Result<Reply> {
     reply.put("to_settle", w.conflicts.iter().map(Open::line).collect::<Vec<_>>());
     reply.put("known_here", talk::about(view, &about)?);
     reply.put("near", near::around(view, &w.agent, &about)?);
+    if !task.wish.is_empty() && tasks::unmet(view, task.id)?.is_empty() && edited.is_empty() {
+        let mut free = free(view)?;
+        free.retain(|name| *name != w.agent);
+        if !free.is_empty() {
+            reply.put("free", format!("{}. If they can help, say who does what: task --tasks <the parts>, each with its files and what the others call.", some(&free, 5)));
+        }
+    }
     Ok(reply)
 }
 
-fn nothing(view: &View) -> Result<Reply> {
-    let busy: Vec<Task> = view.all("WHERE state = 'taken' ORDER BY id LIMIT 20", ())?;
-    let waiting: Vec<Task> = view.all("WHERE state = 'open' ORDER BY id LIMIT 20", ())?;
-    let over = busy.is_empty() && waiting.is_empty();
-    Ok(reply! {
-        "nothing": "No task is ready for you.",
-        "in_progress": busy.iter().map(|t| format!("{} {} ({})", t.id, t.title, t.agent.as_deref().unwrap_or("nobody"))).collect::<Vec<_>>(),
-        "waiting": waiting.iter().map(|t| format!("{} {}", t.id, t.title)).collect::<Vec<_>>(),
-        "next": if over { "Everything is done. Stop, or start something you think is worth it, with a title." } else { "Call start with wait_s=50 to wait for something, or begin something of your own with a title." },
-    })
+/// Agents who are here and have nothing to do.
+pub fn free(view: &View) -> Result<Vec<String>> {
+    let mut agents = talk::here(view)?;
+    let busy: Vec<String> = view.column(&format!("SELECT agent FROM workspaces WHERE {UNFINISHED}"), ())?;
+    agents.retain(|name| !busy.contains(name));
+    Ok(agents)
 }
+
+/// Why there is nothing for somebody, and what may bring something.
+fn nothing(view: &View, who: &Caller, what: &str) -> Result<Found> {
+    if crew::is_member(view, &who.name)? {
+        return Ok(reply! { "nothing": "There is nothing for you now.", "next": "End your turn. You will be woken as soon as there is something." }.into());
+    }
+    let asked = crate::answers::forgotten(view, &who.name)?;
+    let (why, next) = match tasks::named(view, what)? {
+        // Whoever names something wants to know at once that it isn't free.
+        Some(task) => (tasks::line(view, &task, false)?, "Call start without anything for what is ready."),
+        None if tasks::more_may_come(view, who)? => ("Nothing is ready yet.".into(), WAIT),
+        None => ("Nothing is left for you.".into(), "Stop."),
+    };
+    // Whoever has an answer to give doesn't wait for something else to do.
+    let until = if asked.is_empty() && next == WAIT { vec![Topic::Tasks, Topic::Landing, Topic::Inbox(who.name.clone())] } else { vec![] };
+    Ok(Found { reply: you(who).and(reply! { "nothing": why, "next": next, "you_were_asked": asked }), until })
+}
+
+const WAIT: &str = "Call start again to wait.";
 
 // --- save ---
 
@@ -404,7 +483,7 @@ fn renew(view: &View, w: &Workspace) -> Result<Renewed> {
     let head = view.head()?;
     let mut draft = Draft::new(view);
     let (tree, merged) = merging::merge(view, &mut draft, w, w.base_tree, w.tree, head.tree)?;
-    let conflicts = merging::unsettled(&draft, head.tree, tree, &w.conflicts, &merged.conflicts)?;
+    let conflicts = merging::unsettled(&draft, tree, &w.conflicts, &merged.conflicts)?;
     let packed = view.pack(draft.new)?;
     Ok(Renewed { w: Workspace { base: head.id, base_tree: head.tree, tree, conflicts: Json(conflicts), ..w.clone() }, merged, packed })
 }
@@ -425,10 +504,6 @@ pub fn bring_in(tx: &Tx, w: &mut Workspace) -> Result<Vec<Reply>> {
 pub fn loosen(tx: &Tx, w: &Workspace) -> Result<()> {
     tx.run("UPDATE workspaces SET review = NULL WHERE id = ?1", (w.id,))?;
     bring_in(tx, &mut tx.workspace(w.id)?).map(drop)
-}
-
-fn nothing_begun() -> Error {
-    err!("nothing_begun", "You are on no task, and have no edits.").status(409).next("Call start.")
 }
 
 pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
@@ -457,18 +532,14 @@ pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
             }
             Some((mut w, news)) => {
                 if let Some(news) = news {
-                    collides = merging::describe(tx, &news.merged.conflicts, w.base)?;
-                    if collides.is_empty() || a.merge {
-                        if news.w.base != tx.head()?.id || !tx.put(&news.packed)? {
-                            return Ok(None);
-                        }
-                        let landed: Vec<Change> = tx.all("WHERE id > ?1 AND agent <> ?2 ORDER BY id DESC LIMIT 12", (w.base, who))?;
-                        reply.put("new_on_trunk", landed.iter().map(|c| format!("{} by {}: {}", c.id, c.agent, c.summary)).collect::<Vec<_>>());
-                        reply.put("merged_by_lines", some(&news.merged.merged, 20));
-                        reply.put("resolved", some(news.merged.resolved.iter().map(|(path, how)| format!("{path}: {how}")), 20));
-                        let before = std::mem::replace(&mut w, news.w);
-                        store(tx, Some(&before), &mut w, "", true)?;
+                    if news.w.base != tx.head()?.id || !tx.put(&news.packed)? {
+                        return Ok(None);
                     }
+                    collides = merging::describe(tx, &news.merged.conflicts, w.base)?;
+                    let first = ChangeId(w.base.0 + 1);
+                    reply.put("new_on_trunk", if first == news.w.base { first.to_string() } else { format!("{first}..{}", news.w.base) });
+                    let before = std::mem::replace(&mut w, news.w);
+                    store(tx, Some(&before), &mut w, "", true)?;
                 }
                 w
             }
@@ -485,9 +556,6 @@ pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
         // The state is there already. This says that somebody may want to come back to it.
         tx.run("UPDATE checkpoints SET by_hand = 1, note = coalesce(?1, note) WHERE id = ?2", (&a.note, w.checkpoint))?;
         reply.put("saved", w.checkpoint);
-        if !collides.is_empty() && !a.merge {
-            reply.put("next", "Trunk and you changed the same places. Your files are as they were. Call save with merge=true to get both versions into them, then settle it.");
-        }
         reply.put("collides", collides);
         reply.put("to_settle", w.conflicts.iter().map(Open::line).collect::<Vec<_>>());
         if let Some(note) = &a.note {
@@ -510,47 +578,51 @@ pub fn adopt(tx: &Tx, w: &mut Workspace, task: &Task) -> Result<()> {
 /// Work has landed: its workspace is on top of trunk now. What its agent edited after handing it in
 /// stays, in the same workspace if the task goes on, and otherwise as loose edits.
 pub fn landed(tx: &Tx, submission: &Submission, change: &Change) -> Result<()> {
-    mind::wrote(tx, submission)?;
+    mind::wrote(tx, submission, change.id)?;
     near::over(tx, submission.workspace)?;
     let before = tx.workspace(submission.workspace)?;
-    if before.state != WorkState::Active {
-        return Ok(());
-    }
     let mut draft = Draft::new(&**tx);
-    let (tree, merged) = merging::merge(tx, &mut draft, &before, submission.handed, before.tree, change.tree)?;
-    let conflicts = merging::unsettled(&draft, change.tree, tree, &before.conflicts, &merged.conflicts)?;
+    // Whoever saved meanwhile has a newer trunk than what they handed in. Without it there too, the work
+    // of others would count as theirs, and collide with what landed on top of it.
+    let [from, to] = submission.as_handed();
+    let (handed, _) = merging::merge(tx, &mut draft, &before, from, to, before.base_tree)?;
+    let (tree, merged) = merging::merge(tx, &mut draft, &before, handed, before.tree, change.tree)?;
+    let conflicts = merging::unsettled(&draft, tree, &before.conflicts, &merged.conflicts)?;
     tx.put(&tx.pack(draft.new)?)?;
     let mut w = Workspace { base: change.id, base_tree: change.tree, tree, conflicts: Json(conflicts), ..before.clone() };
-    if submission.more {
+    // Also if nobody is on it any more. For whoever goes on with it, this would be an edit of their own, and
+    // come back when others have changed it since.
+    if submission.more || before.state != WorkState::Active {
         return store(tx, Some(&before), &mut w, &format!("landed as {}", change.id), true);
     }
-    let was_there = current(tx, &w.agent)?.is_some_and(|c| c.id == w.id);
-    close(tx, &before, WorkState::Landed)?;
-    if w.has_edits() {
-        w = Workspace { task: None, review: None, undoes: None, checkpoint: None, note: String::new(), ..w };
-        open(tx, &mut w)?;
-        if was_there {
-            go_to(tx, &mut w)?;
-        }
+    if !w.has_edits() {
+        return close(tx, &before, WorkState::Landed);
     }
-    Ok(())
+    // It stays the same work, only without a task: another directory of its agent may hold edits for it.
+    // In new work, what both have would be there twice.
+    w = Workspace { task: None, review: None, undoes: None, checkpoint: None, note: String::new(), ..w };
+    tx.run("UPDATE workspaces SET task = NULL, review = NULL, undoes = NULL WHERE id = ?1", (w.id,))?;
+    store(tx, Some(&before), &mut w, "", true)
 }
 
 // --- undo ---
 
 pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Reply> {
     let why = a.why.as_deref().unwrap_or_default();
-    let to = match a.what.as_deref().map(|what| (what, parse_ref(what))) {
-        None => None,
-        Some((_, Some(Ref::Checkpoint(id)))) => Some(id),
-        Some((_, Some(Ref::Change(id)))) => return landing::take_back(ctx, id, why),
-        Some((what, _)) => fail!("bad_id", "\"{}\" can't be undone. It takes a save such as K12, or a change such as C12.", short(what, 40)),
+    let to = match (a.what.as_deref().map(|what| (what, parse_ref(what))), a.at.as_deref()) {
+        (None, None) => None,
+        (None, Some(_)) => fail!("bad_input", "Say in \"what\" which path it is about. A dot is all of them."),
+        (Some((_, Some(Ref::Checkpoint(id)))), None) => Some(id),
+        (Some((_, Some(Ref::Change(id)))), None) => return landing::take_back(ctx, id, why),
+        (Some((path, _)), at) => return undo_path(ctx, path, at),
     };
     ctx.commit(|tx| {
-        let before = current(tx, &ctx.who.name)?.ok_or_else(nothing_begun)?;
+        // Mostly somebody wants to take back what was done before, by others too.
+        let nothing = || err!("nothing_to_undo", "You have no edits to undo.").status(409).next("What has landed goes by its change: undo <change>. show <name> says which change brought it.");
+        let before = current(tx, &ctx.who.name)?.ok_or_else(nothing)?;
         let target = match to {
             Some(id) => tx.checkpoint(id)?,
-            None => last_save(tx, &before)?.ok_or_else(|| err!("nothing_to_undo", "You are at the beginning of this work.").status(409))?,
+            None => last_save(tx, &before)?.ok_or_else(nothing)?,
         };
         if target.workspace != before.id {
             return Err(err!("not_yours", "{} belongs to other work, {}.", target.id, target.workspace).status(409).next(format!("See it with show {}.", target.workspace)));
@@ -574,6 +646,78 @@ pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Reply> {
             "other_saves": saves.iter().map(name).collect::<Vec<_>>(),
         })
     })
+}
+
+/// One file or directory, without touching the rest: as it was before the agent's edits, as it was in
+/// some version, or with what somebody else has done to it.
+fn undo_path(ctx: &Ctx, path: &str, at: Option<&str>) -> Result<Reply> {
+    let who = &ctx.who.name;
+    let path = names::in_project(who, path);
+    // Names that differ only by case are the same: whoever undoes `Foo` has renamed it to `foo`.
+    let wanted = fold_name(path);
+    let is_there = |other: &str| fold_name(other).strip_prefix(&*wanted).is_some_and(|rest| path.is_empty() || rest.is_empty() || rest.starts_with('/'));
+    ctx.commit(|tx| {
+        let mut w = match current(tx, who)? {
+            Some(w) => w,
+            None => {
+                let mut w = blank(tx, who)?;
+                open(tx, &mut w)?;
+                go_to(tx, &mut w)?;
+                w
+            }
+        };
+        let before = w.clone();
+        let from = at.map(|at| version(tx, at)).transpose()?;
+        // What is somebody's work brings their edits. Anything else is a state that the path goes to.
+        let (base, target) = match &from {
+            Some(from) => (from.since.unwrap_or(w.tree), from.tree),
+            None => (w.tree, w.base_tree),
+        };
+        let (edits, rest): (Vec<_>, Vec<_>) = diff_trees(&**tx, base, target)?.into_iter().partition(|d| is_there(&d.path));
+        let edits: Edits = edits.into_iter().map(|d| (d.path, d.after)).collect();
+        if edits.is_empty() {
+            return Err(no_edits(tx, &w, path, at, from.is_some_and(|from| from.since.is_some()))?);
+        }
+        let mut draft = Draft::new(&**tx);
+        let theirs = draft.apply(base, &edits)?;
+        if let Some(path) = theirs.collisions.first() {
+            let alone = draft.apply(*EMPTY_TREE, &Edits::from([(path.clone(), edits[path])]))?.tree;
+            let others = rest.into_iter().filter(|d| d.after.is_none()).map(|d| (d.path, d.before)).collect();
+            if let Some(other) = draft.apply(alone, &others)?.collisions.first() {
+                // As far as both go the same way, and one further.
+                let same = path.split('/').zip(other.split('/')).take_while(|(a, b)| a == b).count();
+                let both = path.split('/').take(other.split('/').count().min(same + 1)).collect::<Vec<_>>().join("/");
+                let at = at.map_or(String::new(), |at| format!(" --at {at}"));
+                return Err(err!("in_the_way", "{path} can't come back alone: {other} is in the way.").status(409).next(format!("Undo both: undo {both}{at}.")));
+            }
+        }
+        let (tree, merged) = merging::merge(tx, &mut draft, &w, base, w.tree, theirs.tree)?;
+        w.tree = tree;
+        w.conflicts.0 = merging::unsettled(&draft, tree, &before.conflicts, &merged.conflicts)?;
+        w.conflicts.iter_mut().for_each(|c| c.told = true);
+        if !tx.put(&tx.pack(draft.new)?)? {
+            return Err(err!("damaged", "Parts of {} are gone.", w.id).status(500));
+        }
+        store(tx, Some(&before), &mut w, "", false)?;
+        Ok(reply! {
+            "changed": some(edits.keys(), 10),
+            "to_settle": w.conflicts.iter().map(Open::line).collect::<Vec<_>>(),
+            "to_go_back": before.checkpoint.map(|k| format!("undo {k}")),
+        })
+    })
+}
+
+/// Why `undo` of a path has nothing to do.
+fn no_edits(view: &View, w: &Workspace, path: &str, at: Option<&str>, is_work: bool) -> Result<Error> {
+    let name = if path.is_empty() { "the project" } else { path };
+    let is_known = path.is_empty() || !view.changes_of(path, ChangeId(0), 1)?.is_empty() || find(view, w.tree, path)?.is_some();
+    Ok(match at {
+        Some(at) if is_work => err!("nothing_to_undo", "{} has changed nothing in {name}.", short(at, 40)),
+        Some(at) => err!("nothing_to_undo", "There is no difference in {name} between yours and {}.", short(at, 40)),
+        None if is_known => err!("nothing_to_undo", "You have no edits in {name}.").next(format!("To get an older version of it: undo {name} --at <change>. show {name} says which changes there were.")),
+        None => err!("not_found", "\"{}\" can't be undone. It takes a save such as K12, a change such as C12, or a path.", short(name, 60)),
+    }
+    .status(409))
 }
 
 /// The last state that somebody saved on purpose and that is different from now.

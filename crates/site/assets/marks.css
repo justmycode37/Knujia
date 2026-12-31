@@ -12,6 +12,6 @@
 .mark[data-state="gone"] { opacity: .5; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .mark:not(.small):is([data-state="asleep"], [data-state="gone"]) > svg { animation: breathe 2.6s ease-in-out infinite alternate; }
+  .mark:is([data-state="asleep"], [data-state="gone"]) > svg { animation: breathe 2.6s ease-in-out infinite alternate; }
   @keyframes breathe { to { scale: 1.025 .955; } }
 }

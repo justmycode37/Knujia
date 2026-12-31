@@ -10,6 +10,8 @@ The person sees what became better, never your work. `land` takes a title, a sen
 | something that moves | `stairs.mp4` |
 | nothing to see | leave it out |
 
+A file can lie anywhere, also in an ignored folder. Don't add it to the project.
+
 **Title:** what is true now, at most 40 letters. **Sentence:** their wish in their words, or what to try.
 
 ## Something to try

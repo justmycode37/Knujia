@@ -68,15 +68,22 @@ impl AsyncWrite for Patient {
     }
 }
 
-/// A page of the site that stays open and gets news. It is over when the hub is.
+/// A page of the site that stays open and gets news. It is over when the hub is, and
+/// when somebody is signed out: whoever isn't comes back by itself.
 pub struct UntilTheEnd {
     body: Body,
     end: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 impl UntilTheEnd {
-    pub fn new(body: Body, mut ends: watch::Receiver<bool>) -> UntilTheEnd {
-        UntilTheEnd { body, end: Box::pin(async move { _ = ends.wait_for(|ends| *ends).await }) }
+    pub fn new(body: Body, mut ends: watch::Receiver<bool>, mut out: watch::Receiver<()>) -> UntilTheEnd {
+        let end = async move {
+            tokio::select! {
+                _ = ends.wait_for(|ends| *ends) => {}
+                _ = out.changed() => {}
+            }
+        };
+        UntilTheEnd { body, end: Box::pin(end) }
     }
 }
 

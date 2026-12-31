@@ -35,7 +35,7 @@ A small page (a scene) is somebody else's code. It runs in `<iframe sandbox="all
 
 ## The thing itself
 
-Try it runs the product: as it is now, as it was after each of the last few outcomes, and as somebody is making it. Pulling the hand goes through time, and any moment can stand next to now. Pointing at a spot and saying a sentence sends it to whoever made that; they get the spot too, the person sees only their own words.
+Try it runs the product: as it is now, as it was after each of the last few outcomes, and as somebody is making it. Pulling the hand goes through time. Before anything is finished there is only what somebody is making, so the first minutes have something to look at too. Pointing at a spot and saying a sentence sends it to whoever made that; they get the spot too, the person sees only their own words.
 
 `Project::preview` starts it, under an address of its own (`http://now.localhost:<port>/`). So it is another website to the browser, and may do what it likes there except lead this one away. Only the moment one stops at is started, and no more than three run at once. A product that can't be started has no Try it.
 
@@ -46,16 +46,19 @@ Try it runs the product: as it is now, as it was after each of the last few outc
 
 ## How it is made
 
-`crates/site` asks the hub directly (`Project::{today, goals, goal, outcome, moments, team, glance, said}` in `view.rs`, plain structs that are tested without HTML) and writes HTML with `maud`. Everything is in the binary.
+`crates/site` asks the hub directly (`Project::{today, goals, goal, outcome, moments, team, newcomers, glance, said}` in `view.rs`, plain structs that are tested without HTML) and writes HTML with `maud`. Everything is in the binary.
 
 - A page consists of **parts**, each with a version. What is live comes as HTML over one event stream (`/p/<project>/live`), at most once a second, and replaces the parts that changed. In a part, whatever has a `data-key` and stayed the same isn't touched, so a scene goes on playing. A part in which somebody is writing waits.
+- If nobody can work, because an account is used up or nobody is signed in, every page says so where it would say who is at it. Who is at it is always the same sentence.
+- A question comes before the news. Its answers stay with the chosen one marked, and pressing another one changes it.
+- Whoever could come stands pale at the end of the team. Pressing them brings them in, or says why they can't come.
 - What is wrong with the person's computer, such as a full disk, stands at the top of Today in one sentence, and goes away by itself.
 - Every page can be read without a script. Scripts draw the threads of the team and bring what is new, and only they can do something for the person.
 - Cookies don't care about ports, so every product that agents build can get to see the site's. That is why the cookie is only good for looking. The person's token is in the storage of the site, which other ports can't read, and the script sends it with whatever the person does. No page has it in it, except the one that a link opens once.
 - Dark or light, and calm (`prefers-reduced-motion`), are what the system says. There are no settings.
 - "New" means since the last visit. Coming back within half an hour is the same visit.
 - Of many, one sees the first few and a number. A page is the same size with a thousand tasks. Today shows six things: what can be seen is a picture, whatever has nothing to show is a line, and the rest is on the stairs.
-- Nothing is an empty box. A wish that came true in a step or two is what came of it, and an answer says what it answers.
+- Nothing is an empty box. A wish that came true in a step or two is what came of it, and an answer says what it answers. What several wishes led to is shown once, and the others are lines.
 - Who may see it is decided by the server, not here. A stranger sees one field, for the six digits that this person's own computer shows.
 - What agents write is data. It is escaped everywhere, and never becomes part of a script or a style.
 

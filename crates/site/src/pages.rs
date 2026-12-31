@@ -7,9 +7,9 @@ use crate::stairs::{flag, stairs, title, told};
 use crate::team::team;
 use knujia_core::Result;
 use knujia_core::ids::{ChangeId, TaskId};
-use knujia_core::time::Millis;
+use knujia_core::time::{Millis, now};
 use knujia_hub::Project;
-use knujia_hub::view::{self, Glance, Goal, Outcome, Proof, Since, Step, Today};
+use knujia_hub::view::{self, Glance, Goal, Moment, Outcome, Proof, Question, Since, Step, Team, Today};
 use maud::{Html, html};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,63 +57,108 @@ pub fn page(project: &Project, place: Place, since: Millis) -> Result<Page> {
         Place::Goals => {
             let mut all = project.goals(since)?;
             // With a single wish, Goals is that wish.
-            if all.len() == 1 { goal(project, &base, &all.remove(0), "What else do you want?", "") } else { Ok(goals(project, &base, &all)) }
+            match all.len() {
+                0 => Ok(Page { class: "wide", ..begin(project, &base, &project.team()?) }),
+                1 => goal(project, &base, &all.remove(0), NEXT, ""),
+                _ => Ok(goals(project, &base, &all)),
+            }
         }
         Place::Goal(id) => goal(project, &base, &project.goal(id, since)?, "What should they know?", &id.to_string()),
         Place::Team => {
             let found = project.team()?;
-            let quiet = found.at_work.is_empty();
             Ok(Page {
                 title: format!("Team · {}", project.name),
                 class: "wide",
                 own: &["team"],
-                parts: vec![("team", team(&base, &found, &project.crew()?, &project.candidates(), getting_ready(project)?))],
-                composer: quiet.then(|| wish("What do you want next?")),
+                parts: vec![("team", team(&base, &found, &project.crew()?, &project.newcomers()?, &at_it(project, &found)?, hindrance(project, &found)?.as_deref()))],
+                composer: Some(wish()),
             })
         }
         Place::Outcome(id) => outcome(project, &base, &project.outcome(id)?),
     }
 }
 
-/// A place to write for whoever is free first.
-fn wish(hint: &'static str) -> Composer {
-    Composer { hint, to: String::new(), about: String::new() }
+const NEXT: &str = "What do you want next?";
+
+/// A place to write for whoever is named in it, or else is free first.
+fn wish() -> Composer {
+    Composer { hint: NEXT, to: String::new(), about: String::new() }
+}
+
+/// Who is at it, in one sentence.
+fn at_it(project: &Project, team: &Team) -> Result<String> {
+    Ok(match &team.at_work[..] {
+        // Somebody may have been started, and hasn't taken anything up yet.
+        [] => project.crew()?.iter().find(|seat| seat.working).map_or_else(|| NOBODY.into(), |seat| format!("{} is at it.", seat.agent)),
+        [one] => format!("{} is at it.", one.face.name),
+        [one, _] => format!("{} and another are at it.", one.face.name),
+        [one, others @ ..] => format!("{} and {} others are at it.", one.face.name, count(others.len()).to_lowercase()),
+    })
+}
+
+/// Why nobody can be at it, if that is so.
+fn hindrance(project: &Project, team: &Team) -> Result<Option<String>> {
+    let crew = project.crew()?;
+    if !team.at_work.is_empty() || crew.iter().any(|seat| seat.working || seat.trouble.is_empty()) {
+        return Ok(None);
+    }
+    // Whoever wakes up first goes on first.
+    if let Some(seat) = crew.into_iter().min_by_key(|seat| seat.asleep_until.unwrap_or(Millis::MAX)) {
+        return Ok(Some(seat.trouble));
+    }
+    let all = project.candidates();
+    let nobody = !all.is_empty() && team.free.is_empty() && all.iter().all(|c| !c.ready);
+    Ok(nobody.then(|| all.into_iter().map(|c| c.trouble).collect::<Vec<_>>().join(" ")))
+}
+
+const NOBODY: &str = "Nobody is at it right now.";
+
+/// The product, as soon as there is anything of it that can be tried. It stands right below the headline, where one sees it without scrolling.
+fn thing(base: &str, moment: Option<&Moment>) -> Html {
+    html! {
+        @if let Some(m) = moment { p class="thing" { a class="primary" href={ (base) "/try" @if let Some(at) = &m.at { "?at=" (at) } } { "Try it" } } }
+    }
 }
 
 // --- Today ---
 
 fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
     let t = project.today(since)?;
+    let found = project.team()?;
     if t.untouched {
-        return Ok(begin(project, base, &t));
+        return Ok(begin(project, base, &found));
     }
-    let better = t.better.len();
-    let asks = html! { @for q in &t.questions { (ask(base, q)) } };
+    let (open, answered): (Vec<_>, Vec<_>) = t.questions.iter().partition(|q| q.answer.is_none());
+    let asks = |all: &[&Question]| html! { @for q in all { (ask(base, q)) } };
+    let moments = project.moments()?;
+    let thing = thing(base, moments.iter().find(|m| m.at.is_none()).or(moments.first()));
+    let why = hindrance(project, &found)?;
+    let (is_stopped, lead) = (why.is_some(), why.map_or_else(|| at_it(project, &found), Ok)?);
     Ok(Page {
         title: format!("Today · {}", project.name),
         class: "wide",
         own: &["today", "outcome"],
         parts: vec![
+            ("asks", asks(&open)),
             ("news", html! {
                 // What only the owner of this computer can do something about. It goes away by itself.
-                @if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
-                (if better > 0 { news(base, &t) } else { quiet(&t, getting_ready(project)?) })
+                @if project.is_damaged() { div class="notice" { p { "Something in " (project.name) " is damaged." } (go_back(&project.name, project.copied())) } }
+                @else if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
+                @if !t.better.is_empty() { (news(base, &t, &thing)) } @else if open.is_empty() { (quiet(&found, is_stopped, &lead, &thing)) } @else { (thing) }
             }),
-            ("asks", asks),
-            ("thing", html! { @if t.can_try { section class="thing" { h2 { "This is how it is now." } a class="primary" href={ (base) "/try" } { "Try it" } } } }),
+            ("answered", asks(&answered)),
             ("said", feed(&project.said(view::Place::Today(since))?, false)),
         ],
-        composer: Some(wish("What do you want next?")),
+        composer: Some(wish()),
     })
 }
 
-fn news(base: &str, t: &Today) -> Html {
+fn news(base: &str, t: &Today, thing: &Html) -> Html {
     let n = t.better.len();
     // What can be seen comes first, and whatever has nothing to show is only a line.
     let (cards, lines): (Vec<&Outcome>, Vec<&Outcome>) = t.better.iter().partition(|o| o.proof.is_some());
     let cards = &cards[..cards.len().min(SIX)];
     let lines = &lines[..lines.len().min(SIX - cards.len())];
-    let more = n - cards.len() - lines.len();
     let when = match t.since {
         Since::Night => " while you slept",
         Since::Away => " while you were away",
@@ -122,9 +167,9 @@ fn news(base: &str, t: &Today) -> Html {
     html! {
         header {
             h1 { (count(n)) @if n == 1 { " thing" } @else { " things" } " got better" (when) "." }
+            (thing)
             @if !cards.is_empty() { ul class="better" { @for o in cards { (card(base, o)) } } }
             @if !lines.is_empty() { ul class="lines" { @for o in lines { li data-key={ "line" (o.id.0) } { a href={ (base) "/outcome/" (o.id.0) } { (mark(o.who.n, "landed", "", None)) b { (o.title) } } } } } }
-            @if more > 0 { a class="more" href={ (base) "/goals" } { (more) " more" } }
         }
     }
 }
@@ -141,27 +186,14 @@ fn card(base: &str, o: &Outcome) -> Html {
     }
 }
 
-/// Somebody has been started, and hasn't taken anything up yet.
-fn getting_ready(project: &Project) -> Result<Option<String>> {
-    let Some(seat) = project.crew()?.into_iter().find(|seat| seat.working) else { return Ok(None) };
-    let is_at_work = project.team()?.at_work.iter().any(|w| w.face.name == seat.agent);
-    Ok((!is_at_work).then(|| format!("{} is getting ready.", seat.agent)))
-}
-
-fn quiet(t: &Today, ready: Option<String>) -> Html {
-    let who = t.at_work.first().or(t.next.as_ref());
-    let lead = match &t.at_work[..] {
-        [] => ready.unwrap_or_else(|| "Nobody is at it right now.".into()),
-        [one] => format!("{} is still at it.", one.name),
-        [one, _] => format!("{} and another are still at it.", one.name),
-        [one, others @ ..] => format!("{} and {} others are still at it.", one.name, count(others.len()).to_lowercase()),
-    };
-    alone(who.map_or(0, |f| f.n), who.map_or("gone", |f| f.mood.word()), "Nothing new yet.", &lead)
+fn quiet(team: &Team, is_stopped: bool, lead: &str, thing: &Html) -> Html {
+    let who = team.at_work.first().map(|w| &w.face).or(team.free.first());
+    alone(who.map_or(0, |f| f.n), who.map_or("gone", |f| if is_stopped { "asleep" } else { f.mood.word() }), "Nothing new yet.", lead, thing)
 }
 
 /// The first minute: one field, and someone waiting for it.
-fn begin(project: &Project, base: &str, t: &Today) -> Page {
-    let n = t.next.as_ref().map_or(0, |f| f.n);
+fn begin(project: &Project, base: &str, team: &Team) -> Page {
+    let n = team.free.first().or(team.at_work.first().map(|w| &w.face)).map_or(0, |f| f.n);
     let field = html! {
         form class="begin" method="post" action={ (base) "/wish" } data-then={ (base) "/goals" } {
             (mark(n, "waiting", "huge", None))
@@ -184,37 +216,32 @@ fn goals(project: &Project, base: &str, all: &[Goal]) -> Page {
         n => format!("{} wishes came true.", count(n)),
     };
     let listed: Vec<&Goal> = all.iter().filter(|g| !g.reached).chain(all.iter().filter(|g| g.reached).take(MANY)).collect();
-    // What made several wishes come true is shown with the first of them. The others say it.
-    let is_known = |i: usize, o: &Outcome| listed[..i].iter().any(|g| g.shown.as_ref().is_some_and(|before| before.id == o.id));
+    // What made several wishes come true is shown with the first of them. The others are only a line.
+    let is_known = |i: usize, g: &Goal| g.shown.as_ref().is_some_and(|o| listed[..i].iter().any(|g| g.shown.as_ref().is_some_and(|before| before.id == o.id)));
+    let (lines, large): (Vec<_>, Vec<_>) = listed.iter().copied().enumerate().partition(|(i, g)| is_known(*i, g));
     let list = html! {
-        @if all.is_empty() {
-            section class="none" {
-                div class="hill" { (mark(0, "waiting", "huge stands", None)) (flag()) }
-                h1 { "What do you want to have?" }
-            }
-        } @else {
-            header { h1 { (title_of(all.iter().filter(|g| g.reached).count())) } }
-            ol class="goals" {
-                @for (i, g) in listed.iter().enumerate() {
-                    li class=[(i == 0 && g.shown.is_none()).then_some("lead-on")] data-key={ "goal" (g.id.0) } { a class="goal" href={ (base) "/goal/" (g.id.0) } {
-                        h2 { "“" (title(&g.wish)) "”" }
-                        @match &g.shown {
-                            Some(o) => div class="card" { div class="made" { span class="on" { (mark(o.who.n, "landed", "stands", None)) (flag()) }
-                                @if o.proof.is_none() || is_known(i, o) { div class="stage words" { p { (o.title) } } } @else { (stage(base, o, true)) }
-                            } },
-                            None => (stairs(g, None)),
-                        }
-                    } }
-                }
+        header { h1 { (title_of(all.iter().filter(|g| g.reached).count())) } }
+        ol class="goals" {
+            @for (i, g) in large {
+                li class=[(i == 0 && g.shown.is_none()).then_some("lead-on")] data-key={ "goal" (g.id.0) } { a class="goal" href={ (base) "/goal/" (g.id.0) } {
+                    h2 { "“" (title(&g.wish)) "”" }
+                    @match &g.shown {
+                        Some(o) => div class="card" { div class="made" { span class="on" { (mark(o.who.n, "landed", "stands", None)) (flag()) }
+                            @if o.proof.is_none() { div class="stage words" { p { (o.title) } } } @else { (stage(base, o, true)) }
+                        } },
+                        None => (stairs(g, None)),
+                    }
+                } }
             }
         }
+        @if !lines.is_empty() { ul class="lines" { @for (_, g) in lines { li data-key={ "goal" (g.id.0) } { a href={ (base) "/goal/" (g.id.0) } { @if let Some(o) = &g.shown { (mark(o.who.n, "landed", "", None)) } b { "“" (title(&g.wish)) "”" } } } } } }
     };
     Page {
         title: format!("Goals · {}", project.name),
         class: "wide",
         own: &["goals", "outcome"],
         parts: vec![("goals", list)],
-        composer: Some(wish(if all.is_empty() { "I want…" } else { "What else do you want?" })),
+        composer: Some(wish()),
     }
 }
 
@@ -223,15 +250,21 @@ fn goal(project: &Project, base: &str, g: &Goal, hint: &'static str, to: &str) -
     // What is new plays once: the browser remembers what it has shown.
     let new = g.steps.iter().rev().find(|s| s.is_new).and_then(|s| s.change);
     let seen = g.shown.as_ref().filter(|o| o.proof.is_some());
-    let rest = getting_ready(project)?.unwrap_or_else(|| "Nobody is on it right now.".into());
-    let hint = if g.reached { "What do you want next?" } else { hint };
+    let found = project.team()?;
+    // Whoever is at work now is on something else.
+    let rest = if found.at_work.is_empty() { hindrance(project, &found)?.map_or_else(|| at_it(project, &found), Ok)? } else { NOBODY.into() };
+    let hint = if g.reached { NEXT } else { hint };
+    let moments = project.moments()?;
+    // What somebody is making, and then the thing itself, if nothing else shows it.
+    let who = if g.reached { None } else { g.who.as_ref().map(|who| &who.name) };
+    let moment = moments.iter().find(|m| m.at.as_ref() == who).filter(|_| who.is_some() || g.reached && seen.is_none());
     Ok(Page {
         title: format!("{} · {}", title(&g.wish), project.name),
         class: "wide",
         own: if seen.is_some() { &["goals", "outcome"] } else { &["goals"] },
         parts: vec![
             ("goal", html! {
-                header { h1 class=[(g.wish.chars().count() > 80).then_some("long")] { "“" (g.wish) "”" } }
+                header { h1 class=[(g.wish.chars().count() > 80).then_some("long")] { "“" (g.wish) "”" } (thing(base, moment)) }
                 @if let Some(o) = seen {
                     div class="proof wished" { (flag()) (stage(base, o, false)) p class="told" { b { a href={ (base) "/outcome/" (o.id.0) } { (o.title) } } span { (o.say) } } }
                 } @else { section class="one" data-play=[new.map(|_| if g.reached { "reached" } else { "step" })] data-new=[new.map(|id| id.0)] {
@@ -257,7 +290,6 @@ fn outcome(project: &Project, base: &str, o: &Outcome) -> Result<Page> {
                 Some(Proof::Scene(_)) => (scene(base, o)),
                 _ => (stage(base, o, false)),
             }
-            @if matches!(o.proof, Some(Proof::Clip(_))) { button class="btn soft again" type="button" hidden { "Again" } }
             @if matches!(o.proof, Some(Proof::Pair(..))) {
                 fieldset class="which" {
                     legend class="skip" { "Which one you see" }
@@ -265,7 +297,7 @@ fn outcome(project: &Project, base: &str, o: &Outcome) -> Result<Page> {
                     label { input type="radio" name="which" value="now" checked; "Now" }
                 }
             }
-            @if let Some(way) = &o.instead { (fork(way)) }
+            @if let Some(way) = &o.instead { (fork(way, o.who.n)) }
         }
     };
     Ok(Page {
@@ -287,10 +319,10 @@ fn scene(base: &str, o: &Outcome) -> Html {
 
 /// Another way was possible: theirs goes on in their colour, the other one ends. Whoever would
 /// rather have it only has to send the sentence.
-fn fork(way: &str) -> Html {
+fn fork(way: &str, who: u32) -> Html {
     let (what, because) = way.find(" because").map_or((way, ""), |at| (way[..at].trim_end_matches(','), way[at..].trim_start()));
     html! {
-        section class="fork" aria-label="Another way was possible" {
+        section class="fork" style={ "--agent:" (crate::marks::colour(who)) } aria-label="Another way was possible" {
             svg viewBox="0 0 400 96" aria-hidden="true" { path class="ended" pathLength="1" d="M200 26C200 66 300 44 300 94" {} path class="taken" pathLength="1" d="M200 26C200 66 100 44 100 94" {} path class="trunk" d="M200 0V27" {} }
             p { b { "This way" } }
             label for="say" data-write={ "I’d rather have it like this: " (what) } { b { (what) } @if !because.is_empty() { small { "Not taken, " (because) } } }
@@ -301,24 +333,28 @@ fn fork(way: &str) -> Html {
 // --- Outside of a project ---
 
 /// Every project is a stage, and whoever works there stands on it.
-pub fn projects(all: &[(String, Glance)], hour: i32) -> Page {
+pub fn projects(all: &[(Option<Glance>, String)], hour: i32) -> Page {
     let greeting = match hour {
         4..12 => "Good morning.",
         12..18 => "Hello.",
         _ => "Good evening.",
     };
-    let news = |g: &Glance| match g.better {
-        _ if g.asks => "There is a question for you".to_string(),
-        0 => String::new(),
-        1 => "One thing got better".into(),
-        n => format!("{} things got better", count(n)),
+    let news = |g: &Option<Glance>| match g {
+        None => "It can’t be opened".to_string(),
+        Some(g) if g.asks => "There is a question for you".into(),
+        Some(g) => match g.better {
+            0 => String::new(),
+            1 => "One thing got better".into(),
+            n => format!("{} things got better", count(n)),
+        },
     };
     let list = html! {
-        header { h1 { (greeting) } }
+        // Where there is news, that is the greeting.
+        header class=[all.iter().any(|(g, _)| !news(g).is_empty()).then_some("unseen")] { h1 { (greeting) } }
         ul class="projects" {
-            @for (name, g) in all {
+            @for (g, name) in all {
                 li { a href={ "/p/" (name) } {
-                    @if !g.team.is_empty() { span class="cast" { @for face in g.team.iter().take(8) { (mark(face.n, face.mood.word(), "stands", None)) } } }
+                    @if let Some(g) = g.as_ref().filter(|g| !g.team.is_empty()) { span class="cast" { @for face in g.team.iter().take(SIX) { (mark(face.n, face.mood.word(), "stands", None)) } } }
                     span class="stage" { b { (name) } @if !news(g).is_empty() { span { (news(g)) } } }
                 } }
             }
@@ -333,14 +369,35 @@ pub fn sign_in() -> Page {
         form class="begin" action="/in" {
             (mark(0, "waiting", "huge", None))
             h1 { label for="code" { "Which number does your computer show?" } }
-            p class="lead" { "Ask any of your agents there for it." }
+            p class="lead" { "Type knujia there, in the folder of your project." }
             input class="digits" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus;
         }
     };
     Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("door", form)], composer: None }
 }
 
+/// The hub begins again for it. The script waits for that, and then loads the page.
+fn go_back(name: &str, copied: Option<Millis>) -> Html {
+    let Some(at) = copied else { return html! { p { "It is too new to have an earlier state. Your agents still have their files: ask one of them to begin it again." } } };
+    let ago = match (now() - at) / 3_600_000 {
+        ..1 => "less than an hour ago".to_string(),
+        1 => "an hour ago".into(),
+        hours @ 2..48 => format!("{hours} hours ago"),
+        hours => format!("{} days ago", hours / 24),
+    };
+    html! {
+        p { "It can go back to how it was " (ago) ". What was done since then may have to be done again." }
+        form class="plain" method="post" action={ "/p/" (name) "/back" } data-again="" { button class="primary" { "Bring it back" } }
+    }
+}
+
+/// For a project that can't be opened any more.
+pub fn damaged(name: &str, copied: Option<Millis>) -> Page {
+    let door = html! { section class="quiet" { (mark(0, "stuck", "huge", None)) h1 { (name) " can’t be opened." } div class="lead" { (go_back(name, copied)) } } };
+    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", door)], composer: None }
+}
+
 /// For what isn't there.
 pub fn door(state: &str, title: &str, lead: &str) -> Page {
-    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", alone(0, state, title, lead))], composer: None }
+    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", alone(0, state, title, lead, &html! {}))], composer: None }
 }

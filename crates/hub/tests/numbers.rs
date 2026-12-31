@@ -7,8 +7,8 @@ use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::wire::{Blobs, Desk, Read};
 use knujia_core::Hash;
-use knujia_hub::project::NewChange;
 use knujia_hub::{Caller, Hub, Project};
+use knujia_hub::rows::{Change, ChangeKind};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -93,7 +93,7 @@ fn hooks() {
     agents.iter_mut().skip(1).for_each(|a| a.tree = first.tree);
     let mut times = vec![];
     for (i, a) in agents.iter_mut().enumerate() {
-        times.push(a.call(&project, "start", json!({ "title": format!("Work {i}") }), &[], vec![]).1);
+        times.push(a.call(&project, "start", json!({ "what": format!("Work {i}") }), &[], vec![]).1);
     }
     show("start with a title", times);
 
@@ -113,14 +113,21 @@ fn hooks() {
         }
     }
     show("after an edit", times);
-    show("before an edit", agents.iter_mut().enumerate().map(|(i, a)| a.call(&project, "keep", json!({ "moment": "before", "about": format!("{}:38-39", path(50_000 + i / 5)) }), &[], vec![]).1).collect());
+    let again = |(i, a): (usize, &mut Agent)| a.call(&project, "keep", after(), &[(path(50_000 + i / 5), text(50_000 + i / 5, "", "let _ = 2;"))], vec![]).1;
+    show("after an edit, when everybody else has edits too", agents.iter_mut().enumerate().map(again).collect());
+    let tasks: Vec<Value> = (0..60).map(|i| json!({ "title": format!("Better {}", path(50_000 + i)) })).collect();
+    first.call(&project, "task", json!({ "tasks": tasks }), &[], vec![]);
+    let newcomer = |i: usize| Agent { tree: first.tree, ..agent(format!("new-{i}"), 1000 + i) };
+    show("start without words, when everybody else has edits", (0..20).map(|i| newcomer(i).call(&project, "start", json!({}), &[], vec![]).1).collect());
+    let project = Hub::open(home.path()).unwrap().project("large").unwrap();
+    show("the first one after the hub has begun again", vec![newcomer(20).call(&project, "start", json!({}), &[], vec![]).1]);
     show("after a read", agents.iter_mut().enumerate().map(|(i, a)| a.call(&project, "keep", after(), &[], reads(30_000 + i, 1)).1).collect());
     show("after anything else", (0..5).flat_map(|_| agents.iter_mut().map(|a| a.call(&project, "keep", after(), &[], vec![]).1).collect::<Vec<_>>()).collect());
 
     let mut landing = vec![];
     let (mut hooks, mut heard) = (vec![], 0);
     for n in 0..10 {
-        first.call(&project, "start", json!({ "title": format!("Landing {n}") }), &[], vec![]);
+        first.call(&project, "start", json!({ "what": format!("Landing {n}") }), &[], vec![]);
         let edits: Vec<_> = [3, 5, 70_000 + n].iter().map(|i| (path(*i), text(*i, &format!(", wait{n}: u8"), "let _ = 1;"))).collect();
         landing.push(first.call(&project, "land", land.clone(), &edits, vec![]).1);
         for a in &mut agents {
@@ -152,7 +159,7 @@ fn lookups() {
             let edits: Edits = (0..FILES).map(|i| { let text = format!("//! {}\n\n{}", sentence(i), text(i, "", &format!("take_{}(count);", i / 2))); (path(i), Some(FileRef { kind: Kind::File, hash: draft.put_blob(text.into_bytes()) })) }).collect();
             let tree = draft.apply(*EMPTY_TREE, &edits)?.tree;
             tx.put(&tx.pack(draft.new)?)?;
-            let first = tx.add_change(NewChange { tree, summary: "Everything".into(), ..NewChange::default() })?;
+            let first = tx.add_change(Change { summary: "Everything".into(), ..Change::new(ChangeKind::Land, tree) })?;
             for i in 0..FILES {
                 tx.run(
                     "INSERT INTO changes (id, hash, tree, kind, agent, model, summary, why, ruled_out, people, detail, at) VALUES (?1, ?2, ?3, 'land', ?4, '', ?5, ?6, '', '', '{}', 0)",
@@ -175,4 +182,26 @@ fn lookups() {
         times.sort();
         println!("show {what}: {:.1?}", times[10]);
     }
+}
+
+/// Two agents who rename something in all 100,000 files: what each of them hears of the other.
+#[test]
+#[ignore = "takes a minute, and only says something with --release"]
+fn together() {
+    let home = tempfile::tempdir().unwrap();
+    let project = Hub::open(home.path()).unwrap().create("large").unwrap();
+    let agent = |name: &str, i: u64| Agent { who: Caller { name: name.into(), model: "m".into(), session: name.into(), person: false }, tree: *EMPTY_TREE, workspace: None, stamp: i };
+    let all = |body: &str| (0..FILES).map(|i| (path(i), text(i, "", body))).collect::<Vec<_>>();
+    let (mut ann, mut ben) = (agent("ann", 1), agent("ben", 2));
+    ann.call(&project, "land", json!({ "summary": "All", "why": "-" }), &all("let _ = 1;"), vec![]);
+    ben.tree = ann.tree;
+    for a in [&mut ann, &mut ben] {
+        a.call(&project, "start", json!({ "what": "Two everywhere" }), &[], vec![]);
+        a.call(&project, "keep", json!({ "moment": "after" }), &all("let _ = 2;"), vec![]);
+    }
+    let again = |n| ben.call(&project, "keep", json!({ "moment": "after" }), &[(path(n), text(n, "", "let _ = 3;"))], vec![]).1;
+    let times: Vec<Took> = (0..5).map(again).collect();
+    // Ten times what it takes. Comparing each file with each took 45 seconds.
+    assert!(times.iter().all(|t| t.cpu < Duration::from_millis(500)));
+    show("after an edit, when both have changed every file", times);
 }

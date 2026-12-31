@@ -9,6 +9,12 @@ mod meaning;
 mod outline;
 mod read;
 mod tree;
+mod weaker;
+
+pub use weaker::{tests_less, weaker};
+
+pub use outline::{changes, outline};
+pub use read::uses;
 
 use knujia_core::merge::Syntax;
 use std::fmt;
@@ -46,11 +52,6 @@ pub struct Symbol {
     /// the same between runs, so they can be stored.
     pub usage: u64,
     pub inside: u64,
-}
-
-/// What is in a file, in its order. What is inside a type comes after it. Nothing from inside a function.
-pub fn outline(path: &str, text: &[u8]) -> Vec<Symbol> {
-    outline::outline(path, text)
 }
 
 /// The innermost symbol at a line.
@@ -163,14 +164,6 @@ fn parameters(before: &str, after: &str) -> Option<String> {
     left.peek().is_none().then(|| format!("no {} any more", gone.join(", ")))
 }
 
-/// What changed between two versions of a file, by their outlines, in the order of the new one, then
-/// what is gone. Comments and formatting don't count, and neither does moving something elsewhere in
-/// the file. It costs next to nothing: reading the code for the outline is what takes time, so keep
-/// those.
-pub fn changes(before: &[Symbol], after: &[Symbol]) -> Vec<SymbolChange> {
-    outline::changes(before, after)
-}
-
 /// A place where a name is called or referred to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Use {
@@ -180,26 +173,14 @@ pub struct Use {
     pub line: usize,
 }
 
-/// Which names a file uses that something else could define: calls, types and imports. In its order,
-/// each name once per line.
-pub fn uses(path: &str, text: &[u8]) -> Vec<Use> {
-    read::uses(path, text)
-}
-
-/// The first place where a file can't be read as its language.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Broken {
-    pub line: usize,
-    /// What is wrong there, for whoever has to repair it: `missing "}"`, `can't read "fn fn"`.
-    pub what: String,
-}
-
-/// What a change broke. `None` if the file is fine, or if that can't be said: no grammar reads
-/// everything that is right (3% of real Rust files), so what couldn't be read before the change
-/// either isn't held against it. For a new file, `before` is empty.
-pub fn broken(path: &str, before: &[u8], after: &[u8]) -> Option<Broken> {
-    let broken = read::broken(path, after)?;
-    read::broken(path, before).is_none().then_some(broken)
+/// Whether a change broke a file. No grammar reads everything that is right (3% of real Rust files),
+/// so what couldn't be read before the change either isn't held against it. For a new file, `before`
+/// is empty.
+pub fn breaks(path: &str, before: &[u8], after: &[u8]) -> bool {
+    // Whoever hasn't run the preprocessor can't say whether C is right: every other header would be
+    // reported.
+    let is_broken = |text| tree::parse(path, text).is_some_and(|parsed| parsed.tree.root_node().has_error() && !parsed.language.preprocessed);
+    is_broken(after) && !is_broken(before)
 }
 
 /// Merges by meaning: pass it as `merge::Options::syntax`.
@@ -215,5 +196,9 @@ impl Syntax for Meaning {
 
     fn merge(&self, path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
         meaning::merge(path, base, yours, trunk)
+    }
+
+    fn is_sound(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
+        meaning::is_sound(path, versions, merged, collided)
     }
 }

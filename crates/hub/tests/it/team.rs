@@ -2,6 +2,7 @@
 
 use crate::world::World;
 use knujia_hub::Newcomer;
+use serde_json::json;
 
 fn new(model: &str, session: &str) -> Newcomer {
     Newcomer { model: model.into(), session: session.into(), ..Newcomer::default() }
@@ -44,9 +45,49 @@ fn whoever_is_silent_is_gone_and_the_keeper_does_not_count() {
     let heard = |agent: &str| world.project.silence(agent);
     std::thread::sleep(std::time::Duration::from_millis(20));
     let before = heard("ann");
-    ann.ok("keep", serde_json::json!({}));
+    ann.ok("keep", json!({}));
     assert!(heard("ann") >= before, "the keeper isn't her");
+    let edited = std::time::Instant::now();
     ann.write("a.txt", "a\n");
-    ann.ok("keep", serde_json::json!({}));
-    assert!(heard("ann") < before, "but somebody has edited this");
+    ann.ok("keep", json!({}));
+    assert!(heard("ann") <= edited.elapsed(), "but somebody has edited this");
+}
+
+#[test]
+fn whoever_was_gone_before_the_hub_started_is_still_gone() {
+    let world = World::new();
+    let (mut ann, mut bob) = (world.agent("ann"), world.agent("bob"));
+    ann.start("One");
+    world.time_out();
+    bob.ok("show", json!({}));
+    world.project.tick().unwrap();
+    let world = world.restart();
+    assert!(!world.project.is_here("ann") && world.project.is_here("bob"));
+    ann.follow(&world);
+    ann.ok("show", json!({}));
+    assert!(world.project.is_here("ann"), "she has come back");
+}
+
+#[test]
+fn a_hub_that_was_gone_twice_makes_nobody_silent() {
+    let world = World::new();
+    let (mut ann, mut bob) = (world.agent("ann"), world.agent("bob"));
+    ann.start("One");
+    bob.ok("show", json!({}));
+    world.project.tick().unwrap();
+    // Two hours without a hub: what the database knows is that much older by then.
+    world.project.write(|tx| tx.run("UPDATE agents SET seen = seen - 7200000", ()).map(drop)).unwrap();
+    let world = world.restart();
+    bob.follow(&world);
+    bob.ok("show", json!({}));
+    world.project.tick().unwrap();
+    let world = world.restart();
+    assert!(world.project.is_here("ann") && world.project.is_here("bob"), "{:?}", world.project.silence("ann"));
+    // Who falls silent now is still seen to be gone after the next one.
+    world.project.let_pass(knujia_hub::team::PATIENCE);
+    bob.follow(&world);
+    bob.ok("show", json!({}));
+    world.project.tick().unwrap();
+    let world = world.restart();
+    assert!(!world.project.is_here("ann") && world.project.is_here("bob"));
 }

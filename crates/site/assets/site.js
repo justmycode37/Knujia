@@ -14,7 +14,7 @@ const moves = {};
 const born = new WeakMap(), remember = (el) => $$('[data-key]', el).forEach((k) => born.set(k, k.outerHTML));
 remember(document);
 /** Somebody is in the middle of something there. */
-const busy = (el) => $(':popover-open, details[open]', el) || $$('input[name=text], textarea', el).some((field) => field.value || field === document.activeElement);
+const busy = (el) => $(':popover-open', el) || $$('input[name=text], textarea', el).some((field) => field.value || field === document.activeElement);
 const later = new Map();
 function swap(name, html) {
   const old = document.getElementById(name), fresh = make(html);
@@ -57,6 +57,17 @@ document.addEventListener('visibilitychange', () => {
 addEventListener('pageshow', connect);
 addEventListener('pagehide', () => stream?.close());
 
+// The hub begins again. Until then there is no page, or still the old one.
+async function back(form) {
+  stream?.close();
+  form.parentElement.innerHTML = '<p role="status">It’s coming back. This takes a few seconds.</p>';
+  for (let tries = 0, page = ''; tries < 40 && (!page || page.includes(' data-again=""')); tries++) {
+    await new Promise((done) => setTimeout(done, 1000));
+    page = await fetch(location.href).then((answer) => answer.text(), () => '');
+  }
+  location.reload();
+}
+
 // --- Writing ---
 const composer = $('.composer'), box = $('.composer textarea');
 document.addEventListener('submit', async (e) => {
@@ -67,8 +78,11 @@ document.addEventListener('submit', async (e) => {
   $('.trouble', form)?.remove();
   if (form.dataset.then) stream?.close();   // what comes of it is on another page
   const words = new URLSearchParams(new FormData(form, e.submitter)), text = field?.value.trim();
+  if (e.submitter) e.submitter.disabled = true;   // once is enough
   const answer = await fetch(form.action, { method: 'POST', body: words, headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
+  if (e.submitter) e.submitter.disabled = false;
   if (answer?.ok && form.dataset.then) return location.assign(form.dataset.then);
+  if (answer?.ok && 'again' in form.dataset) return back(form);
   if (!answer?.ok) {
     const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Send it again.</p>');
     if (answer?.status === 401) trouble.innerHTML = 'This browser has to <a href="/in">come in</a> again.';
@@ -76,7 +90,7 @@ document.addEventListener('submit', async (e) => {
     if (answer?.status === 409 && form.matches('.plain')) trouble.textContent = await answer.text();
     return form.prepend(trouble);
   }
-  if (form.matches('.plain')) form.closest('[popover]').hidePopover();
+  if (form.matches('.plain')) form.closest('[popover]')?.hidePopover();
   if (field) { field.value = ''; field.dispatchEvent(new Event('input', { bubbles: true })); }
   if (field && (form.matches('.pin') || form.closest('.with'))) {
     const said = make('<p class="bubble fresh"></p>');
@@ -84,7 +98,6 @@ document.addEventListener('submit', async (e) => {
     form.dispatchEvent(new Event('sent'));
   }
   if (form === composer) to_end = true;
-  $$('details[open]', form).forEach((d) => (d.open = false));
   document.activeElement?.matches('.option') && document.activeElement.blur();
   connect();
 });

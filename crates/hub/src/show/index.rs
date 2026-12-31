@@ -5,20 +5,13 @@
 //! file of its own beside the project: nobody waits for it when they save or land, and whoever
 //! deletes it loses nothing.
 
-use super::{readable, words};
+use super::*;
 use crate::db::Db;
 use crate::project::Project;
-use crate::rows::Json;
-use knujia_core::diff::is_text;
-use knujia_core::objects::{EMPTY_TREE, Source, diff_trees};
-use knujia_core::{Hash, Result};
 use parking_lot::{Mutex, RwLock};
-use rayon::prelude::*;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 const STEPS: &[&str] = &["
     CREATE VIRTUAL TABLE words USING fts5(text, content='', contentless_delete=1, detail=none, tokenize=\"unicode61 remove_diacritics 0 tokenchars '_'\");
@@ -38,7 +31,15 @@ pub enum Kind {
 
 const IDS: i64 = 1 << 48;
 
-/// How far the index has come.
+/// How to read what was said: ids, and texts, after the last one that is known. Tasks change, so for
+/// them it is the last one of a moment.
+const TEXTS: [(Kind, &str); 3] = [
+    (Kind::Change, "SELECT 0, id, agent || ' ' || summary || ' ' || why || ' ' || ruled_out || ' ' || people FROM changes WHERE ?1 = 0 AND id > ?2 ORDER BY id LIMIT 1000"),
+    (Kind::Message, "SELECT 0, id, sender || ' ' || text FROM messages WHERE ?1 = 0 AND id > ?2 ORDER BY id LIMIT 1000"),
+    (Kind::Task, "SELECT updated, id, title || ' ' || spec || ' ' || wish || ' ' || result FROM tasks WHERE (updated, id) > (?1, ?2) ORDER BY updated, id LIMIT 1000"),
+];
+
+/// How far the index has come. If it was written by a hub that had another one, it is made anew.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct State {
     /// The snapshot whose files are in it.
@@ -46,15 +47,13 @@ struct State {
     /// The one it is on its way to, and the last path that is done.
     to: Hash,
     done: String,
-    change: i64,
-    message: i64,
-    /// Tasks change, so for them it is a time, and the last one of that moment.
-    task: (i64, i64),
+    /// The last of each of the [`TEXTS`].
+    texts: [(i64, i64); 3],
 }
 
 impl Default for State {
     fn default() -> State {
-        State { tree: *EMPTY_TREE, to: *EMPTY_TREE, done: String::new(), change: 0, message: 0, task: (0, 0) }
+        State { tree: *EMPTY_TREE, to: *EMPTY_TREE, done: String::new(), texts: [(0, 0); 3] }
     }
 }
 
@@ -69,8 +68,6 @@ pub struct Index {
 const BATCH: usize = 100;
 /// So many new files come when a project is brought in.
 const MANY: usize = 5000;
-/// Rows of other tables that are read in one go.
-const ROWS: usize = 1000;
 
 impl Index {
     pub fn open(project: &Path) -> Result<Index> {
@@ -110,12 +107,7 @@ impl Index {
     }
 
     fn files(&self, project: &Project, state: &mut State, end: Instant) -> Result<()> {
-        let head = project.read(|view| {
-            if !view.has(state.tree, true)? || !view.has(state.to, true)? {
-                return Err(knujia_core::err!("unknown_snapshot", "The index belongs to another project."));
-            }
-            Ok(view.head()?.tree)
-        })?;
+        let head = project.read(|view| view.head())?.tree;
         loop {
             if state.tree == state.to {
                 if state.to == head {
@@ -151,35 +143,20 @@ impl Index {
     }
 
     fn texts(&self, project: &Project, state: &mut State, end: Instant) -> Result<()> {
-        loop {
-            let mut rows: Vec<(i64, String)> = vec![];
-            let mut add = |kind, id, text: String| rows.push((row(kind, id), distinct(words::of(&text))));
-            project.read(|view| {
-                let most = ROWS as i64;
-                let changes = "SELECT id, agent || ' ' || summary || ' ' || why || ' ' || ruled_out || ' ' || people FROM changes WHERE id > ?1 ORDER BY id LIMIT ?2";
-                for (id, text) in view.rows::<(i64, String)>(changes, (state.change, most))? {
-                    add(Kind::Change, id, text);
-                    state.change = id;
-                }
-                for (id, text) in view.rows::<(i64, String)>("SELECT id, sender || ' ' || text FROM messages WHERE id > ?1 ORDER BY id LIMIT ?2", (state.message, most))? {
-                    add(Kind::Message, id, text);
-                    state.message = id;
-                }
-                let tasks = "SELECT id, title || ' ' || spec || ' ' || wish || ' ' || result, updated FROM tasks WHERE (updated, id) > (?1, ?2) ORDER BY updated, id LIMIT ?3";
-                for (id, text, updated) in view.rows::<(i64, String, i64)>(tasks, (state.task.0, state.task.1, most))? {
-                    add(Kind::Task, id, text);
-                    state.task = (updated, id);
-                }
-                Ok(())
-            })?;
-            if !rows.is_empty() {
-                self.write(&rows, state)?;
-            }
+        for (i, (kind, sql)) in TEXTS.into_iter().enumerate() {
             // At least once, however little time there is: what was just said has to be found.
-            if rows.len() < ROWS || Instant::now() > end {
-                return Ok(());
+            loop {
+                let found = project.read(|view| view.rows::<(i64, i64, String)>(sql, state.texts[i]))?;
+                let Some(last) = found.last() else { break };
+                state.texts[i] = (last.0, last.1);
+                let rows: Vec<_> = found.iter().map(|(_, id, text)| (row(kind, *id), distinct(words::of(text)))).collect();
+                self.write(&rows, state)?;
+                if Instant::now() > end {
+                    break;
+                }
             }
         }
+        Ok(())
     }
 
     fn write(&self, rows: &[(i64, String)], state: &State) -> Result<()> {
@@ -240,8 +217,9 @@ fn row(kind: Kind, id: i64) -> i64 {
 /// Everything a file can be found by.
 fn file_words(path: &str, text: &[u8]) -> String {
     let mut found = words::of(path);
-    found.push(words::file_name(path));
-    found.extend(path.split('/').rev().skip(1).map(words::dir_name));
+    found.extend(path.split('/').map(words::path_part));
+    found.extend(path.rsplit('/').next().and_then(|name| name.rsplit_once('.')).map(|(stem, _)| words::path_part(stem)));
+    found.extend(path.match_indices('/').map(|(at, _)| words::path(&path[..at])).chain([words::path(path)]));
     if is_text(text) {
         found.extend(words::of(&readable(text)));
         for name in knujia_code::outline(path, text).iter().filter_map(|s| words::last_name(&s.name)) {

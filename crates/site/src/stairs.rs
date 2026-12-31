@@ -65,7 +65,9 @@ pub fn stairs(goal: &Goal, way: Option<Way>) -> Html {
         });
         let hole = (s.state == StepState::Failed).then(|| high[i].min(*high.get(i + 1).unwrap_or(&high[i])) / 2.0 / high[i]);
         let inside = html! { @if label { b { (shown) } } };
-        let name = if all.is_empty() { s.say.clone() } else { format!("{all}. {}", s.say) };
+        // One sees how far a step is. Whoever doesn't hears it.
+        let how = if !s.say.is_empty() { &s.say } else if s.state == StepState::Done { "It works." } else { "Not yet." };
+        let name = if all.is_empty() { how.to_string() } else { format!("{all}. {how}") };
         html! {
             li class={ (state(s.state)) @if is_here { " here" } } style={ "--h:" (format!("{:.1}", high[i])) "%;--n:" (room) @if let Some(hole) = hole { ";--in:" (format!("{hole:.3}")) } }
                 data-in=[hole.map(|hole| format!("{hole:.3}"))] {
@@ -87,7 +89,7 @@ pub fn stairs(goal: &Goal, way: Option<Way>) -> Html {
         }
     };
     html! {
-        div class={ "stairs " (slope) " " (kind) @if hero.is_none() { " rests" } } {
+        div class={ "stairs " (slope) " " (kind) } {
             svg class="shape" aria-hidden="true" { path class="pale" {} path class="solid" {} path class="his" {} }
             ol { @for (i, s) in goal.steps.iter().enumerate() { (step(i, s)) } }
         }
@@ -106,7 +108,7 @@ fn state(state: StepState) -> &'static str {
 /// The one sentence below the stairs. `rest` is what to say while nobody is on it.
 pub fn told<'a>(goal: &'a Goal, rest: &'a str) -> &'a str {
     match here(goal) {
-        Some(at) if hero(goal).is_some() => &goal.steps[at].say,
+        Some(at) if goal.reached || hero(goal).is_some() => &goal.steps[at].say,
         _ => rest,
     }
 }

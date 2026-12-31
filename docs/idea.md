@@ -12,7 +12,7 @@ So Knujia doesn't start from commits, branches and pull requests. It starts from
 | **pays for every word it reads**, and forgets something else for it | answers in few words, never says the same thing twice, and has eight commands instead of 150 |
 | **forgets everything** when its context is full or a new conversation begins | keeps its diary by itself: what it was doing, what it tried, why that was wrong, who said what. One word, `start`, and it is back |
 | **can't see the others** | tells it when somebody comes near, before it hurts, and an interface that landed a minute ago is in its directory |
-| **can't be interrupted, and doesn't exist while it waits** | never makes it wait. News comes with whatever it does next |
+| **can't be interrupted, and doesn't exist while it waits** | never makes it wait for others: it hands in and goes on. News comes with whatever it does next |
 | **is sure of itself, also when it is wrong** | believes nothing: it merges, runs the checks, and lets a different model try to break it |
 | **may be gone in the next second**: no more quota, a crash, a closed lid | has every keystroke. The next agent goes on at the same line, with the same plan |
 | **can't tell an order from a sentence it has read** | says whose word it is. The person's word counts. What came from outside is marked as such |

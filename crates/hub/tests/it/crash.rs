@@ -6,7 +6,7 @@ use crate::world::{Agent, World};
 use knujia_core::objects::{Source, files};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Does what an agent does with whatever `start` gives it.
 fn go_on(who: &mut Agent, dice: &mut Dice) {
@@ -27,7 +27,7 @@ fn finish(who: &mut Agent) -> bool {
         }
         return true;
     }
-    who.ok("save", json!({ "merge": true }));
+    who.ok("save", json!({}));
     who.keep_both();
     for (_, data) in who.files.values_mut() {
         let text = String::from_utf8_lossy(data).into_owned();
@@ -52,8 +52,11 @@ pub fn check(world: &World, seed: u64) {
         ("told twice", "SELECT count(*) FROM submissions s WHERE (SELECT count(*) FROM messages m WHERE m.text LIKE 'S' || s.id || ' landed as%' OR m.text LIKE 'S' || s.id || ' \"%didn''t land%') > 1"),
         ("not told", "SELECT count(*) FROM submissions s JOIN workspaces w ON w.id = s.workspace WHERE s.state IN ('failed', 'collided', 'changes')
           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.text LIKE 'S' || s.id || ' \"%didn''t land%')"),
-        ("landed although something newer had replaced it", "SELECT count(*) FROM submissions s JOIN changes c ON c.submission = s.id WHERE EXISTS (SELECT 1 FROM submissions n WHERE n.workspace = s.workspace AND n.id > s.id AND n.at < c.at)"),
-        ("two at once", "SELECT count(*) FROM (SELECT 1 FROM submissions WHERE state = 'open' GROUP BY workspace HAVING count(*) > 1)"),
+        ("landed although something newer had replaced it", "SELECT count(*) FROM submissions s JOIN changes c ON c.submission = s.id WHERE EXISTS (SELECT 1 FROM submissions n WHERE n.workspace = s.workspace AND n.id > s.id AND n.at < c.at) AND NOT s.more"),
+        ("two at once, and the first wasn't a step", "SELECT count(*) FROM submissions s JOIN submissions n ON n.workspace = s.workspace AND n.id > s.id WHERE s.state = 'open' AND n.state = 'open' AND NOT s.more"),
+        ("landed without the step before it", "SELECT count(*) FROM submissions s JOIN submissions n ON n.workspace = s.workspace AND n.id > s.id JOIN changes c ON c.submission = n.id
+          WHERE s.state = 'open' OR s.change > c.id OR s.state <> 'landed' AND s.updated > c.at"),
+        ("trunk has not passed its check", "SELECT count(*) FROM changes c WHERE id = (SELECT max(id) FROM changes) AND id > 2 AND EXISTS (SELECT 1 FROM check_runs) AND NOT EXISTS (SELECT 1 FROM check_runs r WHERE r.tree = c.tree AND r.passed)"),
     ] {
         assert_eq!(world.count(sql), 0, "seed {seed}: {what}");
     }
@@ -61,8 +64,10 @@ pub fn check(world: &World, seed: u64) {
 
 fn storm(seed: u64) {
     let mut world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n"), ("b.txt", "1\n2\n3\n")]);
-    // Every fifth run fails for no reason.
-    world.check("! grep -rq bad- . && [ $(od -An -N1 -tu1 /dev/urandom) -gt 50 ]");
+    // Every fifth run fails for no reason. A `!` before grep would also pass if grep couldn't run.
+    world.check("grep -rq bad- .; [ $? = 1 ] && [ $(od -An -N1 -tu1 /dev/urandom) -gt 50 ]");
+    // Two such runs at the very beginning would mean that it says nothing.
+    world.once_it_passed();
     let mut dice = Dice(seed);
     let mut team: Vec<Agent> = ["ann", "ben", "cid", "dan"].iter().map(|name| world.agent(name)).collect();
     let mut line = world.line();
@@ -78,10 +83,14 @@ fn storm(seed: u64) {
             }
             8 | 9 => go_on(who, &mut dice),
             10 => _ = who.save(),
-            11..=14 => {
-                who.ok("save", json!({ "merge": true }));
+            11 => {
+                let state = ["done", "open", "cancelled"][dice.roll(3)];
+                _ = who.call("task", json!({ "state": state, "note": word }));
+            }
+            12..=14 => {
+                who.ok("save", json!({}));
                 who.keep_both();
-                _ = who.call("land", json!({ "summary": word, "why": "-", "more": dice.roll(4) == 0 }));
+                _ = who.call("land", json!({ "summary": word, "why": "-", "more": dice.roll(2) == 0 }));
             }
             15 => world.rules(json!({ "approvals": dice.roll(2) })),
             16 => std::thread::sleep(Duration::from_millis(dice.roll(60) as u64)),
@@ -102,15 +111,19 @@ fn storm(seed: u64) {
             }
         }
     }
-    world.check("! grep -rq bad- .");
-    for round in 0.. {
-        assert!(round < 200, "seed {seed}: this never ends: {:?}", world.column("SELECT 'S' || id || ' of ' || agent FROM submissions WHERE state = 'open'"));
+    world.check("grep -rq bad- .; [ $? = 1 ]");
+    world.once_it_passed();
+    let (mut rounds, started) = (0, Instant::now());
+    loop {
+        assert!(rounds < 200 && started.elapsed() < Duration::from_secs(120), "seed {seed}: this never ends: {:?}", world.column("SELECT 'S' || id || ' of ' || agent FROM submissions WHERE state = 'open'"));
         // Asked first: what comes back while they look would otherwise go unseen.
         let quiet = world.count("SELECT count(*) FROM submissions WHERE state = 'open'") == 0;
         let more = team.iter_mut().map(finish).filter(|more| *more).count();
         if more == 0 && quiet {
             break;
         }
+        // Those in which the line was only slow don't count.
+        rounds += u32::from(quiet);
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(line);

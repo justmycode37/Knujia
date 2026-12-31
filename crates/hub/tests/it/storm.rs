@@ -46,7 +46,7 @@ fn rename(who: &mut Agent, dice: &mut Dice, word: &str) {
 }
 
 fn settle(who: &mut Agent) {
-    who.ok("save", json!({ "merge": true }));
+    who.ok("save", json!({}));
     who.keep_both();
 }
 
@@ -61,7 +61,10 @@ fn finish_something(who: &mut Agent) -> bool {
         && begun["so_far"].get("edited").is_none()
         && begun.get("goes_on_from").is_none()
     {
-        who.ok("task", json!({ "task": task, "state": "done", "note": "Nothing to change." }));
+        // In her other directory ann may have edited something for it since. Then the next round lands that.
+        if let Err(e) = who.call("task", json!({ "task": task, "state": "done", "note": "Nothing to change." })) {
+            assert!(e.is("not_landed"), "{e:?}");
+        }
     }
     begun.get("nothing").is_none()
 }
@@ -83,7 +86,7 @@ fn storm(seed: u64, renames: bool, timeouts: bool) {
                 words.insert(word);
             }
             9 if renames => rename(who, &mut dice, &word),
-            10 => _ = who.call("start", json!({ "title": word })),
+            10 => _ = who.call("start", json!({ "what": word })),
             11 => _ = who.call("start", json!({})),
             12 => _ = who.save(),
             13 => settle(who),
@@ -94,7 +97,7 @@ fn storm(seed: u64, renames: bool, timeouts: bool) {
             16 if dice.roll(3) > 0 => who.keep(),
             16 => _ = who.ok("keep", json!({})),
             17 => _ = who.lost(&word, ["save", "keep"][dice.roll(2)], json!({})),
-            18 => _ = who.lost(&word, "start", json!({ "title": word })),
+            18 => _ = who.lost(&word, "start", json!({ "what": word })),
             19 if timeouts => world.time_out(),
             _ => {}
         }

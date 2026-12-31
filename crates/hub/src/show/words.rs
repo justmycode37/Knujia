@@ -7,10 +7,8 @@ use std::collections::HashSet;
 const DEFINES: char = '\u{e000}';
 /// Marks a part of such a name.
 const IN_NAME: char = '\u{e001}';
-/// Marks the name of a file.
-const FILE: char = '\u{e002}';
-/// Marks the name of a directory that the file is in.
-const DIR: char = '\u{e003}';
+/// Marks where a file is.
+const PATH: char = '\u{e002}';
 
 pub fn defines(name: &str) -> String {
     format!("{DEFINES}{}", name.to_lowercase())
@@ -20,16 +18,14 @@ pub fn in_name(word: &str) -> String {
     format!("{IN_NAME}{word}")
 }
 
-fn as_word(mark: char, name: &str) -> String {
-    format!("{mark}{}", name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "_"))
+/// A path from the beginning.
+pub fn path(path: &str) -> String {
+    path_part(&format!("/{path}"))
 }
 
-pub fn file_name(path: &str) -> String {
-    as_word(FILE, path.rsplit('/').next().unwrap_or(path))
-}
-
-pub fn dir_name(path: &str) -> String {
-    as_word(DIR, path.rsplit('/').next().unwrap_or(path))
+/// The name of a file, with its ending or without, or of a directory around it.
+pub fn path_part(name: &str) -> String {
+    format!("{PATH}{}", name.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "_"))
 }
 
 /// What a name is called without the types around it. A whole `impl A for B` has none.
@@ -91,26 +87,14 @@ pub fn parts(name: &str) -> Vec<&str> {
 /// A word without its ending: always its beginning, so that it can be found in a text. Rough, but
 /// the same for everyone.
 pub fn stem(word: &str) -> String {
-    let mut word = word;
-    if word.len() < 4 || !word.is_ascii() {
-        return word.into();
+    let is_whole = word.len() < 4 || !word.is_ascii() || ["ss", "us", "is"].iter().any(|end| word.ends_with(end));
+    let without = |end: &&str| word.strip_suffix(end).filter(|rest| rest.len() >= 3 && !is_whole);
+    let Some(stem) = ["ies", "ings", "ing", "ed", "es", "s", "e", "y"].iter().find_map(without) else { return word.into() };
+    // "stopped" is "stop", but "called" is "call".
+    match stem.as_bytes() {
+        [.., _, a, b] if a == b && !b"lsz".contains(b) && word.ends_with(['g', 'd']) => stem[..stem.len() - 1].into(),
+        _ => stem.into(),
     }
-    let cut = |word: &str, end: &str, least: usize| word.strip_suffix(end).filter(|rest| rest.len() >= least).map(str::len);
-    if let Some(len) = cut(word, "ies", 3) {
-        return word[..len].into();
-    }
-    if !word.ends_with("ss") && !word.ends_with("us") && !word.ends_with("is") {
-        word = &word[..cut(word, "s", 3).unwrap_or(word.len())];
-    }
-    if let Some(len) = cut(word, "ing", 3).or_else(|| cut(word, "ed", 3)) {
-        word = &word[..len];
-        let end = word.as_bytes();
-        if end.len() > 3 && end[end.len() - 1] == end[end.len() - 2] && !b"lsz".contains(&end[end.len() - 1]) {
-            word = &word[..word.len() - 1];
-        }
-    }
-    word = &word[..cut(word, "e", 3).or_else(|| cut(word, "y", 3)).unwrap_or(word.len())];
-    word.into()
 }
 
 /// These are in every text and say nothing.

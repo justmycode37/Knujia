@@ -2,6 +2,7 @@
 
 use crate::world::World;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -12,7 +13,7 @@ fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
     // Lets a program believe that it is at a terminal.
     let words: &[&str] = if cfg!(target_os = "macos") { &["-q", "/dev/null", program] } else { &["-qec", program, "/dev/null"] };
     let known = command.get_envs().filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned()))).collect::<Vec<_>>();
-    let mut child = Command::new("/usr/bin/script").args(words).env_clear().envs(known).env("BROWSER", "/usr/bin/true").current_dir(dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new("/usr/bin/script").args(words).env_clear().envs(known).env("BROWSER", "/usr/bin/true").env("PATH", format!("{}:/usr/bin:/bin", world.dir.with_file_name("bin").display())).current_dir(dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
     let mut out = child.stdout.take().unwrap();
     let mut said = vec![];
     let mut some = [0; 1000];
@@ -41,7 +42,32 @@ fn one_word_is_enough_for_a_person() {
     assert!(chairs.join("AGENTS.md").exists());
     // The second time there is nothing left to ask.
     let said = type_knujia(&world, &chairs, "");
-    assert_eq!(said.trim(), "Your project is in the browser.");
+    assert!(said.starts_with("Your project is in the browser."), "{said}");
+    let code = said.trim().rsplit_once(' ').unwrap().1;
+    let (said, ok) = world.run_in("empty", &["login", &world.address, code]);
+    assert!(ok, "{said}");
+}
+
+#[test]
+fn a_program_that_comes_later_is_told_with_the_same_word() {
+    let world = World::with(&[]);
+    world.ok(&["disconnect"]);
+    let bin = world.dir.with_file_name("bin");
+    std::fs::write(bin.join("codex"), "").unwrap();
+    let said = type_knujia(&world, &world.dir, "\n");
+    assert!(said.contains("Codex") && said.contains("about this project?") && said.contains("say yes"), "{said}");
+    assert!(world.dir.join(".codex/config.toml").exists());
+    let said = type_knujia(&world, &world.dir, "");
+    assert!(said.starts_with("Your project is in the browser."), "{said}");
+}
+
+#[test]
+fn whoever_asks_for_help_gets_it_and_starts_nothing() {
+    let world = World::with(&[]);
+    for (word, begins) in [("mcp", "Knujia: "), ("hook", "Knujia: "), ("serve", "knujia serve\n"), ("stop", "knujia stop\n")] {
+        assert!(world.ok(&[word, "--help"]).starts_with(begins), "{word}");
+    }
+    assert_eq!(world.has_ended(), None);
 }
 
 #[test]
@@ -77,6 +103,21 @@ fn the_link_opens_the_website_once() {
 }
 
 #[test]
+fn nobody_else_can_read_the_link_on_its_way_to_the_browser() {
+    let world = World::with(&[]);
+    let browser = world.dir.with_file_name("browser");
+    std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it/program.sh"), &browser).unwrap();
+    std::fs::write(world.dir.with_file_name("browser.sh"), "echo \"$@\" > \"$0.words\"; cat \"$1\" > \"$0.page\"").unwrap();
+    let out = world.command().env("BROWSER", &browser).arg("open").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let [words, page] = ["words", "page"].map(|name| std::fs::read_to_string(browser.with_extension(name)).unwrap());
+    let link = page.split_once("url=").unwrap().1.split_once('"').unwrap().0;
+    assert!(!words.contains(&world.address), "{words}");
+    assert!(get(&world, link.strip_prefix(&world.address).unwrap(), "").contains("set-cookie"), "{page}");
+    assert_eq!(std::fs::metadata(words.trim()).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
 fn a_file_that_cannot_be_read_stops_everything_before_it_begins() {
     let world = World::with(&[]);
     let dir = world.dir.with_file_name("latin");
@@ -84,7 +125,22 @@ fn a_file_that_cannot_be_read_stops_everything_before_it_begins() {
     let text = b"Caf\xe9 rules\n";
     std::fs::write(dir.join("AGENTS.md"), text).unwrap();
     let (said, ok) = world.run_in("latin", &["init", "--yes", "--hub", &world.address]);
-    assert!(!ok && said.contains("AGENTS.md") && said.contains("unreadable"), "{said}");
+    assert!(!ok && said.contains("AGENTS.md") && said.contains("can't be read"), "{said}");
     assert_eq!(std::fs::read(dir.join("AGENTS.md")).unwrap(), text);
     assert!(!dir.join(".knujia").exists());
+}
+
+#[test]
+fn a_project_is_ready_before_anybody_knows_if_its_tests_work() {
+    let world = World::with(&[]);
+    let dir = world.dir.with_file_name("old");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("Makefile"), "test:\n\tsleep 60\n").unwrap();
+    for words in ["init -q", "add .", "-c user.name=Eve -c user.email=eve@example.com commit -q -m Begin"] {
+        assert!(Command::new("/usr/bin/git").current_dir(&dir).env("HOME", &dir).args(words.split(' ')).status().unwrap().success());
+    }
+    let (said, ok) = world.run_in("old", &["init", "--yes", "--hub", &world.address]);
+    assert!(ok && said.contains("make test"), "{said}");
+    let (said, _) = world.run_in("old", &["show"]);
+    assert!(said.contains("old as it was when it came to Knujia") && !said.contains("landing"), "{said}");
 }

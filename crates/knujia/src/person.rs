@@ -4,7 +4,7 @@
 use crate::cli::say;
 use crate::programs::{self, PROGRAMS};
 use crate::{host, setup};
-use knujia_client::local;
+use knujia_client::{Client, Who, local};
 use knujia_core::{Error, Result};
 use std::io::{IsTerminal, stdin, stdout};
 use std::path::Path;
@@ -28,36 +28,48 @@ fn told(error: &Error) -> String {
 
 fn show_project() -> Result<()> {
     let dir = std::env::current_dir()?;
-    if local::find(&dir)?.is_none() && !make_project(&dir)? {
-        return Ok(());
+    let here: Vec<_> = PROGRAMS.iter().filter(|program| program.is_here()).collect();
+    let names = and(&here.iter().map(|program| program.title).collect::<Vec<_>>());
+    let is_told = match local::find(&dir)? {
+        None if !make_project(&dir, &names)? => return Ok(()),
+        None => true,
+        Some((project, _)) => here.is_empty() || programs::is_told(&project),
+    };
+    if !is_told && agrees(&format!("Tell {names} about this project?"))? {
+        setup::introduce(&Client::find(&dir, Who::default())?)?;
+        say(&talk_to(&names));
     }
     match host::open(false)? {
         None => say("Your project is in the browser."),
         Some(link) => say(&format!("Open this in your browser: {link}")),
     }
+    say(&format!("Another computer or a phone asks for this number within two minutes: {}", host::code()?));
     Ok(())
 }
 
-fn make_project(dir: &Path) -> Result<bool> {
+fn make_project(dir: &Path, names: &str) -> Result<bool> {
     if dir.parent().is_none() || std::env::home_dir().is_some_and(|home| home.starts_with(dir)) {
         say("Everything of yours is in this folder. Go to the one with your project first: cd <folder>, then knujia.");
         return Ok(false);
     }
-    let here: Vec<_> = PROGRAMS.iter().filter(|program| program.is_here()).collect();
-    let names = and(&here.iter().map(|program| program.title).collect::<Vec<_>>());
-    let tell = if here.is_empty() { String::new() } else { format!(", and tell {names} about it") };
+    let tell = if names.is_empty() { String::new() } else { format!(", and tell {names} about it") };
     if !agrees(&format!("Make this folder a project{tell}?"))? {
         say("Nothing has changed.");
         return Ok(false);
     }
     setup::init(&["--yes".into()])?;
-    if here.is_empty() {
-        say("Done. There is no agent on this computer yet. Install one, such as Claude Code or Codex, then type knujia connect here.");
-        return Ok(true);
+    if names.is_empty() {
+        say("Done. There is no agent on this computer yet. Install one, such as Claude Code or Codex, then type knujia again.");
+    } else {
+        say(&talk_to(names));
     }
-    say(&format!("Done. Talk to {names} as always, in this folder. The first time:"));
-    here.iter().filter_map(|program| program.ask).for_each(|ask| say(&format!("- {ask}")));
     Ok(true)
+}
+
+fn talk_to(names: &str) -> String {
+    // It skips what nobody has looked at, and only says so in small print.
+    let codex = if names.contains("Codex") { " In Codex, type /hooks once and trust the ones of Knujia." } else { "" };
+    format!("Done. Talk to {names} as always, in this folder. If one of them asks whether it may use Knujia, say yes.{codex}")
 }
 
 fn and(names: &[&str]) -> String {

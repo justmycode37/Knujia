@@ -1,7 +1,7 @@
 //! Knujia's commands as tools of the Model Context Protocol, over stdin and stdout.
 
 use crate::cli::{self, render_error};
-use knujia_client::{Answer, Client, Who};
+use knujia_client::{Answer, Client, Who, local};
 use crate::guide::GUIDE;
 use knujia_core::commands::{self, Mark};
 use knujia_core::reply::render;
@@ -44,6 +44,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub fn serve() -> Result<()> {
+    local::let_go();
     // Claude Code says where the project is. Others start us in it.
     let dir = std::env::var_os("CLAUDE_PROJECT_DIR").map_or_else(std::env::current_dir, |dir| Ok(dir.into()))?;
     let session = format!("{}-{}", std::process::id(), knujia_core::time::now());
@@ -174,7 +175,7 @@ impl Server {
         let client = match known {
             Some(client) => client,
             None => {
-                let client = Arc::new(Client::find(&self.dir, who.clone())?);
+                let client = Arc::new(Client::begin(&self.dir, who.clone())?);
                 lock(&self.clients).entry(caller(who)).or_insert(client).clone()
             }
         };

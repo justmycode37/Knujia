@@ -44,7 +44,6 @@ struct State {
 /// home/    their HOME, with download caches of its own
 /// tmp/     their TMPDIR, emptied before every use
 /// state/   what `folder` knows about files/. Commands can't write here.
-/// alive    a file that only commands of this slot may write to, which is how they are found
 /// ```
 pub struct Slot {
     pub(crate) slots: Slots,
@@ -52,6 +51,8 @@ pub struct Slot {
     dir: PathBuf,
     /// The files at the top of the snapshot. When they are the same, so are the dependencies.
     pub(crate) top: String,
+    /// A directory outside of the slot that the product keeps its data in.
+    pub data: Option<PathBuf>,
     /// Something has passed in here, so it is worth being copied.
     pub(crate) warm: AtomicBool,
 }
@@ -103,13 +104,19 @@ impl Slots {
     }
 
     /// How much room there is on the disk, and how much there should be.
-    pub(crate) fn room(&self) -> (u64, u64) {
+    fn room(&self) -> (u64, u64) {
         (rustix::fs::statvfs(&self.0.dir).map_or(u64::MAX, |disk| disk.f_bavail.saturating_mul(disk.f_frsize)), self.0.keep_free.load(Ordering::Relaxed))
     }
 
     fn is_short(&self) -> bool {
         let (free, wanted) = self.room();
         free < wanted
+    }
+
+    /// So little that whatever runs has to end, before the hub can't write down what it knows any more.
+    pub(crate) fn is_full(&self) -> bool {
+        let (free, wanted) = self.room();
+        free < wanted / 4
     }
 
     /// How many snapshots can be worked on at the same time.
@@ -139,7 +146,7 @@ impl Slots {
         state.takes += 1;
         let take = state.takes;
         state.busy.insert(number, take);
-        Ok(Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), warm: AtomicBool::new(false) })
+        Ok(Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), data: None, warm: AtomicBool::new(false) })
     }
 }
 
@@ -157,11 +164,13 @@ impl Slot {
     /// ignored. Also between two checks on the same snapshot, so that they don't depend on each other.
     pub fn fill(&mut self, source: &dyn Source, tree: Hash) -> Result<()> {
         let top = source.tree(tree)?;
-        if !self.dir.join("alive").exists() {
+        let home = self.dir.join("home");
+        if !home.is_dir() {
             remove(&self.dir);
-            fs::create_dir_all(self.dir.join("files"))?;
-            furnish(&self.dir.join("home"), self.person(), &top)?;
-            fs::write(self.dir.join("alive"), "")?;
+            // In one step, so that nobody ever works in half a home.
+            let new = self.dir.join("new");
+            furnish(&new, self.person(), &top)?;
+            fs::rename(new, home)?;
         }
         remove(&self.dir.join("tmp"));
         self.slots.make_space();
@@ -169,7 +178,7 @@ impl Slot {
             fail!("disk_full", "There is hardly any room on the disk.");
         }
         for name in ["files", "home", "tmp", "state"] {
-            fs::create_dir_all(self.dir.join(name))?;
+            make_dir(&self.dir, name)?;
         }
         self.top = top.entries().iter().filter(|e| matches!(e.node, Node::File(_))).map(|e| format!("{e:?}\n")).collect();
         Folder::open(self.files(), self.dir.join("state"))?.lock(Duration::from_secs(10))?.fill(source, tree)
@@ -226,14 +235,16 @@ impl Drop for Slot {
 }
 
 /// What has to stay free on the disk that a directory is on, because checks may write a lot, and so
-/// may the agents: 5 GB, or a twentieth of a small one.
+/// may the agents: 2 GB, or a twentieth of a small one.
 pub fn spare(dir: &Path) -> u64 {
-    rustix::fs::statvfs(dir).map_or(0, |disk| (disk.f_blocks.saturating_mul(disk.f_frsize) / 20).min(5 << 30))
+    rustix::fs::statvfs(dir).map_or(0, |disk| (disk.f_blocks.saturating_mul(disk.f_frsize) / 20).min(2 << 30))
 }
 
-/// Download caches of the person, and the files at the top of a project that say who needs them. A
-/// new slot gets copies, so that nothing is downloaded twice.
-const CACHES: [(&str, &[&str]); 13] = [
+const PYTHON: &[&str] = &["requirements.txt", "pyproject.toml", "setup.py"];
+
+/// What tools have downloaded for the person, and the files at the top of a project that say who
+/// needs it. A new slot gets copies, so that nothing is downloaded twice, and more can be added.
+const CACHES: [(&str, &[&str]); 14] = [
     (".cargo/registry/cache", &["Cargo.toml"]),
     (".cargo/registry/index", &["Cargo.toml"]),
     (".cargo/git/db", &["Cargo.toml"]),
@@ -243,18 +254,19 @@ const CACHES: [(&str, &[&str]); 13] = [
     ("Library/Caches/Yarn", &["yarn.lock"]),
     ("Library/Caches/ms-playwright", &["package.json", "pyproject.toml"]),
     (".cache/ms-playwright", &["package.json", "pyproject.toml"]),
-    ("Library/Caches/pip", &["requirements.txt", "pyproject.toml"]),
-    (".cache/uv", &["uv.lock"]),
+    ("Library/Caches/pip", PYTHON),
+    (".cache/uv", PYTHON),
+    (".local/share/uv/python", PYTHON),
     ("go/pkg/mod/cache/download", &["go.mod"]),
     (".m2/repository", &["pom.xml"]),
 ];
 
-/// Makes a home for commands: links to the person's tools, and copies of download caches.
+/// Makes a home for commands: copies of download caches, and links to the person's other tools.
 fn furnish(home: &Path, person: &Path, project: &Tree) -> Result<()> {
     fs::create_dir_all(home)?;
-    lay_out(home, person);
     let needed = CACHES.iter().filter(|(_, signs)| signs.iter().any(|sign| project.get(sign).is_some()));
     needed.for_each(|(name, _)| place(home, person, name, clone));
+    lay_out(home, person);
     Ok(())
 }
 
@@ -265,9 +277,23 @@ pub fn lay_out(home: &Path, person: &Path) {
 
 fn place(home: &Path, person: &Path, name: &str, put: fn(&Path, &Path) -> bool) {
     let (from, to) = (person.join(name), home.join(name));
-    if from.exists() && to.parent().is_some_and(|parent| fs::create_dir_all(parent).is_ok()) {
+    if from.exists() && make_dir(home, Path::new(name).parent().unwrap_or(Path::new(""))).is_ok() {
         put(&from, &to);
     }
+}
+
+/// Makes a directory below one in which somebody else has worked. They may have left links on the way
+/// to it, which would lead whoever follows them out of there.
+pub fn make_dir(root: &Path, name: impl AsRef<Path>) -> std::io::Result<()> {
+    let mut path = root.to_path_buf();
+    for part in name.as_ref().components() {
+        path.push(part);
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            remove(&path);
+            fs::create_dir(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Copies a directory without copying its contents, where the file system can do that. Otherwise
@@ -290,7 +316,7 @@ fn clone(from: &Path, to: &Path) -> bool {
 }
 
 /// Removes a directory, also one with parts that are read-only, such as Go's module cache.
-fn remove(path: &Path) {
+pub(crate) fn remove(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     fn open_up(dir: &Path) {
         _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));

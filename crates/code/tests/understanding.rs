@@ -1,6 +1,6 @@
 //! What Knujia says about code in every language.
 
-use knujia_code::{at, became, broken, changes, outline, uses};
+use knujia_code::{at, became, breaks, changes, outline, uses};
 
 fn sample(file: &str) -> Vec<u8> {
     std::fs::read(format!("{}/tests/samples/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -15,7 +15,7 @@ fn every_language_has_an_outline() {
     let mut out = String::new();
     for file in &files {
         let text = sample(file);
-        assert_eq!(broken(file, b"", &text), None, "{file}");
+        assert!(!breaks(file, b"", &text), "{file}");
         out += &format!("{file}\n");
         for s in outline(file, &text) {
             let about = if s.about.is_empty() { String::new() } else { format!("  ({})", s.about) } + if s.public { "" } else { "  private" };
@@ -52,6 +52,10 @@ fn changes_are_told_in_few_words() {
     told("a.json", "{\"a\": 1, \"b\": {\"c\": 1}}", "{\n  \"a\": 1,\n  \"b\": {\"c\": 2}\n}", &["b::c: 2, was c: 1"]);
     told("a.md", "# A\n\none\n\n## B\n", "# A\n\ntwo\n\n## C\n", &["A: body", "new: C", "B is gone"]);
     told("a.xyz", "a", "b", &[]);
+    // Every entry of a lock file is a `[[package]]`: what matters is which.
+    let package = |name: &str, version: &str| format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\n");
+    told("Cargo.lock", &package("syn", "1.0"), &(package("serde", "1.0") + &package("syn", "2.0")), &["new: package serde", "package syn::version = \"2.0\", was version = \"1.0\""]);
+    told("ci.yml", "jobs:\n  test:\n    run: |\n      a\n", "jobs:\n  test:\n    run: |\n      b\n", &["jobs::test: body"]);
 }
 
 #[test]
@@ -91,22 +95,16 @@ fn the_innermost_symbol_is_the_one_at_a_line() {
 }
 
 #[test]
-fn what_is_broken_is_named_with_its_line() {
-    let find = |path: &str, text: &str| broken(path, b"", text.as_bytes()).map(|b| format!("{}: {}", b.line, b.what)).unwrap_or_default();
-    assert_eq!(find("a.rs", "fn a() {\n    if x {\n        1;\n}\n\nfn b() {}\n"), "2: \"{\" is never closed");
-    assert_eq!(find("a.ts", "const a = [1, 2;\n"), "1: \"[\" is never closed");
-    assert_eq!(find("a.py", "def a(:\n    pass\n"), "1: \"(\" is never closed");
-    assert_eq!(find("a.json", "{\"a\": 1,}\n"), "1: can't read \",\"");
-    assert_eq!(find("a.go", "package a\n\nfunc a() {\n}\n}\n"), "5: nothing opens this \"}\"");
-    assert_eq!(find("a.rs", "fn a() {}\n"), "");
-    assert_eq!(find("a.xyz", "((("), "");
+fn half_an_edit_is_noticed() {
+    let all = ["a.rs: fn a() {\n    if x {\n        1;\n}\n", "a.ts: const a = [1, 2;\n", "a.py: def a(:\n    pass\n", "a.json: {\"a\": 1,}\n", "a.go: package a\n\nfunc a() {\n}\n}\n", "a.rs: fn a() {}\n", "a.xyz: ((("];
+    assert_eq!(all.map(|file| file.split_once(": ").is_some_and(|(path, text)| breaks(path, b"", text.as_bytes()))), [true, true, true, true, true, false, false]);
 }
 
 #[test]
 fn what_could_not_be_read_before_is_not_held_against_a_change() {
     // Right in Rust, but the grammar thinks that `str` can only be a type.
     let odd = "fn a() {\n    x(str![[1]]);\n}\n";
-    assert_eq!(broken("a.rs", odd.as_bytes(), format!("{odd}fn b() {{}}\n").as_bytes()), None);
+    assert!(!breaks("a.rs", odd.as_bytes(), format!("{odd}fn b() {{}}\n").as_bytes()));
 }
 
 #[test]

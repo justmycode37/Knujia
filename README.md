@@ -4,6 +4,11 @@ Version control and a place to work together, for AI agents. What Git and GitHub
 
 You talk to Claude Code, Codex or Antigravity as always. Knujia makes them a team: each has a directory of its own, each hears what the others change before it hurts, and what they finish is merged, checked and reviewed without you. You see what became better, in the browser and in plain words.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/today-dark.png">
+  <img src="docs/today-light.png" alt="The page one opens in the morning: “Three things got better while you slept.” Below it are three pictures of what is new, and on each stands the agent who made it.">
+</picture>
+
 ## Begin
 
 ```

@@ -1,6 +1,7 @@
 //! The hub as a process, over real connections.
 
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::routing::get;
 use crate::world::Agent;
 use knujia_core::Hash;
@@ -155,7 +156,7 @@ fn an_agent_joins_and_works() {
     assert_eq!((&about["knujia"], &about["pid"]), (&json!(knujia_core::VERSION), &json!(std::process::id())));
     let ann = hub.agent("ann");
     assert_eq!(hub.post("/api/projects", &hub.person, &json!({})).json(), json!({ "projects": ["p"] }));
-    assert_eq!(hub.call(&ann, "start", json!({ "title": "Paint it" })).reply()["task"], "T1 Paint it");
+    assert_eq!(hub.call(&ann, "start", json!({ "what": "Paint it" })).reply()["task"], "T1 Paint it");
     assert_eq!(hub.project().read(|view| view.task(TaskId(1))).unwrap().agent.as_deref(), Some("ann"));
 }
 
@@ -200,53 +201,57 @@ fn tokens_outlive_the_hub_and_only_their_hashes_are_kept() {
         assert!(![&ann, &person].iter().any(|token| data.windows(20).any(|part| part == &token.as_bytes()[3..23])), "{}", file.display());
     }
     let hub = Running::at(home, With::default());
-    assert_eq!(hub.call(&ann, "start", json!({ "title": "x" })).status, 200);
+    assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
     assert_eq!(hub.server.person("kim", Some(&person)).unwrap(), person);
     assert_ne!(hub.server.person("kim", Some(&ann)).unwrap(), ann);
+}
+
+/// Somebody is at something that others may get a part of.
+fn may_be_split(hub: &Running, by: &str) {
+    hub.call(&hub.person, "task", json!({ "title": "Make a garden" })).reply();
+    assert_eq!(hub.call(by, "start", json!({})).reply()["task"], "T1 Make a garden");
 }
 
 #[test]
 fn whoever_waits_gets_it_as_soon_as_it_is_there() {
     let hub = Running::new();
     let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
-    std::thread::scope(|scope| {
-        let begun = Instant::now();
-        let waiting = scope.spawn(|| hub.call(&ann, "start", json!({ "wait_s": 200 })).reply());
-        std::thread::sleep(Duration::from_millis(50));
-        hub.call(&ben, "task", json!({ "title": "Dig" })).reply();
-        assert_eq!(waiting.join().unwrap()["task"], "T1 Dig");
-        assert!(begun.elapsed() < Duration::from_secs(60));
-    });
-    // That it was the last task is worth knowing too.
-    std::thread::scope(|scope| {
-        let begun = Instant::now();
-        let waiting = scope.spawn(|| hub.call(&ben, "start", json!({ "wait_s": 20 })).reply());
-        std::thread::sleep(Duration::from_millis(50));
-        hub.call(&ann, "task", json!({ "task": "T1", "state": "done", "note": "Dug" })).reply();
-        assert!(waiting.join().unwrap()["next"].as_str().unwrap().starts_with("Everything is done"));
-        assert!(begun.elapsed() < Duration::from_secs(15));
-    });
-    // Whoever waits from then on waits for new ones.
+    let start = |who: &str| hub.call(who, "start", json!({})).reply();
+    assert_eq!(start(&ann)["next"], "Stop.", "nobody is at anything");
+    may_be_split(&hub, &ben);
     let begun = Instant::now();
-    assert!(hub.call(&ben, "start", json!({ "wait_s": 1 })).reply()["nothing"].is_string());
-    assert!(begun.elapsed() >= Duration::from_secs(1));
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| start(&ann));
+        std::thread::sleep(Duration::from_millis(50));
+        hub.call(&ben, "task", json!({ "task": "T1", "tasks": [{ "title": "Dig" }] })).reply();
+        assert_eq!(waiting.join().unwrap()["task"], "T2 Dig");
+    });
+    // That nothing more comes is worth knowing too.
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| start(&ben));
+        std::thread::sleep(Duration::from_millis(50));
+        let end = json!({ "task": "T1", "state": "cancelled", "note": "It rains." });
+        hub.call(&hub.person, "task", end).reply();
+        assert_eq!(waiting.join().unwrap()["next"], "Stop.");
+    });
+    assert!(begun.elapsed() < Duration::from_secs(45), "{:?}", begun.elapsed());
 }
 
 #[test]
 fn whoever_hangs_up_waits_no_longer() {
     let hub = Running::new();
     let ann = hub.agent("ann");
+    may_be_split(&hub, &hub.agent("ben"));
     let project = hub.project();
     let before = Arc::strong_count(&project);
     let mut stream = hub.connect();
-    let body = json!({ "args": { "wait_s": 200 } }).to_string();
-    stream.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), body.as_bytes())).unwrap();
+    stream.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}")).unwrap();
     soon("the wait", || Arc::strong_count(&project) > before);
     drop(stream);
     soon("the end of it", || Arc::strong_count(&project) == before);
     // What comes now is for whoever asks next.
     hub.call(&hub.person, "task", json!({ "title": "Dig" })).reply();
-    assert_eq!(hub.call(&ann, "start", json!({})).reply()["task"], "T1 Dig");
+    assert_eq!(hub.call(&ann, "start", json!({})).reply()["task"], "T2 Dig");
 }
 
 #[test]
@@ -282,9 +287,9 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     let home = hub.home.as_ref().unwrap().path().to_path_buf();
     assert!(Server::open(&home).err().unwrap().is("already_running"));
     assert_eq!(std::fs::read_to_string(home.join("hub/hub.pid")).unwrap().trim(), std::process::id().to_string());
+    may_be_split(&hub, &hub.agent("ben"));
     let mut waiting = hub.connect();
-    let body = json!({ "args": { "wait_s": 200 } }).to_string();
-    waiting.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), body.as_bytes())).unwrap();
+    waiting.write_all(&request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}")).unwrap();
     std::thread::sleep(Duration::from_millis(50));
     let idle = hub.connect();
     let begun = Instant::now();
@@ -292,9 +297,22 @@ fn a_hub_that_ends_sends_those_who_wait_to_the_next_one() {
     assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
     assert!(receive(&mut BufReader::new(waiting)).is_none());
     assert_eq!(BufReader::new(idle).read(&mut [0]).unwrap_or(0), 0);
-    assert_eq!(std::fs::read_to_string(home.path().join("hub/hub.pid")).unwrap(), "");
     let hub = Running::at(home, With::default());
-    assert_eq!(hub.call(&ann, "start", json!({ "title": "x" })).status, 200);
+    assert_eq!(hub.call(&ann, "start", json!({ "what": "x" })).status, 200);
+}
+
+/// Whoever finds the file locked ends the process in it.
+#[test]
+fn a_number_from_before_a_crash_is_never_in_a_file_that_is_locked() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("hub/hub.pid");
+    std::fs::create_dir(home.path().join("hub")).unwrap();
+    std::fs::write(&path, "1\n").unwrap();
+    let old = std::fs::File::open(&path).unwrap();
+    let _hub = Server::open(home.path()).unwrap();
+    old.try_lock().unwrap();
+    assert!(std::fs::File::open(&path).unwrap().try_lock().is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), std::process::id().to_string());
 }
 
 /// What somebody gets who opens a link that signs in: the cookie, and the token.
@@ -326,7 +344,7 @@ fn a_link_signs_in_a_browser_once() {
 
 /// A site that says who somebody is.
 fn names() -> Router {
-    let name = |person: axum::Extension<Person>| async move { person.name().unwrap_or("nobody").to_string() };
+    let name = |person: axum::Extension<Person>| async move { person.0.0.map_or("nobody".into(), |who| who.name) };
     Router::new().route("/", get(name).post(name))
 }
 
@@ -350,6 +368,74 @@ fn whoever_has_only_the_cookie_can_look_and_nothing_else() {
     // A name that leads to this computer for a moment.
     let elsewhere = hub.raw(&request("GET", "/", &format!("host: evil.example\r\n{cookie}"), b"")).unwrap();
     assert_eq!(elsewhere.body, b"nobody");
+}
+
+#[test]
+fn whoever_has_a_lost_computer_is_out() {
+    // A page that stays open and never says anything.
+    let open = || async {
+        let (say, page) = http_body_util::channel::Channel::<Bytes>::new(1);
+        tokio::spawn(async move { std::future::pending::<()>().await; drop(say) });
+        ([("content-type", "text/event-stream")], Body::new(page))
+    };
+    let hub = Running::with(With { site: names().route("/live", get(open)), here: None });
+    let ours = hub.agent("ann");
+    let (lost, laptop) = (login(&hub), login(&hub));
+    let agent = |by: &str| hub.post("/api/join", by, &json!({ "project": "p" })).json()["token"].as_str().unwrap().to_string();
+    let (theirs, mine) = (agent(&lost), agent(&laptop));
+    let link = hub.post("/api/link", &hub.person, &json!({})).json()["url"].as_str().unwrap().to_string();
+    let (cookie, _) = signed_in(&hub.send("GET", &link, "", b""));
+    let mut page = hub.connect();
+    page.write_all(&request("GET", "/live", &format!("host: {}\r\nconnection: close\r\n{cookie}", hub.at), b"")).unwrap();
+    assert!(page.read(&mut [0; 1000]).unwrap() > 0);
+
+    assert_eq!(hub.post("/api/logout", &ours, &json!({})).status, 403);
+    assert_eq!(hub.post("/api/logout", &laptop, &json!({})).json(), json!({ "signed_out": 2 }));
+    // It comes to its end, and doesn't only pause.
+    page.read_to_end(&mut vec![]).unwrap();
+    assert_eq!(hub.send("GET", "/", &cookie, b"").body, b"nobody");
+    let home = hub.stop();
+    let hub = Running::at(home, With::default());
+    let status = |token: &str, path: &str| hub.post(path, token, &json!({})).status;
+    assert_eq!([&lost, &laptop].map(|person| status(person, "/api/projects")), [401, 200]);
+    assert_eq!([&theirs, &mine, &ours].map(|agent| status(agent, "/api/p/p/show")), [401, 200, 200]);
+}
+
+/// Signs in on another computer: with the digits that somebody who is in gets.
+fn login(hub: &Running) -> String {
+    let code = hub.post("/api/code", &hub.person, &json!({})).json()["code"].clone();
+    hub.send("POST", "/api/login", "", json!({ "code": code }).to_string().as_bytes()).json()["token"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_damaged_file_lets_nobody_in_again_who_was_signed_out() {
+    let hub = Running::new();
+    let lost = login(&hub);
+    let dir = hub.home.as_ref().unwrap().path().join("hub");
+    let copy = dir.join("backups/hub.db");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    // The hub does that once an hour.
+    rusqlite::Connection::open(dir.join("hub.db")).unwrap().execute("VACUUM INTO ?1", (copy.to_str(),)).unwrap();
+    assert_eq!(hub.post("/api/logout", &hub.person, &json!({})).json(), json!({ "signed_out": 1 }));
+    let home = hub.stop();
+    std::fs::write(home.path().join("hub/hub.db"), [7; 50_000]).unwrap();
+    let hub = Running::at(home, With::default());
+    assert_eq!(hub.post("/api/projects", &lost, &json!({})).status, 401);
+}
+
+#[test]
+fn whoever_was_just_letting_an_agent_in_is_out_too() {
+    let hub = Running::new();
+    hub.agent("ann");
+    let lost = login(&hub);
+    let body = json!({ "project": "p", "name": "ben" }).to_string();
+    let mut slow = hub.connect();
+    write!(slow, "POST /api/join HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {lost}\r\ncontent-length: {}\r\n\r\n", hub.at, body.len()).unwrap();
+    // The hub knows who asks, and waits for the rest. If it isn't that far yet, this test says less.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(hub.post("/api/logout", &hub.person, &json!({})).status, 200);
+    slow.write_all(body.as_bytes()).unwrap();
+    assert_eq!(receive(&mut BufReader::new(slow)).unwrap().status, 401);
 }
 
 #[test]
@@ -416,7 +502,8 @@ fn a_damaged_project_does_not_hurt_the_others_and_comes_back() {
     assert!(restore(hub.home.as_ref().unwrap().path(), "p").unwrap_err().is("already_running"));
     let home = hub.stop();
     let said = restore(home.path(), "p").unwrap();
-    assert_eq!(std::fs::read(std::path::Path::new(said.get("damaged").unwrap().as_str().unwrap()).join("p.db")).unwrap(), [7; 50_000]);
+    let aside = std::fs::read_dir(said.get("damaged").unwrap().as_str().unwrap()).unwrap().next().unwrap().unwrap();
+    assert_eq!(std::fs::read(aside.path().join("p.db")).unwrap(), [7; 50_000]);
     let hub = Running::at(home, With::default());
     assert_eq!(hub.call(&hub.person, "start", json!({})).reply()["task"], "T1 Dig");
 }
@@ -450,6 +537,15 @@ fn checks_end_with_the_hub_and_begin_again_with_the_next() {
 }
 
 #[test]
+fn what_fails_beside_the_work_can_be_told() {
+    let hub = Running::new();
+    hub.agent("ann");
+    hub.call(&hub.person, "policy", json!({ "set": { "mirror": { "remote": "/nowhere/there.git" } } })).reply();
+    let hub = Running::at(hub.stop(), With::default());
+    soon("the trouble", || hub.project().failing(Duration::ZERO).is_some_and(|said| said.contains("in Git")));
+}
+
+#[test]
 fn six_digits_let_another_computer_in() {
     let hub = Running::new();
     let ann = hub.agent("ann");
@@ -460,12 +556,14 @@ fn six_digits_let_another_computer_in() {
     let first = code();
     let token = login(&first).json()["token"].as_str().unwrap().to_string();
     assert_eq!(hub.post("/api/projects", &token, &json!({})).status, 200);
-    // Once, and not after five wrong ones.
     assert_eq!(login(&first).status, 403);
+    // Whoever keeps guessing doesn't use them up, but has to wait each time.
     let right = code();
     let wrong = if right == "000000" { "000001" } else { "000000" };
-    (0..5).for_each(|_| assert_eq!(login(wrong).status, 403));
-    assert_eq!(login(&right).status, 403);
+    let begun = Instant::now();
+    (0..7).for_each(|_| assert_eq!(login(wrong).status, 403));
+    assert!(begun.elapsed() >= Duration::from_millis(6 * 50));
+    assert_eq!(login(&right).status, 200);
     // A phone types them into a page. Other websites can't use them up before.
     let right = code();
     for site in ["cross-site", "same-site"].repeat(3) {
@@ -473,6 +571,8 @@ fn six_digits_let_another_computer_in() {
         assert!(!hub.send("GET", &format!("/in?code={right}"), &from, b"").headers.contains("set-cookie: "));
         assert_eq!(hub.send("POST", "/api/login", &from, json!({ "code": right }).to_string().as_bytes()).status, 403);
     }
+    // Only a link has its code in the path, and a picture on any page can have such an address.
+    assert!(!hub.send("GET", &format!("/in/{right}"), "", b"").headers.contains("set-cookie: "));
     signed_in(&hub.send("GET", &format!("/in?code={right}"), "sec-fetch-site: same-origin\r\n", b""));
 }
 
@@ -480,15 +580,26 @@ fn six_digits_let_another_computer_in() {
 fn nobody_can_take_all_the_places() {
     let hub = Running::new();
     let (ann, ben) = (hub.agent("ann"), hub.agent("ben"));
-    let project = hub.project();
-    let wait = request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), br#"{"args":{"wait_s":100}}"#);
-    let mut waiting: Vec<_> = (0..100).map(|_| hub.connect()).collect();
+    may_be_split(&hub, &ben);
+    let wait = request("POST", "/api/p/p/start", &format!("host: x\r\nauthorization: Bearer {ann}\r\n"), b"{}");
+    let mut waiting: Vec<_> = (0..101).map(|_| hub.connect()).collect();
     waiting.iter_mut().for_each(|stream| stream.write_all(&wait).unwrap());
-    soon("everybody waits", || Arc::strong_count(&project) > 100);
-    assert_eq!(hub.call(&ann, "start", json!({})).code(), (429, "too_many".into()));
+    // Of one more than there are places, one is sent away. All others wait.
+    let answered = |stream: &TcpStream| {
+        stream.set_nonblocking(true).unwrap();
+        let has_answer = stream.peek(&mut [0]).is_ok();
+        stream.set_nonblocking(false).unwrap();
+        has_answer
+    };
+    let mut refused = None;
+    soon("one is refused", || {
+        refused = waiting.iter().position(answered);
+        refused.is_some()
+    });
+    assert_eq!(receive(&mut BufReader::new(waiting.remove(refused.unwrap()))).unwrap().code(), (429, "too_many".into()));
     assert_eq!(hub.call(&ben, "start", json!({})).status, 200);
     waiting.pop();
-    soon("a place", || hub.call(&ann, "start", json!({})).status == 200);
+    soon("a place", || hub.call(&ann, "show", json!({})).status == 200);
 }
 
 #[test]
@@ -535,11 +646,12 @@ fn numbers() {
     }
     let before = memory();
     let agents: Vec<String> = (0..20).map(|n| hub.agent(&format!("a{n}"))).collect();
+    may_be_split(&hub, &ann);
     let begun = Instant::now();
     let mut waiting: Vec<_> = (0..1000).map(|_| hub.connect()).collect();
     for (n, stream) in waiting.iter_mut().enumerate() {
         let headers = format!("host: x\r\nauthorization: Bearer {}\r\n", agents[n % 20]);
-        stream.write_all(&request("POST", "/api/p/p/start", &headers, br#"{"args":{"wait_s":100}}"#)).unwrap();
+        stream.write_all(&request("POST", "/api/p/p/start", &headers, b"{}")).unwrap();
     }
     let project = hub.project();
     soon("everybody waits", || Arc::strong_count(&project) > 1000);
@@ -588,6 +700,7 @@ fn a_full_disk_is_told_and_everything_goes_on_when_there_is_room_again() {
     std::fs::remove_file(filler).unwrap();
     assert_eq!(hub.call(&ann, "task", json!({ "title": "There is room" })).status, 200);
     assert_eq!(project.problems(&|| false).unwrap(), Vec::<String>::new());
+    project.sweep(Duration::ZERO, &|| false).unwrap();
     let home = hub.stop();
     let hub = Running::at(home, With::default());
     assert_eq!(hub.call(&ann, "start", json!({})).status, 200);

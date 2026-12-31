@@ -1,7 +1,6 @@
 /* ---------- The team: characters above, what they make below, and threads from one to the other ---------- */
 .weave { --line: color-mix(in srgb, var(--text) 88%, var(--canvas)); position: relative; container-type: inline-size; flex: 1; display: flex; isolation: isolate; }
 .words { gap: 7rem; flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between; }
-.unseen { position: absolute; clip-path: inset(50%); }
 .team { display: flex; align-items: flex-end; gap: 3.5rem; justify-content: center; }
 .team > li { position: relative; flex: 0 1 11.5rem; }
 .team > li > button { display: grid; justify-items: center; gap: 1.25rem; width: 100%; border-radius: 26px; }
@@ -23,11 +22,12 @@
 .many { gap: 2.5rem; padding: 0; } .many > li { flex: 1 1 8rem; min-width: 0; max-width: 13rem; }
 .many h2 { font-size: 1rem; text-align: center; text-wrap: balance; margin-bottom: 1.25rem; }
 .many ol { display: flex; flex-wrap: wrap-reverse; justify-content: center; gap: .375rem; }
-.many .mark, .many ol button { display: block; } .many .mark { font-size: 2.75rem; } .others { color: var(--muted); text-align: center; margin-top: .5rem; }
+.many .mark, .many ol button { display: block; } .many .mark { font-size: 2.75rem; } .others { color: var(--muted); text-align: center; } h2 + .others { margin: -1.125rem 0 1.25rem; }
 
 /* Nobody has anything to do: they are the picture */
-.words:has(> .all) { justify-content: center; } .shore.all { justify-content: center; } .all > ul .mark { font-size: 5.5rem; } .all > .bring { padding-bottom: 1.5rem; }
-.many + .shore { flex-direction: column; align-items: flex-start; gap: 1rem; } .many + .shore > .bring { order: -1; padding: 0; background: var(--canvas); border-radius: 99px; }
+.words:has(> .all) { justify-content: center; } .shore.all { justify-content: center; } .all > ul .mark { font-size: 5.5rem; }
+/* A heap grows upwards, so whoever else is there is on top */
+.many + .shore { flex-direction: column; align-items: flex-start; gap: 1rem; } .many + .shore > .others { order: -1; }
 .many + .shore > ul { max-width: 12rem; gap: .375rem; } .many + .shore > ul .mark { font-size: 2.5rem; }
 
 /* The picture */
@@ -38,23 +38,22 @@
 .talking .team li[data-who]:not(:has(> :popover-open)), .talking .shore > ul > li:not(:has(> :popover-open)), .talking h2, .talking .threads > g > g:not(.its) { opacity: .25; }
 .weave li { transition: opacity .3s; }
 .weave li:has(> :popover-open) .mark { scale: 1.15; }
-.with, .newcomers { inset: auto; margin: .75rem; width: 20rem; max-width: calc(100vw - 2rem); padding: 1.125rem; border: 0; border-radius: 26px; color: var(--text); background: var(--glass); -webkit-backdrop-filter: blur(26px) saturate(1.5); backdrop-filter: blur(26px) saturate(1.5); box-shadow: var(--edge), var(--drop); position-anchor: --who; position-area: bottom; position-try-fallbacks: flip-block; }
+.with { inset: auto; margin: .75rem; width: 20rem; max-width: calc(100vw - 2rem); padding: 1.125rem; border: 0; border-radius: 26px; color: var(--text); background: var(--glass); -webkit-backdrop-filter: blur(26px) saturate(1.5); backdrop-filter: blur(26px) saturate(1.5); box-shadow: var(--edge), var(--drop); position-anchor: --who; position-area: bottom; position-try-fallbacks: flip-block; }
 /* Safari has to be told whose words these are. */
-[data-who], .bring { anchor-scope: --who; } [data-who] > button, .bring > button { anchor-name: --who; }
+[data-who] { anchor-scope: --who; } [data-who] > button { anchor-name: --who; }
 /* No grid: Safari makes one as high as the page. */
 .with > * + * { margin-top: .875rem; } .with:popover-open { animation: focus-in .24s var(--ease); }
 .with form:not(.plain) { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: .25rem; border-radius: 99px; background: var(--soft); }
 .with input { padding: 0 .5rem 0 .875rem; outline: 0; min-width: 0; } .with form:focus-within { box-shadow: 0 0 0 2px var(--blue); }
 .with .bubble { width: fit-content; margin-left: auto; }
-.with .quiet, .bring > button { border-radius: 8px; } .with .quiet { min-height: 1.75rem; font-size: .9375rem; color: var(--muted); } .with .quiet:hover { color: var(--text); }
-@supports not (position-area: bottom) { .with, .newcomers { inset: 0; margin: auto; height: fit-content; } }
+.with .quiet { border-radius: 8px; min-height: 1.75rem; font-size: .9375rem; color: var(--muted); } .with .quiet:hover { color: var(--text); }
+@supports not (position-area: bottom) { .with { inset: 0; margin: auto; height: fit-content; } }
 
-/* ---------- Bring someone in ---------- */
-.bring { flex: none; padding-bottom: .5rem; }
-.bring > button { color: var(--muted); min-height: 2.5rem; } .bring > button:hover { color: var(--text); }
-.newcomers { width: 17rem; padding: .5rem; } .newcomers:popover-open { animation: focus-in .24s var(--ease); }
-.newcomers button { width: 100%; min-height: 3rem; padding: .625rem 1rem; border-radius: 20px; text-align: left; } .newcomers button:not(:disabled):hover { background: var(--soft); }
-.newcomers b { display: block; font-weight: 500; } .newcomers small { color: var(--muted); } .newcomers :disabled b { color: var(--muted); } .newcomers .trouble { padding: .625rem 1rem; }
+/* ---------- Whoever could come stands there pale, with a name, because one doesn't know them yet ---------- */
+.newcomers { display: flex; flex-wrap: wrap; gap: .5rem 1rem; } .shore > ul:empty { display: none; }
+.newcomers button { display: grid; justify-items: center; gap: .5rem; border-radius: 16px; font-size: .875rem; color: var(--muted); }
+.newcomers .mark { opacity: .4; transition: opacity .2s, scale .35s var(--ease); } .newcomers button:is(:hover, :focus-visible) { color: var(--text); } .newcomers button:is(:hover, :focus-visible) .mark { opacity: 1; } .newcomers button:disabled { cursor: default; }
+.newcomers > li > .trouble, .newcomers .plain > .trouble { max-width: 14rem; margin-bottom: .5rem; font-size: .9375rem; text-align: left; }
 
 /* ---------- In a narrow place the product flows down beside them ---------- */
 @container (max-width: 45.99rem) {
@@ -64,10 +63,10 @@
   .team .mark { order: -1; } .team:not(.many) .mark { font-size: min(4.5rem, 19vw); }
   .does { max-width: none; min-height: 0; text-align: left !important; padding: 0 !important; }
   .beside.left { margin-top: -1rem !important; }
-  .many > li { max-width: none; } .many h2 { text-align: left; margin-bottom: .75rem; } .many ol { justify-content: flex-start; flex-wrap: wrap; }
-  .words { gap: 3rem; } .many + .shore > ul { max-width: none; } .all > ul .mark { font-size: 4rem; } .shore.all.all { flex-direction: column-reverse; align-items: center; padding: 0 0 1px; } .shore { padding: 0 0 calc(var(--thick) / 2) 2.25rem; }
+  .many > li { max-width: none; } .many h2 { text-align: left; margin-bottom: .75rem; } .many .others { text-align: left; margin-top: -.75rem; margin-bottom: .75rem; } .many ol { justify-content: flex-start; flex-wrap: wrap; }
+  .words { gap: 3rem; } .many + .shore > ul { max-width: none; } .all > ul .mark { font-size: 4rem; } .shore.all.all { flex-wrap: wrap-reverse; align-items: flex-start; padding: 0 0 1px; } .shore { padding: 0 0 calc(var(--thick) / 2) 2.25rem; }
 }
-@container (max-width: 18.5rem) { .shore { flex-direction: column; align-items: flex-start; gap: 1rem; } .shore > .bring { order: -1; padding: 0; } }
+@container (max-width: 18.5rem) { .shore { flex-direction: column; align-items: flex-start; gap: 1rem; } }
 @media (prefers-reduced-motion: no-preference) {
   /* When you come, everything flows in once */
   .fresh-in { animation: flow-in 1.6s cubic-bezier(.3, .5, .2, 1) backwards; }

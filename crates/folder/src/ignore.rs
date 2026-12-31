@@ -68,64 +68,42 @@ impl Rule {
             return (!self.anchored || path.len() == name.len()) && name_fits(pieces, name);
         }
         let path: Vec<&[u8]> = path.split(|c| *c == b'/').collect();
-        let (mut p, mut n) = (0, 0);
-        let mut any: Option<(usize, usize)> = None;
-        while n < path.len() {
-            match self.parts.get(p) {
-                // At the end it stands for everything inside, but not for the directory itself.
-                Some(Part::Any) => {
-                    any = Some((p, n));
-                    p += 1;
-                    if p == self.parts.len() {
-                        return true;
-                    }
-                    continue;
-                }
-                Some(Part::Name(pieces)) if name_fits(pieces, path[n]) => {
-                    p += 1;
-                    n += 1;
-                    continue;
-                }
-                _ => {}
-            }
-            // Let the last `**` take one more directory and try again.
-            let Some((at, from)) = any else { return false };
-            any = Some((at, from + 1));
-            p = at + 1;
-            n = from + 1;
-        }
-        p == self.parts.len()
+        let is_any = |part: &Part| matches!(part, Part::Any);
+        // At the end `**` stands for everything inside, but not for the directory itself.
+        rest(&self.parts, &path, is_any, |part, name| matches!(part, Part::Name(pieces) if name_fits(pieces, name))).is_some_and(<[Part]>::is_empty)
     }
 }
 
 fn name_fits(pieces: &[Piece], name: &[u8]) -> bool {
-    let (mut p, mut n) = (0, 0);
-    let mut many: Option<(usize, usize)> = None;
-    while n < name.len() {
-        let c = name[n];
-        let fits = match pieces.get(p) {
-            Some(Piece::Many) => {
-                many = Some((p, n));
-                p += 1;
-                continue;
+    let is_many = |piece: &Piece| *piece == Piece::Many;
+    let left = rest(pieces, name, is_many, |piece, c| match piece {
+        Piece::Byte(b) => b == c,
+        Piece::One => true,
+        Piece::Many => false,
+        Piece::Class { negated, ranges } => ranges.iter().any(|(from, to)| (from..=to).contains(&c)) != *negated,
+    });
+    left.is_some_and(|left| left.iter().all(is_many))
+}
+
+/// What is left of a pattern when all of `text` is used up, or `None` if it doesn't fit. If something
+/// doesn't fit, the last wildcard takes one more and it goes on from there, so this is never slow.
+fn rest<'p, P, T>(pattern: &'p [P], text: &[T], is_wild: impl Fn(&P) -> bool, fits: impl Fn(&P, &T) -> bool) -> Option<&'p [P]> {
+    let (mut p, mut t) = (0, 0);
+    let mut wild: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if pattern.get(p).is_some_and(&is_wild) {
+            (wild, p) = (Some((p + 1, t)), p + 1);
+            if p == pattern.len() {
+                break;
             }
-            Some(Piece::Byte(b)) => *b == c,
-            Some(Piece::One) => true,
-            Some(Piece::Class { negated, ranges }) => ranges.iter().any(|(from, to)| (*from..=*to).contains(&c)) != *negated,
-            None => false,
-        };
-        if fits {
-            p += 1;
-            n += 1;
-        } else if let Some((at, from)) = many {
-            many = Some((at, from + 1));
-            p = at + 1;
-            n = from + 1;
+        } else if pattern.get(p).is_some_and(|piece| fits(piece, &text[t])) {
+            (p, t) = (p + 1, t + 1);
         } else {
-            return false;
+            let (after, from) = wild?;
+            (wild, p, t) = (Some((after, from + 1)), after, from + 1);
         }
     }
-    pieces[p..].iter().all(|piece| *piece == Piece::Many)
+    Some(&pattern[p..])
 }
 
 fn parse(text: &[u8]) -> Vec<Rule> {

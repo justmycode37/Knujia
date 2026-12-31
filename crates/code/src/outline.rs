@@ -3,6 +3,7 @@
 use crate::languages::{Public, Role};
 use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
 use crate::{Change, Kind, Symbol, SymbolChange, last};
+use knujia_core::reply::short;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use tree_sitter::Node;
@@ -12,7 +13,7 @@ const MAX_SIGNATURE: usize = 240;
 
 pub struct Item<'t> {
     pub symbol: Symbol,
-    node: Node<'t>,
+    pub node: Node<'t>,
     body: Option<Node<'t>>,
 }
 
@@ -163,6 +164,7 @@ impl<'t> Walk<'t, '_> {
 fn signature(p: &Parsed, node: Node, body: Option<Node>, whole: Range<usize>, kind: Kind) -> String {
     let start = whole.start;
     let mut text = match body {
+        _ if node.kind() == "table_array_element" => p.name(node).unwrap_or_default(),
         // `type Run interface {`: the word belongs to what comes before.
         Some(body) => p.flat(start..body.child(0).filter(|c| !c.is_named() && p.text[c.start_byte()].is_ascii_alphabetic()).map_or(body.start_byte(), |c| c.end_byte()).max(start)),
         None if kind == Kind::Section => p.str(whole).lines().next().unwrap_or_default().trim().to_string(),
@@ -207,7 +209,7 @@ fn about(comment: &str) -> Option<String> {
         }
     }
     let end = words.match_indices(['.', '!', '?']).map(|(i, _)| i + 1).find(|i| words[*i..].starts_with(' ')).unwrap_or(words.len());
-    let sentence = cut(words[..end].trim(), MAX_SIGNATURE);
+    let sentence = short(words[..end].trim(), MAX_SIGNATURE);
     (!sentence.is_empty()).then_some(sentence)
 }
 
@@ -217,20 +219,13 @@ fn docstring(p: &Parsed, body: Option<Node>) -> Option<String> {
     about(p.str(string.byte_range()).trim_matches(['"', '\'', 'r']))
 }
 
-fn cut(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let end = (0..=max).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
-    format!("{}…", text[..end].trim_end())
-}
-
+/// What is in a file, in its order. What is inside a type comes after it. Nothing from inside a function.
 pub fn outline(path: &str, text: &[u8]) -> Vec<Symbol> {
     if is_markdown(path) {
         return headings(text);
     }
     let Some(parsed) = parse(path, text) else { return vec![] };
-    items(&parsed).into_iter().map(|item| Symbol { signature: cut(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect()
+    items(&parsed).into_iter().map(|item| Symbol { signature: short(&item.symbol.signature, MAX_SIGNATURE), ..item.symbol }).collect()
 }
 
 fn is_markdown(path: &str) -> bool {
@@ -327,6 +322,10 @@ fn parents(symbols: &[Symbol]) -> Vec<Option<usize>> {
     out
 }
 
+/// What changed between two versions of a file, by their outlines, in the order of the new one, then
+/// what is gone. Comments and formatting don't count, and neither does moving something elsewhere in
+/// the file. It costs next to nothing: reading the code for the outline is what takes time, so keep
+/// those.
 pub fn changes(old: &[Symbol], new: &[Symbol]) -> Vec<SymbolChange> {
     let (old_parents, new_parents) = (parents(old), parents(new));
     // Two things can have one name. Those that are the same are paired first, then the rest in order.

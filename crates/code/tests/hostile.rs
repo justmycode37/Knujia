@@ -1,6 +1,6 @@
 //! Text can be anything. Nothing here may panic, hang or take long.
 
-use knujia_code::{Meaning, broken, changes, outline, uses};
+use knujia_code::{Meaning, breaks, changes, outline, uses};
 use knujia_core::merge::Syntax;
 use std::fs;
 
@@ -30,7 +30,7 @@ fn everything(path: &str, a: &[u8], b: &[u8]) {
         assert!(!c.to_string().is_empty());
     }
     assert!(uses(path, b).iter().all(|u| u.line >= 1 && u.line <= lines));
-    assert!(broken(path, a, b).is_none_or(|b| b.line >= 1 && b.line <= lines));
+    assert!(!breaks(path, b, b));
     Meaning.merge(path, a, b, a);
 }
 

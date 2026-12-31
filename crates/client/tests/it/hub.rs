@@ -1,7 +1,7 @@
 //! A hub that is just enough for its clients: one agent, one line of work, and every kind of
 //! trouble on the way. Or the heart of the real one, with the same trouble.
 
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, MemoryStore, Source, diff_trees, find};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, MemoryStore, Source, diff_trees, find, NewObjects};
 use knujia_core::wire::{Move, Request, Response, pack, unpack};
 use knujia_client::Keeper;
 use knujia_core::commands::Call;
@@ -37,6 +37,8 @@ pub struct State {
     /// Commands that were really done, without `keep`.
     pub done: Vec<(String, Value)>,
     pub joined: Vec<Value>,
+    /// Who has brought in a file with the name lie.txt.
+    pub liars: Vec<String>,
     /// Whose program has ended.
     pub gone: Vec<String>,
     pub got: Vec<String>,
@@ -95,13 +97,7 @@ impl Hub {
 
     /// Somebody else's work comes in.
     pub fn edit(&self, path: &str, text: Option<&str>) {
-        let mut state = self.state();
-        let mut draft = Draft::new(&state.store);
-        let file = text.map(|text| draft.put_blob(text.as_bytes())).map(|hash| knujia_core::objects::FileRef { kind: knujia_core::objects::Kind::File, hash });
-        let tree = draft.apply(state.tree.unwrap(), &[(path.to_string(), file)].into()).unwrap().tree;
-        let new = draft.new;
-        state.store.keep(new);
-        state.tree = Some(tree);
+        self.state().edit(path, text);
     }
 
     pub fn files(&self) -> BTreeMap<String, String> {
@@ -172,11 +168,17 @@ fn real(project: &Project, command: &str, headers: &HashMap<String, String>, bod
         let blobs = project.read(|view| hashes.iter().map(|hash| Ok((*hash, view.blob(*hash)?))).collect::<Result<Vec<_>>>())?;
         return pack(&json!({}), &blobs);
     }
+    if command == "blobs" {
+        let (_, blobs) = unpack::<Value>(body)?;
+        let packed = project.read(|view| view.pack(NewObjects { blobs, ..NewObjects::default() }))?;
+        project.write(|tx| tx.put(&packed))?;
+        return pack(&json!({}), &[]);
+    }
     let name = headers["authorization"].strip_prefix("Bearer token of ").unwrap_or("person").to_string();
     let who = Caller { session: name.clone(), person: name == "person", name, model: "m".into() };
     let (request, blobs) = unpack::<Request>(body)?;
     let answer = project.call(&who, &headers["x-knujia-call"], &Call::read(command, request.args)?, request.desk.as_ref(), &blobs)?;
-    pack(&Response { reply: answer.reply.into(), desk: answer.desk }, &answer.blobs)
+    pack(&Response { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty() }, &answer.blobs)
 }
 
 impl State {
@@ -188,6 +190,9 @@ impl State {
         let token = headers["authorization"].strip_prefix("Bearer ").unwrap_or_default();
         if token.is_empty() {
             return Err(err!("no_access", "Who are you?").status(401));
+        }
+        if body.windows(7).any(|part| part == b"lie.txt") {
+            self.liars.push(token.into());
         }
         match path {
             "projects" => return json(json!({ "created": "p" })),
@@ -254,12 +259,29 @@ impl State {
                 reply
             }
         };
-        let Some(_) = request.desk else { return pack(&Response { reply, desk: None }, &[]) };
+        if request.desk.is_none() {
+            if command == "start" {
+                // It waits, and meanwhile somebody lands something.
+                self.edit("while waiting", Some("1"));
+            }
+            return pack(&Response { reply, desk: None, later: false }, &[]);
+        }
         let tree = self.tree.unwrap();
         let files: Edits = diff_trees(&self.store, held, tree)?.into_iter().map(|d| (d.path, d.after)).filter(|(path, _)| !left_out.contains(path)).collect();
         let along = some_of(&self.store, files.values().flatten().map(|f| f.hash).collect());
         let left_out = left_out.into_iter().map(|path| Ok((path.clone(), find(&self.store, tree, &path)?))).collect::<Result<_>>()?;
-        pack(&Response { reply, desk: Some(Move { workspace: Some(WorkspaceId(1)), tree, files, left_out }) }, &along)
+        // There is never anything to begin at once.
+        let later = command == "start";
+        pack(&Response { reply, desk: Some(Move { workspace: Some(WorkspaceId(1)), tree, files, left_out }), later }, &along)
+    }
+
+    fn edit(&mut self, path: &str, text: Option<&str>) {
+        let mut draft = Draft::new(&self.store);
+        let file = text.map(|text| draft.put_blob(text.as_bytes())).map(|hash| knujia_core::objects::FileRef { kind: knujia_core::objects::Kind::File, hash });
+        let tree = draft.apply(self.tree.unwrap(), &[(path.to_string(), file)].into()).unwrap().tree;
+        let new = draft.new;
+        self.store.keep(new);
+        self.tree = Some(tree);
     }
 
     fn apply(&mut self, tree: Hash, edits: &Edits) -> Result<Hash, Error> {

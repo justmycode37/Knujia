@@ -1,6 +1,5 @@
 //! From nothing to agents that work together: a project, and the programs that know about it.
 
-use knujia_checks::guess;
 use knujia_client::local;
 use knujia_client::{Client, Person, Who};
 use crate::guide::SECTION;
@@ -8,7 +7,7 @@ use crate::programs::{self, Edit, Launch, PROGRAMS, Program};
 use knujia_core::reply::{Reply, some};
 use knujia_core::{Result, err, fail, reply};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const BEGIN: &str = "<!-- knujia: written by \"knujia connect\", removed by \"knujia disconnect\" -->\n";
 const END: &str = "<!-- end of knujia -->\n";
@@ -34,7 +33,7 @@ pub fn init(words: &[String]) -> Result<Reply> {
     }
     // Whatever can't be read is said before anything has happened.
     let repository = knujia_git::repository(&dir);
-    let hidden = repository.is_some().then(|| hidden_from_git(&dir)).transpose()?.flatten();
+    let hidden = hidden_from_git(&dir)?;
     Edit::new(&dir, "AGENTS.md")?;
     let person = Person::at(&hub.map_or_else(local::own_hub, Ok)?)?;
     let projects = person.projects()?;
@@ -60,23 +59,28 @@ pub fn init(words: &[String]) -> Result<Reply> {
             Err(error) => format!("Git's history isn't here: {}", error.message),
         });
     }
-    // What isn't in Git yet, or everything if there is no Git.
-    land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet.")?;
-    let checks = guess::checks(&|file| Some(String::from_utf8_lossy(&std::fs::read(dir.join(file)).ok()?).into_owned()));
-    if !checks.is_empty() {
-        client.call("policy", json!({ "set": { "checks": checks } }))?;
-    }
     let here = PROGRAMS.iter().filter(|p| p.is_here()).map(|p| p.title).collect::<Vec<_>>();
-    let mut reply = reply! { "project": name, "history": history, "checks": some(checks.iter().map(|check| &check.run), 9) };
+    let told = if yes && !here.is_empty() { Some(connect(&[])?) } else { None };
+    // What isn't in Git yet, or everything if there is no Git. In one step, as the hub finds out by
+    // itself how the project is tested from then on, and the next one would have to wait for that.
+    land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet, and what tells the agent programs about Knujia.")?;
+    let rules = client.call("policy", json!({}))?;
+    let checks = rules.reply.get("policy").and_then(|policy| policy["checks"].as_array()).into_iter().flatten().filter_map(|check| check["run"].as_str());
+    let mut reply = reply! { "project": name, "history": history, "checks": some(checks, 9) };
     if here.is_empty() {
         reply.put("next", ["No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp."]);
-    } else if yes {
-        reply = reply.and(connect(&[])?);
-        land(&client, "Tell the agent programs about Knujia", "So that every agent finds it.")?;
+    } else if let Some(told) = told {
+        reply = reply.and(told);
     } else {
         reply.put("next", [format!("knujia connect tells {} about Knujia. It writes only into this project, and knujia disconnect takes it back. Ask the person first.", some(&here, 9))]);
     }
     Ok(reply)
+}
+
+/// Tells every program that is here, in a way that all agents of the project get.
+pub fn introduce(client: &Client) -> Result<()> {
+    connect(&[])?;
+    land(client, "Tell the agent programs about Knujia", "So that every agent finds it.")
 }
 
 /// A project that the hub has already, for another computer or another directory.
@@ -116,40 +120,28 @@ fn hidden_from_git(dir: &Path) -> Result<Option<Edit>> {
     Ok(Some(edit))
 }
 
-/// `knujia connect [program …]`: tells the agent programs on this computer about Knujia, for this
-/// project only. Calling it is the person's yes.
+/// `knujia connect`: tells the agent programs on this computer about Knujia, for this project only.
+/// Calling it is the person's yes.
 pub fn connect(words: &[String]) -> Result<Reply> {
-    let project = project()?;
-    let chosen = PROGRAMS.iter().filter(|p| if words.is_empty() { p.is_here() } else { words.iter().any(|w| w == p.name) }).collect::<Vec<_>>();
-    if let Some(unknown) = words.iter().find(|w| PROGRAMS.iter().all(|p| p.name != **w)) {
-        fail!("unknown_program", "There is no program \"{unknown}\". Programs: {}.", some(PROGRAMS.iter().map(|p| p.name), 99));
+    if let Some(word) = words.first() {
+        fail!("bad_input", "connect doesn't know \"{word}\". It tells all agent programs that are here.");
     }
     install()?;
-    let launch = Launch::new();
-    let (changed, left_alone) = tell(&project, &chosen, Some(&launch))?;
-    let title = |p: &&Program| p.title;
-    Ok(reply! {
-        "connected": some(chosen.iter().map(title), 9),
-        "not_found_here": some(PROGRAMS.iter().filter(|p| words.is_empty() && !p.is_here()).map(|p| p.title), 9),
-        "written": changed,
-        "left_alone": left_alone,
-        "next": chosen.iter().filter_map(|p| p.ask).collect::<Vec<_>>(),
-    })
+    let here = PROGRAMS.iter().filter(|p| p.is_here()).collect::<Vec<_>>();
+    let mut reply = reply! { "connected": some(here.iter().map(|p| p.title), 9) }.and(tell(&here, Some(&Launch::new()))?);
+    reply.put("next", here.iter().filter_map(|p| p.ask).collect::<Vec<_>>());
+    Ok(reply)
 }
 
 pub fn disconnect() -> Result<Reply> {
-    let project = project()?;
-    let (changed, left_alone) = tell(&project, &PROGRAMS.iter().collect::<Vec<_>>(), None)?;
-    Ok(reply! { "changed": if changed.is_empty() { json!("nothing, no program was connected") } else { json!(changed) }, "left_alone": left_alone })
-}
-
-fn project() -> Result<PathBuf> {
-    Ok(Client::find(&std::env::current_dir()?, Who::default())?.project_dir().to_path_buf())
+    tell(&PROGRAMS.iter().collect::<Vec<_>>(), None)
 }
 
 /// Tells the programs about us, or takes that back. Also a few lines in AGENTS.md, which every
-/// program reads. Gives the files that changed, and why others were left alone.
-fn tell(project: &Path, programs: &[&Program], launch: Option<&Launch>) -> Result<(Vec<String>, Vec<String>)> {
+/// program reads. Says which files changed, and why others were left alone.
+fn tell(programs: &[&Program], launch: Option<&Launch>) -> Result<Reply> {
+    let client = Client::find(&std::env::current_dir()?, Who::default())?;
+    let project = client.project_dir();
     let mut agents = Edit::new(project, "AGENTS.md")?;
     agents.after = programs::with_section(&agents.before, BEGIN, END, launch.map(|_| format!("{SECTION}\n")).as_deref());
     let (mut edits, mut left_alone) = (vec![agents], vec![]);
@@ -159,8 +151,8 @@ fn tell(project: &Path, programs: &[&Program], launch: Option<&Launch>) -> Resul
             Err(error) => left_alone.push(error.message.clone()),
         }
     }
-    let changed = edits.into_iter().filter_map(|edit| edit.write().transpose()).collect::<Result<_>>()?;
-    Ok((changed, left_alone))
+    let changed = edits.into_iter().filter_map(|edit| edit.write().transpose()).collect::<Result<Vec<_>>>()?;
+    Ok(reply! { "changed": if changed.is_empty() { "nothing".into() } else { some(changed, 99) }, "left_alone": left_alone })
 }
 
 /// Puts this program where the configuration expects it, on every computer in the same place. A

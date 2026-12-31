@@ -5,15 +5,16 @@
 //! count, and another process that knows the beginning only reads what is new.
 
 use crate::disk::Stat;
-use crate::open_own;
+use crate::own::Own;
+use crate::watch::Dirty;
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
-use knujia_core::{Hash, Result};
+use knujia_core::{Hash, Result, fail};
 use std::collections::BTreeMap;
-use std::fs::File;
+use rustix::fs::OFlags;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 /// A directory, or a change to one: then it has only the entries that are different.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -167,7 +168,10 @@ pub struct Index {
     /// longer than everything else if there are many files.
     edits: Edits,
     pub intent: Option<Intent>,
-    path: PathBuf,
+    /// Where nobody has looked since something happened there.
+    pub dirty: Dirty,
+    /// Where the file is. Whoever has the lock has opened it.
+    own: Option<Arc<Own>>,
     /// Which file this was read from, and how far.
     inode: u64,
     read: u64,
@@ -177,10 +181,17 @@ pub struct Index {
 
 const FORMAT: u8 = 1;
 const HEAD: usize = 12;
+/// Room for some million files. More than that isn't from us, and all of it would be in memory.
+const MOST: u64 = 512 << 20;
 
 impl Index {
-    pub fn new(path: PathBuf) -> Index {
-        Index { path, ..Index::default() }
+    /// Knows nothing yet.
+    fn new(own: Arc<Own>) -> Index {
+        Index { own: Some(own), dirty: Dirty::everything(), ..Index::default() }
+    }
+
+    fn own(&self) -> Arc<Own> {
+        self.own.clone().expect("nobody gets the lock without a refresh")
     }
 
     pub fn files(&self) -> &Dir {
@@ -200,23 +211,26 @@ impl Index {
     }
 
     /// Reads what others have written since the last time. A damaged file is like none at all: then
-    /// every file counts as an edit, and the hub finds out which ones it knows. Says whether this is
-    /// a beginning, so that nothing that was known before counts.
-    pub fn refresh(&mut self) -> Result<bool> {
-        let mut file = match open_own(&self.path, File::options().read(true)) {
+    /// every file counts as an edit, and the hub finds out which ones it knows.
+    pub fn refresh(&mut self, own: Arc<Own>) -> Result<()> {
+        self.own = Some(own.clone());
+        let mut file = match own.file("index", OFlags::RDONLY) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                *self = Index::new(std::mem::take(&mut self.path));
-                return Ok(true);
+                *self = Index::new(own);
+                return Ok(());
             }
             file => file?,
         };
         let meta = file.metadata()?;
-        let is_new = meta.ino() != self.inode || meta.len() < self.read;
-        if is_new {
-            *self = Index { inode: meta.ino(), ..Index::new(std::mem::take(&mut self.path)) };
+        if meta.len() > MOST {
+            fail!("damaged", "The file \"index\" can't be this large.");
+        }
+        // Nothing was read yet, or the last change couldn't be written down: then the file knows less.
+        if meta.ino() != self.inode || meta.len() < self.read || self.read == 0 {
+            *self = Index { inode: meta.ino(), ..Index::new(own) };
         }
         if meta.len() == self.read {
-            return Ok(is_new);
+            return Ok(());
         }
         file.seek(SeekFrom::Start(self.read))?;
         let mut data = Vec::with_capacity((meta.len() - self.read) as usize);
@@ -235,7 +249,7 @@ impl Index {
             self.read += (HEAD + record.len()) as u64;
             rest = after;
         }
-        Ok(is_new)
+        Ok(())
     }
 
     /// Takes over what a scan has found. It would find it again, so a full disk is no reason to stop.
@@ -267,17 +281,16 @@ impl Index {
             files.apply(change);
             record = encode(place, intent.as_ref(), &files)?;
             drop(files);
-            let new = self.path.with_extension("new");
             crate::step()?;
-            let mut file = open_own(&new, File::options().write(true).create(true).truncate(true))?;
+            let mut file = self.own().file("index.new", OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC)?;
             file.write_all(&record)?;
             self.inode = file.metadata()?.ino();
             crate::step()?;
-            std::fs::rename(&new, &self.path)?;
+            self.own().rename("index.new", "index")?;
             (self.read, self.full) = (record.len() as u64, record.len() as u64);
         } else {
             crate::step()?;
-            let mut file = open_own(&self.path, File::options().write(true))?;
+            let mut file = self.own().file("index", OFlags::WRONLY)?;
             // Whatever comes after the last good record was cut off by a crash.
             file.set_len(self.read)?;
             file.seek(SeekFrom::Start(self.read))?;
@@ -300,21 +313,22 @@ impl Index {
 // --- The records ---
 
 fn encode(place: Place, intent: Option<&Intent>, change: &Dir) -> Result<Vec<u8>> {
-    let mut out = vec![0; HEAD];
-    out.push(FORMAT);
-    put_place(&mut out, place);
-    out.push(intent.is_some() as u8);
+    let mut out = Writer(vec![0; HEAD]);
+    out.put([FORMAT]);
+    out.place(place);
+    out.put([intent.is_some() as u8]);
     if let Some(intent) = intent {
-        put_place(&mut out, intent.place);
+        out.place(intent.place);
         for steps in [&intent.steps, &intent.left_out] {
-            put_number(&mut out, steps.len());
+            out.put((steps.len() as u32).to_le_bytes());
             for step in steps {
-                put_text(&mut out, &step.path);
-                put_file(&mut out, step.after);
+                out.text(&step.path);
+                out.file(step.after);
             }
         }
     }
-    put_dir(&mut out, change);
+    out.dir(change);
+    let mut out = out.0;
     let size = u32::try_from(out.len() - HEAD)?;
     let sum = checksum(&out[HEAD..]);
     out[..4].copy_from_slice(&size.to_le_bytes());
@@ -332,14 +346,11 @@ fn cut(data: &[u8]) -> Option<(&[u8], &[u8])> {
 
 fn decode(record: &[u8]) -> Option<(Place, Option<Intent>, Dir)> {
     let mut r = Reader(record);
-    if r.byte()? != FORMAT {
+    if r.take()? != [FORMAT] {
         return None;
     }
     let place = r.place()?;
-    let intent = match r.byte()? {
-        0 => None,
-        _ => Some(Intent { place: r.place()?, steps: r.steps()?, left_out: r.steps()? }),
-    };
+    let intent = if r.take()? == [0] { None } else { Some(Intent { place: r.place()?, steps: r.steps()?, left_out: r.steps()? }) };
     Some((place, intent, r.dir()?))
 }
 
@@ -351,55 +362,55 @@ fn checksum(data: &[u8]) -> u64 {
     words.iter().chain([&last]).fold(data.len() as u64, |sum, word| (sum ^ u64::from_le_bytes(*word)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29))
 }
 
-fn put_number(out: &mut Vec<u8>, n: usize) {
-    out.extend_from_slice(&(n as u32).to_le_bytes());
-}
-
-fn put_text(out: &mut Vec<u8>, text: &str) {
-    out.extend_from_slice(&(text.len() as u16).to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
-}
-
-fn put_place(out: &mut Vec<u8>, place: Place) {
-    out.extend_from_slice(&place.tree.0);
-    out.extend_from_slice(&place.workspace.map_or(0, |w| w.0).to_le_bytes());
-    out.extend_from_slice(&place.stamp.to_le_bytes());
-    out.extend_from_slice(&place.turn.to_le_bytes());
-}
-
-fn put_file(out: &mut Vec<u8>, file: Option<FileRef>) {
-    let Some(file) = file else { return out.push(0) };
-    out.push(match file.kind {
-        Kind::File => 1,
-        Kind::Executable => 2,
-        Kind::Link => 3,
-    });
-    out.extend_from_slice(&file.hash.0);
-}
-
+/// Which file a file is: the place of its kind in here and its hash, or a zero if there is none.
+const KINDS: [Kind; 3] = [Kind::File, Kind::Executable, Kind::Link];
+/// Most files are as they are in the snapshot, so that is said with one bit.
 const SAME: u8 = 1;
 const STAT: u8 = 2;
 
-fn put_dir(out: &mut Vec<u8>, dir: &Dir) {
-    put_number(out, dir.files.len());
-    for (name, entry) in &dir.files {
-        put_text(out, name);
-        put_file(out, entry.base);
-        // Most files are as they are in the snapshot.
-        let now = entry.now.map(|now| now.file);
-        let stat = entry.now.and_then(|now| now.stat);
-        out.push(if now == entry.base { SAME } else { 0 } | if stat.is_some() { STAT } else { 0 });
-        if now != entry.base {
-            put_file(out, now);
-        }
-        if let Some(s) = stat {
-            [s.size, s.mtime as u64, s.ctime as u64, s.inode].iter().for_each(|n| out.extend_from_slice(&n.to_le_bytes()));
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn put<const N: usize>(&mut self, bytes: [u8; N]) {
+        self.0.extend_from_slice(&bytes);
+    }
+
+    fn text(&mut self, text: &str) {
+        self.put((text.len() as u16).to_le_bytes());
+        self.0.extend_from_slice(text.as_bytes());
+    }
+
+    fn place(&mut self, place: Place) {
+        self.put(place.tree.0);
+        [place.workspace.map_or(0, |w| w.0 as u64), place.stamp, place.turn].into_iter().for_each(|n| self.put(n.to_le_bytes()));
+    }
+
+    fn file(&mut self, file: Option<FileRef>) {
+        self.put([file.map_or(0, |file| KINDS.iter().position(|kind| *kind == file.kind).map_or(0, |at| at as u8 + 1))]);
+        if let Some(file) = file {
+            self.put(file.hash.0);
         }
     }
-    put_number(out, dir.dirs.len());
-    for (name, dir) in &dir.dirs {
-        put_text(out, name);
-        put_dir(out, dir);
+
+    fn dir(&mut self, dir: &Dir) {
+        self.put((dir.files.len() as u32).to_le_bytes());
+        for (name, Entry { base, now }) in &dir.files {
+            self.text(name);
+            self.file(*base);
+            let (now, stat) = (now.map(|now| now.file), now.and_then(|now| now.stat));
+            self.put([if now == *base { SAME } else { 0 } | if stat.is_some() { STAT } else { 0 }]);
+            if now != *base {
+                self.file(now);
+            }
+            if let Some(s) = stat {
+                [s.size, s.mtime as u64, s.ctime as u64, s.inode].into_iter().for_each(|n| self.put(n.to_le_bytes()));
+            }
+        }
+        self.put((dir.dirs.len() as u32).to_le_bytes());
+        for (name, dir) in &dir.dirs {
+            self.text(name);
+            self.dir(dir);
+        }
     }
 }
 
@@ -412,12 +423,8 @@ impl<'a> Reader<'a> {
         Some(*head)
     }
 
-    fn byte(&mut self) -> Option<u8> {
-        self.take::<1>().map(|b| b[0])
-    }
-
-    fn number(&mut self) -> Option<u32> {
-        self.take().map(u32::from_le_bytes)
+    fn number(&mut self) -> Option<u64> {
+        self.take().map(u64::from_le_bytes)
     }
 
     fn text(&mut self) -> Option<&'a str> {
@@ -427,44 +434,40 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(text).ok()
     }
 
+    /// A list with its length in front.
+    fn list<T>(&mut self, mut each: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        (0..u32::from_le_bytes(self.take()?)).map(|_| each(self)).collect()
+    }
+
     fn place(&mut self) -> Option<Place> {
         let tree = Hash(self.take()?);
-        let workspace = i64::from_le_bytes(self.take()?);
-        let mut next = || self.take().map(u64::from_le_bytes);
-        Some(Place { tree, workspace: (workspace != 0).then_some(WorkspaceId(workspace)), stamp: next()?, turn: next()? })
+        let workspace = Some(WorkspaceId(self.number()? as i64)).filter(|w| w.0 != 0);
+        Some(Place { tree, workspace, stamp: self.number()?, turn: self.number()? })
     }
 
     fn file(&mut self) -> Option<Option<FileRef>> {
-        let kind = match self.byte()? {
-            0 => return Some(None),
-            1 => Kind::File,
-            2 => Kind::Executable,
-            3 => Kind::Link,
-            _ => return None,
-        };
-        Some(Some(FileRef { kind, hash: Hash(self.take()?) }))
+        let [kind] = self.take()?;
+        let Some(at) = (kind as usize).checked_sub(1) else { return Some(None) };
+        Some(Some(FileRef { kind: *KINDS.get(at)?, hash: Hash(self.take()?) }))
     }
 
     fn steps(&mut self) -> Option<Vec<Step>> {
-        (0..self.number()?).map(|_| Some(Step { path: self.text()?.into(), after: self.file()? })).collect()
+        self.list(|r| Some(Step { path: r.text()?.into(), after: r.file()? }))
     }
 
     fn entry(&mut self) -> Option<Entry> {
         let base = self.file()?;
-        let flags = self.byte()?;
+        let [flags] = self.take()?;
         let file = if flags & SAME != 0 { base } else { self.file()? };
-        let stat = if flags & STAT != 0 {
-            let mut next = || self.take().map(u64::from_le_bytes);
-            Some(Stat { size: next()?, mtime: next()? as i64, ctime: next()? as i64, inode: next()? })
-        } else {
-            None
+        let stat = if flags & STAT == 0 { None } else {
+            Some(Stat { size: self.number()?, mtime: self.number()? as i64, ctime: self.number()? as i64, inode: self.number()? })
         };
         Some(Entry { base, now: file.map(|file| Now { file, stat }) })
     }
 
     fn dir(&mut self) -> Option<Dir> {
-        let files = (0..self.number()?).map(|_| Some((self.text()?.into(), self.entry()?))).collect::<Option<Vec<_>>>()?;
-        let dirs = (0..self.number()?).map(|_| Some((self.text()?.into(), self.dir()?))).collect::<Option<Vec<_>>>()?;
+        let files = self.list(|r| Some((r.text()?.into(), r.entry()?)))?;
+        let dirs = self.list(|r| Some((r.text()?.into(), r.dir()?)))?;
         Some(Dir { files: files.into_iter().collect(), dirs: dirs.into_iter().collect() })
     }
 }

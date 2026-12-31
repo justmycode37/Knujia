@@ -15,23 +15,21 @@ main.trying { overflow: hidden; max-width: none; height: 100dvh; min-height: 0; 
 /* White, as in every browser: a product that says nothing about its paper expects it */
 .frame iframe { position: relative; width: 100%; height: 100%; border: 0; background: #fff; color-scheme: light; animation: focus-in .3s var(--ease); }
 .frame iframe.starts { opacity: 0; animation: none; }
-
-/* Then and now, next to each other */
-.room.two { margin-left: 4.25rem; } .two .frame { --w: calc(50cqw - .75rem); } .two .frame.front { left: 0; } .two .frame.now { left: calc(50% + .75rem); visibility: visible; pointer-events: auto; }
-.two .frame.front, .two .frame.now { transform: none !important; opacity: 1 !important; filter: none !important; } .two .frame:not(.front, .now) { visibility: hidden; }
-.two .frame.now::after { opacity: 0; }
+.frame > .late { animation: late .3s 5s backwards; } @keyframes late { from { opacity: 0; } }
 
 /* ---------- The ground: solid until now, pale where it isn't yet ---------- */
 .time { position: relative; z-index: 11; flex: none; width: calc(100% - 3rem); max-width: 40rem; height: 6.75rem; margin: 0 auto; }
 .ground { position: absolute; left: -1.5rem; right: -1.5rem; top: 3.25rem; height: .5rem; border-radius: 9px; background: linear-gradient(90deg, var(--step) calc(1.5rem + (100% - 3rem) * var(--now)), var(--step-open) 0); }
 .who { position: absolute; left: calc(100% * var(--x)); bottom: calc(100% - 3.25rem - 1px); margin-left: -1.125rem; height: 2.25rem; font-size: 1rem; } .who .mark { display: block; transition: scale .3s var(--ease), translate .3s var(--ease); transform-origin: 50% 100%; } .who.at .mark { scale: 1.3; translate: 0 -.3125rem; }
 .hand { position: absolute; left: calc(100% * var(--p, 0)); top: 2.875rem; width: 1.25rem; height: 1.25rem; margin-left: -.625rem; border-radius: 99px; background: var(--blue); box-shadow: 0 0 0 4px var(--canvas); transition: scale .2s var(--ease); pointer-events: none; }
-.when { position: absolute; left: calc(100% * var(--p, 0)); top: 4.5rem; width: max-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9375rem; font-weight: 500; translate: calc(-100% * var(--p, 0)) 0; pointer-events: none; }
+.when { position: absolute; left: calc(100% * var(--p, 0)); top: 4.5rem; width: max-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9375rem; font-weight: 500; translate: -50% 0; pointer-events: none; }
 .time input { position: absolute; z-index: 2; inset: .25rem -.625rem .5rem; width: calc(100% + 1.25rem); height: 6rem; opacity: 0; cursor: grab; margin: 0; touch-action: none; } .time input:active { cursor: grabbing; } .time:has(input:active) .hand { scale: 1.25; } .time:has(input:focus-visible) .hand { outline: 2px solid var(--blue); outline-offset: 6px; }
+
+.unfinished { flex: none; padding: 0 4rem 1.75rem; text-align: center; font-size: .9375rem; font-weight: 500; }
 
 /* ---------- Telling it something, right at the spot ---------- */
 .tools { position: absolute; z-index: 12; right: 1.5rem; bottom: 1.75rem; display: flex; gap: .625rem; align-items: center; } .tools[hidden] { display: none; }
-.tools .btn { min-height: 2.75rem; } .beside[aria-pressed=true] { background: var(--soft-hover); } .point[aria-pressed=true] { background: var(--blue-fill, var(--blue)); color: #fff; }
+ .point[aria-pressed=true] { background: var(--blue-fill, var(--blue)); color: #fff; }
 .veil { position: absolute; inset: 0; z-index: 19; cursor: crosshair; }
 .ring { position: absolute; z-index: 20; width: 2.5rem; height: 2.5rem; margin: -1.25rem; border-radius: 99px; background: var(--blue-tint); box-shadow: 0 0 0 2.5px var(--blue); pointer-events: none; animation: focus-in .2s var(--ease); }
 .pin { position: absolute; z-index: 21; width: min(22rem, 100% - 1rem); } .pin[hidden] { display: none; }
@@ -40,8 +38,8 @@ main.trying { overflow: hidden; max-width: none; height: 100dvh; min-height: 0; 
 .pin [role=status] { width: fit-content; margin-top: .5rem; padding: .625rem 1.125rem; border-radius: 22px; background: var(--raised); }
 
 @media (max-width: 47.99rem) {
-  .trying > .part { padding: 0 .75rem; } .room { margin-top: .75rem; } .frame { --w: 100cqw; } .beside { display: none; }
+  .trying > .part { padding: 0 .75rem; } .room { margin-top: .75rem; } .frame { --w: 100cqw; }
   /* The way out and what one can do stand below, so nothing covers the thing */
-  .time { width: calc(100% - 3rem); height: 6.25rem; } .when { left: 50%; translate: -50% 0; }
+  .time { width: calc(100% - 3rem); height: 6.25rem; }
   .part:has(> .tools) { padding-bottom: 4.25rem !important; } .out { top: auto; bottom: .75rem; left: .75rem; } .tools { right: .75rem; bottom: .75rem; }
 }

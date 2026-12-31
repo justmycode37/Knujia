@@ -7,9 +7,9 @@
 
 use crate::disk::{self, Stat, Way, What};
 use crate::index::{Dir, Entry, Index, Intent, Now, Place, Step};
-use crate::watch::EVERYTHING;
-use crate::{Put, bring, open_real, scan};
-use knujia_core::objects::{FileRef, Kind, missing};
+use crate::watch::Dirty;
+use crate::{Own, Put, bring, scan};
+use knujia_core::objects::{FileRef, missing};
 use knujia_core::paths::fold_name;
 use knujia_core::wire::Blobs;
 use knujia_core::{Hash, Result, err, fail};
@@ -18,49 +18,47 @@ use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::io::Errno;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
-
-/// What a step came to.
-enum Done {
-    Yes(Option<Now>),
-    /// Somebody has edited this, or it isn't there any more.
-    Edited,
-}
 
 /// A move, while it happens.
 pub struct Mover<'a> {
     pub index: &'a mut Index,
-    pub root: &'a OwnedFd,
-    pub root_path: &'a Path,
+    pub root: BorrowedFd<'a>,
+    /// Only for people to read: everything is opened through `own`.
     pub state: &'a Path,
+    pub own: &'a Own,
     /// Another directory of the same project.
-    other: Option<&'a Path>,
+    pub other: Option<&'a Path>,
+    /// Where things went that were in the way.
+    pub kept: &'a mut Option<PathBuf>,
     /// New files wait in `new`, under their path. What was taken away lies next to it, under the
     /// number of its step.
-    waiting: OwnedFd,
-    new: OwnedFd,
+    pub waiting: BorrowedFd<'a>,
+    pub new: BorrowedFd<'a>,
     /// How the new files look.
-    made: Vec<Option<Stat>>,
+    pub made: Vec<Option<Stat>>,
     /// A directory that wasn't there and went to its place with everything in it.
-    whole: Option<String>,
-    kept: Option<PathBuf>,
+    pub whole: Option<String>,
 }
+
+/// The number of a step, and the new file that it brings.
+type New<'s> = (usize, &'s str, FileRef);
 
 const WAITING: &str = "moving";
 const NEW: &str = "new";
 
-impl<'a> Mover<'a> {
-    pub fn new(index: &'a mut Index, root: &'a OwnedFd, root_path: &'a Path, state: &'a Path, other: Option<&'a Path>) -> Result<Mover<'a>> {
-        let dir = disk::open_root(state)?;
-        disk::make_dir(dir.as_fd(), WAITING)?;
-        let damaged = || err!("damaged", "{} is not a directory.", state.join(WAITING).display()).next("Delete it.");
-        let waiting = disk::open_dir(dir.as_fd(), WAITING)?.ok_or_else(damaged)?;
-        disk::make_dir(waiting.as_fd(), NEW)?;
-        let new = disk::open_dir(waiting.as_fd(), NEW)?.ok_or_else(damaged)?;
-        Ok(Mover { index, root, root_path, state, other, waiting, new, made: vec![], whole: None, kept: None })
-    }
+/// Opens `waiting` and `new`, and makes them if they aren't there.
+pub fn open(own: &Own) -> Result<(OwnedFd, OwnedFd)> {
+    let open = |at: BorrowedFd, name: &str| -> Result<OwnedFd> {
+        disk::make_dir(at, name)?;
+        disk::open_dir(at, name)?.ok_or_else(|| err!("damaged", "What Knujia keeps in \"{WAITING}\" is not a directory.").next("Delete it."))
+    };
+    let waiting = open(own.as_fd(), WAITING)?;
+    let new = open(waiting.as_fd(), NEW)?;
+    Ok((waiting, new))
+}
 
+impl Mover<'_> {
     /// Makes `steps` true. `content` gets a list of what new files will hold, in their order, and
     /// gives at least the first of it. The edits that the index knows of count as part of the new snapshot, except for
     /// those in `left_out`, which says what the snapshot has instead.
@@ -69,9 +67,8 @@ impl<'a> Mover<'a> {
             self.respell(&mut steps);
         }
         steps.sort_by_key(|step| step.after.is_some());
-        let edited = self.edited(&steps)?;
-        if !edited.is_empty() {
-            return Ok(Put::Changed(edited));
+        if self.is_edited(&steps)? {
+            return Ok(Put::Changed);
         }
         // Something that was left behind must not go along with a new directory.
         self.clean_up()?;
@@ -80,8 +77,7 @@ impl<'a> Mover<'a> {
         if !intent.steps.is_empty() {
             self.index.commit(self.index.place, Some(intent.clone()), &Dir::default()).inspect_err(|_| _ = self.clean_up())?;
         }
-        let todo = vec![true; intent.steps.len()];
-        self.run(intent, &todo)
+        self.run(intent, false)
     }
 
     /// "ä" can be one character or two, and a Mac takes both for the same name. If the snapshots
@@ -103,94 +99,82 @@ impl<'a> Mover<'a> {
         self.index.learn(&change);
     }
 
-    /// The files that don't hold any more what the last scan saw.
-    fn edited(&self, steps: &[Step]) -> Result<Vec<String>> {
-        let mut way = Way::new(self.root.as_fd());
-        let mut out = vec![];
-        for step in steps {
-            let now = self.index.files().get(&step.path).now;
-            let same = match way.to(&step.path)? {
-                None => now.is_none(),
-                Some((dir, name)) => match (disk::stat(dir, name)?, now) {
-                    (Some((What::File(kind), stat)), Some(now)) => {
-                        kind == now.file.kind && now.stat == Some(stat) || disk::read(dir, name)?.is_some_and(|(file, _)| file == now.file)
-                    }
-                    (Some((What::File(_), _)), None) => self.may_go(&step.path) || disk::read(dir, name)?.map(|(file, _)| file) == step.after,
-                    // A directory in the place of a file that doesn't exist yet: its files are looked
-                    // at when it has to go.
-                    (_, now) => now.is_none(),
-                },
+    /// Whether a file doesn't hold any more what the last scan saw.
+    fn is_edited(&self, steps: &[Step]) -> Result<bool> {
+        if self.index.files().is_empty() && disk::list(self.root)?.iter().all(|(name, ..)| name == b".knujia") {
+            return Ok(false);
+        }
+        let mut way = Way::new(self.root);
+        for Step { path, after } in steps {
+            let now = self.index.files().get(path).now;
+            let Some((dir, name)) = way.to(path)? else {
+                if now.is_some() { return Ok(true) } else { continue }
+            };
+            let same = match (disk::stat(dir, name)?, now) {
+                (Some((What::File(kind), stat)), Some(now)) => kind == now.file.kind && now.stat == Some(stat) || !disk::is_strange(dir, name, &[Some(now.file)])?,
+                // What would never be sent anyway may go: it is ignored, or can't be stored.
+                (Some((What::File(_), _)), None) => scan::is_ignored(self.root, path) || disk::read(dir, name).map_or(true, |found| found.map(|(file, _)| file) == *after),
+                // A directory in the place of a file that doesn't exist yet: its files are looked
+                // at when it has to go.
+                (_, now) => now.is_none(),
             };
             if !same {
-                out.push(step.path.clone());
+                return Ok(true);
             }
         }
-        Ok(out)
+        Ok(false)
     }
 
-    /// Whether what is there would never be sent anyway: it is ignored, or can't be stored.
-    fn may_go(&self, path: &str) -> bool {
-        if scan::is_ignored(self.root.as_fd(), path) {
-            return true;
-        }
-        let mut way = Way::new(self.root.as_fd());
-        matches!(way.to(path).map(|to| to.map(|(dir, name)| disk::read(dir, name).is_err())), Ok(Some(true)))
-    }
-
+    /// Makes all new files, in the place where they wait.
     fn write(&mut self, steps: &[Step], content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<()> {
         let mut cloned = HashMap::new();
-        if cfg!(target_os = "macos") && self.index.files().is_empty()
-            && let Some(other) = self.other
-        {
+        if let Some(other) = self.other.filter(|_| cfg!(target_os = "macos") && self.index.files().is_empty()) {
             crate::step()?;
             let files = steps.iter().filter_map(|step| Some((step.path.as_str(), step.after?))).collect();
-            match bring::files(other, &self.state.join(WAITING).join(NEW), &files) {
+            match bring::files(other, self.new, &files) {
                 Ok(there) => cloned = there,
                 // Then all of them are written.
                 Err(_) => self.clean_up()?,
             }
         }
-        let wanted: Vec<Hash> = steps.iter().filter(|step| !cloned.contains_key(&step.path)).filter_map(|step| Some(step.after?.hash)).collect();
+        self.made = steps.iter().map(|step| cloned.get(&step.path).copied()).collect();
+        let files: Vec<New> = steps.iter().enumerate().filter(|(i, _)| self.made[*i].is_none()).filter_map(|(i, step)| Some((i, step.path.as_str(), step.after?))).collect();
+        let wanted: Vec<Hash> = files.iter().map(|(.., file)| file.hash).collect();
         let (mut have, mut next) = (Blobs::new(), 0);
-        let mut batch: Vec<(usize, &str, Kind, Arc<[u8]>)> = vec![];
-        self.made = vec![None; steps.len()];
-        let mut size = 0;
-        let above = |path: &str| path.rfind('/').unwrap_or(0);
-        for (i, step) in steps.iter().enumerate() {
-            match step.after {
-                Some(file) if !cloned.contains_key(&step.path) => {
-                    if !have.contains_key(&file.hash) {
-                        have = content(&wanted[next..])?;
-                    }
-                    next += 1;
-                    let data = have.get(&file.hash).ok_or_else(|| missing("File content", file.hash))?.clone();
-                    size += data.len();
-                    batch.push((i, &step.path, file.kind, data));
+        while next < files.len() {
+            let (mut batch, mut size) = (vec![], 0);
+            while next < files.len() && size < 32 << 20 && batch.len() < 4096 {
+                let hash = wanted[next];
+                if !have.contains_key(&hash) {
+                    have = content(&wanted[next..])?;
                 }
-                _ => self.made[i] = cloned.get(&step.path).copied(),
+                let data = have.get(&hash).ok_or_else(|| missing("File content", hash))?.clone();
+                size += data.len();
+                batch.push((files[next], data));
+                next += 1;
             }
-            if size > 32 << 20 || batch.len() == 4096 || i + 1 == steps.len() {
-                crate::step()?;
-                // Files of one directory get into each other's way, those of others don't.
-                let dirs: Vec<_> = batch.chunk_by(|(_, a, ..), (_, b, ..)| a[..above(a)] == b[..above(b)]).collect();
-                let made: Vec<Vec<_>> = dirs.into_par_iter().map(|files| {
-                    let mut way = Way::new(self.new.as_fd());
-                    way.make(files[0].1)?;
-                    files.iter().map(|(i, path, kind, data)| match way.to(path)? {
-                        Some((dir, name)) => Ok((*i, disk::create(dir, name, *kind, data)?)),
-                        None => fail!("damaged", "{} was deleted.", self.state.join(WAITING).display()),
-                    }).collect::<Result<_>>()
-                }).collect::<Result<_>>()?;
-                made.into_iter().flatten().for_each(|(i, stat)| self.made[i] = stat);
-                batch.clear();
-                size = 0;
-            }
+            crate::step()?;
+            // Files of one directory get into each other's way, those of others don't.
+            let above = |(_, path, _): &New| path.rfind('/').unwrap_or(0);
+            let dirs: Vec<_> = batch.chunk_by(|(a, _), (b, _)| a.1[..above(a)] == b.1[..above(b)]).collect();
+            let made: Vec<Vec<_>> = dirs.into_par_iter().map(|files| {
+                let mut way = Way::new(self.new);
+                way.make(files[0].0.1)?;
+                files.iter().map(|((i, path, file), data)| match way.to(path)? {
+                    Some((dir, name)) => Ok((*i, disk::create(dir, name, file.kind, data)?)),
+                    None => fail!("damaged", "{} was deleted.", self.state.join(WAITING).display()),
+                }).collect::<Result<_>>()
+            }).collect::<Result<_>>()?;
+            made.into_iter().flatten().for_each(|(i, stat)| self.made[i] = stat);
         }
+        let settled = disk::settled();
+        self.made.iter_mut().for_each(|made| *made = made.filter(|stat| stat.ctime < settled));
         Ok(())
     }
 
-    /// Does what an intent says, from wherever it was cut off.
-    fn run(&mut self, intent: Intent, todo: &[bool]) -> Result<Put> {
+    /// Does what an intent says, and after a crash what is left of it. It stops at a file that
+    /// somebody has edited.
+    fn run(&mut self, intent: Intent, crashed: bool) -> Result<Put> {
         let mut change = Dir::default();
         for path in self.index.edits().keys() {
             let now = self.index.files().get(path).now;
@@ -200,98 +184,123 @@ impl<'a> Mover<'a> {
             change.set(&step.path, Entry { base: step.after, now: self.index.files().get(&step.path).now });
         }
         let mut emptied = BTreeSet::new();
-        let mut result: Result<Option<String>> = Ok(None);
-        let root = self.root;
-        let mut way = Way::new(root.as_fd());
+        let (mut way, mut new) = (Way::new(self.root), Way::new(self.new));
         for (i, step) in intent.steps.iter().enumerate() {
-            let done = if todo[i] { self.step(&mut way, i, step) } else { Ok(Done::Yes(step.after.map(|file| Now { file, stat: None }))) };
-            match done {
-                Ok(Done::Yes(now)) => change.set(&step.path, Entry { base: step.after, now }),
-                Ok(Done::Edited) => {
-                    result = Ok(Some(step.path.clone()));
-                    break;
-                }
-                Err(e) => {
-                    result = Err(e);
-                    break;
+            let is_done = if crashed { self.look(&mut way, &mut new, i, step) } else { Ok(Some(false)) };
+            let now = is_done.and_then(|is_done| match is_done {
+                Some(false) if !self.step(&mut way, &mut new, i, step)? => Ok(None),
+                Some(_) => Ok(Some(self.placed(i, step))),
+                None => Ok(None),
+            });
+            match now {
+                Ok(Some(now)) => change.set(&step.path, Entry { base: step.after, now }),
+                stop => {
+                    // The directory holds a bit of both then, and that is fine: compared with the old
+                    // snapshot, all of it is an edit, and the hub merges it.
+                    self.rescue(&intent)?;
+                    self.index.commit(self.index.place, None, &Dir::default())?;
+                    _ = self.clean_up();
+                    return stop.map(|_| Put::Changed);
                 }
             }
             if let (None, Some((above, _))) = (step.after, step.path.rsplit_once('/')) {
                 emptied.insert(above.to_string());
             }
         }
-        if let Ok(None) = result {
-            self.remove_empty(emptied);
-            // If this can't be written, everything is in place and only the next one finds out.
-            self.index.commit(intent.place, None, &change)?;
-            _ = self.clean_up();
-            return Ok(Put::Done { kept: self.kept.take() });
+        self.remove_empty(emptied);
+        if crashed {
+            self.rescue(&intent)?;
         }
-        self.forget(&intent)?;
-        Ok(Put::Changed(result?.into_iter().collect()))
+        // If this can't be written, everything is in place and only the next one finds out.
+        self.index.commit(intent.place, None, &change)?;
+        _ = self.clean_up();
+        Ok(Put::Done { kept: self.kept.take() })
     }
 
-    /// Stops in the middle. The directory holds a bit of both then, and that is fine: compared with
-    /// the old snapshot, all of it is an edit, and the hub merges it.
-    fn forget(&mut self, intent: &Intent) -> Result<()> {
+    /// Finishes a move that was cut off. If it can't, the move is forgotten, and any command may go
+    /// on.
+    pub fn repair(&mut self) -> Result<()> {
+        let Some(intent) = self.index.intent.clone() else { return Ok(()) };
+        self.run(intent, true).map(drop).or_else(|e| if self.index.intent.is_some() { Err(e) } else { Ok(()) })
+    }
+
+    /// Keeps whatever was taken away and couldn't go back, unless its content is known.
+    fn rescue(&mut self, intent: &Intent) -> Result<()> {
+        let mut new = Way::new(self.new);
         for (i, step) in intent.steps.iter().enumerate() {
-            let known = [self.index.files().get(&step.path).now.map(|now| now.file), step.after];
-            let (old, new) = (self.waiting.try_clone()?, self.new.try_clone()?);
-            self.rescue(old.as_fd(), &i.to_string(), &step.path, known)?;
-            if let Some((dir, name)) = Way::new(new.as_fd()).to(&step.path)? {
-                self.rescue(dir, name, &step.path, known)?;
+            let (known, old) = (self.known(step), i.to_string());
+            if disk::is_strange(self.waiting, &old, &known)? {
+                self.keep(self.waiting, &old, &step.path)?;
+            }
+            // Without a new file, this is at most a directory of new files.
+            if step.after.is_some()
+                && let Some((dir, name)) = new.to(&step.path)?
+                && disk::is_strange(dir, name, &known)?
+            {
+                self.keep(dir, name, &step.path)?;
             }
         }
-        self.index.commit(self.index.place, None, &Dir::default())?;
-        _ = self.clean_up();
         Ok(())
     }
 
-    fn step(&mut self, way: &mut Way, i: usize, to: &Step) -> Result<Done> {
-        let before = self.index.files().get(&to.path).now;
-        let new = self.new.try_clone()?;
-        let mut new = Way::new(new.as_fd());
+    /// What a step replaces, and what it brings.
+    fn known(&self, step: &Step) -> [Option<FileRef>; 2] {
+        [self.index.files().get(&step.path).now.map(|now| now.file), step.after]
+    }
+
+    /// Whether a step was done before the crash. Brings back what was taken away and never looked
+    /// at. `None` if somebody has edited the file.
+    fn look(&self, way: &mut Way, new: &mut Way, i: usize, to: &Step) -> Result<Option<bool>> {
+        let (path, old) = (&to.path, i.to_string());
+        if disk::stat(self.waiting, &old)?.is_some()
+            && let Some((dir, name)) = way.to(path)?
+            && disk::stat(dir, name)?.is_none()
+        {
+            crate::step()?;
+            disk::move_to(self.waiting, &old, dir, name)?;
+        }
+        let known = self.known(to);
+        let there = read_at(way, path)?;
+        if there != to.after {
+            return Ok((there == known[0] && (to.after.is_none() || read_at(new, path)? == to.after)).then_some(false));
+        }
+        if to.after.is_some()
+            && let (Some((dir, name)), Some((waiting, _))) = (way.to(path)?, new.to(path)?)
+            && disk::is_strange(waiting, name, &known)?
+        {
+            // The swap took away an edit. It goes back to where it was.
+            crate::step()?;
+            disk::swap(waiting, name, dir, name)?;
+            return Ok(None);
+        }
+        Ok(Some(true))
+    }
+
+    /// False if somebody has edited the file, or it isn't there any more.
+    fn step(&mut self, way: &mut Way, new: &mut Way, i: usize, to: &Step) -> Result<bool> {
+        let [before, _] = self.known(to);
         if to.after.is_some() && before.is_some() {
-            let Some((dir, name)) = way.to(&to.path)? else { return Ok(Done::Edited) };
-            let Some((waiting, _)) = new.to(&to.path)? else { return Ok(Done::Edited) };
+            let (Some((dir, name)), Some((waiting, _))) = (way.to(&to.path)?, new.to(&to.path)?) else { return Ok(false) };
             crate::step()?;
             let swapped = match disk::swap(waiting, name, dir, name) {
-                Err(Errno::NOENT) => return Ok(Done::Edited),
+                Err(Errno::NOENT) => return Ok(false),
                 swapped => swapped?,
             };
             if swapped {
                 crate::step()?;
-                if !is(waiting, name, before)? {
-                    disk::swap(waiting, name, dir, name)?;
-                    return Ok(Done::Edited);
-                }
-                disk::remove(waiting, name)?;
-                return Ok(Done::Yes(self.placed(way, i, to)?));
+                let edited = disk::is_strange(waiting, name, &[before])?;
+                if edited { _ = disk::swap(waiting, name, dir, name)? } else { disk::remove(waiting, name)? }
+                return Ok(!edited);
             }
         }
-        if before.is_some() && !self.take(way, i, &to.path, before)? {
-            return Ok(Done::Edited);
-        }
-        if to.after.is_some() && !self.place(way, &mut new, to)? {
-            return Ok(Done::Edited);
-        }
-        Ok(Done::Yes(self.placed(way, i, to)?))
+        Ok((before.is_none() || self.take(way, i, &to.path, before)?) && (to.after.is_none() || self.place(way, new, to)?))
     }
 
-    /// How a step looks now that it is done.
-    fn placed(&self, way: &mut Way, i: usize, to: &Step) -> Result<Option<Now>> {
-        let Some(file) = to.after else { return Ok(None) };
-        let Some(made) = self.made.get(i).copied().flatten() else { return Ok(Some(Now { file, stat: None })) };
-        if self.is_whole(&to.path) {
-            return Ok(Some(Now { file, stat: Some(made) }));
-        }
-        let there = match way.to(&to.path)? {
-            Some((dir, name)) => disk::stat(dir, name)?,
-            None => None,
-        };
-        // Being moved is a change too, for the file system.
-        let stat = there.filter(|(what, stat)| *what == What::File(file.kind) && stat.moved(&made)).map(|(_, stat)| stat);
-        Ok(Some(Now { file, stat }))
+    /// What the index says of a file whose step is done. Being moved changes how it looks, and so does
+    /// an edit in the same moment. Then the next scan reads it.
+    fn placed(&self, i: usize, to: &Step) -> Option<Now> {
+        let stat = self.made.get(i).copied().flatten().filter(|_| self.is_whole(&to.path));
+        to.after.map(|file| Now { file, stat })
     }
 
     fn is_whole(&self, path: &str) -> bool {
@@ -299,72 +308,54 @@ impl<'a> Mover<'a> {
     }
 
     /// Takes a file away. False if it is not what we knew to be there: then it stays.
-    fn take(&mut self, way: &mut Way, i: usize, path: &str, before: Option<Now>) -> Result<bool> {
+    fn take(&self, way: &mut Way, i: usize, path: &str, before: Option<FileRef>) -> Result<bool> {
         let Some((dir, name)) = way.to(path)? else { return Ok(true) };
         // On a Mac this could be another file, whose name has other capitals.
         if disk::stat(dir, name)?.is_none() {
             return Ok(true);
         }
-        let (waiting, old) = (self.waiting.as_fd(), i.to_string());
+        let old = i.to_string();
         crate::step()?;
-        match rustix::fs::renameat(dir, name, waiting, &*old) {
+        match rustix::fs::renameat(dir, name, self.waiting, &*old) {
             Err(Errno::NOENT) => return Ok(true),
             taken => taken?,
         }
         crate::step()?;
-        if !is(waiting, &old, before)? {
-            disk::move_to(waiting, &old, dir, name)?;
-            return Ok(false);
-        }
-        disk::remove(waiting, &old)?;
-        Ok(true)
+        let edited = disk::is_strange(self.waiting, &old, &[before])?;
+        if edited { disk::move_to(self.waiting, &old, dir, name)? } else { disk::remove(self.waiting, &old)? }
+        Ok(!edited)
     }
 
-    /// Puts a new file where none was. False if somebody's edit is in the way.
+    /// Puts a new file where none was, together with the directory it lies in if that isn't there
+    /// either. False if somebody's edit is in the way.
     fn place(&mut self, way: &mut Way, new: &mut Way, to: &Step) -> Result<bool> {
         if self.is_whole(&to.path) {
             return Ok(true);
         }
-        for (end, _) in to.path.match_indices('/') {
-            let above = &to.path[..end];
-            let Some((dir, name)) = way.to(above)? else { return Ok(false) };
-            if disk::stat(dir, name)?.is_some_and(|(what, _)| what == What::Dir) {
-                continue;
-            }
-            let Some((waiting, _)) = new.to(above)? else { return Ok(false) };
-            crate::step()?;
-            match disk::move_to(waiting, name, dir, name) {
-                Err(Errno::EXIST | Errno::NOTEMPTY) => {}
-                moved => {
-                    moved?;
-                    self.whole = Some(above.into());
-                    return Ok(true);
+        let ends = to.path.match_indices('/').map(|(end, _)| end).chain([to.path.len()]);
+        for part in ends.map(|end| &to.path[..end]) {
+            let is_dir = part.len() < to.path.len();
+            for attempt in 0.. {
+                let (Some((dir, name)), Some((waiting, _))) = (way.to(part)?, new.to(part)?) else { return Ok(false) };
+                if is_dir && disk::stat(dir, name)?.is_some_and(|(what, _)| what == What::Dir) {
+                    break;
                 }
-            }
-            if !self.clear(way, above)? {
-                return Ok(false);
-            }
-            let Some((dir, name)) = way.to(above)? else { return Ok(false) };
-            disk::make_dir(dir, name)?;
-        }
-        for attempt in 0.. {
-            let Some((dir, name)) = way.to(&to.path)? else { return Ok(false) };
-            let Some((waiting, _)) = new.to(&to.path)? else { return Ok(false) };
-            crate::step()?;
-            match disk::move_to(waiting, name, dir, name) {
-                Err(Errno::NOENT) => return Ok(false),
-                Err(Errno::EXIST) if attempt < 3 => {
-                    // Written by somebody in the same moment, but it is what we wanted to write.
-                    if disk::read(dir, name).is_ok_and(|found| found.map(|(file, _)| file) == to.after) {
+                crate::step()?;
+                match disk::move_to(waiting, name, dir, name) {
+                    Err(Errno::NOENT) => return Ok(false),
+                    Err(Errno::EXIST | Errno::NOTEMPTY) if attempt < 3 => {}
+                    moved => {
+                        moved?;
+                        self.whole = is_dir.then(|| part.into()).or(self.whole.take());
                         return Ok(true);
                     }
-                    if !self.clear(way, &to.path)? {
-                        return Ok(false);
-                    }
                 }
-                moved => {
-                    moved?;
-                    break;
+                // Written by somebody in the same moment, but it is what we wanted to write.
+                if !is_dir && disk::read(dir, name).is_ok_and(|found| found.map(|(file, _)| file) == to.after) {
+                    return Ok(true);
+                }
+                if !self.clear(way, part)? {
+                    return Ok(false);
                 }
             }
         }
@@ -378,8 +369,7 @@ impl<'a> Mover<'a> {
         let Some((dir, name)) = way.to(path)? else { return Ok(false) };
         // On a Mac it may be there under a name with other capitals.
         let there = disk::list(dir)?.into_iter().filter_map(|(there, what, _)| Some((String::from_utf8(there).ok()?, what)));
-        let mut there = there.filter(|(there, _)| fold_name(there) == fold_name(name));
-        let Some((real, what)) = there.next() else { return Ok(true) };
+        let Some((real, what)) = there.into_iter().find(|(there, _)| fold_name(there) == fold_name(name)) else { return Ok(true) };
         if what == What::Dir {
             if real != name {
                 // The same directory, renamed.
@@ -391,16 +381,15 @@ impl<'a> Mover<'a> {
                 return Ok(true);
             }
         }
-        let above = path.strip_suffix(name).unwrap_or_default();
-        let real = format!("{above}{real}");
-        let unsent = scan::look(self.root, self.index.files(), &EVERYTHING)?.change;
-        let is_edit = unsent.edits().iter().any(|(edit, now)| now.is_some() && edit.strip_prefix(&real).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
-        if is_edit {
+        let there = format!("{}{real}", path.strip_suffix(name).unwrap_or_default());
+        let mut dirty = Dirty::default();
+        dirty.add(&there, true);
+        let unsent = scan::look(self.root, self.index.files(), &dirty)?.change.edits();
+        if unsent.iter().any(|(edit, now)| now.is_some() && edit.strip_prefix(&there).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))) {
             return Ok(false);
         }
-        let to = self.keep(&real)?;
         crate::step()?;
-        std::fs::rename(self.root_path.join(&real), &to)?;
+        self.keep(dir, &real, &there)?;
         Ok(true)
     }
 
@@ -408,8 +397,7 @@ impl<'a> Mover<'a> {
     /// somebody may be standing in one that is filled again.
     fn remove_empty(&self, mut dirs: BTreeSet<String>) {
         while let Some(path) = dirs.pop_last() {
-            let mut way = Way::new(self.root.as_fd());
-            if let Ok(Some((dir, name))) = way.to(&path)
+            if let Ok(Some((dir, name))) = Way::new(self.root).to(&path)
                 && disk::remove_dir(dir, name)
                 && let Some((above, _)) = path.rsplit_once('/')
             {
@@ -420,103 +408,34 @@ impl<'a> Mover<'a> {
 
     /// Whatever fails to go here only takes space until the next time.
     fn clean_up(&self) -> Result<()> {
-        for (dir, keep) in [(&self.waiting, NEW), (&self.new, "")] {
-            for (name, ..) in disk::list(dir.as_fd())? {
+        for (dir, keep) in [(self.waiting, NEW), (self.new, "")] {
+            for (name, ..) in disk::list(dir)? {
                 let name = String::from_utf8(name)?;
                 if name != keep {
-                    disk::remove_all(dir.as_fd(), &name)?;
+                    disk::remove_all(dir, &name)?;
                 }
             }
         }
         Ok(())
     }
 
-    // --- After a crash ---
-
-    /// Finishes a move that was cut off. If somebody has edited its files since then, it is
-    /// forgotten instead.
-    pub fn repair(&mut self) -> Result<Option<PathBuf>> {
-        let Some(intent) = self.index.intent.clone() else { return Ok(None) };
-        match self.look(&intent) {
-            Ok(Some(todo)) => {
-                // If it fails again, it has forgotten the intent, and any command may go on.
-                if let Ok(Put::Done { kept }) = self.run(intent, &todo) {
-                    return Ok(kept);
-                }
+    /// Moves something that nobody else has out of the way, to a place outside of the directory.
+    fn keep(&mut self, from: BorrowedFd, name: &str, path: &str) -> Result<()> {
+        let at = self.kept.get_or_insert_with(|| self.state.join("kept").join(knujia_core::time::now().to_string()));
+        let mut way = Way::new(self.own.as_fd());
+        // Two things may have had the same place, one after the other.
+        for again in 0..9 {
+            let number = if again == 0 { String::new() } else { format!("{again}/") };
+            let to = format!("kept/{}/{number}{path}", at.file_name().unwrap_or_default().display());
+            way.make(&to)?;
+            let Some((dir, new)) = way.to(&to)? else { continue };
+            match disk::move_to(from, name, dir, new) {
+                Err(Errno::EXIST | Errno::NOTEMPTY) => {}
+                moved => return Ok(moved?),
             }
-            _ => self.forget(&intent)?,
         }
-        Ok(self.kept.take())
+        fail!("damaged", "{} has no room for {path}.", at.display())
     }
-
-    /// Finds out which steps are still to be done, and brings back what was taken away and never
-    /// looked at. `None` if there are edits.
-    fn look(&mut self, intent: &Intent) -> Result<Option<Vec<bool>>> {
-        let (root, new, old) = (self.root, self.new.try_clone()?, self.waiting.try_clone()?);
-        let (mut way, mut new, old) = (Way::new(root.as_fd()), Way::new(new.as_fd()), old.as_fd());
-        let mut todo = vec![];
-        let mut edited = false;
-        for (i, to) in intent.steps.iter().enumerate() {
-            let number = i.to_string();
-            let before = self.index.files().get(&to.path).now.map(|now| now.file);
-            if disk::stat(old, &number)?.is_some()
-                && let Some((dir, name)) = way.to(&to.path)?
-                && disk::stat(dir, name)?.is_none()
-            {
-                crate::step()?;
-                disk::move_to(old, &number, dir, name)?;
-            }
-            let there = read_at(&mut way, &to.path)?;
-            let ready = read_at(&mut new, &to.path)?;
-            if there == to.after {
-                if ready.is_some() && ready != before && ready != to.after
-                    && let (Some((dir, name)), Some((waiting, _))) = (way.to(&to.path)?, new.to(&to.path)?)
-                {
-                    // The swap took away an edit. It goes back to where it was.
-                    crate::step()?;
-                    disk::swap(waiting, name, dir, name)?;
-                    edited = true;
-                }
-            } else {
-                edited |= there != before || to.after.is_some() && ready != to.after;
-            }
-            todo.push(there != to.after);
-        }
-        Ok((!edited).then_some(todo))
-    }
-
-    /// Keeps an edit whose place was taken by a newer one, unless its content is known.
-    fn rescue(&mut self, from: BorrowedFd, name: &str, path: &str, known: [Option<FileRef>; 2]) -> Result<()> {
-        let file = disk::read(from, name)?.map(|(file, _)| file);
-        if file.is_none() || known.contains(&file) {
-            return Ok(());
-        }
-        let to = self.keep(path)?;
-        Ok(rustix::fs::renameat(from, name, rustix::fs::CWD, &to)?)
-    }
-
-    /// A place for something that nobody else has, outside of the directory.
-    fn keep(&mut self, path: &str) -> Result<PathBuf> {
-        let all = self.state.join("kept");
-        std::fs::create_dir_all(&all)?;
-        open_real(&all)?;
-        let kept = self.kept.get_or_insert_with(|| all.join(knujia_core::time::now().to_string()));
-        let to = kept.join(path);
-        std::fs::create_dir_all(to.parent().unwrap_or(kept))?;
-        Ok(to)
-    }
-}
-
-/// Whether what was taken away is what we knew to be there.
-fn is(at: BorrowedFd, name: &str, known: Option<Now>) -> Result<bool> {
-    let Some(known) = known else { return Ok(false) };
-    if let (Some((What::File(kind), stat)), Some(seen)) = (disk::stat(at, name)?, known.stat)
-        && kind == known.file.kind
-        && seen.moved(&stat)
-    {
-        return Ok(true);
-    }
-    Ok(disk::read(at, name)?.is_some_and(|(file, _)| file == known.file))
 }
 
 fn read_at(way: &mut Way, path: &str) -> Result<Option<FileRef>> {

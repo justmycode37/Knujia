@@ -1,0 +1,26 @@
+<style>
+  main { position: relative; }
+  svg { width: 100%; height: 16rem; border-radius: 1.25rem; background: var(--paper); }
+  .low .sea { transform: translateY(52px); } .low .sun { transform: translate(64px, 46px); }
+  h1 { position: absolute; top: 1.25rem; left: 1.75rem; font-size: 3.25rem; font-weight: 600; line-height: 1.1; letter-spacing: -.03em; }
+  small { display: block; font-size: 1.5rem; font-weight: 400; letter-spacing: 0; }
+</style>
+<main>
+  <svg viewBox="0 0 320 160" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <circle class="sun" cx="236" cy="52" r="24" fill="#fbc635"/>
+    <path class="sea" fill="#1ebac5" d="M0 104C40 84 72 84 112 100S192 122 232 104S296 88 320 98V240H0Z"/>
+    <path class="sea" fill="#019bff" d="M0 128C48 112 88 116 128 128S208 146 248 130S304 118 320 122V240H0Z"/>
+  </svg>
+  <h1>14:20<small>High tide</small></h1>
+</main>
+<button>Wait for the evening</button>
+<output>The water is where you want it.</output>
+<script>
+  const [main, button, title] = ['main', 'button', 'h1'].map((s) => document.querySelector(s));
+  button.onclick = () => {
+    const low = main.classList.toggle('low');
+    button.textContent = low ? 'Wait for tomorrow' : 'Wait for the evening';
+    title.innerHTML = low ? '20:45<small>Low tide</small>' : '14:20<small>High tide</small>';
+    say(low ? 'Too low to swim. It says so before you go.' : 'The water is back.', low ? 'asleep' : 'landed');
+  };
+</script>

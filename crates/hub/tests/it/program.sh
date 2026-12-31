@@ -12,6 +12,6 @@ esac
 me=${PWD##*/}
 # In one line, and in one piece, because several may start at the same time.
 (set -f; IFS='
-'; echo "$me $$" $* > "$root/start-$$")
-cat "$root/start-$$" >> "$root/starts"
+'; echo "$me $$" $* > "$root/log/$$")
+cat "$root/log/$$" >> "$root/log/starts"
 if [ -e "$root/does-$name" ]; then . "$root/does-$name"; else . "$root/does"; fi

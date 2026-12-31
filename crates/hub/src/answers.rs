@@ -67,7 +67,7 @@ pub fn hand_over(tx: &Tx, who: &Caller, id: MessageId) -> Result<Reply> {
 pub fn assign(tx: &Tx, id: MessageId, wanted: &[String]) -> Result<Option<String>> {
     let mut agent = None;
     for name in wanted {
-        if (is_awake(tx.project, name) || crew::can_wake(tx, name)?) && tx.agent(name)?.is_some_and(|agent| !agent.person) {
+        if (is_awake(tx.project, name) || crew::can_wake(tx, name)?) && !tx.is_person(name)? {
             agent = Some(name.clone());
             break;
         }
@@ -91,15 +91,7 @@ pub fn behind(view: &View, text: &str) -> Result<Vec<String>> {
     let mut found: Vec<String> = view.column("SELECT name FROM agents WHERE NOT person", ())?;
     found.retain(|name| words.contains(&name.to_lowercase()));
     for id in names::refs(text) {
-        let agent: Option<Option<String>> = match id {
-            Ref::Task(id) => view.value("SELECT coalesce(agent, (SELECT agent FROM workspaces WHERE task = ?1 ORDER BY id DESC LIMIT 1)) FROM tasks WHERE id = ?1", (id,))?,
-            Ref::Change(id) => view.value("SELECT agent FROM changes WHERE id = ?1", (id,))?,
-            Ref::Submission(id) => view.value("SELECT agent FROM submissions WHERE id = ?1", (id,))?,
-            Ref::Workspace(id) => view.value("SELECT agent FROM workspaces WHERE id = ?1", (id,))?,
-            Ref::Message(id) => view.value("SELECT sender FROM messages WHERE id = ?1", (id,))?,
-            Ref::Checkpoint(_) => None,
-        };
-        found.extend(agent.flatten());
+        found.extend(talk::whose(view, &id)?);
     }
     for path in names::paths(text).iter().take(20) {
         found.extend(view.changes_of(path, ChangeId(0), 1)?.pop().map(|c| c.agent));
@@ -114,13 +106,37 @@ pub fn close(tx: &Tx, id: MessageId) -> Result<()> {
     Ok(())
 }
 
-/// Questions of other agents that this one has read and not answered.
+/// A task has ended, so nobody waits any more for what an agent has asked about it or while it was
+/// on it. What a person was asked, or has asked, still counts.
+pub fn over(tx: &Tx, task: TaskId) -> Result<()> {
+    tx.run(
+        "UPDATE messages SET state = 'said' WHERE state = 'open' AND due IS NULL AND sender IN (SELECT name FROM agents WHERE NOT person)
+           AND ?1 IN (task, (SELECT w.task FROM workspaces w WHERE w.id = messages.workspace))",
+        (task,),
+    )
+    .map(drop)
+}
+
+/// Questions of other agents that this one has read and not answered. Once everything is done,
+/// nobody waits for an answer to what was asked before that.
 pub fn forgotten(view: &View, who: &str) -> Result<Vec<String>> {
     let open: Vec<Message> = view.all(
-        "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.read IS NOT NULL AND r.rank = ?2 ORDER BY messages.id DESC LIMIT 3",
+        "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.read IS NOT NULL AND r.rank = ?2
+           AND (EXISTS (SELECT 1 FROM tasks WHERE state IN ('open', 'taken')) OR messages.at >= (SELECT coalesce(max(updated), 0) FROM tasks))
+         ORDER BY messages.id DESC",
         (who, talk::rank::ANSWER),
     )?;
-    open.iter().filter(|m| view.project.is_here(&m.sender)).map(|m| talk::line(view, m, who, talk::MOST_OF_OLD)).collect()
+    open.iter().filter(|m| view.project.is_here(&m.sender)).take(3).map(|m| talk::line(view, m, who, talk::MOST_OF_OLD)).collect()
+}
+
+/// What somebody answers who says something to these without naming a message: the question that one
+/// of them has asked, and that they have read. If there are more, nobody can tell which.
+pub fn meant<'a>(view: &View, who: &Caller, mut readers: impl Iterator<Item = &'a String>) -> Result<Option<Message>> {
+    let mut open: Vec<Message> = view.all(
+        "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.at IS NOT NULL AND r.rank = ?2",
+        (&who.name, talk::rank::ANSWER),
+    )?;
+    Ok(open.pop().filter(|m| open.is_empty() && readers.any(|name| *name == m.sender)))
 }
 
 /// Looks after what is due. Costs nothing if nothing is.
@@ -131,10 +147,9 @@ pub fn tick(project: &Project) -> Result<()> {
     }
     project.write(|tx| {
         for m in tx.all::<Message>(DUE, (now(),))? {
-            let by_person = tx.agent(&m.sender)?.is_some_and(|agent| agent.person);
             if m.state != Talk::Open {
                 tx.run("UPDATE messages SET due = NULL WHERE id = ?1", (m.id,))?;
-            } else if by_person {
+            } else if tx.is_person(&m.sender)? {
                 pass_on(tx, &m)?;
             } else {
                 decide(tx, &m)?;
@@ -169,11 +184,8 @@ fn pass_on(tx: &Tx, m: &Message) -> Result<()> {
 fn decide(tx: &Tx, m: &Message) -> Result<()> {
     let choice = m.options.first().cloned().unwrap_or_default();
     tx.run("UPDATE messages SET state = 'decided', due = NULL WHERE id = ?1", (m.id,))?;
-    let mut readers = vec![(m.sender.as_str(), talk::rank::ANSWER)];
-    let task = m.task.map(|id| tx.task(id)).transpose()?;
-    if let Some(agent) = task.as_ref().and_then(|task| task.agent.as_deref()).filter(|agent| *agent != m.sender && !tx.project.is_here(&m.sender)) {
-        readers.push((agent, talk::rank::ANSWER));
-    }
+    let asker = talk::asker(tx, m)?;
+    let readers: Vec<_> = asker.iter().map(|name| (name.as_str(), talk::rank::ANSWER)).collect();
     let text = format!("Nobody answered {} \"{}\", so your first option counts: \"{choice}\". Go on with it. If a person decides otherwise later, you will hear.", m.id, short(&m.text, 100));
     talk::deliver(tx, &Message { text, task: m.task, reply_to: Some(m.id), ..talk::message("") }, &readers)?;
     tx.event("decided", &m.sender, m.id, &choice)

@@ -1,20 +1,20 @@
 # Looking things up
 
-Ten questions that `opus-show` really had while it built `show`, on Knujia itself (260 files, 35 changes). With `show`: what comes back. Without: `grep -rn` for the name, then reading the file it is in, as agents do. Tokens are characters divided by four.
+Ten questions that `opus-show` really had while it built `show`, on Knujia itself (260 files, 36 changes). With `show`: what comes back. Without: `grep -rn` for the name, then reading the file it is in, as agents do. Tokens are characters divided by four.
 
 | Question | `show …` | Tokens | Without | Calls without |
 |---|---|---:|---:|---:|
-| Whose workspace does a directory follow? | `current` | 352 | 7,343 | 2 |
-| What does Reply do with long texts? | `render` | 439 | 1,775 | 2 |
-| What do I get from outline()? | `Symbol` | 210 | 4,104 | 3 |
-| Who finds renames, and how do I call it? | `renames` | 941 | 24,554 | 2 |
-| What is in paths.rs? | `crates/core/src/paths.rs` | 710 | 4,021 | 1 |
-| What does the hub do every few seconds? | `Project::tick` | 404 | 2,511 | 3 |
-| Why are promises gone? | `why are promises gone` | 556 | 6,246 | 2 |
-| Who else calls add_change? | `add_change` | 711 | 3,960 | 2 |
-| How are edits kept when an answer gets lost? | `where edits go when an answer gets lost` | 532 | 3,245 | 2 |
-| What does Pattern cover? | `Pattern::covers` | 421 | 4,060 | 2 |
-| **All of them** | 10 calls | **5,276** | **61,819** | 21 |
+| Whose workspace does a directory follow? | `current` | 351 | 7,812 | 2 |
+| What does Reply do with long texts? | `render` | 443 | 2,343 | 2 |
+| What do I get from outline()? | `Symbol` | 210 | 4,167 | 3 |
+| Who finds renames, and how do I call it? | `renames` | 1,320 | 24,075 | 2 |
+| What is in paths.rs? | `crates/core/src/paths.rs` | 710 | 3,028 | 1 |
+| What does the hub do every few seconds? | `Project::tick` | 404 | 3,513 | 3 |
+| Why are promises gone? | `why are promises gone` | 469 | 7,600 | 2 |
+| Who else calls add_change? | `add_change` | 711 | 4,441 | 2 |
+| How are edits kept when an answer gets lost? | `where edits go when an answer gets lost` | 508 | 4,141 | 2 |
+| What does Pattern cover? | `Pattern::covers` | 421 | 3,067 | 2 |
+| **All of them** | 10 calls | **5,550** | **64,190** | 21 |
 
 The answers with `show` also say why it is that way, and who is changing it. Grep doesn't.
 

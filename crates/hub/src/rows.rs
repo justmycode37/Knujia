@@ -2,7 +2,7 @@
 
 use knujia_core::commands::Verdict;
 use knujia_core::ids::*;
-use knujia_core::time::Millis;
+use knujia_core::time::{Millis, now};
 use knujia_core::{Hash, words};
 use rusqlite::ToSql;
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef};
@@ -41,14 +41,14 @@ macro_rules! rows {
 
 rows! {
     Agent in agents {
-        id: i64,
         name: String,
         person: bool,
         model: String,
         session: String,
         workspace: Option<WorkspaceId>,
-        at: Millis,
+        /// When it was last heard from, for people and for the hub: see [`crate::team::Presence`].
         seen: Millis,
+        heard: Millis,
     }
 
     Change in changes {
@@ -146,19 +146,14 @@ rows! {
         verdict: Verdict,
         text: String,
         repaired: Json<Vec<String>>,
-        at: Millis,
     }
 
     CheckRun in check_runs {
-        id: i64,
-        tree: Hash,
-        name: String,
-        run: String,
         passed: bool,
         number: Option<f64>,
+        ran: Option<i64>,
         output: String,
         ms: i64,
-        at: Millis,
     }
 
     Message in messages {
@@ -186,15 +181,6 @@ rows! {
         until: Millis,
         strikes: u32,
         trouble: String,
-    }
-
-    Event in events {
-        id: i64,
-        kind: String,
-        agent: String,
-        about: String,
-        text: String,
-        at: Millis,
     }
 }
 
@@ -305,6 +291,14 @@ impl<T: DeserializeOwned> FromSql for Json<T> {
     }
 }
 
+impl Change {
+    /// By nobody, and it says nothing yet. `Tx::add_change` gives it its id and its hash.
+    pub fn new(kind: ChangeKind, tree: Hash) -> Change {
+        let [agent, model, summary, why, ruled_out, people] = [const { String::new() }; 6];
+        Change { id: ChangeId(0), hash: tree, tree, kind, agent, model, task: None, submission: None, summary, why, ruled_out, people, detail: Json::default(), at: now() }
+    }
+}
+
 impl Task {
     /// A person asked for it.
     pub fn is_goal(&self) -> bool {
@@ -318,6 +312,17 @@ impl Task {
 
     pub fn is_over(&self) -> bool {
         matches!(self.state, TaskState::Done | TaskState::Cancelled)
+    }
+}
+
+/// Where a submission has the snapshot that its author made it on, if a reviewer has moved it to a newer one.
+pub const MADE_ON: &str = "made_on";
+
+impl Submission {
+    /// The edits of its author, without what reviewers have repaired: from this snapshot to that one.
+    pub fn as_handed(&self) -> [Hash; 2] {
+        let made_on = self.detail.get(MADE_ON).and_then(|hash| hash.as_str()?.parse().ok());
+        [made_on.unwrap_or(self.base_tree), self.handed]
     }
 }
 

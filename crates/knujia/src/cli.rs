@@ -68,7 +68,7 @@ pub fn read(command: &Command, words: Vec<String>, stdin: &mut dyn FnMut() -> Re
         }
         // Another option here means that the value was forgotten. One that really begins with
         // dashes can be given with "=".
-        let value = inline.or_else(|| words.next_if_value()).ok_or_else(|| err!("bad_input", "--{} needs a value.", name.replace('_', "-")))?;
+        let value = inline.or_else(|| words.next_if_value()).ok_or_else(|| err!("bad_input", "--{name} needs a value."))?;
         match field {
             Some(field) => put(&mut line.args, field, value, stdin)?,
             None if name == "as" => line.name = Some(value),
@@ -81,7 +81,7 @@ pub fn read(command: &Command, words: Vec<String>, stdin: &mut dyn FnMut() -> Re
     let fields = places(command, &bare);
     if bare.len() > fields.len() {
         let hint = "Put longer texts in quotes.";
-        fail!("bad_input", "\"{}\" is one word too many for {}. {hint}", bare[fields.len()], spoken(command.name));
+        fail!("bad_input", "\"{}\" is one word too many for {}. {hint}", bare[fields.len()], command.name);
     }
     for (field, word) in fields.into_iter().zip(bare) {
         put(&mut line.args, field, word, stdin)?;
@@ -112,7 +112,7 @@ fn put(args: &mut Map<String, Value>, field: &Field, value: String, stdin: &mut 
 /// Which fields words without a name are for: those the command can't do without, then the first
 /// ones, in the order of the table. So `say "text"` and `say ann "text"` both mean what they say.
 fn places(command: &Command, words: &[String]) -> Vec<&'static Field> {
-    // T4 is a task to take, anything else is the title of a new one.
+    // T4 is the task to change, anything else is the title of a new one.
     let title = command.fields.iter().position(|f| f.name() == "title");
     if let (Some(word), Some(title)) = (words.first(), title)
         && parse_ref(word).is_none()
@@ -125,14 +125,9 @@ fn places(command: &Command, words: &[String]) -> Vec<&'static Field> {
 }
 
 fn unknown_option(command: &Command, option: &str) -> Error {
-    let known: Vec<String> = command.fields.iter().map(|f| format!("--{}", spoken(f.name()))).collect();
+    let known: Vec<String> = command.fields.iter().map(|f| format!("--{}", f.name())).collect();
     let known = if known.is_empty() { "It has none.".into() } else { format!("Options: {}.", some(known, 99)) };
-    err!("bad_input", "{} has no option --{}. {known}", spoken(command.name), option.split('=').next().unwrap_or(option))
-}
-
-/// A name as it is written on the command line.
-fn spoken(name: &str) -> String {
-    name.replace('_', "-")
+    err!("bad_input", "{} has no option --{}. {known}", command.name, option.split('=').next().unwrap_or(option))
 }
 
 /// A command, and where the agent works if it has just got something to do.
@@ -161,10 +156,11 @@ pub fn run(command: &'static Command, words: Vec<String>) -> Result<()> {
         let args = Kind::Fields(command.fields).clean(line.args.into(), "")?;
         let who = Who { name: line.name, model: line.model, ..programs::from_environment() };
         let who = if command.is(Mark::Person) { Who::default() } else { who };
-        let client = Client::find(&std::env::current_dir()?, who)?;
+        let client = Client::here(&std::env::current_dir()?, who)?;
         let answer = call(&client, command.name, args)?;
+        let has_news = answer.reply.get("news").is_some();
         let reply = answer.reply.into();
-        if arrives(&if json { serde_json::to_string_pretty(&reply)? } else { render(&reply) }) {
+        if arrives(&if json { serde_json::to_string_pretty(&reply)? } else { render(&reply) }) && has_news {
             client.handed_over(&answer.id);
         }
         Ok(())
@@ -190,26 +186,29 @@ pub fn arrives(text: &str) -> bool {
     writeln!(out, "{text}").and_then(|()| out.flush()).is_ok()
 }
 
-/// An error as text: what happened first.
+/// An error as text: what happened first. Its code is for programs, which take JSON.
 pub fn render_error(error: &Error) -> String {
     let Value::Object(mut fields) = error.to_json() else { return error.to_string() };
     let message = fields.shift_remove("message").unwrap_or_default();
+    fields.shift_remove("code");
     let mut all = Map::from_iter([("error".to_string(), message)]);
     all.extend(fields);
     render(&all.into())
 }
 
 pub fn help(setup: &[(&str, &str)]) -> String {
-    let line = |name: &str, about: &str| format!("  {:<11} {}", spoken(name), first_sentence(about));
-    let part = |person: bool| commands::visible().filter(move |c| c.is(Mark::Person) == person).map(|c| line(c.name, c.about));
-    let mut out = vec!["Knujia: version control and a place to work together, for agents.\n".to_string()];
-    out.push("For people it is knujia, and nothing behind it: it makes this folder a project, or shows the project in the browser.\n\nFor agents:".into());
-    out.extend(part(false));
-    out.push("\nWhat a person can have done for them, or do in a script:".into());
-    out.extend(part(true));
-    out.extend(setup.iter().map(|(name, about)| line(name, about)));
-    out.push("\nknujia help land: its options. --json: replies as JSON. --as ann: which agent you are.".into());
-    out.join("\n")
+    let (rare, words): (Vec<_>, Vec<_>) = commands::visible().partition(|c| c.is(Mark::Person));
+    let rare: Vec<String> = rare.iter().map(|c| c.name).chain(setup.iter().map(|(name, _)| *name)).map(String::from).collect();
+    let words: Vec<String> = words.iter().map(|c| format!("  {:<8} {}", c.name, first_sentence(c.about))).collect();
+    format!(
+        "Knujia: version control and a place to work together, for agents.\n\n\
+         For people it is knujia, and nothing behind it: it makes this folder a project, or shows the project in the browser.\n\n\
+         For agents:\n{}\n\n\
+         For scripts, and for rare days: {}.\n\n\
+         knujia help land: what it does, and its options. --json: replies as JSON. --as ann: which agent you are.",
+        words.join("\n"),
+        rare.join(", ")
+    )
 }
 
 fn first_sentence(text: &str) -> &str {
@@ -217,8 +216,8 @@ fn first_sentence(text: &str) -> &str {
 }
 
 pub fn help_for(command: &Command) -> String {
-    let needed: Vec<String> = command.fields.iter().filter(|f| f.missing == Missing::Fails).map(|f| format!(" <{}>", spoken(f.name()))).collect();
-    let mut out = vec![format!("knujia {}{}", spoken(command.name), needed.concat()), String::new(), command.about.to_string()];
+    let needed: Vec<String> = command.fields.iter().filter(|f| f.missing == Missing::Fails).map(|f| format!(" <{}>", f.name())).collect();
+    let mut out = vec![format!("knujia {}{}", command.name, needed.concat()), String::new(), command.about.to_string()];
     if !command.fields.is_empty() {
         out.push(String::new());
     }
@@ -230,7 +229,7 @@ pub fn help_for(command: &Command) -> String {
             Kind::List(_) => " Can be repeated.".into(),
             _ => String::new(),
         };
-        out.push(format!("  --{:<10} {}", spoken(field.name()), format!("{}{more}", field.about).trim_start()).trim_end().to_string());
+        out.push(format!("  --{:<10} {}", field.name(), format!("{}{more}", field.about).trim_start()).trim_end().to_string());
     }
     out.join("\n")
 }
@@ -239,7 +238,7 @@ pub fn help_for(command: &Command) -> String {
 fn example(fields: &[Field]) -> String {
     let (needed, free): (Vec<_>, Vec<_>) = fields.iter().partition(|f| f.missing == Missing::Fails);
     let names: Vec<String> = needed.iter().chain(&free).map(|f| match f.kind {
-        Kind::Number => format!("\"{}\": 1", f.name()),
+        Kind::Flag => format!("\"{}\": true", f.name()),
         Kind::List(_) => format!("\"{}\": [\"…\"]", f.name()),
         _ => format!("\"{}\": \"…\"", f.name()),
     }).collect();
@@ -264,8 +263,7 @@ mod tests {
             (&["land", "a", "b"], json!({ "summary": "a", "why": "b" })),
             (&["say", "hello"], json!({ "text": "hello" })),
             (&["say", "ann", "hello"], json!({ "to": "ann", "text": "hello" })),
-            (&["start", "T4"], json!({ "take": "T4" })),
-            (&["start", "Fix the queue"], json!({ "title": "Fix the queue" })),
+            (&["start", "T4"], json!({ "what": "T4" })),
             (&["task", "Fix it"], json!({ "title": "Fix it" })),
             (&["task", "t4", "--state", "done"], json!({ "task": "t4", "state": "done" })),
             (&["review", "approve", "fine"], json!({ "verdict": "approve", "text": "fine" })),
@@ -292,7 +290,7 @@ mod tests {
     fn mistakes_are_explained() {
         let error = |line: &[&str]| parse(line).unwrap_err().message.clone();
         assert_eq!(error(&["land", "a", "--why", "--more"]), "--why needs a value.");
-        assert_eq!(error(&["undo", "K1", "--form=x"]), "undo has no option --form. Options: --what, --why.");
-        assert_eq!(error(&["undo", "a", "b", "c"]), "\"c\" is one word too many for undo. Put longer texts in quotes.");
+        assert_eq!(error(&["undo", "K1", "--form=x"]), "undo has no option --form. Options: --what, --why, --at.");
+        assert_eq!(error(&["undo", "a", "b", "c", "d"]), "\"d\" is one word too many for undo. Put longer texts in quotes.");
     }
 }

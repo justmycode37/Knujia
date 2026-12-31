@@ -7,6 +7,7 @@ use crate::{Error, Result, err, words};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub struct Command {
@@ -52,7 +53,6 @@ pub enum Mark {
 #[derive(Debug)]
 pub enum Kind {
     Text,
-    Number,
     Flag,
     /// One of these words.
     Word(&'static [&'static str]),
@@ -79,7 +79,6 @@ inputs! {
     ChangeId => Kind::Text,
     MessageId => Kind::Text,
     CheckpointId => Kind::Text,
-    u32 => Kind::Number,
     TaskWord => Kind::Word(TaskWord::WORDS),
     Verdict => Kind::Word(Verdict::WORDS),
     Moment => Kind::Word(Moment::WORDS),
@@ -106,9 +105,9 @@ words! {
     pub enum TaskWord { Open = "open", Done = "done", Cancelled = "cancelled" }
 }
 words! {
-    /// When a hook runs: before an agent edits something, after it did anything, and when it is
-    /// about to stop.
-    pub enum Moment { Before = "before", After = "after", End = "end" }
+    /// When a hook asks: after an agent did anything, and when it is about to stop. Not before: what
+    /// is said then reaches the agent only together with what the tool has done.
+    pub enum Moment { After = "after", End = "end" }
 }
 words! {
     pub enum Verdict { Approve = "approve", Changes = "changes" }
@@ -169,141 +168,95 @@ macro_rules! commands {
 }
 
 object! {
-    /// One of several tasks that are added together.
+    /// One of several tasks that are added together. Its fields are those of `task`.
     NewTask {
-        /// Names the task for the needs of others in the same call.
-        key: Option<String>,
-        /// What to do, in a few words.
         title: String,
-        /// Context, constraints, the files it is about, and how to tell that it is done.
         spec: Option<String>,
-        /// Higher comes first. The default is 1.
-        priority: Option<u32>,
-        /// Tasks that must land first: ids, or keys from the same call.
+        first: bool,
         needs: Vec<String>,
-        /// What the person will notice when it is done, in up to six of their words. The steps to
-        /// their goal are made of these.
         people: Option<String>,
     }
 }
 
 commands! {
-    /// Get the next thing to do, and a directory of your own that is ready for it: your unfinished
-    /// work, a question, a review or a task. Or begin something new, with title.
+    /// Start work and get your workspace.
     start [Desk] Start {
-        /// A certain one: a task such as T4, or a submission such as S5, to review it.
-        take: Option<String>,
-        /// Something that has no task yet, in a few words.
-        title: Option<String>,
-        /// If there is nothing, wait for it up to this many seconds. 50 is safe, the most is 240.
-        wait_s: Option<u32>,
+        /// Omit for next open task; T4/S5/M7; or title for a new person request.
+        what: Option<String>,
     }
 
-    /// Get the newest trunk into your files, hear who is near your edits, and set a point to go back
-    /// to. Your edits are safe without it.
+    /// Merge newest trunk and set a checkpoint.
     save [Desk] Save {
-        /// What you do now and change next, naming files, functions and signatures. Others near it
-        /// hear that, and whoever takes over goes on from it.
+        /// Files/functions you will change next; nearby agents hear this.
         note: Option<String>,
-        /// Also where trunk collides with your edits: both versions go into the file, for you to
-        /// settle. If that can't be, as with a picture or a deleted file, the reply says what to decide.
-        merge: bool,
     }
 
-    /// Put your work on trunk: the hub merges it with what landed meanwhile, runs the checks, gets a
-    /// review if the project wants one, and closes the task. Don't wait for it, how it went comes
-    /// with your next calls. If it collides, both versions are in your files: settle them, land again.
+    /// Submit work to trunk (merges, checks, reviews, closes task).
     land [Desk] Land {
-        /// What changed, in one line, for the next agent.
         summary: String,
-        /// The reason. Whoever merges with this later reads it.
+        /// Reason.
         why: String,
-        /// What you tried or ruled out, and why, so that nobody repeats it.
         ruled_out: Option<String>,
-        /// What the person will notice, in their words and without any of ours: "Search finds
-        /// everything at once". Leave out if nothing. What you decided for them goes in a line of its
-        /// own: "Not: ask a server, because it would see your photos".
+        /// For a person's request (omit if internal): plain title, optional sentence, own line "Not: ..." for decisions.
         people: Option<String>,
-        /// Only what shows it to a person: the path of a picture, a clip or a small page to touch
-        /// (see "knujia guide proof"), or a measured number. With an arrow, before and after:
-        /// "old.png -> new.png", "1.4 s -> 2 ms".
+        /// For a person's request (omit if internal): media/page/metric; "old -> new" for before/after.
         proof: Vec<String>,
-        /// This is a step, and the task stays yours.
+        /// Only a step: the task stays yours.
         more: bool,
     }
 
-    /// Take something back: your files to an earlier save, or a change out of trunk (what came after
-    /// it stays). An undo can be undone.
+    /// Revert save, file, or trunk change (C12), or pull a path from C6, K12, an agent, or S5.
     undo [Desk] Undo {
-        /// K12 or C12. The default is your last save that differs from now.
+        /// Omit for last save; K12, C12, or relative path.
         what: Option<String>,
-        /// What was wrong with it, for whoever comes after.
         why: Option<String>,
+        /// With path: restore C6 or K12, or merge edits from an agent or S5.
+        at: Option<String>,
     }
 
-    /// Send a message. It arrives with whatever the reader does next, so go on working. To a file or
-    /// a directory it stays: whoever works there later gets it too. That is the place for traps and
-    /// decisions that the code doesn't show.
+    /// Message someone, or attach a persistent note to a path.
     say Say {
-        /// Agents, a task (everyone in it), a path, "person" or "all".
+        /// Agent, T4 (everyone on it), relative path, "person", or "all".
         to: Option<String>,
-        /// Concrete: files, functions, signatures. To a person: short and in plain words, without
-        /// code, files or ids.
         text: String,
-        /// The message you answer, such as M7. At a path, yours takes its place.
+        /// Message ID (M7) to answer; replaces path note.
         reply_to: Option<MessageId>,
-        /// For a question: the answers to choose from, first the one you will go with if nobody
-        /// answers. What follows from it goes behind a colon: "Only here: nothing leaves your Mac".
+        /// For a question: choices, default first, "Choice: consequence".
         options: Vec<String>,
-        /// Only if you can't go on without the answer: wait up to this many seconds. 50 is safe, the most is 240.
-        wait_s: Option<u32>,
     }
 
-    /// Add tasks or change one. Split work so that agents can work side by side: in different files,
-    /// or behind an interface that lands first. A task closes by itself when its work lands.
+    /// Add, split, or update tasks.
     task [Desk] Task {
-        /// The one to change, such as T4. Leave out to add one.
+        /// Task ID (T4) to edit; omit to add or change current task's state.
         task: Option<TaskId>,
-        /// What to do, in a few words.
         title: Option<String>,
-        /// Context, constraints, the files it is about, and how to tell that it is done.
         spec: Option<String>,
-        /// Higher comes first. The default is 1.
-        priority: Option<u32>,
-        /// Tasks that must land first. Only if an interface isn't enough.
+        first: bool,
         needs: Option<Vec<String>>,
-        /// What the person will notice when it is done, in up to six of their words.
+        /// Plain user-facing step (<=6 words).
         people: Option<String>,
-        /// "open" gives it back, "done" closes it without code. Without task it is about the one you
-        /// are on.
+        /// open=give back, done=close without code, cancelled; omit task for current.
         state: Option<TaskWord>,
-        /// The result, or the reason.
         note: Option<String>,
-        /// The person's message this comes from, such as M7. It becomes a goal, in their words.
+        /// Person's message ID (M7) for a goal.
         asked_in: Option<MessageId>,
-        /// Several at once. With task they are its parts: it waits, and comes back when all of them
-        /// are done.
+        /// Subtasks (title, spec, first, needs, people) that parent waits on.
         tasks: Vec<NewTask>,
     }
 
-    /// Give your verdict on the submission you are on. Your directory holds what trunk would be: run
-    /// it, try to break it. Don't describe a small fix, make it: it lands with your approval.
+    /// Submit review verdict; workspace edits land on approve.
     review [Desk] Review {
         verdict: Verdict,
-        /// What you tried, and what breaks when.
         text: String,
     }
 
-    /// Look anything up, also what others haven't landed yet.
+    /// Inspect project, agents, symbols, files, history, or search.
     show [Reads Desk] Show {
-        /// Nothing: the project at a glance. "me" or an agent: what it does, and its edits. A
-        /// function, or lines such as src/a.rs:40-60: the code, why it is that way, who uses it and
-        /// who is changing it. A path: what is known about it. T4, C6, C3..C9, S5, M7. Any other
-        /// words: search.
+        /// Omit for project overview; "me"/agent, symbol, file:lines, path, T4/C6/C3..C9/S5/M7, or search.
         what: Option<String>,
-        /// See a path or function as it is somewhere else: an agent, S5, C6, "trunk".
+        /// Other version of a path/symbol (agent, S5, C6, trunk); not for diffs/ranges.
         at: Option<String>,
-        /// Only this file or directory.
+        /// Filter diff/view to path, dir, or file:100-.
         path: Option<String>,
     }
 
@@ -338,8 +291,6 @@ commands! {
     keep [Internal Desk] Keep {
         /// Set by a hook, which can tell the agent something at this moment.
         moment: Option<Moment>,
-        /// Before: what the agent is about to edit, such as src/a.rs:40-60.
-        about: Option<String>,
     }
 
     /// Where an agent is and what it has to know, for one that has just forgotten everything.
@@ -352,6 +303,10 @@ commands! {
         from: String,
     }
 }
+
+/// How long `start` waits if there is nothing to do yet. The programs that agents run in give a call
+/// a minute.
+pub const PATIENCE: Duration = Duration::from_secs(50);
 
 /// What a command takes, as a type.
 pub trait Args: Serialize + DeserializeOwned + Input {
@@ -399,7 +354,6 @@ impl Kind {
     fn schema(&self) -> Value {
         match self {
             Kind::Text => json!({ "type": "string" }),
-            Kind::Number => json!({ "type": "integer" }),
             Kind::Flag => json!({ "type": "boolean" }),
             Kind::Word(words) => json!({ "type": "string", "enum": words }),
             Kind::List(item) => json!({ "type": "array", "items": item.schema() }),
@@ -433,13 +387,6 @@ impl Kind {
             (Kind::Text, _) => bad("must be text"),
             (Kind::Word(words), Value::String(word)) if words.contains(&word.as_str()) => Ok(word.into()),
             (Kind::Word(words), _) => bad(&format!("must be one of: {}", words.join(", "))),
-            (Kind::Number, value) => {
-                let n = match &value {
-                    Value::String(text) => text.trim().parse().ok(),
-                    value => value.as_u64().and_then(|n| u32::try_from(n).ok()),
-                };
-                n.map_or_else(|| bad("must be a whole number"), |n: u32| Ok(n.into()))
-            }
             (Kind::Flag, Value::Bool(flag)) => Ok(flag.into()),
             (Kind::Flag, Value::String(text)) if text == "true" || text == "false" => Ok((text == "true").into()),
             (Kind::Flag, _) => bad("must be true or false"),
@@ -455,8 +402,10 @@ impl Kind {
                 let list = list.into_iter().filter(|v| !says_nothing(v)).enumerate();
                 list.map(|(i, v)| item.clean(v, &format!("{at}[{i}]"))).collect::<Result<Vec<Value>>>().map(Value::Array)
             }
-            (Kind::Object | Kind::Fields(_), Value::String(text)) => match serde_json::from_str(&text) {
-                Ok(value @ Value::Object(_)) => self.clean(value, at),
+            (Kind::Object | Kind::Fields(_), Value::String(text)) => match (serde_json::from_str(&text), self) {
+                (Ok(value @ Value::Object(_)), _) => self.clean(value, at),
+                // Whoever only says a few words means what it is about: a task is its title.
+                (_, Kind::Fields([first, ..])) => self.clean(json!({ first.name(): text }), at),
                 _ => bad("must be an object"),
             },
             (Kind::Object, value @ Value::Object(_)) => Ok(value),
@@ -476,7 +425,38 @@ fn says_nothing(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty())
 }
 
-fn clean_fields(fields: &[Field], map: Map<String, Value>, at: &str) -> Result<Map<String, Value>> {
+/// Small models sometimes close one text and open the next one inside of it, as in
+/// `Add a flag.</summary>\n<parameter name="why">It was asked for.` There is only one way to read
+/// that, and what they hear otherwise is that "why" is missing, though they wrote it.
+fn take_apart(fields: &[Field], map: &mut Map<String, Value>) {
+    for field in fields {
+        let Some(text) = map.get(field.name()).and_then(Value::as_str) else { continue };
+        let mut parts = text.split("<parameter name=\"");
+        let first = parts.next().and_then(|text| closed(text, field.name()));
+        let others = parts.map(|part| {
+            let (name, text) = part.split_once("\">")?;
+            let is_free = fields.iter().any(|f| f.name() == name) && map.get(name).is_none_or(says_nothing);
+            is_free.then(|| (name.to_string(), closed(text, name).unwrap_or(text).into()))
+        });
+        if let (Some(first), Some(others)) = (first, others.collect::<Option<Map<String, Value>>>())
+            && !others.is_empty()
+        {
+            let first = first.into();
+            map.extend(others);
+            map.insert(field.name().into(), first);
+        }
+    }
+}
+
+/// The text before the mark that ends it, if there is one.
+fn closed<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let text = text.trim_end();
+    let text = text.strip_suffix("</invoke>").unwrap_or(text).trim_end();
+    text.strip_suffix("</parameter>").or_else(|| text.strip_suffix(&format!("</{name}>")))
+}
+
+fn clean_fields(fields: &[Field], mut map: Map<String, Value>, at: &str) -> Result<Map<String, Value>> {
+    take_apart(fields, &mut map);
     let path = |name: &str| if at.is_empty() { name.to_string() } else { format!("{at}.{name}") };
     let mut out = Map::new();
     for (name, value) in map {
@@ -512,25 +492,39 @@ mod tests {
     fn arguments_become_types() {
         let land: Land = read(json!({ "summary": "a", "why": "b", "ruled_out": null, "proof": "a.png" })).unwrap();
         assert_eq!((land.summary.as_str(), land.ruled_out, land.more, land.proof.len()), ("a", None, false, 1));
-        let task: Task = read(json!({ "task": 4, "needs": [], "note": "", "priority": "2" })).unwrap();
-        assert_eq!((task.task, task.needs, task.note, task.priority), (Some(TaskId(4)), Some(vec![]), None, Some(2)));
+        let task: Task = read(json!({ "task": 4, "needs": [], "note": "", "first": "true" })).unwrap();
+        assert_eq!((task.task, task.needs, task.note, task.first), (Some(TaskId(4)), Some(vec![]), None, true));
         assert!(read::<Keep>(Value::Null).is_ok());
     }
 
     #[test]
     fn it_understands_what_was_meant() {
-        let save: Save = read(json!({ "note": 1, "merge": "true" })).unwrap();
-        assert_eq!((save.note.as_deref(), save.merge), (Some("1"), true));
+        let save: Save = read(json!({ "note": 1 })).unwrap();
+        assert_eq!(save.note.as_deref(), Some("1"));
         let task: Task = read(json!({ "tasks": "[{\"title\": \"a\", \"needs\": \"T1\"}]" })).unwrap();
         assert_eq!((task.tasks[0].title.as_str(), &task.tasks[0].needs), ("a", &vec!["T1".to_string()]));
+        let titles: Task = read(json!({ "tasks": ["Left", { "title": "Right" }] })).unwrap();
+        assert_eq!(titles.tasks.iter().map(|t| &*t.title).collect::<Vec<_>>(), ["Left", "Right"]);
+    }
+
+    #[test]
+    fn two_texts_in_one_field_are_two_fields() {
+        let land = |args| read::<Land>(args).map(|l| (l.summary, l.why, l.people, l.ruled_out)).map_err(|e| e.message.clone());
+        let text = "a</summary>\n<parameter name=\"why\">b <x>\nc</why>\n<parameter name=\"people\">d</parameter>\n</invoke>\n";
+        let read = land(json!({ "summary": text, "people": "", "ruled_out": "e" }));
+        assert_eq!(read, Ok(("a".into(), "b <x>\nc".into(), Some("d".into()), Some("e".into()))));
+        // What only talks about it, names no field, or names one that has its own text stays as it is.
+        for text in ["Reads <parameter name=\"why\"> too", "a</summary><parameter name=\"x\">b", "a</summary><parameter name=\"why\">b"] {
+            assert_eq!(land(json!({ "summary": text, "why": "w" })), Ok((text.into(), "w".into(), None, None)));
+        }
     }
 
     #[test]
     fn errors_name_the_field() {
         assert_eq!(error::<Land>(json!({ "summary": "a" })), "\"why\" is missing.");
         assert_eq!(error::<Recall>(json!({ "x": 1 })), "There is no field \"x\". It takes none.");
-        assert_eq!(error::<Undo>(json!({ "from": "K1" })), "There is no field \"from\". Fields: what, why.");
-        assert_eq!(error::<Start>(json!({ "wait_s": -1 })), "wait_s must be a whole number.");
+        assert_eq!(error::<Undo>(json!({ "from": "K1" })), "There is no field \"from\". Fields: what, why, at.");
+        assert_eq!(error::<Land>(json!({ "summary": "a", "why": "b", "more": 1 })), "more must be true or false.");
         assert_eq!(error::<Task>(json!({ "task": "K1" })), "\"K1\" is not a task id. They look like T12.");
         assert_eq!(error::<Review>(json!({ "text": "x", "verdict": "ok" })), "verdict must be one of: approve, changes.");
         assert_eq!(error::<Task>(json!({ "tasks": [{ "title": "a" }, { "spec": 1 }] })), "\"tasks[1].title\" is missing.");
@@ -542,18 +536,18 @@ mod tests {
         let schema = Task::COMMAND.schema();
         assert!(schema.get("required").is_none());
         assert_eq!(schema["properties"]["tasks"]["items"]["required"], json!(["title"]));
-        assert_eq!(schema["properties"]["priority"]["type"], "integer");
+        assert_eq!(schema["properties"]["first"]["type"], "boolean");
         for command in COMMANDS {
             assert!(command.about.ends_with('.') && !command.about.contains("  "), "{}", command.name);
         }
     }
 
-    /// Whoever wants an eleventh has to say which one goes.
+    /// Whoever wants a ninth has to say which one goes.
     #[test]
     fn agents_need_eight_words() {
         let words: Vec<&str> = for_agents().map(|c| c.name).collect();
         assert_eq!(words, ["start", "save", "land", "undo", "say", "task", "review", "show"]);
-        let tokens = for_agents().map(|c| c.about.len() + c.schema().to_string().len()).sum::<usize>() / 4;
-        assert!(tokens < 2600, "The tools cost every conversation {tokens} tokens.");
+        let chars: usize = for_agents().map(|c| c.about.len() + c.schema().to_string().len()).sum();
+        assert!(chars <= 3367, "The tools cost every conversation {chars} chars (limit 3367).");
     }
 }

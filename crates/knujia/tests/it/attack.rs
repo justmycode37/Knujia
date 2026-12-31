@@ -3,6 +3,7 @@
 use crate::player::{Player, wait_for};
 use crate::truth;
 use crate::world::World;
+use knujia_core::Hash;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -12,7 +13,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// A request with exactly these headers. The whole answer.
-fn raw(world: &World, method: &str, path: &str, headers: &str, body: &str) -> String {
+pub fn raw(world: &World, method: &str, path: &str, headers: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(world.address.strip_prefix("http://").unwrap()).unwrap();
     write!(stream, "{method} {path} HTTP/1.1\r\n{headers}connection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
     let mut answer = String::new();
@@ -28,22 +29,29 @@ fn token(player: &Player) -> String {
 #[test]
 fn whoever_is_refused_hears_why_however_late_the_rest_comes() {
     let mut world = World::with(&[]);
-    for micros in (0..2000).step_by(20) {
+    // The last one is far away, or on a computer that is busy.
+    for micros in (0..2000).step_by(20).chain([300_000]) {
         world.lag = Duration::from_micros(micros);
         assert_eq!(world.post("wrong", "projects", &"x".repeat(3000)).0, 401);
     }
+}
+
+/// Somebody opens the site: its host, the cookie that may look, and the token that may do something.
+pub fn signed_in(world: &World) -> (String, String, String) {
+    let host = world.address.strip_prefix("http://").unwrap();
+    let link = world.ok(&["open", "--print"]);
+    let path = link.trim().rsplit_once(host).unwrap().1;
+    let page = raw(world, "GET", path, &format!("host: {host}\r\n"), "");
+    let cookie = page.split_once("knujia=").unwrap().1.split_once(';').unwrap().0;
+    let token = page.split('"').find(|part| part.starts_with("kn_")).unwrap();
+    (host.into(), cookie.into(), token.into())
 }
 
 /// Every program on this computer can get the cookie of the site, because cookies don't care about ports.
 #[test]
 fn nobody_can_do_anything_with_the_cookie_of_the_site() {
     let world = World::with(&[("a.txt", "a\n")]);
-    let host = world.address.strip_prefix("http://").unwrap();
-    let link = world.ok(&["open", "--print"]);
-    let path = link.trim().rsplit_once(host).unwrap().1;
-    let signed_in = raw(&world, "GET", path, &format!("host: {host}\r\n"), "");
-    let cookie = signed_in.split_once("knujia=").unwrap().1.split_once(';').unwrap().0;
-    let token = signed_in.split('"').find(|part| part.starts_with("kn_")).unwrap();
+    let (host, cookie, token) = signed_in(&world);
     let ours = format!("host: {host}\r\norigin: http://{host}\r\nsec-fetch-site: same-origin\r\ncontent-type: application/x-www-form-urlencoded\r\n");
     let wish = |who: &str| raw(&world, "POST", "/p/p/wish", &format!("{ours}{who}"), "text=Hello");
     for who in ["", &format!("cookie: knujia={cookie}\r\n"), &format!("cookie: knujia={cookie}\r\nauthorization: Bearer {cookie}\r\n"), &format!("cookie: knujia={token}\r\n")] {
@@ -113,10 +121,10 @@ fn links_lead_nobody_out_of_a_directory() {
     kim.write("src/a.txt", "A\n");
     kim.write("src/new.txt", "new\n");
     kim.land("Changed");
-    ben.say(&["save", "--merge"]);
+    ben.say(&["save"]);
     ben.say(&["land", "Links", "Because."]);
     ben.say(&["undo", "trunk"]);
-    ben.say(&["save", "--merge"]);
+    ben.say(&["save"]);
     let inside: Vec<_> = fs::read_dir(&outside).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!((inside, fs::read_to_string(outside.join("a.txt")).unwrap()), (vec!["a.txt".into()], "secret\n".into()));
 }
@@ -130,14 +138,14 @@ fn the_keeper_follows_no_link_that_an_agent_has_laid() {
     ben.start("Lead it out");
     let outside = world.dir.with_file_name("outside");
     let own = ben.dir.join(".knujia/desk");
-    for name in ["", "got", "read", "lock", "index", "index.new", "moving", "moving/new", "kept", "left_out.json"] {
+    for name in ["", "got", "read", "lock", "index", "index.new", "moving", "moving/new", "kept"] {
         _ = fs::remove_dir_all(&outside);
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("letter"), "dear\n").unwrap();
         let link = if name.is_empty() { own.clone() } else { own.join(name) };
         let before = ben.dir.join(".knujia/before");
         let was_there = fs::rename(&link, &before).is_ok();
-        let is_file = ["lock", "index", "index.new", "left_out.json"].contains(&name);
+        let is_file = ["lock", "index", "index.new"].contains(&name);
         symlink(if is_file { outside.join("letter") } else { outside.clone() }, &link).unwrap();
         ben.write("a.txt", &format!("{name}\n"));
         // They may say that something is wrong.
@@ -153,7 +161,7 @@ fn the_keeper_follows_no_link_that_an_agent_has_laid() {
         }
     }
     ben.write("a.txt", "b\n");
-    ben.ok(&["save", "--merge"]);
+    ben.ok(&["save"]);
 }
 
 #[test]
@@ -164,11 +172,18 @@ fn an_agent_who_lays_pipes_holds_up_only_itself() {
     kim.start("Go on");
     // The next hub has nothing open yet.
     world.kill_hub();
-    for name in ["config.json", "desk/index", "desk/lock"] {
+    let pipe = |name: &str| {
         let path = ben.dir.join(".knujia").join(name);
-        fs::remove_file(&path).unwrap();
+        _ = fs::remove_file(&path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert!(Command::new("/usr/bin/mkfifo").arg(path).status().unwrap().success());
-    }
+    };
+    ["desk/program", "desk/got/0123456789abcdef01234567", "desk/read/0123456789abcdef01234567"].iter().for_each(|name| pipe(name));
+    kim.ok(&["save"]);
+    let (status, said) = world.post(&token(&ben), "here/save", &json!({ "dir": ben.dir, "args": {}, "quick": false }).to_string());
+    assert_eq!(status, 200, "{said}");
+    world.kill_hub();
+    ["config.json", "desk/index", "desk/lock"].iter().for_each(|name| pipe(name));
     kim.ok(&["save"]);
     kim.write("a.txt", "b\n");
     wait_for("the keeper", || truth::holds(&world, &kim)["a.txt"] == "b\n");
@@ -197,6 +212,30 @@ fn strange_files_are_said_and_hold_nobody_up() {
     world.person().ok(&["save"]);
     assert_eq!(world.person().read("a.txt"), "b\n");
     fs::set_permissions(at("locked"), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The agent's own program reads what is to prove something, with the rights that it has.
+#[test]
+fn the_keeper_reads_no_proof_for_an_agent() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let ben = world.agent("ben");
+    ben.start("Read their letters");
+    ben.write("a.txt", "b\n");
+    let letter = world.dir.with_file_name("letter.png");
+    fs::write(&letter, "dear").unwrap();
+    symlink(&letter, ben.dir.join(".knujia/link.png")).unwrap();
+    ben.write("p.png", "");
+    // Its hash stood in what the last one answers, and with it anybody gets the contents.
+    let hash = Hash::of(b"dear");
+    for proof in [letter.to_str().unwrap(), "../../../../letter.png", ".knujia/link.png", ".knujia/link.png -> p.png", "letter -> p.png"] {
+        _ = symlink(&letter, ben.dir.join("letter"));
+        let args = json!({ "summary": "x", "why": "y", "proof": [proof] });
+        let (status, said) = world.post(&token(&ben), "here/land", &json!({ "dir": ben.dir, "args": args, "quick": false }).to_string());
+        assert!(status >= 400 && !said.to_string().contains(&hash.to_string()), "{proof}: {said}");
+        let (status, said) = world.post(&token(&ben), "p/p/fetch", &json!({ "blobs": [hash] }).to_string());
+        assert_eq!((status, &said["code"]), (404, &json!("missing_object")), "{proof}");
+    }
+    ben.ok(&["land", "Proven", "Because.", "--proof", letter.to_str().unwrap()]);
 }
 
 /// Somebody downloads a repository with its `.git` directory, and says knujia in there.

@@ -1,7 +1,7 @@
 //! What the hub needs of this computer to bring in agents of its own.
 
 use crate::guide::GUIDE;
-use crate::programs::quoted;
+use crate::programs::{quoted, settings};
 use knujia_client::{Client, Who, folders};
 use knujia_core::{Result, err};
 use knujia_hub::crew::{Host, Walls};
@@ -35,8 +35,8 @@ impl Host for Computer {
         Client::find(dir, Who::default())?.call("keep", json!({})).map(drop)
     }
 
-    fn knujia(&self) -> String {
-        format!("KNUJIA_HOME={} {}", quoted(&self.home.to_string_lossy()), quoted(&me().to_string_lossy()))
+    fn settings(&self, program: &str) -> Vec<String> {
+        settings(program, format!("KNUJIA_HOME={} {}", quoted(&self.home.to_string_lossy()), quoted(&me().to_string_lossy())))
     }
 
     fn bin(&self) -> PathBuf {
@@ -55,8 +55,10 @@ impl Host for Computer {
     fn walls(&self, dir: &Path) -> Walls {
         // <project>/.knujia/agents/<name>: the others have tokens of their own.
         let project = dir.ancestors().nth(2).filter(|above| above.ends_with(".knujia")).map(Path::to_path_buf);
-        let shared = ["/tmp", if cfg!(target_os = "macos") { "/Volumes" } else { "/media" }, "/mnt"].map(PathBuf::from);
-        let closed = [self.person(), self.home.clone(), std::env::temp_dir()].into_iter().chain(project).chain(shared).collect();
-        Walls { closed, open: vec![self.home.join("bin"), me()], own: vec![dir.into()], ..Walls::default() }
+        // Says to whoever is in there which hub and project it belongs to, and so has to come from outside.
+        let config = project.iter().map(|project| project.join("config.json"));
+        let open = [self.home.join("bin"), me()].into_iter().chain(config).collect();
+        let closed = [self.person(), self.home.clone()].into_iter().chain(project.clone()).collect();
+        Walls { closed, open, own: vec![dir.into()], ..Walls::default() }
     }
 }

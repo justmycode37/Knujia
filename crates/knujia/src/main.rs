@@ -11,8 +11,9 @@ mod programs;
 mod setup;
 mod shell;
 
+use knujia_core::commands::{self, Command};
 use knujia_core::reply::render;
-use knujia_core::{Result, VERSION, commands, err, reply};
+use knujia_core::{Result, VERSION, err, reply};
 
 /// What there is besides the commands of the hub. A person needs none of it: for them it is
 /// `knujia` and nothing else. And `mcp` and `hook` are called by programs.
@@ -23,6 +24,7 @@ const SETUP: &[(&str, &str)] = &[
     ("open", "Show the website to the person. --print gives its address instead."),
     ("guide", "What agents need to know. knujia guide proof: how to show a person what became better."),
     ("login", "Use the same hub on another computer. It says how."),
+    ("logout", "Sign out every other computer and browser of this person, when one is lost."),
     ("serve", "Be the hub. Needed only for one that others reach: --host 0.0.0.0."),
     ("restore", "Go back to the last good copy of a project, when its data is damaged."),
     ("stop", "Stop the hub on this computer. It starts again when somebody needs it."),
@@ -47,7 +49,11 @@ fn run(mut words: Vec<String>) -> Result<()> {
     }
     let typed = words.remove(options);
     let name = typed.replace('-', "_");
-    let command = |name: &str| commands::visible().find(|c| c.name == name);
+    // Some of the others would begin, and wait.
+    if command(&name).is_none() && words.iter().any(|word| word == "--help" || word == "-h") {
+        cli::say(&help(&name));
+        return Ok(());
+    }
     match name.as_str() {
         "init" => cli::say(&render(&setup::init(&words)?.into())),
         "connect" => cli::say(&render(&setup::connect(&words)?.into())),
@@ -57,6 +63,7 @@ fn run(mut words: Vec<String>) -> Result<()> {
             Some(link) => reply! { "open_this": link },
         }.into())),
         "login" => cli::say(&render(&host::login(&words)?.into())),
+        "logout" => cli::say(&render(&host::logout()?.into())),
         "restore" => cli::say(&render(&host::restore(&words)?.into())),
         "stop" => cli::say(&render(&host::stop()?.into())),
         "serve" => host::serve(&words)?,
@@ -64,11 +71,21 @@ fn run(mut words: Vec<String>) -> Result<()> {
         "mcp" => mcp::serve()?,
         "hook" => hook::run(),
         "__version" | "version" => cli::say(VERSION),
-        "help" | "__help" | "_h" => cli::say(&words.first().and_then(|name| command(&name.replace('-', "_"))).map_or_else(|| cli::help(SETUP), cli::help_for)),
+        "help" | "__help" | "_h" => cli::say(&help(&words.first().map_or(String::new(), |name| name.replace('-', "_")))),
         _ => match command(&name) {
             Some(command) => cli::run(command, words)?,
             None => return Err(err!("unknown_command", "There is no command \"{typed}\".").next("knujia help")),
         },
     }
     Ok(())
+}
+
+fn command(name: &str) -> Option<&'static Command> {
+    commands::visible().find(|c| c.name == name)
+}
+
+/// About one word, or about all of them.
+fn help(name: &str) -> String {
+    let rare = SETUP.iter().find(|(rare, _)| *rare == name).map(|(name, about)| format!("knujia {name}\n\n{about}"));
+    command(name).map(cli::help_for).or(rare).unwrap_or_else(|| cli::help(SETUP))
 }

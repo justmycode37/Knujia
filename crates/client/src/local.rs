@@ -3,15 +3,17 @@
 
 use crate::connection::new_id;
 use knujia_core::{Result, VERSION, err, fail, plug};
-use knujia_folder::open_own;
+use knujia_folder::{Own, open_or_make};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use rustix::fs::OFlags;
 use serde_json::{Map, Value};
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, PipeReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -27,9 +29,8 @@ pub fn home() -> Result<PathBuf> {
 // --- Files that are whole or not there ---
 
 fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
-    let mut text = vec![];
-    match open_own(file, File::options().read(true)).and_then(|mut file| file.read_to_end(&mut text)) {
-        Ok(_) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display())),
+    match fs::read(file) {
+        Ok(text) => serde_json::from_slice(&text).map(Some).map_err(|e| err!("damaged", "{} is damaged: {e}.", file.display())),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -59,7 +60,7 @@ pub fn write_private(file: &Path, value: &impl Serialize) -> Result<()> {
 fn change(file: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
     let dir = file.parent().unwrap_or(Path::new("."));
     private_dir(dir)?;
-    let lock = File::create(file.with_extension("lock"))?;
+    let lock = open_or_make(|| File::create(file.with_extension("lock")))?;
     lock.lock()?;
     let mut all = read(file)?.unwrap_or_default();
     change(&mut all);
@@ -90,8 +91,22 @@ impl Config {
     }
 
     pub fn write(&self, dir: &Path) -> Result<()> {
-        write_private(&dir.join(".knujia/config.json"), self)
+        private_dir(dir)?;
+        let own = Own::make(dir, ".knujia".as_ref())?;
+        own.write("config.json", format!("{}\n", serde_json::to_string_pretty(self)?).as_bytes())?;
+        Ok(own.file("config.json", OFlags::RDONLY)?.sync_all()?)
     }
+}
+
+/// The token in the directory of an agent. No link leads to that of another: it would be that one.
+pub fn agent_token(dir: &Path) -> Result<Option<String>> {
+    let name = dir.join(".knujia/config.json");
+    let text = match Own::open(dir, ".knujia".as_ref()).map_err(Into::into).and_then(|own| own.read("config.json")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        text => text.map_err(|e| err!("damaged", "{} can't be read: {e}.", name.display()))?,
+    };
+    let config: Option<Config> = serde_json::from_slice(&text).ok();
+    config.and_then(|config| config.token).map(Some).ok_or_else(|| err!("damaged", "{} has no token.", name.display()))
 }
 
 /// The nearest directory that belongs to a project, looking upwards.
@@ -115,9 +130,27 @@ pub fn save_token(hub: &str, token: &str) -> Result<()> {
     change(&home()?.join("credentials.json"), |all| _ = all.insert(hub.into(), token.into()))
 }
 
+/// Which agent each conversation is. Those behind walls must not read that, and are known by the
+/// directory they are in.
+fn sessions(project_dir: &Path) -> Result<Map<String, Value>> {
+    let file = project_dir.join(".knujia/sessions.json");
+    if File::open(&file).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+        return Ok(Map::new());
+    }
+    Ok(read(&file)?.unwrap_or_default())
+}
+
 /// Which agent a conversation is. Conversations outlive processes: a resumed one is the same agent.
 pub fn session_agent(project_dir: &Path, session: &str) -> Result<Option<String>> {
-    text(&project_dir.join(".knujia/sessions.json"), session)
+    Ok(sessions(project_dir)?.get(session).and_then(Value::as_str).map(String::from))
+}
+
+/// Whether an agent works in this conversation, also as a helper in it. `None` if it isn't known in
+/// which one it works.
+pub fn works_in(project_dir: &Path, agent: &str, session: Option<&str>) -> Result<Option<bool>> {
+    let all = sessions(project_dir)?;
+    let mut own = all.iter().filter(|(_, name)| *name == agent).map(|(own, _)| own).peekable();
+    Ok(own.peek().is_some().then(|| own.any(|own| own.split('/').next() == session)))
 }
 
 /// More than anyone can have open. The oldest are forgotten.
@@ -176,10 +209,29 @@ fn about(hub: &str) -> Option<About> {
 
 /// Set in the shells of agents. The hub isn't part of anyone's conversation, and neither are the
 /// agents it starts.
-const CONVERSATION: [&str; 9] = [
-    "AI_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID",
-    "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
+const CONVERSATION: [&str; 12] = [
+    "AI_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_TASK_LIST_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
 ];
+
+/// The PATH without the tools that the program of an agent has put in front for itself. Checks get the PATH of
+/// the hub, and can't read there.
+fn path_of_a_person() -> Option<OsString> {
+    let own = [".claude", ".codex", ".gemini"].map(|name| std::env::home_dir().unwrap_or_default().join(name));
+    let path = std::env::var_os("PATH")?;
+    std::env::join_paths(std::env::split_paths(&path).filter(|dir| !own.iter().any(|own| dir.starts_with(own)))).ok()
+}
+
+/// Closes what whoever started us had open. For what stays, before it opens anything: who reads the output
+/// of another program to its end would wait for us. On macOS nobody who starts two at once can prevent that.
+pub fn let_go() {
+    let open: Vec<i32> = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    // SAFETY: nothing in here has opened a file yet, so none of them belongs to anybody.
+    open.into_iter().filter(|fd| *fd > 2).for_each(|fd| _ = unsafe { libc::close(fd) });
+}
+
+/// How long a hub may take to begin, and to end.
+const SLOW: Duration = Duration::from_secs(20);
 
 /// Makes sure that a hub on this computer runs, and isn't older than we are.
 pub fn ensure(hub: &str) -> Result<()> {
@@ -194,9 +246,18 @@ pub fn ensure(hub: &str) -> Result<()> {
         return Err(err!("hub_down", "The hub can't be started or reached from inside this sandbox.").status(503).next("Use Knujia's tools instead of the command line: they run outside of it."));
     }
     let home = home()?;
+    // The hub itself, whose keeper still looks after a directory while it ends. It can't wait for itself, and
+    // whoever needs the next one starts it.
+    if running(&home) == Some(std::process::id()) {
+        fail!("hub_down", "The hub ends.");
+    }
     let data = home.join("hub");
-    private_dir(&data)?;
-    let lock = File::create(home.join("start.lock"))?;
+    let lock = DirBuilder::new().recursive(true).mode(0o700).create(&data).and_then(|()| open_or_make(|| File::create(home.join("start.lock"))));
+    let lock = match lock {
+        // Behind walls. Somebody outside starts it again, so it is only away for a moment.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),
+        lock => lock?,
+    };
     lock.lock()?;
     // Somebody else may have done it while we waited.
     if let Some(there) = about(hub) {
@@ -204,43 +265,62 @@ pub fn ensure(hub: &str) -> Result<()> {
         if !is_older(&there.knujia, VERSION) || running(&home) != Some(there.pid) {
             return Ok(());
         }
-        end(there.pid)?;
+        stop()?;
     }
     let mut log = OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(data.join("hub.log"))?;
-    let begin = log.seek(SeekFrom::End(0))?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
-    CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
-    // A group of its own, so that it doesn't end with the shell of whoever needed it first.
-    command.current_dir(&home).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).process_group(0);
-    let mut child = command.spawn()?;
-    let mut ended = String::new();
-    let begun = Instant::now();
-    while begun.elapsed() < Duration::from_secs(20) {
+    let (mut begin, mut begins, mut tries) = (0, None, 0);
+    let until = Instant::now() + SLOW;
+    while Instant::now() < until {
         if about(hub).is_some() {
-            // If it ends before we do, somebody has to take note, or it seems to be there still.
-            std::thread::spawn(move || child.wait());
             return Ok(());
         }
-        if let Some(status) = child.try_wait()? {
-            // Somebody stopped it before it could answer. That says nothing about the next one.
-            if matches!(status.signal(), Some(9 | 15)) {
-                child = command.spawn()?;
-                continue;
+        match begins.as_mut().map(|says: &mut PipeReader| says.read(&mut [0])) {
+            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => {}
+            // It has ended, and says why. If it doesn't, somebody has stopped it, which says nothing about the next one.
+            Some(Ok(0)) if running(&home).is_none() && log.metadata()?.len() > begin => break,
+            Some(_) => begins = None,
+            // On a busy computer one can be there, and take long to answer. Another one would only fail.
+            None if running(&home).is_some() => {}
+            None if tries == 3 => break,
+            None => {
+                (begin, tries) = (log.metadata()?.len(), tries + 1);
+                begins = Some(start(&home, hub, &log)?);
             }
-            ended = format!(" ({status})");
-            break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let ended = running(&home).map_or(String::new(), |pid| format!(": process {pid} is the hub of this home, but doesn't answer at {hub}"));
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);
     Err(err!("hub_down", "The hub on this computer did not start{ended}. {}", said.trim()).status(503).next(format!("See {}.", data.join("hub.log").display())))
 }
 
-/// The process of this home's hub. It keeps its file locked as long as it lives. If nobody does, the
-/// number in it is from before a crash, and may belong to any program by now.
+/// Starts the hub as nobody's child. The programs of agents end what their conversations have started, with all
+/// that comes from it, and the hub is there for everybody. What it says comes to its end without a word if it
+/// ends before it is there.
+fn start(home: &Path, hub: &str, log: &File) -> Result<PipeReader> {
+    let (hears, says) = std::io::pipe()?;
+    rustix::io::ioctl_fionbio(&hears, true)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg("serve").arg("--port").arg(address(hub).rsplit_once(':').map_or("80", |(_, port)| port));
+    CONVERSATION.iter().for_each(|name| _ = command.env_remove(name));
+    command.envs(path_of_a_person().map(|path| ("PATH", path)));
+    command.current_dir(home).stdin(Stdio::null()).stdout(says).stderr(log.try_clone()?).process_group(0);
+    // SAFETY: between fork and exec it makes system calls only.
+    unsafe {
+        command.pre_exec(|| match libc::fork() {
+            0 => Ok(()),
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => libc::_exit(0),
+        });
+    }
+    command.spawn()?.wait()?;
+    Ok(hears)
+}
+
+/// The process of this home's hub. It keeps its file locked as long as it lives, and only then is the number in
+/// it surely its own. After a crash it may belong to any program.
 fn running(home: &Path) -> Option<u32> {
     use rustix::fs::{FlockOperation, flock};
     let mut file = File::open(home.join("hub/hub.pid")).ok()?;
@@ -256,32 +336,24 @@ fn running(home: &Path) -> Option<u32> {
 /// Stops the hub of this home. It starts again when somebody needs it, and goes on with what it
 /// was doing. Says whether it ran.
 pub fn stop() -> Result<bool> {
-    running(&home()?).map(end).transpose().map(|ended| ended.is_some())
-}
-
-fn is_alive(pid: u32) -> bool {
-    use rustix::process::{Pid, test_kill_process};
-    // Not allowed to touch it means that it is there.
-    i32::try_from(pid).ok().and_then(Pid::from_raw).is_some_and(|pid| !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH)))
-}
-
-fn end(pid: u32) -> Result<()> {
     use rustix::process::{Pid, Signal, kill_process};
-    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
-        kill_process(pid, Signal::TERM)?;
+    let home = home()?;
+    let Some(pid) = running(&home) else { return Ok(false) };
+    if let Some(process) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+        kill_process(process, Signal::TERM)?;
     }
-    let begun = Instant::now();
-    while is_alive(pid) {
-        if begun.elapsed() > Duration::from_secs(20) {
+    let until = Instant::now() + SLOW;
+    while running(&home) == Some(pid) {
+        if Instant::now() > until {
             fail!("busy", "The hub (process {pid}) does not stop.");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Compares versions such as 0.10.2. What isn't a number counts as 0.
-fn is_older(this: &str, that: &str) -> bool {
+pub(crate) fn is_older(this: &str, that: &str) -> bool {
     let parts = |version: &str| version.split(['.', '-']).take(3).map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
     parts(this) < parts(that)
 }
@@ -315,6 +387,9 @@ mod tests {
             assert_eq!(session_agent(dir.path(), &format!("s{n}")).unwrap(), Some(format!("a{n}")));
         }
         assert_eq!(session_agent(dir.path(), "x").unwrap(), None);
+        // As behind the walls of an agent that the hub has started.
+        fs::set_permissions(dir.path().join(".knujia/sessions.json"), std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        assert_eq!(session_agent(dir.path(), "s1").unwrap(), None);
     }
 
     #[test]

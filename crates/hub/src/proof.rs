@@ -1,6 +1,8 @@
 //! What shows that work does what it should: a picture, a clip, a number, or a small page to touch.
 
+use crate::preview;
 use crate::project::View;
+use crate::view::KINDS;
 use knujia_core::objects::{Source, find};
 use knujia_core::reply::{Reply, short};
 use knujia_core::{Hash, Result, err, reply};
@@ -22,7 +24,7 @@ fn one(view: &View, tree: Hash, proof: &str) -> Result<Value> {
     if before.as_ref().is_some_and(|(before, _)| *before != kind) {
         return Err(err!("bad_proof", "Before and after have to be the same kind of thing: \"{}\".", short(proof, 80)));
     }
-    Ok(reply! { "kind": kind }.and(now).and(reply! { "before": before.map(|(_, before)| before) }).into())
+    Ok(now.and(reply! { "before": before.map(|(_, before)| before) }).into())
 }
 
 fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
@@ -30,7 +32,15 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
         Some((path, hash)) if hash.parse::<Hash>().is_ok() => (path, hash.parse().ok()),
         _ => (text, None),
     };
-    let Some((kind, mime)) = kind(path) else { return Ok(("number", reply! { "text": text })) };
+    let mime = preview::kind(path).split(';').next().unwrap_or_default();
+    let kind = mime.split('/').next().unwrap_or_default();
+    if !KINDS.contains(&mime) {
+        // Words and numbers have dots too.
+        if !["image", "video", "audio"].contains(&kind) {
+            return Ok(("", reply! { "text": path }));
+        }
+        return Err(err!("bad_proof", "Not every browser shows {}.", short(path, 80)).next("Give a png, jpg, webp, gif, mp4, webm or html."));
+    }
     let hash = match sent {
         Some(hash) => hash,
         None => match find(view, tree, path.trim_start_matches("./"))? {
@@ -41,27 +51,10 @@ fn side(view: &View, tree: Hash, text: &str) -> Result<(&'static str, Reply)> {
     if !view.has(hash, false)? {
         return Err(err!("missing_object", "The contents of {path} are missing.").status(409).with("missing", [hash]));
     }
-    if kind == "scene" {
+    if mime == "text/html" {
         touchable(path, &view.blob(hash)?)?;
     }
     Ok((kind, reply! { "blob": hash, "type": mime }))
-}
-
-fn kind(path: &str) -> Option<(&'static str, &'static str)> {
-    let (_, ending) = path.rsplit_once('.')?;
-    Some(match ending.to_lowercase().as_str() {
-        "png" => ("picture", "image/png"),
-        "jpg" | "jpeg" => ("picture", "image/jpeg"),
-        "webp" => ("picture", "image/webp"),
-        "avif" => ("picture", "image/avif"),
-        "svg" => ("picture", "image/svg+xml"),
-        "gif" => ("clip", "image/gif"),
-        "mp4" | "m4v" => ("clip", "video/mp4"),
-        "mov" => ("clip", "video/quicktime"),
-        "webm" => ("clip", "video/webm"),
-        "html" | "htm" => ("scene", "text/html"),
-        _ => return None,
-    })
 }
 
 const LARGEST_SCENE: usize = 200 << 10;

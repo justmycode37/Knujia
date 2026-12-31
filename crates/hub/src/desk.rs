@@ -32,7 +32,8 @@ pub struct Held {
 /// Where the edits in a directory belong.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Home {
-    /// In the work the directory was used for, or if it had none in what its agent does now.
+    /// In the work the directory was used for or what that has become a part of, or if it had none in what
+    /// its agent does now.
     Work,
     /// The same, but it had timed out. Nobody took the task meanwhile, so its agent gets it back.
     Back,
@@ -85,7 +86,7 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
         after.tree = tree;
         collided = merged.conflicts;
     }
-    after.conflicts.0 = merging::unsettled(&draft, after.base_tree, after.tree, &before.conflicts, &collided)?;
+    after.conflicts.0 = merging::unsettled(&draft, after.tree, &before.conflicts, &collided)?;
     let is_back = home == Home::Back && (held.is_news || !desk.stays);
     let arrival = (after.tree != before.tree || after.conflicts.0 != before.conflicts.0 || is_back).then_some((home, before, after));
     // What was held has to be there too, or the next request can't be compared with it.
@@ -142,7 +143,11 @@ fn last_heard(view: &View, who: &str, desk: &Desk) -> Result<(Hash, u64)> {
 }
 
 fn find_home(view: &View, who: &str, desk: &Desk) -> Result<(Home, Workspace)> {
-    let last: Option<Workspace> = view.first("WHERE id = ?1 AND agent = ?2", (desk.workspace, who))?;
+    let mut id = desk.workspace;
+    while let Some(on) = view.value("SELECT went_to FROM workspaces WHERE id = ?1 AND went_to IS NOT NULL", (id,))? {
+        id = Some(on);
+    }
+    let last: Option<Workspace> = view.first("WHERE id = ?1 AND agent = ?2", (id, who))?;
     if let Some(w) = last {
         match w.state {
             WorkState::Active => return Ok((Home::Work, w)),
@@ -171,7 +176,7 @@ fn find_home(view: &View, who: &str, desk: &Desk) -> Result<(Home, Workspace)> {
 /// An agent is on something, and another directory of it has edits that don't belong to that.
 fn tell_of_strays(tx: &Tx, who: &str, desk: &Desk, kept_in: WorkspaceId) -> Result<()> {
     let from = desk.workspace.map_or_else(|| "a directory that was for nothing yet".into(), |w| format!("a directory for {w}, which is over"));
-    talk::tell(tx, "", &[who], &format!("There were edits in {from}. They don't belong to what you are on, so they are kept in {kept_in}. You get them back with start when you are done here."), None)?;
+    talk::tell(tx, &[who], &format!("There were edits in {from}. They don't belong to what you are on, so they are kept in {kept_in}. You get them back with start when you are done here."), None)?;
     Ok(())
 }
 
@@ -181,9 +186,9 @@ fn tell_new_owner(tx: &Tx, who: &str, before: &Workspace, after: &Workspace) -> 
     let files = diff_trees(&**tx, before.tree, after.tree)?.into_iter().map(|d| d.path);
     let more = format!("{who} had more edits for {} than you took over: {}. See them with show {}.", task.id, some(files, 5), after.id);
     if let Some(agent) = task.agent.as_deref().filter(|_| task.state == TaskState::Taken) {
-        talk::tell(tx, "", &[agent], &more, Some(task.id))?;
+        talk::tell(tx, &[agent], &more, Some(task.id))?;
     }
-    talk::tell(tx, "", &[who], &format!("Your last edits for {} are kept in {}.", task.id, after.id), Some(task.id))?;
+    talk::tell(tx, &[who], &format!("Your last edits for {} are kept in {}.", task.id, after.id), Some(task.id))?;
     Ok(())
 }
 

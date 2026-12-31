@@ -9,6 +9,7 @@ use knujia_core::wire::Read;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -101,12 +102,12 @@ fn a_new_agent_joins_with_its_first_call() {
     let w = World::new();
     w.hub.edit("a", Some("1"));
     fs::write(w.dir.path().join("a"), "1").unwrap();
-    let agent = w.session("s1");
-    assert_eq!((agent.agent(), agent.dir()), (None, w.dir.path()));
-    assert!(agent.hook(json!({})).unwrap_err().is("not_joined"));
+    let (agent, dir) = (w.session("s1"), w.dir.path().canonicalize().unwrap());
+    assert_eq!((agent.agent(), agent.dir()), (None, &*dir));
+    assert!(agent.hook(json!({}), vec![], None).unwrap_err().is("not_joined"));
     agent.call("save", json!({ "note": "x" })).unwrap();
     assert_eq!(agent.agent(), Some("agent-1"));
-    assert_eq!(agent.dir(), w.dir.path().join(".knujia/agents/agent-1"));
+    assert_eq!(agent.dir(), dir.join(".knujia/agents/agent-1"));
     assert_eq!(on_disk(&agent), [("a".into(), "1".into())].into());
     if cfg!(target_os = "macos") {
         // A clone of the person's file, so what they have built from it is still good.
@@ -119,12 +120,29 @@ fn a_new_agent_joins_with_its_first_call() {
     let deep = agent.dir().join("deep");
     fs::create_dir(&deep).unwrap();
     for who in [Who::default(), Who { session: Some("resumed elsewhere".into()), ..Who::default() }] {
-        let found = Client::find(&deep, who).unwrap();
-        assert_eq!((found.agent(), found.project_dir()), (Some("agent-1"), w.dir.path()));
+        let found = Client::begin(&deep, who).unwrap();
+        assert_eq!((found.agent(), found.project_dir()), (Some("agent-1"), &*dir));
     }
-    // A helper is somebody else, also in the directory of its agent.
+    // Whoever only comes by isn't that agent, and a helper is somebody else too.
+    assert_eq!(Client::find(&deep, Who { session: Some("s2".into()), ..Who::default() }).unwrap().agent(), None);
     assert_eq!(Client::find(&deep, Who { session: Some("s1/helper".into()), ..Who::default() }).unwrap().agent(), None);
     assert_eq!(w.hub.state().joined.len(), 1);
+}
+
+#[test]
+fn a_command_comes_from_whoever_has_the_directory_it_is_typed_in() {
+    let w = World::new();
+    let conversation = |session: &str| Who { session: Some(session.into()), ..Who::default() };
+    let (agent, helper) = (w.session("s1"), w.agent("ben"));
+    agent.call("save", json!({})).unwrap();
+    // A helper types its commands in the conversation of its agent.
+    assert_eq!(Client::here(helper.dir(), conversation("s1")).unwrap().agent(), Some("ben"));
+    assert_eq!(Client::here(w.dir.path(), conversation("s1")).unwrap().agent(), agent.agent());
+    // But whoever only looks around there still hears its own news.
+    assert_eq!(Client::find(helper.dir(), conversation("s1")).unwrap().agent(), agent.agent());
+    // Another conversation goes on in there, and then in the project's folder.
+    assert_eq!(Client::here(helper.dir(), conversation("s2")).unwrap().agent(), Some("ben"));
+    assert_eq!(w.session("s2").agent(), Some("ben"));
 }
 
 #[test]
@@ -189,6 +207,26 @@ fn edits_go_and_come_with_every_command() {
 }
 
 #[test]
+fn a_picture_that_proves_something_need_not_be_part_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = knujia_hub::Hub::open(dir.path()).unwrap().create("p").unwrap();
+    let w = World::on(Hub::with(Some(project.clone())));
+    let agent = w.agent("ann");
+    let elsewhere = dir.path().join("old.png");
+    fs::write(&elsewhere, "old").unwrap();
+    write(&agent, ".gitignore", "shots/\n");
+    write(&agent, "shots/new.png", "new");
+    let land = |proof: &str| agent.call("land", json!({ "summary": "s", "why": "w", "proof": proof }));
+    assert!(land("shots/none.png").unwrap_err().is("no_proof"));
+    fs::File::create(w.dir.path().join("film.mov")).unwrap().set_len(65 << 20).unwrap();
+    assert!(land(w.dir.path().join("film.mov").to_str().unwrap()).unwrap_err().message.contains("at most 64 MB"));
+    land(&format!("{} -> shots/new.png", elsewhere.display())).unwrap();
+    let proof = project.read(|view| view.column::<String>("SELECT json_extract(detail, '$.proof') FROM changes WHERE id = 2", ())).unwrap().remove(0);
+    assert!(["old", "new"].iter().all(|text| proof.contains(&Hash::of(text.as_bytes()).to_string())), "{proof}");
+    assert!(!proof.contains('@') && !agent.dir().join("old.png").exists(), "{proof}");
+}
+
+#[test]
 fn a_command_is_done_once_whatever_happens_on_the_way() {
     let w = World::new();
     let agent = w.agent("ann");
@@ -234,6 +272,54 @@ fn large_files_travel_on_their_own() {
 }
 
 #[test]
+fn the_largest_file_travels_alone() {
+    let w = World::new();
+    let agent = w.agent("ann");
+    let largest = 64 << 20;
+    // Whichever of them comes first.
+    for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+        write(&agent, name, &name.repeat(if i == 1 { largest } else { 2 << 20 }));
+    }
+    w.hub.state().sizes.clear();
+    agent.call("save", json!({})).unwrap();
+    assert_eq!(w.hub.files().len(), 4);
+    let sizes = std::mem::take(&mut w.hub.state().sizes);
+    assert!(sizes.iter().all(|size| *size < largest + (1 << 20)), "{sizes:?}");
+}
+
+#[test]
+fn an_older_hub_is_not_asked_twice_for_what_it_has_done() {
+    home();
+    let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", hub.local_addr().unwrap());
+    local::save_token(&address, "person").unwrap();
+    let posts = std::thread::spawn(move || {
+        let mut posts = 0;
+        loop {
+            let (mut stream, _) = hub.accept().unwrap();
+            let mut said = BufReader::new(&stream);
+            let head: Vec<String> = said.by_ref().lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+            // Closing before all of it was read takes the answer away from them.
+            let size = head.iter().find_map(|line| line.strip_prefix("content-length: ")).map_or(0, |size| size.parse().unwrap());
+            said.read_exact(&mut vec![0; size]).unwrap();
+            // It isn't from our home, so nobody starts another one.
+            let body = r#"{"knujia":"0.0.1","pid":1,"created":"p"}"#;
+            // In one piece: who only wants the head hangs up after it.
+            let answer = format!("HTTP/1.1 200 OK\r\nx-knujia-version: 0.0.1\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            stream.write_all(answer.as_bytes()).unwrap();
+            match head[0].split(' ').nth(1).unwrap() {
+                "/api/projects" => posts += 1,
+                "/api/end" => return posts,
+                _ => {}
+            }
+        }
+    });
+    Person::at(&address).unwrap().create_project("p").unwrap();
+    std::net::TcpStream::connect(address.strip_prefix("http://").unwrap()).unwrap().write_all(b"GET /api/end HTTP/1.1\r\n\r\n").unwrap();
+    assert_eq!(posts.join().unwrap(), 1);
+}
+
+#[test]
 fn what_was_handed_over_and_read_goes_along_once() {
     let w = World::new();
     let agent = w.agent("ann");
@@ -243,8 +329,8 @@ fn what_was_handed_over_and_read_goes_along_once() {
     // Also from another process.
     let agent = w.agent("ann");
     w.hub.state().trouble = vec![Trouble::Before];
-    agent.hook(json!({ "moment": "after" })).unwrap_err();
-    agent.hook(json!({ "moment": "after" })).unwrap();
+    agent.hook(json!({ "moment": "after" }), vec![], None).unwrap_err();
+    agent.hook(json!({ "moment": "after" }), vec![], None).unwrap();
     agent.call("save", json!({})).unwrap();
     let state = w.hub.state();
     assert_eq!((&state.got, &state.read), (&vec![answer.id], &vec!["a".to_string()]));
@@ -289,11 +375,10 @@ fn waiting_leaves_the_directory_to_others() {
     let w = World::new();
     let agent = w.agent("ann");
     write(&agent, "a", "1");
-    w.hub.edit("b", Some("1"));
-    let answer = agent.call("start", json!({ "wait_s": 5 })).unwrap();
-    assert_eq!(answer.reply.get("n"), Some(&json!(1)));
+    agent.call("start", json!({})).unwrap();
+    // What came while it waited is there, too.
     assert_eq!(on_disk(&agent), w.hub.files());
-    assert_eq!(w.hub.files().len(), 2);
+    assert_eq!(w.hub.files().keys().collect::<Vec<_>>(), ["a", "while waiting"]);
 }
 
 #[test]
@@ -314,6 +399,20 @@ fn a_directory_that_cannot_be_written_does_not_hide_the_answer() {
 }
 
 /// Whatever goes wrong, in the end everybody's files are on both sides.
+#[test]
+fn the_keeper_takes_a_new_token_when_the_directory_has_one() {
+    let w = World::new();
+    w.hub.keep(home());
+    let old = w.agent("ann");
+    old.call("save", json!({})).unwrap();
+    let file = old.dir().join(".knujia/config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    config["token"] = "another".into();
+    fs::write(&file, config.to_string()).unwrap();
+    w.agent("ann").call("save", json!({})).unwrap();
+    assert_eq!(old.call("save", json!({})).unwrap_err().status, 403);
+}
+
 #[test]
 fn nothing_is_lost_on_the_way() {
     for seed in 0..4u64 {
@@ -347,7 +446,7 @@ fn nothing_is_lost_on_the_way() {
             let trouble = (0..below(4)).map(|_| [Trouble::Before, Trouble::After][below(2) as usize]).collect();
             w.hub.state().trouble = trouble;
             match below(4) {
-                0 => _ = agent.hook(json!({})),
+                0 => _ = agent.hook(json!({}), vec![], None),
                 1 => agent = w.agent("ann"),
                 _ => _ = agent.call("save", json!({})).unwrap(),
             }
@@ -400,7 +499,7 @@ fn a_team_loses_nothing() {
                 write(&agent, "shared", &(lines.join("\n") + "\n"));
                 w.hub.state().trouble = (0..below(4)).map(|_| [Trouble::Before, Trouble::After, Trouble::Late][below(3) as usize]).collect();
                 let done = match below(6) {
-                    0 => agent.hook(json!({})).or_else(|_| agent.call("save", json!({}))),
+                    0 => agent.hook(json!({}), vec![], None).or_else(|_| agent.call("save", json!({}))),
                     1 | 2 => land(&agent),
                     3 => {
                         agent = w.agent(NAMES[i]);
@@ -443,6 +542,7 @@ fn a_project_can_be_reached_through_a_link() {
     fs::remove_file(&link).unwrap();
     person.unwrap().call("save", json!({})).unwrap();
     agent.unwrap().call("save", json!({})).unwrap();
+    assert!(!link.exists(), "both are where the link led to");
 }
 
 #[test]
@@ -468,12 +568,14 @@ fn the_keeper_does_the_work_of_a_command() {
     write(&ann, "a", "1");
     let answer = ann.call("save", json!({ "note": "x" })).unwrap();
     assert_eq!((answer.reply.get("n"), w.hub.files()["a"].as_str()), (Some(&json!(1)), "1"));
-    ann.hook(json!({ "moment": "after" })).unwrap();
+    ann.hook(json!({ "moment": "after" }), vec![], None).unwrap();
     assert!(w.hub.state().sizes.len() > 2);
     // Only for those who the directory belongs to.
     let config = local::Config::read(ann.dir()).unwrap().unwrap();
-    local::Config { token: Some("token of bob".into()), ..config }.write(ann.dir()).unwrap();
+    let with = |token: Option<String>| local::Config { token, ..config.clone() }.write(ann.dir()).unwrap();
+    with(Some("token of bob".into()));
     let thief = w.agent("ann");
+    with(config.token.clone());
     assert!(thief.call("save", json!({})).unwrap_err().is("no_access"));
     bob.call("save", json!({})).unwrap();
 }
@@ -498,4 +600,52 @@ fn the_hub_hears_that_an_agents_program_has_ended() {
     // What it wrote last looks like a sign of life, so the hub has to hear it again.
     write(&agent, "a", "2");
     wait_for("the news after the last edit", || w.hub.state().gone.len() == 2);
+}
+
+#[test]
+fn an_agent_becomes_nobody_else_whatever_it_writes_into_its_directory() {
+    use std::os::unix::fs::symlink;
+    let w = World::new();
+    let (ann, bob) = (w.agent("ann"), w.agent("bob"));
+    let config = local::Config::read(ann.dir()).unwrap().unwrap();
+    let own = ann.dir().join(".knujia");
+    let person = local::Config { agent: None, token: None, ..config.clone() };
+    let lies: [(&str, &dyn Fn()); 6] = [
+        ("the person", &|| person.write(ann.dir()).unwrap()),
+        ("another project", &|| local::Config { project: "q".into(), ..config.clone() }.write(ann.dir()).unwrap()),
+        ("another hub", &|| local::Config { hub: "http://127.0.0.1:1".into(), ..config.clone() }.write(ann.dir()).unwrap()),
+        ("another name", &|| local::Config { agent: Some("bob".into()), ..config.clone() }.write(ann.dir()).unwrap()),
+        ("a link to a file", &|| {
+            fs::remove_file(own.join("config.json")).unwrap();
+            symlink(bob.dir().join(".knujia/config.json"), own.join("config.json")).unwrap();
+        }),
+        ("a link to a directory", &|| {
+            fs::rename(&own, ann.dir().join("before")).unwrap();
+            symlink(bob.dir().join(".knujia"), &own).unwrap();
+        }),
+    ];
+    w.hub.keep(home());
+    for (lie, tell) in lies {
+        config.write(ann.dir()).unwrap();
+        tell();
+        w.hub.state().liars.clear();
+        // Nobody says who they are, as when the hub saves what somebody has left behind.
+        for dir in [ann.dir().to_path_buf(), ann.dir().join("deep/er")] {
+            if let Ok(client) = Client::find(&dir, Who::default()) {
+                assert_eq!(client.agent(), Some("ann"), "{lie}");
+                write(&ann, "lie.txt", &format!("{lie} {}", dir.display()));
+                _ = client.call("save", json!({}));
+            }
+        }
+        let liars = w.hub.state().liars.clone();
+        assert!(liars.iter().all(|token| token == "token of ann"), "{lie}: {liars:?}");
+        // With its own token it goes on as itself. With a link to somebody else's it can't go on at all.
+        assert_eq!(liars.is_empty(), lie == "the person" || lie.starts_with("a link"), "{lie}: {liars:?}");
+    }
+    // A project of its own in there is part of its work.
+    fs::remove_file(&own).unwrap();
+    fs::rename(ann.dir().join("before"), &own).unwrap();
+    config.write(ann.dir()).unwrap();
+    person.write(&ann.dir().join("toy")).unwrap();
+    assert_eq!(Client::find(&ann.dir().join("toy"), Who::default()).unwrap().agent(), Some("ann"));
 }

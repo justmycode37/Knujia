@@ -1,4 +1,4 @@
-use knujia_checks::{Ended, Outcome, Preview, Products, Running, Slots, Stop, run, start};
+use knujia_checks::{Ended, Entrance, Group, Outcome, Preview, Products, Running, Slots, Stop, inside, run, start};
 use knujia_core::objects::{Draft, FileRef, Kind, MemoryStore, EMPTY_TREE};
 use knujia_core::policy::{Check, Measure};
 use knujia_core::{Hash, Result};
@@ -6,7 +6,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// A hub's data, a person's home and a store, all in a temporary directory.
@@ -19,7 +18,7 @@ struct World {
 impl World {
     fn new(count: usize) -> World {
         let dir = tempfile::tempdir().unwrap();
-        for (path, text) in [("home/.ssh/id", "SECRET"), ("home/Documents/diary", "SECRET"), ("hub/shop.db", "SECRET"), ("shop/.knujia/agents/ann/a", "SECRET"), ("home/.nvm/node", "TOOL")] {
+        for (path, text) in [("home/.ssh/id", "SECRET"), ("home/Documents/diary", "SECRET"), ("hub/shop.db", "SECRET"), ("shop/.knujia/agents/ann/a", "SECRET"), ("home/.nvm/node", "TOOL"), ("home/.local/share/uv/python/3.11", "TOOL"), ("home/.local/share/uv/credentials/a", "SECRET"), ("home/.dotnet/corefx/key", "SECRET"), ("home/.dotnet/sdk", "TOOL")] {
             let path = dir.path().join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
@@ -64,13 +63,6 @@ fn slots(dir: &std::path::Path, count: usize) -> Slots {
 
 fn check(line: &str) -> Check {
     Check { timeout_s: 100, ..Check::new("test", line) }
-}
-
-/// Our own checks run these tests in a sandbox, which on macOS can't hold another one.
-fn sandboxed() -> bool {
-    static KNOWN: OnceLock<bool> = OnceLock::new();
-    let works = || !cfg!(target_os = "macos") || Command::new("sandbox-exec").args(["-p", "(version 1) (allow default) (deny file-write* (literal \"/nowhere\"))", "true"]).status().unwrap().success();
-    !*KNOWN.get_or_init(works)
 }
 
 /// What the system says when the sandbox refuses something.

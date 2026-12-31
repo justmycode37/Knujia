@@ -1,6 +1,8 @@
 //! The real program, from the outside.
 
 mod attack;
+#[path = "../../../hub/tests/it/hints.rs"]
+mod hints;
 mod mcp;
 mod person;
 mod player;
@@ -27,7 +29,8 @@ fn knujia(dir: &Path, words: &[&str], input: &str) -> (String, bool) {
 /// With a home of its own, and nothing from the agent who runs these tests.
 fn command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_knujia"));
-    command.current_dir(dir).env_clear().env("HOME", dir).env("KNUJIA_HOME", dir.join("home")).env("KNUJIA_PATIENCE_MS", "60000").env("PATH", "/usr/bin:/bin");
+    // Behind a wall, as in a check, only the directory in TMPDIR can be written.
+    command.current_dir(dir).env_clear().env("HOME", dir).env("TMPDIR", std::env::temp_dir()).env("KNUJIA_HOME", dir.join("home")).env("KNUJIA_PATIENCE_MS", "60000").env("PATH", "/usr/bin:/bin");
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }
@@ -37,12 +40,15 @@ fn help_names_every_word() {
     let dir = tempfile::tempdir().unwrap();
     let (help, ok) = knujia(dir.path(), &["help"], "");
     assert!(ok);
-    for word in ["start", "save", "land", "undo", "say", "task", "review", "show", "connect"] {
+    for word in ["start", "save", "land", "undo", "say", "task", "review", "show"] {
         assert!(help.contains(&format!("\n  {word} ")), "{word}");
     }
     assert!(!help.contains("recall") && !help.contains("  keep"));
+    // What nobody needs by heart is only named, and tells about itself when asked.
+    assert!(help.contains(" bring_in, ") && help.contains(" connect, ") && help.lines().count() < 20, "{help}");
+    assert!(knujia(dir.path(), &["help", "connect"], "").0.starts_with("knujia connect\n\nTell "));
     let (land, _) = knujia(dir.path(), &["help", "land"], "");
-    assert!(land.starts_with("knujia land <summary> <why>\n") && land.contains("--ruled-out"), "{land}");
+    assert!(land.starts_with("knujia land <summary> <why>\n") && land.contains("--ruled_out"), "{land}");
     assert_eq!(knujia(dir.path(), &["land", "--help"], ""), (land, true));
 }
 
@@ -50,8 +56,8 @@ fn help_names_every_word() {
 fn mistakes_say_what_to_do() {
     let dir = tempfile::tempdir().unwrap();
     let run = |words: &[&str]| knujia(dir.path(), words, "");
-    assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\ncode: unknown_command\nnext:\n- knujia help\n".into(), false));
-    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\ncode: bad_input\nnext:\n- The reason. Whoever merges with this later reads it.\n".into(), false));
+    assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\nnext:\n- knujia help\n".into(), false));
+    assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\nnext:\n- Reason.\n".into(), false));
     for words in [["land", "a", "--json"], ["--json", "land", "a"]] {
         let (json, ok) = run(&words);
         assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");

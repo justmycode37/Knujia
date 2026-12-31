@@ -22,15 +22,16 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use knujia_checks::{Slots, Stop};
 use knujia_core::reply::Reply;
-use knujia_core::time::now;
-use knujia_core::{Error, Result, err};
+use knujia_core::time::{ago, now};
+use knujia_core::{Error, Result, err, reply};
+use parking_lot::Mutex;
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -65,6 +66,8 @@ pub struct Server {
     /// Memory for what is on its way in, in kilobytes.
     room: Semaphore,
     ends: watch::Sender<bool>,
+    /// What the log knows already.
+    trouble: Mutex<HashMap<String, String>>,
     dir: PathBuf,
     pid: Pid,
 }
@@ -85,18 +88,6 @@ pub struct With {
 #[derive(Clone, Debug)]
 pub struct Person(pub Option<Caller>);
 
-/// The caller hangs up without an answer. The client asks again then, and finds the next hub.
-#[derive(Debug)]
-struct NoAnswer;
-
-impl std::fmt::Display for NoAnswer {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("the hub ends")
-    }
-}
-
-impl std::error::Error for NoAnswer {}
-
 /// How many checks of a project run at the same time. Most of them keep more than one core busy.
 fn at_once() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| cores.get() / 4).clamp(1, 8)
@@ -116,17 +107,15 @@ impl Server {
             beside: Arc::new(Semaphore::new(BESIDE)),
             room: Semaphore::new(api::ROOM_KB),
             ends: watch::Sender::new(false),
+            trouble: Mutex::default(),
             dir,
             pid,
         })
     }
 
-    /// A token for a person who may do everything. The one they have stays if it is still good.
+    /// A token for the person whose computer this is. The one they have stays if it is still good.
     pub fn person(&self, name: &str, known: Option<&str>) -> Result<String> {
-        match known {
-            Some(token) if self.access.who(token).is_some_and(|id| id.who.person) => Ok(token.into()),
-            _ => self.access.let_in(None, &Caller { name: name.into(), person: true, ..Caller::default() }),
-        }
+        self.access.own(name, known)
     }
 
     /// Ends [`Server::run`], as a signal does.
@@ -144,7 +133,6 @@ impl Server {
         let result = runtime.block_on(self.clone().serve(listener, Arc::new(with), most));
         self.end();
         runtime.shutdown_timeout(LAST_CALL);
-        self.pid.clear();
         log("hub ends");
         result
     }
@@ -211,15 +199,19 @@ impl Server {
         _ = tokio::time::timeout(LAST_CALL, connection).await;
     }
 
-    async fn site(&self, mut request: Request<Body>, with: &With) -> axum::response::Response {
-        if let Some(answer) = self.sign_in(&request) {
+    async fn site(&self, request: Request<Body>, with: &With) -> axum::response::Response {
+        let (head, body) = request.into_parts();
+        if let Some(answer) = self.sign_in(&head).await {
             return answer;
         }
+        let mut request = Request::from_parts(head, body);
+        // Before it is asked who this is, so that nobody who is signed out meanwhile stays.
+        let out = self.access.out.subscribe();
         let who = self.visitor(&request);
         request.extensions_mut().insert(Person(who));
         let answer = TowerToHyperService::new(with.site.clone()).call(request).await.unwrap_or_else(|never| match never {});
         match access::text(answer.headers(), CONTENT_TYPE).starts_with("text/event-stream") {
-            true => answer.map(|body| Body::new(UntilTheEnd::new(body, self.ends.subscribe()))),
+            true => answer.map(|body| Body::new(UntilTheEnd::new(body, self.ends.subscribe(), out))),
             false => answer,
         }
     }
@@ -240,19 +232,29 @@ impl Server {
     async fn look_after(self: Arc<Self>) {
         let mut ends = self.ends.subscribe();
         let mut known = HashSet::new();
-        let mut trouble = HashMap::new();
         let mut lines = JoinSet::new();
         for round in 0u64.. {
+            // Whoever works with it now works for nothing, and nobody would find it to stop it.
+            if self.pid.is_lost(&self.dir.join("hub.pid")) {
+                log("the home of this hub is gone, so it ends");
+                self.end();
+                break;
+            }
+            if self.hub.goes_back() {
+                log("a project goes back to its copy, so the hub begins again");
+                self.end();
+                break;
+            }
             let server = self.clone();
             let names = self.work(&self.beside, move || {
                 server.trim_log()?;
                 // Once an hour is enough.
                 if round % 1200 == 10 {
-                    server.access.back_up(&server.dir.join("backups/hub.db"))?;
+                    server.access.back_up()?;
                 }
                 server.hub.projects()
             });
-            for name in names.await.map_err(|e| said(&mut trouble, "hub", &e)).unwrap_or_default() {
+            for name in names.await.map_err(|e| self.said("hub", &e)).unwrap_or_default() {
                 if known.contains(&name) {
                     continue;
                 }
@@ -264,7 +266,7 @@ impl Server {
                         known.insert(name);
                     }
                     // The others go on, and so does this one when it is well again.
-                    Err(e) => said(&mut trouble, &name, &e),
+                    Err(e) => self.said(&name, &e),
                 }
             }
             tokio::select! {
@@ -280,7 +282,6 @@ impl Server {
     /// if it breaks.
     async fn line(self: Arc<Self>, project: Arc<Project>) {
         let mut ends = self.ends.subscribe();
-        let mut trouble = HashMap::new();
         while !*ends.borrow() {
             let stop = Stop::default();
             let (says, mut said_so) = oneshot::channel();
@@ -303,7 +304,7 @@ impl Server {
             };
             // The panic itself is in the log already.
             if let Err(e) = result.unwrap_or_else(|_| Err(err!("internal", "It broke."))) {
-                said(&mut trouble, &format!("{}: landing", project.name), &e);
+                self.said(&format!("{}: landing", project.name), &e);
                 tokio::time::sleep(TICK).await;
             }
         }
@@ -312,7 +313,7 @@ impl Server {
     fn attend(self: &Arc<Self>, project: &Arc<Project>) {
         let again = |what, topics, first, pause, f| _ = tokio::spawn(self.clone().again(project.clone(), what, topics, first, pause, f));
         again("team", vec![Topic::Tasks], Duration::ZERO, TICK, |project, _| project.tick());
-        again("Git", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, _| project.keep_in_step());
+        again("Git", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, _| project.reflect());
         again("housekeeping", vec![], MINUTE, 10 * MINUTE, |project, stopped| project.care(stopped));
     }
 
@@ -320,7 +321,7 @@ impl Server {
     /// If it fails or even panics, that is in the log once, and it is tried again.
     async fn again(self: Arc<Self>, project: Arc<Project>, what: &'static str, topics: Vec<Topic>, first: Duration, pause: Duration, f: Job) {
         let mut ends = self.ends.subscribe();
-        let mut trouble = HashMap::new();
+        let about = format!("{}: {what}", project.name);
         let mut failed = 0;
         let mut wait = first;
         let mut since = project.bell.now();
@@ -336,12 +337,20 @@ impl Server {
             since = project.bell.now();
             let (server, this) = (self.clone(), project.clone());
             let done = self.work(&self.beside, move || f(&this, &|| *server.ends.borrow())).await;
+            project.went(what, &done);
             failed = if done.is_ok() { 0 } else { failed + 1 };
             wait = (pause * (1 << failed.min(5))).min((pause * 6).max(10 * MINUTE));
             match done {
-                Ok(()) => trouble.clear(),
-                Err(e) => said(&mut trouble, &format!("{}: {what}", project.name), &e),
+                Ok(()) => _ = self.trouble.lock().remove(&about),
+                Err(e) => self.said(&about, &e),
             }
+        }
+    }
+
+    /// Writes trouble into the log, but not the same every few seconds.
+    fn said(&self, about: &str, error: &Error) {
+        if self.trouble.lock().insert(about.into(), error.message.clone()).as_ref() != Some(&error.message) {
+            log(&format!("{about}: {}", error.message));
         }
     }
 
@@ -360,19 +369,14 @@ impl Server {
 /// Something done for a project. The function says whether the hub ends.
 type Job = fn(&Project, &dyn Fn() -> bool) -> Result<()>;
 
-/// Writes trouble into the log, but not the same every few seconds.
-fn said(trouble: &mut HashMap<String, String>, about: &str, error: &Error) {
-    if trouble.get(about) != Some(&error.message) {
-        log(&format!("{about}: {}", error.message));
-        trouble.insert(about.into(), error.message.clone());
-    }
-}
-
-/// Puts the last good copy of a project in its place. Fails while a hub runs.
+/// `knujia restore`: puts the last good copy of a project in its place. Fails while a hub runs.
 pub fn restore(home: &Path, project: &str) -> Result<Reply> {
     let dir = home.join("hub");
     let _alone = Pid::take(dir.join("hub.pid"))?;
-    care::restore(&dir, project)
+    let made = care::copied(&dir, project).unwrap_or_default();
+    care::go_back(&dir, project)?;
+    care::change_places(&dir)?;
+    Ok(reply! { "restored": project, "as_it_was": format!("{} ago", ago(made)), "damaged": dir.join("damaged").display().to_string() })
 }
 
 /// Every connection is an open file, and macOS begins with 256 of them. Says how many connections
@@ -403,40 +407,50 @@ fn tell(error: Error) -> Error {
     if error.message.contains("disk is full") || error.message.contains("No space left") {
         return db::disk_full();
     }
-    if db::is_damaged(&error.message) {
+    if db::is_damaged(&error) {
         return db::damaged(&["the file of the project can't be read".into()]);
     }
     err!("internal", "Something broke in the hub (error {number} in its log).").status(500).next("Try again. If it stays, tell the person.")
 }
 
-/// `hub.pid`: whoever has it locked is the hub. So a number that is left over after a crash, and
-/// belongs to somebody else by now, means nothing.
+/// `hub.pid`: whoever has it locked is the hub. A number that is left over after a crash may belong to
+/// somebody else by now, and `knujia stop` ends whoever is in a locked one. So the old file is never locked
+/// again: a new one takes its place, which is locked and has our number by then.
 struct Pid(File);
 
 impl Pid {
     fn take(path: PathBuf) -> Result<Pid> {
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)?;
+        // One after the other.
+        let turn = File::open(path.parent().unwrap_or(Path::new(".")))?;
+        turn.lock()?;
+        let is_taken = || File::open(&path).is_ok_and(|file| flock(&file, FlockOperation::NonBlockingLockShared).is_err());
         // A program that the last hub was just starting holds it too, for some milliseconds.
-        let mut taken = (0..50).map(|_| flock(&file, FlockOperation::NonBlockingLockExclusive).inspect_err(|_| std::thread::sleep(Duration::from_millis(10))));
-        if !taken.any(|result| result.is_ok()) {
-            let mut pid = String::new();
-            file.read_to_string(&mut pid)?;
+        if (0..50).all(|_| is_taken() && { std::thread::sleep(Duration::from_millis(10)); true }) {
+            let pid = std::fs::read_to_string(&path)?;
             return Err(err!("already_running", "Another hub has these data already (process {}).", pid.trim()).status(409).next("knujia stop ends it."));
         }
-        file.set_len(0)?;
-        file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+        let new = path.with_extension("new");
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+        flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        writeln!(file, "{}", std::process::id())?;
+        std::fs::rename(new, path)?;
         Ok(Pid(file))
     }
 
-    fn clear(&self) {
-        _ = self.0.set_len(0);
+    /// Whether the file at this path isn't the one we have locked any more: somebody has deleted the
+    /// home, and maybe another hub has begun a new one in its place.
+    fn is_lost(&self, path: &Path) -> bool {
+        match (std::fs::metadata(path), self.0.metadata()) {
+            (Ok(there), Ok(ours)) => (there.dev(), there.ino()) != (ours.dev(), ours.ino()),
+            (Err(e), _) => e.kind() == io::ErrorKind::NotFound,
+            _ => false,
+        }
     }
 }
 
 impl Drop for Pid {
     /// A program that is being started right now has this file open too, for a moment, and would keep the lock.
     fn drop(&mut self) {
-        self.clear();
         _ = flock(&self.0, FlockOperation::Unlock);
     }
 }

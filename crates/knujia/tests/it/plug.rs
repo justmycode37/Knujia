@@ -8,6 +8,7 @@ use knujia_core::plug::PULLED;
 use std::ops::Range;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
 
 /// Which moments: a few in every run, and all of them with `PLUG=all`. `PLUG=17` is only that one.
 fn moments(part: usize, parts: usize) -> impl Iterator<Item = usize> {
@@ -138,4 +139,27 @@ fn a_hub_that_is_killed_while_it_starts_starts_again() {
         done.store(true, SeqCst);
         assert!(said.ok, "{:#}", said.reply);
     });
+}
+
+/// On a busy computer it can take a while until a hub that has begun answers.
+#[test]
+fn nobody_starts_a_second_hub_while_one_begins() {
+    let world = World::with(&[("a.txt", "1\n")]);
+    let ben = world.agent("ben");
+    world.kill();
+    // The mark of a hub that lives.
+    let mark = std::fs::File::options().write(true).open(world.home().join("hub/hub.pid")).unwrap();
+    mark.lock().unwrap();
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| ben.say(&["save"]));
+        // Longer than a second hub would try to get the mark.
+        let lock = std::fs::File::options().write(true).create(true).truncate(false).open(world.home().join("start.lock")).unwrap();
+        wait_for("somebody who starts a hub", || lock.try_lock().map(|()| lock.unlock().unwrap()).is_err());
+        std::thread::sleep(Duration::from_secs(1));
+        drop(mark);
+        let said = save.join().unwrap();
+        assert!(said.ok, "{:#}", said.reply);
+    });
+    let log = std::fs::read_to_string(world.home().join("hub/hub.log")).unwrap();
+    assert!(!log.contains("already_running"), "{log}");
 }

@@ -28,6 +28,10 @@ pub enum Ending {
     /// The account is used up, until then if it said so.
     UsedUp(Option<Millis>),
     SignedOut,
+    /// What it was let in with was refused, or its model, and it can be started with another.
+    Refused,
+    /// It can't use the model that it was started with. In its own words.
+    NoModel(String),
     /// No connection, or its maker has a bad moment.
     Unreachable,
     /// Anything else, with its own words.
@@ -71,11 +75,14 @@ impl Said {
         };
         let lower = trouble.to_lowercase();
         let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
-        if says(&["no conversation found", "no rollout found", "conversation not found", "prompt is too long", "context window", "context length"]) {
+        // First, because some of them also say that signing in again may help.
+        if says(&["selected model", "model is not supported", "not supported with the '", "not available with the claude", "not a recognized model", "model_not_found", "do not have access to it", "reasoning.effort", "reasoning_effort"]) {
+            Ending::NoModel(knujia_core::reply::short(trouble.trim(), 1000))
+        } else if says(&["no conversation found", "no rollout found", "conversation not found", "prompt is too long", "context window", "context length"]) {
             Ending::Forgot
         } else if says(&["hit your", "usage limit", "rate limit", "rate_limit", "quota", "resource_exhausted", "credit balance", "out of credits"]) {
             Ending::UsedUp(self.resets.or_else(|| time_in(&lower)).filter(|at| *at > now()))
-        } else if says(&["/login", "codex login", "not logged in", "not signed in", "not currently signed in", "authentication", "unauthorized", "token has expired", "invalid api key"]) {
+        } else if says(&["/login", "codex login", "not logged in", "not signed in", "not currently signed in", "authentication", "unauthorized", "token has expired", "invalid api key", "failed to authenticate", "sign in again"]) {
             Ending::SignedOut
         } else if says(&["overloaded", "connection", "connect to", "network", "timed out", "timeout", "disconnected", "unreachable", "enotfound", "econn", "internal server error", "bad gateway", "unavailable"]) {
             Ending::Unreachable
@@ -131,6 +138,8 @@ mod tests {
         for (line, expected) in [
             (r#"{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota"}"#, Ending::UsedUp(None)),
             (r#"{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}"#, Ending::SignedOut),
+            (r#"{"type":"result","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth access token has expired."}"#, Ending::SignedOut),
+            (r#"{"type":"turn.failed","error":{"message":"Your access token could not be refreshed. Please log out and sign in again."}}"#, Ending::SignedOut),
             ("Not logged in. Run `codex login` or set CODEX_API_KEY.", Ending::SignedOut),
             ("No conversation found with session ID: abc", Ending::Forgot),
             (r#"{"type":"result","is_error":true,"result":"Prompt is too long"}"#, Ending::Forgot),
@@ -139,6 +148,18 @@ mod tests {
             ("Segmentation fault", Ending::Broken("Segmentation fault".into())),
         ] {
             assert_eq!(ending(&[line], false), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_model_that_a_program_does_not_know_is_not_its_end() {
+        for line in [
+            r#"{"type":"result","is_error":true,"result":"There's an issue with the selected model (claude-nope-9). It may not exist or you may not have access to it. Run --model to pick a different model."}"#,
+            r#"{"type":"result","is_error":true,"result":"Claude Opus is not available with the Claude Pro plan. If you have updated your plan, run /logout and /login."}"#,
+            r#"{"type":"turn.failed","error":{"message":"{\"detail\":\"The 'gpt-nope' model is not supported when using Codex with a ChatGPT account.\"}"}}"#,
+            r#"{"type":"turn.failed","error":{"message":"Unsupported value: 'ultra' is not supported with the 'gpt-6-luna' model."}}"#,
+        ] {
+            assert!(matches!(ending(&[line], false), Ending::NoModel(_)), "{line}");
         }
     }
 

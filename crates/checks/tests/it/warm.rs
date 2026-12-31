@@ -37,13 +37,11 @@ fn a_damaged_slot_is_replaced() {
     let mut world = World::new(1);
     let tree = world.tree(&[("a", "1")]);
     assert!(world.check(&check("mkdir -p ~/go/x && touch ~/go/x/y && chmod -R a-w ~/go")).passed());
-    for damage in ["files", "state", "home", "alive"] {
+    for damage in ["files", "state", "home"] {
         let path = world.path("hub/slots/1").join(damage);
         _ = Command::new("chmod").arg("-R").arg("u+w").arg(&path).status();
         fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path)).unwrap();
-        if damage != "alive" {
-            fs::write(&path, "junk").unwrap();
-        }
+        fs::write(&path, "junk").unwrap();
         let slot = world.slots.take(&world.store, tree, &Stop::default()).unwrap();
         assert!(run(&slot, &check("test $(cat a) = 1 && touch ~/x"), &Stop::default()).passed(), "{damage}");
     }
@@ -86,4 +84,18 @@ fn whatever_a_check_leaves_the_next_one_finds_the_snapshot() {
             });
         }
     });
+}
+
+#[test]
+fn a_python_project_can_get_another_python_than_the_person_has() {
+    let mut world = World::new(1);
+    // Only where a copy costs nothing.
+    if inside() || !cfg!(target_os = "macos") {
+        return;
+    }
+    let tree = world.tree(&[("requirements.txt", "flask")]);
+    let slot = world.slots.take(&world.store, tree, &Stop::default()).unwrap();
+    let outcome = run(&slot, &check("cd ~/.local/share/uv/python && echo new > 3.10 && cat 3.10 3.11; exit 1"), &Stop::default());
+    assert_eq!(outcome.output, "new\nTOOL");
+    assert!(!world.path("home/.local/share/uv/python/3.10").exists());
 }

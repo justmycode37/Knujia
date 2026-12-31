@@ -3,22 +3,18 @@
 
 use crate::hub::Ctx;
 use crate::{landing, tasks, work};
-use crate::project::{NewChange, Project, Tx, View};
-use crate::rows::{Change, ChangeKind, Landing, Submission, TaskState, Workspace};
+use crate::project::{Project, Tx, View};
+use crate::rows::{Change, ChangeKind, Json, Landing, Submission, TaskState, Workspace};
 use knujia_core::commands::Import;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{Draft, NewObjects, Source, Tree, files};
 use knujia_core::reply::{Reply, some};
-use knujia_core::time::{Millis, span};
 use knujia_core::{Hash, Result, err, reply};
 use knujia_git::{Commit, Incoming, Mirror, Origin};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// So many changes go to Git at once.
 const STEP: u32 = 200;
-/// How long Git may fail before people hear of it.
-const LONG: Duration = Duration::from_secs(3600);
 /// Under this name a change remembers the commit it came from.
 const ORIGIN: &str = "origin";
 
@@ -56,23 +52,6 @@ impl Project {
             self.take_in(&mirror, &commit)?;
         }
         Ok(())
-    }
-
-    /// [`Project::reflect`], and remembers since when it fails.
-    pub fn keep_in_step(&self) -> Result<()> {
-        let result = self.reflect();
-        let mut behind = self.behind.lock();
-        *behind = result.as_ref().err().map(|e| (behind.take().map_or_else(Instant::now, |(since, _)| since), e.message.clone()));
-        result
-    }
-
-    /// What people should know about their copy in Git, if it has been behind for long. A computer in
-    /// a train is nothing to talk about.
-    pub fn behind(&self) -> Option<String> {
-        let behind = self.behind.lock();
-        let (since, why) = behind.as_ref().filter(|(since, _)| since.elapsed() >= LONG)?;
-        let remote = self.policy().mirror.as_ref().map_or("the copy in Git".into(), |rule| rule.remote.clone());
-        Some(format!("For {} nothing has reached {remote}: {why} Everything here goes on, only that copy is behind.", span(since.elapsed().as_millis() as Millis)))
     }
 
     /// What people have pushed goes the way of all work. One push after the other, because the
@@ -165,7 +144,7 @@ pub fn import(ctx: &Ctx, a: &Import) -> Result<Reply> {
             tx.put(&tx.pack(new)?)?;
             if let Some(Commit { author, at, summary, why, tree, origin }) = commit {
                 let detail = [(ORIGIN.to_string(), serde_json::to_value(origin)?)].into_iter().collect();
-                tx.add_change(NewChange { kind: ChangeKind::Import, tree, agent: author, summary, why, detail, at: Some(at), ..NewChange::default() })?;
+                tx.add_change(Change { agent: author, summary, why, detail: Json(detail), at, ..Change::new(ChangeKind::Import, tree) })?;
             }
             Ok(())
         };

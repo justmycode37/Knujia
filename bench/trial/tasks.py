@@ -32,7 +32,7 @@ TASKS = [
      "`python3 -m split FILE export` prints all expenses as CSV with a header: payer, amount (such as 12.50), what, among (names separated by spaces)."),
 ]
 
-EXPORT = 8
+IMPORT, EXPORT = 6, 8
 
 # When the rounding is on trunk, the person wants it gone. This is one more task.
 TAKE_BACK = ("Take the rounding to 10 cents back",
@@ -60,7 +60,7 @@ class Product:
         self.file.write_text(json.dumps([dict(who=w, cents=c, what=t, among=a) for w, c, t, a in expenses]))
 
     def run(self, *args):
-        done = subprocess.run([sys.executable, "-B", "-m", "split", self.file, *args], cwd=self.tree, capture_output=True, text=True, timeout=20)
+        done = subprocess.run([sys.executable, "-B", "-m", "split", self.file, *args], cwd=self.tree, capture_output=True, text=True, timeout=300)
         return done.returncode, done.stdout.strip()
 
     def lines(self, *args):

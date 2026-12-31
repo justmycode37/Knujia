@@ -2,17 +2,23 @@
 //! of what is left to settle.
 
 use crate::project::View;
-use crate::rows::{Open, Workspace};
+use crate::rows::{Change, Open, Workspace};
 use knujia_core::ids::ChangeId;
 use knujia_core::merge::{Conflict, Labels, Merged, Options, has_markers, merge_trees};
 use knujia_core::objects::{Draft, FileRef, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short};
 use knujia_core::{Hash, Result, err, keys, reply};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Merges two states that both come from `base`. In the files, `yours` gets the name of the work,
 /// and `trunk` that of whoever landed there since its base.
 pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, trunk: Hash) -> Result<(Hash, Merged)> {
+    if base == trunk {
+        return Ok((yours, Merged::default()));
+    }
+    if base == yours {
+        return Ok((trunk, Merged::default()));
+    }
     let task = w.task.and_then(|id| view.task(id).ok());
     let name = task.map_or_else(|| w.agent.clone(), |t| format!("{}, {} {}", w.agent, t.id, short(&t.title, 60)));
     let labels = |path: &str| {
@@ -24,19 +30,13 @@ pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: H
 
 /// What is left to settle in a snapshot: the collisions of a merge, and the ones from before that
 /// nobody has dealt with.
-pub fn unsettled(source: &dyn Source, base: Hash, tree: Hash, before: &[Open], new: &[Conflict]) -> Result<Vec<Open>> {
+pub fn unsettled(source: &dyn Source, tree: Hash, before: &[Open], new: &[Conflict]) -> Result<Vec<Open>> {
     let mut open = BTreeMap::new();
-    let mut is_gone = false;
     for old in before {
         let hash = find(source, tree, &old.path)?.map(|f| f.hash);
-        is_gone |= old.marked && hash.is_none();
         if if old.marked { has_both(source, hash)? } else { hash == old.hash } {
             open.insert(old.path.clone(), old.clone());
         }
-    }
-    if is_gone {
-        // It may have another name now.
-        open.extend(marked(source, base, tree)?.into_iter().map(|(path, hash)| (path.clone(), Open { path, marked: true, what: String::new(), hash: Some(hash), told: false })));
     }
     for c in new {
         let marked = !c.regions.is_empty();
@@ -66,21 +66,6 @@ pub fn check_settled(view: &View, w: &Workspace) -> Result<()> {
     Ok(())
 }
 
-/// Edited files that have two versions in them, between markers that weren't there before.
-fn marked(source: &dyn Source, base: Hash, tree: Hash) -> Result<Vec<(String, Hash)>> {
-    let mut found = vec![];
-    for d in diff_trees(source, base, tree)? {
-        let (old, new) = (d.before.map(|f| f.hash), d.after.map(|f| f.hash));
-        if let Some(hash) = new.filter(|hash| Some(*hash) != old)
-            && has_both(source, new)?
-            && !has_both(source, old)?
-        {
-            found.push((d.path, hash));
-        }
-    }
-    Ok(found)
-}
-
 fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {
     file.map_or(Ok(false), |hash| Ok(has_markers(&source.blob(hash)?)))
 }
@@ -88,12 +73,19 @@ fn has_both(source: &dyn Source, file: Option<Hash>) -> Result<bool> {
 /// Collisions as an agent needs them: where, what to do, and what the other side wanted. The two
 /// versions themselves stand in the files.
 pub fn describe(view: &View, conflicts: &[Conflict], since: ChangeId) -> Result<Vec<Reply>> {
+    // Whoever takes back something large collides with many, and often with the same ones.
+    let (mut said, mut room) = (BTreeSet::new(), 3000);
+    let mut reason = |c: Change| {
+        let why = if said.insert(c.id) { short(&c.why, room.min(400)) } else { String::new() };
+        room -= why.len().min(room);
+        format!("{} by {}: {}. {why}", c.id, c.agent, c.summary).trim_end().to_string()
+    };
     conflicts
         .iter()
         .map(|c| {
             // Both versions of a file whose name clashed are there, one of them with this ending.
             let theirs = c.path.trim_end_matches(".yours");
-            let reasons = view.changes_of(theirs, since, 3)?.iter().map(|c| format!("{} by {}: {}. {}", c.id, c.agent, c.summary, short(&c.why, 400))).collect::<Vec<_>>();
+            let reasons = view.changes_of(theirs, since, 3)?.into_iter().map(&mut reason).collect::<Vec<_>>();
             let lines = c.regions.iter().map(|r| r.line.to_string()).collect::<Vec<_>>();
             Ok(reply! {
                 "path": if lines.is_empty() { c.path.clone() } else { format!("{}:{}", c.path, lines.join(",")) },

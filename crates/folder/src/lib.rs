@@ -8,11 +8,14 @@ mod bring;
 mod disk;
 mod ignore;
 mod index;
+mod own;
 mod put;
 mod scan;
 mod watch;
 #[cfg(test)]
 mod tests;
+
+pub use own::{Own, open_or_make};
 
 use index::{Dir, Entry, Index, Place, Step};
 use knujia_core::ids::WorkspaceId;
@@ -23,13 +26,12 @@ use knujia_core::{Error, Hash, Result, err, fail};
 use put::Mover;
 use watch::{Dirty, Watch};
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::FlockOperation;
+use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct Folder {
@@ -41,8 +43,6 @@ pub struct Folder {
     index: Mutex<Index>,
     /// Knows where something happened, if somebody asked for it.
     watch: OnceLock<Option<Watch>>,
-    /// Where nobody has looked since something happened there.
-    dirty: Mutex<Dirty>,
 }
 
 impl Folder {
@@ -50,10 +50,22 @@ impl Folder {
     /// and may lie inside `root` if it is called `.knujia`. Both are made if they aren't there.
     pub fn open(root: impl Into<PathBuf>, state: impl Into<PathBuf>) -> Result<Folder> {
         let (root, state) = (root.into(), state.into());
-        std::fs::create_dir_all(&root).map_err(|e| disk_error(&root, e.into()))?;
-        std::fs::create_dir_all(&state).map_err(|e| disk_error(&state, e.into()))?;
-        let index = Mutex::new(Index::new(state.join("index")));
-        Ok(Folder { root, state, other: None, index, watch: OnceLock::new(), dirty: Mutex::new(Dirty::everything()) })
+        let folder = Folder { root, state, other: None, index: Mutex::default(), watch: OnceLock::new() };
+        for dir in [&folder.root, folder.above().0] {
+            std::fs::create_dir_all(dir).map_err(|e| disk_error(dir, e.into()))?;
+        }
+        folder.own()?;
+        Ok(folder)
+    }
+
+    /// Where `state` is: in the root, or on its own.
+    fn above(&self) -> (&Path, &Path) {
+        self.state.strip_prefix(&self.root).map_or((&self.state, Path::new("")), |below| (&self.root, below))
+    }
+
+    fn own(&self) -> Result<Own> {
+        let (root, below) = self.above();
+        Own::make(root, below).map_err(|e| no_directory(&self.state, e))
     }
 
     /// The first files are clones of those in another directory of the same project, as far as it has
@@ -76,13 +88,12 @@ impl Folder {
     /// it, once. That can take a while, and doesn't keep anybody from working.
     pub fn bring(&self) -> Result<()> {
         let Some(other) = &self.other else { return Ok(()) };
-        // Held on to, because by the end a link may be in its place.
-        let state = open_real(&self.state)?;
-        if disk::stat(state.as_fd(), "brought").map_err(|e| disk_error(&self.state, e.into()))?.is_some() {
+        let own = self.own()?;
+        if disk::stat(own.as_fd(), "brought").map_err(|e| disk_error(&self.state, e.into()))?.is_some() {
             return Ok(());
         }
-        let done = bring::bring(other, &self.root, &self.state).map_err(|e| disk_error(&self.root, e));
-        _ = disk::create(state.as_fd(), "brought", objects::Kind::File, b"");
+        let done = bring::bring(other, &self.root, own.as_fd()).map_err(|e| disk_error(&self.root, e));
+        _ = disk::create(own.as_fd(), "brought", objects::Kind::File, b"");
         done
     }
 
@@ -91,42 +102,30 @@ impl Folder {
     pub fn lock(&self, wait: Duration) -> Result<Locked<'_>> {
         let until = Instant::now() + wait;
         let mut nap = Duration::from_micros(200);
-        // Up to the root, if it lies in there.
-        for dir in self.state.ancestors().take_while(|dir| *dir == self.state || *dir != self.root && dir.starts_with(&self.root)) {
-            open_real(dir)?;
-        }
-        let file = open_own(&self.state.join("lock"), File::options().write(true).create(true)).map_err(|e| disk_error(&self.state, e.into()))?;
-        let index = loop {
-            let index = match self.index.try_lock() {
-                Ok(index) => Some(index),
-                // Whoever panicked has left the file as after a crash, and that is what counts.
-                Err(TryLockError::Poisoned(e)) => {
-                    let mut index = e.into_inner();
-                    *index = Index::new(self.state.join("index"));
-                    self.index.clear_poison();
-                    Some(index)
-                }
-                Err(TryLockError::WouldBlock) => None,
-            };
-            if let Some(index) = index {
-                match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                    Ok(()) => break index,
-                    Err(Errno::WOULDBLOCK | Errno::INTR) => {}
-                    Err(e) => return Err(disk_error(&self.state, e.into())),
-                }
+        let own = Arc::new(self.own()?);
+        let file = own.file("lock", OFlags::WRONLY | OFlags::CREATE).map_err(|e| disk_error(&self.state, e.into()))?;
+        while let Err(e) = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            if !matches!(e, Errno::WOULDBLOCK | Errno::INTR) {
+                return Err(disk_error(&self.state, e.into()));
             }
             if Instant::now() >= until {
                 return Err(err!("busy", "Another command is using {}.", self.root.display()).status(503).next("Try again."));
             }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(10));
-        };
-        let lock = Lock(file);
-        let root = open_real(&self.root)?;
-        let mut locked = Locked { folder: self, index, root, contents: BTreeMap::new(), kept: None, _lock: lock };
-        if locked.index.refresh().map_err(|e| disk_error(&self.state, e))? {
-            *locked.dirty() = Dirty::everything();
         }
+        let lock = Lock(file);
+        // Whoever has the file has this too. If somebody panicked, only the file of the index counts,
+        // as after a crash.
+        let index = self.index.lock().unwrap_or_else(|e| {
+            self.index.clear_poison();
+            let mut index = e.into_inner();
+            *index = Index::default();
+            index
+        });
+        let root = disk::open_root(&self.root).map_err(|e| no_directory(&self.root, e))?;
+        let mut locked = Locked { folder: self, own: own.clone(), index, root, contents: BTreeMap::new(), kept: None, _lock: lock };
+        locked.index.refresh(own).map_err(|e| disk_error(&self.state, e))?;
         locked.repair()?;
         Ok(locked)
     }
@@ -135,6 +134,7 @@ impl Folder {
 /// A folder that nobody else moves right now. People and agents still edit the files in it.
 pub struct Locked<'a> {
     folder: &'a Folder,
+    own: Arc<Own>,
     index: MutexGuard<'a, Index>,
     root: OwnedFd,
     /// What the last scan has read.
@@ -168,8 +168,8 @@ pub struct Scan {
 pub enum Put {
     /// The directory holds what it should. Ignored files that were in the way lie in `kept` now.
     Done { kept: Option<PathBuf> },
-    /// These files were edited after the scan, so they stay as they are. Scan and ask again.
-    Changed(Vec<String>),
+    /// Files were edited after the scan, so they stay as they are. Scan and ask again.
+    Changed,
 }
 
 impl Locked<'_> {
@@ -198,30 +198,24 @@ impl Locked<'_> {
         self.index.turn(&Dir::default());
     }
 
-    /// Finds the edits since the snapshot. Reads only files that may have changed.
-    pub fn scan(&mut self) -> Result<Scan> {
-        let dirty = match self.folder.watch.get() {
+    /// Finds the edits since the snapshot. When `touched` is given, drains whatever events have
+    /// already arrived and checks those paths instead of waiting on the event queue.
+    pub fn scan(&mut self, touched: Option<&[String]>) -> Result<Scan> {
+        match self.folder.watch.get() {
             Some(Some(watch)) => {
-                let new = watch.take();
-                let mut dirty = self.dirty();
-                dirty.and(new);
-                dirty.clone()
+                let new = if touched.is_some() { watch.drain() } else { watch.take(&self.own) };
+                self.index.dirty.and(new);
+                touched.unwrap_or_default().iter().for_each(|path| self.index.dirty.add(path, false));
             }
-            _ => Dirty::everything(),
-        };
-        let found = scan::look(&self.root, self.index.files(), &dirty)?;
+            _ => self.index.dirty = Dirty::everything(),
+        }
+        let found = scan::look(&self.root, self.index.files(), &self.index.dirty)?;
         self.index.learn(&found.change);
         self.contents = found.contents.into_iter().collect();
-        let mut dirty = self.dirty();
-        *dirty = Dirty::default();
+        self.index.dirty = Dirty::default();
         // What can't be stored is looked at every time, so that it isn't forgotten.
-        found.left_out.iter().for_each(|(path, _)| dirty.add(path, true));
-        drop(dirty);
+        found.left_out.iter().for_each(|(path, _)| self.index.dirty.add(path, true));
         Ok(Scan { edits: self.index.edits().clone(), left_out: found.left_out })
-    }
-
-    fn dirty(&self) -> MutexGuard<'_, Dirty> {
-        self.folder.dirty.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The content of an edited file, exactly as the last scan saw it. Fails with `changed` if that
@@ -260,7 +254,7 @@ impl Locked<'_> {
     /// away. Ignored files stay, so what was installed or built before is still there.
     pub fn fill(&mut self, source: &dyn Source, tree: Hash) -> Result<()> {
         for _ in 0..5 {
-            let Scan { edits, left_out } = self.scan()?;
+            let Scan { edits, left_out } = self.scan(None)?;
             if !left_out.is_empty() {
                 // It would count as unchanged. Nobody needs it here, so it goes.
                 left_out.iter().for_each(|(path, _)| force_away(&self.root().join(path)));
@@ -292,11 +286,12 @@ impl Locked<'_> {
     }
 
     /// Forgets which snapshot the directory holds, for a hub that doesn't know it: from now on every
-    /// file is an edit of an empty directory.
+    /// file is an edit of an empty directory. It is still for the same work.
     pub fn start_over(&mut self) -> Result<()> {
         let mut change = Dir::default();
         self.index.files().walk(&mut |path, entry| change.set(path, Entry { base: None, ..*entry }));
-        self.index.commit(Place::new(*objects::EMPTY_TREE, None), None, &change).map_err(|e| disk_error(&self.folder.state, e))
+        let place = Place::new(*objects::EMPTY_TREE, self.workspace());
+        self.index.commit(place, None, &change).map_err(|e| disk_error(&self.folder.state, e))
     }
 
     fn go(&mut self, place: Place, steps: Vec<Step>, left_out: &[Step], content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Put> {
@@ -304,30 +299,19 @@ impl Locked<'_> {
         if steps.is_empty() && left_out.is_empty() && is_there && self.index.edits().is_empty() {
             return Ok(Put::Done { kept: self.kept.take() });
         }
-        let done = self.mover()?.go(place, steps, left_out, content).map_err(|e| disk_error(&self.folder.root, e))?;
-        Ok(match done {
-            Put::Done { kept } => Put::Done { kept: kept.or(self.kept.take()) },
-            changed => changed,
-        })
+        self.moving(|mover| mover.go(place, steps, left_out, content))
     }
 
     fn repair(&mut self) -> Result<()> {
-        if self.index.intent.is_none() {
-            return Ok(());
-        }
-        self.kept = self.mover()?.repair().map_err(|e| disk_error(&self.folder.root, e))?;
-        Ok(())
+        if self.index.intent.is_some() { self.moving(|mover| mover.repair()) } else { Ok(()) }
     }
 
-    fn mover(&mut self) -> Result<Mover<'_>> {
-        Mover::new(&mut self.index, &self.root, &self.folder.root, &self.folder.state, self.folder.other.as_deref())
+    fn moving<T>(&mut self, run: impl FnOnce(&mut Mover) -> Result<T>) -> Result<T> {
+        let Folder { root: root_path, state, other, .. } = self.folder;
+        put::open(&self.own).and_then(|(waiting, new)| run(&mut Mover {
+            index: &mut self.index, root: self.root.as_fd(), state, own: &self.own, other: other.as_deref(), kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], whole: None,
+        })).map_err(|e| disk_error(root_path, e))
     }
-}
-
-/// Opens a file of our own. An agent can write where it lies, and may be locked in there while we
-/// are not: so no link leads us out, and no pipe holds us up.
-pub fn open_own(path: &Path, how: &mut OpenOptions) -> std::io::Result<File> {
-    how.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
 }
 
 /// Removes something that can't be read. If there is more of that below it, the next scan finds it.
@@ -343,14 +327,14 @@ fn force_away(path: &Path) {
     }
 }
 
-/// Opens a directory of ours, but not one that a link leads to.
-fn open_real(dir: &Path) -> Result<OwnedFd> {
-    disk::open_root(dir).map_err(|e| match e {
+/// A link would have us change files somewhere else.
+fn no_directory(dir: &Path, why: Errno) -> Error {
+    match why {
         Errno::LOOP | Errno::NOTDIR => err!("not_a_directory", "{} is a link or a file. It has to be a directory, or files somewhere else would be changed.", dir.display())
             .status(409)
             .next("Move it away or delete it, then do the same again."),
         e => disk_error(dir, e.into()),
-    })
+    }
 }
 
 /// Says what is wrong with the disk in a way that can be acted on.

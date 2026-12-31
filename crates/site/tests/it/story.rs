@@ -5,8 +5,8 @@ use knujia_core::objects::{EMPTY_TREE, Entry, FileRef, Kind, NewObjects, Node, T
 use knujia_core::policy::{Check, Measure, Policy};
 use knujia_core::time::{Millis, now};
 use knujia_core::Hash;
-use knujia_hub::project::NewChange;
 use knujia_hub::{Caller, Hub, Project};
+use knujia_hub::rows::{Change, ChangeKind, Json};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -44,7 +44,7 @@ impl Story {
 
     pub fn made(&self, who: &str, task: Option<TaskId>, people: &str, proof: Value, at: Millis) -> ChangeId {
         let detail = json!({ "proof": if proof.is_null() { json!([]) } else { json!([proof]) } }).as_object().cloned().unwrap();
-        let new = NewChange { agent: who.into(), task, summary: "Rewrite src/hub/store.rs, close T12".into(), people: people.into(), detail, at: Some(at), ..NewChange::default() };
+        let new = Change { agent: who.into(), task, summary: "Rewrite src/hub/store.rs, close T12".into(), people: people.into(), detail: Json(detail), at, ..Change::new(ChangeKind::Land, *EMPTY_TREE) };
         self.project.write(|tx| Ok(tx.add_change(new)?.id)).unwrap()
     }
 
@@ -82,6 +82,7 @@ impl Story {
             "INSERT INTO workspaces (agent, task, review, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (?1, ?2, ?3, 'active', 1, ?4, ?4, '', '[]', ?5, ?5)",
             &[&who, &task, &review, &*EMPTY_TREE, &now()],
         );
+        self.sql("UPDATE agents SET workspace = ?1 WHERE name = ?2", &[&id, &who]);
         for file in files {
             self.project.write(|tx| tx.run("INSERT INTO edits (path, workspace) VALUES (?1, ?2)", (tx.path_id(file)?, id))).unwrap();
         }
@@ -185,13 +186,14 @@ pub fn crowd(hub: &Hub, name: &str, agents: usize, tasks: usize) -> Story {
                 rest.push(TaskId(id));
             }
             for (i, task) in rest.iter().enumerate().filter(|(i, _)| i % 2 == 0) {
-                tx.add_change(NewChange { agent: names[i % agents].clone(), task: Some(*task), people: format!("Thing {i} works"), at: Some(now() - HOUR), ..NewChange::default() })?;
+                tx.add_change(Change { agent: names[i % agents].clone(), task: Some(*task), people: format!("Thing {i} works"), at: now() - HOUR, ..Change::new(ChangeKind::Land, *EMPTY_TREE) })?;
             }
             for (i, name) in names.iter().enumerate().filter(|(i, _)| i % 5 != 0) {
                 let w = tx.insert(
                     "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (?1, ?2, 'active', 1, ?3, ?3, '', '[]', 1, 1)",
                     (name, rest[(2 * i + 1) % tasks], *EMPTY_TREE),
                 )?;
+                tx.run("UPDATE agents SET workspace = ?1 WHERE name = ?2", (w, name))?;
                 for f in 0..5 {
                     tx.run("INSERT OR IGNORE INTO edits (path, workspace) VALUES (?1, ?2)", (tx.path_id(&format!("src/{}.rs", (i * 7 + f) % 300))?, w))?;
                 }

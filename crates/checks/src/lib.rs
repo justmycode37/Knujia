@@ -6,9 +6,10 @@
 //! let slots = Slots::new(&hub.join("slots/shop"), 4, &std::env::home_dir()?, &[&knujia_home])?;
 //! let slot = slots.take(&store, tree, &stop)?;           // waits for a free one
 //! let outcome = run(&slot, &policy.checks[0], &stop);    // never fails: see `Ended`
-//! let product = start(slot, &preview, &stop)?;           // listens on `product.port`
+//! let product = start(slot, &preview, &stop)?;           // `product.entrance.connect()` leads there
 //! ```
 
+mod connection;
 mod group;
 pub mod guess;
 mod load;
@@ -18,7 +19,9 @@ mod run;
 mod sandbox;
 mod slots;
 
+pub use connection::Entrance;
 pub use product::{Preview, Products, Running, start};
 pub use run::{Ended, Outcome, Stop, run};
-pub use sandbox::{Walls, confine, holds, live_in, tools};
+pub use group::Group;
+pub use sandbox::{Walls, confine, inside, sweep, tools};
 pub use slots::{Slot, Slots, lay_out, spare};

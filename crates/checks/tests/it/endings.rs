@@ -7,6 +7,13 @@ fn a_check_that_passes_says_nothing() {
 }
 
 #[test]
+fn a_check_that_passes_tells_how_many_tests_ran() {
+    let mut world = World::new(1);
+    assert_eq!(world.check(&check("echo 'test result: ok. 12 passed; 1 ignored'")).ran, Some(12));
+    assert_eq!(world.check(&check("echo fine")).ran, None);
+}
+
+#[test]
 fn a_check_that_fails_says_why() {
     let mut world = World::new(1);
     let outcome = world.check(&check("echo out; echo err >&2; exit 3"));
@@ -41,6 +48,17 @@ fn without_room_nothing_begins_and_the_idle_slots_go() {
     assert!(world.check(&check("true")).passed());
 }
 
+/// It may go on writing, and the hub needs the last of it.
+#[test]
+fn a_check_ends_before_the_disk_is_full() {
+    let mut world = World::new(1);
+    let tree = world.tree(&[("a", "1")]);
+    let slot = world.slots.take(&world.store, tree, &Stop::default()).unwrap();
+    world.slots.keep_free(u64::MAX);
+    let outcome = run(&slot, &check("sleep 60"), &Stop::default());
+    assert_eq!((outcome.ended, &*outcome.detail), (Ended::NoDisk, "The disk was full."));
+}
+
 /// A disk of its own, in memory. Gone when dropped.
 #[cfg(target_os = "macos")]
 struct SmallDisk {
@@ -71,6 +89,10 @@ impl Drop for SmallDisk {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_check_that_fills_the_disk_is_not_the_works_fault() {
+    // Behind a wall nobody formats a disk.
+    if inside() {
+        return;
+    }
     let disk = SmallDisk::new(40);
     let mut world = World::new(1);
     world.slots = Slots::new(&disk.dir.path().join("slots"), 1, &world.path("home"), &[]).unwrap();
@@ -90,11 +112,13 @@ fn a_check_that_fills_the_disk_is_not_the_works_fault() {
 #[test]
 fn a_check_that_takes_too_long_is_ended_with_everything_it_started() {
     let mut world = World::new(1);
-    let outcome = world.check(&Check { timeout_s: 1, ..check("sleep 60 & echo $!; echo so far; wait") });
-    assert_eq!((outcome.ended, &*outcome.detail), (Ended::TimedOut, "Stopped after 1 s, the limit for this check."));
-    let (pid, rest) = outcome.output.split_once('\n').unwrap();
-    assert_eq!(rest, "so far");
-    assert!(gone(pid));
+    // On a busy computer a second can be over before its first word.
+    let says = [1, 5, 30].into_iter().find_map(|limit| {
+        let outcome = world.check(&Check { timeout_s: limit, ..check("sleep 60 & echo $!; echo so far; wait") });
+        assert_eq!((outcome.ended, outcome.detail), (Ended::TimedOut, format!("Stopped after {limit} s, the limit for this check.")));
+        outcome.output.strip_suffix("\nso far").map(String::from)
+    });
+    assert!(gone(&says.unwrap()));
 }
 
 #[test]
@@ -120,9 +144,12 @@ fn what_a_check_leaves_running_ends_with_it() {
     let mut world = World::new(1);
     let output = world.says("sleep 60 & echo $!");
     assert!(gone(&output), "{output}");
-    if !sandboxed() {
+    if !inside() {
         // It gets away from its process group and holds on to the output, and is found anyway.
         let output = world.says("perl -e 'use POSIX; exit if fork; setsid; exit if fork; $|=1; open F, q(>pid); print F $$; close F; exec qw(sleep 60)'; until [ -s pid ]; do sleep 0.02; done; cat pid");
+        assert!(!output.is_empty() && gone(&output), "{output}");
+        // Nor does it help to forget where it comes from.
+        let output = world.says("env -i PATH=$PATH perl -e 'use POSIX; exit if fork; setsid; exit if fork; $|=1; open F, q(>pid2); print F $$; close F; exec qw(env -i sleep 60)'; until [ -s pid2 ]; do sleep 0.02; done; cat pid2");
         assert!(!output.is_empty() && gone(&output), "{output}");
     }
 }
@@ -162,7 +189,7 @@ fn a_killed_hub_leaves_nothing_running() {
     hub.kill().unwrap();
     hub.wait().unwrap();
     assert!(gone(child.trim()));
-    if sandboxed() {
+    if inside() {
         _ = Command::new("kill").args(["-9", daemon.trim()]).status();
     } else {
         // What has left its group ends when the next hub begins.
@@ -177,4 +204,22 @@ fn a_check_gets_a_clean_environment() {
     let names: Vec<_> = output.lines().map(|l| l.split('=').next().unwrap()).collect();
     assert!(names.contains(&"HOME") && names.contains(&"CI"));
     assert!(!names.iter().any(|name| name.starts_with("CARGO") || name.starts_with("CLAUDE")), "{names:?}");
+}
+
+/// Its watcher would give it a second only, and remove what the next one in its place has just got. So
+/// it must not notice that the end has come.
+#[test]
+fn whoever_is_given_time_to_end_has_it() {
+    let world = World::new(1);
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "trap 'sleep 1.3; echo saved > work; exit' TERM; echo; while :; do sleep 0.01; done"]).current_dir(world.path("home"));
+    let mut group = Group::start(command, &world.path("home"), move |mut says| {
+        _ = says.read_exact(&mut [0]);
+        _ = ready.send(());
+        _ = says.read_to_end(&mut vec![]);
+    }).unwrap();
+    is_ready.recv().unwrap();
+    group.end(Duration::from_secs(30));
+    assert_eq!(fs::read_to_string(world.path("home/work")).unwrap(), "saved\n");
 }

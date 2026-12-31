@@ -5,7 +5,7 @@ use crate::project::Project;
 use crate::rows::Agent;
 use crate::{answers, mind, work};
 use knujia_core::ids::parse_ref;
-use knujia_core::time::now;
+use knujia_core::time::{Millis, now};
 use knujia_core::{Result, err};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -15,9 +15,12 @@ use std::time::{Duration, Instant};
 pub const PATIENCE: Duration = Duration::from_secs(30 * 60);
 
 /// When each agent was last heard from. A clock that jumps, or a night with the lid closed, must
-/// not make everybody look dead, so only the time counts in which the hub was awake.
+/// not make everybody look dead, so only the time counts in which the hub was awake. When it starts
+/// again, its clock goes on from where somebody was last heard from.
 pub struct Presence {
     started: Instant,
+    /// What the clock showed then.
+    start: Mutex<Duration>,
     /// Time that only a test says has passed.
     skipped: Mutex<Duration>,
     heard: Mutex<HashMap<String, Heard>>,
@@ -26,7 +29,7 @@ pub struct Presence {
 }
 
 /// A program that is asked again right after it has ended goes on with what it was doing.
-const COMES_BACK: Duration = Duration::from_secs(60);
+const COMES_BACK: Duration = Duration::from_secs(10);
 
 struct Heard {
     who: Caller,
@@ -38,14 +41,30 @@ struct Heard {
 
 impl Default for Presence {
     fn default() -> Presence {
-        Presence { started: Instant::now(), skipped: Mutex::default(), heard: Mutex::default(), ended: Mutex::default() }
+        Presence { started: Instant::now(), start: Mutex::default(), skipped: Mutex::default(), heard: Mutex::default(), ended: Mutex::default() }
     }
 }
 
 impl Presence {
-    /// How long the hub has been awake since it started.
+    /// The time in which the hub was awake, as it goes on now.
     pub fn clock(&self) -> Duration {
-        self.started.elapsed() + *self.skipped.lock()
+        self.started.elapsed() + *self.start.lock() + *self.skipped.lock()
+    }
+
+    /// The hub has started again. Its agents couldn't call while it was gone, but who was silent
+    /// before that still is.
+    pub fn goes_on(&self, agents: Vec<Agent>) {
+        let time = |heard: Millis| Duration::from_millis(heard.max(0) as u64);
+        *self.start.lock() = agents.iter().map(|a| time(a.heard)).max().unwrap_or_default();
+        self.heard.lock().extend(agents.into_iter().map(|Agent { name, person, model, session, heard, .. }| {
+            let at = time(heard);
+            (name.clone(), Heard { who: Caller { name, model, session, person }, at, written: true })
+        }));
+    }
+
+    /// When an agent was last heard from. Whoever is new gets some time to say something.
+    fn last(&self, heard: &HashMap<String, Heard>, agent: &str) -> Duration {
+        heard.get(agent).map_or_else(|| *self.start.lock(), |heard| heard.at)
     }
 }
 
@@ -96,7 +115,7 @@ impl Project {
             tx.event("joined", &who.name, "", &who.model)?;
             Ok(who)
         })?;
-        self.told.forget(&who.name);
+        self.up_to_date.forget(&who.name);
         Ok(who)
     }
 
@@ -114,11 +133,11 @@ impl Project {
             }
             // The first call since the hub started, or it has another model now.
             _ => {
-                let at = if in_person { self.presence.clock() } else { last(&heard, &who.name) };
+                let at = if in_person { self.presence.clock() } else { self.presence.last(&heard, &who.name) };
                 heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person });
                 drop(heard);
                 self.write(|tx| tx.meet(who))?;
-                self.told.forget(&who.name);
+                self.up_to_date.forget(&who.name);
             }
         }
         Ok(())
@@ -127,7 +146,7 @@ impl Project {
     /// For how long an agent has been silent.
     pub fn silence(&self, agent: &str) -> Duration {
         // It may have called while we waited for the lock.
-        self.presence.clock().saturating_sub(last(&self.presence.heard.lock(), agent))
+        self.presence.clock().saturating_sub(self.presence.last(&self.presence.heard.lock(), agent))
     }
 
     /// The keeper of its directory has seen that an agent's program has ended. The crew's agents
@@ -137,6 +156,11 @@ impl Project {
             self.presence.ended.lock().entry(who.name.clone()).or_insert_with(|| self.presence.clock());
         }
         Ok(())
+    }
+
+    /// Its program has ended, and it hasn't come back so far.
+    pub fn seems_gone(&self, agent: &str) -> bool {
+        self.presence.ended.lock().contains_key(agent)
     }
 
     pub fn is_here(&self, agent: &str) -> bool {
@@ -155,10 +179,10 @@ impl Project {
         let clock = self.presence.clock();
         for (name, heard) in self.presence.heard.lock().iter_mut().filter(|(_, heard)| !heard.written) {
             heard.written = true;
-            news.push((name.clone(), now() - clock.saturating_sub(heard.at).as_millis() as i64));
+            news.push((name.clone(), now() - clock.saturating_sub(heard.at).as_millis() as Millis, heard.at.as_millis() as Millis));
         }
         if !news.is_empty() {
-            self.write(|tx| news.iter().try_for_each(|(name, at)| tx.run("UPDATE agents SET seen = ?1 WHERE name = ?2", (at, name)).map(drop)))?;
+            self.write(|tx| news.iter().try_for_each(|(name, seen, heard)| tx.run("UPDATE agents SET seen = ?1, heard = ?2 WHERE name = ?3", (seen, heard, name)).map(drop)))?;
         }
         work::sweep(self)?;
         answers::tick(self)?;
@@ -166,11 +190,6 @@ impl Project {
         crate::crew::look(self)?;
         self.index.catch_up(self, Duration::from_secs(2))
     }
-}
-
-/// When an agent was last heard from. Everybody gets some time after the hub has started.
-fn last(heard: &HashMap<String, Heard>, agent: &str) -> Duration {
-    heard.get(agent).map_or(Duration::ZERO, |heard| heard.at)
 }
 
 impl crate::project::Tx<'_> {
@@ -181,9 +200,9 @@ impl crate::project::Tx<'_> {
             mind::forget(self, &who.name)?;
         }
         self.run(
-            "INSERT INTO agents (name, person, model, session, at, seen) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+            "INSERT INTO agents (name, person, model, session, at, seen, heard) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
              ON CONFLICT (name) DO UPDATE SET model = excluded.model, session = excluded.session",
-            (&who.name, who.person, &who.model, &who.session, now()),
+            (&who.name, who.person, &who.model, &who.session, now(), self.project.presence.clock().as_millis() as Millis),
         )?;
         Ok(())
     }
@@ -229,25 +248,28 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_whose_program_has_ended_is_gone_after_a_minute() {
+    fn an_agent_whose_program_has_ended_is_gone_unless_it_comes_right_back() {
         let home = tempfile::tempdir().unwrap();
         let project = crate::Hub::open(home.path()).unwrap().create("p").unwrap();
         let call = |who: &Caller, command, args| Value::from(project.call(who, "", &Call::read(command, args).unwrap(), None, &Default::default()).unwrap().reply);
         let join = |name: &str| project.join(&Newcomer { name: Some(name.into()), ..Newcomer::default() }).unwrap();
         let (ann, bob) = (join("ann"), join("bob"));
-        call(&ann, "start", json!({ "title": "One" }));
-        let a_minute_later = || {
+        call(&ann, "start", json!({ "what": "One" }));
+        let soon_after = || {
             project.let_pass(COMES_BACK);
             project.tick().unwrap();
         };
         project.has_ended(&ann).unwrap();
         project.tick().unwrap();
         assert!(project.is_here("ann"), "she may come back");
+        let wait = call(&bob, "start", json!({}));
+        assert_eq!(wait["nothing"], "Nothing is ready yet.", "whoever goes home now is missed in a moment: {wait}");
         call(&ann, "show", json!({}));
-        a_minute_later();
+        soon_after();
         assert!(project.is_here("ann"), "she has come back");
+        assert_eq!(call(&bob, "start", json!({}))["nothing"], "Nothing is left for you.");
         project.has_ended(&ann).unwrap();
-        a_minute_later();
+        soon_after();
         assert!(!project.is_here("ann") && project.is_here("bob"));
         let next = call(&bob, "start", json!({}));
         assert!(next["task"].as_str().unwrap().contains("One"), "{next}");
