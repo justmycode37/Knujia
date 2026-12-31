@@ -165,14 +165,51 @@ fn the_second_repair_goes_to_the_author() {
     // What ben thinks stays hidden from cid, here and in everything else that happened.
     let events = world.column("SELECT text FROM events WHERE kind = 'reviewed'");
     assert_eq!(events, [""]);
-    let both = cid.ok("review", json!({ "verdict": "approve", "text": "Seven too." }));
-    assert!(both["your_repair"].as_str().unwrap().contains("ann gets your changes as a proposal"), "{both:#}");
+    let yes = json!({ "verdict": "approve", "text": "Seven too." });
+    let first = cid.ok("review", yes.clone());
+    assert!(first["your_repair"].as_str().unwrap().contains("ann gets it as a proposal"), "{first:#}");
+    // The directory has what ben made of it, and the yes is for that.
+    assert_eq!(cid.read("a.txt"), CODE.replace("one", "1").replace("two", "2"));
+    assert_eq!(cid.ok("review", yes)["now"], "It goes on to trunk.");
     let _line = world.line();
     world.settled();
     let text = world.trunk()["a.txt"].clone();
     assert!(text.contains("2\n") && !text.contains("7\n"), "{text}");
     let news = ann.news();
     assert!(news.contains("What cid has repaired in S2") && news.contains("Seven too."), "{news}");
+}
+
+#[test]
+fn a_yes_is_for_what_was_seen_also_if_somebody_has_repaired_it_since() {
+    for edits in [false, true] {
+        let (world, _ann) = waiting(json!({ "approvals": 2 }));
+        let (mut ben, mut cid) = (world.agent("ben"), world.agent("cid"));
+        ben.ok("start", json!({}));
+        cid.ok("start", json!({}));
+        ben.write("fix.txt", "missing\n");
+        ben.ok("review", json!({ "verdict": "approve", "text": "A file was missing." }));
+        if edits {
+            cid.write("more.txt", "missing too\n");
+        }
+        let yes = json!({ "verdict": "approve", "text": "Fine." });
+        let first = cid.ok("review", yes.clone());
+        assert_eq!((first["not_given"].is_string(), &first["repaired_since"]), (true, &json!("fix.txt")), "{first:#}");
+        assert_eq!(world.count("SELECT count(*) FROM reviews"), 1);
+        // It is there now, and so is what they have repaired themselves.
+        assert_eq!((&*cid.read("fix.txt"), cid.files.contains_key("more.txt")), ("missing\n", edits));
+        let now = cid.ok("review", yes.clone());
+        if edits {
+            // What ben has approved wasn't that.
+            assert_eq!(now["now"], "It needs another review.");
+            assert!(ben.ok("start", json!({}))["review"].is_string() && ben.files.contains_key("more.txt"));
+            ben.ok("review", yes);
+        } else {
+            assert_eq!(now["now"], "It goes on to trunk.");
+        }
+        let _line = world.line();
+        world.settled();
+        assert_eq!((world.trunk().contains_key("fix.txt"), world.trunk().contains_key("more.txt")), (true, edits));
+    }
 }
 
 #[test]
@@ -541,6 +578,52 @@ fn tests_turned_off_do_not_hide_behind_those_that_others_add() {
         world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE detail LIKE '%ran 1 tests. Without this work it runs 2%'") == 1);
         assert!(!world.trunk().contains_key("off"));
     }
+}
+
+/// Counts the tests of one part of the project, and never looks at the others.
+fn with_a_part_that_is_tested() -> World {
+    let world = World::with(&[("a/test_a.py", ADDS)]);
+    world.rules(json!({ "checks": [{ "name": "test", "run": "echo $(cat a/test_*.py | grep -c 'def test') passed", "paths": ["a"] }] }));
+    world.ran(None, &[(true, None)]);
+    world.project.write(|tx| tx.run("UPDATE check_runs SET ran = 1", ()).map(drop)).unwrap();
+    world
+}
+
+/// Six of them took six runs, although nothing was wrong.
+#[test]
+fn tests_that_a_check_never_runs_do_not_keep_others_from_landing_together() {
+    let world = with_a_part_that_is_tested();
+    let before = world.count("SELECT count(*) FROM check_runs");
+    for name in ["ann", "ben", "cid"] {
+        let mut agent = world.agent(name);
+        agent.start(name);
+        agent.write(&format!("a/{name}.txt"), "x\n");
+        agent.write(&format!("b/test_{name}.py"), ADDS);
+        agent.land(name);
+    }
+    let _line = world.line();
+    world.settled();
+    assert_eq!(world.count("SELECT count(*) FROM changes WHERE id > 2"), 3);
+    assert_eq!(world.count("SELECT count(*) FROM check_runs") - before, 1);
+}
+
+/// It still stands somewhere, so its text says nothing.
+#[test]
+fn a_test_that_moves_to_where_no_check_looks_is_noticed_also_among_others() {
+    let world = with_a_part_that_is_tested();
+    let (mut ann, mut cid) = (world.agent("ann"), world.agent("cid"));
+    world.agent("ben").save();
+    ann.start("More");
+    ann.write("a/more.txt", "x\n");
+    ann.land("More");
+    cid.start("Tidy");
+    cid.remove("a/test_a.py");
+    cid.write("b/test_a.py", ADDS);
+    cid.land("Tidy");
+    let _line = world.line();
+    world.wait_for("the other one", || world.trunk().contains_key("a/more.txt"));
+    world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests. Without this work it runs 1%'") == 1);
+    assert!(world.trunk().contains_key("a/test_a.py"));
 }
 
 /// It ended the thread that lands everybody's work.

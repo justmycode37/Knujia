@@ -60,7 +60,7 @@ pub fn init(words: &[String]) -> Result<Reply> {
         });
     }
     let here = PROGRAMS.iter().filter(|p| p.is_here()).map(|p| p.title).collect::<Vec<_>>();
-    let told = if yes && !here.is_empty() { Some(connect(&[])?) } else { None };
+    let told = if yes && !here.is_empty() { Some(connect_in(&dir)?) } else { None };
     // What isn't in Git yet, or everything if there is no Git. In one step, as the hub finds out by
     // itself how the project is tested from then on, and the next one would have to wait for that.
     land(&client, &format!("{name} as it was when it came to Knujia"), "Work that wasn't committed yet, and what tells the agent programs about Knujia.")?;
@@ -77,12 +77,6 @@ pub fn init(words: &[String]) -> Result<Reply> {
     Ok(reply)
 }
 
-/// Tells every program that is here, in a way that all agents of the project get.
-pub fn introduce(client: &Client) -> Result<()> {
-    connect(&[])?;
-    land(client, "Tell the agent programs about Knujia", "So that every agent finds it.")
-}
-
 /// A project that the hub has already, for another computer or another directory.
 fn bring(person: &Person, name: &str, dir: &Path) -> Result<Reply> {
     if std::fs::read_dir(dir)?.next().is_some() {
@@ -94,10 +88,10 @@ fn bring(person: &Person, name: &str, dir: &Path) -> Result<Reply> {
     Ok(reply! { "project": name, "next": ["Its files are here, and so are its agents as soon as you start one."] })
 }
 
-fn land(client: &Client, summary: &str, why: &str) -> Result<()> {
+fn land(client: &Client, summary: &str, why: &str) -> Result<Reply> {
     match client.call("land", json!({ "summary": summary, "why": why })) {
-        Err(error) if !error.is("nothing_to_land") => Err(error),
-        _ => Ok(()),
+        Err(error) if error.is("nothing_to_land") => Ok(Reply::default()),
+        answer => Ok(answer?.reply),
     }
 }
 
@@ -126,22 +120,43 @@ pub fn connect(words: &[String]) -> Result<Reply> {
     if let Some(word) = words.first() {
         fail!("bad_input", "connect doesn't know \"{word}\". It tells all agent programs that are here.");
     }
+    alone("Tell the agent programs about Knujia", "So that every agent finds it.", connect_in)
+}
+
+fn connect_in(project: &Path) -> Result<Reply> {
     install()?;
     let here = PROGRAMS.iter().filter(|p| p.is_here()).collect::<Vec<_>>();
-    let mut reply = reply! { "connected": some(here.iter().map(|p| p.title), 9) }.and(tell(&here, Some(&Launch::new()))?);
+    let mut reply = reply! { "connected": some(here.iter().map(|p| p.title), 9) }.and(tell(project, &here, Some(&Launch::new()))?);
     reply.put("next", here.iter().filter_map(|p| p.ask).collect::<Vec<_>>());
     Ok(reply)
 }
 
 pub fn disconnect() -> Result<Reply> {
-    tell(&PROGRAMS.iter().collect::<Vec<_>>(), None)
+    alone("Take Knujia out of the settings of the agent programs", "Somebody typed knujia disconnect.", |project| tell(project, &PROGRAMS.iter().collect::<Vec<_>>(), None))
+}
+
+/// Lands what `write` changes in the person's folder, and nothing else: every agent works in a
+/// directory of its own and has only what is on trunk.
+fn alone(summary: &str, why: &str, write: impl FnOnce(&Path) -> Result<Reply>) -> Result<Reply> {
+    let anybody = Client::find(&std::env::current_dir()?, Who::default())?;
+    let person = Client::find(anybody.project_dir(), Who::default())?;
+    let has_edits = person.call("show", json!({ "what": "me" }))?.reply.get("edits").is_some();
+    let mut reply = write(person.project_dir())?;
+    if reply.get("changed").is_none() {
+        return Ok(reply);
+    }
+    if has_edits {
+        reply.put("not_landed", "This stays in the project's folder for now, because there are other edits in it that haven't landed: a person lands all of it by typing there knujia land \"<what is new>\" \"<why>\".");
+        return Ok(reply);
+    }
+    let landed = land(&person, summary, why)?;
+    ["landed", "handed_in", "not_landed"].iter().for_each(|key| reply.put(key, landed.get(key)));
+    Ok(reply)
 }
 
 /// Tells the programs about us, or takes that back. Also a few lines in AGENTS.md, which every
 /// program reads. Says which files changed, and why others were left alone.
-fn tell(programs: &[&Program], launch: Option<&Launch>) -> Result<Reply> {
-    let client = Client::find(&std::env::current_dir()?, Who::default())?;
-    let project = client.project_dir();
+fn tell(project: &Path, programs: &[&Program], launch: Option<&Launch>) -> Result<Reply> {
     let mut agents = Edit::new(project, "AGENTS.md")?;
     agents.after = programs::with_section(&agents.before, BEGIN, END, launch.map(|_| format!("{SECTION}\n")).as_deref());
     let (mut edits, mut left_alone) = (vec![agents], vec![]);
@@ -152,7 +167,7 @@ fn tell(programs: &[&Program], launch: Option<&Launch>) -> Result<Reply> {
         }
     }
     let changed = edits.into_iter().filter_map(|edit| edit.write().transpose()).collect::<Result<Vec<_>>>()?;
-    Ok(reply! { "changed": if changed.is_empty() { "nothing".into() } else { some(changed, 99) }, "left_alone": left_alone })
+    Ok(reply! { "changed": some(changed, 99), "left_alone": left_alone })
 }
 
 /// Puts this program where the configuration expects it, on every computer in the same place. A

@@ -44,6 +44,8 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
     // Whoever has answered at one of its addresses. That may be somebody else.
     let mut answered: Vec<(Entrance, TcpStream)> = vec![];
     let entrance = loop {
+        // Whoever has closed it may have had the port only before the product, or wasn't ready yet.
+        answered.retain(|(_, stream)| !closed(stream));
         // Many have a port of their own, and all of those print an address to click on.
         for at in [port].into_iter().chain(addresses(&line.first_words())).take(PLACES).flat_map(here) {
             if !answered.iter().any(|(entrance, _)| entrance.at == at) {
@@ -80,6 +82,14 @@ fn addresses(output: &str) -> Vec<u16> {
 /// Some programs take only one of the two addresses.
 fn here(port: u16) -> [SocketAddr; 2] {
     [(Ipv4Addr::LOCALHOST, port).into(), (Ipv6Addr::LOCALHOST, port).into()]
+}
+
+/// Whether the other side has ended it.
+fn closed(stream: &TcpStream) -> bool {
+    match stream.set_nonblocking(true).and_then(|()| stream.peek(&mut [0])) {
+        Ok(length) => length == 0,
+        Err(error) => error.kind() != std::io::ErrorKind::WouldBlock,
+    }
 }
 
 fn answers(port: u16) -> bool {
