@@ -47,6 +47,8 @@ rows! {
         owner: String,
         person: bool,
         model: String,
+        /// What it came in with, such as "claude".
+        program: String,
         session: String,
         workspace: Option<WorkspaceId>,
         /// When it was last heard from, for people and for the hub: see [`crate::team::Presence`].
@@ -66,6 +68,7 @@ rows! {
         summary: String,
         why: String,
         ruled_out: String,
+        /// What a person noticed, in their words. Only older changes have that.
         people: String,
         detail: Json<Map<String, Value>>,
         at: Millis,
@@ -87,10 +90,6 @@ rows! {
         state: TaskState,
         agent: Option<String>,
         made_by: String,
-        wish: String,
-        goal: Option<TaskId>,
-        fresh: bool,
-        people: String,
         result: String,
         at: Millis,
         updated: Millis,
@@ -158,7 +157,6 @@ rows! {
         summary: String,
         why: String,
         ruled_out: String,
-        people: String,
         proof: Json<Vec<Value>>,
         /// What lands with it of the edits of people.
         taken: Json<Vec<i64>>,
@@ -314,16 +312,6 @@ impl Change {
 }
 
 impl Task {
-    /// A person asked for it.
-    pub fn is_goal(&self) -> bool {
-        !self.wish.is_empty()
-    }
-
-    /// The goal it helps to reach, or is.
-    pub fn goal(&self) -> Option<TaskId> {
-        if self.is_goal() { Some(self.id) } else { self.goal }
-    }
-
     pub fn is_over(&self) -> bool {
         matches!(self.state, TaskState::Done | TaskState::Cancelled)
     }

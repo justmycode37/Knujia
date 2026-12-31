@@ -211,7 +211,7 @@ fn in_texts(look: &Look, wanted: &Wanted) -> Result<Vec<Hit>> {
     }
     for id in candidates(look, Rows::Task, wanted, str::to_string)? {
         let t = look.view.task(TaskId(id))?;
-        add(1.0, format!("{} ({}): ", t.id, t.state), &t.title, format!("{} {} {}", t.wish, t.spec, t.result));
+        add(1.0, format!("{} ({}): ", t.id, t.state), &t.title, format!("{} {}", t.spec, t.result));
     }
     for id in candidates(look, Rows::Message, wanted, str::to_string)? {
         let m = look.view.message(MessageId(id))?;

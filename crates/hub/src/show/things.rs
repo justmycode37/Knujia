@@ -2,7 +2,7 @@
 
 use super::edits::{between, in_words};
 use super::*;
-use crate::checking;
+use crate::{called, checking};
 use knujia_core::paths::leading;
 use knujia_core::time::span;
 
@@ -35,7 +35,7 @@ pub fn by_id(look: &Look, what: &str) -> Result<Option<Reply>> {
 }
 
 pub fn agent_named(view: &View, name: &str) -> Result<Option<Agent>> {
-    view.first("WHERE name = ?1 COLLATE NOCASE", (name.trim_start_matches('@'),))
+    talk::named(view, name.trim_start_matches('@'))
 }
 
 /// The whole project: who does what, what is about to land, what waits.
@@ -47,7 +47,7 @@ pub fn glance(look: &Look) -> Result<Reply> {
     const OPEN: usize = 10;
     let (mut working, mut free, mut overflow) = (vec![], vec![], 0);
     for a in agents.iter().filter(|a| view.project.is_here(&a.name)) {
-        let name = if a.name == look.who.name { format!("{} (you)", a.name) } else { a.name.clone() };
+        let name = if a.name == look.who.name { format!("{} (you)", a.name) } else { called::with_kind(view, &a.name)? };
         let Some(w) = work::current(view, &a.name)? else {
             free.push(name);
             continue;
@@ -76,7 +76,7 @@ pub fn glance(look: &Look) -> Result<Reply> {
     let last: Vec<Change> = view.all("ORDER BY id DESC LIMIT 5", ())?;
     Ok(reply! {
         "landing": look.fit(landing.iter().map(|s| format!("{} by {}: {}", s.id, s.agent, one_line(&s.summary, 120))), 8, ""),
-        "open": look.fit(open.iter().enumerate().map(|(i, t)| if i < OPEN { tasks::line(view, t, false) } else { Ok(String::new()) }).collect::<Result<Vec<_>>>()?, OPEN, ""),
+        "open": look.fit(open.iter().enumerate().map(|(i, t)| if i < OPEN { tasks::line(view, t, "") } else { Ok(String::new()) }).collect::<Result<Vec<_>>>()?, OPEN, ""),
         "trunk": look.fit(last.iter().map(change_line), 5, &look.how("C1..")),
         "not_on_trunk": if look.who.person { vec![] } else { crate::taken::not_on_trunk(view, false)? },
         // The longest comes last, so that it takes no room from what waits for somebody.
@@ -95,7 +95,7 @@ pub fn agent(look: &Look, name: &str) -> Result<Reply> {
     let silent = view.project.silence(name).as_millis() as i64;
     let mut reply = Reply::default();
     if name != look.who.name {
-        reply.put("agent", format!("{name}{}", if view.project.is_here(name) { String::new() } else { format!(", silent for {}", span(silent)) }));
+        reply.put("agent", format!("{}{}", called::with_kind(view, name)?, if view.project.is_here(name) { String::new() } else { format!(", silent for {}", span(silent)) }));
     }
     match work::current(view, name)? {
         Some(w) => reply = reply.and(workspace(look, &w)?),
@@ -205,9 +205,7 @@ fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
 fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [&str; 2], detail: &serde_json::Map<String, serde_json::Value>, trees: [Hash; 2], id: &str, before: &str) -> Result<Reply> {
     if !look.closely {
         if look.is_inside() {
-            // A wish says itself what it is.
-            reply.put("for", task.map(|t| look.view.task(t)).transpose()?.filter(|t| !t.is_goal()).map(|t| format!("{} {}", t.id, one_line(&t.title, 120))));
-            reply.put("wished_for", wish(look.view, task)?);
+            reply.put("for", task.map(|t| look.view.task(t)).transpose()?.map(|t| format!("{} {}", t.id, one_line(&t.title, 120))));
         }
         reply.put("why", short(why, 800));
         reply.put("ruled_out", short(ruled_out, 400));
@@ -223,12 +221,6 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
     look.room.set(look.room.get().saturating_sub(render(&reply.clone().into()).len()));
     edits(look, trees, id, before, &mut reply)?;
     Ok(reply)
-}
-
-/// The words of the person who wanted what a task is for.
-pub fn wish(view: &View, task: Option<TaskId>) -> Result<Option<String>> {
-    let Some(goal) = task.map(|t| view.task(t)).transpose()?.and_then(|t| t.goal()) else { return Ok(None) };
-    Ok(Some(format!("{goal} {}", one_line(&view.task(goal)?.wish, 200))))
 }
 
 /// The last changes to a file or a directory, after one and up to another.
@@ -262,10 +254,10 @@ fn task(look: &Look, id: TaskId) -> Result<Reply> {
     let view = look.view;
     let t = view.task(id)?;
     let mut reply = tasks::describe(view, &t, &look.who.name)?;
-    reply.put("task", format!("{}, {} ago", tasks::line(view, &t, false)?, ago(t.at)));
+    reply.put("task", format!("{}, {} ago", tasks::line(view, &t, "")?, ago(t.at)));
     reply.put("spec", short(&t.spec, 3000));
     let needs: Vec<Task> = view.all("JOIN task_needs n ON n.needs = tasks.id WHERE n.task = ?1 ORDER BY tasks.id LIMIT 50", (id,))?;
-    reply.put("needs", look.fit(needs.iter().map(|t| tasks::line(view, t, false)).collect::<Result<Vec<_>>>()?, 12, ""));
+    reply.put("needs", look.fit(needs.iter().map(|t| tasks::line(view, t, "")).collect::<Result<Vec<_>>>()?, 12, ""));
     let landed: Vec<Change> = view.all("WHERE task = ?1 ORDER BY id DESC LIMIT 20", (id,))?;
     reply.put("landed", look.fit(landed.iter().map(change_line), 8, ""));
     Ok(reply)
@@ -279,34 +271,43 @@ fn said(look: &Look, thing: &Ref) -> Result<Vec<String>> {
 /// The whole chat, or what was said before a message.
 pub fn chat(look: &Look, before: Option<MessageId>) -> Result<Reply> {
     const PAGE: usize = 20;
-    let messages = chat::messages(look.view, before, PAGE + 1)?;
-    if let Some(last) = messages.last() {
-        // One more than are shown says that there are more.
-        look.heard.set(Some((messages[messages.len().saturating_sub(PAGE)].id, last.id)));
+    // One more than are shown says that there are more.
+    let mut messages = chat::messages(look.view, before, PAGE + 1)?;
+    messages.reverse();
+    let (mut shown, left) = look.portion(old_lines(look, &messages)?, PAGE);
+    if let Some(oldest) = shown.len().checked_sub(1).map(|last| messages[last].id) {
+        // Whatever there was no room for is still news.
+        *look.heard.borrow_mut() = messages[..shown.len()].iter().map(|m| m.id).collect();
+        if left > 0 {
+            shown.push(format!("older: {}", look.how(&format!("chat:{oldest}"))));
+        }
     }
-    let older = messages.first().map(|first| format!("show chat:{}", MessageId(first.id.0 + 1))).unwrap_or_default();
-    Ok(reply! { "chat": lines(look, &messages, PAGE, &older)? })
+    shown.reverse();
+    Ok(reply! { "chat": shown })
 }
 
 /// A message with what it answers and what was answered.
 fn message(look: &Look, id: MessageId) -> Result<Reply> {
     let m = look.view.message(id)?;
-    look.heard.set(Some((id, id)));
+    look.heard.borrow_mut().push(id);
     let line = |m: &Message, most| talk::line(look.view, m, &look.who.name, most);
     let replies: Vec<Message> = look.view.all("WHERE reply_to = ?1 ORDER BY id LIMIT 50", (id,))?;
     Ok(reply! {
         "answers": m.reply_to.map(|id| look.view.message(id)).transpose()?.map(|m| line(&m, 600)).transpose()?,
-        "message": line(&m, 4000)?,
+        "message": line(&m, talk::MOST_LETTERS)?,
         "replies": look.fit(replies.iter().map(|m| line(m, 600)).collect::<Result<Vec<_>>>()?, 20, ""),
     })
 }
 
 /// The newest of these messages that there is room for, in the order in which they were said.
 fn lines(look: &Look, messages: &[Message], most: usize, more: &str) -> Result<Vec<String>> {
-    let lines = messages.iter().rev().take(most + 1).map(|m| talk::line(look.view, m, &look.who.name, talk::MOST_OF_OLD)).collect::<Result<Vec<_>>>()?;
-    let mut lines = look.fit(lines, most, more);
+    let mut lines = look.fit(old_lines(look, messages.iter().rev().take(most + 1))?, most, more);
     lines.reverse();
     Ok(lines)
+}
+
+fn old_lines<'m>(look: &Look, messages: impl IntoIterator<Item = &'m Message>) -> Result<Vec<String>> {
+    messages.into_iter().map(|m| talk::line(look.view, m, &look.who.name, talk::MOST_OF_OLD)).collect()
 }
 
 /// An earlier state of some work, and what is different now.

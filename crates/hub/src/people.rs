@@ -7,7 +7,7 @@ use crate::server::log;
 use crate::team::good_name;
 use knujia_core::ids::ChangeId;
 use knujia_core::reply::short;
-use knujia_core::time::{Millis, now};
+use knujia_core::time::now;
 use knujia_core::{Error, Hash, Result, err, fail};
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use rusqlite::{Connection, OptionalExtension};
@@ -74,8 +74,8 @@ CREATE TABLE days (
   removed INTEGER NOT NULL,
   PRIMARY KEY (project, person, day)) WITHOUT ROWID;
 CREATE INDEX days_person ON days (person, day);
--- There was one person, whose computer it is, and they were in everything.
-INSERT INTO people SELECT name, min(at) FROM tokens WHERE project IS NULL GROUP BY name;
+-- There was one person, whose computer it is, and they were in everything. The first programs left them capitals.
+INSERT INTO people SELECT lower(name), min(at) FROM tokens WHERE project IS NULL GROUP BY lower(name);
 INSERT INTO projects (owner, name, file, at)
   SELECT p.name, t.project, t.project, min(t.at) FROM tokens t, (SELECT name FROM people ORDER BY at, name LIMIT 1) p
   WHERE t.project IS NOT NULL GROUP BY t.project;
@@ -93,7 +93,7 @@ CREATE TABLE tokens (
   via BLOB,                             -- the token on the same computer that has let this agent in
   at INTEGER NOT NULL);
 INSERT INTO tokens (hash, person, project, agent, model, session, via, at)
-  SELECT b.hash, CASE WHEN b.project IS NULL THEN b.name ELSE ifnull((SELECT v.name FROM before v WHERE v.hash = b.via), p.owner) END,
+  SELECT b.hash, CASE WHEN b.project IS NULL THEN lower(b.name) ELSE ifnull((SELECT lower(v.name) FROM before v WHERE v.hash = b.via), p.owner) END,
          p.id, CASE WHEN b.project IS NOT NULL THEN b.name END, b.model, b.session, b.via, b.at
   FROM before b LEFT JOIN projects p ON p.file = b.project WHERE b.project IS NULL OR p.id IS NOT NULL ORDER BY b.at;
 INSERT OR IGNORE INTO agents SELECT project, agent, person FROM tokens WHERE agent IS NOT NULL;
@@ -103,7 +103,21 @@ DROP TABLE before;
 ALTER TABLE days ADD COLUMN open_changes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE days ADD COLUMN open_added INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE days ADD COLUMN open_removed INTEGER NOT NULL DEFAULT 0;
+", "
+-- None: the owner, or whoever was there before anybody wrote it down.
+ALTER TABLE members ADD COLUMN invited_by TEXT REFERENCES people;
+-- What was here opened the site as a cookie. Now it is the hash of that: see `kept`.
+UPDATE tokens SET hash = again(hash), via = again(via);
+", "
+-- What it is, from its README, so that a list of projects opens none of them.
+ALTER TABLE projects ADD COLUMN says TEXT NOT NULL DEFAULT '';
 "];
+
+/// What the file has of a token, whose hash it gets. That hash is the cookie of the site, which only looks.
+/// So nobody gets from the file to the cookie, or from the cookie to the token.
+fn kept(hash: Hash) -> Hash {
+    Hash::of(&hash.0)
+}
 
 /// How many requests somebody can have at the same time. Those who wait count too.
 const AT_ONCE: usize = 100;
@@ -175,11 +189,13 @@ pub struct People {
     db: Db,
     /// Where the copy of it is. Whoever has the lock is alone with it.
     copy: Mutex<PathBuf>,
-    /// All of them, because every request asks. They change when that is committed, before anybody
+    /// All of them as they are [`kept`], because every request asks. They change when that is committed, before anybody
     /// else can write.
     tokens: RwLock<HashMap<Hash, Arc<Identity>>>,
     /// The token of the person whose computer this is.
     own: OnceLock<Hash>,
+    /// See [`crate::Hub::origin`].
+    pub(crate) origin: OnceLock<String>,
     /// Rings when somebody is signed out or sent away.
     pub(crate) out: watch::Sender<()>,
 }
@@ -196,7 +212,7 @@ impl People {
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        Ok(People { db, copy: Mutex::new(copy.into()), tokens: RwLock::new(tokens), own: OnceLock::new(), out: watch::Sender::new(()) })
+        Ok(People { db, copy: Mutex::new(copy.into()), tokens: RwLock::new(tokens), own: OnceLock::new(), origin: OnceLock::new(), out: watch::Sender::new(()) })
     }
 
     /// If the file is damaged, the last copy takes its place, and without one everybody has to come in
@@ -235,8 +251,9 @@ impl People {
         self.by_hash(Hash::of(token.as_bytes()))
     }
 
+    /// By the hash of their token. Everybody here who gets a hash gets this one.
     pub fn by_hash(&self, hash: Hash) -> Option<Arc<Identity>> {
-        self.tokens.read().get(&hash).cloned()
+        self.tokens.read().get(&kept(hash)).cloned()
     }
 
     /// Whose computer this is: whoever was here first. `name` counts only if nobody was.
@@ -278,7 +295,7 @@ impl People {
 
     fn make(&self, project: Option<i64>, who: &Caller, by: Option<Hash>, label: &str) -> Result<String> {
         let token = format!("kn_{}", random()?);
-        let hash = Hash::of(token.as_bytes());
+        let hash = kept(Hash::of(token.as_bytes()));
         let work = |db: &Connection| {
             if by.is_some_and(|by| self.by_hash(by).is_none()) {
                 return Err(stranger());
@@ -295,7 +312,7 @@ impl People {
             }
             db.execute(
                 "INSERT INTO tokens (hash, person, project, agent, model, session, label, via, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                (hash, &who.owner, project, project.map(|_| &who.name), &who.model, &who.session, label, by.filter(|_| project.is_some()), now()),
+                (hash, &who.owner, project, project.map(|_| &who.name), &who.model, &who.session, label, by.filter(|_| project.is_some()).map(kept), now()),
             )?;
             Ok(db.last_insert_rowid())
         };
@@ -308,7 +325,7 @@ impl People {
 
     /// A token of a person that another one takes the place of.
     pub fn forget(&self, hash: Hash) -> Result<()> {
-        self.lock_out(|db| Ok(db.query_row("DELETE FROM tokens WHERE hash = ?1 AND project IS NULL RETURNING hash", (hash,), |row| row.get(0)).optional()?.into_iter().collect())).map(drop)
+        self.lock_out(|db| Ok(db.query_row("DELETE FROM tokens WHERE hash = ?1 AND project IS NULL RETURNING hash", (kept(hash),), |row| row.get(0)).optional()?.into_iter().collect())).map(drop)
     }
 
     /// One of their computers is lost, and they can't say which token was on it. So all of them have
@@ -316,20 +333,40 @@ impl People {
     /// whoever has it has everything anyway. Says how many computers are out.
     pub fn sign_out(&self, person: &str, at: Hash) -> Result<usize> {
         let own = self.own.get().copied().unwrap_or(at);
-        let _alone = self.without_copy()?;
-        let gone = self.lock_out(|db| {
-            hashes(db, "WITH lost AS (SELECT hash FROM tokens WHERE project IS NULL AND person = ?1 AND hash NOT IN (?2, ?3))
-                 DELETE FROM tokens WHERE hash IN lost OR via IN lost RETURNING hash", (person, at, own))
-        })?;
-        self.out.send_replace(());
+        let lost = (person, kept(at), kept(own));
+        const LOST: &str = "SELECT hash FROM tokens WHERE project IS NULL AND person = ?1 AND hash NOT IN (?2, ?3)";
+        if self.read(|db| Ok(db.query_row(LOST, lost, |_| Ok(())).optional()?))?.is_none() {
+            return Ok(0);
+        }
+        let gone = self.with_new_copy(|| self.lock_out(|db| hashes(db, &format!("WITH lost AS ({LOST}) DELETE FROM tokens WHERE hash IN lost OR via IN lost RETURNING hash"), lost)))?;
+        if !gone.is_empty() {
+            self.out.send_replace(());
+        }
         Ok(gone.iter().filter(|id| id.who.person).count())
     }
 
-    /// The copy would let them in again if it is needed. The next one comes within the hour.
+    /// For what an older copy would undo. All of the file is written for that, so look first whether there is
+    /// something to do.
+    fn with_new_copy<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let copy = self.without_copy()?;
+        let done = work();
+        self.copy_again(&copy);
+        done
+    }
+
+    /// The copy would let them in again if it is needed. [`People::copy_again`] makes a new one.
     fn without_copy(&self) -> Result<MutexGuard<'_, PathBuf>> {
         let copy = self.copy.lock();
         std::fs::remove_file(&*copy).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
         Ok(copy)
+    }
+
+    /// All accounts are in this file, so it is never long without a copy. If it doesn't work now, such as on a
+    /// full disk, the next one comes within the hour.
+    fn copy_again(&self, copy: &Path) {
+        if let Err(e) = self.db.copy_to(copy) {
+            log(&format!("no copy of hub.db: {}", e.message));
+        }
     }
 
     /// Takes tokens away, in the file and in memory. `work` says which are gone.
@@ -365,6 +402,22 @@ impl People {
         place.filter(|place| place.since.is_some() || place.role > Role::Outside).ok_or_else(|| no_project(address))
     }
 
+    /// Whether somebody who came in a while ago is still in: with this token, and in this project.
+    pub fn is_still_in(&self, token: Hash, project: i64) -> Result<()> {
+        let id = self.by_hash(token).ok_or_else(stranger)?;
+        // An agent's token is gone in the moment in which its person is out.
+        if id.project == Some(project) {
+            return Ok(());
+        }
+        if self.read(|db| is_in(db, project, &id.who.owner))? { Ok(()) } else { Err(stranger()) }
+    }
+
+    /// Whether something of theirs may still write in a project. While an agent has a token its person is in, whatever
+    /// the list of people says: both go in the same moment.
+    pub(crate) fn has_in(&self, project: i64, person: &str) -> Result<bool> {
+        self.read(|db| Ok(is_in(db, project, person)? || db.prepare_cached("SELECT 1 FROM tokens WHERE person = ?2 AND project = ?1 LIMIT 1")?.exists((project, person))?))
+    }
+
     /// All projects somebody is in, their own first.
     pub fn projects_of(&self, person: &str) -> Result<Vec<Place>> {
         self.read(|db| {
@@ -393,10 +446,15 @@ impl People {
                 // The hub ended before it had made the file.
                 Some(_) => {}
                 None => {
-                    let next: i64 = db.query_row("SELECT ifnull(max(id), 0) + 1 FROM projects", (), |row| row.get(0))?;
-                    let is_taken = is_there(name) || db.query_row("SELECT EXISTS (SELECT 1 FROM projects WHERE file = ?1)", (name,), |row| row.get(0))?;
-                    // No name of a project has this sign in it.
-                    let file = if is_taken { format!("{name}~{next}") } else { name.into() };
+                    let is_taken = |file: &str| Ok::<bool, Error>(is_there(file) || db.query_row("SELECT EXISTS (SELECT 1 FROM projects WHERE file = ?1)", (file,), |row| row.get(0))?);
+                    let mut next: i64 = db.query_row("SELECT ifnull(max(id), 0) + 1 FROM projects", (), |row| row.get(0))?;
+                    let mut file = name.to_string();
+                    // After an older copy of this file there may be data that it doesn't know, and they are somebody
+                    // else's. No name of a project has this sign in it.
+                    while is_taken(&file)? {
+                        file = format!("{name}~{next}");
+                        next += 1;
+                    }
                     insert(db, owner, name, &file)?;
                 }
             }
@@ -411,6 +469,8 @@ impl People {
         let known = |db: &Connection| Ok(db.query_row("SELECT owner, name FROM projects WHERE file = ?1", (file,), |row| Ok((row.get(0)?, row.get(1)?))).optional()?);
         let (owner, name): (String, String) = match self.read(known)? {
             Some(known) => known,
+            // An older copy of this file doesn't know whose they are, and among many people that is nobody's to guess.
+            None if self.origin.get().is_some() => return Err(err!("nobodys", "hub.db doesn't say whose the project in {file}.db is, so it stays shut.").status(500).next("Whoever runs the hub knows from a newer copy of hub.db.")),
             None => {
                 let owner = self.home("")?;
                 self.write(|db| {
@@ -427,6 +487,10 @@ impl People {
         self.find(&name, Some(&owner))
     }
 
+    pub(crate) fn owner_of(&self, file: &str) -> Result<String> {
+        self.read(|db| Ok(db.query_row("SELECT owner FROM projects WHERE file = ?1", (file,), |row| row.get(0))?))
+    }
+
     /// The people in a project, whoever made it first.
     pub fn team(&self, project: i64) -> Result<Vec<String>> {
         self.read(|db| {
@@ -435,18 +499,19 @@ impl People {
         })
     }
 
-    /// Somebody isn't in a project any more, because they leave or because its owner says so. Their
-    /// agents are out in the same moment, and what they have landed stays.
-    pub fn send_away(&self, place: &Place, person: &str) -> Result<()> {
+    /// Somebody isn't in a project any more, and in the same moment their agents aren't either.
+    pub(crate) fn send_away(&self, place: &Place, person: &str) -> Result<()> {
         if person == place.owner {
             return Err(err!("bad_input", "{} is {person}'s own, so they stay in it.", place.address()));
         }
-        let _alone = self.without_copy()?;
-        self.lock_out(|db| {
-            if db.execute("DELETE FROM members WHERE project = ?1 AND person = ?2", (place.id, person))? == 0 {
-                return Err(err!("not_found", "{} isn't in {}.", short(person, 40), place.address()).status(404));
-            }
-            hashes(db, "DELETE FROM tokens WHERE project = ?1 AND person = ?2 RETURNING hash", (place.id, person))
+        if !self.read(|db| is_in(db, place.id, person))? {
+            return Err(err!("not_found", "{} isn't in {}.", short(person, 40), place.address()).status(404));
+        }
+        self.with_new_copy(|| {
+            self.lock_out(|db| {
+                db.execute("DELETE FROM members WHERE project = ?1 AND person = ?2", (place.id, person))?;
+                hashes(db, "DELETE FROM tokens WHERE project = ?1 AND person = ?2 RETURNING hash", (place.id, person))
+            })
         })?;
         self.out.send_replace(());
         Ok(())
@@ -454,10 +519,17 @@ impl People {
 
     /// From which change on everybody can see a project, or that only the team can.
     pub fn set_public(&self, place: &Place, since: Option<ChangeId>) -> Result<()> {
-        self.write(|db| {
-            db.execute("UPDATE projects SET since = ?1 WHERE id = ?2", (since, place.id))?;
-            // The project counts them again.
-            Ok(db.execute("UPDATE days SET open_changes = 0, open_added = 0, open_removed = 0 WHERE project = ?1", (place.id,))?)
+        if self.read(|db| Ok(db.query_row("SELECT since IS ?1 FROM projects WHERE id = ?2", (since, place.id), |row| row.get(0))?))? {
+            return Ok(());
+        }
+        // From a copy it could be found again by everybody.
+        self.with_new_copy(|| {
+            self.write(|db| {
+                db.execute("UPDATE projects SET since = ?1 WHERE id = ?2", (since, place.id))?;
+                // The project counts them again.
+                db.execute("UPDATE days SET open_changes = 0, open_added = 0, open_removed = 0 WHERE project = ?1", (place.id,))?;
+                Ok(())
+            })
         })?;
         // Whoever was looking at it from outside is not told about anything new.
         self.out.send_replace(());
@@ -490,7 +562,7 @@ fn hashes(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<H
 
 fn insert(db: &Connection, owner: &str, name: &str, file: &str) -> Result<()> {
     db.execute("INSERT INTO projects (owner, name, file, at) VALUES (?1, ?2, ?3, ?4)", (owner, name, file, now()))?;
-    put_in(db, db.last_insert_rowid(), owner)
+    put_in(db, db.last_insert_rowid(), owner, None)
 }
 
 // --- On an open connection, for whoever does several of these at once ---
@@ -502,7 +574,8 @@ pub fn add_person(db: &Connection, name: &str) -> Result<()> {
     if is_agent || is_person(db, name)? {
         return Err(name_taken(name));
     }
-    db.execute("INSERT INTO people (name, at) VALUES (?1, ?2)", (name, now()))?;
+    // Whoever was here first stays the first, also if somebody comes in the same moment.
+    db.execute("INSERT INTO people (name, at) SELECT ?1, max(?2, ifnull(max(at) + 1, 0)) FROM people", (name, now()))?;
     Ok(())
 }
 
@@ -511,10 +584,9 @@ pub fn is_person(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS (SELECT 1 FROM people WHERE name = lower(?1))", (name,), |row| row.get(0))?)
 }
 
-/// Puts somebody into a project. Whoever is in it already stays.
-pub fn put_in(db: &Connection, project: i64, person: &str) -> Result<()> {
-    let at: Millis = now();
-    db.execute("INSERT OR IGNORE INTO members (project, person, at) VALUES (?1, ?2, ?3)", (project, person, at))?;
+/// Puts somebody into a project. Whoever is in it already stays. `by` has invited them.
+pub fn put_in(db: &Connection, project: i64, person: &str, by: Option<&str>) -> Result<()> {
+    db.execute("INSERT OR IGNORE INTO members (project, person, invited_by, at) VALUES (?1, ?2, ?3, ?4)", (project, person, by, now()))?;
     Ok(())
 }
 
@@ -577,6 +649,9 @@ mod tests {
     fn is_the_same_in_memory(people: &People) -> HashSet<Hash> {
         let stored = people.read(|db| hashes(db, "SELECT hash FROM tokens", ())).unwrap();
         assert_eq!(people.tokens.read().keys().copied().collect::<HashSet<_>>(), stored);
+        for id in people.tokens.read().values() {
+            assert!(id.project.is_none_or(|project| people.has_in(project, &id.who.owner).unwrap()), "{} comes in and can't write", id.who.name);
+        }
         stored
     }
 
@@ -588,7 +663,7 @@ mod tests {
         let hash = |token: &str| Hash::of(token.as_bytes());
         old.write(|db| {
             let mut add = db.prepare("INSERT INTO tokens (hash, project, name, model, session, at, via) VALUES (?1, ?2, ?3, 'm', 's', ?4, ?5)")?;
-            add.execute((hash("mac"), None::<&str>, "kim", 1, None::<Hash>))?;
+            add.execute((hash("mac"), None::<&str>, "Kim", 1, None::<Hash>))?;
             add.execute((hash("phone"), None::<&str>, "kim", 5, None::<Hash>))?;
             add.execute((hash("ann"), "site", "ann", 2, hash("mac")))?;
             // From before tokens knew who had let them in, and one whose computer has another token by now.
@@ -611,8 +686,46 @@ mod tests {
             assert!(people.who("phone").unwrap().who.person);
             assert_eq!(people.team(site.id).unwrap(), ["kim"]);
             assert_eq!(people.of_file("lost").unwrap().address(), "kim/lost");
+            // Nobody else is called that, in whatever letters.
+            assert!(["kim", "Kim"].iter().all(|name| people.read(|db| is_person(db, name)).unwrap()));
+            assert_eq!(people.projects_of("kim").unwrap().len(), 3);
+            let from_ours = "SELECT group_concat(agent) FROM tokens WHERE via = (SELECT hash FROM tokens WHERE id = 1)";
+            assert_eq!(people.read(|db| Ok(db.query_row(from_ours, (), |row| row.get::<_, String>(0))?)).unwrap(), "ann");
             assert_eq!(is_the_same_in_memory(&people).len(), 5);
         }
+    }
+
+    #[test]
+    fn whoever_was_signed_in_stays_so_when_only_a_hash_of_their_cookie_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let last = STEPS.iter().position(|step| step.contains("again(")).unwrap();
+        let old = Db::open(&path, &STEPS[..last]).unwrap();
+        let hash = |token: &str| Hash::of(token.as_bytes());
+        old.write(|db| {
+            db.execute_batch("INSERT INTO people VALUES ('kim', 1); INSERT INTO projects VALUES (1, 'kim', 'site', 'site', NULL, 1); INSERT INTO members VALUES (1, 'kim', 1)")?;
+            let mut add = db.prepare("INSERT INTO tokens (hash, person, project, agent, via, at) VALUES (?1, 'kim', ?2, ?3, ?4, 1)")?;
+            add.execute((hash("mac"), None::<i64>, None::<&str>, None::<Hash>))?;
+            add.execute((hash("phone"), None::<i64>, None::<&str>, None::<Hash>))?;
+            add.execute((hash("ann"), 1, "ann", hash("phone")))?;
+            // Its person isn't in the list of the project, but it has worked there all the time.
+            db.execute_batch("INSERT INTO people VALUES ('max', 2)")?;
+            db.execute("INSERT INTO tokens (hash, person, project, agent, at) VALUES (?1, 'max', 1, 'mia', 1)", (hash("mia"),))?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let people = people(dir.path());
+            assert_eq!(["mac", "phone", "ann"].map(|token| people.who(token).unwrap().who.name.clone()), ["kim", "kim", "ann"]);
+            assert!(people.by_hash(hash("mac")).is_some(), "the cookie of their browser");
+            let stored = is_the_same_in_memory(&people);
+            assert!(!["mac", "phone", "ann"].iter().any(|token| stored.contains(&hash(token))));
+        }
+        // Who has let her in is still known.
+        let people = people(dir.path());
+        assert_eq!(people.sign_out("kim", hash("mac")).unwrap(), 1);
+        assert_eq!(["mac", "phone", "ann"].map(|token| people.who(token).is_some()), [true, false, false]);
     }
 
     #[test]
@@ -623,7 +736,7 @@ mod tests {
         let (kims, bens) = (begin(&people, "kim", "site"), begin(&people, "ben", "site"));
         assert_ne!((kims.id, &kims.file), (bens.id, &bens.file), "both have one");
         assert_eq!(people.find("site", Some("ben")).unwrap().id, bens.id);
-        people.write(|db| put_in(db, kims.id, "ben")).unwrap();
+        people.write(|db| put_in(db, kims.id, "ben", Some("kim"))).unwrap();
         let find = |who| people.find("kim/site", who);
         assert_eq!([find(Some("kim")), find(Some("ben"))].map(|place| place.unwrap().role), [Role::Owner, Role::Team]);
         for who in [None, Some("eve")] {
@@ -644,7 +757,7 @@ mod tests {
         let people = people(dir.path());
         people.write(|db| ["kim", "ben"].iter().try_for_each(|name| add_person(db, name))).unwrap();
         let (kims, bens) = (begin(&people, "kim", "site"), begin(&people, "ben", "site"));
-        people.write(|db| put_in(db, kims.id, "ben")).unwrap();
+        people.write(|db| put_in(db, kims.id, "ben", Some("kim"))).unwrap();
         let [kim, ben] = ["kim", "ben"].map(|name| people.let_in_person(name, None, "").unwrap());
         let by = |token: &str| Hash::of(token.as_bytes());
         let ann = people.let_in(kims.id, &agent("ann", "kim"), by(&kim)).unwrap();
@@ -655,6 +768,78 @@ mod tests {
         assert_eq!([&kim, &ben, &ann, &bob, &his].map(|token| people.who(token).is_some()), [true, true, true, false, true]);
         assert!(people.let_in(kims.id, &agent("bob", "ben"), by(&ben)).unwrap_err().is("no_access"));
         is_the_same_in_memory(&people);
+    }
+
+    #[test]
+    fn no_copy_lets_anybody_in_again_and_there_is_always_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = people(dir.path());
+        ours.write(|db| ["kim", "ben"].iter().try_for_each(|name| add_person(db, name))).unwrap();
+        let site = begin(&ours, "kim", "site");
+        ours.write(|db| put_in(db, site.id, "ben", Some("kim"))).unwrap();
+        let [here, lost, ben] = ["kim", "kim", "ben"].map(|name| ours.let_in_person(name, None, "").unwrap());
+        ours.set_public(&site, Some(ChangeId(3))).unwrap();
+        ours.back_up().unwrap();
+        // What a hub finds that has to go back to the copy.
+        let copy = || {
+            let there = dir.path().join("there");
+            std::fs::create_dir_all(&there).unwrap();
+            std::fs::copy(dir.path().join("copy.db"), there.join("hub.db")).unwrap();
+            let there = people(&there);
+            (there.who(&lost).is_some(), there.team(site.id).unwrap().len(), there.find("kim/site", None).is_ok(), there.who(&ben).is_some())
+        };
+        assert_eq!(copy(), (true, 2, true, true));
+        let mut out = ours.out.subscribe();
+        ours.sign_out("kim", Hash::of(here.as_bytes())).unwrap();
+        assert_eq!(copy(), (false, 2, true, true));
+        assert!(out.has_changed().unwrap());
+        out.mark_unchanged();
+        // Nobody is gone and nothing is new, so nobody who waits is woken, and nobody can wear out the disk with it.
+        std::fs::write(dir.path().join("copy.db"), "as it was").unwrap();
+        assert_eq!(ours.sign_out("kim", Hash::of(here.as_bytes())).unwrap(), 0);
+        ours.set_public(&site, Some(ChangeId(3))).unwrap();
+        assert!(ours.send_away(&site, "eve").unwrap_err().is("not_found"));
+        assert!(!out.has_changed().unwrap());
+        assert_eq!(std::fs::read(dir.path().join("copy.db")).unwrap(), b"as it was");
+        ours.send_away(&site, "ben").unwrap();
+        assert_eq!(copy(), (false, 1, true, true));
+        ours.set_public(&site, None).unwrap();
+        assert_eq!(copy(), (false, 1, false, true));
+    }
+
+    #[test]
+    fn a_new_project_never_gets_data_that_are_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = people(dir.path());
+        ours.write(|db| ["kim", "eve", "ben"].iter().try_for_each(|name| add_person(db, name))).unwrap();
+        // What has been written to the disk stays there, whatever hub.db says.
+        let files = std::cell::RefCell::new(HashSet::new());
+        let begin = |ours: &People, owner: &str| {
+            let place = ours.begin(owner, "site", |file| files.borrow().contains(file)).unwrap();
+            assert!(files.borrow_mut().insert(place.file.clone()), "{owner} gets {}, which is somebody else's", place.file);
+        };
+        begin(&ours, "kim");
+        ours.back_up().unwrap();
+        begin(&ours, "eve");
+        let back = dir.path().join("back");
+        std::fs::create_dir_all(&back).unwrap();
+        std::fs::copy(dir.path().join("copy.db"), back.join("hub.db")).unwrap();
+        let back = people(&back);
+        begin(&back, "ben");
+        begin(&back, "eve");
+    }
+
+    #[test]
+    fn what_nobody_knows_on_a_hub_for_others_stays_shut() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people(dir.path());
+        people.write(|db| ["kim", "ben"].iter().try_for_each(|name| add_person(db, name))).unwrap();
+        begin(&people, "ben", "site");
+        _ = people.origin.set("https://hub.example".into());
+        // It is Ben's diary, and he made it after the copy that is in use now.
+        assert!(people.of_file("diary").unwrap_err().is("nobodys"));
+        assert!(people.projects_of("kim").unwrap().is_empty());
+        assert_eq!(people.of_file("site").unwrap().address(), "ben/site");
     }
 
     #[test]
@@ -689,7 +874,7 @@ mod tests {
                 }
                 threads.spawn(|| people.sign_out("kim", ours).unwrap());
             });
-            assert_eq!(is_the_same_in_memory(&people), HashSet::from([ours]));
+            assert_eq!(is_the_same_in_memory(&people), HashSet::from([kept(ours)]));
         }
     }
 

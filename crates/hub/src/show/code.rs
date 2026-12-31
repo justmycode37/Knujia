@@ -175,10 +175,6 @@ fn why(look: &Look, f: &File, s: Option<&Symbol>, lines: &Lines, reply: &mut Rep
         list.push(format!("earlier: {}", some(story[3..].iter().map(|s| s.change.id), 8)));
     }
     reply.put("why", look.fit(list, 4, ""));
-    // The words of the person are what all of it is for.
-    if look.is_inside() {
-        reply.put("wished_for", things::wish(look.view, story.first().and_then(|s| s.change.task))?);
-    }
     Ok(())
 }
 

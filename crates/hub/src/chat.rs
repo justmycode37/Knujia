@@ -3,7 +3,7 @@
 
 use crate::project::{Project, View};
 use crate::rows::*;
-use crate::talk::{self, MOST_OF_OLD};
+use crate::talk::{self, MOST_OF_OLD, Names};
 use knujia_core::ids::*;
 use knujia_core::reply::short;
 use knujia_core::time::{Millis, now};
@@ -16,8 +16,9 @@ pub struct Said {
     pub id: MessageId,
     pub by: Voice,
     pub text: String,
-    /// The `@names` in the text that really are somebody here, as they are written there.
-    pub names: Vec<String>,
+    /// The `@names` in the text that really are somebody here: as they are written there, and who that is.
+    pub names: Vec<(String, String)>,
+    pub is_for_all: bool,
     /// T4, S12, C12 or a path, and nothing if it is about nothing.
     pub about: Vec<String>,
     pub answers: Option<Quote>,
@@ -44,12 +45,14 @@ pub struct Quote {
 /// The newest messages of everybody, or those before one, the oldest first. What the hub says is for one
 /// agent and in no chat.
 pub fn page(view: &View, before: Option<MessageId>, most: usize) -> Result<Vec<Said>> {
-    messages(view, before, most)?.iter().map(|m| said(view, m)).collect()
+    let names = Names::read(view)?;
+    messages(view, before, most)?.iter().map(|m| said(view, &names, m)).collect()
 }
 
 /// What was said about one thing, the oldest first.
 pub fn page_about(view: &View, thing: &Ref) -> Result<Vec<Said>> {
-    about_thing(view, thing)?.iter().map(|m| said(view, m)).collect()
+    let names = Names::read(view)?;
+    about_thing(view, thing)?.iter().map(|m| said(view, &names, m)).collect()
 }
 
 pub fn messages(view: &View, before: Option<MessageId>, most: usize) -> Result<Vec<Message>> {
@@ -58,12 +61,13 @@ pub fn messages(view: &View, before: Option<MessageId>, most: usize) -> Result<V
     Ok(found)
 }
 
-fn said(view: &View, m: &Message) -> Result<Said> {
+fn said(view: &View, names: &Names, m: &Message) -> Result<Said> {
     let answers = m.reply_to.map(|id| view.message(id)).transpose()?.filter(|m| !m.sender.is_empty());
     Ok(Said {
         id: m.id,
         by: Voice { is_person: view.is_person(&m.sender)?, owner: talk::owner(view, &m.sender)?, name: m.sender.clone() },
-        names: talk::mentions(&m.text).into_iter().filter_map(|name| talk::somebody(view, name).transpose().map(|found| found.map(|_| name.into()))).collect::<Result<_>>()?,
+        names: talk::mentions(&m.text).into_iter().filter_map(|name| Some((name.into(), names.find(name)?.into()))).collect(),
+        is_for_all: talk::is_for_all(m),
         about: m.target.split(", ").filter(|thing| !["", talk::ALL].contains(thing)).map(String::from).collect(),
         answers: answers.map(|m| Quote { id: m.id, text: short(&m.text, 200), by: m.sender }),
         at: m.at,
@@ -73,25 +77,27 @@ fn said(view: &View, m: &Message) -> Result<Said> {
 }
 
 impl Project {
-    /// Somebody has had these in front of them, all from the first to the last. So they are no news any more, and whoever
-    /// wrote them can see that they were read.
-    pub fn saw(&self, who: &str, first: MessageId, last: MessageId) -> Result<()> {
-        const THESE: &str = "FROM messages WHERE id BETWEEN ?2 AND ?3 AND sender NOT IN ('', ?1)";
+    /// Somebody has had these in front of them. So they are no news any more, and whoever wrote them can see
+    /// that they were read.
+    pub fn saw(&self, who: &str, these: &[MessageId]) -> Result<()> {
+        const THESE: &str = "FROM messages WHERE id IN (SELECT value FROM json_each(?2)) AND sender NOT IN ('', ?1)";
+        let these = serde_json::to_string(&these.iter().map(|id| id.0).collect::<Vec<_>>())?;
         // Whoever looks again and again has read most of it, and reading is free.
         let new = format!("SELECT 1 {THESE} AND NOT EXISTS (SELECT 1 FROM receipts WHERE agent = ?1 AND message = id AND read IS NOT NULL) LIMIT 1");
-        if self.read(|view| view.value::<i64>(&new, (who, first, last)))?.is_none() {
+        if self.read(|view| view.value::<i64>(&new, (who, &these)))?.is_none() {
             return Ok(());
         }
         self.write(|tx| {
             tx.run(
                 &format!(
-                    "INSERT INTO receipts (agent, message, rank, at, read) SELECT ?1, id, {}, ?4, ?4 {THESE}
+                    "INSERT INTO receipts (agent, message, rank, at, read) SELECT ?1, id, {}, ?3, ?3 {THESE}
                      ON CONFLICT (agent, message) DO UPDATE SET at = coalesce(at, excluded.at), read = coalesce(read, excluded.read)",
                     talk::rank::ALL
                 ),
-                (who, first, last, now()),
-            )
-            .map(drop)
+                (who, &these, now()),
+            )?;
+            // A person who has read it needs no agent to tell them.
+            tx.run("DELETE FROM receipts WHERE agent = ?1 AND message IN (SELECT value FROM json_each(?2))", (talk::any_of(who), &these)).map(drop)
         })
     }
 }

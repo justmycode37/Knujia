@@ -122,7 +122,7 @@ fn replay(seed: u64, arrivals: &[(u32, usize)], by_chance: &dyn Fn(&mut Dice, us
                     work::open(tx, &mut w)?;
                 }
                 works.insert(*work, w.id);
-                let words = Words { summary: name.clone(), why: "-".into(), ruled_out: String::new(), people: String::new(), proof: vec![] };
+                let words = Words { summary: name.clone(), why: "-".into(), ruled_out: String::new(), proof: vec![] };
                 Ok(hand_in(tx, &w, "", words, true, Map::new())?.id)
             }).unwrap();
             open.insert(id, (time, name));

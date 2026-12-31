@@ -1,5 +1,6 @@
 //! What agents live through on an ordinary day.
 
+use crate::attack::token;
 use crate::player::{Mcp, wait_for};
 use crate::world::{World, finish};
 use crate::{command, truth};
@@ -122,17 +123,26 @@ fn hubs_that_begin_at_the_same_moment_each_get_a_port() {
     assert!(all.iter().all(|(_, ok)| *ok) && ports.len() == all.len(), "{all:?}");
 }
 
-/// Somebody deletes the home to start over.
+/// Somebody deletes what the hub has, to start over.
 #[test]
 fn a_hub_whose_home_is_gone_ends_and_the_next_one_has_the_new_home_for_itself() {
     let world = World::with(&[("a.txt", "a\n")]);
-    fs::rename(world.home(), world.dir.with_file_name("trash")).unwrap();
+    let kim = world.agent("kim");
+    kim.start("Go on");
+    let save = |token: &str| world.post(token, "here/save", &json!({ "dir": kim.dir, "args": {}, "quick": false }).to_string());
+    // Now its keeper asks the hub by a new connection.
+    assert_eq!(save("another").0, 403);
+    let hub = world.home().join("hub");
+    fs::rename(&hub, world.dir.with_file_name("trash")).unwrap();
     // Another hub is in its place before the old one has noticed.
-    let new = ["hub.pid", "hub.db-wal", "projects/p.db", "projects/p.db-wal"].map(|file| world.home().join("hub").join(file));
-    fs::create_dir_all(world.home().join("hub/projects")).unwrap();
+    let new = ["hub.pid", "hub.db-wal", "projects/p.db", "projects/p.db-wal"].map(|file| hub.join(file));
+    fs::create_dir_all(hub.join("projects")).unwrap();
     new.iter().for_each(|file| fs::write(file, "new").unwrap());
+    // The keeper finds no hub any more, and doesn't start one. If this comes too late, nobody answers.
+    _ = std::thread::scope(|scope| scope.spawn(|| save(&token(&kim))).join());
     wait_for("the end of the old hub", || world.has_ended().is_some());
-    assert!(new.iter().all(|file| fs::read_to_string(file).unwrap() == "new"));
+    let now = new.each_ref().map(|file| fs::read(file).map(|text| String::from_utf8_lossy(&text[..text.len().min(40)]).into_owned()));
+    assert!(now.iter().all(|text| text.as_ref().is_ok_and(|text| text == "new")), "{now:?}");
     fs::remove_dir_all(world.home()).unwrap();
     assert!(world.ok(&["open", "--print"]).contains("/in/"));
 }
@@ -273,4 +283,39 @@ fn whoever_waits_wakes_up_when_what_a_task_needs_has_landed() {
         assert!(begun["task"].as_str().is_some_and(|task| task.ends_with("Second")), "{begun}");
     });
     assert_eq!(ben.read("a.txt"), "b\n");
+}
+
+#[test]
+fn what_a_program_has_made_goes_as_the_hint_says() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let ann = world.agent("opus");
+    ann.start("Build");
+    ann.write("a.txt", "mine\n");
+    (0..200).for_each(|n| ann.write(&format!("web/out/{n}.js"), &format!("{n}\n")));
+    let said = ann.ok(&["save"]).to_string();
+    assert!(said.contains("write web/ into .gitignore, then undo web/ takes them out"), "{said}");
+    ann.write(".gitignore", "web/\n");
+    ann.ok(&["undo", "web/"]);
+    ann.land("Build");
+    assert_eq!(world.trunk().into_iter().collect::<Vec<_>>(), [(".gitignore".into(), "web/\n".into()), ("a.txt".into(), "mine\n".into())]);
+}
+
+#[test]
+fn every_directory_has_ports_of_its_own_where_something_listens() {
+    let world = World::with(&[("web/package.json", "{\"scripts\": {\"dev\": \"vite\"}}\n")]);
+    let ports = |name: &str| world.agent(name).ok(&["start", "Serve"])["ports"].as_str().map(String::from);
+    assert!(ports("opus").unwrap().starts_with("20000 to 20009 are yours alone"));
+    assert!(ports("neon").unwrap().starts_with("20010 to 20019 "));
+    assert!(ports("opus").unwrap().starts_with("20000 to 20009 "));
+    // A directory that is gone leaves its ports to the next one.
+    let list = world.home().join("ports.json");
+    let text = fs::read_to_string(&list).unwrap();
+    fs::write(&list, text.replace("agents/opus\"", "agents/gone\"")).unwrap();
+    assert!(ports("astra").unwrap().starts_with("20000 to 20009 "));
+    // Without them somebody can still work, and where nothing listens nobody needs any.
+    fs::write(&list, "{").unwrap();
+    assert_eq!(ports("opus"), None);
+    fs::remove_file(&list).unwrap();
+    fs::remove_file(world.desk("neon").join("web/package.json")).unwrap();
+    assert_eq!((ports("neon"), list.exists()), (None, false));
 }

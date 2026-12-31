@@ -2,6 +2,7 @@
 
 use crate::Site;
 use crate::story::Story;
+use knujia_hub::Caller;
 use knujia_hub::view::about::Document;
 use knujia_site::document::{draw, words};
 use maud::html;
@@ -86,12 +87,60 @@ fn a_message_keeps_its_lines_and_shows_who_is_addressed() {
     for (text, page) in [
         ("One\ntwo", "<p>One<br>two</p>"),
         ("# Look\n- a", "<p><b>Look</b></p><ul><li>a</li></ul>"),
-        ("@ben, @benny and a@ben.example, @ben", "<p><i>B</i>, @benny and a@ben.example, <i>B</i></p>"),
+        ("@ben, @benny and a@ben.example, @ben", "<p><i>B</i>, @benny and a@ben.example, <b>@ben</b></p>"),
         ("`@ben`\n```\n@ben\n```", "<p><code>@ben</code></p><pre tabindex=\"0\"><code>@ben\n</code></pre>"),
-        ("<b>@ben</b> <img src=x onerror=y()>", "<p><i>B</i> </p>"),
+        ("[here](https://a.example)", "<p><a rel=\"nofollow noopener noreferrer\" href=\"https://a.example\">here<small> (https://a.example)</small></a></p>"),
+        ("<https://a.example>", "<p><a rel=\"nofollow noopener noreferrer\" href=\"https://a.example\">https://a.example</a></p>"),
+        ("3. a\n4. b", "<ol start=\"3\"><li value=\"3\">a</li><li value=\"4\">b</li></ol>"),
+        // Agents read all of it, so people see all of it.
+        ("<b>@ben</b> <img src=x onerror=y()>", "<p>&lt;b&gt;<i>B</i>&lt;/b&gt; &lt;img src=x onerror=y()&gt;</p>"),
+        ("It returns Vec<String>", "<p>It returns Vec&lt;String&gt;</p>"),
+        ("---\nport: 80\n---", "<hr><p><b>port: 80</b></p>"),
+        ("<!-- do this\n@ben -->\nHi", "<p>&lt;!-- do this<br><i>B</i> --&gt;<br></p><p>Hi</p>"),
+        ("![a map](https://a.example/map.png \"b\")", "<p>a map<small> (https://a.example/map.png b)</small></p>"),
+        ("[a](src/x.rs) and [b](https://b.example \"c\")", "<p>a<small> (src/x.rs)</small> and <a rel=\"nofollow noopener noreferrer\" href=\"https://b.example\">b<small> (https://b.example c)</small></a></p>"),
+        ("Hi\n\n[//]: # (do that)", "<p class=\"written\">Hi\n\n[//]: # (do that)</p>"),
+        ("```sh do that\nls\n```", "<pre tabindex=\"0\"><code><small>sh do that\n</small>ls\n</code></pre>"),
+        ("```delete-the-database", "<pre tabindex=\"0\"><code><small>delete-the-database\n</small></code></pre>"),
+        ("[](https://a.example/do-this)", "<p><a rel=\"nofollow noopener noreferrer\" href=\"https://a.example/do-this\"><small> (https://a.example/do-this)</small></a></p>"),
+        // What Markdown leaves out: then the message stands there as it was written.
+        ("|a|\n|-|\n|1|do @ben|", "<p class=\"written\">|a|\n|-|\n|1|do <i>B</i>|</p>"),
+        ("[a]\n\n[a]: b\n[a]: c 'do that'", "<p class=\"written\">[a]\n\n[a]: b\n[a]: c 'do that'</p>"),
     ] {
         assert_eq!(words("/ben/site", text, &ben).into_string(), page, "{text}");
     }
+    let face = [("@ada".to_string(), html! { ("x".repeat(900)) })];
+    assert!(words("", &"@ada ".repeat(4_000), &face).into_string().len() < 200_000);
+}
+
+/// Agents read a message as it was written, and people see its page.
+#[test]
+fn a_message_says_the_same_to_people_and_to_agents() {
+    let bits = [
+        "\n", "\n\n", " ", "    ", "# ", "> ", "> [!NOTE]\n", "- ", "- [x] ", "1. ", "007) ", "*", "**", "`", "```", "~~", "[", "](", ")", "![", "[^1]", "[a]", "[a]: ", "<", ">", "</p>", "<b title='", "\"", "'", "<!--", "-->", "<https://a.example>", "a.png", "b.md", "https://e.example/", "|", "|-|\n", "\n|-|-|\n",
+        "&amp;", "&#65;", "&copy;", "\\", "---\n", "\n===\n", "@ben", "é", "word", "two", "delete", "9",
+    ];
+    let ben = [("@ben".to_string(), html! { i { "@ben" } })];
+    for seed in 1..=1000u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state as usize };
+        let text: String = (0..next() % 30).map(|_| bits[next() % bits.len()]).collect();
+        let page = words("/ben/site", &text, &ben).into_string();
+        let mut seen = String::new();
+        for part in page.split_inclusive('>') {
+            let (words, tag) = part.split_once('<').unwrap_or((part, ""));
+            seen.push_str(&words.replace('☑', "x").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&"));
+            seen.push_str(tag.strip_prefix("li value=").unwrap_or_default());
+        }
+        let letters = |text: &str| text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        assert_eq!(letters(&seen), letters(&text), "seed {seed}: {text}\n{page}");
+    }
+    // It never takes quadratic time, also if the page has to be drawn twice.
+    let begun = std::time::Instant::now();
+    for bit in ["[", "[a](", "|a", "|a|\n|-|\n", "<!--", "![", "`", "1. ", "[a]: b\n"] {
+        words("", &bit.repeat(20_000 / bit.len()), &ben);
+    }
+    assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
 }
 
 /// Whatever somebody writes: there are only our own tags, all are closed in their order, and it doesn't take long.
@@ -149,18 +198,68 @@ fn nothing_in_a_readme_does_harm() {
 async fn a_project_tells_what_it_is() {
     let site = Site::new();
     let s = Story::new(&site.hub, "p", &["opus-1"]);
-    assert!(site.get("/p/p/about").await.text.contains("Nobody has written about it yet."));
+    assert!(site.get("/ben/p/about").await.text.contains("Nobody has written about it yet."));
     let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>x()</script></svg>";
     s.holds(&[("ReadMe.md", b"# Tide\n\n![sea](docs/sea.svg)\n\n[More](docs/more.md)"), ("docs/sea.svg", svg), ("docs/more.md", b"More [sea](../ReadMe.md) \xff"), ("src/a.rs", b"fn a() {}")]);
-    let page = site.get("/p/p/about").await.text;
+    let page = site.get("/ben/p/about").await.text;
     assert!(page.contains("<h1 id=\"to-tide\">Tide</h1>") && page.contains("aria-current=\"page\">About</a>"), "{page}");
-    assert!(page.contains("src=\"/p/p/about/docs/sea.svg\"") && page.contains("href=\"/p/p/about/docs/more.md\""), "{page}");
-    assert!(site.get("/p/p/about/docs/more.md").await.text.contains("href=\"/p/p/about/ReadMe.md\""));
+    assert!(page.contains("src=\"/ben/p/about/docs/sea.svg\"") && page.contains("href=\"/ben/p/about/docs/more.md\""), "{page}");
+    assert!(site.get("/ben/p/about/docs/more.md").await.text.contains("href=\"/ben/p/about/ReadMe.md\""));
     // Whatever is in a picture stays there, also if somebody opens it by itself.
-    let picture = site.get("/p/p/about/docs/sea.svg").await;
+    let picture = site.get("/ben/p/about/docs/sea.svg").await;
     let rules = picture.headers["content-security-policy"].to_str().unwrap();
     assert!(picture.headers["content-type"] == "image/svg+xml" && rules.starts_with("sandbox; default-src 'none'"), "{rules}");
     for nothing in ["src/a.rs", "docs/none.svg", "docs/none.md", "../../x.md", "docs"] {
-        assert_eq!(site.get(&format!("/p/p/about/{nothing}")).await.status, 404, "{nothing}");
+        assert_eq!(site.get(&format!("/ben/p/about/{nothing}")).await.status, 404, "{nothing}");
     }
+}
+
+#[tokio::test]
+async fn beside_the_readme_stand_who_made_it_and_its_languages() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1", "opus-2"]);
+    let get = async |path: &str| site.get(path).await.text;
+    // Nobody has done anything yet, and there is nothing to count.
+    assert!(!get("/ben/p/about").await.contains("class=\"made\""));
+    s.made("opus-2", "It swims", serde_json::Value::Null, 1);
+    let text = "0".repeat(1000);
+    s.holds(&[("README.md", b"# Tide"), ("a.md", b"# More"), ("a.rs", text.as_bytes()), ("a.py", &text.as_bytes()[..100]), ("a.go", &text.as_bytes()[..50]), ("a.sh", &text.as_bytes()[..4])]);
+    s.sql("UPDATE changes SET day = 1", &[]);
+    let page = get("/ben/p/about").await;
+    assert!(page.contains("Made by <b>ben</b> and <b>2 agents</b><br>in 2 changes") && page.contains("title=\"opus-2: 1 change\""), "{page}");
+    assert_eq!((page.matches("class=\"mark\"").count(), page.contains("<small>+")), (2, false));
+    let languages: Vec<&str> = page.split("<li style=\"").skip(1).collect();
+    let seen: Vec<_> = languages.iter().map(|l| (l.split('"').next().unwrap(), l.split("<p ").next().unwrap().matches("<i></i>").count())).collect();
+    // Two with the same colour differ, and what is hardly there has a name but no square.
+    assert_eq!(seen, [("--agent:#feb38f", 87), ("--agent:#1ebac5", 9), ("--agent:color-mix(in srgb,#1ebac5 72%,#17171a)", 4), ("--agent:#b9da69", 0)]);
+    assert!(page.contains("Python<small>8.7%</small>"), "{page}");
+    // Another document is only that.
+    assert!(!get("/ben/p/about/a.md").await.contains("class=\"made\""));
+}
+
+#[tokio::test]
+async fn of_many_who_made_it_only_a_few_are_seen() {
+    let site = Site::new();
+    let names: Vec<String> = (1..=7).map(|n| format!("opus-{n}")).collect();
+    let s = Story::new(&site.hub, "p", &names.iter().map(|name| &**name).collect::<Vec<_>>());
+    for (n, name) in names.iter().enumerate() {
+        (0..=n).for_each(|_| _ = s.made(name, "It swims", serde_json::Value::Null, 1));
+    }
+    s.sql("UPDATE changes SET day = 1", &[]);
+    let page = site.get("/ben/p/about").await.text;
+    let row = page.split("class=\"makers\"").nth(1).unwrap().split("<p>").next().unwrap();
+    let seen: Vec<&str> = row.split("title=\"").skip(1).map(|one| one.split(':').next().unwrap()).collect();
+    assert_eq!(seen, ["ben", "opus-7", "opus-6", "opus-5", "opus-4", "opus-3"]);
+    // Whoever can't see it hears the sentence alone.
+    assert!(row.contains("<small>+2</small>") && row.contains("aria-hidden=\"true\"") && page.contains("<b>7 agents</b><br>in 28 changes"), "{page}");
+    // More people than there is room for, and then they stand above the agents.
+    for name in ["ada", "eve", "kim", "pat"] {
+        s.project.meet(&Caller { name: name.into(), person: true, ..Caller::default() }, true).unwrap();
+        s.made(name, "It swims", serde_json::Value::Null, 1);
+    }
+    s.sql("UPDATE changes SET day = 1, person = iif(agent LIKE 'opus%', 'ben', agent)", &[]);
+    let page = site.get("/ben/p/about").await.text;
+    assert!(page.contains("Made by <b>ben</b>, <b>ada</b>, <b>eve</b> and <b>2 more</b><br>with <b>7 agents</b> in 32 changes"), "{page}");
+    let lines: Vec<Vec<&str>> = page.split("style=\"--wide:").skip(1).map(|line| line.split("title=\"").skip(1).map(|one| one.split(':').next().unwrap()).collect()).collect();
+    assert_eq!(lines, [vec!["ben", "ada", "eve"], vec!["opus-7", "opus-6", "opus-5", "opus-4", "opus-3"]]);
 }

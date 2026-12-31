@@ -174,7 +174,6 @@ object! {
         spec: Option<String>,
         first: bool,
         needs: Vec<String>,
-        people: Option<String>,
     }
 }
 
@@ -193,21 +192,20 @@ commands! {
 
     /// Submit work to trunk (merges, checks, reviews, closes task).
     land [Desk] Land {
+        /// One sentence that non-programmers understand too.
         summary: String,
         /// Reason.
         why: String,
         ruled_out: Option<String>,
-        /// For a person's request (omit if internal): plain words (no filenames/code/ids), optional "Not: ..." line.
-        people: Option<String>,
-        /// For a person's request (omit if internal): media file/metric; "old -> new" for before/after.
+        /// If people can see a difference: media file/metric; "old -> new" for before/after.
         proof: Vec<String>,
         /// Only a step: the task stays yours.
         more: bool,
     }
 
-    /// Revert save, file, or trunk change (C12), or pull a path from C6, K12, an agent, or S5.
+    /// Revert save, file, trunk change (C12) or landing in line (S5), or pull a path from C6, K12, an agent, or S5.
     undo [Desk] Undo {
-        /// Omit for last save; K12, C12, or relative path.
+        /// Omit for last save; K12, C12, S5, or relative path.
         what: Option<String>,
         why: Option<String>,
         /// With path: restore C6 or K12, or merge edits from an agent or S5.
@@ -229,20 +227,18 @@ commands! {
         spec: Option<String>,
         first: bool,
         needs: Option<Vec<String>>,
-        /// Plain user-facing step (<=6 words).
-        people: Option<String>,
         /// open=give back, done=close without code, cancelled; omit task for current.
         state: Option<TaskWord>,
         note: Option<String>,
-        /// Person's message ID (M7) for a goal.
-        asked_in: Option<MessageId>,
-        /// Subtasks (title, spec, first, needs, people) that parent waits on.
+        /// Subtasks (title, spec, first, needs) that parent waits on.
         tasks: Vec<NewTask>,
     }
 
     /// Submit review verdict; workspace edits land on approve.
     review [Desk] Review {
         verdict: Verdict,
+        /// S5, to say changes without starting it.
+        what: Option<SubmissionId>,
         text: String,
     }
 
@@ -493,20 +489,20 @@ mod tests {
 
     #[test]
     fn two_texts_in_one_field_are_two_fields() {
-        let land = |args| read::<Land>(args).map(|l| (l.summary, l.why, l.people, l.ruled_out)).map_err(|e| e.message.clone());
-        let text = "a</summary>\n<parameter name=\"why\">b <x>\nc</why>\n<parameter name=\"people\">d</parameter>\n</invoke>\n";
-        let read = land(json!({ "summary": text, "people": "", "ruled_out": "e" }));
-        assert_eq!(read, Ok(("a".into(), "b <x>\nc".into(), Some("d".into()), Some("e".into()))));
+        let land = |args| read::<Land>(args).map(|l| (l.summary, l.why, l.ruled_out, l.proof)).map_err(|e| e.message.clone());
+        let text = "a</summary>\n<parameter name=\"why\">b <x>\nc</why>\n<parameter name=\"ruled_out\">d</parameter>\n</invoke>\n";
+        let read = land(json!({ "summary": text, "ruled_out": "", "proof": "e" }));
+        assert_eq!(read, Ok(("a".into(), "b <x>\nc".into(), Some("d".into()), vec!["e".into()])));
         // What only talks about it, names no field, or names one that has its own text stays as it is.
         for text in ["Reads <parameter name=\"why\"> too", "a</summary><parameter name=\"x\">b", "a</summary><parameter name=\"why\">b"] {
-            assert_eq!(land(json!({ "summary": text, "why": "w" })), Ok((text.into(), "w".into(), None, None)));
+            assert_eq!(land(json!({ "summary": text, "why": "w" })), Ok((text.into(), "w".into(), None, vec![])));
         }
     }
 
     #[test]
     fn errors_name_the_field() {
         assert_eq!(error::<Land>(json!({ "summary": "a" })), "\"why\" is missing.");
-        assert_eq!(error::<Land>(json!({ "people": "a" })), "\"summary\" and \"why\" are missing.");
+        assert_eq!(error::<Land>(json!({ "ruled_out": "a" })), "\"summary\" and \"why\" are missing.");
         assert_eq!(error::<Recall>(json!({ "x": 1 })), "There is no field \"x\". It takes none.");
         assert_eq!(error::<Undo>(json!({ "from": "K1" })), "There is no field \"from\". Fields: what, why, at.");
         assert_eq!(error::<Land>(json!({ "summary": "a", "why": "b", "more": 1 })), "more must be true or false.");
@@ -533,6 +529,6 @@ mod tests {
         let words: Vec<&str> = for_agents().map(|c| c.name).collect();
         assert_eq!(words, ["start", "save", "land", "undo", "say", "task", "review", "show"]);
         let chars: usize = for_agents().map(|c| c.about.len() + c.schema().to_string().len()).sum();
-        assert!(chars <= 3367, "The tools cost every conversation {chars} chars (limit 3367).");
+        assert!(chars <= 3068, "The tools cost every conversation {chars} chars (limit 3068).");
     }
 }

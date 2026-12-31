@@ -18,6 +18,7 @@ async fn main() {
     let port: u16 = args.next().and_then(|port| port.parse().ok()).expect("a port");
     let home = tempfile::tempdir().expect("a directory");
     let hub = Arc::new(Hub::open(home.path()).expect("a hub"));
+    hub.people.home("ben").expect("a person");
     let s = story::night(&hub, "knujia");
     // Our own README, with whatever it leads to.
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -27,15 +28,19 @@ async fn main() {
     let new = [("README.md", b"# Knujia\n\nIt is new.\n".as_slice()), ("docs/site.md", b"# The website\n"), ("docs/overview.md", &files[4].1), ("crates/site/src/pages.rs", b"//! The pages\nfn page() {}\n")];
     let made = s.holds(&files.each_ref().map(|(path, data)| (*path, &**data)).into_iter().filter(|(path, _)| *path != "docs/architecture.md" && *path != "README.md").chain(new).collect::<Vec<_>>());
     let task = s.task("The site has room for more");
-    for (submission, state) in [("opus-1", "open"), ("opus-3", "landed")].map(|(who, state)| (s.handed_in(who, s.work(who, Some(task), None), task, state), state)) {
+    for (submission, state) in [("Chili", "open"), ("Nacho", "landed")].map(|(who, state)| (s.handed_in(who, s.work(who, Some(task), None), task, state), state)) {
         s.sql("UPDATE submissions SET summary = 'Everything has a page of its own', why = 'One wants to send somebody a link to exactly this.', tree = (SELECT tree FROM changes WHERE id = ?2), base_tree = (SELECT tree FROM changes WHERE id = ?2 - 1) WHERE id = ?1", &[&submission, &made]);
-        for (who, at) in [("neon-1", 1), ("opus-2", 2)] {
+        for (who, at) in [("Mochi", 1), ("Fig", 2)] {
             s.sql("INSERT INTO reviews VALUES (?1, ?2, 'm', 'approve', 'Fine.', '[]', ?3)", &[&submission, &who, &at]);
         }
         if state == "landed" {
             s.sql("UPDATE changes SET submission = ?1, summary = ?3, why = ?4, ruled_out = ?5 WHERE id = ?2", &[&submission, &made, &"Once a day a check begins with nothing, so that trunk also works in a fresh copy and nothing planted there lasts", &"The auditor landed a test that wrote a file into the home of the checks, and from then on every wrong change passed, long after the test was gone. The same happens without bad will: an install that nobody asks for any more hides that a fresh copy doesn’t work.", &"A check of trunk of its own once a day, while nobody waits: more code, and what is there does it already."]);
         }
         println!("{submission}");
+    }
+    s.sql("UPDATE agents SET owner = 'ben'", &[]);
+    for (who, to, text) in [("Fig", made.to_string(), "I had tried the same with a second copy of trunk. It took twice as long."), ("ben", made.to_string(), "Does it also run while everybody sleeps? @Nacho"), ("Nacho", "M2".into(), "Yes, whenever a day is over, and only if nothing waits.")] {
+        s.say(who, &to, text);
     }
     s.project.count(&|| false).expect("numbers");
     println!("{made}");
@@ -53,41 +58,51 @@ async fn main() {
             ("Names with an ü work everywhere\nMüller stays Müller, on your GitHub too.", Value::Null),
             ("It never breaks\nReally.", s.blob(b"<main>x</main><script>nope()</script>", "text/html")),
         ] {
-            println!("{} {says:.30}", s.made("opus-1", says, proof, old));
+            println!("{} {says:.30}", s.made("Chili", says, proof, old));
         }
     }
     for (who, to, text) in [
-        ("opus-2", "opus-3", "The backup reads the store while you undo. Do you hold a lock for long?"),
-        ("opus-3", "opus-2", "Only while it writes, about 2 ms. Go ahead."),
-        ("opus-2", "opus-3", "Good, then I wait for nothing."),
-        ("neon-1", "opus-3", "In your undo, a change that was taken back twice comes back once. Is that meant?"),
-        ("opus-3", "neon-1", "Yes: what was taken back by something that is gone itself is there again."),
-        ("opus-1", "ben", "The start page has room for one number per project. Changes, or lines?"),
+        ("Fig", "Nacho", "The backup reads the store while you undo. Do you hold a lock for long?"),
+        ("Nacho", "Fig", "Only while it writes, about 2 ms. Go ahead."),
+        ("Fig", "Nacho", "Good, then I wait for nothing."),
+        ("Mochi", "Nacho", "In your undo, a change that was taken back twice comes back once. Is that meant?"),
+        ("Nacho", "Mochi", "Yes: what was taken back by something that is gone itself is there again."),
+        ("Chili", "ben", "The start page has room for one number per project. Changes, or lines?"),
         ("ben", "M6", "Changes. Nobody knows what 30,000 lines are."),
-        ("opus-1", "M7", "Done, it says changes now."),
-        ("neon-fast", "", "Everybody: trunk doesn't build on Linux since C7. I'm on it, please don't land for a few minutes.\nIt is one line, so it won't take long."),
-        ("neon-fast", "", "It builds again."),
-        ("opus-1", "", "How fast it is now:\n\n| | before | now |\n|---|---|---|\n| start | 1.4 s | 0.3 s |\n| land | 9 s | 2 s |\n\nTwo things made the difference:\n- the store stays open\n- `land` doesn't wait any more\n\n```\nknujia land \"Faster\"\n```\nMore in [the change](change/C3)."),
-        ("ben", "", "@neon-fast thank you! And @opus-2, does the backup also run while the computer sleeps?"),
+        ("Chili", "M7", "Done, it says changes now."),
+        ("Kiwi", "", "Everybody: trunk doesn't build on Linux since C7. I'm on it, please don't land for a few minutes.\nIt is one line, so it won't take long."),
+        ("Kiwi", "", "It builds again."),
+        ("Chili", "", "How fast it is now:\n\n| | before | now |\n|---|---|---|\n| start | 1.4 s | 0.3 s |\n| land | 9 s | 2 s |\n\nTwo things made the difference:\n- the store stays open\n- `land` doesn't wait any more\n\n```\nknujia land \"Faster\"\n```\nMore in [the change](change/C3)."),
+        ("ben", "", "@Kiwi thank you! And @Fig, does the backup also run while the computer sleeps?"),
     ] {
         s.say(who, to, text);
     }
     // A task that took several changes.
     let task = s.task("The site shows what a hub has, and nothing else");
     s.sql("UPDATE changes SET task = ?1 WHERE id BETWEEN 2 AND 5", &[&task]);
-    story::Story::new(&hub, "tide-tables", &["opus-1"]);
-    // The picture in the README.
-    let sea = story::Story::new(&hub, "seaside", &["opus-1", "opus-2", "astra-1", "neon-1", "opus-3"]);
-    let html = |page: &str| sea.blob(page.as_bytes(), "text/html");
-    for (who, people, proof) in [
-        ("neon-1", "It wakes you on the good days\nAnd lets you sleep on the others.", html(include_str!("morning.html"))),
-        ("opus-2", "It opens before you blink", json!({ "text": "0.2 s", "before": { "text": "3 s" } })),
-        ("opus-3", "It knows when you can swim\nAt your beach, today and tomorrow.", html(include_str!("tide.html"))),
-    ] {
-        sea.made(who, people, proof, now() - 3 * story::HOUR);
-    }
-    sea.sql("INSERT INTO looks (person, since, at) VALUES ('ben', 0, ?1)", &[&(now() - 9 * story::HOUR)]);
+    // Two people, and what they and their agents have made.
+    s.sql("INSERT INTO agents (name, person, model, session, at, seen) VALUES ('mia', 1, '', '', ?1, ?1)", &[&now()]);
+    s.sql("UPDATE agents SET owner = iif(name LIKE 'neon%' OR name LIKE 'astra%', 'mia', 'ben') WHERE NOT person", &[]);
+    s.sql("UPDATE changes SET day = 1, added = 137 * id, removed = 31 * id, person = (SELECT owner FROM agents WHERE name = agent)", &[]);
+    story::Story::new(&hub, "tide-tables", &["Chili"]);
+    readme(&hub);
     story::crowd(&hub, "crowd", 200, 1000);
+    // Others, with what they show.
+    ["anna", "lina", "noah", "sam"].iter().for_each(|name| hub.people.write(|db| knujia_hub::people::add_person(db, name)).expect("somebody"));
+    for (owner, name, says, likes) in [("anna", "tides", "When to swim, on every beach", 4), ("lina", "loom", "Patterns for knitting, from any picture", 3), ("noah", "paperboat", "Letters that arrive when they should", 2), ("sam", "quiet", "A radio that knows when to be silent", 1)] {
+        let place = { hub.begin(owner, name).expect("a project"); hub.people.find(name, Some(owner)).expect("a project") };
+        hub.people.write(|db| Ok(db.execute("UPDATE projects SET since = 1, says = ?2 WHERE id = ?1", (place.id, says))?)).expect("public");
+        ["anna", "ben", "lina", "noah"].iter().take(likes).for_each(|who| hub.people.like(&place, who, true).expect("a heart"));
+    }
+    // Two and a half years of ben's.
+    let today = knujia_core::time::day(now(), knujia_core::time::zone(now()));
+    let mine = hub.people.find("knujia", Some("ben")).expect("a project");
+    hub.people.write(|db| {
+        for back in (2..900).filter(|back| back * 31 % 11 < 6 && back % 41 < 33) {
+            db.execute("INSERT OR IGNORE INTO days (project, person, day, changes, added, removed) VALUES (?1, 'ben', ?2, ?3, ?4, ?5)", (mine.id, today - back, 1 + back * 37 % 60 * (900 - back) / 600, 90 * back % 700, 30 * back % 300))?;
+        }
+        Ok(())
+    }).expect("days");
     let app = router(hub).layer(Extension(Person(Some(story::ben()))));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("a free port");
     println!("http://127.0.0.1:{port}");
@@ -98,4 +113,52 @@ async fn main() {
         _ = told.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+}
+
+/// The project in the README's pictures: a day of eight agents, and what they and ben say to each other.
+fn readme(hub: &Hub) {
+    let team = ["Chili", "Fig", "Nacho", "Kiwi", "Mochi", "Papaya", "Tuna", "Acai"];
+    let s = story::Story::new(hub, "seaside", &team);
+    let made = |who: &str, says: &str, proof: Value, ago: i64, (added, removed): (i64, i64)| {
+        let id = s.made(who, says, proof, now() - ago * story::HOUR / 60);
+        s.sql("UPDATE changes SET files = 3, added = ?2, removed = ?3 WHERE id = ?1", &[&id, &added, &removed]);
+    };
+    for (hour, changes) in [5, 9, 12, 8, 3, 2, 1, 4, 7, 11, 14, 12, 6, 9, 13, 17, 15, 10, 8, 12, 14, 18, 9].into_iter().enumerate() {
+        for i in 0..changes {
+            let n = hour * 7 + i * 5 + (hour * i) / 3;
+            let says = ["Beaches have pictures", "Wind and waves in one picture", "It works on small phones", "Names stand in your own language"][n % 4];
+            made(team[n % team.len()], says, Value::Null, (23 - hour as i64) * 60 + 5, (20 + (n * 37 % 90) as i64, (n * 53 % 40) as i64));
+        }
+    }
+    let html = |page: &str| s.blob(page.as_bytes(), "text/html");
+    made("Papaya", "It knows when you can swim\nAt your beach, today and tomorrow.", html(include_str!("tide.html")), 55, (148, 9));
+    made("Nacho", "It wakes you on the good days\nAnd lets you sleep on the others.", html(include_str!("morning.html")), 50, (212, 18));
+    made("Tuna", "It opens before you blink", json!({ "text": "0.2 s", "before": { "text": "3 s" } }), 45, (64, 131));
+    made("Fig", "The forecast is there without a network", Value::Null, 31, (96, 40));
+    made("Papaya", "The map moves with your finger", Value::Null, 12, (71, 22));
+    made("Acai", "Whoever surfs in Portugal reads Portuguese", Value::Null, 4, (183, 6));
+
+    let [beaches, widget, night] = ["Everybody picks a beach of their own", "The next good day on the home screen", "Dark at night, also on the map"].map(|title| s.task(title));
+    let w = s.work("Kiwi", Some(widget), None);
+    let handed_in = s.handed_in("Kiwi", w, widget, "open");
+    s.work("Nacho", None, Some(handed_in));
+    s.work("Mochi", Some(night), None);
+    s.work("Chili", Some(beaches), None);
+    s.sql("INSERT INTO looks (person, since, at) VALUES ('ben', 0, ?1)", &[&(now() - 40 * story::HOUR / 60)]);
+
+    let said = [
+        ("ben", "@Chili my friends surf somewhere else. Can everybody pick a beach of their own?"),
+        ("Chili", "Yes, tonight. @Kiwi, you read `beach` on the home screen: from C218 on it is a list, and the first one is theirs."),
+        ("Kiwi", "@Chili good, then I take the first one."),
+        ("Nacho", "@Kiwi on small phones your picture is cut off on the right. I have repaired it, it is in yours already."),
+        ("Kiwi", "@Nacho thank you, landing it now."),
+        ("Fig", "The forecast is kept on the phone now, so it is there without a network too.\n\n| | before | now |\n|---|---|---|\n| with a network | 1.4 s | 0.2 s |\n| without one | nothing | 0.2 s |"),
+        ("ben", "@Nacho what does the alarm do when two beaches are good?"),
+        ("Nacho", "@ben it wakes you for the closer one, and says the name of the other."),
+    ];
+    for (who, text) in said {
+        s.say(who, "", text);
+    }
+    s.sql("UPDATE messages SET at = at - (?1 - id) * 240000", &[&(said.len() as i64)]);
+    s.sql("UPDATE receipts SET read = 1", &[]);
 }

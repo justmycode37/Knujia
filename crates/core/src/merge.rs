@@ -176,6 +176,10 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
         side.keep_whole(&marker_blocks(&side.lines), |h| Hunk { a: h.b, b: h.a });
         side.keep_whole(&blocks, |h| h);
     }
+    if doc {
+        y.keep_apart(&base, &t.hunks);
+        t.keep_apart(&base, &y.hunks);
+    }
     let [places, y_places, t_places] = [&base, &y.lines, &t.lines].map(|lines| Places::new(lines.clone()));
     let mut out = Out::default();
     let mut regions = vec![];
@@ -489,6 +493,26 @@ impl<'a> Side<'a> {
             whole.push(h);
         }
         self.hunks = whole.into_iter().map(turn).collect();
+    }
+
+    /// In a document, a new paragraph above one that the other side changed has nothing to do with it: an
+    /// empty line is between them. The line above the new one is empty too, and which of the two is new
+    /// can be chosen, so it's that one. Not beside a heading: what was unreleased can be under a release
+    /// now.
+    fn keep_apart(&mut self, base: &[&[u8]], other: &[Hunk]) {
+        let has_heading = |h: &Hunk| base[h.a.clone()].iter().any(|line| doc_heading_level(line).is_some());
+        let mut others = other.iter().filter(|h| !h.a.is_empty() && !h.b.is_empty() && !has_heading(h)).peekable();
+        let (mut at, mut is_code) = (0, false);
+        for h in self.hunks.iter_mut().filter(|h| h.a.is_empty() && h.a.start > 0) {
+            let (p, new) = (h.a.start, h.b.clone());
+            is_code ^= !fences_balanced(&base[at..p]);
+            at = p;
+            while others.next_if(|h| h.a.start < p).is_some() {}
+            let above = base[p - 1];
+            if !is_code && others.peek().is_some_and(|h| h.a.start == p) && above.trim_ascii().is_empty() && above == self.lines[new.end - 1] {
+                *h = Hunk { a: p - 1..p - 1, b: new.start - 1..new.end - 1 };
+            }
+        }
     }
 
     /// Takes the changes in or touching a range of the base that ends at `end`.
@@ -1955,6 +1979,13 @@ mod tests {
             for line in y.lines().filter(|l| l.starts_with('y')).chain(t.lines().filter(|l| l.starts_with('t'))) {
                 assert!(one.0.contains(line), "seed {seed}: lost {line} in {:?}", one.0);
             }
+            // Documents have rules of their own.
+            let [one, two] = [(&y, &t), (&t, &y)].map(|(y, t)| merge_text_inner(b.as_bytes(), y.as_bytes(), t.as_bytes(), &Labels::default(), true));
+            assert_eq!(one.regions.len(), two.regions.len(), "seed {seed}: asymmetric document");
+            let text = String::from_utf8(one.text).unwrap();
+            for line in y.lines().filter(|l| l.starts_with('y')).chain(t.lines().filter(|l| l.starts_with('t'))) {
+                assert_eq!(text.matches(line).count(), y.matches(line).count() + t.matches(line).count(), "seed {seed}: {line} in {text:?}");
+            }
             // Zealous check: no conflict region may share a common leading/trailing line between yours and trunk.
             let m = merge_text(b.as_bytes(), y.as_bytes(), t.as_bytes(), &Labels::default());
             for r in &m.regions {
@@ -2450,6 +2481,30 @@ mod tests {
                 assert!(!merged.regions.is_empty(), "{}", String::from_utf8_lossy(&merged.text));
             }
         }
+    }
+
+    #[test]
+    fn a_new_paragraph_beside_a_changed_one_is_no_collision() {
+        let doc = |paragraphs: &[&str]| paragraphs.iter().map(|p| format!("{p}\n")).collect::<Vec<_>>().join("\n");
+        let collisions = |[base, yours, trunk]: [&str; 3], path: &str| {
+            let one = |yours, trunk| merge_one(Some(base), yours, trunk, path, &Options::default());
+            assert_eq!(one(yours, trunk).regions.len(), one(trunk, yours).regions.len());
+            (one(yours, trunk).regions.len(), String::from_utf8(one(yours, trunk).text).unwrap())
+        };
+        let base = doc(&["# About", "One.", "Two.", "Three."]);
+        let changed = doc(&["# About", "One.", "Two, changed.", "Three."]);
+        let above = doc(&["# About", "One.", "New.", "Two.", "Three."]);
+        let below = doc(&["# About", "One.", "Two.", "New.", "Three."]);
+        assert_eq!(collisions([&base, &above, &changed], "a.md"), (0, doc(&["# About", "One.", "New.", "Two, changed.", "Three."])));
+        assert_eq!(collisions([&base, &below, &changed], "a.md"), (0, doc(&["# About", "One.", "Two, changed.", "New.", "Three."])));
+        // Only in a document does an empty line part what has nothing to do with each other: not in code,
+        // also if a document shows it.
+        assert_eq!(collisions([&base, &above, &changed], "a.txt").0, 1);
+        let [base, above, changed] = [base, above, changed].map(|text| text.replace("# About\n", "```\n") + "```\n");
+        assert_eq!(collisions([&base, &above, &changed], "a.md").0, 1);
+        // And not above a heading that has become another.
+        let [open, new, released] = [&["## Unreleased", "Old."][..], &["New.", "## Unreleased", "Old."], &["## 2.0", "Old."]].map(|rest| doc(&[&["# Changes"], rest].concat()));
+        assert_eq!(collisions([&open, &new, &released], "a.md").0, 1);
     }
 
     #[test]

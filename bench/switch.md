@@ -42,7 +42,7 @@ These need GitHub, or a tool for it. Nothing could be posted there, so there is 
 
 A binary file of 5 MB lands like any other, and without a network everything goes on: the hub is on your computer. With Git a commit works offline too, but nobody else gets it. The fortieth is a save: Knujia does it by itself.
 
-Left out on purpose: tags and dates as names of versions, since `show "3.5"` finds the change of that release, and `say --to C12 "3.5"` gives any change a name; and copying somebody's file over yours, since it throws away what landed meanwhile.
+Left out on purpose: tags and dates as names of versions, since `show "3.5"` finds the change of that release, and `say "C12 is 3.5"` gives any change a name; and copying somebody's file over yours, since it throws away what landed meanwhile.
 
 ## Which change broke it?
 

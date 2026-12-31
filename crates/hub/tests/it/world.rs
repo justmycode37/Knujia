@@ -9,6 +9,7 @@ use knujia_core::time::now;
 use knujia_core::wire::{Blobs, Desk, Move, Read};
 use knujia_core::{Error, Hash, Result};
 use knujia_checks::{Slots, Stop};
+use knujia_hub::people::{add_person, put_in};
 use knujia_hub::{Answer, Caller, Hub, Project, Topic};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -171,6 +172,12 @@ impl World {
         Agent::new(&self.project, Caller { name: name.into(), model: format!("model-{name}"), session: format!("talk-{name}"), person: false, ..Caller::default() })
     }
 
+    /// These people are in the project, so agents can be theirs.
+    pub fn takes_in(&self, people: &[&str]) {
+        let place = self.hub.people.home("").and_then(|owner| self.hub.people.find("test", Some(&owner))).unwrap();
+        self.hub.people.write(|db| people.iter().try_for_each(|name| add_person(db, name).and_then(|()| put_in(db, place.id, name, None)))).unwrap();
+    }
+
     pub fn person(&self, name: &str) -> Agent {
         Agent::new(&self.project, Caller { name: name.into(), person: true, ..Caller::default() })
     }
@@ -284,6 +291,8 @@ pub struct Agent {
     pub has_read: Vec<Read>,
     /// Calls whose answers have arrived since the last one.
     got: Vec<String>,
+    /// Every line that was in a conflict here.
+    pub disputed: BTreeSet<String>,
 }
 
 static COUNT: AtomicU64 = AtomicU64::new(1);
@@ -294,7 +303,7 @@ fn count() -> u64 {
 
 impl Agent {
     pub fn new(project: &Arc<Project>, who: Caller) -> Agent {
-        Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, seen: None, has_read: vec![], got: vec![] }
+        Agent { project: project.clone(), who, files: BTreeMap::new(), base: BTreeMap::new(), tree: *EMPTY_TREE, workspace: None, stamp: count(), turn: 0, seen: None, has_read: vec![], got: vec![], disputed: BTreeSet::new() }
     }
 
     /// An agent of a project that is served by somebody else.
@@ -410,7 +419,15 @@ impl Agent {
         for (path, file) in to.files {
             match file {
                 None => _ = self.files.remove(&path),
-                Some(file) => _ = self.files.insert(path, (file.kind, blobs[&file.hash].clone())),
+                Some(file) => {
+                    let data = &blobs[&file.hash];
+                    if has_markers(data) {
+                        let text = String::from_utf8_lossy(data);
+                        let sides = text.split("<<<<<<< yours: ").skip(1).filter_map(|rest| rest.split(">>>>>>> theirs: ").next());
+                        self.disputed.extend(sides.flat_map(str::lines).map(String::from));
+                    }
+                    self.files.insert(path, (file.kind, data.clone()));
+                }
             }
         }
         self.base = self.files.iter().map(|(path, (kind, data))| (path.clone(), FileRef { kind: *kind, hash: Hash::of(data) })).collect();

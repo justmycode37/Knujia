@@ -60,7 +60,7 @@ impl Project {
             return Ok(mirror.clone());
         }
         let dir = place(&self.dir, &self.file);
-        let mirror = Arc::new(Mirror::open(&dir, rule.as_ref().map_or("main", |r| &r.branch), rule.as_ref().map(|r| &*r.remote))?);
+        let mirror = Arc::new(Mirror::open_for(self.is_for_others(), &dir, rule.as_ref().map_or("main", |r| &r.branch), rule.as_ref().map(|r| &*r.remote))?);
         *open = Some((rule, mirror.clone()));
         Ok(mirror)
     }

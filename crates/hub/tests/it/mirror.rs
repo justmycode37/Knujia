@@ -126,6 +126,17 @@ fn a_second_folder_with_a_file_in_it_empties_nothing() {
 
 /// The hub takes no new ones, but these everybody has already.
 #[test]
+fn the_answer_to_an_import_says_what_it_could_not_take() {
+    let from = tempfile::tempdir().unwrap();
+    repository(from.path());
+    let mut kim = World::new().person("kim");
+    kim.write("a.txt", "3\n");
+    kim.write("A.txt", "3\n");
+    let said = kim.ok("import", json!({ "from": from.path() }));
+    assert!(said["not_saved"].to_string().contains("clashes"), "{said}");
+}
+
+#[test]
 fn a_secret_that_was_in_git_goes_on_like_any_file() {
     let from = tempfile::tempdir().unwrap();
     std::fs::write(from.path().join(".env"), "A=1\n").unwrap();
@@ -299,6 +310,30 @@ fn a_push_that_nobody_wants_does_not_come_again() {
     world.project.reflect().unwrap();
     world.settled();
     assert_eq!(world.count("SELECT count(*) FROM changes"), changes);
+}
+
+/// It was dropped for good, and the next exchange took it back on the other side, too.
+#[test]
+fn a_push_that_somebody_takes_out_of_the_line_waits_for_somebody() {
+    let (world, dir) = shared();
+    let there = dir.path().join("there.git");
+    let commit = push(dir.path(), "one\n2\n3\n4\n5\n", "Say one");
+    world.project.reflect().unwrap();
+    let mut ann = world.agent("ann");
+    let said = ann.ok("undo", json!({ "what": "S2", "why": "not yet" }));
+    assert_eq!(said["next"], "It is T2 now, for whoever takes it. If nobody wants it: task T2 --state cancelled takes it back in Git, too.");
+    for _ in 0..2 {
+        world.project.reflect().unwrap();
+        assert_eq!(git(&there, &["rev-parse", "main"]), commit);
+    }
+    ann.ok("start", json!({ "what": "T2" }));
+    assert_eq!(ann.read("a.txt"), "one\n2\n3\n4\n5\n");
+    let _line = world.line();
+    ann.land("Say one");
+    world.settled();
+    world.project.reflect().unwrap();
+    assert_eq!(git(&there, &["show", "main:a.txt"]), "one\n2\n3\n4\n5");
+    git(&there, &["merge-base", "--is-ancestor", &commit, "main"]);
 }
 
 #[test]

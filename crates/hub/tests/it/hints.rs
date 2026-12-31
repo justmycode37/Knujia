@@ -105,7 +105,6 @@ fn value(field: &Field, word: &str) -> Value {
         (Kind::Word(words), _) => words[0].into(),
         (Kind::List(Kind::Fields(_)), _) => json!([{ "title": "x" }]),
         (_, "task") => "T1".into(),
-        (_, "asked_in") => "M1".into(),
         _ => "x".into(),
     }
 }

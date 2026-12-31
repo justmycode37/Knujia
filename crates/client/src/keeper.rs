@@ -7,7 +7,7 @@ use crate::desk::Errand;
 use crate::program::Program;
 use crate::{Answer, Me, agents_dir, local, known_token, project_of};
 use knujia_core::objects::Edits;
-use knujia_core::{Hash, Result, err, fail};
+use knujia_core::{Result, err, fail};
 use local::Config;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,7 @@ impl Keeper {
         let (stop, stopped) = channel();
         let all = Arc::new(All { home, open: Mutex::default() });
         let shared = all.clone();
+        local::is_a_hub();
         let thread = std::thread::spawn(move || run(&shared, &stopped));
         Keeper { all, stop: Some(stop), thread: Some(thread) }
     }
@@ -264,7 +265,7 @@ impl Kept {
 
 /// Writes down where a project is, for the keeper on this computer.
 pub fn remember(project_dir: &Path) -> Result<()> {
-    let file = local::home()?.join("places").join(&Hash::of(project_dir.as_os_str().as_encoded_bytes()).to_string()[..16]);
+    let file = local::note("places", project_dir)?;
     if file.exists() { Ok(()) } else { local::write_private(&file, &project_dir) }
 }
 
@@ -274,12 +275,7 @@ fn list(dir: PathBuf) -> impl Iterator<Item = PathBuf> {
 
 /// The person's folders on this computer, and the project that is in each.
 pub fn folders(home: &Path) -> Vec<(PathBuf, Config)> {
-    let folder = |place: PathBuf| {
-        let dir: PathBuf = serde_json::from_slice(&std::fs::read(place).ok()?).ok()?;
-        let config = Config::read(&dir).ok()??;
-        Some((dir, config))
-    };
-    list(home.join("places")).filter_map(folder).collect()
+    local::places(home).into_iter().filter_map(|dir| Config::read(&dir).ok()?.map(|config| (dir, config))).collect()
 }
 
 /// The directories of the agents of a person's folder.

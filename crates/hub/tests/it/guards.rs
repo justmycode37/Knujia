@@ -175,6 +175,26 @@ fn a_task_stays_done_when_a_person_takes_back_one_of_its_steps() {
     assert_eq!(world.column("SELECT state FROM tasks ORDER BY id DESC LIMIT 1"), ["done"]);
 }
 
+/// They don't want it, and the next agent without work would build it once more.
+#[test]
+fn what_a_person_takes_back_is_only_built_again_if_somebody_asks_for_that() {
+    let world = begin();
+    let (mut ann, mut ben) = (joins(&world, "ann"), joins(&world, "ben"));
+    ann.start("A bell");
+    ann.write("x", "ding\n");
+    ann.land("It rings");
+    world.person("pat").ok("undo", json!({ "what": "C3", "why": "I do not want this." }));
+    let task = || world.column("SELECT id || ' ' || state || ': ' || result FROM tasks WHERE title = 'A bell'").remove(0);
+    assert!(task().ends_with("cancelled: Taken back by pat: I do not want this."), "{}", task());
+    assert!(ann.news().contains("I do not want this."));
+    assert_eq!(world.agent("cid").ok("start", json!({}))["next"], super::world::DONE);
+    let bell = format!("T{}", task().split(' ').next().unwrap());
+    let error = ben.fails("start", json!({ "what": bell }));
+    assert!(error.is("over") && error.next[1].contains(&format!("task {bell} --state open")), "{error:?}");
+    ben.ok("task", json!({ "task": bell, "state": "open", "note": "They want it after all." }));
+    assert!(ben.ok("start", json!({ "what": bell }))["task"].as_str().unwrap().ends_with("A bell"));
+}
+
 // --- What land refuses ---
 
 #[test]

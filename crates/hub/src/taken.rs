@@ -71,8 +71,8 @@ pub fn basis_of(view: &View, draft: &mut Draft, s: &Submission, from: Hash) -> R
     over.into_iter().try_fold(from, |tree, t| Ok(add(draft, tree, [t.base_tree, t.tree])?.0))
 }
 
-/// What of the edits of people lands with some work: what it has, or what others have of its own. What
-/// went with an earlier step doesn't count.
+/// What of the edits of people lands with some work, or goes along to its agent's next: what it has, or what
+/// others have of its own. What went with an earlier step doesn't count.
 pub fn lands_with(view: &View, w: &Workspace) -> Result<Vec<i64>> {
     let steps: Vec<Json<Vec<i64>>> = view.column("SELECT taken FROM submissions WHERE workspace = ?1 AND state = 'open'", (w.id,))?;
     let gone: BTreeSet<i64> = those(view, &steps.into_iter().flat_map(|ids| ids.0).collect::<Vec<_>>())?.iter().map(|t| t.id).collect();

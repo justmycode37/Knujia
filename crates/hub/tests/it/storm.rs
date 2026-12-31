@@ -4,6 +4,7 @@ use super::mirror::repository;
 use super::world::{Agent, World};
 use knujia_core::Hash;
 use knujia_core::objects::{Source, files};
+use knujia_hub::rows::{WorkState, Workspace};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env::var;
@@ -39,6 +40,14 @@ pub fn edit(who: &mut Agent, dice: &mut Dice, word: &str) {
     let mut lines: Vec<&str> = text.lines().collect();
     lines.insert(dice.roll(lines.len() + 1), word);
     who.write(&path, &(lines.join("\n") + "\n"));
+}
+
+/// Takes out a line that somebody has written. `None` if there is none.
+fn take_out(who: &mut Agent, dice: &mut Dice) -> Option<String> {
+    let all: Vec<(String, String)> = who.files.keys().flat_map(|path| words_in([who.read(path)].iter()).into_iter().map(|word| (path.clone(), word.to_string())).collect::<Vec<_>>()).collect();
+    let (path, word) = all.get(dice.roll(all.len().max(1)))?.clone();
+    who.write(&path, &who.read(&path).lines().filter(|line| *line != word).map(|line| format!("{line}\n")).collect::<String>());
+    Some(word)
 }
 
 fn rename(who: &mut Agent, dice: &mut Dice, word: &str) {
@@ -78,15 +87,19 @@ fn storm(seed: u64, renames: bool, timeouts: bool) {
     let mut team: Vec<Agent> = ["ann", "ben", "cid"].iter().map(|name| world.agent(name)).collect();
     // Ann has two directories.
     team.push(team[0].elsewhere());
-    let mut words = BTreeSet::new();
+    let (mut words, mut gone) = (BTreeSet::new(), BTreeSet::new());
     for step in 0..150 {
         let at = dice.roll(team.len());
         let who = &mut team[at];
         let word = format!("{}-{step}", who.who.name);
         match dice.roll(20) {
-            0..=8 => {
+            0..=7 => {
                 edit(who, &mut dice, &word);
                 words.insert(word);
+            }
+            8 => {
+                who.keep_both();
+                gone.extend(take_out(who, &mut dice));
             }
             9 if renames => rename(who, &mut dice, &word),
             10 => _ = who.call("start", json!({ "what": word })),
@@ -125,7 +138,9 @@ fn storm(seed: u64, renames: bool, timeouts: bool) {
     let left = left.unwrap();
     for word in &words {
         let times = trunk.iter().filter(|line| *line == word).count();
-        assert!(times > 0 || timeouts && left.contains(word), "seed {seed}: {word} is gone");
+        assert!(times > 0 || gone.contains(word) || timeouts && left.contains(word), "seed {seed}: {word} is gone");
+        // Both sides of a conflict stay, so a line in there may come back.
+        assert!(times == 0 || renames || !gone.contains(word) || team.iter().any(|who| who.disputed.contains(word)), "seed {seed}: {word} is back");
         // A small file that somebody renamed and somebody else edited may end up in both places.
         assert!(times < 2 || renames, "seed {seed}: {word} is there {times} times");
     }
@@ -144,6 +159,138 @@ fn nothing_gets_lost_when_files_move() {
 #[test]
 fn nothing_gets_lost_when_agents_disappear() {
     storms().for_each(|seed| storm(seed, true, true));
+}
+
+/// After every step, each line that ann has written is on trunk, in line, in her directory, or some reply has
+/// said where it waits.
+fn ann_knows_where_everything_is(seed: u64) {
+    let world = World::with(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n"), ("src/b.txt", "1\n2\n3\n"), ("src/c.txt", "")]);
+    world.check("true");
+    let mut dice = Dice(seed);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    let (mut words, mut gone): (BTreeSet<String>, BTreeSet<String>) = Default::default();
+    // What she has heard since a line was last in her directory.
+    let mut heard: BTreeMap<String, String> = BTreeMap::new();
+    let mut log = vec![];
+    for step in 0..40 {
+        let word = format!("ann-{step}");
+        let what = dice.roll(20);
+        let summary = json!({ "summary": word, "why": "-", "more": what == 9 });
+        let reply = match what {
+            0..=5 => {
+                edit(&mut ann, &mut dice, &word);
+                words.insert(word.clone());
+                ann.ok("keep", json!({}))
+            }
+            6..=9 => {
+                settle(&mut ann);
+                ann.call("land", summary).unwrap_or_else(|e| e.to_json())
+            }
+            10 | 11 => ann.call("start", json!({ "what": word })).unwrap_or_else(|e| e.to_json()),
+            12 => ann.ok("start", json!({})),
+            13 => {
+                ann.keep_both();
+                // What she takes out in a review is only a proposal.
+                if world.count("SELECT count(*) FROM workspaces w JOIN agents a ON a.workspace = w.id WHERE a.name = 'ann' AND w.review IS NOT NULL") == 0 {
+                    gone.extend(take_out(&mut ann, &mut dice).filter(|word| words.remove(word)));
+                }
+                ann.ok("save", json!({}))
+            }
+            14 => {
+                // Something of hers from before, or of ben's.
+                let all = world.column("SELECT 'T' || id FROM tasks WHERE agent = 'ann' AND state = 'taken' UNION ALL SELECT 'S' || id FROM submissions WHERE state = 'open' AND agent = 'ben'");
+                let one = all.get(dice.roll(all.len().max(1))).cloned().unwrap_or(word.clone());
+                ann.call("start", json!({ "what": one })).unwrap_or_else(|e| e.to_json())
+            }
+            15 => ann.call("review", json!({ "verdict": (["approve", "changes"][dice.roll(2)]), "text": "-" })).unwrap_or_else(|e| e.to_json()),
+            16 => {
+                let mine = world.column("SELECT 'S' || id FROM submissions WHERE state = 'open' AND agent = 'ann' UNION ALL SELECT 'C' || id FROM changes WHERE agent = 'ben'");
+                let one = mine.get(dice.roll(mine.len().max(1))).cloned().unwrap_or("S99".into());
+                // What she has repaired for him goes with it.
+                if let Some(id) = one.strip_prefix('C') {
+                    let trees: Vec<Hash> = world.project.read(|view| view.column("SELECT tree FROM changes WHERE id IN (?1 - 1, ?1) ORDER BY id", (id,))).unwrap();
+                    let [before, after] = [0, 1].map(|at| world.files_of(trees[at]));
+                    let before = words_in(before.values());
+                    words_in(after.values()).iter().filter(|word| !before.contains(word)).for_each(|word| _ = words.remove(*word));
+                }
+                ann.call("undo", json!({ "what": one, "why": "-" })).unwrap_or_else(|e| e.to_json())
+            }
+            17 | 18 => {
+                settle(&mut ben);
+                edit(&mut ben, &mut dice, &format!("ben-{step}"));
+                _ = ben.call("land", json!({ "summary": word, "why": "-" }));
+                ann.ok("keep", json!({}))
+            }
+            _ => {
+                let _line = world.line();
+                world.settled();
+                ann.ok("save", json!({}))
+            }
+        };
+        log.push(format!("{step}: {what} {reply}"));
+        // What she repairs in a review is ben's from then on.
+        let sql = "SELECT tree FROM submissions WHERE state = 'open' UNION SELECT tree FROM workspaces WHERE agent = 'ben' UNION SELECT tree FROM changes WHERE id = (SELECT max(id) FROM changes)";
+        let safe: Vec<Hash> = world.project.read(|view| view.column(sql, ())).unwrap();
+        let safe: BTreeSet<String> = safe.into_iter().flat_map(|tree| words_in(world.files_of(tree).values()).into_iter().map(String::from).collect::<Vec<_>>()).collect();
+        let here = texts(&ann).concat();
+        let is_here = |word: &str| here.lines().any(|line| line == word);
+        let mut said = None;
+        for word in &words.clone() {
+            if is_here(word) || safe.contains(word) {
+                heard.remove(word);
+                continue;
+            }
+            // News wait for her next word.
+            let said = said.get_or_insert_with(|| format!("{reply} {}", ann.ok("save", json!({}))));
+            *heard.entry(word.clone()).or_default() += said;
+            let holders = world.project.read(|view| {
+                let mut found = vec![];
+                for w in view.all::<Workspace>("WHERE agent = 'ann' AND state <> 'landed'", ())? {
+                    if files(view, w.tree)?.values().any(|file| view.blob(file.hash).is_ok_and(|text| String::from_utf8_lossy(&text).lines().any(|line| line == word))) {
+                        found.push(match (w.review, w.task) {
+                            _ if w.state == WorkState::Closed => format!("{}.", w.id),
+                            (Some(id), _) => format!("the review of {id} "),
+                            (None, Some(task)) => format!("{task} "),
+                            (None, None) => "edits without a task".into(),
+                        });
+                    }
+                }
+                Ok(found)
+            });
+            let holders = holders.unwrap();
+            assert!(holders.iter().any(|name| heard[word].contains(name.as_str())), "seed {seed}, step {step}: nobody has said where {word} is, in {holders:?}, only {}\n{}", heard[word], log[log.len().saturating_sub(12)..].join("\n"));
+            // What she repaired in a review and doesn't fit any more is for whoever wants it: both have heard where.
+            if holders.iter().all(|name| name.starts_with('W')) {
+                words.remove(word);
+            }
+        }
+    }
+    let _line = world.line();
+    for round in 0.. {
+        assert!(round < 60, "seed {seed}: this never ends");
+        // What she has repaired for ben lands with his.
+        let more = [&mut ann, &mut ben].map(|who| {
+            // A review that is still open comes before everything else.
+            _ = who.call("review", json!({ "verdict": "approve", "text": "-" }));
+            world.settled();
+            finish_something(who)
+        });
+        if more == [false; 2] {
+            break;
+        }
+    }
+    let trunk = world.trunk();
+    let all = words_in(trunk.values());
+    for word in &words {
+        assert_eq!(all.iter().filter(|line| *line == word).count(), 1, "seed {seed}: {word}\n{}", log.join("\n"));
+    }
+    let back = gone.iter().find(|word| all.contains(&word.as_str()) && !ann.disputed.contains(*word) && !ben.disputed.contains(*word));
+    assert_eq!(back, None, "seed {seed}\n{}", log.join("\n"));
+}
+
+#[test]
+fn whoever_edits_something_always_knows_where_it_is() {
+    storms().for_each(ann_knows_where_everything_is);
 }
 
 /// Lines of one word each, in some files.
@@ -486,7 +633,7 @@ fn two_folders(seed: u64, from: &Path) {
     let log = var("LOG").is_ok();
     for step in 0..80 {
         let at = dice.roll(2);
-        let what = dice.roll(27);
+        let what = dice.roll(28);
         let who = &mut kim[at];
         if log {
             println!("{step}: {what} in {at}");
@@ -517,8 +664,19 @@ fn two_folders(seed: u64, from: &Path) {
                 _ = who.call("land", json!({ "summary": format!("Kim's {step}"), "why": "-" }));
                 private.clear();
             }
-            // One after the other, without an answer to any of them.
-            13 => open.iter().for_each(|id| _ = who.call("start", json!({ "what": id }))),
+            // One after the other, without an answer to any of them, and then something in a folder on a new computer.
+            13 => {
+                open.iter().for_each(|id| _ = who.call("start", json!({ "what": id })));
+                let line = format!("kim-{step}");
+                _ = kim[1 - at].ok("keep", json!({}));
+                kim[1 - at] = kim[1 - at].elsewhere();
+                stays_gone = stays_gone.filter(|_| at == 0);
+                let who = &mut kim[1 - at];
+                private.insert(line.clone());
+                who.write(&format!("docs/{line}.txt"), &format!("{line}\n"));
+                words.insert(line.clone(), format!("docs/{line}.txt"));
+                _ = who.ok("keep", json!({}));
+            }
             14 => if let Some(id) = one {
                 _ = who.send("", "start", json!({ "what": id }));
             },
@@ -548,6 +706,12 @@ fn two_folders(seed: u64, from: &Path) {
                 who.write(&format!("docs/{line}.txt"), &format!("{line}-too\n"));
                 words.insert(format!("{line}-too"), format!("docs/{line}.txt"));
                 _ = who.ok("keep", json!({}));
+            },
+            // Whoever gets it back has what was repaired in it, and nothing else of hers.
+            25 => if let Some(id) = one {
+                _ = ben.call("start", json!({ "what": id }));
+                _ = ben.call("review", json!({ "verdict": "changes", "text": "Not yet." }));
+                _ = ann.call("start", json!({}));
             },
             // Something that fitted, and that nobody but her has seen, is no longer wanted.
             _ => {

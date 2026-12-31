@@ -883,6 +883,29 @@ fn ignored_files_are_not_seen_unless_they_are_known() {
 }
 
 #[test]
+fn what_a_program_can_make_again_does_not_travel() {
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Made by cargo.\n";
+    let mut w = World::new();
+    w.go(&files(&[("a", "x"), ("cache/known", "1")]));
+    for dir in ["target-2", "web/.pytest_cache", "cache"] {
+        w.write(&format!("{dir}/CACHEDIR.TAG"), TAG);
+        w.write(&format!("{dir}/debug/deps/a.o"), "2");
+    }
+    w.write("cache/known", "2");
+    // The project itself isn't one, and a file with this name alone says nothing.
+    w.write("CACHEDIR.TAG", TAG);
+    w.write("notes/CACHEDIR.TAG", "What is this?");
+    w.write("notes/b", "x");
+    assert_eq!(edits(&w), ["CACHEDIR.TAG f", "cache/known f", "notes/CACHEDIR.TAG f", "notes/b f"]);
+    // Something that lands there is what the project has, and what was in its way is kept.
+    let mut landed = files(&[("a", "x"), ("cache/known", "2"), ("target-2/debug/deps/a.o", "landed")]);
+    landed.extend(files(&[("CACHEDIR.TAG", TAG), ("notes/CACHEDIR.TAG", "What is this?"), ("notes/b", "x")]));
+    w.go(&landed);
+    assert_eq!(fs::read_to_string(w.at("target-2/debug/deps/a.o")).unwrap(), "landed");
+    assert!(edits(&w).is_empty(), "{:?}", edits(&w));
+}
+
+#[test]
 fn links_are_never_followed() {
     let (mut w, outside) = (World::new(), World::new());
     outside.write("a", "private");

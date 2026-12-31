@@ -1,8 +1,9 @@
 //! SQLite: one connection writes, any number read at the same time.
 
 use knujia_core::reply::some;
-use knujia_core::{Error, Result, err, plug};
+use knujia_core::{Error, Hash, Result, err, plug};
 use parking_lot::Mutex;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ impl Db {
         if done > steps.len() {
             return Err(err!("newer_data", "{} was written by a newer version of Knujia.", path.file_name().unwrap_or_default().display()).status(500).next("Use the newer version. This one would damage it."));
         }
+        // For steps that make old hashes into what is kept today: see `people::kept`.
+        writer.create_scalar_function("again", 1, FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8, |given| Ok(given.get::<Option<Hash>>(0)?.map(|hash| Hash::of(&hash.0))))?;
         for (i, step) in steps.iter().enumerate().skip(done) {
             let tx = writer.transaction_with_behavior(TransactionBehavior::Exclusive)?;
             tx.execute_batch(step)?;

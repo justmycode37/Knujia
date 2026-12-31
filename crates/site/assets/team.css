@@ -1,0 +1,4 @@
+/* Somebody, what they and their agents have made, and below it who is here */
+.member { padding-bottom: .5rem; } section > .member { align-items: center; gap: 1rem; } .member h2 { margin: 0; } .member p { margin-left: auto; text-align: right; } .member .lines { margin-left: .75rem; } .member .lines:empty { display: none; }
+.rows > li > small { position: relative; margin: 0; line-height: 1.75; }
+@media (max-width: 47.99rem) { .member .lines { display: block; margin: 0; font-size: .9375rem; } }

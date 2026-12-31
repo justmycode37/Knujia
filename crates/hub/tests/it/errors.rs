@@ -18,33 +18,6 @@ fn undo_of_everything_says_a_call_that_undo_takes() {
 }
 
 #[test]
-fn whoever_made_a_task_can_close_it_and_the_error_for_others_says_so() {
-    let world = World::new();
-    let [mut ann, mut ben, mut cid] = ["ann", "ben", "cid"].map(|name| world.agent(name));
-    ben.ok("task", json!({ "tasks": [{ "title": "Dig" }] }));
-    ann.ok("start", json!({ "what": "T1" }));
-    let close = json!({ "task": "T1", "state": "done", "note": "It is there already." });
-    let error = cid.fails("task", close.clone());
-    assert!(error.message.contains("ann is on T1, so only they, whoever made it or a person"), "{error:?}");
-    cid.ok("say", json!({ "to": "T1", "text": "It is there already." }));
-    ben.ok("task", close);
-}
-
-#[test]
-fn a_task_whose_agent_has_stopped_is_free_when_the_error_says_so() {
-    let world = World::with(&[("a.txt", "one\n")]);
-    let [mut ann, mut ben] = ["ann", "ben"].map(|name| world.agent(name));
-    ann.start("Two");
-    ann.write("a.txt", "two\n");
-    ann.save();
-    let error = ben.fails("task", json!({ "task": "T2", "state": "open" }));
-    assert!(error.next[1].contains("after half an hour of silence T2 is free by itself, and start T2 goes on"), "{error:?}");
-    world.time_out();
-    ben.ok("start", json!({ "what": "T2" }));
-    assert_eq!(ben.read("a.txt"), "two\n");
-}
-
-#[test]
 fn a_verdict_that_comes_too_late_hears_what_became_of_the_submission() {
     let world = World::with(&[("a.txt", "one\n")]);
     world.rules(json!({ "approvals": 1 }));
@@ -107,19 +80,19 @@ fn advice_that_leads_back_to_its_own_error_is_found() {
 #[test]
 fn what_nobody_does_on_purpose_has_an_error_that_leads_on() {
     let world = World::with(&[("src/a.txt", "one\n"), ("old.png", "a")]);
-    let (mut pat, mut ann, mut ben) = (world.person("pat"), world.agent("ann"), world.agent("ben"));
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ben.save();
-    let wish = pat.ok("say", json!({ "text": "Parcels should go express." }))["sent"].clone();
-    ann.ok("task", json!({ "title": "Express", "asked_in": wish }));
-    let said = ben.ok("say", json!({ "to": "ann", "text": "The clock is slow." }))["sent"].clone();
+    ann.ok("task", json!({ "title": "Express" }));
+    for text in ["The clock is slow.", "So is the bell."] {
+        ben.ok("say", json!({ "to": "ann", "text": text }));
+    }
     ann.start("Two");
     ann.write("src/a.txt", "two\n");
     let land = |proof: &str| json!({ "summary": "Two", "why": "-", "proof": [proof] });
     for (command, args, about) in [
         ("task", json!({}), "a title"),
-        ("task", json!({ "title": "Clock", "asked_in": said }), "leave asked_in out"),
-        ("task", json!({ "task": "T2", "state": "cancelled" }), "only a person"),
-        ("task", json!({ "state": "done" }), "note"),
+        ("task", json!({ "task": "T2", "state": "cancelled" }), "why nobody needs it"),
+        ("task", json!({ "state": "done" }), "what came out"),
         ("task", json!({ "state": "finished" }), "one of: open, done, cancelled"),
         ("task", json!({ "task": "S2" }), "look like T12"),
         ("say", json!({ "to": "all" }), "\"text\" is missing"),

@@ -4,7 +4,6 @@
 use super::{Faces, MINUTE, first_line, short};
 use crate::chat::{self, Said};
 use crate::project::{Project, View};
-use crate::talk;
 use knujia_core::Result;
 use knujia_core::ids::*;
 use knujia_core::time::Millis;
@@ -68,33 +67,43 @@ impl Project {
         self.read(|view| {
             let people = Faces::read(view)?;
             let all = view.column::<String>("SELECT name FROM agents ORDER BY person DESC, seen DESC", ())?;
-            all.iter().filter(|name| people.all.get(*name).is_none_or(|(_, agent)| self.is_here(&agent.name))).map(|name| people.somebody(name)).collect()
+            all.iter().filter(|name| people.all.get(*name).is_none_or(|(_, agent)| self.is_here(&agent.name))).map(|name| Ok(people.somebody(name))).collect()
         })
     }
 
     /// The newest messages, or those before one. `me` has read them then.
     pub fn talk(&self, me: &str, before: Option<MessageId>) -> Result<Talk> {
-        let (said, talk) = self.read(|view| {
+        let (ids, talk) = self.read(|view| {
             let said = chat::page(view, before, MANY)?;
-            let ends = said.first().map(|m| m.id).zip(said.last().map(|m| m.id));
+            let ids: Vec<_> = said.iter().map(|m| m.id).collect();
             let older = said.first().map(|m| m.id).filter(|_| said.len() == MANY);
-            Ok((ends, Talk { parts: parts(view, me, said)?, older }))
+            Ok((ids, Talk { parts: parts(view, me, said)?, older }))
         })?;
-        if let Some((first, last)) = said {
-            self.saw(me, first, last)?;
-        }
+        self.saw(me, &ids)?;
         Ok(talk)
+    }
+
+    /// The newest of what was said about a change or about work in line. `me` has read it then.
+    pub fn said_about(&self, me: &str, thing: &Ref) -> Result<Vec<Part>> {
+        let (ids, mut parts) = self.read(|view| {
+            let mut said = chat::page_about(view, thing)?;
+            said.drain(..said.len().saturating_sub(MANY));
+            Ok((said.iter().map(|m| m.id).collect::<Vec<_>>(), parts(view, me, said)?))
+        })?;
+        // Whoever reads it there knows what it is about.
+        let is_this = |about: &About| about.word == thing.to_string() || about.change.is_some_and(|id| *thing == Ref::Change(id));
+        for Part::Open(lines) | Part::Between(lines) in &mut parts {
+            lines.iter_mut().for_each(|line| line.about.retain(|about| !is_this(about)));
+        }
+        self.saw(me, &ids)?;
+        Ok(parts)
     }
 }
 
 impl Faces<'_> {
-    /// Then nobody has to be told whose an agent is.
-    fn is_one_persons(&self) -> Result<bool> {
-        Ok(self.view.value::<i64>("SELECT count(*) FROM agents WHERE person", ())?.unwrap_or(0) < 2)
-    }
-
-    fn somebody(&self, name: &str) -> Result<Somebody> {
-        Ok(Somebody { name: name.into(), n: self.n(name), owner: if self.is_one_persons()? { None } else { talk::owner(self.view, name)? } })
+    fn somebody(&self, name: &str) -> Somebody {
+        let owner = self.all.get(name).filter(|_| !self.is_one_persons).map(|(_, agent)| agent.owner.clone()).filter(|owner| !owner.is_empty());
+        Somebody { name: name.into(), n: self.n(name), owner }
     }
 }
 
@@ -104,12 +113,7 @@ fn parts(view: &View, me: &str, said: Vec<Said>) -> Result<Vec<Part>> {
     let mut above = None;
     for m in said {
         // "@talk" is opus-talk, if there is only one.
-        let mut names = vec![];
-        for written in &m.names {
-            if let Some(agent) = talk::somebody(view, written)? {
-                names.push((written.clone(), people.somebody(&agent.name)?));
-            }
-        }
+        let names = m.names.iter().map(|(written, name)| (written.clone(), people.somebody(name))).collect::<Vec<_>>();
         let is_between = is_between_agents(view, &m, &names)?;
         let mut line = line(view, &people, me, m, names)?;
         // What stands right above needs no quote.
@@ -128,9 +132,7 @@ fn parts(view: &View, me: &str, said: Vec<Said>) -> Result<Vec<Part>> {
 
 /// What no person has to read: it is by an agent, and for some other agents.
 fn is_between_agents(view: &View, m: &Said, names: &[(String, Somebody)]) -> Result<bool> {
-    // "@all" is nobody's name.
-    let is_for_all = talk::mentions(&m.text).len() > names.len() || (names.is_empty() && m.answers.is_none() && m.about.is_empty());
-    if m.by.is_person || is_for_all || names.iter().any(|(_, who)| who.n.is_none()) {
+    if m.by.is_person || m.is_for_all || names.iter().any(|(_, who)| who.n.is_none()) {
         return Ok(false);
     }
     m.answers.as_ref().map_or(Ok(true), |quote| Ok(!view.is_person(&quote.by)?))
@@ -145,7 +147,7 @@ fn line(view: &View, people: &Faces, me: &str, m: Said, names: Vec<(String, Some
         names,
         about: m.about.into_iter().map(|thing| about(view, thing)).collect::<Result<_>>()?,
         answers: m.answers.map(|quote| (quote.id, quote.by, short(first_line(&quote.text), 120))),
-        by: people.somebody(&m.by.name)?,
+        by: people.somebody(&m.by.name),
         text: m.text,
         at: m.at,
         waits_for,
@@ -153,11 +155,13 @@ fn line(view: &View, people: &Faces, me: &str, m: Said, names: Vec<(String, Some
 }
 
 fn about(view: &View, word: String) -> Result<About> {
-    let (title, change) = match parse_ref(&word) {
-        Some(Ref::Change(id)) => (view.get_change(id)?.summary, Some(id)),
-        Some(Ref::Task(id)) => (view.task(id)?.title, None),
-        Some(Ref::Submission(id)) => view.submission(id).map(|s| (s.summary, s.change))?,
-        _ => (String::new(), None),
+    let found = match parse_ref(&word) {
+        Some(Ref::Change(id)) => view.get_change(id).map(|c| (c.summary, Some(id))),
+        Some(Ref::Task(id)) => view.task(id).map(|t| (t.title, None)),
+        Some(Ref::Submission(id)) => view.submission(id).map(|s| (s.summary, s.change)),
+        _ => Ok(Default::default()),
     };
+    // A path can look like a number: a directory "S9".
+    let (title, change) = found.or_else(|e| if e.status == 404 { Ok(Default::default()) } else { Err(e) })?;
     Ok(About { word, title: short(first_line(&title), 80), change })
 }

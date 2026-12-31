@@ -1,5 +1,5 @@
 //! The agents' characters: a plain shape in one flat colour, and two eyes that show what it is doing.
-//! One eye is a bar and the other, which winks, a chevron. Together they are a K, and so is the logo.
+//! One eye is a bar and the other, which winks, a chevron. Together they are the K of the logo.
 //!
 //! Drawn complete, so a page without scripts is already right. `marks.js` brings them to life, `marks.css` colours them.
 
@@ -53,7 +53,7 @@ pub fn colour(n: u32) -> &'static str {
     COLOURS[n as usize % COLOURS.len()].0
 }
 
-/// Knujia itself: a blue square, which no agent ever is, with eyes so large that everybody sees the K.
+/// Knujia itself: the red triangle that is also the dot of the i in the logo, with eyes so large that everybody sees the K, and no air around it, because a tab is small.
 pub fn favicon() -> &'static str {
     include_str!("../assets/icon.svg")
 }

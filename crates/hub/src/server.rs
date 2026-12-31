@@ -51,6 +51,9 @@ const AT_ONCE: usize = 24;
 const HERE: usize = 400;
 /// What goes on beside the commands, for all projects together.
 const BESIDE: usize = 16;
+/// What waits for an address that somebody has named to a hub for others. An account has one of these places: with
+/// more, whoever names addresses that never say anything could stop all others.
+const FAR: usize = 4;
 /// How long somebody may take to say what they want, and how long an idle connection stays open.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How often the projects are looked after.
@@ -77,6 +80,9 @@ pub struct Server {
     turns: Arc<Semaphore>,
     here: Arc<Semaphore>,
     beside: Arc<Semaphore>,
+    far: Arc<Semaphore>,
+    /// Whose something is out there right now.
+    away: Mutex<HashMap<String, Arc<Semaphore>>>,
     /// Memory for what is on its way in, in kilobytes.
     room: Semaphore,
     ends: watch::Sender<bool>,
@@ -125,6 +131,8 @@ impl Server {
             turns: Arc::new(Semaphore::new(AT_ONCE)),
             here: Arc::new(Semaphore::new(HERE)),
             beside: Arc::new(Semaphore::new(BESIDE)),
+            far: Arc::new(Semaphore::new(FAR)),
+            away: Mutex::default(),
             room: Semaphore::new(api::ROOM_KB),
             ends: watch::Sender::new(false),
             wake: Notify::new(),
@@ -137,8 +145,7 @@ impl Server {
     /// A token for the person whose computer this is. The one they have stays if it is still good.
     pub fn person(&self, name: &str, known: Option<&str>) -> Result<String> {
         let token = self.hub.people.own(name, known)?;
-        // Before anybody asks for one: data that came without a word belong to this person.
-        self.hub.projects()?.iter().try_for_each(|file| self.hub.people.of_file(file).map(drop))?;
+        self.hub.adopt()?;
         Ok(token)
     }
 
@@ -183,7 +190,7 @@ impl Server {
         let most = more_files();
         listeners.iter().try_for_each(|listener| listener.set_nonblocking(true))?;
         let _guarded: Vec<_> = listeners.iter().filter_map(|listener| Some(knujia_checks::guard(listener.local_addr().ok()?.port()))).collect();
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(AT_ONCE + HERE + BESIDE).enable_all().build()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(AT_ONCE + HERE + BESIDE + FAR).enable_all().build()?;
         log(&format!("hub {} begins, process {}", knujia_core::VERSION, std::process::id()));
         let result = runtime.block_on(self.clone().serve(listeners, Arc::new(with), most));
         self.end();
@@ -300,7 +307,17 @@ impl Server {
         let mut request = Request::from_parts(head, body);
         // Before it is asked who this is, so that nobody who is signed out meanwhile stays.
         let out = self.hub.people.out.subscribe();
-        let who = self.visitor(&request);
+        let mut who = self.visitor(&request);
+        if who.is_some() && !request.method().is_safe() {
+            // They decide how long the rest takes, and may be signed out until it is here.
+            let (head, mut body) = request.into_parts();
+            let body = match self.receive(&head, &mut body, api::BODY).await {
+                Ok(body) => body,
+                Err(e) => return Response::builder().status(e.status).body(Body::from(e.message.clone())).expect("this is fine"),
+            };
+            request = Request::from_parts(head, Body::from(body));
+            who = self.visitor(&request);
+        }
         request.extensions_mut().insert(Person(who));
         let answer = TowerToHyperService::new(with.site.clone()).call(request).await.unwrap_or_else(|never| match never {});
         match access::text(answer.headers(), CONTENT_TYPE).starts_with("text/event-stream") {
@@ -318,6 +335,21 @@ impl Server {
         });
         // The panic itself is in the log already.
         work.await.unwrap_or_else(|e| Err(err!("internal", "A command broke: {e}").status(500)))
+    }
+
+    /// The same for what waits for an address from elsewhere, on a hub for others.
+    pub(crate) async fn far<T: Send + 'static>(&self, owner: String, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+        let own = {
+            let mut away = self.away.lock();
+            away.retain(|_, own| Arc::strong_count(own) > 1);
+            away.entry(owner).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
+        };
+        let own = own.acquire_owned().await?;
+        self.work(&self.far, move || {
+            let _own = own;
+            f()
+        })
+        .await
     }
 
     /// Whatever goes on by itself. Projects do so also if nobody has asked for them since the hub
@@ -438,7 +470,15 @@ impl Server {
             }
             since = project.bell.now();
             let (server, this) = (self.clone(), project.clone());
-            let done = self.work(&self.beside, move || f(&this, &|| *server.ends.borrow())).await;
+            let work = move || f(&this, &|| *server.ends.borrow());
+            let done = if what == "Git" && project.is_for_others() && project.policy().mirror.is_some() {
+                match self.hub.people.owner_of(&project.file) {
+                    Ok(owner) => self.far(owner, work).await,
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.work(&self.beside, work).await
+            };
             project.went(what, &done);
             failed = if done.is_ok() { 0 } else { failed + 1 };
             wait = (pause * (1 << failed.min(5))).min((pause * 6).max(10 * MINUTE));

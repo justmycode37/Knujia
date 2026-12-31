@@ -64,7 +64,7 @@ fn a_message_comes_with_the_next_call_and_only_once() {
     let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
     let sent = say(&mut ann, "ben", "I made land() async.");
     assert_eq!(sent.as_object().unwrap().len(), 1, "a reply without anything ann knows already: {sent}");
-    assert_eq!(news(&mut ben), [format!("{} from ann: I made land() async.", sent["sent"].as_str().unwrap())]);
+    assert_eq!(news(&mut ben), [format!("{} from ann (model): I made land() async.", sent["sent"].as_str().unwrap())]);
     assert!(news(&mut ben).is_empty());
 }
 
@@ -75,7 +75,7 @@ fn an_answer_says_what_it_answers() {
     assert_eq!(world.state(&asked["sent"]), "open");
     ben.ok("say", json!({ "to": asked["sent"], "text": "7420" }));
     assert_eq!(world.state(&asked["sent"]), "answered");
-    assert!(news(&mut ann)[0].ends_with(&format!("from ben to your {} \"Which port?\": 7420", asked["sent"].as_str().unwrap())));
+    assert!(news(&mut ann)[0].ends_with(&format!("from ben (model) to your {} \"Which port?\": 7420", asked["sent"].as_str().unwrap())));
     // And ben isn't asked any more, although he hasn't confirmed that he heard it.
     assert!(news(&mut ben).is_empty());
 }
@@ -83,7 +83,7 @@ fn an_answer_says_what_it_answers() {
 #[test]
 fn whoever_waits_for_work_wakes_up_for_what_somebody_says() {
     let (world, [ann, mut ben]) = team(["ann", "ben"]);
-    world.person("pat").ok("task", json!({ "title": "a shop" }));
+    world.person("pat").ok("task", json!({ "title": "a shop", "tasks": [{ "title": "Its shelves" }] }));
     ben.ok("start", json!({}));
     // The server asks again whenever the bell rings.
     let start = knujia_core::commands::Call::read("start", json!({})).unwrap();
@@ -286,9 +286,9 @@ fn whoever_is_named_in_the_text_hears_it_like_whoever_is_named_beside_it() {
     let (world, [mut ann, mut ben, mut cam]) = team(["ann", "ben", "cam"]);
     let sent = ann.ok("say", json!({ "text": "The roof is yours, @ben." }));
     assert_eq!(sent.as_object().unwrap().len(), 1, "{sent}");
-    assert!(news(&mut ben)[0].ends_with("from ann: The roof is yours, @ben."));
+    assert!(news(&mut ben)[0].ends_with("from ann (model): The roof is yours, @ben."));
     say(&mut ann, "ben, cam", "Which port?");
-    assert!([&mut ben, &mut cam].into_iter().all(|who| news(who)[0].ends_with("from ann: @ben @cam Which port?")));
+    assert!([&mut ben, &mut cam].into_iter().all(|who| news(who)[0].ends_with("from ann (model): @ben @cam Which port?")));
     // Everybody can read it, and nobody else is told.
     assert_eq!(texts(&world), ["The roof is yours, @ben.", "@ben @cam Which port?"]);
     // A slip of the pen is said at once, and what is code is none.
@@ -310,7 +310,7 @@ fn what_is_for_all_comes_in_small_bundles_and_never_wakes_anybody() {
     let start = Call::read("start", json!({})).unwrap();
     let who = ben.who.clone();
     let wait = || world.project.call(&who, "", &start, None, &Default::default()).unwrap();
-    pat.ok("task", json!({ "title": "a shop" }));
+    pat.ok("task", json!({ "title": "a shop", "tasks": [{ "title": "Its shelves" }] }));
     ann.ok("start", json!({}));
     let waiting = wait();
     assert!(!waiting.until.is_empty() && waiting.reply.get("news").is_none());
@@ -335,15 +335,30 @@ fn the_chat_shows_everything_and_who_has_read_it() {
     }
     let chat = |who: &mut Agent, what: &str| lines(&who.ok("show", json!({ "what": what })), "chat");
     let newest = chat(&mut cam, "chat");
-    assert!(newest.len() == 21 && newest[0] == "1 more: show chat:M11" && newest[1].contains("Word 11.") && newest[20].contains("ann: @ben Word 30."), "{newest:?}");
+    assert!(newest.len() == 21 && newest[0] == "older: show chat:M11" && newest[1].contains("Word 11.") && newest[20].contains("ann (model): @ben Word 30."), "{newest:?}");
     let older = chat(&mut cam, "chat:M11");
     assert!(older.len() == 10 && older[0].contains("Word 1."), "{older:?}");
     // He has read them there, so they are no news.
     let looked = lines(&ben.ok("show", json!({ "what": "chat" })), "news");
     assert!(looked[0].contains("Word 1.") && has(&news(&mut ben), "Word 10.") && news(&mut ben).is_empty());
     let page = world.project.read(|view| knujia_hub::chat::page(view, None, 1)).unwrap().remove(0);
-    assert_eq!((page.text.as_str(), page.names, page.by.name, page.by.is_person), ("@ben Word 30.", vec!["ben".to_string()], "ann".into(), false));
+    assert_eq!((page.text.as_str(), page.names, page.by.name, page.by.is_person), ("@ben Word 30.", vec![("ben".to_string(), "ben".to_string())], "ann".into(), false));
     assert_eq!(page.read_by.iter().collect::<std::collections::BTreeSet<_>>(), ["ben".to_string(), "cam".into()].iter().collect());
+}
+
+#[test]
+fn what_the_chat_had_no_room_for_is_still_news() {
+    let (_world, [mut ann, mut ben, mut cam]) = team(["ann", "ben", "cam"]);
+    (1..=20).for_each(|i| _ = say(&mut ann, "ben", &format!("Word {i}. {}", "long ".repeat(88))));
+    let looked = ben.ok("show", json!({ "what": "chat" }));
+    let shown = lines(&looked, "chat");
+    let (older, oldest) = (shown[0].strip_prefix("older: show ").unwrap(), 22 - shown.len());
+    assert!(oldest > 2 && shown[1].contains(&format!("Word {oldest}. ")), "{shown:?}");
+    let before = lines(&cam.ok("show", json!({ "what": older })), "chat");
+    assert!(before.last().unwrap().contains(&format!("Word {}. ", oldest - 1)), "{before:?}");
+    let mut heard = [shown, lines(&looked, "news")].concat();
+    std::iter::repeat_with(|| news(&mut ben)).take_while(|more| !more.is_empty()).for_each(|more| heard.extend(more));
+    assert!((1..=20).all(|i| has(&heard, &format!("Word {i}. "))), "{heard:?}");
 }
 
 #[test]
@@ -366,7 +381,7 @@ fn what_was_said_about_work_in_line_goes_on_at_the_change_it_becomes() {
     assert_eq!(sent["to"], "ann");
     for thing in ["C3", "S2"] {
         let said = lines(&ben.ok("show", json!({ "what": thing })), "said");
-        assert!(said[0].contains("ben to S2") && said[1].ends_with("Two write to it.") && said.len() == if thing == "C3" { 3 } else { 2 }, "{thing}: {said:?}");
+        assert!(said[0].contains("ben (model) to S2") && said[1].ends_with("Two write to it.") && said.len() == if thing == "C3" { 3 } else { 2 }, "{thing}: {said:?}");
     }
     assert!(ben.ok("show", json!({ "what": "C2" })).get("said").is_none());
 }
@@ -390,15 +405,24 @@ fn a_person_is_reached_on_the_page_and_by_one_of_their_agents() {
     assert!(ann.fails("say", json!({ "to": "person", "text": "Red?" })).next[0].contains("in your conversation"));
     // A word from others is for one of hers, and says whose it is.
     let mut max = world.agent("max");
+    world.takes_in(&["pat", "mia"]);
     (ann.who.owner, ben.who.owner, max.who.owner) = ("pat".into(), "pat".into(), "mia".into());
     world.person("mia").save();
     let asked = max.ok("say", json!({ "text": "Can the shop open on Monday, @pat?" }));
-    assert!(has(&news(&mut ben), "from max (mia's), for your person pat: Can the shop open on Monday, @pat?") && news(&mut ann).is_empty());
-    assert!(has(&news(&mut pat), "from max (mia's): Can the shop"));
+    assert!(has(&news(&mut ben), "from max (model, mia's), for your person pat: Can the shop open on Monday, @pat?") && news(&mut ann).is_empty());
+    assert!(has(&news(&mut pat), "from max (model, mia's): Can the shop"));
+    // Whoever is named beside her and has read it already doesn't hear it again.
+    let both = max.ok("say", json!({ "text": "The bell rings, @pat and @ann." }));
+    ann.ok("show", json!({ "what": both["sent"] }));
+    assert!(news(&mut ann).is_empty() && news(&mut ben).is_empty());
+    // What she has read herself needs none of them.
+    let read: MessageId = max.ok("say", json!({ "text": "It is open, @pat." }))["sent"].as_str().unwrap().parse().unwrap();
+    world.project.saw("pat", &[read]).unwrap();
+    assert!(news(&mut ann).is_empty() && news(&mut ben).is_empty());
     say(&mut ann, "ben", "I paint.");
-    assert!(news(&mut ben)[0].contains("from ann: I paint."), "nobody's name gets longer among agents of one person");
+    assert!(news(&mut ben)[0].contains("from ann (model): I paint."), "whose they are goes without saying among agents of one person");
     ben.ok("say", json!({ "to": asked["sent"], "text": "On Tuesday." }));
-    assert!(has(&news(&mut max), "from ben (pat's) to your"));
+    assert!(has(&news(&mut max), "from ben (model, pat's) to your"));
 }
 
 #[test]
@@ -479,8 +503,7 @@ fn what_is_said_about_a_task_reaches_its_parts_and_whoever_is_free() {
     world.person("pat").ok("task", json!({ "title": "Paint the house" }));
     let begun = ann.ok("start", json!({}));
     let task = begun["task"].as_str().unwrap().split(' ').next().unwrap().to_string();
-    // Only one of them plans, and it knows for whom.
-    assert!(begun["free"].as_str().unwrap().contains("ben") && ben.ok("start", json!({}))["task"].is_null());
+    assert!(ben.ok("start", json!({}))["task"].is_null());
     say(&mut ann, &task, "I paint the walls, ben the roof.");
     assert!(has(&news(&mut ben), "ben the roof") && has(&news(&mut cam), "ben the roof"));
     // Whoever is on a part of it is in it, and whoever does something else isn't.
@@ -573,7 +596,7 @@ fn an_answer_is_one_also_without_naming_the_question() {
     assert_eq!(world.state(&first["sent"]), "open");
     say(&mut ben, "all", "Everything is on port 80.");
     assert_eq!(world.state(&first["sent"]), "answered");
-    assert!(has(&news(&mut ann), "ben to your M") && has(&news(&mut cam), "port 80"));
+    assert!(has(&news(&mut ann), "ben (model) to your M") && has(&news(&mut cam), "port 80"));
 
     // Of two questions nobody can tell which one it answers.
     let two = ["Red?", "Blue?"].map(|text| say(&mut ann, "ben", text)["sent"].clone());
@@ -638,8 +661,9 @@ fn a_message_has_an_end() {
     // As many names as fit cost nobody any time.
     let many = &names(4_000)[..20_000];
     let started = std::time::Instant::now();
-    ann.ok("say", json!({ "text": many }));
+    let sent = ann.ok("say", json!({ "text": many }));
     assert!(ben.ok("show", json!({ "what": "chat" }))["chat"].to_string().contains("@a0 @a1"));
+    assert!(ben.ok("show", json!({ "what": sent["sent"] }))["message"].as_str().unwrap().ends_with(many.trim()));
     assert_eq!(world.project.read(|view| chat::page(view, None, 50)).unwrap()[0].names.len(), 0);
     assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
 }
@@ -659,6 +683,7 @@ fn a_key_does_not_get_into_the_chat() {
 /// Ann and her helper belong to pat, and eve has agents of her own.
 fn with_strangers() -> (World, [Agent; 4], [Agent; 2]) {
     let (world, [mut ann, mut helper, mut eva, mut evo]) = team(["ann", "helper", "eva", "evo"]);
+    world.takes_in(&["pat", "eve"]);
     (ann.who.owner, helper.who.owner, eva.who.owner, evo.who.owner) = ("pat".into(), "pat".into(), "eve".into(), "eve".into());
     let mut people = [world.person("pat"), world.person("eve")];
     people.iter_mut().for_each(|who| _ = who.save());
@@ -699,7 +724,7 @@ fn nobody_can_flood_the_agents_of_others() {
     assert_eq!([news(&mut ann).len(), news(&mut ann).len()], [9, 4]);
     // And whoever belongs to nobody looks like that.
     say(&mut world.agent("ghost"), "ann", "I am new.");
-    assert!(news(&mut ann)[0].contains("from ghost (nobody knows whose): I am new."));
+    assert!(news(&mut ann)[0].contains("from ghost (model, nobody knows whose): I am new."));
 }
 
 // --- Everything at once ---

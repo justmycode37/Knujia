@@ -41,7 +41,7 @@ pub fn thread(name: &str, n: Option<u32>) -> &'static str {
 }
 
 /// It comes from the name alone, so somebody has the same one in every project and on every hub.
-/// Nobody is blue, because a blue square is Knujia itself.
+/// Nobody is blue: a blue square with a letter on it looks like something to press.
 fn colour(name: &str) -> (&'static str, &'static str) {
     let sum = name.to_lowercase().bytes().fold(0u32, |sum, c| sum.wrapping_mul(31).wrapping_add(c.into()));
     COLOURS[(BLUE + 1 + sum as usize % (COLOURS.len() - 1)) % COLOURS.len()]

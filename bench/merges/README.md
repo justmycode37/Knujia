@@ -46,6 +46,11 @@ For each of the 26 there is a rule and a test since then. So:
 | A call of something that the other side removed or gave another signature; an import gone that new code needs | Conflict |
 | `[]T{{l: a}, b}`, or a test without the `@Test` that all others got | What one side did to all of a kind must be there on a new one |
 | `python` and `python>=3.10` in one list | One dependency, one entry |
+| A new import above `package`, the license or the docstring, because the other side had touched those too | What stands at the top of a file is known as such, whatever it says |
+| A public method below `private`, where its neighbour had moved | What is new between two that changed places, with something between them that depends on its place, is a conflict |
+| `from a import b, c,` | The last element has a comma only if the list had one |
+
+The last three were clean, and came from another question than how people merged: 22,901 times, one real change of a file in six of these repositories was taken back while a later version was there.
 
 ## What each rule is worth
 
@@ -54,6 +59,8 @@ A convenience that settles a handful of collisions goes. A guard that stops a wr
 On 20,370 merges of today's twelve repositories (cargo, clippy, junit5, pytest, prometheus, rails, symfony, bitcoin, git, numpy, jenkins, matplotlib) with 2,388 collisions, Knujia settles 833, 463 as people did. Before the last conveniences went it was 848 and 470. The conveniences that went: includes of AsciiDoc, rows of Markdown tables, edited items and sections of documents, an item next to a section, a renamed function with a new body, two new imports from one place made into one, one element per line, and names of their own for `impl` blocks.
 
 Nothing that was a collision before they went is settled now, and of 209,000 random edits of real files, the 35 that are were read and are right.
+
+An empty line parts two paragraphs of a document, so a new one beside a changed one is no collision. That settles only three of these merges, but three of the first five collisions in documents that agents had here: they write a paragraph as one long line. Merging such a line by sentences settles none of the 114 collisions of one line in these merges and one of ours, so it isn't there.
 
 Each rule switched off alone, on 16,219 of these merges with 1,620 collisions, of which 498 were settled (C243):
 

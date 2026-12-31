@@ -1,6 +1,6 @@
 # Show it
 
-The person sees what became better, never your work. `land` takes a title, a sentence and a `proof`, the simplest that convinces:
+The person sees what became better, never your work. `land` takes a `summary` and a `proof`, the simplest that convinces:
 
 | You have | `proof` |
 |---|---|
@@ -12,7 +12,7 @@ The person sees what became better, never your work. `land` takes a title, a sen
 
 A file can lie anywhere, also in an ignored folder. Don't add it to the project.
 
-**Title:** what is true now, at most 40 letters. **Sentence:** their wish in their words, or what to try.
+**Summary:** what is true now, in one sentence, or what to try.
 
 ## Something to try
 
@@ -49,4 +49,4 @@ One HTML file: `<main>` is the thing, `<button>` does it, `<output>` says what h
 </script>
 ```
 
-Title: *Pull the plug, and nothing is lost.* Sentence: *You said: "even if my Mac dies". So let it die.*
+Summary: *Pull the plug, and nothing is lost.*

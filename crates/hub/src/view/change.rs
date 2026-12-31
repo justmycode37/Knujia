@@ -71,7 +71,7 @@ impl Project {
     pub fn handed(&self, id: SubmissionId) -> Result<Handed> {
         self.read(|view| {
             let s = view.submission(id)?;
-            let (title, say) = title_and_say(if s.people.is_empty() { &s.summary } else { &s.people });
+            let (title, say) = title_and_say(&s.summary);
             let (mut size, deltas) = size(view, s.base_tree, s.tree, Some(id))?;
             if deltas.len() <= counts::FEW {
                 let counted = counts::count(view, &deltas, 0)?;

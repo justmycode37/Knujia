@@ -6,7 +6,7 @@ use crate::chat::place_of;
 use crate::hub::{Caller, Ctx};
 use crate::project::{Project, Tx, View};
 use crate::rows::*;
-use crate::{Topic, names, near, work};
+use crate::{Topic, called, names, near, work};
 use knujia_core::commands::{Call, Say};
 use knujia_core::ids::*;
 use knujia_core::keys;
@@ -15,6 +15,7 @@ use knujia_core::time::{Millis, ago, now};
 use knujia_core::{Error, Result, err, fail, reply};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::ops::Range;
 
 /// How much a message matters to one of its readers. If there are too many, the smallest come first.
 pub mod rank {
@@ -49,49 +50,81 @@ fn has_strangers(view: &View) -> Result<bool> {
     Ok(view.value::<i64>("SELECT 1 FROM agents WHERE person LIMIT 1 OFFSET 1", ())?.is_some())
 }
 
-/// What a reader has to know about whoever says something: only the words of their own person are an order.
-/// Among agents of one person there is nothing to say.
+/// What a reader has to know about whoever says something. Only the words of their own person are an order. Of an
+/// agent it is what it is and what it is on, and whose it is, if it has another person.
 fn whose(view: &View, name: &str, reader: &str) -> Result<String> {
     let mine = owner(view, reader)?;
-    if view.is_person(name)? {
+    let agent = view.agent(name)?;
+    if agent.as_ref().is_some_and(|agent| agent.person) {
         return Ok(if mine.as_deref() == Some(name) { " (your person)" } else { " (a person)" }.into());
     }
-    Ok(match owner(view, name)? {
-        Some(owner) if mine.as_ref() == Some(&owner) || reader == owner => String::new(),
-        Some(owner) => format!(" ({owner}'s)"),
-        None if has_strangers(view)? => " (nobody knows whose)".into(),
-        None => String::new(),
-    })
+    let id = agent.map(|agent| called::id(view, &agent)).transpose()?.flatten();
+    let whose = match owner(view, name)? {
+        Some(owner) if mine.as_ref() == Some(&owner) || reader == owner => None,
+        Some(owner) => Some(format!("{owner}'s")),
+        None if has_strangers(view)? => Some("nobody knows whose".into()),
+        None => None,
+    };
+    let known: Vec<String> = id.into_iter().chain(whose).collect();
+    Ok(if known.is_empty() { String::new() } else { format!(" ({})", known.join(", ")) })
+}
+
+/// Whose name, or whose id, this is.
+pub fn named(view: &View, name: &str) -> Result<Option<Agent>> {
+    match view.first("WHERE name = ?1 COLLATE NOCASE", (name,))? {
+        None => called::by_id(view, name),
+        agent => Ok(agent),
+    }
 }
 
 /// Who is meant by a name. A part of it is enough if it can only be one: "mirror" is opus-mirror.
-pub fn somebody(view: &View, name: &str) -> Result<Option<Agent>> {
-    if let Some(agent) = view.first("WHERE name = ?1 COLLATE NOCASE", (name,))? {
-        return Ok(Some(agent));
+pub struct Names {
+    whole: BTreeMap<String, String>,
+    /// Of those that are here. Nobody is meant by what several have in their name.
+    parts: BTreeMap<String, Option<String>>,
+}
+
+impl Names {
+    pub fn read(view: &View) -> Result<Names> {
+        let whole = view.column::<String>("SELECT name FROM agents", ())?.into_iter().map(|name| (name.to_ascii_lowercase(), name)).collect();
+        let mut parts = BTreeMap::new();
+        for name in here(view)? {
+            let lower = name.to_ascii_lowercase();
+            for part in lower.split(['-', '_', '.']).collect::<BTreeSet<_>>() {
+                parts.entry(part.to_string()).and_modify(|one| *one = None).or_insert_with(|| Some(name.clone()));
+            }
+        }
+        Ok(Names { whole, parts })
     }
-    let here = here(view)?;
-    let mut fits = here.iter().filter(|agent| agent.split(['-', '_', '.']).any(|part| part.eq_ignore_ascii_case(name)));
-    match (fits.next(), fits.next()) {
-        (Some(agent), None) => view.agent(agent),
-        _ => Ok(None),
+
+    pub fn find(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.whole.get(&name).or_else(|| self.parts.get(&name)?.as_ref()).map(String::as_str)
     }
 }
 
-/// The first hundred `@names` in a text, without the @ and each once. Not `@types/node`, not ben@example.com, and
-/// nothing between backticks.
+/// The `@names` in a text, without the @ and each once. Not `@types/node`, not ben@example.com, and nothing
+/// between backticks.
 pub fn mentions(text: &str) -> Vec<&str> {
+    let mut seen = BTreeSet::new();
+    places(text).into_iter().map(|place| &text[place]).filter(|name| seen.insert(name.to_lowercase())).collect()
+}
+
+/// Where the first hundred of them are.
+fn places(text: &str) -> Vec<Range<usize>> {
     let parts: Vec<&str> = text.split('`').collect();
-    let (mut found, mut seen) = (vec![], BTreeSet::new());
-    // The last one has no end, so it is no code.
-    for (_, part) in parts.iter().enumerate().filter(|(i, _)| i % 2 == 0 || i + 1 == parts.len()) {
+    let (mut found, mut start) = (vec![], 0);
+    for (i, part) in parts.iter().enumerate() {
         let mut before = ' ';
-        for (at, c) in part.char_indices() {
+        // The last one has no end, so it is no code.
+        for (at, c) in part.char_indices().filter(|_| i % 2 == 0 || i + 1 == parts.len()) {
             if c == '@' && !before.is_alphanumeric() && !"@/.-_".contains(before) {
                 let rest = &part[at + 1..];
                 let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c)).unwrap_or(rest.len());
                 let name = rest[..end].trim_end_matches(['.', '-']);
-                if !name.is_empty() && !rest[end..].starts_with(['/', '(', '@']) && seen.insert(name.to_lowercase()) {
-                    found.push(name);
+                if !name.is_empty() && !rest[end..].starts_with(['/', '(', '@']) {
+                    let from = start + at + 1;
+                    found.push(from..from + name.len());
                     if found.len() == 100 {
                         return found;
                     }
@@ -99,6 +132,7 @@ pub fn mentions(text: &str) -> Vec<&str> {
             }
             before = c;
         }
+        start += part.len() + 1;
     }
     found
 }
@@ -116,7 +150,7 @@ fn without_names(text: &str) -> &str {
 
 const MOST_NAMES: usize = 20;
 /// What one message can have. Everybody who opens the chat gets it.
-const MOST_LETTERS: usize = 20_000;
+pub const MOST_LETTERS: usize = 20_000;
 
 /// Everybody in the project reads what is written, and in a public one everybody.
 fn check(text: &str) -> Result<()> {
@@ -133,7 +167,7 @@ fn check(text: &str) -> Result<()> {
 pub const ALL: &str = "all";
 const EVERYBODY: [&str; 4] = [ALL, "everyone", "team", "agents"];
 
-fn is_for_all(m: &Message) -> bool {
+pub fn is_for_all(m: &Message) -> bool {
     m.target.split(", ").next() == Some(ALL)
 }
 
@@ -172,6 +206,13 @@ pub fn send(ctx: &Ctx, a: &Say) -> Result<Reply> {
     let direct = if asks || who.person { rank::ANSWER } else { rank::DIRECT };
     ctx.commit(|tx| {
         let (mut to, mut original, mut named) = (To::default(), None, vec![]);
+        let known = Names::read(tx)?;
+        let somebody = |name: &str| -> Result<Option<String>> {
+            Ok(match known.find(name) {
+                Some(name) => Some(name.into()),
+                None => called::by_id(tx, name)?.map(|agent| agent.name),
+            })
+        };
         let parts: Vec<&str> = a.to.iter().flat_map(|to| to.split(',')).map(str::trim).filter(|part| !part.is_empty()).collect();
         if parts.len() > MOST_NAMES {
             fail!("too_many", "More than {MOST_NAMES} readers. Say it to a task or a path, or leave \"to\" out: then it is for all.");
@@ -184,10 +225,16 @@ pub fn send(ctx: &Ctx, a: &Say) -> Result<Reply> {
                 }
             } else if EVERYBODY.contains(&&*name.to_lowercase()) {
                 to.all = true;
-            } else if parse_ref(name).is_none() && let Some(agent) = somebody(tx, name)? {
-                named.push(agent.name);
+            } else if parse_ref(name).is_none() && let Some(name) = somebody(name)? {
+                named.push(name);
             } else {
                 add_thing(tx, who, name, asks, &mut to)?;
+            }
+        }
+        // An id is another one tomorrow, and people know only the name.
+        for place in places(&text).into_iter().rev() {
+            if let Some(name) = somebody(&text[place.clone()])? {
+                text.replace_range(place, &name);
             }
         }
         // There is one way to address somebody, and everybody can read it.
@@ -197,8 +244,8 @@ pub fn send(ctx: &Ctx, a: &Say) -> Result<Reply> {
         text.insert_str(0, &missing.concat());
         let mut nobody = vec![];
         for name in mentions(&text) {
-            match somebody(tx, name)? {
-                Some(agent) => _ = to.named.insert(agent.name),
+            match known.find(name) {
+                Some(name) => _ = to.named.insert(name.into()),
                 None if EVERYBODY.contains(&&*name.to_lowercase()) => to.all = true,
                 None => nobody.push(name.to_string()),
             }
@@ -274,7 +321,7 @@ pub fn send(ctx: &Ctx, a: &Say) -> Result<Reply> {
 
 /// Stands in the receipts for the first agent of a person who does something: one of them has to hear
 /// it, so that it reaches a person who doesn't look at the chat, and not all of them. No agent can be called this.
-fn any_of(person: &str) -> String {
+pub fn any_of(person: &str) -> String {
     format!("@{person}")
 }
 
@@ -733,7 +780,9 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
     }
     ctx.project.write(|tx| {
         if let Some(any) = &mine {
-            tx.run("UPDATE OR REPLACE receipts SET agent = ?1 WHERE agent = ?2 AND read IS NULL", (me, any))?;
+            // What they have a receipt for already, they get or have got by themselves.
+            tx.run("UPDATE OR IGNORE receipts SET agent = ?1 WHERE agent = ?2 AND read IS NULL", (me, any))?;
+            tx.run("DELETE FROM receipts WHERE agent = ?1", (any,))?;
         }
         let mut lines: Vec<String> = vec![];
         let more = cut(tx, me, late)?;

@@ -1,6 +1,5 @@
 //! What shows that work does what it should: a picture, a clip, a number, or a small page to touch.
 
-use crate::names;
 use crate::project::View;
 use crate::view::KINDS;
 use knujia_core::objects::{Source, find};
@@ -18,9 +17,9 @@ pub fn read(view: &View, tree: Hash, proof: &[String]) -> Result<Vec<Value>> {
 /// tells what got better. Many give a sentence about a file, or how many tests pass, which goes
 /// without saying. The page would put that above everything, and refusing it when it lands would only
 /// make them write another one.
-pub fn is_for_people(view: &View, proof: &Value) -> bool {
+pub fn is_for_people(proof: &Value) -> bool {
     let is_test = |word: &str| ["test", "tests"].iter().any(|test| word.eq_ignore_ascii_case(test));
-    let is_plain = |text: &Value| text.as_str().is_none_or(|text| !text.split(|c: char| !c.is_alphanumeric()).any(is_test) && names::for_people(view, text).is_ok());
+    let is_plain = |text: &Value| text.as_str().is_none_or(|text| !text.split(|c: char| !c.is_alphanumeric()).any(is_test));
     let shows = proof["text"].as_str().is_none_or(|text| proof.get("before").is_some() || text.contains(|c: char| c.is_ascii_digit()));
     shows && is_plain(&proof["text"]) && is_plain(&proof["before"]["text"])
 }

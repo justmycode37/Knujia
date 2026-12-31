@@ -1,10 +1,11 @@
-// Writing in the chat: @ offers names, Enter sends, and whoever reads the newest stays with the newest.
+// Writing in the chat, or below what it is about: @ offers names, Enter sends, and whoever reads the newest stays with the newest.
 {
   const form = $('.shell'), text = $('textarea', form), pick = $('#pick'), to = $('.to', form);
-  const answer = (id = '', who = '') => { form.elements.to.value = id; to.hidden = !id; $('b', to).textContent = who; if (id) text.focus(); };
+  const about = form.elements.to.value;
+  const answer = (id = '', who = '') => { form.elements.to.value = id || about; to.hidden = !id; $('b', to).textContent = who; if (id) text.focus(); };
 
-  // The page ends with the newest, and begins there, unless somebody was sent to one message.
-  let atEnd = !/\/M\d+$/i.test(location.pathname);
+  // The chat ends with the newest, and begins there, unless somebody was sent to one message.
+  let atEnd = !about && !/\/M\d+$/i.test(location.pathname);
   const last = () => atEnd && scrollTo({ top: document.documentElement.scrollHeight });
   const sent = document.getElementById(location.pathname.split('/').pop());
   if (sent) { sent.closest('details')?.setAttribute('open', ''); sent.scrollIntoView({ block: 'center' }); sent.classList.add('fresh'); }
@@ -44,11 +45,12 @@
     }
     if (e.key === 'Escape') answer();
     // On a phone Enter is a new line, because there is a button right beside it.
-    if (e.key === 'Enter' && !e.shiftKey && matchMedia('(hover: hover)').matches) { e.preventDefault(); if (text.value.trim()) form.requestSubmit(); }
+    if (e.key === 'Enter' && !e.shiftKey && matchMedia('(hover: hover)').matches) { e.preventDefault(); if (text.value.trim() && !e.repeat) form.requestSubmit(); }
   });
 
   // --- Answers ---
   document.addEventListener('click', ({ target }) => { const b = target.closest('.reply'); if (b) answer(b.dataset.to, b.dataset.who); });
   $('button', to).addEventListener('click', () => { answer(); text.focus(); });
-  form.addEventListener('done', () => { text.value = ''; answer(); text.focus(); atEnd = true; const { pathname } = location, all = pathname.replace(/(\/chat)?\/M\d+$/i, '/chat'); if (all !== pathname) location.href = all; });
+  // Whoever goes on writing meanwhile keeps that.
+  form.addEventListener('done', ({ detail }) => { const sent = detail.get('text'); if (text.value.startsWith(sent)) text.value = text.value.slice(sent.length).trimStart(); if (form.elements.to.value === detail.get('to')) answer(); text.focus(); atEnd = true; const { pathname } = location, all = pathname.replace(/(\/chat)?\/M\d+$/i, '/chat'); if (all !== pathname) location.href = all; });
 }

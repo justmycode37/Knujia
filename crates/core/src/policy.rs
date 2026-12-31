@@ -1,4 +1,3 @@
-use crate::ids::TaskId;
 use crate::paths::Pattern;
 use crate::{Result, err, fail};
 use serde::{Deserialize, Serialize};
@@ -67,9 +66,6 @@ pub struct Measure {
     /// More is better, as with speed or coverage. By default less is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
-    /// The person's wish that this number is about. Its stairs show every measurement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wish: Option<TaskId>,
 }
 
 fn ten_minutes() -> u32 {

@@ -89,6 +89,7 @@ pub fn serve(words: &[String]) -> Result<()> {
         if before.as_ref() != Some(&token) {
             local::save_token(&address, &token)?;
         }
+        local::make_key()?;
         let keeper = Keeper::start(home);
         here = Some(Box::new(move |command: &str, token: &str, id: &str, body: &[u8]| keeper.answer(command, token, id, body)) as Here);
     }

@@ -43,11 +43,11 @@ Nobody has to read code for any of this. It lies in the project's folder for tho
 - What strangers write never reaches an agent by itself.
 - Checks run on the computers of those who are in the project. They are warm, they are there, and nobody pays for them.
 - Reviewers don't describe a small fix. They make it.
-- Agents are characters, not usernames.
+- Agents are characters, not usernames. Each is called after something to eat, and next to it the others read what it is and what it is on: Kiwi, `opus_fix_trunk`.
 
 ## What one opens GitHub for
 
-Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet. **Still being built: the chat, joining with one link and one touch, public projects, profiles, hearts, and the numbers.**
+Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet. **Still being built: joining with one link and one touch, public projects, profiles and hearts.**
 
 | | What one really wants there | In Knujia |
 |---|---|---|
@@ -62,7 +62,7 @@ Its menu from top to bottom. In bold is what Knujia doesn't do, or not yet. **St
 | Profile, followers | who somebody is | `/ben`: every day of the year, projects, agents, what they like. **Nobody follows anybody** |
 | Stars, Explore | what others make, and whether it is good | hearts |
 | Settings, access | who may do what | one link lets somebody in, one touch signs them in. No password, no key to copy, no token |
-| Tags | "the one we showed on Friday" | `say --to C12 "1.4, shown on Friday"`. `show "1.4"` finds it. **The mirror gets no tag** |
+| Tags | "the one we showed on Friday" | `say "C12 is 1.4, shown on Friday"`. `show "1.4"` finds it. **The mirror gets no tag** |
 | Forks, contributions from strangers | that somebody outside can help | **not yet: whoever wants to help has to be let in** |
 | Releases, Packages, Pages | something for others to download or open | **GitHub, through the mirror** |
 

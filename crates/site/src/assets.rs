@@ -12,10 +12,8 @@ macro_rules! files {
 }
 
 const FILES: &[(&str, &str)] =
-    files!["style.css", "marks.css", "today.css", "first.css", "change.css", "document.css", "days.css", "numbers.css", "chat.css", "marks.js", "site.js", "change.js", "chat.js"];
+    files!["style.css", "marks.css", "today.css", "first.css", "change.css", "document.css", "made.css", "days.css", "numbers.css", "chat.css", "team.css", "heart.css", "person.css", "marks.js", "site.js", "change.js", "chat.js", "heart.js"];
 
-/// Its letters take the colour of the text.
-pub const LOGO: &str = include_str!("../assets/logo.svg");
 pub const SCENE_CSS: &str = include_str!("../assets/scene.css");
 pub const SCENE_JS: &str = include_str!("../assets/scene.js");
 
@@ -32,9 +30,8 @@ pub fn serve(name: &str) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")], *text).into_response()
 }
 
-/// Without the air around it: a tab is so small that the K needs every pixel.
 pub async fn icon() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")], favicon().replace("0 0 24 24", "2.18 2.18 19.64 19.64"))
+    ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")], favicon())
 }
 
 pub async fn touch_icon() -> impl IntoResponse {

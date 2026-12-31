@@ -1,11 +1,12 @@
 //! The chat: everybody in the project, and the only field on the whole site.
 
 use crate::document;
-use crate::page::{Page, count, time};
+use crate::marks::mark;
+use crate::page::{Page, alone, count, time};
 use crate::pages::some;
 use crate::people;
 use knujia_core::Result;
-use knujia_core::ids::MessageId;
+use knujia_core::ids::{MessageId, Ref};
 use knujia_hub::Project;
 use knujia_hub::view::{Line, Part, Somebody, Talk};
 use maud::{Html, html};
@@ -22,7 +23,7 @@ pub fn page(project: &Project, base: &str, who: &str, at: Option<MessageId>) -> 
         class: "wide",
         own: &["document", "chat"],
         parts: vec![("talk", draw(base, &talk)), ("names", names(&project.names()?))],
-        foot: Some(field(base)),
+        foot: Some(field(base, None)),
     })
 }
 
@@ -30,8 +31,21 @@ fn draw(base: &str, talk: &Talk) -> Html {
     html! {
         h1 class="unseen" { "Chat" }
         @if let Some(id) = talk.older { a class="older" href={ (base) "/chat/" (id) } { "Earlier" } }
-        @if talk.parts.is_empty() { p class="lead" { "Nobody has said anything yet. Everybody in this project reads what you write here, and so do their agents." } }
-        ol class="talk" { @for part in &talk.parts { @match part {
+        @if talk.parts.is_empty() { (alone(&mark(0, "waiting", "huge", None), &html! { h2 { "Nobody has said anything yet." } }, "Everybody in this project reads what you write here, and so do their agents.")) }
+        (list(base, &talk.parts))
+    }
+}
+
+/// What was said about a change or about work in line, and the field for more of it. That is in the chat too.
+pub fn about(project: &Project, base: &str, who: &str, thing: &Ref) -> Result<(Vec<(&'static str, Html)>, Html)> {
+    let all = project.said_about(who, thing)?;
+    let said = html! { @if !all.is_empty() { section class="said" { h2 { "Said about it" } (list(base, &all)) } } };
+    Ok((vec![("said", said), ("names", names(&project.names()?))], field(base, Some(thing))))
+}
+
+fn list(base: &str, parts: &[Part]) -> Html {
+    html! {
+        ol class="talk" { @for part in parts { @match part {
             Part::Open(lines) => (said(base, lines)),
             Part::Between(lines) => (fold(base, lines)),
         } } }
@@ -101,13 +115,15 @@ fn names(all: &[Somebody]) -> Html {
     html! { ul id="everybody" hidden { @for who in all { li role="option" data-name=(who.name) { (face(who, "")) b { (who.name) } small { (who.owner.as_ref().map_or_else(|| if who.n.is_some() { String::new() } else { "a person".into() }, |owner| format!("{owner}’s"))) } } } } }
 }
 
-fn field(base: &str) -> Html {
+fn field(base: &str, about: Option<&Ref>) -> Html {
+    let hint = if about.is_some() { "Say something, or @ somebody" } else { "Write to everybody, or @ somebody" };
     html! {
-        form class="shell glass" method="post" action={ (base) "/say" } {
+        // Below a change it is the end of the page. Only the chat is there for writing, so only there it floats.
+        form class={ "shell " (if about.is_some() { "still" } else { "glass" }) } method="post" action={ (base) "/say" } {
             ul class="pick" id="pick" role="listbox" aria-label="Whom you mean" hidden {}
             p class="to" hidden { span { "Reply to " b {} } button type="button" { "Don’t reply" } }
-            input type="hidden" name="to";
-            textarea name="text" rows="1" maxlength="20000" required placeholder="Write to everybody, or @ somebody" aria-label="Write to everybody, or @ somebody" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="pick" {}
+            input type="hidden" name="to" value=[about];
+            textarea name="text" rows="1" maxlength="20000" required placeholder=(hint) aria-label=(hint) role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="pick" {}
             button class="primary" aria-label="Send" { svg viewBox="0 0 24 24" { path d="M12 19V5M6 11l6-6 6 6" {} } }
         }
     }

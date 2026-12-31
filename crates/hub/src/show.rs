@@ -82,12 +82,10 @@ pub fn show(ctx: &Ctx, a: &Show) -> Result<Reply> {
             reply.put("incomplete", BEHIND);
         }
         // Whoever looks at the version of somebody else doesn't take it for their own.
-        Ok((reply, if a.at.is_none() { look.seen.into_inner() } else { vec![] }, look.heard.get()))
+        Ok((reply, if a.at.is_none() { look.seen.into_inner() } else { vec![] }, look.heard.into_inner()))
     })?;
     mind::read(ctx, &seen)?;
-    if let Some((first, last)) = heard {
-        project.saw(&ctx.who.name, first, last)?;
-    }
+    project.saw(&ctx.who.name, &heard)?;
     Ok(reply)
 }
 
@@ -115,8 +113,8 @@ struct Look<'a> {
     fresh: Vec<String>,
     /// What the agent gets to read of its own files.
     seen: RefCell<Vec<Read>>,
-    /// The first and the last of the messages it gets to read.
-    heard: Cell<Option<(MessageId, MessageId)>>,
+    /// The messages it gets to read.
+    heard: RefCell<Vec<MessageId>>,
     /// How much longer the answer can get.
     room: Cell<usize>,
     /// If they come by address.
@@ -148,7 +146,7 @@ impl<'a> Look<'a> {
         let known = index.tree()?;
         let differ = if view.has(known, true)? { diff_trees(view, known, tree)? } else { vec![] };
         let fresh = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
-        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, closely: false, fresh, seen: RefCell::default(), heard: Cell::default(), room: Cell::new(ROOM), visit: None };
+        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, closely: false, fresh, seen: RefCell::default(), heard: RefCell::default(), room: Cell::new(ROOM), visit: None };
         if let Some(path) = a.path.as_deref().filter(|_| a.what.is_some()) {
             let mut clean = path.trim().trim_start_matches("./").trim_matches('/');
             if let Some((path, lines)) = clean.split_once(':').and_then(|(path, which)| Some((path, code::range(which)?))) {
@@ -239,6 +237,15 @@ impl<'a> Look<'a> {
     /// As much of a list as there is room for, and at most `most`. What is left out is counted, and
     /// `more` says how to get it.
     fn fit(&self, list: impl IntoIterator<Item = String>, most: usize, more: &str) -> Vec<String> {
+        let (mut out, left) = self.portion(list, most);
+        if left > 0 {
+            out.push(if more.is_empty() { format!("{left} more") } else { format!("{left} more: {more}") });
+        }
+        out
+    }
+
+    /// The same, and how many are left out.
+    fn portion(&self, list: impl IntoIterator<Item = String>, most: usize) -> (Vec<String>, usize) {
         let (mut out, mut left) = (vec![], 0);
         for item in list {
             let size = item.len() + 4;
@@ -249,10 +256,7 @@ impl<'a> Look<'a> {
             self.room.set(self.room.get() - size);
             out.push(item);
         }
-        if left > 0 {
-            out.push(if more.is_empty() { format!("{left} more") } else { format!("{left} more: {more}") });
-        }
-        out
+        (out, left)
     }
 }
 

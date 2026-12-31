@@ -3,6 +3,7 @@
 use crate::project::{Project, View};
 use crate::reviews;
 use knujia_core::objects::{Source, find};
+use knujia_core::reply::short;
 use knujia_core::{Result, err};
 use std::sync::Arc;
 
@@ -41,6 +42,14 @@ impl Project {
     }
 }
 
+/// What a project says it is: nothing, if it doesn't say so.
+pub(crate) fn says(view: &View) -> Result<String> {
+    let Some(path) = first(view)? else { return Ok(String::new()) };
+    // Damage in it is no reason not to list a project.
+    let text = reviews::read(view, view.head()?.tree, &path).ok().flatten();
+    Ok(text.map(|text| first_words(&String::from_utf8_lossy(&text))).unwrap_or_default())
+}
+
 fn first(view: &View) -> Result<Option<String>> {
     let root = view.tree(view.head()?.tree)?;
     let names = ["readme.md", "readme.markdown", "readme", "readme.txt"];
@@ -66,4 +75,42 @@ pub fn picture(path: &str) -> Option<&'static str> {
         "svg" => "image/svg+xml",
         _ => return None,
     })
+}
+
+/// The first sentence below the headline of a README.
+pub fn first_words(readme: &str) -> String {
+    let is_text = |line: &&str| line.starts_with(|c: char| c.is_alphanumeric() || "*_[\"“'".contains(c)) && !line.starts_with("[!");
+    // A headline can also be a line with a line of its own below it.
+    let is_line = |line: &str| !line.is_empty() && (line.chars().all(|c| c == '=') || line.chars().all(|c| c == '-'));
+    let lines: Vec<&str> = readme.lines().take(200).map(str::trim).collect();
+    let begins = (0..lines.len()).find(|at| is_text(&lines[*at]) && !lines.get(at + 1).is_some_and(|next| is_line(next))).unwrap_or(lines.len());
+    let words: Vec<&str> = lines[begins..].iter().copied().take_while(|line| !line.is_empty()).collect();
+    let words: String = words.join(" ").chars().take(2_000).collect();
+    let (mut plain, mut rest) = (String::new(), &words[..]);
+    // Of a link only its words.
+    while let Some((before, after)) = rest.split_once('[') {
+        plain += before;
+        rest = after;
+        if let Some((link, (address, after))) = after.split_once("](").and_then(|(link, after)| Some((link, after.split_once(')')?)))
+            && !link.contains('[') && !address.contains(' ')
+        {
+            plain += link;
+            rest = after;
+        }
+    }
+    plain += rest;
+    let (mut words, mut rest) = (String::new(), &plain[..]);
+    // A tag has a name and an end. Everything else that begins like one is only smaller than something.
+    while let Some((before, after)) = rest.split_once('<') {
+        words += before;
+        rest = after;
+        match after.split_once('>') {
+            Some((tag, after)) if tag.starts_with(|c: char| c.is_ascii_alphabetic() || "/!".contains(c)) => rest = after,
+            _ => words.push('<'),
+        }
+    }
+    words += rest;
+    let plain: String = words.chars().filter(|c| !"*`".contains(*c) && !c.is_control()).collect();
+    let end = plain.match_indices(['.', '!', '?']).map(|(at, _)| at).find(|at| plain[at + 1..].starts_with(' ') || at + 1 == plain.len());
+    short(end.map_or(&plain, |at| plain[..at].trim_end_matches('.')), 140)
 }

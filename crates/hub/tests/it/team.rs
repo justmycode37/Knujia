@@ -9,22 +9,51 @@ fn new(model: &str, session: &str) -> Newcomer {
 }
 
 #[test]
-fn everybody_gets_a_name_that_says_what_they_are() {
+fn whoever_says_no_name_is_called_after_a_thing_to_eat() {
     let world = World::new();
     let join = |new: &Newcomer| world.project.join(new).map(|who| who.name);
-    assert_eq!(join(&new("claude-opus-5-6", "1")).unwrap(), "opus");
-    assert_eq!(join(&new("claude-opus-5-6", "2")).unwrap(), "opus-2");
-    assert_eq!(join(&new("gemini-4-neon", "3")).unwrap(), "neon");
-    assert_eq!(join(&Newcomer { program: "claude".into(), ..new("", "") }).unwrap(), "claude");
-    assert_eq!(join(&new("", "")).unwrap(), "agent");
+    assert_eq!(join(&new("claude-opus-5-6", "1")).unwrap(), "Chili");
+    assert_eq!(join(&new("claude-opus-5-6", "2")).unwrap(), "Fig");
+    assert_eq!(join(&new("", "")).unwrap(), "Nacho");
     // The same conversation goes on, perhaps on another model, and is still the same agent.
-    assert_eq!(join(&new("claude-fable-5-2", "2")).unwrap(), "opus-2");
+    assert_eq!(join(&new("claude-fable-5-2", "2")).unwrap(), "Fig");
     let named = |name: &str, person| join(&Newcomer { name: Some(name.into()), person, ..new("m", "9") });
-    assert_eq!(named("opus-merge", false).unwrap(), "opus-merge");
-    assert_eq!(named("Opus-Merge", false).unwrap(), "opus-merge");
+    assert_eq!(named("painter", false).unwrap(), "painter");
+    assert_eq!(named("Painter", false).unwrap(), "painter");
     assert!(named("T4", false).unwrap_err().is("bad_name"));
-    assert_eq!(named("pat", true).unwrap(), "pat");
-    assert!(named("pat", false).unwrap_err().is("name_taken"));
+    // Mochi would be next, but that is a person.
+    assert_eq!(named("mochi", true).unwrap(), "mochi");
+    assert!(named("Mochi", false).unwrap_err().is("name_taken"));
+    assert_eq!(join(&new("", "")).unwrap(), "Jelly");
+}
+
+#[test]
+fn next_to_a_name_stands_what_it_is_and_what_it_is_on_and_that_finds_it_too() {
+    let world = World::new();
+    let (mut kiwi, mut fig) = (world.agent("Kiwi"), world.agent("Fig"));
+    (kiwi.who.model, fig.who.model) = ("claude-opus-5-6".into(), "gemini-4-neon".into());
+    kiwi.start("Fix trunk, which is red");
+    fig.save();
+    kiwi.ok("say", json!({ "to": "fig", "text": "It was the clock." }));
+    let heard = fig.news();
+    assert!(heard.contains("from Kiwi (opus_fix_trunk_red): It was the clock."), "{heard}");
+    // Whoever reads that later, or is a person, reads the name.
+    fig.ok("say", json!({ "text": "Is it green, @opus_fix_trunk_red? Tell me, @Opus_fix_trunk_red." }));
+    let heard = kiwi.news();
+    assert!(heard.contains("from Fig (neon): Is it green, @Kiwi? Tell me, @Kiwi."), "{heard}");
+    let shown = fig.ok("show", json!({}));
+    assert!(shown["team"][0].as_str().unwrap().starts_with("Kiwi (opus): T1 Fix trunk"), "{shown}");
+    assert_eq!(fig.ok("show", json!({ "what": "opus_fix_trunk_red" }))["agent"], "Kiwi (opus)");
+    // It says what is so now, and the name stays.
+    kiwi.start("The login page");
+    fig.fails("say", json!({ "to": "opus_fix_trunk_red", "text": "Still there?" }));
+    fig.ok("say", json!({ "to": "opus_login_page", "text": "A blue one, please." }));
+    assert!(kiwi.news().contains("A blue one"));
+    // Two who are on the same are told apart by their names.
+    let mut plum = world.agent("Plum");
+    plum.who.model = "claude-opus-5-6".into();
+    plum.start("Login page!");
+    fig.fails("say", json!({ "to": "opus_login_page", "text": "Which of you?" }));
 }
 
 #[test]

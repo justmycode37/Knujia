@@ -4,19 +4,23 @@
 //! wrote them, and can hold anything.
 
 mod chat;
+mod team;
 
 pub use chat::{About, Line, Part, Somebody, Talk};
+pub use team::{Member, Own};
 
 pub mod about;
 pub mod change;
+pub mod made;
 pub mod pace;
 
-use crate::landing;
 use crate::project::{Project, View};
 use crate::proof;
 use crate::rows::*;
+use crate::{Caller, landing};
+use knujia_core::commands::{Call, Undo};
 use knujia_core::ids::*;
-use knujia_core::time::{Millis, now};
+use knujia_core::time::{Millis, now, zone};
 use knujia_core::{Hash, Result, words};
 use std::collections::{HashMap, HashSet};
 
@@ -69,8 +73,18 @@ pub struct Whole {
     pub change: Landed,
     pub why: String,
     pub ruled_out: String,
-    /// Somebody has taken it back.
-    pub is_gone: bool,
+    pub still: Still,
+}
+
+/// What has become of something that landed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Still {
+    Here,
+    /// Somebody is taking it back.
+    Going,
+    /// Somebody wanted to. It says why it didn't go, and whom to ask.
+    Stuck(String),
+    Gone,
 }
 
 /// What shows that something is better.
@@ -109,6 +123,16 @@ pub struct Today {
     pub new: usize,
     /// The newest first, also what they know already.
     pub done: Vec<Done>,
+    /// What nobody has begun, the most urgent first.
+    pub waiting: Vec<ToDo>,
+}
+
+#[derive(Debug)]
+pub struct ToDo {
+    pub title: String,
+    /// Who wants it, and since when.
+    pub who: Face,
+    pub at: Millis,
 }
 
 /// What has landed for one task, or a change that belongs to none.
@@ -194,15 +218,30 @@ impl Project {
                 Ok(Done { title, all: ids.len(), changes })
             };
             let new = all.iter().filter(|(_, at, _)| *at > since).count();
-            Ok(Today { since: Since::from(since, now()), new, done: groups.into_iter().map(done).collect::<Result<_>>()? })
+            let waiting = view.all::<Task>("WHERE state = 'open' ORDER BY priority DESC, id", ())?;
+            let waiting = waiting.iter().map(|t| ToDo { title: sentence(t), who: people.face(&t.made_by, Mood::Waiting), at: t.at }).collect();
+            Ok(Today { since: Since::from(since, now()), new, done: groups.into_iter().map(done).collect::<Result<_>>()?, waiting })
         })
     }
 
     pub fn whole(&self, id: ChangeId) -> Result<Whole> {
         self.read(|view| {
             let found = view.get_change(id)?;
-            Ok(Whole { change: change(&Faces::read(view)?, &found), why: found.why, ruled_out: found.ruled_out, is_gone: taken_back(view)?.contains(&id) })
+            let still = match landing::on_its_way_out(view, &found)? {
+                _ if taken_back(view)?.contains(&id) => Still::Gone,
+                None => Still::Here,
+                Some(why) if why.is_empty() => Still::Going,
+                Some(why) => Still::Stuck(why),
+            };
+            Ok(Whole { change: change(&Faces::read(view)?, &found), why: found.why, ruled_out: found.ruled_out, still })
         })
+    }
+
+    /// A person takes something back on its page, without a folder and without an agent. If it doesn't go by
+    /// itself, the error is a sentence for them.
+    pub fn take_back(&self, who: &Caller, id: ChangeId, why: &str) -> Result<()> {
+        let why = if why.trim().is_empty() { "They didn't say why." } else { why };
+        self.on_the_site(who, &Call::Undo(Undo { what: Some(id.to_string()), why: Some(why.into()), at: None })).map(drop)
     }
 
     pub fn team(&self) -> Result<Team> {
@@ -225,22 +264,25 @@ impl Project {
 // --- Who ---
 
 /// Every agent that was ever here, by name.
-struct Faces<'a> {
+pub(crate) struct Faces<'a> {
     view: &'a View<'a>,
     all: HashMap<String, (u32, Agent)>,
+    /// With one person nobody has to be told whose an agent is.
+    is_one_persons: bool,
 }
 
 impl Faces<'_> {
-    fn read<'a>(view: &'a View<'a>) -> Result<Faces<'a>> {
+    pub(crate) fn read<'a>(view: &'a View<'a>) -> Result<Faces<'a>> {
         let agents = view.all::<Agent>("WHERE NOT person ORDER BY id", ())?;
-        Ok(Faces { view, all: agents.into_iter().enumerate().map(|(n, agent)| (agent.name.clone(), (n as u32, agent))).collect() })
+        let is_one_persons = view.value::<i64>("SELECT count(*) FROM agents WHERE person", ())?.unwrap_or(0) < 2;
+        Ok(Faces { view, is_one_persons, all: agents.into_iter().enumerate().map(|(n, agent)| (agent.name.clone(), (n as u32, agent))).collect() })
     }
 
     fn n(&self, name: &str) -> Option<u32> {
         self.all.get(name).map(|(n, _)| *n)
     }
 
-    fn face(&self, name: &str, mood: Mood) -> Face {
+    pub(crate) fn face(&self, name: &str, mood: Mood) -> Face {
         Face { name: name.into(), n: self.n(name), mood }
     }
 
@@ -298,7 +340,7 @@ fn landed(view: &View) -> Result<Vec<(ChangeId, Millis, Option<TaskId>)>> {
     Ok(all)
 }
 
-fn change(people: &Faces, c: &Change) -> Landed {
+pub(crate) fn change(people: &Faces, c: &Change) -> Landed {
     // Old ones have a sentence of their own for people.
     let (title, say) = title_and_say(if c.people.is_empty() { &c.summary } else { &c.people });
     Landed {
@@ -307,7 +349,7 @@ fn change(people: &Faces, c: &Change) -> Landed {
         title: title.into(),
         say,
         who: people.face(&c.agent, Mood::Landed),
-        proof: c.detail.get("proof").and_then(|all| all.as_array()?.iter().filter(|p| proof::is_for_people(people.view, p)).find_map(Proof::read)),
+        proof: c.detail.get("proof").and_then(|all| all.as_array()?.iter().filter(|p| proof::is_for_people(p)).find_map(Proof::read)),
     }
 }
 
@@ -379,13 +421,7 @@ impl Since {
 }
 
 /// Hour and minute on this computer.
-pub fn clock(at: Millis) -> (i32, i32) {
-    let seconds: libc::time_t = at / 1000;
-    let mut parts = std::mem::MaybeUninit::<libc::tm>::zeroed();
-    // SAFETY: both pointers are valid for the call, and all zeroes are a valid `tm` if it fails.
-    let parts = unsafe {
-        libc::localtime_r(&seconds, parts.as_mut_ptr());
-        parts.assume_init()
-    };
-    (parts.tm_hour, parts.tm_min)
+pub fn clock(at: Millis) -> (i64, i64) {
+    let minutes = (at + zone(at)).div_euclid(MINUTE);
+    (minutes.div_euclid(60).rem_euclid(24), minutes.rem_euclid(60))
 }

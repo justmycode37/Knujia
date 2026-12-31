@@ -1,9 +1,11 @@
 //! The frame around every page, and what several of them have in common.
 
-use crate::assets::{LOGO, asset};
+use crate::assets::asset;
 use crate::marks::favicon;
+use crate::people::me;
 use knujia_core::Hash;
-use knujia_core::time::{Millis, now};
+use knujia_core::time::{self, Millis, now};
+use knujia_hub::people::Place as Found;
 use knujia_hub::view::clock;
 use maud::{DOCTYPE, Html, html};
 
@@ -20,18 +22,26 @@ pub struct Page {
     pub foot: Option<Html>,
 }
 
-/// Where in a project a page is.
+/// Where a page is.
+#[derive(Clone)]
 pub struct At<'a> {
-    pub project: &'a str,
-    /// "", "team", or nothing for a page that has no bar.
+    /// Who looks at it, if they are signed in.
+    pub who: Option<&'a str>,
+    pub project: Option<&'a Found>,
+    /// "", "team", or nothing for a page that has no bar. Outside of a project there are other ones.
     pub place: Option<&'a str>,
     /// Where changes come from.
     pub live: Option<String>,
 }
 
+/// Where the pages of a project begin.
+pub fn home(project: &Found) -> String {
+    format!("/{}", project.address())
+}
+
 pub fn frame(page: &Page, at: &At) -> Html {
     let own = |kind: &str| page.own.iter().filter_map(|name| asset(&format!("{name}.{kind}"))).collect::<Vec<_>>();
-    let base = format!("/p/{}", at.project);
+    let base = at.project.map(home).unwrap_or_default();
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -47,19 +57,20 @@ pub fn frame(page: &Page, at: &At) -> Html {
             body data-live=[&at.live] {
                 a class="skip" href="#main" { "Skip to the page" }
                 div class="home" {
-                    // Where a project's name stands beside it, the icon is enough.
-                    a href="/" aria-label="Your projects" { (Html::from_already_escaped(if at.project.is_empty() { LOGO } else { favicon() }.into())) }
-                    @if !at.project.is_empty() { a class="name" href=(base) { (at.project) } }
+                    a href="/" aria-label="Your projects" { (Html::from_already_escaped(favicon().into())) }
+                    @if let Some(project) = at.project { a class="name" href=(base) { (project.name) } }
                 }
                 @if let Some(place) = at.place {
                     header class="top" {
                         nav class="glass places" aria-label="Places" {
-                            @for (to, word) in [("", "Today"), ("chat", "Chat"), ("team", "Team"), ("about", "About")] {
-                                a href={ (base) @if !to.is_empty() { "/" (to) } } aria-current=[(place == to).then_some("page")] { (word) }
+                            @let places: &[(&str, &str)] = if at.project.is_some() { &[("", "Today"), ("chat", "Chat"), ("team", "Team"), ("about", "About")] } else { &[("", "Projects"), ("explore", "Explore")] };
+                            @for &(to, word) in places {
+                                a href={ (base) @if !to.is_empty() || base.is_empty() { "/" (to) } } aria-current=[(place == to).then_some("page")] { (word) }
                             }
                         }
                     }
                 }
+                @if let Some(who) = at.who { a class="own" href={ "/" (who) } aria-current=[(at.place == Some("profile")).then_some("page")] { (me(who, "", Some("Your page"))) } }
                 main id="main" class=(page.class) {
                     @for (name, html) in &page.parts { (part(name, html)) }
                 }
@@ -109,9 +120,8 @@ pub fn many(n: usize, thing: &str) -> String {
 
 /// "today", "yesterday", "3 days ago".
 pub fn day(at: Millis) -> String {
-    let (hours, minutes) = clock(now());
-    let midnight = now() - (hours as Millis * 60 + minutes as Millis) * 60_000;
-    match (midnight - at).div_euclid(86_400_000) + 1 {
+    let day = |at| time::day(at, time::zone(at));
+    match day(now()) - day(at) {
         ..1 => "today".into(),
         1 => "yesterday".into(),
         days => format!("{days} days ago"),

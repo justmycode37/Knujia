@@ -5,30 +5,54 @@ use crate::people::thread;
 use crate::page::{count, lines};
 use knujia_hub::view::pace::Pace;
 use maud::{Html, html};
+use std::ops::RangeInclusive;
 
-/// So many weeks are a year, and the one it begins in is there again at its end.
+/// So many weeks have a year in them, and today.
 const WEEKS: i64 = 53;
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-/// A year in weeks, on a phone in two halves. `had` is every day with something on it, the oldest first.
-///
-/// Nobody begins with an empty year behind them: until somebody has been here for one, it is the year
-/// that begins with their first day, and what is left of it is still to come.
-pub fn year(had: &[(i64, i64)], since: i64, today: i64, chosen: Option<i64>, address: &dyn Fn(i64) -> String) -> Html {
-    let begin = monday(had.first().map_or(since, |(day, _)| since.min(*day))).max(monday(today) - 7 * (WEEKS - 1));
-    let (most, best) = largest(had.iter().filter(|(day, _)| *day >= begin));
+/// What somebody looks at: the last twelve months, or one of the years before.
+pub struct Shown {
+    pub year: Option<i64>,
+    pub days: RangeInclusive<i64>,
+    /// The years there are, the newest first. None as long as everything is in the last twelve months.
+    pub years: Vec<i64>,
+}
+
+/// The day of somebody east of the hub begins earlier, and what they land is on it. More than a day ahead is nobody.
+pub fn latest(had: &[(i64, i64)], today: i64) -> i64 {
+    had.last().map_or(today, |(day, _)| today.max(*day)).min(today + 1)
+}
+
+/// `had` is every day with something on it, the oldest first. A year with nothing is none that one can ask for.
+pub fn shown(had: &[(i64, i64)], asked: Option<i64>, today: i64) -> Shown {
+    let lately = monday(today) - 7 * (WEEKS - 1)..=today;
+    let mut years: Vec<i64> = had.iter().map(|(day, _)| date(*day).0).chain([date(today).0]).collect();
+    years.sort_unstable_by(|a, b| b.cmp(a));
+    years.dedup();
+    if had.first().is_none_or(|(day, _)| day >= lately.start()) {
+        years.clear();
+    }
+    let year = asked.filter(|year| years.contains(year));
+    Shown { year, days: year.map_or(lately, |year| first_of(year)..=first_of(year + 1) - 1), years }
+}
+
+/// Days in weeks, on a phone in two halves. `had` is what is on them.
+pub fn year(had: &[(i64, i64)], days: &RangeInclusive<i64>, today: i64, chosen: Option<i64>, address: &dyn Fn(i64) -> String) -> Html {
+    let (begin, weeks) = (monday(*days.start()), (monday(*days.end()) - monday(*days.start())) / 7 + 1);
+    let (most, best) = largest(had.iter());
     // A month's name stands below the week in which it begins.
-    let named = |week: i64| { let (_, month, day) = date(week + 6); (day <= 7).then(|| &MONTHS[month as usize - 1][..3]) };
+    let named = |week: i64| { let (_, month, day) = date(week + 6); (day <= 7 && days.contains(&(week + 7 - day))).then(|| &MONTHS[month as usize - 1][..3]) };
     html! {
-        div class="days year" {
-            @for week in (0..WEEKS).map(|week| begin + 7 * week) {
+        div class="days year" style={ "--weeks:" (weeks) } {
+            @for week in (0..weeks).map(|week| begin + 7 * week) {
                 div {
                     @for day in week..week + 7 {
                         @let n = had.binary_search_by_key(&day, |(day, _)| *day).map_or(0, |at| had[at].1);
                         @if n > 0 {
                             @let is_shown = chosen.map_or(Some(day) == best, |chosen| chosen == day);
                             a href=(address(day)) tabindex=(if is_shown { "0" } else { "-1" }) aria-label=(told(day, n, today)) aria-current=[(chosen == Some(day)).then_some("date")] { (square(n, most, best == Some(day))) }
-                        } @else { i class=(if day > today { "none later" } else { "none" }) {} }
+                        } @else { i class=(if !days.contains(&day) { "out" } else if day > today { "none later" } else { "none" }) {} }
                     }
                     @if let Some(month) = named(week) { span { (month) } }
                 }
@@ -87,6 +111,12 @@ pub fn said(day: i64, today: i64) -> String {
         _ if year == date(today).0 => format!("{of_month} {}", MONTHS[month as usize - 1]),
         _ => format!("{of_month} {} {year}", MONTHS[month as usize - 1]),
     }
+}
+
+/// The first of January.
+fn first_of(year: i64) -> i64 {
+    let before = year - 1;
+    365 * before + before.div_euclid(4) - before.div_euclid(100) + before.div_euclid(400) - 719_162
 }
 
 /// Year, month and day.

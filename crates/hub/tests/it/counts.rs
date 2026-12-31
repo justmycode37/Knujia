@@ -131,10 +131,10 @@ fn a_profile_shows_everybody_only_what_they_may_see() {
     // What anybody gets is the same by day and by project.
     let seen = || {
         [Some("ben"), Some("eve"), None].map(|by| {
-            let sum = |all: Vec<(i64, Sum)>| all.first().map_or((0, 0), |(_, sum)| (sum.changes, sum.added));
-            let days = sum(people.days("ben", 0, by).unwrap());
-            assert_eq!(sum(people.contributed("ben", 0, by).unwrap()), days);
-            days
+            let sum = |sum: Option<Sum>| sum.map_or((0, 0), |sum| (sum.changes, sum.added));
+            let (days, projects) = people.contributed("ben", by).unwrap();
+            assert_eq!(sum(projects.into_values().next()), sum(days.first().map(|(_, sum)| *sum)));
+            sum(days.first().map(|(_, sum)| *sum))
         })
     };
     land(1);
@@ -150,6 +150,6 @@ fn a_profile_shows_everybody_only_what_they_may_see() {
     assert_eq!(seen(), [(3, 111), (0, 0), (0, 0)]);
     mine.count(&|| false).unwrap();
     assert_eq!(seen(), [(3, 111), (2, 110), (2, 110)]);
-    people.write(|db| put_in(db, place().id, "eve")).unwrap();
+    people.write(|db| put_in(db, place().id, "eve", Some("ben"))).unwrap();
     assert_eq!(seen(), [(3, 111), (3, 111), (2, 110)]);
 }

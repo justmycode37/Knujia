@@ -400,13 +400,13 @@ fn whoever_lands_the_same_again_without_more_keeps_the_words_and_the_proof() {
     let mut ann = world.agent("ann");
     ann.start("One");
     ann.write("a.txt", "1\n");
-    let step = json!({ "summary": "Counts from one", "why": "Zero looked like a debt.", "ruled_out": "A dash.", "people": "Lists begin with one.", "proof": ["It counts from 1"], "more": true });
+    let step = json!({ "summary": "Counts from one", "why": "Zero looked like a debt.", "ruled_out": "A dash.", "proof": ["It counts from 1"], "more": true });
     ann.ok("land", step.clone());
     ann.ok("land", step);
     ann.ok("land", json!({ "summary": "Done", "why": "That was all." }));
     let _line = world.line();
     world.settled();
-    assert_eq!(world.column("SELECT summary || ' / ' || why || ' / ' || ruled_out || ' / ' || people FROM changes WHERE id > 2"), ["Done / That was all.\nCounts from one: Zero looked like a debt. / A dash. / Lists begin with one."]);
+    assert_eq!(world.column("SELECT summary || ' / ' || why || ' / ' || ruled_out FROM changes WHERE id > 2"), ["Done / That was all.\nCounts from one: Zero looked like a debt. / A dash."]);
     assert_eq!(world.count("SELECT json_array_length(detail, '$.proof') FROM changes WHERE id > 2"), 1);
 }
 
@@ -491,22 +491,22 @@ fn a_change_goes_out_and_comes_back() {
 #[test]
 fn what_nobody_wants_is_not_built_again() {
     let world = World::with(&[("a.txt", CODE)]);
-    let (mut ann, mut ben, mut boss) = (world.agent("ann"), world.agent("ben"), world.person("boss"));
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     let states = || world.column("SELECT state FROM tasks WHERE id > 1 ORDER BY id");
     for (task, digit) in [("One", "1"), ("Seven", "7")] {
         ann.start(task);
         ann.write("a.txt", &ann.read("a.txt").replace(&task.to_lowercase(), digit));
         ann.land(task);
     }
-    boss.ok("undo", json!({ "what": "C3", "why": "I don't like digits." }));
-    assert_eq!(states(), ["cancelled", "done"]);
-    // An agent may have found a mistake, or a person has asked it to. It knows, and says so.
-    ben.ok("undo", json!({ "what": "C4", "why": "No digits, as the boss says." }));
-    assert_eq!(states(), ["cancelled", "open"]);
-    ben.ok("task", json!({ "task": "T3", "state": "cancelled", "note": "No digits." }));
+    // It may have been a mistake, or nobody wants it. Whoever takes it back knows, and says so.
+    for (what, task) in [("C3", "T2"), ("C4", "T3")] {
+        let said = ben.ok("undo", json!({ "what": what, "why": "No digits." })).to_string() + &ben.news();
+        assert!(said.contains(&format!("{task} is open again. If nobody wants it any more: task {task} --state cancelled --note <why>.")));
+        ben.ok("task", json!({ "task": task, "state": "cancelled", "note": "No digits." }));
+    }
     assert_eq!(ann.ok("start", json!({}))["next"], super::world::DONE);
     // Whoever changes their mind gets it back.
-    boss.ok("undo", json!({ "what": "C5", "why": "They look good after all." }));
+    ben.ok("undo", json!({ "what": "C5", "why": "They look good after all." }));
     assert_eq!(states(), ["done", "cancelled"]);
 }
 
@@ -525,15 +525,14 @@ fn whoever_undoes_settles_what_stands_on_it() {
     ann.land("No digits any more");
     assert_eq!(world.trunk()["a.txt"], CODE);
     assert_eq!(world.column("SELECT kind FROM changes ORDER BY id"), ["start", "land", "land", "land", "undo"]);
-    // For a person, the team does it.
+    // The files of a person stay as they are.
     let mut boss = world.person("boss");
     boss.save();
     ann.start("Again");
     ann.write("a.txt", &CODE.replace("one", "eins"));
     ann.land("Again");
-    let asked = boss.ok("undo", json!({ "what": "C4", "why": "I liked it." }));
-    assert!(asked["next"].as_str().unwrap().contains("the team"), "{asked:#}");
-    assert!(ann.ok("start", json!({}))["to_settle"][0] == "a.txt");
+    let refused = boss.call("undo", json!({ "what": "C4", "why": "I liked it." })).unwrap_err();
+    assert!(refused.is("collides") && refused.next[0].contains("An agent settles that"), "{refused:?}");
 }
 
 #[test]
@@ -546,11 +545,34 @@ fn whoever_wants_the_same_taken_back_hears_how_it_went_for_the_first() {
     world.check("grep -q 2 a.txt");
     let undo = json!({ "what": "C3", "why": "One was better." });
     ben.ok("undo", undo.clone());
+    let mut dan = world.agent("dan");
+    dan.ok("undo", undo.clone());
     assert_eq!(cid.lost("c1", "undo", undo.clone())["next"], "ben takes C3 back already.");
     let _line = world.line();
     world.settled();
     assert_eq!(cid.again("c1", "undo", undo)["not_landed"], "S3 of ben fails the check \"test\".");
     assert!(ben.news().contains("fails the check"));
+    // Also who has asked once, and not again.
+    let news = dan.news();
+    assert!(news.contains("didn't land. It fails the check \"test\". If ben doesn't settle it, call undo again."), "{news}");
+}
+
+/// Cid went on in the belief that ben was at it, and C3 stayed.
+#[test]
+fn whoever_wants_the_same_taken_back_hears_that_the_first_does_not_any_more() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    ann.start("One");
+    ann.write("a.txt", "one\n");
+    ann.land("One");
+    world.check("true");
+    let (mut ben, mut cid) = (world.agent("ben"), world.agent("cid"));
+    for who in [&mut ben, &mut cid] {
+        who.ok("undo", json!({ "what": "C3", "why": "It is wrong." }));
+    }
+    ben.ok("undo", json!({ "what": "S3" }));
+    let news = cid.news();
+    assert!(news.contains("S3 \"Takes back C3: One\" is out of the line again. If you still want it, call undo again."), "{news}");
 }
 
 /// Something is wrong with the computer until `well` puts it right.
@@ -688,7 +710,7 @@ fn proof_is_kept_by_its_contents() {
     assert_eq!(proof[1], json!({ "text": "2 ms", "before": { "text": "1.4 s" } }));
     // People see the first that says something to them. A sentence about code or tests doesn't.
     ann.write("a.txt", "b");
-    let two = json!({ "summary": "Two", "why": "-", "people": "It is faster", "proof": ["split/order.py: only total() is faster", "All tests pass", "105 tests of landing pass", "Unit tests: 19 -> 24", "total() 1.4 s -> 2 ms", "1.4 s -> 2 ms"] });
+    let two = json!({ "summary": "Two", "why": "-", "proof": ["split/order.py: only total() is faster", "All tests pass", "105 tests of landing pass", "Unit tests: 19 -> 24", "1.4 s -> 2 ms"] });
     let id = ann.ok("land", two)["landed"].as_str().unwrap().parse().unwrap();
     assert_eq!(world.project.whole(id).unwrap().change.proof, Some(knujia_hub::view::Proof::Text { before: Some("1.4 s".into()), now: "2 ms".into() }));
 }
@@ -1027,7 +1049,6 @@ fn a_solo_agent_hears_no_team_rules_and_stops_on_the_last_land() {
     ann.write("a.txt", "1\n");
     let landed = ann.land("First");
     assert!(landed["yours_now"]["next"].as_str().is_some_and(|s| s.contains("without calling start")), "{landed:#}");
-    assert!(landed["yours_now"].get("wish").is_none(), "{landed:#}");
     ann.write("b.txt", "2\n");
     let last = ann.land("Second");
     assert_eq!(last["nothing"], "Nothing is left for you. Stop.", "{last:#}");

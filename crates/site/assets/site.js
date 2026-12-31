@@ -72,11 +72,13 @@ document.addEventListener('submit', async (e) => {
   const form = e.target;
   if (form.method === 'get') return;
   e.preventDefault();
+  if (form.isUnderWay) return;   // once is enough
+  form.isUnderWay = true;
   $('.trouble', form)?.remove();
-  if (e.submitter) e.submitter.disabled = true;   // once is enough
-  const answer = await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form)), headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
-  if (e.submitter) e.submitter.disabled = false;
-  if (answer?.ok) return form.action.endsWith('/back') ? back(form) : form.dispatchEvent(new Event('done'));
+  const sent = new FormData(form);
+  const answer = await fetch(form.action, { method: 'POST', body: new URLSearchParams(sent), headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
+  form.isUnderWay = false;
+  if (answer?.ok) return form.action.endsWith('/back') ? back(form) : form.dispatchEvent(new CustomEvent('done', { detail: sent }));
   const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Try it again.</p>');
   if (answer?.status === 401) trouble.innerHTML = '<a href="/in">Sign in</a> again, then try it.';
   if ([400, 404, 409, 413].includes(answer?.status)) trouble.textContent = await answer.text();

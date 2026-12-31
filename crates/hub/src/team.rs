@@ -4,8 +4,8 @@ use crate::hub::Caller;
 use crate::people::name_taken;
 use crate::project::{Project, Tx};
 use crate::rows::Agent;
-use crate::{ mind, models, talk, work};
-use knujia_core::ids::parse_ref;
+use crate::{called, landing, mind, models, talk, work};
+use knujia_core::ids::{SubmissionId, WorkspaceId, parse_ref};
 use knujia_core::time::{Millis, now, zone};
 use knujia_core::{Result, err};
 use parking_lot::Mutex;
@@ -86,7 +86,7 @@ impl Presence {
 /// Somebody who wants in.
 #[derive(Clone, Debug, Default)]
 pub struct Newcomer {
-    /// Whoever doesn't say one gets a name that tells what they are, such as "opus-2".
+    /// Whoever doesn't say one gets a thing to eat.
     pub name: Option<String>,
     pub model: String,
     /// The program it runs in, such as "claude".
@@ -128,15 +128,8 @@ impl Project {
                 (None, Some(name)) if !new.person && self.is_person(name)? => return Err(name_taken(name)),
                 (None, Some(name)) => good_name(name)?.into(),
                 (None, None) => {
-                    let stem = nickname(&new.model).or_else(|| nickname(&new.program)).unwrap_or_else(|| "agent".into());
-                    let is_free = |name: &String| Ok::<_, knujia_core::Error>(tx.value::<i64>("SELECT 1 FROM agents WHERE lower(name) = ?1", (name,))?.is_none() && !self.is_person(name)?);
-                    let mut name = stem.clone();
-                    let mut n = 1;
-                    while !is_free(&name)? {
-                        n += 1;
-                        name = format!("{stem}-{n}");
-                    }
-                    name
+                    let others: i64 = tx.value("SELECT count(*) FROM agents WHERE NOT person", ())?.unwrap_or_default();
+                    called::new_name(others as usize, |name| Ok(tx.value::<i64>("SELECT 1 FROM agents WHERE name = ?1 COLLATE NOCASE", (name,))?.is_none() && !self.is_person(name)?))?
                 }
             };
             let who = Caller { name, owner: new.owner.clone(), model, session: new.session.clone(), person: new.person };
@@ -202,6 +195,18 @@ impl Project {
         }
     }
 
+    /// Somebody isn't in the project any more. What they have in line stays off trunk, and what they were
+    /// on is for others.
+    pub(crate) fn let_go(&self, person: &str) -> Result<()> {
+        let theirs: Vec<Agent> = self.write(|tx| {
+            let works: Vec<WorkspaceId> = tx.column("SELECT DISTINCT workspace FROM submissions WHERE state = 'open' AND agent IN (SELECT name FROM agents WHERE owner = ?1)", (person,))?;
+            works.into_iter().try_for_each(|w| landing::withdraw(tx, w, SubmissionId(0)).map(drop))?;
+            tx.all("WHERE owner = ?1", (person,))
+        })?;
+        theirs.into_iter().for_each(|Agent { name, person, .. }| self.has_ended(&Caller { name, person, ..Caller::default() }));
+        Ok(())
+    }
+
     /// Its program has ended, and it hasn't come back so far.
     pub fn seems_gone(&self, agent: &str) -> bool {
         self.presence.ended.lock().contains_key(agent)
@@ -261,18 +266,9 @@ const NOT_NAMES: &[&str] = &["admin", "agents", "all", "chat", "everyone", "hub"
 pub(crate) fn good_name(name: &str) -> Result<&str> {
     let letters = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
     if !letters || !(1..=40).contains(&name.len()) || !name.as_bytes()[0].is_ascii_alphanumeric() || parse_ref(name).is_some() || NOT_NAMES.contains(&name.to_lowercase().as_str()) {
-        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as opus-2."));
+        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as Kiwi."));
     }
     Ok(name)
-}
-
-/// What people call a model: "claude-opus-5-6" is opus, "gpt-6.3-astra" is astra.
-fn nickname(model: &str) -> Option<String> {
-    let makers = ["anthropic", "claude", "google", "gemini", "openai", "gpt", "models"];
-    let model = model.to_lowercase();
-    let words = || model.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()) && !w[1..].bytes().all(|c| c.is_ascii_digit()));
-    let word = words().find(|w| !makers.contains(w)).or_else(|| words().next_back())?;
-    good_name(word).ok().map(String::from)
 }
 
 #[cfg(test)]
@@ -280,19 +276,6 @@ mod tests {
     use super::*;
     use knujia_core::commands::Call;
     use serde_json::{Value, json};
-
-    #[test]
-    fn models_have_nicknames() {
-        for (model, name) in [
-            ("claude-opus-5-6", "opus"), ("anthropic/claude-haiku-5-5-20251001", "haiku"), ("gpt-6.3-astra", "astra"), ("gemini-4-neon", "neon"),
-            ("gpt-6", "gpt"), ("gemini 4", "gemini"), ("deepseek-v3", "deepseek"), ("Qwen3-Coder", "qwen3"), ("claude", "claude"),
-        ] {
-            assert_eq!(nickname(model).as_deref(), Some(name), "{model}");
-        }
-        for model in ["", "5.6", "ünï", "all"] {
-            assert_eq!(nickname(model), None, "{model}");
-        }
-    }
 
     #[test]
     fn an_agent_whose_program_has_ended_is_gone_unless_it_comes_right_back() {

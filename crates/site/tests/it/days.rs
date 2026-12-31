@@ -1,17 +1,19 @@
 //! A year in squares.
 
-use knujia_site::days::{row, said, told, year};
+use knujia_site::days::{latest, row, said, shown, told, year};
 
 /// The last day of 2026, a Thursday.
 const TODAY: i64 = 20_818;
 
-fn drawn(had: &[(i64, i64)], since: i64) -> String {
-    year(had, since, TODAY, None, &|day| format!("?day={day}")).into_string()
+fn drawn(had: &[(i64, i64)], asked: Option<i64>) -> String {
+    let shown = shown(had, asked, TODAY);
+    let had: Vec<_> = had.iter().copied().filter(|(day, _)| shown.days.contains(day)).collect();
+    year(&had, &shown.days, TODAY, None, &|day| format!("?day={day}")).into_string()
 }
 
 /// What the squares are, from the first day on.
 fn cells(page: &str) -> Vec<&str> {
-    page.split("<i ").skip(1).map(|cell| if cell.contains("<svg") { "best" } else if cell.starts_with("style") { "some" } else if cell.contains("later") { "later" } else { "none" }).collect()
+    page.split("<i ").skip(1).map(|cell| if cell.contains("<svg") { "best" } else if cell.starts_with("style") { "some" } else if cell.contains("later") { "later" } else if cell.contains("out") { "out" } else { "none" }).collect()
 }
 
 #[test]
@@ -23,25 +25,46 @@ fn days_have_the_names_that_people_give_them() {
 }
 
 #[test]
-fn a_year_ends_today_and_somebody_new_has_it_before_them() {
-    // Whoever is new begins on the left, in the week of their first day, and the best day looks at them.
-    let page = drawn(&[(TODAY, 1)], TODAY);
+fn the_last_twelve_months_end_today_also_for_somebody_new() {
+    let page = drawn(&[(TODAY - 1, 1), (TODAY, 2)], None);
     let new = cells(&page);
-    assert_eq!((new.len(), &new[..4], new[370]), (371, &["none", "none", "none", "best"][..], "later"));
-    assert!(page.contains("Jan") && page.contains("aria-label=\"Today: one contribution\""), "{page}");
-    assert_eq!(cells(&drawn(&[], TODAY))[3], "none");
-    // After a year, it is the last one.
-    let page = drawn(&[(TODAY - 500, 9), (TODAY - 300, 7), (TODAY, 1)], TODAY - 2);
-    let old = cells(&page);
-    assert_eq!((old.len(), &old[367..], old.iter().filter(|cell| **cell == "best").count()), (371, &["some", "later", "later", "later"][..], 1));
-    // What was there before their first day here counts as well.
-    assert_eq!(cells(&drawn(&[(TODAY - 70, 7)], TODAY)).iter().position(|cell| *cell == "best"), Some(3));
+    // Today is a Thursday, and what is left of its week is empty.
+    assert_eq!((new.len(), &new[364..]), (371, &["none", "none", "some", "best", "out", "out", "out"][..]), "{page}");
+    assert!(new[..366].iter().all(|cell| *cell == "none") && page.contains("aria-label=\"Today: 2 contributions\""), "{page}");
+    let page = drawn(&[], None);
+    let nothing = cells(&page);
+    assert!(nothing.len() == 371 && nothing[..368].iter().all(|cell| *cell == "none") && nothing[368..] == ["out"; 3], "{page}");
+    assert_eq!(shown(&[(TODAY - 367, 1)], Some(2026), TODAY).years, [0; 0], "all of it is there already");
+}
+
+#[test]
+fn a_day_that_has_begun_in_the_east_is_there() {
+    assert_eq!([&[][..], &[(TODAY - 3, 1)], &[(TODAY, 1), (TODAY + 1, 1)], &[(i64::MAX, 1)]].map(|had| latest(had, TODAY)), [TODAY, TODAY, TODAY + 1, TODAY + 1]);
+}
+
+#[test]
+fn a_year_goes_from_its_first_to_its_last_day() {
+    // 2024 begins on a Monday and has a day more, 2023 on a Sunday.
+    let had = [(19_358, 3), (19_722, 5), (19_723, 7), (20_088, 9), (TODAY, 1)];
+    let all = shown(&had, None, TODAY);
+    assert_eq!((all.year, &all.years[..]), (None, &[2026, 2024, 2023][..]));
+    for (asked, squares, days) in [(2023, 371, 365), (2024, 371, 366), (2026, 371, 365)] {
+        let page = drawn(&had, Some(asked));
+        let year = cells(&page);
+        assert_eq!((year.len(), year.iter().filter(|cell| **cell != "out").count()), (squares, days), "{asked}");
+        assert!(page.contains(">Jan<") && page.contains(">Dec<"), "{asked}: {page}");
+    }
+    let page = drawn(&had, Some(2023));
+    assert_eq!(cells(&page).iter().filter(|cell| ["some", "best"].contains(cell)).count(), 2, "{page}");
+    for nothing in [2025, 2027, 0, i64::MIN, i64::MAX] {
+        assert_eq!(shown(&had, Some(nothing), TODAY).days, all.days, "{nothing}");
+    }
 }
 
 #[test]
 fn more_is_larger_and_one_wild_day_makes_nothing_small() {
     let days: Vec<(i64, i64)> = (0..100).rev().map(|n| (TODAY - n, if n == 50 { 100_000 } else { 1 + n % 10 })).collect();
-    let page = drawn(&days, TODAY);
+    let page = drawn(&days, None);
     for size in ["--s:92", "--s:52", "--s:100"] {
         assert!(page.contains(size), "{size}");
     }

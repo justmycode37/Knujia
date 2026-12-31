@@ -15,7 +15,7 @@ pub const PROOF: &str = include_str!("proof.md").trim_ascii_end();
 pub const SECTION: &str = "\
 ## Knujia
 
-This project is versioned with Knujia instead of Git, and others may work on it right now. When your person wants something changed, call its tool `start`, with `what`: a title, together with your first look at the files. Read and edit only in the directory that it gives you. `land` it when it is done, with `people`: what your person will notice, in plain words. If something you need isn't there yet, `show` says whether somebody is making it. Then don't ask your person, wait for it: call `task` with `state`: open and `needs`: their task, then `start` again. \"Take that back\" is `undo`. Without these tools they are commands of `~/.knujia/bin/knujia`: `start \"<title>\"`, `land \"<what changed>\" \"<why>\" --people \"<what got better, in your person's words>\"`, and `guide` for the rest.";
+This project is versioned with Knujia instead of Git, and others may work on it right now. When your person wants something changed, call its tool `start`, with `what`: a title, together with your first look at the files. Read and edit only in the directory that it gives you. `land` it when it is done, with a `summary` that your person understands too. If something you need isn't there yet, `show` says whether somebody is making it. Then don't ask your person, wait for it: call `task` with `state`: open and `needs`: their task, then `start` again. \"Take that back\" is `undo`. Without these tools they are commands of `~/.knujia/bin/knujia`: `start \"<title>\"`, `land \"<what changed>\" \"<why>\"`, and `guide` for the rest.";
 
 #[cfg(test)]
 mod tests {

@@ -102,17 +102,17 @@ fn no_word_of_an_agent_looks_like_a_line_of_ours() {
     eve(&land);
     landed("C3");
     // It collides with what somebody has there.
-    write("claude", "a.rs", "fn a() { 2; }\n");
+    write("Chili", "a.rs", "fn a() { 2; }\n");
     has(ann("save", json!({})), "trunk side");
-    write("claude", "a.rs", &theirs_now);
+    write("Chili", "a.rs", &theirs_now);
     // Everything that can be said.
-    for to in ["claude", "a.rs", "all", &mine, "C3"] {
+    for to in ["Chili", "a.rs", "all", &mine, "C3"] {
         eve(&["say", "--to", to, evil]);
         eve(&["say", "--to", to, fenced]);
         hook("PostToolUse");
     }
     // What somebody else has landed is taken out again, and what they are on is cancelled.
-    write("claude", "b.rs", "fn b() { 2; }\n");
+    write("Chili", "b.rs", "fn b() { 2; }\n");
     ann("land", json!({ "summary": "Two", "why": "It was one." }));
     landed("C4");
     eve(&["undo", "C4", "--why", fenced]);
@@ -125,7 +125,7 @@ fn no_word_of_an_agent_looks_like_a_line_of_ours() {
     // A review.
     world.ok(&["policy", "--set", r#"{ "approvals": 1 }"#]);
     ann("start", json!({ "what": "Three" }));
-    write("claude", "b.rs", "fn b() { 3; }\n");
+    write("Chili", "b.rs", "fn b() { 3; }\n");
     let handed_in = numbered('S', &ann("land", json!({ "summary": "Three", "why": "It was two." })));
     eve(&["start", &handed_in]);
     eve(&["review", "--verdict", "changes", "--text", evil]);

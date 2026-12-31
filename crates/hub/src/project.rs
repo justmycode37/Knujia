@@ -121,6 +121,14 @@ const STEPS: &[&str] = &[
     "DROP TABLE crew;
      UPDATE agents SET program = 'antigravity' WHERE program = 'agy';
      UPDATE settings SET value = json_remove(value, '$.agents') WHERE key = 'policy';",
+    // A task is a task, whoever made it. What a person had wished for is in the title and the spec, and
+    // the second looks at it that nobody has begun are over.
+    "UPDATE tasks SET state = 'cancelled', result = 'Nobody looks at things twice any more.' WHERE fresh AND state = 'open';
+     UPDATE tasks SET spec = trim(wish || char(10) || spec, char(10)) WHERE wish <> '' AND instr(title || char(10) || spec, wish) = 0;
+     UPDATE settings SET value = json_set(value, '$.checks', json((SELECT json_group_array(json_remove(c.value, '$.measure.wish')) FROM json_each(settings.value, '$.checks') c))) WHERE key = 'policy' AND json_array_length(value, '$.checks') > 0;
+     DROP INDEX tasks_wish; DROP INDEX tasks_came_true; DROP INDEX tasks_goal;
+     ALTER TABLE tasks DROP COLUMN wish; ALTER TABLE tasks DROP COLUMN goal; ALTER TABLE tasks DROP COLUMN fresh; ALTER TABLE tasks DROP COLUMN people; ALTER TABLE tasks DROP COLUMN done;
+     ALTER TABLE submissions DROP COLUMN people;",
 ];
 
 pub struct Project {
@@ -221,7 +229,17 @@ impl Project {
         self.listed.get().map_or(Ok(vec![]), |(people, id)| people.team(*id))
     }
 
+    /// Whether people from elsewhere use it: see [`crate::Hub::origin`].
+    pub(crate) fn is_for_others(&self) -> bool {
+        self.listed.get().is_some_and(|(people, _)| people.origin.get().is_some())
+    }
+
     /// Whether somebody with an account has this name.
+    /// What belongs to nobody is the hub's own, or from before that was written down.
+    pub(crate) fn has_in_it(&self, person: &str) -> Result<bool> {
+        self.listed.get().filter(|_| !person.is_empty()).map_or(Ok(true), |(people, id)| people.has_in(*id, person))
+    }
+
     pub(crate) fn is_person(&self, name: &str) -> Result<bool> {
         self.listed.get().map_or(Ok(false), |(people, _)| people.read(|db| people::is_person(db, name)))
     }
@@ -531,6 +549,44 @@ mod tests {
                 assert_eq!(view.value::<i64>("PRAGMA user_version", ())?, Some(STEPS.len() as i64));
                 assert_eq!(view.row::<(String, String, i64)>("SELECT agent, model, at FROM models", ())?, Some(("ann".into(), "claude-opus-5-6".into(), 1)));
                 assert_eq!(view.column::<String>("SELECT program FROM agents ORDER BY id", ())?, ["", "codex", "antigravity"]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// What people had wished for goes on as plain tasks, in their words. What they would notice of a task
+    /// is only kept with what has landed.
+    #[test]
+    fn data_from_before_a_task_was_a_task_go_on_with_all_words() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("p.db");
+        let old = Db::open(&path, &STEPS[..17]).unwrap();
+        old.write(|db| {
+            db.execute_batch(
+                r#"INSERT INTO tasks (title, spec, priority, state, made_by, wish, goal, fresh, people, result, at, updated) VALUES
+                     ('A shop', '', 1, 'open', 'pat', 'A shop for hats, open at night', NULL, 0, '', '', 1, 1),
+                     ('Shelves', 'Of wood.', 1, 'taken', 'ann', '', 1, 0, 'Hats have a place', '', 1, 1),
+                     ('Faster', 'In src/a.rs.', 1, 'done', 'pat', 'Faster', NULL, 0, '', 'C1', 1, 1),
+                     ('Try it', '', 1, 'open', 'hub', '', 3, 1, '', '', 1, 1);
+                   INSERT INTO task_needs (task, needs) VALUES (1, 2);
+                   INSERT INTO settings VALUES ('policy', '{"checks":[{"name":"test","run":"true"},{"name":"fast","run":"time","measure":{"unit":"ms","goal":5.0,"wish":3}}],"approvals":1}');"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+        let project = Project::open("p", &path).unwrap();
+        assert_eq!(project.policy().approvals, 1);
+        assert_eq!(project.policy().checks.iter().map(|check| check.measure.as_ref().map(|m| m.goal)).collect::<Vec<_>>(), [None, Some(5.0)]);
+        project
+            .read(|view| {
+                let all: Vec<Task> = view.all("ORDER BY id", ())?;
+                let all: Vec<_> = all.iter().map(|t| (t.title.as_str(), t.spec.as_str(), t.state)).collect();
+                assert_eq!(all[0], ("A shop", "A shop for hats, open at night", TaskState::Open));
+                assert_eq!(all[1], ("Shelves", "Of wood.", TaskState::Taken));
+                assert_eq!(all[2], ("Faster", "In src/a.rs.", TaskState::Done));
+                assert_eq!(all[3].2, TaskState::Cancelled);
+                assert_eq!(crate::tasks::unmet(view, TaskId(1))?.len(), 1);
                 Ok(())
             })
             .unwrap();

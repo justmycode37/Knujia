@@ -5,6 +5,7 @@
 use crate::mirror::ORIGIN;
 use crate::people::People;
 use crate::project::{Project, View};
+use crate::view::about;
 use crate::rows::{Change, ChangeKind};
 use knujia_core::Result;
 use knujia_core::diff::is_text;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 /// Nobody edits more files than this at once. A program does, or it is somebody else's code that came in.
 const MANY: usize = 5_000;
 /// A file that is larger has data in it, or a program wrote it.
-const LARGE: u64 = 256 << 10;
+pub(crate) const LARGE: u64 = 256 << 10;
 /// Whoever lands doesn't wait for more files than this to be counted.
 pub const FEW: usize = 100;
 
@@ -51,6 +52,12 @@ pub struct Sum {
     pub removed: i64,
 }
 
+impl Sum {
+    fn add(&mut self, other: Sum) {
+        (self.changes, self.added, self.removed) = (self.changes + other.changes, self.added + other.added, self.removed + other.removed);
+    }
+}
+
 /// Whoever has contributed something.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Who {
@@ -79,26 +86,22 @@ const SUMS: &str = "count(*), ifnull(sum(added), 0), ifnull(sum(removed), 0) FRO
 
 /// Across projects. `by` is who asks: they get what they may see, which for `None` is what is public.
 impl People {
-    /// Every day since this one on which somebody and their agents landed something, the oldest first.
-    pub fn days(&self, person: &str, since: i64, by: Option<&str>) -> Result<Vec<(i64, Sum)>> {
-        self.sums("day", person, since, by)
-    }
-
-    /// In which projects that was, by their ids.
-    pub fn contributed(&self, person: &str, since: i64, by: Option<&str>) -> Result<Vec<(i64, Sum)>> {
-        self.sums("project", person, since, by)
-    }
-
-    fn sums(&self, each: &str, person: &str, since: i64, by: Option<&str>) -> Result<Vec<(i64, Sum)>> {
-        let own = "(SELECT 1 FROM members m WHERE m.project = d.project AND m.person = ?3) IS NULL";
-        let sql = format!(
-            "SELECT {each}, sum(iif({own}, open_changes, changes)) AS n, sum(iif({own}, open_added, added)), sum(iif({own}, open_removed, removed))
-             FROM days d WHERE person = ?1 AND day >= ?2 GROUP BY {each} HAVING n > 0 ORDER BY {each}"
-        );
+    /// What somebody and their agents have landed, by day with the oldest first, and by project.
+    pub fn contributed(&self, person: &str, by: Option<&str>) -> Result<(Vec<(i64, Sum)>, HashMap<i64, Sum>)> {
+        let sql = "SELECT day, d.project, iif(m.person IS NULL, open_changes, changes) AS n, iif(m.person IS NULL, open_added, added), iif(m.person IS NULL, open_removed, removed)
+                   FROM days d LEFT JOIN members m ON m.project = d.project AND m.person = ?2 WHERE d.person = ?1 AND n > 0 ORDER BY day";
         self.read(|db| {
-            let mut all = db.prepare_cached(&sql)?;
-            let rows = all.query_map((person, since, by), |row| Ok((row.get(0)?, Sum { changes: row.get(1)?, added: row.get(2)?, removed: row.get(3)? })))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut all = db.prepare_cached(sql)?;
+            let mut rows = all.query((person, by))?;
+            let (mut days, mut projects): (Vec<(i64, Sum)>, HashMap<i64, Sum>) = Default::default();
+            while let Some(row) = rows.next()? {
+                let (day, sum) = (row.get(0)?, Sum { changes: row.get(2)?, added: row.get(3)?, removed: row.get(4)? });
+                if days.last().is_none_or(|(last, _)| *last != day) {
+                    days.push((day, Sum::default()));
+                }
+                [&mut days.last_mut().expect("there is this one").1, projects.entry(row.get(1)?).or_default()].into_iter().for_each(|all| all.add(sum));
+            }
+            Ok((days, projects))
         })
     }
 }
@@ -153,7 +156,7 @@ fn text(view: &View, file: FileRef) -> Result<Option<Arc<[u8]>>> {
 }
 
 /// Whether a file with this name is only ever written by programs.
-fn is_made(path: &str) -> bool {
+pub(crate) fn is_made(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     [".lock", ".lockb", "-lock.json", "-lock.yaml", "go.sum", ".min.js", ".min.css", ".map"].iter().any(|end| name.ends_with(end))
 }
@@ -192,7 +195,7 @@ impl Project {
             })?;
         }
     }
-    /// Tells the hub, so that a profile or a list of projects opens none of them. Only what is new, and
+    /// Tells the hub, so that neither a list of projects nor somebody's year opens any of them. Only what is new, and
     /// all of it once after the hub has started.
     fn tell(&self) -> Result<()> {
         let Some((people, id)) = self.listed.get() else { return Ok(()) };
@@ -200,14 +203,14 @@ impl Project {
         let begins = people.read(public)?;
         let mut told = self.told.lock();
         let after = if told.1 == begins { told.0 } else { ChangeId(0) };
-        let (head, since, rows) = self.read(|view| {
+        let (head, since, rows, says) = self.read(|view| {
             let since: Option<i64> = view.value("SELECT min(day) FROM changes WHERE id > ?1", (after,))?.flatten();
             let sql = "SELECT person, day, count(*), sum(added), sum(removed), sum(id >= ?2), sum(iif(id >= ?2, added, 0)), sum(iif(id >= ?2, removed, 0))
                        FROM changes WHERE day >= ?1 AND files IS NOT NULL AND person IS NOT NULL AND kind <> 'start' GROUP BY person, day";
             let rows: Vec<(String, i64, i64, i64, i64, i64, i64, i64)> = view.rows(sql, (since, begins.unwrap_or(ChangeId(i64::MAX))))?;
             // One that has landed this moment may still have to be counted.
             let head = view.value("SELECT ifnull((SELECT min(id) - 1 FROM changes WHERE files IS NULL), max(id)) FROM changes", ())?.unwrap_or(after);
-            Ok((head, since, rows))
+            Ok((head, since, rows, about::says(view)?))
         })?;
         let Some(since) = since else { return Ok(()) };
         people.write(|db| {
@@ -215,6 +218,7 @@ impl Project {
                 // Its owner has just changed that. The next round comes in a minute.
                 return Ok(());
             }
+            db.execute("UPDATE projects SET says = ?2 WHERE id = ?1 AND says <> ?2", (id, says))?;
             db.execute("DELETE FROM days WHERE project = ?1 AND day >= ?2", (id, since))?;
             let mut add = db.prepare_cached(
                 "INSERT INTO days (project, person, day, changes, added, removed, open_changes, open_added, open_removed)

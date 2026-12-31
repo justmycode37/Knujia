@@ -10,7 +10,7 @@ pub fn now() -> Millis {
 
 /// How far this computer's clock was ahead of the one in Greenwich then.
 pub fn zone(at: Millis) -> Millis {
-    let seconds: libc::time_t = at.div_euclid(1000);
+    let seconds = at.div_euclid(1000);
     let mut parts = std::mem::MaybeUninit::<libc::tm>::zeroed();
     // SAFETY: both pointers are valid for the call, and all zeroes are a valid `tm` if it fails.
     let parts = unsafe {

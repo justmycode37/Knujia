@@ -27,8 +27,15 @@ pub struct Held {
     pub work: Option<WorkspaceId>,
     /// Files that can't be stored, and why. They stay where they are, and nothing touches them.
     pub left_out: BTreeMap<String, String>,
-    /// Something was edited since the hub last heard from this directory.
-    pub is_news: bool,
+    /// What it was when the hub last heard from this directory.
+    pub since: Hash,
+}
+
+impl Held {
+    /// Something was edited since then.
+    pub fn is_news(&self) -> bool {
+        self.tree != self.since
+    }
 }
 
 /// Where the edits in a directory belong.
@@ -46,8 +53,6 @@ enum Home {
 }
 
 struct Plan {
-    /// The state that the edits come on top of.
-    since: Hash,
     /// The request says something about its directory that the hub has to remember.
     is_new: bool,
     held: Held,
@@ -86,12 +91,12 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     let mut draft = Draft::new(view);
     let (tree, left_out) = apply(view, &mut draft, desk, blobs)?;
     let (home, before) = find_home(view, who, desk, since)?;
-    let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, is_news: tree != since };
+    let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, since };
     let mut after = before.clone();
     let (mut collided, mut seen, mut apart) = (vec![], None, None);
     if before.tree == since {
         after.tree = tree;
-    } else if held.is_news {
+    } else if held.is_news() {
         let (tree, merged) = merging::merge(view, &mut draft, &before, since, tree, before.tree)?;
         after.tree = tree;
         collided = merged.conflicts;
@@ -112,17 +117,18 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
         }
     }
     after.conflicts.0 = merging::unsettled(&draft, after.tree, &before.conflicts, &collided)?;
-    let is_back = home == Home::Back && (held.is_news || !desk.stays);
+    let is_back = home == Home::Back && (held.is_news() || !desk.stays);
     let arrival = (after.tree != before.tree || after.conflicts.0 != before.conflicts.0 || is_back).then_some((home, before, after));
     // What was held has to be there too, or the next request can't be compared with it.
     let mut packed = view.pack(draft.new)?;
     packed.relies_on(tree);
-    Ok(Plan { since, is_new: desk.stamp != 0 && (held.is_news || desk.turn > turn), held, packed, arrival, seen, apart })
+    Ok(Plan { is_new: desk.stamp != 0 && (held.is_news() || desk.turn > turn), held, packed, arrival, seen, apart })
 }
 
 fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
-    let Plan { since, is_new, mut held, packed, arrival, seen, apart } = plan;
+    let Plan { is_new, mut held, packed, arrival, seen, apart } = plan;
     let (heard, _) = last_heard(tx, who, desk)?;
+    let since = held.since;
     if heard != since || !tx.put(&packed)? {
         return Ok(None);
     }
@@ -137,7 +143,7 @@ fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
                 let mut begun = before.clone();
                 work::open(tx, &mut begun)?;
                 match work::current(tx, who)? {
-                    None => work::go_to(tx, &mut begun)?,
+                    None => _ = work::go_to(tx, &mut begun)?,
                     // They come back to it after the review.
                     Some(now) if tx.is_person(who)? => _ = tx.run("UPDATE workspaces SET went_to = ?1 WHERE id = ?2", (now.id, begun.id))?,
                     Some(_) => tell_of_strays(tx, who, desk, begun.id)?,

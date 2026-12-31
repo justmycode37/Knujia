@@ -23,7 +23,7 @@ pub fn raw(world: &World, method: &str, path: &str, headers: &str, body: &str) -
     answer
 }
 
-fn token(player: &Player) -> String {
+pub fn token(player: &Player) -> String {
     let config: Value = serde_json::from_slice(&fs::read(player.dir.join(".knujia/config.json")).unwrap()).unwrap();
     config["token"].as_str().unwrap().into()
 }
@@ -55,7 +55,7 @@ fn nobody_can_do_anything_with_the_cookie_of_the_site() {
     let world = World::with(&[("a.txt", "a\n")]);
     let (host, cookie, token) = signed_in(&world);
     let ours = format!("host: {host}\r\norigin: http://{host}\r\nsec-fetch-site: same-origin\r\ncontent-type: application/x-www-form-urlencoded\r\n");
-    let press = |who: &str| raw(&world, "POST", "/p/p/back", &format!("{ours}{who}"), "text=Hello");
+    let press = |who: &str| raw(&world, "POST", "/ann/p/back", &format!("{ours}{who}"), "text=Hello");
     for who in ["", &format!("cookie: knujia={cookie}\r\n"), &format!("cookie: knujia={cookie}\r\nauthorization: Bearer {cookie}\r\n"), &format!("cookie: knujia={token}\r\n")] {
         let answer = press(who);
         assert!(answer.starts_with("HTTP/1.1 401") && !answer.to_lowercase().contains("access-control-"), "{who}{answer}");
@@ -63,11 +63,11 @@ fn nobody_can_do_anything_with_the_cookie_of_the_site() {
     let said = press(&format!("authorization: Bearer {token}\r\n"));
     assert!(said.starts_with("HTTP/1.1 409") && said.ends_with("This project is well."), "{said}");
     // No page tells the rest to whoever may look.
-    for page in ["/", "/p/p", "/p/p/team", "/in"] {
+    for page in ["/", "/ann/p", "/ann/p/team", "/in"] {
         let answer = raw(&world, "GET", page, &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "");
         assert!(!answer.contains("kn_"), "{page}");
     }
-    assert!(raw(&world, "GET", "/p/p/team", &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "").starts_with("HTTP/1.1 200"));
+    assert!(raw(&world, "GET", "/ann/p/team", &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "").starts_with("HTTP/1.1 200"));
 }
 
 #[test]

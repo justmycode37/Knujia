@@ -115,7 +115,7 @@ fn what_a_measurement_leaves_that_printed_no_number_is_not_kept() {
     let mut world = World::new(1);
     let [good, _] = world.trees();
     let slot = world.slots.take(&world.store, good, |_| true, &Stop::default()).unwrap();
-    let measure = Check { measure: Some(Measure { unit: "ms".into(), goal: 5.0, more: false, wish: None }), ..check(PLANT) };
+    let measure = Check { measure: Some(Measure { unit: "ms".into(), goal: 5.0, more: false }), ..check(PLANT) };
     assert_eq!(run(&slot, &measure, &Stop::default()).ended, Ended::Failed);
     drop(slot);
     assert_eq!(world.runs(good, FIND, &[good]).output, "nothing");

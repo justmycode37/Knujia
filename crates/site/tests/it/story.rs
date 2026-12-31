@@ -17,7 +17,7 @@ pub struct Story {
 }
 
 pub fn ben() -> Caller {
-    Caller { name: "ben".into(), person: true, ..Caller::default() }
+    Caller { name: "ben".into(), owner: "ben".into(), person: true, ..Caller::default() }
 }
 
 impl Story {
@@ -78,7 +78,7 @@ impl Story {
     }
 
     pub fn task(&self, title: &str) -> TaskId {
-        TaskId(self.sql("INSERT INTO tasks (title, spec, priority, state, made_by, wish, result, at, updated) VALUES (?1, '', 1, 'open', 'ben', '', '', ?2, ?2)", &[&title, &(now() - 20 * HOUR)]))
+        TaskId(self.sql("INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES (?1, '', 1, 'open', 'ben', '', ?2, ?2)", &[&title, &(now() - 20 * HOUR)]))
     }
 
     /// Somebody says it in the chat. `to` is a name, a message, or nothing.
@@ -102,8 +102,8 @@ impl Story {
 
     pub fn handed_in(&self, who: &str, w: WorkspaceId, task: TaskId, state: &str) -> SubmissionId {
         SubmissionId(self.sql(
-            "INSERT INTO submissions (workspace, agent, model, task, handed, base, base_tree, tree, summary, why, ruled_out, people, proof, more, state, detail, at, updated)
-             VALUES (?1, ?2, 'm', ?3, ?4, 1, ?4, ?4, 's', 'w', '', '', '[]', 0, ?5, '{}', ?6, ?6)",
+            "INSERT INTO submissions (workspace, agent, model, task, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, at, updated)
+             VALUES (?1, ?2, 'm', ?3, ?4, 1, ?4, ?4, 's', 'w', '', '[]', 0, ?5, '{}', ?6, ?6)",
             &[&w, &who, &task, &*EMPTY_TREE, &state, &(now() - 2 * HOUR)],
         ))
     }
@@ -111,30 +111,30 @@ impl Story {
 
 /// A night's work: some of it can be seen, four are at work, and one looks at what another made.
 pub fn night(hub: &Hub, name: &str) -> Story {
-    let s = Story::new(hub, name, &["opus-1", "opus-2", "neon-fast", "neon-1", "opus-3", "neon-scale", "astra-1"]);
+    let s = Story::new(hub, name, &["Chili", "Fig", "Kiwi", "Mochi", "Nacho", "Papaya", "Tuna"]);
     let (evening, night) = (now() - 18 * HOUR, now() - 3 * HOUR);
     for (who, says) in [
-        ("opus-2", "Everything is asked once\nIt was asked twice before."),
-        ("opus-3", "Undo takes back any change, not only the last one"),
-        ("opus-1", "Today lists what has landed"),
-        ("opus-1", "Agents have faces\nTheir eyes show what they do."),
-        ("opus-3", "Everything that lands is on GitHub a moment later"),
+        ("Fig", "Everything is asked once\nIt was asked twice before."),
+        ("Nacho", "Undo takes back any change, not only the last one"),
+        ("Chili", "Today lists what has landed"),
+        ("Chili", "Agents have faces\nTheir eyes show what they do."),
+        ("Nacho", "Everything that lands is on GitHub a moment later"),
     ] {
         s.made(who, says, Value::Null, evening);
     }
     let (plug, mirror) = (s.blob(include_bytes!("plug.html"), "text/html"), s.blob(include_bytes!("github.html"), "text/html"));
-    s.made("opus-2", "Pull the plug, and nothing is lost", plug, night);
-    s.made("neon-scale", "Search finds everything in a blink", json!({ "text": "2 ms", "before": { "text": "1.4 s" } }), night + 1);
-    s.made("opus-3", "GitHub catches up by itself when it was down", mirror, night + 2);
+    s.made("Fig", "Pull the plug, and nothing is lost", plug, night);
+    s.made("Papaya", "Search finds everything in a blink", json!({ "text": "2 ms", "before": { "text": "1.4 s" } }), night + 1);
+    s.made("Nacho", "GitHub catches up by itself when it was down", mirror, night + 2);
 
     let [quick, backup, start, undo] = ["Keep the store open between commands", "A backup, every night", "The start page lists all projects", "Undo in the list"].map(|title| s.task(title));
-    let w = s.work("neon-fast", Some(quick), None);
-    s.handed_in("neon-fast", w, quick, "failed");
-    s.work("opus-2", Some(backup), None);
-    s.work("opus-1", Some(start), None);
-    let w = s.work("opus-3", Some(undo), None);
-    let handed_in = s.handed_in("opus-3", w, undo, "open");
-    s.work("neon-1", None, Some(handed_in));
+    let w = s.work("Kiwi", Some(quick), None);
+    s.handed_in("Kiwi", w, quick, "failed");
+    s.work("Fig", Some(backup), None);
+    s.work("Chili", Some(start), None);
+    let w = s.work("Nacho", Some(undo), None);
+    let handed_in = s.handed_in("Nacho", w, undo, "open");
+    s.work("Mochi", None, Some(handed_in));
     s.sql("INSERT INTO looks (person, since, at) VALUES ('ben', ?1, ?2)", &[&0, &(now() - 9 * HOUR)]);
     s
 }

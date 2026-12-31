@@ -97,8 +97,72 @@ fn what_was_taken_back_and_brought_back_is_there_again() {
     for is_there in [false, true, false] {
         ann.ok("undo", json!({ "what": last, "why": "Not like this." }));
         last = world.project.read(|view| view.head()).unwrap().id.to_string();
-        assert_eq!((landed().contains(&id), world.project.whole(id).unwrap().is_gone), (is_there, !is_there), "after {last}");
+        assert_eq!((landed().contains(&id), world.project.whole(id).unwrap().still), (is_there, if is_there { Still::Here } else { Still::Gone }), "after {last}");
     }
+}
+
+/// From a phone, with nobody else there.
+#[test]
+fn a_person_takes_a_change_back_on_its_page() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let (mut ann, pat) = (world.agent("ann"), world.person("pat"));
+    ann.start("Faster");
+    ann.write("a.txt", "two\n");
+    ann.land("Two");
+    let id = world.project.read(|view| view.head()).unwrap().id;
+    let still = || world.project.whole(id).unwrap().still;
+    world.check("true");
+    world.project.take_back(&pat.who, id, "I liked it more before.").unwrap();
+    assert_eq!(still(), Still::Going);
+    let line = world.line();
+    world.settled();
+    drop(line);
+    let undone = world.project.read(|view| view.head()).unwrap();
+    assert_eq!((still(), undone.agent.as_str(), undone.why.as_str(), &*world.trunk()["a.txt"]), (Still::Gone, "pat", "I liked it more before.", "one\n"));
+    assert!(ann.news().contains("I liked it more before."));
+    let again = world.project.take_back(&pat.who, id, "").unwrap_err();
+    assert!(again.message.contains("on trunk any more"), "{again:?}");
+}
+
+#[test]
+fn what_does_not_go_by_itself_says_why_and_whom_to_ask() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let (mut ann, pat) = (world.agent("ann"), world.person("pat"));
+    let ids = ["two\n", "three\n"].map(|text| {
+        ann.start(text.trim());
+        ann.write("a.txt", text);
+        ann.land(text.trim());
+        world.project.read(|view| view.head()).unwrap().id
+    });
+    let still = |id| world.project.whole(id).unwrap().still;
+    let says = |because: &str, id: ChangeId, who: &str| format!("{because}, so it doesn't go by itself. Ask {who} in the chat to take back {id}.");
+    let error = world.project.take_back(&pat.who, ids[0], "").unwrap_err();
+    assert_eq!((error.message.clone(), still(ids[0])), (says("Newer work stands on it", ids[0], "ann"), Still::Here));
+    // It is in line, and then a check needs what it takes away.
+    world.check("grep -q three a.txt");
+    world.project.take_back(&pat.who, ids[1], "").unwrap();
+    let line = world.line();
+    world.settled();
+    drop(line);
+    assert_eq!(still(ids[1]), Still::Stuck(says("Without it a check fails", ids[1], "ann")));
+    world.time_out();
+    assert_eq!(still(ids[1]), Still::Stuck(says("Without it a check fails", ids[1], "an agent")));
+    // An agent that settles it by hand is on it.
+    assert!(ann.ok("undo", json!({ "what": ids[0], "why": "Pat asked." }))["not_landed"].is_string());
+    assert_eq!(still(ids[0]), Still::Going);
+}
+
+#[test]
+fn what_nobody_has_begun_stands_there_with_who_wants_it() {
+    let world = World::new();
+    let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
+    pat.ok("task", json!({ "title": "Search finds names" }));
+    ann.ok("task", json!({ "tasks": [{ "title": "Tidy the shelves" }, { "title": "Hats", "spec": "Of felt." }] }));
+    let waiting = || world.project.today(0).unwrap().waiting.into_iter().map(|t| (t.title, t.who.name, t.who.n)).collect::<Vec<_>>();
+    let [names, shelves, hats] = [("Search finds names", "pat", None), ("Tidy the shelves", "ann", Some(0)), ("Hats", "ann", Some(0))].map(|(title, who, n)| (title.to_string(), who.to_string(), n));
+    assert_eq!(waiting(), [names.clone(), shelves, hats.clone()]);
+    ann.ok("start", json!({ "what": "T2" }));
+    assert_eq!(waiting(), [names, hats]);
 }
 
 #[test]
@@ -217,7 +281,7 @@ fn what_is_for_people_stands_open_in_the_chat_and_the_rest_is_folded() {
     ben.save();
     pat.save();
     let mut say = |who: usize, to: &str, text: &str| [&mut ann, &mut ben, &mut pat][who].ok("say", json!({ "to": to, "text": text }));
-    say(0, "", "I am here, @talk.");
+    say(0, "", "I am here, @talk, and \"@ada\" is nobody.");
     say(1, "ann", "So am I.");
     say(0, "pat", "Red or blue?");
     say(0, "", "Look at a.txt, @all.");
@@ -230,10 +294,10 @@ fn what_is_for_people_stands_open_in_the_chat_and_the_rest_is_folded() {
         talk.parts.iter().map(|part| match part { Part::Open(lines) => words(lines), Part::Between(lines) => format!("({})", words(lines)) }).collect()
     };
     let first = talk("pat");
-    assert_eq!(drawn(&first), ["(ann: I am here, @talk. / opus-talk: @ann So am I.)", "ann: @pat Red or blue? / ann: Look at a.txt, @all.", "pat: Blue.", "opus-talk: Everybody, it is blue.", "pat: Good."]);
+    assert_eq!(drawn(&first), ["(ann: I am here, @opus-talk, and \"@ada\" is nobody. / opus-talk: @ann So am I.)", "ann: @pat Red or blue? / ann: Look at a.txt, @all.", "pat: Blue.", "opus-talk: Everybody, it is blue.", "pat: Good."]);
     let (Part::Between(among), Part::Open(asked), Part::Open(answered)) = (&first.parts[0], &first.parts[1], &first.parts[2]) else { panic!("{first:?}") };
-    // Whom an "@talk" means, and who hasn't read it.
-    assert_eq!((among[0].names[0].0.as_str(), among[0].names[0].1.name.as_str(), &among[0].waits_for), ("talk", "opus-talk", &vec![]));
+    // An "@talk" says whom it means, and who hasn't read it.
+    assert_eq!((among[0].names[0].0.as_str(), among[0].names[0].1.name.as_str(), &among[0].waits_for), ("opus-talk", "opus-talk", &vec![]));
     assert!(asked[0].is_for_me && !among[0].is_for_me && asked[0].waits_for == ["pat"], "{asked:?}");
     assert_eq!(answered[0].answers.as_ref().map(|(_, who, text)| (who.as_str(), text.as_str())), Some(("ann", "@pat Red or blue?")));
     // What stands right above isn't quoted.
@@ -242,6 +306,24 @@ fn what_is_for_people_stands_open_in_the_chat_and_the_rest_is_folded() {
     // Whoever has looked has read it.
     let Part::Open(asked) = &talk("ann").parts[1] else { panic!() };
     assert!(asked[0].waits_for.is_empty() && !asked[0].is_for_me);
+}
+
+#[test]
+fn what_was_said_about_a_change_stands_below_it_and_only_that_is_read_there() {
+    let world = World::new();
+    let [mut ann, mut pat] = [world.agent("ann"), world.person("pat")];
+    ann.save();
+    pat.save();
+    for text in ["It is about C1.", "@pat, is it cold outside?", "And this is about it too, @pat."] {
+        ann.ok("say", json!({ "to": if text.contains("cold") { "" } else { "C1" }, "text": text }));
+    }
+    pat.ok("say", json!({ "to": "M3", "text": "Fine." }));
+    let parts = world.project.said_about("pat", &Ref::Change(ChangeId(1))).unwrap();
+    let lines: Vec<&Line> = parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).collect();
+    assert_eq!(lines.iter().map(|l| l.id.0).collect::<Vec<_>>(), [1, 3, 4], "{lines:?}");
+    assert!(lines.iter().all(|l| l.about.is_empty()), "it says about itself what it is about");
+    let read = |id: i64| world.project.read(|view| view.value::<i64>("SELECT 1 FROM receipts WHERE agent = 'pat' AND message = ?1 AND read IS NOT NULL", (id,))).unwrap().is_some();
+    assert_eq!([1, 2, 3].map(read), [true, false, true]);
 }
 
 #[test]
@@ -255,4 +337,62 @@ fn a_long_chat_goes_on_to_the_past() {
     let newest = world.project.talk("pat", None).unwrap();
     let older = world.project.talk("pat", newest.older).unwrap();
     assert_eq!((count(&newest), count(&older), older.older), (100, 20, None));
+}
+
+#[test]
+fn a_team_is_its_people_each_with_their_agents_and_what_they_made() {
+    let world = World::new();
+    world.takes_in(&["pat", "mia"]);
+    world.person("pat").save();
+    world.person("mia").save();
+    let own = |name: &str, owner: &str| {
+        let mut agent = world.agent(name);
+        agent.who.owner = owner.into();
+        agent.save();
+        agent
+    };
+    let [_ann, mut bob, _cam] = [own("ann", "pat"), own("bob", "pat"), own("cam", "mia")];
+    bob.start("Tidy up");
+    let made = |by: &str, person: &str, added: i64| {
+        let id = made(&world, "Something", "", json!({}), now());
+        sql(&world, &format!("UPDATE changes SET agent = '{by}', person = nullif('{person}', ''), day = 1, added = {added}, removed = 1 WHERE id = {}", id.0));
+    };
+    made("ann", "pat", 5);
+    made("gone", "pat", 7);
+    made("cam", "mia", 3);
+    made("mia", "", 1);
+    made("mia", "mia", 1);
+    made("Somebody in Git", "", 100);
+    let members = world.project.members().unwrap();
+    let drawn: Vec<_> = members.iter().map(|m| (m.person.as_ref().unwrap().name.as_str(), m.sum.changes, m.sum.added, m.agents.iter().map(|a| (a.face.name.as_str(), a.does.as_str(), a.changes)).collect::<Vec<_>>())).collect();
+    // Whoever is at work stands before whoever has made more.
+    assert_eq!(drawn, [("mia", 3, 5, vec![("cam", "", 1)]), ("pat", 2, 12, vec![("bob", "Tidy up", 0), ("ann", "", 1)])]);
+    assert!(members.iter().all(|m| m.person.as_ref().unwrap().n.is_none()));
+}
+
+#[test]
+fn whatever_a_message_is_about_the_chat_can_be_read() {
+    let world = World::with(&[("S9/a.txt", "a\n"), ("C99", "b\n")]);
+    let mut ann = world.agent("ann");
+    ann.ok("say", json!({ "to": "S9", "text": "Slow." }));
+    ann.ok("say", json!({ "to": "C99", "text": "Slow too." }));
+    let talk = world.project.talk("pat", None).unwrap();
+    let about: Vec<_> = talk.parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).flat_map(|l| &l.about).map(|a| (a.word.as_str(), a.title.as_str(), a.change)).collect();
+    assert_eq!(about, [("S9", "", None), ("C99", "", None)]);
+}
+
+#[test]
+fn a_hundred_messages_full_of_names_are_there_at_once() {
+    let world = World::new();
+    for i in 0..100 {
+        world.agent(&format!("opus-{i}")).save();
+    }
+    let mut pat = world.person("pat");
+    for i in 0..100 {
+        let names: String = (0..100).map(|n| format!("@nobody-{i}-{n} ")).collect();
+        pat.ok("say", json!({ "text": names }));
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(world.project.talk("pat", None).unwrap().parts.len(), 1);
+    assert!(started.elapsed().as_secs_f32() < 2.0, "{:?}", started.elapsed());
 }

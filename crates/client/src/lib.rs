@@ -3,8 +3,10 @@
 mod connection;
 mod desk;
 mod keeper;
+mod line;
 pub mod local;
 mod other_end;
+pub mod ports;
 mod program;
 mod slips;
 
@@ -499,6 +501,7 @@ impl Person {
 
     /// From now on this directory belongs to the project.
     pub fn settle_in(&self, name: &str, dir: &Path) -> Result<()> {
+        local::make_key()?;
         Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(&dir.canonicalize()?)
     }
 }

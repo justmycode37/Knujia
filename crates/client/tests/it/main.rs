@@ -1,5 +1,6 @@
 //! Agents and their directories, against a hub that makes trouble.
 
+pub mod elsewhere;
 mod hub;
 
 use hub::{Hub, Trouble};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// One home for all tests in this process, so none of them can see the real one.
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     static HOME: Once = Once::new();
     let dir = std::env::temp_dir().join(format!("knujia-client-test-{}", std::process::id()));
     HOME.call_once(|| {

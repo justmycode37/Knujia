@@ -5,6 +5,7 @@
 use knujia_core::commands::Call;
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind};
+use knujia_core::time::worked;
 use knujia_core::wire::{Blobs, Desk, Read};
 use knujia_core::Hash;
 use knujia_hub::{Caller, Hub, Project};
@@ -43,9 +44,9 @@ impl Agent {
         self.stamp += 1000;
         let desk = Desk { workspace: self.workspace, tree: self.tree, stamp: self.stamp, turn: 1, edits, read, stays: false };
         let call = Call::read(command, args).unwrap();
-        let (started, worked) = (Instant::now(), cpu());
+        let (started, before) = (Instant::now(), worked());
         let answer = project.call(&self.who, "", &call, Some(&desk), &blobs).unwrap();
-        let took = Took { all: started.elapsed(), cpu: cpu() - worked };
+        let took = Took { all: started.elapsed(), cpu: worked() - before };
         let to = answer.desk.unwrap();
         (self.tree, self.workspace) = (to.tree, to.workspace);
         (answer.reply.into(), took)
@@ -56,14 +57,6 @@ impl Agent {
 struct Took {
     all: Duration,
     cpu: Duration,
-}
-
-/// What this thread has computed so far.
-fn cpu() -> Duration {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: it writes only to `time`.
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
-    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 fn show(what: &str, times: Vec<Took>) {

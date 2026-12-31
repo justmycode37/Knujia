@@ -8,7 +8,7 @@ use crate::rows::*;
 use crate::show::edits::{Edit, between};
 use crate::show::users::{Used, family, is_import};
 use crate::versions::last;
-use crate::{taken, talk, work};
+use crate::{called, taken, talk, work};
 use knujia_code::{Change as What, File, Kind, SymbolChange};
 use knujia_core::ids::*;
 use knujia_core::merge::{FileMerge, Options, has_markers, merge_file};
@@ -499,7 +499,7 @@ pub fn watch(ctx: &Ctx) -> Result<()> {
                 }
                 // What the other one is on comes along if it is new. Only their first note is worth
                 // a message of its own: many write another one with every save.
-                let on = format!("{} is on {}", them.agent, doing(tx, them)?);
+                let on = format!("{} is on {}", called::with_kind(tx, &them.agent)?, doing(tx, them)?);
                 let is_first_note = !them.note.is_empty() && is_new("note")?;
                 if !them.is_loose() && (is_first_note || !news.is_empty()) && is_new(&format!("on {}", Hash::of(on.as_bytes()).short()))? {
                     news.push(on);
@@ -521,7 +521,7 @@ pub fn is_in(path: &str, dir: &str) -> bool {
 }
 
 /// Others who work on these files, and what they do there. One line for each:
-/// `ben edits store(), set() in src/work.rs, for T5 Faster saves: they skip what is there`
+/// `Kiwi (opus) edits store(), set() in src/work.rs, for T5 Faster saves: they skip what is there`
 pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
     let mut lines = vec![];
     let others = others(view, who, Some(paths))?;
@@ -532,7 +532,7 @@ pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
         if edits.is_empty() {
             continue;
         }
-        lines.push(format!("{} edits {}, for {}", w.agent, edits.join("; "), doing(view, w)?));
+        lines.push(format!("{} edits {}, for {}", called::with_kind(view, &w.agent)?, edits.join("; "), doing(view, w)?));
     }
     let more = others.len().saturating_sub(5);
     if more > 0 {

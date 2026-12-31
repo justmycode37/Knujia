@@ -4,7 +4,7 @@
 .say { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); gap: 0 1rem; } .say > div { gap: .5rem; }
 .who { display: flex; align-items: baseline; gap: .5rem; margin-bottom: -.375rem; } .who small:last-child { margin-left: auto; white-space: nowrap; }
 .line { position: relative; justify-items: start; gap: .25rem; } .line > * { max-width: 100%; }
-.words { width: auto; max-width: 100%; margin: 0; line-height: inherit; overflow-wrap: anywhere; } .words > * + * { margin-top: .5rem; } .words pre { padding: .75rem 1rem; border-radius: 14px; } .words img { max-height: 24rem; border-radius: 14px; }
+.words { width: auto; max-width: 100%; margin: 0; line-height: inherit; overflow-wrap: anywhere; } .words > * + * { margin-top: .5rem; } .words pre { padding: .75rem 1rem; border-radius: 14px; } .words img { max-height: 24rem; border-radius: 14px; } .written { white-space: pre-wrap; }
 /* What is meant for whoever reads it */
 .mine > .words { margin: .125rem 0 .125rem -.875rem; padding: .5rem .875rem; border-radius: 18px; background: var(--blue-tint); }
 .at { display: inline-flex; align-items: center; gap: .25rem; padding: 0 .5rem 0 .25rem; border-radius: 99px; background: var(--soft); font-weight: 600; font-size: .9375em; line-height: 1.5; white-space: nowrap; vertical-align: -.08em; } .at :is(.mark, .me) { font-size: 1.125rem; }
@@ -22,13 +22,17 @@ summary { list-style: none; cursor: pointer; } summary::-webkit-details-marker {
 .begins { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .begins b { color: var(--text); }
 .between > .talk { margin: 1.25rem 0 .5rem; gap: 1.25rem; }
 
+/* Below what it is about */
+.said { width: 100%; max-width: 50rem; margin: 0 auto; } .said > .talk { max-width: none; }
+
 /* The only field */
 .shell { position: sticky; z-index: 7; bottom: 1.25rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; width: calc(100% - 2.25rem); max-width: 45rem; margin: 0 auto 1.25rem; padding: .4375rem; border-radius: 28px; }
-.shell textarea { width: 100%; max-height: 40vh; padding: .5rem .5rem .5rem 1rem; resize: none; outline: 0; field-sizing: content; } .shell ::placeholder { color: var(--muted); opacity: 1; } .shell:has(textarea:focus-visible) { box-shadow: var(--edge), var(--drop), 0 0 0 2px var(--blue); }
+.shell.still { position: relative; bottom: auto; width: calc(100% - 5rem); max-width: 50rem; margin-bottom: 4rem; background: var(--surface); }
+.shell textarea { width: 100%; max-height: 40vh; padding: .5rem .5rem .5rem 1rem; resize: none; outline: 0; field-sizing: content; } .shell ::placeholder { color: var(--muted); opacity: 1; } .shell:has(textarea:focus-visible) { box-shadow: 0 0 0 2px var(--blue); } .glass:has(textarea:focus-visible) { box-shadow: var(--edge), var(--drop), 0 0 0 2px var(--blue); }
 .shell .primary { width: 2.5rem; padding: 0; visibility: hidden; } .shell:has(textarea:valid) .primary { visibility: visible; } .shell svg:not(.mark svg, .me svg) { width: 1.25rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .to { grid-column: 1 / -1; display: flex; justify-content: space-between; padding: .25rem 1rem; color: var(--muted); font-size: .9375rem; } .to button { font-weight: 500; } .shell .trouble { grid-column: 1 / -1; margin: .25rem 1rem; text-align: left; }
 .pick { position: absolute; left: .5rem; bottom: calc(100% + .5rem); width: 18rem; max-width: calc(100% - 1rem); padding: .375rem; border-radius: 22px; background: var(--raised); box-shadow: var(--edge), var(--drop); }
 .pick li { display: flex; align-items: center; gap: .625rem; padding: .375rem .625rem; border-radius: 16px; cursor: pointer; } .pick li:hover, .pick [aria-selected=true] { background: var(--soft-hover); } .pick :is(.mark, .me) { font-size: 1.5rem; } .pick small { margin-left: auto; }
-main:has(.talk) { padding-bottom: 2rem; min-height: calc(100dvh - 9rem); } main:has(.talk) > #talk { justify-content: flex-end; }
+main:has(+ .shell) { padding-bottom: 2rem; min-height: 0; } main:has(+ .glass) { min-height: calc(100dvh - 9rem); } #talk { justify-content: flex-end; } #talk h2 { margin-top: 2rem; font-size: 1.75rem; } #talk .quiet .lead { margin-top: .5rem; }
 @media (scripting: none) { .shell, .reply { display: none; } }
-@media (max-width: 47.99rem) { .shell { bottom: .625rem; width: calc(100% - 1.25rem); margin-bottom: .625rem; } .say { grid-template-columns: 1.75rem minmax(0, 1fr); gap: 0 .75rem; } .say > :is(.mark, .me) { font-size: 1.75rem; } }
+@media (max-width: 47.99rem) { .shell { bottom: .625rem; width: calc(100% - 1.25rem); margin-bottom: .625rem; } .shell.still { width: calc(100% - 2.25rem); } .say { grid-template-columns: 1.75rem minmax(0, 1fr); gap: 0 .75rem; } .say > :is(.mark, .me) { font-size: 1.75rem; } }

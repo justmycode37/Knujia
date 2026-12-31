@@ -6,8 +6,8 @@
 use knujia_hub::view::about::{Document, is_document, picture};
 use maud::{Html, html};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use pulldown_cmark::{BlockQuoteKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use std::collections::HashMap;
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use std::collections::{HashMap, HashSet};
 
 /// Nobody writes deeper lists, and a browser gives up at some depth.
 const DEEP: usize = 24;
@@ -22,12 +22,29 @@ pub fn draw(base: &str, title: &str, Document { path, text }: &Document) -> Html
 }
 
 /// A message, where a line is a line, and nothing is a headline. Whatever stands in `said`, such as
-/// "@ben", is shown as what stands beside it, but not in code.
+/// "@ben", is shown as what stands beside it the first time, but not in code.
+///
+/// Agents read the text itself, so it must not tell them anything that no person sees. Markdown has many
+/// ways to leave something out. If one letter or digit isn't drawn, or in another order, the whole message
+/// stands there as it was written.
 pub fn words(base: &str, text: &str, said: &[(String, Html)]) -> Html {
-    let mut page = Drawing { base, said: Some(said), ..Drawing::default() };
+    let new = || Drawing { base, said: Some(said), ..Drawing::default() };
+    let mut page = new();
     page.read(text);
+    if !letters(&page.seen).eq(letters(text)) {
+        page = new();
+        page.begin("<p class=\"written\">", "</p>");
+        page.words(text);
+        page.end();
+    }
     Html::from_already_escaped(page.out)
 }
+
+fn letters(text: &str) -> impl Iterator<Item = char> {
+    text.chars().filter(|c| c.is_alphanumeric())
+}
+
+const OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
 /// What was begun and has to be closed.
 struct Open {
@@ -37,18 +54,32 @@ struct Open {
     close: &'static str,
 }
 
+/// A picture that is being described, and how much is inside of it.
+#[derive(Default)]
+struct Alt {
+    address: String,
+    title: String,
+    words: String,
+    inside: usize,
+}
+
 #[derive(Default)]
 struct Drawing<'a> {
     base: &'a str,
     path: &'a str,
     out: String,
     open: Vec<Open>,
-    /// A picture that is being described: its address, the words, and how many are inside of it.
-    alt: Option<(String, String, usize)>,
+    alt: Option<Alt>,
     /// HTML that isn't over yet, or something that nobody reads.
     raw: Option<String>,
     /// This is a message, and that is who can be addressed in it.
     said: Option<&'a [(String, Html)]>,
+    /// Who has had their face in it already. A thousand times the same one is a page of megabytes.
+    faced: HashSet<usize>,
+    /// All the words of a message that a person sees.
+    seen: String,
+    /// Where a link in a message leads. One wouldn't see it.
+    leads: Option<String>,
     /// The next picture when it is dark.
     dark: Option<String>,
     /// There is a headline already. A page has one.
@@ -63,19 +94,19 @@ struct Drawing<'a> {
 
 impl Drawing<'_> {
     fn read(&mut self, text: &str) {
-        let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-        for event in Parser::new_ext(text, options) {
+        let options = if self.said.is_some() { OPTIONS } else { OPTIONS | Options::ENABLE_GFM | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS };
+        for (event, span) in Parser::new_ext(text, options).into_offset_iter() {
             if self.out.len() > LONG {
                 break;
             }
-            self.event(event);
+            self.event(event, &text[span]);
         }
         while !self.open.is_empty() {
             self.end();
         }
     }
 
-    fn event(&mut self, event: Event) {
+    fn event(&mut self, event: Event, written: &str) {
         if self.raw.is_some() {
             return match event {
                 Event::Html(text) | Event::Text(text) => self.raw.iter_mut().for_each(|raw| raw.push_str(&text)),
@@ -87,15 +118,19 @@ impl Drawing<'_> {
                 _ => {}
             };
         }
-        if let Some((_, words, inside)) = &mut self.alt {
+        if let Some(Alt { words, inside, .. }) = &mut self.alt {
             match event {
                 Event::Text(text) | Event::Code(text) => words.push_str(&text),
                 Event::SoftBreak | Event::HardBreak => words.push(' '),
                 Event::Start(_) => *inside += 1,
                 Event::End(_) if *inside > 0 => *inside -= 1,
                 Event::End(_) => {
-                    if let Some((address, words, _)) = self.alt.take() {
+                    if let Some(Alt { address, title, words, .. }) = self.alt.take() {
                         self.picture(&address, None, &words, (None, None));
+                        if self.said.is_some() {
+                            self.plain(&words);
+                            self.aside(&format!(" ({})", format!("{address} {title}").trim()));
+                        }
                     }
                 }
                 _ => {}
@@ -103,7 +138,18 @@ impl Drawing<'_> {
             return;
         }
         match event {
-            Event::Start(tag) => self.start(tag),
+            Event::Html(text) | Event::InlineHtml(text) if self.said.is_some() => {
+                for (i, line) in text.split('\n').enumerate() {
+                    self.out.push_str(if i > 0 { "<br>" } else { "" });
+                    self.words(line);
+                }
+            }
+            Event::End(TagEnd::Link) if self.leads.is_some() => {
+                let leads = self.leads.take().unwrap_or_default();
+                self.aside(&format!(" ({leads})"));
+                self.end();
+            }
+            Event::Start(tag) => self.start(tag, written),
             Event::End(TagEnd::Heading(_)) => self.end_heading(),
             Event::End(_) => self.end(),
             Event::Text(text) if self.open.last().is_some_and(|open| open.close == "</code></pre>") => self.plain(&text),
@@ -117,7 +163,10 @@ impl Drawing<'_> {
             Event::SoftBreak => self.out.push('\n'),
             Event::HardBreak => self.out.push_str("<br>"),
             Event::Rule => self.out.push_str("<hr>"),
-            Event::TaskListMarker(done) => self.words(if done { "☑ " } else { "☐ " }),
+            Event::TaskListMarker(done) => {
+                self.out.push_str(if done { "☑ " } else { "☐ " });
+                self.seen.push_str(written);
+            }
             // In the middle of a sentence only a picture counts, or a new line. The words between two tags come by themselves.
             Event::InlineHtml(tag) => {
                 let Some((tag, _)) = Tagged::read(&tag) else { return };
@@ -127,7 +176,7 @@ impl Drawing<'_> {
         }
     }
 
-    fn start(&mut self, tag: Tag) {
+    fn start(&mut self, tag: Tag, written: &str) {
         match tag {
             Tag::Paragraph => self.begin("<p>", "</p>"),
             Tag::Heading { level, .. } => self.begin_heading(level),
@@ -144,11 +193,23 @@ impl Drawing<'_> {
                     self.out.push_str(&html! { p { b { (kind) } } }.into_string());
                 }
             }
-            Tag::CodeBlock(_) => self.begin("<pre tabindex=\"0\"><code>", "</code></pre>"),
+            Tag::CodeBlock(kind) => {
+                self.begin("<pre tabindex=\"0\"><code>", "</code></pre>");
+                if let CodeBlockKind::Fenced(language) = kind && self.said.is_some() && !language.is_empty() {
+                    self.aside(&format!("{language}\n"));
+                }
+            }
+            Tag::HtmlBlock if self.said.is_some() => self.begin("<p>", "</p>"),
             Tag::HtmlBlock | Tag::MetadataBlock(_) => self.raw = Some(String::new()),
             Tag::List(Some(first)) => self.begin(&format!("<ol start=\"{first}\">"), "</ol>"),
             Tag::List(None) => self.begin("<ul>", "</ul>"),
-            Tag::Item => self.begin("<li>", "</li>"),
+            Tag::Item => match written.split(['.', ')']).next().and_then(|n| n.trim().parse::<u32>().ok()).filter(|_| self.said.is_some() && self.open.len() < DEEP) {
+                Some(n) => {
+                    self.begin(&format!("<li value=\"{n}\">"), "</li>");
+                    self.seen.push_str(&n.to_string());
+                }
+                None => self.begin("<li>", "</li>"),
+            },
             // A wide one moves by itself, and not the whole page.
             Tag::Table(_) => self.begin("<div class=\"scrolls\" tabindex=\"0\"><table>", "</table></div>"),
             Tag::TableHead => self.begin("<tr class=\"head\">", "</tr>"),
@@ -157,11 +218,15 @@ impl Drawing<'_> {
             Tag::Emphasis => self.begin("<em>", "</em>"),
             Tag::Strong => self.begin("<b>", "</b>"),
             Tag::Strikethrough => self.begin("<s>", "</s>"),
-            Tag::Link { dest_url, .. } => match self.link(&dest_url) {
-                Some(to) => self.begin(&format!("<a rel=\"nofollow noopener noreferrer\" href=\"{}\">", html! { (to) }.into_string()), "</a>"),
-                None => self.begin("", ""),
-            },
-            Tag::Image { dest_url, .. } => self.alt = Some((dest_url.into_string(), String::new(), 0)),
+            Tag::Link { link_type, dest_url, title, .. } => {
+                let is_bare = matches!(link_type, LinkType::Autolink | LinkType::Email);
+                self.leads = (self.said.is_some() && !is_bare).then(|| format!("{dest_url} {title}").trim().to_string());
+                match self.link(&dest_url) {
+                    Some(to) => self.begin(&format!("<a rel=\"nofollow noopener noreferrer\" href=\"{}\">", html! { (to) }.into_string()), "</a>"),
+                    None => self.begin("", ""),
+                }
+            }
+            Tag::Image { dest_url, title, .. } => self.alt = Some(Alt { address: dest_url.into_string(), title: title.into_string(), ..Alt::default() }),
             _ => self.begin("", ""),
         }
     }
@@ -174,7 +239,7 @@ impl Drawing<'_> {
     }
 
     fn end(&mut self) {
-        let Some(Open { at, inside, close }) = self.open.pop() else { return };
+        let Some(Open { at, inside, close, .. }) = self.open.pop() else { return };
         // A picture from elsewhere isn't shown, and then nothing is left of the link or the line it was in.
         if ["</p>", "</a>"].contains(&close) && self.out[inside..].trim().is_empty() {
             return self.out.truncate(at);
@@ -219,9 +284,11 @@ impl Drawing<'_> {
             let is_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
             let ends = |written: &str| text[at..].strip_prefix(written).is_some_and(|rest| !rest.starts_with(is_word));
             let is_alone = !text[..at].ends_with(is_word);
-            if let Some((written, shown)) = self.said.unwrap_or_default().iter().find(|(written, _)| is_alone && ends(written)) {
+            if let Some((who, (written, shown))) = self.said.unwrap_or_default().iter().enumerate().find(|(_, (written, _))| is_alone && ends(written)) {
                 self.plain(&text[from..at]);
-                self.out.push_str(&shown.clone().into_string());
+                self.seen.push_str(written);
+                let shown = if self.faced.insert(who) { shown.clone() } else { html! { b { (written) } } };
+                self.out.push_str(&shown.into_string());
                 self.wrote = self.out.len();
                 from = at + written.len();
             }
@@ -231,10 +298,20 @@ impl Drawing<'_> {
 
     fn plain(&mut self, text: &str) {
         self.heading.push_str(text);
+        if self.said.is_some() {
+            self.seen.push_str(text);
+        }
         self.out.push_str(&html! { (text) }.into_string());
         if !text.trim().is_empty() {
             self.wrote = self.out.len();
         }
+    }
+
+    /// What nobody has to read, but everybody can.
+    fn aside(&mut self, text: &str) {
+        self.out.push_str("<small>");
+        self.plain(text);
+        self.out.push_str("</small>");
     }
 
     /// What counts of a tag, wherever it stands.

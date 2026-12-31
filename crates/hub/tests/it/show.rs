@@ -240,7 +240,7 @@ fn an_agent_and_its_edits() {
     ben.write("src/queue.rs", &QUEUE.replace("next(&mut self)", "next(&mut self, wait: u32)").replace("push(job)", "insert(0, job)"));
     ben.write("notes.txt", "one\ntwo\n");
     ben.ok("save", json!({ "note": "Queue::next gets a wait." }));
-    for (reply, who) in [(show(&mut ann, "ben"), Some("ben")), (show(&mut ben, "me"), None)] {
+    for (reply, who) in [(show(&mut ann, "ben"), Some("ben (model)")), (show(&mut ben, "me"), None)] {
         assert_eq!((reply["agent"].as_str(), reply["on"].as_str(), reply["note"].as_str()), (who, Some("W2: T2 A queue that waits"), Some("Queue::next gets a wait.")), "{reply:#}");
         let edits = text(&reply["edits"]);
         assert!(edits.contains("src/queue.rs: Queue::next() takes wait: u32 too; body of Queue::push()"), "{edits}");
@@ -251,7 +251,7 @@ fn an_agent_and_its_edits() {
     let diff = text(&lines["diff"]["src/queue.rs"]);
     assert!(diff.contains("\n@@ 8 Queue::next()\n") && diff.contains("\n-    pub fn next(&mut self) -> Option<u32> {\n+    pub fn next(&mut self, wait: u32) -> Option<u32> {\n"), "{diff}");
     let glance = show(&mut ann, "");
-    assert_eq!(glance["team"], json!(["ben: T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first"]), "{glance:#}");
+    assert_eq!(glance["team"], json!(["ben (model): T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first (model)"]), "{glance:#}");
 }
 
 #[test]
@@ -440,7 +440,7 @@ fn everything_with_an_id() {
     for id in ["C3", "S2", "W2"] {
         let look = |ben: &mut Agent, path: &str| ben.ok("show", json!({ "what": id, "path": path }));
         let one = look(&mut ben, "src/queue.rs");
-        assert!(one["diff"].get("src/queue.rs").is_some() && one.get("why").is_none() && one.get("wished_for").is_none(), "{one:#}");
+        assert!(one["diff"].get("src/queue.rs").is_some() && one.get("why").is_none(), "{one:#}");
         // A dot is everything.
         let all = look(&mut ben, ".");
         assert_eq!(all["diff"]["src/queue.rs"], one["diff"]["src/queue.rs"]);
@@ -451,7 +451,7 @@ fn everything_with_an_id() {
     has(show(&mut ben, &save), &["of ann (W2)", "src/worker.rs: body of work()"]);
     has(show(&mut ben, "C1..C3"), &["C3 by ann", "C2 by first", "src/queue.rs: new"]);
     has(show(&mut ben, "C2.."), &["C3 by ann", "src/queue.rs: body of Queue::next()"]);
-    has(show(&mut ben, "next"), &["wished for", "T2"]);
+    has(show(&mut ben, "next"), &["C3 by ann"]);
     person.ok("say", json!({ "text": "Can it do two jobs at once?" }));
     has(show(&mut ben, "chat"), &["M2 from pia (your person) to all: Can it do two jobs at once?"]);
     let id = "M2";

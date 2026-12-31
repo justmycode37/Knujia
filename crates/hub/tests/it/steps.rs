@@ -52,6 +52,38 @@ fn three_steps_land_in_order_after_one_check_of_all() {
     assert_eq!(world.column("SELECT state FROM tasks WHERE title = 'Three steps'"), ["done"]);
 }
 
+/// The next step stood on 268 MB of build output, and the only way out was to cancel the task.
+#[test]
+fn an_author_takes_a_step_out_of_the_line_with_all_that_stands_on_it() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.check("true");
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.start("Three steps");
+    step(&mut ann, "a.txt", "1\n", true);
+    step(&mut ann, "build.o", "a lot\n", true);
+    step(&mut ann, "c.txt", "3\n", false);
+    let back = ann.ok("undo", json!({ "what": "S3" }));
+    assert_eq!(back, json!({ "taken_back": "S3, S4", "next": "T2 goes on, with all edits. Land when it is right." }));
+    assert_eq!((states(&world), ann.read("build.o")), (vec!["2 open".into(), "3 withdrawn".into(), "4 withdrawn".into()], "a lot\n".into()));
+    assert!(ann.fails("undo", json!({ "what": "S3" })).is("over"));
+    ann.remove("build.o");
+    assert_eq!(ann.land("Without the build")["handed_in"], "S5");
+    // Anybody may, as with a change, if they say why.
+    assert!(ben.fails("undo", json!({ "what": "S5" })).is("bad_input"));
+    assert_eq!(ben.ok("undo", json!({ "what": "S5", "why": "c.txt is wrong." }))["taken_back"], "S5");
+    assert!(ann.news().contains("ben has taken S5 \"Without the build\" out of the line: c.txt is wrong."));
+    ann.ok("start", json!({ "what": "Something else" }));
+    assert_eq!((ann.start("T2")["task"].as_str(), ann.read("c.txt")), (Some("T2 Three steps"), "3\n".into()));
+    let _line = world.line();
+    ann.land("Without the build");
+    world.settled();
+    let error = ann.fails("undo", json!({ "what": "S6" }));
+    assert!(error.message.contains("S6 has landed as C4") && error.next[0].contains("undo C4"), "{error:?}");
+    // What only was there to take something back is over.
+    let handed = ben.ok("undo", json!({ "what": "C4", "why": "-" }));
+    assert!(handed.get("handed_in").is_some() || handed.get("landed").is_some(), "{handed}");
+}
+
 #[test]
 fn what_stands_on_a_step_that_fails_comes_back_with_it_in_one_message() {
     let world = World::with(&[("a.txt", CODE)]);
@@ -349,28 +381,6 @@ fn a_task_that_is_cancelled_takes_its_steps_back_and_says_which() {
     let (world, _, reply) = closed_as("cancelled");
     assert_eq!((&reply["taken_back"], &reply["edits_kept_in"]), (&json!("S2, S3"), &json!("W2")));
     assert_eq!(states(&world), ["2 withdrawn", "3 withdrawn"]);
-}
-
-#[test]
-fn a_person_who_closes_a_goal_does_the_same_to_what_is_on_its_way() {
-    for state in ["done", "cancelled"] {
-        let world = World::with(&[("a.txt", CODE)]);
-        world.rules(json!({ "approvals": 1 }));
-        let (mut ann, mut ben, mut eva) = (world.agent("ann"), world.agent("ben"), world.person("eva"));
-        eva.ok("task", json!({ "title": "Steps" }));
-        ann.ok("start", json!({ "what": "T2" }));
-        ann.ok("task", json!({ "task": "T2", "tasks": [{ "title": "One part" }, { "title": "Another part" }] }));
-        // One part is given back with a step on its way, and somebody is on the other one.
-        ann.ok("start", json!({ "what": "T3" }));
-        step(&mut ann, "b.txt", "2\n", true);
-        ann.ok("task", json!({ "state": "open", "note": "Not all of it." }));
-        ben.ok("start", json!({ "what": "T4" }));
-        step(&mut ben, "c.txt", "3\n", false);
-        let reply = eva.ok("task", json!({ "task": "T2", "state": state, "note": "Enough." }));
-        let kept = state == "done";
-        assert_eq!(reply["taken_back"].as_str(), (!kept).then_some("S2"));
-        assert_eq!(states(&world), [if kept { "2 open" } else { "2 withdrawn" }, "3 open"]);
-    }
 }
 
 #[test]

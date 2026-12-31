@@ -738,7 +738,7 @@ fn a_repository_is_shared_if_its_person_can_push_what_they_have_in_front_of_them
     assert_eq!(shared(&r.0), None);
     r.git(&["checkout", "-q", "main"]);
     // What Git makes of a file on its way into the folder isn't what the others have.
-    for says in ["a filter=x", "a ident", "a working-tree-encoding=UTF-16"] {
+    for says in ["a filter=x", "a ident", "a working-tree-encoding=ISO-8859-1"] {
         r.commit(".gitattributes", says, "Made");
         assert_eq!(shared(&r.0), None, "{says}");
     }

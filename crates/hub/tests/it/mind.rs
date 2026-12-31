@@ -230,18 +230,18 @@ fn two_in_the_same_function_both_hear_it_once_and_again_only_if_it_gets_worse() 
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
     // The same function, and it merges.
     replace(&mut cid, "src/queue.rs", "fn next(&mut self)", "fn next(&mut self, wait: u64)");
-    assert_eq!(after(&mut cid), ["ann is changing Queue::next() in src/queue.rs too. ann is on T2 Work of ann: Queue::next() gets a limit"]);
-    assert_eq!(after(&mut ann), ["cid is changing Queue::next() in src/queue.rs too. cid is on T3 Work of cid"]);
+    assert_eq!(after(&mut cid), ["ann is changing Queue::next() in src/queue.rs too. ann (model) is on T2 Work of ann: Queue::next() gets a limit"]);
+    assert_eq!(after(&mut ann), ["cid is changing Queue::next() in src/queue.rs too. cid (model) is on T3 Work of cid"]);
     replace(&mut cid, "src/queue.rs", "wait: u64)", "wait: u8)");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
     // His first note concerns her, now that they have met. Another one can wait for other news.
     cid.ok("save", json!({ "note": "Queue::next() waits" }));
-    assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec!["cid is on T3 Work of cid: Queue::next() waits".to_string()]));
+    assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec!["cid (model) is on T3 Work of cid: Queue::next() waits".to_string()]));
     ann.ok("save", json!({ "note": "Queue::next() gets no limit" }));
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
     // Now it doesn't merge any more.
     replace(&mut cid, "src/queue.rs", "self.jobs.pop()", "self.look();\n        self.jobs.pop()");
-    assert_eq!(after(&mut cid), ["Your edits and those of ann don't merge: Queue::next() in src/queue.rs. ann is on T2 Work of ann: Queue::next() gets no limit"]);
+    assert_eq!(after(&mut cid), ["Your edits and those of ann don't merge: Queue::next() in src/queue.rs. ann (model) is on T2 Work of ann: Queue::next() gets no limit"]);
     assert_eq!(after(&mut ann), ["Your edits and those of cid don't merge: Queue::next() in src/queue.rs"]);
     replace(&mut cid, "src/queue.rs", "self.look();", "self.look(1);");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
@@ -265,7 +265,7 @@ fn a_save_says_who_is_near_in_one_place_only() {
     replace(&mut cid, "src/queue.rs", "self.jobs.pop()", "self.jobs.next()");
     for note in [json!({ "note": "Queue::next() is faster" }), json!({ "note": "Queue::next() is faster, and tested" }), json!({})] {
         let saved = cid.ok("save", note.clone()).to_string();
-        assert_eq!(saved.matches("ann is on T2").count(), usize::from(note == json!({ "note": "Queue::next() is faster" })), "{saved}");
+        assert_eq!(saved.matches("ann (model) is on T2").count(), usize::from(note == json!({ "note": "Queue::next() is faster" })), "{saved}");
     }
 }
 
@@ -277,7 +277,7 @@ fn whoever_meets_somebody_hears_once_what_they_are_up_to() {
     after(&mut ann);
     replace(&mut cid, "src/queue.rs", "next(&mut self)", "next(&mut self, wait: u64)");
     cid.ok("save", json!({ "note": "Queue::next() gets a wait" }));
-    assert_eq!(after(&mut ann), ["cid is changing Queue::next() in src/queue.rs too. cid is on T3 Work of cid: Queue::next() gets a wait"]);
+    assert_eq!(after(&mut ann), ["cid is changing Queue::next() in src/queue.rs too. cid (model) is on T3 Work of cid: Queue::next() gets a wait"]);
 }
 
 #[test]
@@ -323,7 +323,7 @@ fn whoever_moves_a_file_away_is_near_everybody_who_looks_for_it() {
     ann.write("core/line.rs", &text);
     after(&mut ann);
     let near = world.agent("ben").start("A limit for src/queue.rs")["near"].to_string();
-    assert!(near.contains("ann edits core/line.rs, for T2"), "{near}");
+    assert!(near.contains("ann (model) edits core/line.rs, for T2"), "{near}");
     assert_eq!(world.agent("cid").start("A limit for docs/queue.md")["near"], json!(null));
 }
 

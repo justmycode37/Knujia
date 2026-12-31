@@ -65,14 +65,14 @@ fn landing_again_while_the_line_moves_replaces_or_follows() {
 fn nobody_is_told_to_stop_while_something_comes_back() {
     let world = World::new();
     let (ann, mut ben) = (world.agent("ann"), world.agent("ben"));
-    world.person("eve").ok("task", json!({ "title": "Build it" }));
+    world.person("eve").ok("task", json!({ "tasks": ["Build it", { "title": "Paint it", "needs": "T1" }] }));
     ben.ok("start", json!({ "what": "T1" }));
     let turn = |all: &[&str]| world.project.write(|tx| all.iter().try_for_each(|sql| tx.run(sql, ()).map(drop))).unwrap();
     for i in 0..60 {
         std::thread::scope(|threads| {
             threads.spawn(|| match i % 2 {
-                0 => turn(&["UPDATE tasks SET state = 'open', agent = NULL"]),
-                _ => turn(&["UPDATE workspaces SET state = 'lost' WHERE agent = 'ann'", "UPDATE tasks SET state = 'taken', agent = 'ben'"]),
+                0 => turn(&["UPDATE tasks SET state = 'open', agent = NULL WHERE id = 1"]),
+                _ => turn(&["UPDATE workspaces SET state = 'lost' WHERE agent = 'ann'", "UPDATE tasks SET state = 'taken', agent = 'ben' WHERE id = 1"]),
             });
             // Several times, so that one of them falls right between.
             for _ in 0..4 {

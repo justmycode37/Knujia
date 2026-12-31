@@ -102,6 +102,22 @@ const MANAGERS: [(&str, &str, &str, &str); 5] = [
     ("bun.lockb", "bun", "npx -y bun", "install"),
 ];
 
+/// What brings the packages of a directory up to date with its lock file, if that is one. Cargo, Go
+/// and others see to it themselves.
+pub fn install(lock: &str) -> Option<String> {
+    let other = match lock {
+        "uv.lock" => "uv sync",
+        "poetry.lock" => "poetry install",
+        "Pipfile.lock" => "pipenv sync",
+        "requirements.txt" => "pip install -r requirements.txt",
+        "Gemfile.lock" => "bundle install",
+        "composer.lock" => "composer install",
+        "Podfile.lock" => "pod install",
+        _ => return MANAGERS.iter().find(|(name, ..)| *name == lock).map(|(_, program, ..)| format!("{program} install")),
+    };
+    Some(other.into())
+}
+
 impl Package {
     fn read(look: &Look) -> Option<Package> {
         let json: Value = serde_json::from_str(&(look.file)("package.json")?).ok()?;
