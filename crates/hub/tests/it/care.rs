@@ -1,7 +1,7 @@
 //! Housekeeping: what is needed stays, whatever happens at the same time.
 
 use crate::world::{Agent, World};
-use knujia_core::Hash;
+use knujia_core::{Hash, err};
 use knujia_core::objects::{self, NewObjects, Source};
 use knujia_core::time::now;
 use rusqlite::Connection;
@@ -196,6 +196,28 @@ fn a_copy_is_made_when_something_happened_and_all_is_well() {
     assert!(world.project.problems(NEVER).unwrap().iter().any(|p| p.starts_with("C2 ")));
     db.execute("DELETE FROM objects WHERE is_tree = 0", ()).unwrap();
     assert!(world.project.problems(NEVER).unwrap().iter().any(|p| p.contains("gone")));
+}
+
+#[test]
+fn people_hear_what_does_not_get_well_by_itself() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let project = &world.project;
+    let full = || Err(err!("disk_full", "The disk is full."));
+    assert_eq!(project.failing(Duration::ZERO), None);
+    project.went("Git", &Err(err!("git", "Nobody answers.")));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("Nobody answers."));
+    // The copy here counts more than the one elsewhere, but not even that is worth a word at once.
+    project.went("housekeeping", &full());
+    assert!(project.failing(Duration::ZERO).unwrap().contains("The disk is full."));
+    assert_eq!(project.trouble(), None);
+
+    project.care(NEVER).unwrap();
+    project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("Nobody answers."));
+    Connection::open(file(&world)).unwrap().execute("DELETE FROM objects", ()).unwrap();
+    project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
+    let said = project.trouble().unwrap();
+    assert!(said.contains("damaged") && said.contains("`knujia restore test`"), "{said}");
 }
 
 #[test]

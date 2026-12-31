@@ -15,7 +15,7 @@ use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, diff_trees};
 use knujia_core::policy::{Policy, Remote};
 use knujia_core::time::{Millis, now};
-use knujia_core::{Hash, Result, err};
+use knujia_core::{Error, Hash, Result, err};
 use knujia_git::Mirror;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::types::FromSql;
@@ -41,8 +41,8 @@ pub struct Project {
     pub(crate) dir: PathBuf,
     /// Opened when it is needed first, with the rule that it follows.
     pub(crate) mirror: Mutex<Option<(Option<Remote>, Arc<Mirror>)>>,
-    /// Since when Git can't be kept in step, and why.
-    pub(crate) behind: Mutex<Option<(Instant, String)>>,
+    /// What goes on by itself and fails, since when and why.
+    pub(crate) failing: Mutex<HashMap<&'static str, (Instant, Error)>>,
     pub bell: Bell,
     policy: RwLock<Arc<Policy>>,
     pub(crate) presence: Presence,
@@ -72,7 +72,7 @@ impl Project {
             care: Care::new(newest),
             dir: path.ancestors().nth(2).unwrap_or(Path::new("")).into(),
             mirror: Mutex::default(),
-            behind: Mutex::default(),
+            failing: Mutex::default(),
             bell: Bell::default(),
             policy: RwLock::default(),
             presence: Presence::default(),

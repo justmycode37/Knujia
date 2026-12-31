@@ -43,7 +43,7 @@ fn a_check_can_ask_whether_its_server_still_runs() {
     if sandboxed() {
         return;
     }
-    assert_eq!(world.says("sleep 60 & /bin/ps -o command= -p $!; kill $!"), "sleep 60");
+    assert_eq!(world.says("/bin/ps -p $$ > /dev/null && echo it runs"), "it runs");
 }
 
 #[test]

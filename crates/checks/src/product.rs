@@ -6,6 +6,7 @@ use knujia_core::objects::Source;
 use knujia_core::policy::Check;
 use knujia_core::{Hash, Result, err, fail};
 use parking_lot::Mutex;
+use std::hash::{BuildHasher, RandomState};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Starts the product in a slot and waits until it answers.
 pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
     prepare(&slot, preview, stop)?;
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
+    let port = free_port()?;
     let mut group = Group::spawn(&slot, &preview.run, true, &[("PORT", &port.to_string())])?;
     let started = Instant::now();
     let here: [SocketAddr; 2] = [(Ipv4Addr::LOCALHOST, port).into(), (Ipv6Addr::LOCALHOST, port).into()];
@@ -48,6 +49,14 @@ pub fn start(slot: Slot, preview: &Preview, stop: &Stop) -> Result<Running> {
         return Err(failed(problem, telling(&group.finish(), &slot.files())));
     }
     Ok(Running { port, group, slot })
+}
+
+/// Not one the system would give to somebody who asks for any: until the product has started, another
+/// program could get the same, and answer in its place.
+fn free_port() -> Result<u16> {
+    let random = RandomState::new().hash_one(());
+    let mut ports = (0..1000).map(|i| 20_000 + ((random >> 32) + i) as u16 % 12_000);
+    ports.find(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok()).ok_or_else(|| err!("no_port", "No port is free on this computer."))
 }
 
 fn failed(problem: String, output: String) -> knujia_core::Error {

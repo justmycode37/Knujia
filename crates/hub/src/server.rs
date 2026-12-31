@@ -312,7 +312,7 @@ impl Server {
     fn attend(self: &Arc<Self>, project: &Arc<Project>) {
         let again = |what, topics, first, pause, f| _ = tokio::spawn(self.clone().again(project.clone(), what, topics, first, pause, f));
         again("team", vec![Topic::Tasks], Duration::ZERO, TICK, |project, _| project.tick());
-        again("Git", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, _| project.keep_in_step());
+        again("Git", vec![Topic::Landing], Duration::ZERO, MINUTE, |project, _| project.reflect());
         again("housekeeping", vec![], MINUTE, 10 * MINUTE, |project, stopped| project.care(stopped));
     }
 
@@ -336,6 +336,7 @@ impl Server {
             since = project.bell.now();
             let (server, this) = (self.clone(), project.clone());
             let done = self.work(&self.beside, move || f(&this, &|| *server.ends.borrow())).await;
+            project.went(what, &done);
             failed = if done.is_ok() { 0 } else { failed + 1 };
             wait = (pause * (1 << failed.min(5))).min((pause * 6).max(10 * MINUTE));
             match done {

@@ -6,7 +6,7 @@ use crate::project::{Project, View, chain};
 use crate::rows::Change;
 use knujia_core::objects::{EMPTY_TREE, Node};
 use knujia_core::reply::Reply;
-use knujia_core::time::{Millis, ago, now};
+use knujia_core::time::{Millis, ago, now, span};
 use knujia_core::{Hash, Result, err, reply};
 use parking_lot::Mutex;
 use rusqlite::types::ValueRef;
@@ -26,6 +26,8 @@ const DESKS: Millis = 7 * DAY;
 /// What an agent or a check is just about to use isn't in the tables yet. So nothing is deleted that
 /// came in during the last day, as far as this hub has been awake.
 const FRESH: Duration = Duration::from_secs(24 * 3600);
+/// How long something may fail before people hear of it. A computer in a train is nothing to talk about.
+pub const LONG: Duration = Duration::from_secs(3600);
 /// So many rows at a time: a few milliseconds in which nobody else can write.
 const STEP: usize = 500;
 
@@ -93,6 +95,32 @@ impl Care {
 }
 
 impl Project {
+    /// How something went that goes on by itself.
+    pub fn went(&self, what: &'static str, result: &Result<()>) {
+        let mut failing = self.failing.lock();
+        match result {
+            Ok(()) => _ = failing.remove(what),
+            Err(e) => failing.entry(what).or_insert_with(|| (Instant::now(), e.clone())).1 = e.clone(),
+        }
+    }
+
+    /// What people should do something about, because it doesn't get well by itself.
+    pub fn failing(&self, long: Duration) -> Option<String> {
+        let failing = self.failing.lock();
+        if failing.values().any(|(_, why)| why.is("damaged")) {
+            let way_back = made(&backup(&self.dir, &self.name)).map_or("There is no copy of it yet.".into(), |at| {
+                format!("`knujia restore {}` in a terminal goes back to the good copy from {} ago.", self.name, ago(at))
+            });
+            return Some(format!("The data of this project are damaged. {way_back}"));
+        }
+        let for_long = |what| failing.get(what).filter(|(since, _)| since.elapsed() >= long).map(|(since, why)| (span(since.elapsed().as_millis() as Millis), &why.message));
+        for_long("housekeeping").map(|(time, why)| format!("For {time} no copy of this project could be made, in case something happens to it. {why}")).or_else(|| {
+            let (time, why) = for_long("Git")?;
+            let remote = self.policy().mirror.as_ref().map_or("the copy in Git".into(), |rule| rule.remote.clone());
+            Some(format!("For {time} nothing has reached {remote}. Everything here goes on, only that copy is behind. {why}"))
+        })
+    }
+
     /// Does what is due, once a day: as old as the copy is. `stopped` says that there is no more
     /// time. Everything is done in steps that can be interrupted anywhere, also by `kill -9`.
     pub fn care(&self, stopped: &dyn Fn() -> bool) -> Result<()> {

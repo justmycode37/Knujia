@@ -450,6 +450,15 @@ fn checks_end_with_the_hub_and_begin_again_with_the_next() {
 }
 
 #[test]
+fn what_fails_beside_the_work_can_be_told() {
+    let hub = Running::new();
+    hub.agent("ann");
+    hub.call(&hub.person, "policy", json!({ "set": { "mirror": { "remote": "/nowhere/there.git" } } })).reply();
+    let hub = Running::at(hub.stop(), With::default());
+    soon("the trouble", || hub.project().failing(Duration::ZERO).is_some_and(|said| said.contains("/nowhere/there.git")));
+}
+
+#[test]
 fn six_digits_let_another_computer_in() {
     let hub = Running::new();
     let ann = hub.agent("ann");

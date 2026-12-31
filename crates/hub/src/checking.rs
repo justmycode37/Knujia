@@ -1,6 +1,7 @@
 //! What is known about snapshots. A check runs on what trunk would be, and what came out is kept
 //! for exactly that snapshot, so nothing is ever tested twice without a reason.
 
+use crate::care::LONG;
 use crate::hub::Caller;
 use crate::project::{Project, Tx, View};
 use crate::rows::CheckRun;
@@ -278,6 +279,10 @@ impl Project {
 
     /// What is wrong with this computer, for the person it belongs to. Nobody else can help.
     pub fn trouble(&self) -> Option<String> {
+        self.no_checks().or_else(|| self.failing(LONG))
+    }
+
+    fn no_checks(&self) -> Option<String> {
         let pause = (*self.pause.lock())?;
         let says = match pause.why {
             Trouble::Disk => "Your disk is full. Work goes on by itself when there is more room, best 5 GB.",

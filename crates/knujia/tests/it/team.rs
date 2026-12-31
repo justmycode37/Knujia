@@ -147,10 +147,17 @@ fn a_damaged_project_comes_back() {
     world.kill();
     std::fs::create_dir_all(&copies).unwrap();
     std::fs::copy(projects.join("p.db"), copies.join("p.db")).unwrap();
-    std::fs::write(projects.join("p.db"), "nothing").unwrap();
-    let said = world.ok(&["restore", "p"]);
+    // The file alone would heal: its log still has everything.
+    for file in ["p.db", "p.db-wal"] {
+        std::fs::write(projects.join(file), "nothing").unwrap();
+    }
+    let (said, ok) = world.run(None, &["show", "a.txt"], "");
+    assert!(!ok && said.contains("damaged"), "{said}");
+    // Whoever reads that does what it says, while the hub runs that this has started.
+    let (_, way_back) = said.split_once("knujia ").unwrap();
+    let words: Vec<_> = way_back.split(' ').take(2).map(|word| word.replace("<project>", "p")).collect();
+    let said = world.ok(&words.iter().map(|word| &**word).collect::<Vec<_>>());
     assert!(said.contains("restored: p"), "{said}");
-    world.serve("");
     assert!(world.ok(&["show", "a.txt"]).contains("a.txt"));
 }
 

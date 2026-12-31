@@ -8,6 +8,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// An error an agent can act on: a stable code, a plain message and what to do next.
 ///
 /// Any other error becomes one of these with `?`, with the code `internal`.
+#[derive(Clone)]
 pub struct Error(Box<Details>);
 
 #[derive(Clone, Debug, PartialEq)]
