@@ -2,7 +2,9 @@
 //! call has an id, and the hub answers a call that it has seen before with its first answer.
 
 use crate::local;
-use knujia_core::{Error, Result, err, fail, plug};
+use knujia_core::{Error, Result, VERSION, err, fail, plug};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,8 +29,8 @@ pub struct Connection {
     token: String,
     /// Open connections that nobody is using.
     idle: Mutex<Vec<BufReader<TcpStream>>>,
-    /// The hub was there once, and it isn't older than we are.
-    is_ready: AtomicBool,
+    /// The hub has said its version, and if it was older than we are, it has been started again.
+    is_checked: AtomicBool,
 }
 
 /// How long to wait for somebody who wants an answer at once: an agent's program stands still
@@ -48,7 +50,7 @@ impl Connection {
         }
         let has_port = address.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok());
         let address = if has_port { address.into() } else { format!("{address}:80") };
-        Ok(Connection { hub: hub.into(), address, token: token.into(), idle: Mutex::default(), is_ready: AtomicBool::new(false) })
+        Ok(Connection { hub: hub.into(), address, token: token.into(), idle: Mutex::default(), is_checked: AtomicBool::new(false) })
     }
 
     /// Asks until there is an answer. `wait` is how long the call itself may take to answer.
@@ -57,15 +59,17 @@ impl Connection {
         let mut nap = SHORT;
         let mut ends = 0;
         loop {
-            if !self.is_ready.load(Ordering::Relaxed) && local::is_local(&self.hub) {
-                local::ensure(&self.hub)?;
-                self.is_ready.store(true, Ordering::Relaxed);
-            }
             let error = match self.send(path, headers, body, wait + THINK) {
-                Ok((status, answer)) => return read(status, answer),
+                Ok((status, answer, version)) => {
+                    let is_old = !self.is_checked.swap(true, Ordering::Relaxed) && version.is_some_and(|version| local::is_older(&version, VERSION));
+                    if is_old && local::is_local(&self.hub) {
+                        local::ensure(&self.hub)?;
+                        continue;
+                    }
+                    return read(status, answer);
+                }
                 Err(e) => e,
             };
-            self.is_ready.store(false, Ordering::Relaxed);
             // It was there, perhaps for as long as the call wanted to wait, so the next one gets time too.
             if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) && ends < ENDS {
                 (ends, until, nap) = (ends + 1, Instant::now() + AWAY, SHORT);
@@ -73,22 +77,34 @@ impl Connection {
             if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) || Instant::now() > until {
                 return Err(self.down(&error));
             }
+            if local::is_local(&self.hub) {
+                local::ensure(&self.hub)?;
+            }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_secs(1));
         }
     }
 
-    /// Asks once, for someone who can't wait.
-    pub fn post_quickly(&self, path: &str, headers: &str, body: &[u8]) -> Result<Vec<u8>> {
-        let (status, answer) = self.send(path, headers, body, at_once()).map_err(|e| self.down(&e))?;
+    /// `None` asks once, for someone who can't wait.
+    pub fn post_within(&self, wait: Option<Duration>, path: &str, headers: &str, body: &[u8]) -> Result<Vec<u8>> {
+        if let Some(wait) = wait {
+            return self.post(path, headers, body, wait);
+        }
+        let (status, answer, _) = self.send(path, headers, body, at_once()).map_err(|e| self.down(&e))?;
         read(status, answer)
+    }
+
+    /// Asks once, for someone who can't wait.    /// Asks for one field of an answer.
+    pub fn ask<T: DeserializeOwned>(&self, what: &str, body: Value, field: &str) -> Result<T> {
+        let mut answer: Value = serde_json::from_slice(&self.post(what, "", &serde_json::to_vec(&body)?, Duration::ZERO)?)?;
+        Ok(serde_json::from_value(answer.get_mut(field).map(Value::take).unwrap_or_default())?)
     }
 
     fn down(&self, error: &io::Error) -> Error {
         err!("hub_down", "The hub at {} does not answer: {error}.", self.hub).status(503).next("Try again. Your files are safe, and nothing is done twice.")
     }
 
-    fn send(&self, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>)> {
+    fn send(&self, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
         let head = format!(
             "POST /api/{path} HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {}\r\ncontent-type: application/octet-stream\r\n{headers}content-length: {}\r\n\r\n",
             self.address, self.token, body.len()
@@ -114,14 +130,14 @@ impl Connection {
         Err(last)
     }
 
-    fn exchange(&self, mut stream: BufReader<TcpStream>, head: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>)> {
+    fn exchange(&self, mut stream: BufReader<TcpStream>, head: &str, body: &[u8], patience: Duration) -> io::Result<(u16, Vec<u8>, Option<String>)> {
         stream.get_ref().set_read_timeout(Some(patience))?;
         stream.get_ref().set_write_timeout(Some(patience))?;
         let out = stream.get_mut();
         // The hub may refuse a body before it has all of it. Then its answer says why.
         let sent = out.write_all(head.as_bytes()).and_then(|()| out.write_all(body));
         plug::moment();
-        let (status, answer, stays_open) = match receive(&mut stream) {
+        let (status, answer, stays_open, version) = match receive(&mut stream) {
             Err(e) => return Err(sent.err().unwrap_or(e)),
             Ok(answer) => answer,
         };
@@ -129,7 +145,7 @@ impl Connection {
         if sent.is_ok() && stays_open {
             self.idle.lock().unwrap_or_else(PoisonError::into_inner).push(stream);
         }
-        Ok((status, answer))
+        Ok((status, answer, version))
     }
 }
 
@@ -138,10 +154,10 @@ fn read(status: u16, answer: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 /// Reads an answer: its status, its body, and whether the connection can be used again.
-fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool)> {
+fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool, Option<String>)> {
     let bad = || io::Error::new(ErrorKind::InvalidData, "that is no hub");
     let status = line(stream)?.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
-    let (mut length, mut chunked, mut stays_open) = (None, false, true);
+    let (mut length, mut chunked, mut stays_open, mut version) = (None, false, true, None);
     loop {
         let line = line(stream)?;
         if line.is_empty() {
@@ -153,6 +169,7 @@ fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool)> {
             "content-length" => length = Some(value.parse::<u64>().map_err(|_| bad())?),
             "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
             "connection" => stays_open = !value.eq_ignore_ascii_case("close"),
+            "x-knujia-version" => version = Some(value.into()),
             _ => {}
         }
     }
@@ -176,7 +193,7 @@ fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool)> {
     } else {
         take(stream, length.ok_or_else(bad)?)?;
     }
-    Ok((status, body, stays_open))
+    Ok((status, body, stays_open, version))
 }
 
 fn line(stream: &mut impl BufRead) -> io::Result<String> {
@@ -205,7 +222,7 @@ mod tests {
     use super::*;
 
     fn got(text: &str) -> io::Result<(u16, Vec<u8>, bool)> {
-        receive(&mut text.as_bytes())
+        receive(&mut text.as_bytes()).map(|(s, b, o, _)| (s, b, o))
     }
 
     #[test]

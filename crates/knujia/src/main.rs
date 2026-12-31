@@ -23,6 +23,7 @@ const SETUP: &[(&str, &str)] = &[
     ("open", "Show the website to the person. --print gives its address instead."),
     ("guide", "What agents need to know. knujia guide proof: how to show a person what became better."),
     ("login", "Use the same hub on another computer. It says how."),
+    ("logout", "Sign out every other computer and browser of this person, when one is lost."),
     ("serve", "Be the hub. Needed only for one that others reach: --host 0.0.0.0."),
     ("restore", "Go back to the last good copy of a project, when its data is damaged."),
     ("stop", "Stop the hub on this computer. It starts again when somebody needs it."),
@@ -48,6 +49,11 @@ fn run(mut words: Vec<String>) -> Result<()> {
     let typed = words.remove(options);
     let name = typed.replace('-', "_");
     let command = |name: &str| commands::visible().find(|c| c.name == name);
+    // Some of the others would begin, and wait.
+    if command(&name).is_none() && words.iter().any(|word| word == "--help" || word == "-h") {
+        cli::say(&cli::help(SETUP));
+        return Ok(());
+    }
     match name.as_str() {
         "init" => cli::say(&render(&setup::init(&words)?.into())),
         "connect" => cli::say(&render(&setup::connect(&words)?.into())),
@@ -57,6 +63,7 @@ fn run(mut words: Vec<String>) -> Result<()> {
             Some(link) => reply! { "open_this": link },
         }.into())),
         "login" => cli::say(&render(&host::login(&words)?.into())),
+        "logout" => cli::say(&render(&host::logout()?.into())),
         "restore" => cli::say(&render(&host::restore(&words)?.into())),
         "stop" => cli::say(&render(&host::stop()?.into())),
         "serve" => host::serve(&words)?,

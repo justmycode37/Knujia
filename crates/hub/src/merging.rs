@@ -13,6 +13,12 @@ use std::collections::BTreeMap;
 /// Merges two states that both come from `base`. In the files, `yours` gets the name of the work,
 /// and `trunk` that of whoever landed there since its base.
 pub fn merge(view: &View, draft: &mut Draft, w: &Workspace, base: Hash, yours: Hash, trunk: Hash) -> Result<(Hash, Merged)> {
+    if base == trunk {
+        return Ok((yours, Merged::default()));
+    }
+    if base == yours {
+        return Ok((trunk, Merged::default()));
+    }
     let task = w.task.and_then(|id| view.task(id).ok());
     let name = task.map_or_else(|| w.agent.clone(), |t| format!("{}, {} {}", w.agent, t.id, short(&t.title, 60)));
     let labels = |path: &str| {

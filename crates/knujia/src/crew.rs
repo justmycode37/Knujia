@@ -1,7 +1,7 @@
 //! What the hub needs of this computer to bring in agents of its own.
 
 use crate::guide::GUIDE;
-use crate::programs::quoted;
+use crate::programs::{quoted, settings};
 use knujia_client::{Client, Who, folders};
 use knujia_core::{Result, err};
 use knujia_hub::crew::{Host, Walls};
@@ -35,8 +35,8 @@ impl Host for Computer {
         Client::find(dir, Who::default())?.call("keep", json!({})).map(drop)
     }
 
-    fn knujia(&self) -> String {
-        format!("KNUJIA_HOME={} {}", quoted(&self.home.to_string_lossy()), quoted(&me().to_string_lossy()))
+    fn settings(&self, program: &str) -> Vec<String> {
+        settings(program, format!("KNUJIA_HOME={} {}", quoted(&self.home.to_string_lossy()), quoted(&me().to_string_lossy())))
     }
 
     fn bin(&self) -> PathBuf {

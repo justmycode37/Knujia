@@ -56,6 +56,21 @@ fn stopping_the_hub_never_ends_a_program_of_somebody_else() {
     assert!(ended.is_none() && said.contains("wasn't running"), "{ended:?} {said}");
 }
 
+/// Somebody deletes the home to start over.
+#[test]
+fn a_hub_whose_home_is_gone_ends_and_the_next_one_has_the_new_home_for_itself() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    fs::rename(world.home(), world.dir.with_file_name("trash")).unwrap();
+    // Another hub is in its place before the old one has noticed.
+    let new = ["hub.pid", "hub.db-wal", "projects/p.db", "projects/p.db-wal"].map(|file| world.home().join("hub").join(file));
+    fs::create_dir_all(world.home().join("hub/projects")).unwrap();
+    new.iter().for_each(|file| fs::write(file, "new").unwrap());
+    wait_for("the end of the old hub", || world.has_ended().is_some());
+    assert!(new.iter().all(|file| fs::read_to_string(file).unwrap() == "new"));
+    fs::remove_dir_all(world.home()).unwrap();
+    assert!(world.ok(&["open", "--print"]).contains("/in/"));
+}
+
 #[test]
 fn a_command_finds_the_hub_running_again() {
     let world = World::with(&[("a.txt", "a\n")]);

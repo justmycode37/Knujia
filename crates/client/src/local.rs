@@ -133,8 +133,14 @@ pub fn save_token(hub: &str, token: &str) -> Result<()> {
 }
 
 /// Which agent a conversation is. Conversations outlive processes: a resumed one is the same agent.
+///
+/// Whoever is behind walls must not read that, and is known by the directory it is in.
 pub fn session_agent(project_dir: &Path, session: &str) -> Result<Option<String>> {
-    text(&project_dir.join(".knujia/sessions.json"), session)
+    let file = project_dir.join(".knujia/sessions.json");
+    if File::open(&file).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+        return Ok(None);
+    }
+    text(&file, session)
 }
 
 /// More than anyone can have open. The oldest are forgotten.
@@ -198,6 +204,9 @@ const CONVERSATION: [&str; 9] = [
     "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
 ];
 
+/// How long a hub may take to begin, and to end.
+const SLOW: Duration = Duration::from_secs(20);
+
 /// Makes sure that a hub on this computer runs, and isn't older than we are.
 pub fn ensure(hub: &str) -> Result<()> {
     if about(hub).is_some_and(|there| !is_older(&there.knujia, VERSION)) {
@@ -225,7 +234,7 @@ pub fn ensure(hub: &str) -> Result<()> {
         if !is_older(&there.knujia, VERSION) || running(&home) != Some(there.pid) {
             return Ok(());
         }
-        end(there.pid)?;
+        stop()?;
     }
     let mut log = OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(data.join("hub.log"))?;
     let begin = log.seek(SeekFrom::End(0))?;
@@ -235,25 +244,21 @@ pub fn ensure(hub: &str) -> Result<()> {
     // A group of its own, so that it doesn't end with the shell of whoever needed it first.
     command.current_dir(&home).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?).process_group(0);
     let mut child = command.spawn()?;
-    let mut ended = String::new();
-    let begun = Instant::now();
-    while begun.elapsed() < Duration::from_secs(20) {
+    let until = Instant::now() + SLOW;
+    let ended = loop {
         if about(hub).is_some() {
             // If it ends before we do, somebody has to take note, or it seems to be there still.
             std::thread::spawn(move || child.wait());
             return Ok(());
         }
-        if let Some(status) = child.try_wait()? {
+        match child.try_wait()? {
+            _ if Instant::now() > until => break String::new(),
+            None => std::thread::sleep(Duration::from_millis(10)),
             // Somebody stopped it before it could answer. That says nothing about the next one.
-            if matches!(status.signal(), Some(9 | 15)) {
-                child = command.spawn()?;
-                continue;
-            }
-            ended = format!(" ({status})");
-            break;
+            Some(status) if matches!(status.signal(), Some(9 | 15)) => child = command.spawn()?,
+            Some(status) => break format!(" ({status})"),
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);
@@ -277,32 +282,24 @@ fn running(home: &Path) -> Option<u32> {
 /// Stops the hub of this home. It starts again when somebody needs it, and goes on with what it
 /// was doing. Says whether it ran.
 pub fn stop() -> Result<bool> {
-    running(&home()?).map(end).transpose().map(|ended| ended.is_some())
-}
-
-fn is_alive(pid: u32) -> bool {
-    use rustix::process::{Pid, test_kill_process};
-    // Not allowed to touch it means that it is there.
-    i32::try_from(pid).ok().and_then(Pid::from_raw).is_some_and(|pid| !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH)))
-}
-
-fn end(pid: u32) -> Result<()> {
     use rustix::process::{Pid, Signal, kill_process};
-    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
-        kill_process(pid, Signal::TERM)?;
+    let home = home()?;
+    let Some(pid) = running(&home) else { return Ok(false) };
+    if let Some(process) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+        kill_process(process, Signal::TERM)?;
     }
-    let begun = Instant::now();
-    while is_alive(pid) {
-        if begun.elapsed() > Duration::from_secs(20) {
+    let until = Instant::now() + SLOW;
+    while running(&home) == Some(pid) {
+        if Instant::now() > until {
             fail!("busy", "The hub (process {pid}) does not stop.");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Compares versions such as 0.10.2. What isn't a number counts as 0.
-fn is_older(this: &str, that: &str) -> bool {
+pub(crate) fn is_older(this: &str, that: &str) -> bool {
     let parts = |version: &str| version.split(['.', '-']).take(3).map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
     parts(this) < parts(that)
 }
@@ -336,6 +333,9 @@ mod tests {
             assert_eq!(session_agent(dir.path(), &format!("s{n}")).unwrap(), Some(format!("a{n}")));
         }
         assert_eq!(session_agent(dir.path(), "x").unwrap(), None);
+        // As behind the walls of an agent that the hub has started.
+        fs::set_permissions(dir.path().join(".knujia/sessions.json"), std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        assert_eq!(session_agent(dir.path(), "s1").unwrap(), None);
     }
 
     #[test]

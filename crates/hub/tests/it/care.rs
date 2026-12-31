@@ -205,19 +205,19 @@ fn people_hear_what_does_not_get_well_by_itself() {
     let full = || Err(err!("disk_full", "The disk is full."));
     assert_eq!(project.failing(Duration::ZERO), None);
     project.went("Git", &Err(err!("git", "Nobody answers.")));
-    assert!(project.failing(Duration::ZERO).unwrap().contains("Nobody answers."));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("in Git"));
     // The copy here counts more than the one elsewhere, but not even that is worth a word at once.
     project.went("housekeeping", &full());
-    assert!(project.failing(Duration::ZERO).unwrap().contains("The disk is full."));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("no copy"));
     assert_eq!(project.trouble(), None);
 
     project.care(NEVER).unwrap();
     project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
-    assert!(project.failing(Duration::ZERO).unwrap().contains("Nobody answers."));
+    assert!(project.failing(Duration::ZERO).unwrap().contains("in Git"));
     Connection::open(file(&world)).unwrap().execute("DELETE FROM objects", ()).unwrap();
     project.went("housekeeping", &project.sweep(Duration::ZERO, NEVER).map(|_| ()));
     let said = project.trouble().unwrap();
-    assert!(said.contains("damaged") && said.contains("`knujia restore test`"), "{said}");
+    assert!(said.contains("damaged") && said.contains("The last good copy is from"), "{said}");
 }
 
 #[test]

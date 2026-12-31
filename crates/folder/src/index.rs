@@ -6,6 +6,7 @@
 
 use crate::disk::Stat;
 use crate::open_own;
+use crate::watch::Dirty;
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::{Hash, Result};
@@ -167,6 +168,8 @@ pub struct Index {
     /// longer than everything else if there are many files.
     edits: Edits,
     pub intent: Option<Intent>,
+    /// Where nobody has looked since something happened there.
+    pub dirty: Dirty,
     path: PathBuf,
     /// Which file this was read from, and how far.
     inode: u64,
@@ -180,7 +183,7 @@ const HEAD: usize = 12;
 
 impl Index {
     pub fn new(path: PathBuf) -> Index {
-        Index { path, ..Index::default() }
+        Index { path, dirty: Dirty::everything(), ..Index::default() }
     }
 
     pub fn files(&self) -> &Dir {
@@ -200,23 +203,22 @@ impl Index {
     }
 
     /// Reads what others have written since the last time. A damaged file is like none at all: then
-    /// every file counts as an edit, and the hub finds out which ones it knows. Says whether this is
-    /// a beginning, so that nothing that was known before counts.
-    pub fn refresh(&mut self) -> Result<bool> {
+    /// every file counts as an edit, and the hub finds out which ones it knows.
+    pub fn refresh(&mut self) -> Result<()> {
         let mut file = match open_own(&self.path, File::options().read(true)) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 *self = Index::new(std::mem::take(&mut self.path));
-                return Ok(true);
+                return Ok(());
             }
             file => file?,
         };
         let meta = file.metadata()?;
-        let is_new = meta.ino() != self.inode || meta.len() < self.read;
-        if is_new {
+        // Nothing was read yet, or the last change couldn't be written down: then the file knows less.
+        if meta.ino() != self.inode || meta.len() < self.read || self.read == 0 {
             *self = Index { inode: meta.ino(), ..Index::new(std::mem::take(&mut self.path)) };
         }
         if meta.len() == self.read {
-            return Ok(is_new);
+            return Ok(());
         }
         file.seek(SeekFrom::Start(self.read))?;
         let mut data = Vec::with_capacity((meta.len() - self.read) as usize);
@@ -235,7 +237,7 @@ impl Index {
             self.read += (HEAD + record.len()) as u64;
             rest = after;
         }
-        Ok(is_new)
+        Ok(())
     }
 
     /// Takes over what a scan has found. It would find it again, so a full disk is no reason to stop.

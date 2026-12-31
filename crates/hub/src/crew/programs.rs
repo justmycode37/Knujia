@@ -2,14 +2,13 @@
 //!
 //! Nobody sits next to them, so what they can reach is all behind one wall, ours: the program, its
 //! tools, its hooks and whatever the project's settings make it run. It has a home of its own, in
-//! the directory of its agent. Of the person's home it sees the tools, and gets a copy of its
-//! sign-in ([`signin`]). Its own rules and sandboxes are off: they would be second ones, and each
+//! the directory of its agent. Of the person's home it sees the tools, and of their sign-in it gets
+//! what is good for a while ([`signin`]). Its own rules and sandboxes are off: they would be second ones, and each
 //! has another idea of what to guard.
 
-use super::signin::{self, Keychain};
+use super::signin::{self, Pass};
 use knujia_checks::Walls;
 use knujia_core::Result;
-use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -25,9 +24,10 @@ pub struct Program {
     also: &'static [&'static str],
     /// Says with its exit code whether it is signed in, without costing anything.
     signed_in: &'static [&'static str],
-    /// The file with its sign-in, in a person's home.
-    sign_in: &'static str,
-    /// How the variables begin that people sign it in with.
+    /// What makes it renew its sign-in, if that is needed: a question that costs next to nothing, to
+    /// a model without tools.
+    pub question: &'static [&'static str],
+    /// The variables that people sign it in with.
     variables: &'static [&'static str],
     words: fn(&Launch) -> Vec<String>,
 }
@@ -38,8 +38,8 @@ pub struct Launch<'a> {
     /// The conversation to go on with, or empty.
     pub session: &'a str,
     pub prompt: &'a str,
-    /// How the shell starts Knujia.
-    pub knujia: &'a str,
+    /// [`super::Host::settings`]
+    pub settings: &'a [String],
 }
 
 /// Where a program works.
@@ -51,22 +51,23 @@ pub struct Place {
     /// The directory that `knujia` is in.
     pub bin: PathBuf,
     pub walls: Walls,
+    pub pass: Option<Pass>,
 }
 
 /// The home of a program, in the directory of its agent.
 const HOME: &str = ".knujia/home";
 
-/// A program that is ready to be started. What stands in for the keychain has to stay as long as it runs.
-pub struct Ready {
-    pub command: Command,
-    pub keychain: Option<Keychain>,
-}
+const ASK_CLAUDE: &[&str] = &["-p", "Say ok.", "--output-format", "json", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"];
+const ASK_CODEX: &[&str] = &[
+    "exec", "--json", "--model", "gpt-6-luna", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--sandbox", "read-only", "--disable", "shell_tool", "--disable", "unified_exec",
+    "--disable", "apps", "--disable", "plugins", "--disable", "browser_use", "--disable", "computer_use", "Say ok.",
+];
 
 /// The hub brings in those further up first.
 pub static PROGRAMS: &[Program] = &[
-    Program { name: "claude", title: "Claude", product: "Claude Code", also: &["anthropic"], signed_in: &["auth", "status"], sign_in: ".claude/.credentials.json", variables: &["ANTHROPIC_", "CLAUDE_CODE_OAUTH_TOKEN"], words: claude },
-    Program { name: "codex", title: "GPT", product: "Codex", also: &["gpt", "openai"], signed_in: &["login", "status"], sign_in: ".codex/auth.json", variables: &["OPENAI_", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"], words: codex },
-    Program { name: "agy", title: "Gemini", product: "Antigravity", also: &["gemini", "antigravity", "google"], signed_in: &["usage", "--json"], sign_in: ".gemini/antigravity-cli/antigravity-oauth-token", variables: &["GEMINI_API_KEY", "GOOGLE_API_KEY"], words: antigravity },
+    Program { name: "claude", title: "Claude", product: "Claude Code", also: &["anthropic"], signed_in: &["auth", "status"], question: ASK_CLAUDE, variables: &["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"], words: claude },
+    Program { name: "codex", title: "GPT", product: "Codex", also: &["gpt", "openai"], signed_in: &["login", "status"], question: ASK_CODEX, variables: &["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"], words: codex },
+    Program { name: "agy", title: "Gemini", product: "Antigravity", also: &["gemini", "antigravity", "google"], signed_in: &["usage", "--json"], question: &[], variables: &[], words: antigravity },
 ];
 
 pub fn find(name: &str) -> Option<&'static Program> {
@@ -79,15 +80,13 @@ fn words(list: &[&str]) -> Vec<String> {
 }
 
 fn claude(l: &Launch) -> Vec<String> {
-    let hook = json!([{ "hooks": [{ "type": "command", "command": format!("{} hook", l.knujia), "timeout": 5 }] }]);
-    let settings = json!({
-        "hooks": { "SessionStart": hook, "PreToolUse": hook, "PostToolUse": hook, "Stop": hook, "SubagentStop": hook },
-    });
-    let server = json!({ "mcpServers": { "knujia": { "command": "/bin/sh", "args": ["-c", format!("{} mcp", l.knujia)] } } });
     let mut all = words(&["-p", l.prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", "--permission-prompts", "none"]);
     // Agents in the cloud and messages to the person's phone go past the walls.
     all.extend(words(&["--disallowedTools", "RemoteTrigger,PushNotification,SavePlugin"]));
-    all.extend(words(&["--setting-sources", "user", "--strict-mcp-config", "--mcp-config", &server.to_string(), "--settings", &settings.to_string()]));
+    all.extend(words(&["--setting-sources", "user", "--strict-mcp-config"]));
+    if let [servers, settings] = l.settings {
+        all.extend(words(&["--mcp-config", servers, "--settings", settings]));
+    }
     if !l.model.is_empty() {
         all.extend(words(&["--model", l.model]));
     }
@@ -98,22 +97,11 @@ fn claude(l: &Launch) -> Vec<String> {
 }
 
 fn codex(l: &Launch) -> Vec<String> {
-    // JSON texts are valid TOML, objects aren't.
-    let text = |text: &str| json!(text).to_string();
-    let mut settings = vec![
-        "mcp_servers.knujia.command=\"/bin/sh\"".to_string(),
-        format!("mcp_servers.knujia.args=[\"-c\",{}]", text(&format!("{} mcp", l.knujia))),
-        "mcp_servers.knujia.tool_timeout_sec=300".into(),
-        "mcp_servers.knujia.default_tools_approval_mode=\"approve\"".into(),
-    ];
-    let hook = format!("[{{hooks=[{{type=\"command\",command={},timeout=5}}]}}]", text(&format!("{} hook", l.knujia)));
-    settings.extend(["SessionStart", "PreToolUse", "PostToolUse", "Stop"].map(|event| format!("hooks.{event}={hook}")));
     let mut all = words(if l.session.is_empty() { &["exec"] } else { &["exec", "resume"] });
     // All of that is dangerous only without walls.
     all.extend(words(&["--json", "--skip-git-repo-check", "--dangerously-bypass-hook-trust", "--dangerously-bypass-approvals-and-sandbox"]));
     // What the person has connected to their account, or lets it do on their screen, is for them.
     ["apps", "plugins", "browser_use", "browser_use_external", "computer_use"].iter().for_each(|feature| all.extend(words(&["--disable", feature])));
-    settings.into_iter().for_each(|setting| all.extend(["-c".into(), setting]));
     if !l.model.is_empty() {
         all.extend(words(&["--model", l.model]));
     }
@@ -138,27 +126,28 @@ fn antigravity(l: &Launch) -> Vec<String> {
 }
 
 impl Program {
-    pub fn start(&self, path: &Path, launch: &Launch, place: &Place) -> Result<Ready> {
+    pub fn start(&self, path: &Path, launch: &Launch, place: &Place) -> Result<Command> {
         // A computer that falls asleep because nobody touches it would do nothing all night.
         let mut command = Command::new(if cfg!(target_os = "macos") { "/usr/bin/caffeinate" } else { "/usr/bin/env" });
         if cfg!(target_os = "macos") {
             command.arg("-i");
         }
-        let mut ready = self.settle_in(command, path, place)?;
-        ready.command.args((self.words)(launch));
-        Ok(ready)
+        let mut command = self.settle_in(command, path, place)?;
+        command.args((self.words)(launch));
+        // It has no word for all of its settings.
+        if let ("codex", [settings]) = (self.name, launch.settings) {
+            signin::put(&place.dir, &Path::new(HOME).join(".codex/config.toml"), settings)?;
+        }
+        Ok(command)
     }
 
     /// Gives it a home, its sign-in and the walls. `command` is what starts it.
-    fn settle_in(&self, mut command: Command, path: &Path, place: &Place) -> Result<Ready> {
+    fn settle_in(&self, mut command: Command, path: &Path, place: &Place) -> Result<Command> {
         let (home, tmp) = (place.dir.join(HOME), place.dir.join(".knujia/tmp"));
         std::fs::create_dir_all(&home)?;
         std::fs::create_dir_all(&tmp)?;
         knujia_checks::lay_out(&home, &place.person);
-        self.share_sign_in(place);
-        let keychain = if cfg!(target_os = "macos") && self.name == "claude" { Some(Keychain::open("/usr/bin/security".into())?) } else { None };
         let mut walls = Walls { no_sockets: true, ..place.walls.clone() };
-        walls.own.extend(keychain.iter().map(|keychain| keychain.dir.clone()));
         walls.open.extend(knujia_checks::tools(&place.person));
         let real = path.canonicalize()?;
         // One that npm has installed is in several packages next to each other.
@@ -166,51 +155,51 @@ impl Program {
         knujia_checks::confine(&mut command, &walls);
         command.arg(path);
         knujia_checks::live_in(&mut command, &home, &tmp);
-        let is_for_it = |name: &std::ffi::OsString| name.to_str().is_some_and(|name| self.variables.iter().any(|start| name.starts_with(start)));
-        command.envs(std::env::vars_os().filter(|(name, _)| is_for_it(name)));
+        command.envs(self.variables.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+        signin::hand_over(&mut command, &place.dir, HOME, place.pass.as_ref())?;
         // It would put them where all users have theirs, and renew itself in this home.
         command.env("CLAUDE_CODE_TMPDIR", &tmp).env("DISABLE_AUTOUPDATER", "1");
         // So that agents can run knujia themselves, such as for its guides.
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = keychain.iter().map(|keychain| keychain.dir.clone()).chain(std::env::split_paths(&path)).chain([place.bin.clone()]);
+        let dirs = std::env::split_paths(&path).chain([place.bin.clone()]);
         command.env("PATH", std::env::join_paths(dirs).unwrap_or(path));
-        Ok(Ready { command, keychain })
+        Ok(command)
     }
 
-    /// Gives a sign-in that was renewed on one side of the walls to the other.
-    pub fn share_sign_in(&self, place: &Place) {
-        // It works without, only one of them may have to sign in again.
-        _ = signin::share(&place.person, &place.dir, HOME, self.sign_in);
+    /// The person signs it in with a variable, which is all it takes.
+    pub fn has_key(&self) -> bool {
+        self.variables.iter().any(|name| !name.ends_with("_URL") && std::env::var_os(name).is_some_and(|key| !key.is_empty()))
     }
 
     /// Whether it can work here: somebody is signed in, and it gets along behind the walls. Takes
     /// up to a few seconds.
     pub fn readiness(&self, path: &Path, place: &Place) -> Readiness {
         let inside = self.settle_in(Command::new("/usr/bin/env"), path, place);
-        let is_in = knujia_checks::holds() && inside.is_ok_and(|mut ready| self.answers(ready.command.current_dir(&place.dir)));
-        self.share_sign_in(place);
-        if is_in {
-            Readiness::Ready
-        } else if self.answers(&mut Command::new(path)) {
-            Readiness::Exposed
-        } else {
-            Readiness::SignedOut
+        let inside = match inside {
+            Ok(mut command) if knujia_checks::holds() => self.answers(command.current_dir(&place.dir)),
+            _ => Some(false),
+        };
+        match (inside, || self.answers(&mut Command::new(path))) {
+            (Some(true), _) => Readiness::Ready,
+            (None, _) => Readiness::Silent,
+            (Some(false), outside) => outside().map_or(Readiness::Silent, |is_in| if is_in { Readiness::Exposed } else { Readiness::SignedOut }),
         }
     }
 
-    fn answers(&self, command: &mut Command) -> bool {
-        let Ok(mut asked) = command.args(self.signed_in).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    /// None if it says nothing, as on a computer that is too busy. That isn't a no.
+    fn answers(&self, command: &mut Command) -> Option<bool> {
+        let Ok(mut asked) = command.args(self.signed_in).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return None };
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_secs(20) {
             match asked.try_wait() {
-                Ok(Some(status)) => return status.success(),
+                Ok(Some(status)) => return Some(status.success()),
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
                 Err(_) => break,
             }
         }
         _ = asked.kill();
         _ = asked.wait();
-        false
+        None
     }
 }
 
@@ -218,6 +207,8 @@ impl Program {
 pub enum Readiness {
     Ready,
     SignedOut,
+    /// It didn't answer in time.
+    Silent,
     /// It is signed in, but only works if it can also read what is none of its business.
     Exposed,
 }

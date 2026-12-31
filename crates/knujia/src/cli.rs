@@ -163,8 +163,9 @@ pub fn run(command: &'static Command, words: Vec<String>) -> Result<()> {
         let who = if command.is(Mark::Person) { Who::default() } else { who };
         let client = Client::find(&std::env::current_dir()?, who)?;
         let answer = call(&client, command.name, args)?;
+        let has_news = answer.reply.get("news").is_some();
         let reply = answer.reply.into();
-        if arrives(&if json { serde_json::to_string_pretty(&reply)? } else { render(&reply) }) {
+        if arrives(&if json { serde_json::to_string_pretty(&reply)? } else { render(&reply) }) && has_news {
             client.handed_over(&answer.id);
         }
         Ok(())
@@ -190,10 +191,11 @@ pub fn arrives(text: &str) -> bool {
     writeln!(out, "{text}").and_then(|()| out.flush()).is_ok()
 }
 
-/// An error as text: what happened first.
+/// An error as text: what happened first. Its code is for programs, which take JSON.
 pub fn render_error(error: &Error) -> String {
     let Value::Object(mut fields) = error.to_json() else { return error.to_string() };
     let message = fields.shift_remove("message").unwrap_or_default();
+    fields.shift_remove("code");
     let mut all = Map::from_iter([("error".to_string(), message)]);
     all.extend(fields);
     render(&all.into())

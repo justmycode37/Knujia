@@ -96,7 +96,7 @@ impl Project {
             tx.event("joined", &who.name, "", &who.model)?;
             Ok(who)
         })?;
-        self.told.forget(&who.name);
+        self.up_to_date.forget(&who.name);
         Ok(who)
     }
 
@@ -118,7 +118,7 @@ impl Project {
                 heard.insert(who.name.clone(), Heard { who: who.clone(), at, written: !in_person });
                 drop(heard);
                 self.write(|tx| tx.meet(who))?;
-                self.told.forget(&who.name);
+                self.up_to_date.forget(&who.name);
             }
         }
         Ok(())

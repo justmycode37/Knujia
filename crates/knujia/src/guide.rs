@@ -24,7 +24,7 @@ pub const PROOF: &str = include_str!("proof.md").trim_ascii_end();
 pub const SECTION: &str = "\
 ## Knujia
 
-This project is versioned with Knujia instead of Git. Before the first edit, call Knujia's tool `start`, with a title if the person asked you for something: you get a directory of your own to work in, because others work here too. When it is done, `land` it. That is what \"commit\", \"push\" or \"open a pull request\" means here. \"Take that back\" or \"revert\" is `undo`, not an edit: `show` a name to learn which change brought it. If you don't have these tools, run `~/.knujia/bin/knujia guide`.";
+This project is versioned with Knujia instead of Git: call its tool `start` before the first edit, and `land` when it is done. \"Take that back\" is `undo`. Without these tools: `~/.knujia/bin/knujia guide`.";
 
 #[cfg(test)]
 mod tests {

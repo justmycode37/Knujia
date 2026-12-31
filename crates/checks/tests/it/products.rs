@@ -1,7 +1,8 @@
 use super::*;
 
-/// A small web server: answers with what is in the file "page".
-const SERVER: &str = "perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalAddr => q(127.0.0.1), LocalPort => $ENV{PORT}, Listen => 5, ReuseAddr => 1) or die $!; \
+/// A small web server: answers with what is in the file "page". Whoever only looks whether it is
+/// there may be gone before it answers, and must not end it.
+const SERVER: &str = "perl -MIO::Socket::INET -e '$SIG{PIPE} = q(IGNORE); $s = IO::Socket::INET->new(LocalAddr => q(127.0.0.1), LocalPort => $ENV{PORT}, Listen => 5, ReuseAddr => 1) or die $!; \
     while ($c = $s->accept) { $c->recv($_, 999); open F, q(page); print $c qq(HTTP/1.0 200 OK\\r\\nContent-Type: text/html\\r\\n\\r\\n), <F>; close $c }'";
 
 fn product(world: &mut World, page: &str, preview: &Preview) -> Result<Running> {
@@ -46,7 +47,7 @@ fn the_product_nobody_looks_at_makes_room() {
     let trees = ["a", "b", "c"].map(|page| world.tree(&[("page", page)]));
     let products = Products::new(world.slots.clone());
     let preview = Preview { run: SERVER.into(), prepare: None };
-    let open = |i: usize| products.open(&world.store, trees[i], &preview, &Stop::default(), |running| running.port).unwrap();
+    let open = |i: usize| products.open(trees[i], &preview, None, &Stop::default(), |slots| slots.take(&world.store, trees[i], &Stop::default()), |running| running.port).unwrap();
     let (a, b) = (open(0), open(1));
     assert_eq!(open(0), a, "it still runs");
     let c = open(2);
@@ -55,4 +56,21 @@ fn the_product_nobody_looks_at_makes_room() {
     assert_eq!(get(a), Some("a".into()));
     products.close_idle(Duration::ZERO);
     assert_eq!((get(a), get(c)), (None, None));
+}
+
+#[test]
+fn what_a_product_remembers_is_there_for_its_next_version() {
+    let mut world = World::new(2);
+    let trees = ["a", "b"].map(|page| world.tree(&[("page", page)]));
+    let products = Products::new(world.slots.clone());
+    let data = world.path("data");
+    // Every start is one more line, and the page says how many there are.
+    let preview = Preview { run: format!("echo x >> $DATA/log; wc -l < $DATA/log | tr -d ' \\n' > page; {SERVER}"), prepare: None };
+    let open = |i: usize, data: &std::path::Path| products.open(trees[i], &preview, Some(data), &Stop::default(), |slots| slots.take(&world.store, trees[i], &Stop::default()), |running| running.port).unwrap();
+    let old = open(0, &data);
+    assert_eq!(get(old), Some("1".into()));
+    assert_eq!(open(0, &data), old, "it still runs");
+    let new = open(1, &data);
+    assert_eq!((get(old), get(new)), (None, Some("2".into())), "never two on the same data");
+    assert_eq!((get(open(0, &world.path("copy"))), get(new)), (Some("1".into()), Some("2".into())));
 }

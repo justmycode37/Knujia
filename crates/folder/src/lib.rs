@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub struct Folder {
@@ -41,8 +41,6 @@ pub struct Folder {
     index: Mutex<Index>,
     /// Knows where something happened, if somebody asked for it.
     watch: OnceLock<Option<Watch>>,
-    /// Where nobody has looked since something happened there.
-    dirty: Mutex<Dirty>,
 }
 
 impl Folder {
@@ -53,7 +51,7 @@ impl Folder {
         std::fs::create_dir_all(&root).map_err(|e| disk_error(&root, e.into()))?;
         std::fs::create_dir_all(&state).map_err(|e| disk_error(&state, e.into()))?;
         let index = Mutex::new(Index::new(state.join("index")));
-        Ok(Folder { root, state, other: None, index, watch: OnceLock::new(), dirty: Mutex::new(Dirty::everything()) })
+        Ok(Folder { root, state, other: None, index, watch: OnceLock::new() })
     }
 
     /// The first files are clones of those in another directory of the same project, as far as it has
@@ -96,37 +94,28 @@ impl Folder {
             open_real(dir)?;
         }
         let file = open_own(&self.state.join("lock"), File::options().write(true).create(true)).map_err(|e| disk_error(&self.state, e.into()))?;
-        let index = loop {
-            let index = match self.index.try_lock() {
-                Ok(index) => Some(index),
-                // Whoever panicked has left the file as after a crash, and that is what counts.
-                Err(TryLockError::Poisoned(e)) => {
-                    let mut index = e.into_inner();
-                    *index = Index::new(self.state.join("index"));
-                    self.index.clear_poison();
-                    Some(index)
-                }
-                Err(TryLockError::WouldBlock) => None,
-            };
-            if let Some(index) = index {
-                match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                    Ok(()) => break index,
-                    Err(Errno::WOULDBLOCK | Errno::INTR) => {}
-                    Err(e) => return Err(disk_error(&self.state, e.into())),
-                }
+        while let Err(e) = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            if !matches!(e, Errno::WOULDBLOCK | Errno::INTR) {
+                return Err(disk_error(&self.state, e.into()));
             }
             if Instant::now() >= until {
                 return Err(err!("busy", "Another command is using {}.", self.root.display()).status(503).next("Try again."));
             }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(10));
-        };
+        }
         let lock = Lock(file);
+        // Whoever has the file has this too. If somebody panicked, only the file of the index counts,
+        // as after a crash.
+        let index = self.index.lock().unwrap_or_else(|e| {
+            self.index.clear_poison();
+            let mut index = e.into_inner();
+            *index = Index::new(self.state.join("index"));
+            index
+        });
         let root = open_real(&self.root)?;
         let mut locked = Locked { folder: self, index, root, contents: BTreeMap::new(), kept: None, _lock: lock };
-        if locked.index.refresh().map_err(|e| disk_error(&self.state, e))? {
-            *locked.dirty() = Dirty::everything();
-        }
+        locked.index.refresh().map_err(|e| disk_error(&self.state, e))?;
         locked.repair()?;
         Ok(locked)
     }
@@ -198,30 +187,24 @@ impl Locked<'_> {
         self.index.turn(&Dir::default());
     }
 
-    /// Finds the edits since the snapshot. Reads only files that may have changed.
-    pub fn scan(&mut self) -> Result<Scan> {
-        let dirty = match self.folder.watch.get() {
+    /// Finds the edits since the snapshot. When `touched` is given, drains whatever events have
+    /// already arrived and checks those paths instead of waiting on the event queue.
+    pub fn scan(&mut self, touched: Option<&[String]>) -> Result<Scan> {
+        match self.folder.watch.get() {
             Some(Some(watch)) => {
-                let new = watch.take();
-                let mut dirty = self.dirty();
-                dirty.and(new);
-                dirty.clone()
+                let new = if touched.is_some() { watch.drain() } else { watch.take() };
+                self.index.dirty.and(new);
+                touched.unwrap_or_default().iter().for_each(|path| self.index.dirty.add(path, false));
             }
-            _ => Dirty::everything(),
-        };
-        let found = scan::look(&self.root, self.index.files(), &dirty)?;
+            _ => self.index.dirty = Dirty::everything(),
+        }
+        let found = scan::look(&self.root, self.index.files(), &self.index.dirty)?;
         self.index.learn(&found.change);
         self.contents = found.contents.into_iter().collect();
-        let mut dirty = self.dirty();
-        *dirty = Dirty::default();
+        self.index.dirty = Dirty::default();
         // What can't be stored is looked at every time, so that it isn't forgotten.
-        found.left_out.iter().for_each(|(path, _)| dirty.add(path, true));
-        drop(dirty);
+        found.left_out.iter().for_each(|(path, _)| self.index.dirty.add(path, true));
         Ok(Scan { edits: self.index.edits().clone(), left_out: found.left_out })
-    }
-
-    fn dirty(&self) -> MutexGuard<'_, Dirty> {
-        self.folder.dirty.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The content of an edited file, exactly as the last scan saw it. Fails with `changed` if that
@@ -260,7 +243,7 @@ impl Locked<'_> {
     /// away. Ignored files stay, so what was installed or built before is still there.
     pub fn fill(&mut self, source: &dyn Source, tree: Hash) -> Result<()> {
         for _ in 0..5 {
-            let Scan { edits, left_out } = self.scan()?;
+            let Scan { edits, left_out } = self.scan(None)?;
             if !left_out.is_empty() {
                 // It would count as unchanged. Nobody needs it here, so it goes.
                 left_out.iter().for_each(|(path, _)| force_away(&self.root().join(path)));

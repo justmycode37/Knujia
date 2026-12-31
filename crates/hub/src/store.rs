@@ -58,7 +58,7 @@ fn compress(data: &[u8]) -> Result<Vec<u8>> {
     if data.len() < 100 {
         return Ok(data.into());
     }
-    let small = zstd::bulk::compress(data, 3)?;
+    let small = zstd::bulk::compress(data, 1)?;
     Ok(if small.len() < data.len() / 10 * 9 { small } else { data.into() })
 }
 

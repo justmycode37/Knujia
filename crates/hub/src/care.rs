@@ -1,10 +1,12 @@
 //! What nobody has to think about: a project stays small, and there is a good copy of it. All of it
 //! happens beside the work of others, in small steps, once a day.
 
-use crate::db::damaged;
+use crate::db::{damaged, is_damaged};
 use crate::project::{Project, View, chain};
 use crate::rows::Change;
+use crate::server::log;
 use knujia_core::objects::{EMPTY_TREE, Node};
+use knujia_core::plug;
 use knujia_core::reply::Reply;
 use knujia_core::time::{Millis, ago, now, span};
 use knujia_core::{Hash, Result, err, reply};
@@ -63,10 +65,52 @@ pub fn restore(dir: &Path, project: &str) -> Result<Reply> {
             std::fs::rename(&old, aside.join(format!("{project}.{end}")))?;
         }
     }
-    std::fs::rename(new, &file)?;
     // Git may know more than the copy. It grows back out of it.
     _ = std::fs::rename(dir.join("git").join(format!("{project}.git")), aside.join("git"));
+    plug::moment();
+    std::fs::rename(new, &file)?;
     Ok(reply! { "restored": project, "as_it_was": format!("{} ago", ago(made)), "damaged": aside.display().to_string() })
+}
+
+/// Data that aren't what they were, as a person hears of it.
+pub struct Damage {
+    pub says: String,
+    /// Whether there is anything to go back to.
+    pub has_copy: bool,
+}
+
+pub fn damage(dir: &Path, project: &str) -> Damage {
+    let copy = made(&backup(dir, project));
+    let from = copy.map_or("There is no copy of it yet.".into(), |at| format!("The last good copy is from {} ago.", ago(at)));
+    Damage { says: format!("The data of this project are damaged. {from}"), has_copy: copy.is_some() }
+}
+
+/// Where it is noted that a project goes back to its copy as soon as nobody has it open.
+pub fn note(projects: &Path, project: &str) -> PathBuf {
+    projects.join(format!("{project}.back"))
+}
+
+/// Before anybody opens a project: some go back to their copy, and with others the power went in the
+/// middle of [`restore`]. Then what was there is aside, and the copy, which was whole before, isn't in
+/// its place yet.
+pub fn finish_restoring(dir: &Path) -> Result<()> {
+    let files = || std::fs::read_dir(dir.join("projects"))?.map(|entry| Ok(entry?.path())).collect::<Result<Vec<_>>>();
+    for note in files()?.iter().filter(|file| file.extension().is_some_and(|end| end == "back")) {
+        // It goes first, so that nobody loses what they did after they went back.
+        std::fs::remove_file(note)?;
+        let project = note.file_stem().unwrap_or_default().to_string_lossy();
+        // The others don't have to wait for this one. It is still damaged, and people see that.
+        if let Err(e) = restore(dir, &project) {
+            log(&format!("{project} can't go back to its copy: {}", e.message));
+        }
+    }
+    for new in files()? {
+        let file = new.with_extension("db");
+        if new.extension().is_some_and(|end| end == "new") && !file.exists() {
+            std::fs::rename(new, file)?;
+        }
+    }
+    Ok(())
 }
 
 /// What the housekeeping of a project knows.
@@ -104,21 +148,18 @@ impl Project {
         }
     }
 
-    /// What people should do something about, because it doesn't get well by itself.
+    /// Whether something has found the data damaged since the hub began.
+    pub fn damage(&self) -> Option<Damage> {
+        let is_damaged = self.failing.lock().values().any(|(_, why)| is_damaged(why));
+        is_damaged.then(|| damage(&self.dir, &self.name))
+    }
+
+    /// What people should know, because it doesn't get well by itself. The reason is in the log.
     pub fn failing(&self, long: Duration) -> Option<String> {
         let failing = self.failing.lock();
-        if failing.values().any(|(_, why)| why.is("damaged")) {
-            let way_back = made(&backup(&self.dir, &self.name)).map_or("There is no copy of it yet.".into(), |at| {
-                format!("`knujia restore {}` in a terminal goes back to the good copy from {} ago.", self.name, ago(at))
-            });
-            return Some(format!("The data of this project are damaged. {way_back}"));
-        }
-        let for_long = |what| failing.get(what).filter(|(since, _)| since.elapsed() >= long).map(|(since, why)| (span(since.elapsed().as_millis() as Millis), &why.message));
-        for_long("housekeeping").map(|(time, why)| format!("For {time} no copy of this project could be made, in case something happens to it. {why}")).or_else(|| {
-            let (time, why) = for_long("Git")?;
-            let remote = self.policy().mirror.as_ref().map_or("the copy in Git".into(), |rule| rule.remote.clone());
-            Some(format!("For {time} nothing has reached {remote}. Everything here goes on, only that copy is behind. {why}"))
-        })
+        let for_long = |what| Some(failing.get(what)?.0.elapsed()).filter(|time| *time >= long).map(|time| span(time.as_millis() as Millis));
+        let no_copy = for_long("housekeeping").map(|time| format!("For {time} no copy of this project could be made, in case something happens to it."));
+        no_copy.or_else(|| for_long("Git").map(|time| format!("For {time} the copy in Git has got nothing new. Everything here goes on.")))
     }
 
     /// Does what is due, once a day: as old as the copy is. `stopped` says that there is no more

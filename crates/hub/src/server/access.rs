@@ -1,23 +1,23 @@
 //! Who may do what. A person's token opens every project of the hub, and lets agents in. An agent's
 //! token is that agent, in that project, and nobody else.
 
-use super::{Person, Server, log};
+use super::{Server, log};
 use crate::db::Db;
 use crate::hub::Caller;
 use axum::body::Body;
 use axum::response::Response;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, HeaderMap, LOCATION, SET_COOKIE};
+use hyper::http::request::Parts;
 use hyper::{Method, Request};
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, err};
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 const STEPS: &[&str] = &["
 -- Only the hashes are here, so nobody can do anything with what they find in this file or in a copy of it.
@@ -28,13 +28,17 @@ CREATE TABLE tokens (
   model TEXT NOT NULL,
   session TEXT NOT NULL,
   at INTEGER NOT NULL) WITHOUT ROWID;
+", "
+-- The token of the person who has let this agent in. It is on the same computer.
+ALTER TABLE tokens ADD COLUMN via BLOB;
 "];
 
 /// How long a link to the site is good for, or a code.
 const LINK: Duration = Duration::from_secs(120);
 
-/// How often somebody may get the six digits wrong.
-const TRIES: u32 = 5;
+/// How long everybody waits after six wrong digits. So nobody gets far by guessing, and nobody can
+/// use up the right ones either. A hundred guesses while they are good, of a million.
+const WRONG: Duration = Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 1000 });
 /// How many requests somebody can have at the same time. Those who wait count too.
 const AT_ONCE: usize = 100;
 
@@ -53,10 +57,14 @@ pub struct Access {
     tokens: RwLock<HashMap<Hash, Arc<Identity>>>,
     /// Who is let in by the code in a link, once.
     links: Mutex<HashMap<String, (String, Instant)>>,
-    /// Six digits that let another computer of this person in, since when, and how many tries are left.
-    code: Mutex<Option<(String, String, Instant, u32)>>,
-    /// How many tokens the last copy has.
-    copied: AtomicUsize,
+    /// Six digits that let another computer of this person in, and since when.
+    code: Mutex<Option<(String, String, Instant)>>,
+    /// When somebody may try digits again.
+    next_try: Mutex<Instant>,
+    /// The token of the person whose computer this is.
+    own: OnceLock<Hash>,
+    /// Rings when somebody is signed out.
+    pub(super) out: watch::Sender<()>,
 }
 
 impl Access {
@@ -71,7 +79,7 @@ impl Access {
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        Ok(Access { db, tokens: RwLock::new(tokens), links: Mutex::default(), code: Mutex::default(), copied: AtomicUsize::new(0) })
+        Ok(Access { db, tokens: RwLock::new(tokens), links: Mutex::default(), code: Mutex::default(), next_try: Mutex::new(Instant::now()), own: OnceLock::new(), out: watch::Sender::new(()) })
     }
 
     /// Like [`Access::open`]. If the file is damaged, the last copy takes its place, and without one
@@ -90,10 +98,8 @@ impl Access {
         Access::open(path)
     }
 
-    /// Copies all tokens, if there are more than the copy has.
     pub fn back_up(&self, to: &Path) -> Result<()> {
-        let now = self.tokens.read().len();
-        if self.copied.swap(now, Ordering::Relaxed) == now { Ok(()) } else { self.db.copy_to(to) }
+        self.db.copy_to(to)
     }
 
     pub fn who(&self, token: &str) -> Option<Arc<Identity>> {
@@ -112,12 +118,56 @@ impl Access {
         Ok(())
     }
 
-    /// Makes a token: for an agent in a project, or for a person.
-    pub fn let_in(&self, project: Option<&str>, who: &Caller) -> Result<String> {
+    /// A token for the person whose computer this is. The one they have stays if it is still good.
+    pub fn own(&self, name: &str, known: Option<&str>) -> Result<String> {
+        let token = match known {
+            Some(token) if self.who(token).is_some_and(|id| id.who.person) => token.into(),
+            _ => self.let_in_person(name)?,
+        };
+        _ = self.own.set(Hash::of(token.as_bytes()));
+        Ok(token)
+    }
+
+    pub fn let_in_person(&self, name: &str) -> Result<String> {
+        self.let_in(None, &Caller { name: name.into(), person: true, ..Caller::default() }, None)
+    }
+
+    /// One of their computers is lost, and they can't say which token was on it. So all of them have
+    /// to come in again, and the agents there too. Only the computer they are at stays, and this one:
+    /// whoever has it has everything anyway.
+    pub fn sign_out(&self, person: &str, at: Hash) -> Result<usize> {
+        let own = self.own.get().copied().unwrap_or(at);
+        let gone: HashSet<Hash> = self.db.write(|db| {
+            let mut gone = db.prepare(
+                "WITH lost AS (SELECT hash FROM tokens WHERE project IS NULL AND name = ?1 AND hash NOT IN (?2, ?3))
+                 SELECT hash FROM tokens WHERE hash IN lost OR via IN lost",
+            )?;
+            let gone = gone.query_map((person, at, own), |row| row.get(0))?.collect::<rusqlite::Result<HashSet<Hash>>>()?;
+            for hash in &gone {
+                db.execute("DELETE FROM tokens WHERE hash = ?1", (hash,))?;
+            }
+            Ok(gone)
+        })?;
+        let mut people = 0;
+        self.tokens.write().retain(|hash, id| {
+            let stays = !gone.contains(hash);
+            people += usize::from(!stays && id.who.person);
+            stays
+        });
+        // What they have asked for a moment ago may be in the wrong hands as well.
+        self.links.lock().clear();
+        *self.code.lock() = None;
+        self.out.send_replace(());
+        Ok(people)
+    }
+
+    /// Makes a token: for an agent in a project, or for a person. `via` is the person's token that lets
+    /// the agent in.
+    pub fn let_in(&self, project: Option<&str>, who: &Caller, via: Option<Hash>) -> Result<String> {
         let token = format!("kn_{}", random()?);
         let hash = Hash::of(token.as_bytes());
         self.db.write(|db| {
-            db.execute("INSERT INTO tokens (hash, project, name, model, session, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", (hash, project, &who.name, &who.model, &who.session, now()))?;
+            db.execute("INSERT INTO tokens (hash, project, name, model, session, at, via) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", (hash, project, &who.name, &who.model, &who.session, now(), via))?;
             Ok(())
         })?;
         self.tokens.write().insert(hash, Arc::new(Identity { places: Arc::new(Semaphore::new(AT_ONCE)), project: project.map(String::from), who: who.clone() }));
@@ -138,22 +188,34 @@ impl Access {
         let mut bytes = [0; 8];
         getrandom::fill(&mut bytes).map_err(|e| err!("internal", "no random numbers: {e}").status(500))?;
         let code = format!("{:06}", u64::from_le_bytes(bytes) % 1_000_000);
-        *self.code.lock() = Some((code.clone(), person.into(), Instant::now(), TRIES));
+        *self.code.lock() = Some((code.clone(), person.into(), Instant::now()));
         Ok(code)
     }
 
-    /// Who is let in by this code: the one in a link, or six digits.
-    pub fn follow(&self, code: &str) -> Option<String> {
-        if code.len() == 6 {
-            let mut open = self.code.lock();
-            let (right, person, at, tries) = open.as_mut()?;
-            *tries -= 1;
-            let person = (at.elapsed() < LINK && right == code).then(|| person.clone());
-            if person.is_some() || *tries == 0 {
-                *open = None;
-            }
-            return person;
+    /// Who is let in by six digits. If others try too, it takes a while.
+    pub async fn digits(&self, typed: &str) -> Option<String> {
+        let begun = Instant::now();
+        while begun.elapsed() < LINK / 4 {
+            let wait = {
+                let mut next = self.next_try.lock();
+                let wait = next.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    let mut open = self.code.lock();
+                    let is_right = open.as_ref().is_some_and(|(right, _, at)| right == typed && at.elapsed() < LINK);
+                    if !is_right {
+                        *next = Instant::now() + WRONG;
+                    }
+                    return open.take_if(|_| is_right).map(|(_, person, _)| person);
+                }
+                wait
+            };
+            tokio::time::sleep(wait).await;
         }
+        None
+    }
+
+    /// Who is let in by the code in a link.
+    pub fn follow(&self, code: &str) -> Option<String> {
         self.links.lock().remove(code).filter(|(_, at)| at.elapsed() < LINK).map(|(person, _)| person)
     }
 }
@@ -198,15 +260,19 @@ impl Server {
 
     /// Answers a link that signs in: `GET /in/<code>`, or `GET /in?code=<six digits>` from a page
     /// that asks for them.
-    pub fn sign_in(&self, request: &Request<Body>) -> Option<Response> {
-        let (uri, headers) = (request.uri(), request.headers());
+    pub async fn sign_in(&self, head: &Parts) -> Option<Response> {
+        let (uri, headers) = (&head.uri, &head.headers);
         let typed = uri.query().filter(|_| uri.path() == "/in").and_then(|query| query.strip_prefix("code="));
-        let code = uri.path().strip_prefix("/in/").or(typed).filter(|_| request.method() == Method::GET)?;
-        // Another website may not guess the digits, or use them up.
-        let is_guess = typed.is_some() && ["cross-site", "same-site"].contains(&text(headers, "sec-fetch-site"));
-        let person = if is_guess || !is_our_name(text(headers, HOST)) { None } else { self.access.follow(code) };
+        let code = uri.path().strip_prefix("/in/").or(typed).filter(|_| head.method == Method::GET)?;
+        let person = match typed {
+            _ if !is_our_name(text(headers, HOST)) => None,
+            None => self.access.follow(code),
+            // Another website may not guess.
+            Some(_) if ["cross-site", "same-site"].contains(&text(headers, "sec-fetch-site")) => None,
+            Some(digits) => self.access.digits(digits).await,
+        };
         let answer = Response::builder().header("cache-control", "no-store");
-        let Some(token) = person.and_then(|name| self.person(&name, None).ok()) else {
+        let Some(token) = person.and_then(|name| self.access.let_in_person(&name).ok()) else {
             // An old link leads to the site all the same.
             return answer.status(303).header(LOCATION, "/").body(Body::empty()).ok();
         };
@@ -238,13 +304,6 @@ fn is_our_name(host: &str) -> bool {
     };
     let name = name.trim_start_matches('[').trim_end_matches(']');
     name.parse::<IpAddr>().is_ok() || !name.is_empty() && !name.contains('.') || name.ends_with(".local")
-}
-
-impl Person {
-    /// The name of whoever is signed in.
-    pub fn name(&self) -> Option<&str> {
-        self.0.as_ref().map(|who| who.name.as_str())
-    }
 }
 
 #[cfg(test)]

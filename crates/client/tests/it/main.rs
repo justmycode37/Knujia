@@ -103,7 +103,7 @@ fn a_new_agent_joins_with_its_first_call() {
     fs::write(w.dir.path().join("a"), "1").unwrap();
     let agent = w.session("s1");
     assert_eq!((agent.agent(), agent.dir()), (None, w.dir.path()));
-    assert!(agent.hook(json!({})).unwrap_err().is("not_joined"));
+    assert!(agent.hook(json!({}), vec![], None).unwrap_err().is("not_joined"));
     agent.call("save", json!({ "note": "x" })).unwrap();
     assert_eq!(agent.agent(), Some("agent-1"));
     assert_eq!(agent.dir(), w.dir.path().join(".knujia/agents/agent-1"));
@@ -261,8 +261,8 @@ fn what_was_handed_over_and_read_goes_along_once() {
     // Also from another process.
     let agent = w.agent("ann");
     w.hub.state().trouble = vec![Trouble::Before];
-    agent.hook(json!({ "moment": "after" })).unwrap_err();
-    agent.hook(json!({ "moment": "after" })).unwrap();
+    agent.hook(json!({ "moment": "after" }), vec![], None).unwrap_err();
+    agent.hook(json!({ "moment": "after" }), vec![], None).unwrap();
     agent.call("save", json!({})).unwrap();
     let state = w.hub.state();
     assert_eq!((&state.got, &state.read), (&vec![answer.id], &vec!["a".to_string()]));
@@ -333,6 +333,20 @@ fn a_directory_that_cannot_be_written_does_not_hide_the_answer() {
 
 /// Whatever goes wrong, in the end everybody's files are on both sides.
 #[test]
+fn the_keeper_takes_a_new_token_when_the_directory_has_one() {
+    let w = World::new();
+    w.hub.keep(home());
+    let old = w.agent("ann");
+    old.call("save", json!({})).unwrap();
+    let file = old.dir().join(".knujia/config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    config["token"] = "another".into();
+    fs::write(&file, config.to_string()).unwrap();
+    w.agent("ann").call("save", json!({})).unwrap();
+    assert_eq!(old.call("save", json!({})).unwrap_err().status, 403);
+}
+
+#[test]
 fn nothing_is_lost_on_the_way() {
     for seed in 0..4u64 {
         let mut state = seed;
@@ -365,7 +379,7 @@ fn nothing_is_lost_on_the_way() {
             let trouble = (0..below(4)).map(|_| [Trouble::Before, Trouble::After][below(2) as usize]).collect();
             w.hub.state().trouble = trouble;
             match below(4) {
-                0 => _ = agent.hook(json!({})),
+                0 => _ = agent.hook(json!({}), vec![], None),
                 1 => agent = w.agent("ann"),
                 _ => _ = agent.call("save", json!({})).unwrap(),
             }
@@ -418,7 +432,7 @@ fn a_team_loses_nothing() {
                 write(&agent, "shared", &(lines.join("\n") + "\n"));
                 w.hub.state().trouble = (0..below(4)).map(|_| [Trouble::Before, Trouble::After, Trouble::Late][below(3) as usize]).collect();
                 let done = match below(6) {
-                    0 => agent.hook(json!({})).or_else(|_| agent.call("save", json!({}))),
+                    0 => agent.hook(json!({}), vec![], None).or_else(|_| agent.call("save", json!({}))),
                     1 | 2 => land(&agent),
                     3 => {
                         agent = w.agent(NAMES[i]);
@@ -486,12 +500,14 @@ fn the_keeper_does_the_work_of_a_command() {
     write(&ann, "a", "1");
     let answer = ann.call("save", json!({ "note": "x" })).unwrap();
     assert_eq!((answer.reply.get("n"), w.hub.files()["a"].as_str()), (Some(&json!(1)), "1"));
-    ann.hook(json!({ "moment": "after" })).unwrap();
+    ann.hook(json!({ "moment": "after" }), vec![], None).unwrap();
     assert!(w.hub.state().sizes.len() > 2);
     // Only for those who the directory belongs to.
     let config = local::Config::read(ann.dir()).unwrap().unwrap();
-    local::Config { token: Some("token of bob".into()), ..config }.write(ann.dir()).unwrap();
+    let with = |token: Option<String>| local::Config { token, ..config.clone() }.write(ann.dir()).unwrap();
+    with(Some("token of bob".into()));
     let thief = w.agent("ann");
+    with(config.token.clone());
     assert!(thief.call("save", json!({})).unwrap_err().is("no_access"));
     bob.call("save", json!({})).unwrap();
 }

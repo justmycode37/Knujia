@@ -228,3 +228,87 @@ fn new_rules_count_for_what_waits_already() {
     world.settled();
     assert_eq!(world.trunk()["a.txt"], CODE.replace("one", "1"));
 }
+
+// --- What is tested gets less ---
+
+const RULES: &str = "if not documented(f):\n    fail(f)\nif too_long(f):\n    fail(f)\n";
+
+/// A project whose check runs `check.py`. Ann takes a rule out of that and lands, with ben there or not.
+fn weaker(ben_is_here: bool, people: &str) -> (World, crate::world::Agent, serde_json::Value) {
+    let world = World::with(&[("check.py", RULES), ("a.txt", CODE)]);
+    world.check("true check.py");
+    world.time_out();
+    if ben_is_here {
+        world.agent("ben").save();
+    }
+    let mut ann = world.agent("ann");
+    ann.start("No comments");
+    ann.write("check.py", &RULES[RULES.find("if too").unwrap()..]);
+    ann.save();
+    world.ran(Some(&ann), &[(true, None)]);
+    let handed = ann.ok("land", json!({ "summary": "No comments", "why": "Asked for.", "people": people }));
+    (world, ann, handed)
+}
+
+fn told_to_people(world: &World) -> Vec<String> {
+    world.column("SELECT people FROM changes WHERE people <> ''")
+}
+
+#[test]
+fn whoever_makes_the_checks_weaker_needs_the_yes_of_another_agent_and_people_read_it() {
+    let (world, _ann, handed) = weaker(true, "The comments are gone.");
+    assert_eq!(handed["waits_for"], "the check test, a review", "{handed:#}");
+    let told = "check.py, which a check runs, is different\nnot in it any more: if not documented(f):";
+    assert_eq!(handed["less_is_checked"][0].as_str(), Some(told), "{handed:#}");
+    let mut ben = world.agent("ben");
+    let job = ben.ok("start", json!({}));
+    assert_eq!(job["less_is_checked"][0].as_str(), Some(told), "{job:#}");
+    ben.ok("review", json!({ "verdict": "approve", "text": "They wished for that." }));
+    let _line = world.line();
+    world.settled();
+    assert_eq!(told_to_people(&world), ["The comments are gone.\nann took away something that kept mistakes out, and ben agreed."]);
+}
+
+#[test]
+fn a_rule_that_the_reviewer_puts_back_is_nothing_to_tell() {
+    let (world, _ann, _) = weaker(true, "The comments are gone.");
+    let mut ben = world.agent("ben");
+    ben.ok("start", json!({}));
+    ben.write("check.py", RULES);
+    ben.write("a.txt", "Something else\n");
+    ben.ok("review", json!({ "verdict": "approve", "text": "They want no comments, but nobody wished for fewer rules." }));
+    let _line = world.line();
+    world.settled();
+    assert_eq!((told_to_people(&world), world.trunk()["check.py"].as_str()), (vec!["The comments are gone.".to_string()], RULES));
+}
+
+#[test]
+fn whoever_is_alone_makes_the_checks_weaker_alone_but_people_read_it() {
+    let (world, mut ann, landed) = weaker(false, "");
+    assert_eq!(landed["landed"], "C3", "{landed:#}");
+    let told = told_to_people(&world);
+    assert_eq!(told, ["We look less closely now\nann took away something that kept mistakes out, and nobody else was there to say if that is right."]);
+    // It counts as something that people may read, and with more rules there is nothing to tell.
+    ann.start("Rules");
+    ann.write("check.py", RULES);
+    ann.save();
+    world.ran(Some(&ann), &[(true, None)]);
+    let landed = ann.land("The rules are back");
+    assert!(landed["landed"].is_string(), "{landed:#}");
+}
+
+#[test]
+fn people_make_the_checks_weaker_without_asking_anybody() {
+    let world = World::with(&[("test_a.py", "def test_adds():\n    assert add(1) == 2\n")]);
+    world.agent("ben").save();
+    let mut eva = world.person("eva");
+    eva.start("Fewer tests");
+    eva.remove("test_a.py");
+    assert!(eva.land("Fewer tests")["landed"].is_string());
+    let mut ann = world.agent("ann");
+    let back = ann.ok("undo", json!({ "what": "C3", "why": "We need it." }));
+    assert!(back["landed"].is_string(), "{back:#}");
+    // What brought a test takes it along again.
+    let back = ann.ok("undo", json!({ "what": "C4", "why": "We don't." }));
+    assert!(back["landed"].is_string(), "{back:#}");
+}

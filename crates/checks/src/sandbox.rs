@@ -52,7 +52,7 @@ fn walls_of(slot: &Slot) -> Walls {
     Walls {
         closed: [&[slot.person().into(), slot.dir().into()], slot.closed()].concat(),
         open: tools(slot.person()),
-        own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into(),
+        own: ["files", "home", "tmp"].map(|name| slot.dir().join(name)).into_iter().chain(slot.data.clone()).collect(),
         alive: Some(slot.dir().join("alive")),
         no_sockets: false,
     }
@@ -65,6 +65,7 @@ pub fn command(slot: &Slot) -> Command {
     confine(&mut command, &walls_of(slot));
     live_in(&mut command, &slot.dir().join("home"), &slot.dir().join("tmp"));
     command.current_dir(slot.files()).env(MARK, slot.dir()).envs([("CI", "1"), ("TZ", "UTC")]);
+    command.envs(slot.data.iter().map(|data| ("DATA", data)));
     command
 }
 
@@ -78,6 +79,8 @@ pub fn live_in(command: &mut Command, home: &Path, tmp: &Path) {
     command.env("HOME", home).env("CFFIXED_USER_HOME", home).env("xcrun_db", home.join(".xcrun_db")).env("TMPDIR", tmp).env("SHELL", "/bin/sh");
     // Without it, zsh has no here-documents.
     command.env("TMPPREFIX", tmp.join("zsh"));
+    // Chrome doesn't look at TMPDIR, and agents try pages in it.
+    command.env("MAC_CHROMIUM_TMPDIR", tmp);
     command.envs([("TERM", "dumb"), ("NO_COLOR", "1"), ("LANG", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })]);
 }
 

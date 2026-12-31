@@ -279,7 +279,7 @@ impl Project {
 
     /// What is wrong with this computer, for the person it belongs to. Nobody else can help.
     pub fn trouble(&self) -> Option<String> {
-        self.no_checks().or_else(|| self.failing(LONG))
+        self.damage().map(|damage| damage.says).or_else(|| self.no_checks()).or_else(|| self.failing(LONG))
     }
 
     fn no_checks(&self) -> Option<String> {

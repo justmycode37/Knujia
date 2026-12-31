@@ -52,6 +52,8 @@ pub struct Slot {
     dir: PathBuf,
     /// The files at the top of the snapshot. When they are the same, so are the dependencies.
     pub(crate) top: String,
+    /// A directory outside of the slot that the product keeps its data in.
+    pub data: Option<PathBuf>,
     /// Something has passed in here, so it is worth being copied.
     pub(crate) warm: AtomicBool,
 }
@@ -139,7 +141,7 @@ impl Slots {
         state.takes += 1;
         let take = state.takes;
         state.busy.insert(number, take);
-        Ok(Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), warm: AtomicBool::new(false) })
+        Ok(Slot { slots: self.clone(), number, dir: self.0.dir.join(number.to_string()), top: String::new(), data: None, warm: AtomicBool::new(false) })
     }
 }
 

@@ -6,6 +6,7 @@ use knujia_core::{Hash, Result, fail};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
 use rustix::io::{Errno, Result as Io};
+use rustix::time::ClockId;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -211,6 +212,17 @@ fn look_at(s: &rustix::fs::Stat) -> (What, Stat) {
 
 fn kind(mode: u32) -> Kind {
     if mode & 0o100 != 0 { Kind::Executable } else { Kind::File }
+}
+
+/// The time by the clock that stamps files. On Linux that is a slower one, which was 200 ms behind
+/// the usual one on a busy machine: long enough for an edit to look like the one before it.
+pub fn now() -> i64 {
+    #[cfg(target_os = "linux")]
+    let clock = ClockId::RealtimeCoarse;
+    #[cfg(not(target_os = "linux"))]
+    let clock = ClockId::Realtime;
+    let now = rustix::time::clock_gettime(clock);
+    nanos(now.tv_sec, now.tv_nsec as _)
 }
 
 fn nanos(s: i64, ns: i64) -> i64 {

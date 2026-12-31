@@ -445,6 +445,7 @@ version = "0.2.0"
 dependencies = [
  "knujia-core",
  "rustix",
+ "serde_json",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",

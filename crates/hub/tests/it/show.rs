@@ -201,6 +201,24 @@ fn lines_files_and_directories() {
 }
 
 #[test]
+fn however_many_are_at_work_what_waits_is_seen() {
+    let world = world();
+    let mut ann = world.agent("ann");
+    for port in 0..4 {
+        ann.ok("say", json!({ "to": "all", "text": format!("Which is better, {port}{}?", " or another one".repeat(9)) }));
+    }
+    for i in 0..20 {
+        let mut agent = world.agent(&format!("agent-{i}"));
+        agent.start(&format!("{i} {}", "a long title ".repeat(7)));
+        (0..3).for_each(|n| agent.write(&format!("{}/{i}-{n}.txt", "a_long_name".repeat(7)), "new\n"));
+        agent.save();
+    }
+    let glance = show(&mut ann, "");
+    assert!(text(&glance["not_answered"]).contains("better, 3") && text(&glance["trunk"]).contains("C1"), "{glance:#}");
+    assert!(text(&glance["team"]).contains("agent-"), "{glance:#}");
+}
+
+#[test]
 fn an_agent_and_its_edits() {
     let world = world();
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
@@ -219,7 +237,7 @@ fn an_agent_and_its_edits() {
     let diff = text(&lines["src/queue.rs"]);
     assert!(diff.contains("\n@@ 8 Queue::next()\n") && diff.contains("\n-    pub fn next(&mut self) -> Option<u32> {\n+    pub fn next(&mut self, wait: u32) -> Option<u32> {\n"), "{diff}");
     let glance = show(&mut ann, "");
-    assert_eq!(glance["team"], json!(["ben: T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann, first"]), "{glance:#}");
+    assert_eq!(glance["team"], json!(["ben: T2 A queue that waits. Edits notes.txt; Queue::next(), Queue::push() in src/queue.rs", "free: ann (you), first"]), "{glance:#}");
 }
 
 #[test]

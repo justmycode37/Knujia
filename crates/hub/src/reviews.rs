@@ -9,10 +9,10 @@ use crate::show::edits;
 use crate::{Topic, checking, landing, merging, talk, work};
 use knujia_core::commands::{Review, Verdict};
 use knujia_core::ids::SubmissionId;
-use knujia_core::objects::{Draft, diff_trees};
+use knujia_core::objects::{Draft, Source, diff_trees, find};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
-use knujia_core::{Result, err, reply};
+use knujia_core::{Hash, Result, err, reply};
 
 fn all(view: &View, s: SubmissionId) -> Result<Vec<Given>> {
     view.all("WHERE submission = ?1 ORDER BY at", (s,))
@@ -42,9 +42,28 @@ fn another_model_is_here(view: &View, s: &Submission) -> Result<bool> {
     Ok(team.iter().any(|a| differs(&a.model, &s.model) && view.project.is_here(&a.name)))
 }
 
-/// Whether it has all the approvals that the project wants. The word of a person is enough.
-pub fn approved(view: &View, s: &Submission) -> Result<bool> {
+/// How long work that makes the checks weaker waits for somebody else to come.
+const FOR_SOMEBODY: i64 = 10 * 60_000;
+
+/// How many approvals it needs. Whoever makes the checks weaker needs one in any project, if there
+/// is anybody who could give it.
+fn wanted(view: &View, s: &Submission) -> Result<usize> {
     let wanted = view.project.policy().approvals as usize;
+    if wanted > 0 || !s.detail.contains_key(WEAKER) {
+        return Ok(wanted);
+    }
+    for a in view.all::<Agent>("WHERE NOT person AND name <> ?1", (&s.agent,))? {
+        if view.project.is_here(&a.name) && may(view, &a.name, &a.model, s)? {
+            return Ok(1);
+        }
+    }
+    // The hub brings somebody in for it, unless that takes too long.
+    Ok((now() - s.at < FOR_SOMEBODY && crate::crew::can_grow(view)?) as usize)
+}
+
+/// Whether it has all the approvals that it needs. The word of a person is enough.
+pub fn approved(view: &View, s: &Submission) -> Result<bool> {
+    let wanted = wanted(view, s)?;
     // Anybody can write any name into a commit.
     if wanted == 0 || !s.detail.contains_key("origin") && is_person(view, &s.agent)? {
         return Ok(true);
@@ -72,16 +91,13 @@ fn is_person(view: &View, name: &str) -> Result<bool> {
 /// A submission that waits for a review which this agent may give: the one whose files it knows
 /// best, and of those the oldest.
 pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
-    let wanted = view.project.policy().approvals as usize;
-    if wanted == 0 {
-        return Ok(None);
-    }
     let mut best: Option<(i64, SubmissionId)> = None;
     for s in view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())? {
         let done = all(view, s.id)?.iter().any(|r| r.agent == who.name);
         if done || approved(view, &s)? || !may(view, &who.name, &who.model, &s)? {
             continue;
         }
+        let wanted = wanted(view, &s)?;
         let given = approvals(view, &s)?.unwrap_or(wanted);
         // Those who have gone silent lose their workspace, and so their place.
         let at_it: i64 = view.value("SELECT count(*) FROM workspaces WHERE review = ?1 AND state = 'active' AND agent <> ?2 AND id IN (SELECT workspace FROM agents)", (s.id, &who.name))?.unwrap_or(0);
@@ -138,6 +154,44 @@ pub fn open(tx: &Tx, who: &Caller, id: SubmissionId) -> Result<Workspace> {
     Ok(w)
 }
 
+// --- Work that makes the checks weaker ---
+
+/// Where a submission has what it takes away from the checks.
+pub const WEAKER: &str = "weaker";
+
+/// Finds out what a submission takes away from the checks, and keeps that with it. A person may do
+/// that, and what is taken back takes its tests along.
+pub fn note_weaker(tx: &Tx, s: &mut Submission) -> Result<()> {
+    let by_person = !s.detail.contains_key("origin") && is_person(tx, &s.agent)?;
+    let known = s.detail.shift_remove(WEAKER);
+    if !by_person && s.undoes.is_none() {
+        let read = |tree: Hash| move |path: &str| find(&**tx, tree, path)?.map(|file| Ok(tx.blob(file.hash)?.to_vec())).transpose();
+        let changed: Vec<String> = diff_trees(&**tx, s.base_tree, s.tree)?.into_iter().map(|d| d.path).collect();
+        let policy = tx.project.policy();
+        let checks: Vec<&str> = policy.checks.iter().map(|c| &*c.run).collect();
+        let found = knujia_code::weaker(&checks, &changed.iter().map(|p| &**p).collect::<Vec<_>>(), &read(s.base_tree), &read(s.tree))?;
+        if !found.is_empty() {
+            s.detail.insert(WEAKER.into(), found.into_iter().take(20).collect());
+        }
+    }
+    if known.as_ref() != s.detail.get(WEAKER) {
+        tx.run("UPDATE submissions SET detail = ?1 WHERE id = ?2", (&s.detail, s.id))?;
+    }
+    Ok(())
+}
+
+/// What people read about a change: what its agent wrote for them, and in the words of the hub if
+/// less is checked since then. Nobody else would tell them.
+pub fn for_people(view: &View, s: &Submission) -> Result<String> {
+    if !s.detail.contains_key(WEAKER) {
+        return Ok(s.people.clone());
+    }
+    let title = if s.people.trim().is_empty() { "We look less closely now" } else { s.people.trim() };
+    let yes = all(view, s.id)?.into_iter().find(|r| r.verdict == Verdict::Approve);
+    let who = yes.map_or("nobody else was there to say if that is right".into(), |r| format!("{} agreed", r.agent));
+    Ok(format!("{title}\n{} took away something that kept mistakes out, and {who}.", s.agent))
+}
+
 // --- What a reviewer gets to read ---
 
 /// Everything about the submission that somebody is on, except for what the files themselves say:
@@ -166,6 +220,7 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
     let undone = s.undoes.map(|id| view.get_change(id)).transpose()?;
     Ok(reply! {
         "review": format!("{} by {}: {}", s.id, s.agent, s.summary),
+        "less_is_checked": s.detail.get(WEAKER),
         "task": task.as_ref().map(|t| format!("{} {}", t.id, t.title)),
         "wish": goal.as_ref().or(task.as_ref()).map(|t| &t.wish),
         "spec": task.as_ref().map(|t| &t.spec),
@@ -178,7 +233,11 @@ pub fn describe(view: &View, w: &Workspace, id: SubmissionId) -> Result<Reply> {
         "checks": some(checks, 20),
         "known_here": talk::about(view, &files)?,
         "you_repaired": some(work::edited(view, w)?, 20),
-        "next": "Your directory holds the result. Run it and try to break it. What you can repair, repair right there. Then call review.",
+        "next": if s.detail.contains_key(WEAKER) {
+            "It takes away something that kept mistakes out: see less_is_checked. Say yes only if whoever wished for this wants that, or if it checked nothing any more. If not, put it back right there. Then look at the rest, and call review."
+        } else {
+            "Your directory holds the result. Run it and try to break it. What you can repair, repair right there. Then call review."
+        },
     })
 }
 
@@ -263,6 +322,7 @@ fn join(tx: &Tx, s: &Submission, w: &mut Workspace) -> Result<bool> {
     let (as_opened, _) = merging::merge(tx, &mut draft, &author, s.base_tree, s.tree, trunk)?;
     if as_opened == w.base_tree {
         tx.run("UPDATE submissions SET base = ?1, base_tree = ?2, tree = ?3, updated = ?4 WHERE id = ?5", (w.base, trunk, w.tree, now(), s.id))?;
+        note_weaker(tx, &mut tx.submission(s.id)?)?;
         return Ok(true);
     }
     // Another repair was faster. This one goes on top of it.
@@ -273,6 +333,7 @@ fn join(tx: &Tx, s: &Submission, w: &mut Workspace) -> Result<bool> {
     tx.put(&tx.pack(draft.new)?)?;
     if fits {
         tx.run("UPDATE submissions SET tree = ?1, updated = ?2 WHERE id = ?3", (tree, now(), s.id))?;
+        note_weaker(tx, &mut tx.submission(s.id)?)?;
         return Ok(true);
     }
     let before = w.clone();

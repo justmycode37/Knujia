@@ -104,6 +104,7 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Reply> {
         Ok(Some(reply! {
             "landed": change.id,
             "merged_with_others": merged.merged,
+            "less_is_checked": s.detail.get(reviews::WEAKER),
             "next": if left || a.more { "" } else { "Call start for the next thing." },
         }))
     })
@@ -167,7 +168,8 @@ fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool, de
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?6, ?9, ?10, ?11, ?12, ?13, ?14, 'open', ?15, ?16, ?16)",
         rusqlite::params![w.id, w.agent, model, w.task, w.undoes, w.tree, w.base, w.base_tree, words.summary, words.why, words.ruled_out, words.people, Json(words.proof), more, Json(detail), now()],
     )?);
-    let s = tx.submission(id)?;
+    let mut s = tx.submission(id)?;
+    reviews::note_weaker(tx, &mut s)?;
     tx.event("handed_in", &s.agent, id, &s.summary)?;
     tx.ring(Topic::Landing);
     Ok(s)
@@ -190,7 +192,8 @@ fn waiting(view: &View, s: &Submission, trunk: Hash, tree: Hash) -> Result<Reply
     if !reviews::approved(view, s)? {
         gates.push("a review".into());
     }
-    Ok(reply! { "handed_in": s.id, "waits_for": some(gates, 6), "held_up": view.project.trouble(), "next": "Don't wait for it: call start for the next thing. You will hear how it went." })
+    let weaker = s.detail.get(reviews::WEAKER);
+    Ok(reply! { "handed_in": s.id, "waits_for": some(gates, 6), "less_is_checked": weaker, "held_up": view.project.trouble(), "next": "Don't wait for it: call start for the next thing. You will hear how it went." })
 }
 
 /// The work is over, or there is something newer, so what was handed in of it doesn't count.
@@ -286,7 +289,7 @@ fn reopen(tx: &Tx, s: &Submission, by: &Change, undone: ChangeId) -> Result<()> 
 /// Every submission ends in here or in [`give_back`], once.
 fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Change> {
     let origin = origin(tx, s)?;
-    let detail = detail.and(reply! { "reviews": reviews::given(tx, s)?, "proof": &*s.proof, "origin": &origin, "undoes": s.undoes });
+    let detail = detail.and(reply! { "reviews": reviews::given(tx, s)?, "proof": &*s.proof, "origin": &origin, "undoes": s.undoes, "weaker": s.detail.get(reviews::WEAKER) });
     let change = tx.add_change(NewChange {
         kind: if s.undoes.is_some() { ChangeKind::Undo } else if s.detail.contains_key("origin") { ChangeKind::Import } else { ChangeKind::Land },
         tree,
@@ -297,7 +300,7 @@ fn put_on_trunk(tx: &Tx, s: &Submission, tree: Hash, detail: Reply) -> Result<Ch
         summary: s.summary.clone(),
         why: s.why.clone(),
         ruled_out: s.ruled_out.clone(),
-        people: s.people.clone(),
+        people: reviews::for_people(tx, s)?,
         detail: detail.0,
         at: None,
     })?;
@@ -376,7 +379,7 @@ fn told(state: Landing, detail: &Reply) -> Reply {
         Landing::Failed => "Repair it and land again. If you are sure that it wasn't your work, land it as it is: then the check gets another try.",
         _ => "What the reviewer would change is in your files, with undo you get rid of it. Land again when you agree.",
     };
-    let hidden = ["tested", "origin", "checks", "numbers"];
+    let hidden = ["tested", "origin", "checks", "numbers", reviews::WEAKER];
     let detail = detail.0.iter().filter(|(key, _)| !hidden.contains(&key.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     Reply(detail).and(reply! { "next": next })
 }

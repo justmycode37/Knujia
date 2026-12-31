@@ -117,7 +117,7 @@ fn a_message_reaches_everyone_it_concerns() {
     ann.save();
     ben.ok("start", json!({ "title": "Look at docs/c.txt" }));
     let to = |cid: &mut Agent, to: &str| say(cid, to, "Hello.")["to"].as_str().unwrap_or_default().to_string();
-    assert_eq!(to(&mut cid, "T2"), "ann");
+    assert_eq!(to(&mut cid, "T2"), "ann, first", "whoever is free may help");
     assert_eq!(to(&mut cid, "src/a.txt"), "ann");
     assert_eq!(to(&mut cid, "./src/"), "ann");
     assert_eq!(to(&mut cid, "src/**/*.txt"), "ann");
@@ -152,6 +152,10 @@ fn names_are_close_to_right() {
     let error = ann.fails("say", json!({ "to": "opus-miror", "text": "Hi." }));
     assert!(error.is("unknown_reader") && error.next[0].starts_with("Here now: opus-mirror (T2 Copy to GitHub), opus-land"), "{error:?}");
     assert!(ann.fails("say", json!({ "to": "opus", "text": "Hi." })).is("unknown_reader"), "that could be two");
+    // As people write it who have only read the description.
+    for (one, other) in [("agents", "all"), ("task:T2", "T2")] {
+        assert_eq!(say(&mut ann, one, "Hi.")["to"], say(&mut ann, other, "Hi.")["to"], "{one}");
+    }
     let error = ann.fails("say", json!({ "to": "lib/a.txt", "text": "Hi." }));
     assert!(error.is("no_such_path") && error.next[0].contains("src/a.txt"), "{error:?}");
     assert!(ann.fails("say", json!({ "text": "Hi." })).is("no_reader"));
@@ -519,6 +523,72 @@ fn a_persons_message_is_a_job_for_one() {
     say(&mut pat, "ann, ben", "Who is there?");
     let (ann, ben) = (news(&mut ann), news(&mut ben));
     assert!(has(&ann, "You answer them") && ben[0].ends_with("ann answers them."), "{ann:?} {ben:?}");
+}
+
+#[test]
+fn everybody_knows_who_they_are() {
+    let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
+    assert_eq!(ann.ok("start", json!({ "title": "Paint" }))["you"], "ann");
+    assert_eq!(ben.ok("start", json!({}))["you"], "ben");
+    assert!(has(&lines(&ben.ok("show", json!({})), "team"), "ben (you)"));
+    let error = ben.fails("say", json!({ "to": "ben", "text": "You take the roof." }));
+    assert!(error.code == "yourself" && error.message.contains("You are ben"), "{error:?}");
+}
+
+#[test]
+fn what_is_said_about_a_task_reaches_its_parts_and_whoever_is_free() {
+    let (world, [mut ann, mut ben, mut cam]) = team(["ann", "ben", "cam"]);
+    world.person("pat").ok("task", json!({ "title": "Paint the house" }));
+    let begun = ann.ok("start", json!({}));
+    let task = begun["task"].as_str().unwrap().split(' ').next().unwrap().to_string();
+    // Only one of them plans, and it knows for whom.
+    assert!(begun["free"].as_str().unwrap().contains("ben") && ben.ok("start", json!({}))["next"].as_str().unwrap().starts_with("ann says what"));
+    say(&mut ann, &task, "I paint the walls, ben the roof.");
+    assert!(has(&news(&mut ben), "ben the roof") && has(&news(&mut cam), "ben the roof"));
+    // Whoever is on a part of it is in it, and whoever does something else isn't.
+    ann.ok("task", json!({ "task": &task, "tasks": [{ "title": "The roof" }] }));
+    ben.ok("start", json!({}));
+    cam.start("Plant a tree");
+    news(&mut cam);
+    say(&mut ann, &task, "The roof is red.");
+    assert!(has(&news(&mut ben), "red") && news(&mut cam).is_empty());
+}
+
+#[test]
+fn when_everything_is_done_nobody_is_reminded_of_a_question() {
+    let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
+    ann.start("Paint");
+    say(&mut ann, "ben", "Which red?");
+    news(&mut ben);
+    assert!(has(&lines(&ben.start("Plant a tree"), "you_were_asked"), "Which red?"));
+    for who in [&mut ann, &mut ben] {
+        who.ok("task", json!({ "state": "done", "note": "Done." }));
+    }
+    assert!(ben.ok("start", json!({ "title": "Something else" }))["you_were_asked"].is_array(), "work goes on");
+    ben.ok("task", json!({ "state": "done", "note": "Done." }));
+    assert!(!ben.ok("start", json!({})).to_string().contains("Which red?"));
+}
+
+#[test]
+fn an_answer_is_one_also_without_naming_the_question() {
+    let (world, [mut ann, mut ben, mut cam]) = team(["ann", "ben", "cam"]);
+    let first = say(&mut ann, "ben", "Which port?");
+    // Before he has heard it, nothing he says is an answer.
+    say(&mut ben, "ann", "Hello.");
+    assert_eq!(world.state(&first["sent"]), "open");
+    news(&mut ben);
+    say(&mut ben, "cam", "I go on with the roof.");
+    say(&mut ben, "ann", "Why do you ask?");
+    assert_eq!(world.state(&first["sent"]), "open");
+    say(&mut ben, "all", "Everything is on port 80.");
+    assert_eq!(world.state(&first["sent"]), "answered");
+    assert!(has(&news(&mut ann), "ben to your M") && has(&news(&mut cam), "port 80"));
+
+    // Of two questions nobody can tell which one it answers.
+    let two = ["Red?", "Blue?"].map(|text| say(&mut ann, "ben", text)["sent"].clone());
+    news(&mut ben);
+    say(&mut ben, "ann", "Yes.");
+    assert!(two.iter().all(|id| world.state(id) == "open"));
 }
 
 #[test]

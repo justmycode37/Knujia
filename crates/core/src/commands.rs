@@ -106,9 +106,9 @@ words! {
     pub enum TaskWord { Open = "open", Done = "done", Cancelled = "cancelled" }
 }
 words! {
-    /// When a hook runs: before an agent edits something, after it did anything, and when it is
-    /// about to stop.
-    pub enum Moment { Before = "before", After = "after", End = "end" }
+    /// When a hook asks: after an agent did anything, and when it is about to stop. Not before: what
+    /// is said then reaches the agent only together with what the tool has done.
+    pub enum Moment { After = "after", End = "end" }
 }
 words! {
     pub enum Verdict { Approve = "approve", Changes = "changes" }
@@ -338,8 +338,6 @@ commands! {
     keep [Internal Desk] Keep {
         /// Set by a hook, which can tell the agent something at this moment.
         moment: Option<Moment>,
-        /// Before: what the agent is about to edit, such as src/a.rs:40-60.
-        about: Option<String>,
     }
 
     /// Where an agent is and what it has to know, for one that has just forgotten everything.

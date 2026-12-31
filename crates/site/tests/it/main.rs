@@ -27,7 +27,7 @@ use tower::ServiceExt;
 struct Site {
     hub: Arc<Hub>,
     app: Router,
-    _home: TempDir,
+    home: TempDir,
 }
 
 struct Answer {
@@ -40,7 +40,7 @@ impl Site {
     fn new() -> Site {
         let home = tempfile::tempdir().unwrap();
         let hub = Arc::new(Hub::open(home.path()).unwrap());
-        Site { app: router(hub.clone()).layer(Extension(Person(Some(ben())))), hub, _home: home }
+        Site { app: router(hub.clone()).layer(Extension(Person(Some(ben())))), hub, home }
     }
 
     async fn send(&self, request: Request<Body>) -> Response {
@@ -396,4 +396,35 @@ async fn a_full_disk_is_said_once() {
     assert!(page.matches("disk").count() == 1 && page.contains("It finds"), "{page}");
     stop.stop();
     line.join().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_damaged_project_is_not_hidden_and_offers_its_copy() {
+    let site = Site::new();
+    for name in ["p", "q"] {
+        Story::new(&site.hub, name, &["opus-1"]).made("opus-1", None, "It finds", Value::Null, now());
+    }
+    std::fs::write(site.home.path().join("hub/projects/r.db"), [7; 50_000]).unwrap();
+    let all = site.get("/").await.text;
+    assert!(all.contains("/p/p") && all.contains("/p/r") && seen(&all).contains("Something is wrong with it"), "{all}");
+    // Without a copy there is nothing to press.
+    let page = site.get("/p/r").await.text;
+    assert!(seen(&page).contains("There is no copy of it yet") && !page.contains("/p/r/back"), "{page}");
+    let said = site.post("/p/r/back", "").await;
+    assert_eq!((said.status, &*said.text), (StatusCode::CONFLICT, "There is no copy of it yet."));
+
+    let copies = site.home.path().join("hub/backups/projects");
+    std::fs::create_dir_all(&copies).unwrap();
+    std::fs::write(copies.join("r.db"), "").unwrap();
+    assert!(site.get("/p/r").await.text.contains("/p/r/back"));
+
+    // One that is open says it on the page that people look at anyway.
+    std::fs::write(copies.join("p.db"), "").unwrap();
+    assert!(!site.get("/p/p").await.text.contains("/p/p/back"));
+    let found = Err(knujia_core::err!("internal", "database disk image is malformed"));
+    site.hub.project("p").unwrap().went("team", &found);
+    let page = site.get("/p/p").await;
+    assert!(page.status == StatusCode::OK && page.text.contains("/p/p/back"), "{}", page.text);
+    assert_eq!(site.post("/p/p/back", "").await.status, StatusCode::NO_CONTENT);
+    assert!(site.hub.goes_back());
 }

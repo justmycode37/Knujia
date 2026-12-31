@@ -38,36 +38,39 @@ pub fn glance(look: &Look) -> Result<Reply> {
     let agents: Vec<Agent> = view.all("WHERE NOT person ORDER BY seen DESC LIMIT 200", ())?;
     let (mut team, mut free) = (vec![], vec![]);
     for a in agents.iter().filter(|a| view.project.is_here(&a.name)) {
+        let name = if a.name == look.who.name { format!("{} (you)", a.name) } else { a.name.clone() };
+        if a.workspace.is_none() {
+            free.push(name);
+            continue;
+        }
+        if team.len() >= 20 {
+            team.push(String::new());
+            continue;
+        }
         let Some(w) = work::current(view, &a.name)? else {
-            free.push(&a.name);
+            free.push(name);
             continue;
         };
         let edits = near::footprint(view, &w)?.in_words(3);
-        team.push(format!("{}: {}{}", a.name, doing(view, &w)?, if edits.is_empty() { String::new() } else { format!(". Edits {}", one_line(&edits, 300)) }));
+        team.push(format!("{name}: {}{}", work::doing(view, &w)?, if edits.is_empty() { String::new() } else { format!(". Edits {}", one_line(&edits, 300)) }));
     }
     if !free.is_empty() {
-        team.push(format!("free: {}", some(free, 10)));
+        team.push(format!("free: {}", some(&free, 10)));
     }
     let landing: Vec<Submission> = view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())?;
     let goals: Vec<Task> = view.all("WHERE wish <> '' AND state IN ('open', 'taken') ORDER BY id LIMIT 50", ())?;
     let open: Vec<Task> = view.all("WHERE state = 'open' ORDER BY priority DESC, id LIMIT 100", ())?;
     let last: Vec<Change> = view.all("ORDER BY id DESC LIMIT 5", ())?;
     let asked: Vec<Message> = view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())?;
+    let open_lines: Vec<String> = open.iter().enumerate().map(|(i, t)| if i < 10 { tasks::line(view, t, false) } else { Ok(String::new()) }).collect::<Result<_>>()?;
     Ok(reply! {
-        "team": look.fit(team, 20, ""),
         "landing": look.fit(landing.iter().map(|s| format!("{} by {}: {}", s.id, s.agent, one_line(&s.summary, 120))), 8, ""),
         "not_answered": look.fit(asked.iter().map(|m| said(m, |text| one_line(text, 160))), 6, ""),
         "wished_for": look.fit(goals.iter().map(|t| format!("{} {}", t.id, one_line(&t.title, 120))), 8, ""),
-        "open": look.fit(open.iter().map(|t| tasks::line(view, t, false)).collect::<Result<Vec<_>>>()?, 10, ""),
+        "open": look.fit(open_lines, 10, ""),
         "trunk": look.fit(last.iter().map(change_line), 5, "show C1.."),
-    })
-}
-
-fn doing(view: &View, w: &Workspace) -> Result<String> {
-    Ok(match (w.review, w.task) {
-        (Some(s), _) => format!("reviews {s} {}", one_line(&view.submission(s)?.summary, 100)),
-        (None, Some(t)) => format!("{t} {}", one_line(&view.task(t)?.title, 100)),
-        (None, None) => "edits that belong to no task yet".into(),
+        // The longest comes last, so that it takes no room from what waits for somebody.
+        "team": look.fit(team, 20, ""),
     })
 }
 
@@ -96,7 +99,7 @@ pub fn agent(look: &Look, name: &str) -> Result<Reply> {
 /// What somebody is on, and their edits.
 fn workspace(look: &Look, w: &Workspace) -> Result<Reply> {
     let state = if w.state == WorkState::Active { String::new() } else { format!(", {}", w.state) };
-    let mut reply = reply! { "on": format!("{}: {}{state}", w.id, doing(look.view, w)?), "note": short(&w.note, 1200) };
+    let mut reply = reply! { "on": format!("{}: {}{state}", w.id, work::doing(look.view, w)?), "note": short(&w.note, 1200) };
     let last: Option<Submission> = look.view.first("WHERE workspace = ?1 ORDER BY id DESC LIMIT 1", (w.id,))?;
     reply.put("landing", last.and_then(|s| match s.state {
         Landing::Open => Some(format!("{} is in line", s.id)),

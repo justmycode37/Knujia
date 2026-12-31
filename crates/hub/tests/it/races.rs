@@ -52,3 +52,21 @@ fn landing_again_while_the_line_moves_replaces_or_follows() {
     check(&world, 0);
     all_there(&world, 12);
 }
+
+#[test]
+fn whoever_asks_at_the_same_moment_gets_another_task() {
+    let world = World::new();
+    let tasks: Vec<_> = (0..32).map(|i| json!({ "title": format!("Build part {i}") })).collect();
+    world.person("eve").ok("task", json!({ "tasks": tasks }));
+    let got = std::sync::Mutex::new(vec![]);
+    at_once(&world, 8, |who, _| {
+        let task = who.ok("start", json!({}))["task"].clone();
+        got.lock().unwrap().push(task.to_string());
+        who.write(&format!("{}-{}", who.who.name, got.lock().unwrap().len()), "x\n");
+        who.land("One");
+    });
+    let mut got = got.into_inner().unwrap();
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), 32, "{got:#?}");
+}

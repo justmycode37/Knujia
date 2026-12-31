@@ -43,6 +43,8 @@ A snapshot is a tree of directories, each known by the hash of its entries (`cor
 
 A project has four rules (`core/policy.rs`): `checks`, `approvals`, `agents` (how many the hub keeps at work by itself) and `mirror`. The hub decides everything else.
 
+**What is tested never gets less in silence.** Only people change the checks, but what a check runs is in the files, and whoever can't get through it could take it away there. So the hub looks at what a submission takes away (`knujia_code::weaker`): something else in the script, the target of the Makefile or the script of package.json that a check runs, or a test that is gone or skipped. New tests, and tests that say something else, moved, got another name or went together with what they tested, are everyday life. Such work needs the yes of one other agent in any project, who reads first what got weaker, and people read a sentence of the hub about it, whatever the author wrote. If nobody else is there, it lands, and the sentence says so. On the last 18,647 commits of ten public projects it would have spoken up 253 times, in 1.4 of 100.
+
 ## The eight words
 
 `core/commands.rs` says what each takes. What isn't obvious from there:
@@ -52,7 +54,7 @@ A project has four rules (`core/policy.rs`): `checks`, `approvals`, `agents` (ho
 - **land** always takes the work, or says why not in a way that can be acted on. If trunk has changed a function since, and the work has begun to call it as it was, nothing collides and it is broken all the same: `land` brings trunk in and says which lines those are. Landing it again as it is goes through.
 - **undo** without a word goes to the last state that was saved on purpose and is different from now. Of a checkpoint it changes the directory; of a change, trunk.
 - **task** splits a big task: the parts are what it needs, so it comes up again when all are done. Whoever is on a task, made it, or is a person says what became of it; only a person gives up a goal.
-- **say** to a file or directory stays there: `start` gives it to whoever works there later (`known_here`), at most five, the nearest first. An answer that isn't a question takes its place.
+- **say** to a file or directory stays there: `start` gives it to whoever works there later (`known_here`), at most five, the nearest first. An answer that isn't a question takes its place. What is said to a task that somebody is on reaches everyone on its parts, and whoever is free. Whoever has read a single open question to them and says something plain to its asker has answered it, also without `reply_to`.
 - **show** finds out by itself what is meant: a function comes with its reasons, its users and who is changing it, an id with its story, and other words are a search through code, changes, tasks and messages. At most about 1,500 tokens; what is left out is counted, with the words to get it. *Why* is found by going back through the versions of the file, so nothing is stored for it, and it follows renames and moves.
 
 A **review** is work like any other: the reviewer gets a workspace with the submission's result, and what it edits there is its repair.
@@ -79,7 +81,7 @@ How things stand with a submission or a task replaces what the reader hasn't hea
 The hub remembers for every agent which version of which file, and which lines, it has seen (`seen`): what the hub gave it, what it landed itself, and what its program read (the hook reports it).
 So it hears of a new signature, and of what is gone or moved, if it has read it or begun to call it; of a changed body only if it has looked at just that, or edits it; never of comments, formatting, or private parts of a file that it doesn't edit (`mind.rs`).
 `near.rs` does the same for work that hasn't landed: two agents in one function, one calling what the other changes, or edits that won't merge.
-Both hear it once, and again only if it gets worse. Silence means: as before.
+Both hear it once, and again only if it gets worse or the other one notes something new with `save`. Silence means: as before.
 After `recall`, and when a new conversation begins, the hub forgets what the agent has read and been told, so it hears again what is still so.
 
 ## An agent's directory follows its work
@@ -132,10 +134,10 @@ A request or an answer carries contents up to 8 MB. What is missing goes with `b
 - **Blame.** One pass counts. To be blamed takes two failures of the same snapshot, and a trunk that passes. A check that does both is flaky: nobody is blamed, and mending it becomes a task. If trunk itself fails, repairing it becomes the most urgent task. A check that measures passes if its goal is met, or if trunk doesn't meet it either and the number isn't more than 5% worse.
 - **Trouble of the computer.** A full disk, no memory, a program that was killed or a sandbox that doesn't start say nothing about the work, so nothing is written down. The line pauses and tries again, later each time, and the person hears it in one sentence (`Project::trouble`), as they do when data are damaged, or no copy or Git has worked for an hour.
 - **Given back.** Work that collides, fails or needs changes goes to its author once, with both sides, the output or the words of the reviewer, in the directory where it was made. If that agent is gone, it is a task for the others.
-- **The crew.** If a person wants something and nobody is there, the hub starts Claude Code, Codex or Antigravity itself. The whole program runs behind one wall (`checks::confine`), with a home in its agent's directory: it sees the person's tools and a copy of its own sign-in, and nothing else of theirs, of the hub or of other agents. `crew::look` compares what should be with what is, with every tick: whoever ends too early goes on in the same conversation, and whoever has nothing to do costs nothing. No program outlives its hub, and the next hub goes on with their conversations.
-- **The product.** `Project::preview` gives an address for any state of it. The state itself says how it is started: the line `web:` in `Procfile`, a script `dev` or `start` in `package.json`, or just an `index.html`. It runs as long as somebody looks, under another host name than the site's.
+- **The crew.** If a person wants something and nobody is there, the hub starts Claude Code, Codex or Antigravity itself. The whole program runs behind one wall (`checks::confine`), with a home in its agent's directory: it sees the person's tools, and nothing else of theirs, of the hub or of other agents. Of the person's sign-in it gets what lets it in for a while, never what renews that (`crew::signin`), so nothing ever has to come back out. When it runs out, the hub asks the person's own program a small question, outside of the walls: that renews it as always, and the agent goes on in its conversation. Antigravity has nothing that is only good for a while, so it gets nothing. `crew::look` compares what should be with what is, with every tick: whoever ends too early goes on in the same conversation, and whoever has nothing to do costs nothing. No program outlives its hub, and the next hub goes on with their conversations.
+- **The product.** `Project::preview` gives an address for any state of it. The state itself says how it is started: the line `web:` in `Procfile`, a script `dev` or `start` in `package.json`, or just an `index.html`. It runs as long as somebody looks, under another host name than the site's. What it remembers is in the directory in `DATA`, and outlives every version. Another state than now gets a copy.
 - **A hub that ends.** Whoever waits is sent away without an answer and asks the next hub with the same id. The answer to a call is stored in the same transaction as what the call did, so nothing happens twice, and nobody notices a restart.
-- **Housekeeping.** Once a day a project is checked as a whole, copied, and cleaned of old answers, checkpoints of more than two weeks, and objects that no row in any table names. So a new table that refers to objects only has to store their hashes. A damaged project says so and leaves the others alone; `knujia restore` puts its copy in place.
+- **Housekeeping.** Once a day a project is checked as a whole, copied, and cleaned of old answers, checkpoints of more than two weeks, and objects that no row in any table names. So a new table that refers to objects only has to store their hashes. A damaged project says so and leaves the others alone; `knujia restore` puts its copy in place, and so does a button on its page: `projects/<name>.back` notes the wish, the hub begins again in the same process, and does it before anybody opens the project.
 - **Git.** Every landing goes to the project's repository in `hub/git`, and from there to `mirror`. What people push comes in as work like any other; a newer push replaces one that didn't get through, and one that nobody wants is joined without its contents, or it would come again. A change that came from Git remembers its commit, so the same trunk has the same commits everywhere. Leaving Knujia is `git clone`.
 - **Merging** (`core/merge.rs`). By lines first. If that conflicts, had to guess, or broke a file that was valid on both sides, `code` tries it by meaning. What it can't be sure of is a conflict.
 
@@ -149,8 +151,9 @@ Bodies are packets (`core/wire.rs`): a JSON head and file contents behind it. Pl
 | `POST /api/join` | person | `{project, name?, model?, client?, session?}` → `{agent, model, token}` |
 | `POST /api/projects` | person | `{}` → `{projects}`; `{create}` → `{created}` |
 | `POST /api/link` | person | → `{url}`: opening it once signs a browser in: a cookie to look, and a token in the site's storage to do something |
-| `POST /api/code` | person | → `{code}`: six digits for another device, good once, for two minutes and five tries |
+| `POST /api/code` | person | → `{code}`: six digits for another device, good once, for two minutes. After a wrong try everybody waits a second |
 | `POST /api/login` | anyone | `{code}` → `{token}`. In a browser it is `/in?code=…` |
+| `POST /api/logout` | person | Every other computer and browser of this person has to come in again, and the agents there: → `{signed_out}`. The hub's own computer stays |
 | `POST /api/p/<project>/<command>` | agent, person | `Request` → `Response` |
 | `POST /api/p/<project>/blobs`, `/fetch` | agent, person | contents → `{}`; `{blobs: [hash]}` → contents |
 | `POST /api/p/<project>/gone` | agent | the program it ran in has ended → `{}` |
@@ -164,6 +167,7 @@ Bodies are packets (`core/wire.rs`): a JSON head and file contents behind it. Pl
 ~/.knujia/hub/hub.db                 tokens
 ~/.knujia/hub/git/<project>.git/     the project for Git
 ~/.knujia/hub/slots/<project>/<n>/   where checks run
+~/.knujia/hub/data/<project>/        what the product remembers. It belongs to the person
 ~/.knujia/hub/previews/<project>/    where the product runs for people who look at it
 ~/.knujia/hub/backups/, damaged/     a copy of everything, a day old at most, and what restore replaced
 ~/.knujia/hub/hub.log, hub.pid       the hub is whoever has hub.pid locked

@@ -28,9 +28,9 @@ use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -121,12 +121,9 @@ impl Server {
         })
     }
 
-    /// A token for a person who may do everything. The one they have stays if it is still good.
+    /// A token for the person whose computer this is. The one they have stays if it is still good.
     pub fn person(&self, name: &str, known: Option<&str>) -> Result<String> {
-        match known {
-            Some(token) if self.access.who(token).is_some_and(|id| id.who.person) => Ok(token.into()),
-            _ => self.access.let_in(None, &Caller { name: name.into(), person: true, ..Caller::default() }),
-        }
+        self.access.own(name, known)
     }
 
     /// Ends [`Server::run`], as a signal does.
@@ -211,15 +208,19 @@ impl Server {
         _ = tokio::time::timeout(LAST_CALL, connection).await;
     }
 
-    async fn site(&self, mut request: Request<Body>, with: &With) -> axum::response::Response {
-        if let Some(answer) = self.sign_in(&request) {
+    async fn site(&self, request: Request<Body>, with: &With) -> axum::response::Response {
+        let (head, body) = request.into_parts();
+        if let Some(answer) = self.sign_in(&head).await {
             return answer;
         }
+        let mut request = Request::from_parts(head, body);
+        // Before it is asked who this is, so that nobody who is signed out meanwhile stays.
+        let out = self.access.out.subscribe();
         let who = self.visitor(&request);
         request.extensions_mut().insert(Person(who));
         let answer = TowerToHyperService::new(with.site.clone()).call(request).await.unwrap_or_else(|never| match never {});
         match access::text(answer.headers(), CONTENT_TYPE).starts_with("text/event-stream") {
-            true => answer.map(|body| Body::new(UntilTheEnd::new(body, self.ends.subscribe()))),
+            true => answer.map(|body| Body::new(UntilTheEnd::new(body, self.ends.subscribe(), out))),
             false => answer,
         }
     }
@@ -243,6 +244,17 @@ impl Server {
         let mut trouble = HashMap::new();
         let mut lines = JoinSet::new();
         for round in 0u64.. {
+            // Whoever works with it now works for nothing, and nobody would find it to stop it.
+            if self.pid.is_lost(&self.dir.join("hub.pid")) {
+                log("the home of this hub is gone, so it ends");
+                self.end();
+                break;
+            }
+            if self.hub.goes_back() {
+                log("a project goes back to its copy, so the hub begins again");
+                self.end();
+                break;
+            }
             let server = self.clone();
             let names = self.work(&self.beside, move || {
                 server.trim_log()?;
@@ -404,7 +416,7 @@ fn tell(error: Error) -> Error {
     if error.message.contains("disk is full") || error.message.contains("No space left") {
         return db::disk_full();
     }
-    if db::is_damaged(&error.message) {
+    if db::is_damaged(&error) {
         return db::damaged(&["the file of the project can't be read".into()]);
     }
     err!("internal", "Something broke in the hub (error {number} in its log).").status(500).next("Try again. If it stays, tell the person.")
@@ -427,6 +439,16 @@ impl Pid {
         file.set_len(0)?;
         file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
         Ok(Pid(file))
+    }
+
+    /// Whether the file at this path isn't the one we have locked any more: somebody has deleted the
+    /// home, and maybe another hub has begun a new one in its place.
+    fn is_lost(&self, path: &Path) -> bool {
+        match (std::fs::metadata(path), self.0.metadata()) {
+            (Ok(there), Ok(ours)) => (there.dev(), there.ino()) != (ours.dev(), ours.ino()),
+            (Err(e), _) => e.kind() == io::ErrorKind::NotFound,
+            _ => false,
+        }
     }
 
     fn clear(&self) {

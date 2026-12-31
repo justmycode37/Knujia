@@ -114,13 +114,26 @@ pub fn close(tx: &Tx, id: MessageId) -> Result<()> {
     Ok(())
 }
 
-/// Questions of other agents that this one has read and not answered.
+/// Questions of other agents that this one has read and not answered. Once everything is done,
+/// nobody waits for an answer to what was asked before that.
 pub fn forgotten(view: &View, who: &str) -> Result<Vec<String>> {
     let open: Vec<Message> = view.all(
-        "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.read IS NOT NULL AND r.rank = ?2 ORDER BY messages.id DESC LIMIT 3",
+        "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.read IS NOT NULL AND r.rank = ?2
+           AND (EXISTS (SELECT 1 FROM tasks WHERE state IN ('open', 'taken')) OR messages.at >= (SELECT coalesce(max(updated), 0) FROM tasks))
+         ORDER BY messages.id DESC LIMIT 3",
         (who, talk::rank::ANSWER),
     )?;
     open.iter().filter(|m| view.project.is_here(&m.sender)).map(|m| talk::line(view, m, who, talk::MOST_OF_OLD)).collect()
+}
+
+/// What somebody answers who says something to these without naming a message: the question that one
+/// of them has asked, and that they have read. If there are more, nobody can tell which.
+pub fn meant<'a>(view: &View, who: &Caller, mut readers: impl Iterator<Item = &'a String>) -> Result<Option<Message>> {
+    let mut open: Vec<Message> = view.all(
+        "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.at IS NOT NULL AND r.rank = ?2",
+        (&who.name, talk::rank::ANSWER),
+    )?;
+    Ok(open.pop().filter(|m| open.is_empty() && readers.any(|name| *name == m.sender)))
 }
 
 /// Looks after what is due. Costs nothing if nothing is.

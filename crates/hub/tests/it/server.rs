@@ -1,6 +1,7 @@
 //! The hub as a process, over real connections.
 
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::routing::get;
 use crate::world::Agent;
 use knujia_core::Hash;
@@ -326,7 +327,7 @@ fn a_link_signs_in_a_browser_once() {
 
 /// A site that says who somebody is.
 fn names() -> Router {
-    let name = |person: axum::Extension<Person>| async move { person.name().unwrap_or("nobody").to_string() };
+    let name = |person: axum::Extension<Person>| async move { person.0.0.map_or("nobody".into(), |who| who.name) };
     Router::new().route("/", get(name).post(name))
 }
 
@@ -350,6 +351,41 @@ fn whoever_has_only_the_cookie_can_look_and_nothing_else() {
     // A name that leads to this computer for a moment.
     let elsewhere = hub.raw(&request("GET", "/", &format!("host: evil.example\r\n{cookie}"), b"")).unwrap();
     assert_eq!(elsewhere.body, b"nobody");
+}
+
+#[test]
+fn whoever_has_a_lost_computer_is_out() {
+    // A page that stays open and never says anything.
+    let open = || async {
+        let (say, page) = http_body_util::channel::Channel::<Bytes>::new(1);
+        tokio::spawn(async move { std::future::pending::<()>().await; drop(say) });
+        ([("content-type", "text/event-stream")], Body::new(page))
+    };
+    let hub = Running::with(With { site: names().route("/live", get(open)), here: None });
+    let ours = hub.agent("ann");
+    let login = || {
+        let code = hub.post("/api/code", &hub.person, &json!({})).json()["code"].clone();
+        hub.send("POST", "/api/login", "", json!({ "code": code }).to_string().as_bytes()).json()["token"].as_str().unwrap().to_string()
+    };
+    let (lost, laptop) = (login(), login());
+    let agent = |by: &str| hub.post("/api/join", by, &json!({ "project": "p" })).json()["token"].as_str().unwrap().to_string();
+    let (theirs, mine) = (agent(&lost), agent(&laptop));
+    let link = hub.post("/api/link", &hub.person, &json!({})).json()["url"].as_str().unwrap().to_string();
+    let (cookie, _) = signed_in(&hub.send("GET", &link, "", b""));
+    let mut page = hub.connect();
+    page.write_all(&request("GET", "/live", &format!("host: {}\r\nconnection: close\r\n{cookie}", hub.at), b"")).unwrap();
+    assert!(page.read(&mut [0; 1000]).unwrap() > 0);
+
+    assert_eq!(hub.post("/api/logout", &ours, &json!({})).status, 403);
+    assert_eq!(hub.post("/api/logout", &laptop, &json!({})).json(), json!({ "signed_out": 2 }));
+    // It comes to its end, and doesn't only pause.
+    page.read_to_end(&mut vec![]).unwrap();
+    assert_eq!(hub.send("GET", "/", &cookie, b"").body, b"nobody");
+    let home = hub.stop();
+    let hub = Running::at(home, With::default());
+    let status = |token: &str, path: &str| hub.post(path, token, &json!({})).status;
+    assert_eq!([&lost, &laptop].map(|person| status(person, "/api/projects")), [401, 200]);
+    assert_eq!([&theirs, &mine, &ours].map(|agent| status(agent, "/api/p/p/show")), [401, 200, 200]);
 }
 
 #[test]
@@ -422,6 +458,22 @@ fn a_damaged_project_does_not_hurt_the_others_and_comes_back() {
 }
 
 #[test]
+fn a_copy_that_can_not_be_had_does_not_keep_the_hub_from_beginning() {
+    let hub = Running::new();
+    hub.agent("ann");
+    let home = hub.stop();
+    let projects = home.path().join("hub/projects");
+    std::fs::create_dir_all(home.path().join("hub/backups/projects/p.db")).unwrap();
+    // The one that has no copy at all, and one whose copy can't be read.
+    for name in ["gone.back", "p.back"] {
+        std::fs::write(projects.join(name), "").unwrap();
+    }
+    let hub = Running::at(home, With::default());
+    assert_eq!(hub.call(&hub.person, "start", json!({})).status, 200);
+    assert!(!projects.join("p.back").exists() && !projects.join("gone.back").exists() && !projects.join("gone.db").exists());
+}
+
+#[test]
 fn checks_end_with_the_hub_and_begin_again_with_the_next() {
     let hub = Running::new();
     hub.agent("ann");
@@ -455,7 +507,7 @@ fn what_fails_beside_the_work_can_be_told() {
     hub.agent("ann");
     hub.call(&hub.person, "policy", json!({ "set": { "mirror": { "remote": "/nowhere/there.git" } } })).reply();
     let hub = Running::at(hub.stop(), With::default());
-    soon("the trouble", || hub.project().failing(Duration::ZERO).is_some_and(|said| said.contains("/nowhere/there.git")));
+    soon("the trouble", || hub.project().failing(Duration::ZERO).is_some_and(|said| said.contains("in Git")));
 }
 
 #[test]
@@ -469,12 +521,14 @@ fn six_digits_let_another_computer_in() {
     let first = code();
     let token = login(&first).json()["token"].as_str().unwrap().to_string();
     assert_eq!(hub.post("/api/projects", &token, &json!({})).status, 200);
-    // Once, and not after five wrong ones.
     assert_eq!(login(&first).status, 403);
+    // Whoever keeps guessing doesn't use them up, but has to wait each time.
     let right = code();
     let wrong = if right == "000000" { "000001" } else { "000000" };
-    (0..5).for_each(|_| assert_eq!(login(wrong).status, 403));
-    assert_eq!(login(&right).status, 403);
+    let begun = Instant::now();
+    (0..7).for_each(|_| assert_eq!(login(wrong).status, 403));
+    assert!(begun.elapsed() >= Duration::from_millis(6 * 50));
+    assert_eq!(login(&right).status, 200);
     // A phone types them into a page. Other websites can't use them up before.
     let right = code();
     for site in ["cross-site", "same-site"].repeat(3) {
@@ -482,6 +536,8 @@ fn six_digits_let_another_computer_in() {
         assert!(!hub.send("GET", &format!("/in?code={right}"), &from, b"").headers.contains("set-cookie: "));
         assert_eq!(hub.send("POST", "/api/login", &from, json!({ "code": right }).to_string().as_bytes()).status, 403);
     }
+    // Only a link has its code in the path, and a picture on any page can have such an address.
+    assert!(!hub.send("GET", &format!("/in/{right}"), "", b"").headers.contains("set-cookie: "));
     signed_in(&hub.send("GET", &format!("/in?code={right}"), "sec-fetch-site: same-origin\r\n", b""));
 }
 

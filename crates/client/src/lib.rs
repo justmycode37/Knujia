@@ -8,7 +8,7 @@ mod program;
 mod slips;
 
 use connection::{Connection, new_id};
-use desk::{Desk, Pace};
+use desk::{Desk, Errand};
 use knujia_core::commands::{self, Mark};
 use knujia_core::paths::check_path;
 use knujia_core::reply::Reply;
@@ -120,34 +120,31 @@ impl Client {
     /// The whole round trip of a command: edits to the hub, the command, and the directory to where
     /// it should be then.
     pub fn call(&self, command: &str, args: Value) -> Result<Answer> {
-        let me = self.me()?;
-        let is_desk = commands::find(command)?.is(Mark::Desk);
-        let id = new_id();
-        if is_desk && let Some(answer) = self.by_keeper(me, command, &args, &id, Pace::Patient) {
-            return answer;
+        let (me, errand, id) = (self.me()?, Errand::new(command, args), new_id());
+        match self.run(me, &errand, &id) {
+            Err(e) if e.status == 401 && let Some(name) = &me.agent => self.run(&self.come_back(me, name)?, &errand, &id),
+            answer => answer,
         }
-        me.call(command, args, &id)
     }
 
     /// Asks for news in the middle of an agent's work, and saves on the way. Fails at once if the
-    /// hub doesn't answer, because the agent waits.
-    pub fn hook(&self, args: Value) -> Result<Answer> {
+    /// hub doesn't answer, because the agent waits. `touched` are the only files that were just
+    /// edited, if that is known.
+    pub fn hook(&self, args: Value, read: Vec<Read>, touched: Option<Vec<String>>) -> Result<Answer> {
         let Some(me) = self.me.get() else { fail!("not_joined", "This agent hasn't joined yet.") };
-        let id = new_id();
-        match self.by_keeper(me, "keep", &args, &id, Pace::Quick) {
-            Some(answer) => answer,
-            None => me.desk.trip("keep", args, &id, Pace::Quick),
-        }
+        self.run(me, &Errand { quick: true, read, touched, ..Errand::new("keep", args) }, &new_id())
     }
 
     /// The hub on this computer watches the directory, so it is quicker with everything than a
-    /// process that has just begun. `None` if there is nobody who does that.
-    fn by_keeper(&self, me: &Me, command: &str, args: &Value, id: &str, pace: Pace) -> Option<Result<Answer>> {
-        if !local::is_local(&self.config.hub) {
-            return None;
+    /// process that has just begun. If there is nobody who does that, this process does the work.
+    fn run(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
+        if local::is_local(&self.config.hub) && commands::find(&errand.command)?.is(Mark::Desk) {
+            match keeper::ask(&me.desk.link, &me.dir, errand, id) {
+                Err(e) if e.is("no_keeper") => {}
+                answer => return answer,
+            }
         }
-        let answer = keeper::ask(&me.desk.link, &me.dir, command, args, id, pace);
-        (!answer.as_ref().is_err_and(|e| e.is("no_keeper"))).then_some(answer)
+        me.call(errand.clone(), id)
     }
 
     /// The agent has this answer in front of it. News in others is given again.
@@ -194,7 +191,7 @@ impl Client {
 
     /// Lets a new agent in: a name, a token, and a directory.
     fn join(&self) -> Result<Me> {
-        let Who { name, model, client, session } = &self.who;
+        let Who { name, session, .. } = &self.who;
         let agents = agents_dir(&self.project_dir);
         let known = session.as_ref().map(|session| local::session_agent(&self.project_dir, session)).transpose()?.flatten();
         // Another process may have been here first. A name says more than the conversation, which
@@ -204,20 +201,8 @@ impl Client {
         {
             return Ok(me);
         }
-        #[derive(Deserialize)]
-        struct Joined {
-            agent: String,
-            token: String,
-        }
         let Config { hub, project, .. } = &self.config;
-        let mut args = json!({ "project": project });
-        for (key, value) in [("name", name), ("model", model), ("client", client), ("session", session)] {
-            if let Some(value) = value {
-                args[key] = value.as_str().into();
-            }
-        }
-        let link = Connection::new(hub, &person_token(hub)?)?;
-        let Joined { agent, token } = serde_json::from_slice(&link.post("join", "", &serde_json::to_vec(&args)?, Duration::ZERO)?)?;
+        let Joined { agent, token } = self.let_in(name.as_deref())?;
         check_name(&agent)?;
         let dir = agents.join(&agent);
         let config = Config { hub: hub.clone(), project: project.clone(), agent: Some(agent.clone()), token: Some(token.clone()) };
@@ -231,6 +216,35 @@ impl Client {
         keeper::remember(&self.project_dir, hub)?;
         Me::new(Some(agent), dir, &self.config, &token)
     }
+
+    /// The hub doesn't know this agent's token any more, because the person has signed out this
+    /// computer, or the hub has lost its tokens. When the person has access again, the agent has too.
+    fn come_back(&self, me: &Me, name: &str) -> Result<Me> {
+        // Another process of this agent may have been quicker.
+        if local::agent_token(&me.dir)?.is_none_or(|token| token == me.token) {
+            let token = self.let_in(Some(name))?.token;
+            Config { agent: Some(name.into()), token: Some(token), ..self.config.clone() }.write(&me.dir)?;
+        }
+        Me::agent(&self.project_dir, &self.config, name)?.ok_or_else(|| err!("no_access", "{name} has no token.").status(401))
+    }
+
+    fn let_in(&self, name: Option<&str>) -> Result<Joined> {
+        let (Config { hub, project, .. }, Who { model, client, session, .. }) = (&self.config, &self.who);
+        let mut args = json!({ "project": project });
+        for (key, value) in [("name", name), ("model", model.as_deref()), ("client", client.as_deref()), ("session", session.as_deref())] {
+            if let Some(value) = value {
+                args[key] = value.into();
+            }
+        }
+        let link = Connection::new(hub, &person_token(hub)?)?;
+        Ok(serde_json::from_slice(&link.post("join", "", &serde_json::to_vec(&args)?, Duration::ZERO)?)?)
+    }
+}
+
+#[derive(Deserialize)]
+struct Joined {
+    agent: String,
+    token: String,
 }
 
 impl Me {
@@ -247,29 +261,23 @@ impl Me {
         Ok(Me { agent, dir, token: token.into(), desk })
     }
 
-    fn call(&self, command: &str, args: Value, id: &str) -> Result<Answer> {
+    fn call(&self, errand: Errand, id: &str) -> Result<Answer> {
         let desk = &self.desk;
-        let wait = wait_of(&args);
-        if !commands::find(command)?.is(Mark::Desk) {
-            return desk.ask(command, args, id, wait);
+        if !commands::find(&errand.command)?.is(Mark::Desk) {
+            return desk.ask(errand, id);
         }
-        if wait.is_zero() {
-            return desk.trip(command, args, id, Pace::Patient);
+        if errand.wait().unwrap_or_default().is_zero() {
+            return desk.trip(errand, id);
         }
         // Nobody else could use the directory while this waits, so it waits without it.
-        desk.trip("keep", json!({}), &new_id(), Pace::Patient)?;
-        let mut answer = desk.ask(command, args, id, wait)?;
-        match desk.trip("keep", json!({}), &new_id(), Pace::Patient) {
+        desk.trip(Errand::keep(), &new_id())?;
+        let mut answer = desk.ask(errand, id)?;
+        match desk.trip(Errand::keep(), &new_id()) {
             Ok(after) => answer.reply = answer.reply.and(after.reply),
             Err(e) => answer.reply.put("directory", format!("It is not up to date yet, the next command tries again. {}", e.message)),
         }
         Ok(answer)
     }
-}
-
-/// How long a command wants to wait for something to happen.
-fn wait_of(args: &Value) -> Duration {
-    Duration::from_secs(args.get("wait_s").and_then(Value::as_u64).unwrap_or_default().min(3600))
 }
 
 /// Where the directories of a project's agents are.
@@ -333,44 +341,36 @@ impl Person {
 
     /// Lets the person use this hub from here, with the code that `code` gave them elsewhere.
     pub fn log_in(hub: &str, code: &str) -> Result<Person> {
-        #[derive(Deserialize)]
-        struct Known {
-            token: String,
-        }
-        let Known { token } = serde_json::from_slice(&Person::with(hub, "")?.link.post("login", "", &serde_json::to_vec(&json!({ "code": code }))?, Duration::ZERO)?)?;
+        let token: String = Person::with(hub, "")?.link.ask("login", json!({ "code": code }), "token")?;
         local::save_token(hub, &token)?;
         Person::with(hub, &token)
     }
 
     /// Six digits that let this person in on another computer, once and soon.
     pub fn code(&self) -> Result<String> {
+        self.link.ask("code", json!({}), "code")
+    }
+
+    /// Every other computer and browser of this person has to come in again. Says how many it were.
+    pub fn sign_out_others(&self) -> Result<usize> {
         #[derive(Deserialize)]
-        struct Code {
-            code: String,
+        struct Done {
+            signed_out: usize,
         }
-        Ok(serde_json::from_slice::<Code>(&self.link.post("code", "", b"{}", Duration::ZERO)?)?.code)
+        Ok(serde_json::from_slice::<Done>(&self.link.post("logout", "", b"{}", Duration::ZERO)?)?.signed_out)
     }
 
     pub fn projects(&self) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Projects {
-            projects: Vec<String>,
-        }
-        Ok(serde_json::from_slice::<Projects>(&self.link.post("projects", "", b"{}", Duration::ZERO)?)?.projects)
+        self.link.ask("projects", json!({}), "projects")
     }
 
     /// An address that shows the website to this person, once and soon.
     pub fn link(&self) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Link {
-            url: String,
-        }
-        Ok(self.hub.clone() + &serde_json::from_slice::<Link>(&self.link.post("link", "", b"{}", Duration::ZERO)?)?.url)
+        Ok(self.hub.clone() + &self.link.ask::<String>("link", json!({}), "url")?)
     }
 
     pub fn create_project(&self, name: &str) -> Result<()> {
-        self.link.post("projects", "", &serde_json::to_vec(&json!({ "create": name }))?, Duration::ZERO)?;
-        Ok(())
+        self.link.ask::<Value>("projects", json!({ "create": name }), "").map(drop)
     }
 
     /// From now on this directory belongs to the project.

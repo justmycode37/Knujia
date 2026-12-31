@@ -5,6 +5,9 @@
 //! on trunk it knows how that has gone on. Whenever trunk has moved, the changes since then are
 //! looked at one by one: which functions did they change, and which of those has the agent read,
 //! edited, or begun to call?
+//!
+//! As long as its directory still has the old version, only what its own edits rely on is said. What
+//! it has merely read may change again before it matters, so that comes with the new version.
 
 use crate::hub::Ctx;
 use crate::project::{Tx, View};
@@ -24,7 +27,7 @@ use std::sync::Arc;
 /// For which state of trunk and of its own work each agent has heard everything. Whoever holds the
 /// lock is the only one who tells that agent something, as programs run several hooks at once.
 #[derive(Default)]
-pub struct Told(Mutex<HashMap<String, Arc<Mutex<Option<(ChangeId, Hash)>>>>>);
+pub struct UpToDate(Mutex<HashMap<String, Arc<Mutex<Option<(ChangeId, Hash)>>>>>);
 
 /// The agent has read these parts of files, in its own directory.
 pub fn read(ctx: &Ctx, read: &[Read]) -> Result<()> {
@@ -36,19 +39,32 @@ pub fn read(ctx: &Ctx, read: &[Read]) -> Result<()> {
         let w = work::current(view, &ctx.who.name)?;
         let mut known = vec![];
         for r in read.iter().take(MANY) {
-            if find(view, head.tree, &r.path)?.is_some_and(|file| file.hash == r.hash) {
-                known.push((r, head.id));
+            let at = if find(view, head.tree, &r.path)?.is_some_and(|file| file.hash == r.hash) {
+                head.id
             } else if let Some(w) = &w
                 && find(view, w.tree, &r.path)?.is_some()
             {
-                known.push((r, w.base));
+                w.base
+            } else {
+                // Anything else is no part of the project, such as what a build has made.
+                continue;
+            };
+            let (first, last) = r.lines.unwrap_or((0, 0));
+            let same = view.value::<i64>(
+                "SELECT 1 FROM seen s JOIN paths p ON p.id = s.path WHERE s.agent = ?1 AND p.path = ?2 AND s.first = ?3 AND s.last = ?4 AND s.hash = ?5 AND s.at >= ?6 AND s.heard = 0",
+                (&ctx.who.name, &r.path, first, last, r.hash, at),
+            )?;
+            if same.is_none() {
+                known.push((r, at));
             }
-            // Anything else is no part of the project, such as what a build has made.
         }
         Ok(known)
     })?;
+    if known.is_empty() {
+        return Ok(());
+    }
     ctx.project.write(|tx| known.iter().try_for_each(|(r, at)| remember(tx, &ctx.who.name, r, *at, false)))?;
-    ctx.project.told.forget(&ctx.who.name);
+    ctx.project.up_to_date.forget(&ctx.who.name);
     Ok(())
 }
 
@@ -63,13 +79,14 @@ fn remember(tx: &Tx, who: &str, r: &Read, at: ChangeId, heard: bool) -> Result<(
     Ok(())
 }
 
-/// What it has written itself and landed, it has in its head too. Up to its base: what others did to
-/// the same files after that, it may not have heard.
-pub fn wrote(tx: &Tx, s: &Submission) -> Result<()> {
+/// What it has written itself and landed, it has in its head too. Up to its base, or up to the
+/// landed change when nothing else landed in between.
+pub fn wrote(tx: &Tx, s: &Submission, change: ChangeId) -> Result<()> {
     let files = diff_trees(&**tx, s.base_tree, s.tree)?;
     let few = files.len() <= MANY;
+    let at = if s.base.0 + 1 == change.0 { change } else { s.base };
     let mut written = files.into_iter().filter(|_| few).filter_map(|d| Some(Read { path: d.path, hash: d.after?.hash, lines: None }));
-    written.try_for_each(|r| remember(tx, &s.agent, &r, s.base, false))
+    written.try_for_each(|r| remember(tx, &s.agent, &r, at, false))
 }
 
 /// Its conversation is over, or was shortened. So it has to hear again who is in its way, too.
@@ -79,7 +96,7 @@ pub fn forget(tx: &Tx, who: &str) -> Result<()> {
     Ok(())
 }
 
-impl Told {
+impl UpToDate {
     fn of(&self, who: &str) -> Arc<Mutex<Option<(ChangeId, Hash)>>> {
         self.0.lock().entry(who.into()).or_default().clone()
     }
@@ -151,7 +168,7 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>, answer: &Reply) -> Result<()>
     if ctx.who.person {
         return Ok(());
     }
-    let told = ctx.project.told.of(who);
+    let told = ctx.project.up_to_date.of(who);
     let mut told = told.lock();
     let found = ctx.project.read(|view| {
         let head = view.head()?;
@@ -174,7 +191,7 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>, answer: &Reply) -> Result<()>
             for path in &found.paths {
                 tx.run("UPDATE seen SET at = ?1 WHERE agent = ?2 AND path = ?3", (now.0, who, tx.path_id(path)?))?;
             }
-            found.now_known.iter().try_for_each(|r| remember(tx, who, r, now.0, true))?;
+            found.learned.iter().try_for_each(|r| remember(tx, who, r, now.0, true))?;
             if let Some(text) = say(&found.items, has_it, |id| brought.start.is_some_and(|start| id > start) && brought.end.is_some_and(|end| id <= end)) {
                 talk::tell(tx, "", &[who], &text, None)?;
             }
@@ -192,12 +209,12 @@ struct Found {
     paths: Vec<String>,
     moved: Vec<(String, String)>,
     /// What the agent knows once it has heard this.
-    now_known: Vec<Read>,
+    learned: Vec<Read>,
 }
 
 impl Found {
     fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.moved.is_empty() && self.now_known.is_empty()
+        self.paths.is_empty() && self.moved.is_empty() && self.learned.is_empty()
     }
 }
 
@@ -208,7 +225,9 @@ fn look(view: &View, who: &str, base: ChangeId, head: &Change, collides: &[&str]
     let mut found = Found { paths: stale(view, who)?, ..Found::default() };
     let mut paths: BTreeSet<String> = found.paths.iter().cloned().collect();
     // Its own edits rely on things too, also on some it hasn't read.
-    let mine = work::current(view, who)?.map(|w| near::footprint(view, &w)).transpose()?;
+    let w = work::current(view, who)?;
+    let is_behind = w.as_ref().is_some_and(|w| w.base != head.id);
+    let mine = w.map(|w| near::footprint(view, &w)).transpose()?;
     if base < head.id && mine.as_ref().is_some_and(|mine| !mine.files.is_empty()) {
         let changed = diff_trees(view, view.get_change(base)?.tree, head.tree)?;
         if changed.len() <= MANY {
@@ -219,13 +238,13 @@ fn look(view: &View, who: &str, base: ChangeId, head: &Change, collides: &[&str]
     while let Some((path, seen)) = todo.pop() {
         let since = seen.iter().map(|s| s.at).chain(mine.is_some().then_some(base)).min().unwrap_or(base);
         let steps = steps(view, &path, who, since)?;
-        let concerns = Concerns { view, path: &path, seen: &seen, mine: mine.as_deref(), base, collides: collides.contains(&&*path) };
+        let concerns = Concerns { view, path: &path, seen: &seen, mine: mine.as_deref(), base, is_behind, collides: collides.contains(&&*path) };
         // The last time, as it may have come back in between.
         if let Some(gone) = steps.iter().rev().find(|s| s.after.is_none())
             && find(view, head.tree, &path)?.is_none()
         {
             let edits = mine.as_ref().is_some_and(|m| m.has(&path));
-            if seen.iter().any(|s| s.at >= gone.change.id) || !edits && seen.is_empty() {
+            if seen.iter().any(|s| s.at >= gone.change.id) || !edits && (is_behind || seen.is_empty()) {
                 continue;
             }
             let concern = if edits { Concern::Edits } else { Concern::Skimmed };
@@ -237,13 +256,17 @@ fn look(view: &View, who: &str, base: ChangeId, head: &Change, collides: &[&str]
                 found.paths.push(to.clone());
                 todo.push((to, seen));
             }
-            found.now_known.extend(gone.before.map(|hash| Read { path, hash, lines: None }));
+            found.learned.extend(gone.before.map(|hash| Read { path, hash, lines: None }));
             continue;
         }
         if let Some((item, known)) = concerns.about(&steps, head)? {
             found.items.push(item);
-            found.now_known.extend(known);
+            found.learned.extend(known);
         }
+    }
+    if is_behind {
+        // What it has read is looked at again when it gets the new version.
+        found.paths.clear();
     }
     found.items.sort_by_key(|item| (item.concern, std::cmp::Reverse(item.by.id)));
     Ok(found)
@@ -303,6 +326,8 @@ struct Concerns<'a> {
     seen: &'a [Seen],
     mine: Option<&'a near::Footprint>,
     base: ChangeId,
+    /// Its directory doesn't have the newest trunk.
+    is_behind: bool,
     /// The agent has just been shown both versions of the places that collide.
     collides: bool,
 }
@@ -347,7 +372,7 @@ impl Concerns<'_> {
             if let Some(change) = all.into_iter().find(|c| c.name == name).filter(|c| concern.wants(c)) {
                 let mut text = self.in_a_few_words(&change, steps[first].before, now)?;
                 if concern == Concern::Calls {
-                    text += &self.used_in(&name)?.map_or(String::new(), |place| format!(" (you use it in {place})"));
+                    text += &self.used_in(&change)?.map_or(String::new(), |place| format!(" (you use it in {place})"));
                 }
                 said.push(Said { concern, text, change });
                 by = by.max(latest);
@@ -386,6 +411,7 @@ impl Concerns<'_> {
         if known.is_some_and(|known| known >= step.change.id) {
             return Ok(None);
         }
+        let why = why.filter(|_| !self.is_behind);
         let mine = self.mine.filter(|_| step.change.id > self.base);
         if mine.is_some_and(|mine| mine.edits(self.path, &change.name)) {
             return Ok(Some(Concern::Edits));
@@ -395,24 +421,24 @@ impl Concerns<'_> {
         }
         // Whoever leaves the file as it is has no use for its private parts.
         let has_use = self.mine.is_some_and(|mine| mine.has(self.path)) || change.public;
-        if has_use && !body && change.kind != Kind::Section && mine.is_some() && self.used_in(&change.name)?.is_some() {
+        if has_use && !body && change.kind != Kind::Section && mine.is_some() && self.used_in(change)?.is_some() {
             return Ok(Some(Concern::Calls));
         }
         Ok(why.filter(|why| has_use || *why == Concern::Read))
     }
 
     /// Where the agent has begun to use it.
-    fn used_in(&self, name: &str) -> Result<Option<String>> {
-        self.mine.map_or(Ok(None), |mine| mine.calls(self.view, self.path, name))
+    fn used_in(&self, change: &SymbolChange) -> Result<Option<String>> {
+        self.mine.map_or(Ok(None), |mine| mine.calls(self.view, self.path, change))
     }
 
     fn in_a_few_words(&self, change: &SymbolChange, before: Option<Hash>, now: Hash) -> Result<String> {
         let text = change.to_string();
         let name = near::called(&change.name, change.kind);
         Ok(match &change.change {
-            // Nobody wants to compare two long lines.
             // The text of a constant. Whoever needs it reads it.
             What::Signature { .. } if change.kind == Kind::Value && text.len() > 100 => format!("{name} is another one"),
+            // Nobody wants to compare two long lines.
             What::Signature { after, .. } if text.len() > 160 => format!("{name} is now {}", short(after, 200)),
             What::Removed => {
                 let old = self.view.outline(self.path, before)?;
@@ -427,6 +453,9 @@ impl Concerns<'_> {
     /// The same where only lines are known.
     fn lines_concern(&self, step: &Step) -> Result<Option<Concern>> {
         let mut concern = None;
+        if self.is_behind && !self.mine.is_some_and(|mine| mine.has(self.path)) {
+            return Ok(None);
+        }
         for s in self.seen.iter().filter(|s| s.at < step.change.id) {
             let hit = match (s.lines, step.after) {
                 (None, _) | (_, None) => true,
@@ -493,11 +522,6 @@ pub fn moment(ctx: &Ctx, a: &Keep) -> Result<Reply> {
     let mut reply = Reply::default();
     match a.moment {
         None => return Ok(reply),
-        Some(Moment::Before) => {
-            if let Some(about) = &a.about {
-                near::before(ctx, about)?;
-            }
-        }
         Some(Moment::After) => {}
         Some(Moment::End) => {
             reply.put("before_you_stop", left_behind(ctx)?);
@@ -514,7 +538,8 @@ fn left_behind(ctx: &Ctx) -> Result<Option<String>> {
     let text = ctx.project.read(|view| {
         let Some(w) = work::current(view, who)? else { return Ok(None) };
         let handed_in = view.value::<i64>("SELECT 1 FROM submissions WHERE workspace = ?1 AND state = 'open'", (w.id,))?.is_some();
-        if handed_in {
+        let told = view.value::<i64>("SELECT 1 FROM told WHERE workspace = ?1 AND other = ?1 AND what = 'end'", (w.id,))?.is_some();
+        if handed_in || told {
             return Ok(None);
         }
         let edited = near::footprint(view, &w)?.in_words(3);
@@ -552,7 +577,7 @@ fn unanswered(ctx: &Ctx) -> Result<Vec<String>> {
 pub fn recall(ctx: &Ctx) -> Result<Reply> {
     let who = &ctx.who.name;
     ctx.project.write(|tx| forget(tx, who))?;
-    ctx.project.told.forget(who);
+    ctx.project.up_to_date.forget(who);
     ctx.project.read(|view| {
         let mut reply = reply! { "you": who };
         match work::current(view, who)? {
@@ -565,9 +590,6 @@ pub fn recall(ctx: &Ctx) -> Result<Reply> {
                 if let Some(spec) = there.get("spec").and_then(|s| s.as_str()).filter(|s| s.chars().count() > SPEC) {
                     let rest = w.task.map(|id| format!("\n(show {id} has the rest)")).unwrap_or_default();
                     there.put("spec", short(spec, SPEC) + &rest);
-                }
-                if w.has_edits() {
-                    there.put("saved", "All your edits are saved, and in your directory.");
                 }
                 reply = reply.and(there);
             }

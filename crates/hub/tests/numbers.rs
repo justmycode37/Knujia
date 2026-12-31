@@ -113,7 +113,6 @@ fn hooks() {
         }
     }
     show("after an edit", times);
-    show("before an edit", agents.iter_mut().enumerate().map(|(i, a)| a.call(&project, "keep", json!({ "moment": "before", "about": format!("{}:38-39", path(50_000 + i / 5)) }), &[], vec![]).1).collect());
     show("after a read", agents.iter_mut().enumerate().map(|(i, a)| a.call(&project, "keep", after(), &[], reads(30_000 + i, 1)).1).collect());
     show("after anything else", (0..5).flat_map(|_| agents.iter_mut().map(|a| a.call(&project, "keep", after(), &[], vec![]).1).collect::<Vec<_>>()).collect());
 

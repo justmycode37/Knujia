@@ -37,16 +37,13 @@ fn after(agent: &mut Agent) -> Vec<String> {
     news(&agent.ok("keep", json!({ "moment": "after" })))
 }
 
-fn before(agent: &mut Agent, about: &str) -> Vec<String> {
-    news(&agent.ok("keep", json!({ "moment": "before", "about": about })))
-}
-
 fn news(reply: &Value) -> Vec<String> {
     reply["news"].as_array().into_iter().flatten().map(|n| n.as_str().unwrap().to_string()).collect()
 }
 
 const NONE: [&str; 0] = [];
 const TRUNK: &str = "Changed on trunk (save brings it in)";
+const NOW: &str = "Not as you know it any more";
 
 #[test]
 fn an_agent_hears_once_that_a_function_is_not_as_it_has_read_it() {
@@ -55,9 +52,10 @@ fn an_agent_hears_once_that_a_function_is_not_as_it_has_read_it() {
     ann.look("src/queue.rs", None);
     assert_eq!(after(&mut ann), NONE);
     lands(&world, "src/queue.rs", "next(&mut self)", "next(&mut self, wait: u64)");
-    let line = "src/queue.rs: Queue::next() takes wait: u64 too";
-    assert_eq!(after(&mut ann), [format!("{TRUNK}, C3 by ben, Ben was here: {line}")]);
-    // Not again: not with the next tool, not when her directory gets it, and not after she reads it again.
+    // As long as she only has read it, what is in her directory is what counts.
+    assert_eq!(after(&mut ann), NONE);
+    assert_eq!(news(&ann.save()), [format!("{NOW}, C3 by ben: src/queue.rs: Queue::next() takes wait: u64 too")]);
+    // Not again: not with the next tool, and not after she reads it again.
     assert_eq!(after(&mut ann), NONE);
     assert_eq!(news(&ann.save()), NONE);
     ann.look("src/queue.rs", None);
@@ -97,7 +95,7 @@ fn what_doesnt_matter_is_never_said() {
 }
 
 #[test]
-fn a_changed_body_matters_to_whoever_has_looked_at_just_that_or_is_about_to_edit_it() {
+fn a_changed_body_matters_to_whoever_has_looked_at_just_that_or_edits_it() {
     let world = world();
     let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
     ann.look("src/queue.rs", Some((11, 13)));
@@ -105,13 +103,13 @@ fn a_changed_body_matters_to_whoever_has_looked_at_just_that_or_is_about_to_edit
     after(&mut ann);
     after(&mut cid);
     lands(&world, "src/queue.rs", "self.jobs.pop()", "self.jobs.pop_front()");
-    let line = format!("{TRUNK}, C3 by ben, Ben was here: src/queue.rs: inside Queue::next()");
-    assert_eq!(after(&mut ann), [line.as_str()]);
+    assert_eq!(news(&ann.save()), [format!("{NOW}, C3 by ben: src/queue.rs: inside Queue::next()")]);
     assert_eq!(after(&mut cid), NONE);
-    assert_eq!(before(&mut cid, "src/queue.rs:16-17"), NONE);
-    assert_eq!(before(&mut cid, "src/queue.rs:12-12"), [line.as_str()]);
-    assert_eq!(before(&mut cid, "src/queue.rs:12-12"), NONE);
-    assert_eq!(before(&mut ann, "src/queue.rs:11-12"), NONE);
+    replace(&mut cid, "src/queue.rs", "queue.len()", "queue.jobs.len()");
+    assert_eq!(after(&mut cid), NONE);
+    replace(&mut cid, "src/queue.rs", "-> Option<Job> {\n", "-> Option<Job> {\n        self.check();\n");
+    assert_eq!(after(&mut cid), [format!("{TRUNK}, C3 by ben, Ben was here: src/queue.rs: inside Queue::next()")]);
+    assert_eq!(after(&mut cid), NONE);
 }
 
 #[test]
@@ -131,6 +129,23 @@ fn whoever_calls_something_hears_that_it_changed_even_without_having_read_it() {
     lands(&world, "src/queue.rs", ", max: usize)", ")");
     cid.write("src/list.rs", "fn go(list: Vec<u8>) {\n    list.drain(..);\n}\n");
     assert_eq!(after(&mut cid), NONE);
+}
+
+#[test]
+fn a_name_that_means_something_else_is_no_use_of_a_function() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    // Another language, a variable, a parameter, and a function of its own.
+    ann.write("tools/a.py", "import queue\n\nprint(queue.drain(1))\n");
+    ann.write("src/b.rs", "use crate::queue;\n\nfn b() {\n    let drain = queue::Queue::new();\n    drain(1);\n}\n");
+    ann.write("src/c.rs", "use crate::queue;\n\nfn c(drain: &queue::Queue) {\n    drain.push(1);\n}\n");
+    ann.write("src/d.rs", "use crate::queue::Queue;\n\nfn drain(queue: Queue) {}\n\nfn d(queue: Queue) {\n    drain(queue);\n}\n");
+    after(&mut ann);
+    lands(&world, "src/queue.rs", "drain(queue: &mut Queue)", "drain(queue: &mut Queue, max: usize)");
+    assert_eq!(after(&mut ann), NONE);
+    ann.write("src/e.rs", "use crate::queue;\n\nfn e(q: &mut queue::Queue) {\n    queue::drain(q);\n}\n");
+    let heard = after(&mut ann);
+    assert!(heard.len() == 1 && heard[0].contains("(you use it in src/e.rs:4)"), "{heard:?}");
 }
 
 #[test]
@@ -162,14 +177,14 @@ fn files_that_moved_or_are_gone_are_named() {
     ben.remove("src/main.rs");
     ben.write("src/jobs/queue.rs", &text);
     ben.land("Tidy up");
-    let heard = after(&mut ann);
+    let heard = news(&ann.save());
     assert_eq!(heard.len(), 1, "{heard:?}");
     for part in ["src/queue.rs is src/jobs/queue.rs now", "src/main.rs is gone", "src/jobs/queue.rs: Queue::push() takes first: bool too"] {
         assert!(heard[0].contains(part), "{part}: {heard:?}");
     }
     assert_eq!(after(&mut ann), NONE);
     lands(&world, "src/jobs/queue.rs", "pub fn next(&mut self)", "pub fn take(&mut self)");
-    assert_eq!(after(&mut ann), [format!("{TRUNK}, C4 by ben, Ben was here: src/jobs/queue.rs: Queue::next() is Queue::take() now")]);
+    assert_eq!(news(&ann.save()), [format!("{NOW}, C4 by ben: src/jobs/queue.rs: Queue::next() is Queue::take() now")]);
 }
 
 #[test]
@@ -185,7 +200,7 @@ fn a_file_that_went_back_and_forth_is_found_where_it_is() {
         ben.write(to, &text);
         ben.land("Moved");
     }
-    let heard = after(&mut ann);
+    let heard = news(&ann.save());
     assert!(heard.len() == 1 && heard[0].ends_with("src/queue.rs is src/b.rs now"), "{heard:?}");
 }
 
@@ -197,11 +212,11 @@ fn without_a_language_there_are_lines_and_a_document_has_sections() {
     ann.look("docs/idea.md", None);
     after(&mut ann);
     lands(&world, "schema.sql", "g\n", "G\n");
-    assert_eq!(after(&mut ann), NONE);
+    assert_eq!(news(&ann.save()), NONE);
     lands(&world, "schema.sql", "b\n", "B\nB\n");
-    assert_eq!(after(&mut ann), [format!("{TRUNK}, C4 by ben, Ben was here: schema.sql: line 2-3")]);
+    assert_eq!(news(&ann.save()), [format!("{NOW}, C4 by ben: schema.sql: line 2-3")]);
     lands(&world, "docs/idea.md", "Ten.", "Eight.");
-    assert_eq!(after(&mut ann), [format!("{TRUNK}, C5 by ben, Ben was here: docs/idea.md: inside Words")]);
+    assert_eq!(news(&ann.save()), [format!("{NOW}, C5 by ben: docs/idea.md: inside Words")]);
 }
 
 #[test]
@@ -215,13 +230,15 @@ fn two_in_the_same_function_both_hear_it_once_and_again_only_if_it_gets_worse() 
     replace(&mut cid, "src/queue.rs", "queue.len()", "queue.jobs.len()");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
     // The same function, and it merges.
-    assert_eq!(before(&mut cid, "src/queue.rs:12-12"), ["ann is changing Queue::next() in src/queue.rs right now, not landed yet. ann is on T2 Work of ann: Queue::next() gets a limit"]);
     replace(&mut cid, "src/queue.rs", "fn next(&mut self)", "fn next(&mut self, wait: u64)");
-    // Cid knows already, so only Ann hears it.
-    assert_eq!(after(&mut cid), NONE);
+    assert_eq!(after(&mut cid), ["ann is changing Queue::next() in src/queue.rs too. ann is on T2 Work of ann: Queue::next() gets a limit"]);
     assert_eq!(after(&mut ann), ["cid is changing Queue::next() in src/queue.rs too. cid is on T3 Work of cid"]);
     replace(&mut cid, "src/queue.rs", "wait: u64)", "wait: u8)");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
+    // What she does next concerns him now, too. The same note again says nothing.
+    ann.ok("save", json!({ "note": "Queue::next() gets no limit" }));
+    ann.ok("save", json!({ "note": "Queue::next() gets no limit" }));
+    assert_eq!((after(&mut cid), after(&mut ann)), (vec!["ann is on T2 Work of ann: Queue::next() gets no limit".to_string()], vec![]));
     // Now it doesn't merge any more.
     replace(&mut cid, "src/queue.rs", "self.jobs.pop()", "self.look();\n        self.jobs.pop()");
     assert_eq!(after(&mut cid), ["Your edits and those of ann don't merge: Queue::next() in src/queue.rs"]);
@@ -339,22 +356,30 @@ fn whoever_has_landed_doesnt_hear_who_was_in_their_way() {
 }
 
 #[test]
-fn one_calls_what_the_other_is_changing() {
+fn that_one_calls_what_the_other_changes_is_news_once_it_is_on_trunk() {
     let world = world();
     let (mut ann, mut cid) = (at_work(&world, "ann"), at_work(&world, "cid"));
     replace(&mut ann, "src/main.rs", "    start();", "    start();\n    queue::drain(&mut q);");
-    assert_eq!(after(&mut ann), NONE);
     replace(&mut cid, "src/queue.rs", "drain(queue: &mut Queue)", "drain(queue: Queue)");
-    assert_eq!(after(&mut cid), ["ann has begun to use drain() as it was, in src/main.rs:5. ann is on T2 Work of ann"]);
-    assert_eq!(after(&mut ann), ["cid is changing what you use in src/main.rs:5, not landed yet: drain(queue: Queue) -> usize, was drain(queue: &mut Queue) -> usize (src/queue.rs). cid is on T3 Work of cid"]);
-    // Another signature is news for her, but for him nothing has changed.
-    replace(&mut cid, "src/queue.rs", "drain(queue: Queue)", "drain(queue: Queue, max: usize)");
-    assert_eq!(after(&mut cid), NONE);
-    let heard = after(&mut ann);
-    assert!(heard.len() == 1 && heard[0].contains("max: usize"), "{heard:?}");
-    // When it lands she knows it already, but now it is true.
-    replace(&mut cid, "src/queue.rs", "queue.len()", "0");
     assert_eq!((after(&mut cid), after(&mut ann)), (vec![], vec![]));
+    cid.land("Drain takes all");
+    let heard = after(&mut ann);
+    assert!(heard.len() == 1 && heard[0].contains("drain(queue: Queue) -> usize, was drain(queue: &mut Queue) -> usize (you use it in src/main.rs:5)"), "{heard:?}");
+}
+
+#[test]
+fn a_function_that_is_handed_on_from_elsewhere_is_not_gone() {
+    let world = world();
+    let mut ann = at_work(&world, "ann");
+    replace(&mut ann, "src/main.rs", "    start();", "    start();\n    queue::drain(&mut q);");
+    after(&mut ann);
+    let mut ben = at_work(&world, "ben");
+    let text = ben.read("src/queue.rs");
+    let (rest, drain) = text.split_once("pub fn drain").unwrap();
+    ben.write("src/drain.rs", &format!("pub fn drain{drain}"));
+    ben.write("src/queue.rs", &format!("pub use crate::drain::drain;\n\n{rest}"));
+    ben.land("Smaller files");
+    assert_eq!(after(&mut ann), NONE);
 }
 
 #[test]
@@ -446,7 +471,7 @@ fn edits(who: &mut Agent, path: &str, f: usize, from: usize, to: usize, more: bo
 }
 
 /// Whatever others land, and whenever an agent reads, saves, edits and lands itself: after every
-/// hook it knows how everything is that it has read, and it was told nothing that it knew.
+/// hook it knows how everything it has read is in its directory, and was told nothing that it knew.
 #[test]
 fn what_an_agent_believes_is_true_after_every_hook() {
     for seed in 0..4 {
@@ -511,8 +536,9 @@ fn what_an_agent_believes_is_true_after_every_hook() {
                 _ => after(&mut ann),
             };
             hears(&mut believes, &newest, &heard);
+            let hers: BTreeMap<usize, usize> = (0..3).flat_map(|file| versions(&ann.read(&path(file)))).collect();
             for (f, version) in &believes {
-                assert_eq!(version, &newest[f], "seed {seed}, step {step}: she is wrong about work{f}, and heard {heard:?}");
+                assert_eq!(version, &hers[f], "seed {seed}, step {step}: she is wrong about work{f}, and heard {heard:?}");
             }
         }
     }

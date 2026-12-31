@@ -57,6 +57,17 @@ document.addEventListener('visibilitychange', () => {
 addEventListener('pageshow', connect);
 addEventListener('pagehide', () => stream?.close());
 
+// The hub begins again. Until then there is no page, or still the old one.
+async function back(form) {
+  stream?.close();
+  form.innerHTML = '<p role="status">It’s on its way back. This takes a moment.</p>';
+  for (let tries = 0, page = ''; tries < 40 && (!page || page.includes(' data-again=""')); tries++) {
+    await new Promise((done) => setTimeout(done, 1000));
+    page = await fetch(location.href).then((answer) => answer.text(), () => '');
+  }
+  location.reload();
+}
+
 // --- Writing ---
 const composer = $('.composer'), box = $('.composer textarea');
 document.addEventListener('submit', async (e) => {
@@ -71,6 +82,7 @@ document.addEventListener('submit', async (e) => {
   const answer = await fetch(form.action, { method: 'POST', body: words, headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
   if (e.submitter) e.submitter.disabled = false;
   if (answer?.ok && form.dataset.then) return location.assign(form.dataset.then);
+  if (answer?.ok && 'again' in form.dataset) return back(form);
   if (!answer?.ok) {
     const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Send it again.</p>');
     if (answer?.status === 401) trouble.innerHTML = 'This browser has to <a href="/in">come in</a> again.';

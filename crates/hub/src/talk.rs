@@ -80,7 +80,7 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
     }
     let asks = asks(text) || !a.options.is_empty() || a.wait_s.is_some();
     ctx.commit(|tx| {
-        let original = a.reply_to.map(|id| tx.message(id)).transpose()?;
+        let mut original = a.reply_to.map(|id| tx.message(id)).transpose()?;
         let mut to = To::default();
         let mut replaces = None;
         match (&a.to, &original) {
@@ -93,6 +93,12 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
             (None, Some(m)) => replaces = readers_of_answer(tx, who, m, asks, &mut to)?,
             (None, None) if who.person => to.target.push("team".into()),
             (None, None) => {}
+        }
+        if original.is_none() && !asks && !who.person {
+            original = answers::meant(tx, who, to.readers.keys())?;
+        }
+        if to.target == [&*who.name] {
+            return Err(err!("yourself", "You are {}.", who.name).next("Say who else it is for."));
         }
         if to.target.is_empty() {
             return Err(err!("no_reader", "Who is it for?").next("Say it with to, or answer a message with reply_to."));
@@ -121,7 +127,7 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
             target: to.target.join(", "),
             text: text.into(),
             task: to.task.or(original.as_ref().and_then(|m| m.task)),
-            reply_to: a.reply_to,
+            reply_to: original.as_ref().map(|m| m.id),
             options: Json(a.options.clone()),
             about: about.trim().into(),
             state: if wants_answer { Talk::Open } else { Talk::Said },
@@ -155,13 +161,14 @@ pub fn send(ctx: &Ctx, a: &Say, about: &str) -> Result<Reply> {
 /// Whom one part of `to` means.
 fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) -> Result<()> {
     let name = wanted.trim_start_matches('@');
+    let name = name.strip_prefix("task:").unwrap_or(name).trim();
     let direct = if asks { rank::ANSWER } else { rank::DIRECT };
     match name.to_lowercase().as_str() {
         "team" if who.person => {
             to.target.push("team".into());
             return Ok(());
         }
-        "all" | "everyone" | "team" => {
+        "all" | "everyone" | "team" | "agents" => {
             to.add("all", here(tx)?, rank::ALL);
             return Ok(());
         }
@@ -181,7 +188,11 @@ fn find_readers(tx: &Tx, who: &Caller, wanted: &str, asks: bool, to: &mut To) ->
         Some(Ref::Task(id)) => {
             let task = tx.task(id)?;
             to.task = Some(task.id);
-            to.add(id, those_in(tx, &task)?, rank::GROUP);
+            let mut readers = those_in(tx, &task)?;
+            if task.state == TaskState::Taken {
+                readers.extend(work::free(tx)?);
+            }
+            to.add(id, readers, rank::GROUP);
             return Ok(());
         }
         Some(Ref::Workspace(id)) => {
@@ -237,8 +248,8 @@ fn unknown_reader(view: &View, wanted: &str, mut here: Vec<String>) -> Result<Er
     }
     let like = wanted.to_lowercase();
     here.sort_by_cached_key(|name| distance(&name.to_lowercase(), &like));
-    let doing = here.iter().take(6).map(|name| Ok(match work::current(view, name)?.and_then(|w| w.task).map(|id| view.task(id)).transpose()? {
-        Some(task) => format!("{name} ({} {})", task.id, short(&task.title, 40)),
+    let doing = here.iter().take(6).map(|name| Ok(match work::current(view, name)? {
+        Some(w) => format!("{name} ({})", work::doing(view, &w)?),
         None => name.clone(),
     }));
     let doing = doing.collect::<Result<Vec<_>>>()?;
@@ -294,7 +305,10 @@ fn asker_of(tx: &Tx, m: &Message, to: &mut To) -> Result<()> {
         readers.extend(m.task.map(|id| tx.task(id)).transpose()?.and_then(|task| task.agent));
     }
     to.person |= by_person;
+    let target = to.readers.contains_key(&m.sender).then(|| to.target.clone());
     to.add(if by_person { "person" } else { &m.sender }, readers, rank::ANSWER);
+    // "all" had them in it already.
+    to.target = target.unwrap_or(std::mem::take(&mut to.target));
     Ok(())
 }
 
@@ -338,12 +352,14 @@ pub fn here(view: &View) -> Result<Vec<String>> {
     Ok(agents)
 }
 
-/// Everyone in a task: who is on it, who made it, who has talked about it, and who reviews it.
+/// Everyone in a task: who is on it or on a part of it, who made it, who has talked about it, and
+/// who reviews it.
 fn those_in(view: &View, task: &Task) -> Result<Vec<String>> {
     view.column(
         "SELECT name FROM agents WHERE NOT person AND name IN (
            SELECT ?2 UNION SELECT ?3 UNION SELECT sender FROM messages WHERE task = ?1
            UNION SELECT agent FROM workspaces WHERE task = ?1 AND state = 'active'
+           UNION SELECT t.agent FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = ?1 AND t.state = 'taken'
            UNION SELECT r.agent FROM submissions s JOIN reviews r ON r.submission = s.id WHERE s.task = ?1 AND s.state = 'open')",
         (task.id, &task.agent, &task.made_by),
     )
@@ -483,6 +499,9 @@ const MOST_TEXT: usize = 6_000;
 impl Project {
     /// The answers to these calls have arrived, and so has the news in them.
     pub fn heard(&self, who: &str, calls: &[&str]) -> Result<()> {
+        if calls.is_empty() {
+            return Ok(());
+        }
         let news = self.read(|view| {
             let mut news = vec![];
             for call in calls {

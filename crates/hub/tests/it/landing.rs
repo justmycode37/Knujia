@@ -13,14 +13,14 @@ const CODE: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
 
 #[test]
 fn checks_run_on_the_merged_result() {
-    let world = World::with(&[("lib.sh", "greet() { echo hi; }\n"), ("main.sh", ". ./lib.sh\ngreet\n")]);
-    world.check("sh -e main.sh && ([ ! -f extra.sh ] || sh -e extra.sh)");
+    let world = World::with(&[("lib.sh", "greet() { echo hi; }\n"), ("main", ". ./lib.sh\ngreet\n")]);
+    world.check("sh -e main && ([ ! -f extra.sh ] || sh -e extra.sh)");
     let _line = world.line();
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ann.start("Rename greet");
     ben.start("Greet more");
     ann.write("lib.sh", "welcome() { echo hi; }\n");
-    ann.write("main.sh", ". ./lib.sh\nwelcome\n");
+    ann.write("main", ". ./lib.sh\nwelcome\n");
     ben.write("extra.sh", ". ./lib.sh\ngreet\n");
     let handed = ann.land("Rename greet to welcome");
     assert_eq!((handed["handed_in"].as_str(), handed["waits_for"].as_str()), (Some("S2"), Some("the check test")), "{handed:#}");

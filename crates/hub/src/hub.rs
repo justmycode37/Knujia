@@ -1,17 +1,20 @@
 //! Every call goes through here: the edits come in, the command does its work, and the directory
 //! gets what it should hold.
 
+use crate::care::Damage;
 use crate::crew::{self, Host};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
+use crate::{Topic, care, db, desk, landing, mind, mirror, near, reviews, show, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
 use knujia_core::reply::{Reply, short};
 use knujia_core::wire::{Blobs, Desk, Move};
-use knujia_core::{Hash, Result, err, fail, reply};
+use knujia_core::{Error, Hash, Result, err, fail, reply};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub struct Hub {
@@ -21,6 +24,7 @@ pub struct Hub {
     open: Mutex<BTreeMap<String, Arc<Project>>>,
     /// What the crew needs. Without it, nobody is started.
     host: OnceLock<Arc<dyn Host>>,
+    goes_back: AtomicBool,
 }
 
 /// Who calls. The server knows it from their token.
@@ -69,7 +73,8 @@ impl Hub {
     pub fn open(home: &Path) -> Result<Hub> {
         let dir = home.join("hub/projects");
         std::fs::create_dir_all(&dir)?;
-        Ok(Hub { dir, open: Mutex::default(), host: OnceLock::new() })
+        care::finish_restoring(&home.join("hub"))?;
+        Ok(Hub { dir, open: Mutex::default(), host: OnceLock::new(), goes_back: AtomicBool::new(false) })
     }
 
     /// From now on the hub can start agents. Before the first project is used.
@@ -111,6 +116,40 @@ impl Hub {
     pub fn stop(&self) {
         let open: Vec<_> = self.open.lock().values().cloned().collect();
         open.iter().filter_map(|project| project.mirror.lock().clone()).for_each(|(_, mirror)| mirror.stop());
+    }
+
+    /// What a person hears instead of an error that comes from damaged data.
+    pub fn damage(&self, name: &str, error: &Error) -> Option<Damage> {
+        if !db::is_damaged(error) {
+            return None;
+        }
+        // A page may be the first that comes across it.
+        if let Some(project) = self.open.lock().get(name) {
+            project.went("reading", &Err(error.clone()));
+        }
+        Some(care::damage(self.dir.parent()?, name))
+    }
+
+    /// A person wants the last good copy of a damaged project. Too many have it open to do that now,
+    /// so it is noted, and the hub begins again.
+    pub fn go_back(&self, name: &str) -> Result<()> {
+        let damage = match self.project(name) {
+            Ok(project) => project.damage(),
+            Err(e) => Some(self.damage(name, &e).ok_or(e)?),
+        };
+        match damage {
+            None => return Err(err!("not_damaged", "This project is well.").status(409)),
+            Some(damage) if !damage.has_copy => return Err(err!("no_copy", "There is no copy of it yet.").status(409)),
+            Some(_) => {}
+        }
+        File::create(care::note(&self.dir, name))?.sync_all()?;
+        self.goes_back.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether the hub has to begin again for that.
+    pub fn goes_back(&self) -> bool {
+        self.goes_back.load(Ordering::Relaxed)
     }
 
     fn load(&self, name: &str) -> Result<Arc<Project>> {
@@ -156,7 +195,7 @@ impl Project {
         let Found { mut reply, until, all_done } = ctx.run(call)?;
         // The command is done. Whatever goes wrong with telling others must not take its answer away.
         // A save may have brought in what they no longer merge with.
-        if held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_)) {
+        if (held.as_ref().is_some_and(|held| held.is_news) || matches!(call, Call::Save(_))) && reply.get("landed").is_none() {
             _ = near::watch(&ctx);
         }
         let mut answer = Answer { reply: Reply::default(), desk: None, blobs: vec![], until, all_done };

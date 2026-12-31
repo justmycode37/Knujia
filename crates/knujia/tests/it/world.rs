@@ -28,7 +28,8 @@ impl World {
     /// The same on a computer with these programs, each a shell script.
     pub fn on(programs: &[(&str, &str)], files: &[(&str, &str)]) -> World {
         let root = tempfile::tempdir().unwrap();
-        for (name, script) in programs {
+        // Nobody ever asks for the real keys of whoever runs this.
+        for (name, script) in [("security", "exit 44")].iter().chain(programs) {
             let file = root.path().join("bin").join(name);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             // Not a new program, because macOS examines every one of those, which takes long.

@@ -101,6 +101,9 @@ impl Mover<'_> {
 
     /// The files that don't hold any more what the last scan saw.
     fn edited(&self, steps: &[Step]) -> Result<Vec<String>> {
+        if self.index.files().is_empty() && disk::list(self.root)?.iter().all(|(name, ..)| name == b".knujia") {
+            return Ok(vec![]);
+        }
         let mut way = Way::new(self.root);
         let mut out = vec![];
         for Step { path, after } in steps {

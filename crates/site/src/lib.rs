@@ -47,6 +47,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/p/{project}/wish", post(wish))
         .route("/p/{project}/bring", post(bring))
         .route("/p/{project}/home", post(home))
+        .route("/p/{project}/back", post(back))
         .route("/p/{project}/live", get(live::live))
         .route("/p/{project}/try", get(trying))
         .route("/p/{project}/door", get(open_door))
@@ -109,9 +110,10 @@ async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -
             if let [only] = &names[..] {
                 return Ok(Redirect::to(&format!("/p/{only}")).into_response());
             }
-            // One that is damaged doesn't bother the others.
-            let mut all: Vec<_> = names.into_iter().filter_map(|name| Some((name.clone(), hub.project(&name).ok()?.glance(&who.name).ok()?))).collect();
-            all.sort_by_key(|(_, glance)| std::cmp::Reverse(glance.seen));
+            // One that is damaged doesn't bother the others, but it needs somebody.
+            let glance = |name: &str| hub.project(name)?.glance(&who.name);
+            let mut all: Vec<_> = names.into_iter().map(|name| (glance(&name).ok(), name)).collect();
+            all.sort_by_key(|(glance, _)| glance.as_ref().map(|g| std::cmp::Reverse(g.seen)));
             let page = if all.is_empty() { door("waiting", "There is no project yet.", "Tell an agent what you want to have, and it begins one.") } else { projects(&all, clock(now()).0) };
             Ok(answer(StatusCode::OK, &page, &OUTSIDE))
         })
@@ -125,9 +127,18 @@ async fn show(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Pa
     let Some(place) = Place::read(&rest) else { return missing() };
     or_missing(
         ask(move || {
-            let project = hub.project(&name)?;
-            let since = project.look(&who.name)?;
-            let page = pages::page(&project, place, since)?;
+            let page = || {
+                let project = hub.project(&name)?;
+                let since = project.look(&who.name)?;
+                Ok((pages::page(&project, place, since)?, since))
+            };
+            let (page, since) = match page() {
+                Ok(page) => page,
+                Err(e) => {
+                    let damage = hub.damage(&name, &e).ok_or(e)?;
+                    return Ok(answer(StatusCode::INTERNAL_SERVER_ERROR, &pages::damaged(&name, &damage), &OUTSIDE));
+                }
+            };
             let at = At { project: &name, place: (page.class != "room").then_some(place.word()), live: Some(format!("/p/{name}/live?place={rest}&since={since}")) };
             Ok(answer(StatusCode::OK, &page, &at))
         })
@@ -212,6 +223,11 @@ async fn bring(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, P
 
 async fn home(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Path(name): Path<String>, Form(Who { agent }): Form<Who>) -> Response {
     done(ask(move || command(&*hub.project(&name)?, &who, &Call::SendHome(SendHome { agent }), "")).await)
+}
+
+/// The last good copy, in place of data that are damaged.
+async fn back(State(hub): State<Arc<Hub>>, Path(name): Path<String>) -> Response {
+    done(ask(move || hub.go_back(&name)).await)
 }
 
 /// The first wish. It is a goal at once, in their words.

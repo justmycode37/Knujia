@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// A request with exactly these headers. The whole answer.
-fn raw(world: &World, method: &str, path: &str, headers: &str, body: &str) -> String {
+pub fn raw(world: &World, method: &str, path: &str, headers: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(world.address.strip_prefix("http://").unwrap()).unwrap();
     write!(stream, "{method} {path} HTTP/1.1\r\n{headers}connection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
     let mut answer = String::new();
@@ -28,22 +28,29 @@ fn token(player: &Player) -> String {
 #[test]
 fn whoever_is_refused_hears_why_however_late_the_rest_comes() {
     let mut world = World::with(&[]);
-    for micros in (0..2000).step_by(20) {
+    // The last one is far away, or on a computer that is busy.
+    for micros in (0..2000).step_by(20).chain([300_000]) {
         world.lag = Duration::from_micros(micros);
         assert_eq!(world.post("wrong", "projects", &"x".repeat(3000)).0, 401);
     }
+}
+
+/// Somebody opens the site: its host, the cookie that may look, and the token that may do something.
+pub fn signed_in(world: &World) -> (String, String, String) {
+    let host = world.address.strip_prefix("http://").unwrap();
+    let link = world.ok(&["open", "--print"]);
+    let path = link.trim().rsplit_once(host).unwrap().1;
+    let page = raw(world, "GET", path, &format!("host: {host}\r\n"), "");
+    let cookie = page.split_once("knujia=").unwrap().1.split_once(';').unwrap().0;
+    let token = page.split('"').find(|part| part.starts_with("kn_")).unwrap();
+    (host.into(), cookie.into(), token.into())
 }
 
 /// Every program on this computer can get the cookie of the site, because cookies don't care about ports.
 #[test]
 fn nobody_can_do_anything_with_the_cookie_of_the_site() {
     let world = World::with(&[("a.txt", "a\n")]);
-    let host = world.address.strip_prefix("http://").unwrap();
-    let link = world.ok(&["open", "--print"]);
-    let path = link.trim().rsplit_once(host).unwrap().1;
-    let signed_in = raw(&world, "GET", path, &format!("host: {host}\r\n"), "");
-    let cookie = signed_in.split_once("knujia=").unwrap().1.split_once(';').unwrap().0;
-    let token = signed_in.split('"').find(|part| part.starts_with("kn_")).unwrap();
+    let (host, cookie, token) = signed_in(&world);
     let ours = format!("host: {host}\r\norigin: http://{host}\r\nsec-fetch-site: same-origin\r\ncontent-type: application/x-www-form-urlencoded\r\n");
     let wish = |who: &str| raw(&world, "POST", "/p/p/wish", &format!("{ours}{who}"), "text=Hello");
     for who in ["", &format!("cookie: knujia={cookie}\r\n"), &format!("cookie: knujia={cookie}\r\nauthorization: Bearer {cookie}\r\n"), &format!("cookie: knujia={token}\r\n")] {

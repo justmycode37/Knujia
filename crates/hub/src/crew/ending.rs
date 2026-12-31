@@ -28,6 +28,8 @@ pub enum Ending {
     /// The account is used up, until then if it said so.
     UsedUp(Option<Millis>),
     SignedOut,
+    /// What let it in was refused, but there is more where that came from.
+    Refused,
     /// No connection, or its maker has a bad moment.
     Unreachable,
     /// Anything else, with its own words.
@@ -75,7 +77,7 @@ impl Said {
             Ending::Forgot
         } else if says(&["hit your", "usage limit", "rate limit", "rate_limit", "quota", "resource_exhausted", "credit balance", "out of credits"]) {
             Ending::UsedUp(self.resets.or_else(|| time_in(&lower)).filter(|at| *at > now()))
-        } else if says(&["/login", "codex login", "not logged in", "not signed in", "not currently signed in", "authentication", "unauthorized", "token has expired", "invalid api key"]) {
+        } else if says(&["/login", "codex login", "not logged in", "not signed in", "not currently signed in", "authentication", "unauthorized", "token has expired", "invalid api key", "failed to authenticate", "sign in again"]) {
             Ending::SignedOut
         } else if says(&["overloaded", "connection", "connect to", "network", "timed out", "timeout", "disconnected", "unreachable", "enotfound", "econn", "internal server error", "bad gateway", "unavailable"]) {
             Ending::Unreachable
@@ -131,6 +133,8 @@ mod tests {
         for (line, expected) in [
             (r#"{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota"}"#, Ending::UsedUp(None)),
             (r#"{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}"#, Ending::SignedOut),
+            (r#"{"type":"result","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth access token has expired."}"#, Ending::SignedOut),
+            (r#"{"type":"turn.failed","error":{"message":"Your access token could not be refreshed. Please log out and sign in again."}}"#, Ending::SignedOut),
             ("Not logged in. Run `codex login` or set CODEX_API_KEY.", Ending::SignedOut),
             ("No conversation found with session ID: abc", Ending::Forgot),
             (r#"{"type":"result","is_error":true,"result":"Prompt is too long"}"#, Ending::Forgot),

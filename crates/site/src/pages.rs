@@ -9,6 +9,7 @@ use knujia_core::Result;
 use knujia_core::ids::{ChangeId, TaskId};
 use knujia_core::time::Millis;
 use knujia_hub::Project;
+use knujia_hub::care::Damage;
 use knujia_hub::view::{self, Face, Glance, Goal, Moment, Outcome, Proof, Question, Since, Step, Team, Today};
 use maud::{Html, html};
 
@@ -141,7 +142,8 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
             ("asks", asks(&open)),
             ("news", html! {
                 // What only the owner of this computer can do something about. It goes away by itself.
-                @if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
+                @if let Some(damage) = project.damage() { div class="notice" { (go_back(&project.name, &damage)) } }
+                @else if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
                 @if !t.better.is_empty() { (news(base, &t)) } @else if open.is_empty() { (quiet(&t, is_stopped, &lead)) }
             }),
             ("answered", asks(&answered)),
@@ -330,25 +332,28 @@ fn fork(way: &str) -> Html {
 // --- Outside of a project ---
 
 /// Every project is a stage, and whoever works there stands on it.
-pub fn projects(all: &[(String, Glance)], hour: i32) -> Page {
+pub fn projects(all: &[(Option<Glance>, String)], hour: i32) -> Page {
     let greeting = match hour {
         4..12 => "Good morning.",
         12..18 => "Hello.",
         _ => "Good evening.",
     };
-    let news = |g: &Glance| match g.better {
-        _ if g.asks => "There is a question for you".to_string(),
-        0 => String::new(),
-        1 => "One thing got better".into(),
-        n => format!("{} things got better", count(n)),
+    let news = |g: &Option<Glance>| match g {
+        None => "Something is wrong with it".to_string(),
+        Some(g) if g.asks => "There is a question for you".into(),
+        Some(g) => match g.better {
+            0 => String::new(),
+            1 => "One thing got better".into(),
+            n => format!("{} things got better", count(n)),
+        },
     };
     let list = html! {
         // Where there is news, that is the greeting.
-        header class=[all.iter().any(|(_, g)| !news(g).is_empty()).then_some("unseen")] { h1 { (greeting) } }
+        header class=[all.iter().any(|(g, _)| !news(g).is_empty()).then_some("unseen")] { h1 { (greeting) } }
         ul class="projects" {
-            @for (name, g) in all {
+            @for (g, name) in all {
                 li { a href={ "/p/" (name) } {
-                    @if !g.team.is_empty() { span class="cast" { @for face in g.team.iter().take(8) { (mark(face.n, face.mood.word(), "stands", None)) } } }
+                    @if let Some(g) = g.as_ref().filter(|g| !g.team.is_empty()) { span class="cast" { @for face in g.team.iter().take(8) { (mark(face.n, face.mood.word(), "stands", None)) } } }
                     span class="stage" { b { (name) } @if !news(g).is_empty() { span { (news(g)) } } }
                 } }
             }
@@ -363,11 +368,25 @@ pub fn sign_in() -> Page {
         form class="begin" action="/in" {
             (mark(0, "waiting", "huge", None))
             h1 { label for="code" { "Which number does your computer show?" } }
-            p class="lead" { "Ask any of your agents there for it." }
+            p class="lead" { "Type knujia there, in the folder of your project." }
             input class="digits" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus;
         }
     };
     Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("door", form)], composer: None }
+}
+
+/// The hub begins again for it. The script waits for that, and then loads the page.
+fn go_back(name: &str, damage: &Damage) -> Html {
+    html! {
+        p role="status" { (damage.says) }
+        @if damage.has_copy { form class="plain" method="post" action={ "/p/" (name) "/back" } data-again="" { button class="btn soft" { "Go back to it" } } }
+    }
+}
+
+/// For a project that can't be opened any more.
+pub fn damaged(name: &str, damage: &Damage) -> Page {
+    let door = html! { section class="quiet" { (mark(0, "stuck", "huge", None)) h1 { "Something broke." } div class="lead" { (go_back(name, damage)) } } };
+    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", door)], composer: None }
 }
 
 /// For what isn't there.

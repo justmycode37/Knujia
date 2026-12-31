@@ -46,7 +46,8 @@ fn whoever_is_silent_is_gone_and_the_keeper_does_not_count() {
     let before = heard("ann");
     ann.ok("keep", serde_json::json!({}));
     assert!(heard("ann") >= before, "the keeper isn't her");
+    let edited = std::time::Instant::now();
     ann.write("a.txt", "a\n");
     ann.ok("keep", serde_json::json!({}));
-    assert!(heard("ann") < before, "but somebody has edited this");
+    assert!(heard("ann") <= edited.elapsed(), "but somebody has edited this");
 }

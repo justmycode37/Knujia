@@ -1,12 +1,12 @@
 use crate::group::Group;
 use crate::output::telling;
 use crate::{Slot, Slots, Stop, run};
-use knujia_core::objects::Source;
 use knujia_core::policy::Check;
 use knujia_core::{Hash, Result, err, fail};
 use parking_lot::Mutex;
 use std::hash::{BuildHasher, RandomState};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How the project's product is started: a server that listens on the port in `PORT`.
@@ -87,57 +87,76 @@ impl Running {
 }
 
 /// The states of the product that people look at right now, as many at once as there are slots.
-/// Each has its own files, and so its own data.
+/// Each has its own files, and its own data: nothing runs twice on the same.
 pub struct Products {
     slots: Slots,
     /// The one looked at last is at the end.
     open: Mutex<Vec<Open>>,
+    starting: Mutex<()>,
 }
 
 struct Open {
     tree: Hash,
+    data: Option<PathBuf>,
     seen: Instant,
     running: Running,
 }
 
 impl Products {
     pub fn new(slots: Slots) -> Products {
-        Products { slots, open: Mutex::default() }
+        Products { slots, open: Mutex::default(), starting: Mutex::default() }
     }
 
-    /// Calls `with` with the running product, which is started if it isn't there. Takes the place
-    /// of the one that nobody has looked at for the longest time. Call it again as long as somebody
-    /// looks, or [`Products::close_idle`] ends it. One at a time: starting takes a moment.
-    pub fn open<T>(&self, source: &dyn Source, tree: Hash, preview: &Preview, stop: &Stop, with: impl FnOnce(&Running) -> T) -> Result<T> {
-        let mut open = self.open.lock();
-        open.retain_mut(|product| product.running.alive());
-        let product = match open.iter().position(|product| product.tree == tree) {
-            Some(at) => open.remove(at),
-            None => {
-                if open.len() >= self.slots.count() {
-                    open.remove(0);
-                }
-                let running = start(self.slots.take(source, tree, stop)?, preview, stop)?;
-                Open { tree, seen: Instant::now(), running }
-            }
+    /// Calls `with` with the running product. If it isn't there it is started in the slot that `take`
+    /// gets, and takes the place of the one that nobody has looked at for the longest time, and of
+    /// another state on the same data. Call it again as long as somebody looks, or
+    /// [`Products::close_idle`] ends it.
+    pub fn open<T>(&self, tree: Hash, preview: &Preview, data: Option<&Path>, stop: &Stop, take: impl FnOnce(&Slots) -> Result<Slot>, with: impl Fn(&Running) -> T) -> Result<T> {
+        let there = || {
+            let mut open = self.open.lock();
+            open.retain_mut(|product| product.running.alive());
+            let at = open.iter().position(|product| product.tree == tree && product.data.as_deref() == data)?;
+            let mut product = open.remove(at);
+            product.seen = Instant::now();
+            let out = with(&product.running);
+            open.push(product);
+            Some(out)
         };
-        let out = with(&product.running);
-        open.push(Open { seen: Instant::now(), ..product });
+        if let Some(out) = there() {
+            return Ok(out);
+        }
+        // One after the other. Installing packages may take minutes, and whoever looks at something
+        // that runs already doesn't wait for that.
+        let _starting = self.starting.lock();
+        if let Some(out) = there() {
+            return Ok(out);
+        }
+        {
+            let mut open = self.open.lock();
+            open.retain(|product| data.is_none() || product.data.as_deref() != data);
+            if open.len() >= self.slots.count() {
+                open.remove(0);
+            }
+        }
+        let mut slot = take(&self.slots)?;
+        if let Some(data) = data {
+            std::fs::create_dir_all(data)?;
+            // The sandbox knows only real paths.
+            slot.data = Some(data.canonicalize()?);
+        }
+        let running = start(slot, preview, stop)?;
+        let out = with(&running);
+        self.open.lock().push(Open { tree, data: data.map(Path::to_path_buf), seen: Instant::now(), running });
         Ok(out)
     }
 
     /// Somebody still looks at this one, if it runs.
-    pub fn touch(&self, tree: Hash) {
-        if let Some(mut open) = self.open.try_lock() {
-            open.iter_mut().filter(|product| product.tree == tree).for_each(|product| product.seen = Instant::now());
-        }
+    pub fn touch(&self, tree: Hash, data: &Path) {
+        self.open.lock().iter_mut().filter(|product| product.tree == tree && product.data.as_deref() == Some(data)).for_each(|product| product.seen = Instant::now());
     }
 
     /// Ends what nobody has looked at for this long.
     pub fn close_idle(&self, after: Duration) {
-        // While one is being opened, the others can wait for the next time.
-        if let Some(mut open) = self.open.try_lock() {
-            open.retain(|product| product.seen.elapsed() < after);
-        }
+        self.open.lock().retain(|product| product.seen.elapsed() < after);
     }
 }

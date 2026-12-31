@@ -71,11 +71,17 @@ pub fn init(words: &[String]) -> Result<Reply> {
     if here.is_empty() {
         reply.put("next", ["No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp."]);
     } else if yes {
-        reply = reply.and(connect(&[])?);
-        land(&client, "Tell the agent programs about Knujia", "So that every agent finds it.")?;
+        reply = reply.and(introduce(&client)?);
     } else {
         reply.put("next", [format!("knujia connect tells {} about Knujia. It writes only into this project, and knujia disconnect takes it back. Ask the person first.", some(&here, 9))]);
     }
+    Ok(reply)
+}
+
+/// Tells every program that is here, in a way that all agents of the project get.
+pub fn introduce(client: &Client) -> Result<Reply> {
+    let reply = connect(&[])?;
+    land(client, "Tell the agent programs about Knujia", "So that every agent finds it.")?;
     Ok(reply)
 }
 
@@ -130,7 +136,6 @@ pub fn connect(words: &[String]) -> Result<Reply> {
     let title = |p: &&Program| p.title;
     Ok(reply! {
         "connected": some(chosen.iter().map(title), 9),
-        "not_found_here": some(PROGRAMS.iter().filter(|p| words.is_empty() && !p.is_here()).map(|p| p.title), 9),
         "written": changed,
         "left_alone": left_alone,
         "next": chosen.iter().filter_map(|p| p.ask).collect::<Vec<_>>(),

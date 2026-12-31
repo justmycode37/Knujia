@@ -27,6 +27,7 @@ use knujia_core::{Result, err, reply};
 use parking_lot::Mutex;
 use process::Process;
 use programs::{Launch, PROGRAMS, Place, Program, Readiness};
+use signin::{Access, Pass};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,8 +39,9 @@ pub trait Host: Send + Sync {
     fn seat(&self, project: &str, program: &str, model: &str) -> Result<(String, PathBuf)>;
     /// Sends the last edits in a directory to the hub.
     fn save(&self, dir: &Path) -> Result<()>;
-    /// How a shell starts Knujia.
-    fn knujia(&self) -> String;
+    /// What has to be in the settings of a program so that it has Knujia's tools and hooks: the texts
+    /// of the files that `knujia connect` writes into a project.
+    fn settings(&self, program: &str) -> Vec<String>;
     /// The directory that it is in.
     fn bin(&self) -> PathBuf;
     /// The home of the person.
@@ -48,6 +50,10 @@ pub trait Host: Send + Sync {
     fn guide(&self) -> &str;
     /// What an agent may touch that works in this directory. The first of `own` is the directory.
     fn walls(&self, dir: &Path) -> Walls;
+    /// How long until those who weren't ready are asked again, if a person waits for somebody.
+    fn soon(&self) -> Duration {
+        Duration::from_secs(45)
+    }
     /// How many agents can work here at the same time.
     fn room(&self) -> usize {
         room()
@@ -92,6 +98,8 @@ struct Ready {
 /// A program at work.
 struct Run {
     process: Process,
+    /// What it was let in with.
+    pass: Option<Pass>,
     began: Millis,
     /// What it was woken for, until it has done something.
     takes: String,
@@ -285,13 +293,13 @@ pub fn bring_in(ctx: &Ctx, a: &BringIn) -> Result<Reply> {
 fn readiness(host: &Arc<dyn Host>, program: &Program, path: &Path) -> Readiness {
     let lobby = std::env::temp_dir().join(format!("knujia-{}-{}-{}", program.name, std::process::id(), now()));
     _ = std::fs::create_dir_all(&lobby);
-    let answer = program.readiness(path, &place(host, &lobby));
+    let answer = program.readiness(path, &place(host, &lobby, signin::read(program, &**host)));
     _ = std::fs::remove_dir_all(lobby);
     answer
 }
 
-fn place(host: &Arc<dyn Host>, dir: &Path) -> Place {
-    Place { person: host.person(), dir: dir.into(), bin: host.bin(), walls: host.walls(dir) }
+fn place(host: &Arc<dyn Host>, dir: &Path, pass: Option<Pass>) -> Place {
+    Place { person: host.person(), dir: dir.into(), bin: host.bin(), walls: host.walls(dir), pass }
 }
 
 /// Why a program can't be used here, in one sentence for people.
@@ -299,6 +307,7 @@ fn hindrance(program: &Program, readiness: Readiness) -> Option<String> {
     match readiness {
         Readiness::Ready => None,
         Readiness::SignedOut => Some(format!("Nobody is signed in to {}: open it on this computer and sign in.", program.product)),
+        Readiness::Silent => Some(format!("{} doesn't answer. This computer may be very busy.", program.product)),
         Readiness::Exposed => Some(format!("{} only works here if it can also read your passwords, so it stays out.", program.title)),
     }
 }
@@ -343,19 +352,23 @@ pub fn look(project: &Project) -> Result<()> {
     // Whoever has it is bringing somebody in. The next look is soon enough.
     let Some(mut running) = project.crew.running.try_lock() else { return Ok(()) };
     let running = &mut *running;
-    project.crew.ask_around(host);
+    project.crew.ask_around(host, READY);
     running.clean_up(project)?;
     for m in project.read(members)? {
         if let Some(run) = running.runs.get_mut(&m.agent)
-            && let Some(ending) = attend(project, host, &m, run)?
+            && let Some(mut ending) = attend(project, &m, run)?
         {
             let began = run.began;
+            if ending == Ending::SignedOut && run.pass.as_ref().is_some_and(|pass| m.program().is_ok_and(|program| signin::refuse(program, &**host, pass))) {
+                ending = Ending::Refused;
+            }
             running.runs.remove(&m.agent);
             _ = host.save(m.dir());
             ended(project, m, began, ending)?;
         }
     }
     let most = project.read(wanted)?.min(host.room());
+    let mut all_can = true;
     // Those who are there already come first.
     for m in project.read(members)? {
         if running.runs.len() < most
@@ -363,10 +376,11 @@ pub fn look(project: &Project) -> Result<()> {
             && m.until <= now()
             && let Some(what) = project.read(|view| waiting(view, &caller(view, &m)?, running))?
         {
-            begin(project, host, running, m, what)?;
+            all_can &= begin(project, host, running, m, what)?;
         }
     }
-    if running.runs.len() < most { grow(project, host, running) } else { Ok(()) }
+    // Nobody else is needed for what somebody can take in a moment.
+    if all_can && running.runs.len() < most { grow(project, host, running) } else { Ok(()) }
 }
 
 /// How many the person wants at work. Whoever has sent everybody home and then wants something again
@@ -380,31 +394,45 @@ fn wanted(view: &View) -> Result<usize> {
     Ok(view.project.policy().agents.max(u32::from(again.is_some())) as usize)
 }
 
+/// Whether there is a crew that can still get bigger, if work waits for somebody else.
+pub fn can_grow(view: &View) -> Result<bool> {
+    Ok(view.project.crew.host.is_some() && view.project.policy().agents > 1 && !members(view)?.is_empty())
+}
+
 /// Brings somebody in, if a person waits for something that nobody here can take.
 fn grow(project: &Project, host: &Arc<dyn Host>, running: &mut Running) -> Result<()> {
     let all = project.read(members)?;
     let programs = choose(project, &all);
-    let found = project.read(|view| {
+    let (found, waits) = project.read(|view| {
         // As long as the person has agents of their own at work, those do it.
         let others = view.value::<i64>("SELECT 1 FROM agents WHERE NOT person AND seen > ?1 AND name NOT IN (SELECT agent FROM crew)", (now() - NAP,))?;
+        let ours = |what: &work::Waiting| !all.is_empty() || what.wished && others.is_none();
         let mut found = None;
         for program in programs {
-            let what = waiting(view, &newcomer(program), running)?.filter(|what| !all.is_empty() || what.wished && others.is_none());
+            let what = waiting(view, &newcomer(program), running)?.filter(ours);
             if let Some(what) = what {
                 found = Some((program, what));
                 break;
             }
         }
-        Ok(found)
+        let anybody = Caller { model: "anybody".into(), ..Caller::default() };
+        let waits = found.is_none() && waiting(view, &anybody, running)?.is_some_and(|what| ours(&what));
+        Ok((found, waits))
     })?;
-    let Some((program, what)) = found else { return Ok(()) };
+    let Some((program, what)) = found else {
+        if waits {
+            // Somebody may have signed in by now, or was only slow to answer.
+            project.crew.ask_around(host, host.soon());
+        }
+        return Ok(());
+    };
     let mut m = join(project, host, program, "")?;
     (m.until, m.strikes, m.trouble) = (0, 0, String::new());
     project.write(|tx| {
         m.store(tx)?;
         tx.event("came", &m.agent, &what.what, program.title)
     })?;
-    begin(project, host, running, m, what)
+    begin(project, host, running, m, what).map(drop)
 }
 
 /// Who can be brought in, the best first. Different models find each other's mistakes, so that is
@@ -472,49 +500,53 @@ Call Knujia's tool start{take}, do what it gives you, land it, and call start ag
 
 - What the person wants is a wish, not a specification. Decide yourself what a good first version is, and get it working from one end to the other before you make it better.
 - If others could work side by side on it, split it: task with tasks, each in files of its own.
-- The person has to be able to try it. The file Procfile, at the top of the project, says how it is started: one line such as \"web: node server.js\", which has to listen on the port in the variable PORT, and before it, if something must be installed, \"release: npm ci\". A page that needs no server is just an index.html.
-- Test it as the person would use it, not only its parts.
+- The person has to be able to try it. The file Procfile, at the top of the project, says how it is started: one line such as \"web: node server.js\", which has to listen on the port in the variable PORT, and before it, if something must be installed, \"release: npm ci\". A page that needs no server is just an index.html. What it has to remember, such as who has signed up, belongs into the directory in the variable DATA: that stays when the product changes.
+- Test it as the person would use it, not only its parts. Once the wish has landed, somebody on another model tries it too, if there is one: you don't have to find reviewers.
 - Read AGENTS.md first, if there is one.
 
 ";
 
-/// Starts the program of an agent for something.
-fn begin(project: &Project, host: &Arc<dyn Host>, running: &mut Running, mut m: Member, what: work::Waiting) -> Result<()> {
+/// Starts the program of an agent for something. `false` if it has to wait until its sign-in is
+/// renewed. The next look tries again.
+fn begin(project: &Project, host: &Arc<dyn Host>, running: &mut Running, mut m: Member, what: work::Waiting) -> Result<bool> {
     let program = m.program()?;
+    let began = now();
+    let Some(path) = host.find(program.name) else {
+        return ended(project, m, began, Ending::Broken(format!("{} is gone.", program.product))).map(|()| true);
+    };
+    let pass = match signin::access(program, &path, host) {
+        Access::Now(pass) => pass,
+        Access::Soon => return Ok(false),
+        Access::Not(ending) => return ended(project, m, began, ending).map(|()| true),
+    };
     if !what.mine {
         // Something new begins with an empty head, which is cheaper, and clearer.
         m.session.clear();
     }
-    let began = now();
     let prompt = if m.session.is_empty() {
         let take = if what.mine || what.what.is_empty() { String::new() } else { format!(" with take={}", what.what) };
         PROMPT.replace("{take}", &take) + host.guide()
     } else {
         "You ended before your work was done. Call Knujia's tool start: it says where you are. Go on from there.".into()
     };
-    let launch = Launch { model: &m.model, session: &m.session, prompt: &prompt, knujia: &host.knujia() };
-    let started = match host.find(program.name) {
-        Some(path) => program.start(&path, &launch, &place(host, m.dir())).and_then(|ready| Process::start(ready, m.dir())),
-        None => Err(err!("not_here", "{} is gone.", program.product)),
-    };
-    match started {
+    let launch = Launch { model: &m.model, session: &m.session, prompt: &prompt, settings: &host.settings(program.name) };
+    match program.start(&path, &launch, &place(host, m.dir(), pass.clone())).and_then(|command| Process::start(command, m.dir())) {
         Ok(process) => {
             project.write(|tx| m.store(tx))?;
-            running.runs.insert(m.agent, Run { process, began, takes: what.what, heard: project.presence.clock() });
-            Ok(())
+            running.runs.insert(m.agent, Run { process, pass, began, takes: what.what, heard: project.presence.clock() });
+            Ok(true)
         }
-        Err(error) => ended(project, m, began, Ending::Broken(error.message.clone())),
+        Err(error) => ended(project, m, began, Ending::Broken(error.message.clone())).map(|()| true),
     }
 }
 
 /// Looks at a program at work. Says how it ended, if it has.
-fn attend(project: &Project, host: &Arc<dyn Host>, m: &Member, run: &mut Run) -> Result<Option<Ending>> {
+fn attend(project: &Project, m: &Member, run: &mut Run) -> Result<Option<Ending>> {
     let went_well = run.process.ended();
     if went_well.is_some() {
         // Also what it has started. Then everything it said is there.
         run.process.stop();
     }
-    m.program()?.share_sign_in(&place(host, m.dir()));
     let said = run.process.said();
     if said.printed {
         run.heard = project.presence.clock();
@@ -552,7 +584,7 @@ fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Res
         Ok((has_done(view, &m.agent, began)?, work::waiting(view, &caller(view, &m)?, &[])?.is_none()))
     })?;
     // An account that is used up every evening, or a night without a net, isn't its fault.
-    let own_fault = !matches!(ending, Ending::UsedUp(_) | Ending::SignedOut | Ending::Unreachable);
+    let own_fault = !matches!(ending, Ending::UsedUp(_) | Ending::SignedOut | Ending::Refused | Ending::Unreachable);
     if done || idle && ending == Ending::Fine {
         m.strikes = 0;
     } else if own_fault {
@@ -572,6 +604,7 @@ fn ended(project: &Project, mut m: Member, began: Millis, ending: Ending) -> Res
             project.crew.ready.lock().known.insert(program.name, Readiness::SignedOut);
             (now() + 10 * MINUTE, hindrance(program, Readiness::SignedOut).unwrap_or_default())
         }
+        Ending::Refused => (0, String::new()),
         // The net comes back some time, also at four in the morning.
         Ending::Unreachable => (now() + MINUTE, format!("{} can't be reached. Is this computer online?", program.title)),
         Ending::Forgot => {
@@ -609,13 +642,15 @@ impl Crew {
     }
 
     /// Finds out who could be brought in. Programs take their time to answer, so nobody waits for it.
-    fn ask_around(&self, host: &Arc<dyn Host>) {
+    fn ask_around(&self, host: &Arc<dyn Host>, again: Duration) {
         let mut ready = self.ready.lock();
-        if ready.asked.is_some_and(|at| at.elapsed() < READY) {
+        if ready.asked.is_some_and(|at| at.elapsed() < again) {
             return;
         }
         ready.asked = Some(Instant::now());
-        for program in PROGRAMS {
+        // Those who were ready show it when they are started.
+        let known = ready.known.clone();
+        for program in PROGRAMS.iter().filter(|p| again == READY || known.get(p.name) != Some(&Readiness::Ready)) {
             let (host, ready) = (host.clone(), self.ready.clone());
             std::thread::spawn(move || {
                 let readiness = host.find(program.name).map(|path| readiness(&host, program, &path));

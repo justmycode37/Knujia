@@ -21,7 +21,7 @@ impl Db {
     /// Opens a database and brings its tables up to date. `steps` is everything that ever changed
     /// about them: a new step goes to the end, and an old one stays as it is.
     pub fn open(path: &Path, steps: &[&str]) -> Result<Db> {
-        let mut writer = connect(path).map_err(|e| if is_damaged(&e.message) { damaged(std::slice::from_ref(&e.message)) } else { e })?;
+        let mut writer = connect(path).map_err(|e| if is_damaged(&e) { damaged(std::slice::from_ref(&e.message)) } else { e })?;
         let version: i64 = writer.pragma_query_one(None, "user_version")?;
         let done = usize::try_from(version).unwrap_or(usize::MAX);
         if done > steps.len() {
@@ -98,8 +98,8 @@ pub fn disk_full() -> Error {
 }
 
 /// What SQLite says about a file that isn't what it was.
-pub fn is_damaged(message: &str) -> bool {
-    message.contains("malformed") || message.contains("not a database")
+pub fn is_damaged(error: &Error) -> bool {
+    error.is("damaged") || error.message.contains("malformed") || error.message.contains("not a database")
 }
 
 pub fn damaged(problems: &[String]) -> Error {

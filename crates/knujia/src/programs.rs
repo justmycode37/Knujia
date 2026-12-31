@@ -121,6 +121,17 @@ pub fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// The same for an agent that the hub starts, which knows us only by this way.
+pub fn settings(program: &str, knujia: String) -> Vec<String> {
+    let files = PROGRAMS.iter().find(|p| p.name == program).map(|p| (p.files)(&Launch(knujia))).unwrap_or_default();
+    files.into_iter().map(|(_, part)| match part { Part::Json(part) => part.to_string(), Part::Toml(part) => part }).collect()
+}
+
+/// Whether one of the programs knows about us already.
+pub fn is_told(project: &Path) -> bool {
+    PROGRAMS.iter().any(|p| configure(p, project, Some(&Launch::new())).is_ok_and(|edits| edits.iter().all(|edit| edit.before == edit.after)))
+}
+
 // --- Files ---
 
 const BEGIN: &str = "# knujia: written by \"knujia connect\", removed by \"knujia disconnect\"\n";
@@ -306,6 +317,15 @@ mod tests {
             written(program, dir.path(), None);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{}", program.name);
         }
+    }
+
+    #[test]
+    fn an_agent_of_the_hub_gets_the_same_settings_in_the_order_its_program_takes_them() {
+        let [servers, hooks] = &settings("claude", "'/x/knujia'".into())[..] else { panic!() };
+        assert!(servers.contains("'/x/knujia' mcp") && hooks.contains("'/x/knujia' hook"), "{servers} {hooks}");
+        let [all] = &settings("codex", "'/x/knujia'".into())[..] else { panic!() };
+        assert!(all.contains("'/x/knujia' mcp") && all.contains("'/x/knujia' hook"), "{all}");
+        assert!(settings("agy", String::new()).is_empty());
     }
 
     #[test]

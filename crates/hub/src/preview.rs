@@ -11,12 +11,13 @@ use knujia_checks::{Preview, Products, Slots, Stop, guess};
 use knujia_core::ids::{Ref, parse_ref};
 use knujia_core::objects::{Source, find};
 use knujia_core::reply::short;
-use knujia_core::{Hash, Result, err};
+use knujia_core::{Error, Hash, Result, err};
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -30,10 +31,16 @@ pub struct Previews {
 }
 
 struct Door {
-    tree: Hash,
-    way: Way,
+    /// The state behind it. None: always the newest, so whoever has it open gets what is better.
+    tree: Option<Hash>,
     address: String,
     port: u16,
+    /// Where the product behind it keeps its data. The copy that a state other than now gets is made
+    /// when somebody comes.
+    data: PathBuf,
+    copied: Mutex<bool>,
+    /// What ran behind it last.
+    shown: Mutex<Option<Hash>>,
     /// Somebody has looked since the last tick.
     busy: AtomicBool,
     closed: AtomicBool,
@@ -67,10 +74,22 @@ impl Previews {
         Ok(self.products.get_or_init(|| Products::new(slots)))
     }
 
+    /// What the product of now remembers. It belongs to the person, and outlives every version.
+    fn data(&self, project: &str) -> PathBuf {
+        self.home.join("hub/data").join(project)
+    }
+
+    /// The same for another state, which must not spoil it.
+    fn copy(&self, project: &str, tree: Hash) -> PathBuf {
+        self.home.join("hub/previews").join(project).join(format!("data-{}", tree.short()))
+    }
+
     /// Ends what nobody looks at any more.
     pub fn tick(&self) {
         let Some(products) = self.products.get() else { return };
-        self.doors.lock().iter().filter(|door| door.busy.swap(false, Ordering::Relaxed)).for_each(|door| products.touch(door.tree));
+        for door in self.doors.lock().iter().filter(|door| door.busy.swap(false, Ordering::Relaxed)) {
+            door.shown.lock().iter().for_each(|tree| products.touch(*tree, &door.data));
+        }
         products.close_idle(IDLE);
     }
 }
@@ -78,21 +97,36 @@ impl Previews {
 impl Project {
     /// The address where a state of the product can be tried: of an agent, of S5 or C6, or now.
     pub fn preview(&self, at: Option<&str>) -> Result<String> {
-        let (tree, way) = self.read(|view| {
+        let tree = self.read(|view| {
             let tree = tree_at(view, at)?;
-            Ok((tree, way(view, tree)?))
+            way(view, tree).map(|_| at.map(|_| tree))
         })?;
         let mut doors = self.previews.doors.lock();
-        if let Some(i) = doors.iter().position(|door| door.tree == tree && door.way == way) {
+        if let Some(i) = doors.iter().position(|door| door.tree == tree) {
             let door = doors.remove(i);
             doors.push(door.clone());
             return Ok(door.address.clone());
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        // Now has the same address every time if it can be, because browsers keep things by address.
+        let before: Option<u16> = if tree.is_none() { self.read(|view| view.value("SELECT value FROM settings WHERE key = 'door'", ()))?.and_then(|port: String| port.parse().ok()) } else { None };
+        let listener = before.and_then(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()).map_or_else(|| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)), Ok)?;
         let port = listener.local_addr()?.port();
+        if tree.is_none() && before != Some(port) {
+            self.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('door', ?1)", (port.to_string(),)))?;
+        }
         let host: String = at.unwrap_or("now").to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
         let address = format!("http://{}.localhost:{port}/", host.trim_matches('-'));
-        let door = Arc::new(Door { tree, way, address: address.clone(), port, busy: AtomicBool::new(true), closed: AtomicBool::new(false) });
+        let data = tree.map_or_else(|| self.previews.data(&self.name), |tree| self.previews.copy(&self.name, tree));
+        let door = Arc::new(Door {
+            tree,
+            address: address.clone(),
+            port,
+            data,
+            copied: Mutex::new(tree.is_none()),
+            shown: Mutex::default(),
+            busy: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+        });
         // Browsers try both.
         for listener in [Some(listener), TcpListener::bind((Ipv6Addr::LOCALHOST, port)).ok()].into_iter().flatten() {
             let (door, project) = (door.clone(), self.me.clone());
@@ -166,35 +200,64 @@ fn attend(listener: &TcpListener, door: &Arc<Door>, project: &Weak<Project>) {
         let (door, project) = (door.clone(), project.clone());
         std::thread::spawn(move || {
             door.busy.store(true, Ordering::Relaxed);
-            _ = match &door.way {
-                Way::Pages(dir) => page(visitor, dir, door.tree, &project),
-                Way::Run(preview) => product(visitor, preview, &door, &project),
+            let found = project.upgrade().map(|project| {
+                project.read(|view| {
+                    let tree = door.tree.map_or_else(|| tree_at(view, None), Ok)?;
+                    Ok((tree, way(view, tree)?))
+                })
+            });
+            _ = match found {
+                Some(Ok((tree, Way::Pages(dir)))) => page(visitor, dir, tree, &project),
+                Some(Ok((tree, Way::Run(preview)))) => product(visitor, &preview, tree, &door, &project),
+                Some(Err(error)) => not_now(visitor, &error),
+                None => Ok(()),
             };
         });
     }
 }
 
-fn product(mut visitor: TcpStream, preview: &Preview, door: &Arc<Door>, project: &Weak<Project>) -> Result<()> {
+fn product(visitor: TcpStream, preview: &Preview, tree: Hash, door: &Arc<Door>, project: &Weak<Project>) -> Result<()> {
     let port = {
         let Some(project) = project.upgrade() else { return Ok(()) };
-        project.previews.products(&project.name).and_then(|products| project.read(|view| products.open(view, door.tree, preview, &Stop::default(), |running| running.port)))
+        let products = project.previews.products(&project.name)?;
+        let mut copied = door.copied.lock();
+        if !std::mem::replace(&mut *copied, true) {
+            copy(&project.previews.data(&project.name), &door.data);
+        }
+        drop(copied);
+        *door.shown.lock() = Some(tree);
+        // Only filling the slot needs the database. Starting may take minutes.
+        let take = |slots: &Slots| project.read(|view| slots.take(view, tree, &Stop::default()));
+        products.open(tree, preview, Some(&door.data), &Stop::default(), take, |running| running.port)
     };
     let product = port.and_then(|port| Ok(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).or_else(|_| TcpStream::connect((Ipv6Addr::LOCALHOST, port)))?));
     let product = match product {
         Ok(product) => product,
-        Err(error) => {
-            // The person gets the sentence, and an agent who looks at the source the reason.
-            let why = format!("{} {}", error.message, error.data.get("output").and_then(Value::as_str).unwrap_or_default()).replace("--", "- -");
-            let text = format!("<!doctype html><meta charset=utf-8><title>Not now</title><body style=\"font:17px system-ui;display:grid;place-items:center;height:90vh\"><p>This doesn't start right now.</p><!-- {why} -->");
-            request(&mut visitor)?;
-            return answer(&mut visitor, "503 Service Unavailable", "text/html; charset=utf-8", text.as_bytes(), true);
-        }
+        Err(error) => return not_now(visitor, &error),
     };
     let (to, from) = (product.try_clone()?, visitor.try_clone()?);
     let door_in = door.clone();
     std::thread::spawn(move || pass_on(from, to, &door_in));
     pass_on(product, visitor, door);
     Ok(())
+}
+
+/// Without a copy it begins empty, which is good enough for trying.
+fn copy(from: &Path, to: &Path) {
+    _ = std::fs::remove_dir_all(to);
+    if from.exists() {
+        // A clone, where the disk can do that.
+        let how: &[&str] = if cfg!(target_os = "macos") { &["-cR"] } else { &["-a", "--reflink=auto"] };
+        _ = Command::new("cp").args(how).args([from, to]).stderr(Stdio::null()).status();
+    }
+}
+
+/// The person gets a sentence, and an agent who looks at the source the reason.
+fn not_now(mut visitor: TcpStream, error: &Error) -> Result<()> {
+    let why = format!("{} {}", error.message, error.data.get("output").and_then(Value::as_str).unwrap_or_default()).replace("--", "- -");
+    let text = format!("<!doctype html><meta charset=utf-8><title>Not now</title><body style=\"font:17px system-ui;display:grid;place-items:center;height:90vh\"><p>This doesn't start right now.</p><!-- {why} -->");
+    request(&mut visitor)?;
+    answer(&mut visitor, "503 Service Unavailable", "text/html; charset=utf-8", text.as_bytes(), true)
 }
 
 /// Hands everything on, until one side has nothing more to say.
@@ -208,13 +271,14 @@ fn pass_on(mut from: TcpStream, mut to: TcpStream, door: &Door) {
     _ = to.shutdown(Shutdown::Write);
 }
 
-/// What somebody asks for. Whoever is answered before they were heard gets no answer at all, but a
-/// broken connection.
+/// What somebody asks for, without what they send along.
 fn request(visitor: &mut TcpStream) -> Result<String> {
     visitor.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut request = vec![];
     let mut data = [0; 4096];
-    while !request.ends_with(b"\r\n\r\n") && request.len() < 64 << 10 {
+    let mut seen = 0;
+    while !request[seen..].windows(4).any(|end| end == b"\r\n\r\n") && request.len() < 64 << 10 {
+        seen = request.len().saturating_sub(3);
         match visitor.read(&mut data)? {
             0 => break,
             n => request.extend_from_slice(&data[..n]),
@@ -228,6 +292,10 @@ fn answer(to: &mut TcpStream, status: &str, kind: &str, body: &[u8], with_body: 
     if with_body {
         to.write_all(body)?;
     }
+    // If the connection ends while they still send, the answer is lost on the way.
+    to.shutdown(Shutdown::Write)?;
+    to.set_read_timeout(Some(Duration::from_secs(2)))?;
+    _ = io::copy(&mut to.take(16 << 20), &mut io::sink());
     Ok(())
 }
 

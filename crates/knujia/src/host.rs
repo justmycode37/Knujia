@@ -9,6 +9,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 
@@ -26,7 +27,8 @@ pub fn serve(words: &[String]) -> Result<()> {
     let listener = TcpListener::bind((host, port)).map_err(|e| err!("no_port", "Port {port} can't be used: {e}.").next("Choose another with --port."))?;
     let home = local::home()?;
     local::private_dir(&home.join("hub"))?;
-    let address = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let port = listener.local_addr()?.port().to_string();
+    let address = format!("http://127.0.0.1:{port}");
     let server = Arc::new(Server::open(&home)?);
     server.hub.host(Arc::new(Computer { home: home.clone(), hub: address.clone() }));
     let before = local::person_token(&address)?;
@@ -34,10 +36,18 @@ pub fn serve(words: &[String]) -> Result<()> {
     if before.as_ref() != Some(&token) {
         local::save_token(&address, &token)?;
     }
-    println!("The hub is at {address}");
+    // Whoever started it may have closed its ears since.
+    _ = writeln!(std::io::stdout(), "The hub is at {address}");
     let keeper = Keeper::start(home, address);
     let site = knujia_site::router(server.hub.clone());
-    server.run(listener, With { site, here: Some(Box::new(move |command, token, id, body| keeper.answer(command, token, id, body))) })
+    let hub = server.hub.clone();
+    server.run(listener, With { site, here: Some(Box::new(move |command, token, id, body| keeper.answer(command, token, id, body))) })?;
+    if hub.goes_back() {
+        // The same process, so that whoever looks after it doesn't notice. If it can't, the next
+        // command starts a hub.
+        return Err(Command::new(std::env::current_exe()?).args(["serve", "--host", host, "--port", &port]).exec().into());
+    }
+    Ok(())
 }
 
 /// What others call the person who owns this hub.
@@ -70,8 +80,7 @@ pub fn restore(words: &[String]) -> Result<Reply> {
 pub fn login(words: &[String]) -> Result<Reply> {
     match words {
         [] => {
-            let hub = here()?;
-            let code = Person::at(&hub)?.code()?;
+            let (hub, code) = (here()?, code()?);
             // Nobody else can reach a hub on this computer, but whoever may log in here can make a tunnel.
             let port = hub.rsplit(':').next().filter(|_| local::is_local(&hub));
             let tunnel = port.map(|port| format!("ssh -NL 7400:127.0.0.1:{port} <this computer>, in a terminal that stays open"));
@@ -85,6 +94,17 @@ pub fn login(words: &[String]) -> Result<Reply> {
         }
         _ => Err(err!("bad_input", "It is knujia login <hub> <code>.").next("knujia login, without anything behind it, prints both where the person has access.")),
     }
+}
+
+/// `knujia logout`: for a computer that is lost.
+pub fn logout() -> Result<Reply> {
+    let count = Person::at(&here()?)?.sign_out_others()?;
+    Ok(reply! { "signed_out": format!("{count} other computers and browsers, and the agents there"), "next": ["knujia login says how one of them comes in again."] })
+}
+
+/// The number that lets another device in.
+pub fn code() -> Result<String> {
+    Person::at(&here()?)?.code()
 }
 
 fn here() -> Result<String> {

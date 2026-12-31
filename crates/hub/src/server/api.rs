@@ -31,9 +31,8 @@ const FILES: usize = MAX_FILE as usize + (1 << 20);
 const LARGE: usize = 64 << 10;
 /// How long nothing at all may come in the middle of a body.
 const SILENCE: Duration = Duration::from_secs(30);
-/// How long somebody who is refused may go on sending, and pause meanwhile.
+/// How long somebody who is refused may go on sending.
 const LINGER: Duration = Duration::from_secs(2);
-const PAUSE: Duration = Duration::from_millis(100);
 /// Contents in one answer. The client asks again for the rest.
 const FETCHED: usize = 8 << 20;
 /// The longest that a call waits for something to happen, in seconds.
@@ -46,7 +45,7 @@ impl Server {
         let answer = self.route(&head, &mut body, with).await;
         if answer.is_err() {
             // Closing the connection while they still send would take the answer from them.
-            _ = timeout(LINGER, async { while let Ok(Some(Ok(_))) = timeout(PAUSE, body.frame()).await {} }).await;
+            _ = timeout(LINGER, async { while let Some(Ok(_)) = body.frame().await {} }).await;
         }
         let (status, body) = match answer {
             Ok(Some(body)) => (200, body),
@@ -57,7 +56,7 @@ impl Server {
             }
         };
         let kind = if body.first() == Some(&b'{') || body.first() == Some(&b'[') { "application/json" } else { "application/octet-stream" };
-        let answer = Response::builder().status(status).header(CONTENT_TYPE, kind).header("cache-control", "no-store").body(Body::from(body));
+        let answer = Response::builder().status(status).header(CONTENT_TYPE, kind).header("cache-control", "no-store").header("x-knujia-version", VERSION).body(Body::from(body));
         Ok(answer.expect("these headers are fine"))
     }
 
@@ -73,10 +72,10 @@ impl Server {
                 return Err(err!("no_access", "A website can't use this hub.").status(403));
             }
             let body = self.receive(head, body, 1000).await?;
-            let server = self.clone();
-            return self.work(&self.turns, move || server.login(&body)).await;
+            return self.login(&body).await;
         }
         let by = self.caller(&head.headers)?;
+        let token = Hash::of(bearer(&head.headers).unwrap_or_default().as_bytes());
         let _place = by.places.clone().try_acquire_owned().map_err(|_| err!("too_many", "{} asks for too much at the same time.", by.who.name).status(429).next("Wait for some of the answers first."))?;
         if head.method != Method::POST {
             return Err(nothing_here());
@@ -95,6 +94,10 @@ impl Server {
                 json(json!({ "url": format!("/in/{code}") }))
             }
             ["code"] => json(json!({ "code": self.access.code(&by.who.name)? })),
+            ["logout"] => {
+                let server = self.clone();
+                self.work(&self.turns, move || json(json!({ "signed_out": server.access.sign_out(&by.who.name, token)? }))).await
+            }
             ["projects"] => {
                 let body = self.receive(head, body, BODY).await?;
                 let server = self.clone();
@@ -103,7 +106,7 @@ impl Server {
             ["join"] => {
                 let body = self.receive(head, body, BODY).await?;
                 let server = self.clone();
-                self.work(&self.turns, move || server.join(&body)).await
+                self.work(&self.turns, move || server.join(&body, token)).await
             }
             _ => Err(nothing_here()),
         }
@@ -145,14 +148,15 @@ impl Server {
     }
 
     /// Lets a person in on another computer, with the six digits that this one shows.
-    fn login(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
+    async fn login(self: Arc<Self>, body: &[u8]) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Args {
             code: String,
         }
         let Args { code } = read(body)?;
-        let person = self.access.follow(&code).ok_or_else(|| err!("wrong_code", "This code is wrong, or it is too old.").status(403).next("Get a new one with knujia login on the computer that has access. It is good for two minutes."))?;
-        json(json!({ "token": self.person(&person, None)? }))
+        let person = self.access.digits(&code).await.ok_or_else(|| err!("wrong_code", "This code is wrong, or it is too old.").status(403).next("Get a new one with knujia login on the computer that has access. It is good for two minutes."))?;
+        let server = self.clone();
+        self.work(&self.turns, move || json(json!({ "token": server.access.let_in_person(&person)? }))).await
     }
 
     fn projects(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -166,7 +170,7 @@ impl Server {
         }
     }
 
-    fn join(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn join(&self, body: &[u8], via: Hash) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Args {
             project: String,
@@ -187,7 +191,7 @@ impl Server {
         }
         let project = self.hub.project(&project)?;
         let who = project.join(&Newcomer { name, model, program: client, session, person: false })?;
-        let token = self.access.let_in(Some(&project.name), &who)?;
+        let token = self.access.let_in(Some(&project.name), &who, Some(via))?;
         json(json!({ "agent": who.name, "model": who.model, "token": token }))
     }
 

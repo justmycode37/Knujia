@@ -17,7 +17,7 @@ pub mod index;
 mod search;
 mod story;
 mod things;
-mod users;
+pub mod users;
 mod words;
 
 // The parts share these: `use super::*`.
@@ -62,11 +62,14 @@ const BEHIND: &str = "The hub is still finding out what is in all the files, so 
 
 pub fn show(ctx: &Ctx, a: &Show) -> Result<Reply> {
     let project = ctx.project;
-    // Usually there is nothing to do, or a few files. The rest is up to `tick`.
-    project.index.catch_up(project, Duration::from_millis(200))?;
+    let what = a.what.as_deref().or(a.path.as_deref()).or(a.at.as_deref()).unwrap_or_default().trim();
+    // Glance and `show me` never read the search index.
+    if !matches!(what, "" | "." | "/" | "me") {
+        // Usually there is nothing to do, or a few files. The rest is up to `tick`.
+        project.index.catch_up(project, Duration::from_millis(200))?;
+    }
     let (reply, seen) = project.read(|view| {
         let mut look = Look::new(view, ctx.who, a)?;
-        let what = a.what.as_deref().or(a.path.as_deref()).or(a.at.as_deref()).unwrap_or_default().trim();
         let is_behind = look.fresh.len() == MOST_FRESH;
         let mut reply = answer(&mut look, what).map_err(|e| if is_behind { e.next(BEHIND) } else { e })?;
         if is_behind {

@@ -10,7 +10,7 @@ use crate::show::index::Index;
 use crate::store::Cache;
 use crate::team::Presence;
 use crate::versions::Versions;
-use crate::{checking, mind, near};
+use crate::{checking, mind};
 use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, diff_trees};
 use knujia_core::policy::{Policy, Remote};
@@ -30,7 +30,14 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 /// Everything that ever changed about the tables. New steps go to the end.
-const STEPS: &[&str] = &[include_str!("schema.sql")];
+const STEPS: &[&str] = &[
+    include_str!("schema.sql"),
+    "CREATE INDEX IF NOT EXISTS workspaces_review ON workspaces (review) WHERE review IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS workspaces_active ON workspaces (agent, id) WHERE state = 'active';
+     CREATE INDEX IF NOT EXISTS submissions_task ON submissions (task) WHERE task IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS tasks_wish ON tasks (id) WHERE wish <> '' AND state IN ('open', 'taken');
+     CREATE INDEX IF NOT EXISTS changes_agent ON changes (agent, id DESC);",
+];
 
 pub struct Project {
     pub name: String,
@@ -47,8 +54,7 @@ pub struct Project {
     policy: RwLock<Arc<Policy>>,
     pub(crate) presence: Presence,
     pub(crate) versions: Versions,
-    pub(crate) near: near::Footprints,
-    pub(crate) told: mind::Told,
+    pub(crate) up_to_date: mind::UpToDate,
     pub(crate) crew: Crew,
     pub(crate) previews: Previews,
     /// Why no check can run right now.
@@ -77,8 +83,7 @@ impl Project {
             policy: RwLock::default(),
             presence: Presence::default(),
             versions: Versions::default(),
-            near: near::Footprints::default(),
-            told: mind::Told::default(),
+            up_to_date: mind::UpToDate::default(),
             index,
             crew: Crew::new(host),
             previews: Previews::new(home),
