@@ -6,23 +6,46 @@ use super::*;
 
 // --- What is meant ---
 
-/// Whatever is called like this: a function or a type before a file, and a file before a mere field.
+/// What a name means.
+pub struct Spot {
+    pub path: String,
+    /// Something in this file, or nothing for all of it. It can also be a directory.
+    pub part: Option<(File, Symbol)>,
+    /// What else has this name.
+    pub also: Vec<String>,
+}
+
 pub fn called(look: &Look, name: &str) -> Result<Option<Reply>> {
-    let is_main = |(f, s): &(File, Symbol)| matches!(s.kind, Kind::Function | Kind::Type) && !is_test(&f.path, &s.name);
-    let (main, others): (Vec<_>, Vec<_>) = defined(look, name)?.into_iter().partition(is_main);
-    let paths = named(look, name)?;
-    let place_of = |(f, s): &(File, Symbol)| format!("{}:{}", leading(&f.path), s.name);
-    let all = main.iter().map(place_of).chain(paths.iter().map(|path| leading(path))).chain(others.iter().map(place_of));
-    // Whoever asks for a name that many things have, has to see that before anything else.
-    let also = look.fit(all.skip(1), 5, "");
-    if let Some((f, s)) = main.first().or(others.first().filter(|_| paths.is_empty())) {
-        return part(look, f, &s.lines, Some(s), also).map(Some);
+    Spot::called(look, name)?.map(|spot| spot.reply(look)).transpose()
+}
+
+impl Spot {
+    pub fn reply(self, look: &Look) -> Result<Reply> {
+        match self.part {
+            Some((f, s)) => part(look, &f, &s.lines, Some(&s), self.also),
+            None => place(look, &self.path, self.also),
+        }
     }
-    paths.first().map(|path| place(look, path, also)).transpose()
+
+    /// Whatever is called like this: a function or a type before a file, and a file before a mere field.
+    pub fn called(look: &Look, name: &str) -> Result<Option<Spot>> {
+        let is_main = |(f, s): &(File, Symbol)| matches!(s.kind, Kind::Function | Kind::Type) && !is_test(&f.path, &s.name);
+        let (main, others): (Vec<_>, Vec<_>) = defined(look, name)?.into_iter().partition(is_main);
+        let paths = named(look, name)?;
+        let place_of = |(f, s): &(File, Symbol)| format!("{}:{}", leading(&f.path), s.name);
+        let all = main.iter().map(place_of).chain(paths.iter().map(|path| leading(path))).chain(others.iter().map(place_of));
+        // Whoever asks for a name that many things have, has to see that before anything else.
+        let also = look.fit(all.skip(1), 5, "");
+        let found = main.into_iter().next().or(others.into_iter().next().filter(|_| paths.is_empty()));
+        Ok(match found {
+            Some((f, s)) => Some(Spot { path: f.path.clone(), part: Some((f, s)), also }),
+            None => paths.into_iter().next().map(|path| Spot { path, part: None, also }),
+        })
+    }
 }
 
 /// Everything with this name, the most likely first.
-fn defined(look: &Look, name: &str) -> Result<Vec<(File, Symbol)>> {
+pub fn defined(look: &Look, name: &str) -> Result<Vec<(File, Symbol)>> {
     // However it is written: `Queue.next()`, `crate::queue::next`.
     let parts = name.split('(').next().unwrap_or_default().split([':', '.', '#']);
     let wanted: Vec<&str> = parts.filter(|part| !matches!(*part, "" | "crate" | "self" | "super" | "this")).collect();
@@ -49,7 +72,7 @@ fn defined(look: &Look, name: &str) -> Result<Vec<(File, Symbol)>> {
 
 /// Whether something in a file can be called this: `next`, `Queue::next`, or `hub::queue::next`
 /// after where it is. Between the parts there may be more.
-fn fits(path: &str, name: &str, wanted: &[String]) -> bool {
+pub fn fits(path: &str, name: &str, wanted: &[String]) -> bool {
     let whole = format!("{}/{}", path.rsplit_once('.').map_or(path, |(stem, _)| stem), name.replace("::", "/")).to_lowercase();
     let mut parts = whole.rsplit('/');
     parts.next() == wanted.last().map(String::as_str) && wanted.iter().rev().skip(1).all(|w| parts.any(|part| part == w))
@@ -98,14 +121,13 @@ pub fn range(which: &str) -> Option<Lines> {
     Some(from..=to.max(from))
 }
 
-pub fn lines(look: &Look, path: &str, which: &str) -> Result<Option<Reply>> {
-    let Some(wanted) = range(which) else { return Ok(None) };
-    let Some(f) = look.file(path)?.filter(|f| is_text(&f.text)) else { return place(look, path, vec![]).map(Some) };
+pub fn lines(look: &Look, path: &str, wanted: Lines) -> Result<Reply> {
+    let Some(f) = look.file(path)?.filter(|f| is_text(&f.text)) else { return place(look, path, vec![]) };
     let count = f.text.split_inclusive(|c| *c == b'\n').count();
     if *wanted.start() > count {
         return Err(err!("not_found", "{path} has only {count} lines.").status(404));
     }
-    part(look, &f, &(*wanted.start()..=count.min(*wanted.end())), None, vec![]).map(Some)
+    part(look, &f, &(*wanted.start()..=count.min(*wanted.end())), None, vec![])
 }
 
 /// Some lines, which may be those of a function or a type that was asked for, and all that one has
@@ -162,7 +184,7 @@ fn why(look: &Look, f: &File, s: Option<&Symbol>, lines: &Lines, reply: &mut Rep
     for (i, step) in story.iter().take(3).enumerate() {
         let c = &step.change;
         let long = if i == 0 { 260 } else { 120 };
-        let mut line = format!("{}. {}", change_line(c).trim_end_matches('.'), one_line(&c.why, long)).trim_end().to_string();
+        let mut line = format!("{}. {}", change_line(look.view, c)?.trim_end_matches('.'), one_line(&c.why, long)).trim_end().to_string();
         if !c.ruled_out.is_empty() {
             line += &format!(" Ruled out: {}", one_line(&c.ruled_out, long));
         }
@@ -192,7 +214,7 @@ fn changing(look: &Look, path: &str, name: &str) -> Result<Vec<String>> {
         let what: Vec<String> = changes.filter(|c| is_in(&c.name)).map(|c| one_line(&c.to_string(), 120)).collect();
         if !what.is_empty() {
             let task = w.task.map_or(String::new(), |t| format!(" for {t}"));
-            out.push(format!("{}{task}, {} ago: {}", w.agent, ago(w.updated), some(what, 4)));
+            out.push(format!("{}{task}, {} ago: {}", crate::called::by(look.view, &w.agent)?, ago(w.updated), some(what, 4)));
         }
     }
     Ok(look.fit(out, 5, ""))
@@ -213,21 +235,21 @@ pub fn place(look: &Look, path: &str, also: Vec<String>) -> Result<Reply> {
     if look.since().0 > 0 && changes.len() < 3 {
         let first = look.view.get_change(look.since())?;
         if look.node_in(first.tree, path)?.is_some() {
-            changes.push(look.known(first));
+            changes.push(first);
         }
     }
     let mut reply = reply! {
         "at": at,
         "also": also,
         "about": text.map(headline),
-        "changes": look.fit(changes.iter().map(change_line), 3, ""),
+        "changes": look.fit(things::known_lines(look, &changes, 3)?, 3, ""),
     };
     if look.is_inside() {
         reply.put("near", near::around(look.view, &look.who.name, &paths)?);
         reply.put("notes", look.fit(chat::about_paths(look.view, &paths, &look.who.name)?, 4, ""));
     }
     match (node, text) {
-        (Some(Node::Dir(dir)), _) => reply.put("has", directory(look, path, dir)?),
+        (Some(Node::Dir(dir)), _) => reply.put("has", contents_of(look, path, dir)?),
         (_, Some(f)) if f.text.len() < 1500 || f.read(look.versions).outline.is_empty() => code(look, f, &(1..=count.max(1)), &mut reply),
         (_, Some(f)) => contents(look, f, &mut reply),
         (None, _) => return Err(unknown(path)),
@@ -271,26 +293,38 @@ fn headline(f: &File) -> String {
 /// Where a directory says what it is for.
 const FRONT: [&str; 6] = ["src/lib.rs", "lib.rs", "src/main.rs", "index.ts", "__init__.py", "README.md"];
 
-/// What is in a directory, and what each part is for.
-pub fn directory(look: &Look, path: &str, dir: Hash) -> Result<Vec<String>> {
+/// Something in a directory, and what it is for.
+#[derive(Debug)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub about: String,
+}
+
+/// What is in a directory, and how much more there is.
+pub fn directory(look: &Look, path: &str, dir: Hash, most: usize) -> Result<(Vec<Entry>, usize)> {
     let entries = look.view.tree(dir)?;
+    let says = |path: &str| Ok::<_, Error>(if look.is_small(look.tree, path)? { look.file(path)?.map(|f| headline(&f)) } else { None }.unwrap_or_default());
     let mut list = vec![];
-    for e in entries.entries().iter().take(80) {
+    for e in entries.entries().iter().take(most) {
         let inner = if path.is_empty() { e.name.to_string() } else { format!("{path}/{}", e.name) };
-        let name = leading(&one_line(&e.name, 100));
-        let (name, about) = match e.node {
-            Node::File(_) => (name, look.file(&inner)?.map(|f| headline(&f)).unwrap_or_default()),
+        let (is_dir, about) = match e.node {
+            Node::File(_) => (false, says(&inner)?),
             Node::Dir(below) => {
-                let fronts = FRONT.iter().filter_map(|front| look.file(&format!("{inner}/{front}")).transpose()).map(|f| f.map(|f| headline(&f)));
-                let said = fronts.collect::<Result<Vec<_>>>()?.into_iter().find(|said| !said.is_empty());
+                let said = FRONT.iter().map(|front| says(&format!("{inner}/{front}"))).collect::<Result<Vec<_>>>()?.into_iter().find(|said| !said.is_empty());
                 let names = some(look.view.tree(below)?.entries().iter().map(|e| one_line(&e.name, 40)), 6);
-                (format!("{name}/"), said.unwrap_or(names))
+                (true, said.unwrap_or(names))
             }
         };
-        list.push(if about.is_empty() { name } else { format!("{name}: {about}") });
+        list.push(Entry { name: e.name.to_string(), is_dir, about });
     }
-    if entries.entries().len() > list.len() {
-        list.push(format!("{} more", entries.entries().len() - list.len()));
-    }
+    let more = entries.entries().len() - list.len();
+    Ok((list, more))
+}
+
+pub fn contents_of(look: &Look, path: &str, dir: Hash) -> Result<Vec<String>> {
+    let (entries, more) = directory(look, path, dir, 80)?;
+    let line = |e: &Entry| format!("{}{}{}{}", leading(&one_line(&e.name, 100)), if e.is_dir { "/" } else { "" }, if e.about.is_empty() { "" } else { ": " }, e.about);
+    let list = entries.iter().map(line).chain((more > 0).then(|| format!("{more} more")));
     Ok(look.fit(list, usize::MAX, "look into one of the directories"))
 }

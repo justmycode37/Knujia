@@ -4,11 +4,12 @@
 use knujia_core::Hash;
 use knujia_core::ids::ChangeId;
 use knujia_core::objects::{MemoryStore, NewObjects};
-use knujia_git::{Change, Commit, Mirror};
+use knujia_git::{Came, Change, Commit, Mirror, Past};
+use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A project of 5,000 files in 250 directories. Every commit changes three of them.
 fn repository(dir: &Path, commits: usize) {
@@ -68,16 +69,19 @@ fn numbers() {
 
     let mirror = Mirror::open(&dir.path().join("in"), "main", None).unwrap();
     let mut store = MemoryStore::default();
-    let mut all: Vec<Commit> = vec![];
+    let (mut all, mut in_git): (Vec<Commit>, HashMap<_, _>) = Default::default();
     let from = Instant::now();
     mirror
-        .import(repo.to_str().unwrap(), &mut store, |store: &mut MemoryStore, new: NewObjects, commit| {
+        .import(Came::Folder(&repo), Duration::from_secs(3600), &mut store, |store: &mut MemoryStore, mut new: NewObjects, commit| {
+            in_git.extend(std::mem::take(&mut new.in_git));
             store.keep(new);
             all.extend(commit);
             Ok(())
         })
         .unwrap();
     time(&format!("{} commits in", all.len()), from);
+    let past = Past::of(&dir.path().join("in"));
+    in_git.into_iter().for_each(|(hash, (_, name))| _ = store.0.blobs.insert(hash, past.content(&name).unwrap().into()));
     let from = Instant::now();
     let came: Vec<Change> = all.iter().enumerate().map(|(i, c)| Change { origin: Some(c.origin.clone()), ..change(i + 1, c, c.tree) }).collect();
     mirror.add(&came, &store).unwrap();

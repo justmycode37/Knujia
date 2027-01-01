@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Knujia</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>:root { color-scheme: light dark; --canvas: #fff; --text: #0a0a0a; --muted: #626267; }
+@media (prefers-color-scheme: dark) { :root { --canvas: #000; --text: #fff; --muted: #9a9a9a; } }
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; }
+body { display: grid; place-content: center; justify-items: center; gap: 1rem; padding: 2rem; background: var(--canvas); color: var(--text); font: 1.125rem/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; text-align: center; }
+h1 { font-size: clamp(2rem, 6.4vw, 3.5rem); font-weight: 600; line-height: 1.08; letter-spacing: -.035em; text-wrap: balance; }
+p { max-width: 26em; color: var(--muted); }
+button { margin-top: 1rem; padding: .75em 1.5em; border: 0; border-radius: 99em; background: var(--text); color: var(--canvas); font: inherit; font-weight: 500; cursor: pointer; }</style>
+<main>
+<h1>{title}</h1>
+{what}
+</main>

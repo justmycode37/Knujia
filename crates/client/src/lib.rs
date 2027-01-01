@@ -1,34 +1,45 @@
 //! An agent's side: its directory, the connection to the hub, and what lies on this computer.
 
+mod checks;
 mod connection;
 mod desk;
+mod gate;
 mod keeper;
+mod later;
 mod line;
+mod keys;
 pub mod local;
 mod other_end;
 pub mod ports;
 mod program;
+pub mod receipts;
 mod slips;
 
-use connection::{Connection, at_once, new_id};
-use desk::{Desk, Errand};
+use connection::{Connection, at_once};
+pub use gate::OURS;
+pub use connection::new_id;
+use desk::{Desk, Errand, tells};
+pub use desk::Shown;
+use gate::Gate;
 use knujia_core::commands::{self, Mark};
-use knujia_core::objects::EMPTY_TREE;
+use knujia_core::objects::{EMPTY_TREE, FileRef, Kind};
 use knujia_core::paths::check_path;
 use knujia_core::reply::Reply;
-use knujia_core::wire::Read;
-use knujia_core::{Result, err, fail};
-use knujia_folder::open_or_make;
+use knujia_core::wire::{Read, SignedOut, pack};
+use knujia_core::{Error, Hash, Result, err, fail};
+use knujia_folder::{Folder, Own, open_or_make, waits};
 use local::Config;
 use program::Program;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use keeper::Keeper;
+pub use knujia_folder::Wait;
 
 /// Who is calling, as far as it is known.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -195,6 +206,72 @@ impl Client {
         path.strip_prefix(path.ancestors().find(is_door)?).ok()
     }
 
+    /// What waits for the person's yes in their folder and in the directories of their agents. And the files
+    /// that they have said yes to, but where somebody has edited what is in their place.
+    pub fn waits(&self) -> Result<(Vec<Wait>, Vec<PathBuf>)> {
+        let (mut all, mut edited): (Vec<Wait>, Vec<PathBuf>) = (vec![], vec![]);
+        for dir in keeper::agents(&self.project_dir).chain([self.project_dir.clone()]) {
+            // Some have just been made, and have nothing yet.
+            let Ok(own) = Own::open(&dir, ".knujia/desk".as_ref()) else { continue };
+            if waits(&dir.join(".knujia/desk"), &own)?.is_empty() {
+                continue;
+            }
+            let mut folder = Folder::open(&dir, dir.join(".knujia/desk"))?;
+            if dir == self.project_dir {
+                folder = folder.of_a_person();
+            }
+            let mut folder = folder.lock(Duration::from_secs(10))?;
+            folder.find_links()?;
+            let asks = self.me()?.desk.asks(&folder)?;
+            let asked: HashSet<&str> = asks.iter().map(|wait| wait.path.as_str()).collect();
+            edited.extend(folder.waits().values().filter(|wait| wait.is_edited(&dir) && !asked.contains(&*wait.path)).map(|wait| dir.join(&wait.path)));
+            all.extend(asks);
+        }
+        // Deleting is about what was there.
+        let what = |wait: &Wait| (wait.path.clone(), wait.file.map(|file| file.hash), wait.had.filter(|_| wait.file.is_none()).map(|file| file.hash));
+        all.sort_by_cached_key(what);
+        all.dedup_by_key(|wait| what(wait));
+        // Nobody can say yes to what they can't read, so without the key it isn't asked for.
+        let mut can_be_read = vec![];
+        for wait in all {
+            if match wait.file { Some(file) if file.kind == Kind::Sealed => self.content(file)?.is_some(), _ => true } {
+                can_be_read.push(wait);
+            }
+        }
+        Ok((can_be_read, edited))
+    }
+
+    /// What is in a file of the project, or nothing if this computer has no key for it.
+    pub fn content(&self, file: FileRef) -> Result<Option<Arc<[u8]>>> {
+        self.me()?.desk.content(file)
+    }
+
+    /// The person has said yes to exactly these. Only for whoever has asked them.
+    pub fn may_come(&self, waits: &[Wait]) -> Result<()> {
+        self.me()?.desk.may_come(waits)?;
+        self.call("keep", json!({})).map(drop)
+    }
+
+    /// What the checks of the project run on this computer and has no yes of the person yet, because the hub is
+    /// elsewhere.
+    pub fn strange_commands(&self) -> Result<Vec<String>> {
+        if local::is_local(&self.config.hub) {
+            return Ok(vec![]);
+        }
+        let rules = self.call("policy", json!({}))?;
+        let checks = rules.reply.get("policy").and_then(|policy| policy["checks"].as_array()).cloned().unwrap_or_default();
+        let gate = Gate::new(&self.config.hub, &self.config.project)?;
+        // Also what it has asked for already, as that is what agents send their person here for.
+        let asked = gate.asks_for();
+        let all: BTreeSet<&str> = checks.iter().filter_map(|check| check["run"].as_str()).chain(asked.iter().map(String::as_str)).collect();
+        Ok(gate.strange_commands(all).into_iter().map(String::from).collect())
+    }
+
+    /// The person has said yes to exactly these. Only for whoever has asked them.
+    pub fn let_run(&self, commands: &[String]) -> Result<()> {
+        Gate::new(&self.config.hub, &self.config.project)?.let_run(commands.iter().map(String::as_str))
+    }
+
     /// The person's folder.
     pub fn project_dir(&self) -> &Path {
         &self.project_dir
@@ -225,6 +302,35 @@ impl Client {
         }
     }
 
+    /// Brings a history to the hub that a project begins with. A hub on this computer looks into the folder
+    /// itself, because `slip` lies there, and others get it in pieces.
+    pub fn import(&self, mut args: Value, slip: &str, send: impl FnOnce(&dyn Fn(&str, u64, Vec<u8>) -> Result<()>) -> Result<Value>) -> Result<Answer> {
+        let ask = |args: &Value| loop {
+            match self.call("import", args.clone()) {
+                // The answer to an earlier try got lost, or it was too slow.
+                Err(error) if error.is("comes_in") => std::thread::sleep(Duration::from_millis(200)),
+                answer => return answer,
+            }
+        };
+        if local::is_local(&self.config.hub) {
+            let mut near = args.clone();
+            (near["from"], near["slip"]) = (json!(self.project_dir), slip.into());
+            match ask(&near) {
+                Err(error) if error.is("elsewhere") => {}
+                answer => return answer,
+            }
+        }
+        let place = format!("p/{}/history", self.config.project);
+        let sent = send(&|head, at, piece| {
+            let body = pack(&json!({ "head": head, "at": at }), &[(Hash::of(&piece), piece.into())])?;
+            self.me()?.desk.link.post(&place, "", &body, Duration::ZERO).map(drop)
+        })?;
+        for (key, value) in sent.as_object().into_iter().flatten() {
+            args[key] = value.clone();
+        }
+        ask(&args)
+    }
+
     /// Asks for news in the middle of an agent's work, and saves on the way. Fails at once if the
     /// hub doesn't answer, because the agent waits. `touched` are the only files that were just
     /// edited, if that is known.
@@ -237,18 +343,41 @@ impl Client {
         Errand { model: self.who.model.clone().unwrap_or_default(), ..Errand::new(command, args) }
     }
 
+    fn run(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
+        let mut answer = self.ask_here(me, errand, id)?;
+        // Nobody reads what a keeper or a hook gets.
+        if errand.command != "keep" {
+            me.desk.say_lost(&mut answer.reply);
+        }
+        Ok(answer)
+    }
+
     /// This computer's own process watches the directory, so it is quicker with everything than one
     /// that has just begun. The first time it doesn't know the folder, and this process does the work.
-    fn run(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
-        let errand = &me.desk.with_proof(&me.dir, errand.clone())?;
+    fn ask_here(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
+        let errand = &me.desk.with_files(&me.dir, errand.clone())?;
+        let answer = self.ask_keeper(me, errand, id);
+        me.desk.drop_files(errand);
+        answer
+    }
+
+    fn ask_keeper(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
         if commands::find(&errand.command)?.is(Mark::Desk) {
             match keeper::ask(me.own(&self.config.hub)?, &me.dir, errand, id) {
                 // In a sandbox it can't be written down. Somebody outside of it does.
                 Err(e) if e.is("no_keeper") => _ = keeper::remember(&self.project_dir),
+                // It would have kept this, so it is this computer's own process that is away.
+                Err(e) if me.desk.is_away(&e) && me.agent.is_some() && tells(&errand.command) => {}
                 answer => return answer,
             }
         }
         me.call(errand.clone(), id)
+    }
+
+    /// What an answer brings to look at. See [`Desk::lay_out`].
+    pub fn lay_out(&self, reply: &mut Reply) -> Result<Vec<Shown>> {
+        let me = self.me()?;
+        me.desk.lay_out(&me.dir, reply)
     }
 
     /// The agent has this answer in front of it. News in others is given again.
@@ -360,7 +489,7 @@ impl Me {
 
     fn new(agent: Option<String>, dir: PathBuf, config: &Config, token: &str) -> Result<Me> {
         let link = if agent.is_some() { Connection::new } else { Connection::of_person };
-        let desk = Desk::new(&dir, &config.project, link(&config.hub, token)?)?;
+        let desk = Desk::new(&dir, &config.hub, &config.project, link(&config.hub, token)?)?;
         Ok(Me { agent, dir, token: token.into(), config: config.clone(), desk, own: OnceLock::new() })
     }
 
@@ -380,15 +509,20 @@ impl Me {
     fn call(&self, errand: Errand, id: &str) -> Result<Answer> {
         let desk = &self.desk;
         if !commands::find(&errand.command)?.is(Mark::Desk) {
-            return desk.ask(errand, id);
+            return desk.tell(errand, id);
         }
-        let first = desk.trip(errand.clone(), id)?;
+        let first = desk.trip(errand.clone(), id).map_err(|e| self.goes_on(e))?;
         if !first.later {
             return Ok(first);
         }
         // Nobody else could use the directory while this waits, so it waits without it. It is still the
         // same call: what it has done already isn't done again.
-        let mut answer = desk.ask(errand, id)?;
+        let is_told = tells(&errand.command);
+        let mut answer = match desk.ask(errand, id) {
+            // The hub has it, and how it went comes as news.
+            Err(e) if is_told && desk.is_away(&e) => return Ok(first),
+            answer => answer.map_err(|e| self.goes_on(e))?,
+        };
         answer.reply.put("not_saved", first.reply.get("not_saved"));
         if !answer.later {
             match desk.trip(Errand::keep(), &new_id()) {
@@ -397,6 +531,16 @@ impl Me {
             }
         }
         Ok(answer)
+    }
+}
+
+impl Me {
+    /// What an agent can do that wants an answer from a hub that is away.
+    fn goes_on(&self, mut error: Error) -> Error {
+        if self.desk.is_away(&error) && self.agent.is_some() {
+            error.next = vec!["Go on in this directory. land, say, save, task and review work: they are kept here and get to the hub by themselves, in order, when it is back.".into()];
+        }
+        error
     }
 }
 
@@ -436,6 +580,18 @@ fn check_name(name: &str) -> Result<()> {
 }
 
 /// A hub on this computer lets its person in when it starts, so it has to be there first.
+/// Who has just come in to a hub, and for which project if it is about one.
+pub struct In {
+    pub person: Person,
+    pub name: String,
+    pub project: Option<String>,
+}
+
+/// What this computer calls itself, so that its person knows it among others.
+fn computer() -> String {
+    rustix::system::uname().nodename().to_string_lossy().into_owned()
+}
+
 fn person_token(hub: &str) -> Result<String> {
     if local::is_local(hub) {
         local::ensure(hub)?;
@@ -465,11 +621,49 @@ impl Person {
         Ok(Person { hub: hub.into(), link: Connection::of_person(hub, token)? })
     }
 
-    /// Lets the person use this hub from here, with the code that `code` gave them elsewhere.
-    pub fn log_in(hub: &str, code: &str) -> Result<Person> {
-        let token: String = Person::with(hub, "")?.link.ask("login", json!({ "code": code }), "token")?;
-        local::save_token(hub, &token)?;
-        Person::with(hub, &token)
+    /// Lets the person use this hub from here, with a code that they got where they have access. It may be
+    /// about a project.
+    pub fn log_in(hub: &str, code: &str) -> Result<In> {
+        Person::enter(hub, "login", code, json!({ "code": code, "label": computer(), "mine": local::mine(code)? }))
+    }
+
+    /// With the token that is here already, if it is any good. Then the hub gives no other one.
+    /// The end of the code wakes the hub up, if it sleeps: whoever has none yet has no other way to say who sent them.
+    fn enter(hub: &str, how: &str, code: &str, with: Value) -> Result<In> {
+        #[derive(Deserialize)]
+        struct Said {
+            token: Option<String>,
+            #[serde(default)]
+            name: String,
+            project: Option<String>,
+        }
+        let known = local::person_token(hub)?.unwrap_or_default();
+        let wakes = code.rsplit_once('_').map(|(_, end)| end).filter(|end| end.bytes().all(|c| c.is_ascii_hexdigit()));
+        let wakes = wakes.map(|end| format!("knujia-wakes: {end}\r\n")).unwrap_or_default();
+        let Said { token, name, project } = Person::with(hub, &known)?.link.ask_with(how, &wakes, with, "")?;
+        token.as_ref().map(|token| local::save_token(hub, token)).transpose()?;
+        Ok(In { person: Person::with(hub, &token.unwrap_or(known))?, name, project })
+    }
+
+    /// Takes an invitation: as whoever has this computer, if the hub knows them, or with a new account of this
+    /// name. Says which project it was for.
+    pub fn join(hub: &str, invitation: &str, name: &str) -> Result<In> {
+        let name = Some(name).filter(|name| !name.is_empty());
+        Person::enter(hub, "door/in", invitation, json!({ "invitation": invitation, "name": name, "label": computer(), "mine": local::mine(invitation)? }))
+    }
+
+    /// A link that lets one other person into a project.
+    pub fn invite(&self, project: &str) -> Result<String> {
+        self.link.ask("door/invite", json!({ "project": project }), "link")
+    }
+
+    /// The line that lets another computer of this person in. Only a hub that everybody reaches has one.
+    pub fn line(&self) -> Result<String> {
+        self.link.ask("door/computer", json!({}), "line")
+    }
+
+    pub fn hub(&self) -> &str {
+        &self.hub
     }
 
     /// Six digits that let this person in on another computer, once and soon.
@@ -477,13 +671,14 @@ impl Person {
         self.link.ask("code", json!({}), "code")
     }
 
-    /// Every other computer and browser of this person has to come in again. Says how many it were.
-    pub fn sign_out_others(&self) -> Result<usize> {
-        #[derive(Deserialize)]
-        struct Done {
-            signed_out: usize,
-        }
-        Ok(serde_json::from_slice::<Done>(&self.link.post("logout", "", b"{}", Duration::ZERO)?)?.signed_out)
+    /// Every other computer and browser of this person has to come in again.
+    pub fn sign_out_others(&self) -> Result<SignedOut> {
+        Ok(serde_json::from_slice(&self.link.post("logout", "", b"{}", Duration::ZERO)?)?)
+    }
+
+    /// What they have to hear about their account, if there is something.
+    pub fn asked(&self) -> Result<Option<String>> {
+        self.link.ask("projects", json!({}), "was_that_you")
     }
 
     pub fn projects(&self) -> Result<Vec<String>> {

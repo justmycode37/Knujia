@@ -5,8 +5,9 @@ use crate::near::called;
 use knujia_code::Change as What;
 use knujia_core::diff::{hunks, lines};
 use knujia_core::merge::{has_markers, renames};
-use knujia_core::objects::{Delta, FileRef, portion};
+use knujia_core::objects::{Delta, FileRef, Kind as FileKind, portion};
 use knujia_core::paths::leading;
+use knujia_core::sealed::names;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -61,7 +62,13 @@ const AROUND: usize = 2;
 impl Edit {
     fn texts(&self, source: &dyn Source) -> Result<[Option<Arc<[u8]>>; 2]> {
         let text = |file: Option<FileRef>| file.map(|file| source.blob(file.hash)).transpose();
-        Ok([text(self.before)?, text(self.after)?])
+        let [before, after] = [text(self.before)?, text(self.after)?];
+        if [self.before, self.after].iter().flatten().all(|file| file.kind != FileKind::Sealed) {
+            return Ok([before, after]);
+        }
+        // Everybody sees which values are others now, and nobody which.
+        let after = after.map(|text| names(&text, before.as_deref().unwrap_or_default()).into());
+        Ok([before.map(|text| names(&text, b"").into()), after])
     }
 
     /// The changed lines among those that are wanted, each part under the name of the function it is
@@ -181,7 +188,7 @@ pub fn call(s: &Symbol) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use knujia_core::objects::{Kind as FileKind, PORTION, Tree};
+    use knujia_core::objects::{PORTION, Tree};
     use std::cell::RefCell;
     use std::sync::Weak;
 

@@ -4,8 +4,8 @@
 use crate::disk::{self, Stat, Way, What};
 use crate::ignore::Ignore;
 use crate::{Own, private};
-use knujia_core::objects::FileRef;
-use knujia_core::paths::is_reserved_name;
+use knujia_core::objects::{FileRef, Kind};
+use knujia_core::paths::{is_env, is_reserved_name};
 use knujia_core::Result;
 use rayon::prelude::*;
 use rustix::fd::{AsFd, BorrowedFd};
@@ -89,21 +89,27 @@ impl Wanted<'_> {
 /// Each thing appears in one step, so nobody finds half of a `node_modules`. It is first made in
 /// `own`, on the same disk.
 ///
-/// That includes files such as `.env`: it is the same person on the same computer, and without them the
-/// product doesn't start here. Nothing that came like this ever goes to a hub, also if whoever works
-/// here changes what is ignored.
-pub fn bring(from: &Path, to: &Path, own: &Own) -> Result<()> {
+/// That includes files such as `config.local.json`: it is the same person on the same computer, and without them
+/// the product doesn't start here. Nothing that came like this ever goes to a hub, also if whoever works
+/// here changes what is ignored. Only a `.env` does, sealed, if `seals` says so: the project doesn't have it
+/// yet, or it would be here already.
+pub fn bring(from: &Path, to: &Path, own: &Own, seals: bool) -> Result<()> {
     let (source, target) = (disk::open_root(from)?, disk::open_root(to)?);
-    let done = below(source.as_fd(), target.as_fd(), "", &Ignore::defaults(), own, 0);
+    let done = below(source.as_fd(), target.as_fd(), "", &Ignore::defaults(), &To { own, seals }, 0);
     _ = disk::remove_all(own.as_fd(), NEXT);
     done
+}
+
+struct To<'a> {
+    own: &'a Own,
+    seals: bool,
 }
 
 /// What is about to appear.
 const NEXT: &str = "bringing";
 
-fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore>, ours: &Own, depth: usize) -> Result<()> {
-    let own = ours.as_fd();
+fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore>, to: &To, depth: usize) -> Result<()> {
+    let own = to.own.as_fd();
     let rules = disk::read(source, ".gitignore").ok().flatten();
     let ignore = rules.map_or_else(|| ignore.clone(), |(_, text)| ignore.with(path, &text));
     for (name, what, _) in disk::list(source)? {
@@ -112,7 +118,8 @@ fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore
             continue;
         }
         let path = format!("{path}{name}");
-        if ignore.ignores(&path, what == What::Dir) {
+        let travels = to.seals && matches!(what, What::File(kind) if kind != Kind::Link) && is_env(&path);
+        if travels || ignore.ignores(&path, what == What::Dir) {
             // The programs in a Python environment point to where it was made. Whatever an agent
             // installs with them would end up in somebody else's.
             let is_python = || Ok::<_, Errno>(disk::open_dir(source, &name)?.is_some_and(|dir| matches!(disk::stat(dir.as_fd(), "pyvenv.cfg"), Ok(Some(_)))));
@@ -122,7 +129,9 @@ fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore
             _ = disk::remove_all(own, NEXT);
             // Only a head start. Whoever needs it can still make it.
             if copy(source, &name, own, NEXT).is_ok() {
-                private::add(ours, &[path])?;
+                if !travels {
+                    private::add(to.own, &[path])?;
+                }
                 match disk::move_to(own, NEXT, target, &name) {
                     Err(Errno::EXIST | Errno::NOTEMPTY) => {}
                     moved => moved?,
@@ -132,7 +141,7 @@ fn below(source: BorrowedFd, target: BorrowedFd, path: &str, ignore: &Arc<Ignore
             && depth < 100
             && let (Some(source), Some(target)) = (disk::open_dir(source, &name)?, disk::open_dir(target, &name)?)
         {
-            below(source.as_fd(), target.as_fd(), &format!("{path}/"), &ignore, ours, depth + 1)?;
+            below(source.as_fd(), target.as_fd(), &format!("{path}/"), &ignore, to, depth + 1)?;
         }
     }
     Ok(())

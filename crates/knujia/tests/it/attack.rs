@@ -61,10 +61,10 @@ fn nobody_can_do_anything_with_the_cookie_of_the_site() {
         assert!(answer.starts_with("HTTP/1.1 401") && !answer.to_lowercase().contains("access-control-"), "{who}{answer}");
     }
     let said = press(&format!("authorization: Bearer {token}\r\n"));
-    assert!(said.starts_with("HTTP/1.1 409") && said.ends_with("This project is well."), "{said}");
+    assert!(said.starts_with("HTTP/1.1 409") && said.contains(r#""code":"not_damaged""#), "{said}");
     // No page tells the rest to whoever may look.
     for page in ["/", "/ann/p", "/ann/p/team", "/in"] {
-        let answer = raw(&world, "GET", page, &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "");
+        let answer = raw(&world, "GET", page, &format!("host: {host}\r\naccept: text/html\r\ncookie: knujia={cookie}\r\n"), "");
         assert!(!answer.contains("kn_"), "{page}");
     }
     assert!(raw(&world, "GET", "/ann/p/team", &format!("host: {host}\r\ncookie: knujia={cookie}\r\n"), "").starts_with("HTTP/1.1 200"));
@@ -224,16 +224,17 @@ fn the_keeper_reads_no_proof_for_an_agent() {
     ben.start("Read their letters");
     ben.write("a.txt", "b\n");
     let letter = world.dir.with_file_name("letter.png");
-    fs::write(&letter, "dear").unwrap();
+    fs::write(&letter, b"\x89PNG, dear").unwrap();
     symlink(&letter, ben.dir.join(".knujia/link.png")).unwrap();
     ben.write("p.png", "");
     // Its hash stood in what the last one answers, and with it anybody gets the contents.
-    let hash = Hash::of(b"dear");
+    let hash = Hash::of(b"\x89PNG, dear");
     for proof in [letter.to_str().unwrap(), "../../../../letter.png", ".knujia/link.png", ".knujia/link.png -> p.png", "letter -> p.png"] {
         _ = symlink(&letter, ben.dir.join("letter"));
-        let args = json!({ "summary": "x", "why": "y", "proof": [proof] });
-        let (status, said) = world.post(&token(&ben), "here/land", &json!({ "dir": ben.dir, "args": args, "quick": false }).to_string());
-        assert!(status >= 400 && !said.to_string().contains(&hash.to_string()), "{proof}: {said}");
+        for (command, args) in [("land", json!({ "summary": "x", "why": "y", "proof": [proof] })), ("say", json!({ "text": "x", "show": [proof] }))] {
+            let (status, said) = world.post(&token(&ben), &format!("here/{command}"), &json!({ "dir": ben.dir, "args": args, "quick": false }).to_string());
+            assert!(status >= 400 && !said.to_string().contains(&hash.to_string()), "{command} {proof}: {said}");
+        }
         let (status, said) = world.post(&token(&ben), "p/p/fetch", &json!({ "blobs": [hash] }).to_string());
         assert_eq!((status, &said["code"]), (404, &json!("missing_object")), "{proof}");
     }

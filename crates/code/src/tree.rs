@@ -2,13 +2,33 @@
 
 use crate::languages::{Language, Role, language};
 use crate::{Kind, MAX_TEXT};
+use knujia_core::Hash;
+use knujia_core::kept::Kept;
 use std::cell::RefCell;
 use std::ops::{ControlFlow, Range};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
 thread_local! {
     static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
+
+/// The tree of a text and where its lines begin, or that it can't be read.
+type Read = Option<(Tree, Arc<[usize]>)>;
+
+/// What the last texts were read as, by their language. Many want to know something about the same ones.
+static READ: LazyLock<Kept<(usize, Hash), Read>> = LazyLock::new(|| Kept::new(256, 16 << 20));
+
+/// What a tree takes, roughly. Ordinary code takes from half of this to a bit more than it, and very deep
+/// code or thousands of long names of heredocs up to five times as much.
+fn size(tree: &Tree, starts: &[usize]) -> usize {
+    tree.root_node().descendant_count() * 128 + size_of_val(starts)
+}
+
+/// Trees have no text, but the names of heredocs, how long each line is, and the hash of it all.
+pub fn forget() {
+    READ.clear();
 }
 
 /// How deep anything here looks into nested code. No person or agent writes such code.
@@ -19,12 +39,40 @@ pub struct Parsed<'a> {
     pub text: &'a [u8],
     pub tree: Tree,
     /// Where each line begins.
-    starts: Vec<usize>,
+    starts: Arc<[usize]>,
 }
 
 /// `None` if the language isn't known, or the text is too long or too strange to be read in time.
 pub fn parse<'a>(path: &str, text: &'a [u8]) -> Option<Parsed<'a>> {
+    read(path, text, true)
+}
+
+/// For a text that nobody asks about again, so that it doesn't take the place of others.
+pub fn parse_once<'a>(path: &str, text: &'a [u8]) -> Option<Parsed<'a>> {
+    read(path, text, false)
+}
+
+/// A text is always read from nothing, and what is kept is the tree of exactly that text. So the same three
+/// versions always merge to the same, whoever has read what before. Reading on from the tree of an older
+/// version would save a fifth of a busy hub's work, but now and then it gives another tree.
+fn read<'a>(path: &str, text: &'a [u8], keep: bool) -> Option<Parsed<'a>> {
     let language = language(path).filter(|_| text.len() <= MAX_TEXT)?;
+    let key = (std::ptr::from_ref(language) as usize, Hash::of(text));
+    let read = READ.get(&key).unwrap_or_else(|| {
+        let read = tree(language, text).map(|tree| {
+            let starts = std::iter::once(0).chain(text.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i + 1)).collect();
+            (tree, starts)
+        });
+        // What can't be read takes the longest to find out.
+        if keep || read.is_none() {
+            READ.put(key, read.clone(), read.as_ref().map_or(64, |(tree, starts)| size(tree, starts)));
+        }
+        read
+    });
+    read.map(|(tree, starts)| Parsed { language, text, tree, starts })
+}
+
+fn tree(language: &Language, text: &[u8]) -> Option<Tree> {
     // Finding a way through broken text can take far longer than reading good text. The parser
     // reports about every hundred steps, and good code needs less than two steps for a byte. Some
     // grammars look through all of the rest at every step, so time counts, too. It's the time of this
@@ -35,13 +83,14 @@ pub fn parse<'a>(path: &str, text: &'a [u8]) -> Option<Parsed<'a>> {
         left = left.saturating_sub(1);
         if left == 0 || left.is_multiple_of(16) && thread_time() > end { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     };
-    let tree = PARSER.with(|parser| {
+    PARSER.with(|parser| {
         let mut parser = parser.borrow_mut();
         parser.set_language(&language.grammar).ok()?;
-        parser.parse_with_options(&mut |at, _| text.get(at..).unwrap_or_default(), None, Some(ParseOptions::new().progress_callback(&mut watch)))
-    })?;
-    let starts = std::iter::once(0).chain(text.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i + 1)).collect();
-    Some(Parsed { language, text, tree, starts })
+        let tree = parser.parse_with_options(&mut |at, _| text.get(at..).unwrap_or_default(), None, Some(ParseOptions::new().progress_callback(&mut watch)));
+        // It would keep what it has so far, to go on with it.
+        parser.reset();
+        tree
+    })
 }
 
 fn thread_time() -> Duration {
@@ -53,36 +102,27 @@ pub fn children(node: Node) -> Vec<Node> {
     node.children(&mut node.walk()).collect()
 }
 
-/// Some grammars have only the quotes of a string as its children, so what is in it would be missed.
-fn is_whole(node: Node) -> bool {
-    match node.kind() {
-        "double_quote_scalar" | "single_quote_scalar" | "block_scalar" | "raw_string_literal" => true,
-        "string" => node.children(&mut node.walk()).all(|kid| !kid.is_named() || kid.kind() == "escape_sequence"),
-        _ => false,
-    }
-}
-
-/// Calls `see` for every node without children, from first to last, with its parent.
-pub fn leaves<'t>(root: Node<'t>, mut see: impl FnMut(Node<'t>, Option<Node<'t>>)) {
-    let mut cursor = root.walk();
-    let mut above = vec![];
-    loop {
-        let node = cursor.node();
-        if !is_whole(node) && cursor.goto_first_child() {
-            above.push(node);
-            continue;
-        }
-        see(node, above.last().copied());
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return;
-            }
-            above.pop();
-        }
-    }
-}
-
 impl<'a> Parsed<'a> {
+    /// Calls `see` for every node without children, from first to last, with its parent.
+    pub fn leaves<'t>(&self, root: Node<'t>, mut see: impl FnMut(Node<'t>, Option<Node<'t>>)) {
+        let mut cursor = root.walk();
+        let mut above = vec![];
+        loop {
+            let node = cursor.node();
+            if !self.language.is_whole(node) && cursor.goto_first_child() {
+                above.push(node);
+                continue;
+            }
+            see(node, above.last().copied());
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+                above.pop();
+            }
+        }
+    }
+
     /// What can be read inside of something broken still counts.
     pub fn role(&self, node: Node) -> Role {
         if node.is_error() { Role::Space } else { self.language.role(node) }
@@ -116,10 +156,10 @@ impl<'a> Parsed<'a> {
         let mut at = node;
         // A few steps down: from `static int *next(int a)` to `next`, from `const a = 1` to `a`.
         for _ in 0..12 {
-            let kids = children(at);
             let field = ["name", "declarator", "left", "key", "property", "pattern"].iter().find_map(|f| at.child_by_field_name(f));
             let inner = field.or_else(|| {
-                kids.iter().copied().find(|k| {
+                let mut cursor = at.walk();
+                at.children(&mut cursor).find(|k| {
                     let kind = k.kind();
                     kind.ends_with("declarator") || kind.ends_with("_key") || kind.ends_with("_element")
                         || matches!(kind, "variable_declaration" | "identifier" | "selectors" | "property_name" | "keyframes_name" | "simple_identifier")
@@ -159,9 +199,24 @@ impl<'a> Parsed<'a> {
             }
             // All of them are a `[[package]]`, and the first line says which one: `package serde`.
             "table_array_element" => {
-                let kids = children(node);
-                let key = kids.iter().find(|k| k.kind().ends_with("_key"))?;
-                let first = kids.iter().find(|k| k.kind() == "pair").and_then(|pair| children(*pair).pop()).filter(|value| value.kind() == "string");
+                let mut cursor = node.walk();
+                let mut key = None;
+                let mut pair = None;
+                for k in node.children(&mut cursor) {
+                    if key.is_none() && k.kind().ends_with("_key") {
+                        key = Some(k);
+                    } else if pair.is_none() && k.kind() == "pair" {
+                        pair = Some(k);
+                    }
+                    if key.is_some() && pair.is_some() {
+                        break;
+                    }
+                }
+                let key = key?;
+                let first = pair.and_then(|pair| {
+                    let mut c = pair.walk();
+                    pair.children(&mut c).last()
+                }).filter(|value| value.kind() == "string");
                 let which = first.map(|value| self.flat(value.byte_range())).filter(|value| value.len() <= 100).unwrap_or_default();
                 return Some(format!("{} {}", self.flat(key.byte_range()), which.trim_matches(['"', '\''])).trim_end().into());
             }
@@ -176,7 +231,7 @@ impl<'a> Parsed<'a> {
             return Some(body);
         }
         let holds = |n: &Node| self.role(*n) == Role::Members || matches!(n.kind(), "function_body" | "computed_property" | "accessor_list");
-        if let Some(body) = children(node).into_iter().find(holds) {
+        if let Some(body) = node.children(&mut node.walk()).find(holds) {
             return Some(body);
         }
         // `const go = () => {}`, `type X = {…}`, `type X struct {…}`.
@@ -187,7 +242,7 @@ impl<'a> Parsed<'a> {
             if inner.child_count() == 0 {
                 return None;
             }
-            inner.child_by_field_name("body").or_else(|| children(inner).into_iter().find(holds)).or_else(|| if inner.kind().ends_with("declarator") { self.body(inner) } else { None })
+            inner.child_by_field_name("body").or_else(|| inner.children(&mut inner.walk()).find(holds)).or_else(|| if inner.kind().ends_with("declarator") { self.body(inner) } else { None })
         })
     }
 
@@ -222,9 +277,10 @@ mod tests {
     #[test]
     fn nothing_that_is_written_is_missed() {
         for (path, text) in [
-            ("a.toml", "a = \"1\"\nb = '2'\nc = \"\"\"3\n4\"\"\"\nd = \"\"\n"),
-            ("a.json", "{\"a\": \"1\"}"),
-            ("a.yaml", "a: \"1\"\nb: '2'\nc: d e\nf: |\n  g\n"),
+            ("b.toml", "\"k\" = 1\n'l'.\"m n\" = 2\n[\"o\"]\n"),
+            ("a.toml", "a = \"1\\n2\"\nb = '2'\nc = \"\"\"3\\n4\n5\"\"\"\nd = \"\"\n"),
+            ("a.json", "{\"a\": \"1\\n2\"}"),
+            ("a.yaml", "a: \"1\\n2\"\nb: '2'\nc: d e\nf: |\n  g\n"),
             ("a.css", "a { b: \"1\"; c: url(d.png) }\n@import '2';\n"),
             ("a.py", "a = \"1\" + f'2{b}3'\n"),
             ("a.js", "a = \"1\" + '2' + `3${b}4` + /5/g\n"),
@@ -235,18 +291,189 @@ mod tests {
             ("a.c", "#include <b.h>\n#define C \"0\"\nchar *a = \"1\" \"2\"; char b = '3';\n"),
             ("a.cpp", "auto a = R\"(1)\"; auto b = \"2\";\n"),
             ("a.java", "class A { String a = \"1\"; char b = '2'; }\n"),
-            ("a.cs", "class A { string a = \"1\" + @\"2\" + $\"3{b}\"; }\n"),
+            ("a.cs", "class A { string a = \"1\\n2\" + @\"3\" + $\"4{b}\"; }\n"),
             ("a.kt", "val a = \"1$b\" + \"\"\"2\"\"\"\n"),
             ("a.swift", "let a = \"1\\(b)2\"\n"),
             ("a.rb", "a = \"1#{b}\" + '2' + :c.to_s\n"),
-            ("a.php", "<?php $a = \"1$b\" . '2';\n"),
+            ("a.php", "<?php $a = \"1\\n$b\" . '2\\'3';\n"),
             ("a.sh", "a=\"1$b\"; c='2'; echo d-e\n"),
         ] {
             let parsed = parse(path, text.as_bytes()).unwrap();
             let mut read = String::new();
-            leaves(parsed.tree.root_node(), |leaf, _| read += &parsed.str(leaf.byte_range()));
+            parsed.leaves(parsed.tree.root_node(), |leaf, _| read += &parsed.str(leaf.byte_range()));
             let bare = |text: &str| text.split_whitespace().collect::<String>();
             assert_eq!(bare(&read), bare(text), "{path}");
         }
+    }
+
+    #[test]
+    fn what_is_kept_is_what_a_fresh_process_reads() {
+        const SEED: u64 = 0x5eed_c0de_2027_0001;
+        let samples: &[(&str, &str)] = &[
+            ("a.rs", "use std::io;\n\npub struct Foo {\n    pub x: i32,\n}\n\nimpl Foo {\n    pub fn get(&self) -> i32 {\n        self.x + 1\n    }\n    pub fn name(&self) -> &'static str {\n        \"café\"\n    }\n}\n"),
+            ("a.ts", "import { a } from './a';\n\nexport interface Box {\n  n: number;\n}\n\nexport function add(x: number, y: number): number {\n  const s = 'äöü';\n  return x + y + s.length;\n}\n"),
+            ("a.tsx", "import React from 'react';\n\nexport function View({ name }: { name: string }) {\n  return <div title=\"日本語\"><span>{name}</span></div>;\n}\n"),
+            ("a.js", "import { run } from './run.js';\n\nexport class Counter {\n  constructor(n) {\n    this.n = n;\n  }\n  inc() {\n    return this.n + 1;\n  }\n}\n"),
+            ("a.py", "import os\n\nclass Box:\n    def __init__(self, x):\n        self.x = x\n\n    def greet(self):\n        # 日本語\n        if self.x > 0:\n            return 'café'\n        return 'none'\n"),
+            ("a.go", "package main\n\nimport \"fmt\"\n\ntype Box struct {\n\tN int\n}\n\nfunc (b Box) Show() string {\n\treturn fmt.Sprintf(\"%d ä\", b.N)\n}\n"),
+            ("a.java", "import java.util.List;\n\npublic class Box {\n    private int n;\n    public int get() {\n        String s = \"café\";\n        return n + s.length();\n    }\n}\n"),
+            ("a.c", "#include <stdio.h>\n\nstruct box { int n; };\n\nstatic int add(int a, int b) {\n    const char *s = \"äöü\";\n    return a + b + s[0];\n}\n"),
+            ("a.cpp", include_str!("../tests/samples/queue.cpp")),
+            ("a.cs", include_str!("../tests/samples/queue.cs")),
+            ("a.rb", "require 'json'\n\nclass Box\n  def initialize(n)\n    @n = n\n  end\n  def show\n    \"äöü #{@n}\"\n  end\nend\n"),
+            ("a.php", include_str!("../tests/samples/queue.php")),
+            ("a.swift", include_str!("../tests/samples/queue.swift")),
+            ("a.kt", include_str!("../tests/samples/queue.kt")),
+            ("a.sh", "#!/bin/sh\nNAME=\"äöü\"\n\ngreet() {\n    local x=\"$1\"\n    echo \"$NAME $x\"\n}\ngreet \"ok\"\n"),
+            ("a.json", "{\n  \"name\": \"café\",\n  \"items\": [1, 2, 3],\n  \"nested\": {\n    \"ok\": true,\n    \"note\": \"日本語\"\n  }\n}\n"),
+            ("a.toml", "[package]\nname = \"knujia\"\nversion = \"0.2.0\"\n\n[[bin]]\nname = \"app\"\nlabel = \"äöü\"\n"),
+            ("a.yaml", "name: café\nitems:\n  - one\n  - two\nnested:\n  count: 3\n  note: 日本語\n"),
+            ("a.css", "@import \"base.css\";\n\n.card {\n  color: #111;\n  content: \"äöü\";\n}\n\n@media (min-width: 600px) {\n  .card { padding: 8px; }\n}\n"),
+        ];
+        // Verify we cover every language registered in languages.rs.
+        let mut langs: Vec<usize> = samples.iter().map(|(p, _)| std::ptr::from_ref(language(p).expect(p)) as usize).collect();
+        langs.sort_unstable();
+        langs.dedup();
+        assert_eq!(langs.len(), samples.len());
+
+        // Everything that anybody can see of a tree.
+        let seen = |tree: &Tree| {
+            let (mut all, mut cursor) = (vec![], tree.root_node().walk());
+            loop {
+                let n = cursor.node();
+                all.push((cursor.depth(), cursor.field_id(), n.kind_id(), n.is_named(), n.byte_range(), n.is_missing(), n.is_error()));
+                if cursor.goto_first_child() {
+                    continue;
+                }
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        return all;
+                    }
+                }
+            }
+        };
+
+        let mut rng = SEED;
+        let mut next = || -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as usize
+        };
+        let inserts: &[&str] = &[
+            "// äöü 日本語 🦀",
+            "    x = 42;",
+            "  \"extra\": \"café\",",
+            "pub fn added_fn() { let a = 1; }",
+            "{{{ broken syntax ( \"unclosed",
+            "    /* unclosed comment",
+            "    if true:  # broken",
+            "key: value",
+            "",
+        ];
+        for (path, src) in samples {
+            for case in 0..6 {
+                let crlf = case % 3 == 1;
+                let no_nl = case % 4 == 2;
+                let eol = if crlf { "\r\n" } else { "\n" };
+                let mut base_lines: Vec<String> = src.lines().map(|l| format!("{l}{eol}")).collect();
+                if matches!(*path, "a.json" | "a.toml" | "a.yaml" | "a.php" | "a.cs" | "a.cpp" | "a.swift" | "a.kt") {
+                    for i in 0..12 {
+                        let (at, pad) = match *path {
+                            "a.json" => (1, format!("  \"k{i}\": {i},")),
+                            "a.toml" => (base_lines.len(), format!("k{i} = {i}")),
+                            "a.yaml" => (base_lines.len(), format!("k{i}: {i}")),
+                            _ => (base_lines.len().saturating_sub(1), format!("// pad {i} café")),
+                        };
+                        base_lines.insert(at, format!("{pad}{eol}"));
+                    }
+                } else {
+                    // Repeat body lines (skipping any single-allowed header like `package`).
+                    let body: Vec<String> = base_lines.iter().skip(1).cloned().collect();
+                    base_lines.extend(body.iter().cloned());
+                    base_lines.extend(body);
+                }
+                if no_nl && let Some(last) = base_lines.last_mut() {
+                    *last = last.trim_end_matches(['\r', '\n']).into();
+                }
+                let base_text: String = base_lines.concat();
+                let old = parse(path, base_text.as_bytes()).expect(path);
+                assert!(!old.tree.root_node().has_error(), "{path} base sample has syntax error:\n{base_text}");
+
+                let mut edited = base_lines.clone();
+                let hunks = 1 + (next() % 3);
+                for _ in 0..hunks {
+                    let op = next() % 5;
+                    if op == 0 && edited.len() > 2 {
+                        let at = next() % edited.len();
+                        edited.remove(at);
+                    } else if op == 1 {
+                        let at = next() % (edited.len() + 1);
+                        let line = format!("{}{eol}", inserts[next() % inserts.len()]);
+                        edited.insert(at, line);
+                    } else if op == 2 && !edited.is_empty() {
+                        let at = next() % edited.len();
+                        edited[at] = format!("{}{eol}", inserts[next() % inserts.len()]);
+                    } else if op == 3 && edited.len() > 4 {
+                        // Repeat a small block of lines inside the file (triggers error-recovery divergence in Kotlin).
+                        let len = 1 + (next() % 6).min(edited.len() - 1);
+                        let from = next() % (edited.len() - len + 1);
+                        let block: Vec<String> = edited[from..from + len].to_vec();
+                        let at = next() % (edited.len() + 1);
+                        edited.splice(at..at, block);
+                    } else if !edited.is_empty() {
+                        let at = next() % edited.len();
+                        let s = edited[at].trim_end_matches(['\r', '\n']).to_string();
+                        edited[at] = format!("{s} /* 🦀 */{eol}");
+                    }
+                }
+                if next().is_multiple_of(3) && let Some(last) = edited.last_mut() {
+                    *last = last.trim_end_matches(['\r', '\n']).into();
+                }
+                let new_text: String = edited.concat();
+                // The second one is kept from the first, as long as nothing else has taken its place.
+                let fresh = tree(language(path).unwrap(), new_text.as_bytes()).expect(path);
+                for _ in 0..2 {
+                    let kept = parse(path, new_text.as_bytes()).expect(path);
+                    assert_eq!(seen(&kept.tree), seen(&fresh), "seed={SEED:#x} path={path} case={case}\n--- base ---\n{base_text}\n--- new ---\n{new_text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_is_kept_until_it_is_forgotten_also_if_it_cannot_be_read() {
+        let (good, bad) = ("pub fn kept_and_forgotten() {}\n", "a<".repeat(10_000));
+        let kept = |path: &str, text: &str| READ.get(&(std::ptr::from_ref(language(path).unwrap()) as usize, Hash::of(text.as_bytes()))).map(|read| read.is_some());
+        // Other tests read, too, and what is kept is the same for all of them.
+        let is_kept = (0..100).any(|_| {
+            assert!(parse("a.rs", good.as_bytes()).is_some() && parse_once("a.cpp", bad.as_bytes()).is_none());
+            (kept("a.rs", good), kept("a.cpp", &bad)) == (Some(true), Some(false))
+        });
+        assert!(is_kept);
+        forget();
+        assert_eq!((kept("a.rs", good), kept("a.cpp", &bad)), (None, None));
+        assert!(parse_once("a.rs", good.as_bytes()).is_some() && kept("a.rs", good).is_none());
+    }
+
+    #[test]
+    fn a_tree_takes_room_by_its_nodes_and_not_by_its_text() {
+        // 80 KB of text, but more nodes than may be kept of one.
+        let json = format!("[1{}]", ",1".repeat(40_000));
+        assert!(parse("a.json", json.as_bytes()).is_some());
+        assert!(READ.get(&(std::ptr::from_ref(language("a.json").unwrap()) as usize, Hash::of(json.as_bytes()))).is_none());
+    }
+
+    #[test]
+    fn says_twice_skips_base_when_nothing_is_repeated() {
+        use crate::Meaning;
+        use knujia_core::merge::Syntax;
+
+        let bad_base = format!("// unique_says_twice_base\n{}", "a<".repeat(10_000));
+        let ok = b"int x = 1;\n";
+        let start = thread_time();
+        assert!(!Meaning.says_twice("a.cpp", [bad_base.as_bytes(), ok, ok], ok));
+        let took = thread_time().saturating_sub(start);
+        assert!(took < Duration::from_millis(50), "says_twice parsed base unnecessarily ({took:?})");
     }
 }

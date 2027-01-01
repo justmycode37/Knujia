@@ -84,7 +84,7 @@ fn a_day_is_the_day_where_the_person_is() {
     let world = World::new();
     for (name, hours) in [("far", 14), ("near", -11)] {
         let mut agent = world.agent(name);
-        world.project.presence.is_in(name, hours * 60);
+        world.project.memory.presence.is_in(name, hours * 60);
         agent.start("Count");
         agent.write(name, "1\n");
         agent.land("A step");
@@ -101,7 +101,7 @@ fn a_day_is_the_day_where_the_person_is() {
         let who = |name: &str| Who { name: name.into(), person: None };
         assert_eq!(view.contributed(0, None)?, [(who("far"), one), (who("near"), one)]);
         // Whoever sees it only from there on.
-        assert_eq!(view.contributed(0, Some(ChangeId(3)))?, [(who("near"), one)]);
+        assert_eq!(view.contributed(0, Some(ChangeId(2)))?, [(who("near"), one)]);
         Ok(())
     })
     .unwrap();
@@ -140,13 +140,21 @@ fn a_profile_shows_everybody_only_what_they_may_see() {
     land(1);
     land(10);
     assert_eq!(seen(), [(2, 11), (0, 0), (0, 0)]);
-    people.set_public(&place(), Some(ChangeId(4))).unwrap();
+    // What is newest then is where it begins for them, and whose that was is nobody's business.
+    people.set_public(&place(), Some(ChangeId(3))).unwrap();
+    mine.count(&|| false).unwrap();
+    assert_eq!(seen(), [(2, 11), (0, 0), (0, 0)]);
     land(100);
+    assert_eq!(seen(), [(3, 111), (1, 100), (1, 100)]);
+    // Private and public again before anybody has counted.
+    people.set_public(&place(), None).unwrap();
+    people.set_public(&place(), Some(ChangeId(3))).unwrap();
+    mine.count(&|| false).unwrap();
     assert_eq!(seen(), [(3, 111), (1, 100), (1, 100)]);
     // Hidden at once, and from the past only what is public now.
     people.set_public(&place(), None).unwrap();
     assert_eq!(seen(), [(3, 111), (0, 0), (0, 0)]);
-    people.set_public(&place(), Some(ChangeId(3))).unwrap();
+    people.set_public(&place(), Some(ChangeId(2))).unwrap();
     assert_eq!(seen(), [(3, 111), (0, 0), (0, 0)]);
     mine.count(&|| false).unwrap();
     assert_eq!(seen(), [(3, 111), (2, 110), (2, 110)]);

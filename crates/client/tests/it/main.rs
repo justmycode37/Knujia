@@ -2,16 +2,19 @@
 
 pub mod elsewhere;
 mod hub;
+mod waits;
 
 use hub::{Hub, Trouble};
 use knujia_client::{Client, Person, Who, local};
 use knujia_core::Hash;
+use knujia_core::sealed::Keys;
 use knujia_core::wire::Read;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read as _, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -40,6 +43,16 @@ struct World {
 impl World {
     fn new() -> World {
         World::on(Hub::new())
+    }
+
+    /// Its hub is on another computer, as far as anybody here can tell.
+    fn elsewhere() -> World {
+        home();
+        // This computer has one of its own, which looks after the directories.
+        local::save_token(&Hub::new().address, "person").unwrap();
+        let mut hub = Hub::new();
+        hub.address = hub.address.replace("127.0.0.1", "localhost");
+        World::on(hub)
     }
 
     fn on(hub: Hub) -> World {
@@ -80,7 +93,9 @@ fn on_disk(client: &Client) -> BTreeMap<String, String> {
                 continue;
             } else if entry.file_type().unwrap().is_dir() {
                 below(&entry.path(), &format!("{path}/"), out);
-            } else {
+            } else if let Ok(to) = fs::read_link(entry.path()) {
+                out.insert(path, to.to_str().unwrap().into());
+} else {
                 out.insert(path, String::from_utf8_lossy(&fs::read(entry.path()).unwrap()).into_owned());
             }
         }
@@ -203,7 +218,7 @@ fn edits_go_and_come_with_every_command() {
     assert_eq!(w.hub.files(), [("mine".into(), "1".into()), ("theirs".into(), "2".into())].into());
     // What isn't about the directory leaves it alone.
     write(&agent, "mine", "2");
-    agent.call("say", json!({ "text": "hi" })).unwrap();
+    agent.call("policy", json!({})).unwrap();
     assert_eq!(w.hub.files()["mine"], "1");
 }
 
@@ -307,9 +322,9 @@ fn what_was_handed_over_and_read_goes_along_once() {
     write(&agent, "a", "1");
     let answer = agent.call("save", json!({})).unwrap();
     // Also what nobody else may know, not even by its hash.
-    write(&agent, ".env", "PIN=1234");
+    write(&agent, ".env.local", "PIN=1234");
     let read = |path: &str, text: &str| Read { path: path.into(), hash: Hash::of(text.as_bytes()), lines: None };
-    agent.has_read(&[read("a", "1"), read(".env", "PIN=1234"), read("a", "PIN=1234")]);
+    agent.has_read(&[read("a", "1"), read(".env.local", "PIN=1234"), read("a", "PIN=1234")]);
     agent.handed_over(&answer.id);
     // Also from another process.
     let agent = w.agent("ann");
@@ -329,7 +344,7 @@ fn what_cannot_be_kept_is_said_and_stays() {
     write(&agent, "secret", "x");
     write(&agent, "bad\nname", "x");
     let answer = agent.call("save", json!({})).unwrap();
-    assert_eq!(answer.reply.get("not_saved").unwrap()[0], "bad\nname: contains a control character or backslash");
+    assert_eq!(answer.reply.get("not_saved").unwrap()[0], "bad\\u{a}name: contains a control character or backslash");
     assert_eq!(on_disk(&agent).len(), 2);
     w.hub.state().refuses = None;
     agent.call("save", json!({})).unwrap();
@@ -342,7 +357,7 @@ fn an_error_says_too_what_cannot_be_kept() {
     let agent = w.agent("ann");
     write(&agent, "bad\nname", "x");
     let error = agent.call("undo", json!({ "what": "K99" })).unwrap_err();
-    assert!(error.next.iter().any(|next| next.contains("bad\nname: contains a control character")), "{error:?}");
+    assert!(error.next.iter().any(|next| next.contains("bad\\u{a}name: contains a control character")), "{error:?}");
 }
 
 #[test]
@@ -480,6 +495,47 @@ fn the_keeper_saves_without_being_asked() {
     assert!(agent.dir().join("node_modules").exists());
 }
 
+#[test]
+fn whatever_happens_in_a_directory_the_keeper_has_it_in_the_end() {
+    // Side by side, because most of the time it waits until nothing happens any more.
+    std::thread::scope(|scope| (0..4).for_each(|seed| _ = scope.spawn(move || {
+        let mut state = seed;
+        let mut below = |n: usize| {
+            state = (state ^ 0x9e37_79b9u64).wrapping_mul(0x5851_f42d_4c95_7f2d).rotate_left(23).wrapping_add(1);
+            (state % n as u64) as usize
+        };
+        let (w, away) = (World::new(), tempfile::tempdir().unwrap());
+        let agent = w.agent("ann");
+        w.hub.keep(w.dir.path());
+        let mut log = vec![];
+        for _ in 0..60 {
+            let mut path = || (0..1 + below(3)).map(|_| ["a", "b", "c", "d"][below(4)]).collect::<Vec<_>>().join("/");
+            let (one, other) = (path(), path());
+            let (from, to, outside) = (agent.dir().join(&one), agent.dir().join(&other), away.path().join(["1", "2"][below(2)]));
+            let what = below(9);
+            log.push(format!("{what} {one} {other}"));
+            _ = match what {
+                0..=2 => fs::write(&from, below(1000).to_string()),
+                3 => fs::create_dir_all(&from).and_then(|()| fs::write(from.join("a"), "deep")),
+                4 => fs::remove_file(&from).or_else(|_| fs::remove_dir_all(&from)),
+                5 | 6 => fs::rename(&from, &to),
+                // Whole directories go and come.
+                7 => fs::rename(&from, &outside),
+                _ => fs::rename(&outside, &to),
+            };
+            std::thread::sleep(Duration::from_millis([0, 0, 1, 10][below(4)]));
+        }
+        // Here a command may have looked, and failed before it said what it found.
+        w.hub.state().trouble = vec![Trouble::Before; below(3)];
+        _ = agent.hook(json!({ "moment": "after" }), vec![], None);
+        let begun = Instant::now();
+        while w.hub.files() != on_disk(&agent) {
+            assert!(begun.elapsed() < Duration::from_secs(20), "seed {seed}: {:#?}\nis on the disk, and the hub has\n{:#?}\nafter {log:#?}", on_disk(&agent), w.hub.files());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })));
+}
+
 /// The next hub has the lock already, and will never hear of a connection that went to the last one.
 #[test]
 fn a_connection_that_ended_with_the_last_hub_is_not_waited_for() {
@@ -516,6 +572,20 @@ fn the_keeper_does_the_work_of_a_command() {
     with(config.token.clone());
     assert!(thief.call("save", json!({})).unwrap_err().is("no_access"));
     bob.call("save", json!({})).unwrap();
+}
+
+#[test]
+fn whoever_asks_again_and_again_saves_nothing_loudly_for_their_person() {
+    let w = World::new();
+    let ann = w.agent("ann");
+    w.hub.keep(w.dir.path());
+    fs::write(w.dir.path().join("mine"), "1").unwrap();
+    let ask = || (0..3).for_each(|_| _ = ann.call("recall", json!({})).unwrap());
+    ask();
+    let loud = w.hub.state().loud;
+    assert!(loud > 0 && w.hub.files().contains_key("mine"));
+    ask();
+    assert_eq!(w.hub.state().loud, loud);
 }
 
 #[test]
@@ -586,4 +656,70 @@ fn an_agent_becomes_nobody_else_whatever_it_writes_into_its_directory() {
     config.write(ann.dir()).unwrap();
     person.write(&ann.dir().join("toy")).unwrap();
     assert_eq!(Client::find(&ann.dir().join("toy"), Who::default()).unwrap().agent(), Some("ann"));
+}
+
+#[test]
+fn a_secret_is_open_in_every_directory_and_leaves_none_of_them() {
+    let w = World::new();
+    let (ann, bob) = (w.agent("ann"), w.agent("bob"));
+    let read = |path: &str, text: &str| Read { path: path.into(), hash: Hash::of(text.as_bytes()), lines: None };
+    write(&ann, ".env", "PIN=hunter2\n");
+    write(&ann, ".env.local", "PIN=hunter3\n");
+    ann.has_read(&[read(".env", "PIN=hunter2\n"), read(".env.local", "PIN=hunter3\n")]);
+    let text = |agent: &Client, path: &str| on_disk(agent).get(path).cloned();
+    for forgets in [false, true] {
+        if forgets {
+            // The hub has lost everything, and gets it again.
+            w.hub.state().trouble = vec![Trouble::Forgets];
+        }
+        ann.call("save", json!({})).unwrap();
+        bob.call("save", json!({})).unwrap();
+        assert_eq!((text(&bob, ".env").unwrap(), text(&bob, ".env.local")), ("PIN=hunter2\n".into(), None));
+        assert!(w.hub.files()[".env"].starts_with("PIN=sealed:"));
+    }
+    bob.has_read(&[read(".env", "PIN=hunter2\n")]);
+    write(&bob, ".env", "PIN=hunter4\n");
+    bob.call("save", json!({})).unwrap();
+    ann.call("save", json!({})).unwrap();
+    assert_eq!(text(&ann, ".env").unwrap(), "PIN=hunter4\n");
+    let state = w.hub.state();
+    assert_eq!(state.read, [".env", ".env"]);
+    assert_eq!(state.keyring.len(), 1);
+    for secret in ["hunter".into(), Hash::of(b"PIN=hunter2\n").to_string(), Hash::of(b"PIN=hunter3\n").to_string()] {
+        assert!(!state.heard.windows(secret.len()).any(|part| part == secret.as_bytes()), "{secret}");
+    }
+    assert_eq!(fs::metadata(home().join("keys.json")).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_hub_that_calls_an_old_key_the_newest_gets_nothing_sealed_with_it() {
+    let w = World::new();
+    let ann = w.agent("ann");
+    write(&ann, ".env", "PIN=hunter2\n");
+    ann.call("save", json!({})).unwrap();
+    knujia_client::local::change(&home().join("keys.json"), |all| all[&w.hub.address]["p"].as_array_mut().unwrap().push(json!(Hash([2; 32])))).unwrap();
+    let first = w.hub.state().keyring[0].clone();
+    let second = json!({ "key": Keys::new(&[[2; 32]]).newest().unwrap() });
+    for (ring, is_kept) in [(vec![second.clone(), first.clone()], false), (vec![first, second.clone()], true)] {
+        w.hub.state().keyring = ring;
+        write(&ann, ".env", "PIN=hunter3\n");
+        let reply = ann.call("save", json!({})).unwrap().reply;
+        let said = reply.get("not_saved").map(|all| all.to_string()).unwrap_or_default();
+        assert_eq!(said.contains("an older key"), !is_kept, "{said}");
+        assert_eq!(w.hub.files()[".env"].contains(second["key"].as_str().unwrap()), is_kept);
+    }
+    assert!(!w.hub.state().heard.windows(6).any(|part| part == b"hunter"));
+}
+
+#[test]
+fn a_computer_without_the_projects_key_makes_no_second_one() {
+    let w = World::new();
+    w.hub.state().keyring = vec![json!({ "key": "0123456789abcdef0123456789abcdef" })];
+    let ann = w.agent("ann");
+    write(&ann, ".env", "PIN=hunter2\n");
+    write(&ann, "a", "1");
+    let answer = ann.call("save", json!({})).unwrap();
+    assert_eq!(answer.reply.get("not_saved"), Some(&json!([".env: stays on this computer. It doesn't have the project's key yet"])));
+    assert_eq!((w.hub.files(), w.hub.state().keyring.len()), ([("a".into(), "1".into())].into(), 1));
+    assert_eq!(on_disk(&ann)[".env"], "PIN=hunter2\n");
 }

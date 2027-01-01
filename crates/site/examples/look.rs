@@ -5,9 +5,11 @@
 mod story;
 
 use axum::Extension;
+use knujia_core::Hash;
 use knujia_core::time::now;
 use knujia_hub::Hub;
-use knujia_hub::server::Person;
+use knujia_hub::guests::{Guest, NewPasskey};
+use knujia_hub::server::{Entry, Person};
 use knujia_site::router;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -22,7 +24,7 @@ async fn main() {
     let s = story::night(&hub, "knujia");
     // Our own README, with whatever it leads to.
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let files = ["README.md", "crates/site/assets/logo.svg", "docs/idea.md", "docs/architecture.md", "docs/today-light.png", "docs/today-dark.png"].map(|path| (path, std::fs::read(here.join(path)).expect("a file")));
+    let files = ["README.md", "crates/site/assets/logo.svg", "docs/idea.md", "docs/architecture.md", "docs/today-light.png", "docs/today-dark.png", "docs/chat-light.png", "docs/chat-dark.png"].map(|path| (path, std::fs::read(here.join(path)).expect("a file")));
     s.holds(&files.each_ref().map(|(path, data)| (*path, &**data)));
     // One change with all that there is to know about it.
     let new = [("README.md", b"# Knujia\n\nIt is new.\n".as_slice()), ("docs/site.md", b"# The website\n"), ("docs/overview.md", &files[4].1), ("crates/site/src/pages.rs", b"//! The pages\nfn page() {}\n")];
@@ -72,7 +74,7 @@ async fn main() {
         ("Chili", "M7", "Done, it says changes now."),
         ("Kiwi", "", "Everybody: trunk doesn't build on Linux since C7. I'm on it, please don't land for a few minutes.\nIt is one line, so it won't take long."),
         ("Kiwi", "", "It builds again."),
-        ("Chili", "", "How fast it is now:\n\n| | before | now |\n|---|---|---|\n| start | 1.4 s | 0.3 s |\n| land | 9 s | 2 s |\n\nTwo things made the difference:\n- the store stays open\n- `land` doesn't wait any more\n\n```\nknujia land \"Faster\"\n```\nMore in [the change](change/C3)."),
+        ("Chili", "", "How fast it is now:\n\n| | before | now |\n|---|---|---|\n| start | 1.4 s | 0.3 s |\n| land | 9 s | 2 s |\n\nTwo things made the difference:\n- the store stays open\n- `land` doesn't wait any more\n\n```\nknujia land \"Faster\"\n```\nMore in [the change](C3)."),
         ("ben", "", "@Kiwi thank you! And @Fig, does the backup also run while the computer sleeps?"),
     ] {
         s.say(who, to, text);
@@ -85,12 +87,30 @@ async fn main() {
     s.sql("UPDATE agents SET owner = iif(name LIKE 'neon%' OR name LIKE 'astra%', 'mia', 'ben') WHERE NOT person", &[]);
     s.sql("UPDATE changes SET day = 1, added = 137 * id, removed = 31 * id, person = (SELECT owner FROM agents WHERE name = agent)", &[]);
     story::Story::new(&hub, "tide-tables", &["Chili"]);
+    pointing(&hub, &here);
+    // Files, two of which have changed since: `/ben/knujia/crates/site/src/code.rs` and `/ben/knujia/docs/idea.md`.
+    let (code, idea) = (include_str!("../src/code.rs"), include_str!("../../../docs/idea.md"));
+    s.holds(&[("crates/site/src/code.rs", code.replace("REASON: usize = 220", "REASON: usize = 100").as_bytes()), ("crates/site/src/reader.rs", include_bytes!("../src/reader.rs")), ("README.md", include_bytes!("../../../README.md")), ("docs/idea.md", idea.replacen("# The", "# An", 1).as_bytes())]);
+    let shorter = s.holds(&[("crates/site/src/code.rs", code.as_bytes()), ("crates/site/assets/code.css", include_bytes!("../assets/code.css")), ("docs/idea.md", idea.as_bytes())]);
+    s.sql("UPDATE changes SET agent = 'Fig', summary = 'A reason beside the code is as long as it has to be', why = 'At 100 letters most of them ended in the middle of a sentence. Nine of ten fit into 220, and the rest is on the page of the change.' WHERE id = ?1", &[&shorter]);
+    // Only agents have ever talked here.
+    let s = story::Story::new(&hub, "harbour", &["Chili", "Fig", "Kiwi"]);
+    for i in 0..120 {
+        let (who, to) = [("Chili", "Fig"), ("Fig", "Chili"), ("Kiwi", "Fig")][i % 3];
+        let says = ["I read the tides from the store now, so you can take yours out. It is `tides.rs`, from the third function on, and the test beside it goes too.", "Good, taken out.", "Which of you draws the boats?\n\nI would begin with the small ones."][i % 3];
+        s.say(who, "", &format!("@{to} {says}"));
+    }
     readme(&hub);
     story::crowd(&hub, "crowd", 200, 1000);
     // Others, with what they show.
     ["anna", "lina", "noah", "sam"].iter().for_each(|name| hub.people.write(|db| knujia_hub::people::add_person(db, name)).expect("somebody"));
     for (owner, name, says, likes) in [("anna", "tides", "When to swim, on every beach", 4), ("lina", "loom", "Patterns for knitting, from any picture", 3), ("noah", "paperboat", "Letters that arrive when they should", 2), ("sam", "quiet", "A radio that knows when to be silent", 1)] {
-        let place = { hub.begin(owner, name).expect("a project"); hub.people.find(name, Some(owner)).expect("a project") };
+        let s = story::Story { project: hub.begin(owner, name).expect("a project") };
+        s.sql("INSERT INTO agents (name, person, owner, model, session, at, seen) VALUES ('opus-1', 0, ?1, 'm', '', 1, 1)", &[&owner]);
+        let about = format!("# {name}\n\n{says}. It knows every place by its name.\n\n## How it begins\n\nLook for a place near you, and see what the next days bring.\n\n```sh\n{name} find lisbon\n```\n");
+        s.holds(&[("README.md", about.as_bytes()), ("src/main.rs", b"fn main() {\n    println!(\"The sea is calm.\");\n}\n"), ("web/style.css", b"body { color: teal }\n")]);
+        s.project.count(&|| false).expect("numbers");
+        let place = hub.people.find(name, Some(owner)).expect("a project");
         hub.people.write(|db| Ok(db.execute("UPDATE projects SET since = 1, says = ?2 WHERE id = ?1", (place.id, says))?)).expect("public");
         ["anna", "ben", "lina", "noah"].iter().take(likes).for_each(|who| hub.people.like(&place, who, true).expect("a heart"));
     }
@@ -105,13 +125,52 @@ async fn main() {
     }).expect("days");
     let app = router(hub).layer(Extension(Person(Some(story::ben()))));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("a free port");
-    println!("http://127.0.0.1:{port}");
+    // A hub on the internet, for somebody who isn't signed in, and for somebody with a new passkey.
+    let far = tempfile::tempdir().expect("a directory");
+    let there = Arc::new(Hub::open(far.path()).expect("a hub"));
+    there.people.home("ben").expect("a person");
+    for name in ["seaside", "tide-tables", "harbour"] {
+        let s = story::Story::new(&there, name, &["Chili"]);
+        let made = s.holds(&[("README.md", b"# Sea\n\nWhen to swim, at the beach you love.\n"), (".env", b"KEY=sealed\n")]);
+        let place = there.people.find(name, Some("ben")).expect("a project");
+        there.people.set_public(&place, Some(made)).expect("it is public");
+        there.people.like(&place, "ben", name != "harbour").expect("a heart");
+    }
+    there.people.write(|db| knujia_hub::people::add_person(db, "mia")).expect("somebody");
+    let harbour = there.people.find("harbour", Some("ben")).expect("a project");
+    there.people.accept(Some(&there.people.invite(&harbour, "ben", None).expect("an invitation")), Guest::Known("mia", None), None).expect("mia is in");
+    there.set_origin("https://hub.example");
+    let computer = there.people.let_in_person("ben", None, "").expect("a computer");
+    there.people.add_passkey("ben", NewPasskey { name: b"1", key: b"k", label: "browser: an iPhone" }, Hash::of(computer.as_bytes())).expect("a passkey");
+    for (port, who) in [(port + 1, None), (port + 2, Some(story::ben()))] {
+        let far = router(there.clone()).layer(Extension(Entry::default())).layer(Extension(Person(who)));
+        let door = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("a free port");
+        tokio::spawn(async { axum::serve(door, far).await });
+    }
+    println!("http://127.0.0.1:{port}, and behind it for a stranger, and with a new passkey");
     // Ends by itself when it is told to, so that its directory goes too.
     let mut told = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a signal");
     tokio::select! {
         served = axum::serve(listener, app) => served.expect("a server"),
         _ = told.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+/// How agents point at things and show them, with our own files.
+fn pointing(hub: &Hub, here: &std::path::Path) {
+    let s = story::Story::new(hub, "pages", &["Chili", "Kiwi", "Mochi"]);
+    let files = ["docs/idea.md", "crates/site/src/pages.rs", "crates/site/src/days.rs", "docs/today-light.png"].map(|path| (path, std::fs::read(here.join(path)).expect("a file")));
+    s.holds(&files.each_ref().map(|(path, data)| (*path, &**data)));
+    let picture = &files[3].1;
+    let show = [("today.png", picture.as_slice()), ("tide.html", include_bytes!("tide.html")), ("run.log", b"4,000 crashes\nnothing lost\n")].map(|(name, data)| format!("{name}@{}", s.blob(data, "")["blob"].as_str().expect("a hash")));
+    for (who, text, show) in [
+        ("ben", "@Kiwi where does the first page come from?", &[][..]),
+        ("Kiwi", "@ben `today()` in crates/site/src/pages.rs draws it, and docs/idea.md:1-40 says why. This is how it looks after a day of eight agents:", &show),
+        ("Chili", "@ben the squares are `pace()` in days.rs. I can make them larger on a phone.", &[]),
+    ] {
+        let who = if who == "ben" { story::ben() } else { knujia_hub::Caller { name: who.into(), ..Default::default() } };
+        s.project.on_the_site(&who, &knujia_core::commands::Call::read("say", json!({ "text": text, "show": show })).expect("a call")).expect("said");
     }
 }
 

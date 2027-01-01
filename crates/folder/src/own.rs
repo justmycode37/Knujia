@@ -10,8 +10,8 @@ use std::path::Path;
 /// everything is opened one name after the other, and what was opened once stays the same.
 pub struct Own(OwnedFd);
 
-/// What we write for ourselves is small, except for the index.
-const MOST: u64 = 1 << 20;
+/// Nothing that we write for ourselves is larger, except for the index.
+pub const MOST: u64 = if cfg!(test) { 4 << 20 } else { 64 << 20 };
 
 /// Opens a file, or makes it. When several do that at the same moment, macOS tells some of them that
 /// there is no such file, and they only have to ask again.
@@ -57,18 +57,34 @@ impl Own {
         if file.metadata()?.is_file() { Ok(file) } else { Err(Error::other("it is no file")) }
     }
 
+    /// All of it or an error, as half of something would pass for the whole.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
         let mut data = vec![];
-        self.file(name, OFlags::RDONLY)?.take(MOST).read_to_end(&mut data)?;
-        Ok(data)
+        self.file(name, OFlags::RDONLY)?.take(MOST + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > MOST { Err(Error::new(ErrorKind::FileTooLarge, "it is larger than anything we write")) } else { Ok(data) }
     }
 
     /// In one step, so nobody reads half of it. Others may write the same file at the same time.
     pub fn write(&self, name: &str, data: &[u8]) -> Result<()> {
+        self.put(name, |mut file| file.write_all(data))
+    }
+
+    /// The same for what has to be there after a power cut too, once [`Own::sync`] is done.
+    pub fn write_through(&self, name: &str, data: &[u8]) -> Result<()> {
+        self.put(name, |mut file| file.write_all(data).and_then(|()| Ok(rustix::fs::fsync(&file)?)))
+    }
+
+    /// Everything in here that was written through is on the disk.
+    pub fn sync(&self) -> Result<()> {
+        // On a Mac only this empties what the disk itself holds back.
+        File::from(self.0.try_clone()?).sync_all()
+    }
+
+    fn put(&self, name: &str, write: impl FnOnce(File) -> Result<()>) -> Result<()> {
         let mut random = [0; 8];
         getrandom::fill(&mut random).map_err(Error::other)?;
         let new = format!(".{name}.{:x}", u64::from_le_bytes(random));
-        let written = self.file(&new, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL).and_then(|mut file| file.write_all(data));
+        let written = self.file(&new, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL).and_then(write);
         knujia_core::plug::moment();
         written.and_then(|()| self.rename(&new, name)).inspect_err(|_| self.remove(&new))
     }

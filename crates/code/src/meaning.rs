@@ -9,89 +9,151 @@
 //! Units carry the space in front of them, so what comes out looks like what somebody wrote.
 
 use crate::languages::Role;
-use crate::outline::{items, walk};
-use crate::tree::{MAX_DEPTH, Parsed, children, leaves, parse};
+use crate::outline::{Item, items, walk};
+use crate::tree::{MAX_DEPTH, Parsed, children, parse, parse_once};
 use crate::{Kind, last};
 use knujia_core::diff::{Hunk, hunks, lines};
 use knujia_core::merge::{Labels, merge_text};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use tree_sitter::Node;
 
 pub fn merge(path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
-    let (b, y, t) = (parse(path, base)?, parse(path, yours)?, parse(path, trunk)?);
+    let b = parse(path, base)?;
+    let (y, t) = (parse(path, yours)?, parse(path, trunk)?);
     let merger = Merger { p: [&b, &y, &t], inline: RefCell::default(), disagree: Cell::default() };
     let root = |p: &'_ Parsed| 0..p.text.len();
     let out = merger.node([b.tree.root_node(), y.tree.root_node(), t.tree.root_node()], [root(&b), root(&y), root(&t)], true, 0)?;
     // Some grammars can't read everything that is right, above all in C with its macros. So it's enough
     // that nothing got worse.
-    let result = parse(path, &out)?;
-    let whole = errors(&result) <= errors(&b).min(errors(&y)).min(errors(&t));
-    (whole && merger.keeps_all(&out) && !Twice::of(&result, true).is_new([&b, &y, &t]) && !needs_what_is_gone(&gone(&b, &result), [&b, &y, &t]) && has_all_it_needs([&b, &y, &t], &result)).then_some(out)
+    let result = parse_once(path, &out)?;
+    let errs = errors(&result);
+    let whole = errs == 0 || errs <= errors(&b).min(errors(&y)).min(errors(&t));
+    if !whole || !merger.keeps_all(&out) {
+        return None;
+    }
+    let [b_w, y_w, t_w, r_w] = [&b, &y, &t, &result].map(Walked::new);
+    (!Twice::of(&r_w, true).is_new([&b_w, &y_w, &t_w])
+        && !needs_what_is_gone(&gone(&b_w, &r_w), [&b_w, &y_w, &t_w])
+        && has_all_it_needs([&b_w, &y_w, &t_w], &r_w))
+    .then_some(out)
 }
 
-/// Whether a merge says nothing twice, and has all it needs if anything `collided`. `true` if nobody
-/// here can read it.
-pub fn is_sound(path: &str, [base, yours, trunk]: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
-    let (Some(merged), Some(b)) = (parse(path, merged), parse(path, base)) else { return true };
-    let (twice, gone) = (Twice::of(&merged, collided), gone(&b, &merged));
+/// Checks both validity and soundness of a line merge in one pass.
+pub fn accepts(path: &str, [base, yours, trunk]: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
+    let b = parse(path, base);
+    let Some(m) = parse_once(path, merged) else { return true };
+    let mut sides: Option<(Parsed<'_>, Parsed<'_>)> = None;
+    if m.tree.root_node().has_error() {
+        let (Some(y), Some(t)) = (parse(path, yours), parse(path, trunk)) else { return true };
+        if !y.tree.root_node().has_error() && !t.tree.root_node().has_error() {
+            return false;
+        }
+        sides = Some((y, t));
+    }
+    let Some(b) = b else { return true };
+    let (m_w, b_w) = (Walked::new(&m), Walked::new(&b));
+    let (twice, gone) = (Twice::of(&m_w, collided), gone(&b_w, &m_w));
     if !collided && twice.is_nothing() && gone.is_empty() {
         return true;
     }
-    let (Some(y), Some(t)) = (parse(path, yours), parse(path, trunk)) else { return true };
-    let sides = [&b, &y, &t];
-    !twice.is_new(sides) && !needs_what_is_gone(&gone, sides) && (!collided || has_all_it_needs(sides, &merged))
+    let (y, t) = match sides {
+        Some(both) => both,
+        None => {
+            let (Some(y), Some(t)) = (parse(path, yours), parse(path, trunk)) else { return true };
+            (y, t)
+        }
+    };
+    let (y_w, t_w) = (Walked::new(&y), Walked::new(&t));
+    let sides = [&b_w, &y_w, &t_w];
+    !twice.is_new(sides) && !needs_what_is_gone(&gone, sides) && (!collided || has_all_it_needs(sides, &m_w))
 }
 
-fn has_all_it_needs([b, y, t]: [&Parsed; 3], merged: &Parsed) -> bool {
-    !calls_what_changed([b, y, t]) && !misses_an_import([b, y, t], merged) && !misses_a_wildcard(b, y, t) && !misses_a_wildcard(b, t, y)
+/// Whether both sides added the same, and it is there from each. An import that is there twice does no
+/// harm that a compiler doesn't tell: no reason to ask about a whole file.
+pub fn says_twice(path: &str, [base, yours, trunk]: [&[u8]; 3], merged: &[u8]) -> bool {
+    let Some(merged) = parse_once(path, merged) else { return false };
+    let m_w = Walked::new(&merged);
+    let twice = Twice { imports: HashSet::new(), ..Twice::of(&m_w, false) };
+    if twice.is_nothing() {
+        return false;
+    }
+    let Some(b) = parse(path, base) else { return false };
+    let (Some(y), Some(t)) = (parse(path, yours), parse(path, trunk)) else { return false };
+    let (b_w, y_w, t_w) = (Walked::new(&b), Walked::new(&y), Walked::new(&t));
+    twice.is_new([&b_w, &y_w, &t_w])
+}
+
+/// A parsed file whose outline items and imports are computed at most once.
+struct Walked<'t, 'a> {
+    p: &'t Parsed<'a>,
+    items: OnceCell<Vec<Item<'t>>>,
+    imports: OnceCell<Vec<Node<'t>>>,
+}
+
+impl<'t, 'a> Walked<'t, 'a> {
+    fn new(p: &'t Parsed<'a>) -> Walked<'t, 'a> {
+        Walked { p, items: OnceCell::new(), imports: OnceCell::new() }
+    }
+
+    fn items(&self) -> &[Item<'t>] {
+        self.items.get_or_init(|| walk(self.p))
+    }
+
+    fn imports(&self) -> &[Node<'t>] {
+        self.imports.get_or_init(|| imports(self.p))
+    }
+}
+
+fn has_all_it_needs(sides: [&Walked; 3], merged: &Walked) -> bool {
+    !calls_what_changed(sides) && !misses_an_import(sides, merged) && !misses_a_wildcard(sides[0], sides[1], sides[2]) && !misses_a_wildcard(sides[0], sides[2], sides[1])
 }
 
 /// The names of functions, types and values that a merge has no more.
-fn gone(base: &Parsed, merged: &Parsed) -> HashSet<String> {
+fn gone(base: &Walked, merged: &Walked) -> HashSet<String> {
     &names(base) - &names(merged)
 }
 
-fn names(p: &Parsed) -> HashSet<String> {
-    walk(p).iter().filter(|item| item.symbol.kind != Kind::Section).map(|item| last(&item.symbol.name).to_string()).collect()
+fn names(w: &Walked) -> HashSet<String> {
+    w.items().iter().filter(|item| item.symbol.kind != Kind::Section).map(|item| last(&item.symbol.name).to_string()).collect()
 }
 
 /// Whether the word itself is gone on one side, and the other, which still has what it names, uses
 /// it in a new place.
-fn needs_what_is_gone(gone: &HashSet<String>, [b, y, t]: [&Parsed; 3]) -> bool {
+fn needs_what_is_gone(gone: &HashSet<String>, [b, y, t]: [&Walked; 3]) -> bool {
     if gone.is_empty() {
         return false;
     }
     // Where something gets this name, inside of a function too, it isn't used.
     let uses = |p: &Parsed| {
         let mut uses: HashMap<Vec<u8>, usize> = HashMap::new();
-        leaves(p.tree.root_node(), |leaf, above| {
+        p.leaves(p.tree.root_node(), |leaf, above| {
             let defines = above.is_some_and(|above| matches!(p.role(above), Role::Item(_)) && above.child_by_field_name("name") == Some(leaf));
             *uses.entry(p.text[leaf.byte_range()].to_vec()).or_default() += usize::from(!defines);
         });
         uses
     };
-    let before = uses(b);
+    let before = uses(b.p);
     [(y, t), (t, y)].into_iter().any(|(without, with)| {
-        let (without, still, with) = (uses(without), names(with), uses(with));
+        let (without, still, with) = (uses(without.p), names(with), uses(with.p));
         let count = |uses: &HashMap<Vec<u8>, usize>, name: &str| uses.get(name.as_bytes()).copied();
         gone.intersection(&still).any(|name| count(&without, name).is_none() && count(&with, name) > count(&before, name))
     })
 }
 
 /// Functions and types that are there twice in one place. A value can be set again.
-fn defined_twice(p: &Parsed) -> HashSet<String> {
+fn defined_twice(w: &Walked) -> HashSet<String> {
     let mut seen = HashSet::new();
     let mut twice = HashSet::new();
-    for item in walk(p).into_iter().filter(|item| matches!(item.symbol.kind, Kind::Function | Kind::Type)) {
+    for item in w.items().iter().filter(|item| matches!(item.symbol.kind, Kind::Function | Kind::Type)) {
         let mut place = item.node.parent();
-        while let Some(wrap) = place.filter(|node| p.role(*node) == Role::Wrap) {
+        while let Some(wrap) = place.filter(|node| w.p.role(*node) == Role::Wrap) {
             place = wrap.parent();
         }
-        let one = (place.map(|node| node.id()), item.symbol.name);
-        if !seen.insert(one.clone()) {
-            twice.insert(one.1);
+        let one = (place.map(|node| node.id()), item.symbol.name.as_str());
+        if !seen.insert(one) {
+            twice.insert(item.symbol.name.clone());
         }
     }
     twice
@@ -109,22 +171,22 @@ struct Twice<'a> {
 /// too little: many have `version = "1.0.0"`.
 type Definition<'a> = (String, &'a [u8]);
 
-fn definitions<'a>(p: &Parsed<'a>, by_name: bool) -> HashMap<Definition<'a>, usize> {
+fn definitions<'a>(w: &Walked<'_, 'a>, by_name: bool) -> HashMap<Definition<'a>, usize> {
     let mut count = HashMap::new();
-    for item in walk(p) {
-        let text: &[u8] = if by_name { b"" } else { p.text[item.node.byte_range()].trim_ascii() };
+    for item in w.items() {
+        let text: &[u8] = if by_name { b"" } else { w.p.text[item.node.byte_range()].trim_ascii() };
         if by_name || text.contains(&b'\n') {
-            *count.entry((item.symbol.name, text)).or_default() += 1;
+            *count.entry((item.symbol.name.clone(), text)).or_default() += 1;
         }
     }
     count
 }
 
 impl<'a> Twice<'a> {
-    fn of(p: &Parsed<'a>, by_name: bool) -> Twice<'a> {
-        let mut defined = definitions(p, by_name);
+    fn of(w: &Walked<'_, 'a>, by_name: bool) -> Twice<'a> {
+        let mut defined = definitions(w, by_name);
         defined.retain(|_, count| *count > 1);
-        Twice { imports: imported_twice(p), names: defined_twice(p), defined, by_name }
+        Twice { imports: imported_twice(w), names: defined_twice(w), defined, by_name }
     }
 
     fn is_nothing(&self) -> bool {
@@ -132,35 +194,45 @@ impl<'a> Twice<'a> {
     }
 
     /// Whether both sides added the same, and now it is there from each.
-    fn is_new(&self, versions: [&Parsed; 3]) -> bool {
+    fn is_new(&self, versions: [&Walked<'_, '_>; 3]) -> bool {
         if self.is_nothing() {
             return false;
         }
-        let [b, y, t] = versions.map(|p| {
-            let count = definitions(p, self.by_name);
+        if !self.imports.is_empty() && !self.imports.is_subset(&(&imported_twice(versions[1]) | &imported_twice(versions[2]))) {
+            return true;
+        }
+        if !self.names.is_empty() && !self.names.is_subset(&(&defined_twice(versions[1]) | &defined_twice(versions[2]))) {
+            return true;
+        }
+        if self.defined.is_empty() {
+            return false;
+        }
+        let [b, y, t] = versions.map(|w| {
+            let count = definitions(w, self.by_name);
             move |one: &Definition<'_>| count.get(one).copied().unwrap_or(0)
         });
-        !self.imports.is_subset(&(&imported_twice(versions[1]) | &imported_twice(versions[2])))
-            || !self.names.is_subset(&(&defined_twice(versions[1]) | &defined_twice(versions[2])))
-            || self.defined.iter().any(|(one, now)| y(one) > b(one) && t(one) > b(one) && *now > y(one).max(t(one)))
+        self.defined.iter().any(|(one, now)| y(one) > b(one) && t(one) > b(one) && *now > y(one).max(t(one)))
     }
 }
 
 /// Whether one side did away with an import because it had no use for it any more, and the other has.
-fn misses_an_import([b, y, t]: [&Parsed; 3], merged: &Parsed) -> bool {
-    let names = |p| imported(p).into_iter().map(|(_, name)| name.to_vec()).collect::<HashSet<_>>();
+fn misses_an_import([b, y, t]: [&Walked; 3], merged: &Walked) -> bool {
+    let names = |w: &Walked| imported(w).into_iter().map(|(_, name)| name.to_vec()).collect::<HashSet<_>>();
     let gone = &names(b) - &names(merged);
+    if gone.is_empty() {
+        return false;
+    }
     // `a.name` is something else.
-    let used = |p: &Parsed| {
+    let used = |w: &Walked| {
         let mut used = HashSet::new();
         let mut last: &[u8] = b"";
         let mut inside = 0..0;
-        let imports: HashMap<usize, usize> = imports(p).into_iter().map(|node| (node.start_byte(), node.end_byte())).collect();
-        leaves(p.tree.root_node(), |leaf, _| {
+        let imports: HashMap<usize, usize> = w.imports().iter().map(|node| (node.start_byte(), node.end_byte())).collect();
+        w.p.leaves(w.p.tree.root_node(), |leaf, _| {
             if let Some(end) = imports.get(&leaf.start_byte()) {
                 inside = leaf.start_byte()..*end;
             }
-            let text = &p.text[leaf.byte_range()];
+            let text = &w.p.text[leaf.byte_range()];
             if !inside.contains(&leaf.start_byte()) && !matches!(last, b"." | b"->" | b"::" | b"?.") && gone.contains(text) {
                 used.insert(text.to_vec());
             }
@@ -168,32 +240,30 @@ fn misses_an_import([b, y, t]: [&Parsed; 3], merged: &Parsed) -> bool {
         });
         used
     };
-    !gone.is_empty() && {
-        let now = used(merged);
-        [y, t].into_iter().any(|side| !now.is_subset(&(&used(side) | &names(side))))
-    }
+    let now = used(merged);
+    [y, t].into_iter().any(|side| !now.is_subset(&(&used(side) | &names(side))))
 }
 
 /// Whether one side did away with an import of everything (`import a.*`), and the other wrote
 /// something new, which may need it: nobody sees where a name of its comes from.
-fn misses_a_wildcard(base: &Parsed, gone: &Parsed, other: &Parsed) -> bool {
-    let wildcards = |p: &Parsed| -> HashSet<Vec<u8>> {
-        let text = |import: &Node| p.text[import.byte_range()].split(u8::is_ascii_whitespace).collect::<Vec<_>>().concat();
-        imports(p).iter().map(text).filter(|text| text.trim_ascii_end().strip_suffix(b";").unwrap_or(text).ends_with(b"*")).collect()
+fn misses_a_wildcard(base: &Walked, gone: &Walked, other: &Walked) -> bool {
+    let wildcards = |w: &Walked| -> HashSet<Vec<u8>> {
+        let text = |import: &Node| w.p.text[import.byte_range()].split(u8::is_ascii_whitespace).collect::<Vec<_>>().concat();
+        w.imports().iter().map(text).filter(|text| text.trim_ascii_end().strip_suffix(b";").unwrap_or(text).ends_with(b"*")).collect()
     };
     wildcards(base).difference(&wildcards(gone)).next().is_some() && {
-        let known: HashSet<&[u8]> = words(base.text).collect();
-        let told: HashSet<&[u8]> = imports(other).into_iter().flat_map(|import| words(&other.text[import.byte_range()])).collect();
-        words(other.text).any(|word| !known.contains(word) && !told.contains(word))
+        let known: HashSet<&[u8]> = words(base.p.text).collect();
+        let told: HashSet<&[u8]> = other.imports().iter().flat_map(|import| words(&other.p.text[import.byte_range()])).collect();
+        words(other.p.text).any(|word| !known.contains(word) && !told.contains(word))
     }
 }
 
 /// Whether one side gives a function another signature, and the other begins to call it.
-fn calls_what_changed(versions: [&Parsed; 3]) -> bool {
+fn calls_what_changed(versions: [&Walked; 3]) -> bool {
     /// What tells of their signatures. Of functions with the same name nobody knows which is meant.
-    fn functions(p: &Parsed) -> HashMap<String, Option<u64>> {
+    fn functions(w: &Walked) -> HashMap<String, Option<u64>> {
         let mut found = HashMap::new();
-        for symbol in items(p).into_iter().map(|item| item.symbol).filter(|symbol| symbol.kind == Kind::Function) {
+        for symbol in items(w.p).into_iter().map(|item| item.symbol).filter(|symbol| symbol.kind == Kind::Function) {
             found.entry(last(&symbol.name).to_string()).and_modify(|usage| *usage = None).or_insert(Some(symbol.usage));
         }
         found
@@ -203,15 +273,16 @@ fn calls_what_changed(versions: [&Parsed; 3]) -> bool {
         b.iter().filter(|(name, was)| was.is_some() && now.get(*name).is_some_and(|now| now.is_some() && now != *was)).map(|(name, _)| name.as_bytes()).collect()
     };
     [(changed(&y), &t, versions[2]), (changed(&t), &y, versions[1])].into_iter().any(|(changed, same, caller)| {
+        if changed.is_empty() {
+            return false;
+        }
         let count = |p: &Parsed| {
             let mut count: HashMap<Vec<u8>, usize> = HashMap::new();
-            if !changed.is_empty() {
-                leaves(p.tree.root_node(), |leaf, _| if let Some(name) = changed.get(&p.text[leaf.byte_range()]) { *count.entry(name.to_vec()).or_default() += 1 });
-            }
+            p.leaves(p.tree.root_node(), |leaf, _| if let Some(name) = changed.get(&p.text[leaf.byte_range()]) { *count.entry(name.to_vec()).or_default() += 1 });
             count
         };
-        let before = count(versions[0]);
-        count(caller).into_iter().any(|(name, now)| {
+        let before = count(versions[0].p);
+        count(caller.p).into_iter().any(|(name, now)| {
             let as_before = std::str::from_utf8(&name).is_ok_and(|name| same.get(name) == b.get(name));
             as_before && now > before.get(&name).copied().unwrap_or(0)
         })
@@ -220,13 +291,13 @@ fn calls_what_changed(versions: [&Parsed; 3]) -> bool {
 
 /// Names that two imports in one place both bring in. `use a::{B, C}` and `use a::B` each make sense
 /// alone, and so do `B` from here and `B` from there.
-fn imported_twice<'a>(p: &Parsed<'a>) -> HashSet<&'a [u8]> {
+fn imported_twice<'a>(w: &Walked<'_, 'a>) -> HashSet<&'a [u8]> {
     let mut seen = HashSet::new();
-    imported(p).into_iter().filter(|one| !seen.insert(*one)).map(|(_, name)| name).collect()
+    imported(w).into_iter().filter(|one| !seen.insert(*one)).map(|(_, name)| name).collect()
 }
 
 /// The names that imports bring in, each with the place it is there for.
-fn imported<'a>(p: &Parsed<'a>) -> Vec<(Option<usize>, &'a [u8])> {
+fn imported<'a>(w: &Walked<'_, 'a>) -> Vec<(Option<usize>, &'a [u8])> {
     let mut found = vec![];
     let mut within = |import: Node| {
         let place = import.parent().map(|n| n.id());
@@ -235,25 +306,33 @@ fn imported<'a>(p: &Parsed<'a>) -> Vec<(Option<usize>, &'a [u8])> {
             let name = last.replace(next).filter(|name| is_word(name) && *name != b"self" && *name != b"_");
             found.extend(name.filter(|_| matches!(next, b"," | b"}" | b")" | b";" | b"from" | b"")).map(|name| (place, name)));
         };
-        leaves(import, |leaf, _| see(&p.text[leaf.byte_range()]));
+        w.p.leaves(import, |leaf, _| see(&w.p.text[leaf.byte_range()]));
         see(b"");
     };
     // What C# imports are the names in a namespace, not its own.
-    imports(p).into_iter().filter(|node| node.kind() != "using_directive").for_each(&mut within);
+    w.imports().iter().copied().filter(|node| node.kind() != "using_directive").for_each(&mut within);
     found
 }
 
 fn imports<'t>(p: &'t Parsed) -> Vec<Node<'t>> {
     let mut found = vec![];
-    let mut open = vec![(p.tree.root_node(), 0)];
-    while let Some((node, depth)) = open.pop() {
-        match p.role(node) {
-            Role::Import => found.push(node),
-            _ if depth < MAX_DEPTH => open.extend(children(node).into_iter().map(|kid| (kid, depth + 1))),
-            _ => {}
+    let mut cursor = p.tree.root_node().walk();
+    let mut depth = 0;
+    loop {
+        let node = cursor.node();
+        if p.role(node) == Role::Import {
+            found.push(node);
+        } else if depth < MAX_DEPTH && cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return found;
+            }
+            depth -= 1;
         }
     }
-    found
 }
 
 fn is_word(text: &[u8]) -> bool {
@@ -283,7 +362,7 @@ fn by_lines([base, yours, trunk]: [&[u8]; 3]) -> Option<Vec<u8>> {
 fn errors(p: &Parsed) -> usize {
     let mut count = 0;
     if p.tree.root_node().has_error() {
-        leaves(p.tree.root_node(), |leaf, above| count += usize::from(leaf.is_missing() || leaf.is_error() || above.is_some_and(|a| a.is_error())));
+        p.leaves(p.tree.root_node(), |leaf, above| count += usize::from(leaf.is_missing() || leaf.is_error() || above.is_some_and(|a| a.is_error())));
     }
     count
 }

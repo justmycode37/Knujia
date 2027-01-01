@@ -3,17 +3,23 @@
 use crate::about::about;
 use crate::change::{change, handed};
 use crate::chat;
+use crate::code::code;
 use crate::days;
+use crate::made::for_its_owner;
 use crate::marks::mark;
 use crate::page::{Page, alone, count, day, home, lines, many, time};
 use crate::people::look;
 use crate::proof::stage;
+use crate::task::task;
 use knujia_core::Result;
-use knujia_core::ids::{ChangeId, MessageId, Ref, SubmissionId, parse_ref};
+use knujia_core::ids::{ChangeId, MessageId, Ref, parse_ref};
 use knujia_core::time::{Millis, now, zone};
-use knujia_hub::Project;
-use knujia_hub::people::Place as Found;
-use knujia_hub::view::{Done, Face, Glance, Landed, Member, Since, Team, Today};
+use knujia_hub::people::{Place as Found, Role};
+use knujia_hub::show::Visit;
+use knujia_hub::view::about::is_document;
+use knujia_hub::view::task::Purpose;
+use knujia_hub::view::{Done, Face, Glance, Landed, Member, Since, Team, ToDo, Today};
+use knujia_hub::{Caller, Project};
 use maud::{Html, html};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -21,28 +27,45 @@ pub enum Place {
     Today,
     /// The newest, or where one message is.
     Chat(Option<MessageId>),
+    /// One of the things that a message points at.
+    Pointed(MessageId, usize),
+    /// Messages folded together, with an address of their own for whoever has no script.
+    Fold(MessageId, MessageId),
     Team,
     /// One of its documents. Nothing is the README.
     About(String),
-    Change(ChangeId),
-    /// What waits in line.
-    Handed(SubmissionId),
+    /// A change, a task, or somebody's work, unless only the code has something of that name, such as `s3`.
+    Thing(Ref, String),
+    /// A place in the code, as `show` takes it.
+    Code(String),
 }
 
 impl Place {
     /// Reads what follows the project in an address.
-    pub fn read(path: &str) -> Option<Place> {
+    pub fn read(path: &str) -> Place {
+        // Whatever ends with a slash is a folder, and it can have the name of a page.
+        if path.ends_with('/') && !path.trim_matches('/').is_empty() {
+            return Place::Code(path.trim_matches('/').into());
+        }
         match path.trim_matches('/') {
-            "" => Some(Place::Today),
-            "chat" => Some(Place::Chat(None)),
-            "team" => Some(Place::Team),
-            "about" => Some(Place::About(String::new())),
-            path if path.starts_with("about/") => Some(Place::About(path["about/".len()..].into())),
-            path => match parse_ref(path.strip_prefix("change/").or(path.strip_prefix("chat/")).unwrap_or(path))? {
-                Ref::Change(id) => Some(Place::Change(id)),
-                Ref::Submission(id) => Some(Place::Handed(id)),
-                Ref::Message(id) => Some(Place::Chat(Some(id))),
-                _ => None,
+            "" => Place::Today,
+            "chat" => Place::Chat(None),
+            "team" => Place::Team,
+            "about" => Place::About(String::new()),
+            path if path.starts_with("about/") => Place::About(path["about/".len()..].into()),
+            path if let Some((id, n)) = pointed(path) => Place::Pointed(id, n),
+            path if let Some((from, to)) = path.strip_prefix("chat/").and_then(|both| both.split_once('-'))
+                && let (Some(Ref::Message(from)), Some(Ref::Message(to))) = (parse_ref(from), parse_ref(to)) && from <= to => Place::Fold(from, to),
+            // Agents are in the team, and a range ends with its last change.
+            path if path.starts_with('@') && !path.contains('/') => Place::Team,
+            path if let Some(last) = last(path) => last,
+            path if let Some(at) = path.strip_prefix("chat:").and_then(|at| at.parse().ok()) => Place::Chat(Some(MessageId(at))),
+            // What a change did to one file stands on its page.
+            path if let Some((id, _)) = path.split_once('/') && let Some(change @ Ref::Change(_)) = parse_ref(id) => Place::Thing(change, path.into()),
+            path => match parse_ref(path.strip_prefix("chat/").unwrap_or(path)) {
+                Some(Ref::Message(id)) => Place::Chat(Some(id)),
+                Some(thing) => Place::Thing(thing, path.into()),
+                None => Place::Code(path.into()),
             },
         }
     }
@@ -50,11 +73,30 @@ impl Place {
     /// Its word in the bar, which is also the way back.
     pub fn word(&self) -> &'static str {
         match self {
-            Place::Today | Place::Change(_) | Place::Handed(_) => "",
-            Place::Chat(_) => "chat",
+            Place::Today | Place::Thing(..) => "",
+            // It belongs to none of them.
+            Place::Code(_) => "code",
+            Place::Chat(_) | Place::Fold(..) | Place::Pointed(..) => "chat",
             Place::Team => "team",
             Place::About(_) => "about",
         }
+    }
+}
+
+/// "chat/M7/2" is the third of the things that M7 points at.
+fn pointed(path: &str) -> Option<(MessageId, usize)> {
+    let (message, n) = path.strip_prefix("chat/")?.split_once('/')?;
+    Some((message.parse().ok()?, n.parse().ok()?))
+}
+
+/// The newest of `C1..C7`. Without an end that is whatever has landed last.
+fn last(path: &str) -> Option<Place> {
+    let (from, to) = path.split_once("..")?;
+    let Some(Ref::Change(from)) = parse_ref(from) else { return None };
+    match parse_ref(to) {
+        Some(Ref::Change(to)) => Some(Place::Thing(Ref::Change(from.max(to)), path.into())),
+        None if to.is_empty() => Some(Place::Today),
+        _ => None,
     }
 }
 
@@ -65,15 +107,30 @@ fn seen(all: usize) -> usize {
     if all == 41 { 41 } else { 40 }
 }
 
-pub fn page(project: &Project, found: &Found, place: &Place, who: &str, since: Millis) -> Result<Page> {
+pub fn page(project: &Project, found: &Found, who: &Caller, place: &Place, since: Millis, for_others: bool) -> Result<Page> {
     let base = home(found);
+    let visit = Visit { who, base: &base, since: found.begins() };
     match place {
         Place::Today => today(project, &base, since),
-        Place::Chat(at) => chat::page(project, &base, who, *at),
-        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "today", "team"], parts: vec![("team", team(&project.members()?))], foot: None }),
-        Place::About(path) => about(project, &base, path, found.begins()),
-        Place::Change(id) => change(project, &base, who, *id),
-        Place::Handed(id) => handed(project, &base, who, *id),
+        Place::Chat(at) => chat::page(project, &base, &who.name, *at),
+        Place::Pointed(id, n) => chat::pointed(project, &base, *id, *n),
+        Place::Fold(from, to) => chat::fold_page(project, &base, &who.name, *from, *to),
+        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "today", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?))], foot: None }),
+        Place::About(path) => {
+            let whole = format!("about/{path}");
+            // A document is drawn. Anything else is there only if a folder has that name.
+            if !is_document(path) && project.has(&whole)? { code(project, &visit, &whole) } else { about(project, &base, path, found.begins(), (found.role == Role::Owner).then(|| for_its_owner(found, for_others))) }
+        }
+        Place::Thing(id, what) => thing(project, &base, &who.name, id).or_else(|e| if e.status == 404 { code(project, &visit, what) } else { Err(e) }),
+        Place::Code(what) => code(project, &visit, what),
+    }
+}
+
+fn thing(project: &Project, base: &str, who: &str, id: &Ref) -> Result<Page> {
+    match project.is_for(id)? {
+        Purpose::Change(id) => change(project, base, who, id),
+        Purpose::Handed(id) => handed(project, base, who, id),
+        Purpose::Task(id) => task(project, base, who, id),
     }
 }
 
@@ -89,15 +146,15 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
     Ok(Page {
         title: format!("Today · {}", project.name),
         class: "wide",
-        own: &["today", "change", "days", "numbers"],
+        own: &["today", "change", "days", "numbers", "door"],
         parts: vec![
             ("trouble", html! {
                 // What only the owner of this computer can do something about. It goes away by itself.
                 @if project.is_damaged() { div class="notice" { p { "Something in " (project.name) " is damaged." } (go_back(base, project.copied())) } }
                 @else if let Some(trouble) = project.trouble() { p class="notice" role="status" { (trouble) } }
             }),
-            ("pace", days::pace(base, &project.pace(now(), zone(now()))?)),
-            ("work", at_work(&team)),
+            ("pace", html! { @if !t.done.is_empty() { h1 class="unseen" { "Today" } } (days::pace(base, &project.pace(now(), zone(now()))?)) }),
+            ("work", at_work(&team, &t.waiting)),
             ("news", if t.done.is_empty() { quiet(&team) } else { news(base, &t) }),
         ],
         foot: None,
@@ -105,24 +162,33 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
 }
 
 /// However many there are, what has landed stays on the first screen.
-fn at_work(team: &Team) -> Html {
+fn at_work(team: &Team, waiting: &[ToDo]) -> Html {
+    let shown = seen(waiting.len()).min(waiting.len());
     html! {
-        @if !team.at_work.is_empty() {
+        @if !team.at_work.is_empty() || !waiting.is_empty() {
             section {
-                h2 { "At work" }
-                (some_of(&team.at_work.iter().rev().map(|w| row(&w.face, &w.does, 0)).collect::<Vec<_>>(), SIX))
+                @if !team.at_work.is_empty() {
+                    h2 { "At work" }
+                    (some_of(&team.at_work.iter().rev().map(|w| row(&w.face, &w.does, 0)).collect::<Vec<_>>(), SIX, ""))
+                }
+                @if !waiting.is_empty() { details class="rest" data-key="waiting" {
+                    summary { (many(waiting.len(), "thing")) (if waiting.len() == 1 { " waits" } else { " wait" }) " for somebody" }
+                    ul class="rows" { @for t in &waiting[..shown] { li { (look(&t.who, "", None)) p { b { (t.title) } small { (t.who.name) " · " (time(t.at)) } } } } }
+                    (rest(waiting.len()))
+                } }
             }
         }
     }
 }
 
-/// The first of them, and the others when somebody wants to see them.
-fn some_of(rows: &[Html], few: usize) -> Html {
+/// The first of them, and the others when somebody wants to see them. `whose` tells one such list of a
+/// page from another.
+fn some_of(rows: &[Html], few: usize, whose: &str) -> Html {
     let few = if rows.len() == few + 1 { few + 1 } else { few.min(rows.len()) };
     let shown = &rows[..rows.len().min(seen(rows.len()))];
     html! {
         ul class="rows two" { @for row in &rows[..few] { (row) } }
-        @if rows.len() > few { details class="rest" data-key="rest" {
+        @if rows.len() > few { details class="rest" data-key={ "rest " (whose) } {
             summary { (count(rows.len() - few)) " more" }
             ul class="rows two" { @for row in &shown[few..] { (row) } }
             (rest(rows.len()))
@@ -153,22 +219,23 @@ fn news(base: &str, t: &Today) -> Html {
 
 /// One change, or a task that took several and opens to them.
 fn done(base: &str, d: &Done, shown: &[ChangeId]) -> Html {
-    let newest = &d.changes[0];
+    let (newest, all) = (&d.changes[0], d.sum.changes as usize);
     let mut names: Vec<&str> = vec![];
     d.changes.iter().for_each(|c| if !names.contains(&&*c.who.name) { names.push(&c.who.name) });
-    let link = |c: &Landed| format!("{base}/change/{}", c.id);
+    let link = |c: &Landed| format!("{base}/{}", c.id);
     let card = d.changes.iter().find(|c| shown.contains(&c.id));
     html! {
         li data-key=(newest.id) {
             (look(&newest.who, "", None))
             div {
-                @if d.all == 1 { a href=(link(newest)) { b { (d.title) } small { (newest.who.name) " · " (time(newest.at)) } } }
+                @if all == 1 { a href=(link(newest)) { b { (d.title) } small { (newest.who.name) " · " (time(newest.at)) } } }
                 @else { details {
-                    summary { b { (d.title) } small { (some(&names)) " · " (many(d.all, "change")) " · " (time(newest.at)) } }
-                    ol { @for c in &d.changes { li { a href=(link(c)) { (c.title) } } } @if d.all > d.changes.len() { li class="rest" { "and " (count(d.all - d.changes.len())) " more" } } }
+                    summary { b { (d.title) } small { (some(&names)) " · " (many(all, "change")) " · " (time(newest.at)) } }
+                    ol { @for c in &d.changes { li { a href=(link(c)) { (c.title) } } } @if all > d.changes.len() { li class="rest" { "and " (count(all - d.changes.len())) " more" } } }
                 } }
                 @if let Some(c) = card { a class="card" href=(link(c)) aria-label=(c.title) { (stage(base, c, true)) } }
             }
+            (lines(d.sum.added, d.sum.removed))
         }
     }
 }
@@ -191,7 +258,14 @@ fn quiet(team: &Team) -> Html {
 
 // --- Team ---
 
-fn team(members: &[Member]) -> Html {
+fn team(found: &Found, who: &str, members: &[Member]) -> Html {
+    // Whose project it is stays in it. Others can go, or be sent.
+    let way_out = |m: &Member, name: &str| match found.role {
+        _ if !m.is_in || name == found.owner => None,
+        _ if name == who => Some(("leave", "Leave")),
+        Role::Owner => Some(("away", "Send away")),
+        _ => None,
+    };
     html! {
         h1 class="unseen" { "Team" }
         @for m in members {
@@ -200,11 +274,34 @@ fn team(members: &[Member]) -> Html {
                     header class="member" {
                         (look(face, "", None))
                         h2 { (face.name) }
+                        @if let Some((to, word)) = way_out(m, &face.name) { form method="post" action={ (home(found)) "/" (to) } data-touch { input type="hidden" name="person" value=(face.name); button class="quiet-link" { (word) span class="unseen" { ": " (face.name) } } } }
                         @if m.sum.changes > 0 { p { b { (many(m.sum.changes as usize, "change")) } " " (lines(m.sum.added, m.sum.removed)) } }
                     }
                 }
-                (some_of(&m.agents.iter().map(|own| row(&own.face, &own.does, own.changes as usize)).collect::<Vec<_>>(), 2 * SIX))
+                (some_of(&m.agents.iter().map(|own| row(&own.face, &own.does, own.changes as usize)).collect::<Vec<_>>(), 2 * SIX, m.person.as_ref().map_or("", |face| &face.name)))
             }
+        }
+    }
+}
+
+/// The link comes from the script, because it is a key.
+pub fn invite(found: &Found, sealed: &[String]) -> Html {
+    html! {
+        section class="invite" {
+            form data-door="invite" data-project=(found.address()) {
+                p class="lead" {
+                    "Whoever is in " (found.name) " reads all of it, also what was before, and can change what your agents run."
+                    @if !sealed.is_empty() { " They also get the values in " (some(sealed)) "." }
+                }
+                button class="primary" { "Invite somebody" }
+            }
+            div hidden {
+                p class="lead" { "Send this to them. It lets one person in, until " span data-until {} "." }
+                p class="line" { code {} }
+                button class="primary" data-copy { "Copy" }
+                form data-door="invite" data-project=(found.address()) data-another { button class="quiet-link" { "Another one, for somebody else" } }
+            }
+            p class="trouble" data-trouble role="alert" hidden {}
         }
     }
 }
@@ -262,14 +359,21 @@ fn go_back(base: &str, copied: Option<Millis>) -> Html {
     };
     html! {
         p { "It can go back to how it was " (ago) ". What was done since then may have to be done again." }
-        form class="plain" method="post" action={ (base) "/back" } { button class="primary" { "Bring it back" } }
+        form class="plain" method="post" action={ (base) "/back" } data-touch { button class="primary" { "Bring it back" } }
     }
 }
 
 /// For a project that can't be opened any more.
 pub fn damaged(found: &Found, copied: Option<Millis>) -> Page {
     let door = html! { section class="quiet" { (mark(0, "stuck", "huge", None)) h1 { (found.name) " can’t be opened." } div class="lead" { (go_back(&home(found), copied)) } } };
-    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", door)], foot: None }
+    Page { title: "Knujia".into(), class: "room", own: &["today", "door"], parts: vec![("door", door)], foot: None }
+}
+
+/// Whoever is new. On a hub on the internet their computer doesn't know it yet.
+pub fn no_projects(is_far: bool) -> Page {
+    let figure = html! { (mark(0, "waiting", "huge", None)) h1 { "There is no project yet." } p class="lead" { (if is_far { "Connect the computer with your files. It says there how they become one." } else { "Type knujia init in a folder, and it is one." }) } };
+    let whole = html! { section class="quiet" { (figure) @if is_far { a class="primary" href="/in" { "Connect a computer" } } } };
+    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", whole)], foot: None }
 }
 
 /// For what isn't there.

@@ -1,12 +1,12 @@
 /* ---------- Somebody ---------- */
 /* The shape has air around it, and stands where the words begin all the same. */
 .person .huge { margin-left: -.075em; }
-.person { display: flex; flex-wrap: wrap; align-items: center; gap: 1.5rem 1.75rem; } .person .numbers { margin-left: auto; } .person .lead { margin-top: .25rem; }
+.person { display: flex; flex-wrap: wrap; align-items: center; gap: 1.5rem 1.75rem; } .person .numbers { margin-left: auto; } .person .lead { margin-top: .25rem; } .person .lead a:hover { color: var(--text); }
 .below { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem 2rem; margin-top: 1rem; }
 .years { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; } .years a { color: var(--muted); } .years a:is(:hover, [aria-current]) { color: var(--text); } .years [aria-current] { font-weight: 500; }
 .day .rows b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .day { margin-top: 2.5rem; scroll-margin-top: 5rem; } .day > header { display: flex; align-items: baseline; gap: .75rem; } .day h2 { margin: 0; } .day h3 { margin: 1.25rem 0 .25rem; font-size: .9375rem; font-weight: 500; color: var(--muted); }
-.rows > .plain { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
-.agents { display: flex; flex-wrap: wrap; gap: 1.5rem 2rem; } .agents li { display: grid; justify-items: center; font-size: .9375rem; } .agents b { max-width: 100%; margin-top: .5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .agents .rest { align-self: center; color: var(--muted); }
+.rows > .plain { display: block; } .plain b > * { display: inline-flex; margin-left: .625rem; font-weight: 400; } .plain .heart { vertical-align: -.3em; }
+.agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr)); gap: 1.5rem .5rem; } .agents li { min-width: 0; font-size: .9375rem; } .agents :is(b, small) { display: block; } .agents b { margin-top: .5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .agents .rest { align-self: center; color: var(--muted); }
 @media (max-width: 47.99rem) { .person .huge { font-size: 5rem; } .person .numbers { width: 100%; margin: .5rem 0 0; } .person > div { flex: 1; }
-  .two .plain :is(b, small) { display: block; margin: 0; } .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(4.75rem, 1fr)); gap: 1.5rem .5rem; } .agents li { min-width: 0; } }
+  .two .plain :is(b, a > small) { display: block; margin: 0; } .agents { grid-template-columns: repeat(auto-fill, minmax(4.75rem, 1fr)); } }

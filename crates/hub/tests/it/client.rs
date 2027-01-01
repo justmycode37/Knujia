@@ -5,13 +5,14 @@ use knujia_core::commands::Call;
 use knujia_core::objects::{NewObjects, Source};
 use knujia_core::wire::{Request, Response, pack, unpack};
 use knujia_core::{Hash, Result};
-use knujia_hub::{Caller, Project};
+use knujia_hub::{Caller, Project, back};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -27,6 +28,8 @@ struct Shared {
     project: Arc<Project>,
     trouble: Mutex<Vec<Trouble>>,
     keeper: RwLock<Option<(Keeper, TempDir)>>,
+    /// How many bytes have gone out.
+    out: AtomicUsize,
 }
 
 struct Bridge {
@@ -38,7 +41,7 @@ impl Bridge {
     fn new(project: Arc<Project>) -> Bridge {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
-        let shared = Arc::new(Shared { project, trouble: Mutex::default(), keeper: RwLock::default() });
+        let shared = Arc::new(Shared { project, trouble: Mutex::default(), keeper: RwLock::default(), out: AtomicUsize::new(0) });
         let running = shared.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -102,8 +105,9 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
             answer
         };
         let (status, body) = answer.map_or_else(|e| (e.status, serde_json::to_vec(&e.to_json()).unwrap()), |body| (200, body));
+        shared.out.fetch_add(body.len(), Ordering::Relaxed);
         let out = stream.get_mut();
-        out.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).and_then(|()| out.write_all(&body)).ok()?;
+        out.write_all(format!("HTTP/1.1 {status} X\r\nX-Knujia-Version: {}\r\nContent-Length: {}\r\n\r\n", knujia_core::VERSION, body.len()).as_bytes()).and_then(|()| out.write_all(&body)).ok()?;
         if headers.get("connection").is_some_and(|c| c.eq_ignore_ascii_case("close")) {
             return None;
         }
@@ -125,8 +129,10 @@ fn real(project: &Project, command: &str, headers: &HashMap<String, String>, bod
     let name = headers["authorization"].strip_prefix("Bearer token of ").unwrap_or("person").to_string();
     let who = Caller { session: name.clone(), person: name == "person", name, model: "m".into(), ..Caller::default() };
     let (request, blobs) = unpack::<Request>(body)?;
-    let answer = project.call(&who, &headers["x-knujia-call"], &Call::read(command, request.args)?, request.desk.as_ref(), &blobs)?;
-    pack(&Response { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty() }, &answer.blobs)
+    let mut answer = project.call(&who, &headers["x-knujia-call"], &Call::read(command, request.args)?, request.desk.as_ref(), &blobs)?;
+    let known: Vec<_> = request.knows.into_iter().chain(request.before).collect();
+    let landed = back::along(project, &known, None, request.desk.as_ref(), &mut answer)?;
+    pack(&Response { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty(), landed, forgotten: 0 }, &answer.blobs)
 }
 
 fn home() -> PathBuf {
@@ -211,6 +217,42 @@ fn a_picture_that_proves_something_need_not_be_part_of_the_project() {
     let proof = project.read(|view| view.column::<String>("SELECT json_extract(detail, '$.proof') FROM changes WHERE id = 2", ())).unwrap().remove(0);
     assert!(["old", "new"].iter().all(|text| proof.contains(&Hash::of(text.as_bytes()).to_string())), "{proof}");
     assert!(!proof.contains('@') && !agent.dir().join("old.png").exists(), "{proof}");
+}
+
+#[test]
+fn what_lands_travels_once_to_all_directories_of_a_computer() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = knujia_hub::Hub::open(dir.path()).unwrap().create("p").unwrap();
+    let w = DeskWorld::on(project.clone());
+    let team = ["ann", "bob", "cid", "dan", "eva"].map(|name| w.agent(name));
+    let land = |text: &str| {
+        write(&team[0], "large.txt", text);
+        write(&team[0], "small.txt", &text[..9]);
+        team[0].call("land", json!({ "summary": "s", "why": "w" })).unwrap();
+    };
+    let save = || team.iter().for_each(|agent| _ = agent.call("save", json!({})).unwrap());
+    land(&"one line\n".repeat(25_000));
+    save();
+    let out = || w.hub.shared.out.swap(0, Ordering::Relaxed);
+    out();
+    let mut text = String::new();
+    // Some directories are behind by one change, and some by more.
+    for n in 0..3 {
+        text = format!("{n} is new\n").repeat(25_000);
+        land(&text);
+        team[1].call("save", json!({})).unwrap();
+    }
+    save();
+    assert!(team.iter().all(|agent| on_disk(agent)["large.txt"] == text));
+    let sent = out();
+    assert!(sent < 3 * text.len() * 11 / 10, "{sent} bytes for 3 changes of {} in 5 directories", text.len());
+
+    // Without the receipts it comes from the hub as before.
+    land(&"the last\n".repeat(25_000));
+    let receipts = &Hash::of(format!("{}\np", w.hub.address).as_bytes()).to_string()[..16];
+    fs::remove_dir_all(home().join("landed").join(receipts)).unwrap();
+    save();
+    assert!(team.iter().all(|agent| on_disk(agent)["large.txt"].starts_with("the last")));
 }
 
 /// Several agents at the same time on one trunk, with the real hub. Everybody loses answers and

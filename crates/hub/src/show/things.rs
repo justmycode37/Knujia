@@ -38,56 +38,131 @@ pub fn agent_named(view: &View, name: &str) -> Result<Option<Agent>> {
     talk::named(view, name.trim_start_matches('@'))
 }
 
-/// The whole project: who does what, what is about to land, what waits.
-pub fn glance(look: &Look) -> Result<Reply> {
+/// Everybody who is here and works, those first who have just done something, and who is free.
+fn working(look: &Look) -> Result<(Vec<(String, Workspace)>, Vec<String>)> {
     let view = look.view;
     let agents: Vec<Agent> = view.all("WHERE NOT person ORDER BY seen DESC LIMIT 200", ())?;
+    let (mut working, mut free) = (vec![], vec![]);
+    for a in agents.iter().filter(|a| view.project.is_here(&a.name)) {
+        match work::current(view, &a.name)? {
+            Some(w) => working.push((a.name.clone(), w)),
+            None => free.push(a.name.clone()),
+        }
+    }
+    Ok((working, free))
+}
+
+fn in_line(view: &View) -> Result<Vec<Submission>> {
+    view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())
+}
+
+fn say_landing(view: &View, s: &Submission) -> Result<String> {
+    Ok(format!("{} {}: {}", s.id, called::author(view, &s.agent, &s.detail)?, one_line(&s.summary, 120)))
+}
+
+/// The whole project: who does what, what is about to land, what waits.
+pub fn team(look: &Look) -> Result<Reply> {
+    let view = look.view;
     // What isn't shown is only counted, so nothing has to be worked out for it.
     const TEAM: usize = 20;
     const OPEN: usize = 10;
-    let (mut working, mut free, mut overflow) = (vec![], vec![], 0);
-    for a in agents.iter().filter(|a| view.project.is_here(&a.name)) {
-        let name = if a.name == look.who.name { format!("{} (you)", a.name) } else { called::with_kind(view, &a.name)? };
-        let Some(w) = work::current(view, &a.name)? else {
-            free.push(name);
-            continue;
-        };
-        if working.len() >= TEAM {
-            overflow += 1;
-            continue;
-        }
-        working.push((name, w));
-    }
-    let ws: Vec<&Workspace> = working.iter().map(|(_, w)| w).collect();
-    let summaries = near::glance_edits(view, &ws, 3)?;
-    let mut team: Vec<String> = working
+    let (working, free) = working(look)?;
+    let name = |name: &String| Ok(if *name == look.who.name { format!("{name} (you)") } else { called::with_kind(view, name)? });
+    let shown = &working[..working.len().min(TEAM)];
+    let summaries = near::glance_edits(view, &shown.iter().map(|(_, w)| w).collect::<Vec<_>>(), 3)?;
+    let mut team: Vec<String> = shown
         .iter()
         .zip(summaries)
-        .map(|((name, w), edits)| {
-            Ok(format!("{name}: {}{}", work::doing(view, w)?, if edits.is_empty() { String::new() } else { format!(". Edits {}", one_line(&edits, 300)) }))
+        .map(|((who, w), edits)| {
+            Ok(format!("{}: {}{}", name(who)?, work::doing(view, w)?, if edits.is_empty() { String::new() } else { format!(". Edits {}", one_line(&edits, 300)) }))
         })
         .collect::<Result<_>>()?;
-    team.extend(std::iter::repeat_n(String::new(), overflow));
+    team.extend(std::iter::repeat_n(String::new(), working.len() - shown.len()));
     if !free.is_empty() {
-        team.push(format!("free: {}", some(&free, 10)));
+        team.push(format!("free: {}", some(free.iter().map(name).collect::<Result<Vec<_>>>()?, 10)));
     }
-    let landing: Vec<Submission> = view.all("WHERE state = 'open' ORDER BY id LIMIT 50", ())?;
-    let open: Vec<Task> = view.all("WHERE state = 'open' ORDER BY priority DESC, id LIMIT 100", ())?;
+    let open = tasks::untaken(view)?;
     let last: Vec<Change> = view.all("ORDER BY id DESC LIMIT 5", ())?;
     Ok(reply! {
-        "landing": look.fit(landing.iter().map(|s| format!("{} by {}: {}", s.id, s.agent, one_line(&s.summary, 120))), 8, ""),
-        "open": look.fit(open.iter().enumerate().map(|(i, t)| if i < OPEN { tasks::line(view, t, "") } else { Ok(String::new()) }).collect::<Result<Vec<_>>>()?, OPEN, ""),
-        "trunk": look.fit(last.iter().map(change_line), 5, &look.how("C1..")),
-        "not_on_trunk": if look.who.person { vec![] } else { crate::taken::not_on_trunk(view, false)? },
+        "landing": look.fit(first(&in_line(view)?, 8, |s| say_landing(view, s))?, 8, ""),
+        "open": look.fit(first(&open, OPEN, |t| tasks::line(view, t, ""))?, OPEN, ""),
+        "trunk": look.fit(change_lines(view, &last, 5)?, 5, &look.how("C1..")),
+        "not_on_trunk": if look.who.person { vec![] } else { crate::taken::left_for(view, &look.who.name, "")? },
         // The longest comes last, so that it takes no room from what waits for somebody.
         "team": look.fit(team, TEAM, ""),
     })
 }
 
+/// How much a glance says, in characters without the names of the fields.
+const GLANCE: usize = 1400;
+
+/// What an agent may have to do with: whoever is near it, the newest of the rest, and how to see everything.
+pub fn glance(look: &Look) -> Result<Reply> {
+    let view = look.view;
+    if look.who.person {
+        return team(look);
+    }
+    // Of a small team everybody is said, near or not.
+    const NEAR: usize = 6;
+    const FEW: usize = 3;
+    let (mut working, mut free) = working(look)?;
+    working.retain(|(name, _)| *name != look.who.name);
+    free.retain(|name| *name != look.who.name);
+    let mine = work::current(view, &look.who.name)?;
+    let mut ties = near::ties(view, &look.who.name, mine.as_ref(), &working)?;
+    // Whoever has just done something comes first among those who are as near.
+    let mut order: Vec<usize> = (0..working.len()).collect();
+    order.sort_by(|a, b| ties[*b].0.total_cmp(&ties[*a].0));
+    let shown = order.iter().filter(|i| ties[**i].0 > 0.0).count().clamp(FEW, NEAR).min(order.len());
+    let mut team = vec![];
+    for i in &order[..shown] {
+        let (name, w) = &working[*i];
+        team.push([format!("{}: {}", called::with_kind(view, name)?, one_line(&work::doing(view, w)?, 60)), std::mem::take(&mut ties[*i].1)].concat());
+    }
+    // The rest only by name: of those that agents write to, more than half are not near them.
+    let more: Vec<&String> = order[shown..].iter().map(|i| &working[*i].0).collect();
+    let rest = [(more.len(), format!("{} more at work ({})", more.len(), some(&more, 20))), (free.len(), format!("{} free", free.len()))].into_iter().filter(|(n, _)| *n > 0).map(|(_, text)| text).collect::<Vec<_>>();
+    // An empty answer would look like one that went wrong.
+    let rest = if !rest.is_empty() { Some(format!("{}: show team", rest.join(", "))) } else if shown == 0 { Some("nobody else".into()) } else { None };
+    // For whoever has just lost its context.
+    let you = mine.as_ref().map(|w| work::doing(view, w)).transpose()?.map(|on| format!("on {}: show me", one_line(&on, 40)));
+    look.room.set(GLANCE - [&rest, &you].into_iter().flatten().map(String::len).sum::<usize>().min(GLANCE));
+    let mut landing = in_line(view)?;
+    let near: Vec<&str> = order[..shown].iter().map(|i| working[*i].0.as_str()).collect();
+    landing.sort_by_key(|s| if s.agent == look.who.name { 0 } else if near.contains(&s.agent.as_str()) { 1 } else { 2 });
+    let open = tasks::untaken(view)?;
+    let last: Vec<Change> = view.all("ORDER BY id DESC LIMIT 3", ())?;
+    // In the order of what matters most, as there may be no room for the rest. What waits would be lost,
+    // and everybody at work is in `show team` anyway.
+    let left = look.fit(crate::taken::left_for(view, &look.who.name, "")?, 2, "show team");
+    let mut team = look.fit(team, NEAR, "");
+    team.extend(rest);
+    let (trunk, _) = look.portion(change_lines(view, &last, 3)?.iter().map(|line| one_line(line, 90)), 3);
+    let landing = look.fit(landing.iter().map(|s| Ok(one_line(&say_landing(view, s)?, 90))).collect::<Result<Vec<_>>>()?, 3, "show team");
+    let open = look.fit(open.iter().enumerate().map(|(i, t)| if i < FEW { Ok(one_line(&tasks::line(view, t, "")?, 110)) } else { Ok(String::new()) }).collect::<Result<Vec<_>>>()?, FEW, "show team");
+    Ok(reply! { "you": you, "landing": landing, "open": open, "trunk": trunk, "not_on_trunk": left, "team": team })
+}
+
 /// `C12 by ann, 3h ago: Search finds messages`
-pub fn change_line(c: &Change) -> String {
-    let by = if c.agent.is_empty() { String::new() } else { format!(" by {}", c.agent) };
-    format!("{}{by}, {} ago: {}", c.id, ago(c.at), one_line(&c.summary, 100))
+pub fn change_line(view: &View, c: &Change) -> Result<String> {
+    let by = if c.agent.is_empty() { String::new() } else { format!(" {}", called::author(view, &c.agent, &c.detail)?) };
+    // When a project became public is nobody's business.
+    let when = if c.at == 0 { String::new() } else { format!(", {} ago", ago(c.at)) };
+    Ok(format!("{}{by}{when}: {}", c.id, one_line(&c.summary, 100)))
+}
+
+pub fn change_lines(view: &View, changes: &[Change], most: usize) -> Result<Vec<String>> {
+    first(changes, most, |c| change_line(view, c))
+}
+
+/// The same for whoever looks, who may be from outside.
+pub(super) fn known_lines(look: &Look, changes: &[Change], most: usize) -> Result<Vec<String>> {
+    first(changes, most, |c| change_line(look.view, &look.known(c.clone())?))
+}
+
+/// The rest is only counted, so nothing has to be worked out for it.
+fn first<T>(all: &[T], most: usize, line: impl Fn(&T) -> Result<String>) -> Result<Vec<String>> {
+    all.iter().enumerate().map(|(i, one)| if i < most { line(one) } else { Ok(String::new()) }).collect()
 }
 
 pub fn agent(look: &Look, name: &str) -> Result<Reply> {
@@ -102,7 +177,7 @@ pub fn agent(look: &Look, name: &str) -> Result<Reply> {
         None => reply.put("on", "nothing"),
     }
     let last: Vec<Change> = view.all("WHERE agent = ?1 ORDER BY id DESC LIMIT 3", (name,))?;
-    reply.put("landed", look.fit(last.iter().filter(|_| !look.closely).map(change_line), 3, ""));
+    reply.put("landed", look.fit(if look.closely { vec![] } else { change_lines(view, &last, 3)? }, 3, ""));
     Ok(reply)
 }
 
@@ -177,10 +252,10 @@ pub fn change(look: &Look, id: ChangeId) -> Result<Reply> {
     if id < look.since() {
         return Err(unknown(&id.to_string()));
     }
-    let c = look.known(look.view.get_change(id)?);
+    let c = look.known(look.view.get_change(id)?)?;
     let before: Option<Hash> = if look.is_first(id) { None } else { look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))? };
     let kind = if c.kind == ChangeKind::Land { String::new() } else { format!(" ({})", c.kind) };
-    let mut reply = reply! { "change": format!("{}{kind}", change_line(&c)) };
+    let mut reply = reply! { "change": format!("{}{kind}", change_line(look.view, &c)?) };
     if !look.closely && look.is_inside() {
         let reviews = c.submission.map(|s| reviews::words(look.view, s)).transpose()?.unwrap_or_default();
         reply.put("reviews", look.fit(reviews.iter().map(|r| short(r, 4000)), 10, ""));
@@ -192,7 +267,7 @@ pub fn change(look: &Look, id: ChangeId) -> Result<Reply> {
 fn submission(look: &Look, id: SubmissionId) -> Result<Reply> {
     let s = look.view.submission(id)?;
     let reply = reply! {
-        "submission": format!("{id} by {}, {} ago: {}", s.agent, ago(s.at), one_line(&s.summary, 100)),
+        "submission": format!("{id} {}, {} ago: {}", called::author(look.view, &s.agent, &s.detail)?, ago(s.at), one_line(&s.summary, 100)),
         "state": s.change.map_or_else(|| s.state.to_string(), |c| format!("{} as {c}", s.state)),
         "waits_for": if s.state == Landing::Open { landing::gates(look.view, &s)? } else { vec![] },
         "reviews": if look.closely { vec![] } else { look.fit(reviews::visible(look.view, look.who, &s)?.iter().map(|r| short(r, 4000)), 10, "") },
@@ -211,7 +286,7 @@ fn told(look: &Look, mut reply: Reply, task: Option<TaskId>, [why, ruled_out]: [
         reply.put("ruled_out", short(ruled_out, 400));
         // Passing checks and proof are noise on a landed change; failures keep their output.
         let mut detail = if look.is_inside() { detail.clone() } else { Default::default() };
-        ["run", "reviews", MADE_ON].iter().for_each(|key| _ = detail.shift_remove(*key));
+        ["run", "reviews", MADE_ON, reviews::WRITERS].iter().for_each(|key| _ = detail.shift_remove(*key));
         if !detail.contains_key("output") {
             ["checks", "proof", "numbers"].iter().for_each(|key| _ = detail.shift_remove(*key));
         }
@@ -245,7 +320,7 @@ fn range(look: &Look, from: ChangeId, to: ChangeId) -> Result<Reply> {
     let (a, b) = (look.view.get_change(from)?.tree, look.view.get_change(to)?.tree);
     let all = if look.within.is_empty() { look.view.all("WHERE id > ?1 AND id <= ?2 ORDER BY id DESC LIMIT 500", (from, to))? } else { changes_in(look.view, &look.within, from, to, 500)? };
     // What is different in the end needs room, too.
-    let mut reply = reply! { "changes": look.fit(all.iter().map(change_line), 20, &look.how(&format!("{from}..{}", ChangeId(to.0 - 20).max(from)))) };
+    let mut reply = reply! { "changes": look.fit(known_lines(look, &all, 20)?, 20, &look.how(&format!("{from}..{}", ChangeId(to.0 - 20).max(from)))) };
     edits(look, [a, b], &format!("{from}..{to}"), &from.to_string(), &mut reply)?;
     Ok(reply)
 }
@@ -259,13 +334,13 @@ fn task(look: &Look, id: TaskId) -> Result<Reply> {
     let needs: Vec<Task> = view.all("JOIN task_needs n ON n.needs = tasks.id WHERE n.task = ?1 ORDER BY tasks.id LIMIT 50", (id,))?;
     reply.put("needs", look.fit(needs.iter().map(|t| tasks::line(view, t, "")).collect::<Result<Vec<_>>>()?, 12, ""));
     let landed: Vec<Change> = view.all("WHERE task = ?1 ORDER BY id DESC LIMIT 20", (id,))?;
-    reply.put("landed", look.fit(landed.iter().map(change_line), 8, ""));
+    reply.put("landed", look.fit(change_lines(view, &landed, 8)?, 8, ""));
     Ok(reply)
 }
 
 /// What was said about something, as far as there is room, the newest first to come.
 fn said(look: &Look, thing: &Ref) -> Result<Vec<String>> {
-    lines(look, &chat::about_thing(look.view, thing)?, 10, &format!("show {thing}"))
+    lines(look, &chat::about_thing(look.view, thing)?, 10, &look.how(&thing.to_string()))
 }
 
 /// The whole chat, or what was said before a message.
@@ -295,6 +370,8 @@ fn message(look: &Look, id: MessageId) -> Result<Reply> {
     Ok(reply! {
         "answers": m.reply_to.map(|id| look.view.message(id)).transpose()?.map(|m| line(&m, 600)).transpose()?,
         "message": line(&m, talk::MOST_LETTERS)?,
+        "points_at": points::with(look.view, &m, &look.who.name, 4 * ROOM)?.trim_start(),
+        "files": points::files(look.view, id)?,
         "replies": look.fit(replies.iter().map(|m| line(m, 600)).collect::<Result<Vec<_>>>()?, 20, ""),
     })
 }

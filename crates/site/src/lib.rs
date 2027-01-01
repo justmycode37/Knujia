@@ -6,45 +6,62 @@
 //! about    a project in its own words              document   Markdown, safely
 //! days     a year, a row of days, what landed     page       the frame, and what pages share
 //! marks    the characters of agents               people     those of people
+//! reader   whether a person or an agent asks      code       a file, and why it is that way
+//! task     who is on it, and what came of it      coming     how somebody comes in from the internet
+//! front    what they see before that
 //! ```
 
 mod about;
 mod change;
+mod coming;
 mod explore;
+mod forget;
+mod front;
 mod heart;
 mod person;
 mod assets;
 mod chat;
+mod code;
 pub mod days;
 pub mod document;
 mod live;
 mod made;
 mod marks;
+pub mod pack;
 mod page;
 mod pages;
 pub mod people;
 pub mod proof;
+pub mod public;
+pub mod rules;
+mod reader;
+mod task;
 
 use axum::body::Bytes;
 use axum::extract::{Form, Path, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
-use knujia_core::commands::Call;
-use knujia_core::ids::ChangeId;
+use knujia_core::commands::{Call, Forget};
+use knujia_core::ids::{ChangeId, MessageId};
 use knujia_core::objects::Source;
+use knujia_core::reply::prose;
 use knujia_core::time::{day, now, zone};
-use knujia_core::{Result, err};
-use knujia_hub::people::Place as Found;
-use knujia_hub::server::{Person, log};
+use knujia_core::{Hash, Result, err};
+use knujia_hub::people::{Need, Place as Found, Role};
+use knujia_hub::profile::Listed;
+use knujia_hub::public::Licence;
+use knujia_hub::server::{Entry, Person, aside, log};
+use knujia_hub::show::Visit;
 use knujia_hub::view::{self, Proof};
 use knujia_hub::{Caller, Hub, doors};
-use page::{At, Page, frame, home};
-use pages::{Place, door, projects};
+use page::{At, Page, Says, frame, home};
+use pages::{Place, door, no_projects, projects};
+use reader::{Reader, reader};
 use serde::Deserialize;
 use std::collections::HashMap;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 /// Everything outside of /api. The server puts a `Person` into each request, and nobody if the
@@ -53,26 +70,40 @@ use std::sync::Arc;
 pub fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/", get(index))
-        .route("/in", get(async || answer(StatusCode::OK, &pages::sign_in(), &OUTSIDE)))
+        .route("/in", get(way_in))
+        .route("/in/{code}", get(come_in))
+        .route("/join/{code}", get(invitation))
+        .route("/account", get(account))
         .route("/explore", get(explored))
         .route("/{owner}", get(profile))
         .route("/{owner}/{project}/heart", post(heart))
-        // The server has answered these already, but for a HEAD.
-        .route("/in/{code}", get(async || missing()))
+        .route("/{owner}/{project}/public", get(ahead).post(make_public))
+        .route("/{owner}/{project}/private", post(make_private))
+        .route("/{owner}/{project}/rules", get(rules_now).post(change_rules))
+        .route("/{owner}/{project}/rules/ahead", post(rules_ahead))
         .route("/{owner}/{project}/back", post(back))
+        .route("/{owner}/{project}/leave", post(leave))
+        .route("/{owner}/{project}/looked", post(looked))
+        .route("/{owner}/{project}/forget", get(may_forget).post(forget_it))
         .route("/{owner}/{project}/away", post(away))
         .route("/{owner}/{project}/say", post(say))
         .route("/{owner}/{project}/undo", post(undo))
         .route("/{owner}/{project}/live", get(live::live))
-        .route("/{owner}/{project}/proof/{change}/{which}", get(proof))
+        .route("/{owner}/{project}/proof", get(proof))
+        .route("/{owner}/{project}/shown", get(shown))
         .route("/{owner}/{project}/about/{*path}", get(picture))
         .route("/{owner}/{project}", get(show))
         .route("/{owner}/{project}/{*place}", get(show))
-        .route("/assets/{version}/{name}", get(async |Path((_, name)): Path<(String, String)>| assets::serve(&name)))
+        .route("/assets/{version}/{name}", get(async |Path((version, name)): Path<(String, String)>| assets::serve(&version, &name)))
         .route("/favicon.svg", get(assets::icon))
         .route("/icon.png", get(assets::touch_icon))
-        .fallback(async || missing())
+        .route("/knujia.png", get(assets::preview))
+        .fallback(async |headers: HeaderMap| match reader(&headers) {
+            Reader::Person => missing(),
+            Reader::Agent(kind) => reader::nothing(kind),
+        })
         .layer(middleware::from_fn_with_state(hub.clone(), enter))
+        .layer(middleware::from_fn(pack::compress))
         .with_state(hub)
 }
 
@@ -80,14 +111,82 @@ pub fn router(hub: Arc<Hub>) -> Router {
 const RULES: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; media-src 'self'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 fn answer(status: StatusCode, page: &Page, at: &At) -> Response {
-    let own = [(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(RULES)), (header::CACHE_CONTROL, HeaderValue::from_static("no-store")), (header::REFERRER_POLICY, HeaderValue::from_static("same-origin"))];
+    let own = [(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(RULES)), (header::CACHE_CONTROL, HeaderValue::from_static("no-store")), (header::REFERRER_POLICY, HeaderValue::from_static("same-origin")), (header::VARY, HeaderValue::from_static("accept"))];
     (status, own, frame(page, at)).into_response()
 }
 
-const OUTSIDE: At = At { who: None, project: None, place: None, live: None };
+const OUTSIDE: At = At { who: None, is_asked: false, project: None, place: None, live: None, says: None };
+
+/// Every page that says who looks at it begins with this.
+fn seen_by<'a>(hub: &Hub, who: Option<&'a str>) -> Result<At<'a>> {
+    Ok(At { who, is_asked: who.map_or(Ok(false), |who| hub.people.is_asked(who))?, ..OUTSIDE })
+}
+
+/// Other programs need the whole address of a picture, and nobody sends links to a hub on one's own computer.
+fn says(hub: &Hub, title: String, text: &str) -> Option<Says> {
+    hub.origin().map(|origin| Says { title, text: text.into(), picture: format!("{origin}/knujia.png") })
+}
+
+fn stranger(hub: &Hub) -> Response {
+    answer(StatusCode::UNAUTHORIZED, &sign_in(hub), &OUTSIDE)
+}
 
 fn missing() -> Response {
     answer(StatusCode::NOT_FOUND, &door("reading", "There is nothing here.", "It may have been taken back."), &OUTSIDE)
+}
+
+/// What somebody sees who isn't signed in. On a hub that everybody reaches they have a passkey.
+fn sign_in(hub: &Hub) -> Page {
+    if hub.origin().is_some() { coming::sign_in(&hub.people.to_open()) } else { pages::sign_in() }
+}
+
+#[derive(Deserialize)]
+struct For {
+    project: Option<String>,
+}
+
+/// How the next computer comes in, or the person themselves.
+async fn way_in(State(hub): State<Arc<Hub>>, Extension(Person(who)): Extension<Person>, Query(For { project }): Query<For>) -> Response {
+    let Some(who) = who.filter(|_| hub.origin().is_some()) else { return answer(StatusCode::OK, &sign_in(&hub), &OUTSIDE) };
+    // Anybody can make a link with any words in it.
+    let found = ask(move || Ok(project.and_then(|project| hub.people.find(&project, Some(&who.name)).ok()))).await;
+    or_missing(found.map(|found| answer(StatusCode::OK, &coming::computer(found.map(|found| found.address()).as_deref()), &OUTSIDE)))
+}
+
+/// A link that signs somebody in. It asks first: anybody could have sent it, and it may be another person's.
+async fn come_in(State(hub): State<Arc<Hub>>, Extension(Person(who)): Extension<Person>, Extension(entry): Extension<Entry>, Path(code): Path<String>) -> Response {
+    let who = who.map(|who| who.name);
+    match entry.whose.filter(|whose| hub.origin().is_some() && who.as_ref() != Some(whose)) {
+        Some(whose) => answer(StatusCode::OK, &coming::enter(&code, &whose, who.as_deref()), &OUTSIDE),
+        // An old link leads to the site all the same.
+        None => Redirect::to("/").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct Through {
+    /// The numbers of used invitations, with commas in between: see `shut` in door.js.
+    #[serde(default)]
+    came: String,
+}
+
+/// Everything that opens this person's account.
+async fn account(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(entry): Extension<Entry>, Query(Through { came }): Query<Through>) -> Response {
+    if hub.origin().is_none() {
+        return missing();
+    }
+    or_missing(ask(move || Ok(answer(StatusCode::OK, &coming::account(&who.name, &hub.people.ways_in(&who.name)?, entry.id, &came), &OUTSIDE))).await)
+}
+
+async fn invitation(State(hub): State<Arc<Hub>>, Extension(Person(who)): Extension<Person>, Path(code): Path<String>) -> Response {
+    if hub.origin().is_none() {
+        return missing();
+    }
+    let found = ask(move || Ok(hub.people.invitation(&code).map(|invitation| coming::invitation(&code, &invitation, who.as_ref().map(|who| &who.name[..]))))).await;
+    or_missing(found.map(|page| match page {
+        Ok(page) => answer(StatusCode::OK, &page, &OUTSIDE),
+        Err(_) => answer(StatusCode::GONE, &coming::used_up(), &OUTSIDE),
+    }))
 }
 
 /// Whatever is behind it gets the person and the project from here, and no other way.
@@ -95,8 +194,16 @@ async fn enter(State(hub): State<Arc<Hub>>, Extension(Person(who)): Extension<Pe
     let who = who.filter(|who| who.person);
     let found = match doors::enter(&hub.people, request.method().as_str(), request.uri().path(), who.as_ref(), None) {
         Ok(found) => found,
-        Err(e) if e.status == 401 => return answer(StatusCode::UNAUTHORIZED, &pages::sign_in(), &OUTSIDE),
-        Err(_) => return missing(),
+        Err(e) => return match (reader(request.headers()), e.status) {
+            // Whoever comes to a hub on the internet for the first time sees what it is.
+            (Reader::Person, 401) if request.uri().path() == "/" && hub.origin().is_some() => or_missing(ask(move || Ok(answer(StatusCode::OK, &front::front(hub.people.explore(None)?), &At { says: says(&hub, "Knujia".into(), front::SENTENCE), ..OUTSIDE }))).await),
+            (Reader::Person, 401) => stranger(&hub),
+            (Reader::Person, _) if e.is("unsure") => answer(StatusCode::CONFLICT, &door("waiting", "Not yet.", &e.message), &OUTSIDE),
+            (Reader::Person, _) => missing(),
+            (Reader::Agent(kind), 401) => reader::stranger(kind),
+            (Reader::Agent(kind), _) if e.is("unsure") => reader::failed(kind, &e),
+            (Reader::Agent(kind), _) => reader::nothing(kind),
+        },
     };
     found.map(|found| request.extensions_mut().insert(found));
     who.map(|who| request.extensions_mut().insert(who));
@@ -105,7 +212,7 @@ async fn enter(State(hub): State<Arc<Hub>>, Extension(Person(who)): Extension<Pe
 
 /// The hub uses the disk, so it is asked from a thread that may wait.
 async fn ask<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(err!("internal", "A page broke: {e}").status(500)))
+    aside(f).await.unwrap_or_else(|e| Err(err!("internal", "A page broke: {e}").status(500)))
 }
 
 fn or_missing(result: Result<Response>) -> Response {
@@ -119,38 +226,56 @@ fn or_missing(result: Result<Response>) -> Response {
     })
 }
 
-async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Response {
+async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, headers: HeaderMap) -> Response {
+    if let Reader::Agent(kind) = reader(&headers) {
+        let all = ask(move || hub.people.projects_of(&who.name)).await;
+        return all.map_or_else(|e| reader::failed(kind, &e), |all| reader::text(StatusCode::OK, kind, all.iter().map(home).collect::<Vec<_>>().join("\n")));
+    }
     or_missing(
         ask(move || {
             // One that is damaged doesn't bother the others, but it needs somebody.
-            let glance = |found: &Found| hub.enter(found)?.glance();
+            let glance = |found: &Found| hub.reach(found)?.glance();
             let mut all: Vec<_> = hub.people.projects_of(&who.name)?.into_iter().map(|found| (glance(&found).ok(), found)).collect();
             all.sort_by_key(|(glance, _)| glance.as_ref().map(|g| std::cmp::Reverse(g.seen)));
-            let page = if all.is_empty() { door("waiting", "There is no project yet.", "Type knujia init in a folder, and it is one.") } else { projects(&all, &who.name) };
-            Ok(answer(StatusCode::OK, &page, &At { who: Some(&who.name), place: Some(""), ..OUTSIDE }))
+            let page = if all.is_empty() { no_projects(hub.origin().is_some()) } else { projects(&all, &who.name) };
+            Ok(answer(StatusCode::OK, &page, &At { place: Some(""), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,
     )
 }
 
-async fn explored(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>) -> Response {
+/// A line for each project, for whoever reads no pages.
+fn listed<'a>(all: impl Iterator<Item = &'a Listed>) -> String {
+    all.map(|p| format!("{}{}{}", home(&p.place), if p.says.is_empty() { "" } else { ": " }, prose(&p.says))).collect::<Vec<_>>().join("\n")
+}
+
+async fn explored(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, headers: HeaderMap) -> Response {
+    if let Reader::Agent(kind) = reader(&headers) {
+        let all = ask(move || hub.people.explore(who.as_ref().map(|who| &*who.name))).await;
+        return all.map_or_else(|e| reader::failed(kind, &e), |all| reader::text(StatusCode::OK, kind, listed(all.iter())));
+    }
     or_missing(
         ask(move || {
             let who = who.as_ref().map(|who| &*who.name);
-            Ok(answer(StatusCode::OK, &explore::explore(&hub.people.explore(who)?, who.is_some()), &At { who, place: Some("explore"), ..OUTSIDE }))
+            Ok(answer(StatusCode::OK, &explore::explore(&hub.people.explore(who)?, who.is_some()), &At { place: Some("explore"), ..seen_by(&hub, who)? }))
         })
         .await,
     )
 }
 
 /// `day` and `year` can be whatever somebody writes there. What is no day or year is as if it wasn't there.
-async fn profile(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, Path(name): Path<String>, Query(chosen): Query<HashMap<String, String>>) -> Response {
+async fn profile(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, headers: HeaderMap, Path(name): Path<String>, Query(chosen): Query<HashMap<String, String>>) -> Response {
+    if let Reader::Agent(kind) = reader(&headers) {
+        // Somebody who shows nothing is the same as nobody.
+        let found = ask(move || hub.profile(&name, who.as_ref().map(|who| &*who.name))).await;
+        return found.ok().filter(|p| !p.projects.is_empty()).map_or_else(|| reader::nothing(kind), |p| reader::text(StatusCode::OK, kind, listed(p.projects.iter().map(|(p, _)| p))));
+    }
     or_missing(
         ask(move || {
             let who = who.as_ref().map(|who| &*who.name);
             let (now, zone) = (now(), zone(now()));
             let profile = match hub.profile(&name, who) {
-                Err(e) if e.status == 404 && who.is_none() => return Ok(answer(StatusCode::UNAUTHORIZED, &pages::sign_in(), &OUTSIDE)),
+                Err(e) if e.status == 404 && who.is_none() => return Ok(stranger(&hub)),
                 profile => profile?,
             };
             let had: Vec<_> = profile.days.iter().map(|(day, sum)| (*day, sum.changes)).collect();
@@ -158,8 +283,8 @@ async fn profile(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, Pa
             let number = |what: &str| chosen.get(what).and_then(|said| said.parse::<i64>().ok());
             let shown = days::shown(&had, number("year"), today);
             let chosen = number("day").filter(|day| *day <= today && shown.days.contains(day)).map(|day| hub.day(&name, day, who).map(|all| (day, all))).transpose()?;
-            let page = person::person(&profile, &shown, chosen.as_ref().map(|(day, all)| (*day, all)), who == Some(&*name), today, zone);
-            Ok(answer(StatusCode::OK, &page, &At { who, place: Some("profile"), ..OUTSIDE }))
+            let page = person::person(&profile, &shown, chosen.as_ref().map(|(day, all)| (*day, all)), (who == Some(&*name)).then(|| hub.origin().is_some()), today, zone);
+            Ok(answer(StatusCode::OK, &page, &At { place: Some("profile"), ..seen_by(&hub, who)? }))
         })
         .await,
     )
@@ -175,38 +300,113 @@ async fn heart(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, Exte
     done(ask(move || hub.people.like(&found, &who.name, heart.likes)).await)
 }
 
-async fn show(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Path(path): Path<HashMap<String, String>>) -> Response {
+async fn show(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, Extension(found): Extension<Found>, headers: HeaderMap, Path(path): Path<HashMap<String, String>>) -> Response {
     let rest = path.get("place").cloned().unwrap_or_default();
-    let Some(place) = Place::read(&rest) else { return missing() };
+    if let Reader::Agent(kind) = reader(&headers) {
+        return read(hub, who.map(|who| who.0).unwrap_or_default(), kind, found, rest).await;
+    }
+    let place = Place::read(&rest);
+    let Some(Extension(who)) = who.clone().filter(|_| found.allow(Need::Work).is_ok()) else { return outside(hub, who, found, place).await };
     or_missing(
         ask(move || {
+            if found.unsure {
+                return Ok(answer(StatusCode::OK, &coming::who_may_be_in(&found, &hub.people.team(found.id)?, hub.people.was_open(&found)?.is_some()), &OUTSIDE));
+            }
             let page = || {
                 let project = hub.enter(&found)?;
                 let since = project.look(&who.name)?;
-                Ok((pages::page(&project, &found, &place, &who.name, since)?, since))
+                let mut page = pages::page(&project, &found, &who, &place, since, hub.origin().is_some())?;
+                if matches!(place, Place::Team) && found.role == Role::Owner && hub.origin().is_some() {
+                    page.parts.push(("invite", pages::invite(&found, &project.sealed()?)));
+                }
+                Ok((page, since))
             };
             let (page, since) = match page() {
                 Ok(page) => page,
-                Err(e) if hub.is_damage(&found, &e) => return Ok(answer(StatusCode::INTERNAL_SERVER_ERROR, &pages::damaged(&found, hub.copied(&found)), &OUTSIDE)),
+                Err(e) if hub.is_damage(&found, &e) => return Ok(damaged(&hub, &found)),
                 Err(e) => return Err(e),
             };
-            let at = At { who: Some(&who.name), project: Some(&found), place: (page.class != "room").then_some(place.word()), live: Some(format!("{}/live?place={rest}&since={since}", home(&found))) };
+            let live = (!matches!(place, Place::Code(_) | Place::Fold(..) | Place::Pointed(..))).then(|| format!("{}/live?place={rest}&since={since}", home(&found)));
+            let at = At { project: Some(&found), place: (page.class != "room").then_some(place.word()), live, ..seen_by(&hub, Some(&who.name))? };
             Ok(answer(StatusCode::OK, &page, &at))
         })
         .await,
     )
 }
 
-/// A picture in a document, or a document that another one leads to.
-async fn picture(hub: State<Arc<Hub>>, who: Extension<Caller>, found: Extension<Found>, Path((_, _, path)): Path<(String, String, String)>) -> Response {
-    if view::about::picture(&path).is_none() {
-        return show(hub, who, found, Path([("place".to_string(), format!("about/{path}"))].into())).await;
+fn damaged(hub: &Hub, found: &Found) -> Response {
+    answer(StatusCode::INTERNAL_SERVER_ERROR, &pages::damaged(found, hub.copied(found)), &OUTSIDE)
+}
+
+/// What an agent gets: the short text that `show` gives for the same thing.
+async fn read(hub: Arc<Hub>, who: Caller, kind: &'static str, found: Found, what: String) -> Response {
+    let text = ask(move || {
+        let text = hub.enter(&found).and_then(|project| project.text(&Visit { who: &who, base: &home(&found), since: found.begins() }, &what));
+        match text {
+            // Whoever is signed in is a person, and only the page has the way back, however odd their browser asks.
+            Err(e) if who.person && hub.is_damage(&found, &e) => Ok(damaged(&hub, &found)),
+            text => text.map(|text| reader::text(StatusCode::OK, kind, text)),
+        }
+    });
+    match text.await {
+        Ok(answer) => answer,
+        Err(e) if e.status == 404 => reader::nothing(kind),
+        Err(e) => reader::failed(kind, &e),
     }
-    ask(move || hub.enter(&found)?.picture(&path)).await.map_or_else(|_| StatusCode::NOT_FOUND.into_response(), |(kind, data)| about::serve(kind, &data))
+}
+
+/// What a public project says about itself, for everybody who isn't in its team.
+async fn outside(hub: Arc<Hub>, who: Option<Extension<Caller>>, found: Found, place: Place) -> Response {
+    let path = match place {
+        Place::Today => String::new(),
+        Place::About(path) => path,
+        // They may be somebody who can see it.
+        _ if who.is_none() => return stranger(&hub),
+        _ => return missing(),
+    };
+    or_missing(
+        ask(move || {
+            let who = who.as_ref().map(|who| &*who.name);
+            let mut page = about::about(&*hub.enter(&found)?, &home(&found), &path, found.begins(), None)?;
+            page.title = format!("{} · {}", found.name, found.owner);
+            let one = hub.people.one(&found, who)?;
+            page.parts.insert(0, ("front", about::front(&one, who.is_some())));
+            Ok(answer(StatusCode::OK, &page, &At { place: Some("front"), says: says(&hub, found.address(), &one.says), ..seen_by(&hub, who)? }))
+        })
+        .await,
+    )
+}
+
+/// A picture in a document, or a document that another one leads to. Those links end with `?top`: the path is from
+/// the top of the project, whatever is in a folder called `about`.
+async fn picture(hub: State<Arc<Hub>>, who: Option<Extension<Caller>>, found: Extension<Found>, headers: HeaderMap, uri: Uri, Path((_, _, path)): Path<(String, String, String)>) -> Response {
+    let path = if uri.query() == Some("top") { format!("/{path}") } else { path };
+    if view::about::picture(&path).is_none() {
+        return show(hub, who, found, headers, Path([("place".to_string(), format!("about/{path}"))].into())).await;
+    }
+    let page = format!("{}/about", home(&found));
+    match ask(move || hub.enter(&found)?.picture(&path)).await {
+        Ok((kind, _)) if is_alone(kind, &headers) => Redirect::to(&page).into_response(),
+        Ok((kind, data)) => about::serve(kind, &data),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// What somebody else has made is no page of its own here: it could look like the one where people sign in. So
+/// whoever opens it alone gets the page that it belongs to. Browsers say so by themselves.
+fn is_alone(kind: &str, headers: &HeaderMap) -> bool {
+    ["text/html", "image/svg+xml"].contains(&kind) && headers.get("sec-fetch-dest").is_some_and(|to| to == "document")
+}
+
+#[derive(Deserialize)]
+struct Made {
+    of: i64,
+    which: String,
 }
 
 /// What agents made to show it.
-async fn proof(State(hub): State<Arc<Hub>>, Extension(found): Extension<Found>, Path((_, _, change, which)): Path<(String, String, i64, String)>) -> Response {
+async fn proof(State(hub): State<Arc<Hub>>, Extension(found): Extension<Found>, headers: HeaderMap, Query(Made { of: change, which }): Query<Made>) -> Response {
+    let page = format!("{}/{}", home(&found), ChangeId(change));
     let made = ask(move || {
         let project = hub.enter(&found)?;
         let media = match (project.whole(ChangeId(change))?.change.proof, which.as_str()) {
@@ -218,7 +418,24 @@ async fn proof(State(hub): State<Arc<Hub>>, Extension(found): Extension<Found>, 
         Ok((kind, project.read(|view| view.blob(hash))?))
     });
     match made.await {
+        Ok((kind, _)) if is_alone(kind, &headers) => Redirect::to(&page).into_response(),
         Ok((kind, data)) => proof::serve(kind, &data),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct Came {
+    of: i64,
+    n: usize,
+}
+
+/// A file that came with a message.
+async fn shown(State(hub): State<Arc<Hub>>, Extension(found): Extension<Found>, headers: HeaderMap, Query(Came { of: message, n }): Query<Came>) -> Response {
+    let page = format!("{}/chat/{}/{n}", home(&found), MessageId(message));
+    match ask(move || hub.enter(&found)?.pointed(MessageId(message), n)).await {
+        Ok(p) if is_alone(p.kind, &headers) => Redirect::to(&page).into_response(),
+        Ok(p) => proof::serve(p.kind, &p.data),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -229,12 +446,51 @@ async fn back(State(hub): State<Arc<Hub>>, Extension(found): Extension<Found>, _
     done(ask(move || hub.go_back(&found)).await)
 }
 
+/// The owner says who may still be in, after the hub has gone back in time.
+async fn looked(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(said): Form<Vec<(String, String)>>) -> Response {
+    let is_open = said.iter().any(|(name, _)| name == "open");
+    let stay = said.into_iter().filter(|(name, _)| name == "stay").map(|(_, person)| person).collect();
+    done(ask(move || hub.looked(&found, &who, &stay, is_open)).await)
+}
+
 #[derive(Deserialize)]
 struct Away {
     person: String,
 }
 
-/// Somebody leaves, or the owner sends them away.
+fn what_goes(said: Vec<(String, String)>, for_good: bool) -> Forget {
+    let (path, also): (Vec<_>, Vec<_>) = said.into_iter().filter(|(name, _)| name == "path" || name == "also").partition(|(name, _)| name == "path");
+    Forget { path: path.into_iter().next().unwrap_or_default().1, also: also.into_iter().map(|(_, path)| path).collect(), for_good }
+}
+
+fn forgets(hub: &Hub, found: &Found, who: &Caller, a: &Forget) -> Result<serde_json::Value> {
+    Ok(hub.enter(found)?.on_the_site(who, &Call::Forget(a.clone()))?.into())
+}
+
+async fn may_forget(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Query(said): Query<Vec<(String, String)>>) -> Response {
+    or_missing(
+        ask(move || {
+            let a = what_goes(said, false);
+            let page = forget::ahead(&found, &a, forgets(&hub, &found, &who, &a));
+            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("forget"), ..seen_by(&hub, Some(&who.name))? }))
+        })
+        .await,
+    )
+}
+
+async fn forget_it(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(said): Form<Vec<(String, String)>>) -> Response {
+    done(ask(move || forgets(&hub, &found, &who, &what_goes(said, true)).map(drop)).await)
+}
+
+/// Says where they go then: what everybody may see, they can still look at.
+async fn leave(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, _: Bytes) -> Response {
+    let to = ask(move || {
+        hub.send_away(&found, &who, &who.name)?;
+        Ok(hub.people.find(&found.address(), Some(&who.name)).map_or_else(|_| format!("/{}", who.name), |found| home(&found)))
+    });
+    to.await.map_or_else(|e| done(Err(e)), IntoResponse::into_response)
+}
+
 async fn away(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(away): Form<Away>) -> Response {
     done(ask(move || hub.send_away(&found, &who, &away.person)).await)
 }
@@ -248,7 +504,11 @@ struct Words {
 }
 
 async fn say(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(words): Form<Words>) -> Response {
-    done(ask(move || hub.enter(&found)?.on_the_site(&who, &Call::read("say", json!({ "text": words.text, "to": words.to }))?).map(drop)).await)
+    let say = move || {
+        hub.has_room(&found, words.text.len())?;
+        hub.enter(&found)?.on_the_site(&who, &Call::read("say", json!({ "text": words.text, "to": words.to }))?).map(drop)
+    };
+    done(ask(say).await)
 }
 
 #[derive(Deserialize)]
@@ -259,11 +519,92 @@ struct TakeBack {
 }
 
 async fn undo(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(a): Form<TakeBack>) -> Response {
-    done(ask(move || hub.enter(&found)?.take_back(&who, a.change, &a.why)).await)
+    let undo = move || {
+        hub.has_room(&found, a.why.len())?;
+        hub.enter(&found)?.take_back(&who, a.change, &a.why)
+    };
+    done(ask(undo).await)
+}
+
+#[derive(Deserialize)]
+struct Past {
+    #[serde(default)]
+    past: bool,
+    seen: Option<Hash>,
+}
+
+/// What everybody will see, for its owner to read before they decide.
+async fn ahead(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Query(Past { past, seen }): Query<Past>) -> Response {
+    or_missing(
+        ask(move || {
+            if found.since.is_none() {
+                hub.has_others(&found)?;
+            }
+            let team = hub.people.team(found.id)?;
+            let ahead = hub.enter(&found)?.ahead(past)?;
+            let page = public::ahead(&found, &team, &ahead, past, seen, zone(now()));
+            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("public"), ..seen_by(&hub, Some(&who.name))? }))
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct Public {
+    #[serde(default)]
+    past: bool,
+    seen: Hash,
+    licence: Option<Licence>,
+}
+
+async fn make_public(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(a): Form<Public>) -> Response {
+    done(ask(move || hub.make_public(&found, &who, a.seen, a.past, a.licence)).await)
+}
+
+async fn make_private(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, _: Bytes) -> Response {
+    done(ask(move || hub.make_private(&found, &who)).await)
+}
+
+async fn rules_now(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>) -> Response {
+    or_missing(
+        ask(move || {
+            let page = rules::now(&found, &*hub.enter(&found)?.rules()?);
+            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("rules"), ..seen_by(&hub, Some(&who.name))? }))
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct NewRules {
+    /// As `knujia policy --set` takes them.
+    set: String,
+    /// The mark of the rules that the page has shown. What their touch signs has it in it.
+    seen: Option<Hash>,
+}
+
+impl NewRules {
+    fn read(&self) -> Result<Map<String, Value>> {
+        serde_json::from_str(&self.set).map_err(|_| err!("bad_input", "This link isn’t whole. Ask for it again."))
+    }
+}
+
+/// What would change, for the page that somebody has opened with a link.
+async fn rules_ahead(Extension(found): Extension<Found>, State(hub): State<Arc<Hub>>, Form(a): Form<NewRules>) -> Response {
+    let found = ask(move || {
+        let project = hub.enter(&found)?;
+        let now = project.rules()?;
+        Ok(rules::ahead(&found, &now, &project.rules_with(&now, &a.read()?)?, &a.set))
+    });
+    found.await.map_or_else(|e| done(Err(e)), IntoResponse::into_response)
+}
+
+async fn change_rules(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(a): Form<NewRules>) -> Response {
+    done(ask(move || hub.enter(&found)?.change_rules(&who, &a.read()?, a.seen)).await)
 }
 
 /// Only the script does something, because only it can say who the person is. What changed comes over
 /// the stream.
 fn done(result: Result<()>) -> Response {
-    result.map_or_else(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.message.clone()).into_response(), |()| StatusCode::NO_CONTENT.into_response())
+    result.map_or_else(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), [(header::CONTENT_TYPE, "application/json")], e.to_json().to_string()).into_response(), |()| StatusCode::NO_CONTENT.into_response())
 }

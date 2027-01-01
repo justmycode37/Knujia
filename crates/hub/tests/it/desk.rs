@@ -113,7 +113,7 @@ fn an_old_request_cannot_bring_back_what_was_taken_out() {
     assert!(!ann.files.contains_key("secret.txt"));
 }
 
-/// The client never sends them, so this one isn't ours. What lands would take the place of the person's
+/// Our client seals them first, so this one isn't ours. What lands would take the place of the person's
 /// own file.
 #[test]
 fn the_hub_takes_no_secret_that_the_project_does_not_have() {
@@ -125,7 +125,7 @@ fn the_hub_takes_no_secret_that_the_project_does_not_have() {
     for (path, text) in secrets {
         ann.write(path, text);
         let reply = ann.ok("save", json!({}));
-        assert!(reply["not_saved"].to_string().contains(&format!("{path}: looks like a secret")), "{path}: {reply}");
+        assert!(reply["not_saved"].to_string().contains(&format!("{path}: has secrets in it")), "{path}: {reply}");
         ann.remove(path);
     }
     ann.write("tls/ca.pem", "-----BEGIN CERTIFICATE-----\n");
@@ -491,4 +491,20 @@ fn a_new_directory_full_of_files_is_said_once() {
     assert!(news.contains("web/ is new in your directory, and its 300 files (1 MB)"), "{news}");
     made(&mut ann, 300..400);
     assert!(!ann.save().to_string().contains(" is new in your directory"));
+}
+
+/// What was taken out again there was looked for in what its agent was on by then, and landed.
+#[test]
+fn a_directory_takes_its_edits_back_where_it_has_brought_them() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    let mut ann = world.agent("ann");
+    let mut there = ann.elsewhere();
+    ann.start("One");
+    there.write("secret.txt", "key\n");
+    there.lost("1", "keep", json!({}));
+    ann.start("Two");
+    there.remove("secret.txt");
+    there.ok("keep", json!({}));
+    let begun = ann.start("T2");
+    assert!(!ann.files.contains_key("secret.txt"), "{begun:#}");
 }

@@ -2,7 +2,8 @@
 
 use crate::program::{Running, failure, local, spawn};
 use crate::{Change, Origin};
-use knujia_core::objects::{EMPTY_TREE, Kind, Source, diff_trees};
+use knujia_core::objects::{EMPTY_TREE, FileRef, Kind, Source, diff_trees};
+use knujia_core::sealed::in_the_open;
 use knujia_core::{Hash, Result};
 use std::collections::HashMap;
 use std::io::{BufWriter, Read, Write};
@@ -45,9 +46,14 @@ impl Writer {
             if self.blobs.contains_key(&file.hash) {
                 continue;
             }
+            let mut data = source.blob(file.hash)?;
+            if file.kind == Kind::Sealed {
+                // Whoever has the repository gets what stands in the open, and no file if that is nothing.
+                let Some(open) = in_the_open(&data) else { continue };
+                data = open.into();
+            }
             self.marks += 1;
             self.blobs.insert(file.hash, self.marks);
-            let data = source.blob(file.hash)?;
             write!(self.out, "blob\nmark :{}\ndata {}\n", self.marks, data.len())?;
             self.out.write_all(&data)?;
             self.out.write_all(b"\n")?;
@@ -60,13 +66,14 @@ impl Writer {
         if let Some(origin) = merge {
             writeln!(self.out, "merge {}", origin.commit)?;
         }
+        let mark = |file: Option<FileRef>| file.and_then(|file| Some((file.kind, self.blobs.get(&file.hash)?)));
         // Deletions first: a file can make room for a directory with its name.
-        for d in deltas.iter().filter(|d| d.after.is_none()) {
+        for d in deltas.iter().filter(|d| mark(d.after).is_none()) {
             writeln!(self.out, "D {}", quote(d.path.as_bytes()))?;
         }
         for d in &deltas {
-            if let Some(file) = d.after {
-                writeln!(self.out, "M {} :{} {}", mode(file.kind), self.blobs[&file.hash], quote(d.path.as_bytes()))?;
+            if let Some((kind, mark)) = mark(d.after) {
+                writeln!(self.out, "M {} :{mark} {}", mode(kind), quote(d.path.as_bytes()))?;
             }
         }
         for (path, object) in merge.iter().flat_map(|origin| &origin.unseen) {

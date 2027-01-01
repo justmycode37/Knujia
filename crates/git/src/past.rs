@@ -21,13 +21,18 @@ impl Past {
         Past { dir: dir_of(mirror), reader: Mutex::default() }
     }
 
+    /// The next one to ask gets to see what is there now.
+    pub fn renew(&self) {
+        *self.reader.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// The content of a file, by the name that Git has for it.
     pub fn content(&self, object: &str) -> Result<Vec<u8>> {
         let mut held = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
         // A reader that has failed is none any more, and the next one begins anew.
         let mut reader = match held.take() {
             Some(reader) => reader,
-            None => Reader::open(&self.dir)?,
+            None => Reader::open(&self.dir, None)?,
         };
         let mut found = None;
         reader.each(&[object], |_, data| {
@@ -51,6 +56,21 @@ pub fn objects_of(repo: &Path) -> Option<PathBuf> {
     let format = ask(repo, &["rev-parse", "--show-object-format"])?;
     let dir = ask(repo, &["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
     (format.trim() == "sha1").then(|| dir.trim_end_matches('\n').into())
+}
+
+/// Whether all that Git sees of a repository lies in this folder. A file with a few words in it is enough to lead
+/// elsewhere, so whoever can write into the folder could name a repository that they can't read.
+pub fn is_all_in(folder: &Path) -> bool {
+    let links = |dir: &Path| read_dir(dir).is_ok_and(|entries| entries.flatten().any(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink())));
+    let look = || {
+        let folder = folder.canonicalize().ok()?;
+        let common = ask(&folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let objects = objects_of(&folder)?;
+        let is_in = [Path::new(common.trim_end_matches('\n')), &objects].iter().all(|dir| dir.canonicalize().is_ok_and(|dir| dir.starts_with(&folder)));
+        let has_links = links(&objects) || read_dir(&objects).ok()?.flatten().any(|dir| links(&dir.path()));
+        Some(is_in && !has_links && !objects.join("info/alternates").exists())
+    };
+    look().unwrap_or(false)
 }
 
 /// Gives one repository the objects of another without reading them: Git would write and check all of

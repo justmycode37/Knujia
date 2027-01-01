@@ -2,25 +2,46 @@
 //! for exactly that snapshot, so nothing is ever tested twice without a reason.
 
 use crate::care::LONG;
+use crate::computers::{Author, OWNER, Wanted};
 use crate::hub::Caller;
 use crate::project::{Project, Tx, View};
-use crate::rows::{CheckRun, Task};
+use crate::rows::{CheckRun, Json, Task};
 use crate::{Topic, reviews, tasks};
-use knujia_checks::{Ended, Outcome, Slots, Stop, guess, run};
+use knujia_checks::guess;
+use knujia_core::computer::Found;
 use knujia_core::objects::{EMPTY_TREE, Source, diff_trees};
-use knujia_core::ids::TaskId;
+use knujia_core::ids::{SubmissionId, TaskId};
 use knujia_core::paths::Pattern;
 use knujia_core::policy::{Check, Measure, Policy};
-use knujia_core::reply::Reply;
+use knujia_core::reply::{Reply, short};
 use knujia_core::time::now;
-use knujia_core::{Error, Hash, Result, err, reply};
-use std::time::{Duration, Instant};
+use knujia_core::{Error, Hash, Result, reply};
+use rusqlite::params_from_iter;
+use std::collections::{BTreeSet, HashMap};
 
-/// Checks that have to run on a snapshot.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Job {
-    pub tree: Hash,
-    pub checks: Vec<Check>,
+/// A run of work that is still in line, whatever landed since. If it failed, somebody is wrong of those
+/// who are left.
+pub struct Tried {
+    pub id: i64,
+    pub passed: bool,
+    pub left: Vec<SubmissionId>,
+}
+
+/// The latest runs, as far as they say something about anybody's work: what failed on a computer
+/// that has never passed the check doesn't, and what failed before trunk was repaired may have been
+/// trunk's fault.
+const LATELY: &str = "r.id > (SELECT max(id) FROM check_runs) - 200 AND NOT r.forgotten AND (r.passed
+    OR EXISTS (SELECT 1 FROM check_runs WHERE (name, run, computer, passed) = (r.name, r.run, r.computer, 1)) AND NOT EXISTS (SELECT 1 FROM settings
+    JOIN tasks t ON t.id = value WHERE key = 'repairs ' || r.name AND (t.state IN ('open', 'taken') OR t.updated >= r.at)))";
+
+/// The largest first. If somebody has gone back since, maybe they were to blame, so it says nothing.
+pub fn tried(view: &View) -> Result<Vec<Tried>> {
+    let sql = format!(
+        "SELECT r.id, r.passed AND NOT r.worse, json_group_array(s.id ORDER BY w.key) FROM check_runs r, json_each(r.work) w JOIN submissions s ON s.id = w.value
+         WHERE {LATELY} AND s.state <> 'landed' GROUP BY r.id HAVING min(s.state = 'open') ORDER BY count(*) DESC"
+    );
+    let left: Vec<(i64, bool, Json<Vec<i64>>)> = view.rows(&sql, ())?;
+    Ok(left.into_iter().map(|(id, passed, left)| Tried { id, passed, left: left.0.into_iter().map(SubmissionId).collect() }).collect())
 }
 
 /// What the checks say about a snapshot that would come after trunk.
@@ -28,7 +49,7 @@ pub struct Job {
 pub enum Verdict {
     Passed,
     /// Nobody knows yet. These have to run first.
-    Open(Vec<Job>),
+    Open(Vec<Wanted>),
     Failed(Box<Failure>),
 }
 
@@ -42,7 +63,7 @@ pub struct Failure {
     pub red: bool,
     /// What has to run before anybody is blamed: the same once more, as the check may be flaky, and
     /// trunk itself.
-    pub doubts: Vec<Job>,
+    pub doubts: Vec<Wanted>,
 }
 
 /// Numbers are never twice the same. Until its goal is reached, a measurement may be worse than
@@ -54,23 +75,78 @@ pub fn runs(view: &View, check: &Check, tree: Hash) -> Result<Vec<CheckRun>> {
 }
 
 /// **A check counts from its first pass on.** Projects come with tests that fail since years, or that
-/// need something this computer hasn't got. That says nothing about anybody's work, so it holds up
+/// need something nobody here has got. That says nothing about anybody's work, so it holds up
 /// nobody, and nobody has to repair it first. It gets its chance when nothing else is to be done.
 pub fn never_passed(view: &View, check: &Check) -> Result<bool> {
-    let (passed, failed) = record(view, check)?;
+    let (passed, failed) = record(view, check, None)?;
     Ok(!passed && failed > 1)
 }
 
-/// Whether a check has ever passed here, and if not, how often what was trunk then has failed it, up
+/// The same for one computer: from its first pass there on, a check that fails there says something.
+/// `Some(false)` if trunk has failed it there and nothing has ever passed, so it says nothing. `None` if
+/// nobody knows yet.
+pub fn can(view: &View, check: &Check, computer: &str) -> Result<Option<bool>> {
+    let (passed, failed) = record(view, check, Some(computer))?;
+    Ok(if passed { Some(true) } else if failed > 1 { Some(false) } else { None })
+}
+
+/// Whether a check has ever passed, and if not, how often what was trunk then has failed it, up
 /// to twice: the first time may have been a bad moment. What fails elsewhere is somebody's fault.
-fn record(view: &View, check: &Check) -> Result<(bool, i64)> {
-    let of = (&check.name, &check.run);
-    if view.value::<i64>("SELECT 1 FROM check_runs WHERE name = ?1 AND run = ?2 AND passed LIMIT 1", of)?.is_some() {
+fn record(view: &View, check: &Check, computer: Option<&str>) -> Result<(bool, i64)> {
+    let of: Vec<&str> = [&*check.name, &*check.run].into_iter().chain(computer).collect();
+    let runs = format!("SELECT 1 FROM check_runs r WHERE name = ?1 AND run = ?2 {}", if computer.is_some() { "AND computer = ?3" } else { "" });
+    if view.value::<i64>(&format!("{runs} AND passed LIMIT 1"), params_from_iter(&of))?.is_some() {
         return Ok((true, 0));
     }
-    let on_trunk = "SELECT count(*) FROM (SELECT 1 FROM check_runs r WHERE name = ?1 AND run = ?2
-        AND tree = (SELECT tree FROM changes WHERE at <= r.at ORDER BY id DESC LIMIT 1) LIMIT 2)";
-    Ok((false, view.value(on_trunk, of)?.unwrap_or_default()))
+    let on_trunk = format!("SELECT count(*) FROM ({runs} AND tree = (SELECT tree FROM changes WHERE at <= r.at ORDER BY at DESC, id DESC LIMIT 1) LIMIT 2)");
+    Ok((false, view.value(&on_trunk, params_from_iter(&of))?.unwrap_or_default()))
+}
+
+/// Whether nothing has to be asked any more before this counts.
+fn is_sure(view: &View, check: &Check, run: &CheckRun) -> Result<bool> {
+    Ok(run.passed || can(view, check, &run.computer)? == Some(true))
+}
+
+/// What came out on a snapshot, without what says nothing. What failed on a computer that has never
+/// passed the check says something only as long as that one can be asked whether trunk does.
+fn said(view: &View, check: &Check, runs: Vec<CheckRun>) -> Result<Vec<CheckRun>> {
+    let mut all = vec![];
+    for run in runs {
+        if is_sure(view, check, &run)? || can(view, check, &run.computer)?.is_none() && view.project.memory.computers.is_there(&run.computer) {
+            all.push(run);
+        }
+    }
+    Ok(all)
+}
+
+/// What the computers that are there can say, for each check.
+#[derive(Debug, Default)]
+pub struct Standing(HashMap<(String, String, String), bool>);
+
+impl Standing {
+    pub fn new(view: &View, wanted: &[Wanted], computers: &[String]) -> Result<Standing> {
+        let mut all = HashMap::new();
+        for check in wanted.iter().flat_map(|w| &w.checks) {
+            for computer in computers {
+                let key = (check.name.clone(), check.run.clone(), computer.clone());
+                if !all.contains_key(&key)
+                    && let Some(can) = can(view, check, computer)?
+                {
+                    all.insert(key, can);
+                }
+            }
+        }
+        Ok(Standing(all))
+    }
+
+    #[cfg(test)]
+    pub fn for_tests(all: &[(&str, &str, bool)]) -> Standing {
+        Standing(all.iter().map(|(name, computer, can)| ((name.to_string(), "true".into(), computer.to_string()), *can)).collect())
+    }
+
+    pub fn of(&self, check: &Check, computer: &str) -> Option<bool> {
+        self.0.get(&(check.name.clone(), check.run.clone(), computer.into())).copied()
+    }
 }
 
 /// Whether a check cares about a path.
@@ -94,40 +170,79 @@ pub fn needed(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Resu
     Ok(checks)
 }
 
-/// `source` has both snapshots. The new one need not be stored yet.
-pub fn judge(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Result<Verdict> {
-    let mut unknown = vec![];
+/// Who can be asked once more about the work of a person.
+struct Askable(Vec<String>, Vec<String>);
+
+impl Askable {
+    fn new(view: &View, person: &str) -> Askable {
+        let all = |person| view.project.memory.computers.who_may_run(Some(person)).into_iter().map(|(computer, _)| computer).collect();
+        Askable(all(person), all(""))
+    }
+
+    fn work(&self, tree: Hash, check: &Check, computer: &str) -> Wanted {
+        Wanted { on: self.0.iter().find(|known| *known == computer).cloned(), ..Wanted::new(tree, vec![check.clone()]) }
+    }
+
+    /// What trunk does on this computer. If it is closed, or may not run such work, another one has to say both.
+    fn trunk(&self, trunk: Hash, tree: Hash, check: &Check, computer: &str) -> Wanted {
+        let on = self.0.iter().chain(&self.1).find(|known| *known == computer);
+        on.map_or_else(|| self.work(tree, check, ""), |on| Wanted::trunk(trunk, vec![check.clone()], Some(on.clone())))
+    }
+}
+
+/// What one computer says. What another one measures, or how many tests it runs, can't be compared.
+fn of(runs: &[CheckRun], computer: &str) -> Vec<CheckRun> {
+    runs.iter().filter(|r| r.computer == computer).cloned().collect()
+}
+
+/// Twice, as the first time may have been a bad moment.
+fn fails_for_sure(runs: &[CheckRun]) -> bool {
+    runs.len() > 1 && runs.iter().all(|run| !run.passed)
+}
+
+/// `source` has both snapshots. The new one need not be stored yet. Once it fails, what failed on another trunk or
+/// together with others counts too, if nobody but this `work` of `person` is left of it.
+pub fn judge(view: &View, source: &dyn Source, trunk: Hash, tree: Hash, person: &str, work: &[SubmissionId], tried: &[Tried]) -> Result<Verdict> {
+    let ids: Vec<i64> = tried.iter().filter(|run| !run.passed && run.left == work).map(|run| run.id).collect();
+    let mut unknown = Wanted::new(tree, vec![]);
     let mut on_trunk = vec![];
+    let ask = Askable::new(view, person);
     for check in needed(view, source, trunk, tree)? {
         if never_passed(view, &check)? {
             continue;
         }
-        let here = runs(view, &check, tree)?;
-        let Some(last) = here.last() else {
-            unknown.push(check);
+        let here = said(view, &check, runs(view, &check, tree)?)?;
+        if here.is_empty() {
+            unknown.checks.push(check);
             continue;
+        }
+        let earlier: Vec<CheckRun> = view.all("WHERE id IN (SELECT value FROM json_each(?1)) AND tree <> ?2 AND name = ?3 AND run = ?4 ORDER BY passed DESC, id", (Json(&ids), tree, &check.name, &check.run))?;
+        let base = if trunk == *EMPTY_TREE { vec![] } else { said(view, &check, runs(view, &check, trunk)?)? };
+        let passes: Vec<&CheckRun> = here.iter().filter(|r| r.passed).collect();
+        let Some(last) = passes.last() else {
+            return failed(view, &ask, trunk, tree, check, &[earlier, here].concat(), &base);
         };
-        let base = if trunk == *EMPTY_TREE { vec![] } else { runs(view, &check, trunk)? };
-        let passed = here.iter().any(|r| r.passed);
-        let Some(measure) = check.measure.as_ref().filter(|_| passed) else {
-            if !passed {
-                let fails = base.iter().filter(|r| !r.passed).count();
-                let trunk_known = trunk == *EMPTY_TREE || fails < base.len() || fails > 1;
-                let red = fails > 1 && fails == base.len();
-                return Ok(failed(tree, trunk, last.clone(), check, None, red, here.len() > 1, trunk_known));
-            }
+        let Some(measure) = &check.measure else {
+            let says_enough = |run: &&CheckRun| Ok::<_, Error>(match before(view, source, &check, trunk, &run.computer)? {
+                Before::Ran(_) => true,
+                Before::AtMost(most) => run.ran >= most,
+                Before::Unknown => false,
+            });
             // Nobody could say whether it runs fewer tests than before.
-            if base.is_empty() && trunk != *EMPTY_TREE && last_passed(view, &check)?.is_none() {
-                on_trunk.push(check);
+            if trunk != *EMPTY_TREE && !passes.iter().map(says_enough).collect::<Result<Vec<_>>>()?.contains(&true) {
+                on_trunk.push(ask.trunk(trunk, tree, &check, &last.computer));
             }
             continue;
         };
+        // One that can be asked goes first, or it would be asked for ever for what nobody compares.
+        let last = passes.iter().max_by_key(|run| (ask.0.contains(&run.computer), worst(measure, &of(&base, &run.computer)).is_some(), run.id)).unwrap_or(last);
+        let (here, base) = (of(&here, &last.computer), of(&base, &last.computer));
         let good = |number: f64| if measure.more { number >= measure.goal } else { number <= measure.goal };
         let number = best(measure, &here);
         let Some(before) = worst(measure, &base) else {
             // If trunk can't be measured at all, anything is better.
             if !number.is_some_and(good) && trunk != *EMPTY_TREE && base.len() < 2 {
-                on_trunk.push(check);
+                on_trunk.push(ask.trunk(trunk, tree, &check, &last.computer));
             }
             continue;
         };
@@ -136,31 +251,78 @@ pub fn judge(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Resul
         let fine = number.is_some_and(|n| good(n) || !good(before) && (if measure.more { n >= limit } else { n <= limit }));
         if !fine {
             // Both once more: maybe the computer was busy with something else.
-            let last = here.iter().rfind(|r| r.passed).unwrap_or(last);
-            return Ok(failed(tree, trunk, last.clone(), check, Some(before), false, here.len() > 1, base.len() > 1));
+            let mut doubts = vec![];
+            if base.len() + earlier.len() < 2 {
+                doubts.push(ask.trunk(trunk, tree, &check, &last.computer));
+            }
+            if here.len() + earlier.len() < 2 {
+                doubts.push(ask.work(tree, &check, &last.computer));
+            }
+            return Ok(Verdict::Failed(Box::new(Failure { run: (*last).clone(), trunk_number: Some(before), red: false, doubts, check })));
         }
     }
-    let jobs = [Job { tree, checks: unknown }, Job { tree: trunk, checks: on_trunk }];
-    let jobs: Vec<Job> = jobs.into_iter().filter(|job| !job.checks.is_empty()).collect();
+    let jobs: Vec<Wanted> = [unknown].into_iter().chain(on_trunk).filter(|w| !w.checks.is_empty()).collect();
     Ok(if jobs.is_empty() { Verdict::Passed } else { Verdict::Open(jobs) })
 }
 
-fn failed(tree: Hash, trunk: Hash, run: CheckRun, check: Check, trunk_number: Option<f64>, red: bool, sure: bool, trunk_known: bool) -> Verdict {
+/// No run of it has passed. `base` is what came out on trunk. Before anybody is blamed, trunk has to have passed on
+/// the same computer: what one lacks, or what only breaks there, is trunk's to repair.
+fn failed(view: &View, ask: &Askable, trunk: Hash, tree: Hash, check: Check, here: &[CheckRun], base: &[CheckRun]) -> Result<Verdict> {
+    let sure = |runs: &[CheckRun]| runs.iter().map(|run| Ok(is_sure(view, &check, run)?.then(|| run.clone()))).filter_map(Result::transpose).collect::<Result<Vec<_>>>();
+    let (known, base) = (sure(here)?, sure(base)?);
+    let is_known = !known.is_empty();
+    let counts = if is_known { &known } else { here };
+    let run = counts.iter().rfind(|run| !fails_for_sure(&of(&base, &run.computer))).unwrap_or(&counts[counts.len() - 1]).clone();
+    let on_trunk = of(&base, &run.computer);
+    let red = is_known && fails_for_sure(&on_trunk);
     let mut doubts = vec![];
-    if !trunk_known {
-        doubts.push(Job { tree: trunk, checks: vec![check.clone()] });
+    for other in ask.0.iter().filter(|_| red) {
+        // Where trunk fails, too, nothing can be said about this, but maybe somewhere else.
+        if !counts.iter().any(|run| run.computer == *other) && can(view, &check, other)? != Some(false) {
+            doubts.push(ask.work(tree, &check, other));
+            return Ok(Verdict::Failed(Box::new(Failure { check, run, trunk_number: None, red: false, doubts })));
+        }
     }
-    if !sure {
-        doubts.push(Job { tree, checks: vec![check.clone()] });
+    if trunk != *EMPTY_TREE && !red && !(is_known && on_trunk.iter().any(|run| run.passed)) {
+        doubts.push(ask.trunk(trunk, tree, &check, &run.computer));
     }
-    Verdict::Failed(Box::new(Failure { check, run, trunk_number, red, doubts }))
+    if counts.len() < 2 && doubts.iter().all(|job| job.is_trunk) {
+        doubts.push(ask.work(tree, &check, &run.computer));
+    }
+    Ok(Verdict::Failed(Box::new(Failure { check, run, trunk_number: None, red, doubts })))
 }
 
-/// The newest trunk that passed it. What landed since was none of its business, so what it said there
-/// still holds.
-fn last_passed(view: &View, check: &Check) -> Result<Option<Hash>> {
-    let has_passed = "SELECT 1 FROM check_runs WHERE tree = c.tree AND name = ?1 AND run = ?2 AND passed AND NOT forgotten";
-    view.value(&format!("SELECT tree FROM changes c WHERE EXISTS ({has_passed}) ORDER BY id DESC LIMIT 1"), (&check.name, &check.run))
+/// How many tests a check runs on a computer without the work that is looked at.
+enum Before {
+    /// So many, if it passes and says how many.
+    Ran(Option<i64>),
+    /// Nobody has looked there, but it ran no more than this on any computer, or on that one earlier.
+    AtMost(Option<i64>),
+    Unknown,
+}
+
+fn before(view: &View, source: &dyn Source, check: &Check, trunk: Hash, computer: &str) -> Result<Before> {
+    let all = runs(view, check, trunk)?;
+    let most = |runs: &[CheckRun], on: Option<&str>| runs.iter().filter(|r| r.passed && on.is_none_or(|on| r.computer == on)).map(|r| r.ran).max();
+    let last = last_passed(view, check, computer)?;
+    let then = last.map(|last| runs(view, check, last)).transpose()?.and_then(|runs| most(&runs, Some(computer))).flatten();
+    if all.iter().any(|r| r.computer == computer) {
+        // If it fails there, what it runs elsewhere, or ran before, or nobody would see that what repairs it only turns tests off.
+        return Ok(Before::Ran(most(&all, Some(computer)).or_else(|| most(&all, None)).unwrap_or(then)));
+    }
+    let Some(last) = last else { return Ok(most(&all, None).map_or(Before::Unknown, Before::AtMost)) };
+    let cares = looks_at(check);
+    // What landed since was none of its business, so what it said still holds.
+    if !diff_trees(source, last, trunk)?.iter().any(|d| cares(&d.path)) {
+        return Ok(Before::Ran(then));
+    }
+    Ok(most(&all, None).map_or(Before::Unknown, |most| Before::AtMost(most.max(then))))
+}
+
+/// The newest trunk that passed it on a computer.
+fn last_passed(view: &View, check: &Check, computer: &str) -> Result<Option<Hash>> {
+    let has_passed = "SELECT 1 FROM check_runs WHERE tree = c.tree AND name = ?1 AND run = ?2 AND computer = ?3 AND passed AND NOT forgotten";
+    view.value(&format!("SELECT tree FROM changes c WHERE EXISTS ({has_passed}) ORDER BY id DESC LIMIT 1"), (&check.name, &check.run, computer))
 }
 
 fn best(measure: &Measure, runs: &[CheckRun]) -> Option<f64> {
@@ -173,17 +335,41 @@ fn worst(measure: &Measure, runs: &[CheckRun]) -> Option<f64> {
     numbers.reduce(if measure.more { f64::min } else { f64::max })
 }
 
-/// What a check that is new, or has never passed, says about trunk itself.
-pub fn untested(view: &View, trunk: Hash) -> Result<Option<Job>> {
-    let mut checks = vec![];
+/// What checks say about trunk itself that are new, or have never passed on a computer.
+pub fn untested(view: &View, trunk: Hash) -> Result<Vec<Wanted>> {
+    let mut wanted = vec![];
+    if trunk == *EMPTY_TREE {
+        return Ok(wanted);
+    }
+    // That is where somebody may run it whom nobody has asked. On others it runs when the work of their own people
+    // needs it.
+    let computers = view.project.memory.computers.who_may_run(Some(""));
     for check in &view.project.policy().checks {
-        let (passed, failed) = record(view, check)?;
         let here = runs(view, check, trunk)?;
-        if !passed && (here.is_empty() || failed < 2) || here.len() == 1 && !here[0].passed && passed {
-            checks.push(check.clone());
+        if let [run] = &here[..]
+            && !run.passed
+            && can(view, check, &run.computer)? == Some(true)
+        {
+            wanted.push(Wanted::new(trunk, vec![check.clone()]));
+        }
+        for (computer, _) in computers.iter().filter(|(_, is_well)| *is_well) {
+            let (passed, failed) = record(view, check, Some(computer))?;
+            if !passed && (failed < 2 || !here.iter().any(|run| run.computer == *computer)) {
+                wanted.push(Wanted::trunk(trunk, vec![check.clone()], Some(computer.clone())));
+            }
+        }
+        // Whoever it failed for says whether it is repaired.
+        if let Some((_, true)) = repair(view, check)?
+            && let Some(on) = repairs_on(view, check)?
+            && let Some(owner) = view.project.memory.computers.person_of(&on)
+            && !here.iter().any(|run| run.computer == on && run.passed)
+            && !fails_for_sure(&of(&here, &on))
+        {
+            let authors = vec![Author { owner, computer: on.clone(), ..OWNER }];
+            wanted.push(Wanted { authors, ..Wanted::trunk(trunk, vec![check.clone()], Some(on)) });
         }
     }
-    Ok((trunk != *EMPTY_TREE && !checks.is_empty()).then_some(Job { tree: trunk, checks }))
+    Ok(wanted)
 }
 
 /// How long it took the last time, on whatever it was. `None` if it never ran.
@@ -211,28 +397,45 @@ pub fn find(project: &Project) -> Result<()> {
     project.write(|tx| tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('guessed', '1')", ()).map(drop))
 }
 
-/// A check that trunk fails for sure.
+/// A check that trunk fails for sure, if only on one of the computers that have passed it before.
 pub fn red(view: &View, trunk: Hash) -> Result<Option<(Check, CheckRun)>> {
     for check in &view.project.policy().checks {
         let mut here = runs(view, check, trunk)?;
-        if here.len() > 1 && !never_passed(view, check)? && here.iter().all(|r| !r.passed) {
-            return Ok(here.pop().map(|run| (check.clone(), run)));
+        for at in (0..here.len()).rev() {
+            if !is_sure(view, check, &here[at])? {
+                here.remove(at);
+            }
+        }
+        let everywhere = fails_for_sure(&here);
+        if let Some(run) = here.iter().rfind(|run| everywhere || fails_for_sure(&of(&here, &run.computer)))
+            && !never_passed(view, check)?
+        {
+            return Ok(Some((check.clone(), run.clone())));
         }
     }
     Ok(None)
 }
 
+/// Whether trunk passes it on a computer of this person, whatever it does for others.
+pub fn passes_for(view: &View, check: &Check, trunk: Hash, person: &str) -> Result<bool> {
+    let theirs = view.project.memory.computers.who_may_run(Some(person));
+    Ok(runs(view, check, trunk)?.iter().any(|run| run.passed && theirs.iter().any(|(computer, _)| *computer == run.computer)))
+}
+
 /// What the checks found out about a snapshot, for the change that it becomes.
-pub fn results(view: &View, trunk: Hash, tree: Hash) -> Result<Reply> {
+pub fn results(view: &View, source: &dyn Source, trunk: Hash, tree: Hash) -> Result<Reply> {
     let mut checks = vec![];
     let mut numbers = Reply::default();
-    for check in needed(view, view, trunk, tree)? {
+    let mut computers = BTreeSet::new();
+    for check in needed(view, source, trunk, tree)? {
         let runs = runs(view, &check, tree)?;
         let Some(run) = runs.iter().rfind(|r| r.passed).or(runs.last()) else { continue };
         checks.push(reply! { "name": &check.name, "seconds": run.ms as f64 / 1000.0, "failed": (!run.passed).then_some(true) });
         numbers.put(&check.name, check.measure.as_ref().and_then(|m| best(m, &runs)));
+        computers.extend(view.value::<String>("SELECT name FROM computers WHERE id = ?1", (&run.computer,))?);
     }
-    Ok(reply! { "checks": checks, "numbers": numbers })
+    let computers: Vec<String> = computers.into_iter().collect();
+    Ok(reply! { "checks": checks, "numbers": numbers, "checked_on": computers.join(", ") })
 }
 
 /// The checks that ran fewer tests than on trunk, although the tests still stand in their files.
@@ -245,13 +448,18 @@ pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash, several:
     // Work that this stands on and that hasn't landed: its own count comes when it is tested.
     let not_landed = needed(view, source, view.head()?.tree, trunk)?;
     for check in needed(view, source, trunk, tree)? {
-        let most = |tree| Ok::<_, Error>(runs(view, &check, tree)?.iter().filter(|r| r.passed).map(|r| r.ran).max());
-        let before = match most(trunk)? {
-            None if !not_landed.contains(&check) => last_passed(view, &check)?.map(most).transpose()?.flatten(),
-            known => known,
-        };
-        let (Some(here), Some(Some(before))) = (most(tree)?, before) else { continue };
-        let here = here.unwrap_or(0);
+        // On the same computer, because on another system it may have others. Without that, as many as it may have been.
+        let (mut both, mut at_most) = (None, None);
+        let here = runs(view, &check, tree)?;
+        for run in here.iter().rev().filter(|r| r.passed) {
+            let ran = here.iter().filter(|r| r.passed && r.computer == run.computer).filter_map(|r| r.ran).max().unwrap_or(0);
+            match before(view, source, &check, trunk, &run.computer)? {
+                Before::Ran(Some(before)) if both.is_none() => both = Some((ran, before)),
+                Before::AtMost(Some(before)) if at_most.is_none() && !not_landed.contains(&check) => at_most = Some((ran, before)),
+                _ => {}
+            }
+        }
+        let Some((here, before)) = both.or(at_most) else { continue };
         if here >= before && !several {
             continue;
         }
@@ -272,167 +480,58 @@ pub fn fewer(view: &View, source: &dyn Source, trunk: Hash, tree: Hash, several:
     Ok(found)
 }
 
-// --- Running them ---
-
-/// How often something is tried on a snapshot that can't be run, on a computer that can run trunk.
-const TRIES: u32 = 3;
-
-/// Why nothing can be found out right now. It is about the computer, and never about any work.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Trouble {
-    Disk,
-    Memory,
-    /// The hub is for others, and runs nobody's checks.
-    Others,
-    Other,
-}
-
-impl Trouble {
-    /// What kept the hub from running or writing something.
-    pub fn of(error: &Error) -> Trouble {
-        if error.is("disk_full") || ["disk is full", "No space left"].iter().any(|sign| error.message.contains(sign)) { Trouble::Disk } else { Trouble::Other }
-    }
-}
-
-/// Runs checks on a snapshot, up to the first one that fails, and writes down what came out: only
-/// what says something about the snapshot. If the computer is in the way, it says why.
-pub fn work_off(project: &Project, slots: &Slots, job: &Job, stop: &Stop) -> Result<(), Trouble> {
-    let mut slot = None;
-    let trouble = |error: Error| {
-        eprintln!("{}: a check could not run: {error}", project.name);
-        Trouble::of(&error)
-    };
-    for check in &job.checks {
-        let mut tries = 0;
-        let outcome = loop {
-            tries += 1;
-            // Also between two checks, so that they don't depend on what the other one wrote.
-            let ready = project.read(|view| match &mut slot {
-                None => slots.take(view, job.tree, |tree| view.was_trunk(tree), stop).map(|new| slot = Some(new)),
-                Some(slot) => slot.fill(view, job.tree),
-            });
-            let outcome = match (ready, &slot) {
-                (Ok(()), Some(slot)) => run(slot, check, stop),
-                (ready, _) => not_run(ready.err()),
-            };
-            if stop.stopped() {
-                // Whatever came out, it is because of that.
-                return Ok(());
-            }
-            match outcome.ended {
-                Ended::NoDisk => return Err(Trouble::Disk),
-                Ended::NoMemory => return Err(Trouble::Memory),
-                Ended::NotRun => {
-                    // Is it this snapshot, or can nothing run here?
-                    slot = None;
-                    can_run(project, slots, stop).map_err(trouble)?;
-                    if tries == TRIES {
-                        break outcome;
-                    }
-                }
-                Ended::Passed | Ended::Failed | Ended::TimedOut | Ended::Stopped => break outcome,
-            }
-        };
-        let passed = write_down(project, job.tree, check, &outcome).map_err(trouble)?;
-        project.pause.lock().take();
-        if !passed {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
-/// Whether this computer can run anything at all: nothing, on trunk.
-fn can_run(project: &Project, slots: &Slots, stop: &Stop) -> Result<()> {
-    let nothing = Check { timeout_s: 60, ..Check::new("", "true") };
-    let slot = project.read(|view| slots.take(view, view.head()?.tree, |tree| view.was_trunk(tree), stop))?;
-    let outcome = run(&slot, &nothing, stop);
-    if outcome.passed() || stop.stopped() { Ok(()) } else { Err(err!("internal", "{} {}", outcome.detail, outcome.output)) }
-}
-
-fn not_run(error: Option<Error>) -> Outcome {
-    let why = error.map_or_else(String::new, |e| e.message.clone());
-    Outcome { ended: Ended::NotRun, seconds: 0.0, detail: format!("The hub could not run it: {why}"), output: String::new(), number: None, ran: None }
-}
-
-/// The computer is in the way, so checks wait, and try again after a while.
-#[derive(Clone, Copy, Debug)]
-pub struct Pause {
-    why: Trouble,
-    tries: u32,
-    until: Instant,
-}
+// --- What came out ---
 
 impl Project {
-    /// Waits longer each time, but never much longer than a person who has just made room.
-    pub fn pause_for(&self, why: Trouble) {
-        let mut pause = self.pause.lock();
-        let tries = match *pause {
-            // Several checks met the same trouble at the same time.
-            Some(now) if now.why == why && now.until > Instant::now() => return,
-            Some(now) => now.tries + 1,
-            None => 1,
-        };
-        let wait = Duration::from_millis(FIRST_PAUSE << tries.min(6)).min(Duration::from_secs(60));
-        *pause = Some(Pause { why, tries, until: Instant::now() + wait });
-    }
-
-    /// How long checks still have to wait. Zero means that they may try if it works again.
-    pub fn paused(&self) -> Option<Duration> {
-        self.pause.lock().map(|pause| pause.until.saturating_duration_since(Instant::now()))
-    }
-
-    /// What is wrong with this computer, for the person it belongs to. Nobody else can help.
+    /// What is wrong with a computer, for the person it belongs to. Nobody else can help.
     pub fn trouble(&self) -> Option<String> {
-        self.is_damaged().then(|| "The data of this project are damaged. Its page has a button that goes back to the last good copy.".into()).or_else(|| self.no_checks()).or_else(|| self.not_mirrored()).or_else(|| self.failing(LONG))
+        self.is_damaged().then(|| "The data of this project are damaged. Its page has a button that goes back to the last good copy.".into()).or_else(|| self.no_checks(None)).or_else(|| self.not_mirrored()).or_else(|| self.failing(LONG))
     }
 
-    /// The same, if nothing can land because of it.
-    pub fn no_checks(&self) -> Option<String> {
-        let pause = (*self.pause.lock())?;
-        let says = match pause.why {
-            Trouble::Disk => "Your disk is full. Make room, 2 GB are enough, and work goes on by itself.",
-            Trouble::Others => "This hub runs no checks, because they are programs of whoever wrote them. What needs one waits.",
-            // These often pass in a moment.
-            _ if pause.tries < 3 => return None,
-            Trouble::Memory => "Too much is open on your computer. Close something, and work goes on by itself.",
-            Trouble::Other => "Your computer can't try out anything new at the moment. It keeps trying by itself.",
-        };
-        Some(says.into())
+    /// The same, if nothing can land because of it, or nothing of `about`.
+    pub fn no_checks(&self, about: Option<&str>) -> Option<String> {
+        self.is_full().then(|| "The disk of the hub is full. Make room, 2 GB are enough, and work goes on by itself.".into()).or_else(|| self.memory.computers.trouble(about))
     }
 }
 
-const FIRST_PAUSE: u64 = if cfg!(debug_assertions) { 50 } else { 5_000 };
-
-pub fn write_down(project: &Project, tree: Hash, check: &Check, outcome: &Outcome) -> Result<bool> {
-    let passed = outcome.passed();
+/// Says also on which computer it was. What the hub knows already from the same job changes nothing: counted twice, one
+/// failure would be a second try.
+pub fn write_down(project: &Project, computer: &str, job: u64, check: &Check, work: &[SubmissionId], found: &Found) -> Result<()> {
+    let ids: Vec<i64> = work.iter().map(|id| id.0).collect();
+    let Found { tree, passed, .. } = *found;
+    let output = short(&found.output, OUTPUT);
     project.write(|tx| {
-        let output = [&*outcome.detail, &*outcome.output].join("\n");
-        tx.run(
-            "INSERT INTO check_runs (tree, name, run, passed, number, output, ms, forgotten, at, ran) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
-            (tree, &check.name, &check.run, passed, outcome.number, output.trim(), (outcome.seconds * 1000.0) as i64, now(), outcome.ran),
-        )?;
+        let is_new = tx.run(
+            "INSERT INTO check_runs (tree, name, run, passed, number, output, ms, forgotten, at, ran, computer, job, work) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT (job, name, run) WHERE job IS NOT NULL DO NOTHING",
+            (tree, &check.name, &check.run, passed, found.number, &output, (found.seconds * 1000.0).max(0.0) as i64, now(), found.ran, computer, job as i64, Json(ids)),
+        )? > 0;
+        if !is_new {
+            return Ok(());
+        }
         tx.ring(Topic::Landing);
         let other: Option<String> = tx.value("SELECT output FROM check_runs WHERE tree = ?1 AND name = ?2 AND run = ?3 AND passed <> ?4 LIMIT 1", (tree, &check.name, &check.run, passed))?;
         match other {
-            Some(other) => flaky(tx, check, if passed { &other } else { output.trim() }),
+            Some(other) => flaky(tx, check, if passed { &other } else { &output }),
             None => Ok(()),
         }
-    })?;
-    Ok(passed)
+    })
 }
+
+/// A computer sends 40 lines at most. That is about as much as this.
+const OUTPUT: usize = 16 << 10;
 
 /// Tasks that the hub itself adds. It isn't anybody.
 fn hub() -> Caller {
     Caller::default()
 }
 
-/// It failed and passed on the very same files. Nobody is to blame, but somebody should repair it.
+/// It fails by chance. Nobody is to blame, but somebody should repair it.
 fn flaky(tx: &Tx, check: &Check, output: &str) -> Result<()> {
     let title = is_flaky(check);
     // If the team said that it doesn't matter, it doesn't come up again.
     if tx.value::<i64>("SELECT 1 FROM tasks WHERE made_by = '' AND title = ?1 AND state <> 'done'", (&title,))?.is_none() {
-        let spec = format!("`{}` failed and passed on the very same files. Nothing was held up by it, but everybody waits longer. This is how it failed:\n\n{output}", check.run);
+        let spec = format!("`{}` failed, and passed with the very same work in it. Nothing was held up by it, but everybody waits longer. This is how it failed:\n\n{output}", check.run);
         tasks::add_one(tx, &hub(), &title, &spec)?;
     }
     Ok(())
@@ -450,18 +549,31 @@ pub fn repair(view: &View, check: &Check) -> Result<Option<(i64, bool)>> {
 }
 
 pub fn ask_for_repair(tx: &Tx, check: &Check, run: &CheckRun) -> Result<()> {
-    let spec = format!("`{}` fails on trunk itself. Work that has to pass it waits until this lands, so it comes first.\n\n{}", check.run, run.output);
+    let name = |run: &CheckRun| tx.value::<String>("SELECT name FROM computers WHERE id = ?1", (&run.computer,));
+    let passes = runs(tx, check, tx.head()?.tree)?.iter().filter(|run| run.passed).find_map(|run| name(run).transpose()).transpose()?;
+    let only = name(run)?.zip(passes).map_or(String::new(), |(fails, passes)| format!(" on {fails}, and passes on {passes}"));
+    let spec = format!("`{}` fails on trunk itself{only}. Work that has to pass it there waits until this lands, so it comes first.\n\n{}", check.run, run.output);
     let task = tasks::add_one(tx, &hub(), &format!("Trunk fails the check \"{}\"", check.name), &spec)?;
-    tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", (repairs(check), task.id.0.to_string()))?;
+    for (key, value) in [(repairs(check), task.id.0.to_string()), (format!("{ON}{}", check.name), run.computer.clone())] {
+        tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", (key, value))?;
+    }
     tasks::is_urgent(tx, task.id)
 }
 
-/// The task to repair trunk, if it is still there although trunk passes.
+/// On which computer trunk failed a check, in the settings.
+const ON: &str = "repairs on ";
+
+fn repairs_on(view: &View, check: &Check) -> Result<Option<String>> {
+    view.value("SELECT value FROM settings WHERE key = ?1", (format!("{ON}{}", check.name),))
+}
+
+/// The task to repair trunk, if it is still there although trunk passes. The computer where it failed has to say so, as
+/// long as it is there.
 pub fn is_repaired(view: &View, trunk: Hash) -> Result<Option<i64>> {
     for check in &view.project.policy().checks {
-        if let Some((task, true)) = repair(view, check)?
-            && runs(view, check, trunk)?.iter().any(|r| r.passed)
-        {
+        let Some((task, true)) = repair(view, check)? else { continue };
+        let on = repairs_on(view, check)?.filter(|on| view.project.memory.computers.is_there(on));
+        if runs(view, check, trunk)?.iter().any(|r| r.passed && on.as_ref().is_none_or(|on| *on == r.computer)) {
             return Ok(Some(task));
         }
     }
@@ -493,14 +605,24 @@ fn on_it(view: &View, check: &Check, but: &str) -> Result<Option<String>> {
 
 /// Why nothing lands at the moment, for somebody who can't do anything about it.
 pub fn held_up(view: &View, who: &str) -> Result<Option<String>> {
-    if let Some(trouble) = view.project.no_checks() {
+    if let Some(trouble) = view.project.no_checks(Some(who)) {
         return Ok(Some(trouble));
     }
-    let Some((check, _)) = red(view, view.head()?.tree)? else { return Ok(None) };
-    let Some((task, true)) = repair(view, &check)? else { return Ok(None) };
-    let task = view.task(TaskId(task))?;
-    let on_it = task.agent.as_deref().unwrap_or("nobody");
-    Ok((on_it != who).then(|| format!("Trunk fails the check \"{}\": {on_it} is on {}.", check.name, task.id)))
+    let trunk = view.head()?.tree;
+    let person: String = view.value("SELECT owner FROM agents WHERE name = ?1", (who,))?.unwrap_or_default();
+    let red = red(view, trunk)?;
+    for check in &view.project.policy().checks {
+        let Some((task, true)) = repair(view, check)? else { continue };
+        // Once somebody else has landed, it counts on until the computer where it failed says otherwise.
+        let on = repairs_on(view, check)?.and_then(|on| view.project.memory.computers.person_of(&on));
+        if on.as_ref() != Some(&person) && red.as_ref().is_none_or(|(red, _)| red.name != check.name) || passes_for(view, check, trunk, &person)? {
+            continue;
+        }
+        let task = view.task(TaskId(task))?;
+        let on_it = task.agent.as_deref().unwrap_or("nobody");
+        return Ok((on_it != who).then(|| format!("Trunk fails the check \"{}\": {on_it} is on {}.", check.name, task.id)));
+    }
+    Ok(None)
 }
 
 /// A failed check as its author needs it.
@@ -518,26 +640,4 @@ pub fn explain(view: &View, failure: &Failure, author: &str) -> Result<Reply> {
         "on_trunk": failure.red.then_some("Trunk fails it too."),
         "repair": on_it(view, check, author)?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_person_hears_of_trouble_that_stays() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = Project::open("test", &dir.path().join("test.db")).unwrap();
-        // Four checks at once meet the same trouble. That is one try.
-        (0..4).for_each(|_| project.pause_for(Trouble::Memory));
-        assert_eq!(project.trouble(), None);
-        for _ in 0..2 {
-            std::thread::sleep(project.paused().unwrap());
-            project.pause_for(Trouble::Memory);
-        }
-        assert!(project.trouble().unwrap().contains("Too much is open"));
-        // Nothing passes by itself on a full disk.
-        project.pause_for(Trouble::Disk);
-        assert!(project.trouble().unwrap().contains("disk"));
-    }
 }

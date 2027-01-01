@@ -1,6 +1,6 @@
 //! The way to trunk: merged, checked, and told how it went.
 
-use super::world::{ASKS, Agent, World};
+use super::world::{ASKS, Agent, COMPUTER, World};
 use knujia_core::objects::EMPTY_TREE;
 use knujia_hub::project::chain;
 use knujia_hub::rows::Change;
@@ -10,7 +10,6 @@ use knujia_core::objects::{Draft, Edits, FileRef, Kind};
 use knujia_core::commands::Call;
 use knujia_core::wire::Blobs;
 use knujia_hub::Topic;
-use knujia_hub::checking::Trouble;
 use serde_json::json;
 
 const CODE: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
@@ -133,7 +132,7 @@ fn work_of_which_a_file_is_lost_goes_back_and_the_others_land() {
     world.settled();
     assert_eq!(world.column("SELECT state FROM submissions WHERE id > 1"), ["failed", "landed"]);
     let news = ann.news();
-    assert!(news.contains("The hub could not run it") && news.contains("is not in the store"), "{news}");
+    assert!(news.contains("It could not be run") && news.contains("is not in the store"), "{news}");
 }
 
 #[test]
@@ -189,10 +188,11 @@ fn many_land_together_and_the_one_that_fails_is_found() {
         who.write(&match i { 5 => "bad5".into(), 11 | 17 => format!("half{i}"), _ => format!("f{i}") }, "x\n");
         who.land(&format!("Work {i}"));
     }
-    let _line = world.line();
+    let _line = world.line_with(1);
     world.settled();
+    // Of two that don't go together, the one that lands first is right.
     let failed = world.column("SELECT agent FROM submissions WHERE state = 'failed' ORDER BY id");
-    assert_eq!(failed, ["a5", "a17"]);
+    assert!(failed == ["a5", "a11"] || failed == ["a5", "a17"], "{failed:?}");
     assert_eq!(world.trunk().len(), 1 + 22);
     let runs = world.count("SELECT count(*) FROM check_runs");
     assert!(runs < 20, "{runs} runs for 24 landings");
@@ -602,7 +602,7 @@ fn trouble_with_the_computer(run: &str, sick: impl Fn(&World, &knujia_checks::Sl
 
 #[test]
 fn a_full_disk_holds_the_line_up_and_blames_nobody() {
-    trouble_with_the_computer("true", |_, slots| slots.keep_free(u64::MAX), "Your disk is full.", |_, slots| slots.keep_free(0));
+    trouble_with_the_computer("true", |_, slots| slots.keep_free(u64::MAX), "The disk of owner's ", |_, slots| slots.keep_free(0));
 }
 
 #[test]
@@ -868,6 +868,8 @@ fn what_is_said_meanwhile_comes_with_the_outcome() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("true");
     world.ran(None, &[(false, None)]);
+    // Nobody waits if no computer is there.
+    let _eva = world.computer("owner 2", "eva", 1);
     let (mut ann, mut pat) = (world.agent("ann"), world.person("pat"));
     ann.start("Numbers");
     ann.write("a.txt", "1\n");
@@ -890,6 +892,7 @@ fn what_is_said_meanwhile_comes_also_if_the_waiting_ends_without_an_outcome() {
     let world = World::with(&[("a.txt", CODE)]);
     world.check("true");
     world.ran(None, &[(false, None)]);
+    let _computer = world.computer(COMPUTER, "slots", 1);
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
     ann.start("Numbers");
     ann.write("a.txt", "1\n");
@@ -917,35 +920,40 @@ fn whoever_waits_for_the_outcome_wakes_up_when_it_comes_back() {
     ben.write("a.txt", &CODE.replace("one", "I"));
     assert!(ben.land("Roman").get("landed").is_some());
     state("open");
-    let since = world.project.bell.now();
-    let _line = world.line();
+    let computer = world.computer(COMPUTER, "slots", 1);
+    let since = world.project.memory.bell.now();
+    let _line = world.line_on(computer);
     let clock = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     let limit = std::time::Duration::from_secs(300);
-    let rang = clock.block_on(async { tokio::time::timeout(limit, world.project.bell.wait(&[Topic::Landing], since, tokio::time::Instant::now() + 2 * limit)).await });
+    let rang = clock.block_on(async { tokio::time::timeout(limit, world.project.memory.bell.wait(&[Topic::Landing], since, tokio::time::Instant::now() + 2 * limit)).await });
     assert!(rang.is_ok() && world.count("SELECT count(*) FROM submissions WHERE state = 'collided'") == 1);
 }
 
 #[test]
 fn land_waits_for_nothing_that_takes_long() {
-    let waits = |is_so: &dyn Fn(&World)| {
+    let waits = |somebody_checks: bool, is_so: &dyn Fn(&World)| {
         let world = World::with(&[("a.txt", CODE)]);
         world.check("true");
         world.ran(None, &[(false, None)]);
         is_so(&world);
+        let _computer = somebody_checks.then(|| world.computer(COMPUTER, "slots", 1));
         let mut ann = world.agent("ann");
         ann.start("Numbers");
         ann.write("a.txt", "1\n");
         !ann.send("first", "land", json!({ "summary": "One", "why": "-" })).unwrap().until.is_empty()
     };
-    assert!(waits(&|_| {}));
-    let long: [(&str, &dyn Fn(&World)); 4] = [
+    assert!(waits(true, &|_| {}));
+    assert!(!waits(false, &|_| {}));
+    let long: [(&str, &dyn Fn(&World)); 3] = [
         ("a check", &|world| world.project.write(|tx| tx.run("UPDATE check_runs SET ms = 21000", ()).map(drop)).unwrap()),
         ("a review", &|world| world.rules(json!({ "approvals": 1 }))),
-        ("a repair", &|world| world.ran(None, &[(false, None)])),
-        ("the computer", &|world| world.project.pause_for(Trouble::Other)),
+        ("a repair", &|world| {
+            world.once_it_passed();
+            world.ran(None, &[(false, None)]);
+        }),
     ];
     for (what, is_so) in long {
-        assert!(!waits(is_so), "{what}");
+        assert!(!waits(true, is_so), "{what}");
     }
 }
 

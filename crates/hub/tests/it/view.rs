@@ -56,8 +56,12 @@ fn what_landed_for_one_task_is_one_thing() {
     let task: i64 = task["task"].as_str().unwrap().split(' ').next().unwrap().trim_start_matches('T').parse().unwrap();
     let [a, b, c, d] = ["It finds words", "Tidier", "It finds names", "Faster"].map(|says| made(&world, says, "", json!({}), now()));
     sql(&world, &format!("UPDATE changes SET task = {task} WHERE id IN ({}, {})", a.0, c.0));
-    let done = || world.project.today(0).unwrap().done.into_iter().map(|d| (d.title, d.all, d.changes.iter().map(|c| c.id).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let done = || world.project.today(0).unwrap().done.into_iter().map(|d| (d.title, d.sum.changes, d.changes.iter().map(|c| c.id).collect::<Vec<_>>())).collect::<Vec<_>>();
     assert_eq!(done(), [("Faster".into(), 1, vec![d]), ("Search finds everything".into(), 2, vec![c, a]), ("Tidier".into(), 1, vec![b])]);
+    // Its lines are those of all its changes, whether they have been counted yet or not.
+    sql(&world, &format!("UPDATE changes SET added = 10 * id, removed = NULL WHERE task = {task}"));
+    let sum = world.project.today(0).unwrap().done[1].sum;
+    assert_eq!((sum.added, sum.removed), (10 * (a.0 + c.0), 0));
     // A title that was cut has its end in the text.
     sql(&world, &format!("UPDATE tasks SET title = 'Search finds every…', spec = 'Search finds everything, also names' || char(10) || 'More.' WHERE id = {task}"));
     assert_eq!(done()[1].0, "Search finds everything, also names");
@@ -366,7 +370,7 @@ fn a_team_is_its_people_each_with_their_agents_and_what_they_made() {
     let members = world.project.members().unwrap();
     let drawn: Vec<_> = members.iter().map(|m| (m.person.as_ref().unwrap().name.as_str(), m.sum.changes, m.sum.added, m.agents.iter().map(|a| (a.face.name.as_str(), a.does.as_str(), a.changes)).collect::<Vec<_>>())).collect();
     // Whoever is at work stands before whoever has made more.
-    assert_eq!(drawn, [("mia", 3, 5, vec![("cam", "", 1)]), ("pat", 2, 12, vec![("bob", "Tidy up", 0), ("ann", "", 1)])]);
+    assert_eq!(drawn, [("mia", 3, 5, vec![("cam", "", 1)]), ("pat", 2, 12, vec![("bob", "Tidy up", 0), ("ann", "", 1)]), ("owner", 0, 0, vec![])]);
     assert!(members.iter().all(|m| m.person.as_ref().unwrap().n.is_none()));
 }
 
@@ -395,4 +399,21 @@ fn a_hundred_messages_full_of_names_are_there_at_once() {
     let started = std::time::Instant::now();
     assert_eq!(world.project.talk("pat", None).unwrap().parts.len(), 1);
     assert!(started.elapsed().as_secs_f32() < 2.0, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_fold_reads_only_its_own_messages_even_beyond_a_hundred() {
+    let world = World::new();
+    let [mut ann, mut bob, mut pat] = [world.agent("ann"), world.agent("bob"), world.person("pat")];
+    ann.save();
+    bob.save();
+    pat.save();
+    for i in 1..=135 {
+        ann.ok("say", json!({ "text": format!("@bob Message {i}") }));
+    }
+    let lines = world.project.fold("pat", MessageId(10), MessageId(125)).unwrap();
+    assert_eq!(lines.len(), 116);
+    assert_eq!((lines.first().unwrap().id, lines.last().unwrap().id), (MessageId(10), MessageId(125)));
+    let read = |id: i64| world.project.read(|view| view.value::<i64>("SELECT 1 FROM receipts WHERE agent = 'pat' AND message = ?1 AND read IS NOT NULL", (id,))).unwrap().is_some();
+    assert_eq!([1, 9, 10, 60, 125, 126, 135].map(read), [false, false, true, true, true, false, false]);
 }

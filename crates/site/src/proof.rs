@@ -2,8 +2,7 @@
 
 use crate::assets::{SCENE_CSS, SCENE_JS};
 use crate::people::{look, thread};
-use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
-use axum::http::HeaderName;
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderName, VARY};
 use axum::response::{IntoResponse, Response};
 use knujia_hub::view::{Landed, Media, Proof, short};
 use maud::{Html, html};
@@ -15,7 +14,7 @@ const RULES: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsa
 
 /// Sends what an agent made. Only a scene is a page. A picture or a clip stays one, whatever is in it.
 pub fn serve(kind: &'static str, data: &Arc<[u8]>) -> Response {
-    let own = [(CONTENT_SECURITY_POLICY, RULES), (HeaderName::from_static("x-content-type-options"), "nosniff"), (CACHE_CONTROL, "private, max-age=31536000, immutable")];
+    let own = [(CONTENT_SECURITY_POLICY, RULES), (HeaderName::from_static("x-content-type-options"), "nosniff"), (CACHE_CONTROL, "private, max-age=31536000, immutable"), (VARY, "sec-fetch-dest")];
     if kind != "text/html" {
         return ([(CONTENT_TYPE, kind)], own, data.to_vec()).into_response();
     }
@@ -39,7 +38,7 @@ fn raw(html: &str) -> Html {
 
 fn src(base: &str, c: &Landed, media: &Media) -> String {
     let which = if matches!(&c.proof, Some(Proof::Pair(before, _)) if before == media) { "before" } else { "now" };
-    format!("{base}/proof/{}/{which}", c.id.0)
+    format!("{base}/proof?of={}&which={which}", c.id.0)
 }
 
 /// So many letters of a sentence can be read on a small picture. All of it stands on its page.
@@ -60,10 +59,10 @@ pub fn stage(base: &str, c: &Landed, small: bool) -> Html {
         Some(Proof::Pair(..)) => "stage shown pair",
         _ => "stage",
     };
-    let scene = matches!(c.proof, Some(Proof::Scene(_))).then(|| format!("{base}/proof/{}/now", c.id.0));
+    let scene = matches!(c.proof, Some(Proof::Scene(_))).then(|| format!("{base}/proof?of={}&which=now", c.id.0));
     html! {
         @if small || inside.is_some() {
-            div class=(class) style={ "--agent:" (thread(&c.who.name, c.who.n)) } data-scene=[&scene] data-title=[scene.as_ref().map(|_| &c.title)] {
+            div class=(class) data-key=[(!small).then_some("stage")] style={ "--agent:" (thread(&c.who.name, c.who.n)) } data-scene=[&scene] data-title=[scene.as_ref().map(|_| &c.title)] {
                 // Until a scene says that it works, and if there is nothing to show, its maker stands there.
                 @if small && (scene.is_some() || inside.is_none()) { (look(&c.who, "large", None)) }
                 @if !small { span class="maker" { (look(&c.who, "large stands", Some(&format!("{} made this", c.who.name)))) } }

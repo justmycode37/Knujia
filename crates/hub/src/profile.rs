@@ -3,8 +3,10 @@
 
 use crate::counts::Sum;
 use crate::hub::Hub;
+use crate::outside::outside;
 use crate::people::{People, Place, Role};
 use crate::project::View;
+use crate::rows::Change;
 use crate::view::{Face, Faces, Landed, change};
 use knujia_core::{Result, err};
 use knujia_core::ids::ChangeId;
@@ -63,7 +65,7 @@ fn listed(db: &Connection, rest: &str, by: Option<&str>, params: impl Params) ->
             true if by == Some(&*owner) => Role::Owner,
             true => Role::Team,
         };
-        let place = Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, file: row.get(4)? };
+        let place = Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: false, file: row.get(4)? };
         Ok(Listed { place, says: row.get(6)?, hearts: row.get::<_, i64>(7)? as usize, is_liked: row.get(8)? })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -74,6 +76,12 @@ impl People {
     pub fn explore(&self, by: Option<&str>) -> Result<Vec<Listed>> {
         let order = "AND p.since IS NOT NULL ORDER BY (SELECT count(*) FROM hearts WHERE project = p.id AND at > ?2) DESC, hearts DESC, p.id DESC LIMIT ?3";
         self.read(|db| listed(db, order, by, (by, now() - LATELY, MANY)))
+    }
+
+    /// The same about a single one.
+    pub fn one(&self, place: &Place, by: Option<&str>) -> Result<Listed> {
+        let found = self.read(|db| listed(db, "AND p.id = ?2", by, (by, place.id)))?.pop();
+        found.ok_or_else(|| err!("not_found", "It isn't there any more.").status(404))
     }
 
     /// Somebody likes a project that they have found, or doesn't any more.
@@ -108,7 +116,7 @@ impl Hub {
         let mut agents: HashMap<String, (Face, i64)> = HashMap::new();
         for (p, _) in projects.iter().filter(|(_, sum)| sum.changes > 0).take(OPENED) {
             // One that is damaged doesn't hide the others.
-            let Ok(here) = self.enter(&p.place).and_then(|project| project.read(|view| agents_of(view, name, p.place.begins()))) else { continue };
+            let Ok(here) = self.reach(&p.place).and_then(|project| project.read(|view| agents_of(view, name, p.place.begins()))) else { continue };
             for (face, n) in here {
                 agents.entry(face.name.clone()).or_insert((face, 0)).1 += n;
             }
@@ -126,11 +134,15 @@ impl Hub {
         })?;
         let (mut all, mut left) = (vec![], OF_A_DAY);
         for Listed { place, .. } in places {
-            let made = self.enter(&place).and_then(|project| {
+            let made = self.reach(&place).and_then(|project| {
                 project.read(|view| {
                     let people = Faces::read(view)?;
-                    let changes = view.all("WHERE day = ?1 AND person = ?2 AND id >= ifnull(?3, 0) AND kind <> 'start' ORDER BY id DESC LIMIT ?4", (day, person, place.begins(), left as i64))?;
-                    Ok(changes.iter().map(|c| (change(&people, c), c.added.zip(c.removed))).collect::<Vec<_>>())
+                    let changes = view.all("WHERE day = ?1 AND person = ?2 AND id > ifnull(?3, 0) AND kind <> 'start' ORDER BY id DESC LIMIT ?4", (day, person, place.begins(), left as i64))?;
+                    let known = |c: Change| match place.begins() {
+                        Some(begins) => outside(view, c, begins),
+                        None => Ok(c),
+                    };
+                    changes.into_iter().map(|c| known(c).map(|c| (change(&people, &c), c.added.zip(c.removed)))).collect::<Result<Vec<_>>>()
                 })
             });
             let made = made.unwrap_or_default();

@@ -2,28 +2,13 @@
 
 mod serve;
 
-use knujia::{cli, guide, hook, host, mcp, person, setup};
+use knujia::{cli, guide, hook, host, mcp, person, programs, setup};
 
 use knujia_core::commands::{self, Command};
-use knujia_core::reply::render;
 use knujia_core::{Result, VERSION, reply};
 
-/// What there is besides the commands of the hub. A person needs none of it: for them it is
-/// `knujia` and nothing else. And `mcp` and `hook` are called by programs.
-const SETUP: &[(&str, &str)] = &[
-    ("init", "Make this directory a project, with the history it has in Git. With --yes also connect."),
-    ("connect", "Tell the agent programs on this computer about Knujia, for this project, and land that."),
-    ("disconnect", "Take that out again, and land that."),
-    ("open", "Show the website to the person. --print gives its address instead."),
-    ("guide", "What agents need to know. knujia guide proof: how to show a person what became better."),
-    ("login", "Use the same hub on another computer. It says how."),
-    ("logout", "Sign out every other computer and browser of this person, when one is lost."),
-    ("serve", "Be the hub. Needed only for one that others reach: --public https://<name> --front <file>."),
-    ("restore", "Go back to the last good copy of a project, when its data is damaged."),
-    ("stop", "Stop the hub on this computer. It starts again when somebody needs it."),
-];
-
 fn main() {
+    _ = knujia_client::OURS.set(programs::ours);
     if let Err(error) = run(std::env::args().skip(1).collect()) {
         eprintln!("{}", cli::render_error(&error));
         std::process::exit(1);
@@ -48,17 +33,19 @@ fn run(mut words: Vec<String>) -> Result<()> {
         return Ok(());
     }
     match name.as_str() {
-        "init" => cli::say(&render(&setup::init(&words)?.into())),
-        "connect" => cli::say(&render(&setup::connect(&words)?.into())),
-        "disconnect" => cli::say(&render(&setup::disconnect()?.into())),
-        "open" => cli::say(&render(&match host::open(words.iter().any(|w| w == "--print"))? {
+        "init" => cli::reply(setup::init(&words)?),
+        "connect" => cli::reply(setup::connect(&words)?),
+        "disconnect" => cli::reply(setup::disconnect()?),
+        "open" => cli::reply(match host::open(&words)? {
             None => reply! { "open": "in the browser" },
             Some(link) => reply! { "open_this": link },
-        }.into())),
-        "login" => cli::say(&render(&host::login(&words)?.into())),
-        "logout" => cli::say(&render(&host::logout()?.into())),
-        "restore" => cli::say(&render(&serve::restore(&words)?.into())),
-        "stop" => cli::say(&render(&host::stop()?.into())),
+        }),
+        "login" => cli::reply(host::login(&words)?),
+        "invite" => cli::reply(host::invite()?),
+        "join" => cli::reply(host::join(&words)?),
+        "logout" => cli::reply(host::logout()?),
+        "restore" => cli::reply(serve::restore(&words)?),
+        "stop" => cli::reply(host::stop()?),
         "serve" => serve::serve(&words)?,
         "guide" => cli::say(if words.first().is_some_and(|w| w == "proof") { guide::PROOF } else { guide::GUIDE }),
         "mcp" => mcp::serve()?,
@@ -79,6 +66,6 @@ fn command(name: &str) -> Option<&'static Command> {
 
 /// About one word, or about all of them.
 fn help(name: &str) -> String {
-    let rare = SETUP.iter().find(|(rare, _)| *rare == name).map(|(name, about)| format!("knujia {name}\n\n{about}"));
-    command(name).map(cli::help_for).or(rare).unwrap_or_else(|| cli::help(SETUP))
+    let rare = cli::SETUP.iter().find(|(rare, _)| *rare == name).map(|(name, about)| format!("knujia {name}\n\n{about}"));
+    command(name).map(cli::help_for).or(rare).unwrap_or_else(cli::help)
 }

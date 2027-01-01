@@ -1,8 +1,9 @@
 //! Looks after the directories on this computer, whatever hub they belong to. It saves what agents do
-//! while they do it, so that nothing depends on them calling anything. And it does the work of their
-//! commands: it knows what has changed, so it needn't look at every file.
+//! while they do it, so that nothing depends on them calling anything. It does the work of their
+//! commands: it knows what has changed, so it needn't look at every file. And it runs the checks of their projects.
 
-use crate::connection::{Connection, new_id};
+use crate::checks::{self, Checks};
+use crate::connection::{Connection, is_there, new_id};
 use crate::desk::Errand;
 use crate::program::Program;
 use crate::{Answer, Me, agents_dir, local, known_token, project_of};
@@ -17,13 +18,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How often it looks.
-const LOOK: Duration = Duration::from_millis(500);
+const LOOK: Duration = Duration::from_millis(if cfg!(debug_assertions) { 100 } else { 500 });
 /// Looking at a large directory takes a while. It may use this part of the time, unless edits would
 /// wait for longer than a pause.
 const SHARE: u32 = 30;
 /// How long to wait for a burst of writes to end, before a person's folder asks for the newest
 /// trunk again, and before something that failed is tried again.
 const PAUSE: Duration = Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 5000 });
+/// How long nobody asks a hub that sleeps whether there is something new.
+pub const SLEEPS: Duration = Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 300 });
 
 /// How many commands may work on one directory at the same time. Those who wait count too.
 const AT_ONCE: usize = 100;
@@ -31,8 +34,8 @@ const AT_ONCE: usize = 100;
 /// Ends when it is dropped.
 pub struct Keeper {
     all: Arc<All>,
-    stop: Option<Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    /// Who drops this stops it.
+    thread: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
 }
 
 /// The directories that it looks after.
@@ -44,12 +47,23 @@ struct All {
 impl Keeper {
     /// Looks after all projects on this computer.
     pub fn start(home: PathBuf) -> Keeper {
+        // If this doesn't work, checks that can't begin try it again.
+        _ = checks::have_number(&home);
         let (stop, stopped) = channel();
         let all = Arc::new(All { home, open: Mutex::default() });
         let shared = all.clone();
         local::is_a_hub();
         let thread = std::thread::spawn(move || run(&shared, &stopped));
-        Keeper { all, stop: Some(stop), thread: Some(thread) }
+        Keeper { all, thread: Mutex::new(Some((stop, thread))) }
+    }
+
+    /// Nothing that it has started runs any more when this returns.
+    pub fn end(&self) {
+        let running = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((stop, thread)) = running {
+            drop(stop);
+            _ = thread.join();
+        }
     }
 
     /// Does what `POST /api/here/<command>` asks for. It takes as long as the command, and asks the
@@ -88,10 +102,7 @@ pub fn ask(link: &Connection, dir: &Path, errand: &Errand, id: &str) -> Result<A
 
 impl Drop for Keeper {
     fn drop(&mut self) {
-        self.stop = None;
-        if let Some(thread) = self.thread.take() {
-            _ = thread.join();
-        }
+        self.end();
     }
 }
 
@@ -126,12 +137,15 @@ impl All {
 struct Kept {
     me: Arc<Me>,
     next: Instant,
+    /// The last look has left nothing to do, so the next one can wait until something happens.
+    done: bool,
     /// The edits at the last look, and since when they haven't been sent.
     seen: Edits,
     since: Option<Instant>,
     /// The edits that the hub was told of last, and when that was.
     sent: Edits,
     asked: Option<Instant>,
+    program: Option<Program>,
     /// The hub knows that this one has ended.
     gone: Option<Program>,
     /// It has got, or is getting, what is installed in the person's folder.
@@ -142,9 +156,12 @@ struct Kept {
 fn run(all: &Arc<All>, stopped: &Receiver<()>) {
     let mut hubs: HashMap<String, SyncSender<Vec<PathBuf>>> = HashMap::new();
     let (busy, done) = channel::<()>();
+    let mut checks = Checks::default();
     while stopped.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
         let mut there: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for (dir, config) in folders(&all.home) {
+        let folders = folders(&all.home);
+        checks.follow(&all.home, &folders);
+        for (dir, config) in folders {
             let agents = agents(&dir);
             there.entry(config.hub).or_default().extend(agents.chain([dir]));
         }
@@ -166,7 +183,7 @@ fn run(all: &Arc<All>, stopped: &Receiver<()>) {
             }
         }
     }
-    drop((hubs, busy));
+    drop((hubs, busy, checks));
     // Not for ever: a hub elsewhere may never answer. Whatever is cut off is as after a crash.
     _ = done.recv_timeout(PAUSE);
 }
@@ -181,7 +198,7 @@ fn look_after(all: &All, hub: &str, turns: &Receiver<Vec<PathBuf>>) {
             if at.elapsed() < PAUSE {
                 continue;
             }
-            away = (!local::is_there(hub)).then(Instant::now);
+            away = (!is_there(hub)).then(Instant::now);
             if away.is_some() {
                 continue;
             }
@@ -195,13 +212,18 @@ fn look_after(all: &All, hub: &str, turns: &Receiver<Vec<PathBuf>>) {
             if !kept.contains_key(&dir)
                 && let Ok(me) = all.get(&dir)
             {
-                kept.insert(dir.clone(), Kept { me, next: Instant::now(), seen: Edits::new(), since: None, sent: Edits::new(), asked: None, gone: None, brought: false });
+                kept.insert(dir.clone(), Kept { me, next: Instant::now(), done: false, seen: Edits::new(), since: None, sent: Edits::new(), asked: None, program: None, gone: None, brought: false });
             }
             let Some(kept) = kept.get_mut(&dir).filter(|kept| kept.next <= Instant::now()) else { continue };
             let start = Instant::now();
             let looked = kept.look().and_then(|()| kept.is_anybody_there());
             kept.next = Instant::now() + if looked.is_ok() { PAUSE.min(start.elapsed() * SHARE) } else { PAUSE };
             let Err(error) = looked else { continue };
+            // Trunk stands still meanwhile, and every question costs the hub something.
+            if ["asleep", "used_up", "broken", "too_often"].iter().any(|code| error.is(code)) {
+                kept.next = Instant::now() + SLEEPS;
+                continue;
+            }
             if error.is("hub_down") {
                 (away, kept.next) = (Some(Instant::now()), Instant::now());
                 break;
@@ -210,6 +232,10 @@ fn look_after(all: &All, hub: &str, turns: &Receiver<Vec<PathBuf>>) {
             if error.status == 401 {
                 all.forget(&dir);
                 kept.me = all.get(&dir).unwrap_or_else(|_| kept.me.clone());
+                // Elsewhere every question costs something, and most often nothing has changed.
+                if !local::is_local(hub) {
+                    kept.next = Instant::now() + SLEEPS;
+                }
             }
         }
     }
@@ -218,10 +244,19 @@ fn look_after(all: &All, hub: &str, turns: &Receiver<Vec<PathBuf>>) {
 impl Kept {
     fn look(&mut self) -> Result<()> {
         let desk = &self.me.desk;
-        let (edits, has_files) = {
+        let recently = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < PAUSE);
+        // A person's folder follows trunk.
+        let follows = self.me.agent.is_none() && !recently(self.asked);
+        if !desk.folder.take_news() && self.done && !follows {
+            return Ok(());
+        }
+        self.done = false;
+        self.program = Program::of(&self.me.dir);
+        let (edits, left_out, has_files) = {
             // If somebody has the directory, a command is about to save it.
             let Ok(mut folder) = desk.folder.lock(Duration::ZERO) else { return Ok(()) };
-            (folder.scan(None)?.edits, folder.workspace().is_some())
+            let found = folder.scan(None)?;
+            (found.edits, found.left_out, folder.workspace().is_some())
         };
         // Its files say where things go. This can take minutes, and the others can't wait for it.
         if has_files
@@ -231,8 +266,9 @@ impl Kept {
             let me = self.me.clone();
             std::thread::spawn(move || me.desk.folder.bring());
         }
-        let recently = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < PAUSE);
-        if edits == self.sent && (self.me.agent.is_some() || recently(self.asked)) {
+        if edits == self.sent && !follows && desk.later.is_empty() {
+            // What can't leave may only wait for a key, and nothing happens here when that comes.
+            self.done = left_out.is_empty();
             return Ok(());
         }
         let settled = edits == self.seen;
@@ -241,7 +277,6 @@ impl Kept {
         if !settled && recently(self.since) {
             return Ok(());
         }
-        // A person's folder follows trunk.
         desk.trip(Errand { aside: true, ..Errand::keep() }, &new_id())?;
         (self.sent, self.since, self.asked) = (std::mem::take(&mut self.seen), None, Some(Instant::now()));
         // To the hub, edits are a sign of life. These may be the last ones of somebody who is gone.
@@ -250,12 +285,12 @@ impl Kept {
     }
 
     fn is_anybody_there(&mut self) -> Result<()> {
-        if let Some(program) = Program::of(&self.me.dir)
-            && self.gone.as_ref() != Some(&program)
+        if let Some(program) = &self.program
+            && self.gone.as_ref() != Some(program)
             && program.is_gone()
         {
             self.me.desk.say_gone()?;
-            self.gone = Some(program);
+            self.gone = Some(program.clone());
         }
         Ok(())
     }
@@ -279,6 +314,6 @@ pub fn folders(home: &Path) -> Vec<(PathBuf, Config)> {
 }
 
 /// The directories of the agents of a person's folder.
-fn agents(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+pub fn agents(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     list(agents_dir(folder)).filter(|dir| dir.join(".knujia/config.json").exists())
 }

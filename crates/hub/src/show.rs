@@ -7,20 +7,23 @@
 //! story   why code is the way it is
 //! edits   what somebody changed, in words or line by line
 //! things  the project, an agent, everything that has an id
+//! points  what a message points at
 //! search  anything else
 //! index   where to look        words   what is found by what
-//! address the same for whoever comes by address
+//! address the same for whoever comes by address          sheet   and for a page
 //! ```
 
 mod address;
 mod code;
 pub mod edits;
 pub mod index;
+pub mod points;
 mod search;
+pub mod sheet;
 mod story;
 mod things;
 pub mod users;
-mod words;
+pub mod words;
 
 // The parts share these: `use super::*`.
 use crate::hub::{Caller, Ctx};
@@ -34,10 +37,11 @@ use edits::call;
 use index::{Index, Kind as Rows};
 use knujia_code::{Kind, Symbol};
 use knujia_core::commands::Show;
-use knujia_core::diff::is_text;
+use knujia_core::diff::{MAX_TEXT, is_text};
 use knujia_core::ids::*;
 use knujia_core::objects::{EMPTY_TREE, Node, Source, diff_trees, find};
 use knujia_core::reply::{Reply, quoted, render, short, some};
+use knujia_core::sealed::shown;
 use knujia_core::time::ago;
 use knujia_core::wire::Read;
 use knujia_core::{Error, Hash, Result, err, reply};
@@ -48,7 +52,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-pub use things::change_line;
+pub use things::{change_line, change_lines};
 
 /// The first and the last of some lines. They count from 1.
 type Lines = std::ops::RangeInclusive<usize>;
@@ -70,7 +74,7 @@ pub fn show(ctx: &Ctx, a: &Show) -> Result<Reply> {
     let a = if a.path.is_some() && a.what.as_deref() == Some("trunk") { &on_trunk } else { a };
     let what = a.what.as_deref().or(a.path.as_deref()).or(a.at.as_deref()).unwrap_or_default().trim();
     // Glance and `show me` never read the search index.
-    if !matches!(what, "" | "." | "/" | "me" | "chat") {
+    if !matches!(what, "" | "." | "/" | "me" | "chat" | "team") {
         // Usually there is nothing to do, or a few files. The rest is up to `tick`.
         project.index.catch_up(project, Duration::from_millis(200))?;
     }
@@ -142,7 +146,7 @@ impl File {
 impl<'a> Look<'a> {
     fn new(view: &'a View<'a>, who: &'a Caller, a: &Show) -> Result<Look<'a>> {
         let Version { tree, upto, .. } = version(view, a.at.as_deref().unwrap_or(&who.name))?;
-        let (index, versions) = (&view.project.index, &view.project.versions);
+        let (index, versions) = (&view.project.index, &view.versions);
         let known = index.tree()?;
         let differ = if view.has(known, true)? { diff_trees(view, known, tree)? } else { vec![] };
         let fresh = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
@@ -188,7 +192,12 @@ impl<'a> Look<'a> {
 
     fn file_in(&self, tree: Hash, path: &str) -> Result<Option<File>> {
         let Some(file) = find(self.view, tree, path)? else { return Ok(None) };
-        Ok(Some(File { path: path.into(), hash: file.hash, text: self.view.blob(file.hash)? }))
+        Ok(Some(File { path: path.into(), hash: file.hash, text: shown(self.view, file)? }))
+    }
+
+    /// Whether a file is none of those that take a lot of memory. That is known without reading it.
+    fn is_small(&self, tree: Hash, path: &str) -> Result<bool> {
+        Ok(find(self.view, tree, path)?.map_or(Ok(0), |f| self.view.size(f.hash))? <= MAX_TEXT as u64)
     }
 
     /// The contents of files, until it is enough, and whether some were left out. What is huge has
@@ -203,7 +212,7 @@ impl<'a> Look<'a> {
                 continue;
             }
             left = left.saturating_sub(size);
-            files.push(File { path: path.clone(), hash: file.hash, text: self.view.blob(file.hash)? });
+            files.push(File { path: path.clone(), hash: file.hash, text: shown(self.view, file)? });
         }
         Ok((files, left_out))
     }
@@ -267,6 +276,8 @@ pub struct Version {
     /// What it was made from, if it is somebody's work.
     pub since: Option<Hash>,
     pub work: Option<WorkspaceId>,
+    /// In which work it was made, also if it is only a state of it.
+    pub made_in: Option<WorkspaceId>,
     /// What it has of the edits of people.
     pub taken: Vec<i64>,
 }
@@ -276,17 +287,17 @@ pub fn version(view: &View, what: &str) -> Result<Version> {
     let what = what.trim();
     // What it was made from may never have been on trunk, such as the step before it.
     if let Some(work) = what.strip_prefix("before:").filter(|work| parse_ref(work).is_some())
-        && let Version { since: Some(tree), upto, .. } = version(view, work)?
+        && let Version { since: Some(tree), upto, made_in, .. } = version(view, work)?
     {
-        return Ok(Version { tree, upto, since: None, work: None, taken: vec![] });
+        return Ok(Version { tree, upto, since: None, work: None, made_in, taken: vec![] });
     }
     let work = things::agent_named(view, what)?.map(|agent| work::current(view, &agent.name)).transpose()?;
-    let of_work = |w: Workspace| Version { tree: w.tree, upto: w.base, since: Some(w.base_tree), work: Some(w.id), taken: w.taken.0 };
+    let of_work = |w: Workspace| Version { tree: w.tree, upto: w.base, since: Some(w.base_tree), work: Some(w.id), made_in: Some(w.id), taken: w.taken.0 };
     Ok(match (parse_ref(what), work) {
         (_, Some(Some(w))) => of_work(w),
-        (Some(Ref::Submission(id)), _) => view.submission(id).map(|s| Version { tree: s.tree, upto: s.base, since: Some(s.base_tree), work: Some(s.workspace), taken: s.taken.0 })?,
+        (Some(Ref::Submission(id)), _) => view.submission(id).map(|s| Version { tree: s.tree, upto: s.base, since: Some(s.base_tree), work: Some(s.workspace), made_in: Some(s.workspace), taken: s.taken.0 })?,
         (Some(Ref::Workspace(id)), _) => of_work(view.workspace(id)?),
-        (Some(Ref::Checkpoint(id)), _) => view.checkpoint(id).map(|k| Version { tree: k.tree, upto: k.base, since: None, work: None, taken: k.taken.0 })?,
+        (Some(Ref::Checkpoint(id)), _) => view.checkpoint(id).map(|k| Version { tree: k.tree, upto: k.base, since: None, work: None, made_in: Some(k.workspace), taken: k.taken.0 })?,
         (found, work) => {
             let change = match found {
                 Some(Ref::Change(id)) => view.get_change(id)?,
@@ -298,7 +309,7 @@ pub fn version(view: &View, what: &str) -> Result<Version> {
                 })?,
             };
             // Somebody without work has edited nothing.
-            Version { tree: change.tree, upto: change.id, since: work.is_some().then_some(change.tree), work: None, taken: vec![] }
+            Version { tree: change.tree, upto: change.id, since: work.is_some().then_some(change.tree), work: None, made_in: None, taken: vec![] }
         }
     })
 }
@@ -309,6 +320,7 @@ fn answer(look: &mut Look, what: &str) -> Result<Reply> {
     let bare = names::in_project(&look.who.name, what);
     match what {
         "" | "." | "/" => return things::glance(look),
+        "team" => return things::team(look),
         "me" => return things::agent(look, &look.who.name),
         "chat" => return things::chat(look, None),
         _ if let Some(before) = what.strip_prefix("chat:").and_then(|id| id.parse().ok()) => return things::chat(look, Some(before)),
@@ -325,8 +337,8 @@ fn answer(look: &mut Look, what: &str) -> Result<Reply> {
     if let Some((path, rest)) = bare.split_once(':').filter(|(_, rest)| !rest.starts_with(':'))
         && let Some(path) = code::named(look, path)?.into_iter().next()
     {
-        if let Some(lines) = code::lines(look, &path, rest)? {
-            return Ok(lines);
+        if let Some(lines) = code::range(rest) {
+            return code::lines(look, &path, lines);
         }
         look.within = path;
         return code::called(look, rest)?.map_or_else(|| search::search(look, rest), Ok);

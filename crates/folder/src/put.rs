@@ -8,8 +8,9 @@
 use crate::disk::{self, Stat, Way, What};
 use crate::index::{Dir, Entry, Index, Intent, Now, Place, Step};
 use crate::watch::Dirty;
+use crate::waits::Waits;
 use crate::{Own, Put, bring, private, scan};
-use knujia_core::objects::{FileRef, missing};
+use knujia_core::objects::{FileRef, Kind, missing};
 use knujia_core::paths::{MOST_DIRS, fold_name};
 use knujia_core::wire::Blobs;
 use knujia_core::{Hash, Result, err, fail};
@@ -30,6 +31,12 @@ pub struct Mover<'a> {
     /// Another directory of the same project.
     pub other: Option<&'a Path>,
     pub is_persons: bool,
+    /// What stays out until its person says yes.
+    pub waits: &'a Waits,
+    /// Whether secrets are sealed before they leave the directory.
+    pub seals: bool,
+    /// What was sealed. Only its owner gets to read it.
+    pub opened: &'a Blobs,
     /// Where things went that were in the way.
     pub kept: &'a mut Option<PathBuf>,
     /// New files wait in `new`, under their path. What was taken away lies next to it, under the
@@ -124,7 +131,7 @@ impl Mover<'_> {
             let same = match (disk::stat(dir, name)?, now) {
                 (Some((What::File(kind), stat)), Some(now)) => kind == now.file.kind && now.stat == Some(stat) || !disk::is_strange(dir, name, &[Some(now.file)])?,
                 // What would never be sent anyway may go: it is ignored, or can't be stored.
-                (Some((What::File(_), _)), None) => scan::is_ignored(self.root, path, &private) || disk::read(dir, name).map_or(true, |found| found.map(|(file, _)| file) == *after),
+                (Some((What::File(_), _)), None) => scan::is_ignored(self.root, path, &private, self.seals) || disk::read(dir, name).map_or(true, |found| found.map(|(file, _)| file) == *after),
                 // A directory in the place of a file that doesn't exist yet: its files are looked
                 // at when it has to go.
                 (_, now) => now.is_none(),
@@ -181,7 +188,7 @@ impl Mover<'_> {
                 let mut way = Way::new(self.new);
                 way.make(files[0].0.1)?;
                 files.iter().map(|((i, path, file), data)| match way.to(path)? {
-                    Some((dir, name)) => Ok((*i, disk::create(dir, name, file.kind, data)?)),
+                    Some((dir, name)) => Ok((*i, disk::create(dir, name, if self.opened.contains_key(&file.hash) { Kind::Sealed } else { file.kind }, data)?)),
                     None => fail!("damaged", "{} was deleted.", self.state.join(WAITING).display()),
                 }).collect::<Result<_>>()
             }).collect::<Result<_>>()?;
@@ -202,7 +209,8 @@ impl Mover<'_> {
         }
         for step in &intent.left_out {
             let known = self.index.files().get(&step.path);
-            change.set(&step.path, if known.is_hiding() { Entry::hiding(step.after) } else { Entry { base: step.after, ..known } });
+            let waits = self.waits.get(&step.path).is_some_and(|wait| wait.file == step.after);
+            change.set(&step.path, if known.is_hiding() || waits { Entry::hiding(step.after) } else { Entry { base: step.after, ..known } });
         }
         let mut emptied = BTreeSet::new();
         let (mut way, mut new) = (Way::new(self.root), Way::new(self.new));
@@ -411,7 +419,7 @@ impl Mover<'_> {
         let there = format!("{}{real}", path.strip_suffix(name).unwrap_or_default());
         let mut dirty = Dirty::default();
         dirty.add(&there, true);
-        let unsent = scan::look(self.root, self.index.files(), &dirty, &private::listed(self.own)?)?.change.edits();
+        let unsent = scan::look(self.root, self.index.files(), &dirty, &private::listed(self.own)?, self.seals)?.change.edits();
         if unsent.iter().any(|(edit, now)| now.is_some() && edit.strip_prefix(&there).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))) {
             return Ok(Cleared::Edited);
         }

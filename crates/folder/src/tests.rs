@@ -1,3 +1,5 @@
+mod sealed;
+
 use super::*;
 use knujia_core::objects::{Applied, Draft, Kind, MemoryStore, diff_trees};
 use std::cell::RefCell;
@@ -150,7 +152,7 @@ impl World {
     fn answer(&self, from: Hash, to: Hash) -> (Move, Blobs) {
         let files: BTreeMap<_, _> = diff_trees(&self.store, from, to).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
         let blobs = files.values().flatten().map(|f| (f.hash, self.store.blob(f.hash).unwrap())).collect();
-        (Move { workspace: Some(WorkspaceId(7)), tree: to, files, left_out: Edits::new() }, blobs)
+        (Move { workspace: Some(WorkspaceId(7)), tree: to, on: None, files, left_out: Edits::new() }, blobs)
     }
 
     fn go(&mut self, files: &Files) -> Put {
@@ -442,6 +444,17 @@ fn a_damaged_index_only_means_more_edits() {
     }
 }
 
+#[test]
+fn a_file_of_ours_is_read_as_a_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = crate::Own::open(dir.path(), "".as_ref()).unwrap();
+    own.write("list", &vec![7; (1 << 20) + 1]).unwrap();
+    assert_eq!(own.read("list").unwrap().len(), (1 << 20) + 1);
+    // It takes no room on the disk.
+    std::fs::File::create(dir.path().join("list")).unwrap().set_len(own::MOST + 1).unwrap();
+    assert!(own.read("list").is_err());
+}
+
 /// What an agent writes for its own directory is read by the hub, which can do more than the agent.
 #[test]
 fn an_index_that_we_would_never_write_is_a_damaged_one() {
@@ -607,6 +620,7 @@ fn the_lock_dies_with_its_process() {
     let mut child = std::process::Command::new(exe).args(["--exact", "tests::the_lock_dies_with_its_process"]).env(DIR, w.dir.path())
         .stdout(std::process::Stdio::null()).spawn().unwrap();
     while !w.at("held").exists() {
+        assert!(child.try_wait().unwrap().is_none(), "it ended without a lock");
         std::thread::sleep(Duration::from_millis(1));
     }
     let folder = w.folder();
@@ -669,7 +683,7 @@ fn the_hub_can_tell_requests_apart() {
         let folder = w.folder();
         let mut folder = folder.lock(Duration::ZERO).unwrap();
         folder.scan(None).unwrap();
-        let desk = folder.desk(Edits::new());
+        let desk = folder.desk(Edits::new()).unwrap();
         (desk.stamp, desk.turn)
     };
     let first = desk(&w);
@@ -1075,11 +1089,118 @@ fn a_watched_folder_misses_nothing() {
             let edits = locked.index.edits().clone();
             assert_eq!(edits, locked.index.files().edits(), "seed {seed} step {step}");
             let private = private::listed(&locked.own).unwrap();
-            let mut missed = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING, &private).unwrap().change;
+            let mut missed = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING, &private, false).unwrap().change;
             private.values().filter(|path| locked.index.files().get(path).is_hiding()).for_each(|path| missed.remove(path));
             locked.index.learn(&missed);
             assert_eq!(edits, *locked.index.edits(), "seed {seed} step {step}, {} names, a person's: {is_persons}: {log:#?}", names.len());
         }
+    }
+}
+
+/// Waits until whoever looks only when there is news knows everything that is there.
+fn until_known(folder: &Folder, about: &str) {
+    let begun = Instant::now();
+    loop {
+        // It may come while somebody looks.
+        if folder.take_news() {
+            folder.lock(Duration::ZERO).unwrap().scan(None).unwrap();
+        }
+        let locked = folder.lock(Duration::ZERO).unwrap();
+        let mut missed = vec![];
+        let found = scan::look(&locked.root, locked.index.files(), &watch::EVERYTHING, &Default::default(), false).unwrap();
+        found.change.walk(&mut |path, entry| if entry.edit() != locked.index.files().get(path).edit() { missed.push(path.to_string()) });
+        if missed.is_empty() {
+            return;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(20), "{about}: {missed:#?}");
+        drop(locked);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn whoever_waits_for_news_misses_nothing() {
+    let names = ["a", "b", "c", "d"];
+    for seed in seeds(4) {
+        let (mut r, mut w, away) = (Random(seed), World::new(), tempfile::tempdir().unwrap());
+        w.go(&random_files(&mut r));
+        let folder = w.folder();
+        folder.watch();
+        let mut log = vec![];
+        for _ in 0..8 {
+            for _ in 0..1 + r.below(8) {
+                let path = |r: &mut Random| (0..1 + r.below(3)).map(|_| names[r.below(names.len())]).collect::<Vec<_>>().join("/");
+                let (one, other, outside) = (path(&mut r), path(&mut r), away.path().join(names[r.below(2)]));
+                let (from, to, what) = (w.at(&one), w.at(&other), r.below(8));
+                log.push(format!("{what} {one} {other}"));
+                _ = match what {
+                    0 | 1 => fs::write(&from, r.below(1000).to_string()),
+                    2 => fs::create_dir_all(&from).and_then(|()| fs::write(from.join("a"), "deep")),
+                    3 => fs::remove_file(&from).or_else(|_| fs::remove_dir_all(&from)),
+                    4 | 5 => fs::rename(&from, &to),
+                    // Whole directories go and come.
+                    6 => fs::rename(&from, &outside),
+                    _ => fs::rename(&outside, &to),
+                };
+                std::thread::sleep(Duration::from_micros([0, 0, 50, 2000][r.below(4)]));
+            }
+            match r.below(4) {
+                // A command has looked, and may not have said what it found.
+                0 => _ = folder.lock(Duration::ZERO).unwrap().scan(Some(&[])).unwrap(),
+                1 => _ = w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap(),
+                2 => until_known(&folder, &format!("seed {seed}: {log:#?}")),
+                _ => {}
+            }
+        }
+        until_known(&folder, &format!("seed {seed}: {log:#?}"));
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn news_is_what_others_do_and_not_the_look_itself() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1")]));
+    fs::create_dir_all(w.at(".knujia/agents/ann")).unwrap();
+    let folder = Folder::open(w.dir.path(), w.at(".knujia/desk")).unwrap();
+    folder.watch();
+    let look = || folder.lock(Duration::ZERO).unwrap().scan(None).unwrap();
+    // What came before it watched may still come, a file that is this new is written down once more when it is older,
+    // and on a busy computer a sign comes too late.
+    let rests = |meanwhile: &dyn Fn()| (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(25));
+        meanwhile();
+        look();
+        !folder.take_news()
+    });
+    assert!(folder.take_news(), "nobody has looked yet");
+    assert!(rests(&|| ()));
+    assert!(rests(&|| w.write(".knujia/agents/ann/a", "1")), "that is for another one to look after");
+    for path in ["a", "new", "deep/new", ".knujia/desk/later/1", ".knujia/desk/program"] {
+        w.write(path, "2");
+        // All that happened before a look has come when it is over.
+        look();
+        assert!(folder.take_news() && rests(&|| ()), "{path}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_folder_that_is_moved_away_and_made_anew_is_still_watched() {
+    let mut w = World::new();
+    w.go(&files(&[("a", "1")]));
+    let (root, away) = (w.at("root"), w.at("away"));
+    fs::create_dir(&root).unwrap();
+    let folder = Folder::open(&root, root.join(".knujia")).unwrap();
+    folder.watch();
+    until_known(&folder, "before");
+    for n in 0..3 {
+        fs::rename(&root, away.with_extension(n.to_string())).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a"), n.to_string()).unwrap();
+        until_known(&folder, "another one is there");
+        fs::write(root.join("a"), "later").unwrap();
+        until_known(&folder, "an edit in it");
     }
 }
 
@@ -1143,7 +1264,7 @@ fn what_the_hub_did_not_take_stays_an_edit() {
     let sent = w.send(&mut folder);
     let (_, blobs) = w.answer(sent, to);
     let file = |text: &str| Some(FileRef { kind: Kind::File, hash: Hash::of(text.as_bytes()) });
-    let to = Move { workspace: None, tree: to, files: [("b".into(), file("2"))].into(), left_out: [("a".into(), file("1")), ("new".into(), None)].into() };
+    let to = Move { workspace: None, tree: to, on: None, files: [("b".into(), file("2"))].into(), left_out: [("a".into(), file("1")), ("new".into(), None)].into() };
     assert_eq!(put(&mut folder, &to, &blobs).unwrap(), DONE);
     assert_eq!(show(&w.on_disk()), ["a File 2", "b File 2", "new File 2"]);
     assert_eq!(folder.scan(None).unwrap().edits, [("a".into(), file("2")), ("new".into(), file("2"))].into());
@@ -1170,13 +1291,236 @@ fn what_the_hub_was_not_told_stays_an_edit() {
     assert_eq!(w.check(), tree);
 }
 
+/// A file that has to wait.
+fn eves(path: &str) -> Wait {
+    Wait { path: path.into(), file: None, had: None, by: "Eve's".into(), to: None }
+}
+
+/// Goes to a snapshot, but what `waits` says needs a yes. `None` if the folder changes meanwhile.
+fn go_without(w: &mut World, to: Hash, waits: &dyn Fn(&str) -> bool) -> Option<()> {
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    let from = w.send(&mut folder);
+    let (mut to, blobs) = w.answer(from, to);
+    let holds = to.files.keys().filter(|path| waits(path)).map(|path| (path.clone(), eves(path))).collect();
+    folder.hold(&mut to, holds, &[]).unwrap();
+    (put(&mut folder, &to, &blobs).unwrap() == DONE).then_some(())
+}
+
+fn say_yes(w: &World) -> Put {
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    folder.scan(None).unwrap();
+    folder.release(&|_| true, &mut |next| Ok([(next[0], w.store.blob(next[0]).unwrap())].into())).unwrap()
+}
+
+#[test]
+fn what_waits_for_a_yes_stays_out_and_nobody_takes_that_for_an_edit() {
+    let mut w = World::new();
+    let waits = |path: &str| path.starts_with(".x/");
+    w.go(&files(&[(".x/a", "1"), ("b", "1")]));
+    let second = w.snapshot(&files(&[(".x/a", "2"), (".x/new", "2"), ("b", "2")]));
+    go_without(&mut w, second, &waits).unwrap();
+    assert_eq!(show(&w.on_disk()), [".x/a File 1", "b File 2"]);
+    let edits = |w: &World| w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
+    assert_eq!(edits(&w), Scan::default());
+    // Their own edits go on, and what waits stays what it is.
+    w.write("b", "mine");
+    assert_eq!(edits(&w).edits.into_keys().collect::<Vec<_>>(), ["b"]);
+    // Another version takes its place, and what is gone from the project needs no yes.
+    let third = w.snapshot(&files(&[(".x/a", "3"), ("b", "mine")]));
+    go_without(&mut w, third, &waits).unwrap();
+    assert_eq!((edits(&w), show(&w.on_disk())), (Scan::default(), vec![".x/a File 1".into(), "b File mine".into()]));
+    assert_eq!(w.folder().lock(Duration::ZERO).unwrap().waits().keys().collect::<Vec<_>>(), [".x/a"]);
+    // An edit of what is there in its place isn't sent, and isn't lost either, whatever the person says.
+    w.write(".x/a", "own");
+    let said = edits(&w);
+    assert!(said.edits.is_empty() && said.left_out[0].0 == ".x/a", "{said:?}");
+    say_yes(&w);
+    assert_eq!(show(&w.on_disk()), [".x/a File own", "b File mine"]);
+    fs::remove_file(w.at(".x/a")).unwrap();
+    // Beside the yes, an edit that nobody has sent stays one.
+    w.write("c", "new");
+    say_yes(&w);
+    assert_eq!(show(&w.on_disk()), [".x/a File 3", "b File mine", "c File new"]);
+    assert_eq!(edits(&w).edits.into_keys().collect::<Vec<_>>(), ["c"]);
+    assert_eq!(w.check(), third);
+    assert!(w.folder().lock(Duration::ZERO).unwrap().waits().is_empty());
+}
+
+/// Whoever loses the list, or does what the error says, neither loses an edit nor tells of one that nobody has made.
+#[test]
+fn without_the_list_what_waits_still_does() {
+    let waits = |path: &str| path.starts_with(".x/");
+    for how in ["gone", "nonsense", "too large", "a directory"] {
+        let mut w = World::new();
+        w.go(&files(&[(".x/a", "1"), ("b", "1")]));
+        let second = w.snapshot(&files(&[(".x/a", "2"), (".x/new", "2"), ("b", "2")]));
+        go_without(&mut w, second, &waits).unwrap();
+        let list = w.at(".knujia/waits");
+        fs::remove_file(&list).unwrap();
+        match how {
+            "nonsense" => fs::write(&list, "[{").unwrap(),
+            "too large" => fs::File::create(&list).unwrap().set_len(own::MOST + 1).unwrap(),
+            "a directory" => fs::create_dir(&list).unwrap(),
+            _ => {}
+        }
+        if let Err(e) = w.folder().lock(Duration::ZERO) {
+            assert!(e.is("unreadable") && e.next[0].starts_with(&format!("Move it away: mv '{0}' '{0}.old'.", list.display())), "{e:?}");
+            fs::rename(&list, w.at(".knujia/waits.old")).unwrap();
+        }
+        let look = |w: &World| {
+            let folder = w.folder();
+            let mut folder = folder.lock(Duration::ZERO).unwrap();
+            let Scan { edits, left_out } = folder.scan(None).unwrap();
+            assert!(edits.is_empty(), "{how}: {edits:?}");
+            assert_eq!(folder.waits().keys().collect::<Vec<_>>(), [".x/a", ".x/new"], "{how}");
+            left_out.into_iter().map(|(path, _)| path).collect::<Vec<_>>()
+        };
+        // Nobody knows whether the one that is there was edited, so it isn't written over.
+        assert_eq!((look(&w), show(&w.on_disk())), (vec![".x/a".to_string()], vec![".x/a File 1".into(), "b File 2".into()]), "{how}");
+        say_yes(&w);
+        assert_eq!(show(&w.on_disk()), [".x/a File 1", ".x/new File 2", "b File 2"], "{how}");
+        fs::remove_file(w.at(".x/a")).unwrap();
+        say_yes(&w);
+        assert_eq!(w.check(), second, "{how}");
+    }
+}
+
+/// Somebody can land as many as they like.
+#[test]
+fn very_many_can_wait() {
+    let mut w = World::new();
+    let names: Vec<String> = (0..4000).map(|n| format!(".x/{n}{}", "x".repeat(240))).collect();
+    let all = w.snapshot(&files(&names.iter().map(|name| (name.as_str(), "1")).collect::<Vec<_>>()));
+    go_without(&mut w, all, &|_| true).unwrap();
+    assert!(fs::metadata(w.at(".knujia/waits")).unwrap().len() > 1 << 20);
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    assert_eq!((folder.scan(None).unwrap(), folder.waits().len()), (Scan::default(), 4000));
+}
+
+/// Then nothing has changed, and every other command goes on.
+#[test]
+fn a_list_that_is_too_long_is_never_begun() {
+    let mut w = World::new();
+    let first = w.snapshot(&files(&[("b", "1")]));
+    w.go(&files(&[("b", "1")]));
+    let second = w.snapshot(&files(&[(".x/a", "2"), ("b", "2")]));
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    let from = w.send(&mut folder);
+    let (mut to, _) = w.answer(from, second);
+    let long = Wait { by: "x".repeat(own::MOST as usize), ..eves(".x/a") };
+    let e = folder.hold(&mut to, [(".x/a".into(), long)].into(), &[]).unwrap_err();
+    assert!(e.is("too_many") && e.next[0].contains("undo the change"), "{e:?}");
+    assert!(folder.waits().is_empty() && !w.at(".knujia/waits").exists());
+    drop(folder);
+    assert_eq!(w.check(), first);
+}
+
+#[test]
+fn whoever_deletes_what_is_in_its_place_hears_that_the_project_still_has_it() {
+    let mut w = World::new();
+    w.go(&files(&[(".x/a", "1")]));
+    let second = w.snapshot(&files(&[(".x/a", "2")]));
+    go_without(&mut w, second, &|_| true).unwrap();
+    fs::remove_file(w.at(".x/a")).unwrap();
+    let said = w.folder().lock(Duration::ZERO).unwrap().scan(None).unwrap();
+    assert!(said.edits.is_empty() && said.left_out[0].0 == ".x/a" && said.left_out[0].1.contains("was deleted here"), "{said:?}");
+    say_yes(&w);
+    assert_eq!(w.check(), second);
+}
+
+/// A hub that has forgotten everything never had the file as far as it knows. So it is an edit from then on.
+#[test]
+fn what_waits_is_an_edit_again_for_a_hub_without_it() {
+    let mut w = World::new();
+    w.go(&files(&[(".x/a", "1"), ("b", "1")]));
+    let second = w.snapshot(&files(&[(".x/a", "2"), ("b", "1")]));
+    go_without(&mut w, second, &|path| path == ".x/a").unwrap();
+    let (folder, all) = (w.folder(), w.snapshot(&files(&[("b", "1")])));
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    folder.start_over(&[]).unwrap();
+    assert_eq!(folder.scan(None).unwrap().edits.into_keys().collect::<Vec<_>>(), ["b"]);
+    let mut to = Move { tree: all, workspace: None, files: [].into(), left_out: [(".x/a".into(), None)].into(), on: None };
+    folder.hold(&mut to, Waits::new(), &[]).unwrap();
+    assert_eq!(folder.put(&to, &[], &mut |_| unreachable!()).unwrap(), DONE);
+    assert_eq!(folder.scan(None).unwrap().edits.into_keys().collect::<Vec<_>>(), [".x/a"]);
+    assert!(folder.waits().is_empty());
+}
+
+#[test]
+fn two_names_are_one_file_only_where_the_disk_says_so() {
+    let w = World::new();
+    w.write(".x/a", "1");
+    w.write(".x/b", "1");
+    let folder = w.folder();
+    let folder = folder.lock(Duration::ZERO).unwrap();
+    assert_eq!([".X/A", ".x/b", ".x/c"].map(|other| folder.is_one_file(".x/a", other)), [w.at(".X/A").exists(), false, false]);
+    assert!(!folder.is_one_file(".x/c", ".x/d"));
+}
+
+#[test]
+fn links_that_nobody_hears_of_are_known_too() {
+    let mut w = World::new();
+    w.go(&files(&[(".gitignore", ".cursor\n"), ("tools/hooks.json", "1")]));
+    std::os::unix::fs::symlink("tools", w.at(".cursor")).unwrap();
+    let folder = w.folder();
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    assert!(folder.scan(None).unwrap().edits.is_empty());
+    assert!(folder.reach(&[], &[], &Edits::new()).get("tools/hooks.json").is_some());
+}
+
+/// Whatever happens, a file that waits is never there, nobody hears of an edit that nobody has made, and
+/// after the yes the folder is what it should be.
+#[test]
+fn what_waits_is_never_there_before_the_yes_also_after_a_crash() {
+    let waits = |path: &str| path.starts_with(['b', 'B']);
+    let mut held = 0;
+    for seed in seeds(2) {
+        for at in 0.. {
+            let (mut w, before, after) = about_to_move(seed);
+            let mut r = Random(seed);
+            let (first, to) = (w.snapshot(&random_files(&mut r)), w.snapshot(&after));
+            let allowed = |w: &World, context: &str| {
+                for (path, is) in w.on_disk().iter().filter(|(path, _)| waits(path)) {
+                    assert!(before.iter().any(|(old, was)| old.to_lowercase() == path.to_lowercase() && was == is), "{context}: {path}");
+                }
+            };
+            let (_, done) = hooked(die_at(at), || {
+                go_without(&mut w, first, &waits);
+                go_without(&mut w, to, &waits);
+            });
+            let context = format!("seed {seed} step {at}");
+            allowed(&w, &context);
+            // Both may have to be done again, as the hub does with the next command.
+            go_without(&mut w, to, &waits).unwrap_or_else(|| panic!("{context}"));
+            allowed(&w, &context);
+            let folder = w.folder();
+            let mut folder = folder.lock(Duration::ZERO).unwrap();
+            assert_eq!(w.send(&mut folder), to, "{context}");
+            held += folder.waits().len();
+            drop(folder);
+            hooked(die_at(at % 7), || say_yes(&w));
+            say_yes(&w);
+            assert_eq!(show(&w.on_disk()), show(&after), "{context}");
+            assert_eq!(w.check(), to, "{context}");
+            if done.is_some() {
+                break;
+            }
+        }
+    }
+    assert!(held > 20, "{held}");
+}
+
 #[test]
 fn a_hub_cannot_write_outside() {
     let w = World::new();
     let folder = w.folder();
     let mut folder = folder.lock(Duration::ZERO).unwrap();
     for path in ["../x", "/x", "a/../../x", ".git/hooks/x", ".knujia/x", "a//b", ""] {
-        let to = Move { workspace: None, tree: Hash::of(b""), files: [(path.into(), None)].into(), left_out: Edits::new() };
+        let to = Move { workspace: None, tree: Hash::of(b""), on: None, files: [(path.into(), None)].into(), left_out: Edits::new() };
         assert!(put(&mut folder, &to, &Blobs::new()).unwrap_err().is("bad_path"), "{path}");
     }
 }
@@ -1269,10 +1613,46 @@ fn filling_throws_edits_away_and_keeps_what_is_ignored() {
 fn starting_over_makes_every_file_an_edit() {
     let mut w = World::new();
     w.go(&files(&[("a", "1"), ("d/b", "2")]));
-    w.folder().lock(Duration::ZERO).unwrap().start_over().unwrap();
+    w.folder().lock(Duration::ZERO).unwrap().start_over(&[]).unwrap();
     assert_eq!(edits(&w), ["a f", "d/b f"]);
     assert_eq!(w.check(), *objects::EMPTY_TREE);
     assert_eq!(w.folder().lock(Duration::ZERO).unwrap().workspace(), Some(WorkspaceId(7)), "it is still for the same work");
+}
+
+/// The hub knows the snapshot no more, and gets everything as an edit. What can't be one wasn't deleted by anybody.
+#[test]
+fn whoever_starts_over_says_what_they_cannot_offer() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = World::new();
+    let old = files(&[(".x/a", "1"), ("b", "1"), ("dark", "1"), ("gone", "1"), ("large", "1"), ("shut/in/c", "1")]);
+    w.go(&old);
+    let second = w.snapshot(&files(&[(".x/a", "2"), ("b", "1"), ("dark", "1"), ("gone", "1"), ("large", "1"), ("shut/in/c", "1")]));
+    go_without(&mut w, second, &|path| path == ".x/a").unwrap();
+    let root = w.dir.path().to_path_buf();
+    let may = |path: &str, mode| fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode)).unwrap();
+    ["dark", "shut"].into_iter().for_each(|path| may(path, 0));
+    w.write("large", "the hub doesn't take this");
+    fs::remove_file(w.at("gone")).unwrap();
+    let (folder, untold) = (w.folder(), ["large".to_string()]);
+    let mut folder = folder.lock(Duration::ZERO).unwrap();
+    folder.scan(None).unwrap();
+    folder.start_over(&untold).unwrap();
+    for _ in 0..2 {
+        let mut edits = folder.scan(None).unwrap().edits;
+        edits.remove("large").unwrap();
+        let desk = folder.desk(edits).unwrap();
+        assert_eq!(desk.edits.into_keys().collect::<Vec<_>>(), ["b"]);
+        let was = |path: &str| (path.to_string(), objects::find(&w.store, second, path).unwrap().unwrap());
+        assert_eq!(desk.not_offered, [".x/a", "dark", "large", "shut/in/c"].map(was).into());
+    }
+    // The hub has all of it as it is here, so it has nothing to say about that.
+    let now = w.snapshot(&files(&[(".x/a", "2"), ("b", "1"), ("dark", "1"), ("large", "1"), ("shut/in/c", "1")]));
+    let (to, _) = w.answer(now, now);
+    folder.put(&to, &untold, &mut |_| unreachable!()).unwrap();
+    may("dark", 0o644);
+    may("shut", 0o755);
+    assert_eq!(folder.scan(None).unwrap().edits.into_keys().collect::<Vec<_>>(), ["large"]);
+    assert_eq!(folder.waits().keys().collect::<Vec<_>>(), [".x/a"]);
 }
 
 #[test]
@@ -1631,6 +2011,6 @@ fn how_fast() {
         fs::write(w.at("src/m00/part00/file_0.rs"), format!("{n}")).unwrap();
         let mut folder = folder.lock(Duration::ZERO).unwrap();
         let tree = w.send(&mut folder);
-        put(&mut folder, &Move { workspace: None, tree, files: Edits::new(), left_out: Edits::new() }, &Blobs::new()).unwrap();
+        put(&mut folder, &Move { workspace: None, tree, on: None, files: Edits::new(), left_out: Edits::new() }, &Blobs::new()).unwrap();
     });
 }

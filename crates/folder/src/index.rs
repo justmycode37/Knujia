@@ -9,9 +9,9 @@ use crate::own::Own;
 use crate::watch::Dirty;
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
-use knujia_core::paths::{MOST_DIRS, path_problem};
+use knujia_core::paths::{MOST_DIRS, path_problem, runs_as_a_link};
 use knujia_core::{Hash, Result, fail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use rustix::fs::OFlags;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -69,6 +69,11 @@ impl Dir {
         let (above, name) = path.rsplit_once('/').map_or((None, path), |(above, name)| (Some(above), name));
         let dir = above.into_iter().flat_map(|a| a.split('/')).try_fold(self, |dir, name| dir.dirs.get(name));
         dir.and_then(|dir| dir.files.get(name)).copied().unwrap_or_default()
+    }
+
+    /// The directory under this path.
+    pub fn dir(&self, path: &str) -> Option<&Dir> {
+        path.split('/').filter(|name| !name.is_empty()).try_fold(self, |dir, name| dir.dirs.get(name))
     }
 
     pub fn set(&mut self, path: &str, entry: Entry) {
@@ -193,6 +198,13 @@ pub struct Index {
     /// What is different on disk from the snapshot. Kept up to date, because looking for it takes
     /// longer than everything else if there are many files.
     edits: Edits,
+    /// Whose place something else has that stays here.
+    pub hidden: BTreeSet<String>,
+    /// The links among the files, and whether programs follow them because of their names.
+    pub links: BTreeMap<String, bool>,
+    /// Links that nobody hears of because they are ignored, and ignored directories that programs know. Since the
+    /// last full look.
+    pub ignored: BTreeSet<String>,
     pub intent: Option<Intent>,
     /// Where nobody has looked since something happened there.
     pub dirty: Dirty,
@@ -232,10 +244,22 @@ impl Index {
 
     fn apply(&mut self, change: &Dir) {
         self.files.apply(change);
-        change.walk(&mut |path, entry| match entry.edit() {
-            Some(edit) => _ = self.edits.insert(path.into(), edit),
-            None => _ = self.edits.remove(path),
+        change.walk(&mut |path, entry| {
+            self.note_link(path, entry);
+            if entry.is_hiding() { self.hidden.insert(path.into()) } else { self.hidden.remove(path) };
+            match entry.edit() {
+                Some(edit) => _ = self.edits.insert(path.into(), edit),
+                None => _ = self.edits.remove(path),
+            }
         });
+    }
+
+    fn note_link(&mut self, path: &str, entry: &Entry) {
+        if entry.now.is_some_and(|now| now.file.kind == Kind::Link) && !entry.is_hiding() {
+            self.links.insert(path.into(), runs_as_a_link(path));
+        } else if !self.links.is_empty() {
+            self.links.remove(path);
+        }
     }
 
     /// Reads what others have written since the last time. A damaged file is like none at all: then
@@ -269,6 +293,12 @@ impl Index {
             (self.place, self.intent) = (place, intent);
             if self.read == 0 {
                 self.edits = change.edits();
+                self.hidden.clear();
+                self.links.clear();
+                change.walk(&mut |path, entry| {
+                    self.note_link(path, entry);
+                    if entry.is_hiding() { self.hidden.insert(path.into()); }
+                });
                 self.files = change;
                 self.full = (HEAD + record.len()) as u64;
             } else {

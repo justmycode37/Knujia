@@ -1,7 +1,7 @@
 //! Knujia's commands as tools of the Model Context Protocol, over stdin and stdout.
 
 use crate::cli::{self, render_error};
-use knujia_client::{Answer, Client, Who, local};
+use knujia_client::{Answer, Client, Shown, Who, local};
 use crate::guide::GUIDE;
 use knujia_core::commands::{self, Mark};
 use knujia_core::reply::render;
@@ -19,6 +19,19 @@ const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11
 
 /// Programs give up on a tool that is silent for too long. One a minute is the shortest limit known.
 const SIGN_OF_LIFE: Duration = Duration::from_secs(15);
+
+/// Programs refuse larger ones. The answer says where it is anyway.
+const LARGEST_PICTURE: usize = 3 << 20;
+
+fn base64(data: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for part in data.chunks(3) {
+        let bits = part.iter().fold(0, |bits, byte| bits << 8 | u32::from(*byte)) << (8 * (3 - part.len()));
+        out.extend((0..4).map(|i| if i <= part.len() { LETTERS[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' }));
+    }
+    out
+}
 
 struct Server {
     dir: PathBuf,
@@ -133,15 +146,21 @@ impl Server {
         let given_up = lock(&self.running).get(&id.to_string()).copied().unwrap_or_default();
         if !given_up {
             let text = match &answer {
-                Ok((_, answer)) => render(&answer.reply.clone().into()),
+                Ok((_, answer, _)) => render(&answer.reply.clone().into()),
                 Err(error) => render_error(error),
             };
             let mut result = json!({ "content": [{ "type": "text", "text": text }] });
-            if answer.is_err() {
-                result["isError"] = true.into();
+            match &answer {
+                Ok((_, _, shown)) => {
+                    let pictures = shown.iter().filter(|file| file.kind.starts_with("image/") && file.data.len() <= LARGEST_PICTURE);
+                    let mut content = vec![result["content"][0].take()];
+                    content.extend(pictures.map(|file| json!({ "type": "image", "data": base64(&file.data), "mimeType": file.kind })));
+                    result["content"] = content.into();
+                }
+                Err(_) => result["isError"] = true.into(),
             }
             if arrives(json!({ "id": id, "result": result }))
-                && let Ok((client, answer)) = answer
+                && let Ok((client, answer, _)) = answer
             {
                 client.handed_over(&answer.id);
             }
@@ -169,7 +188,7 @@ impl Server {
         }
     }
 
-    fn run(&self, name: &str, args: Map<String, Value>, who: &Who) -> Result<(Arc<Client>, Answer)> {
+    fn run(&self, name: &str, args: Map<String, Value>, who: &Who) -> Result<(Arc<Client>, Answer, Vec<Shown>)> {
         let command = commands::for_agents().find(|command| command.name == name).ok_or_else(|| commands::unknown(name))?;
         let known = lock(&self.clients).get(who).cloned();
         let client = match known {
@@ -179,14 +198,14 @@ impl Server {
                 lock(&self.clients).entry(who.clone()).or_insert(client).clone()
             }
         };
-        let mut answer = cli::call(&client, command.name, args.into())?;
+        let (mut answer, shown) = cli::call(&client, command.name, args.into())?;
         if command.name == "recall" {
             lock(&self.told_dir).remove(who);
         } else if command.name == "start" && answer.reply.get("work_in").is_some() && !lock(&self.told_dir).insert(who.clone()) {
             answer.reply.0.shift_remove("work_in");
         }
         client.lives_in_what_started_us();
-        Ok((client, answer))
+        Ok((client, answer, shown))
     }
 }
 

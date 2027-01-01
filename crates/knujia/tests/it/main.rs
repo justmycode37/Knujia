@@ -2,6 +2,8 @@
 
 mod advice;
 mod attack;
+mod back;
+mod away;
 mod elsewhere;
 #[path = "../../../hub/tests/it/hints.rs"]
 mod hints;
@@ -9,10 +11,14 @@ mod mcp;
 mod person;
 mod player;
 mod plug;
+mod sealed;
+mod shown;
 mod storm;
 mod stories;
+mod together;
 mod truth;
 mod voices;
+mod waits;
 mod team;
 mod world;
 
@@ -70,5 +76,24 @@ fn a_hook_is_never_in_the_way() {
     let dir = tempfile::tempdir().unwrap();
     for input in ["", "nope", "[]", "{\"hook_event_name\":\"PreToolUse\"}", "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"x\",\"cwd\":\"/\",\"tool_name\":\"Edit\",\"tool_input\":7}"] {
         assert_eq!(knujia(dir.path(), &["hook"], input), (String::new(), true), "{input}");
+    }
+}
+
+#[test]
+fn the_first_page_goes_in_front_as_a_file_with_all_that_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let front = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../front");
+    std::fs::create_dir(dir.path().join("public")).unwrap();
+    std::fs::copy(front.join("vercel.json"), dir.path().join("vercel.json")).unwrap();
+    let mut script = Command::new("/bin/sh");
+    script.arg(front.join("first.sh")).args([env!("CARGO_BIN_EXE_knujia"), dir.path().to_str().unwrap()]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    assert_eq!(world::finish(&mut script, ""), (String::new(), true));
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+    let page = read("public/first.html");
+    assert!(page.contains("href=\"/in\""), "{page}");
+    for needs in page.split(['"', '\'']).filter(|word| word.starts_with("/assets/") || *word == "/favicon.svg") {
+        assert!(!read(&format!("public{needs}")).is_empty(), "{needs}");
+        let version = &needs[..needs.rfind('/').unwrap()];
+        assert!(version.is_empty() || read("vercel.json").contains(&format!("\"{version}/(.*)\"")), "{needs}");
     }
 }

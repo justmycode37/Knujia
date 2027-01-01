@@ -24,6 +24,19 @@ pub fn is_text(data: &[u8]) -> bool {
     data.len() <= MAX_TEXT && !data[..data.len().min(8000)].contains(&0)
 }
 
+/// The picture or clip that this really is, whatever its name says.
+pub fn media(data: &[u8]) -> Option<&'static str> {
+    Some(match data {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "video/mp4",
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => "video/webm",
+        _ => return None,
+    })
+}
+
 /// How the lines of `a` became the lines of `b`.
 pub fn hunks<T: Eq + std::hash::Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
     let (orig_a, orig_b) = (a, b);

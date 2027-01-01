@@ -207,7 +207,7 @@ fn in_texts(look: &Look, wanted: &Wanted) -> Result<Vec<Hit>> {
     for id in candidates(look, Rows::Change, wanted, str::to_string)? {
         let c = look.view.get_change(ChangeId(id))?;
         // A reason tells more than a line of the code that has the same words.
-        add(1.5, format!("{} by {}, {} ago: ", c.id, c.agent, ago(c.at)), &c.summary, format!("{} {}", c.why, c.ruled_out));
+        add(1.5, format!("{} {}, {} ago: ", c.id, crate::called::author(look.view, &c.agent, &c.detail)?, ago(c.at)), &c.summary, format!("{} {}", c.why, c.ruled_out));
     }
     for id in candidates(look, Rows::Task, wanted, str::to_string)? {
         let t = look.view.task(TaskId(id))?;
@@ -217,7 +217,7 @@ fn in_texts(look: &Look, wanted: &Wanted) -> Result<Vec<Hit>> {
         let m = look.view.message(MessageId(id))?;
         // What the hub said itself is told better by what it was about.
         if !m.sender.is_empty() {
-            add(1.0, format!("{} by {}, {} ago:", m.id, m.sender, ago(m.at)), "", m.text);
+            add(1.0, format!("{} by {}, {} ago:", m.id, crate::called::by(look.view, &m.sender)?, ago(m.at)), "", m.text);
         }
     }
     Ok(hits)
@@ -246,11 +246,11 @@ fn gone(look: &Look, what: &str) -> Result<Option<Reply>> {
                 return Ok(None);
             }
             left -= size;
-            let text = look.view.blob(file.hash)?;
+            let text = shown(look.view, file)?;
             let is_part = |at: Option<&u8>| at.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
             if memmem::find_iter(&text, name).any(|at| !is_part(at.checked_sub(1).and_then(|at| text.get(at))) && !is_part(text.get(at + name.len()))) {
                 let c = look.view.get_change(id)?;
-                return Ok(Some(reply! { "gone": change_line(&c), "it_was_in": format!("{path}: show {path}:{name} --at {}", ChangeId(id.0 - 1)) }));
+                return Ok(Some(reply! { "gone": change_line(look.view, &c)?, "it_was_in": format!("{path}: show {path}:{name} --at {}", ChangeId(id.0 - 1)) }));
             }
         }
     }
@@ -263,7 +263,7 @@ pub fn gone_path(look: &Look, path: &str) -> Result<Option<Reply>> {
     let (moved, touched) = (last("moved_from")?, last("path")?);
     let now = moved.as_ref().filter(|(id, _)| touched.as_ref().is_none_or(|(last, _)| last <= id)).map(|(_, now)| now.clone());
     let Some((id, _)) = moved.into_iter().chain(touched).max_by_key(|(id, _)| *id) else { return Ok(None) };
-    Ok(Some(reply! { "gone": change_line(&look.view.get_change(id)?), "now": now, "it_was_in": format!("show {path} --at {}", ChangeId(id.0 - 1)) }))
+    Ok(Some(reply! { "gone": change_line(look.view, &look.view.get_change(id)?)?, "now": now, "it_was_in": format!("show {path} --at {}", ChangeId(id.0 - 1)) }))
 }
 
 /// There is nothing. What comes near it?

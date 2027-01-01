@@ -279,7 +279,11 @@ pub fn create(at: BorrowedFd, name: &str, kind: Kind, data: &[u8]) -> Result<Opt
         rustix::fs::symlinkat(data, at, name)?;
         return Ok(None);
     }
-    let mode = Mode::from_raw_mode(if kind == Kind::Executable { 0o777 } else { 0o666 });
+    let mode = Mode::from_raw_mode(match kind {
+        Kind::Executable => 0o777,
+        Kind::Sealed => 0o600,
+        _ => 0o666,
+    });
     let mut file = File::from(rustix::fs::openat(at, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC, mode)?);
     file.write_all(data)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();

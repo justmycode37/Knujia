@@ -1,14 +1,17 @@
 //! What a person gets who types `knujia` and nothing else: at most two questions, each only once, and
 //! no word about how it works.
 
-use crate::cli::say;
+use crate::cli::{say, typed};
 use crate::programs::{self, PROGRAMS};
 use crate::{host, setup};
 use knujia_client::{Client, Who, local};
+use knujia_core::diff::{hunks, is_text, lines};
+use knujia_core::objects::Kind;
+use knujia_core::paths::{command, leading, shown};
 use knujia_core::{Error, Result};
 use serde_json::json;
 use std::io::{IsTerminal, stdin, stdout};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -26,7 +29,7 @@ pub fn come_in() {
 
 /// An error without its code.
 fn told(error: &Error) -> String {
-    error.next.iter().fold(error.message.clone(), |text, next| format!("{text}\n{next}"))
+    error.next.iter().fold(error.message.clone(), |text, next| format!("{text}\n{}", typed(next)))
 }
 
 fn show_project() -> Result<()> {
@@ -43,12 +46,14 @@ fn show_project() -> Result<()> {
         setup::connect(&[])?;
         say(&talk_to(&names));
     }
+    let_in(&dir)?;
     keep_up_to_date(&dir)?;
-    match host::open(false)? {
+    match host::open(&[])? {
         None => say("Your project is in the browser."),
         Some(link) => say(&format!("Open this in your browser: {link}")),
     }
-    say(&format!("Another computer or a phone asks for this number within two minutes: {}", host::code()?));
+    say(&host::another()?);
+    host::asked()?.iter().for_each(|asked| say(asked));
     Ok(())
 }
 
@@ -58,27 +63,128 @@ fn make_project(dir: &Path, names: &str) -> Result<bool> {
         return Ok(false);
     }
     let tell = if names.is_empty() { String::new() } else { format!(", and tell {names} about it") };
-    if !setup::is_unfinished(dir) && !agrees(&format!("Make this folder a project{tell}?"))? {
+    let question = format!("Make this folder a project{tell}?");
+    // One that is half made knows its hub, mostly.
+    let elsewhere = if local::find(dir)?.is_some() { vec![] } else { local::hubs_elsewhere()? };
+    let mut words = vec!["--yes".to_string()];
+    let goes_on = if elsewhere.is_empty() {
+        setup::is_unfinished(dir) || agrees(&question)?
+    } else if let Some(hub) = which(&question, elsewhere)? {
+        words.extend(["--hub".into(), hub]);
+        true
+    } else {
+        false
+    };
+    if !goes_on {
         say("Nothing has changed.");
         return Ok(false);
     }
     let (done, is_done) = channel::<()>();
-    std::thread::scope(|scope| {
+    let made = std::thread::scope(|scope| {
         scope.spawn(move || {
             if is_done.recv_timeout(Duration::from_secs(2)) == Err(RecvTimeoutError::Timeout) {
                 say("Your files and their history are coming in. That can take a minute.");
             }
         });
-        let made = setup::init(&["--yes".into()]);
+        let made = setup::init(&words);
         drop(done);
         made
     })?;
+    if let Some(changed) = made.get("line_endings").and_then(|text| text.as_str()) {
+        say(&format!("Line endings are {changed}"));
+    }
     if names.is_empty() {
         say("Done. There is no agent on this computer yet. Install one, such as Claude Code or Codex, then type knujia again.");
     } else {
         say(&talk_to(names));
     }
     Ok(true)
+}
+
+/// Shows what programs on this computer would run by themselves, and comes from somebody else. All of it, because
+/// whatever isn't shown is where somebody would hide something.
+fn let_in(dir: &Path) -> Result<()> {
+    let client = Client::find(dir, Who::default())?;
+    let (waits, edited) = client.waits()?;
+    say_edited(&edited);
+    let commands = client.strange_commands()?;
+    if waits.is_empty() && commands.is_empty() {
+        return Ok(());
+    }
+    if !waits.is_empty() {
+        eprintln!("Programs on this computer run this by themselves, and it isn't you who has changed it here. Your folder still has what it had.");
+    }
+    for wait in &waits {
+        eprintln!("\n{} ({})", shown(&leading(&wait.path)), shown(&wait.by));
+        let is_here = wait.file.is_some() && wait.file == wait.had;
+        if is_here {
+            eprintln!("  is here already, and would run from now on:");
+        }
+        let old = if is_here { vec![] } else { std::fs::read(client.project_dir().join(&wait.path)).unwrap_or_default() };
+        let old = if is_text(&old) { &*old } else { b"" };
+        let Some(file) = wait.file else {
+            eprintln!("  is deleted in the project:");
+            show(old, b"");
+            continue;
+        };
+        let Some(data) = client.content(file)? else { continue };
+        match file.kind {
+            Kind::Link => eprintln!("  is another name for {}", shown(&String::from_utf8_lossy(&data))),
+            _ if is_text(&data) && std::str::from_utf8(&data).is_ok() => {
+                if file.kind == Kind::Executable {
+                    eprintln!("  is a program:");
+                }
+                show(old, &data);
+            }
+            _ => eprintln!("  can't be shown here. It has {} bytes", data.len()),
+        }
+    }
+    if !commands.is_empty() {
+        eprintln!("\nBefore something that you or your agents hand in can land, one of your computers tries it out. For that the project wants to run this here:");
+        commands.iter().for_each(|run| eprintln!("\n{}", command(run).lines().map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")));
+        eprintln!("\nIt can't read your own files, but it reaches the internet, your own network, and what other programs on this computer offer there.");
+    }
+    eprintln!("\nIt can run other files of the project too, also when they change later.");
+    eprint!("May it {}run? [y/N] ", if waits.is_empty() { "" } else { "come in, and " });
+    let mut answer = String::new();
+    stdin().read_line(&mut answer)?;
+    if !["y", "yes", "j", "ja"].contains(&answer.trim().to_lowercase().as_str()) {
+        say("It stays out. Your folder has what it had, and the next time you type knujia you are asked again.");
+        if !commands.is_empty() {
+            say("Until then nothing of yours can land from here.");
+        }
+        return Ok(());
+    }
+    client.let_run(&commands)?;
+    if waits.is_empty() {
+        say("Your yes is noted. If the project wants to run something else one day, you are asked again.");
+        return Ok(());
+    }
+    client.may_come(&waits)?;
+    let (left, still_edited) = client.waits()?;
+    say_edited(&still_edited.into_iter().filter(|file| !edited.contains(file)).collect::<Vec<_>>());
+    say(if left.is_empty() { "Your yes is noted, and it comes in now." } else { "Your yes is noted. Meanwhile something else has come: type knujia again." });
+    Ok(())
+}
+
+fn say_edited(files: &[PathBuf]) {
+    for file in files {
+        eprintln!("You have said yes to another version of {}, but this one was changed here, so it stays. Delete it to get the other one.", shown(&file.display().to_string()));
+    }
+}
+
+/// All of a file, and what isn't in it any more.
+fn show(old: &[u8], new: &[u8]) {
+    let (old, new) = (lines(old), lines(new));
+    let say = |sign: &str, lines: &[&[u8]]| lines.iter().for_each(|line| eprintln!("{sign} {}", command(String::from_utf8_lossy(line).trim_end_matches('\n'))));
+    let mut at = 0;
+    for hunk in hunks(&old, &new) {
+        say(" ", &new[at..hunk.b.start]);
+        say("-", &old[hunk.a]);
+        at = hunk.b.end;
+        say("+", &new[hunk.b]);
+    }
+    say(" ", &new[at..]);
 }
 
 /// Whoever has their project on GitHub may have a website that is made from it there. It would stop
@@ -121,6 +227,30 @@ fn and(names: &[&str]) -> String {
 
 fn agrees(question: &str) -> Result<bool> {
     Ok(answer(question)? == Some(true))
+}
+
+/// The same question for somebody who has an account elsewhere too: a yes says where.
+fn which(question: &str, elsewhere: Vec<String>) -> Result<Option<String>> {
+    eprintln!("{question}");
+    elsewhere.iter().enumerate().for_each(|(n, hub)| eprintln!("  {}  Yes, at {hub}, where you can invite others", n + 1));
+    let last = elsewhere.len() + 1;
+    eprintln!("  {last}  Yes, only on this computer\n  n  No");
+    loop {
+        eprint!("Which one? ");
+        let mut answer = String::new();
+        if stdin().read_line(&mut answer)? == 0 {
+            return Ok(None);
+        }
+        match answer.trim().to_lowercase().as_str() {
+            "n" | "no" | "nein" => return Ok(None),
+            n => match n.parse::<usize>() {
+                Ok(n) if n == last => return local::own_hub().map(Some),
+                Ok(n) if (1..last).contains(&n) => return Ok(Some(elsewhere[n - 1].clone())),
+                // A yes alone doesn't say where.
+                _ => {}
+            },
+        }
+    }
 }
 
 /// `None` if it is neither a yes nor a no.

@@ -3,8 +3,12 @@
 use super::storm::{Dice, storms};
 use super::world::{Agent, HALF_AN_HOUR, World};
 use knujia_core::commands::Call;
-use knujia_core::ids::MessageId;
-use knujia_hub::{Topic, chat};
+use knujia_core::ids::{ChangeId, MessageId};
+use knujia_core::objects::EMPTY_TREE;
+use knujia_core::time::worked;
+use knujia_hub::rows::{Change, ChangeKind, Json};
+use knujia_hub::view::Part;
+use knujia_hub::{Topic, chat, landing};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -44,7 +48,7 @@ impl World {
                 tx.run("UPDATE messages SET at = at - ?1", (ms,))
             })
             .unwrap();
-        self.project.told_all.lock().values_mut().for_each(|at| *at -= ms);
+        self.project.memory.told_all.lock().values_mut().for_each(|at| *at -= ms);
     }
 
     fn state(&self, id: &Value) -> String {
@@ -492,7 +496,7 @@ fn everybody_knows_who_they_are() {
     let (_world, [mut ann, mut ben]) = team(["ann", "ben"]);
     assert_eq!(ann.ok("start", json!({ "what": "Paint" }))["you"], "ann");
     assert_eq!(ben.ok("start", json!({}))["you"], "ben");
-    assert!(has(&lines(&ben.ok("show", json!({})), "team"), "ben (you)"));
+    assert!(has(&lines(&ben.ok("show", json!({ "what": "team" })), "team"), "ben (you)"));
     let error = ben.fails("say", json!({ "to": "ben", "text": "You take the roof." }));
     assert!(error.code == "bad_input" && error.message.contains("You are ben"), "{error:?}");
 }
@@ -660,12 +664,12 @@ fn a_message_has_an_end() {
     assert!(ann.fails("task", json!({ "task": "T1", "note": "long ".repeat(5_000) })).is("too_long"));
     // As many names as fit cost nobody any time.
     let many = &names(4_000)[..20_000];
-    let started = std::time::Instant::now();
+    let before = worked();
     let sent = ann.ok("say", json!({ "text": many }));
     assert!(ben.ok("show", json!({ "what": "chat" }))["chat"].to_string().contains("@a0 @a1"));
     assert!(ben.ok("show", json!({ "what": sent["sent"] }))["message"].as_str().unwrap().ends_with(many.trim()));
     assert_eq!(world.project.read(|view| chat::page(view, None, 50)).unwrap()[0].names.len(), 0);
-    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    assert!((worked() - before).as_secs() < 10, "{:?}", worked() - before);
 }
 
 #[test]
@@ -703,6 +707,85 @@ fn an_agents_own_person_comes_first() {
     say(&mut pat, "all", "We close at six.");
     (0..5).for_each(|i| _ = say(&mut eve, "all", &format!("Hello {i}.")));
     assert!(has(&news(&mut ann), "We close at six."));
+}
+
+#[test]
+fn whose_an_agent_is_stands_next_to_its_name_once_there_are_two_people() {
+    let (world, [mut ann, mut helper]) = team(["ann", "helper"]);
+    world.takes_in(&["pat", "eve"]);
+    (ann.who.owner, helper.who.owner) = ("pat".into(), "pat".into());
+    ann.start("The roof");
+    helper.start("The door");
+    ann.write("roof.txt", "red\n");
+    ann.land("A red roof");
+    let glance = |who: &mut Agent| ["", "team"].map(|what| who.ok("show", json!({ "what": what })).to_string());
+    let seen = glance(&mut helper).concat();
+    assert!(!seen.contains("'s"), "{seen}");
+    // Eve hasn't been here herself. Her agent is enough.
+    let mut eva = world.agent("eva");
+    eva.who.owner = "eve".into();
+    eva.start("The window");
+    let seen = glance(&mut eva);
+    assert!(seen.iter().all(|seen| seen.contains("by ann (pat's), ") && seen.contains("helper (model, pat's): ")) && seen[1].contains("eva (you): "), "{seen:?}");
+    let seen = glance(&mut helper);
+    assert!(seen.iter().all(|seen| seen.contains("eva (model, eve's): ")) && eva.ok("show", json!({ "what": "T3" })).to_string().contains("helper (pat's) is on it"), "{seen:?}");
+    // The page of the chat goes by the same.
+    say(&mut eva, "all", "The window is in.");
+    let parts = world.project.talk("pat", None).unwrap().parts;
+    let owner = parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).find(|line| line.by.name == "eva").unwrap().by.owner.clone();
+    assert_eq!(owner.as_deref(), Some("eve"));
+}
+
+#[test]
+fn a_name_in_a_commit_passes_for_nobody_here() {
+    let (world, [mut ann]) = team(["ann"]);
+    world.takes_in(&["pat", "eve"]);
+    ann.who.owner = "pat".into();
+    world.person("pat").save();
+    ann.start("The roof");
+    let from_git = || Json([("origin".to_string(), json!({ "commit": "1234" }))].into_iter().collect());
+    let commit = |author: &str| {
+        world.project.write(|tx| tx.add_change(Change { agent: author.into(), summary: "Paint it".into(), detail: from_git(), ..Change::new(ChangeKind::Import, tx.head()?.tree) })).unwrap().id
+    };
+    let mut line = |id: ChangeId| ann.ok("show", json!({ "what": id.to_string() }))["change"].as_str().unwrap().to_string();
+    // With one person here, everybody unknown was theirs.
+    let id = commit("Linus Torvalds");
+    assert!(line(id).starts_with(&format!("{id} from Git, by \"Linus Torvalds\"")), "{}", line(id));
+    let mut eva = world.agent("eva");
+    eva.who.owner = "eve".into();
+    eva.start("The window");
+    for (author, quoted) in [("eva", "eva"), ("pat", "pat"), ("ann (pat's)", "ann pat's"), ("ann\" (pat's)\n\u{202e}", "ann pat's")] {
+        let id = commit(author);
+        assert!(line(id).starts_with(&format!("{id} from Git, by \"{quoted}\"")), "{author:?}: {}", line(id));
+    }
+    let made = world.project.made(None).unwrap();
+    assert!(made.people.is_empty() && made.agents.is_empty(), "{:?}", made.people);
+    eva.write("window.txt", "in\n");
+    eva.land("The window is in");
+    // Under the same name there, only what is hers has her colour.
+    let squares: Vec<_> = world.project.pace(knujia_core::time::now(), 0).unwrap().columns.into_iter().flatten().filter(|square| square.agent == "eva").map(|square| (square.title, square.n.is_some())).collect();
+    assert_eq!(squares, [("Paint it".to_string(), false), ("The window is in".to_string(), true)]);
+    // The same in line, for whoever reviews it, and for whoever looks at everything.
+    let id = world.project.write(|tx| landing::import(tx, "eva", *EMPTY_TREE, *EMPTY_TREE, "Paint it", "", from_git().0)).unwrap();
+    let says = format!("{id} from Git, by \"eva\"");
+    let shown = ann.ok("show", json!({ "what": id.to_string() })).to_string().replace('\\', "");
+    let glance = ann.ok("show", json!({})).to_string().replace('\\', "");
+    assert!(shown.contains(&says) && glance.contains(&says), "{shown}\n{glance}");
+    assert!(world.project.handed(id).unwrap().who.n.is_none(), "it has no face of ours");
+}
+
+#[test]
+fn an_agent_of_nobody_knows_whom_belongs_to_the_only_person_and_to_nobody_among_several() {
+    let (world, [mut old]) = team(["old"]);
+    world.takes_in(&["pat", "eve"]);
+    world.person("pat").save();
+    old.start("The roof");
+    let owner = || world.project.read(|view| knujia_hub::talk::owner(view, "old")).unwrap();
+    assert_eq!(owner().as_deref(), Some("pat"));
+    let mut eva = world.agent("eva");
+    eva.who.owner = "eve".into();
+    eva.save();
+    assert_eq!(owner(), None);
 }
 
 #[test]
@@ -873,4 +956,104 @@ fn many_messages_cost_nothing() {
     let (many, few) = fastest.fold((f64::MAX, f64::MAX), |best, t| (best.0.min(t.0), best.1.min(t.1)));
     println!("with 100,000 messages a call takes {many:.2} ms, with 1,000 {few:.2} ms");
     assert!(many < 5.0 * few + 5.0, "{many} ms instead of {few} ms");
+}
+
+#[test]
+fn an_answer_in_the_middle_of_a_conversation_answers_what_began_it() {
+    let world = World::new();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.save();
+    ben.save();
+    let say = |who: &mut Agent, to: &Value, text: &str| who.ok("say", json!({ "to": to, "text": text }))["sent"].clone();
+    let asked = |ben: &mut Agent| lines(&ben.ok("start", json!({ "what": "Else" })), "you_were_asked").join("\n");
+    // He asks back, she answers, and he answers that.
+    let red = say(&mut ann, &json!("ben"), "Which red?");
+    ben.save();
+    let back = say(&mut ben, &red, "For what?");
+    ann.save();
+    let button = say(&mut ann, &back, "For the button.");
+    ben.save();
+    assert!(asked(&mut ben).contains("red"));
+    say(&mut ben, &button, "Then the dark one.");
+    assert_eq!(asked(&mut ben), "");
+    // She says more about it, and he answers that.
+    say(&mut ann, &json!("ben"), "Which blue?");
+    let sky = say(&mut ann, &json!("ben"), "I mean for the sky.");
+    ben.save();
+    say(&mut ben, &sky, "The light one.");
+    assert_eq!(asked(&mut ben), "");
+    // An answer to one of two questions is none to the other.
+    say(&mut ann, &json!("ben"), "Which green?");
+    let port = say(&mut ann, &json!("ben"), "Which port?");
+    ben.save();
+    say(&mut ben, &port, "The first one.");
+    let left = asked(&mut ben);
+    assert!(left.contains("green") && !left.contains("port"), "{left}");
+}
+
+#[test]
+fn what_answers_something_else_leaves_a_question_open() {
+    let world = World::new();
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.save();
+    ben.save();
+    let say = |who: &mut Agent, to: &Value, text: &str| who.ok("say", json!({ "to": to, "text": text }))["sent"].clone();
+    let asked = |ben: &mut Agent| lines(&ben.ok("start", json!({ "what": "Else" })), "you_were_asked").join("\n");
+    let hub = say(&mut ben, &json!("ann"), "The hub is up.");
+    let trunk = say(&mut ann, &json!("ben"), "Trunk is broken.");
+    let green = say(&mut ann, &json!("ben"), "Which green do you want?");
+    // Her question about something that he has said before.
+    let port = say(&mut ann, &hub, "Which port?");
+    ben.save();
+    assert!(asked(&mut ben).contains("green"));
+    say(&mut ben, &port, "8080.");
+    // What she has said before she asked.
+    say(&mut ben, &trunk, "Thanks, I saw it.");
+    let left = asked(&mut ben);
+    assert!(left.contains("green") && !left.contains("port"), "{left}");
+    // However long they talk about it, it stays this question.
+    let mut last = green;
+    for (text, back) in [("For what?", "For the button."), ("Which button?", "The large one.")] {
+        let more = say(&mut ben, &last, text);
+        ann.save();
+        last = say(&mut ann, &more, back);
+        ben.save();
+        assert!(asked(&mut ben).contains("green"));
+    }
+    say(&mut ben, &last, "The dark one.");
+    assert_eq!(asked(&mut ben), "");
+}
+
+#[test]
+fn whoever_has_said_something_to_who_asked_is_not_asked_again() {
+    let world = World::new();
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ann.save();
+    ben.save();
+    cid.save();
+    ann.ok("say", json!({ "text": "@ben Which red?" }));
+    cid.ok("say", json!({ "text": "@ben Which port?" }));
+    ann.ok("say", json!({ "text": "@ben And which blue?" }));
+    ben.save();
+    let asked = |ben: &mut Agent| lines(&ben.ok("start", json!({ "what": "Else" })), "you_were_asked").join("\n");
+    let all = asked(&mut ben);
+    assert!(["red", "port", "blue"].iter().all(|word| all.contains(word)), "{all}");
+    // Asking back is no answer, and neither is what is for all.
+    ben.ok("say", json!({ "text": "@ann Red for what?" }));
+    ben.ok("say", json!({ "text": "I am on the colours." }));
+    assert!(asked(&mut ben).contains("red"));
+    // Nor what is for everybody at a file, even if she hears it there.
+    ann.write("colours.txt", "red\n");
+    ann.save();
+    ben.ok("say", json!({ "to": "colours.txt", "text": "This has a header now." }));
+    assert!(ann.news().contains("a header now"));
+    assert!(asked(&mut ben).contains("red"));
+    // Without the number of a message, and there were two.
+    ben.ok("say", json!({ "text": "@ann The dark one, and the light blue." }));
+    let left = asked(&mut ben);
+    assert!(left.contains("port") && !left.contains("red") && !left.contains("blue"), "{left}");
+    // What she asks later is another question.
+    ann.ok("say", json!({ "text": "@ben Which green?" }));
+    ben.save();
+    assert!(asked(&mut ben).contains("green"));
 }

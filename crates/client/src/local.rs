@@ -55,9 +55,28 @@ pub fn home() -> Result<PathBuf> {
     }
 }
 
+pub fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// How any shell of this person starts this program.
+pub fn program() -> String {
+    match std::env::var("KNUJIA_HOME") {
+        Ok(home) => format!("KNUJIA_HOME={0} {0}/bin/knujia", quoted(&home)),
+        Err(_) => "~/.knujia/bin/knujia".into(),
+    }
+}
+
+/// What to type for it here. Nobody has put it into the PATH for them, so its name alone may say nothing to a shell.
+pub fn typed() -> String {
+    let is_known = std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("knujia").is_file()));
+    let is_there = home().is_ok_and(|home| home.join("bin/knujia").is_file());
+    if is_known || !is_there { "knujia".into() } else { program() }
+}
+
 // --- Files that are whole or not there ---
 
-fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
+pub(crate) fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
     parse(file, fs::read(file))
 }
 
@@ -72,6 +91,11 @@ fn parse<T: DeserializeOwned>(file: &Path, text: io::Result<Vec<u8>>) -> Result<
 /// Makes a directory that only its owner can look into.
 pub fn private_dir(dir: &Path) -> Result<()> {
     Ok(DirBuilder::new().recursive(true).mode(0o700).create(dir)?)
+}
+
+/// Whether something new can be made in a directory.
+pub fn may_write(dir: &Path) -> io::Result<()> {
+    Ok(rustix::fs::access(dir, rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK)?)
 }
 
 /// Writes a file that only its owner can read, in one step.
@@ -185,6 +209,12 @@ fn key() -> Result<Option<String>> {
 }
 
 const KEY: &str = "mark.json";
+
+/// The random part of the token that this computer gets for a code. It is the same if it has to ask again.
+pub fn mine(code: &str) -> Result<String> {
+    make_key()?;
+    Ok(Hash::of_parts(&[key()?.unwrap_or_else(new_id).as_bytes(), b" comes in with ", code.as_bytes()]).to_string()[..48].into())
+}
 
 /// Makes the key if there is none. What was looked after before that is the person's, and gets its mark.
 pub fn make_key() -> Result<()> {
@@ -312,6 +342,12 @@ pub fn own_hub() -> Result<String> {
 pub fn known_hub() -> Result<Option<String>> {
     let known = read::<Map<String, Value>>(&home()?.join("credentials.json"))?.unwrap_or_default();
     Ok(known.keys().find(|hub| is_local(hub)).cloned())
+}
+
+/// The hubs on other computers on which this person has an account.
+pub fn hubs_elsewhere() -> Result<Vec<String>> {
+    let known = read::<Map<String, Value>>(&home()?.join("credentials.json"))?.unwrap_or_default();
+    Ok(known.keys().filter(|hub| !is_local(hub)).cloned().collect())
 }
 
 fn address(hub: &str) -> &str {

@@ -31,7 +31,7 @@ pub fn paths(text: &str) -> Vec<String> {
     }))
 }
 
-fn is_file(path: &str) -> bool {
+pub fn is_file(path: &str) -> bool {
     let ending = |end: &str| (1..=8).contains(&end.len()) && end.bytes().all(|c| c.is_ascii_alphanumeric()) && end.bytes().any(|c| c.is_ascii_alphabetic());
     path.rsplit_once('.').is_some_and(|(name, end)| !name.is_empty() && ending(end))
 }
@@ -50,6 +50,7 @@ pub fn in_project<'a>(who: &str, path: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use knujia_core::time::worked;
 
     #[test]
     fn paths_are_found_in_sentences() {
@@ -61,9 +62,9 @@ mod tests {
     #[test]
     fn long_texts_take_no_time() {
         let text: String = (0..20_000).map(|i| format!("src/f{i}.rs ")).collect();
-        let started = std::time::Instant::now();
+        let before = worked();
         assert_eq!(paths(&text).len(), 20_000);
-        assert!(started.elapsed().as_secs() < 60);
+        assert!((worked() - before).as_secs() < 20, "{:?}", worked() - before);
         for text in ["", "(", "::", "/", "//", ".", "()", "ä()", "\u{0}", "a/", "Ⅻ::ß"] {
             _ = paths(text);
         }

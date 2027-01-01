@@ -1,5 +1,35 @@
-// Writing in the chat, or below what it is about: @ offers names, Enter sends, and whoever reads the newest stays with the newest.
+// What somebody points at opens on top of the chat. Without this it is a page. A press beside it closes it, and so does
+// the way back, which is all that a phone has: so there is one more step back for as long as it is open.
 {
+  const over = document.body.appendChild(document.createElement('dialog'));
+  const cross = make('<button type="button" class="cross" aria-label="Close">×</button>');
+  const isBeside = ({ clientX: x, clientY: y }) => { const at = over.getBoundingClientRect(); return x < at.left || x > at.right || y < at.top || y > at.bottom; };
+  cross.addEventListener('click', () => over.close());
+  addEventListener('popstate', () => over.open && over.close());
+  if (history.state?.isOver) history.replaceState(null, '');
+  document.addEventListener('click', async (e) => {
+    if (e.target === over && isBeside(e)) return over.close();
+    const a = e.target.closest('a.place');
+    if (!a || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    e.preventDefault();
+    const page = await fetch(a.href, { headers: { accept: 'text/html' } }).then((answer) => answer.ok ? answer.text() : '', () => '');
+    const place = new DOMParser().parseFromString(page, 'text/html').getElementById('place');
+    if (!place) return void (location.href = a.href);
+    over.replaceChildren(cross, place);
+    over.ariaLabel = $('h1', place)?.textContent ?? a.textContent;
+    // The cross gets the focus, seen or not, or whoever has only keys would be caught in the frame of a page.
+    if (!over.open) { history.pushState({ isOver: true }, ''); over.showModal(); }
+    over.scrollTop = 0;
+  });
+  over.addEventListener('close', () => {
+    if (over.open) return;
+    over.replaceChildren();   // a clip stops
+    if (history.state?.isOver) history.back();
+  });
+}
+
+// Writing in the chat, or below what it is about: @ offers names, Enter sends, and whoever reads the newest stays with the newest.
+if ($('.shell')) {
   const form = $('.shell'), text = $('textarea', form), pick = $('#pick'), to = $('.to', form);
   const about = form.elements.to.value;
   const answer = (id = '', who = '') => { form.elements.to.value = id || about; to.hidden = !id; $('b', to).textContent = who; if (id) text.focus(); };
@@ -9,8 +39,23 @@
   const last = () => atEnd && scrollTo({ top: document.documentElement.scrollHeight });
   const sent = document.getElementById(location.pathname.split('/').pop());
   if (sent) { sent.closest('details')?.setAttribute('open', ''); sent.scrollIntoView({ block: 'center' }); sent.classList.add('fresh'); }
-  addEventListener('scroll', () => { atEnd = innerHeight + scrollY > document.documentElement.scrollHeight - 120; }, { passive: true });
-  live((part) => { last(); if (part.id === 'names') offer(); });
+  const look = () => { atEnd = innerHeight + scrollY > document.documentElement.scrollHeight - 120; };
+  addEventListener('scroll', look, { passive: true });
+  document.addEventListener('load', last, true);   // a picture comes later than its message
+  const fold = async (d, isByHand) => {
+    const u = d.dataset.fold, key = `${u}#${d.dataset.fv ?? ''}`;
+    if (!u || d.dataset.loaded === key) return;
+    const prev = d.dataset.loaded;
+    d.dataset.loaded = key;
+    const h = await fetch(u, { headers: { accept: 'text/html' } }).then((r) => (r.ok ? r.text() : ''), () => ''), l = h && $('ol.talk', make(`<div>${h}</div>`));
+    if (!l) return prev ? (d.dataset.loaded = prev) : delete d.dataset.loaded;
+    if (!d.isConnected || d.dataset.loaded !== key) return;
+    if (isByHand) atEnd = false;   // they read it from its beginning
+    put($('.older-fold, ol.talk', d), l);
+    look();
+  };
+  document.addEventListener('toggle', ({ target: d }) => { if (atEnd) look(); if (d.open && d.dataset.fold) fold(d, true); }, true);
+  live((p) => { last(); if (p.id === 'names') offer(); $$('details[open][data-fold]', p).forEach((d) => fold(d)); });
 
   // --- Names ---
   const word = () => /(?:^|[\s(])@([\w.-]*)$/.exec(text.value.slice(0, text.selectionStart));

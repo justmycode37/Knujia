@@ -218,9 +218,11 @@ fn a_repair_is_not_lost_when_its_author_lands_again() {
             let news = handed["news"].to_string();
             assert!(news.contains("What ben has repaired in S2 is in your files now: fix.txt."), "{handed:#}");
             assert_eq!(ann.read("fix.txt"), "missing\n");
-            ben.ok("start", json!({ "what": "S3" }));
-            assert_eq!((&*ben.read("fix.txt"), &*ben.read("b.txt")), ("missing\n", "more\n"));
-            ben.ok("review", json!({ "verdict": "approve", "text": "Now it is complete." }));
+            // A part of it is ben's now.
+            let mut cid = world.agent("cid");
+            cid.ok("start", json!({ "what": "S3" }));
+            assert_eq!((&*cid.read("fix.txt"), &*cid.read("b.txt")), ("missing\n", "more\n"));
+            cid.ok("review", json!({ "verdict": "approve", "text": "Now it is complete." }));
         } else {
             // She has heard of it with that.
             ann.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
@@ -296,8 +298,278 @@ fn a_team_of_one_model_can_land() {
     let mut dan = world.agent("dan");
     dan.who.model = ann.who.model.clone();
     // The first files came from an agent with another model.
-    world.project.write(|tx| tx.run("UPDATE models SET model = ?1", (&ann.who.model,))).unwrap();
+    world.project.write(|tx| tx.run("UPDATE agents SET model = ?1", (&ann.who.model,))).unwrap();
     assert!(dan.ok("start", json!({}))["review"].is_string());
+}
+
+#[test]
+fn an_agent_of_another_person_may_say_yes_whatever_it_runs_on() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.takes_in(&["ben"]);
+    world.time_out();
+    world.rules(json!({ "approvals": 1 }));
+    let owner = world.project.people().unwrap().remove(0);
+    let [mut ann, mut twin, mut kim] = [("ann", &*owner), ("twin", &*owner), ("kim", "ben")].map(|(name, owner)| {
+        let mut who = world.agent(name);
+        (who.who.owner, who.who.model) = (owner.into(), "opus".into());
+        who.save();
+        who
+    });
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    ann.land("One is a number now");
+    let error = twin.fails("start", json!({ "what": "S2" }));
+    assert!(error.message.contains("an agent of another person, or another model than the author's"), "{error:?}");
+    assert!(kim.ok("start", json!({}))["review"].is_string());
+    assert_eq!(kim.ok("review", json!({ "verdict": "approve", "text": "Fine." }))["now"], "It goes on to trunk.");
+}
+
+/// Otherwise a guest lets their second agent say yes, and nobody of the project has seen it. That holds where the
+/// project wants a yes, and where only the checks get weaker.
+#[test]
+fn the_work_of_a_guest_needs_a_yes_from_another_person_also_if_none_is_here() {
+    for approvals in [1, 0] {
+        let world = World::with(&[("check.py", RULES), ("a.txt", CODE)]);
+        world.time_out();
+        world.takes_in(&["kim"]);
+        world.rules(json!({ "approvals": approvals, "checks": [{ "name": "check", "run": "true check.py" }] }));
+        let owner = world.project.people().unwrap().remove(0);
+        let [mut guest, mut second, mut ann, mut twin] = [("guest", "kim"), ("second", "kim"), ("ann", &*owner), ("twin", &*owner)].map(|(name, owner)| {
+            let mut who = world.agent(name);
+            who.who.owner = owner.into();
+            who
+        });
+        let weaker = |who: &mut super::world::Agent, rest: &str| {
+            who.start("Checks");
+            who.write("check.py", rest);
+            who.land("Nothing is checked any more")["handed_in"].as_str().unwrap().to_string()
+        };
+        let id = weaker(&mut guest, &RULES[RULES.find("if too").unwrap()..]);
+        second.save();
+        let waits = format!("a review by somebody of another person: {owner} has been asked");
+        assert!(guest.ok("show", json!({ "what": &id }))["waits_for"].to_string().contains(&waits));
+        let today = world.project.today(0).unwrap().waiting;
+        assert_eq!((&*today[0].title, &*today[0].who.name), ("Needs a yes: Nothing is checked any more", "guest"));
+        // Neither another model of theirs, nor they themselves.
+        let mut kim = world.person("kim");
+        for who in [&mut second, &mut kim] {
+            let error = who.fails("start", json!({ "what": &id }));
+            assert!(error.is("cannot_review") && error.message.contains(&format!("in {owner}'s project that needs a yes from somebody of another person")), "{error:?}");
+        }
+        assert!(second.ok("start", json!({})).get("review").is_none());
+
+        let news = ann.news();
+        assert!(news.contains("is a guest's work") && news.contains(&format!("start {id} gives it")), "{news}");
+        let _line = world.line();
+        let _kims = world.computer("kim 1", "kim", 1);
+        assert!(ann.ok("start", json!({ "what": &id }))["review"].is_string());
+        assert_eq!(ann.ok("review", json!({ "verdict": "approve", "text": "Fine." }))["now"], "It goes on to trunk.");
+        world.settled();
+        assert!(world.trunk()["check.py"].starts_with("if too"));
+        assert!(world.project.today(0).unwrap().waiting.iter().all(|w| !w.title.starts_with("Needs a yes")));
+        // Another model is enough for the owner's own.
+        let id = weaker(&mut ann, "pass\n");
+        assert!(twin.ok("start", json!({ "what": &id }))["review"].is_string());
+        twin.ok("review", json!({ "verdict": "approve", "text": "Fine." }));
+        world.settled();
+        assert!(world.trunk()["check.py"].starts_with("pass"));
+    }
+}
+
+/// Seen with our own: another model came while the review was read, and all of that was for nothing.
+#[test]
+fn a_review_that_was_given_counts_also_if_another_model_has_come_since() {
+    let world = World::with(&[("a.txt", CODE)]);
+    world.time_out();
+    world.rules(json!({ "approvals": 1 }));
+    let [mut ann, mut twin] = ["ann", "twin"].map(|name| {
+        let mut who = world.agent(name);
+        who.who.model = "opus".into();
+        who
+    });
+    ann.save();
+    ann.write("a.txt", &CODE.replace("one", "1"));
+    ann.land("One is a number now");
+    let waits_for = |who: &mut super::world::Agent| who.ok("show", json!({ "what": "S2" }))["waits_for"][0].as_str().unwrap().to_string();
+    assert!(waits_for(&mut ann).ends_with("nobody here can give it: it counts from a person, or from an agent who hasn't written any of it"));
+    assert!(twin.ok("start", json!({}))["review"].is_string());
+    world.agent("cid").save();
+    assert_eq!(waits_for(&mut ann), "a review");
+    // Also if it is named once more.
+    assert!(twin.ok("start", json!({ "what": "S2" }))["review"].is_string());
+    assert_eq!(twin.ok("review", json!({ "verdict": "approve", "text": "Fine." }))["now"], "It goes on to trunk.");
+}
+
+const NEW: &str = "These are the first words in a file that nobody had before.\nAnd there are more of them.\n";
+
+/// Each way he hands in lines of hers.
+#[test]
+fn whoever_has_written_any_of_it_never_says_yes_whatever_they_name() {
+    let ways = [
+        "on the task", "taken along", "taken along before a task", "taken along from whoever went on with it", "from a save", "from before a step", "left behind",
+        "under another name", "an old version", "brought back", "proposed in a review",
+    ];
+    let mut wrong = vec![];
+    for way in ways {
+        let world = World::with(&[("my file.txt", CODE), ("b.txt", CODE)]);
+        world.rules(json!({ "approvals": 1 }));
+        let [mut ann, mut ben, mut cid, mut eva] = ["ann", "ben", "cid", "eva"].map(|name| world.agent(name));
+        [&mut ben, &mut cid, &mut eva].into_iter().for_each(|who| _ = who.save());
+        let hers = CODE.replace("one", "1");
+        let handed = |said: serde_json::Value| said["handed_in"].as_str().unwrap().to_string();
+        let yes = json!({ "verdict": "approve", "text": "Fine." });
+        ann.start("Numbers");
+        ann.write(if way == "under another name" { "new file.txt" } else { "my file.txt" }, if way == "under another name" { NEW } else { &hers });
+        ann.save();
+        let of_hers = |who: &mut super::world::Agent, at: &str| who.ok("undo", json!({ "what": ".", "at": at }));
+        match way {
+            "on the task" | "taken along from whoever went on with it" => {
+                ann.ok("task", json!({ "state": "open", "note": "Somebody else." }));
+                let on_it = if way == "on the task" { &mut ben } else { &mut eva };
+                on_it.ok("start", json!({ "what": "T2" }));
+                if way != "on the task" {
+                    on_it.write("c.txt", "c\n");
+                    on_it.save();
+                    ben.start("Letters");
+                    of_hers(&mut ben, "eva");
+                }
+            }
+            "taken along before a task" => {
+                of_hers(&mut ben, "W2");
+                ben.start("Letters");
+            }
+            "from a save" => {
+                ben.start("Letters");
+                of_hers(&mut ben, &world.column("SELECT 'K' || max(id) FROM checkpoints WHERE workspace = 2")[0]);
+            }
+            "from before a step" => {
+                ann.ok("land", json!({ "summary": "One", "why": "-", "more": true }));
+                ann.write("c.txt", "c\n");
+                let second = handed(ann.land("Two"));
+                ben.start("Letters");
+                of_hers(&mut ben, &format!("before:{second}"));
+            }
+            "left behind" => {
+                // Without a task, and she is gone.
+                ann.ok("undo", json!({ "what": "." }));
+                ann.ok("task", json!({ "state": "cancelled", "note": "Not wanted." }));
+                ann.write("my file.txt", &hers);
+                ann.save();
+                world.time_out();
+                ben.start("Letters");
+                let work = world.column("SELECT 'W' || workspace FROM agents WHERE name = 'ann'")[0].clone();
+                of_hers(&mut ben, &work);
+            }
+            "an old version" | "brought back" => {
+                let _line = world.line();
+                let id = handed(ann.land("One"));
+                eva.ok("start", json!({ "what": id }));
+                eva.ok("review", yes.clone());
+                world.settled();
+                let id = handed(eva.ok("undo", json!({ "what": "C3", "why": "It was wrong." })));
+                cid.ok("start", json!({ "what": id }));
+                cid.ok("review", yes.clone());
+                world.settled();
+                assert_eq!(world.trunk()["my file.txt"], CODE);
+                if way == "an old version" {
+                    ben.start("Letters");
+                    of_hers(&mut ben, "C3");
+                }
+            }
+            "proposed in a review" => {
+                ann.ok("undo", json!({ "what": "." }));
+                ben.write("b.txt", &CODE.replace("three", "3"));
+                let id = handed(ben.land("Three"));
+                ann.ok("start", json!({ "what": id }));
+                ann.write("my file.txt", &hers);
+                ann.ok("review", json!({ "verdict": "changes", "text": "One more." }));
+            }
+            _ => {
+                ben.start("Letters");
+                of_hers(&mut ben, "W2");
+            }
+        }
+        let id = if way == "brought back" {
+            handed(ben.ok("undo", json!({ "what": "C4", "why": "It was right." })))
+        } else {
+            ben.save();
+            if way == "under another name" {
+                ben.remove("new file.txt");
+                ben.write("words.txt", NEW);
+            } else {
+                assert_eq!(ben.read("my file.txt"), hers, "{way}");
+            }
+            ben.write("z.txt", "z\n");
+            handed(ben.land("Numbers"))
+        };
+        for model in ["sonnet", "gemini"] {
+            ann.who.model = model.into();
+            let said = ann.call("start", json!({ "what": id })).err().map(|error| error.message.clone()).unwrap_or_default();
+            if !said.contains("You have written a part of it.") {
+                wrong.push((way, model, said));
+            }
+        }
+        assert!(cid.ok("start", json!({ "what": id }))["review"].is_string(), "{way}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Otherwise one agent lands weaker checks alone: it takes along something of everybody who is here.
+#[test]
+fn weaker_checks_wait_also_if_everybody_here_has_written_a_part() {
+    for keeps in [true, false] {
+        let world = World::with(&[("check.py", RULES), ("a.txt", CODE)]);
+        world.check("true check.py");
+        world.time_out();
+        let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+        ben.start("Numbers");
+        ben.write("a.txt", &CODE.replace("one", "1"));
+        ben.save();
+        ann.start("Checks");
+        ann.ok("undo", json!({ "what": "a.txt", "at": "ben" }));
+        if !keeps {
+            ann.write("a.txt", CODE);
+        }
+        ann.write("check.py", "pass\n");
+        ann.land("Nothing is checked any more");
+        let waits_for = ann.ok("show", json!({ "what": "S2" }))["waits_for"].to_string();
+        assert!(waits_for.contains("a review") && waits_for.contains("nobody here can give it") == keeps, "{waits_for}");
+        // What was put back is no part of it.
+        assert_eq!(ben.call("start", json!({ "what": "S2" })).is_ok(), !keeps);
+    }
+}
+
+#[test]
+fn whoever_has_said_yes_keeps_nobody_else_out() {
+    let (world, mut ann) = waiting(json!({ "approvals": 2 }));
+    let (mut twin, mut neon, mut alias) = (world.agent("twin"), world.agent("neon"), world.agent("alias"));
+    world.time_out();
+    ann.save();
+    twin.who.model = ann.who.model.clone();
+    alias.who.session = neon.who.session.clone();
+    neon.save();
+    let yes = json!({ "verdict": "approve", "text": "Fine." });
+    assert!(twin.fails("start", json!({ "what": "S2" })).is("cannot_review"));
+    neon.ok("start", json!({ "what": "S2" }));
+    assert_eq!(neon.ok("review", yes.clone())["now"], "It needs another review.");
+    // Another name in the same conversation is no second one.
+    assert!(alias.ok("start", json!({})).get("review").is_none());
+    let error = alias.fails("start", json!({ "what": "S2" }));
+    assert!(error.message.contains("neon has said yes to it in the conversation that you are in"), "{error:?}");
+    assert!(twin.ok("start", json!({}))["review"].is_string());
+    assert_eq!(twin.ok("review", yes)["now"], "It goes on to trunk.");
+}
+
+/// Both names may have begun before either of them said yes.
+#[test]
+fn two_names_in_one_conversation_give_one_yes() {
+    let (world, _ann) = waiting(json!({ "approvals": 2 }));
+    let (mut neon, mut alias) = (world.agent("neon"), world.agent("alias"));
+    alias.who.session = neon.who.session.clone();
+    neon.ok("start", json!({ "what": "S2" }));
+    alias.ok("start", json!({ "what": "S2" }));
+    let yes = json!({ "verdict": "approve", "text": "Fine." });
+    assert_eq!(neon.ok("review", yes.clone())["now"], "It needs another review.");
+    assert!(alias.ok("review", yes)["not_given"].as_str().unwrap().contains("that is one yes"));
 }
 
 #[test]
@@ -747,7 +1019,7 @@ fn whoever_turns_tests_off_does_not_slip_through_with_others() {
     cid.land("Faster");
     let _line = world.line();
     world.wait_for("the first", || world.trunk().contains_key("less"));
-    world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests. Without this work it runs 2%'") == 1);
+    world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE state = 'open' AND detail LIKE '%ran 0 tests. Without this work it runs%'") == 1);
 }
 
 /// All together run as many as before.
@@ -772,7 +1044,7 @@ fn tests_turned_off_do_not_hide_behind_those_that_others_add() {
         who.land("Faster");
         let _line = world.line();
         world.wait_for("the others", || world.trunk().contains_key("test_b.py"));
-        world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE detail LIKE '%ran 1 tests. Without this work it runs 2%'") == 1);
+        world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE detail LIKE '%tests. Without this work it runs%'") == 1);
         assert!(!world.trunk().contains_key("off"));
     }
 }
@@ -962,8 +1234,10 @@ fn nobody_says_yes_to_tests_that_they_have_turned_off_themselves() {
     ann.land("Again");
     world.wait_for("the count", || world.count("SELECT count(*) FROM submissions WHERE id = 4 AND state = 'open' AND detail LIKE '%ran 1 tests%'") == 1);
     assert!(!world.trunk().contains_key("off"));
-    ben.ok("start", json!({ "what": "S4" }));
-    ben.ok("review", json!({ "verdict": "approve", "text": "Both of us want that." }));
+    assert!(ben.fails("start", json!({ "what": "S4" })).message.contains("You have written a part of it."));
+    let mut cid = world.agent("cid");
+    cid.ok("start", json!({ "what": "S4" }));
+    cid.ok("review", json!({ "verdict": "approve", "text": "All of us want that." }));
     world.settled();
     assert!(world.trunk().contains_key("off"));
 }

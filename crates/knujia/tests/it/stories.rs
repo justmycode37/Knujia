@@ -213,6 +213,29 @@ fn a_check_decides_what_lands() {
     assert!(world.trunk()["a.txt"].starts_with("good"));
 }
 
+#[test]
+fn checks_end_with_the_hub_and_begin_again_with_the_next() {
+    let world = World::with(&[("a.txt", "a\n")]);
+    // Nobody else sleeps for exactly so long.
+    let nap = format!("sleep 600.{}", std::process::id());
+    let rules = |run: &str| world.person().ok(&["policy", "--set", &json!({ "checks": [{ "name": "test", "run": run }] }).to_string()]);
+    let sleeps = || {
+        let out = std::process::Command::new("ps").args(["-axo", "command="]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().any(|line| line == nap)
+    };
+    rules(&nap);
+    let kim = world.agent("kim");
+    kim.start("Change it");
+    kim.write("a.txt", "b\n");
+    assert!(kim.land("Changed it")["handed_in"].is_string());
+    wait_for("the check", sleeps);
+    world.ok(&["stop"]);
+    assert!(!sleeps());
+    // The next command begins a hub that goes on.
+    rules("true");
+    wait_for("the landing", || world.trunk()["a.txt"] == "b\n");
+}
+
 /// On macOS a program that starts two at once can't keep the pipe of one from the other.
 #[test]
 fn a_hub_holds_nothing_of_whoever_has_started_it() {

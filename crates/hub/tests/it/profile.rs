@@ -37,7 +37,7 @@ fn whoever_looks_finds_only_what_they_may_see() {
     let names = |by| people.explore(by).unwrap().iter().map(|p| format!("{} {} {}", p.place.address(), p.hearts, p.is_liked)).collect::<Vec<_>>();
     assert_eq!(names(Some("ben")), [""; 0], "one's own private projects are no news to anybody");
     // Of ben's site everybody sees the last change, of eve's all of them.
-    people.set_public(&place("ben/site"), Some(ChangeId(4))).unwrap();
+    people.set_public(&place("ben/site"), Some(ChangeId(3))).unwrap();
     people.set_public(&place("eve/site"), Some(ChangeId(1))).unwrap();
     ["ben/site", "eve/site"].iter().for_each(|address| world.hub.enter(&place(address)).unwrap().count(&|| false).unwrap());
     people.like(&place("ben/site"), "ida", true).unwrap();

@@ -1,13 +1,14 @@
 //! From nothing to agents that work together: a project, and the programs that know about it.
 
-use knujia_client::local;
-use knujia_client::{Client, Person, Who};
+use knujia_client::local::{self, Config};
+use knujia_client::{Answer, Client, Person, Who, new_id};
 use crate::guide::SECTION;
 use crate::programs::{self, Edit, Launch, PROGRAMS, Program};
 use knujia_core::reply::{Reply, some};
 use knujia_core::{Result, err, fail, reply};
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const BEGIN: &str = "<!-- knujia: written by \"knujia connect\", removed by \"knujia disconnect\" -->\n";
@@ -17,6 +18,9 @@ const END: &str = "<!-- end of knujia -->\n";
 fn unfinished(dir: &Path) -> Result<PathBuf> {
     local::note("unfinished", dir)
 }
+
+/// How much of a history goes to the hub at once.
+const PIECE: usize = 16 << 20;
 
 pub fn is_unfinished(dir: &Path) -> bool {
     unfinished(dir).is_ok_and(|file| file.exists())
@@ -50,7 +54,7 @@ pub fn init(words: &[String]) -> Result<Reply> {
         return Err(err!("not_all_here", "Git was told to leave out files in this folder, such as {file}, and to Knujia they would be deleted.").next("git sparse-checkout disable brings them here. Then do the same again."));
     }
     Edit::new(&dir, "AGENTS.md")?;
-    let person = Person::at(&hub.map_or_else(local::own_hub, Ok)?)?;
+    let person = Person::at(&hub.map_or_else(|| the_only_hub(name.as_deref(), yes), Ok)?)?;
     let projects = person.projects()?;
     let name = match begun.or(name) {
         Some(name) if is_unfinished(&dir) => name,
@@ -73,8 +77,9 @@ pub fn init(words: &[String]) -> Result<Reply> {
     let (mut history, mut not_saved) = (None, BTreeSet::new());
     // Either of the two answers may be the only one that says it.
     let mut hear = |reply: &Reply| not_saved.extend(reply.get("not_saved").and_then(|list| list.as_array()).into_iter().flatten().filter_map(|line| line.as_str().map(String::from)));
+    let other_ends = if repository.is_some() { knujia_git::with_other_ends(&dir) } else { vec![] };
     if repository.is_some() {
-        history = Some(match client.call("import", json!({ "from": dir, "other_ends": knujia_git::with_other_ends(&dir) })) {
+        history = Some(match bring_history(&client, &dir, &other_ends) {
             // The files come in without it too. But if it's no fault of Git's, the next try may bring it.
             Err(error) if error.code.contains("git") => format!("Git's history isn't here: {}", error.message),
             // Nobody has waited for the end of the last try, but the hub got there.
@@ -93,7 +98,8 @@ pub fn init(words: &[String]) -> Result<Reply> {
     std::fs::remove_file(unfinished)?;
     let rules = client.call("policy", json!({}))?;
     let checks = rules.reply.get("policy").and_then(|policy| policy["checks"].as_array()).into_iter().flatten().filter_map(|check| check["run"].as_str());
-    let mut reply = reply! { "project": name, "history": history, "checks": some(checks, 9), "not_saved": not_saved.into_iter().collect::<Vec<_>>() };
+    let line_endings = (!other_ends.is_empty()).then(|| format!("as Git keeps them for everybody, now in this folder too: {}", some(&other_ends, 3)));
+    let mut reply = reply! { "project": name, "history": history, "line_endings": line_endings, "checks": some(checks, 9), "not_saved": not_saved.into_iter().collect::<Vec<_>>() };
     let mut next = vec![];
     if here.is_empty() {
         next.push("No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp.".to_string());
@@ -104,10 +110,38 @@ pub fn init(words: &[String]) -> Result<Reply> {
         next.push(format!("knujia connect tells {} about Knujia. It writes only into this project, and knujia disconnect takes it back. Ask the person first.", some(&here, 9)));
     }
     if let Some(remote) = repository.and_then(|repository| repository.remote) {
-        next.push(format!("From now on nothing new gets to {} by itself. If the person wants that, they type knujia in this folder: it asks them.", knujia_git::place(&remote)));
+        let how = if local::is_local(person.hub()) { "they type knujia in this folder: it asks them" } else { "they push it from this folder with Git, as before" };
+        next.push(format!("From now on nothing new gets to {} by itself. If the person wants that, {how}.", knujia_git::place(&remote)));
     }
     reply.put("next", next);
     Ok(reply)
+}
+
+/// The one on this computer, if the person has no account on another. Nobody takes a folder to a place where others
+/// are, or leaves it where they can't see it, without having said so.
+fn the_only_hub(name: Option<&str>, yes: bool) -> Result<String> {
+    let (own, elsewhere) = (local::own_hub()?, local::hubs_elsewhere()?);
+    if elsewhere.is_empty() {
+        return Ok(own);
+    }
+    let line = |hub: &str| format!("knujia init {}{}--hub {hub}", name.map(|name| format!("{name} ")).unwrap_or_default(), if yes { "--yes " } else { "" });
+    let error = err!("which_hub", "Where does this project belong? The person has an account elsewhere, too.");
+    let error = elsewhere.iter().fold(error, |error, hub| error.next(format!("There, where they can invite others: {}", line(hub))));
+    Err(error.next(format!("Only on this computer: {}", line(&own))))
+}
+
+fn bring_history(client: &Client, dir: &Path, other_ends: &[String]) -> Result<Answer> {
+    // Nobody else knows it, so whoever tells it to the hub has this folder.
+    let (slip, there) = (new_id(), dir.join(".knujia/slip"));
+    std::fs::write(&there, &slip)?;
+    let done = client.import(json!({ "other_ends": other_ends, "addresses": knujia_git::addresses(dir) }), &slip, |send| {
+        let mut packed = knujia_git::pack(dir)?;
+        let head = packed.head.clone();
+        packed.each(PIECE, |at, piece| send(&head, at, piece))?;
+        Ok(json!({ "head": packed.head, "shallow": packed.shallow }))
+    });
+    std::fs::remove_file(there)?;
+    done
 }
 
 /// A project that the hub has already, for another computer or another directory.
@@ -119,6 +153,47 @@ fn bring(person: &Person, name: &str, dir: &Path) -> Result<Reply> {
     install()?;
     Client::find(dir, Who::default())?.call("keep", json!({}))?;
     Ok(reply! { "project": name, "next": ["Its files are here, and so are its agents as soon as you start one."] })
+}
+
+/// Whether [`have`] can make a folder. Whoever comes in without being able to has used up what let them in.
+pub fn has_room() -> Result<()> {
+    let here = std::env::current_dir()?;
+    let at = here.ancestors().filter(|dir| Config::read(dir).is_ok_and(|config| config.is_some())).last().and_then(Path::parent).unwrap_or(&here);
+    local::may_write(at).map_err(|e| err!("no_place", "No folder can be made in {}: {e}.", at.display()).next("Do the same in another folder, such as the person's home. Nothing is used up yet."))
+}
+
+/// A folder with a project in it, for somebody who has just come in: a new one where they are, or next to the
+/// project that they are in.
+pub fn have(person: &Person, project: &str) -> Result<Reply> {
+    // Only a plain name becomes a folder, whatever the hub says.
+    let name = project.rsplit('/').next().unwrap_or(project);
+    if !name.starts_with(|c: char| c.is_ascii_alphanumeric()) || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        fail!("bad_name", "The hub says that the project is called {name:?}, and that can't be a folder.");
+    }
+    let here = std::env::current_dir()?;
+    let mut above = here.ancestors().map(|dir| Ok(Config::read(dir)?.map(|config| (dir, config)))).collect::<Result<Vec<_>>>()?.into_iter().flatten();
+    let last = above.next_back();
+    let is_it = |config: &Config| config.hub == person.hub() && config.project == project;
+    let at = last.as_ref().map_or(&*here, |(dir, _)| dir.parent().unwrap_or(dir));
+    let mut names = std::iter::once(name.to_string()).chain((2..).map(|n| format!("{name}-{n}")))
+        // Other programs run what is in these.
+        .filter(|name| !["bin", "node_modules"].iter().any(|taken| name.eq_ignore_ascii_case(taken)))
+        .map(|name| at.join(name));
+    let is_free = |dir: &Path| std::fs::read_dir(dir).map_or_else(|e| e.kind() == ErrorKind::NotFound, |mut files| files.next().is_none());
+    let dir = match last {
+        Some((dir, config)) if is_it(&config) => dir.into(),
+        _ => names.find(|dir| is_free(dir) || Config::read(dir).ok().flatten().is_some_and(|config| is_it(&config))).unwrap_or_default(),
+    };
+    if Config::read(&dir)?.is_none() {
+        std::fs::create_dir_all(&dir)?;
+        person.settle_in(project, &dir)?;
+    }
+    Client::find(&dir, Who::default())?.call("keep", json!({}))?;
+    let told = alone(&dir, "Tell the agent programs about Knujia", "Somebody has come in with programs that nobody here had.", connect_in)?;
+    let next = told.get("connected").is_none().then(|| "No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp.".to_string());
+    let mut reply = reply! { "project": project, "folder": dir.display().to_string() }.and(told);
+    reply.put("next", next.into_iter().chain([format!("Everybody works in this folder from now on: cd {}. There, knujia guide says to an agent how.", dir.display())]).collect::<Vec<_>>());
+    Ok(reply)
 }
 
 fn land(client: &Client, summary: &str, why: &str) -> Result<Reply> {
@@ -140,7 +215,7 @@ pub fn connect(words: &[String]) -> Result<Reply> {
     if let Some(word) = words.first() {
         fail!("bad_input", "connect doesn't know \"{word}\". It tells all agent programs that are here.");
     }
-    alone("Tell the agent programs about Knujia", "So that every agent finds it.", connect_in)
+    alone(&std::env::current_dir()?, "Tell the agent programs about Knujia", "So that every agent finds it.", connect_in)
 }
 
 fn connect_in(project: &Path) -> Result<Reply> {
@@ -152,13 +227,13 @@ fn connect_in(project: &Path) -> Result<Reply> {
 }
 
 pub fn disconnect() -> Result<Reply> {
-    alone("Take Knujia out of the settings of the agent programs", "Somebody typed knujia disconnect.", |project| tell(project, &PROGRAMS.iter().collect::<Vec<_>>(), None))
+    alone(&std::env::current_dir()?, "Take Knujia out of the settings of the agent programs", "Somebody typed knujia disconnect.", |project| tell(project, &PROGRAMS.iter().collect::<Vec<_>>(), None))
 }
 
 /// Lands what `write` changes in the person's folder, and nothing else: every agent works in a
 /// directory of its own and has only what is on trunk.
-fn alone(summary: &str, why: &str, write: impl FnOnce(&Path) -> Result<Reply>) -> Result<Reply> {
-    let anybody = Client::find(&std::env::current_dir()?, Who::default())?;
+fn alone(dir: &Path, summary: &str, why: &str, write: impl FnOnce(&Path) -> Result<Reply>) -> Result<Reply> {
+    let anybody = Client::find(dir, Who::default())?;
     let person = Client::find(anybody.project_dir(), Who::default())?;
     let has_edits = person.call("show", json!({ "what": "me" }))?.reply.get("edits").is_some();
     let mut reply = write(person.project_dir())?;

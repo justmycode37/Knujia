@@ -3,8 +3,8 @@
 //! A message is a JSON head and, behind it, the contents of files: the length of the head in four
 //! bytes, the head, then all contents back to back. A message without files may be plain JSON.
 
-use crate::ids::WorkspaceId;
-use crate::objects::{Edits, FileRef};
+use crate::ids::{ChangeId, WorkspaceId};
+use crate::objects::{EMPTY_TREE, Edits, FileRef};
 use crate::{Error, Hash, Result, err, fail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub type Blobs = HashMap<Hash, Arc<[u8]>>;
+
+/// A change on trunk. Its hash covers all those before it, so a hub that doesn't know it has gone back in time.
+pub type On = (ChangeId, Hash);
+
+/// So many changes before its newest one a computer names. A hub loses a minute or two, and hardly more lands in them.
+pub const KNOWN: usize = 10;
 
 /// A call. The state of the agent's directory rides along, so most commands need one round trip.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -25,6 +31,18 @@ pub struct Request {
     /// What the agent runs on, if its program or it itself says so. That can change with every call.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// The newest change that this computer has a receipt of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knows: Option<On>,
+    /// The few before it. The newest may have lost its place on trunk, and then one of these says what is new here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<On>,
+    /// The last time that something was taken out of the project for good, as far as its receipts know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forgotten: Option<i64>,
+    /// The number of the computer it works on. Its checks run there first.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub computer: String,
 }
 
 /// What an agent's directory holds: a snapshot, and edits on top of it.
@@ -44,6 +62,10 @@ pub struct Desk {
     pub turn: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub edits: Edits,
+    /// Without a snapshot, every file is an edit, and what isn't among them was deleted. But these files of the last
+    /// snapshot can't be offered: they wait for a yes, or can't be read here. Nobody has deleted them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_offered: BTreeMap<String, FileRef>,
     /// What the agent has read since the last request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<Read>,
@@ -51,6 +73,16 @@ pub struct Desk {
     /// so the directory has to stay as it is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
+    /// The change that is in the snapshot. Without a snapshot, those that the directory was at, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<On>,
+}
+
+/// A new directory, with nothing in it.
+impl Default for Desk {
+    fn default() -> Desk {
+        Desk { workspace: None, tree: *EMPTY_TREE, stamp: 0, turn: 0, edits: Edits::new(), not_offered: BTreeMap::new(), read: vec![], stays: false, on: vec![] }
+    }
 }
 
 /// A part of a file that an agent has in its head now. The hub remembers it, and tells the agent
@@ -75,6 +107,17 @@ pub struct Response {
     /// need meanwhile, and gets the answer when there is something.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub later: bool,
+    /// Receipts of changes that are new to this computer, by the hash of each. They travel with the contents,
+    /// and only the hub can read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landed: Vec<(On, Hash)>,
+    /// When something was taken out of the project for good, if ever. Receipts from before may have it in them.
+    #[serde(default, skip_serializing_if = "is_never")]
+    pub forgotten: i64,
+}
+
+fn is_never(at: &i64) -> bool {
+    *at == 0
 }
 
 /// What the directory should hold now. The hub has all edits that were sent, so they count as
@@ -83,6 +126,9 @@ pub struct Response {
 pub struct Move {
     pub workspace: Option<WorkspaceId>,
     pub tree: Hash,
+    /// The newest change in it, if that may be another one than before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<On>,
     /// Every path that differs from the directory as it was sent, or `None` if it should go.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, Option<FileRef>>,
@@ -90,6 +136,49 @@ pub struct Move {
     /// `tree` has instead. They stay in the directory as edits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub left_out: BTreeMap<String, Option<FileRef>>,
+}
+
+/// Who is out after a person has signed out all others.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SignedOut {
+    /// Other computers and browsers of theirs.
+    pub signed_out: usize,
+    /// How many stay, because nobody knows yet whether the one that asks isn't the wrong one.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub left: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub came: Vec<Came>,
+}
+
+/// Somebody who is in a project by an invitation from what was thrown out. Nobody sends them away unasked: the person
+/// may have invited them there, before somebody else had it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Came {
+    /// The number of the invitation.
+    pub id: i64,
+    pub person: String,
+    pub project: String,
+}
+
+fn is_none(number: &usize) -> bool {
+    *number == 0
+}
+
+/// One version of a file on its way to what it is, for whoever asks whose that is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Version {
+    /// It may have had another name.
+    pub path: String,
+    #[serde(default)]
+    pub file: Option<FileRef>,
+    /// Which change brought it. None if it isn't on trunk.
+    #[serde(default)]
+    pub change: Option<ChangeId>,
+    /// It is from whoever asks, or from an agent of theirs.
+    pub is_own: bool,
+    /// Its author, and the person that this one belongs to. A commit from Git belongs to nobody.
+    pub by: String,
+    pub of: String,
 }
 
 pub fn pack(head: &impl Serialize, blobs: &[(Hash, Arc<[u8]>)]) -> Result<Vec<u8>> {
@@ -153,7 +242,7 @@ mod tests {
         let data: Arc<[u8]> = b"hello\0world".as_slice().into();
         let hash = Hash::of(&data);
         let edits = [("a".to_string(), Some(FileRef { kind: Kind::File, hash })), ("b".to_string(), None)].into();
-        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }], stays: false }), model: String::new() };
+        let sent = Request { args: json!({ "note": "x" }), desk: Some(Desk { workspace: Some(WorkspaceId(3)), tree: hash, stamp: u64::MAX, turn: 2, edits, read: vec![Read { path: "a".into(), hash, lines: Some((1, 20)) }], stays: false, on: vec![(ChangeId(1), hash)], ..Desk::default() }), ..Request::default() };
         let mut packed = pack(&sent, &[(hash, data.clone())]).unwrap();
         let (got, blobs) = unpack::<Request>(&packed).unwrap();
         assert_eq!(serde_json::to_value(&got).unwrap(), serde_json::to_value(&sent).unwrap());
@@ -168,8 +257,8 @@ mod tests {
         let data: Arc<[u8]> = b"hello".as_slice().into();
         let hash = Hash::of(&data);
         let edits = [("a/b".to_string(), Some(FileRef { kind: Kind::File, hash }))].into();
-        let desk = Desk { workspace: None, tree: hash, stamp: 1, turn: 2, edits, read: vec![], stays: false };
-        let message = pack(&Request { args: json!({ "note": "x" }), desk: Some(desk), model: String::new() }, &[(hash, data)]).unwrap();
+        let desk = Desk { workspace: None, tree: hash, stamp: 1, turn: 2, edits, ..Desk::default() };
+        let message = pack(&Request { args: json!({ "note": "x" }), desk: Some(desk), ..Request::default() }, &[(hash, data)]).unwrap();
         let tree = Tree::new(["a", "ä"].map(|name| Entry { name: name.into(), node: Node::Dir(hash) }).into()).encode();
         let mut seed = 5u64;
         let mut below = |n: usize| {

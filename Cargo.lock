@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -438,8 +444,10 @@ name = "knujia-client"
 version = "0.2.0"
 dependencies = [
  "getrandom 0.4.4",
+ "knujia-checks",
  "knujia-core",
  "knujia-folder",
+ "knujia-git",
  "libc",
  "rustix",
  "rustls",
@@ -501,6 +509,8 @@ dependencies = [
  "libc",
  "rayon",
  "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
  "unicode-normalization",
 ]
@@ -532,7 +542,9 @@ dependencies = [
  "knujia-git",
  "libc",
  "memchr",
+ "miniz_oxide",
  "parking_lot",
+ "percent-encoding",
  "rayon",
  "ring",
  "rusqlite",
@@ -550,7 +562,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "futures-core",
- "knujia-checks",
+ "knujia-code",
  "knujia-core",
  "knujia-hub",
  "maud",
@@ -562,6 +574,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "zstd",
 ]
 
 [[package]]
@@ -638,6 +651,15 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
 
 [[package]]
 name = "mio"

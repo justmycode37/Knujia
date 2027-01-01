@@ -20,9 +20,9 @@ fn languages(files: &[(&str, Kind, &str)]) -> Vec<(&'static str, u64)> {
     world.project.made(None).unwrap().languages.iter().map(|l| (l.name, l.share)).collect()
 }
 
-fn add(world: &World, agent: &str, person: Option<&str>) {
+fn add(world: &World, kind: ChangeKind, agent: &str, person: Option<&str>) {
     world.project.write(|tx| {
-        let change = tx.add_change(Change { agent: agent.into(), ..Change::new(ChangeKind::Land, *EMPTY_TREE) })?;
+        let change = tx.add_change(Change { agent: agent.into(), ..Change::new(kind, *EMPTY_TREE) })?;
         tx.run("UPDATE changes SET person = ?1 WHERE id = ?2", (person, change.id))
     }).unwrap();
 }
@@ -42,6 +42,8 @@ fn only_what_somebody_wrote_for_a_computer_is_a_language() {
         ("data.json", Kind::File, &ten.repeat(50)),
         ("Cargo.lock", Kind::File, &ten.repeat(50)),
         ("web/a.min.js", Kind::File, &ten.repeat(50)),
+        ("api/a.pb.go", Kind::File, &ten.repeat(50)),
+        ("api/a_pb2.py", Kind::File, &ten.repeat(50)),
         ("web/node_modules/a/b.js", Kind::File, &ten.repeat(50)),
         ("tests/samples/a.go", Kind::File, &ten.repeat(50)),
         ("vendor/c.c", Kind::File, &ten.repeat(50)),
@@ -52,6 +54,27 @@ fn only_what_somebody_wrote_for_a_computer_is_a_language() {
         ("bin/empty", Kind::Executable, "#!"),
     ]), [("Rust", 650), ("Python", 250), ("Makefile", 100)]);
     assert_eq!(languages(&[("README.md", Kind::File, "Hello"), ("empty.rs", Kind::File, "")]), []);
+}
+
+#[test]
+fn a_header_belongs_to_the_language_that_the_project_has_most_of() {
+    let shares = |files: &[(&str, usize)]| {
+        let text = "0".repeat(100);
+        languages(&files.iter().map(|(path, n)| (*path, Kind::File, &text[..*n])).collect::<Vec<_>>())
+    };
+    assert_eq!(shares(&[("a.h", 50), ("src/a.cpp", 30), ("b.c", 20)]), [("C++", 800), ("C", 200)]);
+    assert_eq!(shares(&[("a.h", 50), ("src/a.m", 30), ("b.c", 20)]), [("Objective-C", 800), ("C", 200)]);
+    assert_eq!(shares(&[("a.h", 50), ("src/a.cpp", 20), ("b.c", 30)]), [("C", 800), ("C++", 200)]);
+    assert_eq!(shares(&[("a.h", 50), ("a.rs", 50)]), [("C", 500), ("Rust", 500)]);
+}
+
+#[test]
+fn what_explains_a_project_counts_only_if_there_is_nothing_else() {
+    let file = |path| (path, Kind::File, "0123456789");
+    assert_eq!(languages(&[file("a.rs"), file("Docs/a.js"), file("doc/a.py"), file("examples/deep/a.go"), file("example/a.h")]), [("Rust", 1000)]);
+    assert_eq!(languages(&[file("README.md"), file("docs/a.js"), file("examples/a.js")]), [("JavaScript", 1000)]);
+    // Only right at the top.
+    assert_eq!(languages(&[file("a.rs"), file("src/docs/a.rs"), file("src/examples/a.go"), file("docs.rs")]), [("Rust", 750), ("Go", 250)]);
 }
 
 #[test]
@@ -92,13 +115,15 @@ fn whoever_did_most_stands_first_and_no_agent_without_its_person() {
         world.agent(name).save();
     }
     let begins = world.project.read(|view| view.head()).unwrap().id;
-    add(&world, "pat", None);
+    add(&world, ChangeKind::Land, "pat", None);
     for (agent, person) in [("ann", Some("eve")), ("bob", Some("eve")), ("bob", Some("eve")), ("cat", Some("pat"))] {
-        add(&world, agent, person);
+        add(&world, ChangeKind::Land, agent, person);
     }
-    // Somebody whom only Git knows, and an agent of nobody.
-    add(&world, "Linus", None);
-    add(&world, "ann", None);
+    // Authors in Git, whatever they are called, and an agent of nobody.
+    for name in ["Linus", "pat", "cat"] {
+        add(&world, ChangeKind::Import, name, None);
+    }
+    add(&world, ChangeKind::Land, "ann", None);
     let seen = |begins| {
         let made = world.project.made(begins).unwrap();
         let names = |all: &[(Face, i64)]| all.iter().map(|(face, n)| format!("{} {n}", face.name)).collect::<Vec<_>>().join(", ");
@@ -106,6 +131,9 @@ fn whoever_did_most_stands_first_and_no_agent_without_its_person() {
     };
     assert_eq!(seen(None), (5, "eve 3, pat 2".into(), "bob 2, ann 1, cat 1".into()));
     // An outsider learns nothing of what was before they could see it, not even who was there.
-    assert_eq!(seen(Some(ChangeId(begins.0 + 4))), (2, "eve 1, pat 1".into(), "bob 1, cat 1".into()));
-    assert_eq!(seen(Some(ChangeId(begins.0 + 6))), (0, String::new(), String::new()));
+    assert_eq!(seen(Some(ChangeId(begins.0 + 3))), (2, "eve 1, pat 1".into(), "bob 1, cat 1".into()));
+    assert_eq!(seen(Some(ChangeId(begins.0 + 5))), (0, String::new(), String::new()));
+    // Team says the same, and has everybody who may be in it, also if they have made nothing yet.
+    let team: Vec<_> = world.project.members().unwrap().into_iter().map(|m| (m.person.map(|face| face.name), m.sum.changes)).collect();
+    assert_eq!(team, [(Some("eve".into()), 3), (Some("pat".into()), 2), (None, 1), (Some("owner".into()), 0)]);
 }

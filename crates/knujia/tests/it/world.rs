@@ -52,6 +52,16 @@ impl World {
 
     /// Another computer of the same person with the same project, behind a tunnel. Nobody has started anything there.
     pub fn elsewhere(&self, tunnel: &Tunnel) -> World {
+        let far = World::empty();
+        // As somebody would type it who doesn't know that this number is for the hub of this computer.
+        let (said, ok) = far.run(None, &["login", &tunnel.address.replace("localhost", "127.0.0.1")], &self.code());
+        assert!(ok && said.contains(&tunnel.address), "{said}");
+        far.ok(&["init", "p", "--hub", &tunnel.address]);
+        far
+    }
+
+    /// A computer where nobody has ever used Knujia, with an empty folder "p".
+    pub fn empty() -> World {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap().join("p");
         std::fs::create_dir_all(&dir).unwrap();
@@ -59,12 +69,7 @@ impl World {
         // Else its hub would take the first port that is free, which may be that of a real one.
         std::fs::create_dir(root.path().join("home")).unwrap();
         std::fs::write(root.path().join("home/credentials.json"), json!({ (format!("http://127.0.0.1:{port}")): "none" }).to_string()).unwrap();
-        let far = World { dir, address: format!("http://127.0.0.1:{port}"), hub: Mutex::default(), _port: ours, root, lag: Duration::ZERO };
-        // As somebody would type it who doesn't know that this number is for the hub of this computer.
-        let (said, ok) = far.run(None, &["login", &tunnel.address.replace("localhost", "127.0.0.1")], &self.code());
-        assert!(ok && said.contains(&tunnel.address), "{said}");
-        far.ok(&["init", "p", "--hub", &tunnel.address]);
-        far
+        World { dir, address: format!("http://127.0.0.1:{port}"), hub: Mutex::default(), _port: ours, root, lag: Duration::ZERO }
     }
 
     /// What lets another computer in.
@@ -124,6 +129,12 @@ impl World {
 
     /// What an agent gets as text from one of our tools, in this conversation.
     pub fn tool(&self, session: &str, name: &str, args: Value) -> (String, bool) {
+        let result = self.answer(session, name, args);
+        (result["content"][0]["text"].as_str().unwrap().into(), result["isError"] != true)
+    }
+
+    /// The same with everything that comes with the text.
+    pub fn answer(&self, session: &str, name: &str, args: Value) -> Value {
         let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-11-25", "clientInfo": { "name": "claude-code" } } });
         let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
         let mut server = self.begin(Some(session), &["mcp"]);
@@ -133,10 +144,10 @@ impl World {
         let said = BufReader::new(server.stdout.take().unwrap()).lines().nth(1).expect("an answer").unwrap();
         drop(to);
         server.wait().unwrap();
-        let answer: Value = serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}"));
-        let result = &answer["result"];
-        hints::check(result);
-        (result["content"][0]["text"].as_str().unwrap().into(), result["isError"] != true)
+        let mut answer: Value = serde_json::from_str(&said).unwrap_or_else(|e| panic!("{e}: {said}"));
+        let result = answer["result"].take();
+        hints::check(&result);
+        result
     }
 
     /// What Claude Code gets back when it tells us about one of its tools.
@@ -223,7 +234,7 @@ fn first_hub(root: &Path) -> (Child, String, UdpSocket) {
 }
 
 /// Whoever has its number for UDP has it.
-fn free_port() -> (u16, UdpSocket) {
+pub fn free_port() -> (u16, UdpSocket) {
     let mut ports = (0..100).map(|_| 10_000 + (RandomState::new().hash_one(()) % 10_000) as u16);
     ports.find_map(|port| Some((port, UdpSocket::bind(("127.0.0.1", port)).ok().filter(|_| TcpListener::bind(("127.0.0.1", port)).is_ok())?))).expect("a port")
 }
@@ -240,6 +251,66 @@ pub struct Tunnel {
     pub version: Arc<Mutex<Option<&'static str>>>,
     /// How many have come.
     pub visits: Arc<AtomicUsize>,
+    weather: Arc<Mutex<Weather>>,
+}
+
+/// What becomes of a request on its way through a tunnel.
+#[derive(Clone, Copy, Debug)]
+pub enum Weather {
+    Clear,
+    /// The hub answers this, whatever it is asked: a status, and what the error is called.
+    Says(u16, &'static str),
+    /// It takes no landing, and everything else.
+    Full,
+    /// Another program has the port, and always answers with this status.
+    Stranger(u16),
+    /// Half of the request gets there.
+    Half,
+    /// The hub does it, and nobody hears its answer.
+    Deaf,
+}
+
+/// One request, as it came.
+fn request(from: &TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut from = BufReader::new(from);
+    let (mut all, mut length) = (String::new(), 0);
+    while !all.ends_with("\r\n\r\n") {
+        let at = all.len();
+        if from.read_line(&mut all)? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        length = all[at..].strip_prefix("content-length: ").map_or(length, |n| n.trim().parse().unwrap());
+    }
+    let mut all = all.into_bytes();
+    from.take(length).read_to_end(&mut all)?;
+    Ok(all)
+}
+
+/// A request that doesn't get through as it should.
+fn suffer(mut weather: Weather, mut near: TcpStream, mut far: TcpStream) -> std::io::Result<()> {
+    let is_landing = |asked: &[u8]| asked.starts_with(b"POST /api/p/p/land ");
+    let mut asked = request(&near)?;
+    if matches!(weather, Weather::Full) {
+        let (mut from, mut to) = (far.try_clone()?, near.try_clone()?);
+        std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+        while !is_landing(&asked) {
+            far.write_all(&asked)?;
+            asked = request(&near)?;
+        }
+        weather = Weather::Says(507, "no_room");
+    }
+    let (status, version, body) = match weather {
+        Weather::Clear | Weather::Full => unreachable!("it goes through"),
+        Weather::Half => return far.write_all(&asked[..asked.len() / 2]),
+        Weather::Deaf => {
+            far.write_all(&asked)?;
+            // Only when it has answered is it done.
+            return far.read(&mut [0; 100]).map(drop);
+        }
+        Weather::Says(status, code) => (status, format!("x-knujia-version: {}\r\n", env!("CARGO_PKG_VERSION")), json!({ "code": code, "message": format!("Made up: {code}.") }).to_string()),
+        Weather::Stranger(status) => (status, String::new(), "<h1>Something else</h1>".into()),
+    };
+    write!(near, "HTTP/1.1 {status} Whatever\r\n{version}connection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len())
 }
 
 /// Takes over a port. Something that is just starting may hold on to it a moment longer than whoever had it.
@@ -256,7 +327,7 @@ impl Tunnel {
     pub fn to(world: &World) -> Tunnel {
         let (port, ours) = free_port();
         let to = world.address.strip_prefix("http://").unwrap().into();
-        let tunnel = Tunnel { address: format!("http://localhost:{port}"), port, _port: ours, to, open: Arc::default(), version: Arc::default(), visits: Arc::default() };
+        let tunnel = Tunnel { address: format!("http://localhost:{port}"), port, _port: ours, to, open: Arc::default(), version: Arc::default(), visits: Arc::default(), weather: Arc::new(Mutex::new(Weather::Clear)) };
         tunnel.open();
         tunnel
     }
@@ -264,13 +335,24 @@ impl Tunnel {
     pub fn open(&self) {
         let listener = listen(self.port);
         *self.open.lock().unwrap() = Some(vec![]);
-        let (open, to, version, visits) = (self.open.clone(), self.to.clone(), self.version.clone(), self.visits.clone());
+        let (open, to, version, visits, weather) = (self.open.clone(), self.to.clone(), self.version.clone(), self.visits.clone(), self.weather.clone());
         std::thread::spawn(move || {
             for near in listener.incoming().map_while(Result::ok) {
                 let mut open = open.lock().unwrap();
                 let Some(streams) = &mut *open else { return };
                 visits.fetch_add(1, Ordering::Relaxed);
                 let Ok(far) = TcpStream::connect(&to) else { continue };
+                let weather = *weather.lock().unwrap();
+                if !matches!(weather, Weather::Clear) {
+                    let (from, to) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+                    streams.extend([near, far]);
+                    std::thread::spawn(move || {
+                        let ends = [from.try_clone().unwrap(), to.try_clone().unwrap()];
+                        _ = suffer(weather, from, to);
+                        ends.iter().for_each(|end| _ = end.shutdown(Shutdown::Both));
+                    });
+                    continue;
+                }
                 for (from, to, version) in [(&near, &far, None), (&far, &near, Some(version.clone()))] {
                     let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
                     std::thread::spawn(move || {
@@ -292,6 +374,13 @@ impl Tunnel {
                 streams.extend([near, far]);
             }
         });
+    }
+
+    /// From now on, also for whoever has come already.
+    pub fn is(&self, weather: Weather) {
+        *self.weather.lock().unwrap() = weather;
+        let mut open = self.open.lock().unwrap();
+        open.iter_mut().flat_map(std::mem::take).for_each(|stream| _ = stream.shutdown(Shutdown::Both));
     }
 
     pub fn close(&self) {

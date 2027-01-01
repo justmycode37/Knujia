@@ -2,18 +2,19 @@
 //! projects, `hub.db`, so that a project's own file never has to say who may open it.
 
 use crate::db::Db;
-use crate::hub::Caller;
+use crate::hub::{Caller, MOST_PROJECTS};
 use crate::server::log;
 use crate::team::good_name;
 use knujia_core::ids::ChangeId;
 use knujia_core::reply::short;
-use knujia_core::time::now;
+use knujia_core::time::{Millis, now};
 use knujia_core::{Error, Hash, Result, err, fail};
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Semaphore, watch};
 
@@ -39,7 +40,7 @@ CREATE TABLE projects (
   owner TEXT NOT NULL REFERENCES people,
   name TEXT NOT NULL,
   file TEXT NOT NULL UNIQUE,
-  since INTEGER,                      -- the first change that everybody can see. None: only the team sees any
+  since INTEGER,                      -- the change as which it became public. None: only the team sees any
   at INTEGER NOT NULL,
   UNIQUE (owner, name));
 -- The owner is in it too.
@@ -111,16 +112,114 @@ UPDATE tokens SET hash = again(hash), via = again(via);
 ", "
 -- What it is, from its README, so that a list of projects opens none of them.
 ALTER TABLE projects ADD COLUMN says TEXT NOT NULL DEFAULT '';
+", "
+-- Only the hashes of their codes. One that was used stays, to say who has brought whom.
+CREATE TABLE invitations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hash BLOB NOT NULL UNIQUE,
+  via BLOB,                             -- the token of whoever has made it
+  project INTEGER REFERENCES projects,
+  inviter TEXT REFERENCES people,       -- neither: for the first person of a hub
+  guest TEXT REFERENCES people,         -- who has used it
+  at INTEGER NOT NULL,
+  until INTEGER NOT NULL);
+CREATE INDEX invitations_inviter ON invitations (inviter);
+CREATE TABLE passkeys (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name BLOB NOT NULL UNIQUE,            -- what its device calls it
+  person TEXT NOT NULL REFERENCES people,
+  key BLOB NOT NULL,
+  via BLOB,                             -- the token that has added it. None: it came with the account
+  label TEXT NOT NULL,                  -- which device has made it
+  at INTEGER NOT NULL,
+  since INTEGER NOT NULL);              -- when it begins to count. At once if a passkey that did so has agreed
+CREATE INDEX passkeys_person ON passkeys (person);
+-- `via` is also there for computers and browsers now, if another one has let them in.
+CREATE INDEX tokens_via ON tokens (via);
+", "
+-- The hub has gone back in time, and its owner has not said yet who may still be in: since when. It is shut for all
+-- others so long, and `since` waits in `was_open`. `looked` is when they last said so.
+ALTER TABLE projects ADD COLUMN unsure INTEGER;
+ALTER TABLE projects ADD COLUMN was_open INTEGER;
+ALTER TABLE projects ADD COLUMN looked INTEGER NOT NULL DEFAULT 0;
+", "
+-- What is good once and for some minutes, by its hash. The hub may sleep in between.
+CREATE TABLE once (
+  hash BLOB PRIMARY KEY,
+  until INTEGER NOT NULL,
+  person TEXT REFERENCES people,        -- whom it lets in. None: a challenge that is used up
+  via BLOB,                             -- the token that has asked for it
+  project TEXT);                        -- the address of the one it is about
+", "
+-- The passkey that something came in with, if no token let it in. It goes with that.
+ALTER TABLE tokens ADD COLUMN passkey INTEGER;
+ALTER TABLE passkeys ADD COLUMN passkey INTEGER;
+", "
+-- The token that somebody has got for it. Until its time is over they get the same one again.
+ALTER TABLE once ADD COLUMN used BLOB;
+", "
+-- The passkey that an invitation was made with, if no token is left that has made it. Both stay when it is used, to say
+-- who has come in through something that is thrown out.
+ALTER TABLE invitations ADD COLUMN passkey INTEGER;
 "];
+
+tokio::task_local! {
+    /// The token that the request came with which is answered here, as it is [`kept`]. See [`People::step`].
+    static ASKED_BY: Option<Hash>;
+}
+
+/// Answers a request that came with this token.
+pub async fn asked_by<F: Future>(token: Option<Hash>, answer: F) -> F::Output {
+    ASKED_BY.scope(token.map(kept), answer).await
+}
+
+/// Takes along to another thread in whose name something is done. All that answers a request on a thread of its own
+/// goes through here.
+pub fn as_asked<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let by = ASKED_BY.try_get().ok().flatten();
+    move || ASKED_BY.sync_scope(by, work)
+}
 
 /// What the file has of a token, whose hash it gets. That hash is the cookie of the site, which only looks.
 /// So nobody gets from the file to the cookie, or from the cookie to the token.
-fn kept(hash: Hash) -> Hash {
+pub(crate) fn kept(hash: Hash) -> Hash {
     Hash::of(&hash.0)
 }
 
+/// How the name begins that we give to a browser. No computer can call itself that: see `labelled`.
+pub const BROWSER: &str = "browser: ";
+/// How the token of a browser begins.
+pub(crate) const IN_A_BROWSER: &str = "kb_";
+
+/// How many computers and browsers an account has at most, how many passkeys, and how many codes for the next one.
+pub(crate) const MANY: usize = 20;
+
+/// How many agents of somebody a hub for others knows at once. All of them are in memory. The one who came first is
+/// forgotten first, and comes in again if it is still there.
+pub const MOST_AGENTS: i64 = if cfg!(test) { 10 } else { 1000 };
+
 /// How many requests somebody can have at the same time. Those who wait count too.
 const AT_ONCE: usize = 100;
+
+/// What lets something in, and can take it along when it goes.
+#[derive(Clone, Copy)]
+pub(crate) enum By {
+    Nobody,
+    /// As it is [`kept`].
+    Token(Hash),
+    Passkey(i64),
+}
+
+/// A token that isn't written down yet.
+pub(crate) struct Fresh<'a> {
+    pub project: Option<i64>,
+    pub who: Caller,
+    pub by: By,
+    pub label: &'a str,
+    pub random: String,
+}
+
+pub(crate) type Made = (Hash, Identity, HashSet<Hash>);
 
 /// Whose a token is.
 #[derive(Debug)]
@@ -159,9 +258,11 @@ pub struct Place {
     pub id: i64,
     pub owner: String,
     pub name: String,
-    /// Everybody can see what landed from this change on. `None`: only the team sees anything.
+    /// The change with which it became public. `None`: only the team sees anything.
     pub since: Option<ChangeId>,
     pub role: Role,
+    /// Its owner has to say first who may still be in: see [`People::went_back`].
+    pub unsure: bool,
     pub(crate) file: String,
 }
 
@@ -171,7 +272,8 @@ impl Place {
         format!("{}/{}", self.owner, self.name)
     }
 
-    /// For whoever isn't in the team: the change before which there is nothing.
+    /// For whoever isn't in the team: the change with which it became public. Of that one they see the files, and not
+    /// who made it, when and why. Before it there is nothing.
     pub fn begins(&self) -> Option<ChangeId> {
         self.since.filter(|_| self.role == Role::Outside)
     }
@@ -193,9 +295,13 @@ pub struct People {
     /// else can write.
     tokens: RwLock<HashMap<Hash, Arc<Identity>>>,
     /// The token of the person whose computer this is.
-    own: OnceLock<Hash>,
+    pub(crate) own: OnceLock<Hash>,
     /// See [`crate::Hub::origin`].
     pub(crate) origin: OnceLock<String>,
+    /// The secret of what stands in front of a hub for others.
+    pub(crate) front: OnceLock<String>,
+    /// Goes up whenever somebody makes a project public or takes that back.
+    pub(crate) turns: AtomicU64,
     /// Rings when somebody is signed out or sent away.
     pub(crate) out: watch::Sender<()>,
 }
@@ -207,12 +313,12 @@ impl People {
             let mut all = db.prepare("SELECT id, hash, person, project, agent, model, session, label FROM tokens")?;
             let rows = all.query_map((), |row| {
                 let (owner, agent): (String, Option<String>) = (row.get(2)?, row.get(4)?);
-                let who = Caller { person: agent.is_none(), name: agent.unwrap_or_else(|| owner.clone()), owner, model: row.get(5)?, session: row.get(6)? };
+                let who = Caller { person: agent.is_none(), name: agent.unwrap_or_else(|| owner.clone()), owner, model: row.get(5)?, session: row.get(6)?, ..Caller::default() };
                 Ok((row.get(1)?, Arc::new(Identity { id: row.get(0)?, places: Arc::new(Semaphore::new(AT_ONCE)), project: row.get(3)?, label: row.get(7)?, who })))
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        Ok(People { db, copy: Mutex::new(copy.into()), tokens: RwLock::new(tokens), own: OnceLock::new(), origin: OnceLock::new(), out: watch::Sender::new(()) })
+        Ok(People { db, copy: Mutex::new(copy.into()), tokens: RwLock::new(tokens), own: OnceLock::new(), origin: OnceLock::new(), front: OnceLock::new(), turns: AtomicU64::new(0), out: watch::Sender::new(()) })
     }
 
     /// If the file is damaged, the last copy takes its place, and without one everybody has to come in
@@ -228,7 +334,9 @@ impl People {
         if copy.exists() {
             std::fs::copy(copy, path)?;
         }
-        People::open(path, copy)
+        let people = People::open(path, copy)?;
+        people.went_back(None, now())?;
+        Ok(people)
     }
 
     pub fn back_up(&self) -> Result<()> {
@@ -242,7 +350,14 @@ impl People {
 
     /// All or nothing. Tokens are in memory too, so they only change through the functions here.
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.db.write(f)
+        self.step(f, |done| done)
+    }
+
+    /// The only way to write here. Whoever asks for it may have been thrown out since they came in, while they waited
+    /// for somebody else to be done. So their token is looked up again in the step that does it, whatever it is.
+    fn step<T, U>(&self, work: impl FnOnce(&Connection) -> Result<T>, then: impl FnOnce(T) -> U) -> Result<U> {
+        let by = ASKED_BY.try_get().ok().flatten();
+        self.db.write_then(|| Ok(()), |db| by.map_or(Ok(()), |by| still_in(db, by)).and_then(|()| work(db)), then)
     }
 
     // --- Who somebody is ---
@@ -282,98 +397,175 @@ impl People {
         Ok(token)
     }
 
-    /// Makes a token for a computer or a browser of a person. `by` is another one of theirs that lets
-    /// this one in, as long as it is good itself.
+    /// Makes a token for a computer or a browser of a person. `by` is another one of theirs, as it is [`kept`], that
+    /// lets this one in, as long as it is good itself.
     pub fn let_in_person(&self, name: &str, by: Option<Hash>, label: &str) -> Result<String> {
-        self.make(None, &Caller { name: name.into(), owner: name.into(), person: true, ..Caller::default() }, by, label)
+        let new = Fresh { project: None, who: Caller::person(name), by: by.map_or(By::Nobody, By::Token), label, random: random()? };
+        self.with_token(|db| self.make(db, &new))
+    }
+
+    /// What a browser has is good as its cookie and nowhere else, and what a program has is no cookie. So nobody makes
+    /// one out of the other.
+    fn token(&self, person: &str, label: &str, random: &str) -> String {
+        let kind = if label.starts_with(BROWSER) { IN_A_BROWSER } else { "kn_" };
+        format!("{kind}{random}{}", self.pass(person))
+    }
+
+    /// The random part for a browser that has made `mine` itself, so that it gets the same one if it asks again. No
+    /// script there can work it out, because it doesn't know our secret.
+    pub(crate) fn random_for(&self, mine: &str) -> String {
+        Hash::of_parts(&[b"browser ", self.front.get().map_or("", |front| front).as_bytes(), b" ", mine.as_bytes()]).to_string()[..48].into()
+    }
+
+    /// The token that a program of this person has got for its random part.
+    pub(crate) fn known(&self, name: &str, random: &str) -> Option<String> {
+        let token = self.token(name, "", random);
+        self.who(&token).filter(|id| id.who.person && id.who.name == name).map(|_| token)
     }
 
     /// Makes a token for an agent of `who.owner` in a project.
     pub fn let_in(&self, project: i64, who: &Caller, by: Hash) -> Result<String> {
-        self.make(Some(project), who, Some(by), "")
+        let new = Fresh { project: Some(project), who: who.clone(), by: By::Token(kept(by)), label: "", random: random()? };
+        self.with_token(|db| self.make(db, &new))
     }
 
-    fn make(&self, project: Option<i64>, who: &Caller, by: Option<Hash>, label: &str) -> Result<String> {
-        let token = format!("kn_{}", random()?);
+    /// Everybody who is in has to know a new token as soon as it is written down, and not before.
+    pub(crate) fn with_token<T>(&self, work: impl FnOnce(&Connection) -> Result<(T, Option<Made>)>) -> Result<T> {
+        self.step(work, |(done, made)| {
+            if let Some((hash, identity, old)) = made {
+                let mut tokens = self.tokens.write();
+                old.iter().for_each(|hash| _ = tokens.remove(hash));
+                tokens.insert(hash, Arc::new(identity));
+            }
+            done
+        })
+    }
+
+    /// Writes a token down, as a part of what somebody comes in with. Nothing is new if they have it: the answer may
+    /// have got lost, and so a program asks once more with the same random part.
+    pub(crate) fn make(&self, db: &Connection, new: &Fresh) -> Result<(String, Option<Made>)> {
+        let Fresh { project, who, by, label, random } = new;
+        let token = self.token(&who.owner, label, random);
         let hash = kept(Hash::of(token.as_bytes()));
-        let work = |db: &Connection| {
-            if by.is_some_and(|by| self.by_hash(by).is_none()) {
+        if self.tokens.read().get(&hash).is_some_and(|id| id.who.person && id.who.name == who.name) {
+            return Ok((token, None));
+        }
+        let (via, passkey) = match *by {
+            By::Nobody => (None, None),
+            By::Token(by) => {
+                still_in(db, by)?;
+                (Some(by), None)
+            }
+            By::Passkey(id) if db.query_row("SELECT EXISTS (SELECT 1 FROM passkeys WHERE id = ?1)", (id,), |row| row.get(0))? => (None, Some(id)),
+            _ => return Err(stranger()),
+        };
+        if project.is_none() && via.is_some() && let Some(origin) = self.origin.get() {
+            // Whoever shows who they are comes in all the same.
+            let has: i64 = db.query_row("SELECT count(*) FROM tokens WHERE person = ?1 AND project IS NULL", (&who.name,), |row| row.get(0))?;
+            if has >= MANY as i64 {
+                return Err(err!("too_many", "{has} computers and browsers are connected to this account.").status(429).next(format!("The person throws out what they don't use any more, at {origin}/account.")));
+            }
+        }
+        if let Some(project) = *project {
+            // They may have been sent away a moment ago.
+            if !is_in(db, project, &who.owner)? {
                 return Err(stranger());
             }
-            if let Some(project) = project {
-                // They may have been sent away a moment ago.
-                if !is_in(db, project, &who.owner)? {
-                    return Err(stranger());
-                }
-                if is_person(db, &who.name)? {
-                    return Err(name_taken(&who.name));
-                }
-                note(db, project, &who.name, &who.owner)?;
+            if is_person(db, &who.name)? {
+                return Err(name_taken(&who.name));
             }
-            db.execute(
-                "INSERT INTO tokens (hash, person, project, agent, model, session, label, via, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                (hash, &who.owner, project, project.map(|_| &who.name), &who.model, &who.session, label, by.filter(|_| project.is_some()).map(kept), now()),
-            )?;
-            Ok(db.last_insert_rowid())
+            note(db, project, &who.name, &who.owner)?;
+        }
+        db.execute(
+            "INSERT INTO tokens (hash, person, project, agent, model, session, label, via, passkey, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            (hash, &who.owner, project, project.map(|_| &who.name), &who.model, &who.session, label, via, passkey, now()),
+        )?;
+        let identity = Identity { id: db.last_insert_rowid(), places: Arc::new(Semaphore::new(AT_ONCE)), project: *project, label: (*label).into(), who: who.clone() };
+        let old = if project.is_some() && self.origin.get().is_some() {
+            hashes(db, "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE person = ?1 AND project IS NOT NULL ORDER BY id DESC LIMIT -1 OFFSET ?2) RETURNING hash", (&who.owner, MOST_AGENTS))?
+        } else {
+            HashSet::new()
         };
-        self.db.write_then(work, |id| {
-            let identity = Identity { id, places: Arc::new(Semaphore::new(AT_ONCE)), project, label: label.into(), who: who.clone() };
-            self.tokens.write().insert(hash, Arc::new(identity))
-        })?;
-        Ok(token)
+        Ok((token, Some((hash, identity, old))))
     }
 
-    /// A token of a person that another one takes the place of.
+    /// The end of every token that a hub for others gives out. What stands in front of it has the same secret, and sees without asking
+    /// us that somebody may wake us up. It opens nothing. A person has one, however many tokens they get, or keep when they are out.
+    pub fn pass(&self, person: &str) -> String {
+        self.sealed("wakes", |front| Hash::of_parts(&[b"whose ", front, b" ", person.as_bytes()]).to_string()[..8].into())
+    }
+
+    /// The same for a code, which stands in an address, and with that in chats and in the memory of browsers: it ends by itself.
+    pub fn ends(&self, until: Millis) -> String {
+        self.sealed("code", |_| format!("{:08x}", until / 1000))
+    }
+
+    /// Whether a token is from the time of the secret that the front has now, or from before there was one. So a new secret
+    /// puts everybody out at once, also at our own address, where nothing stands in front of us.
+    pub fn is_of_now(&self, token: &str) -> bool {
+        token.splitn(3, '_').nth(2).is_none_or(|pass| {
+            let ours = self.sealed("wakes", |_| pass.chars().take(8).collect());
+            ours.is_empty() || ours[1..] == *pass
+        })
+    }
+
+    fn sealed(&self, kind: &str, begin: impl Fn(&[u8]) -> String) -> String {
+        let Some(front) = self.front.get() else { return String::new() };
+        let begin = begin(front.as_bytes());
+        let seal = Hash::of_parts(&[kind.as_bytes(), b" ", front.as_bytes(), b" ", begin.as_bytes()]).to_string();
+        format!("_{begin}{}", &seal[..24])
+    }
+
+    /// What somebody types on a computer that is connected already to see this hub's site as themselves, wherever they
+    /// are there and whether their shell knows the program or not.
+    pub fn to_open(&self) -> String {
+        format!("~/.knujia/bin/knujia open {}", self.origin.get().map_or("", |origin| origin))
+    }
+
+    /// Whether whoever has this pass still has a token.
+    pub fn knows(&self, pass: &str) -> bool {
+        let is_of = |person: &str| self.pass(person).strip_prefix('_') == Some(pass);
+        let tokens = self.tokens.read();
+        let person = tokens.values().find(|identity| is_of(&identity.who.owner)).map(|identity| identity.who.owner.clone());
+        // The link of the first person is nobody's.
+        let is_first = tokens.is_empty() && !pass.is_empty() && is_of("");
+        drop(tokens);
+        is_first || person.is_some_and(|person| self.belongs(&person))
+    }
+
+    /// Whether somebody is here for anything. An account stays when its person is sent away from the last project, but what
+    /// the hub costs isn't for them any more. Whoever came first may have no project yet.
+    pub fn belongs(&self, person: &str) -> bool {
+        const IS: &str = "SELECT EXISTS (SELECT 1 FROM members WHERE person = ?1) OR ?1 = (SELECT name FROM people ORDER BY at, name LIMIT 1)";
+        // If that can't be read, it isn't their fault.
+        self.read(|db| Ok(db.query_row(IS, (person,), |row| row.get(0))?)).unwrap_or(true)
+    }
+
+    /// A token of a person that another one takes the place of. Its agents go with it, because no page lists them. The
+    /// computers it has let in stay, and count as let in by whoever has let this one in.
     pub fn forget(&self, hash: Hash) -> Result<()> {
-        self.lock_out(|db| Ok(db.query_row("DELETE FROM tokens WHERE hash = ?1 AND project IS NULL RETURNING hash", (kept(hash),), |row| row.get(0)).optional()?.into_iter().collect())).map(drop)
+        self.lock_out(|db| Ok((forget(db, kept(hash))?, ()))).map(drop)
     }
 
-    /// One of their computers is lost, and they can't say which token was on it. So all of them have
-    /// to come in again, and the agents there too. Only the computer they are at stays, and this one:
-    /// whoever has it has everything anyway. Says how many computers are out.
-    pub fn sign_out(&self, person: &str, at: Hash) -> Result<usize> {
-        let own = self.own.get().copied().unwrap_or(at);
-        let lost = (person, kept(at), kept(own));
-        const LOST: &str = "SELECT hash FROM tokens WHERE project IS NULL AND person = ?1 AND hash NOT IN (?2, ?3)";
-        if self.read(|db| Ok(db.query_row(LOST, lost, |_| Ok(())).optional()?))?.is_none() {
-            return Ok(0);
-        }
-        let gone = self.with_new_copy(|| self.lock_out(|db| hashes(db, &format!("WITH lost AS ({LOST}) DELETE FROM tokens WHERE hash IN lost OR via IN lost RETURNING hash"), lost)))?;
-        if !gone.is_empty() {
-            self.out.send_replace(());
-        }
-        Ok(gone.iter().filter(|id| id.who.person).count())
-    }
-
-    /// For what an older copy would undo. All of the file is written for that, so look first whether there is
-    /// something to do.
-    fn with_new_copy<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        let copy = self.without_copy()?;
+    /// For what an older copy would undo: there is none until the new one is made. All of the file is written for
+    /// that, so look first whether there is something to do.
+    pub(crate) fn with_new_copy<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let copy = self.copy.lock();
+        std::fs::remove_file(&*copy).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
         let done = work();
-        self.copy_again(&copy);
+        // Also when that went wrong: all accounts are in this file, so it is never long without a copy. If it
+        // doesn't work now, such as on a full disk, the next one comes within the hour.
+        if let Err(e) = self.db.copy_to(&copy) {
+            log(&format!("no copy of hub.db: {}", e.message));
+        }
         done
     }
 
-    /// The copy would let them in again if it is needed. [`People::copy_again`] makes a new one.
-    fn without_copy(&self) -> Result<MutexGuard<'_, PathBuf>> {
-        let copy = self.copy.lock();
-        std::fs::remove_file(&*copy).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-        Ok(copy)
-    }
-
-    /// All accounts are in this file, so it is never long without a copy. If it doesn't work now, such as on a
-    /// full disk, the next one comes within the hour.
-    fn copy_again(&self, copy: &Path) {
-        if let Err(e) = self.db.copy_to(copy) {
-            log(&format!("no copy of hub.db: {}", e.message));
-        }
-    }
-
-    /// Takes tokens away, in the file and in memory. `work` says which are gone.
-    fn lock_out(&self, work: impl FnOnce(&Connection) -> Result<HashSet<Hash>>) -> Result<Vec<Arc<Identity>>> {
-        self.db.write_then(work, |gone| {
+    /// Takes tokens away, in the file and in memory. `work` says which are gone, and what else there is to say.
+    pub(crate) fn lock_out<T>(&self, work: impl FnOnce(&Connection) -> Result<(HashSet<Hash>, T)>) -> Result<(Vec<Arc<Identity>>, T)> {
+        self.step(work, |(gone, said)| {
             let mut tokens = self.tokens.write();
-            gone.iter().filter_map(|hash| tokens.remove(hash)).collect()
+            (gone.iter().filter_map(|hash| tokens.remove(hash)).collect(), said)
         })
     }
 
@@ -385,7 +577,7 @@ impl People {
         let (owner, name) = address.split_once('/').unwrap_or((who.unwrap_or_default(), address));
         let place = self.read(|db| {
             let mut found = db.prepare_cached(
-                "SELECT id, owner, name, since, file, EXISTS (SELECT 1 FROM members WHERE project = id AND person = ?3)
+                "SELECT id, owner, name, since, file, EXISTS (SELECT 1 FROM members WHERE project = id AND person = ?3), unsure IS NOT NULL
                  FROM projects WHERE owner = ?1 AND name = ?2",
             )?;
             let place = found.query_row((owner, name, who), |row| {
@@ -395,7 +587,7 @@ impl People {
                     true if who == Some(&*owner) => Role::Owner,
                     true => Role::Team,
                 };
-                Ok(Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, file: row.get(4)? })
+                Ok(Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: row.get(6)?, file: row.get(4)? })
             });
             Ok(place.optional()?)
         })?;
@@ -422,12 +614,12 @@ impl People {
     pub fn projects_of(&self, person: &str) -> Result<Vec<Place>> {
         self.read(|db| {
             let mut all = db.prepare_cached(
-                "SELECT id, owner, name, since, file FROM projects JOIN members ON project = id WHERE person = ?1 ORDER BY owner <> ?1, owner, name",
+                "SELECT id, owner, name, since, file, unsure IS NOT NULL FROM projects JOIN members ON project = id WHERE person = ?1 AND (unsure IS NULL OR owner = ?1) ORDER BY owner <> ?1, owner, name",
             )?;
             let all = all.query_map((person,), |row| {
                 let owner: String = row.get(1)?;
                 let role = if owner == person { Role::Owner } else { Role::Team };
-                Ok(Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, file: row.get(4)? })
+                Ok(Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: row.get(5)?, file: row.get(4)? })
             })?;
             Ok(all.collect::<rusqlite::Result<_>>()?)
         })
@@ -446,6 +638,11 @@ impl People {
                 // The hub ended before it had made the file.
                 Some(_) => {}
                 None => {
+                    let has: i64 = db.query_row("SELECT count(*) FROM projects WHERE owner = ?1", (owner,), |row| row.get(0))?;
+                    // Whoever has a computer for themselves may fill it.
+                    if self.origin.get().is_some() && has >= MOST_PROJECTS as i64 {
+                        return Err(err!("too_many", "{owner} has {has} projects here, and there is no room for more.").status(403).next("Go on in one of them: a project can have several folders with programs."));
+                    }
                     let is_taken = |file: &str| Ok::<bool, Error>(is_there(file) || db.query_row("SELECT EXISTS (SELECT 1 FROM projects WHERE file = ?1)", (file,), |row| row.get(0))?);
                     let mut next: i64 = db.query_row("SELECT ifnull(max(id), 0) + 1 FROM projects", (), |row| row.get(0))?;
                     let mut file = name.to_string();
@@ -487,10 +684,6 @@ impl People {
         self.find(&name, Some(&owner))
     }
 
-    pub(crate) fn owner_of(&self, file: &str) -> Result<String> {
-        self.read(|db| Ok(db.query_row("SELECT owner FROM projects WHERE file = ?1", (file,), |row| row.get(0))?))
-    }
-
     /// The people in a project, whoever made it first.
     pub fn team(&self, project: i64) -> Result<Vec<String>> {
         self.read(|db| {
@@ -510,7 +703,7 @@ impl People {
         self.with_new_copy(|| {
             self.lock_out(|db| {
                 db.execute("DELETE FROM members WHERE project = ?1 AND person = ?2", (place.id, person))?;
-                hashes(db, "DELETE FROM tokens WHERE project = ?1 AND person = ?2 RETURNING hash", (place.id, person))
+                Ok((hashes(db, "DELETE FROM tokens WHERE project = ?1 AND person = ?2 RETURNING hash", (place.id, person))?, ()))
             })
         })?;
         self.out.send_replace(());
@@ -518,22 +711,64 @@ impl People {
     }
 
     /// From which change on everybody can see a project, or that only the team can.
-    pub fn set_public(&self, place: &Place, since: Option<ChangeId>) -> Result<()> {
+    /// Says whether it wasn't so before.
+    pub fn set_public(&self, place: &Place, since: Option<ChangeId>) -> Result<bool> {
         if self.read(|db| Ok(db.query_row("SELECT since IS ?1 FROM projects WHERE id = ?2", (since, place.id), |row| row.get(0))?))? {
-            return Ok(());
+            return Ok(false);
         }
         // From a copy it could be found again by everybody.
         self.with_new_copy(|| {
             self.write(|db| {
                 db.execute("UPDATE projects SET since = ?1 WHERE id = ?2", (since, place.id))?;
-                // The project counts them again.
+                // Every project counts them again.
+                self.turns.fetch_add(1, Ordering::Relaxed);
                 db.execute("UPDATE days SET open_changes = 0, open_added = 0, open_removed = 0 WHERE project = ?1", (place.id,))?;
                 Ok(())
             })
         })?;
         // Whoever was looking at it from outside is not told about anything new.
         self.out.send_replace(());
-        Ok(())
+        Ok(true)
+    }
+
+    /// This file has gone back in time too, by what is said in it: whoever was sent away or shut out in the last minutes
+    /// may be back. So a project with others in it, or that everybody could see, is shut for all but its owner until
+    /// they have looked. `at` is when something was lost, and `file` which project it is about, or all. Says whether
+    /// there is something to look at now.
+    pub fn went_back(&self, file: Option<&str>, at: i64) -> Result<bool> {
+        let shut = self.write(|db| {
+            const OTHERS: &str = "since IS NOT NULL OR EXISTS (SELECT 1 FROM members WHERE project = id AND person <> owner)";
+            let shut = db.execute(&format!("UPDATE projects SET unsure = ?1, was_open = since, since = NULL WHERE unsure IS NULL AND looked < ?2 AND file = ifnull(?3, file) AND ({OTHERS})"), (now(), at, file))?;
+            db.execute("UPDATE days SET open_changes = 0, open_added = 0, open_removed = 0 WHERE project IN (SELECT id FROM projects WHERE unsure IS NOT NULL)", ())?;
+            Ok(shut > 0)
+        })?;
+        if shut {
+            self.out.send_replace(());
+        }
+        Ok(shut)
+    }
+
+    /// From which change on everybody could see it before it went back.
+    pub fn was_open(&self, place: &Place) -> Result<Option<ChangeId>> {
+        self.read(|db| Ok(db.query_row("SELECT was_open FROM projects WHERE id = ?1", (place.id,), |row| row.get(0))?))
+    }
+
+    /// The owner has looked. Says no if there is anybody in it but them and these people. Invitations that nobody has used
+    /// are over, because one of them may have been taken back.
+    pub(crate) fn looked(&self, place: &Place, stay: &BTreeSet<String>, is_open: bool) -> Result<bool> {
+        let done = self.with_new_copy(|| {
+            self.write(|db| {
+                let others = "SELECT EXISTS (SELECT 1 FROM members WHERE project = ?1 AND person <> ?2 AND person NOT IN (SELECT value FROM json_each(?3)))";
+                if db.query_row(others, (place.id, &place.owner, serde_json::to_string(stay)?), |row| row.get(0))? {
+                    return Ok(false);
+                }
+                db.execute("DELETE FROM invitations WHERE project = ?1 AND guest IS NULL AND (SELECT unsure FROM projects WHERE id = ?1) IS NOT NULL", (place.id,))?;
+                db.execute("UPDATE projects SET since = iif(?2, was_open, NULL), unsure = NULL, was_open = NULL, looked = ?3 WHERE id = ?1 AND unsure IS NOT NULL", (place.id, is_open, now()))?;
+                Ok(true)
+            })
+        })?;
+        self.out.send_replace(());
+        Ok(done)
     }
 
     /// Which of these names no person has.
@@ -556,7 +791,21 @@ fn note(db: &Connection, project: i64, agent: &str, person: &str) -> Result<()> 
     Ok(())
 }
 
-fn hashes(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<HashSet<Hash>> {
+/// See [`People::forget`].
+pub(crate) fn forget(db: &Connection, hash: Hash) -> Result<HashSet<Hash>> {
+    for (table, which) in [("tokens", "AND project IS NULL"), ("passkeys", ""), ("invitations", "")] {
+        db.execute(&format!("UPDATE {table} SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1 {which}"), (hash,))?;
+    }
+    hashes(db, "DELETE FROM tokens WHERE hash = ?1 AND project IS NULL OR via = ?1 AND project IS NOT NULL RETURNING hash", (hash,))
+}
+
+/// Whatever a token leaves behind goes with it when it is thrown out. So this is asked in the same step that writes
+/// something down for it, or that could come after it.
+fn still_in(db: &Connection, via: Hash) -> Result<()> {
+    if db.query_row("SELECT EXISTS (SELECT 1 FROM tokens WHERE hash = ?1)", (via,), |row| row.get(0))? { Ok(()) } else { Err(stranger()) }
+}
+
+pub(crate) fn hashes(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<HashSet<Hash>> {
     Ok(db.prepare(sql)?.query_map(params, |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -567,13 +816,16 @@ fn insert(db: &Connection, owner: &str, name: &str, file: &str) -> Result<()> {
 
 // --- On an open connection, for whoever does several of these at once ---
 
-/// Makes an account.
-pub fn add_person(db: &Connection, name: &str) -> Result<()> {
+/// Whether somebody new can have this username.
+pub fn is_free(db: &Connection, name: &str) -> Result<()> {
     good_username(name)?;
     let is_agent: bool = db.query_row("SELECT EXISTS (SELECT 1 FROM agents WHERE name = ?1)", (name,), |row| row.get(0))?;
-    if is_agent || is_person(db, name)? {
-        return Err(name_taken(name));
-    }
+    if is_agent || is_person(db, name)? { Err(name_taken(name)) } else { Ok(()) }
+}
+
+/// Makes an account.
+pub fn add_person(db: &Connection, name: &str) -> Result<()> {
+    is_free(db, name)?;
     // Whoever was here first stays the first, also if somebody comes in the same moment.
     db.execute("INSERT INTO people (name, at) SELECT ?1, max(?2, ifnull(max(at) + 1, 0)) FROM people", (name, now()))?;
     Ok(())
@@ -619,7 +871,7 @@ pub fn stranger() -> Error {
 }
 
 pub(crate) fn no_project(address: &str) -> Error {
-    err!("no_project", "The hub has no project \"{}\".", short(address, 110)).status(404).next("If it is gone for good, the person can delete .knujia/config.json in its folder, and knujia init makes a new one from what is there.")
+    err!("no_project", "The hub has no project \"{}\" that you are in.", short(address, 110)).status(404).next("If its owner has taken you out, a new invitation brings you back. What is in this folder stays yours.").next("If it is gone for good, the person can delete .knujia/config.json in its folder, and knujia init makes a new one from what is there.")
 }
 
 /// What nobody can guess.
@@ -632,6 +884,7 @@ pub fn random() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use knujia_core::wire::SignedOut;
 
     fn people(dir: &Path) -> People {
         People::open_or_mend(&dir.join("hub.db"), &dir.join("copy.db")).unwrap()
@@ -724,7 +977,7 @@ mod tests {
         }
         // Who has let her in is still known.
         let people = people(dir.path());
-        assert_eq!(people.sign_out("kim", hash("mac")).unwrap(), 1);
+        assert_eq!(people.sign_out("kim", hash("mac")).unwrap().signed_out, 1);
         assert_eq!(["mac", "phone", "ann"].map(|token| people.who(token).is_some()), [true, false, false]);
     }
 
@@ -796,7 +1049,7 @@ mod tests {
         out.mark_unchanged();
         // Nobody is gone and nothing is new, so nobody who waits is woken, and nobody can wear out the disk with it.
         std::fs::write(dir.path().join("copy.db"), "as it was").unwrap();
-        assert_eq!(ours.sign_out("kim", Hash::of(here.as_bytes())).unwrap(), 0);
+        assert_eq!(ours.sign_out("kim", Hash::of(here.as_bytes())).unwrap(), SignedOut::default());
         ours.set_public(&site, Some(ChangeId(3))).unwrap();
         assert!(ours.send_away(&site, "eve").unwrap_err().is("not_found"));
         assert!(!out.has_changed().unwrap());
@@ -805,6 +1058,11 @@ mod tests {
         assert_eq!(copy(), (false, 1, true, true));
         ours.set_public(&site, None).unwrap();
         assert_eq!(copy(), (false, 1, false, true));
+        // One computer alone goes the same way, and also whoever shuts what isn't there leaves a copy.
+        let ben_is = ours.who(&ben).unwrap().id;
+        ours.shut("ben", "computer", ben_is, Hash::of(here.as_bytes()), None).unwrap();
+        ours.shut("ben", "computer", ben_is, Hash::of(here.as_bytes()), None).unwrap_err();
+        assert_eq!(copy(), (false, 1, false, false));
     }
 
     #[test]

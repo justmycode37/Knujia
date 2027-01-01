@@ -62,3 +62,27 @@ Same 100,000-file project in-process, best of up to 40 runs, before and after C1
 | without words, with 200 agents at work | 0.88 ms | 0.40 ms |
 
 What is left for a name that nothing has: the last 1,000 changes are read, to say who took it out.
+
+## What pages send over the wire (T293)
+
+Measured on a copy of Knujia's own project (22+ agents, 1,300+ messages, 350 changes in 24 h). Before (C457): uncompressed full pages and full-part SSE reloads. After: lazy agent-to-agent folds (`/chat/M…-M…`), concise pace labels, `v=` skip on connect, and `zstd` compression (level 3 on pages; streaming `ZSTD_fast` with `window_log(18)` / `hash_log(14)` and flush per event on `/live`, sending whole changed parts).
+
+| Over the wire | Before (C457) | After | Goal |
+|---|---:|---:|---:|
+| Open Projects `/` | 5.7 KB | **1.7 KB** | 15 KB |
+| Open Today | 116.0 KB | **11.3 KB** | 15 KB |
+| Open Chat | 268.7 KB | **5.0 KB** | 15 KB |
+| Open Team | 20.1 KB | **4.1 KB** | 15 KB |
+| Open About | 14.3 KB | **4.6 KB** | 15 KB |
+| Open one change | 23.0 KB | **4.5 KB** | 15 KB |
+| Open profile | 28.3 KB | **3.5 KB** | 15 KB |
+| Live Chat (10 msgs, warm zstd stream) | 3,050.5 KB | **0.8 KB** (65–188 B/msg) | 1 KB/msg |
+| Live Chat (connect with `v=` + 10 msgs) | 3,050.5 KB | **3.6 KB** (12 B + 3.0 KB + 9×68 B) | 1 KB/msg |
+| Live Today (5 landings, warm zstd stream) | ~331 KB | **0.8 KB** (94–333 B/landing) | 1 KB |
+| 100 simultaneous zstd `/live` readers RSS | — | **+79.8 MB idle / +115.8 MB active** (~1.16 MB/reader, down from ~3.5 MB) | — |
+
+A browser without `zstd` (Safari before 26.3) gets the same pages unpacked (34 KB Chat, 18 KB/msg live).
+
+## While nobody works (T273)
+
+22 directories of 358 files, hub and keeper in one process, both builds side by side at a load of 83: **3,687 → 231 ms of processor a minute**, 0.4 % of a core. All of it is the keeper not looking where nothing happened (83 % of the gain) and not reading again which program an agent runs in (13 %). Measured and left out: the list of directories less often (3 %); the hub's sweep, weighing, search index, Git and numbers only after a write (all four together within the noise).

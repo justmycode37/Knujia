@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Types `knujia`, and this answer to whatever it asks. No browser opens.
-fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
+pub fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
     let program = env!("CARGO_BIN_EXE_knujia");
     let command: Command = world.command();
     // Lets a program believe that it is at a terminal.
@@ -25,7 +25,7 @@ fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
     // It ends when there is nothing more to read, and answers only what was asked.
     while let Ok(size @ 1..) = out.read(&mut some) {
         said.extend(&some[..size]);
-        if some[..size].ends_with(b"[Y/n] ") {
+        if some[..size].to_ascii_lowercase().ends_with(b"[y/n] ") || said.ends_with(b"Which one? ") {
             child.stdin.as_mut().unwrap().write_all(answer.as_bytes()).unwrap();
         }
     }
@@ -149,20 +149,27 @@ fn a_folder_is_still_ones_own_after_a_move_and_if_it_is_from_before_there_were_m
     assert!(ok, "{said}");
 }
 
-/// A folder with a Git repository, whose `origin` is a copy that everybody gets.
-fn shared(world: &World, name: &str) -> (PathBuf, PathBuf) {
+/// What Git uses to get to another computer. Here that is this one.
+const WAY: &str = "sh -c 'eval \"$1\"'";
+
+/// A folder with a Git repository, whose `origin` is a copy that everybody gets, on another computer.
+pub fn shared(world: &World, name: &str) -> (PathBuf, PathBuf) {
     let (dir, there) = (world.dir.with_file_name(name), world.dir.with_file_name(format!("{name}.git")));
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("index.html"), "One\n").unwrap();
+    // For the person and for the hub.
+    for home in [&world.dir, world.home().parent().unwrap()] {
+        std::fs::write(home.join(".gitconfig"), format!("[core]\n\tsshCommand = {WAY:?}\n[ssh]\n\tvariant = simple\n")).unwrap();
+    }
     git(&world.dir, &["init", "-q", "--bare", "-b", "main", there.to_str().unwrap()]);
-    for words in ["init -q -b main", "config user.name Pat", "config user.email pat@example.org", "add .", "commit -q -m Begin", &format!("remote add origin ../{name}.git"), "push -q origin main"] {
+    for words in ["init -q -b main", "config user.name Pat", "config user.email pat@example.org", "add .", "commit -q -m Begin", &format!("remote add origin git@example.org:{}", there.display()), "push -q origin main"] {
         git(&dir, &words.split(' ').collect::<Vec<_>>());
     }
     (dir, there)
 }
 
-fn git(dir: &Path, words: &[&str]) -> String {
-    let out = Command::new("/usr/bin/git").current_dir(dir).env("HOME", dir).env("GIT_CONFIG_NOSYSTEM", "1").args(words).output().unwrap();
+pub fn git(dir: &Path, words: &[&str]) -> String {
+    let out = Command::new("/usr/bin/git").current_dir(dir).env("HOME", dir).envs([("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_SSH_COMMAND", WAY), ("GIT_SSH_VARIANT", "simple")]).args(words).output().unwrap();
     assert!(out.status.success(), "{words:?}: {out:?}");
     String::from_utf8(out.stdout).unwrap().trim().into()
 }
@@ -172,7 +179,7 @@ fn what_agents_finish_gets_to_github_if_its_person_says_yes() {
     let world = World::on(&["claude"], &[]);
     let (dir, there) = shared(&world, "shop");
     let said = type_knujia(&world, &dir, "\n");
-    assert!(said.contains("Make this folder a project") && said.contains("Keep your other copy up to date, too?") && said.contains("in your name"), "{said}");
+    assert!(said.contains("Make this folder a project") && said.contains("Keep example.org up to date, too?") && said.contains("in your name"), "{said}");
     let out = world.command().current_dir(&dir).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(["start", "Two"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let desk = dir.join(".knujia/agents/Chili");
@@ -202,7 +209,7 @@ fn whose_git_changes_line_endings_changes_no_line_for_the_others() {
     write("edited.bat", "one\r\nthree\r\n");
     write("new.bat", "one\r\n");
     let said = type_knujia(&world, &dir, "\n");
-    assert!(said.contains("up to date, too?"), "{said}");
+    assert!(said.contains("up to date, too?") && said.contains("now in this folder too: new.bat, edited.bat, run.bat"), "{said}");
     wait_for("the copy", || git(&there, &["rev-parse", "main"]) != before);
     assert_eq!(git(&there, &["diff", "--numstat", &before, "main", "--", "*.bat", "*.raw"]), "1\t1\tedited.bat\n1\t0\tnew.bat");
     assert_eq!(git(&dir, &["diff", "--numstat", "--", "run.bat", "as-it-is.raw"]), "");
@@ -214,7 +221,7 @@ fn whoever_keeps_github_to_themselves_is_asked_only_once() {
     let world = World::with(&[]);
     let (dir, there) = shared(&world, "shop");
     let (said, ok) = world.run_in("shop", &["init", "--yes", "--hub", &world.address]);
-    assert!(ok && said.contains("nothing new gets to your other copy") && said.contains("type knujia"), "{said}");
+    assert!(ok && said.contains("nothing new gets to example.org") && said.contains("type knujia"), "{said}");
     let before = git(&there, &["for-each-ref"]);
     // A slip and somebody who leaves are no answer. The second is what Ctrl-D sends.
     for answer in ["ok\n", "\u{4}"] {
@@ -222,7 +229,7 @@ fn whoever_keeps_github_to_themselves_is_asked_only_once() {
         assert!(said.contains("up to date, too?") && !said.contains("in your name"), "{said}");
     }
     let said = type_knujia(&world, &dir, "n\n");
-    assert!(said.contains("Keep your other copy up to date, too?") && !said.contains("in your name"), "{said}");
+    assert!(said.contains("Keep example.org up to date, too?") && !said.contains("in your name"), "{said}");
     assert!(!type_knujia(&world, &dir, "\n").contains("up to date"));
     assert_eq!(git(&there, &["for-each-ref"]), before);
 }
@@ -332,7 +339,7 @@ fn the_folder_of_everything_does_not_become_a_project() {
 fn get(world: &World, address: &str, cookie: &str) -> String {
     let host = world.address.strip_prefix("http://").unwrap();
     let mut stream = std::net::TcpStream::connect(host).unwrap();
-    write!(stream, "GET {address} HTTP/1.1\r\nhost: {host}\r\ncookie: {cookie}\r\nconnection: close\r\n\r\n").unwrap();
+    write!(stream, "GET {address} HTTP/1.1\r\nhost: {host}\r\naccept: text/html\r\ncookie: {cookie}\r\nconnection: close\r\n\r\n").unwrap();
     let mut answer = vec![];
     stream.read_to_end(&mut answer).unwrap();
     String::from_utf8_lossy(&answer).into_owned()
@@ -467,9 +474,9 @@ const KEY: &str = "-----BEGIN PRIVATE KEY-----\n";
 #[test]
 fn a_folder_that_becomes_a_project_stays_as_it_was() {
     let world = World::on(&["claude"], &[]);
-    let names = ["a.txt", "gone.js", "web/gone.css", "all/one", "all/two", "file", "dir/a", "dir/b", "old.txt", "MM", "cached", "run.sh", ".env", ".env.local", "server.pem", "conf/local.json", "conf/gone.json", "grows"];
+    let names = ["a.txt", "gone.js", "web/gone.css", "all/one", "all/two", "file", "dir/a", "dir/b", "old.txt", "MM", "cached", "run.sh", ".env.local", "server.pem", "conf/local.json", "conf/gone.json", "grows"];
     let mut files = names.map(|name| (name, "committed\n")).to_vec();
-    files.extend([(".gitignore", "conf/\n*.log\n"), ("server.pem", KEY)]);
+    files.extend([(".gitignore", "conf/\n*.log\n"), ("server.pem", KEY), (".env", "PORT=3000\nHOST=here\n"), ("web/.env", "PORT=3000\n")]);
     let dir = committed(&world, "all-of-it", &files);
     std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
     commit(&dir, "A link");
@@ -480,7 +487,7 @@ fn a_folder_that_becomes_a_project_stays_as_it_was() {
         std::fs::remove_dir_all(dir.join(path)).unwrap();
     }
     std::fs::rename(dir.join("old.txt"), dir.join("new.txt")).unwrap();
-    for path in ["a.txt", "MM", "AM", "AD", "file/now/a/directory", "dir", ".env", ".env.new", "conf/local.json", "link", "untracked", "x.log"] {
+    for path in ["a.txt", "MM", "AM", "AD", "file/now/a/directory", "dir", ".env.new", "conf/local.json", "link", "untracked", "x.log"] {
         write(&dir, path, "mine\n");
     }
     git(&dir, &["add", "MM", "AM", "AD"]);
@@ -488,16 +495,17 @@ fn a_folder_that_becomes_a_project_stays_as_it_was() {
     std::fs::remove_file(dir.join("AD")).unwrap();
     ["MM", "AM"].iter().for_each(|path| write(&dir, path, "mine again\n"));
     write(&dir, "server.pem", &format!("{KEY}mine\n"));
+    write(&dir, ".env", "PORT=3000\nHOST=mine\nKEY=mine\n");
     std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::File::create(dir.join("grows")).unwrap().set_len(knujia_core::objects::MAX_FILE + 1).unwrap();
     stays_as_it_was(&world, &dir, "all of it");
     let trunk = |path: &str| world.run_in("all-of-it", &["show", path, "--at", "trunk"]);
     // What Git has the project has, with what the person did to it since.
-    for (path, holds) in [("a.txt", "mine\n"), (".env", "mine\n"), ("conf/local.json", "mine\n"), ("server.pem", &format!("{KEY}mine\n")), ("dir", "mine\n"), ("link", "mine\n"), ("MM", "mine again\n"), ("new.txt", "committed\n"), ("cached", "committed\n"), ("grows", "committed\n"), ("untracked", "mine\n"), ("file/now/a/directory", "mine\n")] {
+    for (path, holds) in [("a.txt", "mine\n"), (".env", "PORT=3000\nHOST=sealed\nKEY=sealed\n"), ("web/.env", "PORT=3000\n"), (".env.new", "sealed"), ("conf/local.json", "mine\n"), ("server.pem", &format!("{KEY}mine\n")), ("dir", "mine\n"), ("link", "mine\n"), ("MM", "mine again\n"), ("new.txt", "committed\n"), ("cached", "committed\n"), ("grows", "committed\n"), ("untracked", "mine\n"), ("file/now/a/directory", "mine\n")] {
         let (said, ok) = trunk(path);
-        assert!(ok && holds.lines().all(|line| said.contains(line)), "{path}: {said}");
+        assert!(ok && holds.lines().all(|line| said.contains(line)) && (!holds.contains("sealed") || !said.contains("mine")), "{path}: {said}");
     }
-    for path in ["gone.js", "web/gone.css", "all/one", "dir/a", "old.txt", "AD", ".env.local", ".env.new", "conf/gone.json", "x.log"] {
+    for path in ["gone.js", "web/gone.css", "all/one", "dir/a", "old.txt", "AD", ".env.local", "conf/gone.json", "x.log"] {
         let (said, ok) = trunk(path);
         // It says where else the word is.
         assert!(!ok || said.starts_with("gone: ") || said.starts_with("found:"), "{path}: {said}");

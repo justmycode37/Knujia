@@ -123,7 +123,9 @@ fn what_an_agent_left_without_a_task_goes_to_whoever_takes_it_along() {
     left(25);
     assert!(ben.ok("show", json!({ "what": "ben" })).get("not_on_trunk").is_none() && world.agent("cid").start("Look").get("not_on_trunk").is_none());
     left(23);
-    assert!(world.agent("dan").start("Another look").to_string().contains(line));
+    // Somebody else is here, so it matters only to whoever has to do with that file.
+    assert!(!world.agent("dan").start("Another look").to_string().contains(line));
+    assert!(world.agent("eve").start("Due dates in todo.py").to_string().contains(line));
     ben.ok("undo", json!({ "what": ".", "at": "ann" }));
     assert_eq!(ben.read("todo.py"), "add\ndue dates\nlist\n");
     ben.write("todo.py", "add\ndue dates\nlist, the first due first\n");
@@ -836,6 +838,26 @@ fn a_person_never_gets_two_versions_of_somebody_elses_work() {
 
 /// One had stopped, and nobody could know that yet. Whoever went on with its files was warned about them.
 #[test]
+fn what_is_made_out_of_taken_edits_collides_with_others_also_where_it_is_none_without_them() {
+    let world = World::with(&[("a.txt", A)]);
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ann.start("Cheese");
+    ann.write("a.txt", CHEESE);
+    ann.save();
+    ben.start("Blue cheese");
+    ben.ok("undo", json!({ "what": ".", "at": "ann" }));
+    ben.write("a.txt", &CHEESE.replace("cheese", "blue cheese").replace('7', "seven"));
+    ben.save();
+    cid.start("Numbers");
+    // That goes with what ann has, and not with what ben has made out of it.
+    cid.write("a.txt", &A.replace('7', "VII"));
+    let heard = [cid.save().to_string(), cid.news()].concat();
+    assert!(heard.contains("those of ben don't merge: line 8 in a.txt") && !heard.contains("those of ann"), "{heard}");
+    let heard = ben.news();
+    assert!(heard.contains("those of cid don't merge: line 8 in a.txt"), "{heard}");
+}
+
+#[test]
 fn whoever_takes_the_files_of_an_agent_along_hears_only_what_is_new_there() {
     let world = World::with(&[("a.txt", A), ("b.txt", A)]);
     let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
@@ -1054,4 +1076,169 @@ fn whoever_has_thrown_out_what_they_took_along_keeps_nobody_from_it() {
     ann.save();
     take(&mut ben, "Take");
     assert_eq!(ben.read("a.txt"), CHEESE);
+}
+
+/// Three agents, two functions, and what each hears. Ann has changed `one` and ben has it from her.
+#[test]
+fn what_somebody_has_taken_along_is_in_the_way_of_whoever_made_it() {
+    let text = |one: &str, two: &str| format!("pub fn one() -> u32 {{\n    {one}\n}}\n\n// Between them.\n// So that they merge.\n// Each alone.\n\npub fn two() -> u32 {{\n    {two}\n}}\n");
+    let world = World::with(&[("a.rs", &text("1", "2")), ("b.rs", "b\n")]);
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    world.check("true");
+    ann.start("One");
+    ann.write("a.rs", &text("10", "2"));
+    let step = ann.land("One")["handed_in"].clone();
+    ben.start("Two");
+    ben.ok("undo", json!({ "what": ".", "at": step }));
+    assert_eq!(ben.read("a.rs"), text("10", "2"));
+    ben.save();
+    // Cid is in ann's way, and not in ben's.
+    cid.start("Three");
+    cid.write("a.rs", &text("100", "2"));
+    let heard = cid.news();
+    assert!(heard.contains("those of ann don't merge: one() in a.rs") && !heard.contains("ben"), "{heard}");
+    assert!(!ben.news().contains("cid"));
+    // What ben does himself is his, in the same file too.
+    ben.write("a.rs", &text("10", "20"));
+    ben.save();
+    let heard = cid.news();
+    assert!(!heard.contains("ben"), "{heard}");
+    cid.write("a.rs", &text("100", "200"));
+    let heard = cid.news();
+    assert!(heard.contains("those of ben don't merge: two() in a.rs"), "{heard}");
+    assert!(ben.news().contains("those of cid don't merge: two() in a.rs"));
+    // The same once trunk has them.
+    let _line = world.line();
+    world.settled();
+    ben.save();
+    assert!(!ben.news().contains("one()"));
+}
+
+#[test]
+fn what_was_taken_along_and_taken_out_again_is_nobody_elses() {
+    let world = World::with(&[("a.rs", "pub fn one() -> u32 {\n    1\n}\n"), ("b.rs", "b\n")]);
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ann.start("One");
+    ann.write("a.rs", "pub fn one() -> u32 {\n    10\n}\n");
+    ann.save();
+    ben.start("Two");
+    ben.ok("undo", json!({ "what": "a.rs", "at": "ann" }));
+    ben.ok("undo", json!({ "what": "a.rs" }));
+    ben.write("a.rs", "// Counts.\npub fn one() -> u32 {\n    1\n}\n");
+    ben.save();
+    cid.start("Three");
+    cid.write("a.rs", "// Counts from one.\npub fn one() -> u32 {\n    1\n}\n");
+    assert!(cid.news().contains("those of ben don't merge"));
+}
+
+const ONE: &str = "pub fn one() -> u32 {\n    1\n}\n";
+
+#[test]
+fn what_its_author_has_dropped_is_in_the_way_of_whoever_still_has_it() {
+    let world = World::with(&[("a.rs", ONE), ("b.rs", "b\n")]);
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ann.start("One");
+    ann.write("a.rs", &ONE.replace('1', "10"));
+    ann.save();
+    ben.start("Two");
+    ben.ok("undo", json!({ "what": "a.rs", "at": "ann" }));
+    ben.save();
+    ann.ok("undo", json!({ "what": "a.rs" }));
+    ann.write("b.rs", "ann\n");
+    ann.save();
+    cid.start("Three");
+    cid.write("a.rs", &ONE.replace('1', "100"));
+    let heard = cid.news();
+    assert!(heard.contains("those of ben don't merge: one() in a.rs") && !heard.contains("ann"), "{heard}");
+    assert!(ben.news().contains("those of cid don't merge: one() in a.rs"));
+}
+
+#[test]
+fn an_earlier_landing_of_who_is_gone_brings_nothing_that_came_after_it() {
+    let world = World::with(&[("a.rs", ONE), ("b.rs", "b\n")]);
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ann.start("One");
+    ann.write("b.rs", "ann\n");
+    let step = ann.ok("land", json!({ "summary": "A step", "why": "It is done.", "more": true }));
+    assert!(step["landed"].is_string(), "{step:#}");
+    ann.write("a.rs", &ONE.replace('1', "10"));
+    ann.save();
+    ben.start("Two");
+    ben.ok("undo", json!({ "what": "a.rs", "at": "ann" }));
+    ben.save();
+    world.time_out();
+    ben.save();
+    cid.start("Three");
+    cid.write("a.rs", &ONE.replace('1', "100"));
+    let heard = cid.news();
+    assert!(heard.contains("those of ben don't merge: one() in a.rs"), "{heard}");
+    assert!(ben.news().contains("those of cid don't merge: one() in a.rs"));
+}
+
+/// It looks like a false alarm, as one has only what the other has made. But whoever lands second has to settle it.
+#[test]
+fn who_goes_on_with_what_another_has_taken_along_is_in_their_way() {
+    for (anns, bens) in [("red cheese", "cheese"), ("cheese", "blue cheese"), ("red cheese", "blue cheese")] {
+        let world = World::with(&[("a.txt", A), ("b.txt", A)]);
+        let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+        ann.start("Cheese");
+        ann.write("a.txt", CHEESE);
+        ann.save();
+        ben.start("Wine");
+        ben.ok("undo", json!({ "what": ".", "at": "ann" }));
+        ben.write("b.txt", "wine\n");
+        ben.save();
+        ann.write("a.txt", &CHEESE.replace("cheese", anns));
+        ben.write("a.txt", &CHEESE.replace("cheese", bens));
+        let heard = [ann.news(), ben.news(), ann.news()].concat();
+        assert!(heard.contains("don't merge: line 2 in a.txt"), "{anns}, {bens}: {heard}");
+        ben.land("Wine");
+        assert!(ann.ok("save", json!({}))["collides"][0]["path"] == "a.txt:2", "{anns}, {bens}");
+    }
+}
+
+#[test]
+fn what_somebody_does_on_top_of_what_they_took_along_makes_them_a_neighbour() {
+    let world = World::with(&[("a.rs", ONE), ("b.rs", "b\n")]);
+    let (mut ann, mut ben, mut cid) = (world.agent("ann"), world.agent("ben"), world.agent("cid"));
+    ann.start("One");
+    ann.write("a.rs", &ONE.replace('1', "10"));
+    ann.save();
+    ben.start("Two");
+    ben.ok("undo", json!({ "what": "a.rs", "at": "ann" }));
+    ben.save();
+    cid.start("Three");
+    cid.write("a.rs", &format!("{ONE}\npub fn three() {{}}\n"));
+    cid.save();
+    let near = |agent: &mut Agent, other: &str| agent.ok("show", json!({}))["team"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().starts_with(other) && line.as_str().unwrap().contains("Edits a.rs too"));
+    assert!(!near(&mut cid, "ben") && !near(&mut ben, "cid") && near(&mut cid, "ann"));
+    // Also once something else has landed in that file.
+    let mut dan = world.agent("dan");
+    dan.start("Four");
+    dan.write("a.rs", &format!("pub fn zero() {{}}\n\n{ONE}"));
+    dan.land("Four");
+    ben.save();
+    cid.save();
+    assert!(!near(&mut cid, "ben") && !near(&mut ben, "cid"));
+    ben.write("a.rs", &format!("pub fn zero() {{}}\n\n{}\npub fn two() {{}}\n", ONE.replace('1', "10")));
+    ben.save();
+    assert!(near(&mut cid, "ben") && near(&mut ben, "cid"));
+}
+
+/// For a day everybody was told about files of a language that the project didn't use any more.
+#[test]
+fn what_somebody_has_left_in_something_that_is_gone_is_not_said() {
+    let world = World::with(&[("web/a.ts", "a\n"), ("web/b.ts", "b\n"), ("c.rs", "c\n")]);
+    let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+    ann.save();
+    ann.write("web/a.ts", "mine\n");
+    ann.write("web/new.ts", "new\n");
+    ann.save();
+    ben.save();
+    world.time_out();
+    assert!(ben.start("Look")["not_on_trunk"].to_string().contains("web/a.ts"));
+    ben.remove("web/a.ts");
+    ben.remove("web/b.ts");
+    ben.land("No web");
+    assert!(ben.start("Else").get("not_on_trunk").is_none() && ben.ok("show", json!({})).get("not_on_trunk").is_none());
 }

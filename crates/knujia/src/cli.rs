@@ -1,11 +1,28 @@
-use knujia_client::{Answer, Client, Who, ports};
+use knujia_client::{Answer, Client, Shown, Who, local, ports};
 use crate::programs;
 use knujia_core::commands::{self, Command, Field, Kind, Mark, Missing};
 use knujia_core::ids::parse_ref;
-use knujia_core::reply::{render, some};
+use knujia_core::reply::{Reply, render, some};
 use knujia_core::{Error, Result, err, fail};
 use serde_json::{Map, Value, json};
 use std::io::Read;
+
+/// What there is besides the commands of the hub. A person needs none of it: for them it is
+/// `knujia` and nothing else. And `mcp` and `hook` are called by programs.
+pub const SETUP: &[(&str, &str)] = &[
+    ("init", "Make this directory a project, with the history it has in Git. With --yes also connect."),
+    ("connect", "Tell the agent programs on this computer about Knujia, for this project, and land that."),
+    ("disconnect", "Take that out again, and land that."),
+    ("open", "Show the website to the person, also that of another hub: knujia open https://<name>. --print gives its address instead."),
+    ("guide", "What agents need to know. knujia guide proof: how to show a person what became better."),
+    ("invite", "Get a link that lets one other person into this project, on a hub that everybody reaches."),
+    ("join", "Take an invitation: knujia join <link> <username>. The project gets a folder here."),
+    ("login", "Use the same hub on another computer. It says how."),
+    ("logout", "Sign out every other computer and browser of this person, when one is lost."),
+    ("serve", "Be the hub. Needed only for one that others reach: --public https://<name> --front <file>."),
+    ("restore", "Go back to the last good copy of a project, when its data is damaged."),
+    ("stop", "Stop the hub on this computer. It starts again when somebody needs it."),
+];
 
 /// What stands behind a command's name.
 #[derive(Debug, Default, PartialEq)]
@@ -131,15 +148,16 @@ fn unknown_option(command: &Command, option: &str) -> Error {
 }
 
 /// A command, and where the agent works.
-pub fn call(client: &Client, command: &str, args: Value) -> Result<Answer> {
+pub fn call(client: &Client, command: &str, args: Value) -> Result<(Answer, Vec<Shown>)> {
     let mut answer = client.call(command, args)?;
+    let shown = if command == "show" { client.lay_out(&mut answer.reply)? } else { vec![] };
     if ["start", "recall"].contains(&command) && client.agent().is_some() {
         answer.reply.put("work_in", client.dir());
         // Whatever goes wrong with that, the task has begun.
         let ports = ports::of(client.dir()).ok().flatten();
         answer.reply.put("ports", ports.map(|port| format!("{port} to {} are yours alone on this computer. Start servers there, such as with PORT={port}.", port + ports::EACH - 1)));
     }
-    Ok(answer)
+    Ok((answer, shown))
 }
 
 /// Runs one of the commands from the table.
@@ -160,9 +178,9 @@ pub fn run(command: &'static Command, words: Vec<String>) -> Result<()> {
         let who = Who { name: line.name, model: line.model, ..programs::from_environment() };
         let who = if command.is(Mark::Person) { Who::default() } else { who };
         let client = Client::here(&std::env::current_dir()?, who)?;
-        let answer = call(&client, command.name, args)?;
+        let (answer, _) = call(&client, command.name, args)?;
         let has_news = answer.reply.get("news").is_some();
-        let reply = answer.reply.into();
+        let reply = to_type(answer.reply.into());
         if arrives(&if json { serde_json::to_string_pretty(&reply)? } else { render(&reply) }) && has_news {
             client.handed_over(&answer.id);
         }
@@ -189,6 +207,43 @@ pub fn arrives(text: &str) -> bool {
     writeln!(out, "{text}").and_then(|()| out.flush()).is_ok()
 }
 
+/// Prints what one of the commands in [`SETUP`] says.
+pub fn reply(reply: Reply) {
+    say(&render(&to_type(reply.into())));
+}
+
+/// What is next can be typed as it stands there, also in a shell that doesn't know our name.
+fn to_type(reply: Value) -> Value {
+    each_next(reply, typed)
+}
+
+fn each_next(mut reply: Value, change: impl Fn(&str) -> String) -> Value {
+    let next = reply.get_mut("next").and_then(Value::as_array_mut);
+    next.into_iter().flatten().for_each(|line| *line = change(line.as_str().unwrap_or_default()).into());
+    reply
+}
+
+/// The same for one line.
+pub fn typed(text: &str) -> String {
+    let me = local::typed();
+    if me == "knujia" { text.into() } else { with_our_place(text, &me) }
+}
+
+fn with_our_place(text: &str, me: &str) -> String {
+    let mut parts = text.split("knujia ").peekable();
+    let mut whole = String::with_capacity(text.len() + 100);
+    while let Some(part) = parts.next() {
+        whole += part;
+        let Some(rest) = parts.peek() else { break };
+        let word = rest.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+        let is_call = rest.starts_with("--") || SETUP.iter().any(|(name, _)| *name == word) || commands::visible().any(|command| command.name == word);
+        // Behind a slash it has its place already.
+        whole += if is_call && !part.ends_with(|c: char| !c.is_whitespace() && c != '(') { me } else { "knujia" };
+        whole += " ";
+    }
+    whole
+}
+
 /// An error as text: what happened first. Its code is for programs, which take JSON.
 pub fn render_error(error: &Error) -> String {
     let Value::Object(mut fields) = error.to_json() else { return error.to_string() };
@@ -196,12 +251,12 @@ pub fn render_error(error: &Error) -> String {
     fields.shift_remove("code");
     let mut all = Map::from_iter([("error".to_string(), message)]);
     all.extend(fields);
-    render(&all.into())
+    render(&to_type(all.into()))
 }
 
-pub fn help(setup: &[(&str, &str)]) -> String {
+pub fn help() -> String {
     let (rare, words): (Vec<_>, Vec<_>) = commands::visible().partition(|c| c.is(Mark::Person));
-    let rare: Vec<String> = rare.iter().map(|c| c.name).chain(setup.iter().map(|(name, _)| *name)).map(String::from).collect();
+    let rare: Vec<String> = rare.iter().map(|c| c.name).chain(SETUP.iter().map(|(name, _)| *name)).map(String::from).collect();
     let words: Vec<String> = words.iter().map(|c| format!("  {:<8} {}", c.name, first_sentence(c.about))).collect();
     format!(
         "Knujia: version control and a place to work together, for agents.\n\n\
@@ -252,6 +307,21 @@ fn example(fields: &[Field]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_to_type_has_its_place_and_nothing_else_has() {
+        for (text, expected) in [
+            ("knujia init --hub x brings it. Then type knujia again.", "~/k init --hub x brings it. Then type knujia again."),
+            ("In it, (knujia --as a start S1), or ~/.knujia/bin/knujia show.", "In it, (~/k --as a start S1), or ~/.knujia/bin/knujia show."),
+            ("What knujia is: knujia ", "What knujia is: knujia "),
+        ] {
+            assert_eq!(with_our_place(text, "~/k"), expected);
+        }
+        // A reply that says nothing about it stays as it is.
+        for (reply, expected) in [(json!({ "saved": 1 }), json!({ "saved": 1 })), (json!({ "next": ["a"] }), json!({ "next": ["a!"] }))] {
+            assert_eq!(each_next(reply, |line| format!("{line}!")), expected);
+        }
+    }
 
     fn parse(line: &[&str]) -> Result<Value> {
         let command = commands::find(line[0]).unwrap();

@@ -5,7 +5,7 @@
 //! `Dialect::write` answers in the right one, and what happens in between knows of none.
 
 use knujia_client::{Client, Who};
-use crate::programs::quoted;
+use knujia_client::local::quoted;
 use crate::shell::{self, resolve};
 use knujia_core::objects::MAX_FILE;
 use knujia_core::reply::{Reply, render};
@@ -131,7 +131,7 @@ impl Hook {
         if !looks || self.desk.is_some() || event.helper.is_some() || event.dialect == Dialect::Antigravity || self.client.dir() != self.client.project_dir() {
             return Ok(None);
         }
-        let answer = crate::cli::call(&self.client, "recall", json!({}))?;
+        let (answer, _) = crate::cli::call(&self.client, "recall", json!({}))?;
         (self.desk, self.is_agent) = (self.client.agent().map(|_| self.client.dir().to_path_buf()), true);
         Ok(Some(render(&answer.reply.into())))
     }

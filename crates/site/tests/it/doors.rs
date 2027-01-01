@@ -19,9 +19,17 @@ const WHO: &[(&str, &str)] = &[
     ("/", "people"),
     ("/in", "everybody"),
     ("/in/{code}", "everybody"),
+    ("/account", "people"),
+    ("/join/{code}", "everybody"),
+    ("/join/{code}/sh", "everybody"),
+    ("/get/{code}", "everybody"),
+    ("/program/{kind}", "everybody"),
+    // Each of them asks for itself: see `hub/tests/it/door.rs`.
+    ("/api/door/{what}", "everybody"),
     ("/assets/{version}/{name}", "everybody"),
     ("/favicon.svg", "everybody"),
     ("/icon.png", "everybody"),
+    ("/knujia.png", "everybody"),
     ("/explore", "everybody"),
     ("/{owner}", "everybody"),
     ("/{owner}/{project}/heart", "people who see it"),
@@ -35,15 +43,26 @@ const WHO: &[(&str, &str)] = &[
     ("/api/join", "people"),
     ("/api/p/{project}/{command}", "agents' own"),
     ("/api/p/{owner}/{project}/{command}", "team with agents"),
-    ("/{owner}/{project}", "team"),
+    ("/{owner}/{project}", "readers"),
+    // Git says no name, so whoever asks gets what nobody gets: see `hub/tests/it/clones.rs`.
+    ("/{owner}/{project}/info/refs", "everybody"),
+    ("/{owner}/{project}/git-upload-pack", "everybody"),
+    ("/{owner}/{project}/git-receive-pack", "everybody"),
     ("/{owner}/{project}/live", "team"),
-    ("/{owner}/{project}/proof/{change}/{which}", "team"),
-    ("/{owner}/{project}/about/{*path}", "team"),
-    ("/{owner}/{project}/{*place}", "team"),
+    ("/{owner}/{project}/proof", "team"),
+    ("/{owner}/{project}/about/{*path}", "readers"),
+    ("/{owner}/{project}/{*place}", "readers"),
+    ("/{owner}/{project}/shown", "team"),
     ("/{owner}/{project}/back", "owner"),
+    ("/{owner}/{project}/public", "owner"),
+    ("/{owner}/{project}/looked", "owner"),
+    ("/{owner}/{project}/forget", "owner"),
+    ("/{owner}/{project}/private", "owner"),
+    ("/{owner}/{project}/rules", "owner"),
+    ("/{owner}/{project}/rules/ahead", "owner"),
     ("/{owner}/{project}/say", "team"),
     ("/{owner}/{project}/undo", "team"),
-    // To send somebody else away. That everybody can leave is for a test of the hub.
+    ("/{owner}/{project}/leave", "team"),
     ("/{owner}/{project}/away", "owner"),
 ];
 
@@ -68,10 +87,10 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// Contents may follow it.
+    /// Contents may follow it. Then its length stands before it, and one in 256 has a byte that is a bracket too.
     pub fn json(&self) -> Value {
-        let json = &self.body[self.body.find('{').unwrap_or_else(|| panic!("{self:?}"))..];
-        serde_json::Deserializer::from_str(json).into_iter().next().unwrap().unwrap()
+        let mut from = self.body.match_indices('{').map(|(at, _)| &self.body[at..]);
+        from.find_map(|json| serde_json::Deserializer::from_str(json).into_iter().next()?.ok()).unwrap_or_else(|| panic!("{self:?}"))
     }
 }
 
@@ -183,17 +202,20 @@ fn everybody_gets_through_the_doors_that_are_for_them_and_no_other() {
                     "team with agents" => one.is_in,
                     "team" => one.is_in && is_person,
                     "people who see it" => is_person && (one.is_in || public),
+                    // Nobody here asks for HTML, so they get a text.
+                    "readers" => public || one.is_in && is_person,
                     "owner" => one.name == "kim, the owner",
                     other => panic!("{other}?"),
                 };
-                // Some of them wait, and one is enough to see that it opens.
-                if gets_in && !["", "show", "fetch"].contains(command) {
+                // Some of them wait, and one is enough to see that it opens. Whoever leaves or hides it changes who gets through the others.
+                // And on one's own hub there is nobody to show a project to.
+                if gets_in && (door.path.ends_with("/public") && !public || !["", "show", "fetch"].contains(command) || ["/leave", "/private"].iter().any(|end| door.path.ends_with(end))) {
                     continue;
                 }
                 let ask = |project: &str| {
-                    let fill = [("{owner}", "kim"), ("{project}", project), ("{command}", command), ("{change}", &change.0.to_string()), ("{which}", "now"), ("{*place}", "team"), ("{*path}", "README.md")];
-                    let path = fill.iter().fold(door.path.to_string(), |path, (what, with)| path.replace(what, with)) + if door.path.ends_with("/live") { "?place=&since=0" } else { "" };
-                    hub.ask(door.method, &path, &one.headers(), if door.path.ends_with("/away") { "person=nobody" } else if door.path.ends_with("/heart") { "likes=true" } else { "{}" })
+                    let fill = [("{owner}", "kim"), ("{project}", project), ("{command}", command), ("{change}", &change.0.to_string()), ("{which}", "now"), ("{*place}", "README.md"), ("{*path}", "README.md")];
+                    let path = fill.iter().fold(door.path.to_string(), |path, (what, with)| path.replace(what, with)) + if door.path.ends_with("/live") { "?place=&since=0" } else if door.path.ends_with("/shown") { "?of=1&n=0" } else { "" };
+                    hub.ask(door.method, &path, &one.headers(), if door.path.ends_with("/away") { "person=nobody" } else if door.path.ends_with("/heart") { "likes=true" } else if door.path.ends_with("/public") { "past=x" } else { "{}" })
                 };
                 let (answer, unknown) = (ask(name), ask("nowhere"));
                 let unknown = Answer { body: unknown.body.replace("nowhere", name), ..unknown };

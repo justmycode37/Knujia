@@ -5,7 +5,7 @@ use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::show::version;
 use crate::store::Packed;
-use crate::{Topic, chat, landing, merging, mind, names, near, reviews, taken, talk, tasks};
+use crate::{Topic, chat, forget, landing, merging, mind, names, near, reviews, taken, talk, tasks, whose};
 use knujia_core::commands::{Save, Start, Undo};
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
@@ -14,6 +14,7 @@ use knujia_core::paths::fold_name;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{ago, now};
 use knujia_core::{Error, Result, err, reply};
+use std::collections::BTreeMap;
 
 /// What somebody is on, in a few words: `T5 Faster saves`
 pub fn doing(view: &View, w: &Workspace) -> Result<String> {
@@ -123,6 +124,8 @@ fn bring_along(tx: &Tx, left: &Workspace, w: &mut Workspace) -> Result<()> {
     let before = std::mem::replace(w, to.w);
     w.tree = tree;
     w.taken.extend(along);
+    // And so does the knowledge of whose they were.
+    tx.run("INSERT OR IGNORE INTO told (workspace, other, what) SELECT ?1, other, what FROM told WHERE workspace = ?2 AND what LIKE 'has %'", (w.id, left.id))?;
     w.conflicts.0.extend(conflicts);
     store(tx, Some(&before), w, "", false)
 }
@@ -184,6 +187,7 @@ const LEFT: &str = "It was left before anything was done.";
 
 /// Writes the new state of work, and a checkpoint to come back to. `by_hand` if somebody wanted it.
 pub fn store(tx: &Tx, before: Option<&Workspace>, w: &mut Workspace, note: &str, by_hand: bool) -> Result<()> {
+    forget::clean(tx, w)?;
     remember(tx, w, note, by_hand)?;
     set(tx, before, w)
 }
@@ -233,6 +237,11 @@ fn set(tx: &Tx, before: Option<&Workspace>, w: &Workspace) -> Result<()> {
 /// The files that work changes.
 pub fn edited(view: &View, w: &Workspace) -> Result<Vec<String>> {
     Ok(diff_trees(view, w.base_tree, w.tree)?.into_iter().map(|d| d.path).collect())
+}
+
+/// Its agent is on it, whatever the hub has thought.
+pub fn is_on(tx: &Tx, w: &Workspace) -> Result<()> {
+    tx.run("UPDATE agents SET workspace = ?1 WHERE name = ?2", (w.id, &w.agent)).map(drop)
 }
 
 /// Ends work. Nothing that was saved in it is deleted.
@@ -324,7 +333,8 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
             return Ok(idle);
         }
         // This may take a while, so nobody waits for it.
-        let not_on_trunk = ctx.project.read(|view| taken::not_on_trunk(view, false))?;
+        let not_on_trunk = ctx.project.read(|view| taken::left_for(view, &who.name, what))?;
+        let (newest, new_rules) = ctx.project.read(|view| whose::new_rules(view, who))?;
         let begun = ctx.try_commit(|tx| {
             let next = match if what.is_empty() { None } else { wanted(tx, who, what)? } {
                 None if what.is_empty() => next(tx, who)?,
@@ -342,7 +352,10 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
             if !mine || !what.is_empty() {
                 tx.run("UPDATE agents SET goes_on = ?1 WHERE name = ?2", (what.is_empty(), &who.name))?;
             }
+            tx.run("UPDATE agents SET begun = ?1 WHERE name = ?2", (newest, &who.name))?;
             let mut reply = describe(tx, &w, mine)?;
+            to_settle(ctx, tx, &mut w)?;
+            reply.put("not_from_your_person", new_rules.clone());
             if !mine && !what.is_empty() {
                 reply.put("not_on_trunk", not_on_trunk);
             }
@@ -375,6 +388,10 @@ pub const TEAM_RULES: &str = "Team active: save with a note before long/shared e
 /// call anyway. Only if it takes whatever is best: who was told what to do has a person who comes next.
 /// It is a step of its own, so whoever disappears before it has taken nothing from the others.
 pub fn go_on(ctx: &Ctx) -> Result<Reply> {
+    // Whoever asked may be long gone.
+    if ctx.late {
+        return Ok(Reply::default());
+    }
     let who = &ctx.who.name;
     let takes_all = ctx.project.read(|view| view.value::<bool>("SELECT goes_on FROM agents WHERE name = ?1", (who,)))?;
     if takes_all != Some(true) {
@@ -489,6 +506,7 @@ pub(crate) fn claim(tx: &Tx, caller: &Caller, task: &Task) -> Result<(Workspace,
         (Some(left), _) => {
             let mut w = Workspace { id: WorkspaceId(0), agent: who.into(), state: WorkState::Active, checkpoint: None, taken: Json(taken::ids(tx, left)?), at: now(), ..left.clone() };
             open(tx, &mut w)?;
+            tx.run("UPDATE workspaces SET began_with = ?1 WHERE id = ?2", (left.id, w.id))?;
             // With the steps of it that are on their way: what is new comes on top of them.
             tx.run("UPDATE submissions SET workspace = ?1 WHERE workspace = ?2 AND state = 'open'", (w.id, left.id))?;
             w
@@ -560,7 +578,7 @@ fn nothing(view: &View, who: &Caller, what: &str) -> Result<Found> {
     };
     // Whoever has an answer to give doesn't wait for something else to do.
     let until = if asked.is_empty() && next == WAIT { vec![Topic::Tasks, Topic::Landing, Topic::Inbox(who.name.clone())] } else { vec![] };
-    let theirs = if next == DONE { taken::not_on_trunk(view, false)? } else { vec![] };
+    let theirs = if next == DONE { taken::left_for(view, &who.name, "")? } else { vec![] };
     Ok(Found { reply: you(who).and(reply! { "nothing": why, "next": next, "not_on_trunk": theirs, "you_were_asked": asked }), until })
 }
 
@@ -594,7 +612,7 @@ pub fn bring_in(tx: &Tx, w: &mut Workspace) -> Result<Vec<Reply>> {
     let collides = merging::describe(tx, &news.merged.conflicts, w.base)?;
     let before = std::mem::replace(w, news.w);
     // Whoever gets to read `collides` knows about the ones without markers too.
-    w.conflicts.iter_mut().for_each(|c| c.told = true);
+    w.conflicts.iter_mut().for_each(|c| (c.seen, c.told) = (true, true));
     store(tx, Some(&before), w, "", true)?;
     Ok(collides)
 }
@@ -615,7 +633,9 @@ pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
         let Some(w) = current(view, who)? else { return Ok(None) };
         // A review looks at one certain state, and that shouldn't move. One conflict inside another is
         // more than anybody can settle. And a person's folder never gets any.
-        let behind = !ctx.who.person && w.review.is_none() && !w.conflicts.iter().any(|c| c.marked) && view.head()?.id != w.base;
+        // Nor does anything come into work whose agent isn't here to read it: what they have edited since would look as if
+        // they had decided.
+        let behind = !ctx.late && !ctx.who.person && w.review.is_none() && !w.conflicts.iter().any(|c| c.marked) && view.head()?.id != w.base;
         let news = behind.then(|| renew(view, &w)).transpose()?;
         Ok(Some((w, news)))
     };
@@ -660,12 +680,21 @@ pub fn save(ctx: &Ctx, a: &Save) -> Result<Reply> {
         tx.run("UPDATE checkpoints SET by_hand = 1, note = coalesce(?1, note) WHERE id = ?2", (&a.note, w.checkpoint))?;
         reply.put("saved", w.checkpoint);
         reply.put("collides", collides);
-        reply.put("to_settle", w.conflicts.iter().map(Open::line).collect::<Vec<_>>());
+        reply.put("to_settle", to_settle(ctx, tx, &mut w)?);
         if let Some(note) = &a.note {
             tx.event("saved", who, w.id, note)?;
         }
         Ok(Some(reply))
     })
+}
+
+/// What is left to settle, for an answer that somebody reads.
+fn to_settle(ctx: &Ctx, tx: &Tx, w: &mut Workspace) -> Result<Vec<String>> {
+    if !ctx.late && w.conflicts.iter().any(|c| !c.seen) {
+        w.conflicts.iter_mut().for_each(|c| c.seen = true);
+        tx.run("UPDATE workspaces SET conflicts = ?1 WHERE id = ?2", (&w.conflicts, w.id))?;
+    }
+    Ok(w.conflicts.iter().map(Open::line).collect())
 }
 
 /// From now on this is the work on a task.
@@ -736,7 +765,7 @@ pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Found> {
         if target.workspace != before.id {
             return Err(err!("not_yours", "{} belongs to other work, {}.", target.id, target.workspace).status(409).next(format!("A file as it was then: undo <path> --at {}.", target.id)));
         }
-        let w = Workspace {
+        let mut w = Workspace {
             base: target.base,
             base_tree: target.base_tree,
             tree: target.tree,
@@ -747,6 +776,9 @@ pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Found> {
             ..before.clone()
         };
         taken::nobody_else_has(tx, &before, &w)?;
+        if forget::clean(tx, &mut w)? {
+            remember(tx, &mut w, "", false)?;
+        }
         set(tx, Some(&before), &w)?;
         tx.event("undone", &w.agent, target.id, why)?;
         let saves: Vec<Checkpoint> = tx.all("WHERE workspace = ?1 AND by_hand AND id <> ?2 ORDER BY id DESC LIMIT 5", (w.id, target.id))?;
@@ -853,15 +885,23 @@ fn undo_path(ctx: &Ctx, path: &str, at: Option<&str>) -> Result<Reply> {
         } else {
             w.taken.extend(more);
         }
-        w.conflicts.iter_mut().for_each(|c| c.told = true);
+        w.conflicts.iter_mut().for_each(|c| (c.seen, c.told) = (true, true));
         if !tx.put(&tx.pack(draft.new)?)? {
             return Err(parts_gone(w.id));
         }
         store(tx, Some(&before), &mut w, "", false)?;
-        if let (None, Some(other)) = (&offer, from.as_ref().and_then(|from| from.work)) {
-            for (path, file) in &edits {
-                near::first_time(tx, w.id, other, &taken::has(path, *file))?;
+        if let (None, Some(from)) = (&offer, &from) {
+            let mut made_in: BTreeMap<WorkspaceId, Edits> = BTreeMap::new();
+            for (path, after) in &edits {
+                // A version of trunk was made by whoever had changed the file last.
+                let last = "SELECT s.workspace FROM change_paths cp JOIN paths p ON p.id = cp.path JOIN changes c ON c.id = cp.change LEFT JOIN submissions s ON s.id = c.submission
+                            WHERE p.path = ?1 AND cp.change <= ?2 ORDER BY cp.change DESC LIMIT 1";
+                let of = from.made_in.map_or_else(|| Ok(tx.value::<Option<WorkspaceId>>(last, (path, from.upto))?.flatten()), |of| Ok::<_, Error>(Some(of)))?;
+                if let Some(of) = of.filter(|of| *of != w.id) {
+                    made_in.entry(of).or_default().insert(path.clone(), *after);
+                }
             }
+            made_in.iter().try_for_each(|(of, edits)| taken::along(tx, w.id, *of, base, edits))?;
         }
         Ok(reply! {
             "changed": some(edits.keys(), 10),

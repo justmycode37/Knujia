@@ -40,7 +40,8 @@ pub struct Used {
 }
 
 /// The kinds of keys that devices make, by how their public form begins: that of the phones and computers of
-/// Apple, Google and most others, that of some sticks, and that of Windows. The rest of it is the key.
+/// Apple, Google and most others, that of some sticks, and that of Windows, which has 2048 bits. The rest of
+/// it is the key.
 static KINDS: [(&[u8], usize, &dyn VerificationAlgorithm); 3] = [
     (&[0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00], 65, &ECDSA_P256_SHA256_ASN1),
     (&[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00], 32, &ED25519),
@@ -56,6 +57,9 @@ fn wrong(why: &str) -> knujia_core::Error {
 }
 
 /// Whether what the browser says and signs is meant for this hub, for this moment and for this purpose.
+///
+/// A challenge is written in hex, and its length can be divided by four, so it is base64url too. The page gives
+/// the browser what that stands for, and the browser, which writes base64url, says the same letters again.
 fn is_for_us(client: &Bytes, auth: &Bytes, what: &str, challenge: &str, origin: &str) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -79,7 +83,8 @@ fn is_for_us(client: &Bytes, auth: &Bytes, what: &str, challenge: &str, origin: 
     Ok(())
 }
 
-/// The name of the hub that its passkeys are bound to: without the port.
+/// The name of the hub that its passkeys are bound to: without the port. An origin has a name and maybe a port
+/// and nothing else, `Server::publish` sees to that: no address in brackets, no slash at the end.
 pub fn name(origin: &str) -> &str {
     let host = origin.split_once("://").map_or(origin, |(_, host)| host);
     host.rsplit_once(':').map_or(host, |(name, _)| name)
@@ -89,17 +94,18 @@ fn name_hash(origin: &str) -> Hash {
     Hash::of(name(origin).as_bytes())
 }
 
-fn kind(key: &[u8]) -> Option<(&[u8], &'static dyn VerificationAlgorithm)> {
-    KINDS.iter().find_map(|(begin, length, algorithm)| Some((key.strip_prefix(*begin).filter(|key| key.len() == *length)?, *algorithm)))
+fn kind(key: &[u8]) -> Result<(&[u8], &'static dyn VerificationAlgorithm)> {
+    KINDS
+        .iter()
+        .find_map(|(begin, length, algorithm)| Some((key.strip_prefix(*begin).filter(|key| key.len() == *length)?, *algorithm)))
+        .ok_or_else(|| wrong("its key is none of P-256, Ed25519 and RSA with 2048 bits").next("Make it on another device, or with another program for passkeys."))
 }
 
 /// Whether a new passkey can be kept. `challenge` is what we have given the browser for it, once. Nobody signs
 /// anything here: who has it is shown when it is used.
 pub fn check_new(made: &Made, challenge: &str, origin: &str) -> Result<()> {
     is_for_us(&made.client, &made.auth, "webauthn.create", challenge, origin)?;
-    if kind(&made.key.0).is_none() {
-        return Err(wrong("its kind isn't known here"));
-    }
+    kind(&made.key.0)?;
     // More than any device uses, and it is what we look it up by.
     if made.id.0.is_empty() || made.id.0.len() > 1023 {
         return Err(wrong("it has no name"));
@@ -108,9 +114,13 @@ pub fn check_new(made: &Made, challenge: &str, origin: &str) -> Result<()> {
 }
 
 /// Whether whoever has the key that belongs to `key` has just agreed to come in.
+///
+/// Devices may also count how often a key was used, to show a copy of it. We don't look: keys that are on
+/// several devices always say 0, those that count are in a chip that doesn't give them away, and whoever had
+/// a copy and came first would shut out the person instead.
 pub fn check(used: &Used, key: &[u8], challenge: &str, origin: &str) -> Result<()> {
     is_for_us(&used.client, &used.auth, "webauthn.get", challenge, origin)?;
-    let (key, algorithm) = kind(key).ok_or_else(|| wrong("its kind isn't known here"))?;
+    let (key, algorithm) = kind(key)?;
     let signed = [&used.auth.0[..], &Hash::of(&used.client.0).0].concat();
     UnparsedPublicKey::new(algorithm, key).verify(&signed, &used.signature.0).map_err(|_| wrong("the signature is wrong"))
 }
@@ -169,6 +179,24 @@ mod tests {
         }
     }
 
+    /// Recorded in Chrome 2026 with its virtual device, by the code of our own page.
+    #[test]
+    fn what_a_real_browser_sends_is_understood() {
+        let origin = "http://localhost:54718";
+        let made: Made = serde_json::from_str(
+            r#"{"id":"f83e46a10fb82f18ebf360be0badaf710923e5039d464e43f75478fa790de97a","key":"3059301306072a8648ce3d020106082a8648ce3d03010703420004ae6ed7ac2a86cb0a661a11169ff40a5049ea90756abc963240e26efa1c6f9e80f402ff74a46cbbd30319e99ec4a56735e400b7f6b8389ea343a796645e478b8d","client":"7b2274797065223a22776562617574686e2e637265617465222c226368616c6c656e6765223a22303031313232333334343535363637373838393961616262636364646565666630303131323233333434353536363737222c226f726967696e223a22687474703a2f2f6c6f63616c686f73743a3534373138222c2263726f73734f726967696e223a66616c73657d","auth":"49960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d97634500000001010203040506070801020304050607080020f83e46a10fb82f18ebf360be0badaf710923e5039d464e43f75478fa790de97aa5010203262001215820ae6ed7ac2a86cb0a661a11169ff40a5049ea90756abc963240e26efa1c6f9e80225820f402ff74a46cbbd30319e99ec4a56735e400b7f6b8389ea343a796645e478b8d"}"#,
+        )
+        .unwrap();
+        let used: Used = serde_json::from_str(
+            r#"{"id":"f83e46a10fb82f18ebf360be0badaf710923e5039d464e43f75478fa790de97a","client":"7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a22303031313232333334343535363637373838393961616262636364646565666630303131323233333434353536363737222c226f726967696e223a22687474703a2f2f6c6f63616c686f73743a3534373138222c2263726f73734f726967696e223a66616c73657d","auth":"49960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d97630500000002","signature":"3045022100ce21d302b6b8adef58126ade7ba1f7d71a5321234dba0b2bde59f6a0633c2b3e022030fbe6e86a3fe05681fff6ee0900d6a54e3c61420a02f85a869d35a124517896"}"#,
+        )
+        .unwrap();
+        check_new(&made, CHALLENGE, origin).unwrap();
+        assert_eq!(made.id, used.id);
+        check(&used, &made.key.0, CHALLENGE, origin).unwrap();
+        check(&used, &made.key.0, &CHALLENGE.replace('7', "8"), origin).unwrap_err();
+    }
+
     #[test]
     fn a_passkey_is_good_for_one_website_one_moment_and_one_purpose() {
         let stick = Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref()).unwrap();
@@ -214,6 +242,8 @@ mod tests {
         for (id, key) in [(vec![1], vec![]), (vec![1], good[..43].to_vec()), (vec![1], [&good[..], &[0]].concat()), (vec![1], vec![0; 44]), (vec![], good.clone()), (vec![1; 1024], good)] {
             check_new(&made(id, key), CHALLENGE, ORIGIN).unwrap_err();
         }
+        let e = check_new(&made(vec![1], vec![0; 44]), CHALLENGE, ORIGIN).unwrap_err();
+        assert!(e.message.contains("none of P-256, Ed25519 and RSA with 2048 bits"), "{e:?}");
     }
 
     #[test]

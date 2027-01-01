@@ -17,6 +17,7 @@ pub use weaker::{tests_less, weaker};
 
 pub use outline::{changes, outline};
 pub use read::uses;
+pub use tree::forget;
 
 use knujia_core::merge::Syntax;
 use std::collections::HashMap;
@@ -39,6 +40,15 @@ pub struct File {
     pub uses: HashMap<String, Vec<usize>>,
     /// Whether the syntax tree has an error (false for preprocessed languages).
     pub broken: bool,
+}
+
+impl File {
+    /// How much room it takes, roughly.
+    pub fn size(&self) -> usize {
+        let symbols = self.outline.iter().map(|s| size_of::<Symbol>() + s.name.len() + s.signature.len() + s.about.len());
+        let uses = self.uses.iter().map(|(name, lines)| 64 + name.len() + size_of_val(&lines[..]));
+        size_of::<File>() + symbols.chain(uses).sum::<usize>()
+    }
 }
 
 /// Reads a file once for its outline, uses, and whether it parses cleanly.
@@ -222,16 +232,16 @@ pub fn breaks(path: &str, before: &[u8], after: &[u8]) -> bool {
 pub struct Meaning;
 
 impl Syntax for Meaning {
-    fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool> {
-        tree::parse(path, text).map(|parsed| !parsed.tree.root_node().has_error())
-    }
-
     fn merge(&self, path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
         meaning::merge(path, base, yours, trunk)
     }
 
-    fn is_sound(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
-        meaning::is_sound(path, versions, merged, collided)
+    fn says_twice(&self, path: &str, versions: [&[u8]; 3], merged: &[u8]) -> bool {
+        meaning::says_twice(path, versions, merged)
+    }
+
+    fn accepts(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], collided: bool) -> bool {
+        meaning::accepts(path, versions, merged, collided)
     }
 }
 

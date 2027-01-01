@@ -165,6 +165,17 @@ fn push_unique(list: &mut Vec<String>, note: &str) {
     }
 }
 
+/// A change that only one side made.
+struct Lone<'a> {
+    yours: bool,
+    /// What is new in it.
+    new: HashMap<&'a [u8], usize>,
+    /// Where it begins in the base, in your version and in trunk's.
+    at: [usize; 3],
+    /// How long the result was before it, in bytes and in lines.
+    out: (usize, usize),
+}
+
 /// How many collisions of a document are worth a look. Each look reads all of it.
 const DOC_COLLISIONS: usize = 100;
 
@@ -186,11 +197,11 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
     let mut resolved = vec![];
     // Everything in the base before this is dealt with.
     let mut done = 0;
-    // The last change, if only one side made it: whether that was yours, and what is new in it.
-    let mut last: Option<(bool, HashMap<&[u8], usize>)> = None;
+    // The last change, if only one side made it.
+    let mut last: Option<Lone> = None;
     let mut asked = 0..DOC_COLLISIONS;
-    while let Some(start) = [y.next(), t.next()].into_iter().flatten().map(|h| h.a.start).min() {
-        let (y_start, t_start) = (y.position(start), t.position(start));
+    while let Some(mut start) = [y.next(), t.next()].into_iter().flatten().map(|h| h.a.start).min() {
+        let (mut y_start, mut t_start) = (y.position(start), t.position(start));
         let (y_first, t_first) = (y.at, t.at);
         let mut end = start;
         // Grow the range until neither side has another change in or touching it.
@@ -203,27 +214,37 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
             }
         }
         let (y_changed, t_changed) = (y.at > y_first, t.at > t_first);
-        let (y_lines, t_lines) = (y_start..y.position(end), t_start..t.position(end));
-        let old = &base[start..end];
-        let (mine, theirs) = (&y.lines[y_lines.clone()], &t.lines[t_lines.clone()]);
-        if y_changed != t_changed {
-            let (new, there, at) = if y_changed { (mine, &t_places, t_start) } else { (theirs, &y_places, y_start) };
+        let alone = y_changed != t_changed;
+        let mut here = None;
+        if alone {
+            let (new, there, at) = if y_changed { (&y.lines[y_start..y.position(end)], &t_places, t_start) } else { (&t.lines[t_start..t.position(end)], &y_places, y_start) };
+            let old = &base[start..end];
             if new.iter().chain(old).find_map(|line| indent(line)).is_some_and(|within| places.is_elsewhere(start, there, at, within)) {
                 return whole_conflict(&base.concat(), yours, trunk, labels);
             }
+            here = Some(new_lines(old, new));
         }
-        // Both may have added the same block, one before a blank line and one after it.
-        let here = (y_changed != t_changed).then(|| (y_changed, new_lines(old, if y_changed { mine } else { theirs })));
-        if let (Some((yours_was, was)), Some((yours_is, is))) = (&last, &here)
-            && yours_was != yours_is
-            && base[done..start].iter().all(|l| l.trim_ascii().is_empty())
-            && is_same_block(was, is)
-        {
-            return whole_conflict(&base.concat(), yours, trunk, labels);
+        // Both may have added the same block, one before a blank line or a brace and one after it. Then it
+        // is one collision, with both in it.
+        let twin = last.take().filter(|last| {
+            last.yours != y_changed && !base[done..start].iter().any(|l| l.iter().any(in_word)) && here.as_ref().is_some_and(|here| is_same_block(&last.new, here))
+        });
+        if let Some(twin) = &twin {
+            [start, y_start, t_start] = twin.at;
+            out.text.truncate(twin.out.0);
+            out.count = twin.out.1;
+            done = start;
         }
-        last = here;
         out.extend(&base[done..start]);
         done = end;
+        last = here.filter(|_| twin.is_none()).map(|new| Lone { yours: y_changed, new, at: [start, y_start, t_start], out: (out.text.len(), out.count) });
+        let (y_lines, t_lines) = (y_start..y.position(end), t_start..t.position(end));
+        let old = &base[start..end];
+        let (mine, theirs) = (&y.lines[y_lines.clone()], &t.lines[t_lines.clone()]);
+        if twin.is_some() {
+            emit_conflict_zealous(old, mine, theirs, y_start, labels, &mut out, &mut regions);
+            continue;
+        }
         if !t_changed || mine == theirs {
             out.extend(mine);
         } else if !y_changed {
@@ -243,6 +264,19 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
         return whole_conflict(&base.concat(), yours, trunk, labels);
     }
     TextMerge { text: out.text, regions, resolved }
+}
+
+/// A text with each collision settled by taking one side: yours if that is 0, or trunk's.
+fn settle(text: &[u8], side: usize) -> Vec<u8> {
+    let all = lines(text);
+    let (mut out, mut done) = (vec![], 0);
+    for b in marker_blocks(&all) {
+        out.extend_from_slice(&all[done..b.open]);
+        out.extend_from_slice(if side == 0 { &all[b.open + 1..b.base] } else { &all[b.split + 1..b.close] });
+        done = b.close + 1;
+    }
+    out.extend_from_slice(&all[done..]);
+    out.concat()
 }
 
 /// Whether a line that was there once has come back: one side deleted it and the other moved it, or both
@@ -329,7 +363,7 @@ impl<'a> Places<'a> {
 fn is_same_block(a: &HashMap<&[u8], usize>, b: &HashMap<&[u8], usize>) -> bool {
     let shared: usize = a.iter().map(|(line, count)| b.get(line).unwrap_or(&0).min(count)).sum();
     let smaller = a.values().sum::<usize>().min(b.values().sum());
-    smaller > 0 && a == b || smaller >= 4 && shared * 2 >= smaller
+    smaller > 0 && a == b || smaller >= 2 && shared == smaller || smaller >= 4 && shared * 2 >= smaller
 }
 
 /// Whether this is part of a word, in whatever language: what isn't ASCII has no other meaning in code.
@@ -862,11 +896,10 @@ pub struct Options<'a> {
 pub trait Syntax {
     /// Merges three versions by what they mean, or gives up.
     fn merge(&self, path: &str, base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>>;
-    /// Whether this is valid in the language of the file, or `None` if that isn't known.
-    fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool>;
-    /// Whether what the lines came to says nothing twice. If any of them collided it also has to have
-    /// all it needs from both sides.
-    fn is_sound(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], collided: bool) -> bool;
+    /// Whether both sides added the same, and this has it from each.
+    fn says_twice(&self, path: &str, versions: [&[u8]; 3], merged: &[u8]) -> bool;
+    /// Whether a line merge is both syntactically unbroken and sound.
+    fn accepts(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], collided: bool) -> bool;
 }
 
 /// Merges one file that both sides changed.
@@ -899,7 +932,7 @@ pub fn merge_file(source: &dyn Source, path: &str, base: Option<FileRef>, yours:
         [&mut labels.yours, &mut labels.trunk].into_iter().for_each(|label| *label = label.replace('=', "-"));
         let mut merged = whole_conflict(&b, &y, &t, &labels);
         for part in merged.regions.iter_mut().flat_map(|region| [&mut region.base, &mut region.yours, &mut region.trunk]) {
-            *part = String::from_utf8_lossy(&sealed::names(part.as_bytes())).into_owned();
+            *part = String::from_utf8_lossy(&sealed::names(part.as_bytes(), b"")).into_owned();
         }
         return Ok(FileMerge::Text(Kind::Sealed, merged));
     }
@@ -959,10 +992,16 @@ fn with_syntax(
         })
     };
     if !merged.regions.is_empty() {
-        return try_merge().unwrap_or(merged);
+        // Whoever settles a collision looks at what is between its markers, not whether that is there
+        // already.
+        let twice = || [0, 1].iter().any(|side| syntax.says_twice(path, [base, yours, trunk], &settle(&merged.text, *side)));
+        return match try_merge() {
+            Some(clean) => clean,
+            None if twice() => whole_conflict(base, yours, trunk, labels),
+            None => merged,
+        };
     }
-    let broke = syntax.is_valid(path, &merged.text) == Some(false) && [yours, trunk].iter().all(|side| syntax.is_valid(path, side) == Some(true));
-    if broke || !syntax.is_sound(path, [base, yours, trunk], &merged.text, !merged.resolved.is_empty()) {
+    if !syntax.accepts(path, [base, yours, trunk], &merged.text, !merged.resolved.is_empty()) {
         if let Some(clean) = try_merge() {
             return clean;
         }
@@ -1732,6 +1771,26 @@ mod tests {
         assert!(worked().as_secs() < 10, "{:?}", worked());
     }
 
+    fn settled(text: &str, side: usize) -> String {
+        String::from_utf8(settle(text.as_bytes(), side)).unwrap()
+    }
+
+    /// One of them has also changed the end of the block before it. An empty line and a brace were between
+    /// the two, and the same function was there twice, without a word if something else collided.
+    #[test]
+    fn a_block_that_both_added_after_one_that_only_one_changed_is_there_once() {
+        let same = "    /// About it.\n    fn new() {\n        one();\n    }\n\n";
+        let file = |top: &str, body: &str, new: &str| format!("{top}\n    fn a() {{\n{body}    }}\n\n{new}    /// The last.\n    fn z() {{\n    }}\n");
+        let [base, yours, trunk] = [("a\n", "        x();\n", ""), ("b\n", "        many(|| {\n            y();\n        })\n", same), ("c\n", "        x();\n", same)].map(|(top, body, new)| file(top, body, new));
+        for (yours, trunk) in [(&yours, &trunk), (&trunk, &yours)] {
+            let (text, collisions, _) = merge(&base, yours, trunk);
+            assert_eq!(collisions, 2, "{text}");
+            for side in 0..2 {
+                assert_eq!(settled(&text, side).matches("fn new()").count(), 1, "{text}");
+            }
+        }
+    }
+
     #[test]
     fn a_line_that_both_added_around_a_blank_line_is_a_conflict() {
         assert!(merge("a\n\nb\n", "a\nnew\n\nb\n", "a\n\nnew\nb\n").1 > 0);
@@ -1820,7 +1879,7 @@ mod tests {
             }
             // What one side deleted is gone for whoever settles every collision with that side.
             for (side, text) in [&yours, &trunk].into_iter().enumerate().filter(|_| !brackets) {
-                let settled = settle(&one.0, side);
+                let settled = settled(&one.0, side);
                 let times = |text: &str, line: &String| text.lines().filter(|l| l.trim() == line.trim()).count();
                 let back = base.iter().find(|line| times(text, line) == 0 && times(&settled, line) > 0);
                 assert_eq!(back, None, "seed {seed}: it came back\n{}\nyours\n{yours}\ntrunk\n{trunk}\nmerged\n{}", base.concat(), one.0);
@@ -1833,23 +1892,11 @@ mod tests {
     }
 
     /// What is left of a text if every collision in it is settled with one side, yours or trunk's.
-    fn settle(text: &str, side: usize) -> String {
-        let all = lines(text.as_bytes());
-        let (mut out, mut done) = (vec![], 0);
-        for b in marker_blocks(&all) {
-            out.extend_from_slice(&all[done..b.open]);
-            out.extend_from_slice(if side == 0 { &all[b.open + 1..b.base] } else { &all[b.split + 1..b.close] });
-            done = b.close + 1;
-        }
-        out.extend_from_slice(&all[done..]);
-        String::from_utf8(out.concat()).unwrap()
-    }
-
     #[test]
     fn a_deleted_line_does_not_hide_in_the_middle_of_a_collision() {
         let [base, moved, gone] = ["A\nD\nB\nC\n", "A1\nB\nC\nD\n", "A2\nB\nC\n"];
         for (yours, trunk, side) in [(moved, gone, 1), (gone, moved, 0)] {
-            assert_eq!(settle(&merge(base, yours, trunk).0, side), gone);
+            assert_eq!(settled(&merge(base, yours, trunk).0, side), gone);
         }
     }
 
@@ -2188,31 +2235,34 @@ mod tests {
     }
 
     impl Syntax for StubSyntax {
-        fn is_sound(&self, _: &str, _: [&[u8]; 3], _: &[u8], _: bool) -> bool {
-            true
+        fn says_twice(&self, _: &str, _: [&[u8]; 3], _: &[u8]) -> bool {
+            false
         }
 
-        fn is_valid(&self, path: &str, text: &[u8]) -> Option<bool> {
-            if !path.ends_with(".rs") {
-                return None;
-            }
-            if !self.balanced {
-                return Some(true);
-            }
-            let mut depth = 0i32;
-            for &b in text {
-                match b {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth < 0 {
-                            return Some(false);
-                        }
-                    }
-                    _ => {}
+        fn accepts(&self, path: &str, versions: [&[u8]; 3], merged: &[u8], _: bool) -> bool {
+            let is_valid = |text: &[u8]| {
+                if !path.ends_with(".rs") {
+                    return None;
                 }
-            }
-            Some(depth == 0)
+                if !self.balanced {
+                    return Some(true);
+                }
+                let mut depth = 0i32;
+                for &b in text {
+                    match b {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth < 0 {
+                                return Some(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(depth == 0)
+            };
+            !(is_valid(merged) == Some(false) && [versions[1], versions[2]].iter().all(|side| is_valid(side) == Some(true)))
         }
 
         fn merge(&self, path: &str, _base: &[u8], _yours: &[u8], _trunk: &[u8]) -> Option<Vec<u8>> {

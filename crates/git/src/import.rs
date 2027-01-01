@@ -1,11 +1,13 @@
 //! Turns commits into changes.
 
-use crate::objects::{AT_ONCE, RawChange, Reader, each_step, files_of, main_line};
+use crate::objects::{AT_ONCE, RawChange, Reader, Trees, Until, main_line, too_large};
 use crate::write::quote;
 use crate::{Commit, Origin};
 use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, NewObjects, SMALL, Source, find};
 use knujia_core::paths::path_problem;
+use knujia_core::reply::short;
 use knujia_core::{Error, Hash, Result, err};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
@@ -17,17 +19,35 @@ const MANY_BYTES: usize = 64 << 20;
 /// So many files that differ are looked at together, as the first commit or a thousand small ones.
 const MANY_CHANGES: usize = 5_000;
 
+/// Of a longer line only the newest commits become changes, on top of what was there then.
+const MOST_COMMITS: usize = 200_000;
+/// What anybody sends can be small and never end. The history of Linux has a tenth of that.
+const MOST_BYTES: u64 = 500 << 30;
+const MOST_CHANGES: usize = if cfg!(test) { 50_000 } else { 5_000_000 };
+/// The names of all contents are held in memory, and a hub for others has little of it: this is a fifth of a gigabyte.
+const MOST_CONTENTS_OF_OTHERS: usize = if cfg!(test) { 100 } else { 1_000_000 };
+
 /// Reads the history up to a commit. `keep` gets everything that is new, and a commit whenever one
 /// is complete; from then on `store` must have it.
-pub fn history<S: Source>(repo: &Path, head: &str, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<()> {
-    let line = main_line(repo, &[head])?;
-    let mut contents = Contents::open(repo)?;
-    let now: HashSet<String> = files_of(repo, head)?;
+pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others: bool, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<()> {
+    let mut contents = Contents::open(repo, until, is_for_others)?;
+    // Where a history ends that isn't whole.
+    let ends = std::fs::read_to_string(repo.join("shallow")).unwrap_or_default();
+    let ends: HashSet<&str> = ends.lines().collect();
+    let line = main_line(&mut contents.reader, head, MOST_COMMITS, |name, _| Ok(!ends.contains(name)))?;
+    let mut trees = Trees::open(repo, until)?;
+    let read = Cell::new(0);
+    let goes_on = |size: usize| {
+        read.set(read.get() + size as u64);
+        if read.get() > MOST_BYTES { Err(too_large("its files take hundreds of gigabytes")) } else { until.check() }
+    };
+    let now: HashSet<String> = trees.compare(None, line.last().map(|(_, tree)| &**tree))?.into_iter().map(|file| file.object).collect();
     let mut tree = *EMPTY_TREE;
     let mut some = |store: &mut S, steps: &mut Vec<(String, Vec<RawChange>)>| {
         let mut new = NewObjects::default();
         let mut size = 0;
         contents.fetch(steps.iter().flat_map(|(_, changes)| changes), &mut |found| {
+            goes_on(found.data.len())?;
             // What nobody has in front of them any more is in Git already.
             if found.data.len() >= SMALL && !now.contains(&found.object) {
                 new.in_git.insert(found.hash, (found.data.len(), found.object));
@@ -45,30 +65,43 @@ pub fn history<S: Source>(repo: &Path, head: &str, store: &mut S, mut keep: impl
         for ((name, changes), raw) in steps.drain(..).zip(commits) {
             let mut draft = Draft::new(&*store);
             let step = contents.apply(&mut draft, tree, &changes)?;
+            goes_on(raw.message.len())?;
             new.trees = draft.new.trees;
             tree = step.tree;
             let (summary, why) = message(&raw.message);
             let origin = Origin { commit: name, tree, unseen: BTreeMap::new() };
-            keep(store, std::mem::take(&mut new), Some(Commit { author: raw.author, at: raw.at, summary, why, tree, origin }))?;
+            keep(store, std::mem::take(&mut new), Some(Commit { author: raw.author, at: raw.at, zone: raw.zone, address: raw.address, summary, why, tree, origin }))?;
         }
         Ok::<_, Error>(())
     };
     let (mut steps, mut size) = (vec![], 0);
-    each_step(repo, &line, |name, changes| {
+    let mut before = None;
+    for (name, tree) in line {
+        let changes = trees.compare(before.as_deref(), Some(&tree))?;
+        before = Some(tree);
         size += changes.len() + 1;
-        steps.push((name.to_string(), changes));
+        // A directory without a file in it is no change, and takes as long.
+        goes_on(0)?;
+        if trees.looked > MOST_CHANGES {
+            return Err(too_large("its commits change files millions of times"));
+        }
+        steps.push((name, changes));
         if size > MANY_CHANGES {
             size = 0;
             some(store, &mut steps)?;
         }
-        Ok(())
-    })?;
+    }
     some(store, &mut steps)
 }
 
 /// Reads files out of a repository, and remembers under which hash Knujia knows them.
 pub struct Contents {
     repo: PathBuf,
+    until: Until,
+    /// So many programs read at once.
+    readers: usize,
+    /// So many it may know.
+    most: usize,
     pub reader: Reader,
     known: HashMap<String, Hash>,
 }
@@ -86,8 +119,11 @@ pub struct Step {
 }
 
 impl Contents {
-    pub fn open(repo: &Path) -> Result<Contents> {
-        Ok(Contents { repo: repo.into(), reader: Reader::open(repo)?, known: HashMap::new() })
+    pub fn open(repo: &Path, until: &Until, is_for_others: bool) -> Result<Contents> {
+        // Git unpacks with one core only, and it has most of the work. But each of them takes memory.
+        let readers = if is_for_others { 1 } else { std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(8) };
+        let most = if is_for_others { MOST_CONTENTS_OF_OTHERS } else { usize::MAX };
+        Ok(Contents { repo: repo.into(), until: until.clone(), readers, most, reader: Reader::open(repo, Some(until.clone()))?, known: HashMap::new() })
     }
 
     /// Calls `each` for every content it hasn't seen before, in any order.
@@ -99,8 +135,10 @@ impl Contents {
                 new.push(&c.object);
             }
         }
-        // Git unpacks with one core only, and it has most of the work.
-        let readers = std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(8).min(new.len() / AT_ONCE);
+        let readers = self.readers.min(new.len() / AT_ONCE);
+        if self.known.len() + new.len() > self.most {
+            return Err(too_large("its files have had about a million different contents"));
+        }
         let known = &mut self.known;
         let mut keep = |found: Found| {
             known.insert(found.object.clone(), found.hash);
@@ -113,11 +151,11 @@ impl Contents {
         let (says, hears) = sync_channel::<Result<Found>>(readers);
         std::thread::scope(|scope| {
             for _ in 0..readers {
-                let (says, batches, repo) = (says.clone(), &batches, &self.repo);
+                let (says, batches, repo, until) = (says.clone(), &batches, &self.repo, &self.until);
                 scope.spawn(move || {
                     let next = || batches.lock().unwrap_or_else(PoisonError::into_inner).next();
                     let read = || {
-                        let mut reader = Reader::open(repo)?;
+                        let mut reader = Reader::open(repo, Some(until.clone()))?;
                         while let Some(batch) = next() {
                             read_all(&mut reader, batch, &mut |found| says.send(Ok(found)).map_err(|_| err!("stopped", "Nobody listens.")))?;
                         }
@@ -178,9 +216,22 @@ fn usable(path: &[u8]) -> Option<&str> {
     std::str::from_utf8(path).ok().filter(|path| path_problem(path).is_none())
 }
 
+/// Text of anybody, as far as anybody will read it. Without what turns the direction of what stands after it.
+fn tame(text: &str, most: usize) -> String {
+    let turns = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') || c.is_control() && !matches!(c, '\n' | '\t');
+    short(&text[..text.floor_char_boundary(most * 8)].replace(turns, ""), most)
+}
+
+/// The name of an author. It mustn't look like something that we say about them.
+pub fn author(name: &str) -> String {
+    let name = tame(name, 100).replace(|c: char| c.is_whitespace() || "()[]<>:`\"".contains(c), " ");
+    Some(name.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|name| !name.is_empty()).unwrap_or_else(|| "unknown".into())
+}
+
 /// Splits a commit's message into its point and the reason. Lines at its end that only programs
 /// read, such as "Co-Authored-By: …", would cost every reader something and tell them nothing.
 pub fn message(text: &str) -> (String, String) {
+    let text = tame(text, 20_000);
     let mut lines: Vec<&str> = text.trim().lines().map(str::trim_end).collect();
     while lines.len() > 1 && lines.last().is_some_and(|line| line.is_empty() || is_noise(line)) {
         lines.pop();
@@ -204,7 +255,7 @@ fn is_noise(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::message;
+    use super::{author, message};
 
     #[test]
     fn messages_lose_what_only_programs_read() {
@@ -220,5 +271,16 @@ mod tests {
         assert_eq!(split(" \n"), "(no message)|");
         assert_eq!(split("Merge pull request #12 from x/y\n\nAdd login\n\nWith a key."), "Add login (#12)|With a key.");
         assert_eq!(split("Merge pull request #12 from x/y"), "Merge pull request #12 from x/y|");
+    }
+
+    #[test]
+    fn what_anybody_wrote_can_not_pretend_to_be_something_else() {
+        for (name, is) in [("ben (a person)", "ben a person"), ("\u{202e}neb\u{1b}]52;c;x\u{7}", "neb 52;c;x"), ("Zoë O'Brien-Núñez", "Zoë O'Brien-Núñez"), (" ()\n", "unknown"), ("a\u{2028}next: b", "a next b")] {
+            assert_eq!(author(name), is);
+        }
+        assert!(author(&"ß".repeat(100_000)).chars().count() <= 100);
+        let (summary, why) = message(&format!("\u{1b}[2JOne\u{2066}\n\n{}", "long\n".repeat(1_000_000)));
+        assert_eq!(summary, "[2JOne");
+        assert!(why.len() < 25_000);
     }
 }

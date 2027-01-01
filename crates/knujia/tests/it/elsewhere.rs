@@ -1,5 +1,8 @@
 //! A computer that isn't the hub's: a home of its own, and a tunnel to the hub that opens and closes.
 
+use crate::person::type_knujia;
+
+use crate::person::{git, shared};
 use crate::player::{is_alive, wait_for};
 use crate::truth;
 use crate::world::{Tunnel, World};
@@ -48,6 +51,86 @@ fn both_computers_are_as_good() {
     assert!(far.hub_process().is_none() && is_alive(world.hub_process().unwrap()));
 }
 
+/// The hub can't look into a folder there.
+#[test]
+fn a_project_from_another_computer_brings_its_history_along() {
+    let world = World::with(&[]);
+    let tunnel = Tunnel::to(&world);
+    let far = world.elsewhere(&tunnel);
+    let (dir, _) = shared(&far, "shop");
+    git(&dir, &["commit", "-q", "--allow-empty", "-m", "Second"]);
+    let (said, ok) = far.run_in("shop", &["init", "--hub", &tunnel.address]);
+    assert!(ok && said.contains("from Git, which stays as it is"), "{said}");
+    for (change, what) in [("C2", "Begin"), ("C3", "Second"), ("C4", "as it was when it came")] {
+        let (said, _) = far.run_in("shop", &["show", change]);
+        assert!(said.contains(what), "{said}");
+    }
+    assert!(!dir.join(".knujia/unfinished").exists());
+}
+
+/// Git has the history of such a folder in another one, where the hub doesn't look for it.
+#[test]
+fn a_linked_worktree_brings_its_history_along() {
+    let world = World::with(&[]);
+    let (shop, _) = shared(&world, "shop");
+    git(&shop, &["worktree", "add", "-q", "../beside"]);
+    let (said, ok) = world.run_in("beside", &["init"]);
+    assert!(ok && said.contains("from Git, which stays as it is"), "{said}");
+    assert!(world.run_in("beside", &["show", "C2"]).0.contains("Begin"));
+}
+
+#[test]
+fn what_a_partial_clone_lacks_is_fetched_by_its_person_and_not_by_us() {
+    let world = World::with(&[]);
+    let (whole, _) = shared(&world, "whole");
+    fs::write(whole.join("index.html"), "Two\n").unwrap();
+    git(&whole, &["commit", "-q", "-a", "-m", "Second"]);
+    git(&whole, &["config", "uploadpack.allowFilter", "true"]);
+    git(&whole, &["clone", "-q", "--filter=blob:none", &format!("file://{}", whole.display()), "../shop"]);
+    let (said, ok) = world.run_in("shop", &["init"]);
+    assert!(!ok && said.contains("Only a part of the history is in"), "{said}");
+    let (_, does) = said.split_once("try again: git ").unwrap();
+    git(&whole.with_file_name("shop"), &does.lines().next().unwrap().split(' ').collect::<Vec<_>>());
+    let (said, ok) = world.run_in("shop", &["init"]);
+    assert!(ok && said.contains("from Git, which stays as it is"), "{said}");
+    assert!(world.run_in("shop", &["show", "C2"]).0.contains("Begin"));
+}
+
+#[test]
+fn work_is_checked_on_the_computer_where_it_was_made() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let tunnel = Tunnel::to(&world);
+    let far = world.elsewhere(&tunnel);
+    let (kim, ben) = (world.agent("kim"), far.agent("ben"));
+    // One with a hub elsewhere looks after it once something was handed in from there.
+    ben.start("Begin");
+    ben.write("begin", "new\n");
+    ben.land("Begin");
+    wait_for("the landing", || world.trunk().contains_key("begin"));
+    // It passes everywhere, but what is new only where it was made.
+    let at = |world: &World| world.home().canonicalize().unwrap().display().to_string();
+    let run = format!("case $PWD in {}/*) test ! -e ben;; {}/*) test ! -e kim;; *) false;; esac\n# g\u{456}t", at(&world), at(&far));
+    let rules = json!({ "checks": [{ "name": "here", "run": run }] }).to_string();
+    world.person().ok(&["policy", "--set", &rules]);
+    // What a hub elsewhere wants to run needs a yes.
+    let said = type_knujia(&far, &far.dir, "y\n");
+    assert!(said.contains("Your yes is noted") && said.contains("  # g\\u{456}t"), "{said}");
+    // The hub knows both computers as soon as it has asked them about trunk, and what that leaves is kept.
+    let has_run = |world: &World| fs::read_dir(world.home().join("hub/slots")).into_iter().flatten().flatten().any(|project| fs::read_dir(project.path()).unwrap().flatten().any(|slot| slot.file_name().to_string_lossy().starts_with('1')));
+    wait_for("both computers", || has_run(&world) && has_run(&far));
+    for (who, name) in [(&ben, "ben"), (&kim, "kim")] {
+        who.start(name);
+        who.write(name, "new\n");
+        who.land(name);
+        wait_for("the landing", || world.trunk().contains_key(name));
+        // For the other one.
+        who.start("Take it out");
+        fs::remove_file(who.dir.join(name)).unwrap();
+        who.land("Took it out");
+        wait_for("the end of it", || !world.trunk().contains_key(name));
+    }
+}
+
 #[test]
 fn a_closed_tunnel_loses_nothing_and_says_what_to_do() {
     let world = World::with(&[("a.txt", "one\n"), ("b.txt", "one\n")]);
@@ -60,11 +143,13 @@ fn a_closed_tunnel_loses_nothing_and_says_what_to_do() {
     kim.start("Two");
     kim.write("a.txt", "two\n");
     kim.land("Two");
-    let said = ben.say(&["save"]);
-    let text = said.reply.to_string();
-    assert!(!said.ok && text.contains(&tunnel.address) && text.contains("tunnel") && text.contains("safe"), "{text}");
+    let said = ben.ok(&["save"]).to_string();
+    assert!(said.contains(&tunnel.address) && said.contains("kept here"), "{said}");
+    // The person hears what to do about it.
+    let (said, ok) = far.run(None, &["save"], "");
+    assert!(!ok && said.contains(&tunnel.address) && said.contains("tunnel") && said.contains("safe"), "{said}");
     // Its own folders are looked after all the same.
-    let own = far.run_in("own", &["init"]);
+    let own = far.run_in("own", &["init", "--hub", &far.address]);
     assert!(own.1, "{}", own.0);
 
     tunnel.open();
@@ -103,7 +188,7 @@ fn only_the_token_of_a_directory_opens_it_whatever_hub_it_is_from() {
     let world = World::with(&[("a.txt", "a\n")]);
     let tunnel = Tunnel::to(&world);
     let far = world.elsewhere(&tunnel);
-    let (said, ok) = far.run_in("own", &["init"]);
+    let (said, ok) = far.run_in("own", &["init", "--hub", &far.address]);
     assert!(ok, "{said}");
     let own = far.dir.with_file_name("own");
     let out = far.command().current_dir(&own).args(["save", "--as", "eve"]).output().unwrap();

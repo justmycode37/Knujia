@@ -1,8 +1,8 @@
 use crate::{Stop, sandbox};
-use knujia_core::objects::{EMPTY_TREE, Source, Tree};
+use knujia_core::objects::EMPTY_TREE;
 use knujia_core::time::now;
 use knujia_core::{Hash, Result, fail};
-use knujia_folder::{Folder, remove_all};
+use knujia_folder::{Folder, Origin, remove_all};
 use parking_lot::{Condvar, Mutex};
 use std::collections::BTreeMap;
 use std::fs;
@@ -187,15 +187,15 @@ impl Slots {
 
     /// Waits for a free slot and puts a snapshot in it. If there is hardly any room on the disk, that
     /// is the error `disk_full`. `was_trunk` says which snapshots have landed.
-    pub fn take(&self, source: &dyn Source, tree: Hash, was_trunk: impl Fn(Hash) -> bool, stop: &Stop) -> Result<Slot> {
+    pub fn take(&self, origin: &dyn Origin, tree: Hash, was_trunk: impl Fn(Hash) -> bool, stop: &Stop) -> Result<Slot> {
         let mut slot = self.wait(was_trunk, stop)?;
-        match slot.fill(source, tree) {
+        match slot.fill(origin, tree) {
             Ok(()) => Ok(slot),
             Err(error) if error.is("missing_object") => Err(error),
             Err(_) => {
                 // Whatever is wrong with it, a new one is right.
                 remove_all(&slot.dir);
-                slot.fill(source, tree)?;
+                slot.fill(origin, tree)?;
                 Ok(slot)
             }
         }
@@ -215,6 +215,11 @@ impl Slots {
     pub(crate) fn is_full(&self) -> bool {
         let (free, wanted) = self.room();
         free < wanted / 4
+    }
+
+    /// The home of whoever has this computer.
+    pub(crate) fn person(&self) -> &Path {
+        &self.0.person
     }
 
     /// How many snapshots can be worked on at the same time.
@@ -280,37 +285,39 @@ impl Slot {
 
     /// Brings it to a snapshot. What an earlier command wrote is taken back, except for what is
     /// ignored. Also between two checks on the same snapshot, so that they don't depend on each other.
-    pub fn fill(&mut self, source: &dyn Source, tree: Hash) -> Result<()> {
+    pub fn fill(&mut self, origin: &dyn Origin, tree: Hash) -> Result<()> {
         self.tree = tree;
         self.warm.store(false, Ordering::Relaxed);
-        let top = source.tree(tree)?;
         let home = self.dir.join("home");
-        let is_new = !home.is_dir();
+        // Nobody follows a link that somebody has left there.
+        let is_new = !fs::symlink_metadata(&home).is_ok_and(|meta| meta.is_dir());
         if is_new {
             remove_all(&self.dir);
-            // In one step, so that nobody ever works in half a home.
-            let new = self.dir.join("new");
-            furnish(&new, self.person(), &top)?;
-            fs::rename(new, home)?;
+            fs::create_dir(&self.dir)?;
         }
         remove_all(&self.dir.join("tmp"));
         self.slots.make_space();
         if self.slots.is_short() {
             fail!("disk_full", "There is hardly any room on the disk.");
         }
-        for name in ["files", "home", "tmp", "state"] {
+        for name in ["files", "tmp", "state"] {
             make_dir(&self.dir, name)?;
-        }
-        if is_new {
-            fs::write(self.dir.join(SINCE), now().to_string())?;
         }
         // It comes first in the PATH.
         remove_all(&self.dir.join("home/bin"));
-        Folder::open(self.files(), self.dir.join("state"))?.lock(Duration::from_secs(10))?.fill(source, tree)
+        Folder::open(self.files(), self.dir.join("state"))?.lock(Duration::from_secs(10))?.fill(origin, tree)?;
+        if is_new {
+            fs::write(self.dir.join(SINCE), now().to_string())?;
+            // In one step, so that nobody ever works in half a home.
+            let new = self.dir.join("new");
+            furnish(&new, self.person(), &self.files())?;
+            fs::rename(new, home)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn person(&self) -> &Path {
-        &self.slots.0.person
+        self.slots.person()
     }
 
     pub(crate) fn closed(&self) -> &[PathBuf] {
@@ -345,9 +352,9 @@ impl Drop for Slot {
     }
 }
 
-/// What has to stay free on the disk that a directory is on, because checks may write a lot, and so
-/// may the agents: 2 GB, or a twentieth of a small one.
-pub fn spare(dir: &Path) -> u64 {
+/// What has to stay free on the disk that a directory is on, because checks may write a lot: 2 GB, or
+/// a twentieth of a small one.
+fn spare(dir: &Path) -> u64 {
     rustix::fs::statvfs(dir).map_or(0, |disk| (disk.f_blocks.saturating_mul(disk.f_frsize) / 20).min(2 << 30))
 }
 
@@ -373,15 +380,15 @@ const CACHES: [(&str, &[&str]); 14] = [
 ];
 
 /// Makes a home for commands: copies of download caches, and links to the person's other tools.
-fn furnish(home: &Path, person: &Path, project: &Tree) -> Result<()> {
+fn furnish(home: &Path, person: &Path, project: &Path) -> Result<()> {
     fs::create_dir_all(home)?;
-    CACHES.iter().filter(|(_, signs)| signs.iter().any(|sign| project.get(sign).is_some())).for_each(|(name, _)| place(home, person, name, clone));
+    CACHES.iter().filter(|(_, signs)| signs.iter().any(|sign| fs::symlink_metadata(project.join(sign)).is_ok())).for_each(|(name, _)| place(home, person, name, clone));
     lay_out(home, person);
     Ok(())
 }
 
 /// Links to the person's tools in a home that isn't theirs.
-pub fn lay_out(home: &Path, person: &Path) {
+fn lay_out(home: &Path, person: &Path) {
     sandbox::TOOLS.iter().for_each(|name| place(home, person, name, |from, to| std::os::unix::fs::symlink(from, to).is_ok()));
 }
 

@@ -68,6 +68,9 @@ pub struct Measure {
     pub more: bool,
 }
 
+/// No check runs for longer, whatever a hub says.
+pub const MOST_SECONDS: u32 = 7200;
+
 fn ten_minutes() -> u32 {
     600
 }
@@ -111,8 +114,8 @@ impl Policy {
             if check.run.trim().is_empty() {
                 fail!("bad_input", "Check \"{name}\" needs a command in \"run\".");
             }
-            if !(1..=7200).contains(&check.timeout_s) {
-                fail!("bad_input", "Check \"{name}\": timeout_s must be from 1 to 7200.");
+            if !(1..=MOST_SECONDS).contains(&check.timeout_s) {
+                fail!("bad_input", "Check \"{name}\": timeout_s must be from 1 to {MOST_SECONDS}.");
             }
             check.paths.iter().try_for_each(|p| Pattern::new(p).map(drop))?;
         }

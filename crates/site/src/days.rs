@@ -113,6 +113,11 @@ pub fn said(day: i64, today: i64) -> String {
     }
 }
 
+/// The same in the middle of a sentence.
+pub fn inside(day: i64, today: i64) -> String {
+    if today - day < 2 { said(day, today).to_lowercase() } else { said(day, today) }
+}
+
 /// The first of January.
 fn first_of(year: i64) -> i64 {
     let before = year - 1;
@@ -158,7 +163,7 @@ pub fn pace(base: &str, pace: &Pace) -> Html {
             @for (n, column) in pace.columns.iter().enumerate() {
                 div {
                     @for square in column.iter().step_by(each) {
-                        a href={ (base) "/change/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) ": " (square.title) } {}
+                        a href={ (base) "/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) " " (square.id) } {}
                     }
                     @if n % (if hours { 4 } else { 7 }) == 0 && n + 3 < pace.columns.len() { span { (label(n)) } }
                 }

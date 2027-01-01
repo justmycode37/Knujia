@@ -35,6 +35,9 @@ pub struct Language {
 /// More names than this are a list that nobody reads.
 const NAMED: usize = 8;
 
+/// What lies in these, right at the top, explains a project. It is written in something else.
+const ASIDE: [&str; 4] = ["docs", "doc", "examples", "example"];
+
 /// Directories with what others wrote, a program made, or a test only reads.
 const NOT_OURS: [&str; 10] = ["node_modules", "bower_components", "vendor", "third_party", "third-party", "Pods", "dist", "samples", "fixtures", "testdata"];
 
@@ -44,7 +47,7 @@ const LANGUAGES: [(&str, usize, &str); 49] = [
     ("Assembly", 13, ".s .asm"),
     ("Astro", 5, ".astro"),
     ("Batchfile", 12, ".bat .cmd"),
-    ("C", 11, ".c .h"),
+    ("C", 11, ".c"),
     ("C#", 3, ".cs"),
     ("C++", 4, ".cpp .cc .cxx .hpp .hh .hxx"),
     ("Clojure", 0, ".clj .cljs .cljc"),
@@ -92,10 +95,13 @@ const LANGUAGES: [(&str, usize, &str); 49] = [
     ("Zig", 5, ".zig"),
 ];
 
-static SIGNS: LazyLock<HashMap<&str, usize>> = LazyLock::new(|| LANGUAGES.iter().enumerate().flat_map(|(n, (.., signs))| signs.split(' ').map(move |sign| (sign, n))).collect());
+/// Headers of C, C++ or Objective-C look the same. They count as whichever of these a project has most of.
+const HEADERS: usize = LANGUAGES.len();
+
+static SIGNS: LazyLock<HashMap<&str, usize>> = LazyLock::new(|| LANGUAGES.iter().enumerate().flat_map(|(n, (.., signs))| signs.split(' ').map(move |sign| (sign, n))).chain([(".h", HEADERS)]).collect());
 
 impl Project {
-    /// Outsiders see nothing of who did what before `begins`.
+    /// Outsiders see nothing of who did what up to `begins`.
     pub fn made(&self, begins: Option<ChangeId>) -> Result<Made> {
         self.read(|view| {
             let faces = Faces::read(view)?;
@@ -113,8 +119,7 @@ impl Project {
                 all.sort_by_key(|(_, n)| Reverse(*n));
                 all
             };
-            let weights = weigh(view, view.head()?.tree)?;
-            Ok(Made { changes: people.values().sum(), people: sorted(people), agents: sorted(agents), languages: shares(&weights) })
+            Ok(Made { changes: people.values().sum(), people: sorted(people), agents: sorted(agents), languages: shares(&weights(view, view.head()?.tree)?) })
         })
     }
 }
@@ -127,7 +132,7 @@ pub(super) fn contributions(people: &Faces, begins: Option<ChangeId>) -> Result<
         let person = match who.person {
             None if view.is_person(&who.name)? => Some(who.name.clone()),
             None if people.all.contains_key(&who.name) => talk::owner(view, &who.name)?,
-            // An author from Git isn't somebody here, whatever they call themselves.
+            // It isn't here any more.
             None => continue,
             person => person,
         };
@@ -136,9 +141,32 @@ pub(super) fn contributions(people: &Faces, begins: Option<ChangeId>) -> Result<
     Ok(found)
 }
 
+/// How many bytes a project has of each language.
+fn weights(view: &View, tree: Hash) -> Result<BTreeMap<usize, u64>> {
+    let all = weigh(view, tree)?;
+    let mut ours = (*all).clone();
+    for entry in view.tree(tree)?.entries() {
+        if let Node::Dir(hash) = entry.node && ASIDE.contains(&&*entry.name.to_lowercase()) {
+            weigh(view, hash)?.iter().for_each(|(n, size)| *ours.entry(*n).or_default() -= size);
+        }
+    }
+    // If there is nothing else, that is what it is written in.
+    if ours.values().all(|size| *size == 0) {
+        ours = (*all).clone();
+    }
+    if let Some(size) = ours.remove(&HEADERS) {
+        let known = |name| LANGUAGES.iter().position(|(known, ..)| *known == name);
+        // Of equals the last.
+        if let Some(n) = ["Objective-C", "C++", "C"].into_iter().filter_map(known).max_by_key(|n| ours.get(n)) {
+            *ours.entry(n).or_default() += size;
+        }
+    }
+    Ok(ours)
+}
+
 /// How many bytes a directory has of each language. A landing changes few of them, so the others are known.
 fn weigh(view: &View, tree: Hash) -> Result<Arc<BTreeMap<usize, u64>>> {
-    view.project.versions.weights.get("", &[Some(tree)], || {
+    view.versions.weights.get("", &[Some(tree)], || {
         let mut all = BTreeMap::new();
         for entry in view.tree(tree)?.entries() {
             match entry.node {

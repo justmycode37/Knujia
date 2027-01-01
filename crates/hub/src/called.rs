@@ -2,10 +2,13 @@
 //! nobody mixes two of them up. Next to it others read what it is and what it is on right now, so
 //! nothing of that has to be in the name: Kiwi (opus_fix_trunk).
 
+use crate::mirror::ORIGIN;
 use crate::project::View;
 use crate::rows::{Agent, Workspace};
-use crate::{team, work};
+use crate::{talk, team, work};
 use knujia_core::Result;
+use knujia_core::reply::short;
+use serde_json::{Map, Value};
 
 /// The names in one line have the 14 colours of the site, in the order of its `marks.rs`: a plum is purple and
 /// a kiwi green. The shortest that everybody knows are in the first ones.
@@ -51,9 +54,47 @@ fn nickname(model: &str) -> Option<String> {
     team::good_name(word).ok().map(String::from)
 }
 
-/// Kiwi (opus), for where it stands anyway what it is on.
+/// Kiwi (opus), for where it stands anyway what it is on, and Kiwi (opus, ben's) where several people have agents.
 pub fn with_kind(view: &View, name: &str) -> Result<String> {
-    Ok(view.agent(name)?.as_ref().and_then(kind).map_or_else(|| name.into(), |kind| format!("{name} ({kind})")))
+    Ok(with(name, view.agent(name)?.as_ref().and_then(kind).into_iter().chain(whose(view, name)?)))
+}
+
+/// Kiwi, and Kiwi (ben's) where several people have agents.
+pub fn by(view: &View, name: &str) -> Result<String> {
+    Ok(with(name, whose(view, name)?))
+}
+
+/// Who made a change or a submission: `by Kiwi (ben's)`. `detail` is what is known about it.
+pub fn author(view: &View, name: &str, detail: &Map<String, Value>) -> Result<String> {
+    from_git(name, detail).map_or_else(|| Ok(format!("by {}", by(view, name)?)), Ok)
+}
+
+/// Anybody can write any name into a commit, also "ann (pat's)". So it is quoted and says nothing else.
+pub fn from_git(name: &str, detail: &Map<String, Value>) -> Option<String> {
+    detail.contains_key(ORIGIN).then(|| {
+        // Some of these turn around what stands behind them.
+        let is_plain = |c: &char| !c.is_control() && !"()[]{}<>\"“”„«»\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}".contains(*c);
+        format!("from Git, by \"{}\"", short(name.chars().filter(is_plain).collect::<String>().trim(), 80))
+    })
+}
+
+/// Whoever made it, if it is somebody here. Nobody who is only named in a commit is.
+pub fn maker(view: &View, name: &str, detail: &Map<String, Value>) -> Result<Option<Agent>> {
+    if detail.contains_key(ORIGIN) { Ok(None) } else { view.agent(name) }
+}
+
+/// The person whose agent made it, or who made it themselves, if that was written down.
+pub fn person_behind(view: &View, name: &str, detail: &Map<String, Value>) -> Result<Option<String>> {
+    Ok(maker(view, name, detail)?.map(|agent| agent.owner).filter(|owner| !owner.is_empty()))
+}
+
+fn whose(view: &View, name: &str) -> Result<Option<String>> {
+    Ok(if talk::has_strangers(view)? { talk::owner(view, name)?.map(|owner| format!("{owner}'s")) } else { None })
+}
+
+fn with(name: &str, known: impl IntoIterator<Item = String>) -> String {
+    let known: Vec<String> = known.into_iter().collect();
+    if known.is_empty() { name.into() } else { format!("{name} ({})", known.join(", ")) }
 }
 
 /// What it is and what it is on, in one word that finds it too: opus_fix_trunk. When its work changes, so does this.

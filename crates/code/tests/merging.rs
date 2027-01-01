@@ -53,6 +53,34 @@ fn what_both_added_in_different_places_does_not_come_twice() {
 }
 
 #[test]
+fn what_both_added_in_different_places_is_not_there_twice_however_a_collision_is_settled() {
+    // They disagree about the first line, so somebody is asked anyway, but not about this.
+    let new = "fn new() {\n    one();\n    two();\n}\n\n";
+    let file = |first: u8, above: &str, below: &str| format!("const A: u8 = {first};\n\n{above}fn a() {{\n    1;\n}}\n\nfn b() {{\n    2;\n}}\n\n{below}fn c() {{\n    3;\n}}\n");
+    let versions = [file(1, "", ""), file(2, new, ""), file(3, "", new)];
+    for [yours, trunk] in [[1, 2], [2, 1]] {
+        let texts = [0, yours, trunk].map(|n| versions[n].as_bytes());
+        let mut store = MemoryStore::default();
+        let mut draft = Draft::new(&store);
+        let [base, yours, trunk] = texts.map(|text| FileRef { kind: Kind::File, hash: draft.put_blob(text) });
+        let objects = draft.new;
+        store.keep(objects);
+        let Ok(FileMerge::Text(_, merged)) = merge_file(&store, "a.rs", Some(base), yours, trunk, &Options { labels: None, syntax: Some(&Meaning) }) else { panic!() };
+        let text = String::from_utf8(merged.text).unwrap();
+        assert!(!merged.regions.is_empty());
+        for other in [["<<<<<<<", "|||||||"], ["=======", ">>>>>>>"]] {
+            // Settled one way: without what the other one wrote.
+            let mut skip = false;
+            let settled = text.lines().filter(|line| {
+                skip = line.starts_with(other[0]) || skip && !line.starts_with(other[1]);
+                !skip
+            });
+            assert!(settled.filter(|line| line.starts_with("fn new()")).count() < 2, "{text}");
+        }
+    }
+}
+
+#[test]
 fn one_name_is_not_defined_twice_in_one_place() {
     // Each side has it at another place and on one line. What is the same may be there once.
     let cases = [
@@ -598,4 +626,19 @@ fn what_one_side_deleted_does_not_come_back_where_the_other_moved_it() {
     for versions in [[format!("{gone}{left}"), left.clone(), format!("{left}{gone}")], [format!("{left}{gone}"), left.clone(), format!("{gone}{left}")]] {
         assert_eq!(whole("a.rs", versions.each_ref().map(String::as_str)).as_ref(), Some(&left));
     }
+}
+
+#[test]
+fn a_merge_does_not_depend_on_what_was_read_before() {
+    // For C# this could be many things, and trying them all takes each side just over the limit, but not the
+    // base. Reading on from the tree of the base took less, so a side could be read as long as that was there.
+    let file = |tag: &str, top: usize, bottom: usize, new: &str| {
+        format!("class {tag} {{ void F() {{\n{}}} }}\n{new}", "f((a<b,c>(d<e,f>(g<h,i>(j)))));\n".repeat(top + 215 + bottom))
+    };
+    let merged = |tag: &str, before: fn(&str)| {
+        let versions = [file(tag, 0, 0, ""), file(tag, 60, 0, "class B { }\n"), file(tag, 0, 60, "class C { }\n")];
+        versions.iter().for_each(|text| before(text));
+        merge("A.cs", &versions[0], &versions[1], &versions[2]).map(|text| text.replace(tag, ""))
+    };
+    assert!(merged("X", |_| {}) == merged("Y", |text| drop(knujia_code::outline("A.cs", text.as_bytes()))));
 }

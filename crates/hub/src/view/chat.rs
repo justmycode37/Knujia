@@ -4,12 +4,15 @@
 use super::{Faces, MINUTE, first_line, short};
 use crate::chat::{self, Said};
 use crate::project::{Project, View};
+use crate::rows::Point;
 use knujia_core::Result;
 use knujia_core::ids::*;
 use knujia_core::time::Millis;
 
 /// So many messages are on one page.
 const MANY: usize = 100;
+/// Cap on one opened fold so a hostile range stays bounded.
+const FOLD_MOST: usize = 1000;
 /// What somebody says within this time belongs together.
 const TOGETHER: Millis = 10 * MINUTE;
 
@@ -36,6 +39,7 @@ pub struct Line {
     /// Who is meant by an `@name` in the text, and how it is written there.
     pub names: Vec<(String, Somebody)>,
     pub about: Vec<About>,
+    pub points: Vec<Point>,
     /// Whose words it answers, and how they begin, unless they stand right above.
     pub answers: Option<(MessageId, String, String)>,
     pub at: Millis,
@@ -83,6 +87,22 @@ impl Project {
         Ok(talk)
     }
 
+    /// Messages from `from` through `to` (inclusive), oldest first. Only those are marked as read by `me`.
+    pub fn fold(&self, me: &str, from: MessageId, to: MessageId) -> Result<Vec<Line>> {
+        if from > to {
+            return Ok(vec![]);
+        }
+        let (ids, lines) = self.read(|view| {
+            let said = chat::between(view, from, to, FOLD_MOST)?;
+            let ids: Vec<_> = said.iter().map(|m| m.id).collect();
+            Ok((ids, lines(view, me, said)?.into_iter().map(|(line, _)| line).collect::<Vec<_>>()))
+        })?;
+        if !ids.is_empty() {
+            self.saw(me, &ids)?;
+        }
+        Ok(lines)
+    }
+
     /// The newest of what was said about a change or about work in line. `me` has read it then.
     pub fn said_about(&self, me: &str, thing: &Ref) -> Result<Vec<Part>> {
         let (ids, mut parts) = self.read(|view| {
@@ -107,20 +127,27 @@ impl Faces<'_> {
     }
 }
 
-fn parts(view: &View, me: &str, said: Vec<Said>) -> Result<Vec<Part>> {
+/// What was said, and whether it is between agents.
+fn lines(view: &View, me: &str, said: Vec<Said>) -> Result<Vec<(Line, bool)>> {
     let people = Faces::read(view)?;
-    let mut parts: Vec<Part> = vec![];
-    let mut above = None;
+    let mut lines: Vec<(Line, bool)> = Vec::with_capacity(said.len());
     for m in said {
         // "@talk" is opus-talk, if there is only one.
         let names = m.names.iter().map(|(written, name)| (written.clone(), people.somebody(name))).collect::<Vec<_>>();
         let is_between = is_between_agents(view, &m, &names)?;
         let mut line = line(view, &people, me, m, names)?;
         // What stands right above needs no quote.
-        if line.answers.as_ref().is_some_and(|(id, ..)| above == Some((*id, is_between))) {
+        if line.answers.as_ref().is_some_and(|(id, ..)| lines.last().is_some_and(|(above, was)| above.id == *id && *was == is_between)) {
             line.answers = None;
         }
-        above = Some((line.id, is_between));
+        lines.push((line, is_between));
+    }
+    Ok(lines)
+}
+
+fn parts(view: &View, me: &str, said: Vec<Said>) -> Result<Vec<Part>> {
+    let mut parts: Vec<Part> = vec![];
+    for (line, is_between) in lines(view, me, said)? {
         match parts.last_mut() {
             Some(Part::Between(lines)) if is_between => lines.push(line),
             Some(Part::Open(lines)) if !is_between && lines.last().is_some_and(|l| l.by == line.by && line.at - l.at < TOGETHER) => lines.push(line),
@@ -148,6 +175,7 @@ fn line(view: &View, people: &Faces, me: &str, m: Said, names: Vec<(String, Some
         about: m.about.into_iter().map(|thing| about(view, thing)).collect::<Result<_>>()?,
         answers: m.answers.map(|quote| (quote.id, quote.by, short(first_line(&quote.text), 120))),
         by: people.somebody(&m.by.name),
+        points: m.points,
         text: m.text,
         at: m.at,
         waits_for,

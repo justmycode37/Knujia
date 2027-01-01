@@ -37,6 +37,10 @@ button, label { cursor: pointer; }
 .skip:focus { transform: none; }
 .unseen { position: absolute; width: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
+/* Every small square, with the curve of people's marks (see people.rs). A browser that can't draw it has corners that are nearly the same. It cuts off outlines and shadows. */
+.languages i, .days i::before, .pace a { aspect-ratio: 1; border-radius: 38%; clip-path: shape(from 50% 0%, curve to 100% 50% with 84.5% 0% / 100% 15.5%, curve to 50% 100% with 100% 84.5% / 84.5% 100%, curve to 0% 50% with 15.5% 100% / 0% 84.5%, curve to 50% 0% with 0% 15.5% / 15.5% 0%); }
+.days i::before, .pace a { transition: transform .2s var(--ease); } .year a:hover i::before, .pace a:hover { transform: scale(1.2); }
+
 /* ---------- Glass and controls ---------- */
 .glass { background: var(--glass); -webkit-backdrop-filter: blur(20px) saturate(1.6); backdrop-filter: blur(20px) saturate(1.6); box-shadow: var(--edge), var(--drop); border-radius: 99px; }
 .primary { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.5rem; padding: 0 1rem; border-radius: 99px; font-size: .9375rem; font-weight: 500; white-space: nowrap; background: var(--said); color: #fff; transition: background .15s, transform .15s var(--ease); }
@@ -59,10 +63,13 @@ h1 + .lead { margin-top: .75rem; }
 .own { position: absolute; z-index: 9; top: .875rem; right: 1.5rem; padding: .25rem; line-height: 0; border-radius: 1rem; }
 .top { position: sticky; top: .875rem; z-index: 8; display: flex; justify-content: center; height: 2.75rem; margin: .875rem 1.5rem 0; pointer-events: none; }
 .top > * { pointer-events: auto; }
-.places { display: flex; padding: .25rem; view-transition-name: places; }
+.places { display: flex; padding: .25rem; }
 .places a { display: flex; align-items: center; padding: 0 1rem; border-radius: 99px; font-size: .9375rem; font-weight: 500; color: var(--muted); transition: color .15s; }
 .places a:hover, .places [aria-current] { color: var(--text); }
-.places [aria-current] { background: var(--soft-hover); box-shadow: var(--edge); }
+.places [aria-current] { background: var(--soft-hover); box-shadow: var(--edge); view-transition-name: place; }
+
+/* A question that can't wait. It stays in sight, also where a page begins at its end. */
+.asked { position: sticky; z-index: 7; top: 4.25rem; width: fit-content; max-width: calc(100% - 2rem); margin: .75rem auto 0; text-align: center; } .asked a { display: block; padding: .5rem 1.125rem; border-radius: 22px; font-size: .9375rem; font-weight: 500; text-wrap: balance; }
 
 /* ---------- The page: one axis, everything stands on it ---------- */
 main { display: flex; flex-direction: column; gap: 4.5rem; max-width: 80rem; min-height: calc(100vh - 3.625rem); min-height: calc(100dvh - 3.625rem); margin: 0 auto; padding: 3rem 2.5rem 5rem; }
@@ -70,7 +77,7 @@ main.room { max-width: 50rem; }
 main > .part { display: flex; flex-direction: column; gap: inherit; } main > .part:empty { display: none; } main > .part:only-child, main > .part:has(> .quiet) { flex: 1 0 auto; }
 
 /* One thing by itself, in the middle: a character */
-.quiet { display: grid; justify-items: center; margin-block: auto; text-align: center; } .quiet h1 { margin-top: 2rem; }
+.quiet { display: grid; justify-items: center; margin-block: auto; text-align: center; } .quiet h1 { margin-top: 2rem; } .quiet > .primary { margin-top: 1.75rem; }
 
 /* A list: somebody, what there is to say about them, and a number */
 section > header { display: flex; align-items: baseline; gap: .75rem; } section h2 { margin-bottom: .75rem; font-size: 1.375rem; }
@@ -79,17 +86,18 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
 .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 3rem; }
 .rest { margin-top: .5rem; color: var(--muted); }
 
-.trouble { margin-bottom: .75rem; text-align: center; font-weight: 500; }
+.trouble { margin-bottom: .75rem; text-align: center; font-weight: 500; } .trouble a { text-decoration: underline; text-underline-offset: .15em; }
 
 /* ---------- Motion: things come into focus ---------- */
-@view-transition { navigation: auto; }
+/* Only the mark of the place moves. What is a picture meanwhile can't be pressed, and a page is there to be pressed at once. */
+@view-transition { navigation: auto; } :root { view-transition-name: none; } ::view-transition { pointer-events: none; }
 @media (prefers-reduced-motion: no-preference) {
   @keyframes focus-in { from { filter: blur(10px); opacity: .3; } }
   .fresh { animation: focus-in .24s var(--ease); }
 }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation: none !important; transition: none !important; } ::view-transition-group(*) { animation: none !important; } }
 /* Without the script nothing can be done here, so nothing looks as if it could. */
-@media (scripting: none) { form[method=post] button { display: none; } }
+@media (scripting: none) { form:is([method=post], [data-door]) button { display: none; } }
 @media (prefers-reduced-transparency: reduce) {
   :root { --glass: #f1f1f2; } @media (prefers-color-scheme: dark) { :root { --glass: #262626; } }
   .glass { -webkit-backdrop-filter: none; backdrop-filter: none; }

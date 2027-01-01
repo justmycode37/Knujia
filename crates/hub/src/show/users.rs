@@ -4,6 +4,7 @@
 use knujia_core::paths::leading;
 use super::*;
 use crate::near::refers;
+use std::cell::LazyCell;
 
 /// The most files that are searched for a name, and the most of them that are then read closely.
 /// That takes a hundred times longer.
@@ -79,10 +80,11 @@ impl Used<'_> {
         let text = other.str();
         let all: Vec<&str> = text.lines().collect();
         let mut places = BTreeMap::new();
+        let is_variable = LazyCell::new(|| self.is_variable_in(&text));
         for &at in used_lines {
             let line = all.get(at - 1).copied().unwrap_or_default();
             let is_itself = other.path == self.path && itself.lines.contains(&at);
-            if is_itself || is_import(line) || !self.is_on(line, &other.path, &text) {
+            if is_itself || is_import(line) || !self.is_on(line, &other.path, || *is_variable) {
                 continue;
             }
             match knujia_code::at(&parsed.outline, at) {
@@ -95,9 +97,10 @@ impl Used<'_> {
         places.into_iter().collect()
     }
 
-    /// Whether a line of some file means this by its name.
-    pub fn is_on(&self, line: &str, path: &str, text: &str) -> bool {
-        whole(line, self.name).any(|at| self.is_meant(&line[..at], &line[at + self.name.len()..], family(path), || self.is_variable_in(text)))
+    /// Whether a line of some file means this by its name. Whether that is a variable there is found out
+    /// only once, as it takes the whole file.
+    pub fn is_on(&self, line: &str, path: &str, is_variable: impl Fn() -> bool) -> bool {
+        whole(line, self.name).any(|at| self.is_meant(&line[..at], &line[at + self.name.len()..], family(path), &is_variable))
     }
 
     /// A variable can have the name of a function, also one of `let (edits, files) = …`.

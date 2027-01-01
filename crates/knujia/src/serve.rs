@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Says that the environment has nothing in it but this and what the hub needs.
 const CLEAN: &str = "KNUJIA_CLEAN";
@@ -43,25 +44,28 @@ fn begin(words: &[String]) -> Result<()> {
 /// computer starts it, so nobody has to. Nobody else reaches it.
 ///
 /// With `--public <address> --front <file>` it is a hub for others, who find it at that address: see
-/// [`Server::publish`]. Nobody is let in there because of the computer that it runs on.
+/// [`Server::publish`]. Nobody is let in there because of the computer that it runs on. With `--until <second>` it
+/// ends when nothing happens, and at the latest then: see [`Server::lasts`]. A time and not how long, because it may begin
+/// again on its own.
 pub fn serve(words: &[String]) -> Result<()> {
     local::let_go();
     if std::env::var_os(CLEAN).is_none() {
         return begin(words);
     }
-    let (mut host, mut port, mut public, mut front) = ("127.0.0.1", None, None, None);
+    let (mut host, mut port, mut public, mut front, mut lasts) = ("127.0.0.1", None, None, None, None);
     for pair in words.chunks(2) {
         match pair {
             [name, value] if name == "--host" => host = value,
             [name, value] if name == "--port" && let Ok(number) = value.parse() => port = Some(number),
             [name, value] if name == "--public" => public = Some(value),
             [name, value] if name == "--front" => front = Some(std::fs::read_to_string(value).map_err(|e| err!("bad_input", "{value} can't be read: {e}."))?),
-            _ => fail!("bad_input", "serve takes --port <number>. A hub for others also takes --public <address>, --front <file with a secret> and --host <address>."),
+            [name, value] if name == "--until" && let Ok(second) = value.parse::<u32>() => lasts = Some((UNIX_EPOCH + Duration::from_secs(second.into())).duration_since(SystemTime::now()).unwrap_or_default()),
+            _ => fail!("bad_input", "serve takes --port <number>. A hub for others also takes --public <address>, --front <file with a secret>, --host <address> and --until <second since 1970>."),
         }
     }
     let public = match (public, front) {
         (Some(public), Some(front)) => Some((public, front)),
-        (None, None) if host == "127.0.0.1" => None,
+        (None, None) if host == "127.0.0.1" && lasts.is_none() => None,
         _ => return Err(err!("bad_input", "A hub that others reach needs --public and --front.").next("knujia serve --public https://hub.example.org --front <file>. The file has a long secret in it, and a proxy that speaks HTTPS sends that along as the header knujia-front. For only one other computer of yours, knujia login says how.")),
     };
     let home = local::home()?;
@@ -70,8 +74,15 @@ pub fn serve(words: &[String]) -> Result<()> {
     let server = Arc::new(Server::open(&home)?);
     if let Some((origin, front)) = &public {
         server.publish(origin, front.trim())?;
+        // Only whoever has set it up can read this.
+        if let Some(code) = server.hub.people.invite_first()? {
+            log(&format!("nobody is here yet. The first person comes in with {origin}/join/{code}"));
+        }
         // Whatever stands in front of it has to find it.
         port = port.or(Some(7420));
+    }
+    if let Some(time) = lasts {
+        server.lasts(time);
     }
     // Without a number it is where it was the last time.
     let port = port.or(local::known_hub()?.and_then(|hub| hub.rsplit_once(':')?.1.parse().ok()));
@@ -82,7 +93,7 @@ pub fn serve(words: &[String]) -> Result<()> {
     };
     let port = listeners[0].local_addr()?.port().to_string();
     let address = format!("http://127.0.0.1:{port}");
-    let mut here = None;
+    let (mut here, mut keeper) = (None, None);
     if public.is_none() {
         let before = local::person_token(&address)?;
         let token = server.person(&user(), before.as_deref())?;
@@ -90,13 +101,16 @@ pub fn serve(words: &[String]) -> Result<()> {
             local::save_token(&address, &token)?;
         }
         local::make_key()?;
-        let keeper = Keeper::start(home);
-        here = Some(Box::new(move |command: &str, token: &str, id: &str, body: &[u8]| keeper.answer(command, token, id, body)) as Here);
+        let all = keeper.insert(Arc::new(Keeper::start(home))).clone();
+        here = Some(Box::new(move |command: &str, token: &str, id: &str, body: &[u8]| all.answer(command, token, id, body)) as Here);
     }
     // Whoever started it may have closed its ears since.
     _ = writeln!(std::io::stdout(), "The hub is at {address}");
     let site = knujia_site::router(server.hub.clone());
-    server.clone().run(listeners, With { site, here })?;
+    let served = server.clone().run(listeners, With { site, here });
+    // Checks are programs, and none may go on when this one is gone, or becomes the next hub.
+    keeper.iter().for_each(|keeper| keeper.end());
+    served?;
     if server.hub.goes_back() {
         drop(server);
         // The same process, so that whoever looks after it doesn't notice. If it can't, the next

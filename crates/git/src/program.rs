@@ -1,11 +1,12 @@
 //! Runs `git`.
 
+use crate::past::objects_of;
 use crate::without_passwords;
 use knujia_core::reply::short;
 use knujia_core::{Error, Result, err, fail};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 /// Settings that hold whatever a person has configured: no hooks, no cleaning up behind our back,
 /// and no addresses that run a program. On a Mac Git would take "a" and "A" for one name, and the
 /// same trunk would get other commits than on Linux.
-const ALWAYS: [&str; 8] = [
+const ALWAYS: [&str; 9] = [
     "core.hooksPath=/dev/null",
     "gc.auto=0",
     "maintenance.auto=false",
@@ -27,6 +28,8 @@ const ALWAYS: [&str; 8] = [
     "core.protectNTFS=false",
     // Quicker than a file for every object, and `Mirror::exchange` tidies up.
     "fastimport.unpackLimit=1",
+    // What was too large goes away with one file.
+    "fetch.unpackLimit=1",
 ];
 
 /// On a Mac `/usr/bin/git` only looks for the real one, every time. That takes three times as long as
@@ -43,7 +46,10 @@ fn program() -> &'static Path {
 }
 
 fn git(repo: &Path) -> Command {
-    let mut command = Command::new(program());
+    with_settings(Command::new(program()), repo)
+}
+
+fn with_settings(mut command: Command, repo: &Path) -> Command {
     command.arg("--git-dir").arg(repo);
     ALWAYS.iter().for_each(|setting| _ = command.args(["-c", setting]));
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -53,11 +59,29 @@ fn git(repo: &Path) -> Command {
 /// For work inside the mirror. Nothing of the person's setup gets in, so the results are the same
 /// for everyone.
 pub fn local(repo: &Path) -> Command {
-    let mut command = git(repo);
+    by_itself(git(repo))
+}
+
+/// The same with so many megabytes of memory at most, for what somebody has sent. If there isn't enough for everybody
+/// even so, this ends and not the hub. All of that is for Linux: a Mac doesn't look at these numbers.
+pub fn bounded(repo: &Path, most: u32) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", &format!("echo 1000 2>/dev/null >/proc/self/oom_score_adj; ulimit -d {}; exec \"$0\" \"$@\"", most << 10)]).arg(program());
+    by_itself(with_settings(command, repo))
+}
+
+fn by_itself(mut command: Command) -> Command {
     command.env_clear().envs(std::env::vars_os().filter(|(name, _)| ["PATH", "TMPDIR", "DEVELOPER_DIR"].iter().any(|n| name == n)));
-    command.envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("LC_ALL", "C"), ("TZ", "UTC")]);
+    command.envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("LC_ALL", "C"), ("TZ", "UTC"), LACKS]);
     command
 }
+
+/// What a Git may have that compares what somebody else has made.
+pub const FAR: u32 = 256;
+
+/// What a partial clone lacks Git would fetch as soon as somebody looks for it, in whatever way that repository
+/// names, and that can be any program.
+const LACKS: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
 
 /// For talking to other repositories. Uses the person's credentials, and never asks for any.
 pub fn remote(repo: &Path) -> Command {
@@ -72,30 +96,67 @@ fn person(command: &mut Command) {
     // A hub that was started from a Git hook would otherwise work in that repository. And what a person can do
     // with a token in their environment, their hub can't: it has none of that.
     ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GH_TOKEN", "GITHUB_TOKEN"].iter().for_each(|name| _ = command.env_remove(name));
-    command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never"), ("GCM_INTERACTIVE", "never"), ("LC_ALL", "C")]);
+    command.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("SSH_ASKPASS_REQUIRE", "never"), ("GCM_INTERACTIVE", "never"), ("LC_ALL", "C"), LACKS]);
+}
+
+/// For a person's repository, with their settings. It may be one that they only want to look at, so nothing here
+/// goes over a network: an older Git doesn't know [`LACKS`].
+pub fn for_person(dir: &Path) -> Command {
+    let mut command = Command::new(program());
+    person(&mut command);
+    command.env("GIT_ALLOW_PROTOCOL", "").arg("-C").arg(dir);
+    command
 }
 
 /// Asks a person's repository something. `None` if there is no answer.
 pub fn ask(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program());
-    person(&mut command);
-    let out = command.arg("-C").arg(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out = for_person(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The same for a question that goes over the network. It has seconds, and nobody to talk to: SSH
-/// would ask for a password right at the terminal.
+/// A question that goes over the network, about what is in a person's repository. It has seconds, and nobody to
+/// talk to: SSH would ask for a password right at the terminal.
+///
+/// The repository's own settings don't count, for they name programs: to sign in, to sign, to connect. So an empty
+/// one asks that has the same objects, which is also how the mirror talks to that place later.
 pub fn ask_far(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program());
-    person(&mut command);
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && ask(dir, &["config", "core.sshCommand"]).is_none() {
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |now| now.as_nanos());
+    let own = Own(std::env::temp_dir().join(format!("knujia-ask-{}-{now}", std::process::id())));
+    std::fs::DirBuilder::new().mode(0o700).create(&own.0).ok()?;
+    make(&own.0).ok()?;
+    let mut command = remote(&own.0);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && !remote(&own.0).args(["config", "core.sshCommand"]).output().ok()?.status.success() {
         command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
     }
-    command.arg("-C").arg(dir).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |now| now.as_nanos());
-    let _login = add_words(&mut command, args, std::env::temp_dir().join(format!("knujia-login-{}-{now}", std::process::id()))).ok()?;
-    let out = finish(spawn(&mut command).ok()?, Some(Duration::from_secs(5)), &AtomicBool::new(false)).ok()?;
+    // Not "file", which is every path: Git would run what is named in the repository there.
+    command.envs([("GIT_ALLOW_PROTOCOL", "git:http:https:ssh")]).env("GIT_OBJECT_DIRECTORY", objects_of(dir)?).process_group(0).stderr(Stdio::null());
+    let _login = add_words(&mut command, args, own.0.join("knujia.login")).ok()?;
+    let out = finish(spawn(&mut command).ok()?, Some(Duration::from_secs(5)), None, &AtomicBool::new(false)).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A directory that we have made, for as long as it is needed.
+struct Own(PathBuf);
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Makes a repository without a working directory.
+pub fn make(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    run(local(dir).args(["init", "--quiet", "--bare", "--template="]), "make a repository").map(drop)
+}
+
+/// What to say when Git couldn't read a person's repository, for it doesn't say what to do about a partial clone.
+pub fn lacks(dir: &Path, error: Error) -> Error {
+    if !error.is("git_failed") || ask(dir, &["config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"]).is_none() {
+        return error;
+    }
+    err!("partial_clone", "Only a part of the history is in {}: Git left the rest where it came from.", dir.display())
+        .next("Get all of it there, and then try again: git fetch --refetch --no-filter")
 }
 
 /// A program that ends when nobody needs it any more.
@@ -157,13 +218,39 @@ fn kind(stdout: &str, stderr: &str) -> &'static str {
 
 /// Runs a command to its end and gives its output.
 pub fn run(command: &mut Command, what: &str) -> Result<Vec<u8>> {
-    let out = finish(spawn(command)?, None, &AtomicBool::new(false))?;
+    let out = finish(spawn(command)?, None, None, &AtomicBool::new(false))?;
     if out.status.success() { Ok(out.stdout) } else { Err(failure(what, &out.stderr)) }
+}
+
+/// The same for a command that reads something.
+pub fn run_with(command: &mut Command, input: &[u8], what: &str) -> Result<Vec<u8>> {
+    let mut child = spawn(command.stdin(Stdio::piped()))?;
+    let mut to = child.0.stdin.take().expect("it is piped");
+    let out = thread::scope(|scope| {
+        // If it ends early, it says why.
+        scope.spawn(move || _ = to.write_all(input));
+        finish(child, None, None, &AtomicBool::new(false))
+    })?;
+    if out.status.success() { Ok(out.stdout) } else { Err(failure(what, &out.stderr)) }
+}
+
+/// The same for one that may take only so long.
+pub fn run_within(command: &mut Command, what: &str, limit: Duration, stop: &AtomicBool) -> Result<Vec<u8>> {
+    let out = finish(spawn(command.process_group(0))?, Some(limit), None, stop)?;
+    if out.status.success() { Ok(out.stdout) } else { Err(failure(what, &out.stderr)) }
+}
+
+/// The same for a question, see [`check`].
+pub fn check_within(command: &mut Command, what: &str, limit: Duration, stop: &AtomicBool) -> Result<Option<Vec<u8>>> {
+    said(finish(spawn(command.process_group(0))?, Some(limit), None, stop)?, what)
 }
 
 /// The same for a question: `None` if Git says no.
 pub fn check(command: &mut Command, what: &str) -> Result<Option<Vec<u8>>> {
-    let out = finish(spawn(command)?, None, &AtomicBool::new(false))?;
+    said(finish(spawn(command)?, None, None, &AtomicBool::new(false))?, what)
+}
+
+fn said(out: Output, what: &str) -> Result<Option<Vec<u8>>> {
     match out.status.code() {
         Some(0) => Ok(Some(out.stdout)),
         Some(1) => Ok(None),
@@ -216,17 +303,14 @@ fn apart(word: &str) -> (String, Option<String>) {
 /// What it complains about goes to a file: an SSH connection that is kept for later would hold a
 /// pipe open, and we would wait for it.
 ///
-/// With `only`, which is for a hub for others, these settings count, and nothing that belongs to whoever runs it.
-pub fn run_far(repo: &Path, only: Option<&[String]>, args: &[&str], what: &str, limit: Duration, stop: &AtomicBool) -> Result<Vec<u8>> {
+/// It is stopped too once the repository has grown by more than `room`.
+pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, room: u64, stop: &AtomicBool) -> Result<Vec<u8>> {
     let said = repo.join("knujia.said");
-    let mut command = if only.is_some() { local(repo) } else { remote(repo) };
-    if let Some(only) = only {
-        command.env("GIT_TERMINAL_PROMPT", "0");
-        only.iter().for_each(|setting| _ = command.args(["-c", setting]));
-    }
+    let mut command = remote(repo);
     let _login = add_words(&mut command, args, repo.join("knujia.login"))?;
     command.process_group(0).stderr(std::fs::File::create(&said)?);
-    let out = finish(spawn(&mut command)?, Some(limit), stop);
+    let most = (room < u64::MAX).then(|| (repo, size(repo).saturating_add(room)));
+    let out = finish(spawn(&mut command)?, Some(limit), most, stop);
     // It may have an address with a password in it.
     let text = std::fs::read(&said).unwrap_or_default();
     std::fs::remove_file(&said)?;
@@ -236,17 +320,32 @@ pub fn run_far(repo: &Path, only: Option<&[String]>, args: &[&str], what: &str, 
     }
     let mut error = failure(what, &said);
     if error.is("git_failed") {
-        error = error.next(match only {
-            None => "Try it in a terminal, as the person who runs the hub: it needs to work there without a question, and without a password in a variable.",
-            Some(_) => "Look whether the address is right. If not everybody may use it, it needs a name and a token in it: https://name:token@example.org/ann/site.git.",
-        });
+        error = error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question, and without a password in a variable.");
         error.code = kind(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&said)).into();
     }
     Err(error)
 }
 
+/// How often it is looked at how much something has brought already.
+const LOOK: Duration = Duration::from_millis(200);
+
+/// How much room a directory takes on the disk. A file with two names counts half for each of them.
+pub fn size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let of = |entry: std::fs::DirEntry| match entry.metadata() {
+        Ok(about) if about.is_dir() => size(&entry.path()),
+        Ok(about) => about.len() / about.nlink().max(1),
+        Err(_) => 0,
+    };
+    entries.flatten().map(of).sum()
+}
+
+pub fn no_room() -> Error {
+    err!("no_room", "What is there is larger than the room that is left for it here.").status(507).next("Its newest files alone may be small enough: put them into the folder of a new project, and land them.")
+}
+
 /// Waits for a program while reading what it says. With a limit it must lead its own process group.
-fn finish(mut running: Running, limit: Option<Duration>, stop: &AtomicBool) -> Result<Output> {
+fn finish(mut running: Running, limit: Option<Duration>, most: Option<(&Path, u64)>, stop: &AtomicBool) -> Result<Output> {
     let started = Instant::now();
     let child = &mut running.0;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -259,7 +358,7 @@ fn finish(mut running: Running, limit: Option<Duration>, stop: &AtomicBool) -> R
         };
         let out = read(stdout.map(|p| Box::new(p) as _));
         let err = read(stderr.map(|p| Box::new(p) as _));
-        let mut late = false;
+        let (mut late, mut is_large, mut looked) = (false, false, started);
         let status = match limit {
             None => child.wait()?,
             Some(limit) => {
@@ -268,7 +367,11 @@ fn finish(mut running: Running, limit: Option<Duration>, stop: &AtomicBool) -> R
                     if let Some(status) = child.try_wait()? {
                         break status;
                     }
-                    if started.elapsed() > limit || stop.load(Ordering::Relaxed) {
+                    if most.is_some() && looked.elapsed() > LOOK {
+                        looked = Instant::now();
+                        is_large = most.is_some_and(|(repo, most)| size(repo) > most);
+                    }
+                    if is_large || started.elapsed() > limit || stop.load(Ordering::Relaxed) {
                         late = true;
                         if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
                             _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
@@ -280,6 +383,9 @@ fn finish(mut running: Running, limit: Option<Duration>, stop: &AtomicBool) -> R
                 }
             }
         };
+        if is_large {
+            return Err(no_room());
+        }
         if late {
             fail!("git_timeout", "Git got no answer within {} s.", started.elapsed().as_secs());
         }
@@ -291,6 +397,16 @@ fn finish(mut running: Running, limit: Option<Duration>, stop: &AtomicBool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever names an address can name one that never ends.
+    #[test]
+    fn what_takes_too_much_room_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grows = Command::new("sh");
+        grows.current_dir(&dir).process_group(0).args(["-c", "i=0; while [ $i -lt 3000 ]; do head -c 1000 /dev/zero >>film; sleep 0.01; i=$((i+1)); done"]);
+        let error = finish(spawn(&mut grows).unwrap(), Some(Duration::from_secs(300)), Some((dir.path(), 20_000)), &AtomicBool::new(false)).err().unwrap();
+        assert!(error.is("no_room") && size(dir.path()) < 3_000_000, "{error:?}");
+    }
 
     #[test]
     fn what_a_person_has_to_settle_is_told_from_a_bad_network() {

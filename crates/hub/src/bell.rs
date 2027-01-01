@@ -18,6 +18,8 @@ pub enum Topic {
     Landing,
     /// Somebody has said something in the chat.
     Chat,
+    /// A computer may have something else to check.
+    Checks,
     /// Anything at all.
     Events,
 }
@@ -29,6 +31,8 @@ pub struct Bell(Arc<Mutex<State>>);
 struct State {
     /// How often it has rung.
     count: u64,
+    /// The same, without [`Topic::Checks`].
+    news: u64,
     /// The last time for each topic.
     rung: HashMap<Topic, u64>,
     waiting: HashMap<Topic, Vec<Arc<Notify>>>,
@@ -41,9 +45,16 @@ impl Bell {
         self.0.lock().count
     }
 
+    /// Changes with whatever may change an answer. What computers have to try out is between them and the hub.
+    pub fn news(&self) -> u64 {
+        self.0.lock().news
+    }
+
     pub fn ring(&self, topics: impl IntoIterator<Item = Topic>) {
+        let topics: Vec<Topic> = topics.into_iter().collect();
         let mut state = self.0.lock();
         state.count += 1;
+        state.news += (topics != [Topic::Checks]) as u64;
         let count = state.count;
         for topic in topics {
             for waiting in state.waiting.remove(&topic).into_iter().flatten() {

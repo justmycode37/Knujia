@@ -13,15 +13,18 @@ pub mod about;
 pub mod change;
 pub mod made;
 pub mod pace;
+pub mod task;
 
+use crate::counts::Sum;
 use crate::project::{Project, View};
 use crate::proof;
 use crate::rows::*;
-use crate::{Caller, landing};
+use crate::{Caller, called, landing, reviews, talk};
 use knujia_core::commands::{Call, Undo};
 use knujia_core::ids::*;
 use knujia_core::time::{Millis, now, zone};
 use knujia_core::{Hash, Result, words};
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 const MINUTE: Millis = 60_000;
@@ -73,6 +76,8 @@ pub struct Whole {
     pub change: Landed,
     pub why: String,
     pub ruled_out: String,
+    /// Whose computers have run its checks.
+    pub checked_on: String,
     pub still: Still,
 }
 
@@ -140,8 +145,8 @@ pub struct ToDo {
 pub struct Done {
     /// The sentence of the task, if it took several changes.
     pub title: String,
-    /// How many changes it took. Only the newest of very many are here.
-    pub all: usize,
+    /// What it took. Only the newest of very many changes are here.
+    pub sum: Sum,
     pub changes: Vec<Landed>,
 }
 
@@ -192,34 +197,38 @@ impl Project {
         self.read(|view| {
             let people = Faces::read(view)?;
             let all = landed(view)?;
-            let mut groups: Vec<(Option<TaskId>, Vec<ChangeId>)> = vec![];
+            let mut groups: Vec<(Option<TaskId>, Sum, Vec<ChangeId>)> = vec![];
             let mut of: HashMap<TaskId, Option<usize>> = HashMap::new();
-            for (id, _, task) in &all {
+            for (id, _, task, added, removed) in &all {
                 let has_room = groups.len() < LOOKED_AT;
                 // The newest of a task says where it stands. One without room is known too, so it isn't begun again.
                 let at = task.and_then(|task| of.get(&task).copied()).unwrap_or_else(|| {
                     let new = has_room.then_some(groups.len());
                     task.map(|task| of.insert(task, new));
                     if has_room {
-                        groups.push((*task, vec![]));
+                        groups.push((*task, Sum::default(), vec![]));
                     }
                     new
                 });
                 if let Some(at) = at {
-                    groups[at].1.push(*id);
+                    let (_, sum, ids) = &mut groups[at];
+                    *sum = Sum { changes: sum.changes + 1, added: sum.added + added, removed: sum.removed + removed };
+                    ids.push(*id);
                 }
             }
-            let done = |(task, ids): (Option<TaskId>, Vec<ChangeId>)| {
+            let done = |(task, sum, ids): (Option<TaskId>, Sum, Vec<ChangeId>)| {
                 let changes: Vec<Landed> = ids.iter().take(LOOKED_AT).map(|id| Ok(change(&people, &view.get_change(*id)?))).collect::<Result<_>>()?;
                 let title = match task.filter(|_| ids.len() > 1) {
                     Some(task) => sentence(&view.task(task)?),
                     None => changes[0].title.clone(),
                 };
-                Ok(Done { title, all: ids.len(), changes })
+                Ok(Done { title, sum, changes })
             };
-            let new = all.iter().filter(|(_, at, _)| *at > since).count();
+            let new = all.iter().filter(|(_, at, ..)| *at > since).count();
             let waiting = view.all::<Task>("WHERE state = 'open' ORDER BY priority DESC, id", ())?;
-            let waiting = waiting.iter().map(|t| ToDo { title: sentence(t), who: people.face(&t.made_by, Mood::Waiting), at: t.at }).collect();
+            let tasks = waiting.iter().map(|t| ToDo { title: sentence(t), who: people.face(&t.made_by, Mood::Waiting), at: t.at });
+            let guests = reviews::of_guests(view)?.into_iter().map(|s| ToDo { title: format!("Needs a yes: {}", s.summary), who: people.face(&s.agent, Mood::Waiting), at: s.at });
+            let waiting = guests.chain(tasks).collect();
             Ok(Today { since: Since::from(since, now()), new, done: groups.into_iter().map(done).collect::<Result<_>>()?, waiting })
         })
     }
@@ -227,13 +236,14 @@ impl Project {
     pub fn whole(&self, id: ChangeId) -> Result<Whole> {
         self.read(|view| {
             let found = view.get_change(id)?;
+            let checked_on = found.detail.get("checked_on").and_then(|names| names.as_str()).unwrap_or_default().into();
             let still = match landing::on_its_way_out(view, &found)? {
                 _ if taken_back(view)?.contains(&id) => Still::Gone,
                 None => Still::Here,
                 Some(why) if why.is_empty() => Still::Going,
                 Some(why) => Still::Stuck(why),
             };
-            Ok(Whole { change: change(&Faces::read(view)?, &found), why: found.why, ruled_out: found.ruled_out, still })
+            Ok(Whole { change: change(&Faces::read(view)?, &found), checked_on, why: found.why, ruled_out: found.ruled_out, still })
         })
     }
 
@@ -256,7 +266,7 @@ impl Project {
         self.read(|view| {
             let (all, at_work) = (landed(view)?, workers(&Faces::read(view)?)?);
             let seen = view.value("SELECT max(seen) FROM agents", ())?.flatten().unwrap_or(0);
-            Ok(Glance { changes: all.len(), last: all.first().map(|(_, at, _)| *at), seen, at_work: at_work.into_iter().map(|w| w.face).collect() })
+            Ok(Glance { changes: all.len(), last: all.first().map(|(_, at, ..)| *at), seen, at_work: at_work.into_iter().map(|w| w.face).collect() })
         })
     }
 }
@@ -274,7 +284,7 @@ pub(crate) struct Faces<'a> {
 impl Faces<'_> {
     pub(crate) fn read<'a>(view: &'a View<'a>) -> Result<Faces<'a>> {
         let agents = view.all::<Agent>("WHERE NOT person ORDER BY id", ())?;
-        let is_one_persons = view.value::<i64>("SELECT count(*) FROM agents WHERE person", ())?.unwrap_or(0) < 2;
+        let is_one_persons = !talk::has_strangers(view)?;
         Ok(Faces { view, is_one_persons, all: agents.into_iter().enumerate().map(|(n, agent)| (agent.name.clone(), (n as u32, agent))).collect() })
     }
 
@@ -284,6 +294,12 @@ impl Faces<'_> {
 
     pub(crate) fn face(&self, name: &str, mood: Mood) -> Face {
         Face { name: name.into(), n: self.n(name), mood }
+    }
+
+    /// Whoever made something. An author from Git doesn't get the face of an agent with that name.
+    fn author(&self, name: &str, detail: &Map<String, Value>, mood: Mood) -> Face {
+        let face = self.face(name, mood);
+        if called::from_git(name, detail).is_some() { Face { n: None, ..face } } else { face }
     }
 
     /// Who is here and has nothing to do. Everybody keeps their place; whoever sleeps stands last.
@@ -332,12 +348,19 @@ pub fn taken_back(view: &View) -> Result<HashSet<ChangeId>> {
     Ok(gone)
 }
 
-/// Everything that has landed and is still there, the newest first, when that was, and for which task.
-fn landed(view: &View) -> Result<Vec<(ChangeId, Millis, Option<TaskId>)>> {
+/// Everything that has landed and is still there, the newest first: when that was, for which task, and
+/// how many lines it added and removed.
+fn landed(view: &View) -> Result<Vec<(ChangeId, Millis, Option<TaskId>, i64, i64)>> {
     let gone = taken_back(view)?;
-    let mut all = view.rows::<(ChangeId, Millis, Option<TaskId>)>("SELECT id, at, task FROM changes WHERE kind <> 'start' ORDER BY id DESC", ())?;
+    let mut all = view.rows::<(ChangeId, Millis, Option<TaskId>, i64, i64)>("SELECT id, at, task, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE kind <> 'start' ORDER BY id DESC", ())?;
     all.retain(|(id, ..)| !gone.contains(id));
     Ok(all)
+}
+
+/// Some changes as people know them.
+pub fn known(view: &View, changes: &[Change]) -> Result<Vec<Landed>> {
+    let people = Faces::read(view)?;
+    Ok(changes.iter().map(|c| change(&people, c)).collect())
 }
 
 pub(crate) fn change(people: &Faces, c: &Change) -> Landed {
@@ -348,7 +371,7 @@ pub(crate) fn change(people: &Faces, c: &Change) -> Landed {
         at: c.at,
         title: title.into(),
         say,
-        who: people.face(&c.agent, Mood::Landed),
+        who: people.author(&c.agent, &c.detail, Mood::Landed),
         proof: c.detail.get("proof").and_then(|all| all.as_array()?.iter().filter(|p| proof::is_for_people(p)).find_map(Proof::read)),
     }
 }

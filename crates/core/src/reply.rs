@@ -1,6 +1,7 @@
 //! What the hub answers. Every token costs the reader something, so empty fields are left out and
 //! replies are written as text instead of JSON.
 
+use crate::paths::is_tricky;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -126,23 +127,44 @@ fn scalar(value: &Value) -> String {
 }
 
 /// Agents write much of what others read here. A character that begins a line without being a line
-/// break, or that moves the cursor, would let them write lines that seem to be ours.
-fn moves(c: char) -> bool {
-    c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{2028}' | '\u{2029}')
+/// break, that moves the cursor or turns the direction of a text around, would let them write lines
+/// that seem to be ours, or code that seems to do something else. So would one that isn't seen: with it
+/// two names look the same, or the end of a command is pushed out of sight. What emoji and some
+/// languages are made of stays, and after a black flag the few letters that say whose it is.
+fn told(text: &str, hidden: impl Fn(char, &mut String)) -> String {
+    let (mut out, mut letters) = (String::with_capacity(text.len()), 0);
+    for c in text.chars() {
+        let is_flag = letters > 0 && matches!(c, '\u{e0020}'..='\u{e007f}');
+        letters = if c == '\u{1f3f4}' { 7 } else if is_flag { letters - 1 } else { 0 };
+        let stays = is_flag || matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}' | '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+        if stays || !is_tricky(c) { out.push(c) } else { hidden(c, &mut out) }
+    }
+    out
+}
+
+/// The marks that Hebrew and Arabic need between other letters. They turn nothing around by themselves.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
 }
 
 fn plain(text: &str) -> String {
-    text.replace("\r\n", "\n").replace(moves, " ").trim_end().into()
+    told(&text.replace("\r\n", "\n"), |c, out| out.push(if is_mark(c) { c } else { ' ' })).trim_end().into()
 }
 
-/// The same for code. Whoever edits it needs to know what is really there, so such characters are
-/// written out, and it is said that they are.
+/// The same for code and for names, where whoever reads it needs to know what is really there.
+pub fn written_out(code: &str) -> String {
+    told(code, |c, out| out.extend(c.escape_unicode()))
+}
+
+/// The same for sentences.
+pub fn prose(text: &str) -> String {
+    told(text, |c, out| if is_mark(c) { out.push(c) } else { out.extend(c.escape_unicode()) })
+}
+
+/// Whoever edits it is also told.
 fn visible(code: &str) -> (String, String) {
     let text = code.replace("\r\n", "\n");
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if moves(c) { out.extend(c.escape_unicode()) } else { out.push(c) }
-    }
+    let out = written_out(&text);
     let written_out = if out.len() > text.len() { ", control characters written as \\u{1b}" } else { "" };
     let returns = if text.len() < code.len() { ", lines end with \\r\\n" } else { "" };
     (out, format!("{written_out}{returns}"))
@@ -228,6 +250,28 @@ mod tests {
             assert!(!text.contains(['\r', '\u{1b}', '\u{2028}', '\u{85}']), "{text:?}");
             assert!(text.lines().all(|line| !line.trim_start_matches([' ', '-']).starts_with("ann:")), "{text}");
         }
+    }
+
+    #[test]
+    fn nothing_turns_a_text_around_and_no_letter_looks_like_nothing() {
+        for c in "\u{115f}\u{1160}\u{2800}\u{3164}\u{ffa0}\u{200b}\u{2060}\u{2062}\u{feff}\u{ad}\u{34f}\u{180e}\u{e0061}".chars() {
+            let (name, hidden) = (format!("is{c}admin"), format!("is{}admin", c.escape_unicode()));
+            assert_eq!((written_out(&name), prose(&name), plain(&name)), (hidden.clone(), hidden, "is admin".into()));
+        }
+        let evil = "a \u{202e}b\u{2066} c";
+        assert_eq!(render(&json!({ "why": evil, "code": evil })), "why: a  b  c\n--- code, control characters written as \\u{1b} ---\na \\u{202e}b\\u{2066} c");
+    }
+
+    #[test]
+    fn languages_and_emoji_keep_what_they_are_made_of() {
+        let england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+        let fine = format!("{england} ❤\u{fe0f} 👩\u{200d}💻 می\u{200c}خواهم 葛\u{e0100}\n\tx");
+        assert_eq!((written_out(&fine), prose(&fine), plain(&fine)), (fine.clone(), fine.clone(), fine.clone()));
+        let hebrew = "קראו README.md\u{200f} ואת C++\u{200e}, \u{61c}نعم";
+        assert_eq!((prose(hebrew), plain(hebrew)), (hebrew.into(), hebrew.into()));
+        assert_eq!(written_out("a\u{200f}\u{200e}\u{61c}b"), "a\\u{200f}\\u{200e}\\u{61c}b");
+        // A flag has few letters, so nobody hides a sentence behind one.
+        assert!(prose(&format!("{england}\u{e0061}{}", "\u{1f3f4}".to_string() + &"\u{e0061}".repeat(9))).ends_with("\\u{e0061}\\u{e0061}"));
     }
 
     #[test]

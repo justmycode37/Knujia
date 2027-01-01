@@ -10,28 +10,58 @@ const lives = [], live = (f) => { lives.push(f); f(document); };
 
 // --- What changed comes as HTML, and replaces its part of the page ---
 const born = new WeakMap(), remember = (el) => $$('[data-key]', el).forEach((k) => born.set(k, k.outerHTML));
+const keyed = (key, el) => $(`[data-key="${CSS.escape(key)}"]`, el);
 remember(document);
 function swap(name, html) {
   const old = document.getElementById(name), fresh = make(html);
-  if (!old) return location.reload();   // the page is another one now
-  if (old.dataset.v === fresh.dataset.v) return;
-  const active = old.contains(document.activeElement) && document.activeElement;
-  const key = active && active.closest('[data-key]')?.dataset.key;
+  // The page is another one now. What somebody writes here comes first.
+  if (!old) return isWriting() || location.reload();
+  if (old.dataset.v !== fresh.dataset.v) put(old, fresh);
+}
+const isWriting = () => $$('textarea, input').some((field) => field.value !== field.defaultValue);
+/** Puts `fresh` in the place of `old`. Whoever reads or types there, or has opened something, stays where they are. */
+function put(old, fresh) {
+  const active = old.contains(document.activeElement) && document.activeElement, around = active && active.closest('[data-key]');
+  const nth = around && $$(active.localName, around).indexOf(active);
+  // What begins nearest to a third of the window, and how far from it. At the top of a page one sees what is new.
+  const top = (el) => el.getBoundingClientRect().top - innerHeight / 3;
+  const near = scrollY ? $$('.part :is([data-key], .line)').filter((el) => el.checkVisibility()).map((el) => [el, top(el)]).sort(([, a], [, b]) => Math.abs(a) - Math.abs(b)) : [];
+  const then = (el) => (el.isConnected ? el : el.id ? $(`#${CSS.escape(el.id)}`, fresh) : keyed(el.dataset.key, fresh));
+  const chosen = $$('input:checked', old);   // the same choice in `fresh` takes it from them
   remember(fresh);
   old.after(fresh);
-  // What somebody has opened stays open.
-  $$('[data-key]:has(> * > details[open], > details[open])', old).forEach((k) => $(`[data-key="${CSS.escape(k.dataset.key)}"] details`, fresh)?.setAttribute('open', ''));
-  // What stayed the same isn't touched: a scene goes on playing.
+  // Whatever goes wrong here, nothing stands there twice: `fresh` is whole without it.
+  try { keep(old, fresh); } catch (e) { console.error(e); }
+  old.remove();
+  chosen.forEach((input) => { input.checked = true; });
+  const [read, was] = near.find(([el]) => then(el)) ?? [];
+  if (read) scrollBy({ top: top(then(read)) - was, behavior: 'instant' });
+  // The same thing as before, never just the next button: a space would press it.
+  const now = around && !fresh.contains(document.activeElement) && keyed(around.dataset.key, fresh);
+  if (now) $$(active.localName, now)[nth]?.focus({ preventScroll: true });
+  lives.forEach((f) => f(fresh));
+}
+/** What stayed the same isn't touched: a scene goes on playing. */
+function keep(old, fresh) {
   for (const el of $$('[data-key]', fresh)) {
-    const same = $(`[data-key="${CSS.escape(el.dataset.key)}"]`, old);
-    if (!same) { el.classList.add('fresh'); continue; }
+    const same = keyed(el.dataset.key, old);
+    if (!same) { if (old.matches('.part')) el.classList.add('fresh'); continue; }
     if (born.get(same) !== born.get(el)) continue;
     if (el.parentNode.moveBefore) el.parentNode.moveBefore(same, el); else el.before(same);
     el.remove();
   }
-  old.remove();
-  if (key) $(`[data-key="${CSS.escape(key)}"] :is(a, button)`, fresh)?.focus({ preventScroll: true });
-  lives.forEach((f) => f(fresh));
+  // What somebody has opened stays open. Done after moves so an unchanged fold moves whole, and a changed
+  // fold carries over its loaded list only when that list is really there (never while still mid-fetch).
+  $$('details[open]', old).forEach((opened) => {
+    const at = opened.closest('[data-key]'), same = at && keyed(at.dataset.key, fresh);
+    // When the last exchange becomes a fold, its lines go into it.
+    const around = same ? null : at?.parentNode.closest('[data-key]'), folded = around && keyed(around.dataset.key, fresh);
+    const d = same?.matches('details') ? same : same ? $('details', same) : folded && $(':scope > details:only-child', folded);
+    if (!d) return;
+    d.setAttribute('open', '');
+    const list = d.dataset.fold && $('ol.talk', opened);
+    if (list) { $('.older-fold', d)?.replaceWith(list); if (opened.dataset.loaded) d.dataset.loaded = opened.dataset.loaded; }
+  });
 }
 // How long ago something was: it goes on by itself, and is right wherever on earth it is read.
 const words = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }), SPANS = [['day', 86400], ['hour', 3600], ['minute', 60]];
@@ -41,20 +71,37 @@ const ago = (el = document) => $$('time[data-at]', el).forEach((t) => {
   t.title = new Date(at).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
 });
 live(ago); setInterval(() => ago(), 3e4);
-let stream, away = 0;
+let stream, again, away = 0;
 function connect() {
-  stream?.close();
-  if (document.hidden || !document.body.dataset.live) return;
-  stream = new EventSource(document.body.dataset.live);
+  stream?.close(); clearTimeout(again);
+  const u = document.body.dataset.live;
+  if (document.hidden || !u) return;
+  stream = new EventSource(`${u}${u.includes('?') ? '&' : '?'}v=${$$('.part').map((p) => `${p.id}:${p.dataset.v}`)}`);
   stream.onmessage = (e) => Object.entries(JSON.parse(e.data)).forEach(([name, html]) => swap(name, html));
+  // Always reconnect through connect() so v= carries current versions, never the stale initial ones.
+  // A local hub restart (readyState 0) retries in 3s; a refused stream (readyState 2) retries in 1s if it
+  // was open (used-up ticket) or 60s if never open (sleeping hub — don't wake it).
+  let was = false;
+  stream.onopen = () => { was = true; };
+  stream.onerror = () => {
+    const closed = stream.readyState === 2;
+    stream.close();
+    again = setTimeout(connect, closed ? (was ? 1e3 : 6e4) : 3e3);
+  };
 }
+// A hub that has slept may have another address, and only a new page knows it. What somebody writes here comes first.
+document.addEventListener('securitypolicyviolation', (e) => {
+  if (e.effectiveDirective !== 'connect-src' || isWriting() || Date.now() - (sessionStorage.moved ?? 0) < 6e4) return;
+  sessionStorage.moved = Date.now();
+  location.reload();
+});
 // Nobody looks: nothing has to come. After a while it is another visit, with other news.
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { away = Date.now(); return stream?.close(); }
+  if (document.hidden) { away = Date.now(); clearTimeout(again); return stream?.close(); }
   if (Date.now() - away > 18e5) location.reload(); else connect();
 });
 addEventListener('pageshow', connect);
-addEventListener('pagehide', () => stream?.close());
+addEventListener('pagehide', () => { clearTimeout(again); stream?.close(); });
 
 // The hub begins again. Until then there is no page, or still the old one.
 async function back(form) {
@@ -62,12 +109,20 @@ async function back(form) {
   form.parentElement.innerHTML = '<p role="status">It’s coming back. This takes a few seconds.</p>';
   for (let tries = 0, page = ''; tries < 40 && (!page || page.includes('/back"')); tries++) {
     await new Promise((done) => setTimeout(done, 1000));
-    page = await fetch(location.href).then((answer) => answer.text(), () => '');
+    page = await fetch(location.href, { headers: { accept: 'text/html' } }).then((answer) => answer.text(), () => '');
   }
   location.reload();
 }
 
 // --- Doing something ---
+// What an error says is for agents too, and can have anything in it. If it leads to a page, there is a link.
+const WAYS = { '/account': 'Your account', '/in': 'Sign in' };
+function say(place, { message, next = [] }) {
+  place.textContent = message;
+  const steps = next.join(' ').split(/\s+/).map((word) => word.replace(location.origin, '').replace(/[.,]$/, ''));
+  const to = Object.keys(WAYS).find((way) => steps.includes(way));
+  if (to) place.append(' ', make(`<a href="${to}">${WAYS[to]}</a>`));
+}
 document.addEventListener('submit', async (e) => {
   const form = e.target;
   if (form.method === 'get') return;
@@ -76,12 +131,22 @@ document.addEventListener('submit', async (e) => {
   form.isUnderWay = true;
   $('.trouble', form)?.remove();
   const sent = new FormData(form);
-  const answer = await fetch(form.action, { method: 'POST', body: new URLSearchParams(sent), headers: { authorization: `Bearer ${localStorage.knujia}` } }).catch(() => {});
+  const body = new URLSearchParams(sent).toString();
+  const answer = await (async () => fetch(form.action, { method: 'POST', body, headers: {
+    'content-type': 'application/x-www-form-urlencoded',
+    ...(localStorage.knujia && { authorization: `Bearer ${localStorage.knujia}` }),
+    // On a hub for others some things need the person's finger: see door.js.
+    ...('touch' in form.dataset && !localStorage.knujia && await touch(form.action, body)),
+  } }))().catch((e) => e);
   form.isUnderWay = false;
-  if (answer?.ok) return form.action.endsWith('/back') ? back(form) : form.dispatchEvent(new CustomEvent('done', { detail: sent }));
+  if (answer.ok) return form.action.endsWith('/leave') ? location.assign(await answer.text()) : form.action.endsWith('/back') ? back(form) : form.action.endsWith('/public') ? location.assign(location.pathname) : form.action.endsWith('/rules') ? location.replace(form.action) : /\/(private|looked|away|forget)$/.test(form.action) ? location.reload() : form.dispatchEvent(new CustomEvent('done', { detail: sent }));
+  // Something has landed since they have read what they show to everybody.
+  if (answer.status === 409 && form.action.endsWith('/public')) return location.assign(`?past=${sent.get('past')}&seen=${sent.get('seen')}`);
   const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Try it again.</p>');
-  if (answer?.status === 401) trouble.innerHTML = '<a href="/in">Sign in</a> again, then try it.';
-  if ([400, 404, 409, 413].includes(answer?.status)) trouble.textContent = await answer.text();
+  if (answer.name === 'NotAllowedError') trouble.innerHTML = 'This needs a touch with a passkey of yours. <a href="/account">Make one</a> if you have none yet.';
+  if (answer.told) say(trouble, answer);
+  if (answer.status === 401) trouble.innerHTML = '<a href="/in">Sign in</a> again, then try it.';
+  else if (answer.status < 500) await answer.json().then((said) => say(trouble, said), () => {});
   form.prepend(trouble);
 });
 

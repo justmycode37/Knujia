@@ -1,4 +1,8 @@
 /* Somebody, what they and their agents have made, and below it who is here */
 .member { padding-bottom: .5rem; } section > .member { align-items: center; gap: 1rem; } .member h2 { margin: 0; } .member p { margin-left: auto; text-align: right; } .member .lines { margin-left: .75rem; } .member .lines:empty { display: none; }
+:is(.member, .invite) .quiet-link { color: var(--muted); font-size: .9375rem; } :is(.member, .invite) .quiet-link:hover { color: var(--text); } .member form { display: contents; } .member:has(.trouble) { flex-wrap: wrap; } .member .trouble { order: 1; width: 100%; margin: 0; text-align: left; }
+.invite > :is(div, form) { display: grid; justify-items: start; gap: 1rem; } .invite .lead { max-width: 34rem; text-wrap: pretty; } .invite .line { max-width: 100%; padding: 1.125rem 1.5rem; border-radius: 28px; background: var(--surface); overflow-wrap: anywhere; user-select: all; } .invite .trouble { margin-top: .75rem; text-align: left; }
 .rows > li > small { position: relative; margin: 0; line-height: 1.75; }
+/* The name and the number stand beside the middle of the face, however much there is to say below. */
+@media (min-width: 48rem) { .rows > li > p { padding-top: .365rem; } .rows > li > small { padding-top: .305rem; } }
 @media (max-width: 47.99rem) { .member .lines { display: block; margin: 0; font-size: .9375rem; } }

@@ -282,11 +282,25 @@ pub struct Language {
     pub public: Public,
     /// By the number of a kind of node.
     roles: Vec<Role>,
+    /// 1: always a single leaf, 2: a string that is a single leaf without interpolations, 3: escape_sequence.
+    wholes: Vec<u8>,
 }
 
 impl Language {
     pub fn role(&self, node: tree_sitter::Node) -> Role {
         if node.is_named() { self.roles.get(node.kind_id() as usize).copied().unwrap_or(Role::Other) } else { Role::Other }
+    }
+
+    /// Some grammars have only the quotes of a string as its children, so what is in it would be missed.
+    pub fn is_whole(&self, node: tree_sitter::Node) -> bool {
+        if !node.is_named() {
+            return false;
+        }
+        match self.wholes.get(node.kind_id() as usize).copied().unwrap_or(0) {
+            1 => true,
+            2 => node.children(&mut node.walk()).all(|kid| !kid.is_named() || self.wholes.get(kid.kind_id() as usize).copied() == Some(3)),
+            _ => false,
+        }
     }
 
     fn new(row: &Row) -> Language {
@@ -310,8 +324,17 @@ impl Language {
             None if matches!(kind, "attribute_item" | "decorator" | "inner_attribute_item") => Role::Attribute,
             None => Role::Other,
         };
-        let roles = (0..grammar.node_kind_count() as u16).map(|id| grammar.node_kind_for_id(id).map_or(Role::Other, role)).collect();
-        Language { grammar, depth: row.depth, preprocessed: row.imports == C.imports, public: row.public, roles }
+        let count = grammar.node_kind_count() as u16;
+        let roles = (0..count).map(|id| grammar.node_kind_for_id(id).map_or(Role::Other, role)).collect();
+        let wholes = (0..count)
+            .map(|id| match grammar.node_kind_for_id(id) {
+                Some("double_quote_scalar" | "single_quote_scalar" | "block_scalar" | "raw_string_literal" | "quoted_key") => 1,
+                Some("string") => 2,
+                Some("escape_sequence") => 3,
+                _ => 0,
+            })
+            .collect();
+        Language { grammar, depth: row.depth, preprocessed: row.imports == C.imports, public: row.public, roles, wholes }
     }
 }
 
@@ -336,6 +359,18 @@ mod tests {
             let lists = [row.functions, row.types, row.values, row.sections, row.wraps, row.spaces, row.members, row.lists, row.cases, row.imports];
             for kind in lists.iter().flat_map(|list| list.split_whitespace()) {
                 assert_ne!(grammar.id_for_node_kind(kind, true), 0, "{} has no {kind}", row.files);
+            }
+        }
+    }
+
+    #[test]
+    fn every_escape_sequence_kind_is_marked_whole() {
+        for row in ROWS {
+            let lang = Language::new(row);
+            for id in 0..lang.grammar.node_kind_count() as u16 {
+                if lang.grammar.node_kind_for_id(id) == Some("escape_sequence") {
+                    assert_eq!(lang.wholes[id as usize], 3, "{}: escape_sequence id {id} not marked", row.files);
+                }
             }
         }
     }

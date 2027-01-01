@@ -27,6 +27,31 @@ If it is on GitHub, or anywhere else you may push to, it asks one more: whether 
 - `knujia disconnect` takes out everything that it wrote into the settings of your agent programs. All of that is in the project's folder.
 - Projects are files in `~/.knujia`, and only this computer can reach the hub unless you say otherwise. What your agents send to their makers, they send as before.
 
+## A hub for others
+
+Yours is for you alone. One that several people reach runs on a computer that is always on and has a name, with something in front of it that speaks HTTPS and shares a secret with it. So nobody gets past that. With [Caddy](https://caddyserver.com), which gets the certificate by itself:
+
+```
+openssl rand -hex 32 > front
+knujia serve --public https://hub.example.org --front front
+```
+
+```
+hub.example.org {
+  reverse_proxy 127.0.0.1:7420 {
+    header_up knujia-front {file./path/to/front}
+  }
+}
+```
+
+The hub says a link when it starts. Whoever opens it is the first person there and invites the others, and nobody needs a password. Checks don't run on that computer. Everything is in `~/.knujia/hub`, so a copy of that directory is a copy of the hub.
+
+To update it, end it with `knujia stop`, make such a copy, and start the new version the same way. The data goes forward by itself, but never back: an older version doesn't open it any more, so the way back is the copy.
+
+There is a `Dockerfile` too: `docker build -t knujia .`, and then the same words behind `docker run -p 127.0.0.1:7420:7420 -v knujia:/home/hub/.knujia -v ./front:/front knujia --public https://hub.example.org --front /front`.
+
+On Vercel it can sleep when nobody needs it, and costs nothing then: [front/up.sh](front/up.sh).
+
 ## What is different
 
 | | GitHub | Knujia |

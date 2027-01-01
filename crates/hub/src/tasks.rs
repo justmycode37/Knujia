@@ -4,7 +4,7 @@ use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::show::change_line;
-use crate::{Topic, chat, landing, names, near, taken, talk, work};
+use crate::{Topic, called, chat, landing, names, near, taken, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
@@ -15,7 +15,7 @@ pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
     let reply = ctx.commit(|tx| {
         let id = match a.task {
             Some(id) => id,
-            None if a.state.is_none() => return add_new(tx, ctx.who, a),
+            None if a.state.is_none() => return add_new(tx, ctx.who, a, ctx.late),
             // Whoever only says what state wants means the one they are on.
             None => work::current(tx, &ctx.who.name)?.and_then(|w| w.task).ok_or_else(|| err!("bad_input", "You are on no task, so say which one: task <id>."))?,
         };
@@ -30,7 +30,7 @@ pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
 
 // --- Adding ---
 
-fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
+fn add_new(tx: &Tx, who: &Caller, a: &Args, late: bool) -> Result<Reply> {
     let Some(title) = a.title.clone() else {
         if a.tasks.is_empty() {
             return Err(err!("bad_input", "Give it a title, or say which one to change: task <id>."));
@@ -58,6 +58,11 @@ fn add_new(tx: &Tx, who: &Caller, a: &Args) -> Result<Reply> {
         let (mut w, _) = work::claim(tx, who, &task)?;
         waits = work::go_to(tx, &mut w)?;
         started = true;
+        if late {
+            // The directory it comes from can't hear that, and what it still brings for what is over is for this.
+            let from = "SELECT work FROM desks WHERE agent = ?2 ORDER BY at DESC LIMIT 1";
+            tx.run(&format!("UPDATE workspaces SET went_to = ?1 WHERE id = ({from}) AND state IN ('landed', 'closed')"), (w.id, &who.name))?;
+        }
     }
     Ok(reply! {
         "task": line(tx, &tx.task(task.id)?, was_there)?,
@@ -432,6 +437,11 @@ pub fn more_may_come(view: &View, who: &Caller) -> Result<bool> {
 
 // --- Telling ---
 
+/// What nobody is on, the most urgent first.
+pub fn untaken(view: &View) -> Result<Vec<Task>> {
+    view.all("WHERE state = 'open' ORDER BY priority DESC, id LIMIT 100", ())
+}
+
 /// A task in one line.
 pub fn line(view: &View, task: &Task, was_there: &str) -> Result<String> {
     let state = match task.state {
@@ -439,7 +449,7 @@ pub fn line(view: &View, task: &Task, was_there: &str) -> Result<String> {
             waits_for if waits_for.is_empty() => "ready".into(),
             waits_for => format!("waits for {}", some(waits_for.iter().map(|t| t.id), 5)),
         },
-        TaskState::Taken => format!("{} is on it", task.agent.as_deref().unwrap_or("somebody")),
+        TaskState::Taken => format!("{} is on it", task.agent.as_ref().map_or_else(|| Ok("somebody".into()), |agent| called::by(view, agent))?),
         state => state.to_string(),
     };
     Ok(format!("{} {} ({state}{})", task.id, task.title, was_there))
@@ -453,7 +463,7 @@ pub fn describe(view: &View, task: &Task, reader: &str) -> Result<Reply> {
         "spec": &task.spec,
         "result": &task.result,
         // Of many, what they did is enough. Why is in each.
-        "builds_on": builds_on.iter().map(|c| if builds_on.len() > 3 { change_line(c) } else { format!("{}. {}", change_line(c), short(&c.why, 300)) }).collect::<Vec<_>>(),
+        "builds_on": builds_on.iter().map(|c| Ok(if builds_on.len() > 3 { change_line(view, c)? } else { format!("{}. {}", change_line(view, c)?, short(&c.why, 300)) })).collect::<Result<Vec<_>>>()?,
         "messages": chat::about_task(view, task.id, reader)?,
     })
 }
