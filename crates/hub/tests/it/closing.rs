@@ -257,7 +257,9 @@ fn filled(room: u64) -> (Running, String) {
     soon("the closing", || {
         memory.bell.ring([Topic::Landing]);
         hub.server.hub.open.opened.notify_one();
-        hub.server.hub.is_open("large").is_none()
+        // Nobody finds it any more while its files are still being closed, and that changes what they weigh.
+        let writes = |end| hub.home().join("hub/projects").join(format!("large.{end}")).exists();
+        hub.server.hub.is_open("large").is_none() && !writes("db-wal") && !writes("index-wal")
     });
     memory.bytes.store(room, Ordering::Relaxed);
     (hub, ann)

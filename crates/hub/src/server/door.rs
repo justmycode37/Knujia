@@ -212,7 +212,20 @@ impl Server {
             "computer" => {
                 let (id, place) = self.about(headers, body)?;
                 let code = self.access.link(&id.who.name, self.token(headers), place.map(|place| place.address()), LINE)?;
-                json!({ "line": format!("curl -fsSL {origin}/get/{code} | sh") })
+                json!({ "line": format!("curl -fsSL {origin}/get/{code} | sh"), "code": code })
+            }
+            // A page waits for what happens in a terminal: that this code is used, or that there is a project.
+            "came" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    code: Option<String>,
+                }
+                let who = &self.person_at(headers)?.who.name;
+                let to = match read::<Args>(body)?.code {
+                    Some(code) => self.access.is_used(who, &code)?.map(|project| format!("/{}", project.unwrap_or_default())),
+                    None => (!self.hub.people.projects_of(who)?.is_empty()).then(|| "/".into()),
+                };
+                json!({ "to": to })
             }
             "shut" => {
                 #[derive(Deserialize)]

@@ -252,6 +252,7 @@ fn what_landed_lately_stands_in_hours_or_in_days_if_there_is_little() {
     assert_eq!((pace.each, pace.columns.len(), pace.count()), (HOUR, 24, 10));
     assert_eq!((pace.columns[23].len(), pace.columns[13].len(), pace.columns[12].len()), (8, 1, 1));
     assert_eq!((pace.begins.rem_euclid(24 * HOUR), pace.columns[23][0].title.as_str()), (11 * HOUR, "Faster"));
+    assert!(pace.columns[23].iter().all(|square| square.at == noon));
 }
 
 #[test]
@@ -428,6 +429,26 @@ fn a_team_is_its_people_each_with_their_agents_and_what_they_made() {
     assert_eq!(drawn, [("mia", 3, 5, vec![("cam", "", 1)]), ("pat", 2, 12, vec![("bob", "Tidy up", 0), ("ann", "", 1)]), ("owner", 0, 0, vec![])]);
     assert!(members.iter().all(|m| m.person.as_ref().unwrap().n.is_none()));
     assert_eq!(members[1].days, [(1, 2)], "ann's and gone's are pat's");
+}
+
+#[test]
+fn a_team_learns_how_long_its_work_waits_once_there_is_enough_of_it() {
+    let world = World::new();
+    world.agent("ann").ok("start", json!({ "what": "Something" }));
+    for n in 1..=12_i64 {
+        let id = made(&world, "Something", "", json!({}), now() - if n == 12 { 40 * 24 * 3_600_000 } else { 0 });
+        // The last but one only takes the first one back, and the last one is an old one.
+        let undoes = if n == 11 { "(SELECT min(id) FROM changes WHERE submission IS NOT NULL)" } else { "NULL" };
+        sql(&world, &format!("INSERT INTO submissions (id, workspace, agent, model, undoes, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, change, at, updated) SELECT {n}, (SELECT min(id) FROM workspaces), 'ann', '', {undoes}, tree, 1, tree, tree, '', '', '', '[]', 0, 'landed', '{{}}', id, at - {n} * 60000, at FROM changes WHERE id = {}", id.0));
+        sql(&world, &format!("UPDATE changes SET submission = {n} WHERE id = {}", id.0));
+        if n == 9 {
+            assert_eq!(world.project.flow().unwrap(), None);
+        }
+    }
+    for (who, n) in [("ann", 1), ("bob", 2), ("cam", 2)] {
+        sql(&world, &format!("INSERT INTO reviews VALUES ({n}, '{who}', '', 'approve', '', '[]', 1)"));
+    }
+    assert_eq!(world.project.flow().unwrap(), Some(Flow { landed: 10, waited: 6 * 60_000, reviewed: 1, taken_back: 1 }));
 }
 
 #[test]

@@ -1,14 +1,15 @@
 //! Who makes a project: its people, each with their agents, and what each has contributed.
 
 use super::made::contributions;
-use super::{Face, Faces, Mood, first_line, short, workers};
+use super::{Face, Faces, HOUR, Mood, first_line, short, taken_back, workers};
 use crate::counts::Sum;
 use crate::project::Project;
 use crate::talk;
 use crate::rows::Message;
 use knujia_core::Result;
-use knujia_core::ids::MessageId;
+use knujia_core::ids::{ChangeId, MessageId};
 use knujia_core::objects::{Kind, walk};
+use knujia_core::time::{Millis, now};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
@@ -27,6 +28,22 @@ pub struct Member {
     /// What others have said to them and they haven't read, or asked them and they haven't answered, the newest first.
     pub waits: Vec<Waits>,
 }
+
+/// How it goes with what was handed in and landed lately.
+#[derive(Debug, PartialEq)]
+pub struct Flow {
+    pub landed: usize,
+    /// Half of it was there after this time, from when it was handed in.
+    pub waited: Millis,
+    /// Somebody else has looked at so many of them.
+    pub reviewed: usize,
+    /// So many aren't there any more, because somebody took them back.
+    pub taken_back: usize,
+}
+
+/// Of fewer than these no number says anything.
+const ENOUGH: usize = 10;
+const LATELY: Millis = 30 * 24 * HOUR;
 
 #[derive(Debug)]
 pub struct Waits {
@@ -55,6 +72,23 @@ impl Project {
                 Ok(())
             })?;
             Ok(all)
+        })
+    }
+
+    /// The last 30 days, if enough landed in them. What only takes something back isn't work of its own.
+    pub fn flow(&self) -> Result<Option<Flow>> {
+        self.read(|view| {
+            let sql = "SELECT c.id, c.at - s.at, EXISTS (SELECT 1 FROM reviews r WHERE r.submission = s.id AND r.agent <> s.agent)
+                       FROM changes c JOIN submissions s ON s.id = c.submission WHERE c.at > ?1 AND c.kind <> 'import' AND s.undoes IS NULL";
+            let all: Vec<(ChangeId, Millis, bool)> = view.rows(sql, (now() - LATELY,))?;
+            if all.len() < ENOUGH {
+                return Ok(None);
+            }
+            let gone = taken_back(view)?;
+            let mut waited: Vec<Millis> = all.iter().map(|(_, waited, _)| *waited.max(&0)).collect();
+            waited.sort_unstable();
+            let count = |is: &dyn Fn(&(ChangeId, Millis, bool)) -> bool| all.iter().filter(|one| is(one)).count();
+            Ok(Some(Flow { landed: all.len(), waited: waited[waited.len() / 2], reviewed: count(&|(.., is)| *is), taken_back: count(&|(id, ..)| gone.contains(id)) }))
         })
     }
 

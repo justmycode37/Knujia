@@ -132,8 +132,8 @@ fn whoever_has_an_account_elsewhere_says_where_a_project_belongs() {
     let (hub, ben) = (Public::new(), World::empty());
     let (said, ok) = types(&ben, &ben.dir, &["join", &hub.first(), "ben"], "");
     assert!(ok && said.contains("In the folder of a project"), "{said}");
-    let (said, ok) = ben.run(None, &["init", "shop"], "");
-    let places = [&hub.address, &ben.address].map(|hub| said.lines().any(|line| line.ends_with(&format!(": knujia init shop --hub {hub}"))));
+    let (said, ok) = ben.run(None, &["init", "my shop"], "");
+    let places = [&hub.address, &ben.address].map(|hub| said.lines().any(|line| line.ends_with(&format!(": knujia init 'my shop' --hub {hub}"))));
     assert!(!ok && places == [true; 2] && !ben.dir.join(".knujia/config.json").exists(), "{said}");
     // Whoever sits there is asked, in the same question. A yes alone doesn't say where.
     let shop = ben.dir.with_file_name("shop");
@@ -166,7 +166,7 @@ fn from_a_link_to_the_same_project_on_two_computers() {
     assert!(!ok && refused.contains("No folder can be made in") && refused.contains("another folder"), "{refused}");
     fs::remove_dir(&shut).unwrap();
     let (came, ok) = types(&ana, above, &["join", link(&said), "ana"], "");
-    assert!(ok && came.contains("ben/p") && came.contains(ana.dir.to_str().unwrap()), "{came}");
+    assert!(ok && came.contains("ben/p") && came.contains(&format!("cd '{}'", ana.dir.display())), "{came}");
     assert_eq!(fs::read_to_string(ana.dir.join("a.txt")).unwrap(), "one\n");
 
     let opus = ana.agent("opus");

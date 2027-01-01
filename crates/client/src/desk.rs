@@ -269,14 +269,6 @@ impl Desk {
     /// A call leaves this directory only when the hub has answered it. The hub itself makes news of what came of it,
     /// also if that can't work, so any error here says nothing about the call.
     fn send_kept(&self, folder: &Locked, wait: Option<Duration>) -> Result<()> {
-        let mut named = HashSet::new();
-        let sent = self.send_calls(folder, wait, &mut named);
-        self.later.drop_files(named)?;
-        sent
-    }
-
-    /// `named` gets the files that calls name and the hub has now.
-    fn send_calls(&self, folder: &Locked, wait: Option<Duration>, named: &mut HashSet<Hash>) -> Result<()> {
         let names = self.later.names()?;
         for name in &names {
             let Some((id, Kept { command, mut request })) = self.later.read(name)? else {
@@ -286,7 +278,6 @@ impl Desk {
             let send = |request: &Request| self.deliver(&command, LATE, request, &|hash| self.later.content(hash), &id, wait);
             self.says_what_it_knows(&mut request);
             // Something in it may have become a secret since, or in a file that it names.
-            named.extend(named_in(&request.args));
             let leaks = self.leaks()?;
             drop_named(&mut request.args, |hash| self.later.content(hash).is_ok_and(|data| self.stays_here(&leaks, "It", &data).is_err()));
             request.args = serde_json::from_slice(&leaks.cover(&serde_json::to_vec(&request.args)?))?;
@@ -300,13 +291,20 @@ impl Desk {
                 sent = send(&request);
             }
             // It can't do anything with the files any more, or they are gone. Without them it tells the agent.
-            let is_useless = |e: &Error| ["unknown_snapshot", "overtaken", "changed", "gives_away"].iter().any(|code| e.is(code));
+            let is_useless = |e: &Error| ["unknown_snapshot", "overtaken", "file_gone", "gives_away"].iter().any(|code| e.is(code));
             if sent.as_ref().is_err_and(is_useless) && request.desk.take().is_some() {
                 (request.knows, request.forgotten) = (None, None);
                 sent = send(&request);
             }
-            sent?;
-            self.later.remove(name);
+            match sent {
+                // What it shows is gone too, and doesn't come back. Its agent hears that it never got there.
+                Err(e) if e.is("file_gone") => self.later.set_aside(name)?,
+                sent => {
+                    sent?;
+                    self.later.remove(name);
+                }
+            }
+            self.later.drop_files(&id)?;
         }
         if !names.is_empty() {
             self.later.clear();
@@ -318,7 +316,7 @@ impl Desk {
     pub fn say_lost(&self, reply: &mut Reply) {
         let aside = self.later.aside();
         if !aside.is_empty() {
-            reply.put("lost", format!("{} of the calls that were kept here while the hub was away can't be read any more, so the hub never got them. See with show what has arrived, and ask again for the rest. Your files are as they were.", aside.len()));
+            reply.put("lost", format!("{} of the calls that were kept here while the hub was away can't be read any more, or showed a file that is gone, so the hub never got them. See with show what has arrived, and ask again for the rest. Your files are as they were.", aside.len()));
             aside.iter().for_each(|name| self.later.remove(name));
         }
     }
@@ -476,7 +474,7 @@ impl Desk {
     /// belong into the project. So files that are named for that may be anywhere, and the hub knows them by
     /// their hash and asks for what it doesn't have. This is for the program of whoever names them: the
     /// keeper can read more than an agent may.
-    pub fn with_files(&self, root: &Path, mut errand: Errand) -> Result<Errand> {
+    pub fn with_files(&self, root: &Path, mut errand: Errand, id: &str) -> Result<Errand> {
         let field = match &*errand.command {
             "land" => "proof",
             "say" => "show",
@@ -511,7 +509,7 @@ impl Desk {
                 }
                 self.stays_here(&self.leaks()?, side, &data)?;
                 let hash = Hash::of(&data);
-                self.later.add_file(hash, &data)?;
+                self.later.add_file(id, hash, &data)?;
                 sides.push(format!("{side}@{hash}"));
             }
             *one = sides.join(" -> ").into();
@@ -520,8 +518,8 @@ impl Desk {
     }
 
     /// The hub has answered, or the call is kept here.
-    pub fn drop_files(&self, errand: &Errand) {
-        _ = self.later.drop_files(named_in(&errand.args));
+    pub fn drop_files(&self, id: &str) {
+        _ = self.later.drop_files(id);
     }
 
     /// What the directory holds, and the slips that are in it.
@@ -555,7 +553,8 @@ impl Desk {
         let (request, slips) = self.request(folder, edits, errand)?;
         // Nobody has asked, and there is nothing to save: that is no reason to wake the hub up.
         let is_quiet = errand.command == "keep" && *self.kept.lock().unwrap_or_else(PoisonError::into_inner) == *edits;
-        let read = |hash| folder.read(hash).or_else(|e| self.later.content(hash).map_err(|_| e));
+        let named = named_in(&errand.args);
+        let read = |hash| if named.contains(&hash) { self.later.content(hash).or_else(|e| folder.read(hash).map_err(|_| e)) } else { folder.read(hash) };
         let answer = self.deliver(&errand.command, if is_quiet { QUIET } else { "" }, &request, &read, id, errand.wait())?;
         if let Some(on) = request.knows {
             self.receipts.is_back(on);

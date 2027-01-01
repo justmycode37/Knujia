@@ -297,7 +297,7 @@ impl Connection {
         // The hub may refuse a body before it has all of it. Then its answer says why.
         let sent = out.write_all(head.as_bytes()).and_then(|()| out.write_all(body)).and_then(|()| out.flush());
         plug::moment();
-        let (status, answer, stays_open, version) = match receive(&mut stream) {
+        let (status, answer, stays_open, version) = match receive(&mut stream, patience) {
             Err(e) => return Err(sent.err().unwrap_or(e)),
             Ok(answer) => answer,
         };
@@ -348,8 +348,40 @@ pub(crate) fn no_access(hub: &str) -> Error {
 /// and has contents with it.
 const ANSWER: u64 = 256 << 20;
 
+/// Whoever sends less than this in a second would be quicker on another day.
+const SLOW: f64 = 32_000.0;
+
+/// Reads until a moment that only contents put off. A read has a limit of its own, but whoever has taken a hub over
+/// can send a little just before it, again and again.
+struct Patient<R> {
+    from: R,
+    until: Instant,
+}
+
+impl<R: BufRead> BufRead for Patient<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if Instant::now() > self.until {
+            return Err(io::Error::new(ErrorKind::TimedOut, "it took too long"));
+        }
+        self.from.fill_buf()
+    }
+
+    fn consume(&mut self, size: usize) {
+        self.from.consume(size);
+    }
+}
+
+impl<R: BufRead> Read for Patient<R> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let size = self.fill_buf()?.read(to)?;
+        self.consume(size);
+        Ok(size)
+    }
+}
+
 /// Reads an answer: its status, its body, and whether the connection can be used again.
-fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool, Option<String>)> {
+fn receive(from: impl BufRead, patience: Duration) -> io::Result<(u16, Vec<u8>, bool, Option<String>)> {
+    let stream = &mut Patient { from, until: Instant::now() + patience };
     let bad = || io::Error::new(ErrorKind::InvalidData, "that is no hub");
     let status = line(stream)?.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
     let (mut length, mut chunked, mut stays_open, mut version) = (None, false, true, None);
@@ -371,15 +403,20 @@ fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool, Option<
         }
     }
     let mut body = vec![];
-    let mut take = |stream: &mut dyn BufRead, size: u64| {
+    let mut take = |stream: &mut Patient<_>, mut size: u64| {
         // Whoever has taken a hub over may never come to an end.
         if size > ANSWER - body.len() as u64 {
             return Err(bad());
         }
-        match stream.take(size).read_to_end(&mut body)? as u64 {
-            read if read < size => Err(io::Error::from(ErrorKind::UnexpectedEof)),
-            _ => Ok(()),
+        while size > 0 {
+            let read = stream.by_ref().take(size.min(64 << 10)).read_to_end(&mut body)?;
+            if read == 0 {
+                return Err(io::Error::from(ErrorKind::UnexpectedEof));
+            }
+            size -= read as u64;
+            stream.until += Duration::from_secs_f64(read as f64 / SLOW);
         }
+        Ok(())
     };
     if chunked {
         // Our hub doesn't do this, but what stands between us and it may.
@@ -425,7 +462,7 @@ mod tests {
     use super::*;
 
     fn got(text: &str) -> io::Result<(u16, Vec<u8>, bool)> {
-        receive(&mut text.as_bytes()).map(|(s, b, o, _)| (s, b, o))
+        receive(text.as_bytes(), THINK).map(|(s, b, o, _)| (s, b, o))
     }
 
     #[test]
@@ -448,6 +485,17 @@ mod tests {
         let most = format!("{ANSWER:x}\r\n");
         for end in ["content-length: 99999999999\r\n\r\n".into(), format!("transfer-encoding: chunked\r\n\r\n1\r\nx\r\n{most}x")] {
             assert_eq!(got(&format!("HTTP/1.1 200 OK\r\n{end}")).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn an_answer_without_an_end_is_given_up() {
+        for (begin, more) in [("", "a: b\r\n"), ("transfer-encoding: chunked\r\n\r\n0\r\n", "a: b\r\n"), ("transfer-encoding: chunked\r\n\r\n", "1\r\nx\r\n")] {
+            let text = format!("HTTP/1.1 200 OK\r\n{begin}{}", more.repeat(200_000));
+            // However much still comes, its time is over.
+            assert_eq!(receive(text.as_bytes(), Duration::ZERO).unwrap_err().kind(), ErrorKind::TimedOut, "{begin}");
+            let all_read = receive(text.as_bytes(), THINK).unwrap_err();
+            assert_eq!(all_read.kind(), ErrorKind::UnexpectedEof, "{begin}");
         }
     }
 

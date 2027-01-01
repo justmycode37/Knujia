@@ -337,6 +337,18 @@ fn what_was_handed_over_and_read_goes_along_once() {
 }
 
 #[test]
+fn of_what_may_not_be_shown_nothing_stays() {
+    let w = World::new();
+    let agent = w.agent("ann");
+    write(&agent, "ok.txt", "1");
+    write(&agent, ".env", "PIN=1234");
+    let error = agent.call("land", json!({ "summary": "One", "why": "Because.", "proof": ["ok.txt", ".env"] })).unwrap_err();
+    assert!(error.is("private"), "{error:?}");
+    let left = fs::read_dir(agent.dir().join(".knujia/desk/later")).map_or(0, Iterator::count);
+    assert_eq!(left, 0);
+}
+
+#[test]
 fn nobody_confirms_the_outcome_of_a_landing_that_got_lost() {
     let w = World::elsewhere();
     let agent = w.agent("ann");

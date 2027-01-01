@@ -41,7 +41,7 @@ button, label { cursor: pointer; }
 
 /* Every small square, with the curve of people's marks (see people.rs). A browser that can't draw it has corners that are nearly the same. It cuts off outlines and shadows. */
 .languages i::before, .days i::before, .pace a { aspect-ratio: 1; border-radius: 38%; clip-path: shape(from 50% 0%, curve to 100% 50% with 84.5% 0% / 100% 15.5%, curve to 50% 100% with 100% 84.5% / 84.5% 100%, curve to 0% 50% with 15.5% 100% / 0% 84.5%, curve to 50% 0% with 0% 15.5% / 15.5% 0%); }
-.days i::before, .pace a { transition: transform .2s var(--ease); } .year a:hover i::before, .pace a:hover { transform: scale(1.2); }
+.days i::before, .pace a { transition: transform .2s var(--ease); } .year a:hover i::before, .pace :is(.on, a:focus-visible) { transform: scale(1.2); }
 
 /* ---------- Glass and controls ---------- */
 .glass { background: var(--glass); -webkit-backdrop-filter: blur(20px) saturate(1.6); backdrop-filter: blur(20px) saturate(1.6); box-shadow: var(--edge), var(--drop); border-radius: 99px; }

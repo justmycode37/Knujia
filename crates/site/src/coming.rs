@@ -121,6 +121,7 @@ pub fn account(who: &str, ways: &[Way], here: Option<i64>, came: &str) -> Page {
     let needs_touch = |way: &Way| way.kind == "passkey" && !way.waits() && has_sure;
     let shut = |way: &Way, word: &str| html! { form data-door="shut" data-kind=(way.kind) data-id=(way.id) data-agrees=[needs_touch(way).then_some("")] { button class="quiet-link" { (word) } } };
     let hours = |way: &Way| many(way.hours() as usize, "hour");
+    let new: Vec<_> = of("passkey").filter(|way| !way.is_sure()).collect();
     page("Your account", &waiting(), &html! {
         @if !came.is_empty() {
             h1 { "Did you invite them?" }
@@ -131,8 +132,8 @@ pub fn account(who: &str, ways: &[Way], here: Option<i64>, came: &str) -> Page {
                 }
             }
         }
-        @for way in of("passkey").filter(|way| !way.is_sure()) {
-            h1 { "Was that you?" }
+        @for (i, way) in new.iter().enumerate() {
+            @if i == 0 && came.is_empty() { h1 { "Was that you?" } } @else { h2 class="asks" { "Was that you?" } }
             p class="lead" { "A passkey was made with " (name(way.by.as_ref().map_or(&way.label, |(_, label)| label))) ", " (time(way.at)) ". It opens your account" @if way.waits() { " in " (hours(way)) } "." }
             @if has_sure { form data-door="agree" data-id=(way.id) { button class="primary" { "Yes, that was me" } } }
             // Whoever has made it there makes the next one as well, and what waits goes with the computer it is from.
@@ -141,7 +142,7 @@ pub fn account(who: &str, ways: &[Way], here: Option<i64>, came: &str) -> Page {
                 _ => { (shut(way, "No, remove it")) }
             }
         }
-        h1 { "What opens your account" }
+        @if came.is_empty() && new.is_empty() { h1 { "What opens your account" } }
         h2 { "Computers and browsers" }
         ul class="ways" {
             @for way in of("computer") {

@@ -7,7 +7,7 @@ use crate::pages::{row, some, some_of};
 use crate::people::{look, thread};
 use knujia_core::time::{day, now, zone};
 use knujia_hub::people::{Place as Found, Role};
-use knujia_hub::view::{Member, Waits};
+use knujia_hub::view::{Flow, Member, Waits};
 use maud::{Html, html};
 
 /// So many agents of somebody stand next to each other, so many of those at work have a line, and so much of what waits.
@@ -20,12 +20,13 @@ const NAMED: usize = 6;
 const COLUMNS: i64 = 60;
 const FEWEST: i64 = 14;
 
-pub fn team(found: &Found, who: &str, members: &[Member]) -> Html {
+pub fn team(found: &Found, who: &str, members: &[Member], flow: Option<&Flow>) -> Html {
     let time = Time::of(members);
     let most = members.iter().flat_map(|m| time.columns(&m.days)).map(|c| c.n).max().unwrap_or(0);
     html! {
         h1 class="unseen" { "Team" }
         @if members.iter().filter(|m| !m.days.is_empty()).count() > 1 { (everybody(&time, members)) }
+        @if let Some(flow) = flow { (flowing(flow)) }
         div class="people" { @for m in members { (member(found, who, m, &time, most)) } }
     }
 }
@@ -66,6 +67,31 @@ fn waits(base: &str, name: &str, all: &[Waits]) -> Html {
         h3 { "Waits for " (name) }
         ul class="rows two" { @for w in &all[..few] { li data-key=(w.id) { (look(&w.by, "", None)) a href={ (base) "/chat/" (w.id) } { p { b { (w.by.name) } small { (w.says) } } } } } }
         @if all.len() > few { p class="rest" { a href={ (base) "/chat" } { "and " (count(all.len() - few)) " more" } } }
+    }
+}
+
+/// What a team can change: how long it waits for its own work, what it didn't want after all, and whether anybody looks.
+fn flowing(f: &Flow) -> Html {
+    let of = |n: usize| html! { (count(n)) small { " of " (count(f.landed)) } };
+    html! {
+        section {
+            dl class="numbers" {
+                div { dt { "From handed in to landed" } dd { (lasted(f.waited)) } }
+                div { dt { "Looked at by somebody else" } dd { (of(f.reviewed)) } }
+                div { dt { "Taken back" } dd { (of(f.taken_back)) } }
+            }
+            p class="lead" { "In the last 30 days. Half of the work landed faster than that, half slower." }
+        }
+    }
+}
+
+/// "40 s", "4 min", "3 h", "2 days".
+fn lasted(ms: i64) -> String {
+    match ms / 1000 {
+        s @ ..60 => format!("{s} s"),
+        s @ 60..3600 => format!("{} min", s / 60),
+        s @ 3600..172_800 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86_400),
     }
 }
 

@@ -234,7 +234,7 @@ function asleep({ method, headers }, path, code = isResting() ? rests.code : und
     return says(503, { code: 'asleep', message: 'This hub sleeps, and only somebody who has access wakes it up.', next: ['Type any knujia command on a computer that has access, such as knujia show. Then try this again.'] }, later);
   }
   const there = encodeURIComponent(path);
-  const title = isShort ? 'Come back in a minute.' : why ? 'This hub is resting.' : 'This project is asleep.';
+  const title = isShort ? 'Come back in a minute.' : why ? 'This hub is resting.' : 'This hub is asleep.';
   const what = why ? `<p>${why} Nothing is lost.</p>` : isFull()
     ? '<p>Visitors have woken it up often enough for now. Whoever has access still does so with any knujia command, and in a new browser with the link that knujia open gives them on a computer of theirs.</p>'
     : `<p>Nobody has worked here for a while.</p><form method="post" action="/wake?to=${there}"><button>Wake it up</button></form>`;

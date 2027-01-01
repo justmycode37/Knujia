@@ -108,6 +108,11 @@ impl Access {
         self.people.read(|db| Ok(db.query_row("SELECT person FROM once WHERE hash = ?1 AND until > ?2 AND person IS NOT NULL AND used IS NULL", (self.people.kept_code(code), now()), |row| row.get(0)).optional()?)).ok()?
     }
 
+    /// Whether a code of theirs was used, and which project it was for.
+    pub fn is_used(&self, person: &str, code: &str) -> Result<Option<Option<String>>> {
+        self.people.read(|db| Ok(db.query_row("SELECT project FROM once WHERE hash = ?1 AND person = ?2 AND used IS NOT NULL", (self.people.kept_code(code), person), |row| row.get(0)).optional()?))
+    }
+
     /// Lets somebody in with such a code: it is used up and they have their token, or nothing of it. `here` says who is
     /// signed in there already, and with what: that person needs no other one. If our answer gets lost, whoever asks again
     /// with the same random part gets the same again, as long as the code would have been good.

@@ -605,6 +605,29 @@ fn a_token_makes_no_other_one_that_nobody_can_shut() {
 }
 
 #[test]
+fn a_page_hears_when_its_line_has_let_a_computer_in() {
+    let (hub, ben) = with_ben();
+    let ana = come_in(&hub, "", json!({ "invitation": invite(&hub, &ben), "name": "ana" }));
+    let came = |token: &str, what: Value| {
+        let said = hub.post("/api/door/came", token, &what);
+        assert_eq!(said.status, 200, "{}", said.json());
+        said.json()["to"].as_str().map(str::to_string)
+    };
+    for (project, leads) in [(json!({ "project": "ben/site" }), "/ben/site"), (json!({}), "/")] {
+        let said = hub.post("/api/door/computer", &ben, &project).json();
+        let what = json!({ "code": said["code"] });
+        assert!(said["line"].as_str().unwrap().contains(said["code"].as_str().unwrap()));
+        assert_eq!(came(&ben, what.clone()), None);
+        assert_eq!(hub.post("/api/login", "", &json!({ "code": said["code"], "label": "laptop" })).status, 200);
+        assert_eq!((came(&ben, what.clone()), came(&ana, what.clone())), (Some(leads.into()), None), "only whoever it is for");
+        assert_eq!(hub.post("/api/door/came", "", &what).status, 401);
+    }
+    // The page that says that there is no project yet waits for one.
+    hub.server.hub.people.send_away(&hub.server.hub.people.find("ben/site", Some("ben")).unwrap(), "ana").unwrap();
+    assert_eq!((came(&ana, json!({})), came(&ben, json!({}))), (None, Some("/".into())));
+}
+
+#[test]
 fn what_opens_an_account_is_listed_and_can_be_shut() {
     let (hub, ben) = with_ben();
     let people = &hub.server.hub.people;

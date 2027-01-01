@@ -157,6 +157,9 @@ async fn today_shows_what_landed_and_says_how_much_of_it_is_new() {
     let made = s.made("opus-1", "It is fast\nFor everybody.", json!({ "text": "2 ms", "before": { "text": "1.4 s" } }), now());
     let page = site.get("/ben/p").await.text;
     // The squares above of it name what they stand for.
+    let squares = page.split_once("class=\"pace\"").unwrap().1;
+    // Of 81 in one hour each stands for three.
+    assert!(squares.contains("aria-label=\"opus-1: Thing 1 works\" data-at=\"") && squares.contains("data-lines=\"0 0\" data-more=\"2\""), "{}", &squares[..2000]);
     let page = page.split_once(">Landed<").unwrap().1;
     assert!(page.contains("Thing 80 works") && !page.contains("Thing 40 works"), "{}", seen(page));
     assert!(page.contains("class=\"card\"") && page.contains("2 ms"));
@@ -1274,6 +1277,12 @@ async fn whose_project_it_is_sends_people_away_and_invites_them_on_a_hub_for_oth
     assert_eq!(hers.post("/ben/boat/leave", "").await.text, "/kim");
     assert_eq!(hers.get("/ben/boat").await.status, StatusCode::NOT_FOUND);
     assert!(hers.get("/").await.text.contains("href=\"/in\">Connect a computer"));
+    // A browser has no files. Whoever has connected a computer hears what comes next there.
+    people.let_in_person("kim", None, "browser: an iPhone").unwrap();
+    assert!(!hers.get("/").await.text.contains("knujia init"));
+    people.let_in_person("kim", None, "laptop").unwrap();
+    let page = hers.get("/").await.text;
+    assert!(page.contains("~/.knujia/bin/knujia init <span>--hub</span> https://hub.example") && page.contains("data-waits"), "{page}");
     let refused = site.post("/ben/boat/leave", "").await;
     assert!(refused.status == StatusCode::BAD_REQUEST && serde_json::from_str::<Value>(&refused.text).unwrap()["message"].as_str().unwrap().contains("ben's own"), "{}", refused.text);
     people.accept(Some(&people.invite(&place, "ben", None).unwrap()), Guest::Known("kim", None), None).unwrap();
@@ -1309,5 +1318,15 @@ async fn every_page_has_one_headline_for_whoever_hears_it() {
     for page in ["/", "/explore", "/ben", "/ben/p", "/ben/p/chat", "/ben/p/team", "/ben/p/about", "/ben/p/rules", "/ben/p/src/", "/ben/p/src/a.rs", &format!("/ben/p/{made}"), &format!("/ben/p/{task}"), "/ben/p/C99"] {
         let html = site.get(page).await.text;
         assert_eq!(html.matches("<h1").count(), 1, "{page}: {html}");
+    }
+    // Also where one is asked about two new passkeys.
+    site.hub.set_origin("https://hub.example");
+    let people = &site.hub.people;
+    let computer = people.let_in_person("ben", None, "").unwrap();
+    let bens = Site { app: router(site.hub.clone()).layer(Extension(Person(Some(ben())))).layer(Extension(Entry::default())), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
+    for n in 0..3 {
+        let html = bens.get("/account").await.text;
+        assert_eq!((html.matches("<h1").count(), html.matches("Was that you?</h").count()), (1, n), "{html}");
+        people.add_passkey("ben", NewPasskey { name: &[n as u8], key: b"k", label: "browser: an iPhone" }, Hash::of(computer.as_bytes())).unwrap();
     }
 }

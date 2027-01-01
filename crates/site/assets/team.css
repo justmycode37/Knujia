@@ -20,3 +20,4 @@ section > .member { flex-wrap: wrap; align-items: center; gap: .25rem 1rem; } .m
 @media (min-width: 48rem) { .rows > li > :is(p, a) { padding-top: .365rem; } }
 @media (max-width: 47.99rem) { .people { gap: 3.5rem; } .bars > div { height: 9rem; } .bars .bar { padding-inline: 6%; } .two > li > a > p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
 @media (max-width: 47.99rem) { .member .pushed { order: 1; width: 100%; margin: .5rem 0 0; } .member .trouble { order: 2; } .member .lines { margin-left: 0; } }
+.numbers dd small { font-size: 1.125rem; font-weight: 400; letter-spacing: 0; } .numbers + .lead { margin-top: .75rem; font-size: .9375rem; }

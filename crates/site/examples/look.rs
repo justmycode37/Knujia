@@ -7,7 +7,7 @@ mod story;
 use axum::Extension;
 use knujia_core::Hash;
 use knujia_core::time::now;
-use knujia_hub::Hub;
+use knujia_hub::{Caller, Hub};
 use knujia_hub::guests::{Guest, NewPasskey};
 use knujia_hub::server::{Entry, Person};
 use knujia_site::router;
@@ -144,12 +144,15 @@ async fn main() {
     there.set_origin("https://hub.example");
     let computer = there.people.let_in_person("ben", None, "").expect("a computer");
     there.people.add_passkey("ben", NewPasskey { name: b"1", key: b"k", label: "browser: an iPhone" }, Hash::of(computer.as_bytes())).expect("a passkey");
-    for (port, who) in [(port + 1, None), (port + 2, Some(story::ben()))] {
+    // And for somebody who has a computer there, and no project yet.
+    there.people.write(|db| knujia_hub::people::add_person(db, "kim")).expect("somebody");
+    there.people.let_in_person("kim", None, "laptop").expect("a computer");
+    for (port, who) in [(port + 1, None), (port + 2, Some(story::ben())), (port + 3, Some(Caller { name: "kim".into(), owner: "kim".into(), ..story::ben() }))] {
         let far = router(there.clone()).layer(Extension(Entry::default())).layer(Extension(Person(who)));
         let door = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("a free port");
         tokio::spawn(async { axum::serve(door, far).await });
     }
-    println!("http://127.0.0.1:{port}, and behind it for a stranger, and with a new passkey");
+    println!("http://127.0.0.1:{port}, and behind it for a stranger, with a new passkey, and without a project");
     // Ends by itself when it is told to, so that its directory goes too.
     let mut told = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a signal");
     tokio::select! {
@@ -175,11 +178,20 @@ fn lighthouse(hub: &Hub) {
         for agent in agents {
             s.sql("UPDATE agents SET owner = ?1 WHERE name = ?2", &[&who, agent]);
         }
+        let task = s.task("Everything is a little better");
+        let w = s.work(agents[0], Some(task), None);
+        s.sql("UPDATE tasks SET state = 'done' WHERE id = ?1", &[&task]);
         // Each came a little later than the one before, and has weeks without anything.
         for back in (0..150 - 30 * nth as i64).rev().filter(|back| (back / 7 + nth as i64) % 5 != 0 && back * 31 % 7 < 5) {
             for i in 0..1 + (back * 37 + nth as i64 * 11) % busy {
                 let (added, removed) = (20 + back * 53 % 170, back * 29 % 80);
                 let made = s.made(agents[(back + i) as usize % agents.len()], ["The light turns", "Ships hear it in the fog", "The stairs have a rail", "It counts the birds"][(back + i) as usize % 4], Value::Null, now() - back * 24 * story::HOUR);
+                let handed = s.handed_in(agents[0], w, task, "landed");
+                s.sql("UPDATE submissions SET at = (SELECT at FROM changes WHERE id = ?2) - ?3, change = ?2, undoes = ?4 WHERE id = ?1", &[&handed, &made, &(60_000 * (1 + (back + i) % 9)), &(back * 7 + i == 23).then_some(made.0 - 9)]);
+                if (back + i) % 4 == 0 {
+                    s.sql("INSERT INTO reviews VALUES (?1, 'Mochi', 'm', 'approve', 'Fine.', '[]', 1)", &[&handed]);
+                }
+                s.sql("UPDATE changes SET submission = ?2 WHERE id = ?1", &[&made, &handed]);
                 s.sql("UPDATE changes SET day = ?2, person = ?3, files = 2, added = ?4, removed = ?5 WHERE id = ?1", &[&made, &(today - back), &who, &added, &removed]);
             }
         }

@@ -32,6 +32,9 @@ pub struct Square {
     pub agent: String,
     /// As in a `Face`.
     pub n: Option<u32>,
+    pub at: Millis,
+    pub added: i64,
+    pub removed: i64,
 }
 
 impl Pace {
@@ -61,7 +64,7 @@ impl Project {
                     let title = title_and_say(if words.is_empty() { &summary } else { &words }).0.into();
                     pace.lines = (pace.lines.0 + added, pace.lines.1 + removed);
                     let n = people.author(&agent, &detail, Mood::Landed).n;
-                    pace.columns[((at + zone - begins) / each) as usize].push(Square { id, title, agent, n });
+                    pace.columns[((at + zone - begins) / each) as usize].push(Square { id, title, agent, n, at, added, removed });
                 }
             }
             for column in &mut pace.columns {

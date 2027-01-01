@@ -4,6 +4,7 @@
 use crate::people::thread;
 use crate::page::{count, lines};
 use knujia_hub::view::pace::Pace;
+use knujia_hub::view::short;
 use maud::{Html, html};
 use std::ops::RangeInclusive;
 
@@ -145,6 +146,8 @@ fn date(day: i64) -> (i64, i64, i64) {
 
 /// So many squares can stand above each other before one can't tell them apart.
 const HIGH: usize = 10;
+/// So many letters of a title.
+const LONG: usize = 90;
 
 /// What has landed lately: every square is a change, in the colour of whoever made it.
 pub fn pace(base: &str, pace: &Pace) -> Html {
@@ -169,13 +172,15 @@ pub fn pace(base: &str, pace: &Pace) -> Html {
             @for (n, column) in pace.columns.iter().enumerate() {
                 // What somebody points at stays the same square when something lands.
                 div data-key={ "at " (pace.begins + pace.each * n as i64) } {
-                    @for square in column.iter().step_by(each) {
-                        a href={ (base) "/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) " " (square.id) } {}
+                    // days.js says more of each as soon as somebody points at it, and with keys all of them are one stop.
+                    @for some in column.chunks(each) {
+                        @let square = &some[0];
+                        a href={ (base) "/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) ": " (short(&square.title, LONG)) } data-at=(square.at) data-lines={ (square.added) " " (square.removed) } data-more=[(some.len() > 1).then(|| some.len() - 1)] {}
                     }
                     @if n % (if hours { 4 } else { 7 }) == 0 && n + 3 < pace.columns.len() { span { (label(n)) } }
                 }
             }
         }
-        p class="lead" { "Every square is " @if each == 1 { "one change" } @else { (count(each).to_lowercase()) " changes" } ", in the colour of whoever made it." }
+        div class="told" { p class="lead" { "Every square is " @if each == 1 { "one change" } @else { (count(each).to_lowercase()) " changes" } ", in the colour of whoever made it." } }
     } }
 }

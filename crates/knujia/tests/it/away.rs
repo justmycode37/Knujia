@@ -509,3 +509,43 @@ fn what_became_a_secret_while_the_hub_was_away_stays_here_and_holds_nobody_up() 
     assert_eq!(arrived(&world, "kim"), (pairs(&[("Two", "1\n")]), vec!["It is [KEY].".into()]));
     assert_eq!(kim.read(".env"), format!("KEY={key}\n"));
 }
+
+#[test]
+fn a_file_to_show_that_is_gone_holds_up_nothing() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let tunnel = Tunnel::to(&world);
+    let far = world.elsewhere(&tunnel);
+    let kim = far.agent("kim");
+    kim.start("One");
+    let gone = format!("shot.png@{}", knujia_core::Hash::of(b"nobody has this"));
+    let said = kim.say(&["say", "Look.", "--show", &gone]);
+    assert!(!said.ok && said.reply["error"]["code"] == "file_gone", "{}", said.reply);
+    tunnel.close();
+    kim.write("kim.txt", "1\n");
+    is_kept(&kim, &["say", "Look.", "--show", &gone]);
+    is_kept(&kim, &["land", "One", "Because."]);
+    tunnel.open();
+    wait_for("the landing", || waiting(&kim) == 0);
+    assert_eq!(arrived(&world, "kim"), (pairs(&[("One", "1\n")]), vec![]));
+    let said = kim.ok(&["show"]).to_string();
+    assert!(said.contains("showed a file that is gone"), "{said}");
+    assert!(!kim.ok(&["show"]).to_string().contains("showed a file that is gone"));
+}
+
+#[test]
+fn the_same_picture_can_be_shown_again_while_what_named_it_before_gets_there() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let tunnel = Tunnel::to(&world);
+    let far = world.elsewhere(&tunnel);
+    let kim = far.agent("kim");
+    kim.start("One");
+    let picture = far.dir.with_file_name("shot.png");
+    fs::write(&picture, b"\x89PNG\r\n\x1a\nwhatever").unwrap();
+    let picture = picture.to_str().unwrap();
+    tunnel.close();
+    // There is nothing to land, so the hub never asks for its proof.
+    is_kept(&kim, &["land", "Nothing", "Because.", "--proof", picture]);
+    tunnel.open();
+    kim.ok(&["say", "Look.", "--show", picture]);
+    assert_eq!(arrived(&world, "kim").1, ["Look."]);
+}

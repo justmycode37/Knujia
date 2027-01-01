@@ -15,14 +15,17 @@ use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 const PLACE: &str = ".knujia/desk/later";
-/// In front of the hash of something that a call names as proof, or to show. No list of files has it.
+/// In front of what a call names as proof, or to show: its id, and the hash. No list of files has it.
 const NAMED: &str = "named-";
 /// In front of what was a call and can't be read any more.
 const ASIDE: &str = "unread-";
 /// Whoever has asked for more than this needs the hub.
 const MOST_CALLS: usize = 1000;
+/// No call takes this long.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Later {
     root: PathBuf,
@@ -97,13 +100,15 @@ impl Later {
         Ok(self.data(name)?.and_then(|data| serde_json::from_slice(&data).ok()).map(|kept| (id.into(), kept)))
     }
 
+    /// Another call may have named the same, and its copy is as good.
     pub fn content(&self, hash: Hash) -> Result<Arc<[u8]>> {
-        let is_it = |data: &Vec<u8>| Hash::of(data) == hash;
-        let data = match self.data(&hash.to_string())?.filter(is_it) {
-            None => self.data(&format!("{NAMED}{hash}"))?.filter(is_it),
-            data => data,
-        };
-        data.map(Arc::from).ok_or_else(|| err!("changed", "{hash} isn't here any more."))
+        let name = hash.to_string();
+        for copy in std::iter::once(name.clone()).chain(self.all()?.into_iter().filter(|copy| copy.starts_with(NAMED) && copy.ends_with(&name))) {
+            if let Some(data) = self.data(&copy)?.filter(|data| Hash::of(data) == hash) {
+                return Ok(data.into());
+            }
+        }
+        Err(err!("file_gone", "What was to be shown as {hash} isn't here.").status(409).next("Name the file by its path alone, without @ and what follows it."))
     }
 
     /// Nothing if there is no such file, whatever else has its name.
@@ -124,11 +129,16 @@ impl Later {
         }
     }
 
-    /// After the last call nobody needs the contents either.
+    /// After the last call nobody needs the contents either. What a call names that isn't kept is only left if its
+    /// program has ended in the middle.
     pub fn clear(&self) {
         if self.is_empty() {
+            let is_left = |name: &str| {
+                let at = self.own().ok().flatten().and_then(|own| own.file(name, OFlags::RDONLY).ok()?.metadata().ok()?.modified().ok());
+                at.is_some_and(|at| at.elapsed().is_ok_and(|since| since > DAY))
+            };
             let all = self.all().unwrap_or_default();
-            all.iter().filter(|name| !name.contains(NAMED) && !name.starts_with(ASIDE)).for_each(|name| self.remove(name));
+            all.iter().filter(|name| !name.starts_with(ASIDE) && (!name.starts_with(NAMED) || is_left(name))).for_each(|name| self.remove(name));
         }
     }
 
@@ -141,23 +151,20 @@ impl Later {
         self.all().unwrap_or_default().into_iter().filter(|name| name.starts_with(ASIDE)).collect()
     }
 
-    /// What a call names as proof, or to show, until the hub has answered. This needs no lock: it has no number.
-    pub fn add_file(&self, hash: Hash, data: &[u8]) -> Result<()> {
+    /// What a call names as proof, or to show, until the hub has answered. This needs no lock: no other call has its id.
+    pub fn add_file(&self, id: &str, hash: Hash, data: &[u8]) -> Result<()> {
         let own = Own::make(&self.root, PLACE.as_ref())?;
-        own.write_through(&format!("{NAMED}{hash}"), data)?;
+        own.write_through(&format!("{NAMED}{id}-{hash}"), data)?;
         self.sync(&own, true)
     }
 
-    /// The hub has answered whoever named these. Another call that is still here may name them too.
-    pub fn drop_files(&self, mut named: HashSet<Hash>) -> Result<()> {
-        if !named.is_empty() {
-            for name in self.names()? {
-                if let Some((_, kept)) = self.read(&name)? {
-                    named_in(&kept.request.args).iter().for_each(|hash| _ = named.remove(hash));
-                }
-            }
+    /// The hub has answered this call, or it is kept here and still needs them.
+    pub fn drop_files(&self, id: &str) -> Result<()> {
+        let all = self.all()?;
+        if !all.iter().any(|name| parts(name).is_some_and(|(_, kept)| kept == id)) {
+            let its = format!("{NAMED}{id}-");
+            all.iter().filter(|name| name.starts_with(&its)).for_each(|name| self.remove(name));
         }
-        named.iter().for_each(|hash| self.remove(&format!("{NAMED}{hash}")));
         Ok(())
     }
 }
@@ -230,6 +237,31 @@ mod tests {
         names.iter().for_each(|name| later.remove(name));
         later.clear();
         assert!(later.all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_call_that_is_over_takes_no_file_from_another_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let later = Later::new(dir.path());
+        let picture = Hash::of(b"picture");
+        (1..=3).for_each(|n| later.add_file(&id(n), picture, b"picture").unwrap());
+        later.add(&id(3), &kept(), &HashSet::new(), |_| unreachable!("there is nothing to read")).unwrap();
+        for n in 1..=3 {
+            later.drop_files(&id(n)).unwrap();
+            assert_eq!(&*later.content(picture).unwrap(), b"picture");
+        }
+        later.remove(&later.names().unwrap()[0]);
+        later.drop_files(&id(3)).unwrap();
+        // One whose program has ended in the middle, and one that is still on its way.
+        for n in [4, 5] {
+            later.add_file(&id(n), Hash::of(&[n as u8]), &[n as u8]).unwrap();
+        }
+        let old = fs::File::options().write(true).open(dir.path().join(PLACE).join(format!("{NAMED}{}-{}", id(4), Hash::of(&[4])))).unwrap();
+        old.set_modified(std::time::SystemTime::now() - DAY * 2).unwrap();
+        later.clear();
+        assert!(later.content(Hash::of(&[4])).is_err() && later.content(Hash::of(&[5])).is_ok());
+        later.drop_files(&id(5)).unwrap();
+        assert!(later.content(picture).unwrap_err().is("file_gone") && later.all().unwrap().is_empty());
     }
 
     #[test]

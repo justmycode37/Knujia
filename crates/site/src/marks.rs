@@ -53,7 +53,7 @@ pub fn colour(n: u32) -> &'static str {
     COLOURS[n as usize % COLOURS.len()].0
 }
 
-/// Knujia itself: the red square, a little tilted, that is also the dot of the i in the logo, with eyes so large that everybody sees the K, and no air around it, because a tab is small.
+/// Knujia itself: the first of the agents, which is also the dot of the i in the logo, with no air around it, because a tab is small.
 pub fn favicon() -> &'static str {
     include_str!("../assets/icon.svg")
 }

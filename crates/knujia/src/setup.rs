@@ -122,7 +122,7 @@ fn the_only_hub(name: Option<&str>, yes: bool) -> Result<String> {
     if elsewhere.is_empty() {
         return Ok(own);
     }
-    let line = |hub: &str| format!("knujia init {}{}--hub {hub}", name.map(|name| format!("{name} ")).unwrap_or_default(), if yes { "--yes " } else { "" });
+    let line = |hub: &str| format!("knujia init {}{}--hub {hub}", name.map(|name| format!("{} ", local::quoted(name))).unwrap_or_default(), if yes { "--yes " } else { "" });
     let error = err!("which_hub", "Where does this project belong? The person has an account elsewhere, too.");
     let error = elsewhere.iter().fold(error, |error, hub| error.next(format!("There, where they can invite others: {}", line(hub))));
     Err(error.next(format!("Only on this computer: {}", line(&own))))
@@ -190,7 +190,7 @@ pub fn have(person: &Person, project: &str) -> Result<Reply> {
     let told = alone(&dir, "Tell the agent programs about Knujia", "Somebody has come in with programs that nobody here had.", connect_in)?;
     let next = told.get("connected").is_none().then(|| "No agent program was found here. Any program that reads AGENTS.md or speaks MCP can work with knujia mcp.".to_string());
     let mut reply = reply! { "project": project, "folder": dir.display().to_string() }.and(told);
-    reply.put("next", next.into_iter().chain([format!("Everybody works in this folder from now on: cd {}. There, knujia guide says to an agent how.", dir.display())]).collect::<Vec<_>>());
+    reply.put("next", next.into_iter().chain([format!("Everybody works in this folder from now on: cd {}. There, knujia guide says to an agent how.", local::quoted(&dir.to_string_lossy()))]).collect::<Vec<_>>());
     Ok(reply)
 }
 

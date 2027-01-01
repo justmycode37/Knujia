@@ -50,7 +50,7 @@ use knujia_core::objects::Source;
 use knujia_core::reply::prose;
 use knujia_core::time::{day, now, zone};
 use knujia_core::{Hash, Result, err};
-use knujia_hub::people::{Need, Place as Found, Role};
+use knujia_hub::people::{BROWSER, Need, Place as Found, Role};
 use knujia_hub::profile::Listed;
 use knujia_hub::public::Licence;
 use knujia_hub::server::{Entry, Person, aside, log};
@@ -238,7 +238,12 @@ async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, h
             let glance = |found: &Found| hub.reach(found)?.glance();
             let mut all: Vec<_> = hub.people.projects_of(&who.name)?.into_iter().map(|found| (glance(&found).ok(), found)).collect();
             all.sort_by_key(|(glance, _)| glance.as_ref().map(|g| std::cmp::Reverse(g.seen)));
-            let page = if all.is_empty() { no_projects(hub.origin().is_some()) } else { projects(&all, &who.name) };
+            let page = if all.is_empty() {
+                let has_computer = hub.people.ways_in(&who.name)?.iter().any(|way| way.kind == "computer" && !way.label.starts_with(BROWSER));
+                no_projects(hub.origin(), has_computer)
+            } else {
+                projects(&all, &who.name)
+            };
             Ok(answer(StatusCode::OK, &page, &At { place: Some(""), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,

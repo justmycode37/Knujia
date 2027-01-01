@@ -134,7 +134,7 @@ pub fn page(project: &Project, found: &Found, who: &Caller, place: &Place, since
         Place::Chat(at) => chat::page(project, &base, &who.name, *at),
         Place::Pointed(id, n) => chat::pointed(project, &base, *id, *n),
         Place::Fold(from, to) => chat::fold_page(project, &base, &who.name, *from, *to),
-        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "today", "made", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?))], foot: None }),
+        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "today", "made", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?, project.flow()?.as_ref()))], foot: None }),
         Place::About(path) => {
             let whole = format!("about/{path}");
             // A document is drawn. Anything else is there only if a folder has that name.
@@ -338,11 +338,25 @@ pub fn damaged(found: &Found, copied: Option<Millis>) -> Page {
     Page { title: "Knujia".into(), class: "room", own: &["today", "door"], parts: vec![("door", door)], foot: None }
 }
 
-/// Whoever is new. On a hub on the internet their computer doesn't know it yet.
-pub fn no_projects(is_far: bool) -> Page {
-    let figure = html! { (mark(0, "waiting", "huge", None)) h1 { "There is no project yet." } p class="lead" { (if is_far { "Connect the computer with your files. It says there how they become one." } else { "Type knujia init in a folder, and it is one." }) } };
-    let whole = html! { section class="quiet" { (figure) @if is_far { a class="primary" href="/in" { "Connect a computer" } } } };
-    Page { title: "Knujia".into(), class: "room", own: &["today"], parts: vec![("door", whole)], foot: None }
+/// Whoever is new. A hub on the internet has an address, and their computer doesn't know it before it is connected.
+pub fn no_projects(address: Option<&str>, has_computer: bool) -> Page {
+    let whole = html! {
+        section class=(if address.is_some() && has_computer { "begin" } else { "quiet" }) data-waits[address.is_some()] {
+            (mark(0, "waiting", "huge", None))
+            h1 { "There is no project yet." }
+            @match address {
+                Some(address) if has_computer => {
+                    p class="lead" { "Your computer is connected. Type this there, in the folder of your project, or give it to your agent." }
+                    p class="line" { code { "~/.knujia/bin/knujia init " span { "--hub" } " " (address) } }
+                    button class="primary" data-copy { "Copy" }
+                    p { a href="/in" { "Connect another computer" } }
+                }
+                Some(_) => { p class="lead" { "Connect the computer with your files." } a class="primary" href="/in" { "Connect a computer" } }
+                None => p class="lead" { "Type knujia init in a folder, and it is one." },
+            }
+        }
+    };
+    Page { title: "Knujia".into(), class: "room", own: &["today", "first", "door"], parts: vec![("door", whole)], foot: None }
 }
 
 /// For what isn't there.

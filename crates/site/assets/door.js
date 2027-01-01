@@ -125,7 +125,18 @@ document.addEventListener('submit', async (e) => {
 });
 
 const line = $('.line[data-line]');
-if (line) door('computer', { project: line.dataset.project }).then((said) => { $('code', line).textContent = said.line; }, trouble);
+if (line) door('computer', { project: line.dataset.project }).then((said) => { $('code', line).textContent = said.line; goOn({ code: said.code }); }, trouble);
+if ($('[data-waits]')) goOn({});
+
+/** As soon as it has happened in the terminal. It asks for ten minutes, and seldom after the first: whoever asks too
+ * often isn't let through any more, and a hub that is asked doesn't sleep. */
+async function goOn(what) {
+  for (let i = 0; i < 74; i++) {
+    do await new Promise((done) => setTimeout(done, i < 20 ? 3000 : 10000)); while (document.hidden);
+    const { to } = await door('came', what).catch(() => ({}));
+    if (to) return location.replace(to);
+  }
+}
 $('[data-copy]')?.addEventListener('click', async ({ target }) => {
   await navigator.clipboard.writeText($('.line code').textContent);
   target.textContent = 'Copied';

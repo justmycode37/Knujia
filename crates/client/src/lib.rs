@@ -362,9 +362,8 @@ impl Client {
     /// This computer's own process watches the directory, so it is quicker with everything than one
     /// that has just begun. The first time it doesn't know the folder, and this process does the work.
     fn ask_here(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
-        let errand = &me.desk.with_files(&me.dir, errand.clone())?;
-        let answer = self.ask_keeper(me, errand, id);
-        me.desk.drop_files(errand);
+        let answer = me.desk.with_files(&me.dir, errand.clone(), id).and_then(|errand| self.ask_keeper(me, &errand, id));
+        me.desk.drop_files(id);
         answer
     }
 
