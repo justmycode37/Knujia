@@ -117,6 +117,9 @@ pub struct Response {
     /// What that was, if it is new to this computer: under the hub's seal, and by its hash, like a receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<Hash>,
+    /// Which project it is, by the hash of its first change. Another one may get its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Hash>,
 }
 
 fn is_never(at: &i64) -> bool {

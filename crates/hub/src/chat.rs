@@ -98,6 +98,7 @@ impl Project {
         if self.read(|view| view.value::<i64>(&new, (who, &these)))?.is_none() {
             return Ok(());
         }
+        self.memory.has_words.lock().remove(who);
         self.write(|tx| {
             tx.run(
                 &format!(

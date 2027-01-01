@@ -40,7 +40,7 @@ button, label { cursor: pointer; }
 .unseen { position: absolute; width: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Every small square, with the curve of people's marks (see people.rs). A browser that can't draw it has corners that are nearly the same. It cuts off outlines and shadows. */
-.languages i::before, .days i::before, .pace a { aspect-ratio: 1; border-radius: 38%; clip-path: shape(from 50% 0%, curve to 100% 50% with 84.5% 0% / 100% 15.5%, curve to 50% 100% with 100% 84.5% / 84.5% 100%, curve to 0% 50% with 15.5% 100% / 0% 84.5%, curve to 50% 0% with 0% 15.5% / 15.5% 0%); }
+.languages i::before, .days i::before, .pace :is(a, i) { aspect-ratio: 1; border-radius: 38%; clip-path: shape(from 50% 0%, curve to 100% 50% with 84.5% 0% / 100% 15.5%, curve to 50% 100% with 100% 84.5% / 84.5% 100%, curve to 0% 50% with 15.5% 100% / 0% 84.5%, curve to 50% 0% with 0% 15.5% / 15.5% 0%); }
 .days i::before, .pace a { transition: transform .2s var(--ease); } .year a:hover i::before, .pace :is(.on, a:focus-visible) { transform: scale(1.2); }
 
 /* ---------- Glass and controls ---------- */
@@ -59,10 +59,9 @@ button, label { cursor: pointer; }
 h1 + .lead { margin-top: .75rem; }
 
 /* ---------- The bar: home, the name of the project, and its places ---------- */
-.home { position: absolute; z-index: 9; top: .875rem; left: 1.5rem; display: flex; align-items: center; max-width: calc(50% - 11rem); height: 2.75rem; font-weight: 600; letter-spacing: -.01em; }
+.home { position: absolute; top: .875rem; left: 1.5rem; display: flex; align-items: center; max-width: calc(50% - 11rem); height: 2.75rem; font-weight: 600; letter-spacing: -.01em; }
 .home a { flex: none; padding: .4375rem; border-radius: 99px; } .home svg { display: block; height: 2rem; }
 .home .name { flex: 0 1 auto; padding: 0 .5rem; line-height: 2.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.own { position: absolute; z-index: 9; top: .875rem; right: 1.5rem; padding: .25rem; line-height: 0; border-radius: 1rem; }
 .top { position: sticky; top: .875rem; z-index: 8; display: flex; justify-content: center; height: 2.75rem; margin: .875rem 1.5rem 0; pointer-events: none; }
 .top > * { pointer-events: auto; }
 .places { display: flex; padding: .25rem; }
@@ -74,14 +73,31 @@ h1 + .lead { margin-top: .75rem; }
 .up { position: sticky; z-index: 7; top: 1.125rem; display: flex; align-items: center; gap: .5rem; width: fit-content; max-width: min(50% - 12rem, 18rem); height: 2.25rem; margin: .5rem 0 -2.25rem 1.5rem; padding: 0 1rem; font-size: .9375rem; font-weight: 500; color: var(--muted); transition: color .15s; } .up:hover { color: var(--text); }
 @media (min-width: 48rem) { .home + .up { margin: 4.125rem 0 -2.75rem 1.5rem; } }
 .up::before { content: ""; flex: none; width: .5em; height: .5em; border: solid; border-width: 0 0 1.5px 1.5px; transform: rotate(45deg); } .up span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The places of no project. No edge and no box: what lies under it is blurred most at the edge of the screen, and clears towards the page. */
+.side { position: fixed; z-index: 9; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: .25rem; width: 4.5rem; padding: 4.75rem .75rem .875rem; --to: right; }
+.side::before { content: ""; position: absolute; z-index: -1; inset: 0 -.5rem 0 0; pointer-events: none; background: color-mix(in srgb, var(--canvas) 15%, transparent); -webkit-backdrop-filter: blur(10px) saturate(1.4); backdrop-filter: blur(10px) saturate(1.4); --clears: linear-gradient(to var(--to), #000 52%, rgba(0, 0, 0, .75) 68%, rgba(0, 0, 0, .3) 84%, transparent); -webkit-mask-image: var(--clears); mask-image: var(--clears); }
+.side a { display: flex; flex: none; align-items: center; gap: .875rem; height: 3rem; padding: 0 .75rem; overflow: hidden; border-radius: 1.5rem; color: var(--muted); font-size: .9375rem; font-weight: 500; white-space: nowrap; transition: color .15s, background .15s; }
+.side a:hover, .side [aria-current] { color: var(--text); } .side [aria-current] { background: var(--soft); }
+.side a > svg { flex: none; width: 1.5rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; } .side .me { font-size: 1.5rem; } .side hr { margin: auto 0 0; border: 0; }
+.side a > span { opacity: 0; color: var(--text); }
+.side a { position: relative; } .dot { position: absolute; top: .6875rem; left: 1.5625rem; width: .625rem; height: .625rem; border-radius: 50%; background: var(--blue); box-shadow: 0 0 0 2px var(--canvas); }
+@media (min-width: 48rem) {
+  .sided { padding-inline: 4.5rem; --sides: 11rem; } .sided main { max-width: 77rem; padding-inline: 1rem; } .sided main.room { max-width: 47rem; }
+  .sided .home { left: 4.5rem; max-width: calc(50% - 14rem); } .sided .home a:first-child { position: fixed; z-index: 10; top: .875rem; left: .8125rem; } .sided > .up { margin-left: 0; }
+  .side, .side a > span { transition: width .25s var(--ease), opacity .2s; }
+  .side:has(:focus-visible), .side.open { width: 15rem; } .side:has(:focus-visible) a > span, .side.open a > span { opacity: 1; }
+  /* A finger points at nothing. */
+  @media (hover: hover) { .side:hover { width: 15rem; } .side:hover a > span { opacity: 1; } }
+  .side.open:not(:hover) { transition: none; }
+}
 
 /* A question that can't wait. It stays in sight, also where a page begins at its end. */
 .asked { position: sticky; z-index: 7; top: 4.25rem; width: fit-content; max-width: calc(100% - 2rem); margin: .75rem auto 0; text-align: center; } .asked a { display: block; padding: .5rem 1.125rem; border-radius: 22px; font-size: .9375rem; font-weight: 500; text-wrap: balance; }
 
 /* ---------- The page: one axis, everything stands on it ---------- */
-main { display: flex; flex-direction: column; gap: 4.5rem; max-width: 80rem; min-height: calc(100vh - 3.625rem); min-height: calc(100dvh - 3.625rem); margin: 0 auto; padding: 3rem 2.5rem 5rem; }
+main { display: flex; flex-direction: column; gap: 4.5rem; max-width: 80rem; min-height: calc(100vh - 3.625rem); min-height: calc(100dvh - 3.625rem - var(--under, 0rem)); margin: 0 auto; padding: 3rem 2.5rem 5rem; }
 main.room { max-width: 50rem; }
-main > .part { display: flex; flex-direction: column; gap: inherit; } main > .part:empty { display: none; } main > .part:only-child, main > .part:has(> .quiet) { flex: 1 0 auto; }
+main > .part { display: flex; flex-direction: column; gap: inherit; } main > .part:empty { display: none; } main > .part:only-child, main > .part:has(> :is(.quiet, .begin)) { flex: 1 0 auto; }
 
 /* One thing by itself, in the middle: a character */
 .quiet { display: grid; justify-items: center; margin-block: auto; text-align: center; } .quiet h1 { margin-top: 2rem; } .quiet > .primary { margin-top: 1.75rem; }
@@ -107,15 +123,18 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
 @media (scripting: none) { form:is([method=post], [data-door]) button { display: none; } }
 @media (prefers-reduced-transparency: reduce) {
   :root { --glass: #f1f1f2; } @media (prefers-color-scheme: dark) { :root { --glass: #262626; } }
-  .glass { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .glass, .side::before { -webkit-backdrop-filter: none; backdrop-filter: none; } .side::before { background: var(--canvas); }
 }
 
 /* ---------- Less room: the name first, then the bar, which stays ---------- */
 @media (max-width: 47.99rem) {
-  .home { position: static; max-width: none; margin: .5rem 4rem 0 .75rem; } .own { top: .5rem; right: .75rem; } .top { top: .5rem; margin: .375rem .75rem 0; } .places a { padding: 0 .875rem; }
+  .home { position: static; max-width: none; margin: .5rem .75rem 0; } .top { top: .5rem; margin: .375rem .75rem 0; } .places a { padding: 0 .875rem; }
   .up { position: static; max-width: min(100% - 1.5rem, 18rem); margin: 1rem .75rem -.75rem; }
   main { gap: 3.5rem; padding: 2rem 1.125rem 4rem; } .two { grid-template-columns: minmax(0, 1fr); }
   .two > li { grid-template-columns: 1.75rem minmax(0, 1fr) auto; align-items: center; padding: .4375rem 0; } .two .mark { font-size: 1.75rem; } .two p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .two :is(b, small) { display: inline; margin-right: .5rem; }
   h1 { font-size: 2rem; }
+  /* With a thumb: the places are at the bottom, and whatever else stands there is above them. */
+  .sided { --under: calc(3.5rem + env(safe-area-inset-bottom)); padding-bottom: var(--under); }
+  .side { inset: auto 0 0; flex-direction: row; justify-content: space-around; width: auto; height: var(--under); padding: .25rem .5rem 0; --to: top; } .side::before { inset: -1.25rem 0 0; } .side hr { display: none; } .side a > span { position: absolute; }
 }
 @media (max-width: 20rem) { .top { margin-inline: .25rem; } .places { flex: 1; } .places a { flex: 1 0 auto; justify-content: center; padding: 0 .25rem; } }

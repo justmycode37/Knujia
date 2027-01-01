@@ -51,6 +51,10 @@ const fn clone(path: &'static str) -> Door {
 /// The first one that fits counts.
 pub const DOORS: &[Door] = &[
     get("/", For::People),
+    get("/projects", For::People),
+    get("/notifications", For::People),
+    get("/new", For::People),
+    post("/new", For::People),
     get("/in", For::Everybody),
     get("/in/{code}", For::Everybody),
     get("/account", For::People),
@@ -92,6 +96,7 @@ pub const DOORS: &[Door] = &[
     get("/{owner}/{project}/public", For::Project(Need::Own)),
     get("/{owner}/{project}/rules", For::Project(Need::Own)),
     get("/{owner}/{project}/forget", For::Project(Need::Own)),
+    get("/{owner}/{project}/off", For::Project(Need::Own)),
     get("/{owner}/{project}/{*place}", For::Project(Need::See)),
     touch("/{owner}/{project}/forget", For::Project(Need::Own)),
     touch("/{owner}/{project}/back", For::Project(Need::Own)),
@@ -111,6 +116,9 @@ pub const DOORS: &[Door] = &[
     clone("/{owner}/{project}/info/refs"),
     clone("/{owner}/{project}/git-upload-pack"),
     clone("/{owner}/{project}/git-receive-pack"),
+    touch("/{owner}/{project}/off", For::Project(Need::Own)),
+    post("/{owner}/{project}/on", For::Project(Need::Own)),
+    touch("/{owner}/{project}/delete", For::Project(Need::Own)),
 ];
 
 impl Door {
@@ -162,7 +170,8 @@ pub fn enter(people: &People, method: &str, path: &str, who: Option<&Caller>, on
             if let Some(only) = only
                 && !place.as_ref().is_ok_and(|place| place.id == only)
             {
-                return Err(stranger());
+                // But what became of its own it may know.
+                return Err(people.is_there(only).err().filter(|e| e.is("taken_off")).unwrap_or_else(stranger));
             }
             let place = place?;
             if place.unsure && who.is_none_or(|who| who.owner != place.owner) {

@@ -4,9 +4,11 @@
 //! wrote them, and can hold anything.
 
 mod chat;
+mod mine;
 mod team;
 
 pub use chat::{About, Line, Part, Somebody, Talk};
+pub use mine::{Mine, Wanted, Word};
 pub use team::{Flow, Member, Own, Waits};
 
 pub mod about;
@@ -263,12 +265,14 @@ impl Project {
     }
 
     pub fn glance(&self) -> Result<Glance> {
-        self.read(|view| {
-            let (all, at_work) = (landed(view)?, workers(&Faces::read(view)?)?);
-            let seen = view.value("SELECT max(seen) FROM agents", ())?.flatten().unwrap_or(0);
-            Ok(Glance { changes: all.len(), last: all.first().map(|(_, at, ..)| *at), seen, at_work: at_work.into_iter().map(|w| w.face).collect() })
-        })
+        self.read(glance)
     }
+}
+
+fn glance(view: &View) -> Result<Glance> {
+    let (all, at_work) = (landed(view)?, workers(&Faces::read(view)?)?);
+    let seen = view.value("SELECT max(seen) FROM agents", ())?.flatten().unwrap_or(0);
+    Ok(Glance { changes: all.len(), last: all.first().map(|(_, at, ..)| *at), seen, at_work: at_work.into_iter().map(|w| w.face).collect() })
 }
 
 // --- Who ---

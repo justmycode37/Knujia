@@ -17,6 +17,9 @@ use std::time::Duration;
 /// Who gets through each door. Whoever adds one says it here too, in the words of this test.
 const WHO: &[(&str, &str)] = &[
     ("/", "people"),
+    ("/projects", "people"),
+    ("/notifications", "people"),
+    ("/new", "people"),
     ("/in", "everybody"),
     ("/in/{code}", "everybody"),
     ("/account", "people"),
@@ -64,6 +67,9 @@ const WHO: &[(&str, &str)] = &[
     ("/{owner}/{project}/undo", "team"),
     ("/{owner}/{project}/leave", "team"),
     ("/{owner}/{project}/away", "owner"),
+    ("/{owner}/{project}/off", "owner"),
+    ("/{owner}/{project}/on", "owner"),
+    ("/{owner}/{project}/delete", "owner"),
 ];
 
 pub struct Hub {
@@ -209,7 +215,7 @@ fn everybody_gets_through_the_doors_that_are_for_them_and_no_other() {
                 };
                 // Some of them wait, and one is enough to see that it opens. Whoever leaves or hides it changes who gets through the others.
                 // And on one's own hub there is nobody to show a project to.
-                if gets_in && (door.path.ends_with("/public") && !public || !["", "show", "fetch"].contains(command) || ["/leave", "/private"].iter().any(|end| door.path.ends_with(end))) {
+                if gets_in && (door.path.ends_with("/public") && !public || !["", "show", "fetch"].contains(command) || ["/leave", "/private", "/off"].iter().any(|end| door.path.ends_with(end))) {
                     continue;
                 }
                 let ask = |project: &str| {

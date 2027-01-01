@@ -103,6 +103,12 @@ pub fn change_places(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What [`change_places`] has put aside of a project, in `damaged`.
+pub(crate) fn set_aside(dir: &Path, project: &str) -> Vec<String> {
+    let names = std::fs::read_dir(dir.join("damaged")).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok());
+    names.filter(|name| name.rsplit_once('-').is_some_and(|(of, at)| of == project && at.bytes().all(|c| c.is_ascii_digit()))).collect()
+}
+
 /// What the housekeeping of a project knows.
 pub struct Care {
     memory: Arc<Memory>,

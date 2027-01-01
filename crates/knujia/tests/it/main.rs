@@ -5,6 +5,7 @@ mod attack;
 mod back;
 mod away;
 mod elsewhere;
+mod gone;
 #[path = "../../../hub/tests/it/hints.rs"]
 mod hints;
 mod mcp;
@@ -62,6 +63,8 @@ fn mistakes_say_what_to_do() {
     let run = |words: &[&str]| knujia(dir.path(), words, "");
     assert_eq!(run(&["comit"]), ("error: There is no command \"comit\".\nnext:\n- knujia help\n".into(), false));
     assert_eq!(run(&["land", "a"]), ("error: \"why\" is missing.\n".into(), false));
+    let (said, ok) = run(&["delete", "p"]);
+    assert!(!ok && said.contains("by its owner alone, at the end of its page About"), "{said}");
     for words in [["land", "a", "--json"], ["--json", "land", "a"]] {
         let (json, ok) = run(&words);
         assert!(!ok && json.contains("\"code\": \"bad_input\""), "{json}");

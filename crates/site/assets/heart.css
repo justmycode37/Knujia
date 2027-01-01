@@ -4,6 +4,8 @@
 .give { display: inline-block; } .give .heart { min-width: 5rem; height: 2.75rem; padding: 0 1.125rem 0 .75rem; } .give svg { width: 1.875rem; height: 1.875rem; transform-origin: 50% 90%; transition: transform .35s var(--ease); } .give .heart:hover svg { transform: scale(1.08); }
 .give :is(.awake, .asleep) { fill: none; stroke: #fff; stroke-width: 1.7; stroke-linecap: round; }
 .give [aria-pressed=false] .shape { fill: var(--active); stroke: var(--active); } .give [aria-pressed=false] .awake, .give [aria-pressed=true] .asleep { display: none; }
+.search { display: flex; align-items: center; gap: .75rem; width: 100%; max-width: 42rem; height: 3rem; margin: 0 auto -2rem; padding: 0 1.125rem; border-radius: 99px; background: var(--surface); } .search:focus-within { outline: 1px solid var(--here); outline-offset: -1px; } .none { text-align: center; }
+.search svg { flex: none; width: 1.25rem; fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; } .search input { flex: 1; min-width: 0; height: 100%; outline: 0; -webkit-appearance: none; appearance: none; } .search ::placeholder { color: var(--muted); opacity: 1; }
 /* Whose project it is, above what it says about itself */
 .front { display: flex; align-items: center; gap: .75rem; width: 100%; max-width: 42rem; margin: 0 auto; font-size: 1.125rem; } .front .me { font-size: 2.25rem; } .front p { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--muted); } .front b { font-weight: 600; color: var(--text); }
 .wide .explore { width: 100%; max-width: 42rem; margin: 0 auto; }

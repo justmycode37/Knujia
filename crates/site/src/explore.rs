@@ -8,11 +8,16 @@ use knujia_hub::profile::Listed;
 use maud::{Html, html};
 
 /// Whoever isn't signed in sees how many like it.
-pub fn explore(all: &[Listed], can_give: bool) -> Page {
+pub fn explore(all: &[Listed], search: &str, can_give: bool) -> Page {
     let list = html! {
-        @if all.is_empty() { (alone(&mark(0, "reading", "huge", None), &html! { h1 { "Nothing here is public yet." } }, "Projects that their owners show to everybody will be here.")) }
+        @if all.is_empty() && search.trim().is_empty() { (alone(&mark(0, "reading", "huge", None), &html! { h1 { "Nothing here is public yet." } }, "Projects that their owners show to everybody will be here.")) }
         @else {
             h1 class="unseen" { "Explore" }
+            form class="search" action="/explore" role="search" {
+                svg viewBox="0 0 24 24" aria-hidden="true" { path d="M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13zM15.3 15.3l4.7 4.7" {} }
+                input type="search" name="q" value=(search) placeholder="Search" aria-label="Search by name, words or person" maxlength="100" autocapitalize="none" spellcheck="false" enterkeyhint="search";
+            }
+            @if all.is_empty() { p class="lead none" role="status" { "Nothing public has that in its name or in what it says about itself." } }
             (list(all, can_give))
         }
     };

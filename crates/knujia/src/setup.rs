@@ -202,9 +202,8 @@ fn land(client: &Client, summary: &str, why: &str) -> Result<Reply> {
 }
 
 fn project_name(dir: &Path) -> String {
-    let name = dir.file_name().unwrap_or_default().to_string_lossy();
-    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_ascii_lowercase() } else { '-' }).take(50).collect();
-    Some(name.trim_matches(['-', '.', '_'])).filter(|n| !n.is_empty()).unwrap_or("project").to_string()
+    let name = knujia_hub::people::project_name(&dir.file_name().unwrap_or_default().to_string_lossy());
+    if name.is_empty() { "project".into() } else { name }
 }
 
 /// `knujia connect`: tells the agent programs on this computer about Knujia, for this project only.

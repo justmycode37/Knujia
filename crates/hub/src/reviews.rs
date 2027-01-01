@@ -76,7 +76,7 @@ fn person_of(a: &Agent) -> &str {
 }
 
 /// Whose project it is, if this is the work of somebody whom they have let in, or of an agent of theirs.
-fn host(view: &View, s: &Submission) -> Result<Option<String>> {
+pub(crate) fn host(view: &View, s: &Submission) -> Result<Option<String>> {
     let Some(author) = called::maker(view, &s.agent, &s.detail)? else { return Ok(None) };
     let mut people = view.project.people()?.into_iter();
     let owner = people.next();

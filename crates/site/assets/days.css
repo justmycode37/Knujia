@@ -14,10 +14,12 @@
 
 /* What has landed lately: a square for each, in the colour of whoever made it. They pile up from the ground, so it stands on its head */
 .pace { --gap: min(.5rem, .8vw); display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); max-width: calc(var(--columns) * 4rem); padding-top: 1.5rem; transform: scaleY(-1); }
-.pace > div { position: relative; display: grid; grid-template-columns: repeat(var(--wide), minmax(0, 1fr)); align-content: start; gap: 2px; padding: .625rem var(--gap) 0 0; border-top: 2px solid var(--active); }
+.pace > div { display: contents; }
+.pace > div > div, .pace.hours > div { position: relative; display: grid; grid-template-columns: repeat(var(--wide), minmax(0, 1fr)); align-content: start; gap: 2px; padding: .625rem var(--gap) 0 0; border-top: 2px solid var(--active); }
 .pace a { background: var(--agent); }
 .pace span { position: absolute; bottom: calc(100% + .625rem); left: 0; font-size: .8125rem; line-height: 1; color: var(--muted); white-space: nowrap; transform: scaleY(-1); }
-@media (max-width: 47.99rem) { .pace > div { grid-template-columns: repeat(var(--narrow), minmax(0, 1fr)); gap: 1px; } }
+@media (min-width: 48rem) { .pace.hours > div { display: contents; } }
+@media (max-width: 47.99rem) { .pace > div > div { grid-template-columns: repeat(var(--narrow), minmax(0, 1fr)); gap: 1px; } .pace.hours { grid-template-columns: repeat(12, minmax(0, 1fr)); } .pace.hours > div > div { display: contents; } }
 .numbers + .pace { margin-top: 2.25rem; } 
 /* Below them stands which one somebody points at. There is always room for it, so nothing moves. */
 .told { min-height: 3.25rem; margin-top: 1rem; } .told a { display: block; border-radius: 8px; } .told :is(b, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

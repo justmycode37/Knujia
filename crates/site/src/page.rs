@@ -11,6 +11,7 @@ use knujia_hub::view::clock;
 use maud::{DOCTYPE, Html, html};
 
 /// A page, before it is put into its frame.
+#[derive(Clone)]
 pub struct Page {
     pub title: String,
     /// The layout: wide, room or front.
@@ -30,8 +31,12 @@ pub struct At<'a> {
     pub who: Option<&'a str>,
     /// There is a passkey for their account that they haven't agreed to.
     pub is_asked: bool,
+    /// Only a hub on the internet has something to set.
+    pub has_settings: bool,
+    /// Somebody has said something to them that they haven't read.
+    pub has_words: bool,
     pub project: Option<&'a Found>,
-    /// "", "team", or nothing for a page that has no bar. Outside of a project there are other ones.
+    /// "", "team", or nothing for a page that is none of the places. Outside of a project there are other ones.
     pub place: Option<&'a str>,
     /// The page that this one lies below, and its name. If somebody came from another one of ours, the script leads there.
     pub up: Option<(String, String)>,
@@ -58,6 +63,12 @@ pub fn home(project: &Found) -> String {
 pub fn frame(page: &Page, at: &At) -> Html {
     let own = |kind: &str| page.own.iter().filter_map(|name| asset(&format!("{name}.{kind}"))).collect::<Vec<_>>();
     let base = at.project.map(home).unwrap_or_default();
+    let places: &[(&str, &str)] = match (at.project, at.who) {
+        (Some(_), _) => &[("", "Today"), ("chat", "Chat"), ("team", "Team"), ("about", "About")],
+        // Whoever is signed in has them on the side.
+        (None, Some(_)) => &[],
+        (None, None) => &[("", "Projects"), ("explore", "Explore")],
+    };
     harmless(html! {
         (DOCTYPE)
         html lang="en" {
@@ -77,16 +88,16 @@ pub fn frame(page: &Page, at: &At) -> Html {
                 // site.js first: it looks at what the hub has sent, before the faces move.
                 @for file in ["site.js", "marks.js"].iter().filter_map(|name| asset(name)).chain(own("js")) { script src=(file) defer {} }
             }
-            body data-live=[&at.live] {
+            body class=[at.who.map(|_| "sided")] data-live=[&at.live] {
                 a class="skip" href="#main" { "Skip to the page" }
                 div class="home" {
-                    a href="/" aria-label="Your projects" { (Html::from_already_escaped(favicon().into())) }
+                    a href="/" aria-label="Home" { (Html::from_already_escaped(favicon().into())) }
                     @if let Some(project) = at.project { a class="name" href=(base) { (project.name) } }
                 }
-                @if let Some(place) = at.place {
+                @if let Some(who) = at.who { (side(who, at)) }
+                @if let Some(place) = at.place.filter(|_| !places.is_empty()) {
                     header class="top" {
                         nav class="glass places" aria-label="Places" {
-                            @let places: &[(&str, &str)] = if at.project.is_some() { &[("", "Today"), ("chat", "Chat"), ("team", "Team"), ("about", "About")] } else { &[("", "Projects"), ("explore", "Explore")] };
                             @for &(to, word) in places {
                                 a href={ (base) @if !to.is_empty() || base.is_empty() { "/" (to) } } aria-current=[(place == to).then_some("page")] { (word) }
                             }
@@ -94,9 +105,8 @@ pub fn frame(page: &Page, at: &At) -> Html {
                     }
                 }
                 @if let Some((to, word)) = &at.up { a class="up glass" href=(to) aria-label={ "Back to " (word) } { span { (word) } } }
-                @if let Some(who) = at.who { a class="own" href={ "/" (who) } aria-current=[(at.place == Some("profile")).then_some("page")] { (me(who, "", Some("Your page"))) } }
                 // It may be somebody else's, so they hear of it wherever they are.
-                @if at.is_asked { p class="asked" { a class="glass" href="/account" { "Your account has a new passkey. Was that you?" } } }
+                @if at.is_asked && at.place != Some("account") { p class="asked" { a class="glass" href="/account" { "Your account has a new passkey. Was that you?" } } }
                 main id="main" class=(page.class) {
                     @for (name, html) in &page.parts { (part(name, html)) }
                 }
@@ -105,6 +115,29 @@ pub fn frame(page: &Page, at: &At) -> Html {
         }
     })
 }
+
+/// The places that belong to no project. They are icons, and have their names when somebody points at one.
+fn side(who: &str, at: &At) -> Html {
+    let here = |place| (at.project.is_none() && at.place == Some(place)).then_some("page");
+    let icon = |line: &str| html! { svg viewBox="0 0 24 24" aria-hidden="true" { path d=(line) {} } };
+    html! {
+        nav class="side" aria-label="Knujia" {
+            a href="/" aria-current=[here("")] { (icon(HOUSE)) span { "Home" } }
+            a href="/projects" aria-current=[here("projects")] { (icon(FOLDER)) span { "Projects" } }
+            a href="/explore" aria-current=[here("explore")] { (icon(COMPASS)) span { "Explore" } }
+            a href="/notifications" aria-current=[here("notifications")] { (icon(BELL)) @if at.has_words { i class="dot" {} } span { "Notifications" @if at.has_words { span class="unseen" { ", there are new ones" } } } }
+            hr;
+            @if at.has_settings { a href="/account" aria-current=[here("account")] { (icon(SLIDERS)) span { "Settings" } } }
+            a href={ "/" (who) } aria-current=[here("profile")] { (me(who, "", None)) span { (who) span class="unseen" { ", your page" } } }
+        }
+    }
+}
+
+const HOUSE: &str = "M4 11.5l6.6-6.4a2 2 0 0 1 2.8 0l6.6 6.4M6 10v7.5a2.5 2.5 0 0 0 2.5 2.5h7a2.5 2.5 0 0 0 2.5-2.5v-7.5";
+const FOLDER: &str = "M3.5 7.5a2.5 2.5 0 0 1 2.5-2.5h3l2.5 3h6.5a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-12a2.5 2.5 0 0 1-2.5-2.5z";
+const BELL: &str = "M6 10.5a6 6 0 0 1 12 0c0 3.5 .8 5 2 6.5h-16c1.2-1.5 2-3 2-6.5zM10 20.3h4";
+const COMPASS: &str = "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM15.5 8.5l-2 5l-5 2l2-5z";
+const SLIDERS: &str = "M3.5 8h7M16.5 8h4M13.5 5a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM3.5 16h4M13.5 16h7M10.5 13a3 3 0 1 0 0 6a3 3 0 1 0 0-6z";
 
 /// Much of a page is written by others. Whatever in it isn't seen or would turn the direction of a text
 /// around is written out, so that no title, message or name looks like another one. Except in code,

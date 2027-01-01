@@ -221,7 +221,7 @@ fn look_after(all: &All, hub: &str, turns: &Receiver<Vec<PathBuf>>) {
             kept.next = Instant::now() + if looked.is_ok() { PAUSE.min(start.elapsed() * SHARE) } else { PAUSE };
             let Err(error) = looked else { continue };
             // Trunk stands still meanwhile, and every question costs the hub something.
-            if ["asleep", "used_up", "broken", "too_often"].iter().any(|code| error.is(code)) {
+            if ["asleep", "used_up", "broken", "too_often", "taken_off", "another_project"].iter().any(|code| error.is(code)) {
                 kept.next = Instant::now() + SLEEPS;
                 continue;
             }

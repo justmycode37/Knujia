@@ -335,7 +335,9 @@ pub fn find(name: &str) -> Result<&'static Command> {
 }
 
 pub fn unknown(name: &str) -> Error {
-    err!("unknown_command", "There is no command \"{name}\".").status(404)
+    let error = err!("unknown_command", "There is no command \"{name}\".").status(404);
+    // Somebody was asked to delete the project, and no agent can.
+    if name == "delete" { error.next("A project is taken off the hub by its owner alone, at the end of its page About. This shows it to them: knujia open") } else { error }
 }
 
 /// Reads what an agent gave a command.

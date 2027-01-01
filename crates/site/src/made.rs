@@ -30,6 +30,7 @@ pub fn for_its_owner(place: &Place, for_others: bool) -> Html {
         nav class="owners" aria-label="For its owner" {
             a href={ (home(place)) "/rules" } { "Rules" }
             @if place.since.is_some() { a href={ (home(place)) "/public" } { "Everybody can see it" } } @else if for_others { a href={ (home(place)) "/public" } { "Show it to everybody" } }
+            a href={ (home(place)) "/off" } { "Take it off the hub" }
         }
     }
 }

@@ -2,6 +2,7 @@
 //! projects, `hub.db`, so that a project's own file never has to say who may open it.
 
 use crate::db::Db;
+use crate::gone::{is_over, taken_off};
 use crate::hub::{Caller, MOST_PROJECTS};
 use crate::server::log;
 use crate::team::good_name;
@@ -161,6 +162,11 @@ ALTER TABLE once ADD COLUMN used BLOB;
 -- The passkey that an invitation was made with, if no token is left that has made it. Both stay when it is used, to say
 -- who has come in through something that is thrown out.
 ALTER TABLE invitations ADD COLUMN passkey INTEGER;
+", "
+-- When its owner has taken it off the hub. 0: they want it deleted now.
+ALTER TABLE projects ADD COLUMN gone INTEGER;
+-- The address of each one that was deleted, by its hash. Folders of it may still be somewhere.
+CREATE TABLE deleted (address BLOB PRIMARY KEY);
 "];
 
 tokio::task_local! {
@@ -263,6 +269,8 @@ pub struct Place {
     pub role: Role,
     /// Its owner has to say first who may still be in: see [`People::went_back`].
     pub unsure: bool,
+    /// Since when it is off the hub. Only its owner finds it then: see `gone.rs`.
+    pub gone: Option<Millis>,
     pub(crate) file: String,
 }
 
@@ -280,6 +288,7 @@ impl Place {
 
     pub fn allow(&self, need: Need) -> Result<()> {
         match need {
+            Need::Work if self.gone.is_some() => Err(taken_off(&self.owner, &self.name)),
             Need::Work if self.role == Role::Outside => Err(err!("only_team", "Only whoever is in {} can do this.", self.address()).status(403).next(format!("Ask {} for an invitation.", self.owner))),
             Need::Own if self.role != Role::Owner => Err(err!("only_owner", "Only {} can do this.", self.owner).status(403)),
             _ => Ok(()),
@@ -582,7 +591,7 @@ impl People {
         let (owner, name) = address.split_once('/').unwrap_or((who.unwrap_or_default(), address));
         let place = self.read(|db| {
             let mut found = db.prepare_cached(
-                "SELECT id, owner, name, since, file, EXISTS (SELECT 1 FROM members WHERE project = id AND person = ?3), unsure IS NOT NULL
+                "SELECT id, owner, name, since, file, EXISTS (SELECT 1 FROM members WHERE project = id AND person = ?3), unsure IS NOT NULL, gone
                  FROM projects WHERE owner = ?1 AND name = ?2",
             )?;
             let place = found.query_row((owner, name, who), |row| {
@@ -592,16 +601,22 @@ impl People {
                     true if who == Some(&*owner) => Role::Owner,
                     true => Role::Team,
                 };
-                Ok(Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: row.get(6)?, file: row.get(4)? })
+                Ok(Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: row.get(6)?, gone: row.get(7)?, file: row.get(4)? })
             });
             Ok(place.optional()?)
         })?;
-        place.filter(|place| place.since.is_some() || place.role > Role::Outside).ok_or_else(|| no_project(address))
+        let is_seen = |place: &Place| match place.gone {
+            Some(gone) => place.role > Role::Outside && !is_over(gone),
+            None => place.since.is_some() || place.role > Role::Outside,
+        };
+        let place = place.filter(is_seen).ok_or_else(|| no_project(address))?;
+        if place.gone.is_some() && place.role < Role::Owner { Err(taken_off(&place.owner, &place.name)) } else { Ok(place) }
     }
 
     /// Whether somebody who came in a while ago is still in: with this token, and in this project.
     pub fn is_still_in(&self, token: Hash, project: i64) -> Result<()> {
         let id = self.by_hash(token).ok_or_else(stranger)?;
+        self.is_there(project)?;
         // An agent's token is gone in the moment in which its person is out.
         if id.project == Some(project) {
             return Ok(());
@@ -612,6 +627,7 @@ impl People {
     /// Whether something of theirs may still write in a project. While an agent has a token its person is in, whatever
     /// the list of people says: both go in the same moment.
     pub(crate) fn has_in(&self, project: i64, person: &str) -> Result<bool> {
+        self.is_there(project)?;
         self.read(|db| Ok(is_in(db, project, person)? || db.prepare_cached("SELECT 1 FROM tokens WHERE person = ?2 AND project = ?1 LIMIT 1")?.exists((project, person))?))
     }
 
@@ -619,12 +635,12 @@ impl People {
     pub fn projects_of(&self, person: &str) -> Result<Vec<Place>> {
         self.read(|db| {
             let mut all = db.prepare_cached(
-                "SELECT id, owner, name, since, file, unsure IS NOT NULL FROM projects JOIN members ON project = id WHERE person = ?1 AND (unsure IS NULL OR owner = ?1) ORDER BY owner <> ?1, owner, name",
+                "SELECT id, owner, name, since, file, unsure IS NOT NULL FROM projects JOIN members ON project = id WHERE person = ?1 AND gone IS NULL AND (unsure IS NULL OR owner = ?1) ORDER BY owner <> ?1, owner, name",
             )?;
             let all = all.query_map((person,), |row| {
                 let owner: String = row.get(1)?;
                 let role = if owner == person { Role::Owner } else { Role::Team };
-                Ok(Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: row.get(5)?, file: row.get(4)? })
+                Ok(Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: row.get(5)?, gone: None, file: row.get(4)? })
             })?;
             Ok(all.collect::<rusqlite::Result<_>>()?)
         })
@@ -637,9 +653,12 @@ impl People {
             fail!("bad_name", "A project's name has up to 60 small letters, digits, dots, dashes and underscores.");
         }
         self.write(|db| {
-            let known: Option<String> = db.query_row("SELECT file FROM projects WHERE owner = ?1 AND name = ?2", (owner, name), |row| row.get(0)).optional()?;
+            let known: Option<(String, Option<Millis>)> = db.query_row("SELECT file, gone FROM projects WHERE owner = ?1 AND name = ?2", (owner, name), |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
             match known {
-                Some(file) if is_there(&file) => return Err(err!("exists", "There is a project \"{name}\" already.").status(409)),
+                // Somebody had it in their hands until now.
+                Some((_, Some(at))) if is_over(at) => return Err(err!("busy", "The last project \"{name}\" of {owner} is just being deleted.").status(503).next("Try again in a moment.")),
+                Some((_, Some(_))) => return Err(err!("exists", "{owner} has taken a project \"{name}\" off this hub, and it isn't deleted yet.").status(409).next(format!("Its page, /{owner}/{name}, can bring it back or delete it now. Or give this one another name."))),
+                Some((file, _)) if is_there(&file) => return Err(err!("exists", "There is a project \"{name}\" already.").status(409)),
                 // The hub ended before it had made the file.
                 Some(_) => {}
                 None => {
@@ -815,7 +834,8 @@ pub(crate) fn hashes(db: &Connection, sql: &str, params: impl rusqlite::Params) 
 }
 
 fn insert(db: &Connection, owner: &str, name: &str, file: &str) -> Result<()> {
-    db.execute("INSERT INTO projects (owner, name, file, at) VALUES (?1, ?2, ?3, ?4)", (owner, name, file, now()))?;
+    // The time, so that none has the number of one that was deleted, also after an older copy of this file.
+    db.execute("INSERT INTO projects (id, owner, name, file, at) SELECT max(?4, ifnull(max(id) + 1, 0)), ?1, ?2, ?3, ?4 FROM projects", (owner, name, file, now()))?;
     put_in(db, db.last_insert_rowid(), owner, None)
 }
 
@@ -854,8 +874,14 @@ pub fn is_in(db: &Connection, project: i64, person: &str) -> Result<bool> {
 /// What an address of the hub itself begins with, now or some day. A person's page is at `/<username>`.
 const RESERVED: &[&str] = &[
     "about", "account", "accounts", "api", "assets", "blog", "docs", "explore", "favicon", "get", "git", "help", "home", "icon", "in", "index", "invite", "join", "legal", "login",
-    "logout", "new", "news", "p", "pricing", "privacy", "program", "projects", "robots", "search", "settings", "signin", "signup", "static", "status", "support", "terms", "well-known", "www",
+    "logout", "new", "news", "notifications", "p", "pricing", "privacy", "program", "projects", "robots", "search", "settings", "signin", "signup", "static", "status", "support", "terms", "well-known", "www",
 ];
+
+/// What a project can be called, as near as possible to what somebody calls it. Empty if nothing of that can stay.
+pub fn project_name(said: &str) -> String {
+    let name: String = said.trim().chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_ascii_lowercase() } else { '-' }).take(50).collect();
+    name.trim_matches(['-', '.', '_']).into()
+}
 
 /// Names are parts of addresses, and an agent can say `@ben` in any sentence.
 pub fn good_username(name: &str) -> Result<()> {

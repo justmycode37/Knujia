@@ -644,9 +644,8 @@ impl Project {
         remove(&copy.with_extension("new"))?;
         self.mirror()?.without(&serde_json::from_str::<HashSet<String>>(&names).unwrap_or_default())?;
         self.past.renew();
-        let aside = std::fs::read_dir(self.dir.join("damaged")).into_iter().flatten().flatten();
-        for old in aside.filter(|old| old.file_name().to_str().and_then(|name| name.rsplit_once('-')).is_some_and(|(name, at)| name == self.file && at.bytes().all(|c| c.is_ascii_digit()))) {
-            std::fs::remove_dir_all(old.path())?;
+        for old in care::set_aside(&self.dir, &self.file) {
+            std::fs::remove_dir_all(self.dir.join("damaged").join(old))?;
         }
         if !self.remove_clones()? {
             return Err(err!("busy", "Somebody is just taking a copy of it with Git.").status(503));

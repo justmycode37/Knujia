@@ -23,5 +23,5 @@
 
 /* A picture by itself is wider than the text */
 .document img { max-width: 100%; height: auto; vertical-align: middle; border-radius: 12px; } .document :is(h1, h2, h3) img { max-height: 8rem; }
-.document > .shown { width: max-content; max-width: min(64rem, 100vw - 5rem); margin: 3.5rem 0 0 50%; transform: translateX(-50%); text-align: center; } .document > .shown img { max-height: 44rem; border-radius: 26px; } .document > .shown:first-child { margin-top: 0; } .document > .shown + * { margin-top: 3.5rem; }
+.document > .shown { width: max-content; max-width: min(64rem, 100vw - var(--sides, 5rem)); margin: 3.5rem 0 0 50%; transform: translateX(-50%); text-align: center; } .document > .shown img { max-height: 44rem; border-radius: 26px; } .document > .shown:first-child { margin-top: 0; } .document > .shown + * { margin-top: 3.5rem; }
 @media (max-width: 47.99rem) { .document > h1:first-child { font-size: 2.5rem; } .document > .shown { max-width: calc(100vw - 1.5rem); margin-top: 2.5rem; } .document > .shown + * { margin-top: 2.5rem; } .document > .shown img { border-radius: 20px; } .document h2 { margin-top: 3rem; } }

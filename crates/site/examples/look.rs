@@ -79,6 +79,7 @@ async fn main() {
     ] {
         s.say(who, to, text);
     }
+    s.say("Mochi", "ben", "The backup grows by 2 GB a week. Shall it keep a week, or a month?");
     // A task that took several changes.
     let task = s.task("The site shows what a hub has, and nothing else");
     s.sql("UPDATE changes SET task = ?1 WHERE id BETWEEN 2 AND 5", &[&task]);

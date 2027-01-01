@@ -2,7 +2,7 @@
 //! gets what it should hold.
 
 use crate::open::{Memory, Open, QUIET};
-use crate::people::{Need, People, Place, no_project, stranger};
+use crate::people::{Need, People, Place, Role, no_project, stranger};
 use crate::project::{Project, Tx, View};
 use crate::{Topic, back, care, checking, db, desk, forget, landing, mind, mirror, near, reviews, running, show, taken, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
@@ -42,7 +42,7 @@ fn fits(used: u64, size: usize, free: u64) -> bool {
 }
 
 pub struct Hub {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     pub people: Arc<People>,
     /// The projects that somebody uses. One that is damaged doesn't bother the others.
     pub(crate) open: Open,
@@ -143,6 +143,7 @@ impl Hub {
     }
 
     pub fn begin(&self, owner: &str, name: &str) -> Result<Arc<Project>> {
+        self.delete_old()?;
         let place = self.people.begin(owner, name, |file| self.file(file).exists())?;
         let project = self.load(&place)?;
         project.memory.is_asked();
@@ -158,6 +159,7 @@ impl Hub {
 
     /// The same for what goes on by itself, and for whoever only listens: it doesn't stay open for them.
     pub fn reach(&self, place: &Place) -> Result<Arc<Project>> {
+        self.people.is_there(place.id).map_err(|e| if place.role == Role::Outside { no_project(&place.name) } else { e })?;
         if let Some(project) = self.is_open(&place.file) {
             return Ok(project);
         }
@@ -176,8 +178,9 @@ impl Hub {
         }
         let free = db::free(&self.dir)?;
         let most = most_room(free);
-        let own = self.people.projects_of(&place.owner)?.into_iter().filter(|own| own.owner == place.owner);
-        let used: u64 = own.map(|own| self.weight(&own.file)).sum();
+        // One that was taken off needs its room until nothing of it is left.
+        let own: Vec<String> = self.people.read(|db| Ok(db.prepare_cached("SELECT file FROM projects WHERE owner = ?1")?.query_map((&place.owner,), |row| row.get(0))?.collect::<rusqlite::Result<_>>()?))?;
+        let used: u64 = own.iter().map(|file| self.weight(file)).sum();
         let memory = self.memory(place);
         *memory.left.lock() = Some(most.saturating_sub(used));
         if fits(used, size, free) {
@@ -214,7 +217,7 @@ impl Hub {
     }
 
     fn stays(&self, project: &Project) -> bool {
-        self.origin().is_none() && project.policy().mirror.is_some()
+        self.origin().is_none() && !project.memory.off.load(Ordering::Relaxed) && project.policy().mirror.is_some()
     }
 
     /// Whether it is only open until what goes on by itself is done.
@@ -330,6 +333,8 @@ impl Hub {
             self.close(QUIET);
         }
         self.open.reach(&place.file, |memory| {
+            // Once more, now that nobody can delete it in this moment: an empty one would take its place.
+            self.people.is_there(place.id)?;
             let project = Project::open_with(memory, &place.name, &self.file(&place.file))?;
             project.list(&self.people, place.id, &place.owner)?;
             Ok(project)
@@ -348,13 +353,15 @@ impl Hub {
         Ok(names)
     }
 
-    /// What the data of all projects are called.
+    /// What the data of all projects are called that are on the hub.
     pub fn projects(&self) -> Result<Vec<String>> {
         let mut names = vec![];
         for entry in std::fs::read_dir(&self.dir)? {
             names.extend(entry?.file_name().to_str().and_then(|name| name.strip_suffix(".db")).map(String::from));
         }
         names.sort_unstable();
+        let gone: BTreeSet<String> = self.people.read(|db| Ok(db.prepare_cached("SELECT file FROM projects WHERE gone IS NOT NULL")?.query_map((), |row| row.get(0))?.collect::<rusqlite::Result<_>>()?))?;
+        names.retain(|name| !gone.contains(name));
         Ok(names)
     }
 }

@@ -11,7 +11,7 @@ use knujia_core::time::Millis;
 use knujia_core::{Error, Hash, Result, err};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -47,6 +47,10 @@ pub struct Memory {
     pub(crate) lands: AtomicBool,
     /// How much more may come from another repository at once, if there is a limit.
     pub(crate) left: Mutex<Option<u64>>,
+    /// Which project it is, also if another one had its name: the hash of its first change.
+    pub(crate) first: OnceLock<Hash>,
+    /// Its owner has taken it off the hub, so what goes on by itself ends.
+    pub(crate) off: AtomicBool,
     /// When somebody last asked for it.
     pub(crate) asked: Mutex<Option<Instant>>,
     /// Its history comes in right now.
@@ -57,6 +61,8 @@ pub struct Memory {
     pub(crate) told: Mutex<Option<(ChangeId, u64)>>,
     /// When something in line may no longer have to wait for somebody, because they are gone.
     pub(crate) look_again: Mutex<Option<Instant>>,
+    /// Whether somebody has words here that are meant for them and that they haven't read, and up to which ring of the bell that holds.
+    pub(crate) has_words: Mutex<HashMap<String, (u64, bool)>>,
     answered: Mutex<Answered>,
     /// What everybody would see, without the past and with it, and at which change that was.
     pub(crate) ahead: Mutex<[Option<Arc<Ahead>>; 2]>,
@@ -172,6 +178,20 @@ impl Open {
     /// Whether a computer runs something for one of them.
     pub fn is_busy(&self) -> bool {
         self.slots().iter().any(|slot| slot.memory.computers.is_busy())
+    }
+
+    /// Does something with the files of a project that nobody has in their hands, and forgets what the hub knew about
+    /// it. Says no if somebody has it.
+    pub fn without(&self, file: &str, work: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let slot = self.slot(file);
+        let Some(mut place) = slot.project.try_lock() else { return Ok(false) };
+        *place = place.take().and_then(|project| Arc::try_unwrap(project).err());
+        if place.is_some() {
+            return Ok(false);
+        }
+        work()?;
+        self.slots.lock().remove(file);
+        Ok(true)
     }
 
     pub fn all(&self) -> Vec<Arc<Project>> {

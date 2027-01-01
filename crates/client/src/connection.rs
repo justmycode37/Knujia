@@ -3,7 +3,7 @@
 
 use crate::line::{Address, Line};
 use crate::local;
-use knujia_core::{Error, Result, VERSION, err, plug};
+use knujia_core::{Error, Hash, Result, VERSION, err, plug};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -55,6 +55,9 @@ pub struct Connection {
     is_checked: AtomicBool,
     /// What the hub said last.
     version: Mutex<String>,
+    /// Which project it is used for, if anybody knows that yet: see [`crate::desk::first`]. The hub refuses whoever means
+    /// another one that had the same name.
+    pub(crate) project: Mutex<Option<Hash>>,
 }
 
 /// Its status, its body, and the version of the hub that it is from.
@@ -75,7 +78,7 @@ impl Connection {
         }
         Ok(Connection {
             hub: hub.into(), address: Address::of(hub)?, now_at: Mutex::default(), token: token.into(), is_persons: false, idle: Mutex::default(),
-            is_checked: AtomicBool::new(false), version: Mutex::default(),
+            is_checked: AtomicBool::new(false), version: Mutex::default(), project: Mutex::default(),
         })
     }
 
@@ -260,8 +263,9 @@ impl Connection {
     fn send_to(&self, to: &Address, method: &str, path: &str, headers: &str, body: &[u8], patience: Duration) -> io::Result<Answer> {
         // Whoever asks where the hub is needn't say who they are.
         let token = if method == "GET" { self.wakes() } else { format!("authorization: Bearer {}\r\n", self.token) };
+        let project = self.project.lock().unwrap_or_else(PoisonError::into_inner).map_or_else(String::new, |first| format!("x-knujia-project: {first}\r\n"));
         let slash = if path.is_empty() || path.starts_with('?') { "" } else { "/" };
-        let head = format!("{method} /api{slash}{path} HTTP/1.1\r\nhost: {}\r\n{token}content-type: application/octet-stream\r\n{headers}content-length: {}\r\n\r\n", to.host(), body.len());
+        let head = format!("{method} /api{slash}{path} HTTP/1.1\r\nhost: {}\r\n{token}{project}content-type: application/octet-stream\r\n{headers}content-length: {}\r\n\r\n", to.host(), body.len());
         let idle = {
             let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
             idle.retain(|(at, since, _)| !at.is_safe || since.elapsed().is_ok_and(|since| since < FRESH));

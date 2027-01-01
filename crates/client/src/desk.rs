@@ -38,6 +38,20 @@ const BUSY: Duration = Duration::from_secs(120);
 
 /// Where a directory keeps what belongs to it.
 const DESK: &str = ".knujia/desk";
+const FIRST: &str = "project";
+
+/// Which project a directory is from, by the hash of its first change, if it has ever heard that. What is in the
+/// directory must never get into another one that has the same name by now.
+pub fn first(dir: &Path) -> Option<Hash> {
+    serde_json::from_slice(&Own::open(dir, DESK.as_ref()).ok()?.read(FIRST).ok()?).ok()
+}
+
+/// A person wants the directory in the project that is there now.
+pub fn forget_first(dir: &Path) {
+    if let Ok(own) = Own::open(dir, DESK.as_ref()) {
+        own.remove(FIRST);
+    }
+}
 
 /// Where the files lie that messages show, and how many bytes of them stay. Whoever asks for an older one gets it again.
 const SHOWN: &str = ".knujia/shown";
@@ -187,6 +201,7 @@ impl Desk {
             }),
         };
         let folder = place(dir)?.sealing(sealing);
+        *link.project.lock().unwrap_or_else(PoisonError::into_inner) = first(dir);
         let computer = local::home().ok().and_then(|home| checks::number(&home)).unwrap_or_default();
         let receipts = Receipts::new(hub, project)?;
         Ok(Desk { receipts, folder, link, project: project.into(), computer, got: Slips::new(dir, ".knujia/desk/got"), read: Slips::new(dir, ".knujia/desk/read"), later: Later::new(dir), left_out: Mutex::default(), gone: Mutex::default(), in_the_open: Mutex::default(), kept: Mutex::default(), gate: Gate::new(hub, project)? })
@@ -225,6 +240,8 @@ impl Desk {
     }
 
     fn lock(&self, errand: &Errand) -> Result<Locked<'_>> {
+        // The person may have connected it again.
+        *self.link.project.lock().unwrap_or_else(PoisonError::into_inner) = first(self.folder.root());
         self.folder.lock(if errand.aside { Duration::ZERO } else if errand.quick { at_once() / 4 } else { BUSY })
     }
 
@@ -878,7 +895,13 @@ impl Desk {
         if !got.is_empty() {
             headers += &format!("x-knujia-got: {}\r\n", got.join(","));
         }
-        let answer = unpack(&self.post(command, &headers, &pack(request, contents)?, wait)?).map_err(|e| self.link.explain(e))?;
+        let answer: (Response, _) = unpack(&self.post(command, &headers, &pack(request, contents)?, wait)?).map_err(|e| self.link.explain(e))?;
+        let mut project = self.link.project.lock().unwrap_or_else(PoisonError::into_inner);
+        if project.is_none() && let Some(first) = answer.0.project {
+            Own::make(self.folder.root(), DESK.as_ref())?.write(FIRST, &serde_json::to_vec(&first)?)?;
+            *project = Some(first);
+        }
+        drop(project);
         self.got.remove(&got);
         let (response, _): &(Response, Blobs) = &answer;
         // Only these bring something into line, whatever the hub says. What a reviewer has repaired runs on their side.

@@ -635,6 +635,7 @@ impl Server {
                 }
                 let opened = server.hub.open.new_ones();
                 server.hub.close(open::QUIET);
+                server.hub.delete_old().unwrap_or_else(|e| server.said("deleting", &e));
                 Ok(opened)
             });
             for project in opened.await.map_err(|e| self.said("hub", &e)).unwrap_or_default() {
@@ -712,7 +713,7 @@ impl Server {
             let (says, mut said_so) = oneshot::channel();
             let until = self.ends.subscribe();
             std::thread::spawn(move || {
-                let done = this.run_line(&|| *until.borrow());
+                let done = this.run_line(&|| *until.borrow() || this.memory.off.load(Ordering::Relaxed));
                 drop(this);
                 _ = says.send(done);
             });
@@ -779,7 +780,7 @@ impl Server {
             let (server, is_first) = (self.clone(), failed.is_none());
             let work = move || {
                 // While its history comes in there is nothing to do for it, and all of this would wait for that.
-                let run = || if this.memory.is_ready().is_ok() { f(&this, &|| *server.ends.borrow()) } else { Ok(()) };
+                let run = || if this.memory.is_ready().is_ok() { f(&this, &|| *server.ends.borrow() || this.memory.off.load(Ordering::Relaxed)) } else { Ok(()) };
                 let done = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err(err!("internal", "It broke.")));
                 let is_done = done.is_ok();
                 server.went(&this, what, done);

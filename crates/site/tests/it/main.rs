@@ -9,6 +9,7 @@ mod strangers;
 #[path = "../../src/marks.rs"]
 mod marks;
 mod about;
+mod off;
 mod days;
 mod live;
 
@@ -56,6 +57,11 @@ impl Site {
         let hub = Arc::new(Hub::open(home.path()).unwrap());
         hub.people.home("ben").unwrap();
         Site { app: router(hub.clone()).layer(Extension(Person(Some(ben())))), hub, home }
+    }
+
+    /// The same hub, for whoever isn't signed in.
+    fn without(&self) -> Site {
+        Site { app: router(self.hub.clone()).layer(Extension(Person(None))), hub: self.hub.clone(), home: tempfile::tempdir().unwrap() }
     }
 
     async fn send(&self, request: Request<Body>) -> Response {
@@ -157,7 +163,7 @@ async fn today_shows_what_landed_and_says_how_much_of_it_is_new() {
     let made = s.made("opus-1", "It is fast\nFor everybody.", json!({ "text": "2 ms", "before": { "text": "1.4 s" } }), now());
     let page = site.get("/ben/p").await.text;
     // The squares above of it name what they stand for.
-    let squares = page.split_once("class=\"pace\"").unwrap().1;
+    let squares = page.split_once("class=\"pace hours\"").unwrap().1;
     // Of 81 in one hour each stands for three.
     assert!(squares.contains("aria-label=\"opus-1: Thing 1 works\" data-at=\"") && squares.contains("data-lines=\"0 0\" data-more=\"2\""), "{}", &squares[..2000]);
     let page = page.split_once(">Landed<").unwrap().1;
@@ -179,7 +185,7 @@ async fn whoever_is_not_signed_in_sees_what_is_public_and_who_made_it() {
     let made = s.holds(&[("README.md", b"# Tides\n\nWhen to swim, <b>on every</b> beach.\n")]);
     s.sql("UPDATE agents SET owner = 'ben'", &[]);
     s.project.count(&|| false).unwrap();
-    let stranger = Site { app: router(site.hub.clone()).layer(Extension(Person(None))), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
+    let stranger = site.without();
     let nothing = stranger.get("/ben").await;
     assert_eq!((nothing.status.as_u16(), &nothing.text), (401, &stranger.get("/nobody").await.text), "a stranger hears who is here");
     assert!(seen(&stranger.get("/explore").await.text).contains("Nothing here is public yet."));
@@ -190,9 +196,14 @@ async fn whoever_is_not_signed_in_sees_what_is_public_and_who_made_it() {
     assert_eq!(stranger.post("/ben/tides/heart", "likes=true").await.status, 401);
 
     let page = stranger.get("/explore").await.text;
-    assert!(page.contains("ben/tides") && page.contains("When to swim, on every beach<") && !page.contains("diary") && !page.contains("<form") && !page.contains("href=\"/ben\""), "{page}");
+    assert!(page.contains("ben/tides") && page.contains("When to swim, on every beach<") && !page.contains("diary") && !page.contains("/heart\"") && !page.contains("href=\"/ben\""), "{page}");
     let page = site.get("/explore").await.text;
     assert!(page.contains("action=\"/ben/tides/heart\"") && page.contains("aria-pressed=\"true\"") && page.contains("href=\"/ben\""), "{page}");
+    for (search, finds) in [("SWIM+beach", true), ("%40ben", true), ("sea", false), ("diary", false), ("%3Cb%3E", false)] {
+        let page = stranger.get(&format!("/explore?q={search}")).await.text;
+        assert!(page.contains("href=\"/ben/tides\"") == finds && page.contains("Nothing public") != finds && page.contains("name=\"q\"") && !page.contains("<b>\""), "{search}: {page}");
+    }
+    assert_eq!(stranger.get_as("/explore?q=sea", "*/*").await.text.trim(), "");
     // Its address opens for everybody, with what it says about itself, and nothing else of it.
     let eve = || Extension(Person(Some(Caller { name: "eve".into(), owner: "eve".into(), person: true, ..Caller::default() })));
     let eve = Site { app: router(site.hub.clone()).layer(eve()), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
@@ -591,8 +602,8 @@ async fn the_team_shows_what_each_has_contributed_since_the_beginning() {
     let page = site.get("/ben/p/team").await.text;
     // An old day is on the page of its year.
     assert!(page.contains(&format!("&amp;day={}#day", today - 400)) && page.contains(&format!("/kim?day={}#day", today - 3)), "{page}");
-    assert!(page.contains("kim: 2 changes") && page.contains(">+1<") && page.contains("/ben/p/chat/M1\"") && seen(&page).contains("Waits for ben"), "{page}");
-    assert_eq!(page.matches("tabindex=\"0\"").count(), 3, "one stop for each chart");
+    assert!(page.contains("aria-label=\"kim: 2 of 4 changes, ") && page.contains(">+1<") && page.contains("/ben/p/chat/M1\"") && seen(&page).contains("Waits for ben"), "{page}");
+    assert_eq!(page.matches("class=\"pace").count(), 3, "everybody, and each of them");
     // At home there is nobody to invite yet, and it says why.
     assert!(seen(&page).contains("This needs a hub on the internet."), "{page}");
 }
@@ -1211,6 +1222,7 @@ async fn an_account_shows_everything_that_opens_it() {
     assert_eq!((page.matches("data-door=\"shut\"").count(), page.contains("<i>"), page.contains("data-agrees")), (4, false, false), "{page}");
     assert!(!page.contains("data-door=\"agree\""), "nobody could say yes");
     assert!(page.contains("href=\"/kim/boat/team\""), "where she sends him away");
+    assert!(page.contains("<a href=\"/account\" aria-current=\"page\">"), "{page}");
     // After something was thrown out, it asks about whoever came in through it, and about nobody else.
     assert!(!page.contains("Send away"));
     let ids: Vec<_> = people.ways_in("kim").unwrap().iter().filter(|way| way.kind == "invitation").map(|way| way.id.to_string()).collect();
@@ -1264,7 +1276,7 @@ async fn whose_project_it_is_sends_people_away_and_invites_them_on_a_hub_for_oth
     assert!(page.contains("value=\"kim\"") && !page.contains("value=\"ben\"") && page.contains("data-touch") && page.contains("data-project=\"ben/boat\""), "{page}");
     let page = hers.get("/ben/boat/team").await.text;
     assert!(page.contains("<h2>kim</h2>") && !page.contains("/away") && !page.contains("Invite"), "{page}");
-    assert!(site.get("/ben").await.text.contains("href=\"/account\"") && !hers.get("/ben").await.text.contains("href=\"/account\""));
+    assert!(site.get("/ben").await.text.contains("href=\"/account\""));
 
     assert!(hers.get("/").await.text.contains("/ben/boat\""));
     // Before somebody is invited, one reads what they get.
@@ -1290,7 +1302,7 @@ async fn whose_project_it_is_sends_people_away_and_invites_them_on_a_hub_for_oth
     assert_eq!(hers.post("/ben/boat/leave", "").await.text, "/ben/boat");
 
     // What everybody may see says what it is to whoever shows a link to it. It is a program, and doesn't ask for a page.
-    let stranger = Site { app: router(site.hub.clone()).layer(Extension(Person(None))), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
+    let stranger = site.without();
     for (path, name) in [("/ben/boat", "ben/boat"), ("/", "Knujia")] {
         let request = Request::get(path).header(header::USER_AGENT, "Slackbot-LinkExpanding 1.0").header(header::ACCEPT, "*/*").body(Body::empty()).unwrap();
         let page = read(stranger.send(request).await).await.text;
@@ -1329,4 +1341,101 @@ async fn every_page_has_one_headline_for_whoever_hears_it() {
         assert_eq!((html.matches("<h1").count(), html.matches("Was that you?</h").count()), (1, n), "{html}");
         people.add_passkey("ben", NewPasskey { name: &[n as u8], key: b"k", label: "browser: an iPhone" }, Hash::of(computer.as_bytes())).unwrap();
     }
+}
+
+#[tokio::test]
+async fn whoever_is_signed_in_finds_the_places_on_the_side_of_every_page() {
+    let site = Site::new();
+    let made = Story::new(&site.hub, "p", &[]).holds(&[("README.md", b"# It\n")]);
+    let sides = |page: &str| (page.matches("class=\"side\"").count(), page.contains("href=\"/account\""));
+    for path in ["/", "/explore", "/ben", "/ben/p", "/ben/p/chat", &format!("/ben/p/{made}"), "/nobody/there"] {
+        assert_eq!(sides(&site.get(path).await.text), (1, false), "{path}");
+    }
+    assert!(site.get("/explore").await.text.contains("<a href=\"/explore\" aria-current=\"page\">"));
+    site.hub.set_origin("https://hub.example");
+    for path in ["/in", "/nobody/there", "/ben/p/team"] {
+        assert_eq!(sides(&site.get(path).await.text), (1, true), "{path}");
+    }
+    let stranger = site.without();
+    for path in ["/", "/in", "/explore", "/nobody/there"] {
+        assert_eq!(sides(&stranger.get(path).await.text).0, 0, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn home_shows_what_waits_and_what_is_new_until_somebody_has_seen_to_it() {
+    let site = Site::new();
+    let home = async || seen(&site.get("/").await.text);
+    let story = Story::new(&site.hub, "boat", &["Fig", "Kiwi"]);
+    assert!(home().await.contains("Nothing is new, and nothing waits for you.") && site.get("/").await.text.contains("class=\"project\""));
+    story.made("Fig", "It floats", Value::Null, now() - HOUR);
+    story.say("Fig", "ben", "Red or blue?");
+    story.say("Fig", "Kiwi", "Does it rain?");
+    for _ in 0..2 {
+        let page = site.get("/").await.text;
+        let text = seen(&page);
+        assert!(text.contains("Red or blue?") && !text.contains("rain") && page.contains("href=\"/ben/boat/chat/M1\"") && text.contains("It floats") && text.contains("1 new change"), "{text}");
+    }
+    site.get("/ben/boat").await;
+    story.sql("UPDATE looks SET at = at - 1800001", &[]);
+    story.say("ben", "M1", "Blue.");
+    let text = home().await;
+    assert!(!text.contains("Red or blue?") && !text.contains("It floats") && text.contains("Nothing is new"), "{text}");
+    story.work("Kiwi", Some(story.task("Sails")), None);
+    assert!(home().await.contains("1 agent at work"));
+    assert!(site.get("/projects").await.text.contains("href=\"/ben/boat\""));
+}
+
+#[tokio::test]
+async fn whoever_is_named_or_answered_finds_it_until_it_is_read() {
+    let site = Site::new();
+    let [boat, sea] = ["boat", "sea"].map(|name| Story::new(&site.hub, name, &["Fig", "Kiwi"]));
+    let has_dot = async || site.get("/projects").await.text.contains("class=\"dot\"");
+    assert!(seen(&site.get("/notifications").await.text).contains("Nobody has said anything to you yet."));
+    boat.say("Fig", "", "Everybody: it rains.");
+    boat.say("Fig", "Kiwi", "Only for you.");
+    assert!(!has_dot().await);
+    boat.say("ben", "", "The sails are red now.");
+    boat.say("Kiwi", "M3", "I like them.");
+    sea.say("Fig", "ben", "The tide is high.");
+    boat.sql("UPDATE messages SET at = at - 1000", &[]);
+    assert!(has_dot().await);
+    let page = site.get("/notifications").await.text;
+    let text = seen(&page);
+    let at = |words: &str| text.find(words).unwrap_or_else(|| panic!("{words}: {text}"));
+    assert!(at("The tide is high.") < at("I like them.") && at("Kiwi answered you") > 0, "{text}");
+    assert!(!text.contains("it rains") && !text.contains("Only for you") && !page.contains("class=\"dot\""), "{text}");
+    assert!(page.contains("href=\"/ben/boat/chat/M4\"") && page.contains("href=\"/ben/sea/chat/M1\"") && page.matches("class=\"new\"").count() == 2, "{page}");
+    assert!(!has_dot().await && !site.get("/notifications").await.text.contains("class=\"new\""));
+    // Whoever reads it in the chat has read it too.
+    sea.say("Fig", "ben", "And now it is low.");
+    assert!(has_dot().await);
+    site.get("/ben/sea/chat").await;
+    assert!(!has_dot().await);
+}
+
+#[tokio::test]
+async fn a_new_project_begins_with_a_name_and_then_waits_for_agents() {
+    let site = Site::new();
+    for page in ["/", "/projects"] {
+        assert!(site.get(page).await.text.contains("href=\"/new\""), "{page}");
+    }
+    assert!(site.get("/new").await.text.contains("action=\"/new\""));
+    for nothing in ["", "++", "%C3%BC"] {
+        assert_eq!(site.post("/new", &format!("name={nothing}")).await.status, 400, "{nothing}");
+    }
+    let begun = site.post("/new", "name=+My+Boat!").await;
+    assert_eq!((begun.status.as_u16(), &*begun.text), (200, "/ben/my-boat"));
+    let again = site.post("/new", "name=my-boat").await;
+    assert!(again.status == 409 && again.text.contains("already"), "{}", again.text);
+    let line = "mkdir my-boat &amp;&amp; cd my-boat &amp;&amp; ~/.knujia/bin/knujia init my-boat";
+    let page = site.get("/ben/my-boat").await.text;
+    assert!(page.contains(line) && page.contains("data-live"), "{page}");
+    site.hub.people.find("my-boat", Some("ben")).and_then(|place| site.hub.enter(&place)).unwrap().meet(&Caller { name: "Fig".into(), model: "m".into(), owner: "ben".into(), ..Caller::default() }, true).unwrap();
+    let page = site.get("/ben/my-boat").await.text;
+    assert!(!page.contains(line) && page.contains("Nothing has landed yet."), "{page}");
+    // On a hub on the internet the line has a code in it, which the script asks for.
+    site.hub.set_origin("https://hub.example");
+    site.post("/new", "name=sea").await;
+    assert!(site.get("/ben/sea").await.text.contains("data-project=\"ben/sea\""));
 }

@@ -43,6 +43,7 @@ mod desk;
 pub mod doors;
 pub mod guests;
 pub mod forget;
+pub mod gone;
 pub mod hub;
 pub mod landing;
 mod meant;

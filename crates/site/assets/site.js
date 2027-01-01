@@ -63,6 +63,13 @@ function keep(old, fresh) {
     if (list) { $('.older-fold', d)?.replaceWith(list); if (opened.dataset.loaded) d.dataset.loaded = opened.dataset.loaded; }
   });
 }
+// Whoever presses a place on the side still points at it on the next page, so it is open there from the beginning.
+const side = $('.side');
+if (side && sessionStorage.side) {
+  side.classList.add('open');
+  addEventListener('pointermove', () => side.classList.remove('open'), { once: true });
+}
+addEventListener('pagehide', () => { if (side?.matches(':hover') && matchMedia('(hover: hover)').matches) sessionStorage.side = 1; else delete sessionStorage.side; });
 // How long ago something was: it goes on by itself, and is right wherever on earth it is read.
 const words = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }), SPANS = [['day', 86400], ['hour', 3600], ['minute', 60]];
 const ago = (el = document) => $$('time[data-at]', el).forEach((t) => {
@@ -74,7 +81,7 @@ live(ago); setInterval(() => ago(), 3e4);
 // Where somebody came from is known by its name, and the way back leads there, to the same spot. Whoever came from
 // elsewhere, or whose browser doesn't say, gets to the page above, as it stands in the HTML.
 const up = $('.up');
-if (up || $('.places')) sessionStorage[location.pathname] = document.title.replace(/ · [^·]*$/, '');
+if (up || $('.places, .side')) sessionStorage[location.pathname] = document.title.replace(/ · [^·]*$/, '');
 const before = up && document.referrer.startsWith(`${location.origin}/`) && window.navigation?.entries().slice(0, navigation.currentEntry?.index ?? 0).findLast(({ url }) => url && new URL(url).pathname !== location.pathname);
 const where = before && sessionStorage[new URL(before.url).pathname];
 if (where) {
@@ -149,7 +156,9 @@ document.addEventListener('submit', async (e) => {
     ...('touch' in form.dataset && !localStorage.knujia && await touch(form.action, body)),
   } }))().catch((e) => e);
   form.isUnderWay = false;
-  if (answer.ok) return form.action.endsWith('/leave') ? location.assign(await answer.text()) : form.action.endsWith('/back') ? back(form) : form.action.endsWith('/public') ? location.assign(location.pathname) : form.action.endsWith('/rules') ? location.replace(form.action) : /\/(private|looked|away|forget)$/.test(form.action) ? location.reload() : form.dispatchEvent(new CustomEvent('done', { detail: sent }));
+  // It is off the hub, or there again, or nothing of it is left: its address says which.
+  if (answer.ok && /\/(off|on|delete)$/.test(form.action)) return location.assign(form.action.replace(/\/\w+$/, ''));
+  if (answer.ok) return /\/(leave|new)$/.test(form.action) ? location.assign(await answer.text()) : form.action.endsWith('/back') ? back(form) : form.action.endsWith('/public') ? location.assign(location.pathname) : form.action.endsWith('/rules') ? location.replace(form.action) : /\/(private|looked|away|forget)$/.test(form.action) ? location.reload() : form.dispatchEvent(new CustomEvent('done', { detail: sent }));
   // Something has landed since they have read what they show to everybody.
   if (answer.status === 409 && form.action.endsWith('/public')) return location.assign(`?past=${sent.get('past')}&seen=${sent.get('seen')}`);
   const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Try it again.</p>');

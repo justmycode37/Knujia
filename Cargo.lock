@@ -539,6 +539,7 @@ dependencies = [
  "knujia-client",
  "knujia-code",
  "knujia-core",
+ "knujia-folder",
  "knujia-git",
  "libc",
  "memchr",

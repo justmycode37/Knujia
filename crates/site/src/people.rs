@@ -35,6 +35,11 @@ pub fn me(name: &str, class: &str, label: Option<&str>) -> Html {
     }
 }
 
+/// A place that nobody has yet.
+pub fn nobody() -> Html {
+    html! { i class="me nobody" aria-hidden="true" { svg viewBox="0 0 24 24" { path d=(CURVE) {} path class="letter" d="M12 7.8V16.2M7.8 12H16.2" stroke-width="2" {} } } }
+}
+
 /// The colour of what somebody made.
 pub fn thread(name: &str, n: Option<u32>) -> &'static str {
     n.map_or_else(|| colour(name).0, marks::colour)

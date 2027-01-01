@@ -13,9 +13,8 @@ use maud::{Html, html};
 /// So many of somebody's agents stand next to each other.
 const CAST: usize = 24;
 
-/// `mine` for whoever looks at their own, and whether their account has a page: on a hub on the internet. `zone` is where they are, `chosen` a day with what happened on it.
-pub fn person(p: &Profile, shown: &Shown, chosen: Option<(i64, &Day)>, mine: Option<bool>, today: i64, zone: i64) -> Page {
-    let is_mine = mine.is_some();
+/// `is_mine` for whoever looks at their own. `zone` is where they are, `chosen` a day with what happened on it.
+pub fn person(p: &Profile, shown: &Shown, chosen: Option<(i64, &Day)>, is_mine: bool, today: i64, zone: i64) -> Page {
     let since = day(p.since, zone);
     // The numbers are about what the squares show.
     let had: Vec<_> = p.days.iter().filter(|(day, _)| shown.days.contains(day)).collect();
@@ -30,7 +29,7 @@ pub fn person(p: &Profile, shown: &Shown, chosen: Option<(i64, &Day)>, mine: Opt
     let head = html! {
         header class="person" {
             a href=(home) aria-label={ (p.name) ", the last twelve months" } { (me(&p.name, "huge", None)) }
-            div { h1 { (p.name) } p class="lead" { "Here since " (inside(since, today)) } @if mine == Some(true) { p class="lead" { a href="/account" { "Your account" } } } }
+            div { h1 { (p.name) } p class="lead" { "Here since " (inside(since, today)) } }
             @if !p.days.is_empty() { dl class="numbers" {
                 div { dt { "Contributions in " (when) } dd { (count(all)) } }
                 @if added + removed > 0 { div { dt { "Lines" } dd { (lines(added, removed)) } } }

@@ -150,7 +150,7 @@ fn places(text: &str) -> Vec<Range<usize>> {
 }
 
 /// A text without the names that it begins with.
-fn without_names(text: &str) -> &str {
+pub(crate) fn without_names(text: &str) -> &str {
     let mut rest = text;
     while let Some((_, more)) = rest.split_once(' ').filter(|(word, _)| word.starts_with('@')) {
         rest = more;
@@ -534,10 +534,11 @@ pub fn forgotten(view: &View, who: &str) -> Result<Vec<String>> {
     waiting(view, who)?.iter().take(3).map(|m| line(view, m, who, MOST_OF_OLD)).collect()
 }
 
-/// These questions, the newest first.
+/// These questions, the newest first. Nobody else tells a person of one that they haven't read.
 pub fn waiting(view: &View, who: &str) -> Result<Vec<Message>> {
     let mut open: Vec<Message> = view.all(
-        "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.read IS NOT NULL AND r.rank <= ?2
+        "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.rank <= ?2
+           AND (r.read IS NOT NULL OR ?1 IN (SELECT name FROM agents WHERE person))
            AND (EXISTS (SELECT 1 FROM tasks WHERE state IN ('open', 'taken')) OR messages.at >= (SELECT coalesce(max(updated), 0) FROM tasks))
          ORDER BY messages.id DESC",
         (who, rank::ANSWER),

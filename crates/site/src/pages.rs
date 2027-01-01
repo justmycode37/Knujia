@@ -4,6 +4,7 @@ use crate::about::about;
 use crate::change::{change, handed};
 use crate::chat;
 use crate::code::code;
+use crate::coming;
 use crate::days;
 use crate::made::for_its_owner;
 use crate::marks::mark;
@@ -130,11 +131,11 @@ pub fn page(project: &Project, found: &Found, who: &Caller, place: &Place, since
     let base = home(found);
     let visit = Visit { who, base: &base, since: found.begins() };
     match place {
-        Place::Today => today(project, &base, since),
+        Place::Today => today(project, found, &base, since, for_others),
         Place::Chat(at) => chat::page(project, &base, &who.name, *at),
         Place::Pointed(id, n) => chat::pointed(project, &base, *id, *n),
         Place::Fold(from, to) => chat::fold_page(project, &base, &who.name, *from, *to),
-        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "today", "made", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?, project.flow()?.as_ref()))], foot: None }),
+        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "days", "today", "made", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?, project.flow()?.as_ref()))], foot: None }),
         Place::About(path) => {
             let whole = format!("about/{path}");
             // A document is drawn. Anything else is there only if a folder has that name.
@@ -160,12 +161,13 @@ pub fn row(face: &Face, does: &str, changes: usize) -> Html {
 
 // --- Today ---
 
-fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
+fn today(project: &Project, found: &Found, base: &str, since: Millis, for_others: bool) -> Result<Page> {
     let (t, team) = (project.today(since)?, project.team()?);
+    let is_empty = t.done.is_empty() && team.at_work.is_empty() && team.free.is_empty();
     Ok(Page {
         title: format!("Today · {}", project.name),
         class: "wide",
-        own: &["today", "change", "days", "numbers", "door"],
+        own: if is_empty { &["first", "today", "door"] } else { &["today", "change", "days", "numbers", "door"] },
         parts: vec![
             ("trouble", html! {
                 // What only the owner of this computer can do something about. It goes away by itself.
@@ -174,7 +176,7 @@ fn today(project: &Project, base: &str, since: Millis) -> Result<Page> {
             }),
             ("pace", html! { @if !t.done.is_empty() { h1 class="unseen" { "Today" } } (days::pace(base, &project.pace(now(), zone(now()))?)) }),
             ("work", at_work(&team, &t.waiting)),
-            ("news", if t.done.is_empty() { quiet(&team) } else { news(base, &t) }),
+            ("news", if is_empty { coming::agents(found, for_others) } else if t.done.is_empty() { quiet(&team) } else { news(base, &t) }),
         ],
         foot: None,
     })
@@ -279,11 +281,14 @@ fn quiet(team: &Team) -> Html {
 
 /// Whoever is at work in a project stands on it.
 pub fn projects(all: &[(Option<Glance>, Found)], who: &str) -> Page {
-    let list = html! {
+    Page { title: "Projects · Knujia".into(), class: "wide", own: &["first"], parts: vec![("projects", html! { a class="primary add" href="/new" { "New project" } (cards(all, who)) })], foot: None }
+}
+
+pub fn cards(all: &[(Option<Glance>, Found)], who: &str) -> Html {
+    html! {
         h1 class="unseen" { "Your projects" }
         ul class="projects" { @for (glance, found) in all { li { (project(glance.as_ref(), found, who)) } } }
-    };
-    Page { title: "Projects · Knujia".into(), class: "wide", own: &["first"], parts: vec![("projects", list)], foot: None }
+    }
 }
 
 fn project(glance: Option<&Glance>, found: &Found, who: &str) -> Html {
@@ -354,6 +359,7 @@ pub fn no_projects(address: Option<&str>, has_computer: bool) -> Page {
                 Some(_) => { p class="lead" { "Connect the computer with your files." } a class="primary" href="/in" { "Connect a computer" } }
                 None => p class="lead" { "Type knujia init in a folder, and it is one." },
             }
+            a class=(if address.is_some() { "rest" } else { "primary" }) href="/new" { "New project" }
         }
     };
     Page { title: "Knujia".into(), class: "room", own: &["today", "first", "door"], parts: vec![("door", whole)], foot: None }

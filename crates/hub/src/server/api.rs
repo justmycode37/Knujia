@@ -46,6 +46,8 @@ const FETCHED: usize = 8 << 20;
 const NAME: usize = 200;
 /// The header of a program that only looks whether there is something, by itself.
 pub(super) const QUIET: &str = "knujia-quiet";
+/// Which project a folder is from: see [`Hub::is_meant`].
+const MEANT: &str = "x-knujia-project";
 /// It was made while the hub was away.
 const LATE: &str = "x-knujia-late";
 
@@ -141,8 +143,8 @@ impl Server {
                 self.turn_of(token, move |server| server.projects(&by.who.name, &body)).await
             }
             ["join"] => {
-                let body = self.receive(head, body, BODY).await?;
-                self.turn_of(token, move |server| server.join(&by.who.name, &body, token)).await
+                let (body, meant) = (self.receive(head, body, BODY).await?, text(&head.headers, MEANT).to_string());
+                self.turn_of(token, move |server| server.join(&by.who.name, &body, token, &meant)).await
             }
             _ => Err(nothing_here()),
         }
@@ -261,7 +263,7 @@ impl Server {
         }
     }
 
-    fn join(&self, person: &str, body: &[u8], by: Hash) -> Result<Option<Vec<u8>>> {
+    fn join(&self, person: &str, body: &[u8], by: Hash, meant: &str) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Args {
             project: String,
@@ -279,6 +281,7 @@ impl Server {
         }
         let place = self.hub.people.find(&project, Some(person))?;
         place.allow(Need::Work)?;
+        self.hub.is_meant(&place, meant)?;
         self.hub.has_room(&place, body.len())?;
         let who = self.hub.enter(&place)?.join(&Newcomer { name, model, program: client, session, owner: person.into(), person: false })?;
         let token = self.hub.people.let_in(place.id, &who, by)?;
@@ -291,7 +294,11 @@ impl Server {
             fail!("bad_input", "The id of a call has up to 100 letters.");
         }
         let what = what.to_string();
-        let memory = self.hub.memory(&place);
+        let (memory, meant) = (self.hub.memory(&place), text(&head.headers, MEANT).to_string());
+        if !meant.is_empty() && memory.first.get().is_none_or(|first| first.to_string() != meant) {
+            let place = place.clone();
+            self.turn(move |server| server.hub.is_meant(&place, &meant)).await?;
+        }
         let body = self.receive(head, body, FILES).await?;
         if let Ok(minutes) = text(&head.headers, "x-knujia-zone").parse() {
             memory.presence.is_in(&by.who.name, minutes);
@@ -554,7 +561,7 @@ impl Asking {
         let landed = back::along(&project, &self.knows, self.forgotten, self.desk.as_ref(), &mut answer)?;
         let note = back::note(&project, self.forgotten)?.map(|note| (Hash::of(&note), note));
         answer.blobs.extend(note.clone());
-        let body = pack(&Answered { note: note.map(|(hash, _)| hash), reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty(), landed, forgotten: project.read(forget::last)? }, &answer.blobs)?;
+        let body = pack(&Answered { note: note.map(|(hash, _)| hash), reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty(), landed, forgotten: project.read(forget::last)?, project: Some(hub.first(&self.place)?) }, &answer.blobs)?;
         Ok((Ready { body, since, until: answer.until }, self))
     }
 }

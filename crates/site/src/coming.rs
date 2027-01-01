@@ -11,7 +11,7 @@ fn waiting() -> Html {
     mark(0, "waiting", "huge", None)
 }
 
-fn page(title: &str, figure: &Html, content: &Html) -> Page {
+pub fn page(title: &str, figure: &Html, content: &Html) -> Page {
     let whole = html! { section class="begin" { (figure) (content) p class="trouble" data-trouble role="alert" hidden {} } };
     Page { title: title.into(), class: "room", own: &["first", "door"], parts: vec![("door", whole)], foot: None }
 }
@@ -66,6 +66,37 @@ pub fn enter(code: &str, whose: &str, who: Option<&str>) -> Page {
     })
 }
 
+/// A new project begins with its name. Its page then says how agents come in.
+pub fn new_project(is_far: bool) -> Page {
+    page("New project", &waiting(), &html! {
+        h1 { label for="name" { "What is your new project called?" } }
+        form method="post" action="/new" {
+            input id="name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="50" required autofocus;
+            button class="primary" { "Begin" }
+        }
+        p class="lead" {
+            "Are its files there already? "
+            @if is_far { a href="/in" { "Connect the computer that has them." } } @else { "Type knujia init in their folder, and they are a project, with all that Git knows of them." }
+        }
+    })
+}
+
+/// A project in which nobody has worked yet. It is live, so it goes on by itself.
+pub fn agents(found: &Found, is_far: bool) -> Html {
+    html! {
+        section class="begin" {
+            (waiting())
+            h1 { "Now connect your agents to " (found.name) "." }
+            p class="lead" { "Give this to one of them, or type it in a terminal, in the folder where your projects are." }
+            @if is_far { p class="line" data-line data-project=(found.address()) { code { "…" } } }
+            @else { p class="line" { code { "mkdir " (found.name) " && cd " (found.name) " && ~/.knujia/bin/knujia init " (found.name) } } }
+            button class="primary" data-copy { "Copy" }
+            p class="lead" { @if is_far { "It works once, within ten minutes. " } "This page goes on by itself as soon as one of them works here." }
+            p class="trouble" data-trouble role="alert" hidden {}
+        }
+    }
+}
+
 /// The line for a computer. The script puts it there, because it has a code in it that is only for this moment.
 pub fn computer(project: Option<&str>) -> Page {
     page("Your computer", &html! { img src="/favicon.svg" alt=""; }, &html! {
@@ -74,7 +105,7 @@ pub fn computer(project: Option<&str>) -> Page {
         p class="line" data-line data-project=[project] { code { "…" } }
         button class="primary" data-copy { "Copy" }
         p class="lead" { "It works once, within ten minutes." }
-        p { a href="/" { "Go to your projects" } }
+        p { a href="/projects" { "Go to your projects" } }
         p { a href="/account" { "What opens your account" } }
     })
 }

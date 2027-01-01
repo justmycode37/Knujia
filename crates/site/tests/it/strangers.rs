@@ -21,17 +21,17 @@ use std::time::{Duration, Instant};
 const SECRET: &str = "marzipan";
 
 /// Kim's project with a file in it that is on trunk, Ben and his Bob, who are in it too, and Eve, who isn't.
-struct Town {
-    hub: Hub,
-    kim: String,
-    ben: String,
-    eve: String,
-    ann: String,
-    bob: String,
+pub struct Town {
+    pub hub: Hub,
+    pub kim: String,
+    pub ben: String,
+    pub eve: String,
+    pub ann: String,
+    pub bob: String,
 }
 
 impl Town {
-    fn new() -> Town {
+    pub fn new() -> Town {
         let hub = Hub::new();
         let people = &hub.server.hub.people;
         let kim = hub.server.person("kim", None).unwrap();
@@ -46,7 +46,7 @@ impl Town {
         town
     }
 
-    fn command(&self, who: &str, project: &str, name: &str, args: Value) -> Answer {
+    pub fn command(&self, who: &str, project: &str, name: &str, args: Value) -> Answer {
         self.hub.ask("POST", &format!("/api/p/{project}/{name}"), &token(who), &json!({ "args": args }).to_string())
     }
 
@@ -107,7 +107,7 @@ impl Town {
         hub.send_away(&hub.people.find("p", Some("kim")).unwrap(), &kim(), person).unwrap();
     }
 
-    fn soon(&self, what: &str, is_there: impl Fn() -> bool) {
+    pub fn soon(&self, what: &str, is_there: impl Fn() -> bool) {
         let begun = Instant::now();
         while !is_there() {
             assert!(begun.elapsed() < Duration::from_secs(60), "{what}: not within a minute");
@@ -117,12 +117,12 @@ impl Town {
 }
 
 /// Kim at the site.
-fn kim() -> Caller {
+pub fn kim() -> Caller {
     Caller { name: "kim".into(), owner: "kim".into(), person: true, ..Caller::default() }
 }
 
 /// What the site gives a browser for this token.
-fn cookie(token: &str) -> String {
+pub fn cookie(token: &str) -> String {
     format!("cookie: knujia={}\r\n", Hash::of(token.as_bytes()))
 }
 

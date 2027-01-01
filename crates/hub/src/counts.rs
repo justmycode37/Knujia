@@ -104,7 +104,7 @@ impl People {
     /// What somebody and their agents have landed, by day with the oldest first, and by project.
     pub fn contributed(&self, person: &str, by: Option<&str>) -> Result<(Vec<(i64, Sum)>, HashMap<i64, Sum>)> {
         let sql = "SELECT day, d.project, iif(m.person IS NULL, open_changes, changes) AS n, iif(m.person IS NULL, open_added, added), iif(m.person IS NULL, open_removed, removed)
-                   FROM days d LEFT JOIN members m ON m.project = d.project AND m.person = ?2 WHERE d.person = ?1 AND n > 0 ORDER BY day";
+                   FROM days d JOIN projects p ON p.id = d.project AND p.gone IS NULL LEFT JOIN members m ON m.project = p.id AND m.person = ?2 WHERE d.person = ?1 AND n > 0 ORDER BY day";
         self.read(|db| {
             let mut all = db.prepare_cached(sql)?;
             let mut rows = all.query((person, by))?;

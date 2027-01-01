@@ -125,6 +125,12 @@ pub fn inside(day: i64, today: i64) -> String {
     if today - day < 2 { said(day, today).to_lowercase() } else { said(day, today) }
 }
 
+/// "23 Dec", where there is little room.
+pub fn brief(day: i64) -> String {
+    let (_, month, day) = date(day);
+    format!("{day} {}", &MONTHS[month as usize - 1][..3])
+}
+
 /// The first of January.
 fn first_of(year: i64) -> i64 {
     let before = year - 1;
@@ -159,7 +165,7 @@ pub fn pace(base: &str, pace: &Pace) -> Html {
     let each = most.div_ceil(HIGH * wide).max(1);
     let label = |n: usize| {
         let at = pace.begins + pace.each * n as i64;
-        if hours { format!("{}:00", at.div_euclid(3_600_000).rem_euclid(24)) } else { let (_, month, day) = date(at.div_euclid(86_400_000)); format!("{day} {}", &MONTHS[month as usize - 1][..3]) }
+        if hours { format!("{}:00", at.div_euclid(3_600_000).rem_euclid(24)) } else { brief(at.div_euclid(86_400_000)) }
     };
     if most == 0 {
         return html! {};
@@ -168,17 +174,20 @@ pub fn pace(base: &str, pace: &Pace) -> Html {
         dl class="numbers" { div { dt { @if hours { "Changes since yesterday" } @else { "Changes in " (pace.columns.len()) " days" } } dd { (count(pace.count())) } }
             @if pace.lines != (0, 0) { div { dt { "Lines" } dd { (lines(pace.lines.0, pace.lines.1)) } } }
         }
-        div class="pace" style={ (format!("--columns:{};--wide:{wide};--narrow:{}", pace.columns.len(), wide - 1)) } {
-            @for (n, column) in pace.columns.iter().enumerate() {
-                // What somebody points at stays the same square when something lands.
-                div data-key={ "at " (pace.begins + pace.each * n as i64) } {
-                    // days.js says more of each as soon as somebody points at it, and with keys all of them are one stop.
-                    @for some in column.chunks(each) {
-                        @let square = &some[0];
-                        a href={ (base) "/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) ": " (short(&square.title, LONG)) } data-at=(square.at) data-lines={ (square.added) " " (square.removed) } data-more=[(some.len() > 1).then(|| some.len() - 1)] {}
+        // On a phone two hours are one column, or nobody would see the squares.
+        div class={ "pace" @if hours { " hours" } } style={ (format!("--columns:{};--wide:{wide};--narrow:{}", pace.columns.len(), wide - 1)) } {
+            @for (i, two) in pace.columns.chunks(2).enumerate() {
+                div { @for (n, column) in (2 * i..).zip(two) {
+                    // What somebody points at stays the same square when something lands.
+                    div data-key={ "at " (pace.begins + pace.each * n as i64) } {
+                        // days.js says more of each as soon as somebody points at it, and with keys all of them are one stop.
+                        @for some in column.chunks(each) {
+                            @let square = &some[0];
+                            a href={ (base) "/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) ": " (short(&square.title, LONG)) } data-at=(square.at) data-lines={ (square.added) " " (square.removed) } data-more=[(some.len() > 1).then(|| some.len() - 1)] {}
+                        }
+                        @if n % (if hours { 4 } else { 7 }) == 0 && n + 3 < pace.columns.len() { span { (label(n)) } }
                     }
-                    @if n % (if hours { 4 } else { 7 }) == 0 && n + 3 < pace.columns.len() { span { (label(n)) } }
-                }
+                } }
             }
         }
         div class="told" { p class="lead" { "Every square is " @if each == 1 { "one change" } @else { (count(each).to_lowercase()) " changes" } ", in the colour of whoever made it." } }

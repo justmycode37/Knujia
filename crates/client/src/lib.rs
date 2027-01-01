@@ -484,6 +484,7 @@ impl Client {
             }
         }
         let link = Connection::of_person(hub, &person_token(hub)?)?;
+        *link.project.lock().unwrap_or_else(PoisonError::into_inner) = desk::first(&self.project_dir);
         Ok(serde_json::from_slice(&link.post("join", "", &serde_json::to_vec(&args)?, Duration::ZERO)?)?)
     }
 }
@@ -718,6 +719,7 @@ impl Person {
     /// From now on this directory belongs to the project.
     pub fn settle_in(&self, name: &str, dir: &Path) -> Result<()> {
         local::make_key()?;
+        keeper::agents(dir).chain([dir.into()]).for_each(|dir| desk::forget_first(&dir));
         Config { hub: self.hub.clone(), project: name.into(), agent: None, token: None }.write(&dir.canonicalize()?)
     }
 }

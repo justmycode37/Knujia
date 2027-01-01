@@ -15,6 +15,7 @@ mod door;
 mod errors;
 mod killed;
 mod forget;
+mod gone;
 mod guards;
 mod hints;
 mod landing;

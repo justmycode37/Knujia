@@ -1,10 +1,10 @@
 //! Who makes a project: what each has contributed over its whole life, what they are on, and what waits for them.
 
-use crate::days::{inside, latest, of_somebody, said};
+use crate::days::{brief, inside, latest, of_somebody, said};
 use crate::made;
 use crate::page::{count, home, lines, many};
 use crate::pages::{row, some, some_of};
-use crate::people::{look, thread};
+use crate::people::{look, nobody, thread};
 use knujia_core::time::{day, now, zone};
 use knujia_hub::people::{Place as Found, Role};
 use knujia_hub::view::{Flow, Member, Waits};
@@ -14,26 +14,27 @@ use maud::{Html, html};
 const AGENTS: usize = 5;
 const AT_WORK: usize = 3;
 const WAITS: usize = 2;
-/// Of a column one reads so many names.
-const NAMED: usize = 6;
+/// The highest pile has about so many squares.
+const SQUARES: usize = 10;
 /// A chart has at most so many columns, and a new project begins with a few empty ones.
-const COLUMNS: i64 = 60;
+const COLUMNS: i64 = 40;
 const FEWEST: i64 = 14;
 
 pub fn team(found: &Found, who: &str, members: &[Member], flow: Option<&Flow>) -> Html {
     let time = Time::of(members);
-    let most = members.iter().flat_map(|m| time.columns(&m.days)).map(|c| c.n).max().unwrap_or(0);
+    let each = each(&time, members);
+    let says = html! { "Every square is " @if each == 1 { "one change" } @else { "about " (count(each)) " changes" } ", in the colour of whoever made it, and every pile is " (time.word()) "." };
     html! {
         h1 class="unseen" { "Team" }
-        @if members.iter().filter(|m| !m.days.is_empty()).count() > 1 { (everybody(&time, members)) }
+        @if members.iter().filter(|m| !m.days.is_empty()).count() > 1 { section { h2 { "Changes" } (piles(&time, each, members, &says)) } }
         @if let Some(flow) = flow { (flowing(flow)) }
-        div class="people" { @for m in members { (member(found, who, m, &time, most)) } }
+        div class="people" { @for m in members { (member(found, who, m, &time, each)) } }
     }
 }
 
-fn member(found: &Found, who: &str, m: &Member, time: &Time, most: i64) -> Html {
+fn member(found: &Found, who: &str, m: &Member, time: &Time, each: usize) -> Html {
     let base = home(found);
-    let name = m.person.as_ref().map_or("", |face| &face.name);
+    let name = name(m);
     // Whose project it is stays in it. Others can go, or be sent.
     let way_out = match found.role {
         _ if !m.is_in || name == found.owner => None,
@@ -54,7 +55,7 @@ fn member(found: &Found, who: &str, m: &Member, time: &Time, most: i64) -> Html 
                 @if !agents.is_empty() { div class="pushed" role="img" aria-label=(many(agents.len(), "agent")) { (made::row(&agents, AGENTS, AGENTS, true)) } }
                 @if let Some((to, word)) = way_out { form method="post" action={ (base) "/" (to) } data-touch { input type="hidden" name="person" value=(name); button class="quiet-link" { (word) span class="unseen" { ": " (name) } } } }
             }
-            @if !m.days.is_empty() { (one(time, m, most)) }
+            @if !m.days.is_empty() { (piles(time, each, std::slice::from_ref(m), &html! {})) }
             @if !at_work.is_empty() { h3 { "At work" } (some_of(&at_work, AT_WORK, name)) }
             @if !m.waits.is_empty() { (waits(&base, name, &m.waits)) }
         }
@@ -143,74 +144,66 @@ impl Time {
         if self.each == 1 { said(from, self.today) } else { format!("{} to {}", said(from, self.today), inside(from + self.each - 1, self.today)) }
     }
 
-    fn chart(&self, label: &str, class: &str, columns: &Html) -> Html {
-        html! {
-            div class={ "bars " (class) } role="group" aria-label=(label) {
-                div style={ "--columns:" (self.columns) } { (columns) }
-                p aria-hidden="true" { span { (said(self.begins, self.today)) } span { "Today" } }
-            }
-        }
+    fn word(&self) -> &'static str {
+        match self.each { 1 => "a day", 7 => "a week", 28 => "four weeks", _ => "a year" }
     }
 }
 
-/// How high `n` is, of `most`. Whatever there is can be seen.
-fn high(n: i64, most: i64) -> String {
-    format!("{:.1}", (n as f64 / most.max(1) as f64 * 100.0).max(2.5))
+/// So many changes are one square, the same in all charts of the page.
+fn each(time: &Time, members: &[Member]) -> usize {
+    let days: Vec<(i64, i64)> = members.iter().flat_map(|m| m.days.iter().copied()).collect();
+    (time.columns(&days).iter().map(|c| c.n).max().unwrap_or(0) as usize).div_ceil(SQUARES).max(1)
 }
 
-/// Everybody on top of each other, whoever made the most at the bottom.
-fn everybody(time: &Time, members: &[Member]) -> Html {
-    let all: Vec<(&str, &str, Vec<Column>)> = members.iter().filter(|m| !m.days.is_empty()).map(|m| {
-        let name = m.person.as_ref().map_or("", |face| &face.name);
-        (name, if name.is_empty() { "var(--muted)" } else { thread(name, None) }, time.columns(&m.days))
-    }).collect();
-    let sums: Vec<i64> = (0..time.columns as usize).map(|at| all.iter().map(|(.., columns)| columns[at].n).sum()).collect();
-    let most = sums.iter().copied().max().unwrap_or(0);
-    let last = sums.iter().rposition(|n| *n > 0);
-    let called = |name: &str| if name.is_empty() { "others".to_string() } else { name.into() };
-    let columns = html! {
-        @for (at, sum) in sums.iter().enumerate() {
-            @let who: Vec<_> = all.iter().filter(|(.., columns)| columns[at].n > 0).collect();
-            div {
-                @for (nth, (name, colour, columns)) in who.iter().enumerate() {
-                    @let bar = html! { i style={ "--agent:" (colour) } {} };
-                    @let n = columns[at].n;
-                    @if name.is_empty() { span class="bar" style={ "--h:" (high(n, most)) } { (bar) } }
-                    @else { a class="bar" href=(of_somebody(name, columns[at].best.0, time.today)) style={ "--h:" (high(n, most)) } tabindex=(if nth == 0 && Some(at) == last { "0" } else { "-1" }) aria-label={ (time.told(at)) ", " (name) ": " (many(n as usize, "change")) } { (bar) } }
-                }
-                small aria-hidden="true" { b { (time.told(at)) } " " @if *sum == 0 { "nothing" } @else { (many(*sum as usize, "change")) ": " (who.iter().take(NAMED).map(|(name, _, columns)| format!("{} {}", called(name), count(columns[at].n as usize))).collect::<Vec<_>>().join(", ")) @if who.len() > NAMED { " and " (many(who.len() - NAMED, "other")) } } }
+/// Piles of squares as on Today, whoever made the most at the bottom. days.js says more of each.
+fn piles(time: &Time, each: usize, members: &[Member], says: &Html) -> Html {
+    let all: Vec<(&str, Vec<Column>)> = members.iter().filter(|m| !m.days.is_empty()).map(|m| (name(m), time.columns(&m.days))).collect();
+    let columns = time.columns as usize;
+    let named = if columns > 24 { 8 } else { 4 };
+    html! {
+        div class="pace weeks" style={ "--columns:" (columns) ";--wide:2;--narrow:1" } {
+            @for at in 0..columns {
+                @let sum: i64 = all.iter().map(|(_, columns)| columns[at].n).sum();
+                div { div {
+                    @for (name, columns) in all.iter().filter(|(_, columns)| columns[at].n > 0) {
+                        @let c = &columns[at];
+                        @for _ in 0..((c.n as usize + each / 2) / each).max(1) {
+                            @if name.is_empty() { i {} }
+                            @else { a href=(of_somebody(name, c.best.0, time.today)) tabindex="-1" style={ "--agent:" (thread(name, None)) } aria-label={ (name) ": " (count(c.n as usize)) @if c.n < sum { " of " (count(sum as usize)) } (if sum == 1 { " change, " } else { " changes, " }) (time.told(at)) } {} }
+                        }
+                    }
+                    @if at % named == 0 && at + 3 < columns { span { (brief(time.begins + time.each * at as i64)) } }
+                } }
             }
         }
-    };
-    html! { section class="everybody" { h2 { "Changes" } (time.chart("Changes of everybody over time", "", &columns)) } }
+        div class="told" { p class="lead" { (says) } }
+    }
 }
 
-/// One person's, as high as everybody else's for the same number.
-fn one(time: &Time, m: &Member, most: i64) -> Html {
-    let name = m.person.as_ref().map_or("", |face| &face.name);
-    let all = time.columns(&m.days);
-    let last = all.iter().rposition(|c| c.n > 0);
-    let columns = html! {
-        @for (at, c) in all.iter().enumerate() {
-            @let says = html! { small { b { (time.told(at)) } " " @if c.n == 0 { "nothing" } @else { (many(c.n as usize, "change")) } } };
-            @if c.n == 0 || name.is_empty() { div aria-hidden="true" { @if c.n > 0 { span class="bar" style={ "--h:" (high(c.n, most)) } { i {} } } (says) } }
-            @else { a href=(of_somebody(name, c.best.0, time.today)) tabindex=(if Some(at) == last { "0" } else { "-1" }) { span class="bar" style={ "--h:" (high(c.n, most)) } { i {} } (says) } }
-        }
-    };
-    html! { div style={ "--agent:" (if name.is_empty() { "var(--muted)" } else { thread(name, None) }) } { (time.chart(&format!("Changes of {} over time", if name.is_empty() { "others" } else { name }), "small", &columns)) } }
+/// Nothing for those whose person nobody knows.
+fn name(m: &Member) -> &str {
+    m.person.as_ref().map_or("", |face| &face.name)
 }
 
 // --- More people ---
+
+/// One more place behind everybody. What it takes comes after the press.
+fn place() -> Html {
+    html! { summary { (nobody()) "Invite somebody" } }
+}
 
 /// The link comes from the script, because it is a key.
 pub fn invite(found: &Found, sealed: &[String]) -> Html {
     html! {
         section class="invite" {
             form data-door="invite" data-project=(found.address()) {
-                button class="primary" { "Invite somebody" }
-                p class="lead" {
-                    "Whoever is in " (found.name) " reads all of it, also what was before, and can change what your agents run."
-                    @if !sealed.is_empty() { " They also get the values in " (some(sealed)) "." }
+                details {
+                    (place())
+                    p class="lead" {
+                        "Whoever is in " (found.name) " reads all of it, also what was before, and can change what your agents run."
+                        @if !sealed.is_empty() { " They also get the values in " (some(sealed)) "." }
+                    }
+                    button class="primary" { "Make a link for them" }
                 }
             }
             div hidden {
@@ -229,8 +222,8 @@ pub fn alone_here() -> Html {
     html! {
         section class="invite" {
             details {
-                summary { span class="primary" { "Invite somebody" } span class="lead" { "This needs a hub on the internet. Yours is only on this computer." } }
-                p class="lead" { "To get one, say this to your agent:" }
+                (place())
+                p class="lead" { "This needs a hub on the internet. Yours is only on this computer. To get one, say this to your agent:" }
                 p class="line" { "Set up a Knujia hub for others on a server of mine. " code { "knujia help serve" } " and “A hub for others” in Knujia’s README say how." }
             }
         }

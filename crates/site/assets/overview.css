@@ -1,0 +1,7 @@
+/* ---------- Home: what waits, and each project in which something happens ---------- */
+#home > h1 { padding-top: 3rem; text-align: center; } #notifications h1 { margin-bottom: 1.5rem; } .new { position: relative; } .new::before { content: ""; position: absolute; top: 1.5rem; left: -1.125rem; width: .5rem; height: .5rem; border-radius: 50%; background: var(--blue); }
+:is(#home, #notifications) section:not(.quiet) { width: 100%; max-width: 50rem; margin: 0 auto; }
+.news > header { align-items: center; justify-content: space-between; margin-bottom: .75rem; } .news h2 { margin: 0; }
+.busy { display: flex; align-items: center; color: var(--muted); } .busy :is(.mark, .me) { font-size: 1.5rem; } .busy .mark + .mark { margin-left: .125rem; } .busy small { margin-left: .625rem; white-space: nowrap; }
+.sum { display: flex; gap: .75rem; margin-top: .375rem; padding-left: 3.25rem; color: var(--muted); font-size: .9375rem; } .sum a:hover, .busy:hover small { color: var(--text); }
+@media (max-width: 47.99rem) { .news > header { flex-wrap: wrap; gap: .25rem .75rem; } }

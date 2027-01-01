@@ -19,6 +19,8 @@ use std::collections::HashMap;
 const LATELY: Millis = 30 * 24 * 3_600_000;
 /// So many projects are on one page.
 const MANY: i64 = 60;
+/// So many words of a search count.
+const WORDS: usize = 8;
 /// So many projects one page opens, to look for agents or for what was done on a day.
 const OPENED: usize = 8;
 /// So many changes of one day are on a page.
@@ -53,7 +55,7 @@ pub type Day = Vec<(Place, Vec<(Landed, Option<(i64, i64)>)>)>;
 
 const LISTED: &str = "SELECT p.id, p.owner, p.name, p.since, p.file, EXISTS (SELECT 1 FROM members WHERE project = p.id AND person = ?1) AS own,
      p.says, (SELECT count(*) FROM hearts WHERE project = p.id) AS hearts, EXISTS (SELECT 1 FROM hearts WHERE project = p.id AND person = ?1)
-   FROM projects p WHERE (p.since IS NOT NULL OR own)";
+   FROM projects p WHERE p.gone IS NULL AND (p.since IS NOT NULL OR own)";
 
 /// The first two parameters are who looks, and one more.
 fn listed(db: &Connection, rest: &str, by: Option<&str>, params: impl Params) -> Result<Vec<Listed>> {
@@ -65,17 +67,20 @@ fn listed(db: &Connection, rest: &str, by: Option<&str>, params: impl Params) ->
             true if by == Some(&*owner) => Role::Owner,
             true => Role::Team,
         };
-        let place = Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: false, file: row.get(4)? };
+        let place = Place { id: row.get(0)?, owner, name: row.get(2)?, since: row.get(3)?, role, unsure: false, gone: None, file: row.get(4)? };
         Ok(Listed { place, says: row.get(6)?, hearts: row.get::<_, i64>(7)? as usize, is_liked: row.get(8)? })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 impl People {
-    /// Public projects, those that got the most hearts lately first.
-    pub fn explore(&self, by: Option<&str>) -> Result<Vec<Listed>> {
-        let order = "AND p.since IS NOT NULL ORDER BY (SELECT count(*) FROM hearts WHERE project = p.id AND at > ?2) DESC, hearts DESC, p.id DESC LIMIT ?3";
-        self.read(|db| listed(db, order, by, (by, now() - LATELY, MANY)))
+    /// Public projects, those that got the most hearts lately first. Every word of `search` has to be in the name, in
+    /// what the project says about itself, or in the name of whose it is.
+    pub fn explore(&self, by: Option<&str>, search: &str) -> Result<Vec<Listed>> {
+        let words: Vec<String> = search.split_whitespace().take(WORDS).map(|word| word.trim_start_matches('@').to_lowercase()).collect();
+        let words = serde_json::to_string(&words)?;
+        let order = "AND p.since IS NOT NULL AND NOT EXISTS (SELECT 1 FROM json_each(?4) WHERE instr(lower(p.owner || '/' || p.name || ' ' || p.says), value) = 0) ORDER BY (SELECT count(*) FROM hearts WHERE project = p.id AND at > ?2) DESC, hearts DESC, p.id DESC LIMIT ?3";
+        self.read(|db| listed(db, order, by, (by, now() - LATELY, MANY, words)))
     }
 
     /// The same about a single one.
@@ -102,7 +107,7 @@ impl Hub {
     pub fn profile(&self, name: &str, by: Option<&str>) -> Result<Profile> {
         let (at, projects, likes) = self.people.read(|db| {
             let sql = "SELECT at FROM people WHERE name = ?1
-                       AND (?2 IS NOT NULL OR EXISTS (SELECT 1 FROM members m JOIN projects p ON p.id = m.project WHERE m.person = ?1 AND p.since IS NOT NULL))";
+                       AND (?2 IS NOT NULL OR EXISTS (SELECT 1 FROM members m JOIN projects p ON p.id = m.project WHERE m.person = ?1 AND p.since IS NOT NULL AND p.gone IS NULL))";
             let at: Option<Millis> = db.query_row(sql, (name, by), |row| row.get(0)).optional()?;
             let at = at.ok_or_else(|| err!("not_found", "Nobody here is called {}.", short(name, 40)).status(404))?;
             let projects = listed(db, "AND p.id IN (SELECT project FROM members WHERE person = ?2) ORDER BY p.id DESC", by, (by, name))?;

@@ -236,7 +236,7 @@ impl People {
                 "SELECT 0, id, label, at, at, NULL, NULL, NULL, 0 FROM tokens WHERE person = ?1 AND project IS NULL
                  UNION ALL SELECT 1, k.id, k.label, k.at, k.since, NULL, t.id, t.label, 0 FROM passkeys k LEFT JOIN tokens t ON t.hash = k.via WHERE k.person = ?1
                  UNION ALL SELECT 2, i.id, p.owner || '/' || p.name, i.at, i.until, i.guest, NULL, NULL,
-                   EXISTS (SELECT 1 FROM members WHERE project = i.project AND person = i.guest) FROM invitations i JOIN projects p ON p.id = i.project
+                   EXISTS (SELECT 1 FROM members WHERE project = i.project AND person = i.guest) FROM invitations i JOIN projects p ON p.id = i.project AND p.gone IS NULL
                    WHERE i.inviter = ?1 AND (i.guest IS NOT NULL OR i.until > ?2)
                  ORDER BY 4 DESC, 1, 2 DESC",
             )?;
@@ -462,7 +462,7 @@ fn invitation(db: &Connection, code: Hash) -> Result<Invitation> {
 
 fn invitations(db: &Connection, code: Hash, which: &str, guest: &str) -> Result<Option<Invitation>> {
     let found = db.query_row(
-        &format!("SELECT i.inviter, p.owner || '/' || p.name, p.id FROM invitations i LEFT JOIN projects p ON p.id = i.project WHERE i.hash = ?1 AND i.until > ?2 AND {which}"),
+        &format!("SELECT i.inviter, p.owner || '/' || p.name, p.id FROM invitations i LEFT JOIN projects p ON p.id = i.project WHERE i.hash = ?1 AND i.until > ?2 AND p.gone IS NULL AND {which}"),
         (code, now(), guest),
         |row| Ok(Invitation { by: row.get(0)?, project: row.get::<_, Option<String>>(1)?.zip(row.get(2)?) }),
     );
