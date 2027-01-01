@@ -151,3 +151,13 @@ async function ahead() {
 }
 if (rules && location.hash) ahead().catch(trouble);
 if (rules) addEventListener('hashchange', () => location.reload());
+
+// --- From GitHub: whatever is still on its way is asked for again, and what somebody writes beside it stays ---
+(async () => {
+  for (let moves; (moves = document.querySelector('[data-moves]'));) {
+    await new Promise((done) => setTimeout(done, document.hidden ? 5e3 : 700));
+    const text = await fetch(location.href, { headers: { accept: 'text/html' } }).then((answer) => answer.text(), () => '');
+    const now = new DOMParser().parseFromString(text, 'text/html').getElementById(moves.id);
+    if (now && now.outerHTML !== moves.outerHTML) moves.replaceWith(now);
+  }
+})();

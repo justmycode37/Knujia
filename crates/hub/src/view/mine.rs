@@ -148,9 +148,9 @@ fn handed_in(people: &Faces, s: &Submission, why: Why) -> Wanted {
 const MEANT: &str = "FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ?1 AND r.rank <= ?2 AND m.sender NOT IN ('', ?1) AND m.state <> 'replaced'";
 
 impl Project {
-    /// What was said to somebody by name, and what answers them, the newest first. They have read it then.
+    /// What was said to somebody by name, and what answers them, the newest first.
     pub fn words_for(&self, me: &str, most: usize) -> Result<Vec<Word>> {
-        let words = self.read(|view| {
+        self.read(|view| {
             let people = Faces::read(view)?;
             let found = view.rows::<(MessageId, bool)>(&format!("SELECT m.id, r.read IS NULL {MEANT} ORDER BY m.id DESC LIMIT ?3"), (me, talk::rank::DIRECT, most as i64))?;
             let word = |(id, is_new)| {
@@ -159,10 +159,13 @@ impl Project {
                 Ok(Word { said: word(&people, &m), is_answer, is_new })
             };
             found.into_iter().map(word).collect::<Result<Vec<_>>>()
-        })?;
-        let ids: Vec<MessageId> = words.iter().filter_map(|word| if let Ref::Message(id) = word.said.thing { Some(id) } else { None }).collect();
-        self.saw(me, &ids)?;
-        Ok(words)
+        })
+    }
+
+    /// They want nothing of it to be new any more.
+    pub fn saw_words(&self, me: &str) -> Result<()> {
+        let new = self.read(|view| view.rows::<(MessageId,)>(&format!("SELECT m.id {MEANT} AND r.read IS NULL"), (me, talk::rank::DIRECT)))?;
+        self.saw(me, &new.into_iter().map(|(id,)| id).collect::<Vec<_>>())
     }
 }
 

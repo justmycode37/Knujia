@@ -15,6 +15,10 @@ Not even its hash leaves the computer, only that of the sealed text, because who
 What has "local" in its name is only this person's and stays (`paths::is_mine`).
 No more than 5,000 rules count for a path, or looking would take minutes.
 
+**What somebody asks Kiwi on Home goes to Google**, with the talk so far and a fixed text about Knujia, and nothing else: no name, no project, no code (`hub/kiwi.rs`).
+The key for it lies in the hub's home, in `gemini-key` for its owner and in `gemini-keys/<name>` for everybody else, readable only by whoever runs the hub.
+It is in no project, page, error, log or backup, and one press on Home takes it away.
+
 ## What waits for a yes
 
 **What programs run by themselves, and another person has made, waits for this computer's person** (`client/gate.rs`, `folder/waits.rs`).

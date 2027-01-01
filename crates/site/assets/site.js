@@ -160,7 +160,7 @@ document.addEventListener('submit', async (e) => {
   form.isUnderWay = false;
   // It is off the hub, or there again, or nothing of it is left: its address says which.
   if (answer.ok && /\/(off|on|delete)$/.test(form.action)) return location.assign(form.action.replace(/\/\w+$/, ''));
-  if (answer.ok) return /\/(leave|new)$/.test(form.action) ? location.assign(await answer.text()) : form.action.endsWith('/back') ? back(form) : form.action.endsWith('/public') ? location.assign(location.pathname) : form.action.endsWith('/rules') ? location.replace(form.action) : /\/(private|looked|away|forget)$/.test(form.action) ? location.reload() : form.dispatchEvent(new CustomEvent('done', { detail: sent }));
+  if (answer.ok) return /\/(leave|new)$/.test(form.action) ? location.assign(await answer.text()) : form.action.endsWith('/back') ? back(form) : form.action.endsWith('/public') ? location.assign(location.pathname) : form.action.endsWith('/rules') ? location.replace(form.action) : /\/(private|looked|away|forget|github|yes|no|key)$/.test(form.action) ? location.reload() : form.dispatchEvent(new CustomEvent('done', { detail: sent }));
   // Something has landed since they have read what they show to everybody.
   if (answer.status === 409 && form.action.endsWith('/public')) return location.assign(`?past=${sent.get('past')}&seen=${sent.get('seen')}`);
   const trouble = make('<p class="trouble" role="alert">That didn’t arrive. Try it again.</p>');

@@ -16,6 +16,7 @@
 //! merging    merges with names, reasons and a list of what is left to settle
 //! view       what people see
 //! versions   what differs between two versions of a file
+//! kiwi       who answers on Home, with a model of Google's
 //! doors      every address, and what somebody needs there
 //! people     who somebody is, whose a project is, and who is in it
 //! open       which projects are open, and what stays when one is closed
@@ -45,6 +46,7 @@ pub mod guests;
 pub mod forget;
 pub mod gone;
 pub mod hub;
+pub mod kiwi;
 pub mod landing;
 mod meant;
 mod merging;

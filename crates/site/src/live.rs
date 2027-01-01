@@ -2,7 +2,7 @@
 //! stream (zstd-compressed with flush per event when accepted). The browser closes it when nobody looks.
 
 use crate::pack;
-use crate::page::{part, version};
+use crate::page::{bell, part, version};
 use crate::pages::{Place, page};
 use crate::{StatusCode, ask, header};
 use axum::Extension;
@@ -63,11 +63,12 @@ pub async fn live(
     // Nobody has the project in their hands while they only look, so it can be closed.
     let Ok(memory) = ask(move || Ok(this.reach(&at)?.memory.clone())).await else { return StatusCode::NOT_FOUND.into_response() };
     let topics = topics_for(&place);
+    let (all, name) = (hub.clone(), who.name.clone());
     let draw = move || {
         let (this, at, who, place) = (hub.clone(), found.clone(), who.clone(), place.clone());
         move || page(&*this.reach(&at)?, &at, &who, &place, asked.since, this.origin().is_some()).map(|page| page.parts)
     };
-    stream(&headers, &asked.v, topics, vec![memory], draw)
+    stream(&headers, &asked.v, topics, vec![memory], all, name, draw)
 }
 
 #[derive(Deserialize)]
@@ -79,7 +80,8 @@ pub struct Known {
 
 /// Home, over all projects of somebody. One that begins meanwhile is there with the next page.
 pub async fn overview(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, headers: HeaderMap, Query(Known { shown, v }): Query<Known>) -> Response {
-    let (this, name) = (hub.clone(), who.name.clone());
+    let (this, all, name) = (hub.clone(), hub.clone(), who.name.clone());
+    let me = name.clone();
     let Ok(memories) = ask(move || Ok(this.people.projects_of(&name)?.iter().map(|found| this.memory(found)).collect::<Vec<_>>())).await else { return StatusCode::NOT_FOUND.into_response() };
     let draw = move || {
         let (this, who) = (hub.clone(), who.clone());
@@ -90,11 +92,11 @@ pub async fn overview(State(hub): State<Arc<Hub>>, Extension(who): Extension<Cal
             Ok(page.parts)
         }
     };
-    stream(&headers, &v, &[Topic::Chat, Topic::Events, Topic::Tasks, Topic::Landing], memories, draw)
+    stream(&headers, &v, &[Topic::Chat, Topic::Events, Topic::Tasks, Topic::Landing], memories, all, me, draw)
 }
 
 /// Draws the parts again whenever something has happened in one of these projects, and sends what is another one then.
-fn stream<D>(headers: &HeaderMap, known: &str, topics: &'static [Topic], memories: Vec<Arc<Memory>>, draw: impl Fn() -> D + Send + 'static) -> Response
+fn stream<D>(headers: &HeaderMap, known: &str, topics: &'static [Topic], memories: Vec<Arc<Memory>>, hub: Arc<Hub>, who: String, draw: impl Fn() -> D + Send + 'static) -> Response
 where
     D: FnOnce() -> Result<Vec<(&'static str, Html)>> + Send + 'static,
 {
@@ -108,11 +110,21 @@ where
         .filter(|(k, v)| k.len() <= 32 && v.len() <= 32)
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
+    // The bell is on every page of whoever is signed in, and nobody else has one.
+    let has_bell = known.contains_key("bell");
     let (tx, rx) = channel(1);
     tokio::spawn(async move {
         loop {
             let bells: Vec<u64> = memories.iter().map(|memory| memory.bell.now()).collect();
-            let news = ask(draw()).await;
+            let (draw, hub, who) = (draw(), hub.clone(), who.clone());
+            let news = ask(move || {
+                let mut parts = draw()?;
+                if has_bell {
+                    parts.push(("bell", bell(hub.has_words(&who)?)));
+                }
+                Ok(parts)
+            })
+            .await;
             // An event without news keeps the stream open.
             let news = news.and_then(|parts| {
                 let is_new = |(name, html): &(&'static str, _)| {
@@ -164,7 +176,7 @@ fn event(parts: &HashMap<&str, String>) -> Result<Bytes> {
     Ok(if parts.is_empty() { ":\n\n".into() } else { format!("data: {}\n\n", serde_json::to_string(parts)?).into() })
 }
 
-struct News(Receiver<Bytes>);
+pub struct News(pub Receiver<Bytes>);
 
 impl Stream for News {
     type Item = std::result::Result<Bytes, Infallible>;

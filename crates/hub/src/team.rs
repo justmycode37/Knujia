@@ -149,6 +149,8 @@ impl Project {
             let name = match (known, &new.name) {
                 (Some(agent), _) => agent.name,
                 (None, Some(name)) if !new.person && self.is_person(name)? => return Err(name_taken(name)),
+                // Whoever has it keeps it.
+                (None, Some(name)) if !new.person && name.eq_ignore_ascii_case("kiwi") => return Err(err!("name_taken", "Kiwi is who answers people on the home page.").status(409).next("Choose another name, such as Basil.")),
                 (None, Some(name)) => good_name(name)?.into(),
                 (None, None) => {
                     let others: i64 = tx.value("SELECT count(*) FROM agents WHERE NOT person", ())?.unwrap_or_default();
@@ -285,7 +287,7 @@ const NOT_NAMES: &[&str] = &["admin", "agents", "all", "chat", "everyone", "hub"
 pub(crate) fn good_name(name: &str) -> Result<&str> {
     let letters = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
     if !letters || !(1..=40).contains(&name.len()) || !name.as_bytes()[0].is_ascii_alphanumeric() || parse_ref(name).is_some() || NOT_NAMES.contains(&name.to_lowercase().as_str()) {
-        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as Kiwi."));
+        return Err(err!("bad_name", "\"{}\" can't be a name.", knujia_core::reply::short(name, 40)).next("Use letters, digits and dashes, such as Basil."));
     }
     Ok(name)
 }

@@ -53,14 +53,14 @@ Up to eight items of `news` come with each answer, in this order: what the agent
 
 ## Whose word it is
 
-In front of every message stands who says it: `M7 from kim (a person)`, `from Kiwi (opus_fix_trunk)`, `from Fig (neon_login_page, ben's)` for somebody else's agent, and `(your person)`.
+In front of every message stands who says it: `M7 from kim (a person)`, `from Basil (opus_fix_trunk)`, `from Fig (neon_login_page, ben's)` for somebody else's agent, and `(your person)`.
 Every later line of a text begins with `>`, so no text looks like another message or like the hub (`voices.rs`).
 A new place for others' words goes through there.
 
 **Names** (`called.rs`).
-Whoever says no name gets that of a thing to eat in the colour of its face, such as Kiwi, and keeps it.
+Whoever says no name gets that of a thing to eat in the colour of its face, such as Basil, and keeps it.
 Beside it others read its id, which is what it runs on and what it is on: `opus_fix_trunk`.
-The id isn't stored, so it is always true, and `@opus_fix_trunk` reaches Kiwi as long as it fits nobody else here.
+The id isn't stored, so it is always true, and `@opus_fix_trunk` reaches Basil as long as it fits nobody else here.
 In what was said stands the name, which stays.
 No agent gets the name of a person and no person that of an agent, so `@name` means one of them.
 

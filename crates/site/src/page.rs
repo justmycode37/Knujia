@@ -126,12 +126,17 @@ fn side(who: &str, at: &At) -> Html {
             a href="/" aria-current=[here("")] { (icon(HOUSE)) span { "Home" } }
             a href="/projects" aria-current=[here("projects")] { (icon(FOLDER)) span { "Projects" } }
             a href="/explore" aria-current=[here("explore")] { (icon(LENS)) span { "Explore" } }
-            a href="/notifications" aria-current=[here("notifications")] { (icon(BELL)) @if at.has_words { i class="dot" {} } span { "Notifications" @if at.has_words { span class="unseen" { ", there are new ones" } } } }
+            a href="/notifications" aria-current=[here("notifications")] { (icon(BELL)) (part("bell", &bell(at.has_words))) span { "Notifications" } }
             hr;
             @if at.has_settings { a href="/account" aria-current=[here("account")] { (icon(SLIDERS)) span { "Settings" } } }
             a href={ "/" (who) } aria-current=[here("profile")] { (me(who, "", None)) span { (who) span class="unseen" { ", your page" } } }
         }
     }
+}
+
+/// What is on the bell while something is new.
+pub fn bell(has_words: bool) -> Html {
+    html! { @if has_words { i class="dot" {} span class="unseen" { "There are new ones: " } } }
 }
 
 const HOUSE: &str = "M4 11.5l6.6-6.4a2 2 0 0 1 2.8 0l6.6 6.4M6 10v7.5a2.5 2.5 0 0 0 2.5 2.5h7a2.5 2.5 0 0 0 2.5-2.5v-7.5";
@@ -144,7 +149,7 @@ const SLIDERS: &str = "M3.5 8h7M16.5 8h4M13.5 5a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM3.5
 /// around is written out, so that no title, message or name looks like another one. Except in code,
 /// Hebrew and Arabic keep their marks, and a text gets our apostrophes. Everything that leaves goes through here: a page,
 /// and a part that is sent alone.
-fn harmless(html: Html) -> Html {
+pub fn harmless(html: Html) -> Html {
     let html = html.into_string();
     let (mut out, mut rest, mut exact) = (String::with_capacity(html.len()), &*html, 0_usize);
     while !rest.is_empty() {

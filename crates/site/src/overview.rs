@@ -23,28 +23,28 @@ const DOERS: usize = 5;
 const HIGH: usize = 5;
 const HOUR: Millis = 3_600_000;
 pub const LANDED: usize = 8;
-const MORE: usize = 10;
+pub const MORE: usize = 10;
 /// Of very many nobody reads more.
-pub const MOST: usize = 50;
-pub const MOST_LANDED: usize = 200;
+const MOST: usize = 50;
+pub const MOST_SHOWN: usize = 200;
 
 type Mines = [(Option<Mine>, Found)];
 
 /// `shown` is how many of the changes. The greeting is no part that the hub sends again, because Kiwi talks there.
-pub fn overview(all: &Mines, who: &str, is_asked: bool, shown: usize) -> Page {
+pub fn overview(all: &Mines, who: &str, kiwi: Option<Html>, is_asked: bool, shown: usize) -> Page {
     let needs = needs(all, who, is_asked);
-    let parts = vec![("hello", hello(who)), ("needs", needs.clone().unwrap_or_default()), ("since", since(all)), ("lively", projects(all, who)), ("activity", landed(all, who, needs.is_none(), shown))];
-    Page { title: "Home · Knujia".into(), class: "wide", own: &["today", "numbers", "overview"], parts, foot: None }
+    let parts = vec![("hello", hello(who, kiwi)), ("needs", needs.clone().unwrap_or_default()), ("since", since(all)), ("lively", projects(all, who)), ("activity", landed(all, who, needs.is_none(), shown))];
+    Page { title: "Home · Knujia".into(), class: "wide", own: &["today", "numbers", "document", "kiwi", "overview"], parts, foot: None }
 }
 
 /// The script says it by the clock of whoever looks.
-fn hello(who: &str) -> Html {
+fn hello(who: &str, kiwi: Option<Html>) -> Html {
     let word = match clock(now()).0 {
         5..12 => "morning",
         12..18 => "afternoon",
         _ => "evening",
     };
-    html! { header { (mark(0, "", "", None)) h1 { "Good " span class="daytime" { (word) } ", " (who) } } }
+    html! { header { (mark(0, "", "", None)) h1 { "Good " span class="daytime" { (word) } ", " (who) } @if let Some(kiwi) = kiwi { (kiwi) } } }
 }
 
 /// Those that can be opened.
@@ -155,7 +155,7 @@ fn landed(all: &Mines, who: &str, is_calm: bool, shown: usize) -> Html {
     let mut newest: Vec<_> = open(all).flat_map(|(mine, found)| mine.newest.iter().map(move |c| (c, found))).collect();
     newest.sort_by_key(|(c, _)| Reverse(c.at));
     let to = |c: &Landed, found: &Found| format!("{}/{}", home(found), c.id);
-    let next = newest.get(shown).filter(|_| shown < MOST_LANDED);
+    let next = newest.get(shown).filter(|_| shown < MOST_SHOWN);
     html! {
         section {
             header { h2 { "Activity" } @if is_calm { small { "Nothing needs you" } } }
@@ -164,7 +164,7 @@ fn landed(all: &Mines, who: &str, is_calm: bool, shown: usize) -> Html {
                 @let to = to(c, found);
                 li id=(to) data-key=(to) { a href=(to) { (look(&c.who, "", None)) b { (c.title) } small { (name(found, who)) } small { (short(c.at)) } } }
             } }
-            @if let Some((c, found)) = next { a class="more" href={ "/?shown=" ((shown + MORE).min(MOST_LANDED)) "#" (to(c, found)) } { "More" } }
+            @if let Some((c, found)) = next { a class="more" href={ "/?shown=" ((shown + MORE).min(MOST_SHOWN)) "#" (to(c, found)) } { "More" } }
         }
     }
 }
@@ -203,20 +203,28 @@ fn project(mine: &Mine, found: &Found, who: &str) -> Html {
 // --- Notifications ---
 
 /// What was said to somebody in any project, and work that needs their yes.
-pub fn notifications(all: &[(Option<(Vec<Word>, Vec<Wanted>)>, Found)], who: &str) -> Page {
+pub fn notifications(all: &[(Option<(Vec<Word>, Vec<Wanted>)>, Found)], who: &str, shown: usize) -> Page {
     let mut rows: Vec<(&Wanted, &str, bool, &Found)> = vec![];
     for ((words, waits), found) in all.iter().filter_map(|(has, found)| Some((has.as_ref()?, found))) {
         rows.extend(words.iter().map(|word| (&word.said, if word.is_answer { " answered you" } else { "" }, word.is_new, found)));
-        rows.extend(waits.iter().map(|wanted| (wanted, " needs your yes", true, found)));
+        // That waits for a yes, and reading it is none.
+        rows.extend(waits.iter().map(|wanted| (wanted, " needs your yes", false, found)));
     }
     rows.sort_by_key(|(wanted, ..)| Reverse(wanted.at));
-    rows.truncate(MOST);
+    let next = rows.get(shown).filter(|_| shown < MOST_SHOWN);
     let whole = html! {
         @if rows.is_empty() { (alone(&mark(0, "waiting", "huge", None), &html! { h1 { "Nobody has said anything to you yet." } }, &format!("When somebody writes @{who} in a chat, or answers you, it will be here."))) }
         @else {
             section {
-                h1 { "Notifications" }
-                ul class="rows" { @for (wanted, does, is_new, found) in rows { li class=[is_new.then_some("new")] { (row(wanted, does, found, who)) } } }
+                header {
+                    h1 { "Notifications" }
+                    @if rows.iter().any(|(_, _, is_new, _)| *is_new) { form method="post" action="/notifications" { button class="quiet-link" { "Mark all as read" } } }
+                }
+                ul class={ "rows" @if next.is_some() { " fades" } } { @for (wanted, does, is_new, found) in rows.iter().take(shown) {
+                    @let to = address(wanted, found);
+                    li id=(to) data-key=(to) class=[is_new.then_some("new")] { (row(wanted, does, found, who)) }
+                } }
+                @if let Some((wanted, .., found)) = next { a class="more" href={ "/notifications?shown=" ((shown + MORE).min(MOST_SHOWN)) "#" (address(wanted, found)) } { "More" } }
             }
         }
     };

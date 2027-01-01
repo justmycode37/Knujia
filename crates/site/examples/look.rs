@@ -8,6 +8,8 @@ use axum::Extension;
 use knujia_core::Hash;
 use knujia_core::time::now;
 use knujia_hub::{Caller, Hub};
+use knujia_client::line::Line;
+use knujia_hub::kiwi::GOOGLE;
 use knujia_hub::guests::{Guest, NewPasskey};
 use knujia_hub::server::{Entry, Person};
 use knujia_site::router;
@@ -21,6 +23,11 @@ async fn main() {
     let home = tempfile::tempdir().expect("a directory");
     let hub = Arc::new(Hub::open(home.path()).expect("a hub"));
     hub.people.home("ben").expect("a person");
+    // Kiwi really answers here if somebody says in which file their key is. Nobody reads it but the hub.
+    if let Some(key) = std::env::var_os("KIWI_KEY_FILE") {
+        std::os::unix::fs::symlink(key, home.path().join("gemini-key")).expect("a link");
+    }
+    hub.kiwi.reach(GOOGLE, |to| Ok(Box::new(Line::to_others(to)?)));
     let s = story::night(&hub, "knujia");
     // Our own README, with whatever it leads to.
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -111,8 +118,13 @@ async fn main() {
         let says = ["I read the tides from the store now, so you can take yours out. It is `tides.rs`, from the third function on, and the test beside it goes too.", "Good, taken out.", "Which of you draws the boats?\n\nI would begin with the small ones."][i % 3];
         s.say(who, "", &format!("@{to} {says}"));
     }
+    // More than one page of notifications.
+    for n in 1..=14 {
+        s.say("Fig", "ben", &format!("Boat number {n} is back in the harbour."));
+    }
     readme(&hub);
-    story::crowd(&hub, "crowd", 200, 1000);
+    // Two weeks of it, until the day before yesterday: Home's last 24 hours are an ordinary day.
+    story::crowd(&hub, "crowd", 200, 1000).sql("UPDATE changes SET at = ?1 - id * 1200000", &[&(now() - 48 * story::HOUR)]);
     // Others, with what they show.
     hub.people.write(|db| knujia_hub::people::add_person(db, "sam")).expect("somebody");
     for (owner, name, says, likes) in [("anna", "tides", "When to swim, on every beach", 4), ("lina", "loom", "Patterns for knitting, from any picture", 3), ("noah", "paperboat", "Letters that arrive when they should", 2), ("sam", "quiet", "A radio that knows when to be silent", 1)] {

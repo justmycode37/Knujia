@@ -767,7 +767,7 @@ pub fn is_in(path: &str, dir: &str) -> bool {
 }
 
 /// Others who work on these files, and what they do there. One line for each:
-/// `Kiwi (opus) edits store(), set() in src/work.rs, for T5 Faster saves: they skip what is there`
+/// `Basil (opus) edits store(), set() in src/work.rs, for T5 Faster saves: they skip what is there`
 pub fn around(view: &View, who: &str, paths: &[String]) -> Result<Vec<String>> {
     let mut lines = vec![];
     let others = others(view, who, Some(paths))?;

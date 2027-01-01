@@ -11,6 +11,7 @@ mod marks;
 mod about;
 mod off;
 mod days;
+mod kiwi;
 mod live;
 
 use axum::body::{Body, Bytes, to_bytes};
@@ -1494,6 +1495,32 @@ async fn home_renews_itself_when_something_happens_in_any_project() {
 }
 
 #[tokio::test]
+async fn the_newest_ten_notifications_are_there_and_more_has_ten_more() {
+    let site = Site::new();
+    let boat = Story::new(&site.hub, "boat", &["Fig"]);
+    (1..=25).for_each(|n| boat.say("Fig", "ben", &format!("Word number {n}.")));
+    for (path, count, more) in [("/notifications", 10, Some("?shown=20#/ben/boat/chat/M15")), ("/notifications?shown=20", 20, Some("?shown=30#/ben/boat/chat/M5")), ("/notifications?shown=30", 25, None), ("/notifications?shown=99999999999", 25, None), ("/notifications?shown=0", 10, Some("?shown=20"))] {
+        let page = site.get(path).await.text;
+        assert_eq!((page.matches("Word number").count(), page.contains("class=\"more\""), page.contains("rows fades")), (count, more.is_some(), more.is_some()), "{path}");
+        assert!(more.is_none_or(|more| page.contains(&format!("/notifications{more}"))), "{path}");
+    }
+    // All of them, and not only those that one sees.
+    site.post("/notifications", "").await;
+    assert!(!site.get("/notifications?shown=30").await.text.contains("class=\"new\""));
+}
+
+#[tokio::test]
+async fn the_bell_rings_on_a_page_that_is_open() {
+    let site = Site::new();
+    let sea = Story::new(&site.hub, "sea", &["Fig"]);
+    let mut body = site.send(Request::get("/live?v=bell:x").body(Body::empty()).unwrap()).await.into_body().into_data_stream();
+    let mut next = async || String::from_utf8(tokio::time::timeout(Duration::from_secs(30), poll_fn(|cx| Pin::new(&mut body).poll_next(cx))).await.unwrap().unwrap().unwrap().to_vec()).unwrap();
+    assert!(next().await.contains("id=\\\"bell\\\""));
+    sea.say("Fig", "ben", "Red or blue?");
+    assert!(next().await.contains("dot"));
+}
+
+#[tokio::test]
 async fn whoever_is_named_or_answered_finds_it_until_it_is_read() {
     let site = Site::new();
     let [boat, sea] = ["boat", "sea"].map(|name| Story::new(&site.hub, name, &["Fig", "Kiwi"]));
@@ -1511,9 +1538,15 @@ async fn whoever_is_named_or_answered_finds_it_until_it_is_read() {
     let text = seen(&page);
     let at = |words: &str| text.find(words).unwrap_or_else(|| panic!("{words}: {text}"));
     assert!(at("The tide is high.") < at("I like them.") && at("Kiwi answered you") > 0, "{text}");
-    assert!(!text.contains("it rains") && !text.contains("Only for you") && !page.contains("class=\"dot\""), "{text}");
+    assert!(!text.contains("it rains") && !text.contains("Only for you") && page.contains("class=\"dot\""), "{text}");
     assert!(page.contains("href=\"/ben/boat/chat/M4\"") && page.contains("href=\"/ben/sea/chat/M1\"") && page.matches("class=\"new\"").count() == 2, "{page}");
-    assert!(!has_dot().await && !site.get("/notifications").await.text.contains("class=\"new\""));
+    // To look at the list isn't to read them, but to open one is.
+    assert!(has_dot().await && text.contains("Mark all as read"));
+    site.get("/ben/boat/chat/M4").await;
+    assert_eq!(site.get("/notifications").await.text.matches("class=\"new\"").count(), 1);
+    assert_eq!(site.post("/notifications", "").await.status, 204);
+    let page = site.get("/notifications").await.text;
+    assert!(!has_dot().await && !page.contains("class=\"new\"") && !page.contains("Mark all as read") && page.contains("The tide is high."));
     // Whoever reads it in the chat has read it too.
     sea.say("Fig", "ben", "And now it is low.");
     assert!(has_dot().await);
@@ -1545,4 +1578,24 @@ async fn a_new_project_begins_with_a_name_and_then_waits_for_agents() {
     site.hub.set_origin("https://hub.example");
     site.post("/new", "name=sea").await;
     assert!(site.get("/ben/sea").await.text.contains("data-project=\"ben/sea\""));
+}
+
+#[tokio::test]
+async fn a_hub_for_others_shows_the_line_that_brings_a_project_from_github() {
+    let site = Site::new();
+    // What nobody typed as a link starts nothing.
+    assert_eq!(site.post("/new/github", "link=--yes").await.status, 400);
+    assert_eq!(site.post("/new/github/yes", "").await.status, 409);
+    site.hub.set_origin("https://hub.example");
+    assert!(site.get("/new/github").await.text.contains("method=\"get\" action=\"/new/github\""));
+    let page = site.get("/new/github?link=github.com%2Fkim%2Fboat").await.text;
+    assert!(page.contains("~/.knujia/bin/knujia init github.com/kim/boat --hub https://hub.example") && page.contains("data-copy"), "{page}");
+    // A link from elsewhere could lead here, so nothing stands in the line that does something else in a terminal.
+    for not in ["a/b;ls", "a/b%20--yes", "--hub/x", "$(ls)/b", "a/b%0Als", "boat"] {
+        assert!(!site.get(&format!("/new/github?link={not}")).await.text.contains("knujia init"), "{not}");
+    }
+    for address in ["/new/github", "/new/github/yes"] {
+        let answer = site.post(address, "link=github.com/kim/boat").await;
+        assert!(answer.status == 409 && answer.text.contains("your own computer"), "{}", answer.text);
+    }
 }

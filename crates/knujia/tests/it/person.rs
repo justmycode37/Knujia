@@ -343,10 +343,27 @@ fn the_folder_of_everything_does_not_become_a_project() {
 }
 
 /// Opens a page as a browser does, with this cookie.
-fn get(world: &World, address: &str, cookie: &str) -> String {
+pub fn get(world: &World, address: &str, cookie: &str) -> String {
+    browse(world, &format!("GET {address}"), &format!("cookie: {cookie}\r\n"), "")
+}
+
+/// Sends a form as the website does, which has this token of the hub of this test.
+pub fn send(world: &World, address: &str, token: &str, form: &str) -> String {
+    browse(world, &format!("POST {address}"), &format!("authorization: Bearer {token}\r\ncontent-type: application/x-www-form-urlencoded\r\n"), form)
+}
+
+/// What a browser has after the link that signs in: the cookie and the token.
+pub fn sign_in(world: &World) -> (String, String) {
+    let said = world.ok(&["open", "--print"]);
+    let answer = get(world, said.trim().rsplit_once(&world.address).unwrap().1, "");
+    let cookie = answer.lines().find_map(|line| line.strip_prefix("set-cookie: ")?.split(';').next()).unwrap();
+    (cookie.into(), answer.split_once("localStorage.knujia=\"").unwrap().1.split_once('"').unwrap().0.into())
+}
+
+fn browse(world: &World, what: &str, headers: &str, body: &str) -> String {
     let host = world.address.strip_prefix("http://").unwrap();
     let mut stream = std::net::TcpStream::connect(host).unwrap();
-    write!(stream, "GET {address} HTTP/1.1\r\nhost: {host}\r\naccept: text/html\r\ncookie: {cookie}\r\nconnection: close\r\n\r\n").unwrap();
+    write!(stream, "{what} HTTP/1.1\r\nhost: {host}\r\naccept: text/html\r\n{headers}connection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
     let mut answer = vec![];
     stream.read_to_end(&mut answer).unwrap();
     String::from_utf8_lossy(&answer).into_owned()

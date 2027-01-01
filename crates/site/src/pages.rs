@@ -281,7 +281,7 @@ fn quiet(team: &Team) -> Html {
 
 /// Whoever is at work in a project stands on it.
 pub fn projects(all: &[(Option<Glance>, Found)], who: &str) -> Page {
-    Page { title: "Projects · Knujia".into(), class: "wide", own: &["first"], parts: vec![("projects", html! { a class="primary add" href="/new" { "New project" } (cards(all, who)) })], foot: None }
+    Page { title: "Projects · Knujia".into(), class: "wide", own: &["first"], parts: vec![("projects", html! { p class="add" { a class="rest" href="/new/github" { "Bring one from GitHub" } " " a class="primary" href="/new" { "New project" } } (cards(all, who)) })], foot: None }
 }
 
 pub fn cards(all: &[(Option<Glance>, Found)], who: &str) -> Html {
@@ -360,6 +360,7 @@ pub fn no_projects(address: Option<&str>, has_computer: bool) -> Page {
                 None => p class="lead" { "Type knujia init in a folder, and it is one." },
             }
             a class=(if address.is_some() { "rest" } else { "primary" }) href="/new" { "New project" }
+            p { a href="/new/github" { "Bring one from GitHub" } }
         }
     };
     Page { title: "Knujia".into(), class: "room", own: &["today", "first", "door"], parts: vec![("door", whole)], foot: None }

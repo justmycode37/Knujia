@@ -2,7 +2,7 @@
 
 mod serve;
 
-use knujia::{cli, guide, hook, host, mcp, person, programs, setup};
+use knujia::{bring, cli, github, guide, hook, host, mcp, person, programs, setup};
 
 use knujia_core::commands::{self, Command};
 use knujia_core::{Result, VERSION, reply};
@@ -47,7 +47,9 @@ fn run(mut words: Vec<String>) -> Result<()> {
         "restore" => cli::reply(serve::restore(&words)?),
         "stop" => cli::reply(host::stop()?),
         "serve" => serve::serve(&words)?,
-        "guide" => cli::say(if words.first().is_some_and(|w| w == "proof") { guide::PROOF } else { guide::GUIDE }),
+        "guide" => cli::say(&if words.first().is_some_and(|w| w == "proof") { guide::PROOF.into() } else { format!("{}\n{}", guide::GUIDE, guide::BRING) }),
+        "__bring" => bring::for_site(&words),
+        "__mine" => cli::say(&serde_json::to_string(&github::mine())?),
         "mcp" => mcp::serve()?,
         "hook" => hook::run(),
         "__version" | "version" => cli::say(VERSION),

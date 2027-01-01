@@ -7,9 +7,10 @@ use crate::github::{self, Open};
 use crate::{person, programs, setup};
 use knujia_client::{Client, Who, local};
 use knujia_core::reply::{Reply, some};
-use knujia_core::{Hash, Result, reply};
+use knujia_core::{Hash, Error, Result, err, fail, reply};
 use knujia_git::{Arrived, Link, Look, Shared};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,6 +25,43 @@ enum Place {
     HalfDone(PathBuf),
     /// It is a project already.
     Done(PathBuf),
+}
+
+/// The website follows the steps of a move, and somebody at a terminal hears what takes time.
+fn step(number: usize, says: &str) {
+    if std::env::var_os(FOR_SITE).is_some() {
+        say(&json!({ "step": number }).to_string());
+    } else if person::is_there() && !says.is_empty() {
+        say(says);
+    }
+}
+
+const FOR_SITE: &str = "KNUJIA_STEPS";
+
+/// What the website of a hub on this computer calls: a program of its own, because all of this works in the folder that
+/// it is in. Says everything as a line of JSON. Without `--yes` it only looks.
+pub fn for_site(words: &[String]) {
+    let done = || {
+        let (link, yes) = match words {
+            [link] => (link, false),
+            [link, yes] if yes == "--yes" => (link, true),
+            _ => fail!("bad_input", "It takes one link."),
+        };
+        let link = Link::read(link).ok_or_else(|| err!("bad_link", "This isn't the link of a project.").next("It looks like this: github.com/<owner>/<project>"))?;
+        std::env::set_current_dir(where_projects_are()?)?;
+        bring_over(&link, Some(local::own_hub()?), yes)
+    };
+    say(&done().map_or_else(|error: Error| json!({ "error": error.to_json() }), |reply| json!({ "reply": Value::from(reply) })).to_string());
+}
+
+/// Nobody has said where, so next to the other projects of this person: where most of them are.
+fn where_projects_are() -> Result<PathBuf> {
+    let mut all: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for dir in local::places(&local::home()?).into_iter().filter(|dir| dir.exists()) {
+        *all.entry(setup::outside(&dir)).or_default() += 1;
+    }
+    let most = all.into_iter().filter(|(dir, _)| local::may_write(dir).is_ok()).max_by_key(|(_, n)| *n).map(|(dir, _)| dir);
+    most.or_else(std::env::home_dir).ok_or_else(|| err!("no_place", "Nobody knows where the person's folders are."))
 }
 
 /// The folder of this repository that is here already, or a free name next to where somebody is.
@@ -65,9 +103,7 @@ pub fn bring_over(link: &Link, hub: Option<String>, yes: bool) -> Result<Reply> 
     if let Some(waiting) = &looked_at
         && knujia_git::is_newest(waiting) != Some(true)
     {
-        if person::is_there() {
-            say(&format!("Looking at {} on {}. A large one takes a minute.", link.title, link.place()));
-        }
+        step(0, &format!("Looking at {} on {}. A large one takes a minute.", link.title, link.place()));
         // Git may still be at work for one that was interrupted, so each has a place of its own until all of it is here.
         let own = waiting.with_extension(std::process::id().to_string());
         link.bring(&own).inspect_err(|_| _ = std::fs::remove_dir_all(&own))?;
@@ -97,8 +133,10 @@ pub fn bring_over(link: &Link, hub: Option<String>, yes: bool) -> Result<Reply> 
     if let Some(waiting) = &looked_at {
         std::fs::rename(waiting, dir)?;
     }
+    step(1, "Its history is coming in.");
     std::env::set_current_dir(dir)?;
     let made = setup::make(dir, None, Some(hub).filter(|hub| !hub.is_empty()), true)?;
+    step(2, "");
     // Before anything new goes there.
     let proof = made.arrived.map(|arrived| proof(link, &look, &arrived, knujia_git::is_newest(dir)));
     let client = Client::find(dir, Who::default())?;
@@ -107,6 +145,7 @@ pub fn bring_over(link: &Link, hub: Option<String>, yes: bool) -> Result<Reply> 
     }
     let checks = made.reply.get("checks").and_then(|checks| checks.as_str()).filter(|checks| !checks.is_empty());
     let tests = tests(link, checks.is_some(), workflows(dir), goes_there.is_some());
+    step(3, "");
     let tasks = open.and_then(|open| take_over(&client, link, dir, open).transpose()).transpose()?;
     if is_asked {
         proof.iter().chain(&tasks).chain([&tests]).for_each(|line| say(line));
@@ -172,7 +211,7 @@ fn done_before(link: &Link, dir: &Path) -> Result<Reply> {
         person::show_project()?;
         return Ok(Reply::default());
     }
-    Ok(reply! { "folder": dir.display().to_string(), "tasks": tasks, "next": [format!("It is here already. Go there: cd {}. Then knujia open shows it to the person.", local::quoted(&dir.to_string_lossy()))] })
+    Ok(reply! { "project": client.project(), "folder": dir.display().to_string(), "tasks": tasks, "next": [format!("It is here already. Go there: cd {}. Then knujia open shows it to the person.", local::quoted(&dir.to_string_lossy()))] })
 }
 
 /// Where it lies while somebody thinks about it. On the same disk as its folder, so that it only has to be renamed.

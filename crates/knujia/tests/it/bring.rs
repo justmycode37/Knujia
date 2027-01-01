@@ -1,6 +1,6 @@
 //! Somebody has a project on GitHub, and brings it over with one command. GitHub is a repository next to it here.
 
-use crate::person::{commit, git, shared, type_words, write};
+use crate::person::{commit, get, git, send, shared, sign_in, type_words, write};
 use crate::player::wait_for;
 use crate::world::World;
 use serde_json::{Value, json};
@@ -220,4 +220,39 @@ fn what_is_not_there_is_told_with_what_to_do() {
         assert!(!ok && said.contains(what), "{said}");
     }
     assert_eq!(names(&here), ["something"]);
+}
+
+#[test]
+fn the_website_brings_a_project_over_with_one_link_and_one_yes() {
+    let world = World::on(&["claude"], &[]);
+    let (there, link, here) = elsewhere(&world, "shop");
+    // The new one goes next to the other projects, wherever the hub was started.
+    let beside = world.dir.parent().unwrap();
+    let (cookie, token) = sign_in(&world);
+    let sends = |address: &str, form: &str| send(&world, address, &token, form);
+    let shows = |what: &str| wait_for(what, || get(&world, "/new/github", &cookie).contains(what));
+    assert!(get(&world, "/new", &cookie).contains("/new/github") && get(&world, "/projects", &cookie).contains("/new/github"));
+    shows("Which project on GitHub?");
+    // What isn't a link is no name for a new project either, and no option.
+    for not in ["--yes", ""] {
+        assert!(sends("/new/github", &format!("link={not}")).contains("bad_link"));
+    }
+    assert!(sends("/new/github", "link=shop").starts_with("HTTP/1.1 204"));
+    shows("That didn’t work.");
+    // Nobody has seen yet what would happen.
+    assert!(sends("/new/github/yes", "").starts_with("HTTP/1.1 409"));
+    let said = sends("/new/github", &format!("link={}", link.replace('/', "%2F").replace(':', "%3A")));
+    assert!(said.starts_with("HTTP/1.1 2"), "{said}");
+    shows("Bring it over");
+    let page = get(&world, "/new/github", &cookie);
+    assert!(page.contains("has 2 commits by 1 person and 4 files") && !page.contains("--yes") && !beside.join("shop").exists(), "{page}");
+    assert!(sends("/new/github/yes", "").starts_with("HTTP/1.1 2"));
+    shows("shop is here.");
+    let page = get(&world, "/new/github", &cookie);
+    assert!(page.contains("All 4 files are the same") && page.contains("href=\"/ann/shop\"") && !page.contains("data-moves"), "{page}");
+    assert!(get(&world, "/ann/shop", &cookie).starts_with("HTTP/1.1 200") && beside.join("shop/run.sh").exists() && names(&here).is_empty());
+    wait_for("the copy", || git(&there, &["ls-tree", "--name-only", "main"]).contains("AGENTS.md"));
+    // And the next one begins with an empty page.
+    sends("/new/github/no", "");
+    shows("Which project on GitHub?");
 }

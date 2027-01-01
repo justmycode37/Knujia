@@ -563,6 +563,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "futures-core",
+ "knujia-client",
  "knujia-code",
  "knujia-core",
  "knujia-hub",

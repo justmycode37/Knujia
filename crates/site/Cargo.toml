@@ -34,6 +34,7 @@ tokio.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+knujia-client.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

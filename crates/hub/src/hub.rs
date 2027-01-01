@@ -1,6 +1,7 @@
 //! Every call goes through here: the edits come in, the command does its work, and the directory
 //! gets what it should hold.
 
+use crate::kiwi::Kiwi;
 use crate::open::{Memory, Open, QUIET};
 use crate::people::{Need, People, Place, Role, no_project, stranger};
 use crate::project::{Project, Tx, View};
@@ -47,6 +48,7 @@ pub struct Hub {
     /// The projects that somebody uses. One that is damaged doesn't bother the others.
     pub(crate) open: Open,
     goes_back: AtomicBool,
+    pub kiwi: Kiwi,
 }
 
 /// Who calls. The server knows it from their token, except for the model.
@@ -120,7 +122,7 @@ impl Hub {
         // From the beginning, or a copy from before the first receipt wouldn't know the seal of what comes back.
         back::key(&home.join("hub"))?;
         let people = Arc::new(People::open_or_mend(&home.join("hub/hub.db"), &home.join("hub/backups/hub.db"))?);
-        Ok(Hub { dir, people, open: Open::default(), goes_back: AtomicBool::new(false) })
+        Ok(Hub { dir, kiwi: Kiwi::new(home, people.clone()), people, open: Open::default(), goes_back: AtomicBool::new(false) })
     }
 
     /// Where people and programs find a hub that is for others, such as `https://knujia.com`. One on somebody's own

@@ -31,3 +31,10 @@ addEventListener('pointerover', ({ target }) => {
   sum.parentNode.lastElementChild.hidden = !!pile;
   sum.textContent = pile ? `${pile.dataset.says.replace(/^0/, 'No')} at ${new Date(+pile.dataset.at).getHours()}:00` : sum.dataset.all;
 });
+
+// All of it is read, or one of them was on another page: here it is no news any more, and on the bell neither.
+if ($('#notifications')) {
+  const again = () => renew(location.pathname + location.search);
+  document.addEventListener('done', again, true);
+  addEventListener('pageshow', (e) => { if (e.persisted) again(); });
+}

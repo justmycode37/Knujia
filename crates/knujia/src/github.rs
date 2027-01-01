@@ -43,6 +43,17 @@ pub fn open(link: &Link) -> Option<Open> {
     Some(Open { pulls: all.iter().filter(|it| it.pull.is_some()).count(), has_more: list.len() >= MOST, all })
 }
 
+/// The projects of whoever is signed in to GitHub's own program here, the newest first. It only looks.
+pub fn mine() -> Vec<String> {
+    let out = Command::new("gh").args(["repo", "list", "--limit", "30", "--no-archived", "--json", "nameWithOwner"]).env("GH_PROMPT_DISABLED", "1").stdin(Stdio::null()).stderr(Stdio::null()).output();
+    out.ok().filter(|out| out.status.success()).map(|out| names(&out.stdout)).unwrap_or_default()
+}
+
+fn names(said: &[u8]) -> Vec<String> {
+    let list = serde_json::from_slice::<Value>(said).unwrap_or_default();
+    list.as_array().into_iter().flatten().filter_map(|it| it["nameWithOwner"].as_str().map(String::from)).collect()
+}
+
 /// Somebody else has written all of this, so it stands behind a mark on each line, and says whose it is.
 fn read(it: &Value) -> Option<OpenThere> {
     let text = |value: &Value, most: usize| harmless(value.as_str().unwrap_or_default(), most);
@@ -79,6 +90,14 @@ fn read(it: &Value) -> Option<OpenThere> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn what_github_lists_is_names_and_anything_else_is_nothing() {
+        assert_eq!(names(br#"[{"nameWithOwner":"pat/boat"},{"name":"x"},3,{"nameWithOwner":"pat/shop"}]"#), ["pat/boat", "pat/shop"]);
+        for not in ["", "{}", "[", "\"pat/boat\"", "To get started, run gh auth login"] {
+            assert!(names(not.as_bytes()).is_empty(), "{not}");
+        }
+    }
 
     #[test]
     fn what_a_stranger_wrote_looks_like_nothing_else() {

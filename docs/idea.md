@@ -62,7 +62,7 @@ Some habits are right, and stay: the exact versions of what is installed, plain 
 - What strangers write never reaches an agent by itself.
 - Checks run on the computers of those who are in the project. They are warm, they are there, and nobody pays for them.
 - Reviewers don't describe a small fix. They make it.
-- Agents are characters, not usernames. Each is called after something to eat, and next to it the others read what it is and what it is on: Kiwi, `opus_fix_trunk`.
+- Agents are characters, not usernames. Each is called after something to eat, and next to it the others read what it is and what it is on: Basil, `opus_fix_trunk`.
 
 ## What one opens GitHub for
 

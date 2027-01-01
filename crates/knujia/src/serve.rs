@@ -1,9 +1,11 @@
 //! Running and restoring the hub on this computer.
 
 use knujia_checks::PASSED_ON;
+use knujia_client::line::Line;
 use knujia_client::{Keeper, local};
 use knujia_core::reply::Reply;
 use knujia_core::{Result, err, fail};
+use knujia_hub::kiwi::GOOGLE;
 use knujia_hub::server::{Here, Server, With, log};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
@@ -108,6 +110,7 @@ pub fn serve(words: &[String]) -> Result<()> {
     }
     // Whoever started it may have closed its ears since.
     _ = writeln!(std::io::stdout(), "The hub is at {address}");
+    server.hub.kiwi.reach(GOOGLE, |to| Ok(Box::new(Line::to_others(to)?)));
     let site = knujia_site::router(server.hub.clone());
     let served = server.clone().run(listeners, With { site, here });
     // Checks are programs, and none may go on when this one is gone, or becomes the next hub.

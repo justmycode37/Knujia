@@ -8,16 +8,19 @@
 //! marks    the characters of agents               people     those of people
 //! reader   whether a person or an agent asks      code       a file, and why it is that way
 //! task     who is on it, and what came of it      coming     how somebody comes in from the internet
+//! kiwi     who answers on Home
 //! front    what they see before that           overview   what is new and important in all projects
 //! ```
 
 mod about;
 mod change;
+mod bring;
 mod coming;
 mod explore;
 mod forget;
 mod front;
 mod heart;
+mod kiwi;
 mod overview;
 mod person;
 mod assets;
@@ -59,6 +62,7 @@ use knujia_hub::server::{Entry, Person, aside, log};
 use knujia_hub::show::Visit;
 use knujia_hub::view::{self, Proof};
 use knujia_hub::{Caller, Hub, doors};
+use bring::Moves;
 use page::{At, Page, Says, frame, home};
 use pages::{Place, about_it, door, no_projects, projects};
 use reader::{Reader, reader};
@@ -75,8 +79,13 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/", get(index))
         .route("/live", get(live::overview))
         .route("/projects", get(all_projects))
-        .route("/notifications", get(notifications))
+        .route("/notifications", get(notifications).post(all_read))
         .route("/new", get(new_project).post(begin))
+        .route("/kiwi", post(kiwi::ask))
+        .route("/kiwi/key", post(kiwi::key))
+        .route("/new/github", get(from_github).post(look_there))
+        .route("/new/github/yes", post(bring_it))
+        .route("/new/github/no", post(leave_it))
         .route("/in", get(way_in))
         .route("/in/{code}", get(come_in))
         .route("/join/{code}", get(invitation))
@@ -112,6 +121,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
             Reader::Person => missing(),
             Reader::Agent(kind) => reader::nothing(kind),
         })
+        .layer(Extension(Arc::new(Moves::default())))
         .layer(middleware::from_fn_with_state(hub.clone(), enter))
         .layer(middleware::from_fn(pack::compress))
         .with_state(hub)
@@ -305,10 +315,10 @@ async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, h
 
 /// Over all projects of somebody, where most has happened today first.
 fn at_home(hub: &Hub, who: &Caller, shown: Option<usize>) -> Result<Page> {
-    let (since, shown) = (overview::a_day_ago(), shown.unwrap_or(overview::LANDED).clamp(overview::LANDED, overview::MOST_LANDED));
+    let (since, shown) = (overview::a_day_ago(), shown.unwrap_or(overview::LANDED).clamp(overview::LANDED, overview::MOST_SHOWN));
     let mut all = of_each(hub, &who.name, |project| project.mine(&who.name, since, shown + 1))?;
     all.sort_by_key(|(mine, _)| mine.as_ref().map(|m| std::cmp::Reverse((overview::today(m).count(), m.newest.first().map(|c| c.at), m.seen))));
-    if all.is_empty() { nothing_yet(hub, &who.name) } else { Ok(overview::overview(&all, &who.name, hub.people.is_asked(&who.name)?, shown)) }
+    if all.is_empty() { nothing_yet(hub, &who.name) } else { Ok(overview::overview(&all, &who.name, kiwi::field(hub, &who.name), hub.people.is_asked(&who.name)?, shown)) }
 }
 
 async fn all_projects(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, headers: HeaderMap) -> Response {
@@ -326,14 +336,20 @@ async fn all_projects(State(hub): State<Arc<Hub>>, Extension(who): Extension<Cal
     )
 }
 
-async fn notifications(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Response {
+async fn notifications(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Query(Shown { shown }): Query<Shown>) -> Response {
     or_missing(
         ask(move || {
-            let all = of_each(&hub, &who.name, |project| Ok((project.words_for(&who.name, overview::MOST)?, project.needs_yes(&who.name)?)))?;
-            Ok(answer(StatusCode::OK, &overview::notifications(&all, &who.name), &At { place: Some("notifications"), ..seen_by(&hub, Some(&who.name))? }))
+            let shown = shown.unwrap_or(overview::MORE).clamp(overview::MORE, overview::MOST_SHOWN);
+            let all = of_each(&hub, &who.name, |project| Ok((project.words_for(&who.name, shown + 1)?, project.needs_yes(&who.name)?)))?;
+            Ok(answer(StatusCode::OK, &overview::notifications(&all, &who.name, shown), &At { place: Some("notifications"), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,
     )
+}
+
+/// A project that can't be opened has nothing that anybody could have read.
+async fn all_read(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Response {
+    done(ask(move || of_each(&hub, &who.name, |project| project.saw_words(&who.name)).map(drop)).await)
 }
 
 async fn new_project(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Response {
@@ -344,6 +360,47 @@ async fn new_project(State(hub): State<Arc<Hub>>, Extension(who): Extension<Call
         })
         .await,
     )
+}
+
+async fn from_github(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(moves): Extension<Arc<Moves>>, Query(asked): Query<Link>) -> Response {
+    or_missing(
+        ask(move || {
+            let up = Some(("/projects".into(), "Projects".into()));
+            let page = match hub.origin() {
+                Some(origin) => bring::line(origin, &asked.link),
+                None => bring::page(&moves, &who.name),
+            };
+            Ok(answer(StatusCode::OK, &page, &At { place: Some("projects"), up, ..seen_by(&hub, Some(&who.name))? }))
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct Link {
+    #[serde(default)]
+    link: String,
+}
+
+async fn look_there(State(hub): State<Arc<Hub>>, Extension(moves): Extension<Arc<Moves>>, Form(Link { link }): Form<Link>) -> Response {
+    done(ones_own(&hub).and_then(|()| moves.look(&link)))
+}
+
+async fn bring_it(State(hub): State<Arc<Hub>>, Extension(moves): Extension<Arc<Moves>>) -> Response {
+    done(ones_own(&hub).and_then(|()| moves.bring()))
+}
+
+/// Else anybody with an account could make the hub's computer do this.
+fn ones_own(hub: &Hub) -> Result<()> {
+    match hub.origin() {
+        Some(_) => Err(err!("not_here", "This hub talks to nobody, so your own computer brings it over.").status(409)),
+        None => Ok(()),
+    }
+}
+
+async fn leave_it(Extension(moves): Extension<Arc<Moves>>) -> Response {
+    moves.leave();
+    done(Ok(()))
 }
 
 #[derive(Deserialize)]

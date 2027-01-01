@@ -7,7 +7,7 @@ mod guard;
 mod gate;
 mod keeper;
 mod later;
-mod line;
+pub mod line;
 mod keys;
 pub mod local;
 mod other_end;
@@ -277,6 +277,11 @@ impl Client {
     /// The person has said yes to exactly these. Only for whoever has asked them.
     pub fn let_run(&self, commands: &[String]) -> Result<()> {
         Gate::new(&self.config.hub, &self.config.project)?.let_run(commands.iter().map(String::as_str))
+    }
+
+    /// What its hub calls the project.
+    pub fn project(&self) -> &str {
+        &self.config.project
     }
 
     /// The person's folder.

@@ -7,7 +7,7 @@ use knujia_hub::guests::{Invitation, Way};
 use knujia_hub::people::{BROWSER, Place as Found};
 use maud::{Html, html};
 
-fn waiting() -> Html {
+pub fn waiting() -> Html {
     mark(0, "waiting", "huge", None)
 }
 
@@ -74,6 +74,7 @@ pub fn new_project(is_far: bool) -> Page {
             input id="name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="50" required autofocus;
             button class="primary" { "Begin" }
         }
+        p class="lead" { a href="/new/github" { "Bring one from GitHub" } }
         p class="lead" {
             "Are its files there already? "
             @if is_far { a href="/in" { "Connect the computer that has them." } } @else { "Type knujia init in their folder, and they are a project, with all that Git knows of them." }

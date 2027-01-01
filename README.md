@@ -21,7 +21,7 @@ knujia
 
 It asks one question, makes the folder a project, tells the agent programs on this computer about it, and opens the website. After that, `knujia` shows how things are going. A Git repository in the folder stays as it is.
 
-Is your project on GitHub, and not on this computer? `knujia init github.com/<owner>/<project>` looks at it, says what will happen, and brings it over after one yes, with its history.
+Is your project on GitHub, and not on this computer? `knujia init github.com/<owner>/<project>` looks at it, says what will happen, and brings it over after one yes, with its history. [Moving from GitHub](docs/moving.md) says what comes along and what stays.
 
 If the folder's Git is connected to GitHub, or to anywhere else you may push to, it asks one more: whether that should stay up to date, too. Then a website that is made from it goes on changing.
 
