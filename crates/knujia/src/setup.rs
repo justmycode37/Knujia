@@ -5,14 +5,12 @@ use knujia_client::{Answer, Client, Person, Who, new_id};
 use crate::guide::SECTION;
 use crate::programs::{self, Edit, Launch, PROGRAMS, Program};
 use knujia_core::reply::{Reply, some};
+use knujia_hub::counts::SECTION as SECTION_MARKS;
 use knujia_core::{Result, err, fail, reply};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-
-const BEGIN: &str = "<!-- knujia: written by \"knujia connect\", removed by \"knujia disconnect\" -->\n";
-const END: &str = "<!-- end of knujia -->\n";
 
 /// Has the name of the project while this folder becomes one. If that was interrupted, the next one goes on.
 fn unfinished(dir: &Path) -> Result<PathBuf> {
@@ -253,7 +251,8 @@ fn alone(dir: &Path, summary: &str, why: &str, write: impl FnOnce(&Path) -> Resu
 /// program reads. Says which files changed, and why others were left alone.
 fn tell(project: &Path, programs: &[&Program], launch: Option<&Launch>) -> Result<Reply> {
     let mut agents = Edit::new(project, "AGENTS.md")?;
-    agents.after = programs::with_section(&agents.before, BEGIN, END, launch.map(|_| format!("{SECTION}\n")).as_deref());
+    let [begin, end] = SECTION_MARKS.map(|mark| format!("{mark}\n"));
+    agents.after = programs::with_section(&agents.before, &begin, &end, launch.map(|_| format!("{SECTION}\n")).as_deref());
     let (mut edits, mut left_alone) = (vec![agents], vec![]);
     for program in programs {
         match programs::configure(program, project, launch) {

@@ -17,7 +17,8 @@ use knujia_core::reply::{Reply, short};
 use knujia_core::time::now;
 use knujia_core::{Error, Hash, Result, reply};
 use rusqlite::params_from_iter;
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A run of work that is still in line, whatever landed since. If it failed, somebody is wrong of those
 /// who are left.
@@ -34,14 +35,32 @@ const LATELY: &str = "r.id > (SELECT max(id) FROM check_runs) - 200 AND NOT r.fo
     OR EXISTS (SELECT 1 FROM check_runs WHERE (name, run, computer, passed) = (r.name, r.run, r.computer, 1)) AND NOT EXISTS (SELECT 1 FROM settings
     JOIN tasks t ON t.id = value WHERE key = 'repairs ' || r.name AND (t.state IN ('open', 'taken') OR t.updated >= r.at)))";
 
-/// The largest first. If somebody has gone back since, maybe they were to blame, so it says nothing.
+/// The largest first. If somebody has gone back since, maybe they were to blame, so it says nothing. Whoever has passed
+/// the same check since, on whatever trunk, isn't the one who fails it.
 pub fn tried(view: &View) -> Result<Vec<Tried>> {
     let sql = format!(
-        "SELECT r.id, r.passed AND NOT r.worse, json_group_array(s.id ORDER BY w.key) FROM check_runs r, json_each(r.work) w JOIN submissions s ON s.id = w.value
-         WHERE {LATELY} AND s.state <> 'landed' GROUP BY r.id HAVING min(s.state = 'open') ORDER BY count(*) DESC"
+        "SELECT r.id, r.name || ' ' || r.run, r.passed, r.worse, r.at >= (SELECT at FROM changes ORDER BY id DESC LIMIT 1), json_group_array(s.id ORDER BY w.key)
+         FROM check_runs r, json_each(r.work) w JOIN submissions s ON s.id = w.value
+         WHERE {LATELY} AND s.state <> 'landed' GROUP BY r.id HAVING min(s.state = 'open') ORDER BY r.id DESC"
     );
-    let left: Vec<(i64, bool, Json<Vec<i64>>)> = view.rows(&sql, ())?;
-    Ok(left.into_iter().map(|(id, passed, left)| Tried { id, passed, left: left.0.into_iter().map(SubmissionId).collect() }).collect())
+    let (mut all, mut passed_since) = (vec![], HashMap::<String, HashSet<i64>>::new());
+    for (id, check, passed, is_worse, is_now, Json(mut left)) in view.rows::<(i64, String, bool, bool, bool, Json<Vec<i64>>)>(&sql, ())? {
+        let fine = passed_since.entry(check).or_default();
+        if !passed {
+            left.retain(|id| !fine.contains(id));
+        } else if !is_worse {
+            fine.extend(&left);
+            // On an older trunk that is all it says. It can't land as it is, so no look has to merge it again.
+            if !is_now {
+                continue;
+            }
+        }
+        if !left.is_empty() {
+            all.push(Tried { id, passed: passed && !is_worse, left: left.into_iter().map(SubmissionId).collect() });
+        }
+    }
+    all.sort_by_key(|run| Reverse(run.left.len()));
+    Ok(all)
 }
 
 /// What the checks say about a snapshot that would come after trunk.

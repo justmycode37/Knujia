@@ -215,6 +215,14 @@ impl Drop for World {
         self.kill();
         // Somebody may have started another one meanwhile.
         self.run(None, &["stop"], "");
+        if std::thread::panicking() {
+            // One that began by itself writes into its home.
+            let mut log = std::fs::read_to_string(self.home().join("hub/hub.log")).unwrap_or_default();
+            if let Some(mut said) = self.hub.lock().unwrap().take().and_then(|hub| hub.stderr) {
+                _ = said.read_to_string(&mut log);
+            }
+            eprintln!("The hub's log:\n{log}");
+        }
         if std::thread::panicking() && std::env::var_os("KEEP").is_some() {
             self.root.disable_cleanup(true);
             eprintln!("Everything is still in {}", self.root.path().display());

@@ -297,7 +297,17 @@ pub fn person_token(hub: &str) -> Result<Option<String>> {
 }
 
 pub fn save_token(hub: &str, token: &str) -> Result<()> {
-    change(&home()?.join("credentials.json"), |all| _ = all.insert(hub.into(), token.into()))
+    save_moved(hub, hub, token)
+}
+
+/// The same for the hub of this home, which was somewhere else before.
+pub fn save_moved(was: &str, hub: &str, token: &str) -> Result<()> {
+    change(&home()?.join("credentials.json"), |all| {
+        if was != hub {
+            all.shift_remove(was);
+        }
+        all.insert(hub.into(), token.into());
+    })
 }
 
 /// Which agent each conversation is.
@@ -364,7 +374,8 @@ pub fn is_local(hub: &str) -> bool {
 struct About {
     /// Its version.
     knujia: String,
-    pid: u32,
+    /// A hub for others doesn't say it.
+    pid: Option<u32>,
 }
 
 /// How long the hub may take to accept a connection. It does nothing else in that place.
@@ -451,11 +462,18 @@ const SLOW: Duration = Duration::from_secs(if cfg!(debug_assertions) { 300 } els
 
 /// Makes sure that a hub on this computer runs, and isn't older than we are.
 pub fn ensure(hub: &str) -> Result<()> {
-    if about(hub).is_some_and(|there| !is_older(&there.knujia, VERSION) || there.pid == std::process::id()) {
+    if about(hub).is_some_and(|there| !is_older(&there.knujia, VERSION) || there.pid == Some(std::process::id())) {
         return Ok(());
     }
-    begin(Some(hub)).map(drop)
+    let there = begin(Some(hub))?;
+    if there != hub {
+        return Err(err!("hub_moved", "The hub of this computer is at {there} now, because another program has the port that it had.").status(503).next("Do the same again."));
+    }
+    Ok(())
 }
+
+/// Something is in the way of this home's hub.
+pub const STUCK: &str = "hub_stuck";
 
 /// Starts this home's hub, unless somebody else has done so meanwhile. The first time there is no address yet: the
 /// hub writes it down as soon as it has one.
@@ -477,35 +495,43 @@ fn begin(hub: Option<&str>) -> Result<String> {
         lock => lock?,
     };
     lock.lock()?;
-    let mut hub = hub.map_or_else(known_hub, |hub| Ok(Some(hub.into())))?;
-    // Somebody else may have done it while we waited.
-    if let Some(there) = hub.as_deref().and_then(about) {
-        if !is_older(&there.knujia, VERSION) {
-            return Ok(hub.unwrap_or_default());
+    let known = known_hub()?;
+    let mut hub = hub.map(String::from).or(known.clone());
+    // Somebody else may have done it while we waited, and it may have moved.
+    for hub in [&hub, &known].into_iter().flatten() {
+        match about(hub) {
+            Some(there) if !is_older(&there.knujia, VERSION) => return Ok(hub.clone()),
+            Some(_) => _ = stop()?,
+            None => {}
         }
-        stop()?;
     }
+    let is_known = hub == known;
     let mut log = OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(data.join("hub.log"))?;
     let (mut begin, mut begins, mut tries) = (0, None, 0);
     let until = Instant::now() + SLOW;
     while Instant::now() < until {
-        if hub.is_none() {
-            hub = known_hub()?;
-        }
-        if let Some(hub) = hub.take_if(|hub| about(hub).is_some()) {
-            return Ok(hub);
-        }
-        match begins.as_mut().map(|says: &mut PipeReader| says.read(&mut [0])) {
-            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => {}
+        // It says something as soon as it has its address. Before that, somebody else may be at the one that it had.
+        let is_coming = match begins.as_mut().map(|says: &mut PipeReader| says.read(&mut [0])) {
+            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => true,
             // It has ended, and says why. If it doesn't, somebody has stopped it, which says nothing about the next one.
             Some(Ok(0)) if running(&home).is_none() && log.metadata()?.len() > begin => break,
-            Some(_) => begins = None,
+            _ => false,
+        };
+        if !is_coming {
+            begins = None;
+            if is_known {
+                hub = known_hub()?;
+            }
+            if let Some(hub) = hub.take_if(|hub| about(hub).is_some()) {
+                return Ok(hub);
+            }
             // On a busy computer one can be there, and take long to answer. Another one would only fail.
-            None if running(&home).is_some() => {}
-            None if tries == 3 => break,
-            None => {
+            if running(&home).is_none() {
+                if tries == 3 {
+                    break;
+                }
                 (begin, tries) = (log.metadata()?.len(), tries + 1);
-                begins = Some(start(&home, hub.as_deref(), &log)?);
+                begins = Some(start(&home, hub.as_deref().filter(|_| !is_known), &log)?);
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -514,7 +540,7 @@ fn begin(hub: Option<&str>) -> Result<String> {
     let mut said = String::new();
     log.seek(SeekFrom::Start(begin))?;
     _ = log.take(4000).read_to_string(&mut said);
-    Err(err!("hub_down", "The hub on this computer did not start{ended}. {}", said.split_whitespace().collect::<Vec<_>>().join(" ")).status(503).next(format!("See {}.", data.join("hub.log").display())))
+    Err(err!(STUCK, "The hub on this computer did not start{ended}. {}", said.split_whitespace().collect::<Vec<_>>().join(" ")).status(503).next(format!("See {}.", data.join("hub.log").display())))
 }
 
 /// Starts the hub as nobody's child. The programs of agents end what their conversations have started, with all

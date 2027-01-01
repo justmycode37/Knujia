@@ -12,7 +12,7 @@ use knujia_hub::people::{MOST_AGENTS, add_person};
 use knujia_hub::server::{BESIDE, Server};
 use knujia_hub::team::{Newcomer, PATIENCE};
 use knujia_hub::open::MOST_OPEN;
-use knujia_hub::{Hub, Project, QUIET, Topic};
+use knujia_hub::{Caller, Hub, Project, QUIET, Topic, care::weight, clones};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -289,7 +289,7 @@ fn whoever_has_filled_their_room_can_still_say_and_finish_something() {
     assert_eq!(hub.call(&ann, "start", json!({ "what": "Tidy up" })).status, 200);
     // Many small ones don't go on for ever.
     let large = hub.server.hub.people.of_file("large").unwrap();
-    hub.server.hub.memory(&large).bytes.store(MOST_ROOM / 10 * 11, Ordering::Relaxed);
+    hub.server.hub.memory(&large).bytes.store(MOST_ROOM * 4, Ordering::Relaxed);
     assert_eq!(code(&hub.call(&ann, "say", json!({ "text": "Hello" }))), full);
     assert_eq!(code(&hub.post("/api/join", &hub.person, &json!({ "project": "p", "name": "one-more" }))), full);
     assert_eq!(hub.call(&ann, "show", json!({})).status, 200);
@@ -319,6 +319,23 @@ fn all_that_was_sent_of_histories_counts_together() {
 }
 
 #[test]
+fn whoever_is_far_over_their_room_can_still_land_that_thousands_of_files_are_gone() {
+    let (hub, token) = filled(MOST_ROOM * 2);
+    let mut ann = Agent::new(&hub.project(), Caller { name: "ann".into(), owner: "kim".into(), ..Caller::default() });
+    ann.write("a.txt", "1\n");
+    (0..2000).for_each(|n| ann.write(&format!("modules/a-library-of-somebody-else/{n}.js"), ""));
+    ann.land("Bring a library");
+    ann.files.retain(|path, _| path == "a.txt");
+    let (desk, _) = ann.desk();
+    let body = json!({ "args": { "summary": "Take it out", "why": "Nobody needs it" }, "desk": desk });
+    assert!(body.to_string().len() > 64 << 10);
+    assert_eq!(hub.call(&token, "say", json!({ "text": "I make room" })).status, 200);
+    let answer = hub.post("/api/p/p/land", &token, &body);
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    soon("the landing", || hub.project().read(|view| view.head()).unwrap().summary == "Take it out");
+}
+
+#[test]
 fn what_came_in_counts_before_it_is_measured() {
     let (hub, ann) = filled(1);
     let large = hub.server.hub.people.of_file("large").unwrap();
@@ -338,6 +355,15 @@ fn a_project_weighs_what_its_files_take_also_when_it_is_closed() {
     std::fs::File::create(git.join("pack-1.pack")).unwrap().set_len(MOST_ROOM).unwrap();
     assert_eq!(code(&hub.call(&ann, "task", json!({ "title": "Bake", "spec": "marzipan ".repeat(20_000) }))).1, "no_room");
     assert!(hub.server.hub.memory(&large).bytes.load(Ordering::Relaxed) > MOST_ROOM && hub.server.hub.is_open("large").is_none());
+    // What everybody may clone is a second repository. Strangers cause the answers next to it, so those don't count.
+    let dir = hub.home().join("hub");
+    let before = weight(&dir, "large");
+    for (of, size) in [("1-abc.git", 5_000), ("1-abc-def", 70_000)] {
+        let of = clones::place(&dir, "large").join(of);
+        std::fs::create_dir_all(&of).unwrap();
+        std::fs::File::create(of.join("pack-1.pack")).unwrap().set_len(size).unwrap();
+    }
+    assert_eq!(weight(&dir, "large"), before + 5_000);
 }
 
 #[test]

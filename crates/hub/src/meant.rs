@@ -17,7 +17,13 @@ pub struct Thing<'a> {
     pub path: &'a str,
     pub kind: Kind,
     pub name: &'a str,
+    /// What the functions next to it give, by `gifts`.
+    pub gifts: &'a Gifts,
 }
+
+/// By the whole name of a function: whether the one of its type that it gives is in an `Option` or a `Result`,
+/// and `None` if it gives something else. Without what gives nobody knows what.
+pub type Gifts = HashMap<String, Option<bool>>;
 
 impl<'a> Thing<'a> {
     /// The type that it belongs to. Modules are written small.
@@ -30,6 +36,11 @@ impl<'a> Thing<'a> {
         self.name.rsplit("::").next().unwrap_or(self.name)
     }
 
+    /// What one has to know by name to use it.
+    fn first(&self) -> &'a str {
+        self.owner().unwrap_or(self.last())
+    }
+
     fn is_call(&self) -> bool {
         self.kind == Kind::Function
     }
@@ -40,34 +51,22 @@ struct Import {
     lines: RangeInclusive<usize>,
     /// What it is called here. `*` for everything.
     name: String,
-    /// Rust: the whole path as it is written. Otherwise all words of the line.
+    /// Rust: the whole path as it is written. Otherwise the module, and last its name there: `*` for the
+    /// module itself, and `default`.
     path: Vec<String>,
-    /// Where each word first is, but for Rust. A generated line has thousands.
-    words: HashMap<String, usize>,
+    /// JavaScript and Python only.
+    from: From,
 }
 
-/// Those of JavaScript and Python. Their words are all that is known.
-impl Import {
-    fn says(&self, word: &str) -> bool {
-        self.words.contains_key(word)
-    }
-
-    /// Whether it brings names from the directory that a file is in, which hands on what is in its files:
-    /// `import { next } from './jobs'` and `from jobs import next` for `jobs/queue`.
-    fn is_from_dir_of(&self, path: &str) -> bool {
-        let Some(dir) = path.rsplit('/').nth(1) else { return false };
-        let of_python = self.words.get("import").filter(|at| **at > 0);
-        of_python.map_or(self.path.last(), |at| self.path.get(at - 1)).is_some_and(|from| from == dir)
-    }
-
-    /// Whether `name` is this module here: `import * as name from './file'`, `const name = require('./file')`,
-    /// `import file as name`.
-    fn is_module(&self, name: &str, file: &str) -> bool {
-        let word = |at: Option<usize>| at.and_then(|at| self.path.get(at)).map_or("", String::as_str);
-        let Some(&at) = self.words.get(name) else { return false };
-        let is_alias = word(at.checked_sub(1)) == "as" && matches!(word(at.checked_sub(2)), before if before == file || before == "import");
-        name == file || self.says(file) && (is_alias || word(Some(at + 1)) == "require")
-    }
+/// Where the path of a module begins.
+#[derive(Clone, Copy, PartialEq)]
+enum From {
+    /// At the top of the project: it was relative to the file.
+    Top,
+    /// In some directory above the file, or in the `src` of one: `app.models`, `@/utils`.
+    Above,
+    /// In a package: `lodash`.
+    Package,
 }
 
 /// Longer ones aren't written by hand.
@@ -84,6 +83,7 @@ const MOST_USES: usize = 20;
 const MOST_PLACES: usize = 50;
 
 /// Says of some module, by the directory of its crate and its name, whether it makes the thing known as its own.
+/// In JavaScript and Python the directory alone is one.
 type HandsOn<'a> = &'a dyn Fn(&str, &[&str]) -> Result<bool>;
 
 /// A file that may use a thing. What is the same for every place is found out only once.
@@ -131,16 +131,20 @@ impl Imports {
         while let Some((first, line)) = lines.next() {
             let is_end = |line: &str, so_far: &str| match family {
                 "rs" => line.contains(';'),
-                "js" => line.contains(['"', '\'', ';']),
-                _ => !so_far.contains('(') || line.contains(')'),
+                "js" => line.contains(['"', '\'', ';']) || so_far.starts_with("export") && line.contains('}'),
+                _ if so_far.contains('(') => line.contains(')'),
+                _ => !line.ends_with('\\'),
             };
             let Some(begun) = begins(line, family) else { continue };
+            let bare = |line: &'_ str| line.split(if family == "py" { "#" } else { "//" }).next().unwrap_or_default().trim_end().len();
+            let begun = if family == "py" { &begun[..bare(begun)] } else { begun };
             let (mut whole, mut end) = (begun.to_string(), first);
             let mut is_over = is_end(begun, begun);
             while !is_over && end - first < MOST_LINES {
                 let Some((at, line)) = lines.next() else { break };
                 whole.push('\n');
-                whole.push_str(line.split("//").next().unwrap_or_default());
+                let line = &line[..bare(line)];
+                whole.push_str(line);
                 end = at;
                 is_over = is_end(line, &whole);
             }
@@ -148,9 +152,8 @@ impl Imports {
             if family == "rs" {
                 expand(whole.split(';').next().unwrap_or_default(), &here, &mut all);
             } else {
-                let words: Vec<String> = (if family == "js" { statement(&whole) } else { &whole }).split(|c| !is_letter(c)).filter(|word| !word.is_empty()).map(String::from).collect();
-                let first = words.iter().enumerate().rev().map(|(at, word)| (word.clone(), at)).collect();
-                all.push(Import { lines: here, name: String::new(), path: words, words: first });
+                let dir: Vec<&str> = path.split('/').collect();
+                brought(&dir[..dir.len() - 1], &whole, family, &here, &mut all);
             }
         }
         let (mut by_word, mut by_name): (HashMap<String, Vec<usize>>, HashMap<String, Vec<usize>>) = Default::default();
@@ -182,30 +185,128 @@ impl Imports {
     }
 
     /// Whether the file at `path` with these imports has this from elsewhere.
-    pub fn hand_on(&self, path: &str, thing: &Thing) -> bool {
-        let file = Reader::new(path, "", &[], &[], self, thing, &|_, _| Ok(false));
+    pub fn hand_on(&self, path: &str, thing: &Thing, hands_on: HandsOn) -> Result<bool> {
+        let file = Reader::new(path, "", &[], &[], self, thing, hands_on);
+        if family(path) != "rs" {
+            return file.has(thing.first());
+        }
         let is_it = |i: &Import| {
             let way: Vec<&str> = i.path.iter().map(String::as_str).collect();
             let way = if i.name == "*" { [&way[..way.len() - 1], &[thing.last()]].concat() } else { way };
             way.last() == Some(&thing.last()) && file.leads_to(&way).unwrap_or(false)
         };
-        self.with(thing.last()).chain(self.with("*")).take(MOST_ALIKE).any(is_it)
+        Ok(self.with(thing.last()).chain(self.with("*")).take(MOST_ALIKE).any(is_it))
     }
 }
 
-/// An import of JavaScript, up to the file it is from. In a minified file everything else comes on the same line.
-fn statement(text: &str) -> &str {
-    let Some(at) = text.find(['"', '\'', ';']) else { return text };
-    let (before, rest) = text.split_at(at);
-    if rest.starts_with(';') { before } else { rest[1..].find(&rest[..1]).map_or(text, |end| &text[..at + 1 + end]) }
+/// An import of JavaScript, up to the file it is from, and that file. In a minified file everything else comes
+/// on the same line.
+fn statement(text: &str) -> Option<(&str, &str)> {
+    let (before, rest) = text.split_at(text.find(['"', '\'', ';'])?);
+    let mark = rest.chars().next().filter(|c| *c != ';')?;
+    Some((before.trim_end(), rest[1..].split_once(mark)?.0))
+}
+
+/// What a statement of JavaScript or Python brings into a file in `dir`.
+fn brought(dir: &[&str], text: &str, family: &str, lines: &RangeInclusive<usize>, all: &mut Vec<Import>) {
+    let mut push = |(from, module): &(From, Vec<&str>), path: &str, name: &str| {
+        let path = module.iter().copied().chain([path]).map(String::from).collect();
+        all.push(Import { lines: lines.clone(), name: name.into(), path, from: *from });
+    };
+    /// `a`, `a as b`, and `a: b` of `require`
+    fn names(list: &str) -> impl Iterator<Item = (&str, &str)> {
+        list.split(',').filter_map(|one| {
+            let one = one.trim_start();
+            let one = one.strip_prefix("type ").unwrap_or(one);
+            let mut words = one.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')' | '\\')).filter(|word| !word.is_empty());
+            let name = words.next()?;
+            Some((name, words.find(|word| *word != "as").unwrap_or(name)))
+        })
+    }
+    if family == "py" {
+        if let Some((module, list)) = text.strip_prefix("from ").and_then(|rest| rest.split_once(" import")) {
+            let Some(module) = module_of_python(dir, module.trim()) else { return };
+            names(list).for_each(|(path, name)| push(&module, path, name));
+        } else if let Some(list) = text.strip_prefix("import ") {
+            for (path, name) in names(list) {
+                module_of_python(dir, path).iter().for_each(|module| push(module, "*", name));
+            }
+        }
+        return;
+    }
+    let Some((before, file)) = statement(text) else { return };
+    let Some(module) = module_of_javascript(dir, file) else { return };
+    let (list, whole) = if let Some(list) = before.strip_suffix("from") {
+        (list.strip_prefix("import").or(list.strip_prefix("export")).unwrap_or(list), "default")
+    } else if let Some((list, _)) = before.strip_suffix("require(").and_then(|list| list.split_once('=')) {
+        (list.split_once(' ').map_or(list, |(_, list)| list), "default")
+    } else {
+        return;
+    };
+    let (outer, inner) = list.split_once('{').unwrap_or((list, ""));
+    for (path, name) in names(outer) {
+        push(&module, if path == "*" { path } else { whole }, name);
+    }
+    names(inner.split('}').next().unwrap_or_default()).for_each(|(path, name)| push(&module, path, name));
+}
+
+/// `..models.user` in a file in `dir`. Nobody writes long ones by hand, and each name keeps its module.
+fn module_of_python<'a>(dir: &[&'a str], module: &'a str) -> Option<(From, Vec<&'a str>)> {
+    let inside = module.trim_start_matches('.');
+    if module.len() > SHORT {
+        return None;
+    }
+    let parts = inside.split('.').filter(|part| !part.is_empty()).take(MOST_DEEP);
+    match module.len() - inside.len() {
+        0 => Some((From::Above, parts.collect())),
+        ups => Some((From::Top, dir.get(..(dir.len() + 1).checked_sub(ups)?)?.iter().copied().chain(parts).collect())),
+    }
+}
+
+/// `'../utils/date.js'` in a file in `dir`.
+fn module_of_javascript<'a>(dir: &[&'a str], file: &'a str) -> Option<(From, Vec<&'a str>)> {
+    let is_relative = file.starts_with('.');
+    // `@/utils`, `~/utils`, `#utils` and `$lib/utils` are set up by the project, and mostly mean its `src`.
+    let inside = file.trim_start_matches(['@', '~', '#', '$']);
+    if file.len() > SHORT {
+        return None;
+    }
+    let mut way: Vec<&str> = if is_relative { dir.to_vec() } else { vec![] };
+    for part in inside.split('/').filter(|part| !matches!(*part, "" | ".")).take(MOST_DEEP) {
+        if part == ".." { _ = way.pop()? } else { way.push(part) }
+    }
+    let from = match is_relative {
+        true => From::Top,
+        false if inside.len() == file.len() && way.len() < 2 => From::Package,
+        false => From::Above,
+    };
+    let last = way.pop().and_then(own_name);
+    way.extend(last);
+    Some((from, way))
+}
+
+/// What a file adds to the module of its directory: `queue` for `queue.ts` and `queue.d.ts`, all of
+/// `queue.service`, and nothing for `index.ts`.
+fn own_name(file: &str) -> Option<&str> {
+    let (bare, end) = file.rsplit_once('.').filter(|(_, end)| matches!(family(end), "js" | "py")).unwrap_or((file, "js"));
+    let bare = bare.strip_suffix(".d").unwrap_or(bare);
+    (bare != if end == "py" { "__init__" } else { "index" }).then_some(bare)
+}
+
+/// The module of a file as JavaScript and Python name it.
+fn module(path: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let last = parts.pop().and_then(own_name);
+    parts.extend(last);
+    parts
 }
 
 /// What comes behind `use`, or the whole line elsewhere.
 fn begins<'a>(line: &'a str, family: &str) -> Option<&'a str> {
     let line = line.trim_start();
     if family != "rs" {
-        let is_import = ["import ", "import{", "from ", "export {", "export *"].iter().any(|start| line.starts_with(start));
-        let is_required = family == "js" && ["const ", "let ", "var "].iter().any(|start| line.starts_with(start)) && statement(line).contains("require(");
+        let is_import = ["import ", "import{", "from ", "export {", "export *", "export type {"].iter().any(|start| line.starts_with(start));
+        let is_required = family == "js" && ["const ", "let ", "var "].iter().any(|start| line.starts_with(start)) && statement(line).is_some_and(|(before, _)| before.ends_with("require("));
         return (is_import || is_required).then_some(line);
     }
     let line = line.strip_prefix("pub").map_or(line, |rest| rest.strip_prefix('(').and_then(|rest| rest.split_once(')')).map_or(rest, |(_, rest)| rest)).trim_start();
@@ -232,7 +333,7 @@ fn expand(tree: &str, lines: &RangeInclusive<usize>, all: &mut Vec<Import>) {
                         path.pop();
                     }
                     let name = alias.or(path.last().copied()).unwrap_or_default().to_string();
-                    all.push(Import { lines: lines.clone(), name, path: path.iter().map(|part| part.to_string()).collect(), words: HashMap::new() });
+                    all.push(Import { lines: lines.clone(), name, path: path.iter().map(|part| part.to_string()).collect(), from: From::Top });
                 }
                 path.truncate(mark);
                 (alias, is_alias) = (None, false);
@@ -275,11 +376,6 @@ fn home(path: &str) -> (&str, Vec<&str>) {
 fn is_crate(dir: &str, name: &str) -> bool {
     let dir = dir.rsplit('/').next().unwrap_or(dir).replace('-', "_");
     if dir.is_empty() { !matches!(name, "std" | "core" | "alloc") } else { name.strip_suffix(dir.as_str()).is_some_and(|front| front.is_empty() || front.ends_with('_')) }
-}
-
-/// The module of a file as JavaScript and Python name it.
-fn stem(path: &str) -> &str {
-    path.rsplit('/').map(|part| part.split('.').next().unwrap_or_default()).find(|part| !matches!(*part, "" | "index" | "__init__")).unwrap_or_default()
 }
 
 /// Every place where a name stands as a whole word.
@@ -338,11 +434,14 @@ impl<'a> Reader<'a> {
     fn means(&self, line: usize, left: &mut usize) -> Result<bool> {
         let thing = self.thing;
         let Some(here) = self.lines.get(line.wrapping_sub(1)).cloned() else { return Ok(false) };
-        if let Some(import) = self.imports.at(line) {
-            if family(self.path) != "rs" {
-                return Ok(thing.owner().is_none() && self.names(import));
-            }
+        if self.imports.at(line).is_some() {
             for import in self.imports.with(thing.last()).filter(|i| i.lines.contains(&line)).take(MOST_ALIKE) {
+                if family(self.path) != "rs" {
+                    if thing.owner().is_none() && self.names(import, thing.last())? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 // `use crew::Host` uses the module, too.
                 let Some(at) = import.path.iter().position(|part| part == thing.last()) else { continue };
                 if at + 1 < import.path.len() && thing.kind != Kind::Type {
@@ -384,12 +483,12 @@ impl<'a> Reader<'a> {
         if let Some(of) = before.strip_suffix('.').filter(|of| !of.ends_with('.')) {
             // A long chain has each call on a line of its own.
             let of = of.trim_end();
-            let of = of.strip_suffix('?').unwrap_or(of).trim_end();
-            let is_part = if of.ends_with(')') { self.is_part_of_new(of) } else { self.is_part(last_word(of).1, line) };
+            let (of, is_opened) = of.strip_suffix('?').map_or((of, false), |of| (of.trim_end(), true));
+            let is_part = if of.ends_with(')') { self.is_part_of_new(of, is_opened)? } else { self.is_part(of, line)? };
             return Ok(is_called == thing.is_call() && is_part);
         }
         if let Some(owner) = thing.owner() {
-            return Ok(thing.kind == Kind::Value && family(self.path) == "rs" && self.is_field_of(at, owner, line) && self.knows(owner));
+            return Ok(thing.kind == Kind::Value && family(self.path) == "rs" && self.is_field_of(at, owner, line) && self.knows()?);
         }
         // `let place = place()` calls the function all the same.
         if thing.kind != Kind::Type && self.local(self.around(line)).is_some_and(|at| !is_called || at < start) {
@@ -409,10 +508,13 @@ impl<'a> Reader<'a> {
     fn chain(&self, chain: &[&str], line: usize) -> Result<bool> {
         let thing = self.thing;
         if family(self.path) != "rs" {
-            return Ok(*self.brings.get_or_init(|| self.imports.with(thing.last()).take(MOST_ALIKE).any(|i| self.names(i))));
+            if self.brings.get().is_none() {
+                _ = self.brings.set(self.has(thing.last())?);
+            }
+            return Ok(self.brings.get() == Some(&true));
         }
         if chain[0] == "Self" {
-            return Ok(chain.len() == 2 && thing.owner().is_some_and(|owner| self.owner_at(line) == Some(owner) && self.knows(owner)));
+            return Ok(chain.len() == 2 && self.owner_at(line).is_some() && self.owner_at(line) == thing.owner() && self.knows()?);
         }
         if self.path == thing.path {
             let item: Vec<&str> = thing.name.split("::").collect();
@@ -486,61 +588,146 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Whether a type of this name is the one that the thing belongs to.
-    fn knows(&self, owner: &str) -> bool {
-        *self.knows.get_or_init(|| self.looks_up(owner))
+    /// Whether a type with the name of the one that the thing belongs to is that one.
+    fn knows(&self) -> Result<bool> {
+        if self.knows.get().is_none() {
+            _ = self.knows.set(self.looks_up(self.thing.first())?);
+        }
+        Ok(self.knows.get() == Some(&true))
     }
 
-    fn looks_up(&self, owner: &str) -> bool {
+    fn looks_up(&self, owner: &str) -> Result<bool> {
         let thing = self.thing;
         if self.path == thing.path {
-            return true;
+            return Ok(true);
         }
         if family(self.path) != "rs" {
-            return self.imports.with(owner).take(MOST_ALIKE).any(|i| i.says(stem(thing.path)) || i.is_from_dir_of(thing.path));
+            return self.has(owner);
         }
         let dir = home(thing.path).0;
         let mut imports = self.imports.named(owner).peekable();
         if imports.peek().is_none() {
-            return home(self.path).0 == dir || !dir.is_empty() && self.imports.all.iter().take(1000).any(|i| i.path.first().is_some_and(|first| is_crate(dir, first)));
+            return Ok(home(self.path).0 == dir || !dir.is_empty() && self.imports.all.iter().take(1000).any(|i| i.path.first().is_some_and(|first| is_crate(dir, first))));
         }
-        imports.any(|i| self.whole(&i.path.iter().map(String::as_str).collect::<Vec<_>>(), dir).iter().any(|(is_same, _)| *is_same))
+        Ok(imports.any(|i| self.whole(&i.path.iter().map(String::as_str).collect::<Vec<_>>(), dir).iter().any(|(is_same, _)| *is_same)))
     }
 
-    /// Whether an import of JavaScript or Python brings this, or the file that it is in.
-    fn names(&self, import: &Import) -> bool {
-        let thing = self.thing;
-        let (name, file) = (thing.last(), stem(thing.path));
-        let is_from_file = || import.says(file) && (name != file || import.path.iter().filter(|part| *part == name).count() > 1);
-        import.says(name) && (is_from_file() || import.is_from_dir_of(thing.path))
+    /// Whether a file of JavaScript or Python has `name` from the file of this thing.
+    fn has(&self, name: &str) -> Result<bool> {
+        let mut named = self.imports.named(name).peekable();
+        // `from queue import *`
+        let all = self.imports.named("*").filter(|_| named.peek().is_none()).collect::<Vec<_>>();
+        for import in named.chain(all) {
+            if self.names(import, name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether this import of JavaScript or Python brings what the file of this thing calls `name`.
+    fn names(&self, import: &Import, name: &str) -> Result<bool> {
+        let Some((original, way)) = import.path.split_last() else { return Ok(false) };
+        match original.as_str() {
+            "default" => Ok(import.name == name && self.is_from(import, way, &module(self.thing.path))),
+            "*" if import.name != "*" => Ok(false),
+            original if original != "*" && original != name => Ok(false),
+            _ => self.is_of_thing(import, way),
+        }
+    }
+
+    /// Whether this import of JavaScript or Python brings the module of this thing: `import * as jobs from './queue'`,
+    /// `from tools import queue`.
+    fn is_module(&self, import: &Import) -> Result<bool> {
+        match import.path.split_last() {
+            Some((original, way)) if matches!(original.as_str(), "*" | "default") => self.is_of_thing(import, way),
+            _ => Ok(family(self.path) == "py" && self.is_of_thing(import, &import.path)?),
+        }
+    }
+
+    /// Whether a module is that of this thing, or a directory above it that hands it on.
+    fn is_of_thing(&self, import: &Import, way: &[String]) -> Result<bool> {
+        let whole = module(self.thing.path);
+        if self.is_from(import, way, &whole) {
+            return Ok(true);
+        }
+        // What a directory hands on it has from below, so this comes to an end.
+        let own = module(self.path);
+        let least = if whole.starts_with(&own) && self.path.split('/').count() > own.len() { own.len() + 1 } else { 0 };
+        for end in (least..whole.len()).rev().take(MOST_DEEP) {
+            if self.is_from(import, way, &whole[..end]) && (self.hands_on)(&whole[..end].join("/"), &[])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether what an import says is this module. Many a directory is called `utils`, so its whole path has to
+    /// fit, and nobody means the `utils` of another program without saying so.
+    fn is_from(&self, import: &Import, way: &[String], module: &[&str]) -> bool {
+        let Some(front) = module.len().checked_sub(way.len()) else { return false };
+        let (front, end) = module.split_at(front);
+        let front = front.strip_suffix(&["src"]).unwrap_or(front);
+        let is_above = || self.path.split('/').count() > front.len() && self.path.split('/').zip(front).all(|(a, b)| a == *b);
+        // `import redis` in `app/cache.py` is the package, whatever else is in `app`.
+        let is_package = || way.len() == 1 && !front.is_empty() && family(self.path) == "py";
+        end.iter().eq(way) && match import.from {
+            From::Top => end.len() == module.len(),
+            From::Above => is_above() && !is_package(),
+            From::Package => false,
+        }
     }
 
     /// Whether `of.name` is this. Only a type tells, and many a variable has the name of its type.
-    fn is_part(&self, of: &str, line: usize) -> bool {
+    fn is_part(&self, of: &str, line: usize) -> Result<bool> {
         let thing = self.thing;
         let Some(owner) = thing.owner() else {
             // `near.find()` of a module.
-            return family(self.path) != "rs" && self.imports.with(of).take(MOST_ALIKE).any(|i| i.is_module(of, stem(thing.path)));
+            let of = &of[of.trim_end_matches(|c| is_letter(c) || c == '.').len()..];
+            let first = if family(self.path) == "rs" { None } else { self.imports.named(of).next() };
+            return first.map_or(Ok(false), |import| self.is_module(import));
         };
+        let of = last_word(of).1;
         if matches!(of, "self" | "this" | "cls") {
-            return self.owner_at(line) == Some(owner) && self.knows(owner);
+            return Ok(self.owner_at(line) == Some(owner) && self.knows()?);
+        }
+        if of == owner {
+            return self.knows();
         }
         let around = self.around(line);
         let is_owner = self.is_of_type(of, owner, around).or_else(|| self.is_of_type(of, owner, (0, self.text.len())));
-        !of.is_empty() && is_owner.unwrap_or_else(|| is_called_like(of, owner)) && self.knows(owner)
+        Ok(!of.is_empty() && is_owner.unwrap_or_else(|| is_called_like(of, owner)) && self.knows()?)
     }
 
-    /// Whether `Queue::new(8).name`, `new Queue(8).name` or `Queue(8).name` is this.
-    fn is_part_of_new(&self, of: &str) -> bool {
-        let Some(owner) = self.thing.owner() else { return false };
+    /// Whether `Queue::new(8).name`, `new Queue(8).name` or `Queue(8).name` is this. `is_opened` if a `?` comes
+    /// before the dot.
+    fn is_part_of_new(&self, of: &str, is_opened: bool) -> Result<bool> {
+        let Some(owner) = self.thing.owner() else { return Ok(false) };
         let mut open = 0;
         let begin = of.char_indices().rev().find(|(_, c)| {
             open += match c { ')' => 1, '(' => -1, _ => 0 };
             open == 0
         });
-        let (before, made) = last_word(&of[..begin.map_or(0, |(at, _)| at)]);
-        let kind = if family(self.path) == "rs" { before.strip_suffix("::").map_or("", |before| last_word(before).1) } else { made };
-        kind == owner && self.knows(owner)
+        Ok(self.gives(owner, &of[..begin.map_or(0, |(at, _)| at)], is_opened) == Some(true) && self.knows()?)
+    }
+
+    /// Whether a call of this gives one: `Queue::new`, or `Queue` itself. `Queue::names` gives something else.
+    /// `None` if nobody here knows.
+    fn gives(&self, owner: &str, call: &str, is_opened: bool) -> Option<bool> {
+        let (before, made) = last_word(call);
+        if made == owner {
+            return Some(!is_opened);
+        }
+        let is_rust = family(self.path) == "rs";
+        let before = before.strip_suffix(if is_rust { "::" } else { "." }).unwrap_or_default();
+        if last_word(before).1 != owner {
+            return (is_rust && made.starts_with(char::is_uppercase) || last_word(before).1.starts_with(char::is_uppercase)).then_some(false);
+        }
+        // `Queue::Full(8)` is one, too.
+        if is_rust && (matches!(made, "new" | "default") || made.starts_with(char::is_uppercase) && made.contains(char::is_lowercase)) {
+            return Some(true);
+        }
+        self.thing.gifts.get(&format!("{owner}::{made}")).map(|is_inside| *is_inside == Some(is_opened))
     }
 
     /// Whether what stands here is a field in `Owner { … }`.
@@ -573,17 +760,22 @@ impl<'a> Reader<'a> {
         let mut other = None;
         for at in all[all.partition_point(|at| *at < part.0)..].iter().take_while(|at| **at < part.1).take(50) {
             let after = head(&self.text[*at..], SHORT).trim_start();
-            let says = if let Some(kind) = after.strip_prefix(':') {
-                kind.split([',', ';', '=', ')', '\n', '{', '|']).next().unwrap_or_default()
+            if let Some(kind) = after.strip_prefix(':') {
+                let says = kind.split([',', ';', '=', ')', '\n', '{', '|']).next().unwrap_or_default();
+                if places(says, owner).next().is_some() {
+                    return Some(true);
+                }
+                if says.contains(char::is_uppercase) {
+                    other = Some(false);
+                }
             } else {
                 let value = after.trim_start_matches('=').trim_start().trim_start_matches("new ").trim_start_matches('&');
-                &value[..value.find(|c| !is_letter(c)).unwrap_or(value.len())]
-            };
-            if places(says, owner).next().is_some() {
-                return Some(true);
-            }
-            if says.split(|c| !is_letter(c)).any(|word| word.starts_with(char::is_uppercase)) {
-                other = Some(false);
+                let (made, call) = value.split_at(value.find(|c| !is_letter(c) && !matches!(c, ':' | '.')).unwrap_or(value.len()));
+                match given(call).and_then(|is_opened| self.gives(owner, made, is_opened)) {
+                    Some(true) => return Some(true),
+                    Some(false) => other = Some(false),
+                    None => {}
+                }
             }
         }
         other
@@ -613,6 +805,77 @@ impl<'a> Reader<'a> {
         let of = |line: usize| self.lines.get(line.wrapping_sub(1)).cloned().unwrap_or(0..0);
         (of(*lines.start()).start, of(*lines.end()).end.max(of(*lines.start()).start))
     }
+}
+
+/// What the functions of a file give that belong to a type.
+pub fn gifts(path: &str, outline: &[Symbol]) -> Gifts {
+    let is_inside = |mut kind: &str, owner: &str| {
+        let mut is_inside = false;
+        loop {
+            kind = kind.trim_start_matches(['&', ' ', '"', '\'']);
+            let (way, rest) = kind.split_at(kind.find(|c| !is_letter(c) && !matches!(c, ':' | '.')).unwrap_or(kind.len()));
+            match last_word(way).1 {
+                name if name == owner || name == "Self" => return Some(is_inside),
+                "Box" | "Arc" | "Rc" => {}
+                // `Option`, `Result`, or what a file calls its own `Result`. Only out of those a `?` takes it.
+                _ if is_inside => return None,
+                _ => is_inside = true,
+            }
+            kind = rest.strip_prefix('<')?;
+        }
+    };
+    let all = outline.iter().filter(|s| s.kind == Kind::Function).filter_map(|s| {
+        let owner = s.name.rsplit("::").nth(1)?;
+        // Only Rust always says it.
+        let kind = returned(&s.signature).or((family(path) == "rs").then_some(""))?;
+        Some((s.name.clone(), is_inside(kind, owner)))
+    });
+    all.collect()
+}
+
+/// What a function gives back, and not what one gives back that it takes.
+fn returned(signature: &str) -> Option<&str> {
+    let (mut open, mut before) = (0, ' ');
+    for (at, c) in signature.char_indices() {
+        match c {
+            ':' if before == ')' && open == 0 => return Some(&signature[at + 1..]),
+            '>' if before == '-' && open == 0 => return Some(&signature[at + 1..]),
+            '>' if before == '-' => {}
+            '(' | '<' | '[' => open += 1,
+            ')' | '>' | ']' => open -= 1,
+            _ => {}
+        }
+        before = c;
+    }
+    None
+}
+
+/// What comes of a call, with its arguments at the beginning: whether it is taken out of an `Option` or a
+/// `Result`, and `None` if something else is done with it.
+fn given(call: &str) -> Option<bool> {
+    let (mut rest, mut is_opened) = (past(call), false);
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix('?') {
+            (rest, is_opened) = (after, true);
+        } else if let Some(after) = rest.strip_prefix(".await") {
+            rest = after;
+        } else if let Some(after) = [".unwrap(", ".expect("].iter().find(|open| rest.starts_with(**open)).map(|open| &rest[open.len() - 1..]) {
+            (rest, is_opened) = (past(after), true);
+        } else {
+            return (!rest.starts_with('.')).then_some(is_opened);
+        }
+    }
+}
+
+/// What comes after the arguments that a text begins with. Of long ones nobody looks for the end.
+fn past(text: &str) -> &str {
+    let mut open = 0;
+    let end = text.char_indices().find(|(_, c)| {
+        open += match c { '(' => 1, ')' => -1, _ => 0 };
+        open <= 0
+    });
+    if text.starts_with('(') { end.map_or("", |(at, _)| &text[at + 1..]) } else { text }
 }
 
 /// For each line the smallest symbol that it is in, the first one of those as small. Every line is written
@@ -680,12 +943,21 @@ mod tests {
 
     /// The lines of a file, counted from 1, on which it means this.
     fn meant(path: &str, text: &str, thing: (&str, Kind, &str), others: &[(&str, &str)]) -> Vec<usize> {
-        let thing = Thing { path: thing.0, kind: thing.1, name: thing.2 };
+        let gifts = Gifts::from([("Faces::of".into(), Some(true))]);
+        meant_with(&knujia_code::outline(path, text.as_bytes()), &gifts, path, text, thing, others)
+    }
+
+    fn meant_with(outline: &[Symbol], gifts: &Gifts, path: &str, text: &str, thing: (&str, Kind, &str), others: &[(&str, &str)]) -> Vec<usize> {
+        let thing = Thing { path: thing.0, kind: thing.1, name: thing.2, gifts };
         let mut at = 0;
         let lines: Vec<Range<usize>> = text.split_inclusive('\n').map(|line| (at, at += line.len()).0..at).collect();
-        let (outline, imports) = (knujia_code::outline(path, text.as_bytes()), Imports::of(path, text));
-        let hands_on = |_: &str, _: &[&str]| Ok(others.iter().any(|(path, text)| Imports::of(path, text).hand_on(path, &thing)));
-        (1..=lines.len()).filter(|line| Reader::new(path, text, &lines, &outline, &imports, &thing, &hands_on).first([*line].into_iter()).unwrap().is_some()).collect()
+        let imports = Imports::of(path, text);
+        (1..=lines.len()).filter(|line| Reader::new(path, text, &lines, outline, &imports, &thing, &|dir, _| hands_on(&thing, others, dir)).first([*line].into_iter()).unwrap().is_some()).collect()
+    }
+
+    fn hands_on(thing: &Thing, others: &[(&str, &str)], dir: &str) -> Result<bool> {
+        let mut those = others.iter().filter(|(path, _)| family(path) == "rs" || path.rsplit_once('/').is_some_and(|(of, _)| of == dir));
+        Ok(those.any(|(path, text)| Imports::of(path, text).hand_on(path, thing, &|dir, _| Ok(family(path) != "rs" && hands_on(thing, others, dir)?)).unwrap()))
     }
 
     const KEYS: &str = "crates/core/src/keys.rs";
@@ -731,7 +1003,7 @@ mod tests {
             ("a.py", "import tools.queue as q\nfrom tools import next\nq.next(1)\nnext(2)\n", ("tools/queue.py", Kind::Function, "next"), vec![2, 3, 4]),
             ("a.py", "from jobs.queue import Queue\nQueue(1).next()\n", ("jobs/queue.py", Kind::Function, "Queue::next"), vec![2]),
         ] {
-            let heard: Vec<usize> = meant(path, text, thing, &[]);
+            let heard: Vec<usize> = meant(path, text, thing, &[("web/jobs/index.ts", "export * from './queue';\n"), ("tools/__init__.py", "from .queue import next\n")]);
             // An import on more than one line counts as a whole, and a definition is no use.
             assert!(lines.iter().all(|line| heard.contains(line)) && heard.iter().all(|line| lines.contains(line) || text.lines().nth(line - 1).is_some_and(|l| !l.contains(['(', '.']))), "{heard:?}, not {lines:?}: {text}");
         }
@@ -743,6 +1015,83 @@ mod tests {
         let find = (KEYS, Kind::Function, "find");
         assert_eq!(meant("crates/hub/src/a.rs", text, find, &[("crates/core/src/lib.rs", "pub use keys::{find, Key};\n")]), [1, 3]);
         assert_eq!(meant("crates/hub/src/a.rs", text, find, &[("crates/core/src/lib.rs", "pub use objects::find;\n")]), [] as [usize; 0]);
+    }
+
+    /// Without what `knujia_code` says of these texts.
+    fn meant_by_imports(path: &str, text: &str, thing: (&str, Kind, &str), others: &[(&str, &str)]) -> Vec<usize> {
+        meant_with(&[], &Gifts::new(), path, text, thing, others)
+    }
+
+    #[test]
+    fn a_directory_with_the_same_name_is_another_one() {
+        let (format, index) = (("apps/admin/src/utils/date.ts", Kind::Function, "format"), [("apps/admin/src/utils/index.ts", "export * from './date';\n")]);
+        for (path, text, thing, others) in [
+            ("apps/web/src/a.ts", "import { format } from '../utils';\nformat(1);\n", format, &index[..]),
+            ("apps/web/src/a.ts", "import { format } from '@/utils';\nformat(1);\n", format, &index),
+            ("apps/web/src/a.ts", "import { format } from './utils/date';\nformat(1);\n", format, &index),
+            ("web/a.ts", "import { get } from 'lodash/utils';\nget(1);\n", ("web/utils/http.ts", Kind::Function, "get"), &[("web/utils/index.ts", "export * from './http';\n")]),
+            ("a.js", "import { test } from 'node:test';\ntest(1);\n", ("test/helpers.js", Kind::Function, "test"), &[("test/index.js", "export * from './helpers';\n")]),
+            ("blog/views.py", "from .models import Post\nPost(1).save()\n", ("shop/models/post.py", Kind::Function, "Post::save"), &[("shop/models/__init__.py", "from .post import Post\n")]),
+            ("blog/views.py", "from .models import Post\nPost(1).save()\n", ("shop/models.py", Kind::Function, "Post::save"), &[]),
+            ("app/cache.py", "from redis import Redis\nRedis(1).get(2)\n", ("app/redis.py", Kind::Function, "Redis::get"), &[]),
+            // The same file, but something else of it.
+            ("web/a.ts", "import { Job } from './next';\n", ("web/next.ts", Kind::Function, "next"), &[]),
+            ("web/a.ts", "import { last as next } from './queue';\nnext(1);\n", ("web/queue.ts", Kind::Function, "next"), &[]),
+            ("web/a.ts", "import * as queue from './queue';\nthis.queue.next(1);\n", ("web/queue.ts", Kind::Function, "next"), &[]),
+            // The directory has it from another file.
+            ("a.py", "from tools import next\nnext(1)\n", ("tools/queue.py", Kind::Function, "next"), &[("tools/__init__.py", "from .stack import next\n")]),
+        ] {
+            assert_eq!(meant_by_imports(path, text, thing, others), [] as [usize; 0], "{text}");
+        }
+    }
+
+    #[test]
+    fn an_import_is_followed_to_its_file() {
+        let (format, next) = (("apps/web/src/utils/date.ts", Kind::Function, "format"), ("app/tools/queue.py", Kind::Function, "next"));
+        let others = [
+            ("apps/web/src/utils/index.ts", "export { format } from './date';\n"),
+            ("apps/web/src/index.ts", "export * from './utils';\n"),
+            ("app/tools/__init__.py", "from .queue import (  # all of them\n    last,\n    next,\n)\n"),
+            ("app/__init__.py", "from app.tools import *\n"),
+        ];
+        for (path, text, thing, lines) in [
+            ("apps/web/src/pages/a.ts", "import type { Day } from '../day';\nimport { format } from '../utils';\nformat(1);\n", format, vec![2, 3]),
+            ("apps/web/src/pages/a.ts", "import { format } from '..';\nformat(1);\n", format, vec![1, 2]),
+            ("apps/web/tests/a.ts", "import { format } from '@/utils/date';\nformat(1);\n", format, vec![1, 2]),
+            ("apps/web/src/a.js", "const { format } = require('./utils/date.js');\nformat(1);\n", format, vec![1, 2]),
+            ("apps/web/src/a.ts", "import * as dates from './utils';\ndates.format(1);\n", format, vec![2]),
+            ("app/web/a.py", "from ..tools.queue import next\nnext(1)\n", next, vec![1, 2]),
+            ("app/web/a.py", "from app.tools import last, \\\n    next\nnext(1)\n", next, vec![1, 2, 3]),
+            ("tests/a.py", "from app import next as take, next\nnext(1)\n", next, vec![1, 2]),
+            ("tests/a.py", "import app.tools.queue\napp.tools.queue.next(1)\n", next, vec![2]),
+            ("tests/a.py", "from app.tools.queue import *\nnext(1)\n", next, vec![2]),
+        ] {
+            let heard = meant_by_imports(path, text, thing, &others);
+            assert!(lines.iter().all(|line| heard.contains(line)), "{heard:?}, not {lines:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn what_a_function_of_a_type_gives_is_not_always_that_type() {
+        let function = |name: &str, signature: &str| Symbol { signature: signature.into(), ..symbol(format!("Faces::{name}"), Kind::Function, 1..=1) };
+        let gifts = gifts(VIEW, &[
+            function("names", "pub fn names(n: usize) -> Vec<String>"),
+            function("len", "fn len(n: usize) -> usize"),
+            function("put", "fn put(make: impl Fn(u8) -> Faces)"),
+            function("of", "fn of<F: Fn() -> u8>(f: F) -> Result<Self>"),
+            function("make", "fn make(n: usize) -> Io<Faces>"),
+            function("empty", "fn empty() -> Arc<Faces>"),
+        ]);
+        let heard = |text: &str| {
+            let text = format!("use crate::view::Faces;\n{text}\n");
+            !meant_with(&[], &gifts, "crates/hub/src/a.rs", &text, (VIEW, Kind::Function, "Faces::read"), &[]).is_empty()
+        };
+        for text in ["Faces::new(1).read();", "Faces::default().read();", "Faces::of(1)?.read();", "Faces::make(1)?.read();", "Faces::empty().read();", "let all = Faces::of(1).unwrap(); all.read();", "let all = Faces::Some(1); all.read();"] {
+            assert!(heard(text), "{text}");
+        }
+        for text in ["Faces::names(1).read();", "Faces::len(1).read();", "Faces::put(1).read();", "Faces::of(1).read();", "Faces::other(1).read();", "let faces = Faces::names(1); faces.read();", "let all = Faces::new(1).names(); all.read();"] {
+            assert!(!heard(text), "{text}");
+        }
     }
 
     #[test]
@@ -759,7 +1108,7 @@ mod tests {
         assert_eq!(meant("web/a.js", &line(1000), next, &[]), [] as [usize; 0]);
         // What comes after an import on its line is no part of it.
         let imports = Imports::of("web/a.js", "import{a}from'./a';b(c);import d from'./d'\nexport {e};f()");
-        assert_eq!(imports.all.iter().map(|i| i.path.join(" ")).collect::<Vec<_>>(), ["import a from a", "export e"]);
+        assert_eq!(imports.all.iter().map(|i| i.path.join(" ")).collect::<Vec<_>>(), ["web a a"]);
     }
 
     fn symbol(name: String, kind: Kind, lines: RangeInclusive<usize>) -> Symbol {
@@ -806,7 +1155,7 @@ mod tests {
         for (i, name) in names.iter().enumerate() {
             for (owner, line) in [("", 1), ("", 4 * i + 3), ("Queue::", 4 * i + 4)] {
                 let name = format!("{owner}{name}");
-                let thing = Thing { path: "web/queue.ts", kind: Kind::Function, name: &name };
+                let thing = Thing { path: "web/queue.ts", kind: Kind::Function, name: &name, gifts: &Gifts::new() };
                 let found = Reader::new("web/a.js", &text, &lines, &outline, &imports, &thing, &|_, _| Ok(false)).first([line].into_iter()).unwrap();
                 assert_eq!(found.is_some(), owner.is_empty(), "{name} on line {line}");
             }
@@ -817,18 +1166,28 @@ mod tests {
 
     #[test]
     fn no_text_is_too_strange_or_too_long() {
-        let parts = ["use ", "a", "::", "{", "}", ",", "self", "super", "*", " as ", "\n", "é", "(", ")", ".", "|", "let ", "=", ";", "crate", "Faces", "read", ":", "pub(", "import "];
+        let parts = ["use ", "a", "::", "{", "}", ",", "self", "super", "*", " as ", "\n", "é", "(", ")", ".", "|", "let ", "=", ";", "crate", "Faces", "read", ":", "pub(", "import ", "from ", "'", "./", "..", "require(", "# "];
         for seed in 0..20u64 {
             let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             let text: String = (0..80).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; parts[x as usize % parts.len()] }).collect();
             for path in ["a.rs", "src/a.rs", "x/tests/it/a.rs", "a.py", "a.ts"] {
                 for name in ["Faces::read", "read", "a"] {
-                    meant(path, &text, ("src/b.rs", Kind::Function, name), &[("src/lib.rs", &text)]);
+                    meant_by_imports(path, &text, ("src/b.rs", Kind::Function, name), &[("src/lib.rs", &text)]);
+                    meant_by_imports(path, &text, ("a/b.ts", Kind::Function, name), &[("a/index.ts", &text), ("index.ts", &text)]);
+                    meant_by_imports(path, &text, ("a/b.py", Kind::Function, name), &[("a/__init__.py", &text)]);
                 }
             }
         }
         for text in ["use a::{".repeat(10_000), format!("use {}", "a::".repeat(50_000)), "use a::{b,\n".repeat(20_000)] {
             Imports::of("src/a.rs", &text);
+        }
+        for (path, text) in [
+            ("a.ts", format!("import {{ {} }} from '{}';", "a, ".repeat(20_000), "./a".repeat(20_000))),
+            ("a.py", format!("from {} import {}", "a.".repeat(20_000), "a, ".repeat(20_000))),
+            ("a.py", format!("import {}", "a.".repeat(50_000))),
+            ("a.py", "from a import (b,\n".repeat(20_000)),
+        ] {
+            Imports::of(path, &text);
         }
         let text = format!("{}fn a() {{\n{}}}\n", "use crate::b::{self, read};\n".repeat(200), "    b::read(x, read);\n".repeat(200));
         assert_eq!(meant("src/a.rs", &text, ("src/b.rs", Kind::Function, "read"), &[]).len(), 400);

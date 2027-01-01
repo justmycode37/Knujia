@@ -30,6 +30,9 @@ struct Waits {
 
 const WAITS: &str = "waits";
 
+/// What was taken out of the project for good, as its hub has sealed it.
+const NOTE: &str = "gone";
+
 impl Waits {
     /// Less and less often: what has been missing for an hour may be gone for good. But once more before a directory gives up.
     fn is_due(&self, now: Millis) -> bool {
@@ -82,10 +85,15 @@ impl Receipts {
 
     /// Oldest first.
     pub fn all(&self) -> Vec<On> {
-        let names = self.own().and_then(|own| own.names().ok()).unwrap_or_default();
-        let mut all: Vec<On> = names.iter().filter_map(|name| name.split_once('-')).filter_map(|(id, hash)| Some((ChangeId(id.parse().ok()?), hash.parse().ok()?))).collect();
+        let mut all: Vec<On> = self.written().into_iter().map(|(_, on)| on).collect();
         all.sort_unstable();
         all
+    }
+
+    /// When each was written.
+    fn written(&self) -> Vec<(i64, On)> {
+        let names = self.own().and_then(|own| own.written().ok()).unwrap_or_default();
+        names.iter().filter_map(|(at, name)| Some((*at, name.split_once('-')?))).filter_map(|(at, (id, hash))| Some((at, (ChangeId(id.parse().ok()?), hash.parse().ok()?)))).collect()
     }
 
     pub fn read(&self, on: On) -> Option<Vec<u8>> {
@@ -115,18 +123,21 @@ impl Receipts {
     /// The hub gets the changes that it has forgotten. `post` asks it something, and `look_for` sends it contents that no
     /// receipt had room for, if all of them are in the directories here. Says whether anything is different now.
     pub fn bring_back(&self, post: &dyn Fn(&str, &[u8]) -> Result<Vec<u8>>, look_for: &dyn Fn(HashSet<Hash>) -> Result<bool>) -> Result<bool> {
-        let all = self.all();
-        let Some(newest) = all.last() else { return Ok(false) };
+        let (all, known) = (self.all(), self.forgotten());
+        if all.is_empty() && known == 0 {
+            return Ok(false);
+        }
         let Lost { lost, forgotten } = match post("lost", &serde_json::to_vec(&json!({ "changes": all }))?) {
             // It is an older one, which doesn't know this.
             Err(e) if e.status == 404 => return Ok(false),
             answer => serde_json::from_slice(&answer?)?,
         };
         let bring = |receipt: &[u8]| Ok::<Brought, Error>(serde_json::from_slice(&post("back", receipt)?)?);
-        // What was taken out for good comes first, or the hub would have it again. The newest receipt says what it was.
-        let has_it_again = forgotten.is_some_and(|at| at < self.forgotten());
-        if has_it_again && let Some(receipt) = self.read(*newest) {
-            self.know(bring(&receipt)?.forgotten)?;
+        // What was taken out for good comes first, or the hub would have it again.
+        let its = forgotten.filter(|at| *at < known);
+        if let Some(at) = its {
+            let note = self.own().and_then(|own| own.read(NOTE).ok());
+            self.know(note.map(|note| bring(&note)).transpose()?.map_or(at, |brought| brought.forgotten))?;
         }
         let waiting = self.waiting().filter(|waits| !waits.is_due(now())).map(|waits| waits.on).unwrap_or_default();
         let (mut waiting, lost): (Vec<On>, Vec<On>) = lost.into_iter().partition(|on| waiting.contains(on));
@@ -150,7 +161,7 @@ impl Receipts {
         if !lost.is_empty() {
             self.wait_with(waiting)?;
         }
-        Ok(has_it_again || !lost.is_empty())
+        Ok(its.is_some() || !lost.is_empty())
     }
 
     /// The hub can't use these yet. Since when that is so.
@@ -190,13 +201,16 @@ impl Receipts {
         }
     }
 
-    /// The newest changes, the newest first. The hub should know that one. Now and then it is one that waits, because
-    /// another computer may have brought what was missing.
+    /// First the newest change, which the hub should know. Now and then it is one that waits, because another computer may
+    /// have brought what was missing. Then those that came last: after a hub has gone back, the highest numbers may be of
+    /// changes that have lost their place, and say nothing about what is here of the new ones.
     pub fn known(&self) -> Vec<On> {
-        let (mut all, waits) = (self.all(), self.waiting());
+        let (mut all, waits) = (self.written(), self.waiting());
         let due = waits.as_ref().filter(|waits| waits.is_due(now())).and_then(|waits| waits.on.last().copied());
-        all.retain(|on| waits.as_ref().is_none_or(|waits| !waits.on.contains(on)));
-        due.into_iter().chain(all.into_iter().rev()).take(KNOWN + 1).collect()
+        all.retain(|(_, on)| waits.as_ref().is_none_or(|waits| !waits.on.contains(on)));
+        all.sort_unstable();
+        let first = due.or_else(|| all.iter().map(|(_, on)| *on).max());
+        first.into_iter().chain(all.into_iter().rev().map(|(_, on)| on).filter(|on| Some(*on) != first)).take(KNOWN + 1).collect()
     }
 
     /// When something was taken out of the project for good, as far as these know.
@@ -210,12 +224,17 @@ impl Receipts {
     }
 
     /// Something was taken out of the project for good at that time, so nothing from before stays. Says whether an
-    /// answer that knows of nothing newer is new enough to keep what it brings.
-    pub fn forget(&self, at: Millis) -> Result<bool> {
+    /// answer that knows of nothing newer is new enough to keep what it brings. Only what has the `note` counts as known, so
+    /// that the hub gets it back if it forgets that.
+    pub fn forget(&self, at: Millis, note: Option<&[u8]>) -> Result<bool> {
         let known = self.forgotten();
         if at > known {
             self.all().into_iter().for_each(|on| self.remove(on));
-            self.know(at)?;
+            if let Some(note) = note {
+                local::private_dir(&self.home)?;
+                Own::make(&self.home, &self.place)?.write(NOTE, note)?;
+                self.know(at)?;
+            }
         }
         Ok(at >= known)
     }
@@ -273,10 +292,12 @@ mod tests {
         receipts.remove(on(4, "b"));
         assert_eq!(receipts.all(), [on(3, "a"), on(4, "a"), on(5, "a")]);
         // Something in them was taken out of the project for good, and one answer is from before.
-        assert!(receipts.forget(0).unwrap() && receipts.forget(7).unwrap() && !receipts.forget(0).unwrap());
+        let forget = |at| receipts.forget(at, Some(b"what")).unwrap();
+        assert!(receipts.forget(7, None).unwrap() && forget(0), "nobody could tell the hub what it was");
+        assert!(forget(7) && !forget(0));
         assert!(receipts.all().is_empty());
         receipts.keep(on(6, "a"), b"6").unwrap();
-        assert!(receipts.forget(7).unwrap());
+        assert!(forget(7));
         assert_eq!(receipts.all(), [on(6, "a")]);
     }
 }

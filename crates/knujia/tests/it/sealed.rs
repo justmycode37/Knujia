@@ -64,6 +64,8 @@ fn a_directory_that_is_behind_goes_on_when_what_it_stands_on_was_taken_out_for_g
     let both = ben.read(".env");
     assert!(both.contains("MINE=hunter7") && both.contains("KEY=hunter33"), "{both}");
     ben.write(".env", "KEY=hunter33\nPORT=hunter3\nMINE=hunter7\n");
+    // The hub hears of this edit only now, and asks all the same.
+    assert!(ben.land("One more").to_string().contains("taken something out of .env for good"));
     assert!(ben.land("One more").to_string().contains("landed\":\"C6"));
     wait_for("it in the folder", || world.person().read(".env").contains("MINE=hunter7"));
     is_nowhere_in(&world.home());

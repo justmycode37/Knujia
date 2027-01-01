@@ -776,7 +776,7 @@ pub fn undo(ctx: &Ctx, a: &Undo) -> Result<Found> {
             ..before.clone()
         };
         taken::nobody_else_has(tx, &before, &w)?;
-        if forget::clean(tx, &mut w)? {
+        if forget::clean(tx, &mut w)?.is_some() {
             remember(tx, &mut w, "", false)?;
         }
         set(tx, Some(&before), &w)?;

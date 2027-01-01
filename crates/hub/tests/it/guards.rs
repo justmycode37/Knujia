@@ -1,7 +1,7 @@
 //! What must not happen on the way to trunk, one by one. Each of these fails without the line of
 //! code that it is about.
 
-use super::world::{ASKS, Agent, World};
+use super::world::{ASKS, Agent, COMPUTER, World};
 use knujia_hub::team::Newcomer;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -594,6 +594,27 @@ fn what_was_repaired_since_it_failed_does_not_make_a_check_flaky() {
         assert!(states(&world).iter().all(|state| state.ends_with("landed")), "{:?}", states(&world));
         assert_eq!(world.count("SELECT count(*) FROM tasks WHERE title LIKE '%is flaky'"), 0, "{by_a_reviewer}");
     }
+}
+
+#[test]
+fn what_passed_before_trunk_moved_only_says_who_is_right() {
+    let world = begin();
+    world.check("true");
+    world.once_it_passed();
+    for (name, path) in [("ann", "x"), ("ben", "y"), ("cid", "z")] {
+        hand_in(&mut joins(&world, name), path, "!\n");
+    }
+    let ran = |work: &str, passed: bool, worse: bool, since: i64| {
+        let run = "INSERT INTO check_runs (tree, name, run, passed, output, ms, at, computer, work, worse) SELECT tree, 'test', 'true', ?2, '', 1, at + ?4, ?5, ?1, ?3 FROM changes ORDER BY id DESC LIMIT 1";
+        world.project.write(|tx| tx.run(run, (work, passed, worse, since, COMPUTER)).map(drop)).unwrap();
+        let tried = world.project.read(knujia_hub::checking::tried).unwrap();
+        tried.into_iter().map(|run| (run.passed, run.left.iter().map(|id| id.0).collect())).collect::<Vec<(bool, Vec<i64>)>>()
+    };
+    assert_eq!(ran("[2,3,4]", false, false, 0), [(false, vec![2, 3, 4])]);
+    assert_eq!(ran("[3]", true, false, -1), [(false, vec![2, 4])]);
+    // Somebody can pass alone who makes a number worse together with others.
+    assert_eq!(ran("[2,4]", true, true, 0), [(false, vec![2, 4]), (false, vec![2, 4])]);
+    assert_eq!(ran("[4]", true, false, 0), [(false, vec![2, 4]), (true, vec![4]), (false, vec![2])]);
 }
 
 #[test]

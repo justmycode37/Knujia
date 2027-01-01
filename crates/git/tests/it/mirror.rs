@@ -516,6 +516,39 @@ fn a_piece_of_a_history_does_not_wait_for_a_remote_that_says_nothing() {
     });
 }
 
+/// Git passes on all of it, and it would be in our memory several times.
+#[test]
+fn a_server_that_does_not_stop_talking_is_left() {
+    let line = |text: &str| format!("{:04x}{text}", text.len() + 4);
+    let name = "a".repeat(40);
+    let refs = |more: usize| {
+        let more: String = (0..more).map(|n| line(&format!("{name} refs/heads/{n}/refs/heads/main\n"))).collect();
+        line(&format!("{name} refs/heads/main\0side-band-64k\n")) + &more + "0000"
+    };
+    let messages = line("NAK\n") + &line(&format!("\u{2}{}\n", "x".repeat(1000))).repeat(2000) + "0000";
+    for (names, messages) in [(refs(30_000), String::new()), (refs(0), messages)] {
+        let dir = TempDir::new().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("git://{}/there.git", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in server.incoming().flatten() {
+                _ = (&stream).read(&mut [0; 1000]);
+                _ = (&stream).write_all(names.as_bytes());
+                // Whoever only wanted the names says so, and everybody else what they want.
+                let mut wants = vec![];
+                while wants != b"0000" && !wants.ends_with(b"0009done\n") && matches!((&stream).take(1).read_to_end(&mut wants), Ok(1)) {}
+                if wants.ends_with(b"done\n") {
+                    _ = (&stream).write_all(messages.as_bytes());
+                }
+            }
+        });
+        let mirror = Mirror::open(&dir.path().join("m.git"), "main", Some(&address)).unwrap();
+        let error = mirror.exchange().unwrap_err();
+        assert!(error.message.contains("doesn't stop talking"), "{error:?}");
+        assert!(["answer", "said"].iter().all(|file| !dir.path().join("m.git/knujia").with_extension(file).exists()));
+    }
+}
+
 /// Whoever sends a history can make it by hand, small on its way and endless to read.
 #[test]
 fn a_hostile_history_ends_before_it_takes_everything() {

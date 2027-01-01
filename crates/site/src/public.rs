@@ -4,6 +4,7 @@ use crate::days::inside;
 use crate::page::{Page, count, home, many};
 use crate::pages::some;
 use knujia_core::Hash;
+use knujia_core::reply::written_out;
 use knujia_core::time::{day, now};
 use knujia_hub::people::Place;
 use knujia_hub::public::{Ahead, Odd, What};
@@ -80,7 +81,7 @@ fn row(base: &str, odd: &Odd) -> Html {
                 What::Address(address) => (address),
             } }
             small {
-                @if odd.path.is_empty() { "In the words" } @else { (odd.path) @if odd.line > 0 { ", line " (odd.line) } }
+                @if odd.path.is_empty() { "In the words" } @else { (written_out(&odd.path)) @if odd.line > 0 { ", line " (odd.line) } }
                 @if let Some(id) = odd.change { " of " a href={ (base) "/" (id) } { (id) } }
                 @if odd.others > 0 { ", and in " (many(odd.others, "other place")) }
             }

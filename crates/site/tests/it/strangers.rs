@@ -402,6 +402,13 @@ fn the_owner_reads_what_goes_for_good_and_on_a_hub_for_others_no_token_is_enough
     assert_eq!(forget(false).status, 200);
     let no = forget(true);
     assert!(no.status == 403 && no.body.contains("https://hub.example/kim/p/forget?path=recipe%2Etxt&also=a%20copy%2Etxt"), "{no:?}");
+    // Whoever makes the link can't hide a file behind others.
+    let many: String = (1..8).map(|n| format!("&also=a{n}.txt")).collect();
+    let page = town.hub.ask("GET", &format!("/kim/p/forget?path=recipe.txt{many}"), &token(&town.kim), "").body;
+    assert!((1..8).all(|n| page.contains(&format!("<li>a{n}.txt</li>"))) && page.contains("<li>recipe.txt</li>"), "{page}");
+    // Her agent is the one who finds it, and has something to pass on.
+    let no = town.command(&town.ann, "kim/p", "forget", json!({ "path": "recipe.txt" }));
+    assert!(no.status == 403 && no.body.contains("Give kim this link") && no.body.contains("/kim/p/forget?path=recipe%2Etxt"), "{no:?}");
     assert!(town.command(&town.kim, "kim/p", "show", json!({ "what": "recipe.txt", "at": "C2" })).body.contains(SECRET));
 }
 
@@ -411,7 +418,10 @@ fn what_the_owner_takes_out_on_the_page_is_gone() {
     town.hand_in(&town.ann, "recipe.txt", "flour, water");
     town.soon("it lands", || town.has("recipe.txt", "flour"));
     assert!(town.command(&town.kim, "kim/p", "show", json!({ "what": "recipe.txt", "at": "C2" })).body.contains(SECRET));
-    assert_eq!(town.hub.ask("POST", "/kim/p/forget", &token(&town.kim), "path=recipe.txt").status, 204);
+    let page = town.hub.ask("GET", "/kim/p/forget?path=recipe.txt", &token(&town.kim), "").body;
+    let seen = page.split_once("name=\"seen\" value=\"").unwrap().1.split_once('"').unwrap().0;
+    assert_eq!(town.hub.ask("POST", "/kim/p/forget", &token(&town.kim), "path=recipe.txt").status, 409, "it doesn't say what it has read");
+    assert_eq!(town.hub.ask("POST", "/kim/p/forget", &token(&town.kim), &format!("path=recipe.txt&seen={seen}")).status, 204);
     assert!(!town.command(&town.kim, "kim/p", "show", json!({ "what": "recipe.txt", "at": "C2" })).body.contains(SECRET));
     assert!(town.hub.ask("GET", "/kim/p/forget?path=recipe.txt", &token(&town.kim), "").body.contains("Nothing to take out."));
 }

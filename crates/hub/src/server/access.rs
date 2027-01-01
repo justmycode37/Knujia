@@ -67,7 +67,7 @@ impl Access {
             db.execute("DELETE FROM once WHERE until < ?1", (now(),))?;
             // Whoever asks for more and more of them gets them, and their oldest ones are over.
             db.execute("DELETE FROM once WHERE hash IN (SELECT hash FROM once WHERE person = ?1 ORDER BY until DESC, rowid DESC LIMIT -1 OFFSET ?2)", (person, MANY as i64 - 1))?;
-            Ok(db.execute("INSERT INTO once (hash, until, person, via, project) VALUES (?1, ?2, ?3, ?4, ?5)", (Hash::of(code.as_bytes()), until, person, by.map(kept), &project))?)
+            Ok(db.execute("INSERT INTO once (hash, until, person, via, project) VALUES (?1, ?2, ?3, ?4, ?5)", (self.people.kept_code(&code), until, person, by.map(kept), &project))?)
         })?;
         Ok(code)
     }
@@ -105,7 +105,7 @@ impl Access {
 
     /// Who would be let in by such a code.
     pub fn whose(&self, code: &str) -> Option<String> {
-        self.people.read(|db| Ok(db.query_row("SELECT person FROM once WHERE hash = ?1 AND until > ?2 AND person IS NOT NULL AND used IS NULL", (Hash::of(code.as_bytes()), now()), |row| row.get(0)).optional()?)).ok()?
+        self.people.read(|db| Ok(db.query_row("SELECT person FROM once WHERE hash = ?1 AND until > ?2 AND person IS NOT NULL AND used IS NULL", (self.people.kept_code(code), now()), |row| row.get(0)).optional()?)).ok()?
     }
 
     /// Lets somebody in with such a code: it is used up and they have their token, or nothing of it. `here` says who is
@@ -114,7 +114,7 @@ impl Access {
     pub fn enter(&self, code: &str, here: Option<&(Hash, String)>, label: &str, random: String) -> Result<(Invited, Option<String>)> {
         let wrong = || wrong_code(self.people.origin.get().map(|origin| &**origin));
         self.people.with_token(|db| {
-            let hash = Hash::of(code.as_bytes());
+            let hash = self.people.kept_code(code);
             let found = db.query_row("SELECT person, via, project, used FROM once WHERE hash = ?1 AND until > ?2 AND person IS NOT NULL", (hash, now()), |row| {
                 Ok((Invited { person: row.get(0)?, by: row.get(1)?, project: row.get(2)? }, row.get::<_, Option<Hash>>(3)?))
             });

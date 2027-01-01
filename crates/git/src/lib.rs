@@ -16,7 +16,7 @@ mod past;
 mod program;
 mod write;
 
-pub use mirror::{Came, Mirror};
+pub use mirror::{Came, Mirror, Old};
 pub use open::{Ask, Open, PART, refusal};
 pub use pack::{Packed, addresses, pack};
 pub use past::{Past, is_all_in};

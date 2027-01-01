@@ -105,15 +105,17 @@ pub fn frame(page: &Page, at: &At) -> Html {
 
 /// Much of a page is written by others. Whatever in it isn't seen or would turn the direction of a text
 /// around is written out, so that no title, message or name looks like another one. Except in code,
-/// Hebrew and Arabic keep their marks, and a text gets our apostrophes. Everything that leaves goes through here: a page, and a part that is sent alone.
+/// Hebrew and Arabic keep their marks, and a text gets our apostrophes. Everything that leaves goes through here: a page,
+/// and a part that is sent alone.
 fn harmless(html: Html) -> Html {
-    let html = html.into_string().replace("\r\n", "\n");
+    let html = html.into_string();
     let (mut out, mut rest, mut exact) = (String::with_capacity(html.len()), &*html, 0_usize);
     while !rest.is_empty() {
         let (text, after) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
-        if exact == 0 { typeset(&prose(text), &mut out) } else { out += &written_out(text) }
+        let text = text.replace("\r\n", "\n");
+        if exact == 0 { typeset(&prose(&text), &mut out) } else { out += &written_out(&text) }
         let (tag, after) = after.split_at(after.find('>').map_or(after.len(), |at| at + 1));
-        out += &prose(tag);
+        labels(tag, &mut out);
         let name = tag.trim_start_matches(['<', '/']).split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
         if ["code", "pre", "textarea"].contains(&name) {
             exact = if tag.starts_with("</") { exact.saturating_sub(1) } else { exact + 1 };
@@ -121,6 +123,19 @@ fn harmless(html: Html) -> Html {
         rest = after;
     }
     Html::from_already_escaped(out)
+}
+
+/// Of what stands in a tag people only get to see or hear a few. All else is read by programs, such as an
+/// address or what a form sends back, and stays as it is.
+fn labels(tag: &str, out: &mut String) {
+    let mut is_read = false;
+    for (n, part) in tag.split('"').enumerate() {
+        if n > 0 {
+            out.push('"');
+        }
+        if is_read { *out += &prose(part) } else { *out += part }
+        is_read = n % 2 == 0 && [" alt=", " aria-label=", " content=", " data-title=", " placeholder=", " title="].iter().any(|name| part.ends_with(name));
+    }
 }
 
 /// Agents write "it's", and the site "it’s".

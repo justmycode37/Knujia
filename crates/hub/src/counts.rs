@@ -23,6 +23,10 @@ use std::sync::atomic::Ordering;
 const MANY: usize = 5_000;
 /// A file that is larger has data in it, or a program wrote it.
 pub(crate) const LARGE: u64 = 256 << 10;
+/// What `knujia connect` writes, and disconnect takes out again. These files have settings in them and nothing to read.
+pub const SETTINGS: [&str; 5] = [".agents/mcp_config.json", ".agents/hooks.json", ".codex/config.toml", ".mcp.json", ".claude/settings.json"];
+/// Where its part of AGENTS.md begins and ends, the rest of which is somebody's.
+pub const SECTION: [&str; 2] = ["<!-- knujia: written by \"knujia connect\", removed by \"knujia disconnect\" -->", "<!-- end of knujia -->"];
 /// Whoever lands doesn't wait for more files than this to be counted.
 pub const FEW: usize = 100;
 
@@ -119,14 +123,21 @@ pub fn count(view: &View, deltas: &[Delta], moved: usize) -> Result<Counted> {
     let mut line: Vec<u8> = vec![];
     for delta in deltas.iter().filter(|_| deltas.len() <= MANY) {
         let is_same = delta.before.map(|file| file.hash) == delta.after.map(|file| file.hash);
-        if is_same || is_made(&delta.path) {
+        if is_same || is_made(&delta.path) || SETTINGS.contains(&&*delta.path) {
             continue;
         }
         let sides = [(delta.before, -1), (delta.after, 1)].into_iter().filter_map(|(file, sign)| Some((file?, sign)));
         // If one of them is no text, the other says nothing either.
         let Some(sides) = sides.map(|(file, sign)| Ok(text(view, file)?.map(|text| (text, sign)))).collect::<Result<Option<Vec<_>>>>()? else { continue };
         for (text, sign) in sides {
+            let mut is_ours = false;
             for all in text.split(|c| *c == b'\n') {
+                let [begins, ends] = SECTION.map(|mark| all.trim_ascii_end() == mark.as_bytes());
+                is_ours |= begins;
+                if is_ours {
+                    is_ours = !ends;
+                    continue;
+                }
                 line.clear();
                 line.extend(all.iter().filter(|c| !c.is_ascii_whitespace()));
                 if !line.is_empty() {

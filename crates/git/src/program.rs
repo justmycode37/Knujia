@@ -4,7 +4,7 @@ use crate::past::objects_of;
 use crate::without_passwords;
 use knujia_core::reply::short;
 use knujia_core::{Error, Result, err, fail};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -300,31 +300,47 @@ fn apart(word: &str) -> (String, Option<String>) {
 /// Runs a command that depends on a network. It is stopped, with everything it started, when the
 /// time is up or `stop` is set.
 ///
-/// What it complains about goes to a file: an SSH connection that is kept for later would hold a
-/// pipe open, and we would wait for it.
+/// What it says goes to files: an SSH connection that is kept for later would hold a pipe open, and we would
+/// wait for it. And nobody knows how much the other side has to say.
 ///
-/// It is stopped too once the repository has grown by more than `room`.
+/// It is stopped too once the repository has grown by more than `room`, or one of these files is too large.
 pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, room: u64, stop: &AtomicBool) -> Result<Vec<u8>> {
-    let said = repo.join("knujia.said");
+    let [answer, said] = ["knujia.answer", "knujia.said"].map(|name| repo.join(name));
     let mut command = remote(repo);
     let _login = add_words(&mut command, args, repo.join("knujia.login"))?;
-    command.process_group(0).stderr(std::fs::File::create(&said)?);
-    let most = (room < u64::MAX).then(|| (repo, size(repo).saturating_add(room)));
-    let out = finish(spawn(&mut command)?, Some(limit), most, stop);
-    // It may have an address with a password in it.
-    let text = std::fs::read(&said).unwrap_or_default();
-    std::fs::remove_file(&said)?;
-    let (out, said) = (out?, text);
+    command.process_group(0).stdout(File::create(&answer)?).stderr(File::create(&said)?);
+    let most = size(repo).saturating_add(room);
+    let too_much = || {
+        if [&answer, &said].iter().any(|file| std::fs::metadata(file).is_ok_and(|file| file.len() > MOST_SAID)) {
+            return Some(err!("git_failed", "Git could not {what}: the other side doesn't stop talking.").next("Look whether the address is right."));
+        }
+        (room < u64::MAX && size(repo) > most).then(no_room)
+    };
+    let done = spawn(&mut command).and_then(|git| finish(git, Some(limit), Some(&too_much), stop));
+    // A short one ends before anybody has looked.
+    let done = done.and_then(|out| too_much().map_or(Ok(out), Err));
+    // There may be an address with a password in them, so they go in any case.
+    let [answer, said] = [(&answer, MOST_SAID), (&said, MOST_READ)].map(|(path, most)| {
+        let mut text = vec![];
+        File::open(path)?.take(most).read_to_end(&mut text)?;
+        std::fs::remove_file(path).map(|()| text)
+    });
+    let (out, answer, said) = (done?, answer?, said?);
     if out.status.success() {
-        return Ok(out.stdout);
+        return Ok(answer);
     }
     let mut error = failure(what, &said);
     if error.is("git_failed") {
         error = error.next("Try it in a terminal, as the person who runs the hub: it needs to work there without a question, and without a password in a variable.");
-        error.code = kind(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&said)).into();
+        error.code = kind(&String::from_utf8_lossy(&answer), &String::from_utf8_lossy(&said)).into();
     }
     Err(error)
 }
+
+/// Git passes on whatever the other side says. After so many bytes it has to stop.
+const MOST_SAID: u64 = 1 << 20;
+/// And so much of its complaints is read, to find out what went wrong.
+const MOST_READ: u64 = 64 << 10;
 
 /// How often it is looked at how much something has brought already.
 const LOOK: Duration = Duration::from_millis(200);
@@ -344,8 +360,9 @@ pub fn no_room() -> Error {
     err!("no_room", "What is there is larger than the room that is left for it here.").status(507).next("Its newest files alone may be small enough: put them into the folder of a new project, and land them.")
 }
 
-/// Waits for a program while reading what it says. With a limit it must lead its own process group.
-fn finish(mut running: Running, limit: Option<Duration>, most: Option<(&Path, u64)>, stop: &AtomicBool) -> Result<Output> {
+/// Waits for a program while reading what it says. With a limit it must lead its own process group, and it is asked
+/// now and then whether it has done `too_much`.
+fn finish(mut running: Running, limit: Option<Duration>, too_much: Option<&dyn Fn() -> Option<Error>>, stop: &AtomicBool) -> Result<Output> {
     let started = Instant::now();
     let child = &mut running.0;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -358,7 +375,7 @@ fn finish(mut running: Running, limit: Option<Duration>, most: Option<(&Path, u6
         };
         let out = read(stdout.map(|p| Box::new(p) as _));
         let err = read(stderr.map(|p| Box::new(p) as _));
-        let (mut late, mut is_large, mut looked) = (false, false, started);
+        let (mut late, mut wrong, mut looked) = (false, None, started);
         let status = match limit {
             None => child.wait()?,
             Some(limit) => {
@@ -367,11 +384,11 @@ fn finish(mut running: Running, limit: Option<Duration>, most: Option<(&Path, u6
                     if let Some(status) = child.try_wait()? {
                         break status;
                     }
-                    if most.is_some() && looked.elapsed() > LOOK {
+                    if looked.elapsed() > LOOK {
+                        wrong = too_much.and_then(|too_much| too_much());
                         looked = Instant::now();
-                        is_large = most.is_some_and(|(repo, most)| size(repo) > most);
                     }
-                    if is_large || started.elapsed() > limit || stop.load(Ordering::Relaxed) {
+                    if wrong.is_some() || started.elapsed() > limit || stop.load(Ordering::Relaxed) {
                         late = true;
                         if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
                             _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
@@ -383,8 +400,8 @@ fn finish(mut running: Running, limit: Option<Duration>, most: Option<(&Path, u6
                 }
             }
         };
-        if is_large {
-            return Err(no_room());
+        if let Some(wrong) = wrong {
+            return Err(wrong);
         }
         if late {
             fail!("git_timeout", "Git got no answer within {} s.", started.elapsed().as_secs());
@@ -404,7 +421,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut grows = Command::new("sh");
         grows.current_dir(&dir).process_group(0).args(["-c", "i=0; while [ $i -lt 3000 ]; do head -c 1000 /dev/zero >>film; sleep 0.01; i=$((i+1)); done"]);
-        let error = finish(spawn(&mut grows).unwrap(), Some(Duration::from_secs(300)), Some((dir.path(), 20_000)), &AtomicBool::new(false)).err().unwrap();
+        let too_much = || (size(dir.path()) > 20_000).then(no_room);
+        let error = finish(spawn(&mut grows).unwrap(), Some(Duration::from_secs(300)), Some(&too_much), &AtomicBool::new(false)).err().unwrap();
         assert!(error.is("no_room") && size(dir.path()) < 3_000_000, "{error:?}");
     }
 

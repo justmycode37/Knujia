@@ -281,7 +281,7 @@ impl Desk {
             // It can't do anything with the files any more, or they are gone. Without them it tells the agent.
             let is_useless = |e: &Error| ["unknown_snapshot", "overtaken", "changed"].iter().any(|code| e.is(code));
             if sent.as_ref().is_err_and(is_useless) && request.desk.take().is_some() {
-                request.knows = None;
+                (request.knows, request.forgotten) = (None, None);
                 sent = send(&request);
             }
             sent?;
@@ -376,7 +376,8 @@ impl Desk {
                 other => other?,
             };
             // The command is done, whether this can be written or not.
-            let is_new = self.receipts.forget(response.forgotten).unwrap_or(false);
+            let note = response.note.and_then(|hash| blobs.remove(&hash));
+            let is_new = self.receipts.forget(response.forgotten, note.as_deref()).unwrap_or(false);
             for (on, hash) in &response.landed {
                 _ = blobs.remove(hash).filter(|_| is_new).map(|receipt| self.receipts.keep(*on, &receipt));
             }
@@ -508,7 +509,7 @@ impl Desk {
     fn says_what_it_knows(&self, request: &mut Request) {
         let mut known = self.receipts.known().into_iter();
         (request.knows, request.before) = (known.next(), known.collect());
-        request.forgotten = request.knows.map(|_| self.receipts.forgotten());
+        request.forgotten = Some(self.receipts.forgotten());
     }
 
     fn exchange(&self, folder: &Locked, edits: &Edits, errand: &Errand, id: &str) -> Result<(Response, Blobs)> {

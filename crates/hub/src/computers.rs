@@ -298,9 +298,10 @@ impl Computers {
         self.0.lock().there.iter().filter(|(_, c)| c.is_there() && person.is_none_or(|person| c.may_run(person))).map(|(name, c)| (name.clone(), c.pause.is_none())).collect()
     }
 
-    /// Whose work is in the snapshots that something runs on.
-    pub fn running(&self) -> Vec<Vec<SubmissionId>> {
-        self.0.lock().runs.iter().map(|run| run.work.clone()).collect()
+    /// What runs with somebody's work in it, as something that goes on where it is.
+    pub fn running(&self) -> Vec<Wanted> {
+        let goes_on = |run: &Run| Wanted { on: Some(run.computer.clone()), work: run.work.clone(), ..Wanted::new(run.job.tree, run.job.checks.clone()) };
+        self.0.lock().runs.iter().filter(|run| !run.work.is_empty()).map(goes_on).collect()
     }
 
     /// Whether something runs for this project, so that its hub must not go to sleep now. A computer that

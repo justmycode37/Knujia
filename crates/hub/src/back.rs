@@ -49,8 +49,13 @@ struct Receipt {
     /// The change that it takes back.
     #[serde(default)]
     undoes: Option<On>,
-    /// What was taken out of the project for good, if this was the newest. That has to come back before anything else.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+}
+
+/// What was taken out of the project for good. That has to come back before anything else, and it doesn't wait for a change
+/// to travel with.
+#[derive(Serialize, Deserialize)]
+struct Note {
+    project: Hash,
     gone: Vec<Gone>,
 }
 
@@ -126,7 +131,7 @@ pub fn receipts(project: &Project, knows: &[On], forgotten: Option<Millis>, room
     project.read(|view| {
         let head = view.head()?;
         let last = forget::last(view)?;
-        let is_behind = forgotten.is_some_and(|at| at < last);
+        let is_behind = !knows.is_empty() && forgotten.is_some_and(|at| at < last);
         let known = if is_behind { 0 } else { newest(view, knows)?.map_or(0, |on| on.0.0) };
         let (mut all, mut size) = (vec![], 0);
         for id in (known.max(head.id.0 - MOST) + 1..=head.id.0).rev() {
@@ -155,12 +160,25 @@ pub fn receipts(project: &Project, knows: &[On], forgotten: Option<Millis>, room
             }
             let on = (change.id, change.hash);
             let undoes = submission.undoes.map(|id| Ok::<_, Error>((id, view.get_change(id)?.hash))).transpose()?;
-            let receipt = pack(&Receipt { project: view.get_change(ChangeId(1))?.hash, on, before: (before.id, before.hash), rows, edits, undoes, gone: if all.is_empty() { forget::all(view)? } else { vec![] } }, &blobs)?;
-            all.push((on, [&seal(&key(&project.dir)?, &receipt).0[..], &receipt].concat().into()));
+            let receipt = pack(&Receipt { project: view.get_change(ChangeId(1))?.hash, on, before: (before.id, before.hash), rows, edits, undoes }, &blobs)?;
+            all.push((on, sealed(project, &receipt)?));
         }
         all.reverse();
         Ok(all)
     })
+}
+
+fn sealed(project: &Project, receipt: &[u8]) -> Result<Arc<[u8]>> {
+    Ok([&seal(&key(&project.dir)?, receipt).0[..], receipt].concat().into())
+}
+
+/// For a computer that has last heard of something forgotten at this time, if there is more by now.
+pub fn note(project: &Project, forgotten: Option<Millis>) -> Result<Option<Arc<[u8]>>> {
+    let note = project.read(|view| {
+        let is_behind = forgotten < Some(forget::last(view)?) && forgotten.is_some();
+        is_behind.then(|| Ok(Note { project: view.get_change(ChangeId(1))?.hash, gone: forget::all(view)? })).transpose()
+    })?;
+    note.map(|note| sealed(project, &pack(&note, &[])?)).transpose()
 }
 
 /// Puts the receipts into an answer about a directory. What landed while that was behind is in them, once for all
@@ -186,20 +204,28 @@ pub fn along(project: &Project, knows: &[On], forgotten: Option<Millis>, desk: O
     }).collect())
 }
 
-fn opened(project: &Project, sealed: &[u8]) -> Result<Option<(Receipt, Blobs)>> {
+/// A note or a receipt, and `None` if this hub hasn't made it.
+type Opened = Option<(std::result::Result<Note, Receipt>, Blobs)>;
+
+fn opened(project: &Project, sealed: &[u8]) -> Result<Opened> {
     let Some((its_seal, receipt)) = sealed.split_first_chunk::<32>() else { return Ok(None) };
-    if Hash(*its_seal) != seal(&key(&project.dir)?, receipt) { Ok(None) } else { unpack(receipt).map(Some) }
+    if Hash(*its_seal) != seal(&key(&project.dir)?, receipt) {
+        return Ok(None);
+    }
+    unpack(receipt).map(|(receipt, blobs)| Some((Err(receipt), blobs))).or_else(|_| unpack(receipt).map(|(note, blobs)| Some((Ok(note), blobs))))
+}
+
+fn is_of(view: &View, first: Hash) -> Result<bool> {
+    Ok(view.get_change(ChangeId(1))?.hash == first)
 }
 
 /// If this shows that the hub has lost something: when that was.
 pub fn has_lost(project: &Project, sealed: &[u8]) -> Result<Option<i64>> {
-    let Some((receipt, _)) = opened(project, sealed)? else { return Ok(None) };
-    project.read(|view| {
-        if view.get_change(ChangeId(1))?.hash != receipt.project {
-            return Ok(None);
-        }
-        let landed = receipt.rows.first().filter(|_| !is_known(view, receipt.on).unwrap_or(true)).and_then(|(_, change)| change.get("at")?.as_i64());
-        Ok(forget::unknown(view, &receipt.gone)?.into_iter().map(|one| one.at).chain(landed).min())
+    let Some((sealed, _)) = opened(project, sealed)? else { return Ok(None) };
+    project.read(|view| match sealed {
+        Ok(note) if is_of(view, note.project)? => Ok(forget::unknown(view, &note.gone)?.into_iter().map(|one| one.at).min()),
+        Err(receipt) if is_of(view, receipt.project)? => Ok(receipt.rows.first().filter(|_| !is_known(view, receipt.on).unwrap_or(true)).and_then(|(_, change)| change.get("at")?.as_i64())),
+        _ => Ok(None),
     })
 }
 
@@ -214,13 +240,17 @@ pub enum Brought {
     Needs(Vec<Hash>),
 }
 
-/// A computer brings a receipt.
+/// A computer brings a receipt, or the note.
 pub fn bring(project: &Project, sealed: &[u8]) -> Result<Brought> {
-    let Some((receipt, blobs)) = opened(project, sealed)? else { return Ok(Brought::Wrong) };
-    if project.read(|view| Ok(view.get_change(ChangeId(1))?.hash != receipt.project))? {
+    let Some((sealed, blobs)) = opened(project, sealed)? else { return Ok(Brought::Wrong) };
+    let first = sealed.as_ref().map_or_else(|receipt| receipt.project, |note| note.project);
+    if !project.read(|view| is_of(view, first))? {
         return Ok(Brought::Wrong);
     }
-    forget::once_more(project, &receipt.gone)?;
+    let receipt = match sealed {
+        Err(receipt) => receipt,
+        Ok(note) => return forget::once_more(project, &note.gone).map(|()| Brought::Kept),
+    };
     let work_out = |view: &View| {
         if is_known(view, receipt.on)? {
             return Ok(Err(Brought::Kept));

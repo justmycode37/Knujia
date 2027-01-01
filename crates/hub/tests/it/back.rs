@@ -1,5 +1,6 @@
 //! A hub that has gone back in time, and computers that know what had landed since.
 
+use super::mirror::{came, git};
 use super::storm::{Dice, storms};
 use super::server::Running;
 use super::world::{Agent, World};
@@ -103,7 +104,7 @@ impl Computer {
         let receipts = self.receipts();
         for _ in 0..8 {
             let knows = receipts.known();
-            let forgotten = knows.first().map(|_| receipts.forgotten());
+            let forgotten = Some(receipts.forgotten());
             let last = || world.project.read(forget::last).unwrap();
             let answer = if forgotten > Some(last()) || knows.first().is_some_and(|on| !world.project.read(|view| back::is_known(view, *on)).unwrap()) {
                 Err(err!("unknown_snapshot", "The hub has gone back."))
@@ -133,7 +134,7 @@ impl Computer {
                     if let Some(on) = knows.first() {
                         receipts.is_back(*on);
                     }
-                    receipts.forget(last()).unwrap();
+                    receipts.forget(last(), back::note(&world.project, forgotten)?.as_deref()).unwrap();
                     for (on, receipt) in back::receipts(&world.project, &knows, forgotten, ROOM)? {
                         receipts.keep(on, &receipt).unwrap();
                     }
@@ -241,6 +242,28 @@ fn what_was_taken_out_for_good_is_out_again_before_anything_comes_back() {
         eva.follow(&old);
         assert!(eva.news().contains("That is taken out again"));
     }
+}
+
+/// There is no receipt of what came with the project, so the note can't wait for one.
+#[test]
+fn what_was_forgotten_right_after_an_import_stays_out_when_the_hub_goes_back() {
+    let from = tempfile::tempdir().unwrap();
+    git(from.path(), &["init", "--quiet", "--initial-branch=main"]);
+    for text in ["my secret", "nothing here"] {
+        std::fs::write(from.path().join("key.txt"), text).unwrap();
+        git(from.path(), &["add", "key.txt"]);
+        git(from.path(), &["commit", "--quiet", "-m", text]);
+    }
+    let world = World::new();
+    let (mut kim, mut here) = (world.person("kim"), Computer::default());
+    kim.ok("import", came(from.path()));
+    here.ok(&world, &mut kim, "keep", json!({}));
+    let old = world.killed();
+    kim.ok("forget", json!({ "path": "key.txt", "for_good": true }));
+    here.ok(&world, &mut kim, "keep", json!({}));
+    assert_eq!(here.numbers(), Vec::<i64>::new());
+    here.ok(&old, &mut kim, "keep", json!({}));
+    assert!(old.project.read(|view| forget::is_gone(view, Hash::of(b"my secret"))).unwrap());
 }
 
 #[test]
@@ -765,14 +788,16 @@ fn what_a_computer_has_does_not_come_again_while_something_is_handed_in_again() 
     anns.ok(&world, &mut ann, "start", json!({ "what": "One" }));
     bens.ok(&world, &mut ben, "start", json!({ "what": "Two" }));
     let old = world.killed();
-    for n in 3..=5 {
+    // More than it names.
+    for n in 3..=14 {
         ann.write("a.txt", &format!("{n}\n"));
         anns.ok(&world, &mut ann, "land", json!({ "summary": format!("{n}"), "why": "Because.", "more": true }));
     }
     ben.write("b.txt", "by ben\n");
     bens.land(&old, &mut ben, "Two");
     anns.ok(&old, &mut ann, "save", json!({}));
-    assert_eq!(anns.numbers(), [2, 3, 3, 4, 5]);
+    assert_eq!(anns.numbers(), [2, 3].into_iter().chain(3..=14).collect::<Vec<_>>());
     let knows = anns.receipts().known();
+    assert_eq!(knows[0].0.0, 14);
     assert!(back::receipts(&old.project, &knows, Some(0), ROOM).unwrap().is_empty());
 }

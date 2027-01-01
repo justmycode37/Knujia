@@ -78,9 +78,9 @@ fn check(check: &Check) -> Html {
     let time = if check.timeout_s.is_multiple_of(60) { many(check.timeout_s as usize / 60, "minute") } else { many(check.timeout_s as usize, "second") };
     html! {
         b { "“" (shown(&check.name)) "” has to succeed before something lands" }
-        code { (command(&check.run)) }
+        code { (check.run.split('\n').map(command).collect::<Vec<_>>().join("\n")) }
         small { "It may take " (time) "." }
-        @if !check.paths.is_empty() { small { "Only if something changes in:" } @for path in &check.paths { code { (shown(path)) } } }
+        @if !check.paths.is_empty() { small { "Only if something changes in:" } @for path in &check.paths { code { (command(path)) } } }
         @if let Some(measure) = &check.measure {
             small { "The last number it prints must not get worse. The goal is " (measure.goal) " " (shown(&measure.unit)) ", or " @if measure.more { "more" } @else { "less" } "." }
         }
@@ -92,7 +92,7 @@ fn mirror(mirror: &Remote) -> Html {
     html! {
         b { "All that lands goes to another place as well, and what people push there comes in" }
         code { (command(&place)) }
-        small { "Its branch is " (shown(&mirror.branch)) "." }
+        small { "Its branch is " (command(&mirror.branch)) "." }
         @if place != mirror.remote { small { "The address has a password, or a name, that isn’t shown." } }
         @if let Some(person) = &mirror.person { small { "There it all comes from " (shown(person)) "." } }
     }

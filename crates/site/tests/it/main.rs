@@ -434,12 +434,12 @@ async fn whoever_changes_the_rules_has_read_all_of_what_they_agree_to() {
     }
     assert!(seen(&site.get("/ben/p/rules").await.text).contains("2 other agents must agree"));
     let set = form(json!({
-        "checks": [{ "name": "quick", "run": "true" }, { "name": "all\u{3164}", "run": "make\u{202e} g\u{456}t a\u{200b}\nrm\u{a0}\u{2800}<b>", "timeout_s": 90, "paths": ["src"], "measure": { "unit": "ms", "goal": 5 } }],
-        "mirror": { "remote": "https://pat:hunter2@g\u{456}thub.com/pat/p.git", "branch": "trunk", "as": "Pat <pat@example.org>" },
+        "checks": [{ "name": "quick", "run": "true" }, { "name": "all\u{3164}", "run": "make\u{202e} g\u{456}t a\u{200b}\nrm\u{a0}\u{2800}<b>", "timeout_s": 90, "paths": ["sr\u{441}"], "measure": { "unit": "ms", "goal": 5 } }],
+        "mirror": { "remote": "https://pat:hunter2@g\u{456}thub.com/pat/p.git", "branch": "trun\u{43a}", "as": "Pat <pat@example.org>" },
     }));
     let page = site.post("/ben/p/rules/ahead", &set).await.text;
     let text = seen(&page);
-    for what in ["Change the rules of p?", "From now on", "“all\\u{3164}”", "make\\u{202e} g\\u{456}t a\\u{200b}\nrm\\u{a0}\\u{2800}&lt;b&gt;", "90 seconds", "src", "5 ms, or less", "https://g\\u{456}thub.com/pat/p.git", "trunk", "Pat &lt;pat@example.org&gt;", "has a password", "Stays", "“quick”", "2 other agents"] {
+    for what in ["Change the rules of p?", "From now on", "“all\\u{3164}”", "make\\u{202e} g\\u{456}t a\\u{200b}\nrm\\u{a0}\\u{2800}&lt;b&gt;", "90 seconds", "sr\\u{441}", "5 ms, or less", "https://g\\u{456}thub.com/pat/p.git", "trun\\u{43a}", "Pat &lt;pat@example.org&gt;", "has a password", "Stays", "“quick”", "2 other agents"] {
         assert!(text.contains(what), "{what}: {text}");
     }
     assert!(page.contains("data-touch") && !text.contains("hunter2") && !text.contains("Until now"), "{page}");
@@ -845,6 +845,46 @@ async fn hebrew_keeps_its_marks_in_sentences_but_no_name_and_no_code_hides_one()
         let page = site.get(&format!("/ben/p{place}")).await;
         assert!(page.status == 200 && page.text.contains("is\\u{200f}admin") && !page.text.contains('\u{200f}'), "{place}: {}", page.text);
     }
+}
+
+#[tokio::test]
+async fn a_name_that_hides_something_is_written_out_for_people_and_whole_for_programs() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    site.hub.set_origin("https://hub.example");
+    let (path, shown) = ("src/re\u{200b}ci\u{200e}pe.md", "re\\u{200b}ci\\u{200e}pe.md");
+    let (sent, secret) = ("src%2Fre%E2%80%8Bci%E2%80%8Epe.md", format!("AKIA{}\n", "Q3EGRJ7ZT5XWNB2K"));
+    s.holds(&[("README.md", format!("[It]({path})\n").as_bytes()), (path, format!("# Cake\n\n{secret}").as_bytes())]);
+    s.holds(&[(path, b"# Cake\n\nFlour and water.\n")]);
+    s.say("ben", "", &format!("Look at {path}:1"));
+    let forget = format!("/ben/p/forget?path={sent}");
+    let mut todo = vec!["/ben/p".to_string(), "/ben/p/src/".into(), "/ben/p/public?past=true".into(), "/ben/p/rules".into(), "/ben/p/team".into(), "/ben/p/chat".into(), "/ben/p/about".into(), forget.clone()];
+    let (mut done, mut with_name) = (HashSet::new(), 0);
+    while let Some(address) = todo.pop() {
+        if !done.insert(address.clone()) {
+            continue;
+        }
+        let page = site.get(&address).await;
+        assert_eq!(page.status, 200, "{address}");
+        for tag in page.text.split('<').filter_map(|part| part.split('>').next()) {
+            let parts: Vec<&str> = tag.split('"').collect();
+            for pair in parts.as_chunks::<2>().0.iter().filter(|pair| ["alt=", "aria-label=", "content=", "title="].iter().all(|name| !pair[0].ends_with(name))) {
+                assert!(!pair[1].contains("\\u{"), "{address}: {tag}");
+            }
+        }
+        let text = seen(&page.text);
+        assert!(!text.contains(['\u{200b}', '\u{200e}']), "{address}: {text}");
+        with_name += usize::from(text.contains(shown));
+        todo.extend(links(&page.text));
+    }
+    assert!(with_name >= 5, "{with_name} of {done:?}");
+    // What the button sends is the name of the file.
+    let form = site.get(&forget).await.text;
+    assert!(form.contains(&format!("name=\"path\" value=\"{path}\"")), "{form}");
+    let mark = form.split_once("name=\"seen\" value=\"").unwrap().1.split_once('"').unwrap().0;
+    let gone = site.post("/ben/p/forget", &format!("path={sent}&seen={mark}")).await;
+    assert!(gone.status.is_success(), "{} {}", gone.status, gone.text);
+    assert!(site.get(&forget).await.text.contains("Nothing to take out."));
 }
 
 #[tokio::test]

@@ -306,6 +306,11 @@ mod tests {
     }
 
     #[test]
+    fn what_connect_writes_counts_as_nobodys_lines() {
+        assert!(ours().iter().all(|(name, _)| knujia_hub::counts::SETTINGS.contains(name)));
+    }
+
+    #[test]
     fn disconnecting_leaves_no_trace() {
         for program in PROGRAMS {
             let dir = tempfile::tempdir().unwrap();

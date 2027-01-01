@@ -4,7 +4,7 @@
 use crate::open::{Memory, Open, QUIET};
 use crate::people::{Need, People, Place, no_project, stranger};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, care, checking, db, desk, forget, landing, mind, mirror, near, reviews, running, show, taken, talk, tasks, work};
+use crate::{Topic, back, care, checking, db, desk, forget, landing, mind, mirror, near, reviews, running, show, taken, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
 use knujia_core::policy::Policy;
 use knujia_core::reply::{Reply, render, short, some};
@@ -23,13 +23,22 @@ pub const MOST_PROJECTS: usize = 50;
 /// How much room they have there for all of them together, with every state of everybody's work.
 pub const MOST_ROOM: u64 = if cfg!(test) { 100 << 20 } else { 1 << 30 };
 
-/// What is smaller than this can still come in when all of it is taken, up to a tenth more.
+/// What is smaller than this can still come in when all of it is taken.
 const SMALL: usize = 64 << 10;
+/// What came in once lies there up to four times: as data, in the search, in Git, and in the copy for everybody.
+const COPIES: u64 = 4;
 
 /// Many together could fill the disk all the same, so everybody's part shrinks with what is free. Whoever has little
 /// can always go on.
 fn most_room(free: u64) -> u64 {
     MOST_ROOM.min(free / 4)
+}
+
+/// Whether something of this size comes in for somebody who has used so much. Others can fill the disk, and our own
+/// copies grow after a landing. So whoever is over their part can still say something, take something out and land
+/// that, until the disk is as good as full.
+fn fits(used: u64, size: usize, free: u64) -> bool {
+    used + size as u64 <= most_room(free) || size < SMALL && used < COPIES * MOST_ROOM && free > db::SPARE / 4
 }
 
 pub struct Hub {
@@ -108,6 +117,8 @@ impl Hub {
         let dir = home.join("hub/projects");
         std::fs::create_dir_all(&dir)?;
         care::change_places(&home.join("hub"))?;
+        // From the beginning, or a copy from before the first receipt wouldn't know the seal of what comes back.
+        back::key(&home.join("hub"))?;
         let people = Arc::new(People::open_or_mend(&home.join("hub/hub.db"), &home.join("hub/backups/hub.db"))?);
         Ok(Hub { dir, people, open: Open::default(), goes_back: AtomicBool::new(false) })
     }
@@ -163,19 +174,19 @@ impl Hub {
         if self.origin().is_none() {
             return Ok(());
         }
-        let most = most_room(db::free(&self.dir)?);
+        let free = db::free(&self.dir)?;
+        let most = most_room(free);
         let own = self.people.projects_of(&place.owner)?.into_iter().filter(|own| own.owner == place.owner);
         let used: u64 = own.map(|own| self.weight(&own.file)).sum();
         let memory = self.memory(place);
         *memory.left.lock() = Some(most.saturating_sub(used));
-        // Whoever is full can still say something, and finish what they are at.
-        if used < if size < SMALL { most + most / 10 } else { most } {
+        if fits(used, size, free) {
             memory.bytes.fetch_add(size as u64, Ordering::Relaxed);
             return Ok(());
         }
         Err(err!("no_room", "The projects of {} take {} MB, and at most {} are possible right now.", place.owner, used >> 20, most >> 20)
             .status(507)
-            .next("Nothing that is there is lost, but nothing new comes in. Keep large files out of the project: what no work needs any more goes after two weeks."))
+            .next("Nothing that is there is lost, but nothing large comes in. Deleting files and landing that still works. Keep large files out of the project: what no work needs any more goes after two weeks."))
     }
 
     /// Whether a computer runs something for a project here, and will soon say how it went.
@@ -212,11 +223,13 @@ impl Hub {
     }
 
     /// Whether a project needs a new copy, something has failed that is to be tried again, or somebody is gone for
-    /// whom something waits.
+    /// whom something waits. Never while its history comes in: all of that would wait for it, and with it every
+    /// other project.
     pub(crate) fn is_due(&self, name: &str) -> bool {
         let memory = self.open.memory(name);
         let is_time = memory.look_again.lock().is_some_and(|at| at <= Instant::now());
-        is_time || self.dir.parent().is_some_and(|dir| care::is_due(dir, name)) || !memory.failing.lock().is_empty()
+        let needs_care = || is_time || self.dir.parent().is_some_and(|dir| care::is_due(dir, name)) || !memory.failing.lock().is_empty();
+        memory.is_ready().is_ok() && needs_care()
     }
 
     pub fn project(&self, name: &str) -> Result<Arc<Project>> {
@@ -636,5 +649,15 @@ mod tests {
         let mut free = 12 * MOST_ROOM;
         (0..12).for_each(|_| free -= most_room(free));
         assert!(most_room(free) > MOST_ROOM / 10, "the thirteenth still gets {} MB", most_room(free) >> 20);
+    }
+
+    #[test]
+    fn nobody_is_locked_out_because_others_fill_the_disk() {
+        let (used, free) = (MOST_ROOM / 10 * 9, 3 * MOST_ROOM);
+        assert!(used > most_room(free) / 10 * 11);
+        assert!(fits(used, 1000, free) && fits(MOST_ROOM * 2, 1000, free) && !fits(used, SMALL, free), "what is small still comes in");
+        assert!(!fits(COPIES * MOST_ROOM, 1000, u64::MAX), "but not for ever");
+        assert!(!fits(used, 1000, db::SPARE / 40) && fits(1000, 1000, db::SPARE / 40), "the last of it is for those who have little");
+        assert!(!fits(MOST_ROOM - 1, SMALL, u64::MAX), "one large call doesn't jump over the edge");
     }
 }

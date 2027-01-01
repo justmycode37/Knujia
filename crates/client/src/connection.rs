@@ -3,7 +3,6 @@
 
 use crate::line::{Address, Line};
 use crate::local;
-use knujia_core::objects::MAX_FILE;
 use knujia_core::{Error, Result, VERSION, err, plug};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -345,8 +344,9 @@ pub(crate) fn no_access(hub: &str) -> Error {
     error.next("The person can type knujia login where they have access. It says what to type here.")
 }
 
-/// No true answer is larger: one file, and what fits next to it.
-const ANSWER: u64 = MAX_FILE + (16 << 20);
+/// No true answer is larger. The first one for a new directory names every file there is, which is 140 bytes each,
+/// and has contents with it.
+const ANSWER: u64 = 256 << 20;
 
 /// Reads an answer: its status, its body, and whether the connection can be used again.
 fn receive(stream: &mut impl BufRead) -> io::Result<(u16, Vec<u8>, bool, Option<String>)> {

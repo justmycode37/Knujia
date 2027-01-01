@@ -154,6 +154,7 @@ fn whoever_waits_for_a_silent_mirror_keeps_nobody_from_their_turn() {
 fn nobody_waits_until_a_history_has_come_in() {
     let world = World::new();
     let (says, hears) = std::sync::mpsc::channel();
+    assert!(world.hub.is_due("test"));
     std::thread::scope(|scope| {
         let project = &world.project;
         scope.spawn(move || {
@@ -166,6 +167,7 @@ fn nobody_waits_until_a_history_has_come_in() {
         });
         world.wait_for("the history", || project.memory.comes_in.load(Ordering::Relaxed));
         assert!(project.write(|_| Ok(())).unwrap_err().is("comes_in"));
+        assert!(!world.hub.is_due("test"), "the daily work of all others would wait for it");
         says.send(()).unwrap();
     });
 }

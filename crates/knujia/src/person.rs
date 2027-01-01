@@ -129,7 +129,7 @@ fn let_in(dir: &Path) -> Result<()> {
         };
         let Some(data) = client.content(file)? else { continue };
         match file.kind {
-            Kind::Link => eprintln!("  is another name for {}", shown(&String::from_utf8_lossy(&data))),
+            Kind::Link => eprintln!("  is another name for {}", command(&String::from_utf8_lossy(&data))),
             _ if is_text(&data) && std::str::from_utf8(&data).is_ok() => {
                 if file.kind == Kind::Executable {
                     eprintln!("  is a program:");
@@ -141,7 +141,7 @@ fn let_in(dir: &Path) -> Result<()> {
     }
     if !commands.is_empty() {
         eprintln!("\nBefore something that you or your agents hand in can land, one of your computers tries it out. For that the project wants to run this here:");
-        commands.iter().for_each(|run| eprintln!("\n{}", command(run).lines().map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")));
+        commands.iter().for_each(|run| eprintln!("\n{}", run.split('\n').map(|line| format!("  {}", command(line))).collect::<Vec<_>>().join("\n")));
         eprintln!("\nIt can't read your own files, but it reaches the internet, your own network, and what other programs on this computer offer there.");
     }
     eprintln!("\nIt can run other files of the project too, also when they change later.");

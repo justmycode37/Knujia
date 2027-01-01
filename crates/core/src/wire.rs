@@ -34,7 +34,7 @@ pub struct Request {
     /// The newest change that this computer has a receipt of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knows: Option<On>,
-    /// The few before it. The newest may have lost its place on trunk, and then one of these says what is new here.
+    /// The few that came last. The newest may have lost its place on trunk, and then one of these says what is new here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<On>,
     /// The last time that something was taken out of the project for good, as far as its receipts know.
@@ -114,6 +114,9 @@ pub struct Response {
     /// When something was taken out of the project for good, if ever. Receipts from before may have it in them.
     #[serde(default, skip_serializing_if = "is_never")]
     pub forgotten: i64,
+    /// What that was, if it is new to this computer: under the hub's seal, and by its hash, like a receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<Hash>,
 }
 
 fn is_never(at: &i64) -> bool {

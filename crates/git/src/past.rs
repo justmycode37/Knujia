@@ -87,15 +87,13 @@ pub fn take(from: &Path, to: &Path, may_link: bool) -> Result<()> {
         if !(is_pack || is_hex(&name, 2)) || !dir.file_type()?.is_dir() {
             continue;
         }
-        let mut files = vec![];
-        for file in read_dir(dir.path())? {
-            let file = file?;
-            let own = file.file_name().to_string_lossy().into_owned();
-            let is_wanted = if is_pack { own.starts_with("pack-") && [".pack", ".rev", ".idx"].iter().any(|end| own.ends_with(end)) } else { is_hex(&own, 38) };
-            if is_wanted && file.file_type()?.is_file() {
-                files.push(own);
-            }
-        }
+        let wanted = |own: &str| if is_pack { own.starts_with("pack-") && [".pack", ".rev", ".idx"].iter().any(|end| own.ends_with(end)) } else { is_hex(own, 38) };
+        let mut files = match files_in(&dir.path()) {
+            // Just tidied up. A Mac says so even in the middle of reading.
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            files => files?,
+        };
+        files.retain(|own| wanted(own));
         // Git looks for the index first, and then what it is about has to be there.
         files.sort_by_key(|file| file.ends_with(".idx"));
         let to = to.join(&name);
@@ -109,6 +107,17 @@ pub fn take(from: &Path, to: &Path, may_link: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn files_in(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut files = vec![];
+    for file in read_dir(dir)? {
+        let file = file?;
+        if file.file_type()?.is_file() {
+            files.push(file.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Ok(files)
 }
 
 fn is_hex(name: &str, length: usize) -> bool {
@@ -129,4 +138,33 @@ fn share(from: &Path, to: &Path, may_link: bool) -> Result<()> {
         };
     }
     Ok(rename(&part, to)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// After `git fetch --refetch`, which we ask people for, Git goes on in the background and packs single objects.
+    #[test]
+    fn a_repository_that_is_tidied_up_meanwhile_can_still_be_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, is_over) = (dir.path().join("from"), AtomicBool::new(false));
+        let all: Vec<PathBuf> = (16..48).map(|n| from.join(format!("{n:x}"))).collect();
+        create_dir_all(&from).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(Ordering::Relaxed) {
+                    for dir in &all {
+                        create_dir_all(dir).unwrap();
+                        std::fs::write(dir.join("a".repeat(38)), "x").unwrap();
+                    }
+                    all.iter().for_each(|dir| std::fs::remove_dir_all(dir).unwrap());
+                }
+            });
+            let failed = (0..20).find_map(|n| take(&from, &dir.path().join(format!("{n}")), false).err());
+            is_over.store(true, Ordering::Relaxed);
+            assert!(failed.is_none(), "{failed:?}");
+        });
+    }
 }

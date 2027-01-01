@@ -5,7 +5,7 @@ use crate::person::type_knujia;
 use crate::person::{git, shared};
 use crate::player::{is_alive, wait_for};
 use crate::truth;
-use crate::world::{Tunnel, World};
+use crate::world::{Tunnel, World, listen};
 use serde_json::json;
 use std::fs;
 use std::sync::atomic::Ordering;
@@ -116,7 +116,7 @@ fn work_is_checked_on_the_computer_where_it_was_made() {
     let said = type_knujia(&far, &far.dir, "y\n");
     assert!(said.contains("Your yes is noted") && said.contains("  # g\\u{456}t"), "{said}");
     // The hub knows both computers as soon as it has asked them about trunk, and what that leaves is kept.
-    let has_run = |world: &World| fs::read_dir(world.home().join("hub/slots")).into_iter().flatten().flatten().any(|project| fs::read_dir(project.path()).unwrap().flatten().any(|slot| slot.file_name().to_string_lossy().starts_with('1')));
+    let has_run = |world: &World| fs::read_dir(world.home().join("hub/slots")).into_iter().flatten().flatten().any(|project| fs::read_dir(project.path()).unwrap().flatten().any(|slot| slot.file_name() != "trash"));
     wait_for("both computers", || has_run(&world) && has_run(&far));
     for (who, name) in [(&ben, "ben"), (&kim, "kim")] {
         who.start(name);
@@ -157,6 +157,40 @@ fn a_closed_tunnel_loses_nothing_and_says_what_to_do() {
     wait_for("what ben has edited", || truth::holds(&world, &ben)["b.txt"] == "ben\n");
     ben.land("Ben");
     assert_eq!(world.trunk()["b.txt"], "ben\n");
+}
+
+#[test]
+fn another_program_at_the_port_of_this_computer_s_hub_stops_nobody_whose_hub_is_elsewhere() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let tunnel = Tunnel::to(&world);
+    let far = world.elsewhere(&tunnel);
+    let ben = far.agent("ben");
+    ben.start("Edit it");
+    let port = |address: &str| address.rsplit_once(':').unwrap().1.parse().unwrap();
+    far.kill_hub();
+    let theirs = listen(port(&far.address));
+    ben.write("a.txt", "two\n");
+    assert!(!ben.ok(&["save"]).to_string().contains("on_this_computer"));
+    // It has moved, and looks after the directory as before.
+    assert!(far.hub_process().is_some());
+    ben.write("a.txt", "three\n");
+    wait_for("the agent's edit", || truth::holds(&world, &ben)["a.txt"] == "three\n");
+    drop(theirs);
+
+    // One with projects of its own stays where their folders look for it.
+    let known: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&fs::read(far.home().join("credentials.json")).unwrap()).unwrap();
+    let now: Vec<_> = known.keys().filter(|hub| **hub != tunnel.address).collect();
+    assert!(now.len() == 1 && *now[0] != far.address, "{now:?}");
+    let (said, ok) = far.run_in("own", &["init", "--hub", now[0]]);
+    assert!(ok, "{said}");
+    far.kill_hub();
+    let _theirs = listen(port(now[0]));
+    ben.write("a.txt", "four\n");
+    let said = ben.ok(&["save"]).to_string();
+    assert!(said.contains("on_this_computer") && said.contains(&format!("Port {}", port(now[0]))), "{said}");
+    assert_eq!(truth::holds(&world, &ben)["a.txt"], "four\n");
+    let (said, ok) = far.run_in("own", &["save"]);
+    assert!(!ok && said.contains(&format!("Port {}", port(now[0]))), "{said}");
 }
 
 #[test]

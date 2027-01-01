@@ -52,14 +52,17 @@ pub fn is_due(dir: &Path, project: &str) -> bool {
     copied(dir, project).is_none_or(|at| !(0..DAY).contains(&(now() - at)))
 }
 
-/// How much room a project takes on the disk: its data, what makes them quick to search, and its life in Git. Its daily
-/// copy comes on top, and is only made while there is room for all.
+/// How much room a project takes on the disk: its data, what makes them quick to search, its life in Git, and what
+/// everybody may clone. The answers to those who do have a limit of their own, or strangers could fill somebody's room.
+/// Its daily copy comes on top, and is only made while there is room for all.
 pub fn weight(dir: &Path, project: &str) -> u64 {
     let of = |end| std::fs::metadata(dir.join("projects").join(format!("{project}.{end}"))).map_or(0, |file| file.len());
     let git = mirror::place(dir, project);
     // A history that is still coming in is there as well.
     let git = [&git, &git.with_extension("past"), &git.with_extension("sent")].map(|dir| knujia_git::size(dir));
-    ["db", "db-wal", "index", "index-wal"].map(of).iter().chain(&git).sum()
+    let open = std::fs::read_dir(clones::place(dir, project)).into_iter().flatten().flatten().map(|entry| entry.path());
+    let open = open.filter(|path| path.extension().is_some_and(|end| end == "git")).map(|repo| knujia_git::size(&repo));
+    ["db", "db-wal", "index", "index-wal"].map(of).into_iter().chain(git).chain(open).sum()
 }
 
 /// Puts the last good copy next to the project. They change places when the next hub begins, because
@@ -302,7 +305,7 @@ impl Project {
             let before = self.read(crate::forget::last)?;
             self.db.copy_to(to)?;
             if self.read(crate::forget::last)? != before {
-                std::fs::remove_file(to)?;
+                crate::forget::remove(to)?;
                 return Err(err!("busy", "Something was taken out of the project for good while it was copied.").status(503));
             }
         }

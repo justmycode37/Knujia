@@ -1,6 +1,6 @@
 use crate::import::{Contents, history, message};
 use crate::objects::{self, MEMORY, RawCommit, Reader, Trees, Until, main_line};
-use crate::past::{dir_of, objects_of, take};
+use crate::past::{dir_of, take};
 use crate::program::{FAR, bounded, check, check_within, lacks, local, make, no_room, run, run_far, run_with, run_within};
 use crate::write::{TRUNK, Writer};
 use crate::{Change, Commit, Incoming, Origin, without_password};
@@ -10,7 +10,7 @@ use knujia_core::reply::short;
 use knujia_core::wire::Blobs;
 use knujia_core::{Error, Hash, Result, err, fail, sealed};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,16 @@ impl Default for Tip {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Something that a file has held in some commit.
+#[derive(Debug)]
+pub struct Old {
+    /// What Git calls it.
+    pub name: String,
+    pub content: Hash,
+    /// Another file that has or had the same.
+    pub also: Option<String>,
 }
 
 /// Where a history is that a project begins with.
@@ -335,9 +345,8 @@ impl Mirror {
                 let from = dir.to_str().filter(|_| dir.is_absolute()).ok_or_else(|| err!("bad_input", "This can't be the path of a repository."))?;
                 let Some(head) = self.ask(from, "HEAD")? else { return Ok(()) };
                 empty()?;
-                if let Some(objects) = objects_of(dir) {
-                    take(&objects, &self.past.join("objects"), !cfg!(target_os = "macos"))?;
-                }
+                // Only what its commits have. What lies there beside them, such as a commit that was made better, has to
+                // do with nobody, and nobody would find it here.
                 self.fetch(&self.past, from, "HEAD", "refs/knujia/import").map_err(|error| lacks(dir, error))?;
                 head
             }
@@ -371,6 +380,54 @@ impl Mirror {
     /// Deletes what the project came with.
     pub fn forget(&self) -> Result<()> {
         remove(&self.past)
+    }
+
+    /// What these files have held in any commit, if `is_wanted`: also on a branch that was merged or given up, which never
+    /// became a change. Nobody waits for it, as a long history takes a minute.
+    pub fn past_of(&self, paths: &BTreeSet<String>, is_wanted: &dyn Fn(&[u8]) -> bool) -> Result<Vec<Old>> {
+        let mut found: BTreeMap<String, Old> = BTreeMap::new();
+        for dir in [&self.past, &self.dir].into_iter().filter(|dir| dir.join("HEAD").exists()) {
+            let all = run(local(dir).args(["cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)"]), "read the names of all commits")?;
+            let commits: String = String::from_utf8_lossy(&all).lines().filter_map(|line| line.strip_prefix("commit ")).flat_map(|name| [name, "\n"]).collect();
+            // Which files have these contents, in any commit.
+            let look = |which: &[String]| {
+                let mut git = local(dir);
+                git.args(["--literal-pathspecs", "diff-tree", "--stdin", "-r", "-m", "--root", "--raw", "--no-abbrev", "--no-renames", "--no-commit-id", "-z"]).args(which);
+                let out = run_with(&mut git, commits.as_bytes(), "read what a file has held")?;
+                let out = String::from_utf8_lossy(&out).into_owned();
+                let mut parts = out.split('\0');
+                let mut all = vec![];
+                while let Some(part) = parts.next() {
+                    // `:100644 100644 <before> <after> M`, and then the path.
+                    let Some(about) = part.strip_prefix(':') else { continue };
+                    let (words, path) = (about.split(' ').collect::<Vec<_>>(), parts.next().unwrap_or_default());
+                    for (mode, name) in [0, 1].into_iter().filter_map(|i| Some((*words.get(i)?, *words.get(i + 2)?))) {
+                        if mode.starts_with("10") || mode == "120000" {
+                            all.push((name.to_string(), path.to_string()));
+                        }
+                    }
+                }
+                Ok::<_, Error>(all)
+            };
+            let own = look(&["--".to_string()].into_iter().chain(paths.iter().cloned()).collect::<Vec<_>>())?;
+            let own: BTreeSet<String> = own.into_iter().filter(|(name, path)| paths.contains(path) && !found.contains_key(name)).map(|(name, _)| name).collect();
+            let mut new: BTreeMap<String, Old> = BTreeMap::new();
+            Reader::open(dir, None)?.each(&own.iter().map(String::as_str).collect::<Vec<_>>(), |name, data| {
+                if let Some(data) = data.filter(|data| is_wanted(data)) {
+                    new.insert(name.into(), Old { name: name.into(), content: Hash::of(&data), also: None });
+                }
+                Ok(())
+            })?;
+            for some in new.keys().cloned().collect::<Vec<_>>().chunks(1000) {
+                for (name, path) in look(&some.iter().map(|name| format!("--find-object={name}")).collect::<Vec<_>>())? {
+                    if let Some(old) = new.get_mut(&name).filter(|_| !paths.contains(&path)) {
+                        old.also.get_or_insert(path);
+                    }
+                }
+            }
+            found.extend(new);
+        }
+        Ok(found.into_values().collect())
     }
 
     /// Takes contents out of all commits, by the names that Git has for them. The commits stay as they are, and Git goes on with them as with a history that

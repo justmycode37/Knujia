@@ -170,6 +170,8 @@ const STEPS: &[&str] = &[
     "ALTER TABLE points ADD COLUMN which INTEGER NOT NULL DEFAULT 0;",
     // What trunk was when a check ran is asked for each run that failed.
     "CREATE INDEX changes_at ON changes (at, id);",
+    // Who has heard, before they landed an edit of a file, that something was taken out of it for good, and when that was.
+    "CREATE TABLE looked (agent TEXT NOT NULL, path INTEGER NOT NULL REFERENCES paths, at INTEGER NOT NULL, PRIMARY KEY (agent, path)) WITHOUT ROWID;",
 ];
 
 pub struct Project {

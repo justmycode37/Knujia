@@ -4,6 +4,7 @@ use crate::person::type_knujia;
 use crate::player::wait_for;
 use crate::world::{World, finish, free_port, listen};
 use crate::{command, hints};
+use knujia_client::local::is_there;
 use knujia_hub::Hub;
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -111,6 +112,18 @@ fn ben(hub: &Public) -> World {
     assert!(ok && said.contains(&hub.address), "{said}");
     ben.ok(&["init", "--hub", &hub.address]);
     ben
+}
+
+/// A keeper that has found it away once waits for this, and until then no folder follows trunk.
+#[test]
+fn a_hub_for_others_is_there_also_without_https() {
+    let mut hub = Public::new();
+    assert!(is_there(&hub.address));
+    hub.hub.kill().unwrap();
+    hub.hub.wait().unwrap();
+    assert!(!is_there(&hub.address));
+    hub.hub = Public::serve(hub.root.path(), &hub.address, hub.behind);
+    assert!(is_there(&hub.address));
 }
 
 /// Otherwise a folder would be where nobody else sees it, or where others do, and its person finds out later.

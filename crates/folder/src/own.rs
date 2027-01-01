@@ -94,7 +94,12 @@ impl Own {
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
-        Ok(crate::disk::list(self.as_fd())?.into_iter().filter_map(|(name, ..)| String::from_utf8(name).ok()).collect())
+        Ok(self.written()?.into_iter().map(|(_, name)| name).collect())
+    }
+
+    /// Everything in here, and when it was written, in nanoseconds since 1970.
+    pub fn written(&self) -> Result<Vec<(i64, String)>> {
+        Ok(crate::disk::list(self.as_fd())?.into_iter().filter_map(|(name, _, stat)| Some((stat.mtime, String::from_utf8(name).ok()?))).collect())
     }
 
     pub fn remove(&self, name: &str) {

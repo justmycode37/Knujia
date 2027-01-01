@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 pub use keeper::Keeper;
@@ -93,7 +93,7 @@ struct Me {
     config: Config,
     desk: Desk,
     /// To this computer's own process, if the project's hub is elsewhere.
-    own: OnceLock<Connection>,
+    own: Mutex<Option<Arc<Connection>>>,
 }
 
 impl Client {
@@ -363,11 +363,21 @@ impl Client {
 
     fn ask_keeper(&self, me: &Me, errand: &Errand, id: &str) -> Result<Answer> {
         if commands::find(&errand.command)?.is(Mark::Desk) {
-            match keeper::ask(me.own(&self.config.hub)?, &me.dir, errand, id) {
+            let answer = match me.ask_own(errand, id) {
+                Err(e) if e.is("hub_moved") => me.ask_own(errand, id),
+                answer => answer,
+            };
+            match answer {
                 // In a sandbox it can't be written down. Somebody outside of it does.
                 Err(e) if e.is("no_keeper") => _ = keeper::remember(&self.project_dir),
                 // It would have kept this, so it is this computer's own process that is away.
                 Err(e) if me.desk.is_away(&e) && me.agent.is_some() && tells(&errand.command) => {}
+                // The project's hub is elsewhere, so it needs nobody here.
+                Err(e) if e.is(local::STUCK) && !local::is_local(&self.config.hub) => {
+                    let mut answer = me.call(errand.clone(), id)?;
+                    answer.reply.put("on_this_computer", format!("Nobody saves your edits between commands or runs checks here. Tell the person why: {}", e.message));
+                    return Ok(answer);
+                }
                 answer => return answer,
             }
         }
@@ -490,20 +500,24 @@ impl Me {
     fn new(agent: Option<String>, dir: PathBuf, config: &Config, token: &str) -> Result<Me> {
         let link = if agent.is_some() { Connection::new } else { Connection::of_person };
         let desk = Desk::new(&dir, &config.hub, &config.project, link(&config.hub, token)?)?;
-        Ok(Me { agent, dir, token: token.into(), config: config.clone(), desk, own: OnceLock::new() })
+        Ok(Me { agent, dir, token: token.into(), config: config.clone(), desk, own: Mutex::default() })
     }
 
-    /// The way to this computer's own process, which is the project's hub too if that is here.
-    fn own(&self, hub: &str) -> Result<&Connection> {
-        if local::is_local(hub) {
-            return Ok(&self.desk.link);
+    /// Lets this computer's own process do it, which is the project's hub too if that is here.
+    fn ask_own(&self, errand: &Errand, id: &str) -> Result<Answer> {
+        if local::is_local(&self.config.hub) {
+            return keeper::ask(&self.desk.link, &self.dir, errand, id);
         }
-        if let Some(own) = self.own.get() {
-            return Ok(own);
-        }
-        let link = if self.agent.is_some() { Connection::new } else { Connection::of_person };
-        let own = link(&local::own_hub()?, &self.token)?;
-        Ok(self.own.get_or_init(|| own))
+        let hub = local::own_hub()?;
+        let known = self.own.lock().unwrap_or_else(PoisonError::into_inner).clone().filter(|own| own.hub() == hub);
+        let own = match known {
+            Some(own) => own,
+            None => {
+                let link = if self.agent.is_some() { Connection::new } else { Connection::of_person };
+                self.own.lock().unwrap_or_else(PoisonError::into_inner).insert(Arc::new(link(&hub, &self.token)?)).clone()
+            }
+        };
+        keeper::ask(&own, &self.dir, errand, id)
     }
 
     fn call(&self, errand: Errand, id: &str) -> Result<Answer> {

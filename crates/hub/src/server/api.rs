@@ -419,9 +419,9 @@ impl Server {
             server.hub.people.is_still_in(token, inside)?;
             let calls: Vec<&str> = got.split(',').map(str::trim).filter(|id| !id.is_empty()).take(200).collect();
             server.hub.reach(&place)?.heard(&by.who.name, &calls)?;
-            let asking = Asking { late, ..Asking::new(by, memory, place, &name, id, &body)? };
+            let asking = Asking { late, ..Asking::new(server.hub.origin(), by, memory, place, &name, id, &body)? };
             if !asking.only_looks() {
-                server.hub.has_room(&asking.place, size)?;
+                server.hub.has_room(&asking.place, asking.brings(size))?;
             }
             asking.call(&server.hub)
         };
@@ -494,13 +494,16 @@ struct Ready {
 }
 
 impl Asking {
-    fn new(by: Arc<Identity>, memory: Arc<Memory>, place: Place, name: &str, id: String, body: &[u8]) -> Result<Asking> {
+    fn new(origin: Option<&str>, by: Arc<Identity>, memory: Arc<Memory>, place: Place, name: &str, id: String, body: &[u8]) -> Result<Asking> {
         let (Asked { args, desk, model, knows, before, forgotten, computer }, blobs) = unpack(body)?;
         if model.len().max(computer.len()) > NAME {
             fail!("bad_input", "The name of a model has up to {NAME} letters.");
         }
         let call = Call::read(name, args)?;
-        place.allow(need(&call))?;
+        place.allow(need(&call)).map_err(|e| match &call {
+            Call::Forget(a) => e.next(ask_the_owner(origin, &place, a)),
+            _ => e,
+        })?;
         let knows = knows.into_iter().chain(before.into_iter().take(KNOWN)).collect();
         Ok(Asking { by, memory, place, id, model, knows, forgotten, computer, call, desk, blobs, is_last: false, sleeps: false, late: false })
     }
@@ -508,6 +511,13 @@ impl Asking {
     /// Whether nothing stays of it. What somebody has read is written down, too.
     fn only_looks(&self) -> bool {
         matches!(self.call, Call::Show(_)) && self.desk.as_ref().is_none_or(|desk| desk.edits.is_empty() && desk.read.is_empty())
+    }
+
+    /// How much of a message of this size may stay. The names of deleted files don't: with many of them, whoever is full
+    /// couldn't tidy up.
+    fn brings(&self, size: usize) -> usize {
+        let edits = self.desk.iter().flat_map(|desk| &desk.edits);
+        size.saturating_sub(edits.filter(|(_, file)| file.is_none()).map(|(path, _)| path.len() + "'':null,".len()).sum())
     }
 
     fn call(mut self, hub: &Hub) -> Result<(Ready, Asking)> {
@@ -542,7 +552,9 @@ impl Asking {
             answer.reply.put("next", "Stop here. Nothing comes while everybody is away, and your next command wakes the hub.");
         }
         let landed = back::along(&project, &self.knows, self.forgotten, self.desk.as_ref(), &mut answer)?;
-        let body = pack(&Answered { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty(), landed, forgotten: project.read(forget::last)? }, &answer.blobs)?;
+        let note = back::note(&project, self.forgotten)?.map(|note| (Hash::of(&note), note));
+        answer.blobs.extend(note.clone());
+        let body = pack(&Answered { note: note.map(|(hash, _)| hash), reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty(), landed, forgotten: project.read(forget::last)? }, &answer.blobs)?;
         Ok((Ready { body, since, until: answer.until }, self))
     }
 }
@@ -559,10 +571,21 @@ fn rules_need_a_touch(project: &Project, origin: &str, place: &Place, set: &Map<
 
 /// The same for what nothing brings back. The link says what it is about, and the page what would be gone.
 fn forgetting_needs_a_touch(origin: &str, place: &Place, a: &Forget) -> Error {
+    err!("needs_touch", "On this hub, something goes for good only with a touch of the project's owner.").status(403).next(format!("Give your person this link. They see there what would be gone, and agree with one touch: {}", link(origin, place, a)))
+}
+
+/// It is mostly an agent that finds a password where it doesn't belong.
+fn ask_the_owner(origin: Option<&str>, place: &Place, a: &Forget) -> String {
+    match origin {
+        Some(origin) => format!("Give {} this link. They see there what would be gone, and agree with one touch: {}", place.owner, link(origin, place, a)),
+        None => format!("Ask {} to type this, which first says what would be gone: {}", place.owner, forget::command(a)),
+    }
+}
+
+fn link(origin: &str, place: &Place, a: &Forget) -> String {
     let encoded = |path: &str| utf8_percent_encode(path, NON_ALPHANUMERIC).to_string();
     let also: String = a.also.iter().map(|path| format!("&also={}", encoded(path))).collect();
-    let link = format!("{origin}/{}/forget?path={}{also}", place.address(), encoded(&a.path));
-    err!("needs_touch", "On this hub, something goes for good only with a touch of the project's owner.").status(403).next(format!("Give your person this link. They see there what would be gone, and agree with one touch: {link}"))
+    format!("{origin}/{}/forget?path={}{also}", place.address(), encoded(&a.path))
 }
 
 /// Keeps contents that a later request refers to.

@@ -279,7 +279,7 @@ impl State {
                 // It waits, and meanwhile somebody lands something.
                 self.edit("while waiting", Some("1"));
             }
-            return pack(&Response { reply, desk: None, later: false, landed: vec![], forgotten: 0 }, &[]);
+            return pack(&Response { reply, desk: None, later: false, ..Response::default() }, &[]);
         }
         let tree = self.tree.unwrap();
         let mut files: Edits = diff_trees(&self.store, held, tree)?.into_iter().map(|d| (d.path, d.after)).filter(|(path, _)| !left_out.contains(path)).collect();
@@ -293,7 +293,7 @@ impl State {
         let along = some_of(&self.store, files.values().flatten().map(|f| f.hash).collect())?;
         // There is never anything to begin at once.
         let later = command == "start";
-        pack(&Response { reply, desk: Some(Move { workspace: Some(WorkspaceId(1)), tree, on: None, files, left_out }), later, landed: vec![], forgotten: 0 }, &along)
+        pack(&Response { reply, desk: Some(Move { workspace: Some(WorkspaceId(1)), tree, on: None, files, left_out }), later, ..Response::default() }, &along)
     }
 
     fn edit(&mut self, path: &str, text: Option<&str>) {

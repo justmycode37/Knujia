@@ -509,6 +509,11 @@ impl People {
         })
     }
 
+    /// What we keep of a code. The secret is in it too, so with a new one nobody comes in with an old link or invitation.
+    pub(crate) fn kept_code(&self, code: &str) -> Hash {
+        Hash::of_parts(&[b"code ", self.front.get().map_or("", |front| front).as_bytes(), b" ", code.as_bytes()])
+    }
+
     fn sealed(&self, kind: &str, begin: impl Fn(&[u8]) -> String) -> String {
         let Some(front) = self.front.get() else { return String::new() };
         let begin = begin(front.as_bytes());

@@ -1,5 +1,6 @@
 //! Paths and path patterns.
 
+use crate::reply::written_out;
 use crate::{Result, fail};
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -36,8 +37,8 @@ pub const MOST_DIRS: usize = 100;
 /// A path where a line begins. A name can be a whole sentence, so one that is more than a plain path has
 /// quotes.
 pub fn leading(path: &str) -> String {
-    let is_odd = |c: char| c.is_whitespace() || c.is_control() || is_invisible(c) || ":()[]{}<>\"'`".contains(c);
-    if path.contains(is_odd) { format!("\"{path}\"") } else { path.into() }
+    let is_odd = |c: char| c.is_whitespace() || is_tricky(c) || ":()[]{}<>\"'`".contains(c);
+    if path.contains(is_odd) { format!("\"{}\"", written_out(path)) } else { path.into() }
 }
 
 /// Whether something that is new in a project is a secret by its name, or by that of a directory it is
@@ -142,10 +143,10 @@ pub fn shown(text: &str) -> String {
     written(text, is_tricky)
 }
 
-/// A command, or an address, that a person says yes to. A letter of another alphabet can look just like
+/// One line of a command, or a place, that a person says yes to. A letter of another alphabet can look just like
 /// the one that they expect, and lead to another place, so all but plain English letters are written out.
 pub fn command(run: &str) -> String {
-    written(run, |c| !matches!(c, ' '..='~' | '\n'))
+    written(run, |c| !matches!(c, ' '..='~'))
 }
 
 fn written(text: &str, is_odd: impl Fn(char) -> bool) -> String {
@@ -459,7 +460,7 @@ mod tests {
     fn nothing_hides_from_a_person_who_decides() {
         assert_eq!(shown("\u{2800}\u{3164}\u{115f}\u{1160}\u{ffa0}"), "\\u{2800}\\u{3164}\\u{115f}\\u{1160}\\u{ffa0}");
         assert_eq!(shown("a\tb \u{202e}c\u{9b}1m\u{e0041}\u{1b}"), "a    b \\u{202e}c\\u{9b}1m\\u{e0041}\\u{1b}");
-        assert_eq!(command("curl g\u{456}thub.com/é\u{3164}\\'\r\n\tsh ~"), "curl g\\u{456}thub.com/\\u{e9}\\u{3164}\\'\\u{d}\n    sh ~");
+        assert_eq!(command("curl g\u{456}thub.com/é\u{3164}\\'\r\n\tsh ~"), "curl g\\u{456}thub.com/\\u{e9}\\u{3164}\\'\\u{d}\\u{a}    sh ~");
         assert_eq!((harmless("k\u{202e}i\u{ad}m\n", 9), harmless("kim", 2)), ("kim".into(), "ki".into()));
         for (path, runs) in [(".claude", true), ("web/.Cursor", true), (".mcp.json", true), ("mise", true), ("_agents", true), (".x/y", true), ("tools", false), (".github", true), (".storybook", false), (".gitlab", true), (".gitlab/duo", true), ("docs", false)] {
             assert_eq!(runs_as_a_link(path), runs, "{path}");

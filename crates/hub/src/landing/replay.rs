@@ -297,14 +297,19 @@ fn three_hours_of_our_own_team() {
 }
 
 #[test]
-#[ignore = "It measures: something comes every one to three minutes for three hours, each run takes four, and some of it is bad."]
+#[ignore = "It measures: something comes every one to three minutes for three hours, each run takes about four, and some of it is bad."]
 fn what_is_bad_among_it_costs() {
-    let one: &[f64] = &[RUN];
-    for (places, bad, measured, took) in [(2, 33, false, one), (2, 33, true, one), (2, 15, false, one), (1, 33, false, one), (4, 33, false, one), (2, 1, false, one), (2, 60, false, one), (2, 0, false, one), (2, 15, false, &[RUN, RUN]), (2, 15, false, &[RUN / 2.0, RUN * 2.0])] {
-        let (pairs, chance) = (if bad > 1 { 3 } else { 0 }, if measured || bad == 0 { 0 } else { 2 });
-        measure(&format!("{places} at once, {bad} % bad{}, runs of {took:?} s", if measured { ", by a number" } else { "" }), 12, |seed| {
+    let (same, ours): (&[f64], &[f64]) = (&[RUN], &[]);
+    // At once, how many of a hundred are bad, and fail by chance, by a number, how long runs take, and with something
+    // bad in them.
+    for (places, bad, chance, measured, took, slow) in [
+        (2, 10, 9, false, ours, 1.0), (2, 15, 2, false, ours, 1.0), (2, 15, 2, false, ours, 4.0), (2, 33, 2, false, same, 1.0), (2, 33, 0, true, same, 1.0), (2, 15, 2, false, same, 1.0),
+        (1, 33, 2, false, same, 1.0), (4, 33, 2, false, same, 1.0), (2, 1, 2, false, same, 1.0), (2, 60, 2, false, same, 1.0), (2, 0, 0, false, same, 1.0), (2, 15, 2, false, &[RUN, RUN], 1.0), (2, 15, 2, false, &[RUN / 2.0, RUN * 2.0], 1.0),
+    ] {
+        let what = format!("{places} at once, {bad} % bad{}, {chance} % by chance, runs of {took:?} s{}", if measured { ", by a number" } else { "" }, if slow > 1.0 { ", bad ones hang" } else { "" });
+        measure(&what, 12, |seed| {
             let arrivals = arrivals(&mut Dice(seed), 90, 60, 180, 0);
-            replay(seed, &Day { arrivals: &arrivals, by_chance: &|dice, _| dice.roll(100) < chance, bad: &|dice, _| dice.roll(100) < bad, pairs, places, measured, took, ..CALM })
+            replay(seed, &Day { arrivals: &arrivals, by_chance: &|dice, _| dice.roll(100) < chance, bad: &|dice, _| dice.roll(100) < bad, pairs: if bad > 1 { 3 } else { 0 }, places, measured, took, slow: ("bad", slow), ..CALM })
         });
     }
 }

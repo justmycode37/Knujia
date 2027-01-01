@@ -85,20 +85,22 @@ pub fn serve(words: &[String]) -> Result<()> {
         server.lasts(time);
     }
     // Without a number it is where it was the last time.
-    let port = port.or(local::known_hub()?.and_then(|hub| hub.rsplit_once(':')?.1.parse().ok()));
-    let listeners = match port {
-        Some(port) => listen(host, port)?,
-        // Others on this computer may have a hub too, also one that begins at this moment.
-        None => (7420..7520).find_map(|port| listen(host, port).ok()).map_or_else(|| listen(host, 7420), Ok)?,
-    };
+    let was = local::known_hub()?.filter(|_| port.is_none());
+    let known = was.as_ref().and_then(|hub| hub.rsplit_once(':')?.1.parse::<u16>().ok());
+    // Others on this computer may have a hub too, also one that begins at this moment. Only the folders of its own
+    // projects have the address written down. If there are none, it can move.
+    let first = port.or(known).unwrap_or(7420);
+    let last = if port.is_none() && (known.is_none() || server.hub.projects()?.is_empty()) { first.saturating_add(99) } else { first };
+    let listeners = (first..=last).find_map(|port| listen(host, port).ok()).map_or_else(|| listen(host, first), Ok)?;
     let port = listeners[0].local_addr()?.port().to_string();
     let address = format!("http://127.0.0.1:{port}");
     let (mut here, mut keeper) = (None, None);
     if public.is_none() {
-        let before = local::person_token(&address)?;
+        let was = was.unwrap_or(address.clone());
+        let before = local::person_token(&was)?;
         let token = server.person(&user(), before.as_deref())?;
-        if before.as_ref() != Some(&token) {
-            local::save_token(&address, &token)?;
+        if was != address || before.as_ref() != Some(&token) {
+            local::save_moved(&was, &address, &token)?;
         }
         local::make_key()?;
         let all = keeper.insert(Arc::new(Keeper::start(home))).clone();

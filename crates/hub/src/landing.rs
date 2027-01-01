@@ -13,7 +13,7 @@ use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::store::Packed;
 use crate::talk::rank;
-use crate::{Topic, back, called, merging, names, near, proof, reviews, taken, talk, tasks, work};
+use crate::{Topic, back, called, forget, merging, names, near, proof, reviews, taken, talk, tasks, work};
 use knujia_core::commands::{Land, Save, Show};
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
@@ -23,6 +23,7 @@ use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{Millis, now, span};
 use knujia_core::{Hash, Result, err, fail, reply};
 use serde_json::{Map, Value};
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,6 +119,9 @@ pub fn land(ctx: &Ctx, a: &Land) -> Result<Found> {
                 "you_use": outdated,
                 "next": "Trunk is in your files; fix callers and land again (or land as-is if fine).",
             }));
+        }
+        if let Some(reply) = forget::look_first(tx, &w)? {
+            return Ok(Some(reply));
         }
         if w.is_loose() {
             let task = tasks::found(tx, ctx.who, &short(&a.summary, 80))?;
@@ -842,7 +846,7 @@ fn advance(project: &Project) -> Result<Vec<Wanted>> {
 
 /// First each one for itself: does it fit on trunk, and what do the checks say? Then whatever has
 /// passed together lands, and all who are left get a plan that brings as much as possible to trunk.
-fn look(view: &View, draft: &mut Draft, head: &Change, running: &[Vec<SubmissionId>]) -> Result<Next> {
+fn look(view: &View, draft: &mut Draft, head: &Change, running: &[Wanted]) -> Result<Next> {
     let trunk = head.tree;
     let (mut repair, mut fails) = (None, None);
     if let Some((check, run)) = checking::red(view, trunk)? {
@@ -937,6 +941,8 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &[Vec<Submission
         }
         groups.push((when, &step.by.owner, needs, vec![step.s.id]));
     }
+    // What no computer can say anything about now takes no place from the others.
+    groups.sort_by_key(|(when, ..)| Reverse(*when));
     // Those who can't all be right. If trunk fails itself, maybe it takes all of them to repair it.
     let free = ids(&line);
     let is_suspect = |run: &&Tried| !run.passed && repair.is_none() && run.left.iter().any(|id| free.contains(id));
@@ -950,9 +956,19 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &[Vec<Submission
             failed.push(some);
         }
     }
+    // A run of some of those who failed together only has to tell who of them is wrong. So it goes on also when trunk
+    // moves, and nobody waits for it. Whoever is left of them has to be tested on trunk as it is now.
+    let rules = view.project.policy();
+    let is_asked = |run: &Wanted| run.checks.iter().all(|check| rules.checks.contains(check));
+    let tells = |run: &&Wanted| is_asked(run) && !has_failed(&failed, &run.work) && failed.iter().any(|some| run.work.iter().all(|id| some.contains(id)));
+    for run in running.iter().filter(tells) {
+        let own: Vec<Step> = line.iter().filter(|step| run.work.contains(&step.s.id)).cloned().collect();
+        jobs.extend(by(&own, vec![run.clone()]));
+        groups.iter_mut().for_each(|(.., group)| group.retain(|id| !run.work.contains(id)));
+    }
     // What runs goes on, unless a part of it has failed by now.
     let goes_on = |work: &Vec<SubmissionId>| work.len() == 1 || !has_failed(&failed, work);
-    let running: Vec<Vec<SubmissionId>> = running.iter().map(|work| work.iter().filter(|id| free.contains(id)).copied().collect()).filter(goes_on).collect();
+    let running: Vec<Vec<SubmissionId>> = running.iter().map(|run| run.work.iter().filter(|id| free.contains(id)).copied().collect()).filter(goes_on).collect();
     // Whoever lands makes the others begin again, except those on top of them, so whatever takes longer than the rest
     // would never end. So nobody lands before the run of somebody is over who has waited longer, if it can say something.
     let waits = |set: &[Step]| {
@@ -1067,7 +1083,7 @@ fn by(set: &[Step], jobs: Vec<Wanted>) -> Vec<Wanted> {
 }
 
 /// When a computer that is there can say what comes out.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum When {
     Never,
     /// Once nothing is wrong with it any more.

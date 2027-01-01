@@ -104,7 +104,7 @@ impl People {
         let newest = "SELECT hash, at, until FROM invitations WHERE project = ?1 AND inviter = ?2 AND guest IS NULL AND until > ?3 AND via IS ?4 ORDER BY at DESC LIMIT 1";
         let found: Option<(Hash, Millis, Millis)> = self.read(|db| Ok(db.query_row(newest, (place.id, by, now() + DAY, via.map(kept)), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?))?;
         let Some((hash, at, until)) = found else { return Ok(None) };
-        Ok(Some((self.code(Some((place.id, by)), at)?, until)).filter(|(code, _)| Hash::of(code.as_bytes()) == hash))
+        Ok(Some((self.code(Some((place.id, by)), at)?, until)).filter(|(code, _)| self.kept_code(code) == hash))
     }
 
     /// We keep only its hash, so that nobody gets in with a copy of our data. Behind a front it comes from the secret that
@@ -140,13 +140,13 @@ impl People {
             // No two have the same code.
             let at = now().max(db.query_row("SELECT ifnull(max(at), 0) + 1 FROM invitations", (), |row| row.get(0))?);
             let code = self.code(to, at)?;
-            db.execute("INSERT INTO invitations (hash, via, project, inviter, at, until) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", (Hash::of(code.as_bytes()), via.map(kept), project, by, at, at + WEEK))?;
+            db.execute("INSERT INTO invitations (hash, via, project, inviter, at, until) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", (self.kept_code(&code), via.map(kept), project, by, at, at + WEEK))?;
             Ok(code)
         })
     }
 
     pub fn invitation(&self, code: &str) -> Result<Invitation> {
-        self.read(|db| invitation(db, code))
+        self.read(|db| invitation(db, self.kept_code(code)))
     }
 
     /// Somebody comes in: the account, the passkey, the project, that the invitation is used up, and their token, or
@@ -158,7 +158,7 @@ impl People {
                 Guest::New(name, _) => (name, By::Nobody),
             };
             let (found, by) = match code {
-                Some(code) => take(db, code, guest).map(|(found, made)| (Some(found), made.map_or(by, By::Passkey)))?,
+                Some(code) => take(db, self.kept_code(code), guest).map(|(found, made)| (Some(found), made.map_or(by, By::Passkey)))?,
                 None => (None, by),
             };
             let new = token.map(|NewToken { label, random }| self.make(db, &Fresh { project: None, who: Caller::person(name), by, label, random })).transpose()?;
@@ -454,16 +454,16 @@ fn not_there() -> Error {
 }
 
 /// It is only good as long as whoever has made it could make it again.
-fn invitation(db: &Connection, code: &str) -> Result<Invitation> {
+fn invitation(db: &Connection, code: Hash) -> Result<Invitation> {
     let is_open = "i.guest IS NULL AND ?3 = '' AND CASE WHEN i.inviter IS NULL THEN NOT EXISTS (SELECT 1 FROM people)
         ELSE EXISTS (SELECT 1 FROM members m WHERE m.project = i.project AND m.person = i.inviter) END";
     invitations(db, code, is_open, "")?.ok_or_else(used_up)
 }
 
-fn invitations(db: &Connection, code: &str, which: &str, guest: &str) -> Result<Option<Invitation>> {
+fn invitations(db: &Connection, code: Hash, which: &str, guest: &str) -> Result<Option<Invitation>> {
     let found = db.query_row(
         &format!("SELECT i.inviter, p.owner || '/' || p.name, p.id FROM invitations i LEFT JOIN projects p ON p.id = i.project WHERE i.hash = ?1 AND i.until > ?2 AND {which}"),
-        (Hash::of(code.as_bytes()), now(), guest),
+        (code, now(), guest),
         |row| Ok(Invitation { by: row.get(0)?, project: row.get::<_, Option<String>>(1)?.zip(row.get(2)?) }),
     );
     Ok(found.optional()?)
@@ -474,7 +474,7 @@ fn used_up() -> Error {
 }
 
 /// And the number of the passkey, if they have made one for it.
-fn take(db: &Connection, code: &str, guest: Guest) -> Result<(Invitation, Option<i64>)> {
+fn take(db: &Connection, code: Hash, guest: Guest) -> Result<(Invitation, Option<i64>)> {
     // Whoever has used it already may not have heard our answer. But nobody who was sent away comes back.
     if let Guest::Known(name, _) = guest
         && let Some(found) = invitations(db, code, "i.guest = ?3", name)?
@@ -493,7 +493,7 @@ fn take(db: &Connection, code: &str, guest: Guest) -> Result<(Invitation, Option
         }
     };
     found.project.as_ref().map(|(_, id)| put_in(db, *id, name, found.by.as_deref())).transpose()?;
-    db.execute("UPDATE invitations SET guest = ?1 WHERE hash = ?2", (name, Hash::of(code.as_bytes())))?;
+    db.execute("UPDATE invitations SET guest = ?1 WHERE hash = ?2", (name, code))?;
     Ok((found, made))
 }
 

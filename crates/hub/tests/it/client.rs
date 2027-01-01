@@ -132,7 +132,7 @@ fn real(project: &Project, command: &str, headers: &HashMap<String, String>, bod
     let mut answer = project.call(&who, &headers["x-knujia-call"], &Call::read(command, request.args)?, request.desk.as_ref(), &blobs)?;
     let known: Vec<_> = request.knows.into_iter().chain(request.before).collect();
     let landed = back::along(project, &known, None, request.desk.as_ref(), &mut answer)?;
-    pack(&Response { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty(), landed, forgotten: 0 }, &answer.blobs)
+    pack(&Response { reply: answer.reply.into(), desk: answer.desk, later: !answer.until.is_empty(), landed, ..Response::default() }, &answer.blobs)
 }
 
 fn home() -> PathBuf {

@@ -6,7 +6,7 @@ use crate::hub::Ctx;
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::show::edits::{Edit, between};
-use crate::meant::{Imports, Reader, Thing, can_tell, only_opens};
+use crate::meant::{Gifts, Imports, Reader, Thing, can_tell, gifts, only_opens};
 use crate::show::users::{Used, family, is_import};
 use crate::taken::{self, Edited};
 use crate::versions::last;
@@ -214,6 +214,8 @@ pub struct Calls<'a> {
     tree: Hash,
     /// What the modules bring in that hand on what others define.
     hands_on: RefCell<HashMap<String, Option<Rc<Imports>>>>,
+    /// What the functions of a file give.
+    gifts: RefCell<HashMap<String, Rc<Gifts>>>,
 }
 
 struct Text {
@@ -238,7 +240,7 @@ impl<'a> Calls<'a> {
         for (i, (_, _, file)) in files.iter().enumerate() {
             file.uses.keys().for_each(|name| users.entry(name.clone()).or_default().push(i));
         }
-        Ok(Calls { view, work, files, users, texts: RefCell::default(), tree, hands_on: RefCell::default() })
+        Ok(Calls { view, work, files, users, texts: RefCell::default(), tree, hands_on: RefCell::default(), gifts: RefCell::default() })
     }
 
     fn text(&self, i: usize) -> Result<Rc<Text>> {
@@ -269,7 +271,8 @@ impl<'a> Calls<'a> {
     /// a missing one, so a file that has something of its own with that name doesn't count. What is
     /// private can only be meant next to its file and below.
     pub fn find(&self, path: &str, c: &SymbolChange) -> Result<Option<String>> {
-        let thing = Thing { path, kind: c.kind, name: &c.name };
+        let gifts = if self.users.contains_key(last(&c.name)) { self.gifts(path)? } else { Rc::default() };
+        let thing = Thing { path, kind: c.kind, name: &c.name, gifts: &gifts };
         let used = Used { path, kind: c.kind, whole: &c.name, name: last(&c.name), is_only: false };
         let home = &path[..path.rfind('/').map_or(0, |at| at + 1)];
         for &i in self.users.get(used.name).into_iter().flatten() {
@@ -303,18 +306,37 @@ impl<'a> Calls<'a> {
         Ok(None)
     }
 
+    fn gifts(&self, path: &str) -> Result<Rc<Gifts>> {
+        if let Some(gifts) = self.gifts.borrow().get(path) {
+            return Ok(gifts.clone());
+        }
+        let file = find(self.view, self.tree, path)?.map(|f| self.view.file(path, Some(f.hash))).transpose()?;
+        let all = Rc::new(file.map(|file| gifts(path, &file.outline)).unwrap_or_default());
+        self.gifts.borrow_mut().insert(path.into(), all.clone());
+        Ok(all)
+    }
+
     /// Whether this module, in the crate in `dir`, says that it has something from another one.
     fn hands_on(&self, dir: &str, module: &[&str], thing: &Thing) -> Result<bool> {
         let dir = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-        let name = if module.is_empty() { vec!["lib".into(), "main".into()] } else { vec![module.join("/"), module.join("/") + "/mod"] };
-        for path in name.iter().flat_map(|name| [format!("{dir}src/{name}.rs"), format!("{dir}{name}.rs")]) {
+        let paths: Vec<String> = match family(thing.path) {
+            "py" => vec![format!("{dir}__init__.py")],
+            "js" => ["ts", "tsx", "js", "jsx", "mjs", "cjs"].iter().map(|end| format!("{dir}index.{end}")).collect(),
+            _ => {
+                let names = if module.is_empty() { vec!["lib".into(), "main".into()] } else { vec![module.join("/"), module.join("/") + "/mod"] };
+                names.iter().flat_map(|name| [format!("{dir}src/{name}.rs"), format!("{dir}{name}.rs")]).collect()
+            }
+        };
+        for path in paths {
             if !self.hands_on.borrow().contains_key(&path) {
                 let file = find(self.view, self.tree, &path)?;
                 let imports = file.map(|f| self.view.blob(f.hash)).transpose()?.map(|text| Rc::new(Imports::of(&path, &String::from_utf8_lossy(&text))));
                 self.hands_on.borrow_mut().insert(path.clone(), imports);
             }
             let imports = self.hands_on.borrow().get(&path).cloned().flatten();
-            if imports.is_some_and(|imports| imports.hand_on(&path, thing)) {
+            // What a module of Rust hands on it names itself.
+            let further = |dir: &str, module: &[&str]| Ok(family(thing.path) != "rs" && self.hands_on(dir, module, thing)?);
+            if let Some(imports) = imports && imports.hand_on(&path, thing, &further)? {
                 return Ok(true);
             }
         }

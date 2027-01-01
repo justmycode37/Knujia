@@ -776,15 +776,23 @@ fn a_hub_for_others_opens_only_to_what_stands_in_front_of_it() {
 fn a_new_secret_in_front_puts_everybody_out() {
     let hub = Running::with(With { site: names(), here: None });
     hub.server.publish("https://hub.example", SECRET).unwrap();
-    let (ann, cookie, mut home) = (hub.agent("ann"), hub.in_a_browser(), hub.stop());
-    for (secret, who) in [(SECRET.replace('0', "f"), "nobody"), (SECRET.into(), "kim")] {
+    let (ann, cookie) = (hub.agent("ann"), hub.in_a_browser());
+    // Nobody has used these yet.
+    let [line, invitation] = ["computer", "invite"].map(|what| {
+        let said = hub.send("POST", &format!("/api/door/{what}"), &format!("knujia-front: {SECRET}\r\nauthorization: Bearer {}\r\n", hub.person), br#"{"project":"p"}"#);
+        said.json().to_string().split(['/', ' ', '"']).find(|word| word.len() > 48).unwrap().to_string()
+    });
+    let mut home = hub.stop();
+    for (secret, who, statuses) in [(SECRET.replace('0', "f"), "nobody", [401, 403, 410]), (SECRET.into(), "kim", [200; 3])] {
         let server = Arc::new(Server::open(home.path()).unwrap());
         server.publish("https://hub.example", &secret).unwrap();
-        let hub = Running::begin(home, server, String::new(), With { site: names(), here: None });
+        let mut hub = Running::begin(home, server, String::new(), With { site: names(), here: None });
         // Programs go past what stands in front of the hub.
-        assert_eq!(hub.call(&ann, "show", json!({})).status, if who == "kim" { 200 } else { 401 });
-        let page = hub.send("GET", "/", &format!("knujia-front: {secret}\r\n{cookie}"), b"");
-        assert_eq!(String::from_utf8_lossy(&page.body), who);
+        let works = hub.call(&ann, "show", json!({})).status;
+        hub.front = format!("knujia-front: {secret}\r\n");
+        assert_eq!(String::from_utf8_lossy(&hub.send("GET", "/", &cookie, b"").body), who);
+        let comes_in = [("/api/login", json!({ "code": line })), ("/api/door/in", json!({ "invitation": invitation, "name": "eve" }))].map(|(path, what)| hub.post(path, "", &what).status);
+        assert_eq!([works, comes_in[0], comes_in[1]], statuses);
         home = hub.stop();
     }
 }

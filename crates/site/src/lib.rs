@@ -463,15 +463,11 @@ fn what_goes(said: Vec<(String, String)>, for_good: bool) -> Forget {
     Forget { path: path.into_iter().next().unwrap_or_default().1, also: also.into_iter().map(|(_, path)| path).collect(), for_good }
 }
 
-fn forgets(hub: &Hub, found: &Found, who: &Caller, a: &Forget) -> Result<serde_json::Value> {
-    Ok(hub.enter(found)?.on_the_site(who, &Call::Forget(a.clone()))?.into())
-}
-
 async fn may_forget(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Query(said): Query<Vec<(String, String)>>) -> Response {
     or_missing(
         ask(move || {
             let a = what_goes(said, false);
-            let page = forget::ahead(&found, &a, forgets(&hub, &found, &who, &a));
+            let page = forget::ahead(&found, &a, hub.enter(&found).and_then(|project| knujia_hub::forget::ahead(&project, &a)));
             Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("forget"), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,
@@ -479,7 +475,8 @@ async fn may_forget(State(hub): State<Arc<Hub>>, Extension(who): Extension<Calle
 }
 
 async fn forget_it(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(said): Form<Vec<(String, String)>>) -> Response {
-    done(ask(move || forgets(&hub, &found, &who, &what_goes(said, true)).map(drop)).await)
+    let seen = said.iter().find(|(name, _)| name == "seen").and_then(|(_, seen)| seen.parse().ok());
+    done(ask(move || hub.enter(&found)?.forget_for_good(&who, &what_goes(said, true), seen)).await)
 }
 
 /// Says where they go then: what everybody may see, they can still look at.

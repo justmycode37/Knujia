@@ -3,7 +3,8 @@
 // first <address>     opens the link for the first person in the browser. Nobody else ever sees it
 // keep <directory>    a copy of everything in a new file there, also while the hub works. knujia can be the hub with that anywhere
 // bring <file>        puts such a copy on the drive, if there is no hub on it yet
-// stop                ends the hub that runs, such as one that still has an old secret. The next one who comes wakes up a new one
+// stop                ends the hub that runs. The next one who comes wakes up a new one. This belongs to a new secret: one that runs
+//                     knows only the old one, and until it ends whoever was in with that stays in
 import { Drive } from '@vercel/drives';
 import { Sandbox } from '@vercel/sandbox';
 import { execFileSync } from 'node:child_process';

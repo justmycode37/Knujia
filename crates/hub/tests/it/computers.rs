@@ -500,6 +500,41 @@ fn a_computer_that_can_not_check_its_own_work_stops_nobody_else() {
 }
 
 #[test]
+fn work_that_no_computer_can_check_takes_no_place_from_what_can_land() {
+    let world = begin();
+    world.rules(json!({ "checks": [{ "name": "test", "run": "true" }, { "name": "linux", "run": "false", "paths": ["lin"] }] }));
+    // That has passed on a computer that is gone, and on the one that is there trunk fails it.
+    let ran = "INSERT INTO check_runs (tree, name, run, passed, output, ms, at, computer) SELECT tree, 'linux', 'false', ?1, '', 1, at, ?2 FROM changes ORDER BY id DESC LIMIT 1";
+    for (passed, computer) in [(true, "gone"), (false, "ben 1"), (false, "ben 1")] {
+        world.project.write(|tx| tx.run(ran, (passed, computer)).map(drop)).unwrap();
+    }
+    hands_in(&world, "cid", "lin");
+    hands_in(&world, "dan", "d");
+    does_all(&world, "ben", "1");
+    assert_eq!(world.column("SELECT work FROM check_runs WHERE work <> '[]' ORDER BY id LIMIT 1"), ["[3]"]);
+    assert_eq!(landed(&world), ["dan on ben's Mac"]);
+}
+
+#[test]
+fn what_only_has_to_tell_who_is_wrong_goes_on_when_trunk_moves() {
+    let world = begin();
+    hands_in(&world, "bob", "b");
+    does_all(&world, "ben", "1");
+    for name in ["cid", "dan"] {
+        hands_in(&world, name, name);
+    }
+    let begins = |jobs: &[Job]| gets(&world, "ben", Here { places: 3, jobs: jobs.to_vec(), ..at(None) });
+    says(&world, "ben", &begins(&[]).begin[0], |found| found.passed = false).unwrap();
+    hands_in(&world, "eli", "e");
+    let jobs = begins(&[]).begin;
+    says(&world, "ben", &jobs[0], |_| {}).unwrap();
+    assert!(begins(&jobs[1..]).stop.is_empty());
+    assert_eq!(landed(&world), ["bob on ben's Mac", "eli on ben's Mac"]);
+    world.rules(json!({ "checks": [{ "name": "test", "run": "true", "timeout_s": 5 }] }));
+    assert_eq!(begins(&jobs[1..]).stop.len(), 2);
+}
+
+#[test]
 fn a_computer_with_a_full_disk_stops_nobody_else() {
     let world = begin();
     hands_in(&world, "ann", "a");
