@@ -83,7 +83,7 @@ impl World {
     /// The program, for whoever is in the person's folder.
     pub fn command(&self) -> Command {
         let mut command = command(&self.dir);
-        command.env("KNUJIA_HOME", self.home());
+        command.env("KNUJIA_HOME", self.home()).env("PATH", path(self.root.path()));
         command
     }
 
@@ -409,8 +409,13 @@ impl Drop for Tunnel {
 }
 
 /// If it doesn't start, it says why.
-fn hub(root: &std::path::Path, port: &str, plug: &str) -> Result<(Child, String), String> {
-    let mut child = command(root).env("USER", "Ann").env("KNUJIA_PLUG", plug).args(["serve", "--port", port]).spawn().unwrap();
+/// Where the programs of this computer are, also those that the test has given it.
+fn path(root: &Path) -> String {
+    format!("{}:/usr/bin:/bin", root.join("bin").display())
+}
+
+fn hub(root: &Path, port: &str, plug: &str) -> Result<(Child, String), String> {
+    let mut child = command(root).env("PATH", path(root)).env("USER", "Ann").env("KNUJIA_PLUG", plug).args(["serve", "--port", port]).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let Some(address) = line.trim().strip_prefix("The hub is at ") else {

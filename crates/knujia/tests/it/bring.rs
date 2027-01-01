@@ -193,6 +193,10 @@ fn a_folder_that_has_it_already_is_used_with_what_only_it_has() {
 fn what_cannot_come_along_is_said_before_anything_happens() {
     let world = World::on(&["claude"], &[]);
     let (dir, there) = shared(&world, "shop");
+    // Some computers have Git LFS for everybody. This one is as if it had none.
+    for (key, value) in [("process", ""), ("smudge", ""), ("clean", ""), ("required", "false")] {
+        git(&dir, &["config", "--file", world.dir.join(".gitconfig").to_str().unwrap(), &format!("filter.lfs.{key}"), value]);
+    }
     let link = format!("git@example.org:{}", there.display());
     write(&dir, "x.big", "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n");
     write(&dir, ".gitattributes", "*.big filter=lfs\n");

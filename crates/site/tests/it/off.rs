@@ -72,7 +72,10 @@ fn a_project_is_gone_for_everybody_at_once_and_comes_back_as_it_was() {
     assert_eq!(town.command(&town.bob, "kim/p", "show", json!({})).status, 200);
 
     // Whoever wants it gone today.
-    assert_eq!([post("off", &town.kim).status, post("delete", &town.kim).status], [204, 204]);
+    for what in ["off", "delete"] {
+        let answer = post(what, &town.kim);
+        assert_eq!(answer.status, 204, "{what}: {}", answer.body);
+    }
     for who in [&*town.kim, &town.ben, &town.eve, ""] {
         assert_eq!(get("/kim/p", who), get("/kim/none", who));
     }
