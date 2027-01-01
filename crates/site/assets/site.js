@@ -70,14 +70,6 @@ if (side && sessionStorage.side) {
   addEventListener('pointermove', () => side.classList.remove('open'), { once: true });
 }
 addEventListener('pagehide', () => { if (side?.matches(':hover') && matchMedia('(hover: hover)').matches) sessionStorage.side = 1; else delete sessionStorage.side; });
-// They move when Kiwi comes or goes (see style.css), as a picture, and nobody can press a picture: so only then.
-const icons = $('.side > div'), height = () => String(icons?.getBoundingClientRect().top);
-addEventListener('pagereveal', ({ viewTransition: flight }) => {
-  if (!icons || !flight || sessionStorage.icons !== height()) return;
-  icons.style.viewTransitionName = 'none';
-  flight.finished.finally(() => { icons.style.viewTransitionName = ''; });
-});
-addEventListener('pagehide', () => { sessionStorage.icons = height(); });
 // How long ago something was: it goes on by itself, and is right wherever on earth it is read.
 const words = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }), SPANS = [['day', 86400], ['hour', 3600], ['minute', 60]];
 const SHORT = { day: (n) => (n === 1 ? 'Yesterday' : `${n} days`), hour: (n) => `${n} h`, minute: (n) => `${n} min` };

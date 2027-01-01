@@ -173,7 +173,7 @@ fn missing() -> Response {
 
 /// What somebody sees who isn't signed in. On a hub that everybody reaches they have a passkey.
 fn sign_in(hub: &Hub) -> Page {
-    if hub.origin().is_some() { coming::sign_in(&hub.people.to_open()) } else { pages::sign_in() }
+    if hub.origin().is_some() { coming::sign_in(&hub.people.to_open()) } else { pages::sign_in(hub.program()) }
 }
 
 #[derive(Deserialize)]

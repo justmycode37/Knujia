@@ -148,6 +148,28 @@ fn nothing_outside_of_the_hub_is_deleted_whatever_lies_in_it() {
 }
 
 #[test]
+fn a_hub_that_deletes_by_itself_is_in_nobodys_way_and_never_takes_the_next_project_of_that_name() {
+    let home = tempfile::tempdir().unwrap();
+    let hub = Hub::open(home.path()).unwrap();
+    hub.people.home("pat").unwrap();
+    std::thread::scope(|scope| {
+        let person = scope.spawn(|| {
+            for round in 0..30 {
+                hub.begin("pat", "p").unwrap();
+                let place = find(&hub, "p");
+                assert!(hub.enter(&place).is_ok(), "round {round}");
+                hub.take_off(&place, &pat()).unwrap();
+                hub.delete_now(&place, &pat()).unwrap();
+            }
+        });
+        // Also if something goes wrong there, or this would never end.
+        while !person.is_finished() {
+            hub.delete_old().unwrap();
+        }
+    });
+}
+
+#[test]
 fn for_seven_days_only_its_owner_brings_a_project_back_and_then_nobody() {
     let world = World::with(&[("a.txt", "one")]);
     let (hub, owner) = (&world.hub, world.hub.people.home("").unwrap());

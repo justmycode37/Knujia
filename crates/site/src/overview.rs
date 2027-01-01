@@ -66,7 +66,7 @@ fn midnight() -> Millis {
 // --- What needs them ---
 
 fn needs(all: &Mines, who: &str, is_asked: bool) -> Option<Html> {
-    let plain = |to: &str, title: &str, small: &str| html! { li data-key=(to) { (mark(0, "stuck", "", None)) p { b { (title) } small { (small) } } a class="does" href=(to) { "Look" } } };
+    let plain = |to: &str, title: &str, small: &str| html! { li data-key=(to) { (mark(0, "stuck", "", None)) a href=(to) { b { (title) } small { (small) } } a class="does" href=(to) { "Look" } } };
     let mut rows = vec![];
     if is_asked {
         rows.push(plain("/account", "Your account has a new passkey. Was that you?", "If not, throw it out there"));

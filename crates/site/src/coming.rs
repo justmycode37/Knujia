@@ -100,7 +100,7 @@ pub fn agents(found: &Found, is_far: bool) -> Html {
 
 /// The line for a computer. The script puts it there, because it has a code in it that is only for this moment.
 pub fn computer(project: Option<&str>) -> Page {
-    page("Your computer", &html! { img src="/favicon.svg" alt=""; }, &html! {
+    page("Your computer", &waiting(), &html! {
         h1 { @if let Some(project) = project { "Bring " (project) " to your computer." } @else { "Connect a computer." } }
         p class="lead" { "Type this in a terminal, in the folder where your projects are, or give it to your agent." }
         p class="line" data-line data-project=[project] { code { "…" } }

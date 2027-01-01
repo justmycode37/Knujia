@@ -112,7 +112,7 @@ impl Story {
 
 /// A night's work: some of it can be seen, four are at work, and one looks at what another made.
 pub fn night(hub: &Hub, name: &str) -> Story {
-    let s = Story::new(hub, name, &["Chili", "Fig", "Kiwi", "Mochi", "Nacho", "Papaya", "Tuna"]);
+    let s = Story::new(hub, name, &["Chili", "Fig", "Mango", "Mochi", "Nacho", "Papaya", "Tuna"]);
     let (evening, night) = (now() - 18 * HOUR, now() - 3 * HOUR);
     for (who, says) in [
         ("Fig", "Everything is asked once\nIt was asked twice before."),
@@ -129,8 +129,8 @@ pub fn night(hub: &Hub, name: &str) -> Story {
     s.made("Nacho", "GitHub catches up by itself when it was down", mirror, night + 2);
 
     let [quick, backup, start, undo] = ["Keep the store open between commands", "A backup, every night", "The start page lists all projects", "Undo in the list"].map(|title| s.task(title));
-    let w = s.work("Kiwi", Some(quick), None);
-    s.handed_in("Kiwi", w, quick, "failed");
+    let w = s.work("Mango", Some(quick), None);
+    s.handed_in("Mango", w, quick, "failed");
     s.work("Fig", Some(backup), None);
     s.work("Chili", Some(start), None);
     let w = s.work("Nacho", Some(undo), None);

@@ -58,14 +58,11 @@ button, label { cursor: pointer; }
 .lead { color: var(--muted); text-wrap: balance; }
 h1 + .lead { margin-top: .75rem; }
 
-/* ---------- The bar: home, the name of the project, and its places ---------- */
-.home { position: absolute; top: .875rem; left: 1.5rem; display: flex; align-items: center; max-width: calc(50% - 11rem); height: 2.75rem; font-weight: 600; letter-spacing: -.01em; }
-.home a { flex: none; padding: .4375rem; border-radius: 99px; }
-/* Kiwi is in one place. Where they stand large they aren't in the corner too, and the bar moves up into the room that they leave. */
-.sided:has(main .huge[data-n="0"]) { --kiwi: none; --above: .875rem; } .home:not(:has(.name)) { display: var(--kiwi, flex); }
-/* As large as above the greeting of Home, and made small: the browser moves a picture of it, which has to be sharp there too. */
-.home .kiwi { position: relative; display: var(--kiwi, block); width: 2.875rem; height: 2.875rem; } .kiwi svg { position: absolute; top: .2375rem; left: .2375rem; width: 5.5rem; height: 5.5rem; transform: scale(.43636); transform-origin: 0 0; } .kiwi svg, .sided main .huge[data-n="0"] { view-transition-name: kiwi; }
-.home .name { flex: 0 1 auto; padding: 0 .5rem; line-height: 2.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ---------- The bar: the name of the project, or the way back from a page below another one, and its places ---------- */
+.name, .up { position: absolute; top: .875rem; left: 1.5rem; max-width: min(50% - 11rem, 18rem); height: 2.75rem; padding: 0 1rem; border-radius: 99px; line-height: 2.75rem; }
+.name { padding-left: 0; font-weight: 600; letter-spacing: -.01em; } .name, .up span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.up { position: fixed; z-index: 7; display: flex; align-items: center; gap: .5rem; font-size: .9375rem; font-weight: 500; color: var(--muted); transition: color .15s; } .up:hover { color: var(--text); }
+.up::before { content: ""; flex: none; width: .5em; height: .5em; border: solid; border-width: 0 0 1.5px 1.5px; transform: rotate(45deg); }
 .top { position: sticky; top: .875rem; z-index: 8; display: flex; justify-content: center; height: 2.75rem; margin: .875rem 1.5rem 0; pointer-events: none; }
 .top > * { pointer-events: auto; }
 .places { display: flex; padding: .25rem; }
@@ -73,12 +70,8 @@ h1 + .lead { margin-top: .75rem; }
 .places a:hover, .places [aria-current] { color: var(--text); }
 .places [aria-current] { background: var(--soft-hover); box-shadow: var(--edge); view-transition-name: place; }
 
-/* The way back. At the top it stands below the name, and further down where that was */
-.up { position: sticky; z-index: 7; top: 1.125rem; display: flex; align-items: center; gap: .5rem; width: fit-content; max-width: min(50% - 12rem, 18rem); height: 2.25rem; margin: .5rem 0 -2.25rem 1.5rem; padding: 0 1rem; font-size: .9375rem; font-weight: 500; color: var(--muted); transition: color .15s; } .up:hover { color: var(--text); }
-@media (min-width: 48rem) { .home + .up { margin: 4.125rem 0 -2.75rem 1.5rem; } }
-.up::before { content: ""; flex: none; width: .5em; height: .5em; border: solid; border-width: 0 0 1.5px 1.5px; transform: rotate(45deg); } .up span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The places of no project. No edge and no box: what lies under it is blurred most at the edge of the screen, and clears towards the page. */
-.side { position: fixed; z-index: 9; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: .25rem; width: 4.5rem; padding: var(--above, 4.75rem) .75rem .875rem; --to: right; } .side > div { display: flex; flex-direction: column; gap: .25rem; view-transition-name: places; }
+.side { position: fixed; z-index: 9; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: .25rem; width: 4.5rem; padding: .75rem .75rem .875rem; --to: right; }
 .side::before { content: ""; position: absolute; z-index: -1; inset: 0 -.5rem 0 0; pointer-events: none; background: color-mix(in srgb, var(--canvas) 15%, transparent); -webkit-backdrop-filter: blur(10px) saturate(1.4); backdrop-filter: blur(10px) saturate(1.4); --clears: linear-gradient(to var(--to), #000 52%, rgba(0, 0, 0, .75) 68%, rgba(0, 0, 0, .3) 84%, transparent); -webkit-mask-image: var(--clears); mask-image: var(--clears); }
 .side a { display: flex; flex: none; align-items: center; gap: .875rem; height: 3rem; padding: 0 .75rem; overflow: hidden; border-radius: 1.125rem; color: var(--muted); font-size: .9375rem; font-weight: 500; white-space: nowrap; transition: color .15s; }
 .side a:hover, .side [aria-current] { color: var(--text); }
@@ -89,8 +82,8 @@ h1 + .lead { margin-top: .75rem; }
 .side a { position: relative; } #bell { display: contents; } .dot { position: absolute; top: .6875rem; left: 1.5625rem; width: .625rem; height: .625rem; border-radius: 50%; background: var(--blue); box-shadow: 0 0 0 2px var(--canvas); }
 @media (min-width: 48rem) {
   .sided { padding-inline: 4.5rem; --sides: 11rem; } .sided main { max-width: 77rem; padding-inline: 1rem; } .sided main.room { max-width: 47rem; }
-  .sided .home { left: 4.5rem; max-width: calc(50% - 14rem); } .sided .home a:first-child { position: fixed; z-index: 10; top: .875rem; left: .8125rem; } .sided > .up { margin-left: 0; }
-  .side, .side a > span { transition: width .25s var(--ease), padding-top .45s var(--ease), opacity .2s; }
+  .sided > :is(.name, .up) { left: 4.5rem; max-width: min(50% - 14rem, 18rem); } .sided > .name { padding-left: 1rem; } body:not(:has(.top)) > .up ~ main { padding-top: 5rem; }
+  .side, .side a > span { transition: width .25s var(--ease), opacity .2s; }
   .side:has(:focus-visible), .side.open { width: 15rem; } .side:has(:focus-visible) a > span, .side.open a > span { opacity: 1; }
   /* A finger points at nothing. */
   @media (hover: hover) { .side:hover { width: 15rem; } .side:hover a > span { opacity: 1; } }
@@ -120,9 +113,6 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
 /* ---------- Motion: things come into focus ---------- */
 /* Only the mark of the place moves. What is a picture meanwhile can't be pressed, and a page is there to be pressed at once. */
 @view-transition { navigation: auto; } :root { view-transition-name: none; } ::view-transition { pointer-events: none; }
-/* Kiwi, and the places that make room for them, look the same on both pages, so only one of them is seen. */
-::view-transition-group(kiwi), ::view-transition-group(places) { animation-duration: .45s; animation-timing-function: var(--ease); }
-::view-transition-old(kiwi), ::view-transition-old(places) { display: none; } ::view-transition-new(kiwi), ::view-transition-new(places) { animation: none; } ::view-transition-new(places) { width: auto; }
 @media (prefers-reduced-motion: no-preference) {
   @keyframes focus-in { from { filter: blur(10px); opacity: .3; } }
   .fresh { animation: focus-in .24s var(--ease); }
@@ -137,13 +127,12 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
 
 /* ---------- Less room: the name first, then the bar, which stays ---------- */
 @media (max-width: 47.99rem) {
-  .home { position: static; max-width: none; margin: .5rem .75rem 0; } .top { top: .5rem; margin: .375rem .75rem 0; } .places a { padding: 0 .875rem; }
-  .up { position: static; max-width: min(100% - 1.5rem, 18rem); margin: 1rem .75rem -.75rem; }
+  .name, .up { position: static; width: fit-content; max-width: calc(100% - 1.5rem); margin: .5rem .75rem 0; } .name { display: block; padding-left: .375rem; } .top { top: .5rem; margin: .375rem .75rem 0; } .places a { padding: 0 .875rem; }
   main { gap: 3.5rem; padding: 2rem 1.125rem 4rem; } .two { grid-template-columns: minmax(0, 1fr); }
   .two > li { grid-template-columns: 1.75rem minmax(0, 1fr) auto; align-items: center; padding: .4375rem 0; } .two .mark { font-size: 1.75rem; } .two p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .two :is(b, small) { display: inline; margin-right: .5rem; }
   h1 { font-size: 2rem; }
   /* With a thumb: the places are at the bottom, and whatever else stands there is above them. */
   .sided { --under: calc(3.5rem + env(safe-area-inset-bottom)); padding-bottom: var(--under); }
-  .side { inset: auto 0 0; flex-direction: row; justify-content: space-around; width: auto; height: var(--under); padding: .25rem .5rem 0; --to: top; } .side::before { inset: -1.25rem 0 0; } .side hr { display: none; } .side > div { display: contents; } .side a > span { position: absolute; }
+  .side { inset: auto 0 0; flex-direction: row; justify-content: space-around; width: auto; height: var(--under); padding: .25rem .5rem 0; --to: top; } .side::before { inset: -1.25rem 0 0; } .side hr { display: none; } .side a > span { position: absolute; }
 }
 @media (max-width: 20rem) { .top { margin-inline: .25rem; } .places { flex: 1; } .places a { flex: 1 0 auto; justify-content: center; padding: 0 .25rem; } }

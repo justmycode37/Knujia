@@ -1,5 +1,4 @@
 /* ---------- For whoever isn't signed in: some of them in a row, one sentence, one button ---------- */
-.home { display: none; }
 .front { max-width: none; min-height: 100dvh; padding: 0; }
 .first { display: grid; place-content: center; justify-items: center; gap: clamp(2rem, 5vmin, 3.5rem); min-height: 100dvh; padding: 2rem; text-align: center; }
 .first:has(+ .liked) { min-height: 86dvh; }

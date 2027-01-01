@@ -18,6 +18,11 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
+    // To bring a project over the website starts its own program again, which is this one here.
+    if let Some(word) = std::env::args().nth(1).filter(|word| word.starts_with("__")) {
+        println!("{}", if word == "__bring" { json!({ "error": { "message": "Everything in this preview is made up, so nothing comes over from GitHub. Your own hub does it.", "next": [] } }) } else { json!([]) });
+        return;
+    }
     let mut args = std::env::args().skip(1);
     let port: u16 = args.next().and_then(|port| port.parse().ok()).expect("a port");
     let home = tempfile::tempdir().expect("a directory");

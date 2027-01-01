@@ -309,17 +309,24 @@ fn project(glance: Option<&Glance>, found: &Found, who: &str) -> Html {
     }
 }
 
-/// For whoever isn't signed in, on a phone for example. The server reads the number.
-pub fn sign_in() -> Page {
-    let form = html! {
-        form class="begin" action="/in" {
+/// For whoever isn't signed in. Another computer and a phone have a number instead, and the server reads it.
+pub fn sign_in(program: &str) -> Page {
+    let whole = html! {
+        section class="begin" {
             (mark(0, "waiting", "huge", None))
-            h1 { label for="code" { "Which number does your computer show?" } }
-            p class="lead" { "Type knujia there, in the folder of your project." }
-            input class="digits" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus;
+            h1 { "Sign in to Knujia" }
+            p class="lead" { "Paste this into a terminal, and your projects open here." }
+            p class="line" { code { (program) " open" } }
+            button class="primary" data-copy { "Copy" }
+            details {
+                summary { "I have a number" }
+                form action="/in" {
+                    input class="digits" name="code" aria-label="The number" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required;
+                }
+            }
         }
     };
-    Page { title: "Knujia".into(), class: "room", own: &["first"], parts: vec![("door", form)], foot: None }
+    Page { title: "Knujia".into(), class: "room", own: &["first", "door"], parts: vec![("door", whole)], foot: None }
 }
 
 /// The hub begins again for it. The script waits for that, and then loads the page.

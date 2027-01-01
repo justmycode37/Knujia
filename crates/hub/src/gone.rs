@@ -125,6 +125,9 @@ impl Hub {
 
     /// Deletes what nobody can bring back any more. What somebody still has in their hands waits for the next time.
     pub fn delete_old(&self) -> Result<()> {
+        // The hub does it by itself and a person presses the button. The second one's list would be from before, and by
+        // then there may be a new project with the same name and the same files.
+        let _only = self.deletes.lock();
         let sql = "SELECT id, owner, name, file FROM projects WHERE gone <= ?1";
         let old: Vec<(i64, String, String, String)> = self.people.read(|db| {
             let mut all = db.prepare_cached(sql)?;

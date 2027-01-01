@@ -2,7 +2,8 @@
 .begin { display: grid; justify-items: center; margin-block: auto; padding-bottom: 7rem; text-align: center; }
 .begin h1 { max-width: 34rem; margin-top: 2rem; }
 .begin .lead { margin-top: .75rem; }
-.digits { width: 17rem; margin-top: 2.5rem; padding: .75rem 0 .75rem .12em; border-radius: 28px; background: var(--surface); text-align: center; font-size: 2.5rem; font-weight: 600; letter-spacing: .12em; }
+.begin details { margin-top: 1.5rem; color: var(--muted); font-size: .9375rem; } .begin summary { cursor: pointer; list-style: none; } .begin summary:hover { color: var(--text); } .begin summary::-webkit-details-marker { display: none; }
+.digits { width: 17rem; color: var(--text); padding: .75rem 0 .75rem .12em; border-radius: 28px; background: var(--surface); text-align: center; font-size: 2.5rem; font-weight: 600; letter-spacing: .12em; }
 
 /* Where a pill would be on other pages */
 .add .rest { margin: 0; } .add { display: flex; align-items: center; gap: 1rem; position: absolute; top: 1rem; right: 1.5rem; } @media (max-width: 47.99rem) { .add { top: .625rem; right: 1.125rem; } }

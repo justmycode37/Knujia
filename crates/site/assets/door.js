@@ -137,6 +137,7 @@ async function goOn(what) {
     if (to) return location.replace(to);
   }
 }
+$('.begin details')?.addEventListener('toggle', ({ target }) => $('input', target).focus());
 $('[data-copy]')?.addEventListener('click', async ({ target }) => {
   await navigator.clipboard.writeText($('.line code').textContent);
   target.textContent = 'Copied';

@@ -52,7 +52,7 @@ summary { list-style: none; cursor: pointer; } summary::-webkit-details-marker {
 .pick li { display: flex; align-items: center; gap: .625rem; padding: .375rem .625rem; border-radius: 16px; cursor: pointer; } .pick li:hover, .pick [aria-selected=true] { background: var(--soft-hover); } .pick :is(.mark, .me) { font-size: 1.5rem; } .pick small { margin-left: auto; }
 /* The field stands at the bottom, however little has been said, and beside a long chat its project's name stays. */
 body:has(> .glass) { display: flex; flex-direction: column; min-height: 100dvh; } main:has(+ .shell) { min-height: 0; padding-bottom: 2rem; } main:has(+ .glass) { flex: 1; width: 100%; }
-@media (min-width: 75rem) { body:has(> .glass) > .home { position: fixed; z-index: 10; } }
+@media (min-width: 75rem) { body:has(> .glass) > .name { position: fixed; z-index: 10; } }
 /* The last words stand right above the field, and what is empty is above them. */
 #talk { flex: 1 0 auto; justify-content: flex-end; gap: 1.75rem; } #names { display: none; } #talk h2 { margin-top: 2rem; font-size: 1.75rem; } #talk .quiet .lead { margin-top: .5rem; }
 @media (scripting: none) { .shell, .reply { display: none; } }

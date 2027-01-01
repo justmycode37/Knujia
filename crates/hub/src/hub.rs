@@ -12,6 +12,7 @@ use knujia_core::reply::{Reply, render, short, some};
 use knujia_core::time::Millis;
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err, reply};
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -47,6 +48,8 @@ pub struct Hub {
     pub people: Arc<People>,
     /// The projects that somebody uses. One that is damaged doesn't bother the others.
     pub(crate) open: Open,
+    /// Whoever deletes projects has it meanwhile.
+    pub(crate) deletes: Mutex<()>,
     goes_back: AtomicBool,
     pub kiwi: Kiwi,
 }
@@ -122,7 +125,7 @@ impl Hub {
         // From the beginning, or a copy from before the first receipt wouldn't know the seal of what comes back.
         back::key(&home.join("hub"))?;
         let people = Arc::new(People::open_or_mend(&home.join("hub/hub.db"), &home.join("hub/backups/hub.db"))?);
-        Ok(Hub { dir, kiwi: Kiwi::new(home, people.clone()), people, open: Open::default(), goes_back: AtomicBool::new(false) })
+        Ok(Hub { dir, kiwi: Kiwi::new(home, people.clone()), people, open: Open::default(), deletes: Mutex::default(), goes_back: AtomicBool::new(false) })
     }
 
     /// Where people and programs find a hub that is for others, such as `https://knujia.com`. One on somebody's own
@@ -133,6 +136,12 @@ impl Hub {
 
     pub fn set_origin(&self, origin: &str) {
         _ = self.people.origin.set(origin.into());
+    }
+
+    /// What the person of this computer types to start this program. Nobody has put it into the PATH for them.
+    pub fn program(&self) -> &'static str {
+        let is_usual = std::env::home_dir().map(|home| home.join(".knujia")).is_some_and(|home| self.dir.starts_with(&home) && home.join("bin/knujia").is_file());
+        if is_usual { "~/.knujia/bin/knujia" } else { "knujia" }
     }
 
     fn file(&self, name: &str) -> PathBuf {

@@ -582,7 +582,7 @@ async fn the_team_says_who_is_on_what() {
     let site = Site::new();
     story::night(&site.hub, "knujia");
     let page = seen(&site.get("/ben/knujia/team").await.text);
-    assert!(["Kiwi", "A backup, every night", "looks at what Nacho made"].iter().all(|what| page.to_lowercase().contains(&what.to_lowercase())), "{page}");
+    assert!(["Mango", "A backup, every night", "looks at what Nacho made"].iter().all(|what| page.to_lowercase().contains(&what.to_lowercase())), "{page}");
 }
 
 #[tokio::test]
@@ -986,10 +986,13 @@ async fn every_page_below_another_one_leads_back_to_it() {
     ] {
         let html = site.get(&format!("/ben/p/{page}")).await.text;
         assert!(html.contains(&format!("<a class=\"up glass\" href=\"/ben/p{to}\" aria-label=\"Back to {word}\"><span>{word}</span>")), "{page}: {html}");
+        // It has the place of the project's name.
+        assert!(!html.contains("<a class=\"name\""), "{page}");
         assert_eq!(site.get(&format!("/ben/p{to}")).await.status, 200, "{page}");
     }
     for page in ["/", "/ben/p", "/ben/p/chat", "/ben/p/team", "/ben/p/about"] {
-        assert!(!site.get(page).await.text.contains("class=\"up "), "{page}");
+        let html = site.get(page).await.text;
+        assert!(!html.contains("class=\"up ") && html.contains("<a class=\"name\" href=\"/ben/p\">p</a>") == (page != "/"), "{page}");
     }
 }
 
@@ -1161,7 +1164,7 @@ async fn an_invitation_says_who_invites_to_what_until_it_is_used_up() {
     let stranger = of(None, Entry::default());
     // A hub on one's own computer has none of this.
     assert_eq!(stranger.get(&format!("/join/{code}")).await.status, 404);
-    assert!(stranger.get("/").await.text.contains("Which number"));
+    assert!(stranger.get("/").await.text.contains("Sign in to Knujia"));
     site.hub.set_origin("https://hub.example");
     let page = stranger.get(&format!("/join/{code}")).await;
     assert!(page.status == 200 && seen(&page.text).contains("kim invites you to kim/boat") && page.text.contains("id=\"name\""), "{}", page.text);
@@ -1469,14 +1472,14 @@ async fn home_shows_the_last_24_hours_of_all_projects_and_who_it_was() {
     }
 }
 
-/// Where they are large the style takes them out of the corner. Two large ones couldn't both fly there.
+/// There is no corner with them any more: nobody is on a page twice, and the bar has only its places.
 #[tokio::test]
 async fn kiwi_is_above_the_greeting_or_in_the_corner() {
     let site = Site::new();
     Story::new(&site.hub, "boat", &[]);
     for (path, large) in [("/", 1), ("/projects", 0), ("/notifications", 1), ("/ben/boat", 1), ("/ben/boat/chat", 1), ("/new/github", 1), ("/nobody/there", 1)] {
         let page = site.get(path).await.text;
-        assert_eq!((page.matches("class=\"mark huge\" data-n=\"0\"").count(), page.matches("class=\"kiwi\" href=\"/\"").count()), (large, 1), "{path}");
+        assert_eq!((page.matches("class=\"mark huge\" data-n=\"0\"").count(), page.contains("class=\"kiwi\"")), (large, false), "{path}");
     }
 }
 
