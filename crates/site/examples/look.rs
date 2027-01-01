@@ -87,7 +87,16 @@ async fn main() {
     s.sql("INSERT INTO agents (name, person, model, session, at, seen) VALUES ('mia', 1, '', '', ?1, ?1)", &[&now()]);
     s.sql("UPDATE agents SET owner = iif(name LIKE 'neon%' OR name LIKE 'astra%', 'mia', 'ben') WHERE NOT person", &[]);
     s.sql("UPDATE changes SET day = 1, added = 137 * id, removed = 31 * id, person = (SELECT owner FROM agents WHERE name = agent)", &[]);
-    story::Story::new(&hub, "tide-tables", &["Chili"]);
+    let tides = story::Story::new(&hub, "tide-tables", &["Tuna"]);
+    let (task, done) = (tides.task("The moon has a page"), now() - story::HOUR);
+    let work = tides.work("Tuna", Some(task), None);
+    let failed = tides.handed_in("Tuna", work, task, "failed");
+    tides.sql("UPDATE submissions SET summary = 'The moon has a page of its own' WHERE id = ?1", &[&failed]);
+    tides.sql("UPDATE workspaces SET state = 'done'", &[]);
+    tides.sql("UPDATE agents SET workspace = NULL WHERE NOT person", &[]);
+    for (story, passed) in [(&tides, 0), (&s, 1)] {
+        story.sql("INSERT INTO check_runs (tree, name, run, passed, output, ms, at) VALUES ((SELECT tree FROM changes ORDER BY id DESC LIMIT 1), 'test', 'true', ?1, '', 1, ?2)", &[&passed, &done]);
+    }
     pointing(&hub, &here);
     lighthouse(&hub);
     // Files, two of which have changed since: `/ben/knujia/crates/site/src/code.rs` and `/ben/knujia/docs/idea.md`.

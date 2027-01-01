@@ -279,6 +279,32 @@ impl Mirror {
         Ok(())
     }
 
+    /// Gets what these pull requests are about from another repository, and gives the newest commit of each. Nothing
+    /// refers to them here afterwards: they are only there to be read with [`Mirror::incoming`].
+    pub fn pulls(&self, from: &str, numbers: &[u32]) -> Result<Vec<(u32, String)>> {
+        check_address(from)?;
+        let _talking = lock(&self.talking);
+        let name = |n: &u32| format!("refs/knujia/pull/{n}");
+        let get = |numbers: &[u32]| {
+            let refs: Vec<String> = numbers.iter().map(|n| format!("+refs/pull/{n}/head:{}", name(n))).collect();
+            let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--", from];
+            self.far(&self.dir, &args.into_iter().chain(refs.iter().map(String::as_str)).collect::<Vec<_>>(), "fetch", SENDING)
+        };
+        // If only one of them is gone, Git gets none.
+        match get(numbers) {
+            Err(error) if error.message.contains("find remote ref") => numbers.iter().for_each(|n| _ = get(&[*n])),
+            done => _ = done?,
+        }
+        let mut found = vec![];
+        for n in numbers {
+            if let Some(commit) = check(local(&self.dir).args(["rev-parse", "--quiet", "--verify", &name(n)]), "read a name")? {
+                found.push((*n, String::from_utf8_lossy(&commit).trim().to_string()));
+                run(local(&self.dir).args(["update-ref", "-d", &name(n)]), "forget a name")?;
+            }
+        }
+        Ok(found)
+    }
+
     /// What people have pushed, as work to land: all commits up to this one that trunk doesn't have.
     pub fn incoming(&self, commit: &str, source: &dyn Source) -> Result<Incoming> {
         let tip = lock(&self.tip).clone();

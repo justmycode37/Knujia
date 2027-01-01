@@ -90,10 +90,11 @@ pub fn frame(page: &Page, at: &At) -> Html {
             }
             body class=[at.who.map(|_| "sided")] data-live=[&at.live] {
                 a class="skip" href="#main" { "Skip to the page" }
-                div class="home" {
-                    a href="/" aria-label="Home" { (Html::from_already_escaped(favicon().into())) }
+                // On Home Kiwi is above the greeting, and flies from there into this corner and back (see style.css).
+                @if !page.parts.iter().any(|(name, _)| *name == "hello") { div class="home" {
+                    a class="kiwi" href="/" aria-label="Home" { (Html::from_already_escaped(favicon().replacen("2 2 20 20", "0 0 24 24", 1))) }
                     @if let Some(project) = at.project { a class="name" href=(base) { (project.name) } }
-                }
+                } }
                 @if let Some(who) = at.who { (side(who, at)) }
                 @if let Some(place) = at.place.filter(|_| !places.is_empty()) {
                     header class="top" {
@@ -240,4 +241,9 @@ pub fn time(at: Millis) -> Html {
     let (hours, minutes) = clock(at);
     let day = day(at);
     html! { time data-at=(at) { @if day == "today" { (format!("{hours}:{minutes:02}")) } @else { (day) } } }
+}
+
+/// The same in a column, where the script says "4 min".
+pub fn short(at: Millis) -> Html {
+    Html::from_already_escaped(time(at).into_string().replacen("<time", "<time class=\"short\"", 1))
 }

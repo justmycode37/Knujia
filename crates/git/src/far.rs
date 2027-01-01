@@ -68,6 +68,11 @@ impl Link {
         dir.join(".git").exists() && repository(dir).and_then(|it| Link::read(&it.remote?)).is_some_and(|link| link.key == self.key)
     }
 
+    /// For Git.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
     /// How somebody types it.
     pub fn title_to_type(&self) -> String {
         self.address.trim_start_matches("https://").trim_end_matches(".git").into()
@@ -145,6 +150,11 @@ impl Link {
         };
         shared(dir).or_else(other)
     }
+}
+
+/// Where this repository came from, for Git.
+pub fn origin(dir: &Path) -> Option<String> {
+    repository(dir)?.remote
 }
 
 /// Whether the newest commit here is also the newest of the main branch where it came from. `None` if nobody answers.

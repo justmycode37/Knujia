@@ -373,12 +373,18 @@ pub fn hand_in(tx: &Tx, w: &Workspace, model: &str, mut words: Words, more: bool
 /// Hands in a commit that somebody made with Git. `base` is the snapshot it was made from, and
 /// what is known about the commit is in `detail`, as "origin".
 pub fn import(tx: &Tx, author: &str, base: Hash, tree: Hash, summary: &str, why: &str, detail: Map<String, Value>) -> Result<SubmissionId> {
-    let from: Option<Change> = tx.first("WHERE tree = ?1 ORDER BY id DESC LIMIT 1", (base,))?;
-    let mut w = work::blank(tx, author)?;
-    (w.base, w.base_tree, w.tree) = (from.map_or(w.base, |c| c.id), base, tree);
-    work::open(tx, &mut w)?;
+    let w = from_git(tx, author, base, tree, None)?;
     let words = Words { summary: summary.into(), why: why.into(), ruled_out: String::new(), proof: vec![] };
     Ok(hand_in(tx, &w, "", words, false, detail)?.id)
+}
+
+/// Work that somebody has made with Git.
+pub fn from_git(tx: &Tx, author: &str, base: Hash, tree: Hash, task: Option<TaskId>) -> Result<Workspace> {
+    let from: Option<Change> = tx.first("WHERE tree = ?1 ORDER BY id DESC LIMIT 1", (base,))?;
+    let mut w = work::blank(tx, author)?;
+    (w.base, w.base_tree, w.tree, w.task) = (from.map_or(w.base, |c| c.id), base, tree, task);
+    work::open(tx, &mut w)?;
+    Ok(w)
 }
 
 /// What has to happen before something in line can land.

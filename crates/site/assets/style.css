@@ -2,7 +2,7 @@
 :root {
   color-scheme: light dark;
   --canvas: #fff; --surface: #f4f4f5; --raised: #fff; --text: #0a0a0a; --muted: #626267; --active: #e0e0e3;
-  --blue: #019bff; --said: #0077cc; --blue-tint: rgba(1, 155, 255, .11);
+  --blue: #019bff; --light: color-mix(in srgb, var(--blue) 68%, #fff); --said: #0077cc; --blue-tint: rgba(1, 155, 255, .11);
   --glass: rgba(255, 255, 255, .62); --soft: rgba(0, 0, 0, .055); --soft-hover: rgba(0, 0, 0, .085); --here: rgba(0, 0, 0, .3);
   --edge: inset 0 0 0 1px rgba(0, 0, 0, .06), inset 0 1px 0 rgba(255, 255, 255, .9);
   --drop: 0 6px 24px rgba(0, 0, 0, .10);
@@ -60,7 +60,9 @@ h1 + .lead { margin-top: .75rem; }
 
 /* ---------- The bar: home, the name of the project, and its places ---------- */
 .home { position: absolute; top: .875rem; left: 1.5rem; display: flex; align-items: center; max-width: calc(50% - 11rem); height: 2.75rem; font-weight: 600; letter-spacing: -.01em; }
-.home a { flex: none; padding: .4375rem; border-radius: 99px; } .home svg { display: block; height: 2rem; }
+.home a { flex: none; padding: .4375rem; border-radius: 99px; }
+/* As large as above the greeting of Home, and made small: the browser moves a picture of it, which has to be sharp there too. */
+.home .kiwi { position: relative; width: 2.875rem; height: 2.875rem; } .kiwi svg { position: absolute; top: .2375rem; left: .2375rem; width: 5.5rem; height: 5.5rem; transform: scale(.43636); transform-origin: 0 0; } .kiwi svg, #hello .mark { view-transition-name: kiwi; }
 .home .name { flex: 0 1 auto; padding: 0 .5rem; line-height: 2.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .top { position: sticky; top: .875rem; z-index: 8; display: flex; justify-content: center; height: 2.75rem; margin: .875rem 1.5rem 0; pointer-events: none; }
 .top > * { pointer-events: auto; }
@@ -116,6 +118,8 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
 /* ---------- Motion: things come into focus ---------- */
 /* Only the mark of the place moves. What is a picture meanwhile can't be pressed, and a page is there to be pressed at once. */
 @view-transition { navigation: auto; } :root { view-transition-name: none; } ::view-transition { pointer-events: none; }
+/* Kiwi looks the same on both pages, so only one of them is seen. */
+::view-transition-group(kiwi) { animation-duration: .45s; animation-timing-function: var(--ease); } ::view-transition-old(kiwi) { display: none; } ::view-transition-new(kiwi) { animation: none; }
 @media (prefers-reduced-motion: no-preference) {
   @keyframes focus-in { from { filter: blur(10px); opacity: .3; } }
   .fresh { animation: focus-in .24s var(--ease); }

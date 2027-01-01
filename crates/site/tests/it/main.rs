@@ -1253,7 +1253,7 @@ async fn whoever_has_a_new_passkey_hears_of_it_on_every_page_and_nobody_else_doe
     let kim = Caller { name: "kim".into(), owner: "kim".into(), person: true, ..Caller::default() };
     let hers = Site { app: router(site.hub.clone()).layer(Extension(Person(Some(kim)))), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
     for path in ["/", "/explore", "/kim", "/kim/boat", "/kim/boat/chat", "/kim/boat/rules"] {
-        let [asks, others] = [hers.get(path).await, site.get(path).await].map(|page| page.text.contains("href=\"/account\">Your account has a new passkey. Was that you?"));
+        let [asks, others] = [hers.get(path).await, site.get(path).await].map(|page| page.text.contains("href=\"/account\"") && page.text.matches("Your account has a new passkey. Was that you?").count() == 1);
         assert_eq!((asks, others), (true, false), "{path}");
     }
 }
@@ -1363,27 +1363,134 @@ async fn whoever_is_signed_in_finds_the_places_on_the_side_of_every_page() {
 }
 
 #[tokio::test]
-async fn home_shows_what_waits_and_what_is_new_until_somebody_has_seen_to_it() {
+async fn home_says_what_needs_somebody_and_what_has_landed_in_all_projects() {
     let site = Site::new();
-    let home = async || seen(&site.get("/").await.text);
-    let story = Story::new(&site.hub, "boat", &["Fig", "Kiwi"]);
-    assert!(home().await.contains("Nothing is new, and nothing waits for you.") && site.get("/").await.text.contains("class=\"project\""));
-    story.made("Fig", "It floats", Value::Null, now() - HOUR);
-    story.say("Fig", "ben", "Red or blue?");
-    story.say("Fig", "Kiwi", "Does it rain?");
-    for _ in 0..2 {
-        let page = site.get("/").await.text;
-        let text = seen(&page);
-        assert!(text.contains("Red or blue?") && !text.contains("rain") && page.contains("href=\"/ben/boat/chat/M1\"") && text.contains("It floats") && text.contains("1 new change"), "{text}");
+    let home = async || site.get("/").await.text;
+    let [boat, sea] = ["boat", "sea"].map(|name| Story::new(&site.hub, name, &["Fig", "Kiwi"]));
+    let empty = seen(&home().await);
+    assert!(empty.contains("Nothing needs you") && !empty.contains("Needs you") && empty.contains("Nothing today"), "{empty}");
+    let floats = boat.made("Fig", "It floats", Value::Null, now() - HOUR);
+    boat.made("Fig", "Long ago", Value::Null, now() - 30 * HOUR);
+    sea.made("Kiwi", "The tide turns", Value::Null, now() - 2 * HOUR);
+    boat.sql("UPDATE changes SET added = 7, removed = 2 WHERE id = ?1", &[&floats]);
+    boat.say("Fig", "ben", "Red or blue?");
+    boat.say("Fig", "Kiwi", "Does it rain?");
+    boat.work("Kiwi", Some(boat.task("Sails")), None);
+    let page = home().await;
+    let text = seen(&page);
+    let at = |words: &str| text.find(words).unwrap_or_else(|| panic!("{words}: {text}"));
+    assert!(at("Needs you") < at("Red or blue?") && at("Red or blue?") < at("Activity") && at("Good ") < at("Needs you") && !text.contains("rain") && !text.contains("Nothing needs you"), "{text}");
+    assert!(page.contains("action=\"/ben/boat/say\"") && page.contains("name=\"to\" value=\"M1\"") && page.contains("href=\"/ben/boat/chat/M1\""), "{page}");
+    assert!(at("It floats") < at("The tide turns") && at("The tide turns") < at("Long ago"), "{text}");
+    assert!(page.contains(&format!("<a href=\"/ben/boat/{floats}\">")) && page.contains("<a href=\"/ben/sea/C2\">") && page.contains("href=\"/new\""), "{page}");
+    // Answered from there, it is gone.
+    assert_eq!(site.post("/ben/boat/say", "to=M1&text=Blue.").await.status, 204);
+    assert!(!home().await.contains("Red or blue?"));
+}
+
+#[tokio::test]
+async fn what_failed_needs_somebody_only_when_nobody_goes_on_with_it() {
+    let site = Site::new();
+    let boat = Story::new(&site.hub, "boat", &["Fig", "Kiwi"]);
+    let task = boat.task("Sails");
+    let work = boat.work("Fig", Some(task), None);
+    let failed = boat.handed_in("Fig", work, task, "failed");
+    let needs = async || site.get("/").await.text.contains(&format!("data-key=\"/ben/boat/{failed}\""));
+    assert!(!needs().await);
+    boat.sql("UPDATE agents SET workspace = NULL WHERE name = 'Fig'", &[]);
+    assert!(needs().await);
+    // Somebody else has taken the task.
+    let again = boat.work("Kiwi", Some(task), None);
+    assert!(!needs().await);
+    boat.sql("UPDATE agents SET workspace = NULL WHERE name = 'Kiwi'", &[]);
+    assert!(needs().await);
+    boat.handed_in("Kiwi", again, task, "landed");
+    boat.sql("UPDATE tasks SET state = 'done' WHERE id = ?1", &[&task]);
+    assert!(!needs().await);
+}
+
+#[tokio::test]
+async fn home_says_when_trunk_fails_its_tests_and_what_landed_today() {
+    let site = Site::new();
+    let boat = Story::new(&site.hub, "boat", &["Fig"]);
+    let run = |name: &str, passed: i64| _ = boat.sql("INSERT INTO check_runs (tree, name, run, passed, output, ms, at) VALUES ((SELECT tree FROM changes ORDER BY id DESC LIMIT 1), ?1, 'x', ?2, '', 1, 1)", &[&name, &passed]);
+    let fails = async || seen(&site.get("/").await.text).contains("Tests fail");
+    assert!(!fails().await);
+    run("lint", 1);
+    assert!(!fails().await);
+    run("test", 0);
+    assert!(fails().await);
+    run("test", 1);
+    assert!(!fails().await, "it passed when it was tried again");
+    let [made, old] = [now(), now() - 25 * HOUR].map(|at| boat.made("Fig", "It floats", Value::Null, at));
+    boat.sql("UPDATE changes SET added = 1207, removed = 2 WHERE id IN (?1, ?2)", &[&made, &old]);
+    let text = seen(&site.get("/").await.text).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("1 today +1,207 −2"), "{text}");
+}
+
+#[tokio::test]
+async fn home_shows_more_of_what_has_landed_and_goes_on_with_it() {
+    let site = Site::new();
+    let boat = Story::new(&site.hub, "boat", &["Fig"]);
+    for n in 1..=30 {
+        boat.made("Fig", &format!("Plank {n}."), Value::Null, now() - (31 - n) * 1000);
     }
-    site.get("/ben/boat").await;
-    story.sql("UPDATE looks SET at = at - 1800001", &[]);
-    story.say("ben", "M1", "Blue.");
-    let text = home().await;
-    assert!(!text.contains("Red or blue?") && !text.contains("It floats") && text.contains("Nothing is new"), "{text}");
-    story.work("Kiwi", Some(story.task("Sails")), None);
-    assert!(home().await.contains("1 agent at work"));
-    assert!(site.get("/projects").await.text.contains("href=\"/ben/boat\""));
+    let has = async |path: &str| { let page = site.get(path).await.text; (page.matches("<li id=\"/ben/boat/C").count(), page.contains("class=\"more\"")) };
+    assert!(site.get("/").await.text.contains("href=\"/?shown=18#/ben/boat/C23\""));
+    assert_eq!((has("/").await, has("/?shown=18").await, has("/?shown=99999999999").await, has("/?shown=0").await), ((8, true), (18, true), (30, false), (8, true)));
+    assert!(site.get("/?shown=18").await.text.contains("data-live=\"/live?shown=18\""));
+}
+
+#[tokio::test]
+async fn home_shows_the_last_24_hours_of_all_projects_and_who_it_was() {
+    let site = Site::new();
+    let since = async || { let page = site.get("/").await.text; page.split("id=\"since\"").nth(1).unwrap().split("<div class=\"part\"").next().unwrap().to_string() };
+    let [boat, sea] = ["boat", "sea"].map(|name| Story::new(&site.hub, name, &["Fig", "Lime"]));
+    assert!(!since().await.contains("Last 24 hours"));
+    for story in [&boat, &sea] {
+        story.sql("UPDATE agents SET owner = 'ben'", &[]);
+    }
+    let made = boat.made("Fig", "Now", Value::Null, now());
+    boat.sql("UPDATE changes SET added = 1200, removed = 3 WHERE id = ?1", &[&made]);
+    boat.made("Fig", "Long ago", Value::Null, now() - 24 * HOUR);
+    for _ in 0..11 {
+        sea.made("Fig", "Just now", Value::Null, now());
+    }
+    sea.made("ben", "By hand", Value::Null, now() - 5 * HOUR);
+    let part = since().await;
+    let text = seen(&part).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("Last 24 hours") && text.contains("13 changes +1,200 −3"), "{text}");
+    // Twelve in an hour are four squares for three each, and one is one.
+    assert_eq!((part.matches("data-says=").count(), part.matches("data-says=\"12 changes\"><i></i><i></i><i></i><i></i></span>").count(), part.matches("data-says=\"1 change\"><i></i></span>").count()), (24, 1, 1), "{part}");
+    // The agents of two projects are two, also with one name, and all of it is ben's.
+    for who in ["ben: 13 changes", "Fig: 11 changes", "Fig: 1 change"] {
+        assert!(part.contains(&format!("title=\"{who}\"")), "{who}: {part}");
+    }
+}
+
+#[tokio::test]
+async fn kiwi_is_above_the_greeting_or_in_the_corner() {
+    let site = Site::new();
+    Story::new(&site.hub, "boat", &[]);
+    let corner = "class=\"kiwi\" href=\"/\"";
+    assert!(!site.get("/").await.text.contains(corner));
+    for path in ["/projects", "/ben/boat", "/nobody/there"] {
+        assert!(site.get(path).await.text.contains(corner), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn home_renews_itself_when_something_happens_in_any_project() {
+    let site = Site::new();
+    let [_boat, sea] = ["boat", "sea"].map(|name| Story::new(&site.hub, name, &["Fig"]));
+    assert!(site.get("/").await.text.contains("data-live=\"/live\""));
+    let mut body = site.send(Request::get("/live").body(Body::empty()).unwrap()).await.into_body().into_data_stream();
+    let mut next = async || String::from_utf8(tokio::time::timeout(Duration::from_secs(30), poll_fn(|cx| Pin::new(&mut body).poll_next(cx))).await.unwrap().unwrap().unwrap().to_vec()).unwrap();
+    let first = next().await;
+    assert!(first.contains("Nothing needs you") && !first.contains("hello"), "{first}");
+    sea.say("Fig", "ben", "Red or blue?");
+    let news = next().await;
+    assert!(news.contains("Red or blue?") && !news.contains("id=\\\"lively"), "{news}");
 }
 
 #[tokio::test]

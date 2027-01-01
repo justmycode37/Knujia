@@ -873,7 +873,7 @@ pub fn is_in(db: &Connection, project: i64, person: &str) -> Result<bool> {
 
 /// What an address of the hub itself begins with, now or some day. A person's page is at `/<username>`.
 const RESERVED: &[&str] = &[
-    "about", "account", "accounts", "api", "assets", "blog", "docs", "explore", "favicon", "get", "git", "help", "home", "icon", "in", "index", "invite", "join", "legal", "login",
+    "about", "account", "accounts", "api", "assets", "blog", "docs", "explore", "favicon", "get", "git", "help", "home", "icon", "in", "index", "invite", "join", "legal", "live", "login",
     "logout", "new", "news", "notifications", "p", "pricing", "privacy", "program", "projects", "robots", "search", "settings", "signin", "signup", "static", "status", "support", "terms", "well-known", "www",
 ];
 

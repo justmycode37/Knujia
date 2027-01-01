@@ -3,6 +3,7 @@
 //! again. Nothing here needs a model, so the website and every agent can do it too.
 
 use crate::cli::say;
+use crate::github::{self, Open};
 use crate::{person, programs, setup};
 use knujia_client::{Client, Who, local};
 use knujia_core::reply::{Reply, some};
@@ -67,12 +68,19 @@ pub fn bring_over(link: &Link, hub: Option<String>, yes: bool) -> Result<Reply> 
         if person::is_there() {
             say(&format!("Looking at {} on {}. A large one takes a minute.", link.title, link.place()));
         }
-        link.bring(waiting).inspect_err(|_| _ = std::fs::remove_dir_all(waiting))?;
+        // Git may still be at work for one that was interrupted, so each has a place of its own until all of it is here.
+        let own = waiting.with_extension(std::process::id().to_string());
+        link.bring(&own).inspect_err(|_| _ = std::fs::remove_dir_all(&own))?;
+        if waiting.exists() {
+            std::fs::remove_dir_all(waiting)?;
+        }
+        std::fs::rename(&own, waiting)?;
     }
     let at = looked_at.as_deref().unwrap_or(dir);
     let look = knujia_git::look(at)?;
     let goes_there = if hub.is_empty() || local::is_local(&hub) { link.shared(at, looked_at.is_some()) } else { None };
-    let plan = plan(link, &look, dir, goes_there.as_ref(), &hub, looked_at.is_none());
+    let open = github::open(link);
+    let plan = plan(link, &look, open.as_ref(), dir, goes_there.as_ref(), &hub, looked_at.is_none());
     if is_asked {
         plan.iter().for_each(|(_, line)| say(line));
         if !person::agrees("Bring it over?")? {
@@ -99,17 +107,48 @@ pub fn bring_over(link: &Link, hub: Option<String>, yes: bool) -> Result<Reply> 
     }
     let checks = made.reply.get("checks").and_then(|checks| checks.as_str()).filter(|checks| !checks.is_empty());
     let tests = tests(link, checks.is_some(), workflows(dir), goes_there.is_some());
+    let tasks = open.and_then(|open| take_over(&client, link, dir, open).transpose()).transpose()?;
     if is_asked {
-        proof.iter().chain([&tests]).for_each(|line| say(line));
+        proof.iter().chain(&tasks).chain([&tests]).for_each(|line| say(line));
         say(&format!("It is in {}.", dir.display()));
         person::show_project()?;
         return Ok(Reply::default());
     }
-    let mut reply = reply! { "folder": dir.display().to_string(), "proof": proof, "stays_there": kept(link, goes_there.as_ref(), &look, made.is_local), "tests": tests }.and(made.reply);
+    let mut reply = reply! { "folder": dir.display().to_string(), "proof": proof, "stays_there": kept(link, goes_there.as_ref(), &look, made.is_local), "tasks": tasks, "tests": tests }.and(made.reply);
     let mut next = setup::next_of(&reply);
     next.push(format!("Everybody works in this folder from now on: cd {}. There, knujia guide says to an agent how, and knujia open shows the project to the person.", local::quoted(&dir.to_string_lossy())));
     reply.put("next", next);
     Ok(reply)
+}
+
+/// How many of both there are, in words.
+fn counted(open: &Open) -> Option<String> {
+    let issues = open.all.len() - open.pulls;
+    let parts = [(issues, "open issue", "open issues"), (open.pulls, "open pull request", "open pull requests")].into_iter().filter(|(n, ..)| *n > 0).map(|(n, one, more)| many(n, one, more)).collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join(" and "))
+}
+
+fn will_be_tasks(open: &Open) -> Option<String> {
+    let more = if open.has_more { ", the newest ones; the others stay there" } else { "" };
+    Some(format!("{} will be here as tasks{more}. Nothing changes there because of that.", counted(open)?))
+}
+
+/// What is open there becomes tasks, each only once, however often somebody says it.
+fn take_over(client: &Client, link: &Link, dir: &Path, open: Open) -> Result<Option<String>> {
+    let Some(all) = counted(&open) else { return Ok(None) };
+    // The way on which Git got the rest.
+    let from = knujia_git::origin(dir).unwrap_or_else(|| link.address().into());
+    let done = client.call("take_over", json!({ "from": from, "open": open.all }))?.reply;
+    let number = |key: &str| done.get(key).and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+    if number("tasks") == 0 {
+        return Ok(None);
+    }
+    let edits = match number("with_work") {
+        0 => String::new(),
+        n => format!(" {} what was changed in the pull request with it, so an agent can go on from there.", if n == 1 { "One has".into() } else { format!("{n} have") }),
+    };
+    let left = if open.has_more { format!(" Older ones stay on {}.", link.place()) } else { String::new() };
+    Ok(Some(format!("{} here now, from {all}.{edits}{left} No agent begins one by itself, because anybody can write there: say which one you want.", many(number("tasks"), "task is", "tasks are"))))
 }
 
 fn nothing() -> Reply {
@@ -125,13 +164,15 @@ fn done_before(link: &Link, dir: &Path) -> Result<Reply> {
     if let Some(there) = may_ask.then(|| link.shared(dir, false)).flatten() {
         person::mirror(&client, &there)?;
     }
+    let tasks = github::open(link).and_then(|open| take_over(&client, link, dir, open).transpose()).transpose()?;
     if person::is_there() {
         say(&format!("{} is here already, in {}.", link.title, dir.display()));
+        tasks.iter().for_each(|line| say(line));
         std::env::set_current_dir(dir)?;
         person::show_project()?;
         return Ok(Reply::default());
     }
-    Ok(reply! { "folder": dir.display().to_string(), "next": [format!("It is here already. Go there: cd {}. Then knujia open shows it to the person.", local::quoted(&dir.to_string_lossy()))] })
+    Ok(reply! { "folder": dir.display().to_string(), "tasks": tasks, "next": [format!("It is here already. Go there: cd {}. Then knujia open shows it to the person.", local::quoted(&dir.to_string_lossy()))] })
 }
 
 /// Where it lies while somebody thinks about it. On the same disk as its folder, so that it only has to be renamed.
@@ -155,9 +196,10 @@ fn many(n: usize, one: &str, more: &str) -> String {
 }
 
 /// What will happen, a sentence for each thing.
-fn plan(link: &Link, look: &Look, dir: &Path, goes_there: Option<&Shared>, hub: &str, is_theirs: bool) -> Vec<(&'static str, String)> {
+fn plan(link: &Link, look: &Look, open: Option<&Open>, dir: &Path, goes_there: Option<&Shared>, hub: &str, is_theirs: bool) -> Vec<(&'static str, String)> {
     let programs = person::and(&programs::PROGRAMS.iter().filter(|program| program.is_here()).map(|program| program.title).collect::<Vec<_>>());
     let mut plan = vec![("found", format!("{} has {} by {} and {}.", link.title, many(look.commits, "commit", "commits"), many(look.people, "person", "people"), many(look.files, "file", "files")))];
+    plan.extend(open.and_then(will_be_tasks).map(|line| ("tasks", line)));
     if look.submodules > 0 {
         plan.push(("stays_behind", format!("{} in it can't come along: Git only names them.", many(look.submodules, "other repository", "other repositories"))));
     }

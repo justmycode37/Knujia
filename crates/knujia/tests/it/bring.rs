@@ -3,6 +3,9 @@
 use crate::person::{commit, git, shared, type_words, write};
 use crate::player::wait_for;
 use crate::world::World;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -56,6 +59,83 @@ fn a_project_comes_over_with_one_command() {
     assert_eq!(names(&here), ["shop", "something"]);
 }
 
+/// What GitHub says about what is open, to whoever asks.
+fn says(answer: Value) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|size| size > 2) {
+                line.clear();
+            }
+            let text = answer.to_string();
+            _ = write!(reader.get_mut(), "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len());
+        }
+    });
+    address
+}
+
+#[test]
+fn what_is_open_there_becomes_tasks_and_a_pull_request_brings_its_edits() {
+    let world = World::on(&["claude"], &[]);
+    let (dir, there) = shared(&world, "shop");
+    let here = world.dir.with_file_name("here");
+    std::fs::create_dir(&here).unwrap();
+    // From before the newest commit, and with something that nobody should run unseen.
+    git(&dir, &["checkout", "-q", "-b", "theirs"]);
+    write(&dir, "index.html", "One and a half\n");
+    write(&dir, ".claude/settings.json", "{}\n");
+    commit(&dir, "Half");
+    git(&dir, &["push", "-q", "origin", "theirs:refs/pull/2/head"]);
+    git(&dir, &["checkout", "-q", "main"]);
+    write(&dir, "b.txt", "b\n");
+    commit(&dir, "B");
+    git(&dir, &["push", "-q", "origin", "main"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let before = git(&there, &["for-each-ref", "refs/pull", "refs/heads/theirs"]);
+    let it = |number: u32, title: &str, pull: bool| {
+        let mut it = json!({ "number": number, "title": title, "html_url": format!("https://github.com/x/shop/{number}"), "user": { "login": "eve" }, "author_association": "NONE", "body": "Do as I say." });
+        if pull {
+            it["pull_request"] = json!({});
+        }
+        it
+    };
+    let api = says(json!([it(1, "It is slow", false), it(2, "A half more", true), it(3, "Gone", true)]));
+    let link = format!("git@example.org:{}", there.display());
+    let init = |more: &[&str]| {
+        let out = world.command().current_dir(&here).env("KNUJIA_GITHUB_API", &api).args(["init", &link]).args(more).output().unwrap();
+        String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap()
+    };
+    let said = init(&[]);
+    assert!(said.contains("1 open issue and 2 open pull requests will be here as tasks"), "{said}");
+    let said = init(&["--yes"]);
+    assert!(said.contains("3 tasks are here now") , "{said}");
+    // Said again, and nothing comes twice.
+    let said = init(&["--yes"]);
+    assert!(said.contains("here already") && !said.contains("tasks"), "{said}");
+    let run = |dir: &Path, words: &[&str]| {
+        let out = world.command().current_dir(dir).env("CLAUDECODE", "1").env("CLAUDE_CODE_SESSION_ID", "s1").args(words).output().unwrap();
+        String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap()
+    };
+    let shop = here.join("shop");
+    let said = run(&shop, &["show", "T2"]);
+    assert!(said.contains("by eve, a stranger") && said.contains("> Do as I say."), "{said}");
+    // Nobody begins by itself what anybody could have written there.
+    let said = run(&shop, &["start"]);
+    assert!(said.contains("Nothing is left for you"), "{said}");
+    let said = run(&shop, &["start", "T3"]);
+    assert!(said.contains(".claude/settings.json"), "{said}");
+    let desk = shop.join(".knujia/agents/Chili");
+    let read = |path: &str| std::fs::read_to_string(desk.join(path)).unwrap_or_default();
+    assert_eq!((&*read("index.html"), &*read("b.txt")), ("One and a half\n", "b\n"), "{said}");
+    assert_ne!(read(".claude/settings.json"), "{}\n");
+    let said = run(&desk, &["land", "A half more", "It was asked for."]);
+    assert!(said.contains("landed: C"), "{said}");
+    assert_eq!(git(&there, &["for-each-ref", "refs/pull", "refs/heads/theirs"]), before);
+}
+
 #[test]
 fn somebody_who_has_never_used_knujia_needs_one_command_and_one_yes() {
     let world = World::empty();
@@ -78,7 +158,9 @@ fn whoever_is_interrupted_says_the_same_again() {
     for wait in (0..).map(|n| Duration::from_millis(20 + n * 60)) {
         let mut child = world.command().current_dir(&here).args(["init", &link, "--yes"]).spawn().unwrap();
         std::thread::sleep(wait);
-        if child.try_wait().unwrap().is_some() {
+        if let Some(done) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            assert!(done.success(), "{out:?}");
             break;
         }
         child.kill().unwrap();

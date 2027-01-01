@@ -17,7 +17,7 @@ mod past;
 mod program;
 mod write;
 
-pub use far::{Link, Look, is_newest, look};
+pub use far::{Link, Look, is_newest, look, origin};
 pub use import::Arrived;
 pub use mirror::{Came, Mirror, Old};
 pub use open::{Ask, Open, PART, refusal};

@@ -179,6 +179,19 @@ object! {
     }
 }
 
+object! {
+    /// Something that is open where a project came from: see `take_over`.
+    OpenThere {
+        title: String,
+        /// Who wrote it, what, and its link.
+        spec: String,
+        /// Its page there. Whatever has this in its text is here already.
+        link: String,
+        /// The number of the pull request, if it is one.
+        pull: Option<String>,
+    }
+}
+
 commands! {
     /// Start work and get your workspace.
     start [Desk] Start {
@@ -297,6 +310,14 @@ commands! {
         addresses: Vec<String>,
         /// Files whose line endings Git changes on their way into the folder. Everybody else has them without.
         other_ends: Vec<String>,
+    }
+
+    /// What is open where the project came from becomes tasks here. Whoever starts one that is a pull request goes
+    /// on from its edits.
+    take_over [Internal Person] TakeOver {
+        /// The address of the repository, for Git.
+        from: Option<String>,
+        open: Vec<OpenThere>,
     }
 }
 

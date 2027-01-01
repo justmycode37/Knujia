@@ -538,6 +538,7 @@ impl Ctx<'_> {
             }
             Call::Recall(_) => mind::recall(self)?,
             Call::Import(a) => mirror::import(self, a, desk)?,
+            Call::TakeOver(a) => mirror::take_over(self, a)?,
             Call::Forget(a) => forget::forget(self, a)?,
             Call::Keep(a) => mind::moment(self, a)?,
             Call::Policy(a) => {

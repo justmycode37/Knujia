@@ -72,9 +72,11 @@ if (side && sessionStorage.side) {
 addEventListener('pagehide', () => { if (side?.matches(':hover') && matchMedia('(hover: hover)').matches) sessionStorage.side = 1; else delete sessionStorage.side; });
 // How long ago something was: it goes on by itself, and is right wherever on earth it is read.
 const words = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }), SPANS = [['day', 86400], ['hour', 3600], ['minute', 60]];
+const SHORT = { day: (n) => (n === 1 ? 'Yesterday' : `${n} days`), hour: (n) => `${n} h`, minute: (n) => `${n} min` };
 const ago = (el = document) => $$('time[data-at]', el).forEach((t) => {
   const at = +t.dataset.at, s = (Date.now() - at) / 1000, [unit, size] = SPANS.find(([, size]) => s >= size) ?? [];
-  t.textContent = unit ? words.format(-Math.floor(s / size), unit) : 'just now';
+  const n = Math.floor(s / size);
+  t.textContent = t.className ? (unit ? SHORT[unit](n) : 'now') : unit ? words.format(-n, unit) : 'just now';
   t.title = new Date(at).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
 });
 live(ago); setInterval(() => ago(), 3e4);

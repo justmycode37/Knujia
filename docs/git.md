@@ -26,6 +26,9 @@ Only line endings are an exception: where Git changes them on the way into a fol
   A folder next to it, or around it, that came from the same place is used as it is.
 - **The same command goes on wherever it stopped.** What is half done needs no second yes.
 - **The proof** comes from the hub: once the history is in, `import` reads every file of the newest commit again and compares it with trunk (`git/import.rs`, `arrived`).
+- **What is open there** becomes tasks (`knujia/src/github.rs`, `take_over` in `hub/mirror.rs`), each only once, by its link.
+  Anybody can write there, so no agent begins one before somebody names it, and every line of it has a mark.
+  Whoever starts a pull request goes on from its edits, without the files that programs run or agents obey: nobody would be asked about these, as they would look like that agent's own.
 - **The link names no folder of this computer and no program**, and a password in it is dropped.
   If GitHub wants a sign-in, SSH is tried too, and nobody is ever asked for one.
 

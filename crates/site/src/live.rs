@@ -14,7 +14,8 @@ use futures_core::Stream;
 use knujia_core::Result;
 use knujia_core::time::Millis;
 use knujia_hub::people::Place as Found;
-use knujia_hub::{Caller, Hub, QUIET, Topic};
+use knujia_hub::{Caller, Hub, Memory, QUIET, Topic};
+use maud::Html;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, channel};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
 /// However much happens, a page changes at most this often.
@@ -61,11 +63,45 @@ pub async fn live(
     // Nobody has the project in their hands while they only look, so it can be closed.
     let Ok(memory) = ask(move || Ok(this.reach(&at)?.memory.clone())).await else { return StatusCode::NOT_FOUND.into_response() };
     let topics = topics_for(&place);
-    let mut zstd = if pack::accepts_zstd(&headers) { pack::ZstdStream::new().ok() } else { None };
+    let draw = move || {
+        let (this, at, who, place) = (hub.clone(), found.clone(), who.clone(), place.clone());
+        move || page(&*this.reach(&at)?, &at, &who, &place, asked.since, this.origin().is_some()).map(|page| page.parts)
+    };
+    stream(&headers, &asked.v, topics, vec![memory], draw)
+}
+
+#[derive(Deserialize)]
+pub struct Known {
+    shown: Option<usize>,
+    #[serde(default)]
+    v: String,
+}
+
+/// Home, over all projects of somebody. One that begins meanwhile is there with the next page.
+pub async fn overview(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, headers: HeaderMap, Query(Known { shown, v }): Query<Known>) -> Response {
+    let (this, name) = (hub.clone(), who.name.clone());
+    let Ok(memories) = ask(move || Ok(this.people.projects_of(&name)?.iter().map(|found| this.memory(found)).collect::<Vec<_>>())).await else { return StatusCode::NOT_FOUND.into_response() };
+    let draw = move || {
+        let (this, who) = (hub.clone(), who.clone());
+        move || {
+            let mut page = crate::at_home(&this, &who, shown)?;
+            // What somebody and Kiwi say to each other stands there, and only there.
+            page.parts.retain(|(name, _)| *name != "hello");
+            Ok(page.parts)
+        }
+    };
+    stream(&headers, &v, &[Topic::Chat, Topic::Events, Topic::Tasks, Topic::Landing], memories, draw)
+}
+
+/// Draws the parts again whenever something has happened in one of these projects, and sends what is another one then.
+fn stream<D>(headers: &HeaderMap, known: &str, topics: &'static [Topic], memories: Vec<Arc<Memory>>, draw: impl Fn() -> D + Send + 'static) -> Response
+where
+    D: FnOnce() -> Result<Vec<(&'static str, Html)>> + Send + 'static,
+{
+    let mut zstd = if pack::accepts_zstd(headers) { pack::ZstdStream::new().ok() } else { None };
     let use_zstd = zstd.is_some();
     // Cap parsed initial versions so a hostile query string can't bloat memory.
-    let mut known: HashMap<String, String> = asked
-        .v
+    let mut known: HashMap<String, String> = known
         .split(',')
         .take(16)
         .filter_map(|p| p.split_once(':'))
@@ -75,9 +111,8 @@ pub async fn live(
     let (tx, rx) = channel(1);
     tokio::spawn(async move {
         loop {
-            let bell = memory.bell.now();
-            let (this, at, who, place) = (hub.clone(), found.clone(), who.clone(), place.clone());
-            let news = ask(move || page(&*this.reach(&at)?, &at, &who, &place, asked.since, this.origin().is_some()).map(|page| page.parts)).await;
+            let bells: Vec<u64> = memories.iter().map(|memory| memory.bell.now()).collect();
+            let news = ask(draw()).await;
             // An event without news keeps the stream open.
             let news = news.and_then(|parts| {
                 let is_new = |(name, html): &(&'static str, _)| {
@@ -101,8 +136,8 @@ pub async fn live(
                 () = tx.closed() => return,
                 () = async {
                     sleep(CALM).await;
-                    let anyway = if memory.is_quiet(QUIET) { QUIET } else { ANYWAY };
-                    memory.bell.wait(topics, bell, Instant::now() + anyway).await;
+                    let anyway = if memories.iter().all(|memory| memory.is_quiet(QUIET)) { QUIET } else { ANYWAY };
+                    first(&memories, topics, &bells, Instant::now() + anyway).await;
                 } => {}
             }
         }
@@ -113,6 +148,15 @@ pub async fn live(
         response.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
     }
     response
+}
+
+/// Waits until something happens in any of them.
+async fn first(memories: &[Arc<Memory>], topics: &'static [Topic], bells: &[u64], until: Instant) {
+    let mut waiting = JoinSet::new();
+    for (memory, bell) in memories.iter().cloned().zip(bells.iter().copied()) {
+        waiting.spawn(async move { memory.bell.wait(topics, bell, until).await });
+    }
+    waiting.join_next().await;
 }
 
 /// JSON has no line breaks in it, so every event is a single line.

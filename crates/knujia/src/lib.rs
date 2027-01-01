@@ -2,6 +2,7 @@
 
 pub mod bring;
 pub mod cli;
+pub mod github;
 pub mod guide;
 pub mod hook;
 pub mod host;

@@ -73,6 +73,7 @@ use std::sync::Arc;
 pub fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/live", get(live::overview))
         .route("/projects", get(all_projects))
         .route("/notifications", get(notifications))
         .route("/new", get(new_project).post(begin))
@@ -279,19 +280,35 @@ fn nothing_yet(hub: &Hub, who: &str) -> Result<Page> {
     Ok(no_projects(hub.origin(), has_computer))
 }
 
-async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct Shown {
+    shown: Option<usize>,
+}
+
+async fn index(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, headers: HeaderMap, Query(Shown { shown }): Query<Shown>) -> Response {
     if let Reader::Agent(kind) = reader(&headers) {
         return project_lines(hub, who, kind).await;
     }
     or_missing(
         ask(move || {
-            let mut all = of_each(&hub, &who.name, |project| project.mine(&who.name))?;
-            all.sort_by_key(|(mine, _)| mine.as_ref().map(|m| std::cmp::Reverse(m.glance.seen)));
-            let page = if all.is_empty() { nothing_yet(&hub, &who.name)? } else { overview::overview(all, &who.name) };
-            Ok(answer(StatusCode::OK, &page, &At { place: Some(""), ..seen_by(&hub, Some(&who.name))? }))
+            let seen = At { place: Some(""), ..seen_by(&hub, Some(&who.name))? };
+            // The first project comes from a terminal, and its page goes on by itself.
+            let page = at_home(&hub, &who, shown)?;
+            let live: Option<String> = page.own.contains(&"overview").then(|| shown.map_or("/live".into(), |shown| format!("/live?shown={shown}")));
+            // There it stands among what needs them.
+            let is_asked = seen.is_asked && live.is_none();
+            Ok(answer(StatusCode::OK, &page, &At { live, is_asked, ..seen }))
         })
         .await,
     )
+}
+
+/// Over all projects of somebody, where most has happened today first.
+fn at_home(hub: &Hub, who: &Caller, shown: Option<usize>) -> Result<Page> {
+    let (since, shown) = (overview::a_day_ago(), shown.unwrap_or(overview::LANDED).clamp(overview::LANDED, overview::MOST_LANDED));
+    let mut all = of_each(hub, &who.name, |project| project.mine(&who.name, since, shown + 1))?;
+    all.sort_by_key(|(mine, _)| mine.as_ref().map(|m| std::cmp::Reverse((overview::today(m).count(), m.newest.first().map(|c| c.at), m.seen))));
+    if all.is_empty() { nothing_yet(hub, &who.name) } else { Ok(overview::overview(&all, &who.name, hub.people.is_asked(&who.name)?, shown)) }
 }
 
 async fn all_projects(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, headers: HeaderMap) -> Response {
@@ -312,7 +329,7 @@ async fn all_projects(State(hub): State<Arc<Hub>>, Extension(who): Extension<Cal
 async fn notifications(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>) -> Response {
     or_missing(
         ask(move || {
-            let all = of_each(&hub, &who.name, |project| Ok((project.words_for(&who.name, overview::MOST)?, project.mine(&who.name)?.waits)))?;
+            let all = of_each(&hub, &who.name, |project| Ok((project.words_for(&who.name, overview::MOST)?, project.needs_yes(&who.name)?)))?;
             Ok(answer(StatusCode::OK, &overview::notifications(&all, &who.name), &At { place: Some("notifications"), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,

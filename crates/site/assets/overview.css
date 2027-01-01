@@ -1,7 +1,35 @@
-/* ---------- Home: what waits, and each project in which something happens ---------- */
-#home > h1 { padding-top: 3rem; text-align: center; } #notifications h1 { margin-bottom: 1.5rem; } .new { position: relative; } .new::before { content: ""; position: absolute; top: 1.5rem; left: -1.125rem; width: .5rem; height: .5rem; border-radius: 50%; background: var(--blue); }
-:is(#home, #notifications) section:not(.quiet) { width: 100%; max-width: 50rem; margin: 0 auto; }
-.news > header { align-items: center; justify-content: space-between; margin-bottom: .75rem; } .news h2 { margin: 0; }
-.busy { display: flex; align-items: center; color: var(--muted); } .busy :is(.mark, .me) { font-size: 1.5rem; } .busy .mark + .mark { margin-left: .125rem; } .busy small { margin-left: .625rem; white-space: nowrap; }
-.sum { display: flex; gap: .75rem; margin-top: .375rem; padding-left: 3.25rem; color: var(--muted); font-size: .9375rem; } .sum a:hover, .busy:hover small { color: var(--text); }
-@media (max-width: 47.99rem) { .news > header { flex-wrap: wrap; gap: .25rem .75rem; } }
+/* ---------- Notifications ---------- */
+#notifications h1 { margin-bottom: 1.5rem; } .new { position: relative; } .new::before { content: ""; position: absolute; top: 1.5rem; left: -1.125rem; width: .5rem; height: .5rem; border-radius: 50%; background: var(--blue); }
+#notifications section:not(.quiet) { width: 100%; max-width: 50rem; margin: 0 auto; }
+
+/* ---------- A list that goes on: it fades out, and there is more ---------- */
+.fades { position: relative; } .fades::after { content: ""; position: absolute; inset: auto -.5rem 0; height: 7rem; pointer-events: none; background: linear-gradient(transparent, var(--canvas)); -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px); --clears: linear-gradient(transparent, #000 85%); -webkit-mask-image: var(--clears); mask-image: var(--clears); }
+.more { display: block; width: fit-content; margin: .25rem auto 0; padding: .375rem 1rem; border-radius: 99px; color: var(--muted); font-size: .9375rem; font-weight: 500; } .more:hover { color: var(--text); }
+
+/* ---------- Home: Kiwi, and below them two columns that begin on one line ---------- */
+main:has(> #hello) { gap: 0; padding-block: 1.125rem 3rem; }
+#hello header { display: grid; justify-items: center; margin-bottom: 2.75rem; padding-top: .5rem; } #hello .mark { font-size: 5.5rem; } #hello h1 { margin-top: .625rem; font-size: 2rem; letter-spacing: -.022em; text-align: center; }
+/* Needs you and the last hours, Activity and Projects. If nothing needs them Activity begins at the top, with the other two beside it. */
+@media (min-width: 64rem) {
+	main:has(> #hello) { display: grid; grid-template: auto auto 1fr / minmax(0, 1fr) 20.5rem; column-gap: 4rem; align-items: start; align-content: start; }
+	#hello { grid-area: 1 / 1 / auto / 3; } #needs { grid-area: 2 / 1; } #since { grid-area: 2 / 2; } #lively { grid-area: 3 / 2; } #activity { grid-area: 3 / 1; } #needs:empty ~ #activity { grid-area: 2 / 1 / 4; }
+}
+:is(#needs, #since) { padding-bottom: 2rem; }
+:is(#needs, #since, #activity, #lively) header { align-items: center; justify-content: space-between; height: 2rem; margin-bottom: .375rem; } :is(#needs, #since, #activity, #lively) h2 { margin: 0; line-height: 2rem; } #lively h2 a { border-radius: 8px; }
+:is(#needs, #activity, #lively) :is(b, li small) { line-height: 1.35; } :is(#needs, #lively) :is(b, li small) { display: block; } :is(#needs, #activity, #lively) li { font-size: 1.0625rem; } :is(#needs, #activity) :is(.mark, .me) { font-size: 2rem; }
+.needs > li { display: grid; grid-template-columns: 2rem minmax(0, 1fr) auto; column-gap: .875rem; align-items: center; min-height: 4.25rem; } .needs > li > a:not(.does) { padding: .5rem 0; border-radius: 8px; } .needs a:not(.does):hover b, .landed a:hover b, #lively h2 a:hover, #lively li a:hover b { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .2em; }
+.does { padding: .375rem 1rem; border-radius: 99px; background: var(--soft); font-size: .9375rem; font-weight: 500; white-space: nowrap; transition: background .15s; } .does:hover { background: var(--active); }
+.needs > li:has(.reply) { align-items: start; padding: .5rem 0 .625rem; } .needs > li:has(.reply) > a { padding: 0; } li:has(.reply) > :is(.mark, .me) { margin-top: .375rem; }
+.reply { grid-column: 2 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; height: 2.5rem; margin-top: .625rem; border-radius: 99px; background: var(--surface); } .reply:focus-within { outline: 1px solid var(--here); outline-offset: -1px; } .reply:has(.trouble) { height: auto; }
+.reply input { height: 2.5rem; padding: 0 1.125rem; font-size: 1rem; outline: none; } .reply ::placeholder { color: var(--muted); opacity: 1; } .reply .does { visibility: hidden; margin: .25rem; padding-block: 0; } .reply:has(input:valid) .does { visibility: visible; background: var(--said); color: #fff; } .reply .trouble { grid-column: 1 / -1; margin: .375rem 1.125rem 0; text-align: left; font-size: .9375rem; }
+@media (scripting: none) { .reply { display: none; } }
+.landed a { display: grid; grid-template-columns: 2rem minmax(0, 1fr) 6.5rem 4.5rem; column-gap: .875rem; align-items: center; min-height: 2.875rem; border-radius: 8px; } .landed :is(b, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .landed b { font-weight: 400; } .landed small:last-child { text-align: right; }
+.plus { display: grid; place-items: center; width: 2rem; height: 2rem; margin-right: -.375rem; border-radius: 50%; color: var(--muted); } .plus:hover { color: var(--text); } .plus svg { width: 1.25rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+#lively li a { display: flex; align-items: center; justify-content: space-between; gap: .875rem; min-height: 4.25rem; border-radius: 8px; } #lively li a > span:first-child { min-width: 0; } #lively b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #lively .lines { margin-left: .25rem; }
+.pile { display: flex; flex: none; align-items: center; } .pile :is(.mark, .me) { font-size: 1.625rem; } .pile :is(.mark, .me) + :is(.mark, .me) { margin-left: -.25rem; } .pile small { margin-left: .3125rem; font-size: .875rem; }
+@media (max-width: 63.99rem) { #lively { padding-bottom: 2rem; } }
+/* From the bottom up, and the air beside a square belongs to its hour */
+.hours { display: grid; grid-template-columns: repeat(24, 1fr); height: 4.25rem; margin: .25rem -1.5px 0; } .hours span { display: flex; flex-direction: column; justify-content: flex-end; gap: 2px; padding: 0 1.5px; } .hours i { aspect-ratio: 1; border-radius: 38%; background: var(--light); transition: background .15s; } .hours span:hover i { background: var(--blue); }
+.by, .sum { display: flex; align-items: center; justify-content: space-between; } .by { min-height: 1.75rem; margin-top: 1rem; } .sum { margin-top: .625rem; }
+.by span { display: flex; } .by .me { font-size: 1.75rem; } .pile > span + span { margin-left: -.25rem; } .pile > span:has(.me) + span { margin-left: -.5rem; } .by .me svg { overflow: visible; } .by .me svg > path:first-child { stroke: var(--canvas); stroke-width: 3px; vector-effect: non-scaling-stroke; paint-order: stroke; }
+@media (max-width: 47.99rem) { #hello header { margin-bottom: 1.75rem; } .landed a { grid-template-columns: 2rem minmax(0, 1fr) auto; padding: .375rem 0; } .landed :is(.mark, .me) { grid-row: 1 / 3; } .landed b { grid-column: 2 / 4; } }

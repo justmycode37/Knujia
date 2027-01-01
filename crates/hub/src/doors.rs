@@ -51,6 +51,7 @@ const fn clone(path: &'static str) -> Door {
 /// The first one that fits counts.
 pub const DOORS: &[Door] = &[
     get("/", For::People),
+    get("/live", For::People),
     get("/projects", For::People),
     get("/notifications", For::People),
     get("/new", For::People),
@@ -190,7 +191,7 @@ pub fn needs_touch(method: &str, path: &str) -> bool {
 /// What a command needs.
 pub fn need(call: &Call) -> Need {
     match call {
-        Call::Import(_) | Call::Forget(_) => Need::Own,
+        Call::Import(_) | Call::TakeOver(_) | Call::Forget(_) => Need::Own,
         Call::Policy(policy) if policy.set.is_some() => Need::Own,
         _ => Need::Work,
     }

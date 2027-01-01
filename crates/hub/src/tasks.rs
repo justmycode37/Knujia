@@ -102,6 +102,17 @@ pub fn begin(tx: &Tx, who: &Caller, words: &str) -> Result<Task> {
     Ok(task)
 }
 
+/// No name of anybody has a space in it.
+const FROM_ELSEWHERE: &str = "from GitHub";
+
+/// What somebody wrote where the project came from. Anybody can write there, so no agent begins it by itself: somebody
+/// here names it, or says that it comes first.
+pub fn add_from_elsewhere(tx: &Tx, who: &Caller, title: &str, spec: &str) -> Result<TaskId> {
+    let id = insert(tx, who, &NewTask { spec: Some(spec.into()), ..titled(title) })?;
+    tx.run("UPDATE tasks SET made_by = ?2 WHERE id = ?1", (id, FROM_ELSEWHERE))?;
+    Ok(id)
+}
+
 fn title_of(words: &str) -> String {
     short(words.trim().lines().next().unwrap_or_default(), 80)
 }
@@ -393,14 +404,14 @@ const CHOICE: usize = 30;
 pub fn pick(view: &View, who: &Caller, below: Option<TaskId>) -> Result<Option<Task>> {
     let ready: Vec<TaskId> = view.column(
         &format!("SELECT tasks.id FROM tasks
-         WHERE tasks.state = 'open'
+         WHERE tasks.state = 'open' AND (tasks.made_by <> ?3 OR tasks.priority > 1 OR ?2 IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.{TO_DO})
            AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
              AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
            AND (?2 IS NULL OR tasks.id IN (
              WITH RECURSIVE below(id) AS (SELECT needs FROM task_needs WHERE task = ?2 UNION SELECT n.needs FROM task_needs n JOIN below ON n.task = below.id) SELECT id FROM below))
          ORDER BY tasks.priority DESC, tasks.id"),
-        (&who.name, below),
+        (&who.name, below, FROM_ELSEWHERE),
     )?;
     let mut best = vec![];
     for id in ready {
@@ -446,6 +457,7 @@ pub fn untaken(view: &View) -> Result<Vec<Task>> {
 pub fn line(view: &View, task: &Task, was_there: &str) -> Result<String> {
     let state = match task.state {
         TaskState::Open => match unmet(view, task.id)? {
+            waits_for if waits_for.is_empty() && task.made_by == FROM_ELSEWHERE && task.priority < 2 => format!("{FROM_ELSEWHERE}, only if your person wants it"),
             waits_for if waits_for.is_empty() => "ready".into(),
             waits_for => format!("waits for {}", some(waits_for.iter().map(|t| t.id), 5)),
         },

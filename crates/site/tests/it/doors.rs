@@ -17,6 +17,7 @@ use std::time::Duration;
 /// Who gets through each door. Whoever adds one says it here too, in the words of this test.
 const WHO: &[(&str, &str)] = &[
     ("/", "people"),
+    ("/live", "people"),
     ("/projects", "people"),
     ("/notifications", "people"),
     ("/new", "people"),
