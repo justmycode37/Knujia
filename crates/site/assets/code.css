@@ -1,5 +1,5 @@
 /* A file as people read it. It is the only page with code on it, and as calm as the others: beside each part stands the change that made it. */
-:root { --word: #7a4fb5; --value: #1f7a4d; } @media (prefers-color-scheme: dark) { :root { --word: #b99cf0; --value: #7fc79a; } }
+:root { --word: light-dark(#7a4fb5, #b99cf0); --value: light-dark(#1f7a4d, #7fc79a); }
 .path h1 { font-size: 1.375rem; font-weight: 400; letter-spacing: -.015em; color: var(--muted); } .path b { color: var(--text); } .path a:hover { color: var(--said); }
 #code { gap: 2rem; }
 

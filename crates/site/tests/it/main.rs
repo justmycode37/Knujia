@@ -1249,7 +1249,9 @@ async fn an_account_shows_everything_that_opens_it() {
     let people = &site.hub.people;
     let kim = Caller { name: "kim".into(), owner: "kim".into(), person: true, ..Caller::default() };
     let hers = |id| Site { app: router(site.hub.clone()).layer(Extension(Person(Some(kim.clone())))).layer(Extension(Entry { whose: None, id })), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
-    assert_eq!(hers(None).get("/account").await.status, 404);
+    // At home nothing opens it, and there is still something to set.
+    let page = hers(None).get("/account").await.text;
+    assert!(seen(&page).contains("Like this computer") && !page.contains("class=\"ways\""), "{page}");
     site.hub.set_origin("https://hub.example");
     people.write(|db| add_person(db, "kim")).unwrap();
     site.hub.begin("kim", "boat").unwrap();
@@ -1313,7 +1315,7 @@ async fn whose_project_it_is_sends_people_away_and_invites_them_on_a_hub_for_oth
     let kim = Caller { name: "kim".into(), owner: "kim".into(), person: true, ..Caller::default() };
     let hers = Site { app: router(site.hub.clone()).layer(Extension(Person(Some(kim.clone())))), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
     let page = site.get("/ben/boat/team").await.text;
-    assert!(!page.contains("/away") && !page.contains("data-door=\"invite\"") && !site.get("/ben").await.text.contains("/account"), "{page}");
+    assert!(!page.contains("/away") && !page.contains("data-door=\"invite\""), "{page}");
 
     site.hub.set_origin("https://hub.example");
     people.accept(Some(&people.invite(&place, "ben", None).unwrap()), Guest::Known("kim", None), None).unwrap();
@@ -1321,7 +1323,6 @@ async fn whose_project_it_is_sends_people_away_and_invites_them_on_a_hub_for_oth
     assert!(page.contains("value=\"kim\"") && !page.contains("value=\"ben\"") && page.contains("data-touch") && page.contains("data-project=\"ben/boat\""), "{page}");
     let page = hers.get("/ben/boat/team").await.text;
     assert!(page.contains("<h2>kim</h2>") && !page.contains("/away") && !page.contains("Invite"), "{page}");
-    assert!(site.get("/ben").await.text.contains("href=\"/account\""));
 
     assert!(hers.get("/").await.text.contains("/ben/boat\""));
     // Before somebody is invited, one reads what they get.
@@ -1392,9 +1393,9 @@ async fn every_page_has_one_headline_for_whoever_hears_it() {
 async fn whoever_is_signed_in_finds_the_places_on_the_side_of_every_page() {
     let site = Site::new();
     let made = Story::new(&site.hub, "p", &[]).holds(&[("README.md", b"# It\n")]);
-    let sides = |page: &str| (page.matches("class=\"side\"").count(), page.contains("href=\"/account\""));
+    let sides = |page: &str| (page.matches("class=\"side\"").count(), page.contains("href=\"/account\"") && page.contains("class=\"mode\""));
     for path in ["/", "/explore", "/ben", "/ben/p", "/ben/p/chat", &format!("/ben/p/{made}"), "/nobody/there"] {
-        assert_eq!(sides(&site.get(path).await.text), (1, false), "{path}");
+        assert_eq!(sides(&site.get(path).await.text), (1, true), "{path}");
     }
     assert!(site.get("/explore").await.text.contains("<a href=\"/explore\" aria-current=\"page\">"));
     // One's own page is in the other corner, until somebody is there.

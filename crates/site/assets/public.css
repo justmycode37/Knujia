@@ -10,8 +10,7 @@
 .rules { overflow-wrap: anywhere; } .rules :is(b, small, code) { display: block; } .rules b { font-weight: 500; } .rules ul { margin-top: 1rem; }
 .rules li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; padding: .75rem 0; } .rules li:has(> .me) { grid-template-columns: 1.75rem minmax(0, 1fr) auto; } .rules .me { font-size: 1.75rem; } .rules li .trouble { margin-bottom: .25rem; font-size: .9375rem; }
 .rules .reply { margin-top: 0; } .rules ul + .reply { margin-top: 1rem; } .rules .quiet-link { color: var(--muted); font-size: .9375rem; } .rules .quiet-link:hover { color: var(--text); }
-/* How many: the one that counts has a ground. */
-.many { display: flex; flex-wrap: wrap; justify-content: end; } .many .trouble { width: 100%; text-align: right; } .many button { width: 2.25rem; height: 2.25rem; border-radius: 50%; color: var(--muted); font-size: .9375rem; font-weight: 500; } .many button:hover { color: var(--text); } .many [aria-pressed=true] { background: var(--soft); color: var(--text); }
+.rules .many { justify-content: end; } .many .trouble { width: 100%; text-align: right; }
 .rules code { margin: .5rem 0; white-space: break-spaces; }
 /* Every letter stands where it is written: Hebrew or Arabic ones would turn a command around. */
 .rules li :is(b, small, code) { direction: ltr; unicode-bidi: bidi-override; } .rules small { color: var(--muted); }

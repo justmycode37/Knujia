@@ -135,7 +135,7 @@ async function back(form) {
 
 // --- Doing something ---
 // What an error says is for agents too, and can have anything in it. If it leads to a page, there is a link.
-const WAYS = { '/account': 'Your account', '/in': 'Sign in' };
+const WAYS = { '/account': 'Settings', '/in': 'Sign in' };
 function say(place, { message, next = [] }) {
   place.textContent = message;
   const steps = next.join(' ').split(/\s+/).map((word) => word.replace(location.origin, '').replace(/[.,]$/, ''));

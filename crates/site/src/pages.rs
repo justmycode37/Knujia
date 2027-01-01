@@ -364,7 +364,7 @@ pub fn no_projects(address: Option<&str>, has_computer: bool) -> Page {
                     p { a href="/in" { "Connect another computer" } }
                 }
                 Some(_) => { p class="lead" { "Connect the computer with your files." } a class="primary" href="/in" { "Connect a computer" } }
-                None => p class="lead" { "Type knujia init in a folder, and it is one." },
+                None => p class="lead" { "Type " code { "~/.knujia/bin/knujia init" } " in a folder, and it is one." },
             }
             a class=(if address.is_some() { "rest" } else { "primary" }) href="/new" { "New project" }
             p { a href="/new/github" { "Bring one from GitHub" } }

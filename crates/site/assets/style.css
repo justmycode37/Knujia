@@ -1,20 +1,16 @@
 /* ---------- Tokens ---------- */
+/* The first of two is for light, the second for dark. Which one counts is for the computer, or for whoever has chosen: see mode.js. */
 :root {
   color-scheme: light dark;
-  --canvas: #fff; --surface: #f4f4f5; --raised: #fff; --text: #0a0a0a; --muted: #626267; --active: #e0e0e3;
-  --blue: #019bff; --light: color-mix(in srgb, var(--blue) 68%, #fff); --said: #0077cc; --blue-tint: rgba(1, 155, 255, .11);
-  --glass: rgba(255, 255, 255, .62); --soft: rgba(0, 0, 0, .055); --soft-hover: rgba(0, 0, 0, .085); --here: rgba(0, 0, 0, .3);
-  --edge: inset 0 0 0 1px rgba(0, 0, 0, .06), inset 0 1px 0 rgba(255, 255, 255, .9);
-  --drop: 0 6px 24px rgba(0, 0, 0, .10);
+  --canvas: light-dark(#fff, #000); --surface: light-dark(#f4f4f5, #161616); --raised: light-dark(#fff, #232323); --text: light-dark(#0a0a0a, #fff); --muted: light-dark(#626267, #9a9a9a); --active: light-dark(#e0e0e3, #363636);
+  --blue: #019bff; --light: color-mix(in srgb, var(--blue) 68%, #fff); --said: #0077cc; --blue-tint: light-dark(rgba(1, 155, 255, .11), rgba(1, 155, 255, .17));
+  --glass: light-dark(rgba(255, 255, 255, .62), rgba(56, 56, 58, .50)); --soft: light-dark(rgba(0, 0, 0, .055), rgba(255, 255, 255, .10)); --soft-hover: light-dark(rgba(0, 0, 0, .085), rgba(255, 255, 255, .17)); --here: light-dark(rgba(0, 0, 0, .3), rgba(255, 255, 255, .36));
+  --edge: inset 0 0 0 1px light-dark(rgba(0, 0, 0, .06), rgba(255, 255, 255, .07)), inset 0 1px 0 light-dark(rgba(255, 255, 255, .9), rgba(255, 255, 255, .14)), inset 0 -1px 0 light-dark(transparent, rgba(255, 255, 255, .04));
+  --drop: 0 7px 26px light-dark(rgba(0, 0, 0, .10), rgba(0, 0, 0, .55));
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Helvetica Neue", sans-serif;
   --ease: cubic-bezier(.2, .8, .2, 1);
 }
-@media (prefers-color-scheme: dark) { :root {
-  --canvas: #000; --surface: #161616; --raised: #232323; --text: #fff; --muted: #9a9a9a; --active: #363636; --blue-tint: rgba(1, 155, 255, .17);
-  --glass: rgba(56, 56, 58, .50); --soft: rgba(255, 255, 255, .10); --soft-hover: rgba(255, 255, 255, .17); --here: rgba(255, 255, 255, .36);
-  --edge: inset 0 0 0 1px rgba(255, 255, 255, .07), inset 0 1px 0 rgba(255, 255, 255, .14), inset 0 -1px 0 rgba(255, 255, 255, .04);
-  --drop: 0 8px 28px rgba(0, 0, 0, .55);
-} }
+[data-mode=light] { color-scheme: light; } [data-mode=dark] { color-scheme: dark; }
 
 /* ---------- Ground ---------- */
 *, ::before, ::after { box-sizing: border-box; }
@@ -47,6 +43,8 @@ button, label { cursor: pointer; }
 .glass { background: var(--glass); -webkit-backdrop-filter: blur(20px) saturate(1.6); backdrop-filter: blur(20px) saturate(1.6); box-shadow: var(--edge), var(--drop); border-radius: 99px; }
 .primary { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.5rem; padding: 0 1rem; border-radius: 99px; font-size: .9375rem; font-weight: 500; white-space: nowrap; background: var(--said); color: #fff; transition: background .15s, transform .15s var(--ease); }
 .primary:hover { background: #006ab6; } .primary:active { transform: scale(.98); }
+/* One of a few: the one that counts has a ground. */
+.many { display: flex; flex-wrap: wrap; } .many button { min-width: 2.25rem; height: 2.25rem; padding: 0 .75rem; border-radius: 99px; color: var(--muted); font-size: .9375rem; font-weight: 500; } .many button:hover { color: var(--text); } .many [aria-pressed=true] { background: var(--soft); color: var(--text); }
 
 /* ---------- The team: characters with a colour of their own (marks.js draws them) ---------- */
 /* Colour is only on the character itself and on its thread: --agent. Text, buttons and surfaces stay black, white and grey. */
@@ -73,12 +71,12 @@ h1 + .lead { margin-top: .75rem; }
 /* The places of no project. No edge and no box: what lies under it is blurred most at the edge of the screen, and clears towards the page. */
 .side { position: fixed; z-index: 9; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: .25rem; width: 4.5rem; padding: .75rem .75rem .875rem; --to: right; }
 .side::before { content: ""; position: absolute; z-index: -1; inset: 0 -.5rem 0 0; pointer-events: none; background: color-mix(in srgb, var(--canvas) 15%, transparent); -webkit-backdrop-filter: blur(10px) saturate(1.4); backdrop-filter: blur(10px) saturate(1.4); --clears: linear-gradient(to var(--to), #000 52%, rgba(0, 0, 0, .75) 68%, rgba(0, 0, 0, .3) 84%, transparent); -webkit-mask-image: var(--clears); mask-image: var(--clears); }
-.side a { display: flex; flex: none; align-items: center; gap: .875rem; height: 3rem; padding: 0 .75rem; overflow: hidden; border-radius: 1.125rem; color: var(--muted); font-size: .9375rem; font-weight: 500; white-space: nowrap; transition: color .15s; }
-.side a:hover, .side [aria-current] { color: var(--text); }
+.side :is(a, button) { display: flex; flex: none; align-items: center; gap: .875rem; height: 3rem; padding: 0 .75rem; overflow: hidden; border-radius: 1.125rem; color: var(--muted); font-size: .9375rem; font-weight: 500; white-space: nowrap; transition: color .15s; }
+.side :is(a, button):hover, .side [aria-current] { color: var(--text); }
 /* What the page one is on stands on has the curve of people's marks (see people.rs), also when the bar is open. */
 .side [aria-current]::before { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: var(--soft); clip-path: shape(from 1.5rem 0%, hline to calc(100% - 1.5rem), curve to 100% 50% with calc(100% - .465rem) 0% / 100% .465rem, curve to calc(100% - 1.5rem) 100% with 100% calc(100% - .465rem) / calc(100% - .465rem) 100%, hline to 1.5rem, curve to 0% 50% with .465rem 100% / 0% calc(100% - .465rem), curve to 1.5rem 0% with 0% .465rem / .465rem 0%); }
-.side a > svg { flex: none; width: 1.5rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; } .side [href="/account"] { margin-top: auto; }
-.side a > span { opacity: 0; color: var(--text); }
+.side svg:not(.me svg) { flex: none; width: 1.5rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; } .side .mode { margin-top: auto; } .mode i { display: contents; font-style: normal; } [data-mode=dark] .to-dark, :root:not([data-mode=dark]) .to-light { display: none; }
+:is(.side a, .mode i) > span { opacity: 0; color: var(--text); }
 .side a { position: relative; } #bell { display: contents; } .dot { position: absolute; top: .6875rem; left: 1.5625rem; width: .625rem; height: .625rem; border-radius: 50%; background: var(--blue); box-shadow: 0 0 0 2px var(--canvas); }
 /* One's own page: in the same corner everywhere, across from the places. */
 .you { position: fixed; z-index: 9; top: 1.125rem; right: 1.125rem; display: flex; border-radius: 1rem; transition: transform .2s var(--ease); } .you:hover { transform: scale(1.08); }
@@ -87,10 +85,10 @@ h1 + .lead { margin-top: .75rem; }
 @media (min-width: 48rem) {
   .sided { padding-inline: 4.5rem; --sides: 11rem; } .sided main { max-width: 77rem; padding-inline: 1rem; } .sided main.room { max-width: 47rem; }
   .sided > :is(.name, .up) { left: 4.5rem; max-width: min(50% - 14rem, 18rem); } .sided > .name { padding-left: 1rem; } body:not(:has(.top)) > .up ~ main { padding-top: 5rem; }
-  .side, .side a > span { transition: width .25s var(--ease), opacity .2s; }
-  .side:has(:focus-visible), .side.open { width: 15rem; } .side:has(:focus-visible) a > span, .side.open a > span { opacity: 1; }
+  .side, :is(.side a, .mode i) > span { transition: width .25s var(--ease), opacity .2s; }
+  .side:has(:focus-visible), .side.open { width: 15rem; } :is(.side:has(:focus-visible), .side.open) :is(a, i) > span { opacity: 1; }
   /* A finger points at nothing. */
-  @media (hover: hover) { .side:hover { width: 15rem; } .side:hover a > span { opacity: 1; } }
+  @media (hover: hover) { .side:hover { width: 15rem; } .side:hover :is(a, i) > span { opacity: 1; } }
   .side.open:not(:hover) { transition: none; }
 }
 
@@ -125,7 +123,7 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
 /* Without the script nothing can be done here, so nothing looks as if it could. */
 @media (scripting: none) { form:is([method=post], [data-door]) button { display: none; } }
 @media (prefers-reduced-transparency: reduce) {
-  :root { --glass: #f1f1f2; } @media (prefers-color-scheme: dark) { :root { --glass: #262626; } }
+  :root { --glass: light-dark(#f1f1f2, #262626); }
   .glass, .side::before { -webkit-backdrop-filter: none; backdrop-filter: none; } .side::before { background: var(--canvas); }
 }
 
@@ -138,6 +136,6 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
   h1 { font-size: 2rem; }
   /* With a thumb: the places are at the bottom, and whatever else stands there is above them. */
   .sided { --under: calc(3.5rem + env(safe-area-inset-bottom)); padding-bottom: var(--under); }
-  .side { inset: auto 0 0; flex-direction: row; justify-content: space-around; width: auto; height: var(--under); padding: .25rem .5rem 0; --to: top; } .side::before { inset: -1.25rem 0 0; } .side a > span { position: absolute; }
+  .side { inset: auto 0 0; flex-direction: row; justify-content: space-around; width: auto; height: var(--under); padding: .25rem .5rem 0; --to: top; } .side::before { inset: -1.25rem 0 0; } :is(.side a, .mode i) > span { position: absolute; }
 }
 @media (max-width: 20rem) { .top { margin-inline: .25rem; } .places { flex: 1; } .places a { flex: 1 0 auto; justify-content: center; padding: 0 .25rem; } }

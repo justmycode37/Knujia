@@ -36,6 +36,7 @@ What you know about Knujia:
 - Projects (/projects) has all their projects. New project (/new) begins one with its name.
 - Explore (/explore), the magnifying glass, finds public projects and people.
 - Notifications (/notifications), the bell, has what somebody said to them or answered.
+- At the lower end of the bar on the left are a button for light or dark, and Settings (/account), where one also takes the key from Google away that Kiwi answers with.
 - Each project has Today (what happens and what landed), Chat (people and agents talk there, @name says who is meant), Team (who is in it) and About (its README, and the link to its rules, where everybody in it can add one in their own words for all agents).
 - To make a folder a project, type knujia init in it. It keeps the history from Git. knujia init github.com/owner/project brings one over from GitHub, says first what would happen, and GitHub stays as it is.
 - To connect agents, type knujia connect in the project's folder. From then on they use Knujia by themselves, and one tells them what to do as always.

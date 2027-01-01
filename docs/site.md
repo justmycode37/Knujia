@@ -29,7 +29,7 @@ A page names files, and code is only there for whoever presses such a name (`cod
 
 **Every address has two readers.** What follows the project is what one says to `show`: `C12`, `src/queue.rs:120-140`, `src/queue.rs:next`. Only `chat`, `team` and `about` are pages by name, and win over a file of that name. Whoever doesn't ask for HTML first, curl or an agent's web tool, gets what `show` says as a text (`reader.rs`), with addresses to go on. What isn't there and what isn't for them is the same answer. Whoever isn't in a public project can read that text too, from the change on with which it became public; all pages but the first are for the team.
 
-**On the side**, on every page of whoever is signed in, are the places that belong to no project: Home, Projects, Explore, Notifications, and Settings on a hub on the internet. One's own page is across from them, always in the top right corner, except on that page; what begins something new, such as "New project" or "Invite a friend", stands beside it. They are icons, and the names are there when somebody points at them or comes by keyboard. On a phone they are at the bottom. The bar on top is for the places of one project, and for whoever isn't signed in.
+**On the side**, on every page of whoever is signed in, are the places that belong to no project: Home, Projects, Explore and Notifications, and at the lower end a button for light or dark, and Settings (`settings.rs`): light or dark, Kiwi's key, and on a hub on the internet also what opens one's account. One's own page is across from them, always in the top right corner, except on that page; what begins something new, such as "New project" or "Invite a friend", stands beside it. They are icons, and the names are there when somebody points at them or comes by keyboard. On a phone they are at the bottom. The bar on top is for the places of one project, and for whoever isn't signed in.
 
 ## The look
 
@@ -40,7 +40,7 @@ A page names files, and code is only there for whoever presses such a name (`cod
 - Each is called after something to eat that has its colour: basil is green. The names are in the order of the colours (`hub/called.rs`, `marks.rs`).
 - Calm. A lot of empty space, few things, one button at most. Before anything is added: what happens if it isn't there?
 - A field that one writes in has a quiet, lighter edge while one is in it, and nothing blue. Everything else has a blue one for whoever comes by keyboard.
-- System font. No libraries, no web fonts, nothing from the net. Dark or light, and calm (`prefers-reduced-motion`), are what the system says. There are no settings.
+- System font. No libraries, no web fonts, nothing from the net. Dark or light, and calm (`prefers-reduced-motion`), are what the system says. Whoever wants it the other way presses the button on the side, and this browser remembers it (`mode.js`). So every colour is a `light-dark()`, and nothing asks for `prefers-color-scheme` by itself.
 
 ## The chat
 

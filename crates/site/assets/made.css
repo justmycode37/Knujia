@@ -14,10 +14,9 @@
 
 /* A hundred squares, from top to bottom and then to the right, and below them the names. Both of a language are together, so one stands out with the other. Nothing lies between them that belongs to nobody, or they would flicker under the pointer: the air is inside of each. */
 .languages { display: grid; grid-template-columns: repeat(20, 1fr); grid-auto-flow: column; margin: 0 -1px; font-weight: 500; } .languages li { display: contents; }
-.languages i { padding: 1px; } .languages i::before { content: ""; display: block; background: var(--agent); }
+.languages i { padding: 1px; } .languages i::before { content: ""; display: block; background: light-dark(var(--agent), color-mix(in srgb, var(--agent) 92%, var(--canvas))); }
 .languages p { grid-column: 1 / -1; display: flex; align-items: center; gap: .625rem; padding: 1px; } .languages li:first-child p { padding-top: 1rem; } .languages p i { width: .875rem; } .languages small { margin-left: auto; font-size: 1rem; font-weight: 400; }
 .languages li > * { transition: opacity .15s; } .languages:has(li:hover) li:not(:hover) > * { opacity: .2; }
-@media (prefers-color-scheme: dark) { .languages i::before { background: color-mix(in srgb, var(--agent) 92%, var(--canvas)); } }
 
 /* What its owner does once */
 .beside:has(.owners:only-child) { grid-template-columns: minmax(0, 1fr); }

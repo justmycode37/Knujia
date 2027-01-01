@@ -164,7 +164,7 @@ async fn main() {
         }
         Ok(())
     }).expect("days");
-    let app = router(hub).layer(Extension(Person(Some(story::ben())))).layer(axum::middleware::from_fn(at_home));
+    let app = router(hub).layer(Extension(Entry::default())).layer(Extension(Person(Some(story::ben())))).layer(axum::middleware::from_fn(at_home));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("a free port");
     // A hub on the internet, for somebody who isn't signed in, and for somebody with a new passkey.
     let far = tempfile::tempdir().expect("a directory");

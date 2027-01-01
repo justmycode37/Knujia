@@ -30,8 +30,6 @@ pub struct At<'a> {
     pub who: Option<&'a str>,
     /// There is a passkey for their account that they haven't agreed to.
     pub is_asked: bool,
-    /// Only a hub on the internet has something to set.
-    pub has_settings: bool,
     /// Somebody has said something to them that they haven't read.
     pub has_words: bool,
     pub project: Option<&'a Found>,
@@ -84,6 +82,7 @@ pub fn frame(page: &Page, at: &At) -> Html {
                 }
                 link rel="icon" href=(*ICON);
                 link rel="apple-touch-icon" href="/icon.png";
+                @if let Some(file) = asset("mode.js") { script src=(file) {} }
                 @for file in ["style.css", "marks.css"].iter().filter_map(|name| asset(name)).chain(own("css")) { link rel="stylesheet" href=(file); }
                 // site.js first: it looks at what the hub has sent, before the faces move.
                 @for file in ["site.js", "marks.js"].iter().filter_map(|name| asset(name)).chain(own("js")) { script src=(file) defer {} }
@@ -128,7 +127,9 @@ fn side(at: &At) -> Html {
             a href="/projects" aria-current=[here("projects")] { (icon(FOLDER)) span { "Projects" } }
             a href="/explore" aria-current=[here("explore")] { (icon(LENS)) span { "Explore" } }
             a href="/notifications" aria-current=[here("notifications")] { (icon(BELL)) (part("bell", &bell(at.has_words))) span { "Notifications" } }
-            @if at.has_settings { a href="/account" aria-current=[here("account")] { (icon(SLIDERS)) span { "Settings" } } }
+            // Which of the two it says is for the browser, because nobody else knows how it looks there.
+            button class="mode" type="button" { i class="to-dark" { (icon(MOON)) span { "Dark" } } i class="to-light" { (icon(SUN)) span { "Light" } } }
+            a href="/account" aria-current=[here("account")] { (icon(SLIDERS)) span { "Settings" } }
         }
     }
 }
@@ -142,6 +143,8 @@ const HOUSE: &str = "M4 11.5l6.6-6.4a2 2 0 0 1 2.8 0l6.6 6.4M6 10v7.5a2.5 2.5 0 
 const FOLDER: &str = "M3.5 7.5a2.5 2.5 0 0 1 2.5-2.5h3l2.5 3h6.5a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-12a2.5 2.5 0 0 1-2.5-2.5z";
 const BELL: &str = "M6 10.5a6 6 0 0 1 12 0c0 3.5 .8 5 2 6.5h-16c1.2-1.5 2-3 2-6.5zM10 20.3h4";
 pub(crate) const LENS: &str = "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13zM15.3 15.3l4.7 4.7";
+const MOON: &str = "M20 14.2a8.2 8.2 0 1 1-10.2-10.2a6.6 6.6 0 0 0 10.2 10.2z";
+const SUN: &str = "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8zM12 2.8v1.4M12 19.8v1.4M2.8 12h1.4M19.8 12h1.4M5.5 5.5l1 1M17.5 17.5l1 1M18.5 5.5l-1 1M6.5 17.5l-1 1";
 const SLIDERS: &str = "M3.5 8h7M16.5 8h4M13.5 5a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM3.5 16h4M13.5 16h7M10.5 13a3 3 0 1 0 0 6a3 3 0 1 0 0-6z";
 
 /// Much of a page is written by others. Whatever in it isn't seen or would turn the direction of a text

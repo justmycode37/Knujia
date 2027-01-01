@@ -5,8 +5,7 @@
 .document h2 { margin-top: 3.75rem; font-size: 1.75rem; line-height: 1.2; letter-spacing: -.025em; } .document h3 { margin: 2.5rem 0 0; font-size: 1.1875rem; font-weight: 600; line-height: 1.3; letter-spacing: -.015em; }
 .document :is(h2, h3) + * { margin-top: .75rem; }
 .document p { overflow-wrap: anywhere; } .document em { font-style: italic; } .document s { color: var(--muted); }
-.document a { color: var(--said); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .18em; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); } .document a:hover { text-decoration-color: currentColor; }
-@media (prefers-color-scheme: dark) { .document a { color: #5cbcff; } }
+.document a { color: light-dark(#0077cc, #5cbcff); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .18em; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); } .document a:hover { text-decoration-color: currentColor; }
 
 .document :is(ul, ol) { display: grid; gap: .5rem; padding-left: 1.5rem; } .document ul > li { list-style: disc; } .document ol > li { list-style: decimal; } .document li::marker { color: var(--muted); }
 .document li > :is(ul, ol) { margin-top: .5rem; } .document li > * + p { margin-top: .75rem; }

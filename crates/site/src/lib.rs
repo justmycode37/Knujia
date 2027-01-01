@@ -39,6 +39,7 @@ pub mod people;
 pub mod proof;
 pub mod public;
 pub mod rules;
+mod settings;
 mod steps;
 mod reader;
 mod task;
@@ -67,6 +68,7 @@ use knujia_hub::{Caller, Hub, doors};
 use bring::Moves;
 use page::{At, Page, Says, frame, home};
 use pages::{Place, about_it, door, no_projects, projects};
+use maud::html;
 use reader::{Reader, reader};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -153,11 +155,11 @@ async fn framed(hub: Arc<Hub>, who: Option<String>, mut response: Response) -> R
     drawn.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-const OUTSIDE: At = At { who: None, is_asked: false, has_settings: false, has_words: false, project: None, place: None, up: None, live: None, says: None };
+const OUTSIDE: At = At { who: None, is_asked: false, has_words: false, project: None, place: None, up: None, live: None, says: None };
 
 /// Every page that says who looks at it begins with this.
 fn seen_by<'a>(hub: &Hub, who: Option<&'a str>) -> Result<At<'a>> {
-    Ok(At { who, is_asked: who.map_or(Ok(false), |who| hub.people.is_asked(who))?, has_settings: hub.origin().is_some(), has_words: who.map_or(Ok(false), |who| hub.has_words(who))?, ..OUTSIDE })
+    Ok(At { who, is_asked: who.map_or(Ok(false), |who| hub.people.is_asked(who))?, has_words: who.map_or(Ok(false), |who| hub.has_words(who))?, ..OUTSIDE })
 }
 
 /// Other programs need the whole address of a picture, and nobody sends links to a hub on one's own computer.
@@ -216,13 +218,12 @@ struct Through {
 
 /// Everything that opens this person's account.
 async fn account(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(entry): Extension<Entry>, Query(Through { came }): Query<Through>) -> Response {
-    if hub.origin().is_none() {
-        return missing();
-    }
     or_missing(
         ask(move || {
-            let page = coming::account(&who.name, &hub.people.ways_in(&who.name)?, entry.id, &came);
-            Ok(answer(StatusCode::OK, &page, &At { place: Some("account"), up: Some((format!("/{}", who.name), who.name.clone())), ..seen_by(&hub, Some(&who.name))? }))
+            let more = settings::settings(&hub, &who.name);
+            // At home nobody else gets in, so nothing opens it.
+            let page = if hub.origin().is_some() { coming::account(&who.name, &hub.people.ways_in(&who.name)?, entry.id, &came, &more) } else { coming::page("Settings", &coming::waiting(), &html! { h1 { "Settings" } (more) }) };
+            Ok(answer(StatusCode::OK, &page, &At { place: Some("account"), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,
     )

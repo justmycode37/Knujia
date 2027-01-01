@@ -77,7 +77,7 @@ pub fn new_project(is_far: bool) -> Page {
         p class="lead" { a href="/new/github" { "Bring one from GitHub" } }
         p class="lead" {
             "Are its files there already? "
-            @if is_far { a href="/in" { "Connect the computer that has them." } } @else { "Type knujia init in their folder, and they are a project, with all that Git knows of them." }
+            @if is_far { a href="/in" { "Connect the computer that has them." } } @else { "Type " code { "~/.knujia/bin/knujia init" } " in their folder, and they are a project, with all that Git knows of them." }
         }
     })
 }
@@ -144,7 +144,7 @@ fn row(way: &Way) -> String {
 }
 
 /// `here` is the browser that shows it. `came` are the numbers of invitations from what was just thrown out.
-pub fn account(who: &str, ways: &[Way], here: Option<i64>, came: &str) -> Page {
+pub fn account(who: &str, ways: &[Way], here: Option<i64>, came: &str, more: &Html) -> Page {
     let came: Vec<_> = came.split(',').filter_map(|id| id.parse().ok()).collect();
     let came: Vec<_> = ways.iter().filter(|way| way.is_in && came.contains(&way.id)).filter_map(|way| Some((way, way.guest.as_ref()?))).collect();
     let of = |kind| ways.iter().filter(move |way| way.kind == kind);
@@ -154,7 +154,7 @@ pub fn account(who: &str, ways: &[Way], here: Option<i64>, came: &str) -> Page {
     let shut = |way: &Way, word: &str| html! { form data-door="shut" data-kind=(way.kind) data-id=(way.id) data-agrees=[needs_touch(way).then_some("")] { button class="quiet-link" { (word) } } };
     let hours = |way: &Way| many(way.hours() as usize, "hour");
     let new: Vec<_> = of("passkey").filter(|way| !way.is_sure()).collect();
-    page("Your account", &waiting(), &html! {
+    page("Settings", &waiting(), &html! {
         @if !came.is_empty() {
             h1 { "Did you invite them?" }
             p class="lead" { "They came in by an invitation from what you have just thrown out." }
@@ -198,5 +198,6 @@ pub fn account(who: &str, ways: &[Way], here: Option<i64>, came: &str) -> Page {
                 }
             }
         }
+        (more)
     })
 }
