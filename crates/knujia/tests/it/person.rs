@@ -487,9 +487,11 @@ fn a_folder_that_becomes_a_project_stays_as_it_was() {
         std::fs::remove_dir_all(dir.join(path)).unwrap();
     }
     std::fs::rename(dir.join("old.txt"), dir.join("new.txt")).unwrap();
-    for path in ["a.txt", "MM", "AM", "AD", "file/now/a/directory", "dir", ".env.new", "conf/local.json", "link", "untracked", "x.log"] {
+    for path in ["a.txt", "MM", "AM", "AD", "file/now/a/directory", "dir", "conf/local.json", "link", "untracked", "x.log"] {
         write(&dir, path, "mine\n");
     }
+    // A file with the same in it would count as a copy of it, and be sealed as well.
+    write(&dir, ".env.new", "NEW=mine\n");
     git(&dir, &["add", "MM", "AM", "AD"]);
     git(&dir, &["rm", "-q", "--cached", "cached"]);
     std::fs::remove_file(dir.join("AD")).unwrap();
@@ -501,7 +503,7 @@ fn a_folder_that_becomes_a_project_stays_as_it_was() {
     stays_as_it_was(&world, &dir, "all of it");
     let trunk = |path: &str| world.run_in("all-of-it", &["show", path, "--at", "trunk"]);
     // What Git has the project has, with what the person did to it since.
-    for (path, holds) in [("a.txt", "mine\n"), (".env", "PORT=3000\nHOST=sealed\nKEY=sealed\n"), ("web/.env", "PORT=3000\n"), (".env.new", "sealed"), ("conf/local.json", "mine\n"), ("server.pem", &format!("{KEY}mine\n")), ("dir", "mine\n"), ("link", "mine\n"), ("MM", "mine again\n"), ("new.txt", "committed\n"), ("cached", "committed\n"), ("grows", "committed\n"), ("untracked", "mine\n"), ("file/now/a/directory", "mine\n")] {
+    for (path, holds) in [("a.txt", "mine\n"), (".env", "PORT=3000\nHOST=sealed\nKEY=sealed\n"), ("web/.env", "PORT=3000\n"), (".env.new", "NEW=sealed\n"), ("conf/local.json", "mine\n"), ("server.pem", &format!("{KEY}mine\n")), ("dir", "mine\n"), ("link", "mine\n"), ("MM", "mine again\n"), ("new.txt", "committed\n"), ("cached", "committed\n"), ("grows", "committed\n"), ("untracked", "mine\n"), ("file/now/a/directory", "mine\n")] {
         let (said, ok) = trunk(path);
         assert!(ok && holds.lines().all(|line| said.contains(line)) && (!holds.contains("sealed") || !said.contains("mine")), "{path}: {said}");
     }

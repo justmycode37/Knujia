@@ -77,6 +77,12 @@ pub fn row(had: &[(i64, i64)], today: i64) -> Html {
     }
 }
 
+/// Where a day of somebody is on their page, which shows the last twelve months unless it is asked for a year.
+pub fn of_somebody(name: &str, day: i64, today: i64) -> String {
+    let year = if day < monday(today) - 7 * (WEEKS - 1) { format!("year={}&", date(day).0) } else { String::new() };
+    format!("/{name}?{year}day={day}#day")
+}
+
 fn square(n: i64, most: i64, is_best: bool) -> Html {
     let size = if is_best { 100.0 } else { 34.0 + 58.0 * (n as f64 / most as f64).min(1.0).sqrt() };
     html! {
@@ -161,7 +167,8 @@ pub fn pace(base: &str, pace: &Pace) -> Html {
         }
         div class="pace" style={ (format!("--columns:{};--wide:{wide};--narrow:{}", pace.columns.len(), wide - 1)) } {
             @for (n, column) in pace.columns.iter().enumerate() {
-                div {
+                // What somebody points at stays the same square when something lands.
+                div data-key={ "at " (pace.begins + pace.each * n as i64) } {
                     @for square in column.iter().step_by(each) {
                         a href={ (base) "/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) " " (square.id) } {}
                     }

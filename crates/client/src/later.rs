@@ -162,14 +162,31 @@ impl Later {
     }
 }
 
-/// The files that a call names as proof, or to show: `old.png@<hash> -> new.png@<hash>`.
+/// Where a call names files, as proof or to show: `old.png@<hash> -> new.png@<hash>`.
+const NAMES: [&str; 2] = ["proof", "show"];
+
+fn files(one: &Value) -> impl Iterator<Item = Hash> {
+    one.as_str().unwrap_or_default().split("->").filter_map(|side| side.trim().rsplit_once('@')?.1.parse().ok())
+}
+
 pub fn named_in(args: &Value) -> HashSet<Hash> {
     let all = |field: &str| match args.get(field) {
         Some(Value::Array(all)) => &all[..],
         Some(one) => std::slice::from_ref(one),
         None => &[],
     };
-    [all("proof"), all("show")].concat().iter().filter_map(Value::as_str).flat_map(|text| text.split("->")).filter_map(|side| side.trim().rsplit_once('@')?.1.parse().ok()).collect()
+    NAMES.into_iter().flat_map(all).flat_map(files).collect()
+}
+
+/// The call goes without the files that it names and that nobody else may see.
+pub fn drop_named(args: &mut Value, is_secret: impl Fn(Hash) -> bool) {
+    for field in NAMES {
+        match args.get_mut(field) {
+            Some(Value::Array(all)) => all.retain(|one| !files(one).any(&is_secret)),
+            Some(one) if files(one).any(&is_secret) => *one = Value::Array(vec![]),
+            _ => {}
+        }
+    }
 }
 
 /// The number and the id in the name of a call.

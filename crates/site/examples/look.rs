@@ -88,6 +88,7 @@ async fn main() {
     s.sql("UPDATE changes SET day = 1, added = 137 * id, removed = 31 * id, person = (SELECT owner FROM agents WHERE name = agent)", &[]);
     story::Story::new(&hub, "tide-tables", &["Chili"]);
     pointing(&hub, &here);
+    lighthouse(&hub);
     // Files, two of which have changed since: `/ben/knujia/crates/site/src/code.rs` and `/ben/knujia/docs/idea.md`.
     let (code, idea) = (include_str!("../src/code.rs"), include_str!("../../../docs/idea.md"));
     s.holds(&[("crates/site/src/code.rs", code.replace("REASON: usize = 220", "REASON: usize = 100").as_bytes()), ("crates/site/src/reader.rs", include_bytes!("../src/reader.rs")), ("README.md", include_bytes!("../../../README.md")), ("docs/idea.md", idea.replacen("# The", "# An", 1).as_bytes())]);
@@ -103,7 +104,7 @@ async fn main() {
     readme(&hub);
     story::crowd(&hub, "crowd", 200, 1000);
     // Others, with what they show.
-    ["anna", "lina", "noah", "sam"].iter().for_each(|name| hub.people.write(|db| knujia_hub::people::add_person(db, name)).expect("somebody"));
+    hub.people.write(|db| knujia_hub::people::add_person(db, "sam")).expect("somebody");
     for (owner, name, says, likes) in [("anna", "tides", "When to swim, on every beach", 4), ("lina", "loom", "Patterns for knitting, from any picture", 3), ("noah", "paperboat", "Letters that arrive when they should", 2), ("sam", "quiet", "A radio that knows when to be silent", 1)] {
         let s = story::Story { project: hub.begin(owner, name).expect("a project") };
         s.sql("INSERT INTO agents (name, person, owner, model, session, at, seen) VALUES ('opus-1', 0, ?1, 'm', '', 1, 1)", &[&owner]);
@@ -139,6 +140,7 @@ async fn main() {
     there.people.write(|db| knujia_hub::people::add_person(db, "mia")).expect("somebody");
     let harbour = there.people.find("harbour", Some("ben")).expect("a project");
     there.people.accept(Some(&there.people.invite(&harbour, "ben", None).expect("an invitation")), Guest::Known("mia", None), None).expect("mia is in");
+    lighthouse(&there);
     there.set_origin("https://hub.example");
     let computer = there.people.let_in_person("ben", None, "").expect("a computer");
     there.people.add_passkey("ben", NewPasskey { name: b"1", key: b"k", label: "browser: an iPhone" }, Hash::of(computer.as_bytes())).expect("a passkey");
@@ -155,6 +157,40 @@ async fn main() {
         _ = told.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+}
+
+/// Four people with five months behind them, and their agents.
+fn lighthouse(hub: &Hub) {
+    let team = [("ben", ["Chili", "Fig", "Nacho", "Kiwi", "Mochi", "Papaya", "Tuna"].as_slice(), 9), ("anna", &["Acai", "Olive", "Plum"], 6), ("lina", &["Ramen", "Taco"], 4), ("noah", &["Waffle"], 2)];
+    let s = story::Story::new(hub, "lighthouse", &team.iter().flat_map(|(_, agents, _)| agents.iter().copied()).collect::<Vec<_>>());
+    let place = hub.people.find("lighthouse", Some("ben")).expect("a project");
+    let today = knujia_core::time::day(now(), knujia_core::time::zone(now()));
+    for (nth, (who, agents, busy)) in team.into_iter().enumerate() {
+        if who != "ben" {
+            // Some of them are there already.
+            _ = hub.people.write(|db| knujia_hub::people::add_person(db, who));
+            hub.people.write(|db| knujia_hub::people::put_in(db, place.id, who, Some("ben"))).expect("in the team");
+            s.sql("INSERT INTO agents (name, person, model, session, at, seen) VALUES (?1, 1, '', '', ?2, ?2)", &[&who, &now()]);
+        }
+        for agent in agents {
+            s.sql("UPDATE agents SET owner = ?1 WHERE name = ?2", &[&who, agent]);
+        }
+        // Each came a little later than the one before, and has weeks without anything.
+        for back in (0..150 - 30 * nth as i64).rev().filter(|back| (back / 7 + nth as i64) % 5 != 0 && back * 31 % 7 < 5) {
+            for i in 0..1 + (back * 37 + nth as i64 * 11) % busy {
+                let (added, removed) = (20 + back * 53 % 170, back * 29 % 80);
+                let made = s.made(agents[(back + i) as usize % agents.len()], ["The light turns", "Ships hear it in the fog", "The stairs have a rail", "It counts the birds"][(back + i) as usize % 4], Value::Null, now() - back * 24 * story::HOUR);
+                s.sql("UPDATE changes SET day = ?2, person = ?3, files = 2, added = ?4, removed = ?5 WHERE id = ?1", &[&made, &(today - back), &who, &added, &removed]);
+            }
+        }
+    }
+    for (who, title) in [("Chili", "The lamp is seen from twice as far"), ("Fig", "A horn for the fog"), ("Kiwi", "The logbook writes itself"), ("Mochi", "Storms are known a day before"), ("Nacho", "The door opens only for friends"), ("Acai", "Visitors see who was here before them"), ("Ramen", "A map of all ships tonight")] {
+        s.work(who, Some(s.task(title)), None);
+    }
+    for (who, text) in [("Acai", "@ben may visitors write into the logbook too, or only read it?"), ("Ramen", "@anna which colour do the ships have at night?"), ("Chili", "@ben the new lamp needs twice the power. Is that fine?")] {
+        s.say(who, "", text);
+    }
+    s.project.count(&|| false).expect("numbers");
 }
 
 /// How agents point at things and show them, with our own files.

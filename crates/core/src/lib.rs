@@ -9,6 +9,7 @@ pub mod hash;
 pub mod ids;
 pub mod kept;
 pub mod keys;
+pub mod leaks;
 pub mod merge;
 pub mod objects;
 pub mod paths;

@@ -50,6 +50,7 @@ impl Keeper {
         // If this doesn't work, checks that can't begin try it again.
         _ = checks::have_number(&home);
         let (stop, stopped) = channel();
+        _ = crate::guard::ALL.set(home.clone());
         let all = Arc::new(All { home, open: Mutex::default() });
         let shared = all.clone();
         local::is_a_hub();

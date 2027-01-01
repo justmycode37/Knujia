@@ -565,7 +565,7 @@ impl Ctx<'_> {
                 let landed = reply.get("landed").and_then(Value::as_str).map(|id| format!("it is on trunk as {id}."));
                 // How it goes with what is in line comes by itself.
                 // A save brings trunk in only when somebody is there. So this is one whose answer got lost.
-                if ["not_landed", "collides", "new_on_trunk"].iter().any(|key| reply.get(key).is_some()) {
+                if ["not_landed", "collides", "new_on_trunk", "to_settle"].iter().any(|key| reply.get(key).is_some()) {
                     about = landing::LATE;
                 }
                 let is_open = !about.is_empty() || reply.get("not_given").is_some() || matches!(call, Call::Task(_));

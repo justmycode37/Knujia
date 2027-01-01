@@ -19,7 +19,7 @@ fn project(hub: &Running) -> Agent {
     hub.agent("ann");
     assert_eq!(hub.call(&hub.person, "import", came(from.path())).reply()["changes"], 3);
     let mut ann = Agent::new(&hub.project(), knujia_hub::Caller { name: "ann".into(), owner: "kim".into(), ..Default::default() });
-    let sealed = Keys::new(&[[1; 32]]).seal(true, b"PORT=1\n# public: PORT\nKEY=hunter2\n", b"").unwrap();
+    let sealed = Keys::new(&[[1; 32]]).seal(true, b"PORT=1\n# public: PORT=1\nKEY=hunter2\n", b"").unwrap();
     ann.ok("start", json!({ "what": "One" }));
     ann.files.insert("app/.env".into(), (Kind::Sealed, sealed.into()));
     ann.write("before.txt", "nobody knows this\n");
@@ -60,7 +60,7 @@ fn a_public_project_can_be_cloned_from_the_moment_it_was() {
     for (name, ..) in ways {
         let copy = dir.path().join(name);
         assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "3\n");
-        assert_eq!(std::fs::read_to_string(copy.join("app/.env.example")).unwrap(), "PORT=1\n# public: PORT\nKEY=\n");
+        assert_eq!(std::fs::read_to_string(copy.join("app/.env.example")).unwrap(), "PORT=1\n# public: PORT=1\nKEY=\n");
         git(&copy, &["pull", "-q"]);
         assert_eq!(git(&copy, &["log", "--format=%s by %an"]), "Say whom to ask by ann\nCount to 4 by ann\nThe project as it was when it became public by kim", "{name}");
         assert_eq!(std::fs::read_to_string(copy.join("app/.env.example")).unwrap(), "KEY=ask kim\n");

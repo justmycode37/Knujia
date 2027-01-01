@@ -458,3 +458,54 @@ fn comes_and_goes(seed: u64) {
     }
     crate::truth::check(&world, &[]);
 }
+
+#[test]
+fn nothing_with_a_secret_in_it_waits_for_a_hub_that_is_away() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let tunnel = Tunnel::to(&world);
+    let far = world.elsewhere(&tunnel);
+    let kim = far.agent("kim");
+    kim.start("One");
+    // Put together here, so that nobody takes this file for a leak.
+    let key = ["sk", "9f3Kq2Lm8Xz4", "Bv7Nc1Rt6Wp5"].join("_");
+    kim.write(".env", &format!("KEY={key}\n"));
+    kim.ok(&["save"]);
+    tunnel.close();
+
+    let said = kim.say(&["say", &format!("It is {key}.")]);
+    assert!(!said.ok && said.reply.to_string().contains("has the value of KEY in it"), "{}", said.reply);
+    kim.write("kim.txt", &format!("{key}\n"));
+    kim.write("other.txt", "1\n");
+    assert!(!kim.say(&["land", "One", "Because."]).ok);
+    let said = kim.ok(&["save", "Nearly"]);
+    assert!(said["not_saved"].to_string().contains("kim.txt:1 has the value of KEY in it"), "{said}");
+    assert_eq!(waiting(&kim), 1);
+    for entry in fs::read_dir(kim.dir.join(".knujia/desk/later")).unwrap() {
+        let kept = fs::read(entry.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&kept).contains(&key));
+    }
+}
+
+#[test]
+fn what_became_a_secret_while_the_hub_was_away_stays_here_and_holds_nobody_up() {
+    let world = World::with(&[("a.txt", "one\n")]);
+    let tunnel = Tunnel::to(&world);
+    let far = world.elsewhere(&tunnel);
+    let kim = far.agent("kim");
+    kim.start("One");
+    tunnel.close();
+
+    let key = ["sk", "4b8Tz1Qw6Yn3", "Hd5Jf9Gs2Vx7"].join("_");
+    let picture = far.dir.with_file_name("proof.txt");
+    fs::write(&picture, &key).unwrap();
+    is_kept(&kim, &["say", &format!("It is {key}."), "--show", picture.to_str().unwrap()]);
+    kim.write("kim.txt", &format!("{key}\n"));
+    is_kept(&kim, &["land", "One", "Because.", "--proof", picture.to_str().unwrap()]);
+    kim.write("kim.txt", "1\n");
+    kim.write(".env", &format!("KEY={key}\n"));
+    is_kept(&kim, &["land", "Two", "Because."]);
+    tunnel.open();
+    wait_for("the rest", || waiting(&kim) == 0);
+    assert_eq!(arrived(&world, "kim"), (pairs(&[("Two", "1\n")]), vec!["It is [KEY].".into()]));
+    assert_eq!(kim.read(".env"), format!("KEY={key}\n"));
+}

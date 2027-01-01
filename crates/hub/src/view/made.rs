@@ -106,7 +106,7 @@ impl Project {
         self.read(|view| {
             let faces = Faces::read(view)?;
             let (mut people, mut agents) = (BTreeMap::new(), BTreeMap::new());
-            for (person, name, sum) in contributions(&faces, begins)? {
+            for (person, name, _, sum) in contributions(&faces, begins)? {
                 // An agent is never here without its person.
                 let Some(person) = person else { continue };
                 if name != person {
@@ -124,19 +124,27 @@ impl Project {
     }
 }
 
-/// What everybody has contributed, and for which person. For nobody, if that isn't known.
-pub(super) fn contributions(people: &Faces, begins: Option<ChangeId>) -> Result<Vec<(Option<String>, String, Sum)>> {
+/// What everybody has contributed on each day, and for which person. For nobody, if that isn't known.
+pub(super) fn contributions(people: &Faces, begins: Option<ChangeId>) -> Result<Vec<(Option<String>, String, i64, Sum)>> {
     let view = people.view;
-    let mut found = vec![];
-    for (who, sum) in view.contributed(0, begins)? {
-        let person = match who.person {
-            None if view.is_person(&who.name)? => Some(who.name.clone()),
-            None if people.all.contains_key(&who.name) => talk::owner(view, &who.name)?,
-            // It isn't here any more.
-            None => continue,
-            person => person,
+    let mut found: Vec<(Option<String>, String, i64, Sum)> = vec![];
+    let mut last = None;
+    for (who, day, sum) in view.contributed_by_day(begins)? {
+        // All days of somebody stand together, so each is looked up once.
+        let person = match last.take() {
+            Some((known, person)) if known == who => person,
+            _ => match &who.person {
+                None if view.is_person(&who.name)? => Some(Some(who.name.clone())),
+                None if people.all.contains_key(&who.name) => Some(talk::owner(view, &who.name)?),
+                // It isn't here any more.
+                None => None,
+                person => Some(person.clone()),
+            },
         };
-        found.push((person, who.name, sum));
+        if let Some(person) = &person {
+            found.push((person.clone(), who.name.clone(), day, sum));
+        }
+        last = Some((who, person));
     }
     Ok(found)
 }

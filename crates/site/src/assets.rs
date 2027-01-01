@@ -12,7 +12,7 @@ macro_rules! files {
 }
 
 const FILES: &[(&str, &str)] =
-    files!["style.css", "marks.css", "today.css", "first.css", "change.css", "code.css", "document.css", "made.css", "days.css", "numbers.css", "chat.css", "team.css", "heart.css", "person.css", "public.css", "door.css", "front.css", "marks.js", "site.js", "change.js", "chat.js", "heart.js", "door.js", "front.js"];
+    files!["style.css", "marks.css", "today.css", "first.css", "change.css", "code.css", "document.css", "made.css", "days.css", "numbers.css", "chat.css", "team.css", "heart.css", "person.css", "public.css", "door.css", "front.css", "marks.js", "site.js", "change.js", "chat.js", "heart.js", "team.js", "door.js", "front.js"];
 
 pub const SCENE_CSS: &str = include_str!("../assets/scene.css");
 pub const SCENE_JS: &str = include_str!("../assets/scene.js");
@@ -45,4 +45,15 @@ pub async fn preview() -> impl IntoResponse {
 
 pub async fn touch_icon() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=86400")], include_bytes!("../assets/icon.png"))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Whoever is at work hops while somebody points at a card. If that moved the card's edge, it would go on and off.
+    #[test]
+    fn no_character_takes_the_edge_of_its_card_along() {
+        let css = include_str!("../assets/first.css");
+        let mark = css.split(".cast .mark {").nth(1).and_then(|rest| rest.split('}').next()).unwrap();
+        assert!(mark.contains("pointer-events: none"), "{mark}");
+    }
 }

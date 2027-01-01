@@ -8,7 +8,7 @@ use crate::connection::Connection;
 use crate::local::{change, home, read};
 use knujia_core::sealed::Keys;
 use knujia_core::{Hash, Result, err, fail, plug};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -44,6 +44,11 @@ pub fn keys(link: &Connection, project: &str, to_seal: bool) -> Result<Keys> {
     Ok(Keys::new(&keys).of(all))
 }
 
+/// What those are called that are here.
+pub fn names(hub: &str, project: &str) -> Result<Vec<String>> {
+    Ok(known(hub, project)?.iter().filter_map(name).collect())
+}
+
 fn known(hub: &str, project: &str) -> Result<Vec<[u8; 32]>> {
     let file = home()?.join("keys.json");
     // Somebody behind walls has none.
@@ -65,15 +70,12 @@ fn name(key: &[u8; 32]) -> Option<String> {
 fn ring(link: &Connection, project: &str, first: Option<String>) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Ring {
-        lines: Vec<Line>,
+        lines: Vec<Value>,
     }
-    #[derive(Serialize, Deserialize)]
-    struct Line {
-        key: String,
-    }
-    let body = json!({ "after": 0, "line": first.map(|key| Line { key }) });
+    let body = json!({ "after": 0, "line": first.map(|key| json!({ "key": key })) });
     let answer = link.post(&format!("p/{project}/keyring"), "", &serde_json::to_vec(&body)?, Duration::ZERO)?;
-    Ok(serde_json::from_slice::<Ring>(&answer)?.lines.into_iter().map(|line| line.key).collect())
+    // A later version of Knujia may write something else there as well.
+    Ok(serde_json::from_slice::<Ring>(&answer)?.lines.iter().filter_map(|line| Some(line.get("key")?.as_str()?.into())).collect())
 }
 
 /// Written as hexadecimal digits, like a hash.

@@ -577,7 +577,6 @@ fn is_name(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Addresses come from people, and Git would take one that begins with a dash for an option.
 /// Git has only what stands in the open of a sealed file, so what somebody changes there is changed in that. The
 /// rest of it stays, and so does all of it if it can't be told what they mean.
 fn give_back(draft: &mut Draft, new: &Blobs, before: Hash, after: Hash) -> Result<Hash> {
@@ -592,6 +591,7 @@ fn give_back(draft: &mut Draft, new: &Blobs, before: Hash, after: Hash) -> Resul
     Ok(draft.apply(after, &edits)?.tree)
 }
 
+/// Addresses come from people, and Git would take one that begins with a dash for an option.
 fn check_address(address: &str) -> Result<()> {
     if address.trim().is_empty() || address.starts_with('-') || address.contains(char::is_control) {
         fail!("bad_address", "\"{}\" is not the address of a Git repository.", short(&without_password(address), 200));

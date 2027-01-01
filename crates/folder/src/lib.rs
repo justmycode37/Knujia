@@ -21,13 +21,13 @@ mod tests;
 
 pub use own::{Own, open_or_make};
 pub use reach::{Link, Reach};
-pub use seals::Sealing;
+pub use seals::{Sealing, secrets};
 pub use waits::{Wait, Waits, in_the_way, waits};
 
-use index::{Dir, Entry, Index, Place, Step};
+use index::{Dir, Entry, Index, Now, Place, Step};
 use knujia_core::ids::WorkspaceId;
 use knujia_core::objects::{self, Edits, FileRef, Kind, Source};
-use knujia_core::paths::{check_path, is_env, is_secret, path_problem};
+use knujia_core::paths::{check_path, is_env, is_mine, is_private_key, is_secret, path_problem};
 use knujia_core::merge::has_markers;
 use knujia_core::sealed::in_the_open;
 use knujia_core::wire::{Blobs, Desk, Move};
@@ -38,10 +38,10 @@ use watch::{Dirty, Watch};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{FlockOperation, OFlags};
 use rustix::io::Errno;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 pub struct Folder {
@@ -52,6 +52,8 @@ pub struct Folder {
     /// Nothing in here that the hub hasn't got is ever moved away.
     is_persons: bool,
     sealing: Option<Sealing>,
+    /// The keys that were here when something last couldn't be opened.
+    tried: Mutex<Option<Vec<String>>>,
     /// Stays in memory, so a process that lives longer reads only what others have added.
     index: Mutex<Index>,
     /// Knows where something happened, if somebody asked for it.
@@ -66,7 +68,7 @@ impl Folder {
         static THREADS: Once = Once::new();
         THREADS.call_once(|| _ = rayon::ThreadPoolBuilder::new().stack_size(16 << 20).build_global());
         let (root, state) = (root.into(), state.into());
-        let folder = Folder { root, state, other: None, is_persons: false, sealing: None, index: Mutex::default(), watch: OnceLock::new() };
+        let folder = Folder { root, state, other: None, is_persons: false, sealing: None, tried: Mutex::default(), index: Mutex::default(), watch: OnceLock::new() };
         for dir in [&folder.root, folder.above().0] {
             std::fs::create_dir_all(dir).map_err(|e| disk_error(dir, e.into()))?;
         }
@@ -156,7 +158,7 @@ impl Folder {
             index
         });
         let root = disk::open_root(&self.root).map_err(|e| no_directory(&self.root, e))?;
-        let mut locked = Locked { folder: self, waits: waits(&self.state, &own)?, taken: vec![], own: own.clone(), index, root, contents: BTreeMap::new(), unfit: BTreeSet::new(), sent: BTreeMap::new(), unsealed: BTreeSet::new(), opened: Blobs::new(), kept: None, _lock: lock };
+        let mut locked = Locked { folder: self, waits: waits(&self.state, &own)?, taken: vec![], own: own.clone(), index, root, contents: BTreeMap::new(), unfit: BTreeSet::new(), sent: BTreeMap::new(), unsealed: BTreeSet::new(), opened: Blobs::new(), shut: BTreeSet::new(), kept: None, _lock: lock };
         locked.index.refresh(own).map_err(|e| disk_error(&self.state, e))?;
         locked.repair()?;
         Ok(locked)
@@ -177,8 +179,9 @@ pub struct Locked<'a> {
     sent: BTreeMap<String, Hash>,
     /// Those that it couldn't seal. They stay edits.
     unsealed: BTreeSet<String>,
-    /// What was sealed in the snapshot that is about to come.
+    /// What was sealed in the snapshot that is about to come, and where it goes.
     opened: Blobs,
+    shut: BTreeSet<String>,
     /// Where the repair put what was in the way.
     kept: Option<PathBuf>,
     /// What has to wait for a yes.
@@ -278,6 +281,14 @@ impl Locked<'_> {
         Ok(Desk { workspace, tree, stamp, turn, edits, not_offered, ..Desk::default() })
     }
 
+    /// The files with secrets that are deleted here, as the project has them.
+    pub fn deleted(&self, edits: &Edits) -> Result<Vec<(String, Hash)>> {
+        let gone: Vec<_> = edits.iter().filter(|(_, file)| file.is_none()).map(|(path, _)| path).collect();
+        let list = if gone.is_empty() { List::default() } else { self.sealed()? };
+        let was = |path: &String| list.find(path, self.base(path).map(|base| base.hash)).filter(|version| version.open.is_some() && version.open != version.sealed)?.sealed;
+        Ok(gone.into_iter().filter_map(|path| Some((path.clone(), was(path)?))).collect())
+    }
+
     /// What the hub calls a version of a file that is here, if it knows it or gets it with the next edits.
     pub fn known_as(&self, path: &str, hash: Hash) -> Option<Hash> {
         let Entry { base, now } = self.index.files().get(path);
@@ -287,6 +298,11 @@ impl Locked<'_> {
         }
         now.filter(|now| now.file.hash == hash && !self.unsealed.contains(path))?;
         Some(self.sent.get(path).copied().unwrap_or(hash))
+    }
+
+    /// Whether the last scan couldn't seal this file, which others should have.
+    pub fn is_held_back(&self, path: &str) -> bool {
+        self.unsealed.contains(path)
     }
 
     /// For a hub that says it has heard something later from here.
@@ -308,13 +324,30 @@ impl Locked<'_> {
             }
             _ => self.index.dirty = Dirty::everything(),
         }
-        let private = private::listed(&self.own).map_err(|e| disk_error(&self.folder.state, e.into()))?;
+        let private = private::listed(&self.own).map_err(|e| disk_error(&self.folder.state, e))?;
         let mut found = scan::look(&self.root, self.index.files(), &self.index.dirty, &private, self.folder.sealing.is_some())?;
         if !found.secrets.is_empty() {
             // Before anything else, because by its name nobody would know the next time.
             let mut list = self.sealed()?;
-            found.secrets.drain(..).for_each(|path| _ = list.0.entry(path).or_insert_with(|| vec![Version { sealed: None, open: None }]));
-            self.write_sealed(&list)?;
+            let known = list.0.len();
+            found.secrets.retain(|path| !list.0.contains_key(path));
+            for path in found.secrets.drain(..) {
+                let file = self.index.files().get(&path).base;
+                let base = file.map(|file| file.hash);
+                match self.text(base) {
+                    // What the project has in the open as a key already may stay one.
+                    Ok(before) if is_private_key(&path, &before) => {}
+                    Ok(_) => _ = list.0.insert(path, vec![Version { sealed: base, open: base }]),
+                    // Nobody knows that now. So it counts as unchanged, and is looked at again.
+                    Err(e) => {
+                        found.change.set(&path, Entry { base: file, now: file.map(|file| Now { file, stat: None }) });
+                        found.left_out.push((path, stays(&e)));
+                    }
+                }
+            }
+            if list.0.len() > known {
+                self.write_sealed(&list)?;
+            }
         }
         // The project has a file under the name of one that stays here.
         let mut other = BTreeSet::new();
@@ -351,16 +384,36 @@ impl Locked<'_> {
     }
 
     fn sealed(&self) -> Result<List> {
-        List::read(&self.own).map_err(|e| disk_error(&self.folder.state, e.into()))
+        List::read(&self.own).map_err(|e| disk_error(&self.folder.state, e))
     }
 
     fn write_sealed(&self, list: &List) -> Result<()> {
         list.write(&self.own).map_err(|e| disk_error(&self.folder.state, e.into()))
     }
 
+    fn tidy(&self, list: &mut List) {
+        list.tidy(|path| {
+            let Entry { base, now } = self.index.files().get(path);
+            // Nobody else hears of those that are only for this person, but what is in them is looked for.
+            (base, now.is_some() || self.unfit.contains(path) || is_mine(path))
+        });
+    }
+
     /// The files that the project has and this computer can't open. What is here under their names stays as it is.
     pub fn locked(&self) -> Result<Vec<String>> {
-        Ok(self.sealed()?.locked().cloned().collect())
+        let mut list = self.sealed()?;
+        self.tidy(&mut list);
+        Ok(list.locked().cloned().collect())
+    }
+
+    /// What the snapshot has for a file.
+    fn text(&self, hash: Option<Hash>) -> Result<Arc<[u8]>> {
+        match hash.zip(self.folder.sealing.as_ref()).map(|(hash, sealing)| (sealing.text)(hash)) {
+            None => Ok(Arc::default()),
+            // Nothing may be in the open then.
+            Some(Err(e)) if e.is("missing_object") => Ok(UNKNOWN.into()),
+            Some(text) => text,
+        }
     }
 
     /// The edits, with everything sealed that nobody else may read. What can't be sealed stays here.
@@ -370,41 +423,63 @@ impl Locked<'_> {
         let Some(sealing) = &folder.sealing else { return Ok(edits) };
         let mut list = self.sealed()?;
         let was = list.0.clone();
-        list.unlock(|path| self.index.files().get(path).base.is_some());
-        let mut keys = None;
-        for (path, edit) in &mut edits {
-            let base = self.index.files().get(path).base.map(|base| base.hash);
-            let Some(file) = edit.filter(|file| file.kind != Kind::Link && (list.0.contains_key(path) || is_env(path) || base.is_none() && is_secret(path))) else { continue };
-            // Nobody can compare it with what the project has. Or it has changed again, and the next look finds that.
-            let Some(data) = Some(path).filter(|path| !list.is_locked(path)).and_then(|_| self.read(file.hash).ok()) else {
-                self.unsealed.insert(path.clone());
+        self.tidy(&mut list);
+        let base = |path: &str| self.index.files().get(path).base.map(|base| base.hash);
+        let is_secret = |path: &str| list.0.contains_key(path) || is_env(path) || is_secret(path) && base(path).is_none_or(|hash| hash == Hash::of(b""));
+        let mut all: Vec<_> = edits.keys().map(|path| (!is_secret(path), path.clone())).collect();
+        all.sort_unstable();
+        // A copy is as secret as what it was made from, whatever it is called. Also one of what is sealed just now.
+        let (mut hidden, mut keys, mut forget) = (HashMap::<Hash, bool>::new(), None, Dir::default());
+        for (path, version) in list.0.iter().flat_map(|(path, versions)| versions.iter().map(move |version| (path, version))) {
+            if let Some(open) = version.open.filter(|_| version.sealed != version.open) {
+                *hidden.entry(open).or_default() |= is_env(path);
+            }
+        }
+        // What has only moved is what it was, also in the open.
+        let gone = edits.iter().filter(|(_, edit)| edit.is_none()).filter_map(|(path, _)| {
+            let open = base(path)?;
+            Some((open, list.find(path, Some(open)).unwrap_or(Version { sealed: Some(open), open: Some(open) }))).filter(|(_, was)| was.open == Some(open))
+        });
+        let gone: HashMap<Hash, Version> = gone.collect();
+        for (is_other, path) in all {
+            if list.is_locked(&path) {
+                // Nobody can compare it with what the project has, so from now on it is in the way of that.
+                forget.set(&path, Entry::default());
+                edits.remove(&path);
+                continue;
+            }
+            let Some(file) = edits[&path].filter(|file| file.kind != Kind::Link && (!is_other || hidden.contains_key(&file.hash))) else { continue };
+            // It has changed again, and the next look finds that.
+            let Ok(data) = self.read(file.hash) else {
+                self.unsealed.insert(path);
                 continue;
             };
+            let base = base(&path);
+            let moved = gone.get(&file.hash).filter(|_| base.is_none());
+            if moved.is_some_and(|was| was.sealed == was.open) {
+                continue;
+            }
             // From a file that was in the open until now, what is there already may stay so. From now on it is in the
             // list, so that no hub that has forgotten everything can say that nothing was there before.
-            let before = list.find(path, base).unwrap_or(Version { sealed: base, open: base });
+            let before = list.find(&path, base).unwrap_or(Version { sealed: base, open: base });
             list.0.entry(path.clone()).or_insert_with(|| vec![before]);
+            let before = moved.unwrap_or(&before).sealed;
+            let in_lines = is_env(&path) || hidden.get(&file.hash).is_some_and(|in_lines| *in_lines);
             // First, so that a hub that is away is waited for only once, and not for the text of each.
             let keys = keys.get_or_insert_with(|| (sealing.keys)(true)).as_ref().map_err(Clone::clone);
-            let text = keys.and_then(|keys| {
-                let before = match before.sealed.map(|hash| (sealing.text)(hash)) {
-                    None => Arc::default(),
-                    // Nothing may be in the open then.
-                    Some(Err(e)) if e.is("missing_object") => UNKNOWN.into(),
-                    Some(text) => text?,
-                };
-                keys.seal(is_env(path), &data, &before)
-            });
-            match text {
+            match keys.and_then(|keys| keys.seal(in_lines, &data, &self.text(before)?)) {
                 Ok(text) => {
                     let hash = Hash::of(&text);
+                    if hash != file.hash {
+                        *hidden.entry(file.hash).or_default() |= in_lines;
+                    }
                     self.contents.insert(hash, text.into());
                     self.sent.insert(path.clone(), hash);
-                    *edit = Some(FileRef { kind: Kind::Sealed, hash });
+                    edits.insert(path, Some(FileRef { kind: Kind::Sealed, hash }));
                 }
                 Err(e) => {
-                    left_out.push((path.clone(), format!("stays on this computer. {} {}", e.message, e.next.join(" ")).trim_end().into()));
-                    self.unsealed.insert(path.clone());
+                    left_out.push((path.clone(), stays(&e)));
+                    self.unsealed.insert(path);
                 }
             }
         }
@@ -412,6 +487,7 @@ impl Locked<'_> {
             self.write_sealed(&list)?;
         }
         edits.retain(|path, _| !self.unsealed.contains(path));
+        self.index.learn(&forget);
         Ok(edits)
     }
 
@@ -419,7 +495,7 @@ impl Locked<'_> {
     /// gives what `content` has brought along.
     fn open(&mut self, to: &Move, untold: &BTreeSet<&String>, content: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<(Move, Blobs)> {
         let (folder, mut to, mut have) = (self.folder, to.clone(), Blobs::new());
-        self.opened.clear();
+        (self.opened, self.shut) = Default::default();
         let is_sealed = |file: &Option<FileRef>| file.is_some_and(|file| file.kind == Kind::Sealed);
         let Some(sealing) = &folder.sealing else {
             // Nobody here could read it.
@@ -435,7 +511,12 @@ impl Locked<'_> {
                 to.files.entry(path).or_insert(Some(FileRef { kind: Kind::Sealed, hash }));
             }
         }
-        let locked: Vec<_> = list.locked().filter_map(|path| Some((path.clone(), list.find(path, None)?.sealed?))).collect();
+        let mut locked: Vec<_> = list.locked().filter_map(|path| Some((path.clone(), list.0[path].last()?.sealed?))).collect();
+        // Only another key opens that, so without one nobody has to be asked again.
+        let known = if locked.is_empty() { None } else { Some((sealing.known)()?) };
+        if known.is_some() && *folder.tried.lock().unwrap_or_else(PoisonError::into_inner) == known {
+            locked.clear();
+        }
         let is_ours = |(path, file): (&String, &Option<FileRef>)| is_sealed(file) || list.0.contains_key(path);
         if locked.is_empty() && !to.files.iter().chain(&to.left_out).any(is_ours) {
             return Ok((to, have));
@@ -453,14 +534,15 @@ impl Locked<'_> {
                 have.extend(content(&wanted[i..])?);
             }
         }
-        let mut forget = Dir::default();
-        let (is_lost, held_out) = (self.tree() == *objects::EMPTY_TREE, to.left_out.keys().cloned().collect::<BTreeSet<_>>());
+        let (mut forget, mut way, is_lost) = (Dir::default(), disk::Way::new(self.root.as_fd()), self.tree() == *objects::EMPTY_TREE);
+        let stays: BTreeSet<String> = to.left_out.keys().cloned().chain(untold.iter().map(|path| path.to_string())).collect();
         for (path, file) in to.files.iter_mut().chain(&mut to.left_out) {
             let base = self.index.files().get(path).base.map(|base| base.hash);
             let Some(FileRef { kind, hash }) = *file else {
-                // For a hub that has forgotten everything, nothing was there before. But it was, and isn't sent as it is.
-                if !is_lost || !held_out.contains(path) {
-                    list.set(path, base, None);
+                // Until it is gone, somebody may still edit it. And for a hub that has forgotten everything nothing was there
+                // before: but it was, and isn't sent as it is.
+                if list.0.contains_key(path) && !(is_lost && stays.contains(path)) {
+                    list.set(path, base, Some(Version::NOTHING));
                 }
                 continue;
             };
@@ -473,19 +555,26 @@ impl Locked<'_> {
                 continue;
             }
             let text = self.contents.get(&hash).or_else(|| have.get(&hash)).ok_or_else(|| objects::missing("File content", hash))?;
-            let open = keys.open(text).ok().map(|data| {
+            let here = way.to(path).ok().flatten().and_then(|(dir, name)| disk::read(dir, name).ok().flatten()).map(|(_, data)| data);
+            let open = keys.open(text, &here.unwrap_or_default()).ok().map(|data| {
                 let open = Hash::of(&data);
                 self.opened.insert(open, data.into());
                 open
             });
             list.set(path, base, Some(Version { sealed: Some(hash), open }));
             match open {
-                Some(hash) => *file = Some(FileRef { kind: Kind::File, hash }),
-                // As if the project didn't have it. Whatever lies here stays, and is never sent.
-                None => forget.set(path, Entry::default()),
+                Some(hash) => {
+                    self.shut.insert(path.clone());
+                    *file = Some(FileRef { kind: Kind::File, hash });
+                }
+                // Then it is as if the project didn't have it. Whatever lies here stays, and is never sent.
+                None if stays.contains(path) => forget.set(path, Entry::default()),
+                // What lies here is known, and as soon as this can be opened, it comes as always.
+                None => {}
             }
         }
         [&mut to.files, &mut to.left_out].into_iter().for_each(|files| files.retain(|_, file| !is_sealed(file)));
+        *folder.tried.lock().unwrap_or_else(PoisonError::into_inner) = known;
         if list.0 != was {
             self.write_sealed(&list)?;
         }
@@ -549,7 +638,7 @@ impl Locked<'_> {
         let mut steps: Vec<Step> = to.files.iter().filter(|(path, after)| !untold.contains(path) && !is_done(path, **after) && !self.is_open_already(path, **after)).map(step).collect();
         let mut left_out: Vec<Step> = to.left_out.iter().map(step).collect();
         let waits: BTreeSet<&str> = waiting.iter().map(|step| step.path.as_str()).collect();
-        left_out.extend(untold.iter().filter(|path| !waits.contains(path.as_str())).map(|path| Step { path: path.to_string(), after: to.files.get(*path).copied().unwrap_or(self.index.files().get(path).base) }));
+        left_out.extend(untold.iter().filter(|path| !waits.contains(path.as_str())).map(|path| Step { path: path.to_string(), after: to.files.get(*path).or(to.left_out.get(*path)).copied().unwrap_or(self.index.files().get(path).base) }));
         left_out.extend(waiting);
         // What can't be read isn't what the hub thinks it is, so nobody may write over it.
         let mut way = disk::Way::new(self.root.as_fd());
@@ -677,7 +766,7 @@ impl Locked<'_> {
     fn moving<T>(&mut self, run: impl FnOnce(&mut Mover) -> Result<T>) -> Result<T> {
         let Folder { root: root_path, state, other, is_persons, sealing, .. } = self.folder;
         put::open(&self.own).and_then(|(waiting, new)| run(&mut Mover {
-            index: &mut self.index, root: self.root.as_fd(), state, own: &self.own, other: other.as_deref(), is_persons: *is_persons, waits: &self.waits, seals: sealing.is_some(), opened: &self.opened, kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], hides: false, whole: None,
+            index: &mut self.index, root: self.root.as_fd(), state, own: &self.own, other: other.as_deref(), is_persons: *is_persons, waits: &self.waits, seals: sealing.is_some(), shut: &self.shut, kept: &mut self.kept, waiting: waiting.as_fd(), new: new.as_fd(), made: vec![], hides: false, whole: None,
         })).map_err(|e| disk_error(root_path, e))
     }
 }
@@ -713,6 +802,11 @@ fn no_directory(dir: &Path, why: Errno) -> Error {
             .next("Move it away or delete it, then do the same again."),
         e => disk_error(dir, e.into()),
     }
+}
+
+/// Why nobody else gets a file with secrets yet.
+fn stays(why: &Error) -> String {
+    format!("stays on this computer. {} {}", why.message, why.next.join(" ")).trim_end().into()
 }
 
 /// Says what is wrong with the disk in a way that can be acted on.

@@ -1,8 +1,22 @@
-/* Somebody, what they and their agents have made, and below it who is here */
-.member { padding-bottom: .5rem; } section > .member { align-items: center; gap: 1rem; } .member h2 { margin: 0; } .member p { margin-left: auto; text-align: right; } .member .lines { margin-left: .75rem; } .member .lines:empty { display: none; }
-:is(.member, .invite) .quiet-link { color: var(--muted); font-size: .9375rem; } :is(.member, .invite) .quiet-link:hover { color: var(--text); } .member form { display: contents; } .member:has(.trouble) { flex-wrap: wrap; } .member .trouble { order: 1; width: 100%; margin: 0; text-align: left; }
-.invite > :is(div, form) { display: grid; justify-items: start; gap: 1rem; } .invite .lead { max-width: 34rem; text-wrap: pretty; } .invite .line { max-width: 100%; padding: 1.125rem 1.5rem; border-radius: 28px; background: var(--surface); overflow-wrap: anywhere; user-select: all; } .invite .trouble { margin-top: .75rem; text-align: left; }
-.rows > li > small { position: relative; margin: 0; line-height: 1.75; }
+/* Everybody, each with what they and their agents have made, what they are on and what waits for them */
+.people { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 4rem; } .people > section { min-width: 0; }
+.people .two { grid-template-columns: minmax(0, 1fr); } .people h3 { margin: 1.25rem 0 .25rem; font-size: .9375rem; font-weight: 500; color: var(--muted); }
+section > .member { flex-wrap: wrap; align-items: center; gap: .25rem 1rem; } .member > .me { font-size: 3rem; } .member > div:not(.pushed) { flex: 1; min-width: 8rem; } .member h2 { margin: 0; } .member p { font-size: .9375rem; color: var(--muted); } .member .lines { margin-left: .5rem; }
+.member .pushed { font-size: .72rem; }
+:is(.member, .invite) .quiet-link { color: var(--muted); font-size: .9375rem; } :is(.member, .invite) .quiet-link:hover { color: var(--text); } .member form { display: contents; } .member .trouble { order: 1; width: 100%; margin: 0; text-align: left; }
+.rows a:hover b { text-decoration: underline; text-underline-offset: .15em; } .people .rest a:hover { color: var(--text); }
+
+/* Changes over time. Every column is as high as the chart for the pointer, and what it says stands below, in the place of where it begins and ends. */
+.bars { position: relative; } .bars > div { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); height: 13rem; border-bottom: 2px solid var(--active); } .bars.small { margin-top: 1rem; } .bars.small > div { height: 5rem; }
+.bars > div > * { display: flex; flex-direction: column-reverse; min-width: 0; } .bars .bar { display: block; flex: none; height: calc(var(--h) * 1%); padding: 0 12% 1px; } .bars i { display: block; height: 100%; min-height: 1px; border-radius: min(3px, .3vw); background: var(--agent); }
+.bars p { display: flex; justify-content: space-between; } .bars :is(p, small) { padding-top: .5rem; font-size: .8125rem; line-height: 1.25rem; color: var(--muted); } .bars small b { color: var(--text); }
+.bars small { position: absolute; top: 100%; left: 0; right: 0; margin-top: -1.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0; pointer-events: none; }
+.bars > div > :is(:hover, :focus-visible, :focus-within) > small { opacity: 1; } .bars > div:is(:hover, :focus-within) + p { visibility: hidden; } .bars > div:hover > :not(:hover) > small { opacity: 0; }
+.bars > div:hover > :not(:hover) i { opacity: .45; }
+
+/* Another person. Nobody has to look for it. */
+.invite > :is(div, form) { display: grid; justify-items: start; gap: 1rem; } .invite > form { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; } .invite > form .lead { flex: 1 1 20rem; } .invite .lead { max-width: 40rem; font-size: .9375rem; text-wrap: pretty; } .invite .line { max-width: 100%; padding: 1.125rem 1.5rem; border-radius: 28px; background: var(--surface); overflow-wrap: anywhere; user-select: all; } .invite summary { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; cursor: pointer; list-style: none; } .invite summary::after, .invite summary::-webkit-details-marker { display: none; } .invite details > p { margin-top: 1rem; width: fit-content; } .invite .trouble { margin-top: .75rem; text-align: left; }
 /* The name and the number stand beside the middle of the face, however much there is to say below. */
-@media (min-width: 48rem) { .rows > li > p { padding-top: .365rem; } .rows > li > small { padding-top: .305rem; } }
-@media (max-width: 47.99rem) { .member .lines { display: block; margin: 0; font-size: .9375rem; } }
+@media (min-width: 48rem) { .rows > li > :is(p, a) { padding-top: .365rem; } }
+@media (max-width: 47.99rem) { .people { gap: 3.5rem; } .bars > div { height: 9rem; } .bars .bar { padding-inline: 6%; } .two > li > a > p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
+@media (max-width: 47.99rem) { .member .pushed { order: 1; width: 100%; margin: .5rem 0 0; } .member .trouble { order: 2; } .member .lines { margin-left: 0; } }

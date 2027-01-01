@@ -14,6 +14,7 @@ use crate::merge::is_marker;
 use crate::objects::{FileRef, Kind, Source};
 use crate::{Result, err, fail};
 use ring::{aead, hkdf, hmac};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -31,9 +32,10 @@ const SEALED: &[u8] = b"sealed:";
 /// What everybody else reads instead of a value, and instead of one that isn't the same as before.
 const STAND_IN: &[u8] = b"sealed";
 const ANEW: &[u8] = b"sealed anew";
-/// What a comment is bound to, because no variable is called that. A line without a name and a whole
-/// file are bound to nothing.
+/// What a comment is bound to, because no variable is called that. A line without a name is bound to nothing.
 const COMMENT: &[u8] = b"#";
+/// A whole file, so that nobody can put one into a `.env` as if it were a line.
+const WHOLE: &[u8] = b"=";
 
 /// The keys that a project has had, the newest last. It gets another one when somebody has to go.
 #[derive(Default)]
@@ -107,36 +109,46 @@ impl Keys {
 
     /// What a file is in the project. What was in the same line `before` stays as it was there: sealed with an
     /// older key, or in the open. Everything else is sealed with the newest one, also in a file that was all
-    /// in the open. `is_env` says whether it has lines with names.
+    /// in the open. `is_env` says that it has lines with names. So has one that was sealed line by line before.
     pub fn seal(&self, is_env: bool, data: &[u8], before: &[u8]) -> Result<Vec<u8>> {
         let Some(key) = self.here.last() else { fail!("no_key", "It doesn't have the project's key yet") };
         if data.len() > MOST {
             fail!("too_large", "It is larger than {} KB, which is too much for a file with secrets", MOST >> 10);
         }
-        if self.open(before).is_ok_and(|was| was == data) {
+        if self.open(before, b"").is_ok_and(|was| was == data) {
             return Ok(before.into());
         }
-        if !is_env || lines(data).len() > MOST_LINES {
-            return Ok(key.seal(b"", data));
+        let in_lines = is_env || !as_whole(before) && lines(before).into_iter().any(|line| Sealed::of(line).is_some());
+        if !in_lines || lines(data).len() > MOST_LINES {
+            return Ok(key.seal(WHOLE, data));
         }
-        let (known, said) = (self.known(before), said(data, before));
-        Ok(rewrite(data, |name, value, out| {
+        let (known, said) = (self.known(before), said(data));
+        let text = rewrite(data, |name, value, out| {
             let hash = if name == COMMENT { COMMENT } else { b"" };
             let bare = value.strip_prefix(hash).unwrap_or(value);
-            if let Some(text) = known.get(&(name.into(), value.into())) {
+            let known = known.get(&(name.into(), value.into()));
+            // Whoever writes "sealed" means the value that was there.
+            if is_open(name, value, &said) && (known.is_none() || !is_placeholder(value)) {
+                out.extend_from_slice(value);
+            } else if let Some(text) = known {
                 out.extend_from_slice(text);
-            } else if bare.starts_with(SEALED) && self.open_one(name, bare).is_ok() || is_open(name, value, &said) {
+            } else if bare.starts_with(SEALED) && self.open_one(name, bare).is_ok() {
                 out.extend_from_slice(value);
             } else {
                 out.extend([hash, &key.seal(name, value)].concat());
             }
-        }))
+        });
+        // With a single line, it would look like one that is sealed as a whole.
+        Ok(if as_whole(&text) { key.seal(WHOLE, data) } else { text })
     }
 
     /// The text of each value that a file has, by its name. Whoever has written "sealed" instead of a value
     /// has only seen that, and means whatever it is.
     fn known(&self, text: &[u8]) -> HashMap<(Vec<u8>, Vec<u8>), Vec<u8>> {
         let (mut known, mut open) = (HashMap::new(), HashMap::<_, HashSet<_>>::new());
+        if as_whole(text) {
+            return known;
+        }
         for line in lines(text) {
             if let Some(Sealed { name, token, .. }) = Sealed::of(line) {
                 let text = [if name == COMMENT { COMMENT } else { b"" }, token].concat();
@@ -154,25 +166,36 @@ impl Keys {
         known
     }
 
-    /// What the file is on a computer of the project. A line that is damaged costs only itself. One that says
-    /// of a sealed value that it is public isn't true, and could become true in another directory.
-    pub fn open(&self, text: &[u8]) -> Result<Vec<u8>> {
-        let hidden: HashSet<_> = lines(text).into_iter().filter_map(|line| Some(Sealed::of(line)?.name)).collect();
+    /// What the file is on a computer of the project. A line that is damaged costs only itself, and no value that
+    /// is `here` already: it keeps that one. Where it isn't certain which one that is, all of the file waits.
+    pub fn open(&self, text: &[u8], here: &[u8]) -> Result<Vec<u8>> {
+        if as_whole(text) {
+            return self.open_one(WHOLE, text);
+        }
+        let here = LazyCell::new(|| {
+            let mut all = HashMap::<_, Vec<_>>::new();
+            parts(here).into_iter().for_each(|(name, value)| all.entry(name).or_default().push(value));
+            all
+        });
         let (mut out, mut has_key, mut lacks) = (vec![], false, None);
         for line in lines(text) {
             let Some(Sealed { start, name, token, end }) = Sealed::of(line) else {
-                if public(line).is_none_or(|name| !hidden.contains(name)) {
-                    out.extend_from_slice(line);
-                }
+                out.extend_from_slice(line);
                 continue;
             };
             let key = read_token(token).map(|(key, _)| key);
             has_key |= key.is_some_and(|key| self.find(key).is_some());
             let value = match self.open_one(name, token) {
-                Err(e) if as_whole(text) || e.is("no_key") && self.all.iter().any(|name| Some(name.as_bytes()) == key) => return Err(e),
+                Err(e) if e.is("no_key") && self.all.iter().any(|name| Some(name.as_bytes()) == key) => return Err(e),
                 Err(e) => {
+                    let value = match here.get(name).map(Vec::as_slice) {
+                        None => stand_in(name),
+                        Some(values) if values.contains(&&*stand_in(name)) => stand_in(name),
+                        Some([value]) if is_name(name) => value.to_vec(),
+                        _ => return Err(e),
+                    };
                     lacks = lacks.or(Some(e).filter(|e| e.is("no_key")));
-                    stand_in(name)
+                    value
                 }
                 Ok(value) => value,
             };
@@ -224,39 +247,43 @@ impl Sealed<'_> {
     }
 }
 
-/// The names of which whoever writes this file says now that everybody may read their values. What was said
-/// `before` only counts for the values from then: somebody else may have said it, and wait for a real one. Nor
-/// does it ever open what is sealed.
-fn said<'a>(text: &'a [u8], before: &[u8]) -> HashSet<&'a [u8]> {
-    if as_whole(before) {
-        return HashSet::new();
+/// The names with their values of which whoever writes this file says that everybody may read them, in a comment
+/// such as `# public: PORT=3000`. The value has to stand there as well: the comment may come from somebody who
+/// waits for the next one. Of several for one name, somebody could be trying which one it is.
+pub(crate) fn said(text: &[u8]) -> HashMap<&[u8], &[u8]> {
+    let parts = parts(text);
+    let real: HashSet<_> = parts.iter().filter_map(|(name, value)| Some((*name, plain(value)?))).filter(|(_, value)| !is_placeholder(value)).collect();
+    let mut said = HashMap::<_, HashSet<_>>::new();
+    for (name, value) in parts.iter().filter(|(name, _)| *name == COMMENT).filter_map(|(_, line)| public(line)) {
+        said.entry(name).or_default().insert(value);
     }
-    let known = parts(before).into_iter().filter_map(|(name, value)| if name == COMMENT { public(value) } else { value.starts_with(SEALED).then_some(name) });
-    let known: HashSet<_> = known.collect();
-    let said = parts(text).into_iter().filter(|(name, _)| *name == COMMENT).filter_map(|(_, value)| public(value));
-    said.filter(|name| !known.contains(name)).collect()
+    said.into_iter().filter(|(_, values)| values.len() == 1).flat_map(|(name, values)| values.into_iter().map(move |value| (name, value))).filter(|pair| real.contains(pair)).collect()
 }
 
-/// Whether a value may stand there for everybody. None with a line break in it: something that is added to the
-/// file later could get into it, and some readers find a name behind one.
-fn is_open(name: &[u8], value: &[u8], said: &HashSet<&[u8]>) -> bool {
-    let is_line = !value.contains(&b'\n') && !value.trim_ascii_end().contains(&b'\r');
-    is_line && match name {
+/// What `# public: PORT=3000` says, wherever it stands: lines that are merged don't stay next to each other.
+fn public(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let line = Some(line.trim_ascii_end()).filter(|line| !line.contains(&b'\r'))?;
+    let said = line.trim_ascii_start().strip_prefix(COMMENT)?.trim_ascii_start().strip_prefix(b"public:")?;
+    assignment(said).map(|(name, value)| (name, value.trim_ascii()))
+}
+
+/// Whether a value may stand there for everybody.
+pub(crate) fn is_open(name: &[u8], value: &[u8], said: &HashMap<&[u8], &[u8]>) -> bool {
+    let is_said = |(name, value): (&[u8], &[u8])| said.get(name) == Some(&value);
+    match name {
         b"" => false,
-        COMMENT => public(value).is_some(),
-        name => is_placeholder(value) || is_in_browsers(name) || said.contains(name),
+        COMMENT => public(value).is_some_and(is_said),
+        name => is_placeholder(value) || plain(value).is_some_and(|value| is_in_browsers(name) || is_said((name, value))),
     }
 }
 
-/// The name in `# public: PORT`, which keeps the value of PORT in the open. It says the name, because lines
-/// that are merged don't stay next to each other.
-fn public(line: &[u8]) -> Option<&[u8]> {
-    let line = line.trim_ascii_end();
-    if line.contains(&b'\r') {
-        return None;
-    }
-    let name = line.trim_ascii_start().strip_prefix(COMMENT)?.trim_ascii_start().strip_prefix(b"public:")?.trim_ascii();
-    is_name(name).then_some(name)
+/// A value that is one text and nothing else. Behind a space, a `#` or a `;` somebody may have put an old key or
+/// the next variable, and a quote that doesn't end takes in what somebody adds to the file later.
+fn plain(value: &[u8]) -> Option<&[u8]> {
+    let text = value.trim_ascii();
+    let inside = b"\"'`".iter().find_map(|quote| text.strip_prefix(&[*quote])?.strip_suffix(&[*quote]));
+    let is_bad = |c: &u8| b"\"'`\\".contains(c) || c.is_ascii_control() || inside.is_none() && b" #;".contains(c);
+    (!value.contains(&b'\n') && !inside.unwrap_or(text).iter().any(is_bad)).then_some(text)
 }
 
 /// What frameworks build into the page that every visitor gets.
@@ -265,12 +292,12 @@ fn is_in_browsers(name: &[u8]) -> bool {
 }
 
 /// Whether a file may leave a computer: nothing can be read in it that couldn't be read `before`, except
-/// what somebody says now is for everybody.
+/// what somebody says is for everybody.
 pub fn is_sealed(text: &[u8], before: &[u8]) -> bool {
     fn bare<'a>((name, value): (&'a [u8], &'a [u8])) -> (&'a [u8], &'a [u8]) {
         (name, value.trim_ascii_end())
     }
-    let (said, before): (_, HashSet<_>) = (said(text, before), parts(before).into_iter().map(bare).collect());
+    let (said, before): (_, HashSet<_>) = (said(text), parts(before).into_iter().map(bare).collect());
     parts(text).into_iter().all(|(name, value)| {
         let token = value.strip_prefix(if name == COMMENT { COMMENT } else { b"" }).unwrap_or(value);
         read_token(token).is_some() || is_open(name, value, &said) || before.contains(&bare((name, value)))
@@ -333,10 +360,16 @@ pub fn opened(text: &[u8], before: &[u8]) -> Vec<String> {
 pub fn merge(base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
     // What looks like a name in the middle of a value is none. And one that is new may not have ended yet.
     let is_torn = |text: &[u8]| parts(text).iter().any(|(_, value)| value.contains(&b'\n'));
-    if [base, yours, trunk].into_iter().any(is_torn) {
+    if [base, yours, trunk].into_iter().any(|text| is_torn(text) || as_whole(text)) {
         return None;
     }
     let (base, yours, theirs) = (named_lines(base)?, named_lines(yours)?, named_lines(trunk)?);
+    // Those without a name belong together, such as the lines of a key. So only one side may touch them.
+    let nameless = match [&base, &yours, &theirs].map(|side| nameless(side)) {
+        [base, yours, theirs] if yours == base || yours == theirs => theirs,
+        [base, yours, theirs] if theirs == base => yours,
+        _ => return None,
+    };
     let [in_base, in_yours, in_trunk] = [&base, &yours, &theirs].map(|side| side.iter().copied().collect::<HashMap<_, _>>());
     // What is new comes behind what it comes behind on this side, with an empty line if it has one there.
     let mut new: HashMap<_, Vec<&[u8]>> = HashMap::new();
@@ -370,10 +403,11 @@ pub fn merge(base: &[u8], yours: &[u8], trunk: &[u8]) -> Option<Vec<u8>> {
     if !text.is_empty() && (trunk.is_empty() || trunk.ends_with(b"\n")) {
         text.push(b'\n');
     }
-    (!is_torn(&text)).then_some(text)
+    (!is_torn(&text) && named_lines(&text).is_some_and(|lines| self::nameless(&lines) == nameless)).then_some(text)
 }
 
-/// A line without its end, under its name. A comment is its own name, and may be there several times.
+/// A line without its end, under its name, and the how manyth with that name it is. A comment or a line without a
+/// name is its own.
 type Line<'a> = ((&'a [u8], usize), &'a [u8]);
 const EMPTY: (&[u8], usize) = (b"", 0);
 
@@ -384,15 +418,23 @@ fn named_lines(text: &[u8]) -> Option<Vec<Line<'_>>> {
         if line.trim_ascii().is_empty() {
             return Some((EMPTY, line));
         }
-        let name = if line.starts_with(COMMENT) { line } else { assignment(line)?.0 };
+        let name = assignment(line).filter(|_| !is_comment(line)).map_or(line, |(name, _)| name);
         let again = seen.entry(name).and_modify(|again| *again += 1).or_default();
-        (*again == 0 || name == line).then_some(((name, *again), line))
+        (!is_marker(line)).then_some(((name, *again), line))
     }).collect::<Option<Vec<_>>>()?;
     (all.len() <= MOST_LINES).then_some(all)
 }
 
+fn nameless<'a>(lines: &[Line<'a>]) -> Vec<&'a [u8]> {
+    lines.iter().filter(|((name, _), line)| name == line && !line.is_empty() && !is_comment(line)).map(|(_, line)| *line).collect()
+}
+
+fn is_comment(line: &[u8]) -> bool {
+    line.trim_ascii_start().starts_with(COMMENT)
+}
+
 /// Whether a file has no lines of its own, and all of it is one sealed text.
-pub(crate) fn as_whole(text: &[u8]) -> bool {
+pub fn as_whole(text: &[u8]) -> bool {
     text.starts_with(SEALED) && !text.contains(&b'\n')
 }
 
@@ -418,7 +460,7 @@ fn rewrite<'a>(text: &'a [u8], mut value: impl FnMut(&'a [u8], &'a [u8], &mut Ve
         let mut took = line.len();
         if line.trim_ascii().is_empty() || is_marker(line) {
             out.extend_from_slice(line);
-        } else if line.trim_ascii_start().starts_with(COMMENT) {
+        } else if is_comment(line) {
             value(COMMENT, line, &mut out);
         } else if let Some((name, first)) = assignment(line).filter(|(_, first)| had_name || !is_end(first)) {
             had_name = true;
@@ -428,7 +470,8 @@ fn rewrite<'a>(text: &'a [u8], mut value: impl FnMut(&'a [u8], &'a [u8], &mut Ve
             value(name, &rest[begin..took], &mut out);
         } else {
             had_name = false;
-            value(b"", line, &mut out);
+            took = size_of_value(rest);
+            value(b"", &rest[..took], &mut out);
         }
         rest = &rest[took..];
         if let Some(after) = rest.strip_prefix(b"\n") {
@@ -440,7 +483,7 @@ fn rewrite<'a>(text: &'a [u8], mut value: impl FnMut(&'a [u8], &'a [u8], &mut Ve
 }
 
 /// The names in a text with their values, as `rewrite` finds them.
-fn parts(text: &[u8]) -> Vec<(&[u8], &[u8])> {
+pub(crate) fn parts(text: &[u8]) -> Vec<(&[u8], &[u8])> {
     let mut parts = vec![];
     rewrite(text, |name, value, _| parts.push((name, value)));
     parts
@@ -466,47 +509,60 @@ fn assignment(line: &[u8]) -> Option<(&[u8], &[u8])> {
     (is_name(name) && !is_end).then_some((name, value))
 }
 
-fn is_name(text: &[u8]) -> bool {
+pub(crate) fn is_name(text: &[u8]) -> bool {
     text.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') && text.iter().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c))
 }
 
-/// How long a value is. In quotes or with a backslash it goes on in the next line. Where it isn't certain
-/// that it ends, all that follows belongs to it.
+/// How long a value is. One that is all in quotes may go on in the next line. Where it isn't certain that it
+/// ends, all that follows belongs to it: behind a quote that stays open, a `<<`, or a backslash.
 fn size_of_value(text: &[u8]) -> usize {
+    let line = end_of_line(text);
     let start = text.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
-    let quote = match text.get(start) {
-        Some(quote @ (b'"' | b'\'' | b'`')) => *quote,
-        _ => {
-            let end = end_of_line(text);
-            return if text[..end].trim_ascii_end().ends_with(b"\\") { text.len() } else { end };
-        }
-    };
-    let mut at = start + 1;
-    loop {
-        match text.get(at) {
-            None => return text.len(),
-            Some(c) if *c == quote => break,
-            Some(b'\\') if quote != b'\'' => at += 2,
-            Some(_) => at += 1,
+    let mut at = start;
+    while at < line {
+        match text[at] {
+            b'#' if at > 0 && text[at - 1].is_ascii_whitespace() => break,
+            b'<' if text[at..].starts_with(b"<<") => return text.len(),
+            b'\\' => at += 2,
+            b'"' | b'\'' | b'`' => {
+                let Some(close) = end_of_quote(text, at) else { return text.len() };
+                if close > line {
+                    let end = close + end_of_line(&text[close..]);
+                    let after = text[close + 1..end].trim_ascii();
+                    // The end of one value and the beginning of another look the same.
+                    return if at == start && (after.is_empty() || after.starts_with(COMMENT)) { end } else { text.len() };
+                }
+                at = close + 1;
+            }
+            _ => at += 1,
         }
     }
-    let end = at + end_of_line(&text[at..]);
-    let after = text[at + 1..end].trim_ascii();
-    // The end of one value and the beginning of another look the same.
-    if !text[..at].contains(&b'\n') || after.is_empty() || after.starts_with(COMMENT) { end } else { text.len() }
+    if text[..line].trim_ascii_end().ends_with(b"\\") { text.len() } else { line }
 }
 
-/// Whether this obviously stands where a value should be. Everybody may see that.
+/// Where the quote ends that begins at `start`. Between single ones, readers don't agree on what a backslash does.
+fn end_of_quote(text: &[u8], start: usize) -> Option<usize> {
+    let (quote, mut at) = (text[start], start + 1);
+    loop {
+        match *text.get(at)? {
+            c if c == quote => return (quote != b'\'' || text[at - 1] != b'\\').then_some(at),
+            b'\\' if quote != b'\'' => at += 2,
+            _ => at += 1,
+        }
+    }
+}
+
+/// Whether this obviously stands where a value should be. Everybody may see that, so in doubt it doesn't.
 pub fn is_placeholder(value: &[u8]) -> bool {
+    const WORDS: [&[u8]; 20] = [b"your", b"api", b"key", b"token", b"secret", b"password", b"id", b"url", b"here", b"client", b"access", b"project", b"user", b"name", b"value", b"host", b"database", b"app", b"the", b"goes"];
     let value = value.trim_ascii();
     let bare = b"\"'`".iter().find_map(|quote| value.strip_prefix(&[*quote])?.strip_suffix(&[*quote])).unwrap_or(value).to_ascii_lowercase();
-    let is_wordy = |text: &[u8]| text.iter().all(|c| c.is_ascii_alphabetic() || b" _-".contains(c));
-    let ends = [&b"here"[..], b"key", b"token", b"secret", b"password", b"id", b"url"];
+    let is_known = |text: &[u8]| text.split(|c| b" _-".contains(c)).all(|word| WORDS.contains(&word));
     [STAND_IN, ANEW].contains(&&*bare)
         || bare.is_empty()
         || bare.len() > 2 && bare.iter().all(|c| b"x.*".contains(c))
-        || bare.strip_prefix(b"<").and_then(|rest| rest.strip_suffix(b">")).is_some_and(is_wordy)
-        || bare.strip_prefix(b"your").is_some_and(|rest| is_wordy(rest) && ends.iter().any(|end| rest.ends_with(end)))
+        || bare.strip_prefix(b"<").and_then(|rest| rest.strip_suffix(b">")).is_some_and(is_known)
+        || bare.strip_prefix(b"your").is_some_and(|rest| !rest.is_empty()) && is_known(&bare)
 }
 
 #[cfg(test)]
@@ -528,6 +584,13 @@ mod tests {
         keys(&[1]).seal(true, plain.as_bytes(), b"").unwrap()
     }
 
+    /// One line of a sealed file with the last digit changed.
+    fn damage(sealed: &[u8], start: &str) -> String {
+        let sealed = text(sealed.to_vec());
+        let line = sealed.lines().find(|line| line.starts_with(start)).unwrap();
+        sealed.replace(line, &format!("{}{}", &line[..line.len() - 1], if line.ends_with('0') { "1" } else { "0" }))
+    }
+
     /// Whatever changes here can't open what lies in people's projects.
     #[test]
     fn what_was_sealed_long_ago_opens() {
@@ -542,10 +605,10 @@ mod tests {
                 "sealed:c3aa92acb4d33aec11a6378479cea02b:6e9c018d3ea17a766339512423f02f53c1d4097ec08d22ef21b3be95f4347c4b257d870191a99d765069bd9facb5e39f173197d3cdb54ea06732fecb\n",
                 "sealed:c3aa92acb4d33aec11a6378479cea02b:e313111efb0e8fdfa5a58c191de6b4438f8ddb90bf5d8d06e65ad9fc25d3cbc8b95e83b82ae6771f723bcf187da235f98f60d0e76f043cbf5e916990\n",
             )),
-            (false, "-----BEGIN PRIVATE KEY-----\nabc\n", "sealed:c3aa92acb4d33aec11a6378479cea02b:911f86d8775912d1ca985f5d4fe50bf45c08c624a1a406ccd1c9a005e8ca39104493ebace89fd0c0b87716125bbb03f75562be10c1270dba625f4bb9968c53ed6e15ceb5a94611fe6641be20063ca48cb1412b9a3a42cab15c718ffe"),
+            (false, "-----BEGIN PRIVATE KEY-----\nabc\n", "sealed:c3aa92acb4d33aec11a6378479cea02b:ce6292c9b9c9057e9278d28d6822f0a2731f9a79b08d7946a2fc5c52b39a9d1dcbc33191076bef39524cc0aa5725a3cbf55bac09fa0205785258d88cba04a12763dd4631451067283fcee3922f627fbd779fe96b58ace37916dac0d9"),
         ] {
             assert_eq!(text(keys(&[1]).seal(is_env, plain.as_bytes(), b"").unwrap()), sealed);
-            assert_eq!(text(keys(&[2, 1]).open(sealed.as_bytes()).unwrap()), plain);
+            assert_eq!(text(keys(&[2, 1]).open(sealed.as_bytes(), b"").unwrap()), plain);
         }
     }
 
@@ -553,16 +616,16 @@ mod tests {
     fn a_sealed_env_shows_its_names_and_nothing_else() {
         let plain = concat!(
             "# old: hunter2\n\nexport STRIPE_KEY = hunter2\r\n  DB_URL=\"postgres://a:hunter2@b\" # hunter2\nMULTI='-----BEGIN\nhunter2==\nhunter2=\n-----END'\n",
-            "EMPTY=\nWAS= # hunter2\nnew.name-x=your-key-here\nQUOTED=\"\"\nIT=it's hunter2\nODD=\"a\\\"hunter2\"b\nLAST=hunter2",
+            "EMPTY=\nWAS= # hunter2's\nnew.name-x=your-key-here\nQUOTED=\"\"\nODD=\"a\\\"hunter2\"b\nIT=it's hunter2\nLAST=hunter2",
         );
         let sealed = seal(plain);
         assert!(!text(sealed.clone()).contains("hunter2") && !text(sealed.clone()).contains("BEGIN"));
         assert_eq!(
             text(names(&sealed, b"")),
-            "\nexport STRIPE_KEY =sealed\n  DB_URL=sealed\nMULTI=sealed\nEMPTY=\nWAS=sealed\nnew.name-x=your-key-here\nQUOTED=\"\"\nIT=sealed\nODD=sealed\nLAST=sealed\n"
+            "\nexport STRIPE_KEY =sealed\n  DB_URL=sealed\nMULTI=sealed\nEMPTY=\nWAS=sealed\nnew.name-x=your-key-here\nQUOTED=\"\"\nODD=sealed\nIT=sealed\n"
         );
         assert!(is_sealed(&sealed, b"") && !is_sealed(plain.as_bytes(), b"") && in_the_open(&sealed).is_none());
-        assert_eq!(text(keys(&[1]).open(&sealed).unwrap()), plain);
+        assert_eq!(text(keys(&[1]).open(&sealed, b"").unwrap()), plain);
     }
 
     #[test]
@@ -570,19 +633,29 @@ mod tests {
         for (plain, seen) in [
             ("KEY=MIIEvg\nabcdef\ndGVzdA==\n", "KEY=sealed\nsealed\nsealed\n"), ("dGVzdDE=\nJBSWY3DPEHPK3PXP====\nk7f3q9x2m5p8=\n", "sealed\nsealed\nsealed\n"),
             ("A=\"b\nC=d\n", "A=sealed\n"), ("A='b\nc' d\nE=f\n", "A=sealed\n"), ("A=b\\\nc=d\n", "A=sealed\n"), ("{\n\"a\": \"b\"\n}", "sealed\nsealed\nsealed\n"), ("A=1\nA=2\n", "A=sealed\nA=sealed\n"),
-            ("KEY=MIIEvg\nabcdef\nabcd1234=\n\nA=\nB=1\nA=\n", "KEY=sealed\nsealed\nsealed\n\nsealed\nB=sealed\nA=\n"), ("<<<<<<< a\rA=b\n", "sealed\n"), ("KEY: 'MII\nx1bq='\n", "sealed\nsealed\n"),
-            ("VITE_A=\"b\nc\"\nVITE_B=c\n", "VITE_A=sealed\nVITE_B=c\n"), ("# public: A\nA=\"b\nc\"\n", "# public: A\nA=sealed\n"), ("VITE_A=b\rC=d\n", "VITE_A=sealed\n"),
-            ("A=# public: B\nB=c\n", "A=sealed\nB=sealed\n"), ("A=\"\n# public: B\n\"\nB=c\n", "A=sealed\nB=sealed\n"),
+            ("KEY=MIIEvg\nabcdef\nabcd1234=\n\nA=\nB=1\nA=\n", "KEY=sealed\nsealed\nsealed\n\nsealed\nB=sealed\nA=\n"), ("<<<<<<< a\rA=b\n", "sealed\n"), ("KEY: 'MII\nx1bq='\n", "sealed\n"),
+            ("VITE_A=\"b\nc\"\nVITE_B=c\n", "VITE_A=sealed\nVITE_B=c\n"), ("# public: A=\"b\nA=\"b\nc\"\n", "A=sealed\n"), ("VITE_A=b\rC=d\n", "VITE_A=sealed\n"),
+            ("A=# public: B=c\nB=c\n", "A=sealed\nB=sealed\n"), ("A=\"\n# public: B=c\n\"\nB=c\n", "A=sealed\nB=sealed\n"),
+            // Something may still belong to the value.
+            ("A=$'b\nc=1\n'\n", "A=sealed\n"), ("A=x\"b\nc=1\"\n", "A=sealed\n"), ("A='b\\'\nc=1'\n", "A=sealed\n"), ("A=\"b\"\"c\nd=1\"\n", "A=sealed\n"), ("A=b#'\nc=1'\n", "A=sealed\n"),
+            ("A=<<END\nc=1\nEND\n", "A=sealed\n"), ("A<<END\nc=1\nEND\n", "sealed\n"), ("{\"a\": \"b\nc=1\"}\n", "sealed\n"),
+            // And here it ends.
+            ("A=\"b\"'c'\nD=\"<<\"\nE=f # it's\nG=\\\"h\n", "A=sealed\nD=sealed\nE=sealed\nG=sealed\n"),
             ("\u{feff}A=b\n", "sealed\n"), ("1A=b\n", "sealed\n"), ("A B=c\n", "sealed\n"), ("=x\n", "sealed\n"), ("\0\u{1}\n", "sealed\n"), ("sealed:12345678:00\n", "sealed\n"), ("HOSTS=*\nROOT=.\n", "HOSTS=sealed\nROOT=sealed\n"),
         ] {
             let sealed = seal(plain);
             assert!(is_sealed(&sealed, b"") && !is_sealed(plain.as_bytes(), b""), "{plain:?}");
             assert_eq!(text(names(&sealed, b"")), seen);
-            // A line that isn't true is gone.
-            assert_eq!(text(keys(&[1]).open(&sealed).unwrap()), plain.strip_prefix("# public: A\n").unwrap_or(plain));
+            assert_eq!(text(keys(&[1]).open(&sealed, b"").unwrap()), plain);
         }
         let whole = keys(&[1]).seal(false, b"A=1\n", b"").unwrap();
-        assert_eq!((as_whole(&whole), names(&whole, b""), keys(&[1]).open(&whole).unwrap()), (true, b"sealed\n".to_vec(), b"A=1\n".to_vec()));
+        assert_eq!((as_whole(&whole), names(&whole, b""), keys(&[1]).open(&whole, b"").unwrap()), (true, b"sealed\n".to_vec(), b"A=1\n".to_vec()));
+        // Nobody can put one into another, also if it has a single line without a name.
+        for alone in [whole, seal("hunter2")] {
+            assert!(as_whole(&alone) && keys(&[1]).open(&alone, b"").is_ok());
+            assert_eq!(text(keys(&[1]).open(&[&alone[..], b"\nA=1\n"].concat(), b"").unwrap()), "sealed\nA=1\n");
+        }
+        assert!(keys(&[1]).open(seal("hunter2\n").trim_ascii_end(), b"").is_err_and(|e| e.is("damaged")));
         // Some readers find a name in here.
         assert!(!is_sealed(b"<<<<<<< yours: a\rA=hunter2\n", b"") && is_sealed(b"<<<<<<< yours: a b\n", b""));
     }
@@ -593,10 +666,10 @@ mod tests {
         let now = keys(&[1, 2]).seal(true, b"B=2\nA=3\n# c\n", &before).unwrap();
         let of = |text: &[u8], name: &str| String::from_utf8_lossy(text).lines().find(|line| line.starts_with(name)).unwrap().to_owned();
         assert!(of(&now, "B") == of(&before, "B") && of(&now, "#") == of(&before, "#") && of(&now, "A") != of(&before, "A"));
-        assert_eq!(keys(&[1, 2]).open(&now).unwrap(), b"B=2\nA=3\n# c\n");
+        assert_eq!(keys(&[1, 2]).open(&now, b"").unwrap(), b"B=2\nA=3\n# c\n");
         // Whoever only has the old key waits for the new one.
         let all = keys(&[1, 2]).here.into_iter().map(|key| key.name).collect();
-        assert!(keys(&[1]).of(all).open(&now).is_err_and(|e| e.is("no_key")));
+        assert!(keys(&[1]).of(all).open(&now, b"").is_err_and(|e| e.is("no_key")));
         let whole = keys(&[1]).seal(false, b"x", b"").unwrap();
         assert_eq!(keys(&[1, 2]).seal(false, b"x", &whole).unwrap(), whole);
     }
@@ -606,16 +679,15 @@ mod tests {
         let before = seal("A=1\nB=2\n");
         let token = text(before.clone()).lines().next().unwrap().to_owned();
         for data in ["A=sealed\nC=3\n".to_string(), format!("{token}\nC=3\n")] {
-            assert_eq!(keys(&[1]).open(&keys(&[1]).seal(true, data.as_bytes(), &before).unwrap()).unwrap(), b"A=1\nC=3\n");
+            assert_eq!(keys(&[1]).open(&keys(&[1]).seal(true, data.as_bytes(), &before).unwrap(), b"").unwrap(), b"A=1\nC=3\n");
         }
     }
 
     #[test]
     fn a_damaged_value_costs_only_itself() {
         let sealed = text(seal("A=1\nB=2\n# c\n"));
-        let last = sealed.lines().nth(1).unwrap();
-        let damaged = sealed.replace(last, &format!("{}{}", &last[..last.len() - 1], if last.ends_with('0') { "1" } else { "0" }));
-        let opened = keys(&[1]).open(damaged.as_bytes()).unwrap();
+        let damaged = damage(sealed.as_bytes(), "B");
+        let opened = keys(&[1]).open(damaged.as_bytes(), b"").unwrap();
         assert_eq!(text(opened.clone()), "A=1\nB=sealed\n# c\n");
         // And nobody makes it worse.
         assert_eq!(text(keys(&[1]).seal(true, &opened, damaged.as_bytes()).unwrap()), damaged);
@@ -625,12 +697,38 @@ mod tests {
         let nonsense = format!("sealed:{}:{}", "0".repeat(NAME), "0".repeat(120));
         let text_with = format!("{sealed}X={nonsense}\n{nonsense}\n#{nonsense}\n");
         assert!(is_sealed(text_with.as_bytes(), b""));
-        let opened = text(keys(&[1]).open(text_with.as_bytes()).unwrap());
+        let opened = text(keys(&[1]).open(text_with.as_bytes(), b"").unwrap());
         assert_eq!(opened, "A=1\nB=2\n# c\nX=sealed\nsealed\n# damaged\n");
         let more = text(keys(&[1]).seal(true, format!("{opened}C=3\n").as_bytes(), text_with.as_bytes()).unwrap());
         assert!(more.starts_with(&text_with), "{more}");
         for all in [format!("X={nonsense}\nA=\n"), nonsense] {
-            assert!(keys(&[1]).open(all.as_bytes()).is_err_and(|e| e.is("no_key")));
+            assert!(keys(&[1]).open(all.as_bytes(), b"").is_err_and(|e| e.is("no_key")));
+        }
+    }
+
+    /// What a program runs with is never replaced by the word that stands for it.
+    #[test]
+    fn what_is_here_stays_where_a_line_is_damaged() {
+        let (plain, here) = ("A=1\nB=2\n# c\nd\n", "B=old \r\nA=3\n# mine\ne\n");
+        let (sealed, nonsense) = (seal(plain), format!("B=sealed:{}:{}", "0".repeat(NAME), "0".repeat(120)));
+        let (b, sealed_b) = (damage(&sealed, "B"), text(sealed.clone()));
+        let other_key = sealed_b.replace(sealed_b.lines().nth(1).unwrap(), &nonsense);
+        for bad in [b.clone(), other_key] {
+            assert_eq!(text(keys(&[1]).open(bad.as_bytes(), here.as_bytes()).unwrap()), "A=1\nB=old \r\n# c\nd\n");
+            assert_eq!(text(keys(&[1]).open(bad.as_bytes(), b"A=3\n").unwrap()), "A=1\nB=sealed\n# c\nd\n");
+            // Nobody can tell which one it is.
+            assert!(keys(&[1]).open(bad.as_bytes(), b"B=1\nB=2\n").is_err());
+        }
+        // With the next edit everybody has one again.
+        let healed = keys(&[1]).seal(true, b"A=1\nB=old\n# c\nd\n", b.as_bytes()).unwrap();
+        assert_eq!(text(keys(&[1]).open(&healed, b"").unwrap()), "A=1\nB=old\n# c\nd\n");
+        // Those have no name to find them by.
+        for (start, stand_in) in [("#", "# damaged"), ("sealed", "sealed")] {
+            let bad = damage(&sealed, start);
+            assert!(keys(&[1]).open(bad.as_bytes(), here.as_bytes()).is_err_and(|e| e.is("damaged")));
+            for here in ["", "A=3\n", &format!("x\n# y\n{stand_in}\n")] {
+                assert!(text(keys(&[1]).open(bad.as_bytes(), here.as_bytes()).unwrap()).contains(stand_in));
+            }
         }
     }
 
@@ -644,6 +742,10 @@ mod tests {
         assert_eq!(in_the_open(&sealed).unwrap(), open);
         assert!(text(keys(&[1]).seal(true, b"PORT=3001\n", open).unwrap()).starts_with("PORT=sealed:"));
         assert!(is_sealed(&keys(&[1]).seal(true, b"export PORT=3000\n", open).unwrap(), open));
+        // What an older version left open for a comment with only the name in it: nobody loses it, or has to do something.
+        let old = b"# public: PORT\nPORT=3000\n";
+        let sealed = keys(&[1]).seal(true, b"# public: PORT\nPORT=3000\nKEY=hunter2\n", old).unwrap();
+        assert!(text(sealed.clone()).starts_with("# public: PORT\nPORT=3000\nKEY=sealed:") && is_sealed(&sealed, old));
         // Whoever has the hub could try them all like this.
         let guesses: String = (0..100).map(|n| format!("PIN={n}\n=======\n")).collect();
         assert!(text(keys(&[1]).seal(true, b"PIN=42\n", guesses.as_bytes()).unwrap()).starts_with("PIN=sealed:"));
@@ -652,23 +754,52 @@ mod tests {
     #[test]
     fn only_who_writes_a_value_says_that_everybody_may_read_it() {
         let of = |data: &str, before: &[u8]| text(names(&keys(&[1]).seal(true, data.as_bytes(), before).unwrap(), b""));
-        let open = "# public: PORT\nPORT=3000\nVITE_URL=x.org\nKEY=1\n";
-        assert_eq!(of(open, b""), "# public: PORT\nPORT=3000\nVITE_URL=x.org\nKEY=sealed\n");
-        // What was said before is only about the value from then. Somebody may have said it to get the next one.
-        assert_eq!(of("# public: PORT\nPORT=3000\nA=1\n", open.as_bytes()), "# public: PORT\nPORT=3000\nA=sealed\n");
-        for before in [open.into(), b"# public: PORT\n".to_vec(), b"# public: PORT\nPORT=paste it here\n".to_vec(), b"# public: PORT\nPORT=\n".to_vec(), seal("PORT=3000\n"), seal("# public: KEY\nPORT=2\n"), keys(&[1]).seal(false, b"{}", b"").unwrap()] {
-            assert_eq!(of("# public: PORT\nPORT=1\n", &before), "# public: PORT\nPORT=sealed\n");
-            assert!(!is_sealed(b"# public: PORT\nPORT=1\n", &before));
+        let open = "# public: PORT=3000\nPORT=3000\n#public:MOTTO = \"a b\"\nexport MOTTO = \"a b\"\nVITE_URL=x.org\nKEY=1\n";
+        let seen = open.replace("KEY=1", "KEY=sealed");
+        assert_eq!(of(open, b""), seen);
+        assert!(is_sealed(&seal(open), b""));
+        // Also if it was sealed before.
+        for before in [b"PORT=3000\n".to_vec(), seal("PORT=3000\nKEY=1\n"), seal("# public: PORT=3000\nPORT=1\n"), keys(&[1]).seal(false, b"{}", b"").unwrap()] {
+            assert_eq!(of(open, &before), seen);
         }
-        assert!(is_sealed(&keys(&[1]).seal(true, open.as_bytes(), b"").unwrap(), b""));
+        // Somebody may have said it to get the next value, and this is the next one.
+        let asks = ["# public: KEY\n", "# public: KEY=\n", "# public: KEY=paste it here\n", "# public: KEY=*\n", "# public: KEY=x\n# public: KEY=hunter2\n", "# public: KEY=sealed\n"];
+        for (ask, was) in asks.iter().flat_map(|ask| ["", "KEY=\n", "KEY=sealed\n", "KEY=paste it here\n"].map(|was| (ask, was))) {
+            for before in [format!("{ask}{was}").into_bytes(), seal(&format!("{ask}{was}")), vec![]] {
+                let now = keys(&[1]).seal(true, format!("{ask}KEY=hunter2\n").as_bytes(), &before).unwrap();
+                assert!(!in_the_open(&now).is_some_and(|open| parts(&open).contains(&(b"KEY", b"hunter2"))), "{ask:?} {was:?}");
+                assert!(!is_sealed(format!("{ask}KEY=hunter2\n").as_bytes(), &before));
+            }
+        }
+        // Who only sees the word doesn't open what it stands for.
+        let before = seal("KEY=hunter2\nVITE_A=b c\n");
+        let now = keys(&[1]).seal(true, b"# public: KEY=sealed\nKEY=sealed\nVITE_A=sealed\n", &before).unwrap();
+        assert_eq!(text(keys(&[1]).open(&now, b"").unwrap()), "# public: KEY=sealed\nKEY=hunter2\nVITE_A=b c\n");
         assert_eq!(names(&seal("# public: hunter2 !\n"), b""), b"");
+    }
+
+    #[test]
+    fn nothing_hides_behind_a_value_that_is_open() {
+        for name in ["VITE_A", "# public: A={}\nA"] {
+            for (value, is_open) in [
+                ("https://x.org/?a=1&b=2", true), ("\"a b # ; c\"", true), ("'x'", true), (" x ", true), ("x\r", true), ("ä", true),
+                ("https://x # old: hunter2", false), ("1; KEY=hunter2", false), ("1;KEY=hunter2", false), ("x#hunter2", false), ("x KEY=hunter2", false), ("x\tKEY=hunter2", false), ("\"x\" KEY=hunter2", false),
+                ("\"x\"KEY=\"hunter2\"", false), ("\"x\\\"KEY=hunter2", false), ("x'hunter2", false), ("x\rKEY=hunter2", false), ("x\\", false), ("\"", false),
+            ] {
+                let plain = format!("{}={value}\n", name.replace("{}", value.trim()));
+                let sealed = seal(&plain);
+                assert_eq!(sealed == plain.as_bytes(), is_open, "{plain:?}");
+                assert!(is_sealed(&sealed, b"") && is_sealed(plain.as_bytes(), b"") == is_open, "{plain:?}");
+                assert!(is_open || !text(sealed).contains("hunter2"), "{plain:?}");
+            }
+        }
     }
 
     /// Files as people and programs leave them, put together at random.
     fn some_env(next: &mut impl FnMut(usize) -> usize) -> Vec<u8> {
-        const PIECES: [&[u8]; 33] = [
+        const PIECES: [&[u8]; 36] = [
             b"A", b"B_2", b"=", b"=", b"=", b"\n", b"\n", b"\n", b"\r\n", b"\"", b"'", b"\\", b"#", b" ", b"export ", b"x", b"long value 0123456789 0123456789", b"your-key-here", b"sealed", b"sealed:", b"\xff\0", b"\t",
-            b"<<<<<<< yours: a\n", b"=======\n", b"A=1\n", b"# b\n", b"# public: A\n", b"VITE_C=", b"A=\"1\nB_2=2\"\n", b"B_2=\"", b"abcd1234=\n", b"\r", b"C=\n",
+            b"<<<<<<< yours: a\n", b"=======\n", b"A=1\n", b"# b\n", b"# public: A=1\n", b"VITE_C=", b"A=\"1\nB_2=2\"\n", b"B_2=\"", b"abcd1234=\n", b"\r", b"C=\n", b"<<", b";", b"VITE_C=1\n",
         ];
         (0..next(30)).flat_map(|_| PIECES[next(PIECES.len())]).copied().collect()
     }
@@ -682,11 +813,9 @@ mod tests {
                 let plain = some_env(&mut next);
                 let sealed = keys(&[1, 2]).seal(is_env, &plain, &before).unwrap();
                 assert!(is_sealed(&sealed, &before), "seed {seed}: {:?} {:?} {:?}", String::from_utf8_lossy(&plain), text(sealed), text(before));
-                let opened = keys(&[1, 2, 3]).open(&sealed).unwrap();
+                let opened = keys(&[1, 2, 3]).open(&sealed, b"").unwrap();
                 // That stands for the value that was there.
                 if !opened.windows(6).any(|part| part == STAND_IN) && !plain.windows(6).any(|part| part == STAND_IN) {
-                    // What says of a sealed value that it is public goes.
-                    let [opened, plain] = [&opened, &plain].map(|text| lines(text).into_iter().filter(|line| public(line).is_none()).collect::<Vec<_>>().concat());
                     assert_eq!(String::from_utf8_lossy(&opened), String::from_utf8_lossy(&plain), "seed {seed}");
                 }
                 assert_eq!(keys(&[1, 2, 3]).seal(is_env, &opened, &sealed).unwrap(), sealed, "seed {seed}");
@@ -699,7 +828,7 @@ mod tests {
     fn a_sealed_value_only_opens_with_its_key_under_its_name() {
         let sealed = text(seal("A=secret 1\nB=secret 2\n# c\n"));
         for other in [keys(&[2]), keys(&[])] {
-            assert!(other.open(sealed.as_bytes()).is_err_and(|e| e.is("no_key")));
+            assert!(other.open(sealed.as_bytes(), b"").is_err_and(|e| e.is("no_key")));
         }
         assert!(keys(&[]).seal(true, b"", b"").is_err_and(|e| e.is("no_key")));
         let token = |name: &str| sealed.lines().find_map(|line| line.strip_prefix(name)).unwrap();
@@ -707,7 +836,7 @@ mod tests {
             format!("A={}\n", token("B=")), format!("A={}\n", token("#")), format!("{}\n", token("A=")), format!("#{}\n", token("A=")),
             format!("A={}00\n", token("A=")), format!("A={}\n", &token("A=")[..100]), "A=sealed:\n".into(), format!("A={}0\n", token("A=")),
         ] {
-            let opened = keys(&[1]).open(bad.as_bytes());
+            let opened = keys(&[1]).open(bad.as_bytes(), b"");
             assert!(opened.as_ref().is_err_and(|e| e.is("damaged")) || ["A=sealed\n", "sealed\n", "# damaged\n"].contains(&&*text(opened.unwrap())), "{bad}");
         }
     }
@@ -722,10 +851,10 @@ mod tests {
 
     #[test]
     fn placeholders_open_nothing() {
-        for value in ["", " \"\" ", "your-key-here", "'YOUR_API_KEY'", "<your key>", "xxxx", "XXX", "...", "sealed", "your_openai_api_key", "****"] {
+        for value in ["", " \"\" ", "your-key-here", "'YOUR_API_KEY'", "<your key>", "<api-key>", "your password", "xxxx", "XXX", "...", "sealed", "****"] {
             assert!(is_placeholder(value.as_bytes()), "{value}");
         }
-        for value in ["changeme", "password", "test", "0", "false", "your-mom-2020-key", "yours", "sk_test_x", "<a1>", "3000", "*", ".", "x"] {
+        for value in ["changeme", "password", "test", "0", "false", "your-mom-2020-key", "yours", "your", "yourmonkey", "yoursecrettoken", "your-monkey-key", "<correct horse battery>", "<hunter2>", "<>", "sk_test_x", "<a1>", "3000", "*", ".", "x"] {
             assert!(!is_placeholder(value.as_bytes()), "{value}");
         }
     }
@@ -741,7 +870,7 @@ mod tests {
     }
 
     fn merged(base: &str, yours: &str, trunk: &str) -> Option<String> {
-        merge(&seal(base), &seal(yours), &seal(trunk)).map(|sealed| text(keys(&[1]).open(&sealed).unwrap()))
+        merge(&seal(base), &seal(yours), &seal(trunk)).map(|sealed| text(keys(&[1]).open(&sealed, b"").unwrap()))
     }
 
     #[test]
@@ -751,7 +880,20 @@ mod tests {
         assert_eq!(merged("", "Y=2\n", "T=3\n").unwrap(), "Y=2\nT=3\n");
         assert_eq!(merged("A=1\nB=2\nC=3\n", "A=1\nC=4\n", "A=5\nB=2\nC=3\n").unwrap(), "A=5\nC=4\n");
         assert_eq!(merged("# -\nA=1\n# -\n", "# -\nA=2\n# -\n", "# -\nA=1\n# -\nB=1\n").unwrap(), "# -\nA=2\n# -\nB=1\n");
-        for (base, yours, trunk) in [("A=1\n", "A=2\n", "A=3\n"), ("", "A=2\n", "A=3\n"), ("A=1\n", "", "A=3\n"), ("A=1\n", "A=2\n", ""), ("A=1\nA=2\n", "A=1\nA=3\n", "A=2\nA=2\n"), ("A=1\n", "{", "A=1\nB=1\n")] {
+        // What is odd in a file that was there before is in nobody's way.
+        for odd in ["A=1\nA=2\n", "\u{feff}A=1\n", "A: 1\n", "-----BEGIN\nabc=\nabc=\n-----END\n", "  # A=1\n"] {
+            assert_eq!(merged(odd, &format!("{odd}Y=2\n"), &format!("{odd}T=3\n")).unwrap(), format!("{odd}Y=2\nT=3\n"));
+            assert_eq!(merged("", odd, "T=3\n").unwrap(), format!("{odd}T=3\n"));
+        }
+        assert_eq!(merged("A=1\nA=2\n", "A=1\nA=3\n", "A=2\nA=2\n").unwrap(), "A=2\nA=3\n");
+        assert_eq!(merged("A: 1\n", "A: 2\n", "T=3\nA: 1\n").unwrap(), "A: 2\nT=3\n");
+        // Half of one key and half of another is none.
+        let key = |text: &str| format!("-----BEGIN\n{text}\n-----END\n");
+        for (base, yours, trunk) in [("".into(), key("a"), key("b")), (key("a"), key("b"), key("c")), (key("a"), [key("b"), key("a")].concat(), format!("{}B=1\n", key("a"))), ("A: 1\n".into(), "A: 2\n".into(), "A: 3\n".into())] {
+            let merged = merged(&base, &yours, &trunk);
+            assert!(merged.as_ref().is_none_or(|merged| merged.contains(&yours)), "{merged:?}");
+        }
+        for (base, yours, trunk) in [("A=1\n", "A=2\n", "A=3\n"), ("", "A=2\n", "A=3\n"), ("A=1\n", "", "A=3\n"), ("A=1\n", "A=2\n", ""), ("A=1\nA=2\n", "A=1\nA=3\n", "A=1\nA=4\n"), ("A=1\n", "{", "A=1\nB=1\n")] {
             assert_eq!(merged(base, yours, trunk), None, "{base:?} {yours:?} {trunk:?}");
         }
     }
@@ -795,7 +937,7 @@ mod tests {
     fn a_merge_never_puts_anything_into_a_value() {
         assert_eq!(merge(b"M=\"\nA=1\nB=2\"", b"M=\"\nA=1\nC=5\nB=2\"", b"M=\"\nA=1\nB=2\nD=3\""), None);
         assert_eq!(merge(b"A=1\n", b"A=1\nVITE_B=\"2", b"A=1\nC=3\n"), None);
-        const LINES: [&str; 14] = ["A=1\n", "B=2\n", "C=3\n", "VITE_D=4\n", "VITE_E=5\n", "\n", "# f\n", "M=\"\nA=1\n\"\n", "VITE_A=\"x\nB=2\n\"\n", "VITE_G=\"\n", "VITE_H=x\\\n", "VITE_G=\"", "VITE_H=x\\", "B=4"];
+        const LINES: [&str; 17] = ["A: 1\n", "x\n", "y\n", "A=1\n", "B=2\n", "C=3\n", "VITE_D=4\n", "VITE_E=5\n", "\n", "# f\n", "M=\"\nA=1\n\"\n", "VITE_A=\"x\nB=2\n\"\n", "VITE_G=\"\n", "VITE_H=x\\\n", "VITE_G=\"", "VITE_H=x\\", "B=4"];
         let mut merged = 0;
         for seed in 0..1000 {
             let mut next = random(seed);
@@ -827,14 +969,14 @@ mod tests {
         store.keep(new);
         let merge = |yours, trunk| merge_file(&store, ".env", Some(base), yours, trunk, &Options::default()).unwrap();
         let FileMerge::Text(Kind::Sealed, both) = merge(yours, trunk) else { panic!() };
-        let opened = text(keys(&[1]).open(&both.text).unwrap());
+        let opened = text(keys(&[1]).open(&both.text, b"").unwrap());
         assert!(is_sealed(&both.text, b"PORT=1\n") && ["A=hunter2\nB=1\n", "=======\n", "A=hunter3\n"].iter().all(|part| opened.contains(part)), "{opened}");
         assert_eq!((both.regions.len(), &*both.regions[0].trunk), (1, "A=sealed\n"));
         assert!(keys(&[1, 2]).seal(true, opened.as_bytes(), &both.text).unwrap() == both.text);
         assert!(matches!(merge(yours, whole), FileMerge::Binary));
         assert!(matches!(merge(base, more), FileMerge::Same(file) if file == more));
         let FileMerge::Text(Kind::Sealed, clean) = merge(more, trunk) else { panic!() };
-        assert_eq!((clean.regions.len(), text(keys(&[1]).open(&clean.text).unwrap())), (0, "PORT=1\nA=hunter3\nC=3\n".into()));
+        assert_eq!((clean.regions.len(), text(keys(&[1]).open(&clean.text, b"").unwrap())), (0, "PORT=1\nA=hunter3\nC=3\n".into()));
     }
 
     #[test]

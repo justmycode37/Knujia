@@ -2,6 +2,8 @@
 .talk, .say > div, .line { display: grid; grid-template-columns: minmax(0, 1fr); }
 .talk { gap: 1.75rem; width: 100%; max-width: 45rem; margin: 0 auto; }
 .say { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); gap: 0 1rem; } .say > div { gap: .5rem; }
+/* An answer stands below what it answers, its face below those words. */
+.say[style] { margin: -.75rem 0 0 calc(var(--deep) * 3.25rem); }
 .who { display: flex; align-items: baseline; gap: .5rem; margin-bottom: -.375rem; } .who small:last-child { margin-left: auto; white-space: nowrap; }
 .line { position: relative; justify-items: start; gap: .25rem; } .line > * { max-width: 100%; }
 .words { width: auto; max-width: 100%; margin: 0; line-height: inherit; overflow-wrap: anywhere; } .words > * + * { margin-top: .5rem; } .words pre { padding: .75rem 1rem; border-radius: 14px; } .words img { max-height: 24rem; border-radius: 14px; } .written { white-space: pre-wrap; }
@@ -45,7 +47,11 @@ summary { list-style: none; cursor: pointer; } summary::-webkit-details-marker {
 /* The only field */
 .shell { position: sticky; z-index: 7; bottom: 1.25rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; width: calc(100% - 2.25rem); max-width: 45rem; margin: 0 auto 1.25rem; padding: .4375rem; border-radius: 28px; }
 .shell.still { position: relative; bottom: auto; width: calc(100% - 5rem); max-width: 50rem; margin-bottom: 4rem; background: var(--surface); }
-.shell textarea { width: 100%; max-height: 40vh; padding: .5rem .5rem .5rem 1rem; resize: none; outline: 0; field-sizing: content; } .shell ::placeholder { color: var(--muted); opacity: 1; } .shell:has(textarea:focus-visible) { box-shadow: 0 0 0 2px var(--blue); } .glass:has(textarea:focus-visible) { box-shadow: var(--edge), var(--drop), 0 0 0 2px var(--blue); }
+.write { display: grid; } .write > * { grid-area: 1 / 1; width: 100%; padding: .5rem .5rem .5rem 1rem; } .write textarea { max-height: 40vh; resize: none; outline: 0; field-sizing: content; }
+/* The same words once more, unseen, and on top of each tag's words how it looks in a message. It hides them, so nothing shines through. */
+.tags { contain: size; align-self: stretch; overflow: hidden; color: transparent; white-space: pre-wrap; overflow-wrap: break-word; pointer-events: none; user-select: none; } .tags > span { position: relative; }
+.tags .at { position: absolute; inset: 50% 0 auto -2px; translate: 0 -50%; background: linear-gradient(var(--soft) 0 0), var(--raised); color: var(--text); } .tags .next { left: 1px; /* beside the caret */ } .tags .chosen { background: linear-gradient(rgba(1, 155, 255, .35) 0 0), var(--raised); }
+.shell ::placeholder { color: var(--muted); opacity: 1; } .shell:has(textarea:focus) { outline: 1px solid var(--here); outline-offset: -1px; }
 .shell .primary { width: 2.5rem; padding: 0; visibility: hidden; } .shell:has(textarea:valid) .primary { visibility: visible; } .shell svg:not(.mark svg, .me svg) { width: 1.25rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .to { grid-column: 1 / -1; display: flex; justify-content: space-between; padding: .25rem 1rem; color: var(--muted); font-size: .9375rem; } .to button { font-weight: 500; } .shell .trouble { grid-column: 1 / -1; margin: .25rem 1rem; text-align: left; }
 .pick { position: absolute; left: .5rem; bottom: calc(100% + .5rem); width: 18rem; max-width: calc(100% - 1rem); padding: .375rem; border-radius: 22px; background: var(--raised); box-shadow: var(--edge), var(--drop); }
@@ -56,4 +62,4 @@ body:has(> .glass) { display: flex; flex-direction: column; min-height: 100dvh; 
 /* The last words stand right above the field, and what is empty is above them. */
 #talk { flex: 1 0 auto; justify-content: flex-end; gap: 1.75rem; } #names { display: none; } #talk h2 { margin-top: 2rem; font-size: 1.75rem; } #talk .quiet .lead { margin-top: .5rem; }
 @media (scripting: none) { .shell, .reply { display: none; } }
-@media (max-width: 47.99rem) { dialog { padding: 1.25rem; } .shell { bottom: .625rem; width: calc(100% - 1.25rem); margin-bottom: .625rem; } .shell.still { width: calc(100% - 2.25rem); } .say { grid-template-columns: 1.75rem minmax(0, 1fr); gap: 0 .75rem; } .say > :is(.mark, .me) { font-size: 1.75rem; } .between > summary { gap: .75rem; } .cast { min-width: 1.75rem; } .between:has(+ .lately) > summary { padding-left: 2.5rem; } .lately .line { margin-left: 2.5rem; } }
+@media (max-width: 47.99rem) { dialog { padding: 1.25rem; } .shell { bottom: .625rem; width: calc(100% - 1.25rem); margin-bottom: .625rem; } .shell.still { width: calc(100% - 2.25rem); } .say { grid-template-columns: 1.75rem minmax(0, 1fr); gap: 0 .75rem; } .say[style] { margin-left: calc(var(--deep) * 1rem); } .say > :is(.mark, .me) { font-size: 1.75rem; } .between > summary { gap: .75rem; } .cast { min-width: 1.75rem; } .between:has(+ .lately) > summary { padding-left: 2.5rem; } .lately .line { margin-left: 2.5rem; } }

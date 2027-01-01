@@ -30,14 +30,14 @@ pub fn is_secret(dir: BorrowedFd, name: &str) -> bool {
 
 /// The paths in the list, under what `is_listed` looks for. What the project has and this computer can't
 /// open is among them: whatever lies there instead was never compared with it.
-pub fn listed(own: &Own) -> Result<HashMap<String, String>> {
+pub fn listed(own: &Own) -> knujia_core::Result<HashMap<String, String>> {
     let mut text = vec![];
     match own.file(LIST, OFlags::RDONLY) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         file => _ = file?.take(MOST + 1).read_to_end(&mut text)?,
     }
     if text.len() as u64 > MOST {
-        return Err(Error::other(format!("the list \"{LIST}\" is too long")));
+        return Err(Error::other(format!("the list \"{LIST}\" is too long")).into());
     }
     let text = String::from_utf8_lossy(&text);
     let sealed = List::read(own)?;

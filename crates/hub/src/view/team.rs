@@ -1,12 +1,16 @@
 //! Who makes a project: its people, each with their agents, and what each has contributed.
 
 use super::made::contributions;
-use super::{Face, Faces, Mood, workers};
+use super::{Face, Faces, Mood, first_line, short, workers};
 use crate::counts::Sum;
 use crate::project::Project;
 use crate::talk;
+use crate::rows::Message;
 use knujia_core::Result;
+use knujia_core::ids::MessageId;
 use knujia_core::objects::{Kind, walk};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 
 /// Agents nobody knows a person for are together, without one.
 #[derive(Debug, Default)]
@@ -16,8 +20,19 @@ pub struct Member {
     pub is_in: bool,
     /// With what their agents made, also those that have gone.
     pub sum: Sum,
+    /// How many changes of theirs landed on which day, the oldest first.
+    pub days: Vec<(i64, i64)>,
     /// Who is here: whoever is at work first, then whoever has made the most.
     pub agents: Vec<Own>,
+    /// What others have said to them and they haven't read, or asked them and they haven't answered, the newest first.
+    pub waits: Vec<Waits>,
+}
+
+#[derive(Debug)]
+pub struct Waits {
+    pub id: MessageId,
+    pub by: Face,
+    pub says: String,
 }
 
 #[derive(Debug)]
@@ -56,9 +71,11 @@ impl Project {
                 }
                 at
             };
-            let mut made: Vec<(usize, String, Sum)> = vec![];
-            for (person, name, sum) in contributions(&people, None)? {
-                made.push((find(person.as_deref()), name, sum));
+            let mut made: Vec<(usize, i64, Sum)> = vec![];
+            let mut by_agent: HashMap<String, i64> = HashMap::new();
+            for (person, name, day, sum) in contributions(&people, None)? {
+                made.push((find(person.as_deref()), day, sum));
+                *by_agent.entry(name).or_default() += sum.changes;
             }
             let at_work = workers(&people)?;
             let free = people.free(&at_work);
@@ -69,17 +86,34 @@ impl Project {
                 if owner.as_ref().is_some_and(|owner| !team.contains(owner)) {
                     continue;
                 }
-                let changes = made.iter().filter(|(_, name, _)| *name == face.name).map(|(.., sum)| sum.changes).sum();
+                let changes = by_agent.get(&face.name).copied().unwrap_or(0);
                 here.push((find(owner.as_deref()), Own { face, does, changes }));
             }
-            for (at, _, sum) in made {
-                let all = &mut members[at].sum;
-                (all.changes, all.added, all.removed) = (all.changes + sum.changes, all.added + sum.added, all.removed + sum.removed);
+            let mut days: Vec<BTreeMap<i64, i64>> = vec![BTreeMap::new(); members.len()];
+            for (at, day, sum) in made {
+                members[at].sum.add(sum);
+                *days[at].entry(day).or_default() += sum.changes;
             }
-            here.sort_by_key(|(_, own)| (own.does.is_empty(), std::cmp::Reverse(own.changes)));
+            for (member, days) in members.iter_mut().zip(days) {
+                member.days = days.into_iter().collect();
+                if let Some(person) = member.person.as_ref().filter(|_| member.is_in) {
+                    member.waits = waits(&people, &person.name)?;
+                }
+            }
+            here.sort_by_key(|(_, own)| (own.does.is_empty(), Reverse(own.changes)));
             here.into_iter().for_each(|(at, own)| members[at].agents.push(own));
-            members.sort_by_key(|m| std::cmp::Reverse(m.sum.changes));
+            members.sort_by_key(|m| Reverse(m.sum.changes));
             Ok(members)
         })
     }
+}
+
+fn waits(people: &Faces, person: &str) -> Result<Vec<Waits>> {
+    let view = people.view;
+    let unread = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = ?1 AND r.read IS NULL AND r.rank <= ?2 AND messages.sender NOT IN ('', ?1)";
+    let mut all: Vec<Message> = view.all(unread, (person, talk::rank::DIRECT))?;
+    all.extend(talk::waiting(view, person)?);
+    all.sort_by_key(|m| Reverse(m.id));
+    all.dedup_by_key(|m| m.id);
+    Ok(all.into_iter().map(|m| Waits { id: m.id, by: people.face(&m.sender, Mood::Waiting), says: short(first_line(&m.text), 120) }).collect())
 }

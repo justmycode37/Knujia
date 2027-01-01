@@ -33,7 +33,8 @@ pub struct Found {
     /// Links that are ignored, and ignored directories that programs know. Nobody hears of them, but programs go
     /// through them.
     pub links: BTreeSet<String>,
-    /// New files that nobody would take for secrets by their names.
+    /// Private keys that aren't what the snapshot has, because by their names nobody would take them for secrets. And
+    /// what is only for this person.
     pub secrets: Vec<String>,
 }
 
@@ -143,6 +144,9 @@ impl Look<'_> {
         }
         let ignores = |name: &str, kind: Option<Kind>| {
             let (path, seals) = (format!("{path}{name}"), self.seals && kind.is_some_and(|kind| kind != Kind::Link));
+            if seals && !ignored && is_mine(name) && is_secret(name) {
+                self.secret(path.clone());
+            }
             if ignored || is_reserved_name(name) || !(seals && is_env(&path)) && ignore.ignores(&path, kind.is_none()) {
                 return true;
             }
@@ -275,12 +279,12 @@ impl Look<'_> {
                 return if unchanged == entry { Seen::Same } else { Seen::Changed(unchanged) };
             }
         };
-        if entry.base.is_none() && is_private_key(name, &data) {
+        if entry.base != Some(file) && (self.seals || entry.base.is_none()) && is_private_key(name, &data) {
             if !self.seals {
                 self.leave_out(&path, SECRET);
                 return if entry.now.is_none() { Seen::Same } else { Seen::Changed(Entry { now: None, ..entry }) };
             }
-            self.secrets.lock().expect("nobody panics while holding this").push(path);
+            self.secret(path);
         }
         // Where a link leads is read so quickly that there is no need to remember how it looks.
         let settled = kind != Kind::Link && file.kind == kind && stat.mtime < self.settled && stat.ctime < self.settled;
@@ -289,6 +293,10 @@ impl Look<'_> {
             self.contents.lock().expect("nobody panics while holding this").insert(file.hash, data.into());
         }
         if entry.now == Some(now) { Seen::Same } else { Seen::Changed(Entry { now: Some(now), ..entry }) }
+    }
+
+    fn secret(&self, path: String) {
+        self.secrets.lock().expect("nobody panics while holding this").push(path);
     }
 
     fn leave_out(&self, path: &str, why: &str) {

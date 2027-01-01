@@ -47,7 +47,7 @@ fn makers(base: &str, made: &Made, is_in: bool) -> Html {
     // So many em, see made.css: whoever stands there without what is behind the one before, and the number.
     let wide = |all: usize, most: usize, each: f64| all.min(most) as f64 * each + if all > most { 3.5 } else { 0.0 } + 0.75;
     let (above, below) = (wide(people.len(), PEOPLE, 3.75), wide(agents, AGENTS, 2.375));
-    let line = |wide: f64, who: Html| html! { div aria-hidden="true" style=(format!("--wide:{wide:.1}")) { (who) } };
+    let line = |wide: f64, who: Html| html! { div class="pushed" aria-hidden="true" style=(format!("--wide:{wide:.1}")) { (who) } };
     let (people, all_agents) = (row(people, PEOPLE, PEOPLE + AGENTS, true), row(&made.agents, AGENTS, AGENTS, is_in));
     let all = html! {
         // One row, if that has room without anybody getting small.
@@ -64,7 +64,7 @@ fn makers(base: &str, made: &Made, is_in: bool) -> Html {
 }
 
 /// Each stands in front of the next one, so that nobody's eyes are covered: they are on the right.
-fn row(all: &[(Face, i64)], most: usize, front: usize, has_names: bool) -> Html {
+pub fn row(all: &[(Face, i64)], most: usize, front: usize, has_names: bool) -> Html {
     html! {
         @for (at, (face, n)) in all.iter().take(most).enumerate() { span title={ @if has_names { (face.name) ": " } (changed(*n)) } style={ "z-index:" (front - at) } { (look(face, "", None)) } }
         @if all.len() > most { small { "+" (count(all.len() - most)) } }
@@ -81,7 +81,7 @@ fn languages(all: &[Language]) -> Html {
     let shown: Vec<u64> = all.iter().filter(is_shown).map(|l| l.share).collect();
     let mut squares = share_out(100, &shown).into_iter();
     html! {
-        ul class="languages" aria-label="Languages" {
+        ul class="languages" data-key="languages" aria-label="Languages" {
             @for (n, l) in all.iter().enumerate() {
                 li style=(colour(all, n)) {
                     @for _ in 0..Some(l).filter(is_shown).and_then(|_| squares.next()).unwrap_or(0) { i {} }

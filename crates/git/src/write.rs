@@ -4,7 +4,7 @@ use crate::program::{Running, failure, local, spawn};
 use crate::{Change, Origin};
 use knujia_core::objects::{EMPTY_TREE, FileRef, Kind, Source, diff_trees};
 use knujia_core::sealed::in_the_open;
-use knujia_core::{Hash, Result};
+use knujia_core::{Error, Hash, Result};
 use std::collections::HashMap;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -41,7 +41,16 @@ impl Writer {
             Some((commit, tree)) => (format!("from {commit}\n"), tree),
             None => (String::new(), *EMPTY_TREE),
         };
-        let deltas = diff_trees(source, before, change.tree)?;
+        // Where nothing but names and placeholders stands in the open, Git keeps what it had: a file that others fill
+        // in, or none.
+        let is_empty = |file: FileRef| Ok::<_, Error>(in_the_open(&source.blob(file.hash)?).is_none());
+        let mut deltas = vec![];
+        for d in diff_trees(source, before, change.tree)? {
+            let is_sealed = d.after.is_some_and(|file| file.kind == Kind::Sealed);
+            if !is_sealed || !d.after.map_or(Ok(true), is_empty)? || !d.before.map_or(Ok(true), is_empty)? {
+                deltas.push(d);
+            }
+        }
         for file in deltas.iter().filter_map(|d| d.after) {
             if self.blobs.contains_key(&file.hash) {
                 continue;

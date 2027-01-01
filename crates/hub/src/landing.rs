@@ -198,7 +198,7 @@ fn outcome_of(ctx: &Ctx, handed: Reply) -> Result<Found> {
         (state, None) => reply! { "not_landed": format!("It {}.", what_happened(state, &detail)) }.and(told(state, &detail)),
     };
     if s.state != Landing::Open {
-        ctx.project.write(|tx| talk::settled(tx, &ctx.who.name, id))?;
+        ctx.project.write(|tx| talk::answered(ctx, tx, id))?;
     }
     Ok(Found { until: if soon { vec![Topic::Landing] } else { vec![] }, ..reply.into() })
 }

@@ -337,6 +337,21 @@ fn what_was_handed_over_and_read_goes_along_once() {
 }
 
 #[test]
+fn nobody_confirms_the_outcome_of_a_landing_that_got_lost() {
+    let w = World::elsewhere();
+    let agent = w.agent("ann");
+    write(&agent, "a", "1");
+    w.hub.state().leaves = true;
+    let answer = agent.call("land", json!({ "summary": "One", "why": "Because." })).unwrap();
+    assert_eq!(answer.reply.get("n"), Some(&json!(1)));
+    agent.handed_over(&answer.id);
+    w.hub.state().leaves = false;
+    agent.call("save", json!({})).unwrap();
+    let state = w.hub.state();
+    assert!(state.got == [answer.id.clone()] && !state.has_answered(&answer.id), "{:?}", state.got);
+}
+
+#[test]
 fn what_cannot_be_kept_is_said_and_stays() {
     let w = World::new();
     let agent = w.agent("ann");
@@ -714,12 +729,99 @@ fn a_hub_that_calls_an_old_key_the_newest_gets_nothing_sealed_with_it() {
 #[test]
 fn a_computer_without_the_projects_key_makes_no_second_one() {
     let w = World::new();
-    w.hub.state().keyring = vec![json!({ "key": "0123456789abcdef0123456789abcdef" })];
+    // Also one that knows less than the others do.
+    w.hub.state().keyring = vec![json!({ "key": "0123456789abcdef0123456789abcdef" }), json!({ "computer": "x" }), json!(1)];
     let ann = w.agent("ann");
     write(&ann, ".env", "PIN=hunter2\n");
     write(&ann, "a", "1");
-    let answer = ann.call("save", json!({})).unwrap();
-    assert_eq!(answer.reply.get("not_saved"), Some(&json!([".env: stays on this computer. It doesn't have the project's key yet"])));
-    assert_eq!((w.hub.files(), w.hub.state().keyring.len()), ([("a".into(), "1".into())].into(), 1));
+    // Somebody elsewhere waits for it, so it isn't only said once.
+    for _ in 0..2 {
+        let answer = ann.call("save", json!({})).unwrap();
+        assert_eq!(answer.reply.get("not_saved"), Some(&json!([".env: stays on this computer. It doesn't have the project's key yet"])));
+    }
+    assert_eq!((w.hub.files(), w.hub.state().keyring.len()), ([("a".into(), "1".into())].into(), 3));
     assert_eq!(on_disk(&ann)[".env"], "PIN=hunter2\n");
+}
+
+/// Drawn here, so that nobody takes this file for a leak.
+fn drawn(mut state: u64) -> String {
+    let mut letter = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        b"ABCDEFGHijklmnopqrSTUVWXyz0123456789+/abcdefghIJKLMNOPQRstuvwxYZ"[(state >> 58) as usize] as char
+    };
+    (0..40).map(|_| letter()).collect()
+}
+
+#[test]
+fn nothing_with_a_secret_in_it_leaves_the_computer() {
+    let w = World::new();
+    let (ann, bob) = (w.agent("ann"), w.agent("bob"));
+    let (key, mine) = (drawn(1), drawn(2));
+    write(&ann, ".env", &format!("KEY={key}\n"));
+    write(&ann, ".env.local", &format!("MINE={mine}\n"));
+    ann.call("save", json!({})).unwrap();
+    bob.call("save", json!({})).unwrap();
+
+    // A file with one stays, and the others go.
+    write(&bob, "a.js", &format!("// a\nconst key = \"{key}\";\n"));
+    write(&bob, "b.js", "1");
+    let not_saved = |answer: knujia_client::Answer| answer.reply.get("not_saved").map(|all| all[0].as_str().unwrap().to_string());
+    let said = not_saved(bob.call("save", json!({})).unwrap()).unwrap();
+    assert!(said.starts_with("a.js:2 has the value of KEY in it") && said.contains("Write KEY instead") && said.contains("\"# public: KEY=value\" into .env"), "{said}");
+    assert!(w.hub.files().contains_key("b.js") && !w.hub.files().contains_key("a.js"));
+    let error = bob.call("land", json!({ "summary": "s", "why": "w" })).unwrap_err();
+    assert!(error.is("gives_away") && error.message.starts_with("a.js:2 "), "{error:?}");
+
+    // Nor does anybody say one, in whatever form.
+    let encoded = std::process::Command::new("/usr/bin/base64").stdin(fs::File::open(ann.dir().join(".env")).unwrap()).output().unwrap().stdout;
+    for text in [format!("it is {key}!"), format!("http://a/?k={}", key.replace('+', "%2B").replace('/', "%2F")), String::from_utf8(encoded).unwrap()] {
+        for (command, args) in [("say", json!({ "text": text })), ("save", json!({ "note": text }))] {
+            let error = bob.call(command, args).unwrap_err();
+            assert!(error.is("gives_away") && error.message.contains("KEY"), "{error:?}");
+        }
+    }
+    assert!(ann.call("say", json!({ "text": mine })).unwrap_err().next[0].contains(".env.local"));
+    fs::write(bob.dir().join("proof.txt"), format!("KEY={key}")).unwrap();
+    assert!(bob.call("land", json!({ "summary": "s", "why": "w", "proof": "proof.txt" })).unwrap_err().is("gives_away"));
+    fs::remove_file(bob.dir().join("proof.txt")).unwrap();
+    for part in key.split(['+', '/']).chain(mine.split(['+', '/'])).filter(|part| part.len() > 7) {
+        assert!(!w.hub.state().heard.windows(part.len()).any(|there| there == part.as_bytes()), "{part}");
+    }
+
+    // It goes as soon as it can, and so does a value that everybody may read.
+    write(&bob, "a.js", "const key = process.env.KEY;");
+    write(&bob, ".env", &format!("KEY={key}\n# public: SITE={0}\nSITE={0}\n", drawn(3)));
+    write(&bob, "c.js", &drawn(3));
+    assert_eq!(not_saved(bob.call("land", json!({ "summary": "s", "why": "w" })).unwrap()), None);
+    assert!(w.hub.files()["a.js"].contains("process.env.KEY") && w.hub.files()["c.js"] == drawn(3));
+}
+
+#[test]
+fn a_value_that_the_project_has_in_the_open_may_stay_where_it_is() {
+    let w = World::new();
+    let key = drawn(4);
+    w.hub.edit("a.js", Some(&format!("\"{key}\"")));
+    let ann = w.agent("ann");
+    ann.call("save", json!({})).unwrap();
+    write(&ann, ".env", &format!("KEY={key}\n"));
+    write(&ann, "a.js", &format!("// so\n\"{key}\""));
+    assert_eq!(ann.call("save", json!({})).unwrap().reply.get("not_saved"), None);
+    assert_eq!(w.hub.files()["a.js"], format!("// so\n\"{key}\""));
+    assert!(w.hub.files()[".env"].starts_with("KEY=sealed:"));
+}
+
+#[test]
+fn a_secret_that_has_gone_to_another_file_with_other_lines_is_still_one() {
+    let w = World::new();
+    let (ann, key) = (w.agent("ann"), drawn(5));
+    write(&ann, ".env", &format!("KEY={key}\n"));
+    ann.call("save", json!({})).unwrap();
+    fs::remove_file(ann.dir().join(".env")).unwrap();
+    write(&ann, "config.txt", &format!("key: {key}\n"));
+    write(&ann, &format!("{key}.txt"), "1");
+    let reply = ann.call("save", json!({})).unwrap().reply;
+    let said = reply.get("not_saved").unwrap().to_string();
+    assert!(said.contains("config.txt:1 has the value of KEY") && said.contains("The name of a file has the value of KEY"), "{said}");
+    assert!(!w.hub.state().heard.windows(key.len()).any(|there| there == key.as_bytes()));
+    assert!(!w.hub.files().contains_key(".env"));
 }

@@ -58,7 +58,7 @@ pub struct Sum {
 }
 
 impl Sum {
-    fn add(&mut self, other: Sum) {
+    pub(crate) fn add(&mut self, other: Sum) {
         (self.changes, self.added, self.removed) = (self.changes + other.changes, self.added + other.added, self.removed + other.removed);
     }
 }
@@ -84,6 +84,14 @@ impl View<'_> {
     pub fn contributed(&self, since: i64, begins: Option<ChangeId>) -> Result<Vec<(Who, Sum)>> {
         let rows: Vec<(String, Option<String>, i64, i64, i64)> = self.rows(&format!("SELECT agent, person, {SUMS} AND kind <> 'import' GROUP BY agent, person ORDER BY agent, person"), (since, begins))?;
         Ok(rows.into_iter().map(|(name, person, changes, added, removed)| (Who { name, person }, Sum { changes, added, removed })).collect())
+    }
+}
+
+impl View<'_> {
+    /// The same for every day on which they landed something, each one's together and the oldest first.
+    pub fn contributed_by_day(&self, begins: Option<ChangeId>) -> Result<Vec<(Who, i64, Sum)>> {
+        let rows: Vec<(String, Option<String>, i64, i64, i64, i64)> = self.rows(&format!("SELECT agent, person, day, {SUMS} AND kind <> 'import' GROUP BY agent, person, day ORDER BY agent, person, day"), (0, begins))?;
+        Ok(rows.into_iter().map(|(name, person, day, changes, added, removed)| (Who { name, person }, day, Sum { changes, added, removed })).collect())
     }
 }
 

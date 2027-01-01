@@ -7,17 +7,17 @@
 }
 
 /* Everybody a little behind the one before, and a line in the colour of the page between them */
-.makers { container-type: inline-size; text-align: center; } .makers div { display: flex; justify-content: center; align-items: center; font-size: min(1rem, 100cqw / var(--wide)); }
-.makers span { display: flex; margin-right: -.75em; } .makers span:has(.me):has(+ span > .me) { margin-right: -1.25em; } .makers span:last-child { margin-right: 0; } .makers div + div { margin-top: .75rem; } .makers .me { font-size: 5em; } .makers .mark { font-size: 3.125em; } .makers small { margin-inline: .875em .5em; font-size: 1.125em; }
-.makers svg { overflow: visible; } .makers svg > path:first-child { stroke: var(--canvas); stroke-width: 6px; vector-effect: non-scaling-stroke; paint-order: stroke; }
+.makers { container-type: inline-size; text-align: center; } .pushed { display: flex; align-items: center; } .makers .pushed { justify-content: center; font-size: min(1rem, 100cqw / var(--wide)); }
+.pushed span { display: flex; margin-right: -.75em; } .pushed span:has(.me):has(+ span > .me) { margin-right: -1.25em; } .pushed span:last-child { margin-right: 0; } .makers .pushed + .pushed { margin-top: .75rem; } .pushed .me { font-size: 5em; } .pushed .mark { font-size: 3.125em; } .pushed small { margin-inline: .875em .5em; font-size: 1.125em; }
+.pushed svg { overflow: visible; } .pushed svg > path:first-child { stroke: var(--canvas); stroke-width: 6px; vector-effect: non-scaling-stroke; paint-order: stroke; }
 .makers p { margin-top: 1.25rem; font-size: 1rem; line-height: 1.4; color: var(--muted); } .makers b { font-weight: 600; color: var(--text); }
 
-/* A hundred squares, from top to bottom and then to the right, and below them the names. Both of a language are together, so one stands out with the other. */
-.languages { display: grid; grid-template-columns: repeat(20, 1fr); grid-auto-flow: column; gap: 2px; font-weight: 500; } .languages li { display: contents; }
-.languages i { background: var(--agent); }
-.languages p { grid-column: 1 / -1; display: flex; align-items: center; gap: .625rem; } .languages li:first-child p { margin-top: 1rem; } .languages p i { width: .75rem; } .languages small { margin-left: auto; font-size: 1rem; font-weight: 400; }
+/* A hundred squares, from top to bottom and then to the right, and below them the names. Both of a language are together, so one stands out with the other. Nothing lies between them that belongs to nobody, or they would flicker under the pointer: the air is inside of each. */
+.languages { display: grid; grid-template-columns: repeat(20, 1fr); grid-auto-flow: column; margin: 0 -1px; font-weight: 500; } .languages li { display: contents; }
+.languages i { padding: 1px; } .languages i::before { content: ""; display: block; background: var(--agent); }
+.languages p { grid-column: 1 / -1; display: flex; align-items: center; gap: .625rem; padding: 1px; } .languages li:first-child p { padding-top: 1rem; } .languages p i { width: .875rem; } .languages small { margin-left: auto; font-size: 1rem; font-weight: 400; }
 .languages li > * { transition: opacity .15s; } .languages:has(li:hover) li:not(:hover) > * { opacity: .2; }
-@media (prefers-color-scheme: dark) { .languages i { background: color-mix(in srgb, var(--agent) 92%, var(--canvas)); } }
+@media (prefers-color-scheme: dark) { .languages i::before { background: color-mix(in srgb, var(--agent) 92%, var(--canvas)); } }
 
 /* What its owner does once */
 .beside:has(.owners:only-child) { grid-template-columns: minmax(0, 1fr); }

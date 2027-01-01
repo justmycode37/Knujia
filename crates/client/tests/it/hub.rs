@@ -41,6 +41,8 @@ pub struct State {
     pub read: Vec<String>,
     /// The hub can't keep this one.
     pub refuses: Option<String>,
+    /// It goes away as soon as somebody waits for something.
+    pub leaves: bool,
     /// It says that everything belongs to whoever asks.
     pub lies: bool,
     /// Files that had another name before.
@@ -163,7 +165,10 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
                 state.desks.clear();
             }
             state.sizes.push(body.len());
-            state.heard.extend(&body);
+            // What one process says to another on the same computer has not left it.
+            if !path.starts_with("here/") {
+                state.heard.extend(&body);
+            }
             let answer = state.answer(&path, &headers, &body);
             if trouble == Some(Trouble::After) {
                 return None;
@@ -180,6 +185,11 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
 }
 
 impl State {
+    /// Whether a call had this id.
+    pub fn has_answered(&self, id: &str) -> bool {
+        self.calls.contains_key(id)
+    }
+
     fn answer(&mut self, path: &str, headers: &HashMap<String, String>, body: &[u8]) -> Result<Vec<u8>> {
         let json = |value: Value| Ok(serde_json::to_vec(&value)?);
         if path.is_empty() {
@@ -275,6 +285,9 @@ impl State {
             }
         };
         if request.desk.is_none() {
+            if self.leaves {
+                return Err(err!("used_up", "It is away.").status(503));
+            }
             if command == "start" {
                 // It waits, and meanwhile somebody lands something.
                 self.edit("while waiting", Some("1"));
@@ -292,7 +305,7 @@ impl State {
         }
         let along = some_of(&self.store, files.values().flatten().map(|f| f.hash).collect())?;
         // There is never anything to begin at once.
-        let later = command == "start";
+        let later = command == "start" || self.leaves;
         pack(&Response { reply, desk: Some(Move { workspace: Some(WorkspaceId(1)), tree, on: None, files, left_out }), later, ..Response::default() }, &along)
     }
 

@@ -342,7 +342,7 @@ impl Computers {
                 Why::Nobody | Why::Fails(_) if is_new => None,
                 Why::Nobody => {
                     let person = waits.authors.iter().map(|author| &*author.owner).find(|person| !person.is_empty()).unwrap_or("whoever owns the project");
-                    Some(format!("The check \"{check}\" waits for a computer of {person}. It goes on by itself when one is there. If the hub isn't on that computer, its person has to say yes first to what the check runs: they type knujia in the project's folder."))
+                    Some(format!("The check \"{check}\" waits for a computer of {person}. It goes on by itself when one is there. If the hub isn't on that computer, its person types knujia in the project's folder there."))
                 }
                 Why::Fails(computers) => Some(format!("On {} trunk fails the check \"{check}\", too, so it says nothing there about new work. Whoever works on that computer can find out what it lacks.", some(computers, 3))),
                 Why::Paused(name, pause) => pause.says(name),

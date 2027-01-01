@@ -84,7 +84,7 @@ fn says_fake(text: &[u8]) -> bool {
 }
 
 /// Not "xxxxxxxx", and not "abcdefgh1234".
-fn is_random(key: &[u8]) -> bool {
+pub(crate) fn is_random(key: &[u8]) -> bool {
     let mut seen = [false; 256];
     key.iter().for_each(|c| seen[*c as usize] = true);
     seen.iter().filter(|seen| **seen).count() >= 9 && !key.windows(5).any(|w| w.windows(2).all(|p| p[0].wrapping_add(1) == p[1]))

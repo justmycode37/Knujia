@@ -33,6 +33,8 @@ pub struct At<'a> {
     pub project: Option<&'a Found>,
     /// "", "team", or nothing for a page that has no bar. Outside of a project there are other ones.
     pub place: Option<&'a str>,
+    /// The page that this one lies below, and its name. If somebody came from another one of ours, the script leads there.
+    pub up: Option<(String, String)>,
     /// Where changes come from.
     pub live: Option<String>,
     /// Only what everybody may see says something about itself.
@@ -91,6 +93,7 @@ pub fn frame(page: &Page, at: &At) -> Html {
                         }
                     }
                 }
+                @if let Some((to, word)) = &at.up { a class="up glass" href=(to) aria-label={ "Back to " (word) } { span { (word) } } }
                 @if let Some(who) = at.who { a class="own" href={ "/" (who) } aria-current=[(at.place == Some("profile")).then_some("page")] { (me(who, "", Some("Your page"))) } }
                 // It may be somebody else's, so they hear of it wherever they are.
                 @if at.is_asked { p class="asked" { a class="glass" href="/account" { "Your account has a new passkey. Was that you?" } } }

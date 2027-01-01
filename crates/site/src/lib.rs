@@ -36,6 +36,7 @@ pub mod public;
 pub mod rules;
 mod reader;
 mod task;
+mod team;
 
 use axum::body::Bytes;
 use axum::extract::{Form, Path, Query, Request, State};
@@ -57,7 +58,7 @@ use knujia_hub::show::Visit;
 use knujia_hub::view::{self, Proof};
 use knujia_hub::{Caller, Hub, doors};
 use page::{At, Page, Says, frame, home};
-use pages::{Place, door, no_projects, projects};
+use pages::{Place, about_it, door, no_projects, projects};
 use reader::{Reader, reader};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -115,7 +116,7 @@ fn answer(status: StatusCode, page: &Page, at: &At) -> Response {
     (status, own, frame(page, at)).into_response()
 }
 
-const OUTSIDE: At = At { who: None, is_asked: false, project: None, place: None, live: None, says: None };
+const OUTSIDE: At = At { who: None, is_asked: false, project: None, place: None, up: None, live: None, says: None };
 
 /// Every page that says who looks at it begins with this.
 fn seen_by<'a>(hub: &Hub, who: Option<&'a str>) -> Result<At<'a>> {
@@ -150,7 +151,7 @@ async fn way_in(State(hub): State<Arc<Hub>>, Extension(Person(who)): Extension<P
     let Some(who) = who.filter(|_| hub.origin().is_some()) else { return answer(StatusCode::OK, &sign_in(&hub), &OUTSIDE) };
     // Anybody can make a link with any words in it.
     let found = ask(move || Ok(project.and_then(|project| hub.people.find(&project, Some(&who.name)).ok()))).await;
-    or_missing(found.map(|found| answer(StatusCode::OK, &coming::computer(found.map(|found| found.address()).as_deref()), &OUTSIDE)))
+    or_missing(found.map(|found| answer(StatusCode::OK, &coming::computer(found.map(|found| found.address()).as_deref()), &At { up: Some(("/account".into(), "Your account".into())), ..OUTSIDE })))
 }
 
 /// A link that signs somebody in. It asks first: anybody could have sent it, and it may be another person's.
@@ -175,7 +176,7 @@ async fn account(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>,
     if hub.origin().is_none() {
         return missing();
     }
-    or_missing(ask(move || Ok(answer(StatusCode::OK, &coming::account(&who.name, &hub.people.ways_in(&who.name)?, entry.id, &came), &OUTSIDE))).await)
+    or_missing(ask(move || Ok(answer(StatusCode::OK, &coming::account(&who.name, &hub.people.ways_in(&who.name)?, entry.id, &came), &At { up: Some((format!("/{}", who.name), who.name.clone())), ..OUTSIDE }))).await)
 }
 
 async fn invitation(State(hub): State<Arc<Hub>>, Extension(Person(who)): Extension<Person>, Path(code): Path<String>) -> Response {
@@ -316,8 +317,9 @@ async fn show(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, Exten
                 let project = hub.enter(&found)?;
                 let since = project.look(&who.name)?;
                 let mut page = pages::page(&project, &found, &who, &place, since, hub.origin().is_some())?;
-                if matches!(place, Place::Team) && found.role == Role::Owner && hub.origin().is_some() {
-                    page.parts.push(("invite", pages::invite(&found, &project.sealed()?)));
+                // Not live: a link that somebody is about to copy stays there.
+                if matches!(place, Place::Team) && found.role == Role::Owner {
+                    page.parts.insert(0, ("invite", if hub.origin().is_some() { team::invite(&found, &project.sealed()?) } else { team::alone_here() }));
                 }
                 Ok((page, since))
             };
@@ -327,7 +329,7 @@ async fn show(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, Exten
                 Err(e) => return Err(e),
             };
             let live = (!matches!(place, Place::Code(_) | Place::Fold(..) | Place::Pointed(..))).then(|| format!("{}/live?place={rest}&since={since}", home(&found)));
-            let at = At { project: Some(&found), place: (page.class != "room").then_some(place.word()), live, ..seen_by(&hub, Some(&who.name))? };
+            let at = At { project: Some(&found), place: (page.class != "room").then_some(place.word()), up: place.up(&home(&found)), live, ..seen_by(&hub, Some(&who.name))? };
             Ok(answer(StatusCode::OK, &page, &at))
         })
         .await,
@@ -371,7 +373,7 @@ async fn outside(hub: Arc<Hub>, who: Option<Extension<Caller>>, found: Found, pl
             page.title = format!("{} · {}", found.name, found.owner);
             let one = hub.people.one(&found, who)?;
             page.parts.insert(0, ("front", about::front(&one, who.is_some())));
-            Ok(answer(StatusCode::OK, &page, &At { place: Some("front"), says: says(&hub, found.address(), &one.says), ..seen_by(&hub, who)? }))
+            Ok(answer(StatusCode::OK, &page, &At { place: Some("front"), up: (!path.is_empty()).then(|| (home(&found), found.name.clone())), says: says(&hub, found.address(), &one.says), ..seen_by(&hub, who)? }))
         })
         .await,
     )
@@ -468,7 +470,7 @@ async fn may_forget(State(hub): State<Arc<Hub>>, Extension(who): Extension<Calle
         ask(move || {
             let a = what_goes(said, false);
             let page = forget::ahead(&found, &a, hub.enter(&found).and_then(|project| knujia_hub::forget::ahead(&project, &a)));
-            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("forget"), ..seen_by(&hub, Some(&who.name))? }))
+            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("forget"), up: Some(about_it(&home(&found))), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,
     )
@@ -540,7 +542,7 @@ async fn ahead(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, E
             let team = hub.people.team(found.id)?;
             let ahead = hub.enter(&found)?.ahead(past)?;
             let page = public::ahead(&found, &team, &ahead, past, seen, zone(now()));
-            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("public"), ..seen_by(&hub, Some(&who.name))? }))
+            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("public"), up: Some(about_it(&home(&found))), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,
     )
@@ -566,7 +568,7 @@ async fn rules_now(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller
     or_missing(
         ask(move || {
             let page = rules::now(&found, &*hub.enter(&found)?.rules()?);
-            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("rules"), ..seen_by(&hub, Some(&who.name))? }))
+            Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("rules"), up: Some(about_it(&home(&found))), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,
     )

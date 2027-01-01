@@ -7,7 +7,7 @@ mod chat;
 mod team;
 
 pub use chat::{About, Line, Part, Somebody, Talk};
-pub use team::{Member, Own};
+pub use team::{Member, Own, Waits};
 
 pub mod about;
 pub mod change;

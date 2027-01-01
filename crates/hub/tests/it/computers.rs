@@ -63,7 +63,7 @@ fn nobody_runs_the_work_of_others_and_its_author_hears_what_it_waits_for() {
     world.wait_for("the sentence", || world.project.no_checks(Some("ann")).is_some());
     assert_eq!(landed(&world).len(), 1);
     let says = world.project.no_checks(Some("ann")).unwrap();
-    assert_eq!(says, "The check \"test\" waits for a computer of eva. It goes on by itself when one is there. If the hub isn't on that computer, its person has to say yes first to what the check runs: they type knujia in the project's folder.");
+    assert_eq!(says, "The check \"test\" waits for a computer of eva. It goes on by itself when one is there. If the hub isn't on that computer, its person types knujia in the project's folder there.");
     // It is no news for anybody else.
     assert_eq!(world.project.no_checks(Some("cid")), None);
     assert!(ann.ok("show", json!({ "at": "ann" })).to_string().contains("waits for a computer"));

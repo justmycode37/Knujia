@@ -1,10 +1,12 @@
 //! The checks of the projects that have a folder on this computer run here, whatever hub they belong to.
 //!
 //! Whoever has a hub elsewhere chooses what it asks for, and could lie about whose work it is. So each command waits
-//! for one yes of this computer's person, and nothing runs unless something was handed in from here.
+//! for one yes of this computer's person, and nothing runs unless something was handed in or reviewed from here, or the
+//! person was here.
 
 use crate::connection::{Connection, QUIET, new_id};
 use crate::gate::Gate;
+use crate::guard::leaks;
 use crate::keeper::SLEEPS;
 use crate::known_token;
 use crate::local::{self, Config};
@@ -33,7 +35,7 @@ const WEEK: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// What the gate of a project elsewhere has to do with its checks.
 impl Gate {
-    /// Something was handed in from here, so this computer may soon have to try it out.
+    /// Something was handed in from here, or the person was here, so this computer may soon have to try something out.
     pub fn is_handed_in(&self) -> Result<()> {
         local::write_private(&self.beside("handed"), &now())
     }
@@ -246,6 +248,8 @@ impl Hub for Far {
     }
 
     fn news(&self, news: &News) -> Result<()> {
-        self.ask("news", "", &json!(news), THINK).map(drop)
+        // Checks get no `.env`, but nobody knows where else a program looks.
+        let news = serde_json::from_slice(&leaks(None)?.cover(&serde_json::to_vec(news)?))?;
+        self.ask("news", "", &news, THINK).map(drop)
     }
 }

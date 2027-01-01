@@ -1,5 +1,6 @@
 //! What people see of a project, without HTML.
 
+use super::storm::{Dice, storms};
 use super::world::World;
 use knujia_core::ids::*;
 use knujia_core::time::{Millis, now, worked};
@@ -304,12 +305,66 @@ fn what_is_for_people_stands_open_in_the_chat_and_the_rest_is_folded() {
     assert_eq!((among[0].names[0].0.as_str(), among[0].names[0].1.name.as_str(), &among[0].waits_for), ("opus-talk", "opus-talk", &vec![]));
     assert!(asked[0].is_for_me && !among[0].is_for_me && asked[0].waits_for == ["pat"], "{asked:?}");
     assert_eq!(answered[0].answers.as_ref().map(|(_, who, text)| (who.as_str(), text.as_str())), Some(("ann", "@pat Red or blue?")));
-    // What stands right above isn't quoted.
+    // Where it stands says what it answers, unless that is only one of several.
+    assert_eq!(answered[0].below, Some((1, "ann".into())));
     assert!(matches!(&first.parts[4], Part::Open(lines) if lines[0].answers.is_none()));
     assert!(answered[0].by.n.is_none() && asked[0].by.n.is_some() && asked[0].by.owner.is_none());
     // Whoever has looked has read it.
     let Part::Open(asked) = &talk("ann").parts[1] else { panic!() };
     assert!(asked[0].waits_for.is_empty() && !asked[0].is_for_me);
+}
+
+#[test]
+fn an_answer_stands_below_what_it_answers_and_the_newest_is_the_last() {
+    let world = World::new();
+    let [mut ann, mut pat] = [world.person("ann"), world.person("pat")];
+    let mut say = |who: usize, to: &str, text: &str| [&mut ann, &mut pat][who].ok("say", json!({ "to": to, "text": text }));
+    for (who, to, text) in [(0, "", "Tea?"), (1, "", "It rains."), (1, "M1", "Yes."), (0, "M2", "Much."), (0, "M3", "Green?"), (1, "M1", "Or coffee.")] {
+        say(who, to, text);
+    }
+    let drawn = || -> Vec<String> {
+        let parts = world.project.talk("pat", None).unwrap().parts;
+        parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).map(|l| {
+            assert!(l.answers.is_none(), "where it stands says it: {l:?}");
+            format!("{}{}", "> ".repeat(l.below.as_ref().map_or(0, |(deep, _)| *deep)), l.text)
+        }).collect()
+    };
+    assert_eq!(drawn(), ["It rains.", "> Much.", "Tea?", "> Yes.", "> > Green?", "> Or coffee."]);
+    say(0, "M4", "Still.");
+    assert_eq!(drawn(), ["Tea?", "> Yes.", "> > Green?", "> Or coffee.", "It rains.", "> Much.", "> > Still."]);
+}
+
+#[test]
+fn whatever_answers_what_nothing_of_the_chat_is_lost() {
+    for seed in storms() {
+        let world = World::new();
+        let mut all = [world.agent("ann"), world.agent("ben"), world.person("pat"), world.person("kim")];
+        all[0].save();
+        all[1].save();
+        let mut dice = Dice(seed);
+        let many = 30 + dice.roll(90) as i64;
+        for id in 1..=many {
+            let who = dice.roll(4);
+            let to = if id > 1 && dice.roll(3) > 0 { id - 1 - (dice.roll(id as usize - 1) as i64).min(dice.roll(40) as i64) } else { 0 };
+            let args = if to > 0 { json!({ "to": format!("M{to}"), "text": format!("Word {id}") }) } else { json!({ "text": format!("@{} word {id}", ["ben", "ann", "kim", "pat"][who]) }) };
+            // Whatever the hub refuses isn't there, and the rest is.
+            _ = all[who].call("say", args);
+        }
+        let talk = world.project.talk("pat", None).unwrap();
+        let lines: Vec<&Line> = talk.parts.iter().flat_map(|part| match part { Part::Open(lines) | Part::Between(lines) => lines }).collect();
+        let mut ids: Vec<i64> = lines.iter().map(|l| l.id.0).collect();
+        let newest = world.project.read(|view| view.value::<i64>("SELECT max(id) FROM messages", ())).unwrap().unwrap();
+        assert_eq!(ids.last(), Some(&newest), "seed {seed}: the newest is the last");
+        for (n, line) in lines.iter().enumerate() {
+            let Some((deep, who)) = &line.below else { continue };
+            // Going up, the first that is less deep is what it answers, up to where nothing is moved in any more.
+            let above = lines[..n].iter().rev().find(|l| l.below.as_ref().map_or(0, |(deep, _)| *deep) < *deep).unwrap();
+            assert!((1..=4).contains(deep) && (*deep == 4 || above.by.name == *who), "seed {seed}: {line:?} below {above:?}");
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (newest - ids.len() as i64 + 1..=newest).collect::<Vec<_>>(), "seed {seed}: each is there once");
+        assert_eq!(ids.len() as i64, newest.min(100), "seed {seed}");
+    }
 }
 
 #[test]
@@ -372,6 +427,7 @@ fn a_team_is_its_people_each_with_their_agents_and_what_they_made() {
     // Whoever is at work stands before whoever has made more.
     assert_eq!(drawn, [("mia", 3, 5, vec![("cam", "", 1)]), ("pat", 2, 12, vec![("bob", "Tidy up", 0), ("ann", "", 1)]), ("owner", 0, 0, vec![])]);
     assert!(members.iter().all(|m| m.person.as_ref().unwrap().n.is_none()));
+    assert_eq!(members[1].days, [(1, 2)], "ann's and gone's are pat's");
 }
 
 #[test]

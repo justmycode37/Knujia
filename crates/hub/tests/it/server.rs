@@ -238,6 +238,24 @@ fn contents_come_in_and_go_out() {
     assert_eq!(hub.post("/api/p/p/fetch", &ann, &json!({ "blobs": [Hash::of(b"three")] })).status, 404);
 }
 
+/// With a key in it that isn't real, nobody in the project could seal anything any more.
+#[test]
+fn the_keyring_takes_one_name_of_a_key_and_nothing_else() {
+    let hub = Running::new();
+    let ann = hub.agent("ann");
+    let send = |line: Value| hub.post("/api/p/p/keyring", &ann, &json!({ "after": 0, "line": line }));
+    let (first, second) = ("0123456789abcdef".repeat(2), "a".repeat(32));
+    for bad in [json!({ "x": 1 }), json!({ "key": "x" }), json!({ "key": first.to_uppercase() }), json!({ "key": format!("{first}0") }), json!({ "key": 1 }), json!({ "key": first, "x": 1 }), json!([1]), json!("x")] {
+        assert_eq!(send(bad.clone()).status, 400, "{bad}");
+        assert_eq!(send(json!(null)).json(), json!({ "lines": [] }));
+    }
+    for key in [&first, &second] {
+        assert_eq!(send(json!({ "key": key })).json(), json!({ "lines": [{ "key": first }] }));
+    }
+    assert_eq!(hub.post("/api/p/p/keyring", &ann, &json!({ "after": 1, "line": { "key": second } })).json(), json!({ "lines": [] }));
+    assert_eq!(send(json!(null)).json(), json!({ "lines": [{ "key": first }] }));
+}
+
 #[test]
 fn a_token_opens_only_its_own_door() {
     let hub = Running::new();

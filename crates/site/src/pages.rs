@@ -11,14 +11,16 @@ use crate::page::{Page, alone, count, day, home, lines, many, time};
 use crate::people::look;
 use crate::proof::stage;
 use crate::task::task;
+use crate::team::team;
 use knujia_core::Result;
 use knujia_core::ids::{ChangeId, MessageId, Ref, parse_ref};
+use knujia_core::reply::written_out;
 use knujia_core::time::{Millis, now, zone};
 use knujia_hub::people::{Place as Found, Role};
 use knujia_hub::show::Visit;
 use knujia_hub::view::about::is_document;
 use knujia_hub::view::task::Purpose;
-use knujia_hub::view::{Done, Face, Glance, Landed, Member, Since, Team, ToDo, Today};
+use knujia_hub::view::{Done, Face, Glance, Landed, Since, Team, ToDo, Today};
 use knujia_hub::{Caller, Project};
 use maud::{Html, html};
 
@@ -70,7 +72,19 @@ impl Place {
         }
     }
 
-    /// Its word in the bar, which is also the way back.
+    /// The page that it lies below. Those that the bar leads to lie below none.
+    pub fn up(&self, base: &str) -> Option<(String, String)> {
+        let today = (base.to_string(), "Today".to_string());
+        match self {
+            Place::Today | Place::Team | Place::Chat(_) => None,
+            Place::About(path) => (!path.is_empty()).then(|| about_it(base)),
+            Place::Fold(message, _) | Place::Pointed(message, _) => Some((format!("{base}/chat/{message}"), "Chat".into())),
+            Place::Thing(..) => Some(today),
+            Place::Code(path) => Some(path.rsplit_once('/').map_or(today, |(folder, _)| (Visit::address(base, &format!("{folder}/")), written_out(&format!("{folder}/"))))),
+        }
+    }
+
+    /// Its word in the bar.
     pub fn word(&self) -> &'static str {
         match self {
             Place::Today | Place::Thing(..) => "",
@@ -81,6 +95,11 @@ impl Place {
             Place::About(_) => "about",
         }
     }
+}
+
+/// What its owner does with a project as a whole begins there, and so do its documents.
+pub fn about_it(base: &str) -> (String, String) {
+    (format!("{base}/about"), "About".into())
 }
 
 /// "chat/M7/2" is the third of the things that M7 points at.
@@ -115,7 +134,7 @@ pub fn page(project: &Project, found: &Found, who: &Caller, place: &Place, since
         Place::Chat(at) => chat::page(project, &base, &who.name, *at),
         Place::Pointed(id, n) => chat::pointed(project, &base, *id, *n),
         Place::Fold(from, to) => chat::fold_page(project, &base, &who.name, *from, *to),
-        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "today", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?))], foot: None }),
+        Place::Team => Ok(Page { title: format!("Team · {}", project.name), class: "wide", own: &["numbers", "today", "made", "team", "door"], parts: vec![("team", team(found, &who.name, &project.members()?))], foot: None }),
         Place::About(path) => {
             let whole = format!("about/{path}");
             // A document is drawn. Anything else is there only if a folder has that name.
@@ -135,7 +154,7 @@ fn thing(project: &Project, base: &str, who: &str, id: &Ref) -> Result<Page> {
 }
 
 /// Somebody, and what there is to say about them.
-fn row(face: &Face, does: &str, changes: usize) -> Html {
+pub fn row(face: &Face, does: &str, changes: usize) -> Html {
     html! { li data-key=(face.name) { (look(face, "", None)) p { b { (face.name) } @if !does.is_empty() { small { (does) } } } @if changes > 0 { small { (count(changes)) span class="unseen" { (if changes == 1 { " change" } else { " changes" }) } } } } }
 }
 
@@ -183,7 +202,7 @@ fn at_work(team: &Team, waiting: &[ToDo]) -> Html {
 
 /// The first of them, and the others when somebody wants to see them. `whose` tells one such list of a
 /// page from another.
-fn some_of(rows: &[Html], few: usize, whose: &str) -> Html {
+pub fn some_of(rows: &[Html], few: usize, whose: &str) -> Html {
     let few = if rows.len() == few + 1 { few + 1 } else { few.min(rows.len()) };
     let shown = &rows[..rows.len().min(seen(rows.len()))];
     html! {
@@ -256,56 +275,6 @@ fn quiet(team: &Team) -> Html {
     alone(&figure, &html! { h1 { "Nothing has landed yet." } }, lead)
 }
 
-// --- Team ---
-
-fn team(found: &Found, who: &str, members: &[Member]) -> Html {
-    // Whose project it is stays in it. Others can go, or be sent.
-    let way_out = |m: &Member, name: &str| match found.role {
-        _ if !m.is_in || name == found.owner => None,
-        _ if name == who => Some(("leave", "Leave")),
-        Role::Owner => Some(("away", "Send away")),
-        _ => None,
-    };
-    html! {
-        h1 class="unseen" { "Team" }
-        @for m in members {
-            section data-key=[m.person.as_ref().map(|face| &face.name)] {
-                @if let Some(face) = &m.person {
-                    header class="member" {
-                        (look(face, "", None))
-                        h2 { (face.name) }
-                        @if let Some((to, word)) = way_out(m, &face.name) { form method="post" action={ (home(found)) "/" (to) } data-touch { input type="hidden" name="person" value=(face.name); button class="quiet-link" { (word) span class="unseen" { ": " (face.name) } } } }
-                        @if m.sum.changes > 0 { p { b { (many(m.sum.changes as usize, "change")) } " " (lines(m.sum.added, m.sum.removed)) } }
-                    }
-                }
-                (some_of(&m.agents.iter().map(|own| row(&own.face, &own.does, own.changes as usize)).collect::<Vec<_>>(), 2 * SIX, m.person.as_ref().map_or("", |face| &face.name)))
-            }
-        }
-    }
-}
-
-/// The link comes from the script, because it is a key.
-pub fn invite(found: &Found, sealed: &[String]) -> Html {
-    html! {
-        section class="invite" {
-            form data-door="invite" data-project=(found.address()) {
-                p class="lead" {
-                    "Whoever is in " (found.name) " reads all of it, also what was before, and can change what your agents run."
-                    @if !sealed.is_empty() { " They also get the values in " (some(sealed)) "." }
-                }
-                button class="primary" { "Invite somebody" }
-            }
-            div hidden {
-                p class="lead" { "Send this to them. It lets one person in, until " span data-until {} "." }
-                p class="line" { code {} }
-                button class="primary" data-copy { "Copy" }
-                form data-door="invite" data-project=(found.address()) data-another { button class="quiet-link" { "Another one, for somebody else" } }
-            }
-            p class="trouble" data-trouble role="alert" hidden {}
-        }
-    }
-}
-
 // --- Outside of a project ---
 
 /// Whoever is at work in a project stands on it.
@@ -314,7 +283,7 @@ pub fn projects(all: &[(Option<Glance>, Found)], who: &str) -> Page {
         h1 class="unseen" { "Your projects" }
         ul class="projects" { @for (glance, found) in all { li { (project(glance.as_ref(), found, who)) } } }
     };
-    Page { title: "Knujia".into(), class: "wide", own: &["first"], parts: vec![("projects", list)], foot: None }
+    Page { title: "Projects · Knujia".into(), class: "wide", own: &["first"], parts: vec![("projects", list)], foot: None }
 }
 
 fn project(glance: Option<&Glance>, found: &Found, who: &str) -> Html {

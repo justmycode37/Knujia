@@ -156,7 +156,8 @@ impl Gate {
         Ok(Gate { list: local::home()?.join("yes").join(&name[..32]), hub: hub.into(), hooks: Mutex::default() })
     }
 
-    /// Something else that is kept with the list, where no agent and no check can write.
+    /// Something else that is kept with the list. No check can write there, and no agent in a sandbox. One without a
+    /// sandbox runs as the person, so nothing on this computer could tell them apart.
     pub fn beside(&self, what: &str) -> PathBuf {
         self.list.with_extension(what)
     }

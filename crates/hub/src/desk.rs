@@ -16,7 +16,7 @@ use knujia_core::reply::some;
 use knujia_core::time::{self, now};
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// What is on an agent's disk, as far as the hub can keep it.
@@ -362,6 +362,9 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(
     let mut left_out = BTreeMap::new();
     let mut missing = vec![];
     let mut edits = Edits::new();
+    // What has only moved could be read before, or couldn't.
+    let gone = desk.edits.iter().filter(|(_, file)| file.is_none()).filter_map(|(path, _)| find(view, desk.tree, path).transpose());
+    let gone = gone.map(|file| Ok(file?.hash)).collect::<Result<HashSet<Hash>>>()?;
     for (path, file) in &desk.edits {
         if let Some(problem) = path_problem(path) {
             left_out.insert(path.clone(), format!("its name {problem}"));
@@ -393,9 +396,13 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(
             let (data, was) = (sent.cloned().map_or_else(|| view.blob(file.hash), Ok)?, find(view, desk.tree, path)?);
             let known = was.map_or_else(|| find(view, view.head()?.tree, path), |was| Ok(Some(was)))?;
             let can_be_read = match (file.kind, known) {
+                (Kind::Sealed, None) if gone.contains(&file.hash) => false,
                 (Kind::Sealed, _) => !is_sealed(&data, &was.map(|was| view.blob(was.hash)).transpose()?.unwrap_or_default()),
-                (_, Some(known)) => known.kind == Kind::Sealed,
-                (_, None) => is_secret(path) || is_private_key(path, &data),
+                (_, None) => !gone.contains(&file.hash) && (is_secret(path) || is_private_key(path, &data)),
+                (_, Some(known)) if known.kind == Kind::Sealed => true,
+                // Somebody may fill what was empty, or put a key where a word was.
+                (_, Some(known)) if is_secret(path) => !data.is_empty() && view.size(known.hash)? == 0,
+                (_, Some(known)) => is_private_key(path, &data) && !is_private_key(path, &view.blob(known.hash)?),
             };
             if can_be_read {
                 left_out.insert(path.clone(), "has secrets in it, and the hub only takes them sealed. If this computer doesn't do that by itself, its Knujia is too old: ask the person to install the newest one".into());

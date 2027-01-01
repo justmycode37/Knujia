@@ -67,17 +67,14 @@ pub fn about(project: &Project, base: &str, who: &str, thing: &Ref) -> Result<(V
 
 fn list(base: &str, who: &str, parts: &[Part], at: Option<MessageId>, lazy: bool) -> Html {
     let last = parts.iter().rposition(|part| matches!(part, Part::Between(_)));
-    // An exchange is known by what stands in front of it: that stays while it grows, and when another one begins.
-    let front = |i: usize| match i.checked_sub(1).map(|i| &parts[i]) {
-        Some(Part::Open(lines) | Part::Between(lines)) => format!("f-{}", lines[lines.len() - 1].id),
-        None => "f-".into(),
-    };
+    // An exchange is known by how it begins: that stays while it grows, and when another one begins. Only the first on the page loses its beginning.
+    let begin = |i: usize, lines: &[Line]| if i == 0 { "f-".into() } else { format!("f-{}", lines[0].id) };
     html! {
         ol class="talk" { @for (i, part) in parts.iter().enumerate() { @match part {
             Part::Open(lines) => (said(base, who, lines)),
             Part::Between(lines) => {
                 @let is_last = Some(i) == last;
-                li data-key=(front(i)) { @if is_last { (lately(base, who, lines, at, lazy)) } @else { (fold(base, who, lines, at.is_some_and(|id| lines.iter().any(|l| l.id == id)), lazy)) } }
+                li data-key=(begin(i, lines)) { @if is_last { (lately(base, who, lines, at, lazy)) } @else { (fold(base, who, lines, at.is_some_and(|id| lines.iter().any(|l| l.id == id)), lazy)) } }
             }
         } } }
     }
@@ -95,10 +92,10 @@ fn said(base: &str, viewer: &str, lines: &[Line]) -> Html {
         return html! { @for l in lines { li class="told" id=(l.id) data-key=(l.id) { div class="words document" { (words(base, l)) } small { (time(l.at)) } } } };
     }
     html! {
-        li class="say" data-key=(first.id) {
+        li class="say" data-key=(first.id) style=[first.below.as_ref().map(|(deep, _)| format!("--deep:{deep}"))] {
             (face(who, ""))
             div {
-                p class="who" { b { (who.name) } @if let Some(owner) = &who.owner { small { (owner) "’s" } } small { (time(first.at)) } }
+                p class="who" { b { (who.name) } @if let Some((_, whom)) = &first.below { span class="unseen" { " answers " (whom) } } @if let Some(owner) = &who.owner { small { (owner) "’s" } } small { (time(first.at)) } }
                 @for l in lines { (line(base, viewer, l)) }
             }
         }
@@ -250,7 +247,6 @@ pub fn pointed(project: &Project, base: &str, message: MessageId, n: usize) -> R
             },
             _ => (code),
         }
-        a class="back" href={ (base) "/chat/" (message) } { "What was said about it" }
     };
     Ok(Page { title: format!("{name} · {}", project.name), class: "wide", own: &["document", "code", "chat"], parts: vec![("place", shown)], foot: None })
 }
@@ -268,7 +264,10 @@ fn field(base: &str, about: Option<&Ref>) -> Html {
             ul class="pick" id="pick" role="listbox" aria-label="Whom you mean" hidden {}
             p class="to" hidden { span { "Reply to " b {} } button type="button" { "Don’t reply" } }
             input type="hidden" name="to" value=[about];
-            textarea name="text" rows="1" maxlength="20000" required placeholder=(hint) aria-label=(hint) role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="pick" {}
+            div class="write" {
+                textarea name="text" rows="1" maxlength="20000" required placeholder=(hint) aria-label=(hint) role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="pick" {}
+                div class="tags" aria-hidden="true" {}
+            }
             button class="primary" aria-label="Send" { svg viewBox="0 0 24 24" { path d="M12 19V5M6 11l6-6 6 6" {} } }
         }
     }

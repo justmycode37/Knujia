@@ -36,7 +36,7 @@ pub struct Mover<'a> {
     /// Whether secrets are sealed before they leave the directory.
     pub seals: bool,
     /// What was sealed. Only its owner gets to read it.
-    pub opened: &'a Blobs,
+    pub shut: &'a BTreeSet<String>,
     /// Where things went that were in the way.
     pub kept: &'a mut Option<PathBuf>,
     /// New files wait in `new`, under their path. What was taken away lies next to it, under the
@@ -188,7 +188,7 @@ impl Mover<'_> {
                 let mut way = Way::new(self.new);
                 way.make(files[0].0.1)?;
                 files.iter().map(|((i, path, file), data)| match way.to(path)? {
-                    Some((dir, name)) => Ok((*i, disk::create(dir, name, if self.opened.contains_key(&file.hash) { Kind::Sealed } else { file.kind }, data)?)),
+                    Some((dir, name)) => Ok((*i, disk::create(dir, name, if self.shut.contains(*path) { Kind::Sealed } else { file.kind }, data)?)),
                     None => fail!("damaged", "{} was deleted.", self.state.join(WAITING).display()),
                 }).collect::<Result<_>>()
             }).collect::<Result<_>>()?;

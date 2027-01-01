@@ -274,7 +274,7 @@ fn git_loses_what_stood_in_the_open_of_a_sealed_file_but_not_what_trunk_has_the_
     let mut ann = world.agent("ann");
     let keys = Keys::new(&[[1; 32]]);
     let mut sealed: Vec<Vec<u8>> = vec![];
-    for text in [format!("PORT=1\n# public: PORT\nKEY=hunter1\nNAME={WORD}\n# public: NAME\n"), "PORT=1\n# public: PORT\nKEY=hunter2\n".into(), "PORT=1\n# public: PORT\nKEY=hunter3\n".into()] {
+    for text in [format!("PORT=1\n# public: PORT=1\nKEY=hunter1\nNAME={WORD}\n# public: NAME={WORD}\n"), "PORT=1\n# public: PORT=1\nKEY=hunter2\n".into(), "PORT=1\n# public: PORT=1\nKEY=hunter3\n".into()] {
         let before = sealed.last().cloned().unwrap_or_default();
         sealed.push(keys.seal(true, text.as_bytes(), &before).unwrap());
     }

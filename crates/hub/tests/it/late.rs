@@ -224,3 +224,68 @@ fn what_somebody_said_arrives_also_if_nobody_knows_their_files_any_more() {
     let said: Vec<String> = world.project.read(|view| view.column("SELECT text FROM messages WHERE sender = 'ann'", ())).unwrap();
     assert!(said == ["Look at a.txt:1 please."] && told(&world).is_empty(), "{said:?}");
 }
+
+#[test]
+fn a_lost_answer_to_save_or_start_has_shown_nobody_what_collides() {
+    for lost in ["save", "start"] {
+        let world = World::with(&[("a.bin", "\0one\n"), ("b.txt", "b\n")]);
+        let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+        ann.start("One");
+        ben.start("Three");
+        let land = |summary: &str| json!({ "summary": summary, "why": "Because.", "more": true });
+        // What she has landed puts her work on top of his, and there it collides. Nobody says so.
+        ann.write("b.txt", "1\n");
+        world.check("sleep 0.1");
+        ben.write("a.bin", "\0ben\n");
+        ben.ok("land", land("Three"));
+        late(&world, &mut ann, "1", "land", land("One"), true).unwrap();
+        ann.write("a.bin", "\0ann\n");
+        late(&world, &mut ann, "2", "say", json!({ "text": "Well." }), true).unwrap();
+        let _line = world.line();
+        world.settled();
+        let never_seen = ann.lost("3", lost, json!({}));
+        assert!(never_seen.to_string().contains("a.bin"), "{lost}: {never_seen:#}");
+        if lost == "save" {
+            late(&world, &mut ann, "3", "save", json!({}), true).unwrap();
+        }
+        ann.write("a.bin", "\0ann again\n");
+        late(&world, &mut ann, "4", "land", land("Two"), true).unwrap();
+        world.settled();
+        assert_eq!(world.trunk()["a.bin"], "\0ben\n", "{lost}: {:#?}", told(&world));
+        let news = ann.news();
+        assert!(news.contains("land \"Two\"") && news.contains("a.bin"), "{lost}: {news}");
+    }
+}
+
+#[test]
+fn an_outcome_that_got_lost_is_still_news() {
+    for how in ["collided", "failed"] {
+        let world = World::with(&[("a.bin", "\0one\n"), ("b.txt", "b\n")]);
+        let (mut ann, mut ben) = (world.agent("ann"), world.agent("ben"));
+        ann.start("One");
+        ben.start("Three");
+        let land = |summary: &str| json!({ "summary": summary, "why": "Because.", "more": true });
+        // What ben lands passes, so the check says something about hers.
+        world.check("! grep -q ann a.bin");
+        ben.write(if how == "collided" { "a.bin" } else { "b.txt" }, "\0ben\n");
+        ben.ok("land", land("Three"));
+        ann.write("a.bin", "\0ann\n");
+        assert!(ann.lost("1", "land", land("One"))["handed_in"].is_string());
+        let _line = world.line();
+        world.settled();
+        // She was waiting for it. What she would have read says how it went, and stands there once.
+        let never_seen = ann.lost("1", "land", land("One"));
+        assert!(never_seen["not_landed"].is_string() && never_seen["news"].is_null(), "{how}: {never_seen:#}");
+        if how == "collided" {
+            ann.write("a.bin", "\0ann again\n");
+            let not = ann.ok("land", land("Two"));
+            assert!(not["not_landed"].as_str().is_some_and(|why| why.contains("came back before it")), "{not:#}");
+            assert_eq!(world.trunk()["a.bin"], "\0ben\n");
+        }
+        // By now it is clear that the answer isn't on its way any more.
+        world.project.write(|tx| tx.run("UPDATE receipts SET at = at - 20000", ()).map(drop)).unwrap();
+        let news = ann.news();
+        assert!(news.contains("\"One\" didn't land"), "{how}: {news}");
+        assert!(!ann.news().contains("didn't land"), "{how}");
+    }
+}

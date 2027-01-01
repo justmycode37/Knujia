@@ -8,7 +8,7 @@ use crate::doors::{self, need, nothing_here};
 use crate::hub::{Caller, Hub};
 use crate::open::Memory;
 use crate::people::{Identity, Need, Place, random, stranger};
-use crate::project::{Project, View};
+use crate::project::Project;
 use crate::team::Newcomer;
 use crate::whose::{MOST, whose};
 use crate::{Topic, back, db, desk, forget};
@@ -24,7 +24,7 @@ use knujia_core::time::Millis;
 use knujia_core::wire::{Blobs, Desk, KNOWN, On, Request as Asked, Response as Answered, pack, read, unpack};
 use knujia_core::{Error, Hash, Result, VERSION, err, fail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::io;
 use std::sync::Arc;
@@ -650,23 +650,28 @@ fn lost(project: &Project, body: &[u8]) -> Result<Option<Vec<u8>>> {
     })
 }
 
-/// The lines of the keyring after the first `after`. A new one is only taken if whoever sends it knows all others.
+/// The lines of the keyring after the first `after`. Somebody can only add the first one, which says what the
+/// key of the project is called. Nobody could seal anything with a second one that isn't real.
 fn keyring(hub: &Hub, place: &Place, body: &[u8]) -> Result<Option<Vec<u8>>> {
     #[derive(Deserialize)]
     struct Args {
         after: i64,
-        line: Option<Map<String, Value>>,
+        line: Option<Line>,
+    }
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Line {
+        key: String,
     }
     let Args { after, line } = read(body)?;
-    let line = line.map(|line| Value::from(line).to_string());
-    if line.as_ref().is_some_and(|line| line.len() > 4096) {
-        fail!("bad_input", "A line of the keyring has up to 4096 letters.");
-    }
     let project = hub.enter(place)?;
-    let known = |view: &View| view.value::<i64>("SELECT count(*) FROM keyring", ()).map(Option::unwrap_or_default);
     if let Some(line) = line {
+        if line.key.len() != 32 || !line.key.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+            fail!("bad_input", "A key is called by 32 hexadecimal digits.");
+        }
+        let line = serde_json::to_string(&line)?;
         hub.has_room(place, line.len())?;
-        project.write(|tx| if known(tx)? == after { tx.run("INSERT INTO keyring (line) VALUES (?1)", (line,)).map(drop) } else { Ok(()) })?;
+        project.write(|tx| tx.run("INSERT INTO keyring (line) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM keyring)", (line,)).map(drop))?;
     }
     let lines: Vec<(String,)> = project.read(|view| view.rows("SELECT line FROM keyring WHERE n > ?1 ORDER BY n", (after,)))?;
     let lines: Vec<Value> = lines.iter().map(|(line,)| serde_json::from_str(line)).collect::<Result<_, _>>()?;

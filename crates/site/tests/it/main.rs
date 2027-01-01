@@ -346,7 +346,7 @@ async fn in_the_chat_people_and_agents_stand_side_by_side() {
     let said = site.post("/ben/p/say", "to=M1&text=Yes%2C+%40opus-1").await;
     assert_eq!(said.status, StatusCode::NO_CONTENT, "{}", said.text);
     let page = site.get("/ben/p/chat").await.text;
-    for what in ["Shall it be blue?", "class=\"line mine\"", "class=\"lately\"", "opus-1: @ben Shall it be blue?", "Reply<span class=\"unseen\"> to opus-2</span>", "class=\"shell glass\"", "data-name=\"opus-2\"", "opus-1 hasn’t read it yet"] {
+    for what in ["Shall it be blue?", "class=\"line mine\"", "class=\"lately\"", "style=\"--deep:1\"", "ben</b><span class=\"unseen\"> answers opus-1</span>", "Reply<span class=\"unseen\"> to opus-2</span>", "class=\"shell glass\"", "data-name=\"opus-2\"", "opus-1 hasn’t read it yet"] {
         assert!(page.contains(what), "{what}: {page}");
     }
     // Only what is between agents is folded, and nobody is told whose they are as long as there is one person.
@@ -378,11 +378,11 @@ async fn one_sees_what_agents_said_to_each_other_last() {
     let (before, newest) = page.split_once("class=\"lately\"").unwrap();
     assert!(before.contains("<summary>4 more</summary>") && before.contains("href=\"/ben/p/chat/M11-M14\"") && !page.contains("Number 13.") && newest.matches("<details").count() == 12, "{page}");
     // When another exchange begins it is a fold like the others, and a page that has it open still knows it.
-    assert!(before.contains("data-key=\"f-M10\""), "{page}");
+    assert!(before.contains("data-key=\"f-M11\""), "{page}");
     s.say("ben", "", "Good night!");
     s.say("opus-1", "opus-2", "Number 0.");
     let later = site.get("/ben/p/chat").await.text;
-    let (fold, newest) = later.split_once("data-key=\"f-M10\"").unwrap().1.split_once("data-key=\"f-M27\"").unwrap();
+    let (fold, newest) = later.split_once("data-key=\"f-M11\"").unwrap().1.split_once("data-key=\"f-M28\"").unwrap();
     assert!(fold.contains("href=\"/ben/p/chat/M11-M26\"") && !fold.contains("lately") && newest.contains("lately"), "{later}");
     let first_fold = site.get("/ben/p/chat/M1-M9").await.text;
     let second_fold = site.get("/ben/p/chat/M11-M14").await.text;
@@ -571,9 +571,33 @@ async fn the_team_says_who_is_on_what() {
 }
 
 #[tokio::test]
+async fn the_team_shows_what_each_has_contributed_since_the_beginning() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["Chili", "Fig", "Kiwi", "Nacho", "Mochi", "Tuna", "Acai"]);
+    let people = &site.hub.people;
+    let place = people.find("p", Some("ben")).unwrap();
+    people.write(|db| add_person(db, "kim").and_then(|()| put_in(db, place.id, "kim", Some("ben")))).unwrap();
+    s.sql("UPDATE agents SET owner = iif(name = 'Fig', 'kim', 'ben') WHERE NOT person", &[]);
+    let today = knujia_core::time::day(now(), knujia_core::time::zone(now()));
+    // The last one is from a clock that was far off.
+    for (who, person, back) in [("Chili", "ben", 400), ("Chili", "ben", 3), ("Fig", "kim", 3), ("Fig", "kim", 3), ("Chili", "ben", -900)] {
+        let made = s.made(who, "It sails", Value::Null, now());
+        s.sql("UPDATE changes SET day = ?2, person = ?3 WHERE id = ?1", &[&made, &(today - back), &person]);
+    }
+    s.say("Fig", "", "@ben which sail is yours?");
+    let page = site.get("/ben/p/team").await.text;
+    // An old day is on the page of its year.
+    assert!(page.contains(&format!("&amp;day={}#day", today - 400)) && page.contains(&format!("/kim?day={}#day", today - 3)), "{page}");
+    assert!(page.contains("kim: 2 changes") && page.contains(">+1<") && page.contains("/ben/p/chat/M1\"") && seen(&page).contains("Waits for ben"), "{page}");
+    assert_eq!(page.matches("tabindex=\"0\"").count(), 3, "one stop for each chart");
+    // At home there is nobody to invite yet, and it says why.
+    assert!(seen(&page).contains("This needs a hub on the internet."), "{page}");
+}
+
+#[tokio::test]
 async fn a_number_never_takes_the_place_of_a_single_row() {
     let site = Site::new();
-    for (agents, rows, more) in [(40, 40, None), (41, 41, None), (42, 40, Some("and 2 more"))] {
+    for (agents, rows, more) in [(50, 40, None), (52, 41, None), (53, 40, Some("and 2 more"))] {
         story::crowd(&site.hub, &format!("c{agents}"), agents, 1);
         let page = site.get(&format!("/ben/c{agents}/team")).await.text;
         assert_eq!((page.matches("<li data-key").count(), page.contains(">and ")), (rows, more.is_some()), "{agents}");
@@ -934,6 +958,27 @@ async fn no_place_in_the_bar_is_lit_for_a_file() {
 }
 
 #[tokio::test]
+async fn every_page_below_another_one_leads_back_to_it() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let made = s.holds(&[("README.md", b"# The sea\n"), ("docs/a.md", b"# A\n"), ("src/a.rs", b"fn a() {}\n"), ("top.rs", b"fn b() {}\n")]);
+    let (task, message) = (s.task("Look at the sea"), "M1");
+    s.say("opus-1", "ben", "See src/a.rs.");
+    for (page, to, word) in [
+        (made.to_string(), "", "Today"), (task.to_string(), "", "Today"), ("top.rs".into(), "", "Today"), ("src/".into(), "", "Today"),
+        ("src/a.rs".into(), "/src/", "src/"), ("rules".into(), "/about", "About"), ("about/docs/a.md".into(), "/about", "About"),
+        (format!("chat/{message}/0"), &format!("/chat/{message}"), "Chat"),
+    ] {
+        let html = site.get(&format!("/ben/p/{page}")).await.text;
+        assert!(html.contains(&format!("<a class=\"up glass\" href=\"/ben/p{to}\" aria-label=\"Back to {word}\"><span>{word}</span>")), "{page}: {html}");
+        assert_eq!(site.get(&format!("/ben/p{to}")).await.status, 200, "{page}");
+    }
+    for page in ["/", "/ben/p", "/ben/p/chat", "/ben/p/team", "/ben/p/about"] {
+        assert!(!site.get(page).await.text.contains("class=\"up "), "{page}");
+    }
+}
+
+#[tokio::test]
 async fn a_reason_takes_no_more_room_than_its_part() {
     let site = Site::new();
     let s = Story::new(&site.hub, "p", &["opus-1"]);
@@ -1208,7 +1253,7 @@ async fn whose_project_it_is_sends_people_away_and_invites_them_on_a_hub_for_oth
     let kim = Caller { name: "kim".into(), owner: "kim".into(), person: true, ..Caller::default() };
     let hers = Site { app: router(site.hub.clone()).layer(Extension(Person(Some(kim.clone())))), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
     let page = site.get("/ben/boat/team").await.text;
-    assert!(!page.contains("/away") && !page.contains("Invite") && !site.get("/ben").await.text.contains("/account"), "{page}");
+    assert!(!page.contains("/away") && !page.contains("data-door=\"invite\"") && !site.get("/ben").await.text.contains("/account"), "{page}");
 
     site.hub.set_origin("https://hub.example");
     people.accept(Some(&people.invite(&place, "ben", None).unwrap()), Guest::Known("kim", None), None).unwrap();

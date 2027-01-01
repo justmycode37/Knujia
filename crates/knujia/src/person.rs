@@ -1,4 +1,4 @@
-//! What a person gets who types `knujia` and nothing else: at most two questions, each only once, and
+//! What a person gets who types `knujia` and nothing else: a few questions, each only once, and
 //! no word about how it works.
 
 use crate::cli::{say, typed};
@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-/// Somebody sits at a terminal, and it isn't an agent's.
+/// Somebody sits at a terminal, and it isn't an agent's, as far as we know its program. An agent without walls runs as
+/// the person, so one that wants to pass for them can: this only keeps them from answering by mistake.
 pub fn is_there() -> bool {
     stdin().is_terminal() && stdout().is_terminal() && programs::from_environment().session.is_none()
 }
@@ -46,7 +47,11 @@ fn show_project() -> Result<()> {
         setup::connect(&[])?;
         say(&talk_to(&names));
     }
-    let_in(&dir)?;
+    let client = Client::find(&dir, Who::default())?;
+    client.is_here()?;
+    // Whoever refuses what somebody else has brought may still want their own work to land.
+    let_in(&client)?;
+    let_run(&client)?;
     keep_up_to_date(&dir)?;
     match host::open(&[])? {
         None => say("Your project is in the browser."),
@@ -103,17 +108,13 @@ fn make_project(dir: &Path, names: &str) -> Result<bool> {
 
 /// Shows what programs on this computer would run by themselves, and comes from somebody else. All of it, because
 /// whatever isn't shown is where somebody would hide something.
-fn let_in(dir: &Path) -> Result<()> {
-    let client = Client::find(dir, Who::default())?;
+fn let_in(client: &Client) -> Result<()> {
     let (waits, edited) = client.waits()?;
     say_edited(&edited);
-    let commands = client.strange_commands()?;
-    if waits.is_empty() && commands.is_empty() {
+    if waits.is_empty() {
         return Ok(());
     }
-    if !waits.is_empty() {
-        eprintln!("Programs on this computer run this by themselves, and it isn't you who has changed it here. Your folder still has what it had.");
-    }
+    eprintln!("Programs on this computer run this by themselves, and it isn't you who has changed it here. Your folder still has what it had.");
     for wait in &waits {
         eprintln!("\n{} ({})", shown(&leading(&wait.path)), shown(&wait.by));
         let is_here = wait.file.is_some() && wait.file == wait.had;
@@ -139,25 +140,9 @@ fn let_in(dir: &Path) -> Result<()> {
             _ => eprintln!("  can't be shown here. It has {} bytes", data.len()),
         }
     }
-    if !commands.is_empty() {
-        eprintln!("\nBefore something that you or your agents hand in can land, one of your computers tries it out. For that the project wants to run this here:");
-        commands.iter().for_each(|run| eprintln!("\n{}", run.split('\n').map(|line| format!("  {}", command(line))).collect::<Vec<_>>().join("\n")));
-        eprintln!("\nIt can't read your own files, but it reaches the internet, your own network, and what other programs on this computer offer there.");
-    }
     eprintln!("\nIt can run other files of the project too, also when they change later.");
-    eprint!("May it {}run? [y/N] ", if waits.is_empty() { "" } else { "come in, and " });
-    let mut answer = String::new();
-    stdin().read_line(&mut answer)?;
-    if !["y", "yes", "j", "ja"].contains(&answer.trim().to_lowercase().as_str()) {
+    if !says_yes("May it come in, and run?")? {
         say("It stays out. Your folder has what it had, and the next time you type knujia you are asked again.");
-        if !commands.is_empty() {
-            say("Until then nothing of yours can land from here.");
-        }
-        return Ok(());
-    }
-    client.let_run(&commands)?;
-    if waits.is_empty() {
-        say("Your yes is noted. If the project wants to run something else one day, you are asked again.");
         return Ok(());
     }
     client.may_come(&waits)?;
@@ -165,6 +150,33 @@ fn let_in(dir: &Path) -> Result<()> {
     say_edited(&still_edited.into_iter().filter(|file| !edited.contains(file)).collect::<Vec<_>>());
     say(if left.is_empty() { "Your yes is noted, and it comes in now." } else { "Your yes is noted. Meanwhile something else has come: type knujia again." });
     Ok(())
+}
+
+/// Shows what the checks want to run on this computer for a hub elsewhere.
+fn let_run(client: &Client) -> Result<()> {
+    let commands = client.strange_commands()?;
+    if commands.is_empty() {
+        return Ok(());
+    }
+    eprintln!("\nBefore something that you or your agents hand in can land, one of your computers tries it out. For that the project wants to run this here:");
+    commands.iter().for_each(|run| eprintln!("\n{}", run.split('\n').map(|line| format!("  {}", command(line))).collect::<Vec<_>>().join("\n")));
+    let sees = if cfg!(target_os = "macos") { ", but it can see what your other programs were started with, and keys may stand there. It" } else { ". It" };
+    eprintln!("\nIt can't read your files{sees} reaches the internet, your own network, and what other programs on this computer offer there. It can run other files of the project too, also when they change later.");
+    if !says_yes("May it run?")? {
+        say("It doesn't run. Until it may, nothing of yours can land from here, and the next time you type knujia you are asked again.");
+        return Ok(());
+    }
+    client.let_run(&commands)?;
+    say("Your yes is noted. If the project wants to run something else one day, you are asked again.");
+    Ok(())
+}
+
+/// Only a word that means it, as Enter alone is easily pressed.
+fn says_yes(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    stdin().read_line(&mut answer)?;
+    Ok(["y", "yes", "j", "ja"].contains(&answer.trim().to_lowercase().as_str()))
 }
 
 fn say_edited(files: &[PathBuf]) {

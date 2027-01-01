@@ -3,14 +3,16 @@
 use crate::checks::{self, next};
 use crate::connection::{Connection, LATE, QUIET, at_once, is_away, new_id};
 use crate::gate::{Asks, Gate};
+use crate::guard::{gives_away, leaks};
 use crate::keeper::agents;
-use crate::keys::keys;
-use crate::later::{Kept, Later, named_in};
+use crate::keys::{keys, names};
+use crate::later::{Kept, Later, drop_named, named_in};
 use crate::receipts::Receipts;
 use crate::slips::Slips;
 use crate::{Answer, local, project_of};
 use knujia_core::commands::{self, Call, Mark, PATIENCE};
 use knujia_core::diff::media;
+use knujia_core::leaks::Leaks;
 use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind, MAX_FILE, missing};
 use knujia_core::paths::{is_private_key, is_secret};
 use knujia_core::reply::{Reply, short, some};
@@ -56,6 +58,10 @@ pub struct Desk {
     kept: Mutex<Edits>,
     receipts: Receipts,
     gate: Gate,
+    /// What was in files with secrets that are deleted here. It may be in another file now.
+    gone: Mutex<BTreeMap<(String, Hash), Arc<[u8]>>>,
+    /// What looks like a value that has to stay here, and has been in the open in the project before.
+    in_the_open: Mutex<HashSet<Vec<u8>>>,
 }
 
 /// A file that somebody has shown in a message.
@@ -111,6 +117,8 @@ impl Errand {
 /// changed. Small ones don't matter, and go with every request.
 const REFUSED: i64 = 10 * 60 * 1000;
 const SMALL: usize = 1 << 20;
+/// What has a secret in it, if it isn't a file.
+const SENT: &str = "What you are about to send";
 
 /// What was left out before, so that it is neither sent nor said again with every command.
 #[derive(Clone, Default)]
@@ -169,6 +177,10 @@ impl Desk {
         let to = (link.clone(), name.clone());
         let sealing = Sealing {
             keys: Box::new(move |to_seal| keys(&to.0, &to.1, to_seal)),
+            known: Box::new({
+                let to = (link.hub().to_string(), name.clone());
+                move || names(&to.0, &to.1)
+            }),
             text: Box::new({
                 let link = link.clone();
                 move |hash| fetch(&link, &name, &[hash])?.remove(&hash).ok_or_else(|| missing("File content", hash))
@@ -177,7 +189,7 @@ impl Desk {
         let folder = place(dir)?.sealing(sealing);
         let computer = local::home().ok().and_then(|home| checks::number(&home)).unwrap_or_default();
         let receipts = Receipts::new(hub, project)?;
-        Ok(Desk { receipts, folder, link, project: project.into(), computer, got: Slips::new(dir, ".knujia/desk/got"), read: Slips::new(dir, ".knujia/desk/read"), later: Later::new(dir), left_out: Mutex::default(), kept: Mutex::default(), gate: Gate::new(hub, project)? })
+        Ok(Desk { receipts, folder, link, project: project.into(), computer, got: Slips::new(dir, ".knujia/desk/got"), read: Slips::new(dir, ".knujia/desk/read"), later: Later::new(dir), left_out: Mutex::default(), gone: Mutex::default(), in_the_open: Mutex::default(), kept: Mutex::default(), gate: Gate::new(hub, project)? })
     }
 
     pub fn handed_over(&self, id: &str) {
@@ -236,8 +248,12 @@ impl Desk {
             Some((edits, _)) => self.request(folder, edits, errand)?,
             None => (Request { args: errand.args.clone(), model: errand.model.clone(), computer: self.computer.clone(), ..Request::default() }, vec![]),
         };
+        // Said now, because nobody hears it then.
+        let leaks = self.leaks()?;
+        self.stays_here(&leaks, SENT, &serde_json::to_vec(&request)?)?;
         let contents = hashes(&request).into_iter().collect();
-        self.later.add(id, &Kept { command: errand.command.clone(), request }, &contents, |hash| folder.read(hash))?;
+        let read = |hash| folder.read(hash).and_then(|data| self.stays_here(&leaks, SENT, &data).map(|()| data));
+        self.later.add(id, &Kept { command: errand.command.clone(), request }, &contents, read)?;
         self.read.remove(&slips);
         let away = format!("{} This is kept here and gets there by itself, in order, when the hub is back, also without you. Go on, or end your turn.", why.message);
         let unfit = edits.map(|(_, unfit)| unfit.to_vec()).filter(|unfit| !unfit.is_empty());
@@ -269,6 +285,11 @@ impl Desk {
             };
             let send = |request: &Request| self.deliver(&command, LATE, request, &|hash| self.later.content(hash), &id, wait);
             self.says_what_it_knows(&mut request);
+            // Something in it may have become a secret since, or in a file that it names.
+            named.extend(named_in(&request.args));
+            let leaks = self.leaks()?;
+            drop_named(&mut request.args, |hash| self.later.content(hash).is_ok_and(|data| self.stays_here(&leaks, "It", &data).is_err()));
+            request.args = serde_json::from_slice(&leaks.cover(&serde_json::to_vec(&request.args)?))?;
             let mut sent = send(&request);
             for _ in 0..8 {
                 // It has gone back in time, and gets first what it has forgotten.
@@ -279,13 +300,12 @@ impl Desk {
                 sent = send(&request);
             }
             // It can't do anything with the files any more, or they are gone. Without them it tells the agent.
-            let is_useless = |e: &Error| ["unknown_snapshot", "overtaken", "changed"].iter().any(|code| e.is(code));
+            let is_useless = |e: &Error| ["unknown_snapshot", "overtaken", "changed", "gives_away"].iter().any(|code| e.is(code));
             if sent.as_ref().is_err_and(is_useless) && request.desk.take().is_some() {
                 (request.knows, request.forgotten) = (None, None);
                 sent = send(&request);
             }
             sent?;
-            named.extend(named_in(&request.args));
             self.later.remove(name);
         }
         if !names.is_empty() {
@@ -321,11 +341,13 @@ impl Desk {
         let mut problem = "Files in it keep changing.".to_string();
         let command = errand.command.clone();
         let mut left_out = self.left_out.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut all_kept = vec![];
+        let (mut all_kept, mut gives_away) = (vec![], BTreeMap::<String, (Option<Hash>, Error)>::new());
         for _ in 0..8 {
             left_out.refused.retain(|_, at| (0..REFUSED).contains(&(now() - *at)));
             let Scan { mut edits, left_out: unfit } = folder.scan(errand.touched.take().as_deref())?;
             self.gate.made_here(&folder, &edits, &Hub { desk: self, have: &Blobs::new() });
+            self.remember(folder.deleted(&edits)?)?;
+            gives_away.retain(|path, (hash, _)| edits.get(path).is_some_and(|file| file.map(|file| file.hash) == *hash));
             if !folder.waits().is_empty() {
                 let may = self.gate.may_come(&folder, &Hub { desk: self, have: &Blobs::new() });
                 match may.and_then(|may| folder.release(&|wait| may.contains(&wait.path), &mut |wanted| self.fetch(wanted))) {
@@ -336,12 +358,17 @@ impl Desk {
                     Ok(Put::Done { kept }) => all_kept.extend(kept),
                 }
             }
-            // What is in the place of something that waits stays out for longer than anybody remembers.
-            let for_long: Vec<String> = unfit.iter().filter(|(path, _)| folder.waits().contains_key(path)).map(unfit_line).collect();
-            let unfit: Vec<String> = unfit.iter().map(unfit_line).collect();
+            // What is in the place of something that waits stays out for longer than anybody remembers. And others may
+            // wait for what couldn't be sealed.
+            let mut for_long: Vec<String> = unfit.iter().filter(|(path, _)| folder.waits().contains_key(path) || folder.is_held_back(path)).map(unfit_line).collect();
+            let mut unfit: Vec<String> = unfit.iter().map(unfit_line).collect();
+            if command != "import" {
+                let more = gives_away.values().map(|(_, e)| format!("{} {}", e.message, e.next.join(" ")));
+                more.for_each(|line| [&mut for_long, &mut unfit].into_iter().for_each(|all| all.push(line.clone())));
+            }
             // What Git has in the open may stay so, and that isn't known here before its history has come in.
             let waits = |file: &FileRef| left_out.refused.contains_key(&file.hash) || command == "import" && file.kind == Kind::Sealed;
-            let untold: Vec<String> = edits.iter().filter(|(_, file)| file.as_ref().is_some_and(waits)).map(|(path, _)| path.clone()).collect();
+            let untold: Vec<String> = edits.iter().filter(|(path, file)| file.as_ref().is_some_and(waits) || gives_away.contains_key(*path)).map(|(path, _)| path.clone()).collect();
             untold.iter().for_each(|path| _ = edits.remove(path));
             let mut sent = behind.clone().map_or_else(|| self.exchange(&folder, &edits, &errand, &id), Err);
             if sent.as_ref().is_err_and(|e| e.is("unknown_snapshot")) {
@@ -357,10 +384,25 @@ impl Desk {
                     }
                 }
             }
+            if let Err(e) = &sent && answer.is_none() && self.may_wait(&errand.command, e) {
+                match self.keep(&folder, Some((&edits, &unfit)), &errand, &id, e) {
+                    Err(e) => sent = Err(e),
+                    kept => return kept,
+                }
+            }
             let (response, mut blobs) = match sent {
                 Err(e) if e.is("overtaken") => {
                     folder.later();
                     continue;
+                }
+                // The others go. Only what lands has to be complete.
+                Err(e) if e.is("gives_away") => {
+                    let Some(found) = self.who_gives_away(&folder, &edits)? else { return Err(e) };
+                    gives_away.extend(found);
+                    match gives_away.values().next() {
+                        Some((_, e)) if command == "land" && answer.is_none() => return Err(e.clone()),
+                        _ => continue,
+                    }
                 }
                 // A file has changed between looking and sending.
                 Err(e) if e.is("changed") => continue,
@@ -368,10 +410,6 @@ impl Desk {
                     problem = e.message.clone();
                     break;
                 }
-                Err(e) if self.may_wait(&errand.command, &e) => match self.keep(&folder, Some((&edits, &unfit)), &errand, &id, &e) {
-                    Err(e) if e.is("changed") => continue,
-                    kept => return kept,
-                },
                 Err(e) if !unfit.is_empty() => return Err(e.next(format!("These files can't be kept: {}.", some(unfit, 5)))),
                 other => other?,
             };
@@ -412,7 +450,7 @@ impl Desk {
                 Ok(Put::Done { kept }) => {
                     let locked = folder.locked()?;
                     if !locked.is_empty() && (command == "start" || command != "keep" && locked != left_out.locked) {
-                        answer.reply.put("locked", format!("{}: this computer doesn't have the project's key yet, so nobody can read that here. What lies under this name stays as it is, and nobody else gets it.", some(locked.clone(), 5)));
+                        answer.reply.put("locked", format!("{}: this computer can't open what the project has there. It doesn't have the project's key yet, or a line in it is damaged. What lies under this name stays as it is, and nobody else gets it.", some(locked.clone(), 5)));
                     }
                     left_out.locked = locked;
                     all_kept.extend(kept);
@@ -471,6 +509,7 @@ impl Desk {
                 if is_hidden(&root.canonicalize()?, &real) && media(&data).is_none() {
                     return Err(err!("private", "{side} is in a hidden folder outside of the project, where programs keep keys, so only pictures and clips are shown from there.").next("Say in words what matters about it, without what is secret."));
                 }
+                self.stays_here(&self.leaks()?, side, &data)?;
                 let hash = Hash::of(&data);
                 self.later.add_file(hash, &data)?;
                 sides.push(format!("{side}@{hash}"));
@@ -516,7 +555,8 @@ impl Desk {
         let (request, slips) = self.request(folder, edits, errand)?;
         // Nobody has asked, and there is nothing to save: that is no reason to wake the hub up.
         let is_quiet = errand.command == "keep" && *self.kept.lock().unwrap_or_else(PoisonError::into_inner) == *edits;
-        let answer = self.deliver(&errand.command, if is_quiet { QUIET } else { "" }, &request, &|hash| folder.read(hash).or_else(|e| self.later.content(hash).map_err(|_| e)), id, errand.wait())?;
+        let read = |hash| folder.read(hash).or_else(|e| self.later.content(hash).map_err(|_| e));
+        let answer = self.deliver(&errand.command, if is_quiet { QUIET } else { "" }, &request, &read, id, errand.wait())?;
         if let Some(on) = request.knows {
             self.receipts.is_back(on);
         }
@@ -619,6 +659,77 @@ impl Desk {
         Ok(())
     }
 
+    /// What was in files that are deleted here, `as` the project has them.
+    fn remember(&self, deleted: Vec<(String, Hash)>) -> Result<()> {
+        let mut gone = self.gone.lock().unwrap_or_else(PoisonError::into_inner);
+        gone.retain(|key, _| deleted.contains(key));
+        for (path, hash) in deleted {
+            if gone.contains_key(&(path.clone(), hash)) {
+                continue;
+            }
+            match self.content(FileRef { kind: Kind::Sealed, hash }) {
+                Err(e) if !e.is("missing_object") => return Err(e),
+                text => _ = text.ok().flatten().map(|text| gone.insert((path, hash), text)),
+            }
+        }
+        Ok(())
+    }
+
+    /// What may not leave this computer.
+    fn leaks(&self) -> Result<Leaks> {
+        let mut leaks = leaks(Some(self.folder.root()))?;
+        self.gone.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|((path, _), text)| leaks.add(path, text));
+        Ok(leaks)
+    }
+
+    fn stays_here(&self, leaks: &Leaks, what: &str, body: &[u8]) -> Result<()> {
+        let in_the_open = self.in_the_open.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = leaks.find(body).find(|(.., text)| !in_the_open.contains(*text));
+        found.map_or(Ok(()), |(value, ..)| Err(gives_away(what, value)))
+    }
+
+    /// The files that have a secret in them or in their name. `None` if it isn't in a file. What the project has in
+    /// the open already may stay there.
+    fn who_gives_away(&self, folder: &Locked, edits: &Edits) -> Result<Option<BTreeMap<String, (Option<Hash>, Error)>>> {
+        let leaks = self.leaks()?;
+        let mut in_the_open = self.in_the_open.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut found, before) = (BTreeMap::new(), in_the_open.len());
+        for (path, file) in edits {
+            let base = folder.base(path).map(|base| base.hash);
+            for (value, _, text) in leaks.find(path.as_bytes()) {
+                if base.is_some() {
+                    in_the_open.insert(text.to_vec());
+                } else if !in_the_open.contains(text) {
+                    found.insert(path.clone(), (file.map(|file| file.hash), gives_away("The name of a file", value)));
+                }
+            }
+            let Some(file) = file.filter(|_| !found.contains_key(path)) else { continue };
+            let (data, mut was) = (folder.read(file.hash)?, None);
+            for (value, at, text) in leaks.find(&data) {
+                if in_the_open.contains(text) {
+                    continue;
+                }
+                let was = match &was {
+                    Some(was) => was,
+                    None => was.insert(match base {
+                        // Whoever has sealed it knows what may be in the open.
+                        _ if file.kind == Kind::Sealed => data.clone(),
+                        Some(base) => self.fetch(&[base])?.remove(&base).unwrap_or_default(),
+                        None => Arc::default(),
+                    }),
+                };
+                if was.windows(text.len()).any(|there| there == text) {
+                    in_the_open.insert(text.to_vec());
+                } else {
+                    let line = data[..at].iter().filter(|c| **c == b'\n').count() + 1;
+                    found.insert(path.clone(), (Some(file.hash), gives_away(&format!("{}:{line}", shown(path)), value)));
+                    break;
+                }
+            }
+        }
+        Ok((!found.is_empty() || in_the_open.len() > before).then_some(found))
+    }
+
     fn upload(&self, read: Reads, hashes: &[Hash]) -> Result<()> {
         let send = |batch: &[_]| self.post("blobs", "", &pack(&json!({}), batch)?, Some(Duration::ZERO)).map(drop);
         let (says, hears) = sync_channel::<Vec<_>>(0);
@@ -714,7 +825,7 @@ impl Desk {
         let mut said = vec![];
         if commands != left_out.commands && !commands.is_empty() {
             said.push(format!(
-                "Nothing of yours lands before this computer has tried it out, and your person hasn't said yes yet to what the checks run here: {}. Ask them to type in a terminal: {there}",
+                "Nothing of yours lands before this computer has tried it out, and your person hasn't said yes yet to what the checks run here: {}. Only they can say it, so ask them to type it themselves: {there}",
                 some(commands.iter().map(|run| short(&shown(run), 100)), 3),
             ));
         }
@@ -748,7 +859,7 @@ impl Desk {
         if file.kind != Kind::Sealed {
             return Ok(Some(data));
         }
-        Ok(keys(&self.link, &self.project, false)?.open(&data).ok().map(Arc::from))
+        Ok(keys(&self.link, &self.project, false)?.open(&data, b"").ok().map(Arc::from))
     }
 
     /// What the person of this directory, which may be another one of the project, has to be asked about.
@@ -771,8 +882,8 @@ impl Desk {
         let answer = unpack(&self.post(command, &headers, &pack(request, contents)?, wait)?).map_err(|e| self.link.explain(e))?;
         self.got.remove(&got);
         let (response, _): &(Response, Blobs) = &answer;
-        // Only these hand something in, whatever the hub says.
-        if ["land", "undo"].contains(&command) && response.reply.get("handed_in").is_some() {
+        // Only these bring something into line, whatever the hub says. What a reviewer has repaired runs on their side.
+        if ["land", "undo"].contains(&command) && response.reply.get("handed_in").is_some() || command == "review" {
             // Where that can't be written, in a sandbox, the keeper does all of this.
             _ = self.gate.is_handed_in();
         }
@@ -784,7 +895,9 @@ impl Desk {
         self.post("gone", QUIET, b"", None).map(drop)
     }
 
+    /// The only way out for whatever an agent or a folder has to say.
     fn post(&self, what: &str, headers: &str, body: &[u8], wait: Option<Duration>) -> Result<Vec<u8>> {
+        self.stays_here(&self.leaks()?, SENT, body)?;
         self.link.post_within(wait, &format!("p/{}/{what}", self.project), headers, body)
     }
 }

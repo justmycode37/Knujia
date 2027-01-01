@@ -71,6 +71,16 @@ const ago = (el = document) => $$('time[data-at]', el).forEach((t) => {
   t.title = new Date(at).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
 });
 live(ago); setInterval(() => ago(), 3e4);
+// Where somebody came from is known by its name, and the way back leads there, to the same spot. Whoever came from
+// elsewhere, or whose browser doesn't say, gets to the page above, as it stands in the HTML.
+const up = $('.up');
+if (up || $('.places')) sessionStorage[location.pathname] = document.title.replace(/ · [^·]*$/, '');
+const before = up && document.referrer.startsWith(`${location.origin}/`) && window.navigation?.entries().slice(0, navigation.currentEntry?.index ?? 0).findLast(({ url }) => url && new URL(url).pathname !== location.pathname);
+const where = before && sessionStorage[new URL(before.url).pathname];
+if (where) {
+  up.href = before.url; up.ariaLabel = `Back to ${where}`; $('span', up).textContent = where;
+  up.addEventListener('click', (e) => { if (!e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); navigation.traverseTo(before.key); } });
+}
 let stream, again, away = 0;
 function connect() {
   stream?.close(); clearTimeout(again);

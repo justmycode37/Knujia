@@ -234,6 +234,10 @@ async fn beside_the_readme_stand_who_made_it_and_its_languages() {
     let page = get("/ben/p/about").await;
     assert!(page.contains("Made by <b>ben</b> and <b>2 agents</b><br>in 2 changes") && page.contains("title=\"opus-2: 1 change\""), "{page}");
     assert_eq!((page.matches("class=\"mark\"").count(), page.contains("<small>+")), (2, false));
+    // Whoever points at a language keeps it while something lands, and between its squares too.
+    assert!(page.contains("<ul class=\"languages\" data-key="), "{page}");
+    let squares = include_str!("../../assets/made.css").split("\n.languages {").nth(1).unwrap().split('}').next().unwrap();
+    assert!(!squares.contains("gap"), "a gap belongs to no language: {squares}");
     let languages: Vec<&str> = page.split("<li style=\"").skip(1).collect();
     let seen: Vec<_> = languages.iter().map(|l| (l.split('"').next().unwrap(), l.split("<p ").next().unwrap().matches("<i></i>").count())).collect();
     // Two with the same colour differ, and what is hardly there has a name but no square.

@@ -353,8 +353,8 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
                 tx.run("UPDATE agents SET goes_on = ?1 WHERE name = ?2", (what.is_empty(), &who.name))?;
             }
             tx.run("UPDATE agents SET begun = ?1 WHERE name = ?2", (newest, &who.name))?;
+            // What collides in it counts as unseen: nobody knows whether this answer arrives, and `start` never comes again.
             let mut reply = describe(tx, &w, mine)?;
-            to_settle(ctx, tx, &mut w)?;
             reply.put("not_from_your_person", new_rules.clone());
             if !mine && !what.is_empty() {
                 reply.put("not_on_trunk", not_on_trunk);

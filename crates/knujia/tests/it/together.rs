@@ -242,6 +242,44 @@ fn each_computer_asks_its_person_once_what_the_checks_may_run_and_again_when_tha
     }
 }
 
+/// As if nothing had been handed in on this computer for more than a week.
+fn is_long_ago(world: &World) {
+    let files = fs::read_dir(world.home().join("yes")).unwrap().map(|file| file.unwrap().path());
+    for file in files.filter(|file| file.extension().is_some_and(|what| what == "handed")) {
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        File::options().write(true).open(file).unwrap().set_modified(long_ago).unwrap();
+    }
+}
+
+/// Otherwise it waits for a computer that is there and never asks.
+#[test]
+fn a_computer_takes_part_again_after_a_review_there_or_when_its_person_types_knujia() {
+    let mut hub = Public::new();
+    let (ben, ana) = (ben(&hub), World::empty());
+    let (came, ok) = types(&ana, ana.dir.parent().unwrap(), &["join", &ben_invites(&ben), "ana"], "");
+    assert!(ok, "{came}");
+    let (kim, opus) = (ben.agent("kim"), ana.agent("opus"));
+    hub.checks("test -e a.txt");
+    type_knujia(&ana, &ana.dir, "y\n");
+    is_long_ago(&ana);
+    // It waits for ben's yes, and then for nobody but ana: what her agent has repaired runs on her side.
+    kim.start("Something");
+    kim.write("b.txt", "b");
+    let id = kim.land("Something")["handed_in"].as_str().unwrap().to_string();
+    opus.start(&id);
+    opus.write("c.txt", "c");
+    opus.ok(&["review", "approve", "I have added c."]);
+    wait_for("what was repaired there", || fs::read_to_string(ana.dir.join("c.txt")).is_ok());
+
+    hub.checks("test -s a.txt");
+    opus.start("More");
+    opus.write("d.txt", "d");
+    opus.land("More");
+    is_long_ago(&ana);
+    type_knujia(&ana, &ana.dir, "y\n");
+    wait_for("what waited for her", || fs::read_to_string(ana.dir.join("d.txt")).is_ok());
+}
+
 #[test]
 fn another_computer_of_the_same_person_needs_one_line() {
     let hub = Public::new();

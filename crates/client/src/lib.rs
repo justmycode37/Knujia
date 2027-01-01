@@ -3,6 +3,7 @@
 mod checks;
 mod connection;
 mod desk;
+mod guard;
 mod gate;
 mod keeper;
 mod later;
@@ -250,6 +251,12 @@ impl Client {
     pub fn may_come(&self, waits: &[Wait]) -> Result<()> {
         self.me()?.desk.may_come(waits)?;
         self.call("keep", json!({})).map(drop)
+    }
+
+    /// The person was in the folder. So this computer tries out again what waits for it, also if nothing was handed in
+    /// from here for long: somebody may have taken a change back on the project's page.
+    pub fn is_here(&self) -> Result<()> {
+        if local::is_local(&self.config.hub) { Ok(()) } else { Gate::new(&self.config.hub, &self.config.project)?.is_handed_in() }
     }
 
     /// What the checks of the project run on this computer and has no yes of the person yet, because the hub is
@@ -533,8 +540,9 @@ impl Me {
         // same call: what it has done already isn't done again.
         let is_told = tells(&errand.command);
         let mut answer = match desk.ask(errand, id) {
-            // The hub has it, and how it went comes as news.
-            Err(e) if is_told && desk.is_away(&e) => return Ok(first),
+            // The hub has it, and how it went comes as news. Nobody may confirm the answer that got lost, and it had the
+            // same id.
+            Err(e) if is_told && desk.is_away(&e) => return Ok(Answer { id: new_id(), ..first }),
             answer => answer.map_err(|e| self.goes_on(e))?,
         };
         answer.reply.put("not_saved", first.reply.get("not_saved"));

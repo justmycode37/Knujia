@@ -3,7 +3,7 @@
   color-scheme: light dark;
   --canvas: #fff; --surface: #f4f4f5; --raised: #fff; --text: #0a0a0a; --muted: #626267; --active: #e0e0e3;
   --blue: #019bff; --said: #0077cc; --blue-tint: rgba(1, 155, 255, .11);
-  --glass: rgba(255, 255, 255, .62); --soft: rgba(0, 0, 0, .055); --soft-hover: rgba(0, 0, 0, .085);
+  --glass: rgba(255, 255, 255, .62); --soft: rgba(0, 0, 0, .055); --soft-hover: rgba(0, 0, 0, .085); --here: rgba(0, 0, 0, .3);
   --edge: inset 0 0 0 1px rgba(0, 0, 0, .06), inset 0 1px 0 rgba(255, 255, 255, .9);
   --drop: 0 6px 24px rgba(0, 0, 0, .10);
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Helvetica Neue", sans-serif;
@@ -11,7 +11,7 @@
 }
 @media (prefers-color-scheme: dark) { :root {
   --canvas: #000; --surface: #161616; --raised: #232323; --text: #fff; --muted: #9a9a9a; --active: #363636; --blue-tint: rgba(1, 155, 255, .17);
-  --glass: rgba(56, 56, 58, .50); --soft: rgba(255, 255, 255, .10); --soft-hover: rgba(255, 255, 255, .17);
+  --glass: rgba(56, 56, 58, .50); --soft: rgba(255, 255, 255, .10); --soft-hover: rgba(255, 255, 255, .17); --here: rgba(255, 255, 255, .36);
   --edge: inset 0 0 0 1px rgba(255, 255, 255, .07), inset 0 1px 0 rgba(255, 255, 255, .14), inset 0 -1px 0 rgba(255, 255, 255, .04);
   --drop: 0 8px 28px rgba(0, 0, 0, .55);
 } }
@@ -31,6 +31,8 @@ a { color: inherit; text-decoration: none; }
 button, input, textarea { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; }
 button, label { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+/* A browser can't tell who came into a field with a key and who with the pointer. So it has a quiet edge for both. */
+:where(input:not([type=checkbox], [type=radio]), textarea, [contenteditable]):focus-visible { outline: 1px solid var(--here); outline-offset: -1px; }
 [hidden] { display: none !important; }
 ::selection { background: rgba(1, 155, 255, .35); }
 .skip { position: fixed; z-index: 30; top: .75rem; left: .75rem; padding: .5rem 1rem; border-radius: 99px; background: var(--said); color: #fff; transform: translateY(-200%); }
@@ -38,7 +40,7 @@ button, label { cursor: pointer; }
 .unseen { position: absolute; width: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Every small square, with the curve of people's marks (see people.rs). A browser that can't draw it has corners that are nearly the same. It cuts off outlines and shadows. */
-.languages i, .days i::before, .pace a { aspect-ratio: 1; border-radius: 38%; clip-path: shape(from 50% 0%, curve to 100% 50% with 84.5% 0% / 100% 15.5%, curve to 50% 100% with 100% 84.5% / 84.5% 100%, curve to 0% 50% with 15.5% 100% / 0% 84.5%, curve to 50% 0% with 0% 15.5% / 15.5% 0%); }
+.languages i::before, .days i::before, .pace a { aspect-ratio: 1; border-radius: 38%; clip-path: shape(from 50% 0%, curve to 100% 50% with 84.5% 0% / 100% 15.5%, curve to 50% 100% with 100% 84.5% / 84.5% 100%, curve to 0% 50% with 15.5% 100% / 0% 84.5%, curve to 50% 0% with 0% 15.5% / 15.5% 0%); }
 .days i::before, .pace a { transition: transform .2s var(--ease); } .year a:hover i::before, .pace a:hover { transform: scale(1.2); }
 
 /* ---------- Glass and controls ---------- */
@@ -67,6 +69,11 @@ h1 + .lead { margin-top: .75rem; }
 .places a { display: flex; align-items: center; padding: 0 1rem; border-radius: 99px; font-size: .9375rem; font-weight: 500; color: var(--muted); transition: color .15s; }
 .places a:hover, .places [aria-current] { color: var(--text); }
 .places [aria-current] { background: var(--soft-hover); box-shadow: var(--edge); view-transition-name: place; }
+
+/* The way back. At the top it stands below the name, and further down where that was */
+.up { position: sticky; z-index: 7; top: 1.125rem; display: flex; align-items: center; gap: .5rem; width: fit-content; max-width: min(50% - 12rem, 18rem); height: 2.25rem; margin: .5rem 0 -2.25rem 1.5rem; padding: 0 1rem; font-size: .9375rem; font-weight: 500; color: var(--muted); transition: color .15s; } .up:hover { color: var(--text); }
+@media (min-width: 48rem) { .home + .up { margin: 4.125rem 0 -2.75rem 1.5rem; } }
+.up::before { content: ""; flex: none; width: .5em; height: .5em; border: solid; border-width: 0 0 1.5px 1.5px; transform: rotate(45deg); } .up span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* A question that can't wait. It stays in sight, also where a page begins at its end. */
 .asked { position: sticky; z-index: 7; top: 4.25rem; width: fit-content; max-width: calc(100% - 2rem); margin: .75rem auto 0; text-align: center; } .asked a { display: block; padding: .5rem 1.125rem; border-radius: 22px; font-size: .9375rem; font-weight: 500; text-wrap: balance; }
@@ -106,6 +113,7 @@ section > header { display: flex; align-items: baseline; gap: .75rem; } section 
 /* ---------- Less room: the name first, then the bar, which stays ---------- */
 @media (max-width: 47.99rem) {
   .home { position: static; max-width: none; margin: .5rem 4rem 0 .75rem; } .own { top: .5rem; right: .75rem; } .top { top: .5rem; margin: .375rem .75rem 0; } .places a { padding: 0 .875rem; }
+  .up { position: static; max-width: min(100% - 1.5rem, 18rem); margin: 1rem .75rem -.75rem; }
   main { gap: 3.5rem; padding: 2rem 1.125rem 4rem; } .two { grid-template-columns: minmax(0, 1fr); }
   .two > li { grid-template-columns: 1.75rem minmax(0, 1fr) auto; align-items: center; padding: .4375rem 0; } .two .mark { font-size: 1.75rem; } .two p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .two :is(b, small) { display: inline; margin-right: .5rem; }
   h1 { font-size: 2rem; }

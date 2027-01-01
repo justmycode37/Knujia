@@ -1143,6 +1143,29 @@ fn a_content_can_be_taken_out_of_all_commits_and_git_goes_on() {
     p.mirror.without(&gone).unwrap();
 }
 
+/// Whoever clones it fills it in.
+#[test]
+fn git_keeps_a_template_when_somebody_has_filled_it_in_here() {
+    let dir = TempDir::new().unwrap();
+    let mut p = Project::new(dir.path().join("m"), Some(&bare(&dir, "remote")));
+    let keys = Keys::new(&[[1; 32]]);
+    let (template, ports) = ("KEY=\nOTHER=your-key-here\n", "KEY=\nPORT=1\n");
+    p.write(".env", template);
+    p.write("web/.env", ports);
+    p.exchange();
+    for plain in ["KEY=hunter2\nOTHER=your-key-here\n", "KEY=hunter2\nOTHER=hunter3\nMORE=\n"] {
+        let sealed = |before: &str| keys.seal(true, plain.as_bytes(), before.as_bytes()).unwrap();
+        let tree = p.edit(&[(".env", Some((Kind::Sealed, &sealed(template)))), ("web/.env", Some((Kind::Sealed, &sealed(ports)))), ("new/.env", Some((Kind::Sealed, &sealed(""))))]);
+        p.land(tree, "Keys");
+        p.exchange();
+        assert_eq!(p.in_git("main").into_iter().map(|(path, file)| (path, String::from_utf8(file.1).unwrap())).collect::<Vec<_>>(), [(".env".to_string(), template.to_string())]);
+    }
+    let tree = p.edit(&[(".env", None)]);
+    p.land(tree, "None");
+    p.exchange();
+    assert!(p.in_git("main").is_empty());
+}
+
 #[test]
 fn git_has_only_what_stands_in_the_open_of_a_sealed_file() {
     let dir = TempDir::new().unwrap();
@@ -1159,21 +1182,21 @@ fn git_has_only_what_stands_in_the_open_of_a_sealed_file() {
     let read = |p: &Project| {
         let file = find(&p.store, p.tree(), ".env").unwrap().unwrap();
         assert_eq!(file.kind, Kind::Sealed);
-        String::from_utf8(keys.open(&p.store.blob(file.hash).unwrap()).unwrap()).unwrap()
+        String::from_utf8(keys.open(&p.store.blob(file.hash).unwrap(), b"").unwrap()).unwrap()
     };
     p.write("a.txt", "a");
     write(&mut p, ".env", "KEY=hunter2\n");
     write(&mut p, "a.pem", "hunter2");
     assert_eq!(p.in_git("main").into_keys().collect::<Vec<_>>(), ["a.txt"]);
-    write(&mut p, ".env", "KEY=hunter2\nPORT=1\n# public: PORT\n");
-    assert_eq!(p.in_git("main")[".env"].1, b"PORT=1\n# public: PORT\n");
+    write(&mut p, ".env", "KEY=hunter2\nPORT=1\n# public: PORT=1\n");
+    assert_eq!(p.in_git("main")[".env"].1, b"PORT=1\n# public: PORT=1\n");
 
     // What somebody changes there is changed here, and nothing else.
     let ann = Person::clone(&remote, dir.path().join("ann"));
-    ann.commit(".env", "PORT=2\n# public: PORT\nVITE_A=1\n", "Another port");
+    ann.commit(".env", "PORT=2\n# public: PORT=2\nVITE_A=1\n", "Another port");
     ann.git(&["push", "-q"]);
     p.exchange();
-    assert_eq!(read(&p), "KEY=hunter2\nPORT=2\n# public: PORT\nVITE_A=1\n");
+    assert_eq!(read(&p), "KEY=hunter2\nPORT=2\n# public: PORT=2\nVITE_A=1\n");
     assert_eq!(p.head(), ann.git(&["rev-parse", "HEAD"]));
     ann.git(&["rm", "-q", ".env"]);
     ann.git(&["commit", "-q", "-m", "No env"]);

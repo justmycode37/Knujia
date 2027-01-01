@@ -748,6 +748,22 @@ pub fn settled(tx: &Tx, name: &str, thing: impl Display) -> Result<()> {
     .map(drop)
 }
 
+/// The same, as far as this answer arrives. If nobody confirms it, the news comes after all.
+pub fn answered(ctx: &Ctx, tx: &Tx, thing: impl Display) -> Result<()> {
+    if ctx.id.is_empty() {
+        return settled(tx, &ctx.who.name, thing);
+    }
+    tx.run(
+        "UPDATE receipts SET given = ?1, at = ?2 WHERE agent = ?3 AND read IS NULL
+         AND message IN (SELECT m.id FROM receipts r INDEXED BY receipts_unread JOIN messages m ON m.id = r.message WHERE r.agent = ?3 AND r.read IS NULL AND r.rank = ?4 AND m.target = ?5)",
+        (format!("{}{IN_ANSWER}", ctx.id), now(), &ctx.who.name, rank::HUB, thing.to_string()),
+    )
+    .map(drop)
+}
+
+/// Behind the id of a call whose answer itself said what the news would have, so that it doesn't stand there twice.
+const IN_ANSWER: &str = ", answer";
+
 // --- News ---
 
 /// An answer that wasn't confirmed for this long is lost, and what was in it comes again. Until then
@@ -762,13 +778,14 @@ impl Project {
     /// The answers to these calls have arrived, and so has the news in them.
     pub fn heard(&self, who: &str, calls: &[&str]) -> Result<()> {
         const GIVEN: &str = "receipts INDEXED BY receipts_given";
-        const IN_IT: &str = "WHERE agent = ?1 AND given = ?2 AND read IS NULL";
+        const IN_IT: &str = "WHERE agent = ?1 AND given IN (?2, ?3) AND read IS NULL";
+        let answer = |call: &str| format!("{call}{IN_ANSWER}");
         // Nearly always there was nothing in them, and reading is free.
-        let has_news = |call: &str| self.read(|view| Ok(view.value::<i64>(&format!("SELECT 1 FROM {GIVEN} {IN_IT} LIMIT 1"), (who, call))?.is_some())).unwrap_or(true);
+        let has_news = |call: &str| self.read(|view| Ok(view.value::<i64>(&format!("SELECT 1 FROM {GIVEN} {IN_IT} LIMIT 1"), (who, call, answer(call)))?.is_some())).unwrap_or(true);
         if !calls.iter().any(|call| has_news(call)) {
             return Ok(());
         }
-        self.write(|tx| calls.iter().try_for_each(|call| tx.run(&format!("UPDATE {GIVEN} SET read = ?3 {IN_IT}"), (who, call, now())).map(drop)))
+        self.write(|tx| calls.iter().try_for_each(|call| tx.run(&format!("UPDATE {GIVEN} SET read = ?4 {IN_IT}"), (who, call, answer(call), now())).map(drop)))
     }
 }
 
