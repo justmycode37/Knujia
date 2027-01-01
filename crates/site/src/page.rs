@@ -1,6 +1,6 @@
 //! The frame around every page, and what several of them have in common.
 
-use crate::assets::asset;
+use crate::assets::{ICON, asset};
 use crate::people::me;
 use knujia_core::Hash;
 use knujia_core::reply::{prose, written_out};
@@ -81,7 +81,7 @@ pub fn frame(page: &Page, at: &At) -> Html {
                     meta property="og:image" content=(says.picture);
                     meta name="twitter:card" content="summary_large_image";
                 }
-                link rel="icon" href="/favicon.svg";
+                link rel="icon" href=(*ICON);
                 link rel="apple-touch-icon" href="/icon.png";
                 @for file in ["style.css", "marks.css"].iter().filter_map(|name| asset(name)).chain(own("css")) { link rel="stylesheet" href=(file); }
                 // site.js first: it looks at what the hub has sent, before the faces move.

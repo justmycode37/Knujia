@@ -34,6 +34,9 @@ pub fn serve(version: &str, name: &str) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, keeps)], *text).into_response()
 }
 
+/// Where the icon of a tab is. Browsers keep one for longer than they are told, so another one has another address.
+pub static ICON: LazyLock<String> = LazyLock::new(|| format!("/favicon.svg?{}", &Hash::of(favicon().as_bytes()).to_string()[..8]));
+
 pub async fn icon() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")], favicon())
 }

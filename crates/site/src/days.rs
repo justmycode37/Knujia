@@ -1,7 +1,6 @@
 //! Days as squares: the more happened, the larger. The best one looks at you.
 //!
 //! A day is a number, counted from 1970, as the hub counts them.
-use crate::people::thread;
 use crate::page::{count, lines};
 use knujia_hub::view::pace::Pace;
 use knujia_hub::view::short;
@@ -155,7 +154,7 @@ const HIGH: usize = 10;
 /// So many letters of a title.
 const LONG: usize = 90;
 
-/// What has landed lately: every square is a change, in the colour of whoever made it.
+/// What has landed lately: every square is a change.
 pub fn pace(base: &str, pace: &Pace) -> Html {
     let hours = pace.each < 86_400_000;
     let most = pace.columns.iter().map(Vec::len).max().unwrap_or(0);
@@ -183,13 +182,13 @@ pub fn pace(base: &str, pace: &Pace) -> Html {
                         // days.js says more of each as soon as somebody points at it, and with keys all of them are one stop.
                         @for some in column.chunks(each) {
                             @let square = &some[0];
-                            a href={ (base) "/" (square.id) } tabindex="-1" style={ "--agent:" (thread(&square.agent, square.n)) } aria-label={ (square.agent) ": " (short(&square.title, LONG)) } data-at=(square.at) data-lines={ (square.added) " " (square.removed) } data-more=[(some.len() > 1).then(|| some.len() - 1)] {}
+                            a href={ (base) "/" (square.id) } tabindex="-1" aria-label={ (square.agent) ": " (short(&square.title, LONG)) } data-at=(square.at) data-lines={ (square.added) " " (square.removed) } data-more=[(some.len() > 1).then(|| some.len() - 1)] {}
                         }
                         @if n % (if hours { 4 } else { 7 }) == 0 && n + 3 < pace.columns.len() { span { (label(n)) } }
                     }
                 } }
             }
         }
-        div class="told" { p class="lead" { "Every square is " @if each == 1 { "one change" } @else { (count(each).to_lowercase()) " changes" } ", in the colour of whoever made it." } }
+        div class="told" { p class="lead" { "Every square is " @if each == 1 { "one change" } @else { (count(each).to_lowercase()) " changes" } "." } }
     } }
 }

@@ -12,11 +12,11 @@
 .year > div:last-child span { left: auto; right: 0; }
 @media (max-width: 47.99rem) { .year > div { width: calc(100% / 27); } .year > div:nth-child(27) span { left: auto; right: 0; } }
 
-/* What has landed lately: a square for each, in the colour of whoever made it. They pile up from the ground, so it stands on its head */
+/* What has landed lately: a square for each. They pile up from the ground, so it stands on its head */
 .pace { --gap: min(.5rem, .8vw); display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); max-width: calc(var(--columns) * 4rem); padding-top: 1.5rem; transform: scaleY(-1); }
 .pace > div { display: contents; }
 .pace > div > div, .pace.hours > div { position: relative; display: grid; grid-template-columns: repeat(var(--wide), minmax(0, 1fr)); align-content: start; gap: 2px; padding: .625rem var(--gap) 0 0; border-top: 2px solid var(--active); }
-.pace a { background: var(--agent); }
+.pace a { background: var(--light); } .pace a.on { background: var(--blue); }
 .pace span { position: absolute; bottom: calc(100% + .625rem); left: 0; font-size: .8125rem; line-height: 1; color: var(--muted); white-space: nowrap; transform: scaleY(-1); }
 @media (min-width: 48rem) { .pace.hours > div { display: contents; } }
 @media (max-width: 47.99rem) { .pace > div > div { grid-template-columns: repeat(var(--narrow), minmax(0, 1fr)); gap: 1px; } .pace.hours { grid-template-columns: repeat(12, minmax(0, 1fr)); } .pace.hours > div > div { display: contents; } }

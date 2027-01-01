@@ -6,7 +6,7 @@ You talk to Claude Code, Codex or Antigravity as always. Behind them is one proj
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/today-dark.png">
-  <img src="docs/today-light.png" alt="Today, the page of a project: 225 changes since yesterday with 14,702 new lines, a square for each in the colour of whoever made it. Below it stands who is at work on what, and what has landed.">
+  <img src="docs/today-light.png" alt="Today, the page of a project: 225 changes since yesterday with 14,702 new lines, a square for each. Below it stands who is at work on what, and what has landed.">
 </picture>
 
 ## Begin
