@@ -475,6 +475,47 @@ async fn whoever_changes_the_rules_has_read_all_of_what_they_agree_to() {
 }
 
 #[tokio::test]
+async fn everybody_in_a_project_adds_rules_and_its_owner_changes_what_the_hub_sees_to() {
+    let site = Site::new();
+    let s = Story::new(&site.hub, "p", &["opus-1"]);
+    let people = &site.hub.people;
+    people.write(|db| add_person(db, "kim").and_then(|()| put_in(db, people.find("p", Some("ben"))?.id, "kim", Some("ben")))).unwrap();
+    let kim = Site { app: router(site.hub.clone()).layer(Extension(Person(Some(Caller::person("kim"))))), hub: site.hub.clone(), home: tempfile::tempdir().unwrap() };
+    let rules = async |who: &Site| who.get("/ben/p/rules").await.text;
+    assert!(kim.get("/ben/p/about").await.text.contains("href=\"/ben/p/rules\">Rules") && !kim.get("/ben/p/about").await.text.contains("/ben/p/off"));
+    assert_eq!(kim.post("/ben/p/rule", "text=Every+change+has+a+%3Cb%3Etest").await.status, StatusCode::NO_CONTENT);
+    assert_eq!(site.post("/ben/p/rule", "text=Ask+before+you+add+a+dependency").await.status, StatusCode::NO_CONTENT);
+    // Each takes away their own, and the owner any.
+    let (hers, his) = (rules(&kim).await, rules(&site).await);
+    assert!([&hers, &his].iter().all(|page| seen(page).contains("Every change has a &lt;b&gt;test") && seen(page).contains("Ask before you add")), "{hers}");
+    assert_eq!([&hers, &his].map(|page| page.matches("name=\"gone\"").count()), [1, 2]);
+    assert!(!hers.contains("name=\"seen\"") && !hers.contains("data-rules") && seen(&hers).contains("No other agent has to agree"), "{hers}");
+    let no = kim.post("/ben/p/rule", "text=Ask+before+you+add+a+dependency&gone=true").await;
+    assert!(no.status == StatusCode::FORBIDDEN && no.text.contains("This rule is from ben"), "{}", no.text);
+    assert_eq!(site.post("/ben/p/rule", "text=Every+change+has+a+%3Cb%3Etest&gone=true").await.status, StatusCode::NO_CONTENT);
+    assert!(!seen(&rules(&kim).await).contains("Every change"));
+    assert!(seen(&site.get("/ben/p/chat").await.text).contains("New rule: Ask before you add a dependency"));
+    // A command is called like itself, and nobody types a list.
+    let change = async |what: &str| {
+        let page = rules(&site).await;
+        let mark = page.split_once("name=\"seen\" value=\"").unwrap().1.split_once('"').unwrap().0.to_string();
+        let answer = site.post("/ben/p/rules", &format!("{what}&seen={mark}")).await;
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{what}: {}", answer.text);
+        s.project.policy().checks.iter().map(|check| (check.name.clone(), check.run.clone())).collect::<Vec<_>>()
+    };
+    let named = |all: &[(&str, &str)]| all.iter().map(|(name, run)| (name.to_string(), run.to_string())).collect::<Vec<_>>();
+    assert_eq!(change("run=+.%2Fx.sh+%26%26+true+").await, named(&[("x.sh true", "./x.sh && true")]));
+    assert_eq!(change("run=x.sh+true").await, named(&[("x.sh true", "./x.sh && true"), ("x.sh true 2", "x.sh true")]));
+    assert_eq!(change("run=x.sh+true").await.len(), 2, "it is there already");
+    assert_eq!(change("run=cargo+test+--workspace+%26%26+cargo+clippy").await[2].0, "cargo test --workspace cargo");
+    assert_eq!(change(&format!("run={}", "%C3%A9".repeat(40))).await[3].0, "check");
+    assert_eq!(change("without=x.sh+true").await.len(), 3);
+    change("set=%7B%22approvals%22%3A2%7D").await;
+    let page = rules(&site).await;
+    assert!(seen(&page).contains("2 other agents must agree") && page.contains("aria-pressed=\"true\">2<"), "{page}");
+}
+
+#[tokio::test]
 async fn the_checks_that_a_project_came_with_are_on_the_page_before_somebody_changes_a_rule() {
     let site = Site::new();
     Story::new(&site.hub, "p", &["opus-1"]).holds(&[("Cargo.toml", b"[package]\nname = \"p\"\n")]);
@@ -606,7 +647,7 @@ async fn the_team_shows_what_each_has_contributed_since_the_beginning() {
     assert!(page.contains("aria-label=\"kim: 2 of 4 changes, ") && page.contains(">+1<") && page.contains("/ben/p/chat/M1\"") && seen(&page).contains("Waits for ben"), "{page}");
     assert_eq!(page.matches("class=\"pace").count(), 3, "everybody, and each of them");
     // At home there is nobody to invite yet, and it says why.
-    assert!(seen(&page).contains("This needs a hub on the internet."), "{page}");
+    assert!(seen(&page).contains("This needs a hub on the internet.") && page.contains("popovertarget=\"friend\">Invite a friend<"), "{page}");
 }
 
 #[tokio::test]
@@ -1356,13 +1397,18 @@ async fn whoever_is_signed_in_finds_the_places_on_the_side_of_every_page() {
         assert_eq!(sides(&site.get(path).await.text), (1, false), "{path}");
     }
     assert!(site.get("/explore").await.text.contains("<a href=\"/explore\" aria-current=\"page\">"));
+    // One's own page is in the other corner, until somebody is there.
+    for (path, n) in [("/", 1), ("/ben/p", 1), ("/nobody/there", 1), ("/ben", 0)] {
+        assert_eq!(site.get(path).await.text.matches("class=\"you\" href=\"/ben\"").count(), n, "{path}");
+    }
     site.hub.set_origin("https://hub.example");
     for path in ["/in", "/nobody/there", "/ben/p/team"] {
         assert_eq!(sides(&site.get(path).await.text), (1, true), "{path}");
     }
     let stranger = site.without();
     for path in ["/", "/in", "/explore", "/nobody/there"] {
-        assert_eq!(sides(&stranger.get(path).await.text).0, 0, "{path}");
+        let page = stranger.get(path).await.text;
+        assert!(sides(&page).0 == 0 && !page.contains("class=\"you\""), "{path}");
     }
 }
 

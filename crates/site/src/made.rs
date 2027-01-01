@@ -3,7 +3,7 @@
 use crate::marks::COLOURS;
 use crate::page::{count, home, many};
 use crate::people::look;
-use knujia_hub::people::Place;
+use knujia_hub::people::{Place, Role};
 use knujia_hub::view::Face;
 use knujia_hub::view::made::{Language, Made, share_out};
 use maud::{Html, html};
@@ -23,14 +23,16 @@ pub fn made(base: &str, made: &Made, is_in: bool, owners: Option<Html>) -> Optio
     })
 }
 
-/// What only its owner does with a project as a whole, each a quiet link. They do it once, and read this page often. On
-/// one's own hub there is nobody to show it to.
-pub fn for_its_owner(place: &Place, for_others: bool) -> Html {
+/// What whoever is in a project does with it as a whole, each a quiet link: once in a while, and they read this page often.
+/// Most of it only its owner can, and on one's own hub there is nobody to show it to.
+pub fn for_the_team(place: &Place, for_others: bool) -> Html {
     html! {
-        nav class="owners" aria-label="For its owner" {
+        nav class="owners" aria-label="For whoever is in it" {
             a href={ (home(place)) "/rules" } { "Rules" }
-            @if place.since.is_some() { a href={ (home(place)) "/public" } { "Everybody can see it" } } @else if for_others { a href={ (home(place)) "/public" } { "Show it to everybody" } }
-            a href={ (home(place)) "/off" } { "Take it off the hub" }
+            @if place.role == Role::Owner {
+                @if place.since.is_some() { a href={ (home(place)) "/public" } { "Everybody can see it" } } @else if for_others { a href={ (home(place)) "/public" } { "Show it to everybody" } }
+                a href={ (home(place)) "/off" } { "Take it off the hub" }
+            }
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::project::{Project, Tx, View};
 use crate::rows::*;
 use crate::show::version;
 use crate::store::Packed;
-use crate::{Topic, chat, forget, landing, merging, mind, names, near, reviews, taken, talk, tasks, whose};
+use crate::{Topic, chat, forget, landing, merging, mind, names, near, reviews, rules, taken, talk, tasks, whose};
 use knujia_core::commands::{Save, Start, Undo};
 use knujia_core::ids::*;
 use knujia_core::merge::Merged;
@@ -355,6 +355,7 @@ pub fn start(ctx: &Ctx, a: &Start) -> Result<Found> {
             tx.run("UPDATE agents SET begun = ?1 WHERE name = ?2", (newest, &who.name))?;
             // What collides in it counts as unseen: nobody knows whether this answer arrives, and `start` never comes again.
             let mut reply = describe(tx, &w, mine)?;
+            reply.put("rules", rules::told(tx, who)?);
             reply.put("not_from_your_person", new_rules.clone());
             if !mine && !what.is_empty() {
                 reply.put("not_on_trunk", not_on_trunk);

@@ -53,6 +53,7 @@ use axum::{Extension, Router, middleware};
 use knujia_core::commands::{Call, Forget};
 use knujia_core::ids::{ChangeId, MessageId};
 use knujia_core::objects::Source;
+use knujia_core::policy::Policy;
 use knujia_core::reply::prose;
 use knujia_core::time::{day, now, zone};
 use knujia_core::{Hash, Result, err};
@@ -99,6 +100,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/{owner}/{project}/off", get(ask_off).post(take_off))
         .route("/{owner}/{project}/on", post(bring_back))
         .route("/{owner}/{project}/delete", post(delete))
+        .route("/{owner}/{project}/rule", post(own_rule))
         .route("/{owner}/{project}/rules", get(rules_now).post(change_rules))
         .route("/{owner}/{project}/rules/ahead", post(rules_ahead))
         .route("/{owner}/{project}/back", post(back))
@@ -470,7 +472,7 @@ async fn profile(State(hub): State<Arc<Hub>>, who: Option<Extension<Caller>>, he
             let shown = days::shown(&had, number("year"), today);
             let chosen = number("day").filter(|day| *day <= today && shown.days.contains(day)).map(|day| hub.day(&name, day, who).map(|all| (day, all))).transpose()?;
             let page = person::person(&profile, &shown, chosen.as_ref().map(|(day, all)| (*day, all)), who == Some(&*name), today, zone);
-            Ok(answer(StatusCode::OK, &page, &At { place: Some("profile"), ..seen_by(&hub, who)? }))
+            Ok(answer(StatusCode::OK, &page, &At { place: Some(if who == Some(&*name) { "you" } else { "profile" }), ..seen_by(&hub, who)? }))
         })
         .await,
     )
@@ -755,24 +757,51 @@ async fn make_private(State(hub): State<Arc<Hub>>, Extension(who): Extension<Cal
 async fn rules_now(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>) -> Response {
     or_missing(
         ask(move || {
-            let page = rules::now(&found, &*hub.enter(&found)?.rules()?);
+            let project = hub.enter(&found)?;
+            let page = rules::now(&found, &who.name, &project.read(knujia_hub::rules::all)?, &*project.rules()?);
             Ok(answer(StatusCode::OK, &page, &At { project: Some(&found), place: Some("rules"), up: Some(about_it(&home(&found))), ..seen_by(&hub, Some(&who.name))? }))
         })
         .await,
     )
 }
 
+/// One in somebody's own words, or one of those that is to go.
+#[derive(Deserialize)]
+struct OwnRule {
+    text: String,
+    #[serde(default)]
+    gone: bool,
+}
+
+async fn own_rule(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(a): Form<OwnRule>) -> Response {
+    let change = move || {
+        hub.has_room(&found, a.text.len())?;
+        let project = hub.enter(&found)?;
+        if a.gone { project.drop_rule(&who, &a.text, found.role == Role::Owner) } else { project.add_rule(&who, &a.text) }
+    };
+    done(ask(change).await)
+}
+
+/// What the hub sees to: one of these, and the mark of what the page has shown. Their touch signs both.
 #[derive(Deserialize)]
 struct NewRules {
     /// As `knujia policy --set` takes them.
-    set: String,
-    /// The mark of the rules that the page has shown. What their touch signs has it in it.
+    set: Option<String>,
+    /// A command that has to succeed too.
+    run: Option<String>,
+    /// The name of a check that nothing has to pass any more.
+    without: Option<String>,
     seen: Option<Hash>,
 }
 
 impl NewRules {
-    fn read(&self) -> Result<Map<String, Value>> {
-        serde_json::from_str(&self.set).map_err(|_| err!("bad_input", "This link isn’t whole. Ask for it again."))
+    fn read(&self, now: &Policy) -> Result<Map<String, Value>> {
+        let checks = match (&self.run, &self.without) {
+            (Some(run), _) => rules::with(&now.checks, run.trim()),
+            (_, Some(name)) => now.checks.iter().filter(|check| check.name != *name).cloned().collect(),
+            _ => return serde_json::from_str(self.set.as_deref().unwrap_or_default()).map_err(|_| err!("bad_input", "This link isn’t whole. Ask for it again.")),
+        };
+        Ok(Map::from_iter([("checks".into(), serde_json::to_value(checks)?)]))
     }
 }
 
@@ -781,13 +810,17 @@ async fn rules_ahead(Extension(found): Extension<Found>, State(hub): State<Arc<H
     let found = ask(move || {
         let project = hub.enter(&found)?;
         let now = project.rules()?;
-        Ok(rules::ahead(&found, &now, &project.rules_with(&now, &a.read()?)?, &a.set))
+        Ok(rules::ahead(&found, &now, &project.rules_with(&now, &a.read(&now)?)?, a.set.as_deref().unwrap_or_default()))
     });
     found.await.map_or_else(|e| done(Err(e)), IntoResponse::into_response)
 }
 
 async fn change_rules(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>, Form(a): Form<NewRules>) -> Response {
-    done(ask(move || hub.enter(&found)?.change_rules(&who, &a.read()?, a.seen)).await)
+    let change = move || {
+        let project = hub.enter(&found)?;
+        project.change_rules(&who, &a.read(&*project.rules()?)?, a.seen)
+    };
+    done(ask(change).await)
 }
 
 async fn ask_off(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Extension(found): Extension<Found>) -> Response {

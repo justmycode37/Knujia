@@ -16,6 +16,19 @@ use knujia_site::router;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// A hub at home asks nobody for a touch. There the browser has a token that says so, which is missing here.
+async fn at_home(mut request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    request.headers_mut().remove("accept-encoding");
+    let answer = next.run(request).await;
+    if !answer.headers().get("content-type").is_some_and(|kind| kind.as_bytes().starts_with(b"text/html")) {
+        return answer;
+    }
+    let (mut parts, body) = answer.into_parts();
+    let page = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+    parts.headers.remove("content-length");
+    axum::response::Response::from_parts(parts, String::from_utf8_lossy(&page).replace(" data-touch", "").into())
+}
+
 #[tokio::main]
 async fn main() {
     // To bring a project over the website starts its own program again, which is this one here.
@@ -151,7 +164,7 @@ async fn main() {
         }
         Ok(())
     }).expect("days");
-    let app = router(hub).layer(Extension(Person(Some(story::ben()))));
+    let app = router(hub).layer(Extension(Person(Some(story::ben())))).layer(axum::middleware::from_fn(at_home));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("a free port");
     // A hub on the internet, for somebody who isn't signed in, and for somebody with a new passkey.
     let far = tempfile::tempdir().expect("a directory");

@@ -47,7 +47,8 @@ Taking a task opens a **workspace** (W3), which begins at trunk, and every save 
 Landing makes a **submission** (S5) of it, which the hub merges, checks, has reviewed and puts on trunk.
 **Messages** (M7) are one chat, which everybody in the project can read.
 A snapshot is a tree of directories, each named by the hash of its content, so what two have in common is stored and compared once (`core/objects.rs`).
-A project has only three rules, and only people change them: `checks`, `approvals` and `mirror` (`core/policy.rs`).
+The hub sees to only three rules, and only people change them: `checks`, `approvals` and `mirror` (`core/policy.rs`).
+Whatever else people want, such as "every change has a test", they say in their own words (`hub/rules.rs`): an agent gets those with every `start`, also of a review, and those of somebody else's person are marked as such.
 
 A command of an agent is one round trip.
 Its client sends the edits in its directory along, the hub does what was asked, and the answer says what the directory should hold now.

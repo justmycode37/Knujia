@@ -35,7 +35,8 @@ pub struct At<'a> {
     /// Somebody has said something to them that they haven't read.
     pub has_words: bool,
     pub project: Option<&'a Found>,
-    /// "", "team", or nothing for a page that is none of the places. Outside of a project there are other ones.
+    /// "", "team", or nothing for a page that is none of the places. Outside of a project there are other ones, and "you"
+    /// is one's own page.
     pub place: Option<&'a str>,
     /// The page that this one lies below, and its name. If somebody came from another one of ours, the script leads there.
     pub up: Option<(String, String)>,
@@ -92,7 +93,11 @@ pub fn frame(page: &Page, at: &At) -> Html {
                 // Below another page, the way back stands where the name would be.
                 @if let Some((to, word)) = &at.up { a class="up glass" href=(to) aria-label={ "Back to " (word) } { span { (word) } } }
                 @else if let Some(project) = at.project { a class="name" href=(base) { (project.name) } }
-                @if let Some(who) = at.who { (side(who, at)) }
+                @if let Some(who) = at.who {
+                    (side(at))
+                    // There they are on the page itself.
+                    @if at.place != Some("you") { a class="you" href={ "/" (who) } aria-label={ (who) ", your page" } { (me(who, "", None)) } }
+                }
                 @if let Some(place) = at.place.filter(|_| !places.is_empty()) {
                     header class="top" {
                         nav class="glass places" aria-label="Places" {
@@ -114,7 +119,7 @@ pub fn frame(page: &Page, at: &At) -> Html {
 }
 
 /// The places that belong to no project. They are icons, and have their names when somebody points at one.
-fn side(who: &str, at: &At) -> Html {
+fn side(at: &At) -> Html {
     let here = |place| (at.project.is_none() && at.place == Some(place)).then_some("page");
     let icon = |line: &str| html! { svg viewBox="0 0 24 24" aria-hidden="true" { path d=(line) {} } };
     html! {
@@ -123,9 +128,7 @@ fn side(who: &str, at: &At) -> Html {
             a href="/projects" aria-current=[here("projects")] { (icon(FOLDER)) span { "Projects" } }
             a href="/explore" aria-current=[here("explore")] { (icon(LENS)) span { "Explore" } }
             a href="/notifications" aria-current=[here("notifications")] { (icon(BELL)) (part("bell", &bell(at.has_words))) span { "Notifications" } }
-            hr;
             @if at.has_settings { a href="/account" aria-current=[here("account")] { (icon(SLIDERS)) span { "Settings" } } }
-            a href={ "/" (who) } aria-current=[here("profile")] { (me(who, "", None)) span { (who) span class="unseen" { ", your page" } } }
         }
     }
 }

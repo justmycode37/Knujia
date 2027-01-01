@@ -32,7 +32,7 @@ pub fn card(step: &str, is_far: bool) -> Option<Html> {
         "agents" if is_far => to("/in", "Connect a computer", "You get one line to type there, and its agents know Knujia."),
         "agents" => html! { aside class="step" { p { "Type this in the project’s folder, and the agents on this computer know Knujia there." } p { code { "~/.knujia/bin/knujia connect" } } } },
         // On one's own hub there is nobody to invite.
-        "invite" if is_far => to("/projects", "Choose the project", "Its page Team has “Invite somebody”, which makes a link for one person."),
+        "invite" if is_far => to("/projects", "Choose the project", "At the top of its page Team is “Invite a friend”, which makes a link for one person."),
         _ => return None,
     })
 }

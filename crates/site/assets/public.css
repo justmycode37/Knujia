@@ -7,7 +7,11 @@
 .choice { margin: 0 0 1.5rem; padding: 0; border: 0; } .choice legend { padding: 0; margin-bottom: .75rem; font-size: 1.25rem; font-weight: 600; letter-spacing: -.02em; }
 .choice label { display: flex; align-items: center; gap: 1rem; padding: .875rem 1.125rem; border-radius: 18px; background: var(--surface); } .choice label + label { margin-top: .5rem; } .choice small { display: block; } .choice b { font-weight: 500; }
 .choice label:has(:checked) { box-shadow: 0 0 0 2px var(--blue); } .choice input { flex: none; width: 1.25rem; height: 1.25rem; accent-color: var(--blue); }
-.rules { overflow-wrap: anywhere; } .rules ul { display: grid; gap: .5rem; } .rules li { padding: 1rem 1.25rem; border-radius: 22px; background: var(--surface); } .rules :is(b, small, code) { display: block; } .rules b { font-weight: 500; }
+.rules { overflow-wrap: anywhere; } .rules :is(b, small, code) { display: block; } .rules b { font-weight: 500; } .rules ul { margin-top: 1rem; }
+.rules li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; padding: .75rem 0; } .rules li:has(> .me) { grid-template-columns: 1.75rem minmax(0, 1fr) auto; } .rules .me { font-size: 1.75rem; } .rules li .trouble { margin-bottom: .25rem; font-size: .9375rem; }
+.rules .reply { margin-top: 0; } .rules ul + .reply { margin-top: 1rem; } .rules .quiet-link { color: var(--muted); font-size: .9375rem; } .rules .quiet-link:hover { color: var(--text); }
+/* How many: the one that counts has a ground. */
+.many { display: flex; flex-wrap: wrap; justify-content: end; } .many .trouble { width: 100%; text-align: right; } .many button { width: 2.25rem; height: 2.25rem; border-radius: 50%; color: var(--muted); font-size: .9375rem; font-weight: 500; } .many button:hover { color: var(--text); } .many [aria-pressed=true] { background: var(--soft); color: var(--text); }
 .rules code { margin: .5rem 0; white-space: break-spaces; }
 /* Every letter stands where it is written: Hebrew or Arabic ones would turn a command around. */
 .rules li :is(b, small, code) { direction: ltr; unicode-bidi: bidi-override; } .rules small { color: var(--muted); }

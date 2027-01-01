@@ -6,7 +6,7 @@ use crate::chat;
 use crate::code::code;
 use crate::coming;
 use crate::days;
-use crate::made::for_its_owner;
+use crate::made::for_the_team;
 use crate::marks::mark;
 use crate::page::{Page, alone, count, day, home, lines, many, time};
 use crate::people::look;
@@ -139,7 +139,7 @@ pub fn page(project: &Project, found: &Found, who: &Caller, place: &Place, since
         Place::About(path) => {
             let whole = format!("about/{path}");
             // A document is drawn. Anything else is there only if a folder has that name.
-            if !is_document(path) && project.has(&whole)? { code(project, &visit, &whole) } else { about(project, &base, path, found.begins(), (found.role == Role::Owner).then(|| for_its_owner(found, for_others))) }
+            if !is_document(path) && project.has(&whole)? { code(project, &visit, &whole) } else { about(project, &base, path, found.begins(), (found.role != Role::Outside).then(|| for_the_team(found, for_others))) }
         }
         Place::Thing(id, what) => thing(project, &base, &who.name, id).or_else(|e| if e.status == 404 { code(project, &visit, what) } else { Err(e) }),
         Place::Code(what) => code(project, &visit, what),

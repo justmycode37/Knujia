@@ -5,9 +5,6 @@
 .begin details { margin-top: 1.5rem; color: var(--muted); font-size: .9375rem; } .begin summary { cursor: pointer; list-style: none; } .begin summary:hover { color: var(--text); } .begin summary::-webkit-details-marker { display: none; }
 .digits { width: 17rem; color: var(--text); padding: .75rem 0 .75rem .12em; border-radius: 28px; background: var(--surface); text-align: center; font-size: 2.5rem; font-weight: 600; letter-spacing: .12em; }
 
-/* Where a pill would be on other pages */
-.add .rest { margin: 0; } .add { display: flex; align-items: center; gap: 1rem; position: absolute; top: 1rem; right: 1.5rem; } @media (max-width: 47.99rem) { .add { top: .625rem; right: 1.125rem; } }
-
 /* ---------- The projects: whoever is at work stands on what they work on ---------- */
 .projects { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4.25rem 1.25rem; padding-top: 6rem; }
 .projects:has(> :only-child) { grid-template-columns: minmax(0, 40rem); justify-content: center; }
@@ -18,4 +15,4 @@
 .cast { position: absolute; right: 1.75rem; bottom: 100%; display: flex; gap: .375rem; }
 /* They hop while somebody points at the card, and must not take its edge with them: along their heads it would go on and off. */
 .cast .mark { font-size: 2.5rem; pointer-events: none; transition: transform .3s var(--ease); } .project:hover .mark { transform: translateY(-.375rem); }
-@media (max-width: 47.99rem) { .projects { grid-template-columns: minmax(0, 1fr); padding-top: 2.5rem; } }
+@media (max-width: 47.99rem) { .projects { grid-template-columns: minmax(0, 1fr); padding-top: 4.5rem; } }

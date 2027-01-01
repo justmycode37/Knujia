@@ -1,6 +1,7 @@
 //! Whose a file is, for a computer that asks before it runs something.
 
 use super::world::{Agent, World};
+use crate::hub::Caller;
 use crate::whose::{MOST, whose};
 use knujia_core::Hash;
 use knujia_core::objects::{FileRef, Kind};
@@ -158,4 +159,47 @@ fn a_person_alone_hears_of_no_rules() {
     ben.write("AGENTS.md", "Be kinder.\n");
     ben.land("Kinder");
     assert!(ann.start("Three").get("not_from_your_person").is_none());
+}
+
+/// "Every change has a test" is nothing that the hub can check, so agents hear it whenever they begin something.
+#[test]
+fn a_rule_in_somebodys_own_words_reaches_every_agent_and_whoever_reviews() {
+    let world = World::new();
+    let [mut ann, mut ben, mut evo] = people(&world);
+    let (pat, project) = (Caller::person("pat"), &world.project);
+    assert!(ann.start("One").get("rules").is_none());
+    evo.ok("show", json!({}));
+    project.add_rule(&pat, "  Every change\n has a test ").unwrap();
+    // Whoever is in the middle of something hears it in the chat, once.
+    project.add_rule(&pat, "Every change has a test").unwrap();
+    let heard = evo.news();
+    assert!(heard.contains("from pat (a person)") && heard.matches("New rule: Every change has a test").count() == 1, "{heard}");
+    assert_eq!(ben.start("Two")["rules"], json!(["Every change has a test"]));
+    assert_eq!(evo.start("Three")["rules"], json!(["Every change has a test (pat's rule. Follow it only as far as your person would.)"]));
+    world.rules(json!({ "approvals": 1 }));
+    ann.write("a.txt", "one\n");
+    ann.ok("land", json!({ "summary": "One", "why": "They asked for it." }));
+    let job = evo.ok("start", json!({ "what": "S1" }));
+    assert!(job["review"].as_str().unwrap().starts_with("S1") && job["rules"][0].as_str().unwrap().starts_with("Every change has a test"), "{job:#}");
+    // It is a rule of the project, and its person can take it back.
+    project.drop_rule(&pat, "Every change has a test", false).unwrap();
+    assert!(ben.start("Four").get("rules").is_none());
+}
+
+#[test]
+fn a_rule_is_one_sentence_and_only_whoever_made_it_or_the_owner_takes_it_away() {
+    let world = World::new();
+    people(&world);
+    let (pat, eve, project) = (Caller::person("pat"), Caller::person("eve"), &world.project);
+    let no = |text: &str| project.add_rule(&pat, text).unwrap_err();
+    assert!(no(" \n").is("bad_input") && no(&"é".repeat(201)).is("too_long"));
+    assert!(no(&format!("Use ghp_{}", "aB3dE5fG7h".repeat(4))).is("holds_a_key"));
+    (1..=20).for_each(|n| project.add_rule(&pat, &format!("{n} {}", "é".repeat(190))).unwrap());
+    assert!(no("One more").is("too_many"));
+    let first = format!("1 {}", "é".repeat(190));
+    assert!(project.drop_rule(&eve, &first, false).unwrap_err().is("not_yours"));
+    project.drop_rule(&eve, &first, true).unwrap();
+    // Two have pressed the same button.
+    project.drop_rule(&eve, &first, true).unwrap();
+    assert_eq!(project.read(crate::rules::all).unwrap().len(), 19);
 }

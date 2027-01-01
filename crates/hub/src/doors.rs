@@ -102,13 +102,15 @@ pub const DOORS: &[Door] = &[
     get("/{owner}/{project}/about/{*path}", For::Project(Need::See)),
     // The first that fits counts.
     get("/{owner}/{project}/public", For::Project(Need::Own)),
-    get("/{owner}/{project}/rules", For::Project(Need::Own)),
+    get("/{owner}/{project}/rules", For::Project(Need::Work)),
     get("/{owner}/{project}/forget", For::Project(Need::Own)),
     get("/{owner}/{project}/off", For::Project(Need::Own)),
     get("/{owner}/{project}/{*place}", For::Project(Need::See)),
     touch("/{owner}/{project}/forget", For::Project(Need::Own)),
     touch("/{owner}/{project}/back", For::Project(Need::Own)),
     touch("/{owner}/{project}/public", For::Project(Need::Own)),
+    // One in somebody's own words is for agents to read, like a message to all of them.
+    post("/{owner}/{project}/rule", For::Project(Need::Work)),
     // What would change, and then the change: a check is a command that runs on other people's computers.
     post("/{owner}/{project}/rules/ahead", For::Project(Need::Own)),
     touch("/{owner}/{project}/rules", For::Project(Need::Own)),

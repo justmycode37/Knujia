@@ -64,6 +64,7 @@ pub mod public;
 mod proof;
 mod reviews;
 pub mod rows;
+pub mod rules;
 mod running;
 pub mod server;
 pub mod show;

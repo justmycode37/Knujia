@@ -165,7 +165,7 @@ const MOST_NAMES: usize = 20;
 pub const MOST_LETTERS: usize = 20_000;
 
 /// Everybody in the project reads what is written, and in a public one everybody.
-fn check(text: &str) -> Result<()> {
+pub fn check(text: &str) -> Result<()> {
     let letters = text.chars().count();
     if letters > MOST_LETTERS {
         return Err(err!("too_long", "The text has {letters} letters, and at most {MOST_LETTERS} are possible.").next("Put it into a file, and say in short what is in it and where it is."));

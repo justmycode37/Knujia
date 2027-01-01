@@ -12,10 +12,10 @@ section > .member { flex-wrap: wrap; align-items: center; gap: .25rem 1rem; } .m
 .people .pace { grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); max-width: calc(var(--columns) * 1.25rem); margin-top: 1.25rem; padding-top: 0; } .people .pace > div > div { grid-template-columns: minmax(0, 1fr); padding-right: 2px; } .people .pace > div > div:not(:has(.on)) { border-color: transparent; } .people .pace span { display: none; }
 .people .told { min-height: 1.5rem; margin-top: .375rem; font-size: .9375rem; } .people .told a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .people .told small { display: none; }
 
-/* One more place behind everybody */
-.nobody { --agent: var(--surface); --agent-eye: var(--muted); font-size: 3rem; }
-.invite summary { display: flex; align-items: center; gap: 1rem; width: fit-content; color: var(--muted); border-radius: 1rem; } .invite summary:hover { color: var(--text); } .invite summary:hover .nobody { --agent-eye: var(--text); }
-.invite > div { display: grid; justify-items: start; gap: 1rem; } .invite details > :not(summary) { margin-top: 1rem; } .invite .lead { max-width: 40rem; font-size: .9375rem; text-wrap: pretty; } .invite .line { width: fit-content; max-width: 100%; padding: 1.125rem 1.5rem; border-radius: 28px; background: var(--surface); overflow-wrap: anywhere; user-select: all; } .invite .trouble { margin-top: .75rem; text-align: left; }
+/* One more: it opens right below its button */
+#invite { display: contents; } .invite { inset: 4.25rem 4.5rem auto auto; width: min(25rem, 100vw - 2rem); margin: 0; padding: 1.5rem 1.625rem; border: 0; border-radius: 28px; background: var(--raised); color: inherit; box-shadow: var(--edge), var(--drop); } .invite:popover-open { animation: focus-in .24s var(--ease); }
+.invite > :is(div, form) { display: grid; justify-items: start; gap: 1rem; } .invite .lead { font-size: .9375rem; text-wrap: pretty; } .invite .line { width: 100%; padding: 1rem 1.25rem; border-radius: 22px; background: var(--soft); font-size: .9375rem; overflow-wrap: anywhere; user-select: all; } .invite > .lead + .line { margin-top: 1rem; } .invite .trouble { margin: 1rem 0 0; text-align: left; font-size: .9375rem; }
+@media (max-width: 47.99rem) { .invite { right: 1rem; } }
 /* The name and the number stand beside the middle of the face, however much there is to say below. */
 @media (min-width: 48rem) { .rows > li > :is(p, a) { padding-top: .365rem; } }
 @media (max-width: 47.99rem) { .people { gap: 3.5rem; } .two > li > a > p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }

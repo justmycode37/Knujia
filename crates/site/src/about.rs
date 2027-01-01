@@ -15,14 +15,14 @@ use knujia_hub::profile::Listed;
 use maud::{Html, html};
 use std::sync::Arc;
 
-/// Whoever isn't in the team sees nothing of who did what before `begins`. `owners` is what its owner finds there.
-pub fn about(project: &Project, base: &str, path: &str, begins: Option<ChangeId>, owners: Option<Html>) -> Result<Page> {
+/// Whoever isn't in the team sees nothing of who did what before `begins`. `team` is what whoever is in it finds there.
+pub fn about(project: &Project, base: &str, path: &str, begins: Option<ChangeId>, team: Option<Html>) -> Result<Page> {
     let text = match project.document(path)? {
         Some(document) => html! { article class="document" { (draw(base, &project.name, &document)) } },
         None if path.is_empty() => alone(&mark(0, "reading", "huge", None), &html! { h1 { "Nobody has written about it yet." } }, "What stands in its README can be read here."),
         None => return Err(err!("not_found", "There is no such document.").status(404)),
     };
-    let beside = if path.is_empty() { made(base, &project.made(begins)?, begins.is_none(), owners) } else { None };
+    let beside = if path.is_empty() { made(base, &project.made(begins)?, begins.is_none(), team) } else { None };
     let text = match beside {
         Some(beside) => html! { div class="beside" { (text) (beside) } },
         None => text,

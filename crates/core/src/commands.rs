@@ -269,7 +269,7 @@ commands! {
         path: Option<String>,
     }
 
-    /// See or change the project's rules: checks, approvals, mirror.
+    /// See or change what holds before work lands: checks, approvals, mirror. A rule in your own words: on the page Rules.
     policy [Person] Policy {
         /// Settings to change.
         set: Option<Map<String, Value>>,

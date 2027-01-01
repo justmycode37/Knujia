@@ -79,7 +79,7 @@ It may be up to a minute ahead of the clock, for a hub that wakes up on another 
 It is **theirs for sure** (`guests::sure`) only if it came with the account, if one that is theirs for sure has agreed to it, or if it is a week old.
 Until then `/account` and `knujia` ask "Was that you?" (`was_that_you`), and offer to throw out the computer that it is from.
 
-**A touch for one request** (`Server::touched`): making something public, changing the rules, sending somebody away, going back to a copy, taking something out for good, and throwing out a passkey that counts need the owner's finger and not only their token, which every agent on their computers can read.
+**A touch for one request** (`Server::touched`): making something public, changing what the hub sees to before something lands, sending somebody away, going back to a copy, taking something out for good, and throwing out a passkey that counts need the owner's finger and not only their token, which every agent on their computers can read.
 Hiding something again needs none, so that it works at once.
 
 - What is signed is the hash of a number from the hub, the address and the body, so it is good for this request, once and for two minutes.

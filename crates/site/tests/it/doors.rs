@@ -67,6 +67,9 @@ const WHO: &[(&str, &str)] = &[
     ("/{owner}/{project}/looked", "owner"),
     ("/{owner}/{project}/forget", "owner"),
     ("/{owner}/{project}/private", "owner"),
+    ("/{owner}/{project}/rule", "team"),
+    // Everybody in it reads them. What the hub enforces only the owner changes.
+    ("GET /{owner}/{project}/rules", "team"),
     ("/{owner}/{project}/rules", "owner"),
     ("/{owner}/{project}/rules/ahead", "owner"),
     ("/{owner}/{project}/say", "team"),
@@ -202,7 +205,7 @@ fn everybody_gets_through_the_doors_that_are_for_them_and_no_other() {
         ]
         .map(|(name, token, is_agent, is_in)| One { name, token, is_agent, is_in });
         for door in DOORS {
-            let (_, whose) = WHO.iter().find(|(path, _)| *path == door.path).unwrap_or_else(|| panic!("{} is new: say in WHO who gets through", door.path));
+            let (_, whose) = WHO.iter().find(|(path, _)| path.strip_prefix("GET ").map_or(*path == door.path, |path| path == door.path && door.method == "GET")).unwrap_or_else(|| panic!("{} is new: say in WHO who gets through", door.path));
             let commands: Vec<&str> = if door.path.contains("{command}") { COMMANDS.iter().map(|c| c.name).chain(["blobs", "fetch", "gone"]).collect() } else { vec![""] };
             for (command, one) in commands.iter().flat_map(|command| all.iter().map(move |one| (command, one))) {
                 let is_person = !one.is_agent && one.token.is_some();

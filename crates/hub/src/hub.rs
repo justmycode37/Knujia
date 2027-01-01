@@ -5,7 +5,7 @@ use crate::kiwi::Kiwi;
 use crate::open::{Memory, Open, QUIET};
 use crate::people::{Need, People, Place, Role, no_project, stranger};
 use crate::project::{Project, Tx, View};
-use crate::{Topic, back, care, checking, db, desk, forget, landing, mind, mirror, near, reviews, running, show, taken, talk, tasks, work};
+use crate::{Topic, back, care, checking, db, desk, forget, landing, mind, mirror, near, reviews, rules, running, show, taken, talk, tasks, work};
 use knujia_core::commands::{Call, Mark, Moment};
 use knujia_core::policy::Policy;
 use knujia_core::reply::{Reply, render, short, some};
@@ -561,7 +561,8 @@ impl Ctx<'_> {
                 if let Some(mirror) = &mut policy.mirror {
                     mirror.remote = knujia_git::without_password(&mirror.remote);
                 }
-                reply! { "policy": serde_json::to_value(policy)?, "trouble": self.project.not_mirrored(), "reason": self.project.refusal() }
+                let own: Vec<String> = self.project.read(rules::all)?.iter().map(|rule| format!("{} ({})", rule.text, rule.by)).collect();
+                reply! { "policy": serde_json::to_value(policy)?, "rules": own, "trouble": self.project.not_mirrored(), "reason": self.project.refusal() }
             }
         }
         .into())

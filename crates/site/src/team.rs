@@ -4,7 +4,7 @@ use crate::days::{brief, inside, latest, of_somebody, said};
 use crate::made;
 use crate::page::{count, home, lines, many};
 use crate::pages::{row, some, some_of};
-use crate::people::{look, nobody, thread};
+use crate::people::{look, thread};
 use knujia_core::time::{day, now, zone};
 use knujia_hub::people::{Place as Found, Role};
 use knujia_hub::view::{Flow, Member, Waits};
@@ -189,45 +189,38 @@ fn name(m: &Member) -> &str {
 
 // --- More people ---
 
-/// One more place behind everybody. What it takes comes after the press.
-fn place() -> Html {
-    html! { summary { (nobody()) "Invite somebody" } }
+/// A button at the top, in the place of "New project" on the page of all of them, and what opens below it.
+fn one_more(inside: &Html) -> Html {
+    html! {
+        p class="add" { button class="primary" popovertarget="friend" { "Invite a friend" } }
+        section class="invite" id="friend" popover { (inside) }
+    }
 }
 
 /// The link comes from the script, because it is a key.
 pub fn invite(found: &Found, sealed: &[String]) -> Html {
-    html! {
-        section class="invite" {
-            form data-door="invite" data-project=(found.address()) {
-                details {
-                    (place())
-                    p class="lead" {
-                        "Whoever is in " (found.name) " reads all of it, also what was before, and can change what your agents run."
-                        @if !sealed.is_empty() { " They also get the values in " (some(sealed)) "." }
-                    }
-                    button class="primary" { "Make a link for them" }
-                }
+    one_more(&html! {
+        form data-door="invite" data-project=(found.address()) {
+            p class="lead" {
+                "Whoever is in " (found.name) " reads all of it, also what was before, and can change what your agents run."
+                @if !sealed.is_empty() { " They also get the values in " (some(sealed)) "." }
             }
-            div hidden {
-                p class="lead" { "Send this to them. It lets one person in, until " span data-until {} "." }
-                p class="line" { code {} }
-                button class="primary" data-copy { "Copy" }
-                form data-door="invite" data-project=(found.address()) data-another { button class="quiet-link" { "Another one, for somebody else" } }
-            }
-            p class="trouble" data-trouble role="alert" hidden {}
+            button class="primary" { "Make a link for them" }
         }
-    }
+        div hidden {
+            p class="lead" { "Send this to them. It lets one person in, until " span data-until {} "." }
+            p class="line" { code {} }
+            button class="primary" data-copy { "Copy" }
+            form data-door="invite" data-project=(found.address()) data-another { button class="quiet-link" { "Another one, for somebody else" } }
+        }
+        p class="trouble" data-trouble role="alert" hidden {}
+    })
 }
 
 /// Nobody else reaches this hub, and what to do about that is a task for an agent.
 pub fn alone_here() -> Html {
-    html! {
-        section class="invite" {
-            details {
-                (place())
-                p class="lead" { "This needs a hub on the internet. Yours is only on this computer. To get one, say this to your agent:" }
-                p class="line" { "Set up a Knujia hub for others on a server of mine. " code { "knujia help serve" } " and “A hub for others” in Knujia’s README say how." }
-            }
-        }
-    }
+    one_more(&html! {
+        p class="lead" { "This needs a hub on the internet. Yours is only on this computer. To get one, say this to your agent:" }
+        p class="line" { "Set up a Knujia hub for others on a server of mine. " code { "knujia help serve" } " and “A hub for others” in Knujia’s README say how." }
+    })
 }
