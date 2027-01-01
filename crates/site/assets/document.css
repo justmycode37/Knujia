@@ -25,3 +25,11 @@
 .document img { max-width: 100%; height: auto; vertical-align: middle; border-radius: 12px; } .document :is(h1, h2, h3) img { max-height: 8rem; }
 .document > .shown { width: max-content; max-width: min(64rem, 100vw - var(--sides, 5rem)); margin: 3.5rem 0 0 50%; transform: translateX(-50%); text-align: center; } .document > .shown img { max-height: 44rem; border-radius: 26px; } .document > .shown:first-child { margin-top: 0; } .document > .shown + * { margin-top: 3.5rem; }
 @media (max-width: 47.99rem) { .document > h1:first-child { font-size: 2.5rem; } .document > .shown { max-width: calc(100vw - 1.5rem); margin-top: 2.5rem; } .document > .shown + * { margin-top: 2.5rem; } .document > .shown img { border-radius: 20px; } .document h2 { margin-top: 3rem; } }
+
+/* ---------- Who says it, whose they are, when, and their words: in the chat, and where Kiwi answers ---------- */
+.talk, .say > div, .line { display: grid; grid-template-columns: minmax(0, 1fr); }
+.talk { gap: 1.75rem; width: 100%; max-width: 45rem; margin: 0 auto; }
+.say { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); gap: 0 1rem; } .say > div { gap: .5rem; }
+.who { display: flex; align-items: baseline; gap: .5rem; margin-bottom: -.375rem; } .who small:last-child { margin-left: auto; white-space: nowrap; }
+.line { position: relative; justify-items: start; gap: .25rem; } .line > * { max-width: 100%; }
+.words { width: auto; max-width: 100%; margin: 0; line-height: inherit; overflow-wrap: anywhere; } .words > * + * { margin-top: .5rem; } .words pre { padding: .75rem 1rem; border-radius: 14px; } .words img { max-height: 24rem; border-radius: 14px; } .written { white-space: pre-wrap; }

@@ -19,7 +19,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const GOOGLE: &str = "https://generativelanguage.googleapis.com";
-const MODEL: &str = "gemini-helium";
+/// The quick one is asked first. When it says nothing for so long since the question, or can't, then the other one is:
+/// Google gives each an amount of its own for free, and often one of them has too much to do.
+const MODELS: [(&str, Duration); 2] = [("gemini-3.5-flash-lite", Duration::from_secs(6)), ("gemini-helium", Duration::from_secs(20))];
 /// Where somebody gets a key.
 pub const KEYS: &str = "https://aistudio.google.com/apikey";
 
@@ -54,8 +56,7 @@ const TURNS: usize = 20;
 /// No answer is longer, whatever comes.
 const SAID: usize = 20_000;
 const SENT: u64 = 1 << 20;
-/// When somebody has waited enough: for the first word, and for the last.
-const FIRST: Duration = Duration::from_secs(20);
+/// When somebody has waited enough for the last word.
 const WHOLE: Duration = Duration::from_secs(30);
 
 /// A line to another computer.
@@ -148,22 +149,28 @@ impl Kiwi {
             return Err(err!("busy", "Kiwi is still on your last question.").status(409).next("Wait until that is answered."));
         }
         let _done = Done(self, who);
-        let begun = Instant::now();
-        let until = Cell::new(begun + FIRST);
-        let mut said = 0;
-        let mut piece = |words: String| {
-            until.set(begun + WHOLE);
-            said += words.len();
-            said < SAID && hear(words)
-        };
-        let end = open(google).and_then(|line| converse(line, google, &key, &body, &until, &mut piece));
-        match end {
-            Ok(None) if said > 0 => Ok(()),
-            Ok(None) => Err(err!("no_words", "Kiwi has no words for that.").status(422).next("Ask it in another way.")),
-            Ok(Some(refused)) => Err(refused),
-            Err(e) if e.kind() == ErrorKind::TimedOut => Err(err!("slow", "{}", if said > 0 { "Kiwi took too long, and stopped here." } else { "Kiwi didn't find a word in 20 seconds." }).status(504).next("Ask again in a moment.")),
-            Err(_) => Err(err!("no_network", "{}", if said > 0 { "The line to Google broke off here." } else { "Kiwi can't reach Google." }).status(502).next("See whether this computer is online, then ask again.")),
+        let (begun, mut said, mut models) = (Instant::now(), 0, MODELS.iter().peekable());
+        while let Some((model, patience)) = models.next() {
+            let until = Cell::new(begun + *patience);
+            let mut piece = |words: String| {
+                until.set(begun + WHOLE);
+                said += words.len();
+                said < SAID && hear(words)
+            };
+            let end = open(google).and_then(|line| converse(line, google, model, &key, &body, &until, &mut piece));
+            let trouble = match end {
+                Ok(None) if said > 0 => return Ok(()),
+                Ok(None) => err!("no_words", "Kiwi has no words for that.").status(422).next("Ask it in another way."),
+                Ok(Some(refused)) => refused,
+                Err(e) if e.kind() == ErrorKind::TimedOut => err!("slow", "{}", if said > 0 { "Kiwi took too long, and stopped here." } else { "Kiwi didn't find a word in 20 seconds." }).status(504).next("Ask again in a moment."),
+                Err(_) => err!("no_network", "{}", if said > 0 { "The line to Google broke off here." } else { "Kiwi can't reach Google." }).status(502).next("See whether this computer is online, then ask again."),
+            };
+            // Nobody hears two answers, and the key is the same for both.
+            if said > 0 || trouble.is("bad_key") || models.peek().is_none() {
+                return Err(trouble);
+            }
         }
+        Ok(())
     }
 }
 
@@ -203,10 +210,10 @@ fn question(talk: &Talk) -> Result<String> {
 
 /// Asks, and gives every piece of the answer on. What Google says when it refuses is for nobody's eyes: it can have
 /// anything in it.
-fn converse(mut line: Box<dyn Line>, google: &str, key: &str, body: &str, until: &Cell<Instant>, piece: &mut dyn FnMut(String) -> bool) -> io::Result<Option<Error>> {
+fn converse(mut line: Box<dyn Line>, google: &str, model: &str, key: &str, body: &str, until: &Cell<Instant>, piece: &mut dyn FnMut(String) -> bool) -> io::Result<Option<Error>> {
     let host = google.split_once("://").map_or(google, |(_, host)| host);
     let request = format!(
-        "POST /v1beta/models/{MODEL}:streamGenerateContent?alt=sse HTTP/1.1\r\nhost: {host}\r\nx-goog-api-key: {key}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "POST /v1beta/models/{model}:streamGenerateContent?alt=sse HTTP/1.1\r\nhost: {host}\r\nx-goog-api-key: {key}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     line.write_all(request.as_bytes())?;
@@ -359,7 +366,7 @@ mod tests {
         for end in 0..=all.len() {
             for step in [1, 7, 4096] {
                 let (mut heard, until) = (String::new(), Cell::new(Instant::now() + WHOLE));
-                let end_of_it = converse(Box::new(Cut(all[..end].to_vec(), step)), "http://x", "key", "{}", &until, &mut |words| { heard += &words; true });
+                let end_of_it = converse(Box::new(Cut(all[..end].to_vec(), step)), "http://x", "model", "key", "{}", &until, &mut |words| { heard += &words; true });
                 assert!("Hello.".starts_with(&heard), "{heard}");
                 assert!(end < all.len() || heard == "Hello." && matches!(end_of_it, Ok(None)), "{end}");
             }

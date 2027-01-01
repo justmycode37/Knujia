@@ -8,7 +8,7 @@
 
 /* ---------- Home: Kiwi, and below them two columns that begin on one line ---------- */
 main:has(> #hello) { gap: 0; padding-block: 1.125rem 3rem; }
-#hello header { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; margin-bottom: 2.75rem; padding-top: .5rem; } #hello .mark { font-size: 5.5rem; } #hello h1 { margin-top: .625rem; font-size: 2rem; letter-spacing: -.022em; text-align: center; }
+#hello header { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; margin-bottom: 2.75rem; padding-top: .5rem; } #hello .huge { font-size: 5.5rem; } #hello h1 { margin-top: .625rem; font-size: 2rem; letter-spacing: -.022em; text-align: center; }
 /* Needs you and the last hours, Activity and Projects. If nothing needs them Activity begins at the top, with the other two beside it. */
 @media (min-width: 64rem) {
 	main:has(> #hello) { display: grid; grid-template: auto auto 1fr / minmax(0, 1fr) 20.5rem; column-gap: 4rem; align-items: start; align-content: start; }

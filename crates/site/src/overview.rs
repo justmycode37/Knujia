@@ -44,7 +44,7 @@ fn hello(who: &str, kiwi: Option<Html>) -> Html {
         12..18 => "afternoon",
         _ => "evening",
     };
-    html! { header { (mark(0, "", "", None)) h1 { "Good " span class="daytime" { (word) } ", " (who) } @if let Some(kiwi) = kiwi { (kiwi) } } }
+    html! { header { (mark(0, "", "huge", None)) h1 { "Good " span class="daytime" { (word) } ", " (who) } @if let Some(kiwi) = kiwi { (kiwi) } } }
 }
 
 /// Those that can be opened.

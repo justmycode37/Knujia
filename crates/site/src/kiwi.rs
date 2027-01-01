@@ -1,7 +1,9 @@
 //! Kiwi answers on Home: the field, the talk, and the key that it takes. See `hub/kiwi.rs`.
 
 use crate::live::News;
+use crate::marks::mark;
 use crate::page::harmless;
+use crate::people::me;
 use crate::{StatusCode, document, done, header, steps};
 use axum::Extension;
 use axum::body::{Body, Bytes};
@@ -24,14 +26,20 @@ const CALM: Duration = Duration::from_millis(80);
 /// Where one asks. Whoever has no key gives one first, and hears what Google does with it.
 pub fn field(hub: &Hub, who: &str) -> Option<Html> {
     let arrow = html! { svg viewBox="0 0 24 24" aria-hidden="true" { path d="M12 19V5M6 11l6-6 6 6" {} } };
+    // What is said there looks as it does in a chat (see chat.rs).
+    let says = |name: &str, face: Html, class: &str, words: Html| html! {
+        template { li class="say fresh" { (face) div { p class="who" { b { (name) } } div class="line" { div class={ "words " (class) } { (words) } } } } }
+    };
     // The same key for a part of the page: the greeting can change, and the talk stays.
     hub.kiwi.can_answer().then(|| html! { div class="kiwi-talk" data-key="kiwi" {
         @if hub.kiwi.has_key(who) {
+            div class="answers" { ol class="talk" aria-live="polite" {} }
+            (says(who, me(who, "", None), "written", html! {}))
+            (says("Kiwi", mark(0, "", "", None), "document", html! { p class="lead" { "…" } }))
             form class="ask" method="post" action="/kiwi" {
                 textarea name="text" rows="1" maxlength="4000" aria-label="Ask Kiwi anything" placeholder="Ask Kiwi anything" required {}
                 button aria-label="Ask" { (arrow) }
             }
-            div class="answers" {}
             form class="forget-key" method="post" action="/kiwi/key" hidden { input type="hidden" name="key" value=""; button { "Take my Google key away" } }
         } @else {
             form class="ask" method="post" action="/kiwi/key" {

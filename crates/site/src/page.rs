@@ -90,11 +90,11 @@ pub fn frame(page: &Page, at: &At) -> Html {
             }
             body class=[at.who.map(|_| "sided")] data-live=[&at.live] {
                 a class="skip" href="#main" { "Skip to the page" }
-                // On Home Kiwi is above the greeting, and flies from there into this corner and back (see style.css).
-                @if !page.parts.iter().any(|(name, _)| *name == "hello") { div class="home" {
+                // Where Kiwi stands large on a page, they fly from there into this corner and back (see style.css).
+                div class="home" {
                     a class="kiwi" href="/" aria-label="Home" { (Html::from_already_escaped(favicon().replacen("2 2 20 20", "0 0 24 24", 1))) }
                     @if let Some(project) = at.project { a class="name" href=(base) { (project.name) } }
-                } }
+                }
                 @if let Some(who) = at.who { (side(who, at)) }
                 @if let Some(place) = at.place.filter(|_| !places.is_empty()) {
                     header class="top" {
@@ -123,10 +123,12 @@ fn side(who: &str, at: &At) -> Html {
     let icon = |line: &str| html! { svg viewBox="0 0 24 24" aria-hidden="true" { path d=(line) {} } };
     html! {
         nav class="side" aria-label="Knujia" {
-            a href="/" aria-current=[here("")] { (icon(HOUSE)) span { "Home" } }
-            a href="/projects" aria-current=[here("projects")] { (icon(FOLDER)) span { "Projects" } }
-            a href="/explore" aria-current=[here("explore")] { (icon(LENS)) span { "Explore" } }
-            a href="/notifications" aria-current=[here("notifications")] { (icon(BELL)) (part("bell", &bell(at.has_words))) span { "Notifications" } }
+            div {
+                a href="/" aria-current=[here("")] { (icon(HOUSE)) span { "Home" } }
+                a href="/projects" aria-current=[here("projects")] { (icon(FOLDER)) span { "Projects" } }
+                a href="/explore" aria-current=[here("explore")] { (icon(LENS)) span { "Explore" } }
+                a href="/notifications" aria-current=[here("notifications")] { (icon(BELL)) (part("bell", &bell(at.has_words))) span { "Notifications" } }
+            }
             hr;
             @if at.has_settings { a href="/account" aria-current=[here("account")] { (icon(SLIDERS)) span { "Settings" } } }
             a href={ "/" (who) } aria-current=[here("profile")] { (me(who, "", None)) span { (who) span class="unseen" { ", your page" } } }

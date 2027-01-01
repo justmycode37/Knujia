@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::http::Request;
 use knujia_client::line::Line;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -103,7 +104,7 @@ async fn google_gets_what_was_typed_and_nothing_about_anybody() {
     assert!(!html.contains("<script") && html.contains("&lt;script&gt;") && html.contains("<b>now</b>"), "{html}");
     let sent = asked.recv().unwrap();
     let (head, body) = sent.split_once("\r\n\r\n").unwrap();
-    assert!(head.starts_with("POST /v1beta/models/gemini-helium:streamGenerateContent?alt=sse HTTP/1.1\r\n") && head.contains(&format!("x-goog-api-key: {KEY}\r\n")), "{head}");
+    assert!(head.starts_with("POST /v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse HTTP/1.1\r\n") && head.contains(&format!("x-goog-api-key: {KEY}\r\n")), "{head}");
     assert!(!body.contains(KEY) && !sent.contains("secret-boat") && !sent.contains("ben") && !sent.contains("Fig"), "{sent}");
     let body: Value = serde_json::from_str(body).unwrap();
     assert_eq!(body["contents"], json!([{ "role": "user", "parts": [{ "text": "Hi" }] }, { "role": "model", "parts": [{ "text": "Hi!" }] }, { "role": "user", "parts": [{ "text": "Where is it?" }] }]));
@@ -115,19 +116,37 @@ async fn google_gets_what_was_typed_and_nothing_about_anybody() {
 async fn what_google_refuses_is_said_in_plain_words_and_never_with_the_key() {
     for (status, says, code) in [(400, "API key not valid", "bad_key"), (403, "PERMISSION_DENIED", "bad_key"), (429, "quota", "used_up"), (503, "overloaded", "too_busy"), (400, "what is that", "no_answer"), (302, "elsewhere", "no_answer")] {
         let site = Site::new();
-        let _asked = google(&site, move |line| {
+        let asked = google(&site, move |line| {
             _ = line.write_all(format!("HTTP/1.1 {status} X\r\n\r\n{says}: {KEY}").as_bytes());
         });
         site.hub.kiwi.set_key("ben", KEY).unwrap();
         let answer = ask(&site, json!([["user", "Hello?"]])).await;
         assert!(answer.text.contains(&format!("\"{code}\"")) && !answer.text.contains(KEY) && !answer.text.contains(says), "{status}: {}", answer.text);
         assert!(!answer.status.is_success());
+        // What one model can't do the other one is asked for, but with a bad key nobody asks again.
+        assert_eq!(asked.try_iter().count(), if code == "bad_key" { 1 } else { 2 }, "{status}");
     }
     // And when nobody is there at all.
     let site = Site::new();
     site.hub.kiwi.reach("http://127.0.0.1:1", |to| Ok(Box::new(Line::to_others(to)?)));
     site.hub.kiwi.set_key("ben", KEY).unwrap();
     assert!(ask(&site, json!([["user", "Hello?"]])).await.text.contains("no_network"));
+}
+
+#[tokio::test]
+async fn when_one_model_has_no_words_the_other_one_answers() {
+    for silent in ["HTTP/1.1 503 X\r\n\r\n", "HTTP/1.1 429 X\r\n\r\n", "HTTP/1.1 404 X\r\n\r\n", OK, ""] {
+        let (site, nth) = (Site::new(), Cell::new(0));
+        let asked = google(&site, move |line| {
+            nth.set(nth.get() + 1);
+            _ = line.write_all(if nth.get() == 1 { silent.into() } else { [OK, &piece("Here I am.")].concat() }.as_bytes());
+        });
+        site.hub.kiwi.set_key("ben", KEY).unwrap();
+        let end = last(&ask(&site, json!([["user", "Hello?"]])).await);
+        assert_eq!((&end["text"], &end["trouble"]), (&json!("Here I am."), &Value::Null), "{silent:?}");
+        let models: Vec<String> = asked.try_iter().map(|sent| sent.split("/models/").nth(1).unwrap().split(':').next().unwrap().into()).collect();
+        assert_eq!(models, ["gemini-3.5-flash-lite", "gemini-helium"]);
+    }
 }
 
 #[tokio::test]

@@ -1469,14 +1469,14 @@ async fn home_shows_the_last_24_hours_of_all_projects_and_who_it_was() {
     }
 }
 
+/// Where they are large the style takes them out of the corner. Two large ones couldn't both fly there.
 #[tokio::test]
 async fn kiwi_is_above_the_greeting_or_in_the_corner() {
     let site = Site::new();
     Story::new(&site.hub, "boat", &[]);
-    let corner = "class=\"kiwi\" href=\"/\"";
-    assert!(!site.get("/").await.text.contains(corner));
-    for path in ["/projects", "/ben/boat", "/nobody/there"] {
-        assert!(site.get(path).await.text.contains(corner), "{path}");
+    for (path, large) in [("/", 1), ("/projects", 0), ("/notifications", 1), ("/ben/boat", 1), ("/ben/boat/chat", 1), ("/new/github", 1), ("/nobody/there", 1)] {
+        let page = site.get(path).await.text;
+        assert_eq!((page.matches("class=\"mark huge\" data-n=\"0\"").count(), page.matches("class=\"kiwi\" href=\"/\"").count()), (large, 1), "{path}");
     }
 }
 
