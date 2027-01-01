@@ -7,6 +7,7 @@
 //!
 //! Git is called as a program. Without it everything else works, and a mirror says `no_git`.
 
+mod far;
 mod import;
 mod mirror;
 mod objects;
@@ -16,6 +17,8 @@ mod past;
 mod program;
 mod write;
 
+pub use far::{Link, Look, is_newest, look};
+pub use import::Arrived;
 pub use mirror::{Came, Mirror, Old};
 pub use open::{Ask, Open, PART, refusal};
 pub use pack::{Packed, addresses, pack};

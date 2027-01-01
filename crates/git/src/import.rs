@@ -3,10 +3,11 @@
 use crate::objects::{AT_ONCE, RawChange, Reader, Trees, Until, main_line, too_large};
 use crate::write::quote;
 use crate::{Commit, Origin};
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, NewObjects, SMALL, Source, find};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, NewObjects, SMALL, Source, files, find};
 use knujia_core::paths::path_problem;
 use knujia_core::reply::short;
 use knujia_core::{Error, Hash, Result, err};
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,8 +29,8 @@ const MOST_CHANGES: usize = if cfg!(test) { 50_000 } else { 5_000_000 };
 const MOST_CONTENTS_OF_OTHERS: usize = if cfg!(test) { 100 } else { 1_000_000 };
 
 /// Reads the history up to a commit. `keep` gets everything that is new, and a commit whenever one
-/// is complete; from then on `store` must have it.
-pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others: bool, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<()> {
+/// is complete; from then on `store` must have it. Says in the end whether all of it has arrived.
+pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others: bool, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Arrived> {
     let mut contents = Contents::open(repo, until, is_for_others)?;
     // Where a history ends that isn't whole.
     let ends = std::fs::read_to_string(repo.join("shallow")).unwrap_or_default();
@@ -41,7 +42,8 @@ pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others:
         read.set(read.get() + size as u64);
         if read.get() > MOST_BYTES { Err(too_large("its files take hundreds of gigabytes")) } else { until.check() }
     };
-    let now: HashSet<String> = trees.compare(None, line.last().map(|(_, tree)| &**tree))?.into_iter().map(|file| file.object).collect();
+    let last = trees.compare(None, line.last().map(|(_, tree)| &**tree))?;
+    let now: HashSet<&str> = last.iter().map(|file| &*file.object).collect();
     let mut tree = *EMPTY_TREE;
     let mut some = |store: &mut S, steps: &mut Vec<(String, Vec<RawChange>)>| {
         let mut new = NewObjects::default();
@@ -49,7 +51,7 @@ pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others:
         contents.fetch(steps.iter().flat_map(|(_, changes)| changes), &mut |found| {
             goes_on(found.data.len())?;
             // What nobody has in front of them any more is in Git already.
-            if found.data.len() >= SMALL && !now.contains(&found.object) {
+            if found.data.len() >= SMALL && !now.contains(&*found.object) {
                 new.in_git.insert(found.hash, (found.data.len(), found.object));
                 return Ok(());
             }
@@ -91,7 +93,39 @@ pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others:
             some(store, &mut steps)?;
         }
     }
-    some(store, &mut steps)
+    some(store, &mut steps)?;
+    arrived(&mut contents.reader, &last, store, tree)
+}
+
+/// Which files of a commit are the same in the snapshot that came of it.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arrived {
+    pub same: usize,
+    /// What only one of the two has, or has differently, such as a submodule.
+    pub others: Vec<String>,
+}
+
+/// Reads them all once more: the snapshot is the sum of all changes, and this knows nothing of these.
+fn arrived(reader: &mut Reader, last: &[RawChange], store: &dyn Source, tree: Hash) -> Result<Arrived> {
+    let mut hashes = HashMap::new();
+    let objects: HashSet<&str> = last.iter().filter(|file| file.kind().is_some()).map(|file| &*file.object).collect();
+    reader.each(&objects.into_iter().collect::<Vec<_>>(), |object, data| {
+        hashes.insert(object.to_string(), data.map(|data| Hash::of(&data)));
+        Ok(())
+    })?;
+    let mut held = files(store, tree)?;
+    let mut arrived = Arrived::default();
+    for file in last {
+        let path = String::from_utf8_lossy(&file.path);
+        let is = file.kind().zip(hashes.get(&file.object).copied().flatten()).map(|(kind, hash)| FileRef { kind, hash });
+        if held.remove(&*path).is_some_and(|held| Some(held) == is) {
+            arrived.same += 1;
+        } else {
+            arrived.others.push(path.into());
+        }
+    }
+    arrived.others.extend(held.into_keys());
+    Ok(arrived)
 }
 
 /// Reads files out of a repository, and remembers under which hash Knujia knows them.

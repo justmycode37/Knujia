@@ -124,7 +124,7 @@ fn side(who: &str, at: &At) -> Html {
         nav class="side" aria-label="Knujia" {
             a href="/" aria-current=[here("")] { (icon(HOUSE)) span { "Home" } }
             a href="/projects" aria-current=[here("projects")] { (icon(FOLDER)) span { "Projects" } }
-            a href="/explore" aria-current=[here("explore")] { (icon(COMPASS)) span { "Explore" } }
+            a href="/explore" aria-current=[here("explore")] { (icon(LENS)) span { "Explore" } }
             a href="/notifications" aria-current=[here("notifications")] { (icon(BELL)) @if at.has_words { i class="dot" {} } span { "Notifications" @if at.has_words { span class="unseen" { ", there are new ones" } } } }
             hr;
             @if at.has_settings { a href="/account" aria-current=[here("account")] { (icon(SLIDERS)) span { "Settings" } } }
@@ -136,7 +136,7 @@ fn side(who: &str, at: &At) -> Html {
 const HOUSE: &str = "M4 11.5l6.6-6.4a2 2 0 0 1 2.8 0l6.6 6.4M6 10v7.5a2.5 2.5 0 0 0 2.5 2.5h7a2.5 2.5 0 0 0 2.5-2.5v-7.5";
 const FOLDER: &str = "M3.5 7.5a2.5 2.5 0 0 1 2.5-2.5h3l2.5 3h6.5a2.5 2.5 0 0 1 2.5 2.5v6a2.5 2.5 0 0 1-2.5 2.5h-12a2.5 2.5 0 0 1-2.5-2.5z";
 const BELL: &str = "M6 10.5a6 6 0 0 1 12 0c0 3.5 .8 5 2 6.5h-16c1.2-1.5 2-3 2-6.5zM10 20.3h4";
-const COMPASS: &str = "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM15.5 8.5l-2 5l-5 2l2-5z";
+pub(crate) const LENS: &str = "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13zM15.3 15.3l4.7 4.7";
 const SLIDERS: &str = "M3.5 8h7M16.5 8h4M13.5 5a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM3.5 16h4M13.5 16h7M10.5 13a3 3 0 1 0 0 6a3 3 0 1 0 0-6z";
 
 /// Much of a page is written by others. Whatever in it isn't seen or would turn the direction of a text

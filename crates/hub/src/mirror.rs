@@ -13,7 +13,7 @@ use knujia_core::reply::Reply;
 use knujia_core::wire::Desk;
 use knujia_core::time::day;
 use knujia_core::{Error, Hash, Result, err, fail, reply};
-use knujia_git::{Came, Commit, Incoming, Mirror, Origin, no_room};
+use knujia_git::{Arrived, Came, Commit, Incoming, Mirror, Origin, no_room};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -260,7 +260,7 @@ pub fn import(ctx: &Ctx, a: &Import, desk: Option<&Desk>) -> Result<Reply> {
             }
             Ok(())
         };
-        mirror.import(came, limit, &mut Inside(tx), keep)?;
+        let Arrived { same, others } = mirror.import(came, limit, &mut Inside(tx), keep)?;
         go_on_from(tx, &ctx.who.name, &a.other_ends)?;
         let head = tx.head()?;
         if let Some(desk) = desk {
@@ -268,7 +268,7 @@ pub fn import(ctx: &Ctx, a: &Import, desk: Option<&Desk>) -> Result<Reply> {
         }
         tx.event("imported", &ctx.who.name, head.id, "")?;
         tx.ring(crate::Topic::Landing);
-        Ok(reply! { "changes": head.id.0 - 1, "newest": head.summary })
+        Ok(reply! { "changes": head.id.0 - 1, "newest": head.summary, "same": same, "others": others.into_iter().take(100).collect::<Vec<_>>() })
     });
     drop(until);
     if done.is_err() {

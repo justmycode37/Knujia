@@ -18,6 +18,17 @@ The folder itself stays as it is, byte for byte.
 What Git tracks is what the project has, and what is different is an edit of the person on top.
 Only line endings are an exception: where Git changes them on the way into a folder (`eol=crlf`), project and folder have the ones that Git keeps, or every line would be new to everybody.
 
+## From GitHub with one command
+
+`knujia init <link>` (`knujia/src/bring.rs`, `git/far.rs`) is `init` with something before and after it.
+
+- **It looks first.** The repository waits in `coming` in Knujia's home until somebody says yes, and its folder appears with one rename.
+  A folder next to it, or around it, that came from the same place is used as it is.
+- **The same command goes on wherever it stopped.** What is half done needs no second yes.
+- **The proof** comes from the hub: once the history is in, `import` reads every file of the newest commit again and compares it with trunk (`git/import.rs`, `arrived`).
+- **The link names no folder of this computer and no program**, and a password in it is dropped.
+  If GitHub wants a sign-in, SSH is tried too, and nobody is ever asked for one.
+
 ## Bringing the history in
 
 All of it, or nothing.

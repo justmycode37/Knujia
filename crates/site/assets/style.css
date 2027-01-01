@@ -76,8 +76,10 @@ h1 + .lead { margin-top: .75rem; }
 /* The places of no project. No edge and no box: what lies under it is blurred most at the edge of the screen, and clears towards the page. */
 .side { position: fixed; z-index: 9; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: .25rem; width: 4.5rem; padding: 4.75rem .75rem .875rem; --to: right; }
 .side::before { content: ""; position: absolute; z-index: -1; inset: 0 -.5rem 0 0; pointer-events: none; background: color-mix(in srgb, var(--canvas) 15%, transparent); -webkit-backdrop-filter: blur(10px) saturate(1.4); backdrop-filter: blur(10px) saturate(1.4); --clears: linear-gradient(to var(--to), #000 52%, rgba(0, 0, 0, .75) 68%, rgba(0, 0, 0, .3) 84%, transparent); -webkit-mask-image: var(--clears); mask-image: var(--clears); }
-.side a { display: flex; flex: none; align-items: center; gap: .875rem; height: 3rem; padding: 0 .75rem; overflow: hidden; border-radius: 1.5rem; color: var(--muted); font-size: .9375rem; font-weight: 500; white-space: nowrap; transition: color .15s, background .15s; }
-.side a:hover, .side [aria-current] { color: var(--text); } .side [aria-current] { background: var(--soft); }
+.side a { display: flex; flex: none; align-items: center; gap: .875rem; height: 3rem; padding: 0 .75rem; overflow: hidden; border-radius: 1.125rem; color: var(--muted); font-size: .9375rem; font-weight: 500; white-space: nowrap; transition: color .15s; }
+.side a:hover, .side [aria-current] { color: var(--text); }
+/* What the page one is on stands on has the curve of people's marks (see people.rs), also when the bar is open. */
+.side [aria-current]::before { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: var(--soft); clip-path: shape(from 1.5rem 0%, hline to calc(100% - 1.5rem), curve to 100% 50% with calc(100% - .465rem) 0% / 100% .465rem, curve to calc(100% - 1.5rem) 100% with 100% calc(100% - .465rem) / calc(100% - .465rem) 100%, hline to 1.5rem, curve to 0% 50% with .465rem 100% / 0% calc(100% - .465rem), curve to 1.5rem 0% with 0% .465rem / .465rem 0%); }
 .side a > svg { flex: none; width: 1.5rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; } .side .me { font-size: 1.5rem; } .side hr { margin: auto 0 0; border: 0; }
 .side a > span { opacity: 0; color: var(--text); }
 .side a { position: relative; } .dot { position: absolute; top: .6875rem; left: 1.5625rem; width: .625rem; height: .625rem; border-radius: 50%; background: var(--blue); box-shadow: 0 0 0 2px var(--canvas); }

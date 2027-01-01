@@ -624,7 +624,7 @@ fn reading_a_history_ends_when_its_time_is_up_and_the_next_try_brings_all_of_it(
         assert!(done.unwrap_err().is("git_too_large"));
     }
     // This one was all here, and then something else went wrong.
-    p.mirror.import(Came::Folder(&short), Duration::from_secs(300), &mut MemoryStore::default(), |_, _, _| Ok(())).unwrap();
+    p.mirror.import(Came::Folder(&short), Duration::from_secs(300), &mut MemoryStore::default(), |store: &mut MemoryStore, new, _| { store.keep(new); Ok(()) }).unwrap();
     p.mirror.forget().unwrap();
     p.receive(&whole).unwrap();
     p.add();

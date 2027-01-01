@@ -10,7 +10,7 @@ use std::io::Read;
 /// What there is besides the commands of the hub. A person needs none of it: for them it is
 /// `knujia` and nothing else. And `mcp` and `hook` are called by programs.
 pub const SETUP: &[(&str, &str)] = &[
-    ("init", "Make this directory a project, with the history it has in Git. With --yes also connect."),
+    ("init", "Make this directory a project, with the history it has in Git. With --yes also connect. knujia init github.com/<owner>/<project> brings one over from there: first it only says what would happen."),
     ("connect", "Tell the agent programs on this computer about Knujia, for this project, and land that."),
     ("disconnect", "Take that out again, and land that."),
     ("open", "Show the website to the person, also that of another hub: knujia open https://<name>. --print gives its address instead."),

@@ -33,7 +33,7 @@ fn told(error: &Error) -> String {
     error.next.iter().fold(error.message.clone(), |text, next| format!("{text}\n{}", typed(next)))
 }
 
-fn show_project() -> Result<()> {
+pub(crate) fn show_project() -> Result<()> {
     let dir = std::env::current_dir()?;
     let here: Vec<_> = PROGRAMS.iter().filter(|program| program.is_here()).collect();
     let names = and(&here.iter().map(|program| program.title).collect::<Vec<_>>());
@@ -221,28 +221,33 @@ fn keep_up_to_date(dir: &Path) -> Result<()> {
         Some(false) => return Ok(std::fs::write(said_no, "")?),
         None => return Ok(()),
     }
-    client.call("policy", json!({ "set": { "mirror": { "remote": there.remote, "branch": there.branch, "as": there.person } } }))?;
+    mirror(&client, &there)?;
     say(&format!("From now on {place} has whatever is new, in your name. What changes there comes in here, too."));
     Ok(())
+}
+
+/// From now on that place gets what lands.
+pub(crate) fn mirror(client: &Client, there: &knujia_git::Shared) -> Result<()> {
+    client.call("policy", json!({ "set": { "mirror": { "remote": there.remote, "branch": there.branch, "as": there.person } } })).map(drop)
 }
 
 fn talk_to(names: &str) -> String {
     format!("Done. Talk to {names} as always, in this folder. If one of them asks whether it may use Knujia, say yes.")
 }
 
-fn and(names: &[&str]) -> String {
+pub(crate) fn and(names: &[&str]) -> String {
     match names {
         [all @ .., one, last] => all.iter().map(|name| format!("{name}, ")).collect::<String>() + &format!("{one} and {last}"),
         _ => names.concat(),
     }
 }
 
-fn agrees(question: &str) -> Result<bool> {
+pub(crate) fn agrees(question: &str) -> Result<bool> {
     Ok(answer(question)? == Some(true))
 }
 
 /// The same question for somebody who has an account elsewhere too: a yes says where.
-fn which(question: &str, elsewhere: Vec<String>) -> Result<Option<String>> {
+pub(crate) fn which(question: &str, elsewhere: Vec<String>) -> Result<Option<String>> {
     eprintln!("{question}");
     elsewhere.iter().enumerate().for_each(|(n, hub)| eprintln!("  {}  Yes, at {hub}, where you can invite others", n + 1));
     let last = elsewhere.len() + 1;

@@ -76,7 +76,31 @@ fn guess_checks(look: &Look, names: &dyn Fn(&str) -> Vec<String>) -> Vec<Check> 
     };
     let make = || look.read("Makefile").lines().find_map(|line| ["test", "check"].into_iter().find(|name| line.starts_with(&format!("{name}:")))).map(|name| format!("make {name}"));
     checks.extend(run.or_else(make).map(|run| Check::new("tests", &run)));
+    if checks.is_empty() {
+        let dir = ".github/workflows/";
+        let all = names(dir).into_iter().filter(|name| name.ends_with(".yml") || name.ends_with(".yaml")).take(50);
+        checks.extend(all.filter_map(|name| workflow_tests(&look.read(&format!("{dir}{name}")))).next().map(|run| Check::new("tests", &run)));
+    }
     checks
+}
+
+/// How tests are started, in whatever language. Only these are taken from a workflow, because others publish something
+/// or change the computer that they run on.
+const STARTS: [&str; 24] = [
+    "make test", "make check", "just test", "task test", "pytest", "python -m pytest", "python3 -m pytest", "python -m unittest", "python3 -m unittest", "tox", "nox", "cargo test", "go test", "npm test", "deno test", "bun test", "mix test", "zig build test", "sbt test", "flutter test", "dart test", "ctest", "bazel test", "cabal test",
+];
+
+/// The first line of a workflow of GitHub that runs tests and means the same on any computer.
+fn workflow_tests(text: &str) -> Option<String> {
+    let line = |line: &str| {
+        let line = line.trim().trim_start_matches("- ").trim();
+        let run = line.strip_prefix("run:").unwrap_or(line).trim();
+        let run = ['"', '\''].iter().find_map(|quote| run.strip_prefix(*quote)?.strip_suffix(*quote)).unwrap_or(run);
+        let is_it = STARTS.iter().any(|start| run.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
+        // What goes on in the next line, what only GitHub fills in, and a second command that does something else.
+        (is_it && run.len() < 300 && !run.ends_with('\\') && !run.contains("${{") && !run.contains(['|', '&', ';', '>', '<', '`', '$'])).then(|| run.to_string())
+    };
+    text.lines().take(5000).find_map(line)
 }
 
 /// `test_sum.py`, `sum_test.rb`, `sum.test.js`, `sum_spec.rb`, `SumTest.php`.
@@ -257,6 +281,15 @@ mod tests {
         assert_eq!(checked(NODE, &[("package.json", r#"{ "scripts": { "build": "next build", "typecheck": "tsc --noEmit" } }"#)]), [format!("{NPM} && npm run build")]);
         assert_eq!(checked(&[], &[("package.json", "nope"), ("Cargo.toml", ""), ("Makefile", "test:")]), ["cargo test --quiet"]);
         assert_eq!(checked(&[], &[("Makefile", "all:\n\ntest: all\n")]), ["make test"]);
+    }
+
+    #[test]
+    fn a_workflow_says_it_if_nothing_else_does() {
+        let workflow = "on: push\njobs:\n  a:\n    steps:\n      - run: npm publish\n      - run: make test && make publish\n      - run: ctest ${{ matrix.x }}\n      - name: Test\n        run: |\n          pytester\n          ctest --output-on-failure\n";
+        assert_eq!(checked(&[], &[(".github/workflows/a.yml", "on: push\n"), (".github/workflows/ci.yml", workflow)]), ["ctest --output-on-failure"]);
+        assert_eq!(checked(&[], &[(".github/workflows/ci.yml", workflow), ("go.mod", "")]), ["go test ./..."]);
+        assert_eq!(checked(&[], &[(".github/workflows/ci.yaml", "- run: 'mix test'")]), ["mix test"]);
+        assert_eq!(checked(&[], &[(".github/workflows/ci.txt", "- run: mix test")]), [""; 0]);
     }
 
     #[test]

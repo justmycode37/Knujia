@@ -5,7 +5,7 @@ use crate::without_passwords;
 use knujia_core::reply::short;
 use knujia_core::{Error, Result, err, fail};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -125,14 +125,20 @@ pub fn ask_far(dir: &Path, args: &[&str]) -> Option<String> {
     std::fs::DirBuilder::new().mode(0o700).create(&own.0).ok()?;
     make(&own.0).ok()?;
     let mut command = remote(&own.0);
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && !remote(&own.0).args(["config", "core.sshCommand"]).output().ok()?.status.success() {
-        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
-    }
+    ssh_asks_nobody(&mut command, &own.0);
     // Not "file", which is every path: Git would run what is named in the repository there.
     command.envs([("GIT_ALLOW_PROTOCOL", "git:http:https:ssh")]).env("GIT_OBJECT_DIRECTORY", objects_of(dir)?).process_group(0).stderr(Stdio::null());
     let _login = add_words(&mut command, args, own.0.join("knujia.login")).ok()?;
     let out = finish(spawn(&mut command).ok()?, Some(Duration::from_secs(5)), None, &AtomicBool::new(false)).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Otherwise SSH asks right at the terminal.
+fn ssh_asks_nobody(command: &mut Command, repo: &Path) {
+    let is_set = || remote(repo).args(["config", "core.sshCommand"]).output().is_ok_and(|out| out.status.success());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && !is_set() {
+        command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    }
 }
 
 /// A directory that we have made, for as long as it is needed.
@@ -307,6 +313,9 @@ fn apart(word: &str) -> (String, Option<String>) {
 pub fn run_far(repo: &Path, args: &[&str], what: &str, limit: Duration, room: u64, stop: &AtomicBool) -> Result<Vec<u8>> {
     let [answer, said] = ["knujia.answer", "knujia.said"].map(|name| repo.join(name));
     let mut command = remote(repo);
+    if std::io::stdin().is_terminal() {
+        ssh_asks_nobody(&mut command, repo);
+    }
     let _login = add_words(&mut command, args, repo.join("knujia.login"))?;
     command.process_group(0).stdout(File::create(&answer)?).stderr(File::create(&said)?);
     let most = size(repo).saturating_add(room);

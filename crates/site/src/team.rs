@@ -23,7 +23,7 @@ const FEWEST: i64 = 14;
 pub fn team(found: &Found, who: &str, members: &[Member], flow: Option<&Flow>) -> Html {
     let time = Time::of(members);
     let each = each(&time, members);
-    let says = html! { "Every square is " @if each == 1 { "one change" } @else { "about " (count(each)) " changes" } ", in the colour of whoever made it, and every pile is " (time.word()) "." };
+    let says = html! { "Every square is " @if each == 1 { "one change" } @else { "about " (count(each)) " changes" } ", and every pile is " (time.word()) "." };
     html! {
         h1 class="unseen" { "Team" }
         @if members.iter().filter(|m| !m.days.is_empty()).count() > 1 { section { h2 { "Changes" } (piles(&time, each, members, &says)) } }
@@ -160,8 +160,10 @@ fn piles(time: &Time, each: usize, members: &[Member], says: &Html) -> Html {
     let all: Vec<(&str, Vec<Column>)> = members.iter().filter(|m| !m.days.is_empty()).map(|m| (name(m), time.columns(&m.days))).collect();
     let columns = time.columns as usize;
     let named = if columns > 24 { 8 } else { 4 };
+    // Everybody together is one calm colour, which team.css has.
+    let colour = match &all[..] { [("", _)] => ";--agent:var(--muted)".into(), [(name, _)] => format!(";--agent:{}", thread(name, None)), _ => String::new() };
     html! {
-        div class="pace weeks" style={ "--columns:" (columns) ";--wide:2;--narrow:1" } {
+        div class="pace weeks" style={ "--columns:" (columns) ";--wide:2;--narrow:1" (colour) } {
             @for at in 0..columns {
                 @let sum: i64 = all.iter().map(|(_, columns)| columns[at].n).sum();
                 div { div {
@@ -169,7 +171,7 @@ fn piles(time: &Time, each: usize, members: &[Member], says: &Html) -> Html {
                         @let c = &columns[at];
                         @for _ in 0..((c.n as usize + each / 2) / each).max(1) {
                             @if name.is_empty() { i {} }
-                            @else { a href=(of_somebody(name, c.best.0, time.today)) tabindex="-1" style={ "--agent:" (thread(name, None)) } aria-label={ (name) ": " (count(c.n as usize)) @if c.n < sum { " of " (count(sum as usize)) } (if sum == 1 { " change, " } else { " changes, " }) (time.told(at)) } {} }
+                            @else { a href=(of_somebody(name, c.best.0, time.today)) tabindex="-1" aria-label={ (name) ": " (count(c.n as usize)) @if c.n < sum { " of " (count(sum as usize)) } (if sum == 1 { " change, " } else { " changes, " }) (time.told(at)) } {} }
                         }
                     }
                     @if at % named == 0 && at + 3 < columns { span { (brief(time.begins + time.each * at as i64)) } }

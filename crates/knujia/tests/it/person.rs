@@ -13,10 +13,17 @@ use std::process::Command;
 
 /// Types `knujia`, and this answer to whatever it asks. No browser opens.
 pub fn type_knujia(world: &World, dir: &Path, answer: &str) -> String {
+    type_words(world, dir, &[], answer)
+}
+
+/// The same with more words, which have no spaces in them.
+pub fn type_words(world: &World, dir: &Path, more: &[&str], answer: &str) -> String {
     let program = env!("CARGO_BIN_EXE_knujia");
     let command: Command = world.command();
     // Lets a program believe that it is at a terminal.
-    let words: &[&str] = if cfg!(target_os = "macos") { &["-q", "/dev/null", program] } else { &["-qec", program, "/dev/null"] };
+    let line = [&[program], more].concat();
+    let whole = line.join(" ");
+    let words = if cfg!(target_os = "macos") { [&["-q", "/dev/null"], &*line].concat() } else { vec!["-qec", &whole, "/dev/null"] };
     let known = command.get_envs().filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned()))).collect::<Vec<_>>();
     let mut child = Command::new("/usr/bin/script").args(words).env_clear().envs(known).env("BROWSER", "/usr/bin/true").env("PATH", format!("{}:/usr/bin:/bin", world.dir.with_file_name("bin").display())).current_dir(dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
     let mut out = child.stdout.take().unwrap();
@@ -449,7 +456,7 @@ fn stays_as_it_was(world: &World, dir: &Path, about: &str) {
     assert_eq!(state(dir), before, "{about}, after something landed");
 }
 
-fn commit(dir: &Path, what: &str) {
+pub fn commit(dir: &Path, what: &str) {
     git(dir, &["add", "-f", "."]);
     git(dir, &["-c", "user.name=Pat", "-c", "user.email=pat@example.org", "commit", "-q", "-m", what]);
 }
@@ -464,7 +471,7 @@ fn committed(world: &World, name: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
-fn write(dir: &Path, path: &str, text: &str) {
+pub fn write(dir: &Path, path: &str, text: &str) {
     std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
     std::fs::write(dir.join(path), text).unwrap();
 }

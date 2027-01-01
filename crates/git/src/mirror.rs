@@ -1,4 +1,4 @@
-use crate::import::{Contents, history, message};
+use crate::import::{Arrived, Contents, history, message};
 use crate::objects::{self, MEMORY, RawCommit, Reader, Trees, Until, main_line};
 use crate::past::{dir_of, take};
 use crate::program::{FAR, bounded, check, check_within, lacks, local, make, no_room, run, run_far, run_with, run_within};
@@ -331,7 +331,7 @@ impl Mirror {
     ///
     /// Contents that only the past has stay in Git: `store` gets their names, for [`crate::Past::content`].
     /// If this fails, nothing may refer to it, and [`Mirror::forget`] clears up.
-    pub fn import<S: Source>(&self, from: Came, limit: Duration, store: &mut S, keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<()> {
+    pub fn import<S: Source>(&self, from: Came, limit: Duration, store: &mut S, keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Arrived> {
         let _talking = lock(&self.talking);
         let _reads = self.is_for_others.then(|| lock(&READS));
         let until = Until::new(limit, &self.stop);
@@ -343,7 +343,7 @@ impl Mirror {
         let head = match from {
             Came::Folder(dir) => {
                 let from = dir.to_str().filter(|_| dir.is_absolute()).ok_or_else(|| err!("bad_input", "This can't be the path of a repository."))?;
-                let Some(head) = self.ask(from, "HEAD")? else { return Ok(()) };
+                let Some(head) = self.ask(from, "HEAD")? else { return Ok(Arrived::default()) };
                 empty()?;
                 // Only what its commits have. What lies there beside them, such as a commit that was made better, has to
                 // do with nobody, and nobody would find it here.
@@ -369,12 +369,13 @@ impl Mirror {
                 head.into()
             }
         };
-        history(&self.past, &head, &until, self.is_for_others, store, keep)?;
+        let arrived = history(&self.past, &head, &until, self.is_for_others, store, keep)?;
         // There may be something in it from a try that failed later on.
         let mut tip = lock(&self.tip);
         remove(&self.dir)?;
         *tip = Tip::default();
-        self.begin()
+        self.begin()?;
+        Ok(arrived)
     }
 
     /// Deletes what the project came with.

@@ -7,7 +7,7 @@ section > .member { flex-wrap: wrap; align-items: center; gap: .25rem 1rem; } .m
 .rows a:hover b { text-decoration: underline; text-underline-offset: .15em; } .people .rest a:hover { color: var(--text); }
 
 /* The life of the project: the squares of Today, for everybody and for each person. The ground below what somebody points at says which one it is. */
-.weeks > div > div { transition: border-color .15s; } .weeks > div > div:has(.on) { border-color: var(--text); } .weeks i { background: var(--muted); }
+.weeks > div > div { transition: border-color .15s; } .weeks > div > div:has(.on) { border-color: var(--text); } .weeks i { background: var(--agent); } .weeks { --agent: color-mix(in srgb, var(--blue) 68%, #fff); }
 /* Smaller, and without a line and days: those stand above, in the chart for everybody. */
 .people .pace { grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); max-width: calc(var(--columns) * 1.25rem); margin-top: 1.25rem; padding-top: 0; } .people .pace > div > div { grid-template-columns: minmax(0, 1fr); padding-right: 2px; } .people .pace > div > div:not(:has(.on)) { border-color: transparent; } .people .pace span { display: none; }
 .people .told { min-height: 1.5rem; margin-top: .375rem; font-size: .9375rem; } .people .told a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .people .told small { display: none; }

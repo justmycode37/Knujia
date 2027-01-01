@@ -4,6 +4,7 @@ mod advice;
 mod attack;
 mod back;
 mod away;
+mod bring;
 mod elsewhere;
 mod gone;
 #[path = "../../../hub/tests/it/hints.rs"]

@@ -14,8 +14,8 @@ pub fn explore(all: &[Listed], search: &str, can_give: bool) -> Page {
         @else {
             h1 class="unseen" { "Explore" }
             form class="search" action="/explore" role="search" {
-                svg viewBox="0 0 24 24" aria-hidden="true" { path d="M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13zM15.3 15.3l4.7 4.7" {} }
-                input type="search" name="q" value=(search) placeholder="Search" aria-label="Search by name, words or person" maxlength="100" autocapitalize="none" spellcheck="false" enterkeyhint="search";
+                svg viewBox="0 0 24 24" aria-hidden="true" { path d=(crate::page::LENS) {} }
+                input type="search" name="q" value=(search) placeholder="Search" aria-label="Search by name, words or person" maxlength="100" autocapitalize="none" spellcheck="false" enterkeyhint="search" autofocus[search.is_empty()];
             }
             @if all.is_empty() { p class="lead none" role="status" { "Nothing public has that in its name or in what it says about itself." } }
             (list(all, can_give))
