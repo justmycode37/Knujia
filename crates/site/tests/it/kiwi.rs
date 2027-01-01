@@ -191,3 +191,22 @@ fn a_key_is_for_one_person() {
     site.hub.kiwi.set_key("ben", "").unwrap();
     assert!(!site.hub.kiwi.has_key("ben") && site.hub.kiwi.has_key("mia"));
 }
+
+#[tokio::test]
+async fn a_step_that_kiwi_names_becomes_a_button_of_ours_and_is_never_read() {
+    let site = Site::new();
+    let _asked = google(&site, |line| {
+        _ = line.write_all([OK, &piece("Gladly.\n\n[st"), &piece("ep bring github.com/pat/shop]")].concat().as_bytes());
+    });
+    site.hub.kiwi.set_key("ben", KEY).unwrap();
+    let answer = ask(&site, json!([["user", "Bring my project over from GitHub: github.com/pat/shop"]])).await;
+    for line in answer.text.lines() {
+        let html = serde_json::from_str::<Value>(line).unwrap()["html"].to_string();
+        assert!(html.contains("Gladly.") && !html.contains('['), "{line}");
+    }
+    let card = last(&answer)["card"].as_str().unwrap().to_string();
+    assert!(card.contains("href=\"/new/github?link=github.com/pat/shop\"") && card.contains("before you say yes"), "{card}");
+    // The link only stands in the field there, and nothing has begun.
+    let page = site.get("/new/github?link=github.com/pat/shop").await.text;
+    assert!(page.contains("value=\"github.com/pat/shop\"") && page.contains("Look at it") && !page.contains("Looking at"), "{page}");
+}

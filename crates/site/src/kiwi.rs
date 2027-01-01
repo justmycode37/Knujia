@@ -2,7 +2,7 @@
 
 use crate::live::News;
 use crate::page::harmless;
-use crate::{StatusCode, document, done, header};
+use crate::{StatusCode, document, done, header, steps};
 use axum::Extension;
 use axum::body::{Body, Bytes};
 use axum::extract::{Form, State};
@@ -62,6 +62,7 @@ pub struct Asked {
 /// next question, and if there should be more, the `trouble`.
 pub async fn ask(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>, Form(Asked { talk }): Form<Asked>) -> Response {
     let Ok(talk) = serde_json::from_str::<Talk>(&talk) else { return done(Err(err!("bad_input", "That is no talk."))) };
+    let is_far = hub.origin().is_some();
     let (say, mut heard) = channel::<Result<String, Error>>(64);
     tokio::task::spawn_blocking(move || {
         if let Err(e) = hub.kiwi.ask(&who.name, &talk, &mut |words| say.blocking_send(Ok(words)).is_ok()) {
@@ -75,13 +76,14 @@ pub async fn ask(State(hub): State<Arc<Hub>>, Extension(who): Extension<Caller>,
     };
     let (draw, drawn) = channel(1);
     tokio::spawn(async move {
-        let html = |text: &str| harmless(document::words("", text, &[])).into_string();
+        let html = |text: &str| harmless(document::words("", steps::apart(text).0, &[])).into_string();
         let mut trouble = None;
         while draw.send(line(&json!({ "html": html(&text) }))).await.is_ok() {
             sleep(CALM).await;
             let mut next = heard.recv().await;
             if next.is_none() {
-                let end = json!({ "html": html(&text), "text": text, "trouble": trouble });
+                let card = steps::apart(&text).1.and_then(|step| steps::card(step, is_far)).map(Html::into_string);
+                let end = json!({ "html": html(&text), "card": card, "text": text, "trouble": trouble });
                 _ = draw.send(line(&end)).await;
                 return;
             }

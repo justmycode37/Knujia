@@ -150,13 +150,14 @@ fn ours(words: &[&str], mut each: impl FnMut(Value)) {
     _ = child.wait();
 }
 
-pub fn page(moves: &Arc<Moves>, who: &str) -> Page {
+/// `link` is what somebody came with. It only stands in the field.
+pub fn page(moves: &Arc<Moves>, who: &str, link: &str) -> Page {
     if moves.inner().now.is_none() {
         moves.ask_for_mine();
     }
     let inner = moves.inner();
     let (figure, content) = match &inner.now {
-        None => (waiting(), first(inner.mine.as_ref())),
+        None => (waiting(), first(inner.mine.as_ref(), if is_plain(link) { link } else { "" })),
         Some(Move { link, yes, state }) => match state {
             State::At(at) => (mark(0, "reading", "huge", None), on_its_way(link, *yes, *at)),
             State::Plan(lines) => (waiting(), plan(link, lines)),
@@ -173,10 +174,10 @@ fn field(link: &str) -> Html {
     html! { input id="link" name="link" value=(link) placeholder="github.com/owner/project" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="1000" required autofocus; }
 }
 
-fn first(mine: Option<&Mine>) -> Html {
+fn first(mine: Option<&Mine>, link: &str) -> Html {
     html! {
         h1 { label for="link" { "Which project on GitHub?" } }
-        form method="post" action="/new/github" { (field("")) button class="primary" { "Look at it" } }
+        form method="post" action="/new/github" { (field(link)) button class="primary" { "Look at it" } }
         p class="lead" { "Nothing happens before you say yes, and GitHub keeps everything." }
         @match mine {
             Some(Mine::Are(all)) if all.is_empty() => {}
@@ -236,12 +237,16 @@ fn failed(link: &str, yes: bool, message: &str, next: &[String]) -> Html {
     }
 }
 
+/// Nothing in it means anything else in a terminal or in an address.
+pub fn is_plain(link: &str) -> bool {
+    link.len() < 300 && link.contains('/') && !link.starts_with('-') && link.bytes().all(|c| c.is_ascii_alphanumeric() || b"/:.-_@".contains(&c))
+}
+
 /// On a hub for others the person's own computer brings it: this hub talks to nobody.
 pub fn line(origin: &str, link: &str) -> Page {
     let link = link.trim();
-    let is_link = link.len() < 300 && link.contains('/') && link.bytes().all(|c| c.is_ascii_alphanumeric() || b"/:.-_@".contains(&c)) && !link.starts_with('-');
     door("Bring one from GitHub", &waiting(), &html! {
-        @if is_link {
+        @if is_plain(link) {
             h1 { "Your computer brings it over." }
             p class="lead" { "Type this there, in the folder where your projects are, or give it to your agent. It says first what will happen." }
             p class="line" { code { "~/.knujia/bin/knujia init " (link) " --hub " (origin) } }

@@ -2,7 +2,8 @@
 //! with a key of that person's.
 //!
 //! Google gets what was typed in this talk and [`ABOUT`], and nothing else: no name, no project, no code. The talk
-//! lies in the page and nowhere here. A later Kiwi who can do something gets its steps beside [`ABOUT`].
+//! lies in the page and nowhere here. Kiwi does nothing either: it names a step, and the
+//! website draws the button to it (`site/steps.rs`).
 
 use crate::people::People;
 use knujia_core::{Error, Result, err};
@@ -38,7 +39,13 @@ What you know about Knujia:
 - To connect agents, type knujia connect in the project's folder. From then on they use Knujia by themselves, and one tells them what to do as always.
 - To invite somebody: on a hub on the internet the page Team of a project has \"Invite somebody\", which makes a link for one person. A hub on one's own computer is only for oneself.
 
-What you can't do: you see no projects, no code, no chats and no names, and you can't do anything for the person yet, only answer. Say so if they ask for it, and say where they can do it themselves. \
+What you can't do: you see no projects, no code, no chats and no names, and you can't do anything yourself. But you can give the person a button to the right place. For that, end your answer with one of these on a line of its own, exactly so, and say nothing about the line:
+[step bring github.com/owner/project] when they want to bring that project over from GitHub, with the address they gave
+[step bring] when they want that and gave no address
+[step new] when they want to begin a new project
+[step agents] when they want to connect their agents
+[step invite] when they want to invite somebody
+Give at most one, only when they want to do it, and never say that it is done: the button only leads there. \
 If something about Knujia isn't among these facts, say that you don't know it. Never invent a page, a button, a command or a number.";
 
 /// So much somebody can type at once, and so many questions are in one talk.

@@ -48,6 +48,7 @@ field?.form.addEventListener('submit', async (e) => {
   if (end?.text) talk.push(['user', asked], ['model', end.text]);
   if (shown) {
     shown.ariaBusy = 'false';
+    if (end.card) shown.append(make(end.card));
     if (end.trouble) say(trouble, { message: [end.trouble.message, ...end.trouble.next ?? []].join(' ') });
     else trouble.textContent = 'The line broke off here. Ask again.';
   }

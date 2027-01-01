@@ -39,6 +39,7 @@ pub mod people;
 pub mod proof;
 pub mod public;
 pub mod rules;
+mod steps;
 mod reader;
 mod task;
 mod team;
@@ -368,7 +369,7 @@ async fn from_github(State(hub): State<Arc<Hub>>, Extension(who): Extension<Call
             let up = Some(("/projects".into(), "Projects".into()));
             let page = match hub.origin() {
                 Some(origin) => bring::line(origin, &asked.link),
-                None => bring::page(&moves, &who.name),
+                None => bring::page(&moves, &who.name, &asked.link),
             };
             Ok(answer(StatusCode::OK, &page, &At { place: Some("projects"), up, ..seen_by(&hub, Some(&who.name))? }))
         })

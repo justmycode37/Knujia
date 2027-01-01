@@ -16,6 +16,7 @@ What has "local" in its name is only this person's and stays (`paths::is_mine`).
 No more than 5,000 rules count for a path, or looking would take minutes.
 
 **What somebody asks Kiwi on Home goes to Google**, with the talk so far and a fixed text about Knujia, and nothing else: no name, no project, no code (`hub/kiwi.rs`).
+Kiwi does nothing by itself: it can name one of five steps, and the website draws the button that leads there (`site/steps.rs`).
 The key for it lies in the hub's home, in `gemini-key` for its owner and in `gemini-keys/<name>` for everybody else, readable only by whoever runs the hub.
 It is in no project, page, error, log or backup, and one press on Home takes it away.
 
