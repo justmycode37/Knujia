@@ -5,8 +5,10 @@
 //! function word for word, and that is seen without understanding the file.
 
 use super::*;
-use knujia_code::became;
+use knujia_code::{became, may_become};
 use knujia_core::diff::{hunks, lines as split};
+use knujia_core::objects::{FileRef, Kind as FileKind};
+use std::fmt::Write;
 
 pub struct Step {
     pub change: Change,
@@ -41,12 +43,119 @@ impl Part {
 /// another answer whenever the computer is busy.
 const MOST: usize = 500;
 
-/// The newest change to a file before another one, the state before it, and where the file was then.
-fn last_change(look: &Look, path: &str, below: ChangeId) -> Result<Option<(Change, Hash, String)>> {
-    let row = "SELECT c.change, m.path FROM change_paths c JOIN paths p ON p.id = c.path LEFT JOIN paths m ON m.id = c.moved_from WHERE p.path = ?1 AND c.change < ?2 ORDER BY c.change DESC LIMIT 1";
-    let Some((id, moved_from)) = look.view.row::<(ChangeId, Option<String>)>(row, (path, below))? else { return Ok(None) };
-    let before: Hash = look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))?.unwrap_or(*EMPTY_TREE);
-    Ok(Some((look.view.get_change(id)?, before, moved_from.unwrap_or_else(|| path.into()))))
+/// One skinny row from a batched path-history query, avoiding full `Change` JSON deserialization
+/// unless the change actually enters the result.
+struct HistoryRow {
+    change: ChangeId,
+    tree: Hash,
+    before: Hash,
+    moved_from: Option<String>,
+}
+
+/// Walks a file's history backwards in SQL batches, switching paths transparently on renames.
+struct HistoryCursor<'a> {
+    view: &'a View<'a>,
+    path: String,
+    below: ChangeId,
+    /// Stored in ascending order so `pop()` yields the newest change first in O(1).
+    buf: Vec<HistoryRow>,
+    batches: usize,
+    first_batch: usize,
+    exhausted: bool,
+}
+
+impl<'a> HistoryCursor<'a> {
+    fn new(view: &'a View<'a>, path: &str, below: ChangeId, first_batch: usize) -> Self {
+        HistoryCursor { view, path: path.into(), below, buf: Vec::new(), batches: 0, first_batch, exhausted: false }
+    }
+
+    fn switch_path(&mut self, path: &str, below: ChangeId) {
+        if self.path != path {
+            self.path.clear();
+            self.path.push_str(path);
+            self.below = below;
+            self.buf.clear();
+            self.batches = 0;
+            self.exhausted = false;
+        }
+    }
+
+    fn next(&mut self, remaining: usize) -> Result<Option<HistoryRow>> {
+        if let Some(row) = self.buf.pop() {
+            return Ok(Some(row));
+        }
+        if self.exhausted || remaining == 0 {
+            return Ok(None);
+        }
+        let limit = match self.batches {
+            0 => self.first_batch,
+            1 => 64,
+            _ => remaining,
+        }
+        .min(remaining);
+        let sql = "SELECT c.change, ch.tree, prev.tree, m.path \
+                   FROM paths p \
+                   JOIN change_paths c ON c.path = p.id \
+                   JOIN changes ch ON ch.id = c.change \
+                   LEFT JOIN changes prev ON prev.id = c.change - 1 \
+                   LEFT JOIN paths m ON m.id = c.moved_from \
+                   WHERE p.path = ?1 AND c.change < ?2 \
+                   ORDER BY c.change DESC \
+                   LIMIT ?3";
+        let raw: Vec<(ChangeId, Hash, Option<Hash>, Option<String>)> = self.view.rows(sql, (&self.path, self.below, limit as i64))?;
+        if raw.len() < limit {
+            self.exhausted = true;
+        }
+        if let Some((oldest, ..)) = raw.last() {
+            self.below = *oldest;
+        }
+        self.buf = raw.into_iter().rev().map(|(change, tree, before, moved_from)| HistoryRow { change, tree, before: before.unwrap_or(*EMPTY_TREE), moved_from }).collect();
+        self.batches += 1;
+        Ok(self.buf.pop())
+    }
+}
+
+enum SmallRef {
+    Missing,
+    TooLarge,
+    File(FileRef),
+}
+
+/// Looks up a file in a tree and verifies its size in one `find()` + `size()` pass.
+fn small_ref_in(view: &View, tree: Hash, path: &str) -> Result<SmallRef> {
+    let Some(file) = find(view, tree, path)? else { return Ok(SmallRef::Missing) };
+    if view.size(file.hash)? > MAX_TEXT as u64 {
+        return Ok(SmallRef::TooLarge);
+    }
+    Ok(SmallRef::File(file))
+}
+
+fn file_from_ref(view: &View, path: &str, file: FileRef) -> Result<File> {
+    Ok(File { path: path.into(), hash: file.hash, sealed: file.kind == FileKind::Sealed, text: shown(view, file)? })
+}
+
+/// Hydrates full `Change` rows for a strictly descending list of unique `ChangeId`s in one query.
+pub(super) fn load_changes(view: &View, ids: &[ChangeId]) -> Result<Vec<Change>> {
+    match ids {
+        [] => Ok(vec![]),
+        [id] => Ok(vec![view.get_change(*id)?]),
+        _ => {
+            let mut json = String::with_capacity(ids.len() * 8 + 2);
+            json.push('[');
+            for (i, id) in ids.iter().enumerate() {
+                if i > 0 {
+                    json.push(',');
+                }
+                let _ = write!(json, "{}", id.0);
+            }
+            json.push(']');
+            let changes: Vec<Change> = view.all("WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id DESC", (&json,))?;
+            if changes.len() != ids.len() {
+                return ids.iter().map(|id| view.get_change(*id)).collect();
+            }
+            Ok(changes)
+        }
+    }
 }
 
 fn of_lines(look: &Look, f: &File, lines: &Lines) -> Result<Vec<Step>> {
@@ -56,53 +165,147 @@ fn of_lines(look: &Look, f: &File, lines: &Lines) -> Result<Vec<Step>> {
 /// The changes that these lines come from, the newest first, each with the lines that it was the last
 /// to touch. They count from 0, and empty ones come from nowhere.
 pub fn origins(look: &Look, f: &File, lines: &Lines) -> Result<Vec<(Change, Vec<usize>)>> {
-    let mut all = vec![];
-    if f.text.len() > MAX_TEXT {
-        return Ok(all);
+    if f.text.len() > MAX_TEXT || lines.is_empty() {
+        return Ok(vec![]);
     }
-    let mut now = f.clone();
-    let mut left: Vec<(usize, usize)> = split(&f.text).iter().enumerate().take(*lines.end()).skip(lines.start().saturating_sub(1)).filter(|(_, line)| !line.trim_ascii().is_empty()).map(|(at, _)| (at, at)).collect();
+    let f_lines = split(&f.text);
+    let mut left: Vec<(usize, usize)> = f_lines
+        .iter()
+        .enumerate()
+        .take(*lines.end())
+        .skip(lines.start().saturating_sub(1))
+        .filter(|(_, line)| !line.trim_ascii().is_empty())
+        .map(|(at, _)| (at, at))
+        .collect();
+    if left.is_empty() {
+        return Ok(vec![]);
+    }
     // The agent's own edits aren't on trunk yet, and have no reason that it doesn't know.
-    let trunk = look.view.get_change(look.upto)?.tree;
-    if let Some(edit) = edits::between(look.view, trunk, look.tree, |_| true)?.into_iter().find(|e| e.path == f.path) {
+    let trunk = look.trunk()?;
+    let (mut cur_path, mut cur_hash, mut cur_sealed, mut a_text) = if look.tree != trunk
+        && let Some(edit) = edits::between(look.view, trunk, look.tree, |p| p == f.path)?.into_iter().find(|e| e.path == f.path)
+    {
         let path = edit.from.as_ref().unwrap_or(&edit.path);
-        let Some(before) = (if look.is_small(trunk, path)? { look.file_in(trunk, path)? } else { None }) else { return Ok(all) };
-        _ = go_back(&before, &now, &mut left);
-        now = before;
+        let SmallRef::File(bref) = small_ref_in(look.view, trunk, path)? else { return Ok(vec![]) };
+        let bsealed = bref.kind == FileKind::Sealed;
+        if bref.hash == f.hash && bsealed == f.sealed {
+            (path.clone(), f.hash, f.sealed, f.text.clone())
+        } else {
+            let btext = shown(look.view, bref)?;
+            let blines = split(&btext);
+            _ = go_back_lines(&blines, &f_lines, &mut left);
+            (path.clone(), bref.hash, bsealed, btext)
+        }
+    } else {
+        (f.path.clone(), f.hash, f.sealed, f.text.clone())
+    };
+    if left.is_empty() {
+        return Ok(vec![]);
     }
-    let mut below = ChangeId(look.upto.0 + 1);
-    for _ in 0..MOST {
-        if left.is_empty() {
-            break;
+
+    let mut hits: Vec<(ChangeId, Vec<usize>)> = vec![];
+    let mut cursor = HistoryCursor::new(look.view, &cur_path, ChangeId(look.upto.0 + 1), 16);
+    let mut steps = 0usize;
+    let since = look.since();
+
+    // Advance through history until the next revision that requires a text diff (skipping identical
+    // hashes in O(1) without loading blobs or splitting lines).
+    enum NextDiff {
+        Diff(ChangeId, Arc<[u8]>),
+        Done,
+    }
+    let next_diff = |cursor: &mut HistoryCursor,
+                     steps: &mut usize,
+                     cur_path: &mut String,
+                     cur_hash: &mut Hash,
+                     cur_sealed: &mut bool,
+                     left: &mut Vec<(usize, usize)>,
+                     hits: &mut Vec<(ChangeId, Vec<usize>)>|
+     -> Result<NextDiff> {
+        while *steps < MOST && !left.is_empty() {
+            let Some(row) = cursor.next(MOST - *steps)? else { break };
+            *steps += 1;
+            let is_past = row.change <= since;
+            if is_past {
+                hits.push((row.change, left.drain(..).map(|(_, first)| first).collect()));
+                return Ok(NextDiff::Done);
+            }
+            let next_path = row.moved_from.as_deref().unwrap_or(cur_path);
+            match small_ref_in(look.view, row.before, next_path)? {
+                SmallRef::TooLarge => return Ok(NextDiff::Done),
+                SmallRef::Missing => {
+                    hits.push((row.change, left.drain(..).map(|(_, first)| first).collect()));
+                    return Ok(NextDiff::Done);
+                }
+                SmallRef::File(bref) => {
+                    let bsealed = bref.kind == FileKind::Sealed;
+                    let moved = row.moved_from.is_some();
+                    if moved {
+                        *cur_path = next_path.into();
+                        cursor.switch_path(cur_path, row.change);
+                    }
+                    if bref.hash == *cur_hash && bsealed == *cur_sealed {
+                        continue;
+                    }
+                    *cur_hash = bref.hash;
+                    *cur_sealed = bsealed;
+                    return Ok(NextDiff::Diff(row.change, shown(look.view, bref)?));
+                }
+            }
         }
-        let Some((change, before, path)) = last_change(look, &now.path, below)? else { break };
-        below = change.id;
-        let is_past = change.id <= look.since();
-        if !is_past && !look.is_small(before, &path)? {
-            break;
-        }
-        let Some(before) = (if is_past { None } else { look.file_in(before, &path)? }) else {
-            all.push((change, left.into_iter().map(|(_, first)| first).collect()));
+        Ok(NextDiff::Done)
+    };
+
+    // Ping-pong two text slots so every blob's line slice is computed once and carried into the
+    // next revision's diff with at most two blobs live in memory.
+    let mut a_lines = split(&a_text);
+    loop {
+        let NextDiff::Diff(change_a, b_text) = next_diff(&mut cursor, &mut steps, &mut cur_path, &mut cur_hash, &mut cur_sealed, &mut left, &mut hits)? else {
             break;
         };
-        let new = go_back(&before, &now, &mut left);
+        let b_lines = split(&b_text);
+        let new = go_back_lines(&b_lines, &a_lines, &mut left);
         if !new.is_empty() {
-            all.push((change, new));
+            hits.push((change_a, new));
         }
-        now = before;
+        drop(a_lines);
+        let NextDiff::Diff(change_b, next_a) = next_diff(&mut cursor, &mut steps, &mut cur_path, &mut cur_hash, &mut cur_sealed, &mut left, &mut hits)? else {
+            break;
+        };
+        a_text = next_a;
+        a_lines = split(&a_text);
+        let new = go_back_lines(&a_lines, &b_lines, &mut left);
+        if !new.is_empty() {
+            hits.push((change_b, new));
+        }
     }
-    Ok(all)
+
+    let ids: Vec<ChangeId> = hits.iter().map(|(id, _)| *id).collect();
+    let changes = load_changes(look.view, &ids)?;
+    Ok(changes.into_iter().zip(hits.into_iter().map(|(_, lines)| lines)).collect())
 }
 
 /// Finds lines in the version before: where each is now, and where it was in the beginning. Those that
-/// aren't there are new, and given back.
-fn go_back(before: &File, after: &File, lines: &mut Vec<(usize, usize)>) -> Vec<usize> {
-    let hunks = hunks(&split(&before.text), &split(&after.text));
+/// aren't there are new, and given back. `lines` must be sorted by current line index.
+fn go_back_lines(before: &[&[u8]], after: &[&[u8]], lines: &mut Vec<(usize, usize)>) -> Vec<usize> {
+    let hunks = hunks(before, after);
     let mut new = vec![];
-    lines.retain_mut(|(line, first)| match hunks.get(hunks.partition_point(|h| h.b.start <= *line).wrapping_sub(1)) {
-        Some(h) if h.b.contains(line) => { new.push(*first); false }
-        Some(h) => { *line = *line - h.b.end + h.a.end; true }
-        None => true,
+    let mut hi = 0;
+    lines.retain_mut(|(line, first)| {
+        while hi < hunks.len() && hunks[hi].b.start <= *line {
+            hi += 1;
+        }
+        match hi.checked_sub(1).and_then(|k| hunks.get(k)) {
+            Some(h) if h.b.contains(line) => {
+                new.push(*first);
+                false
+            }
+            Some(h) => {
+                *line = *line - h.b.end + h.a.end;
+                true
+            }
+            None => true,
+        }
     });
     new
 }
@@ -120,77 +323,195 @@ pub fn story(look: &Look, f: &File, symbol: Option<&Symbol>, lines: &Lines) -> R
 }
 
 fn of_symbol(look: &Look, f: &File, symbol: Option<&Symbol>, lines: &Lines) -> Result<Vec<Step>> {
-    let mut story = vec![];
+    let mut steps_out: Vec<(ChangeId, Option<String>)> = vec![];
     let mut part = Part::new(f, symbol, lines);
+    let mut part_ref: Option<(Hash, bool)> = Some((f.hash, f.sealed));
     // The agent's own edits aren't on trunk yet, so the story begins with what they were made from.
-    let trunk = look.view.get_change(look.upto)?.tree;
-    let own = edits::between(look.view, trunk, look.tree, |_| true)?;
-    if let Some(edit) = own.iter().find(|e| e.path == part.path) {
-        let touched = own.iter().map(|e| e.from.as_ref().unwrap_or(&e.path).clone()).collect();
-        match earlier(look, (trunk, look.tree), edit.from.as_ref().unwrap_or(&edit.path), touched, &part)? {
-            Some(before) => part = before,
-            None => return Ok(story),
+    let trunk = look.trunk()?;
+    if look.tree != trunk {
+        let own = edits::between(look.view, trunk, look.tree, |_| true)?;
+        if let Some(edit) = own.iter().find(|e| e.path == part.path) {
+            let from_path = edit.from.as_ref().unwrap_or(&edit.path);
+            let here = look.file_in(trunk, from_path)?;
+            match earlier(look, (trunk, look.tree), from_path, here, || Ok(own.iter().map(|e| e.from.as_ref().unwrap_or(&e.path).clone()).collect()), &part)? {
+                Some((before, bref)) => {
+                    part = before;
+                    part_ref = bref;
+                }
+                None => return Ok(vec![]),
+            }
         }
     }
-    let mut below = ChangeId(look.upto.0 + 1);
-    for _ in 0..MOST {
-        let Some((change, before, path)) = last_change(look, &part.path, below)? else { break };
-        below = change.id;
+    let mut cursor = HistoryCursor::new(look.view, &part.path, ChangeId(look.upto.0 + 1), 8);
+    let since = look.since();
+    for step in 0..MOST {
+        let Some(row) = cursor.next(MOST - step)? else { break };
         // What was before that isn't for them, so nobody looks for it either.
-        if change.id <= look.since() {
-            story.push(Step { change, was: None });
+        if row.change <= since {
+            steps_out.push((row.change, None));
             break;
         }
-        if !look.is_small(before, &path)? {
-            break;
-        }
-        let touched = look.view.column("SELECT p.path FROM change_paths c JOIN paths p ON p.id = c.path WHERE c.change = ?1 LIMIT 100", (change.id,))?;
-        let Some(was) = earlier(look, (before, change.tree), &path, touched, &part)? else {
-            story.push(Step { change, was: None });
+        let path = row.moved_from.as_deref().unwrap_or(&part.path).to_string();
+        let here = match small_ref_in(look.view, row.before, &path)? {
+            SmallRef::TooLarge => break,
+            SmallRef::Missing => None,
+            SmallRef::File(bref) => {
+                let bkey = (bref.hash, bref.kind == FileKind::Sealed);
+                // Identical blob before and after (e.g. pure rename): verbatim match is guaranteed
+                // and text is unchanged, so skip reading the blob.
+                if part_ref == Some(bkey) {
+                    part.path = path;
+                    cursor.switch_path(&part.path, row.change);
+                    continue;
+                }
+                Some(file_from_ref(look.view, &path, bref)?)
+            }
+        };
+        let Some((was, was_ref)) = earlier(
+            look,
+            (row.before, row.tree),
+            &path,
+            here,
+            || look.view.column("SELECT p.path FROM change_paths c JOIN paths p ON p.id = c.path WHERE c.change = ?1 LIMIT 100", (row.change,)),
+            &part,
+        )? else {
+            steps_out.push((row.change, None));
             break;
         };
         let is_renamed = was.called() != part.called();
         // Taken to another place, or formatted: that has nothing to do with why it is that way.
         if was.text != part.text && (is_renamed || was.does().is_none() || was.does() != part.does()) {
-            let name = if is_renamed { was.symbol.as_ref().map(|s| s.name.clone()) } else { Some(was.path.clone()).filter(|path| *path != part.path) };
-            story.push(Step { change, was: name });
+            let name = if is_renamed { was.symbol.as_ref().map(|s| s.name.clone()) } else { Some(was.path.clone()).filter(|p| *p != part.path) };
+            steps_out.push((row.change, name));
         }
         part = was;
+        part_ref = was_ref;
+        cursor.switch_path(&part.path, row.change);
     }
-    Ok(story)
+    let ids: Vec<ChangeId> = steps_out.iter().map(|(id, _)| *id).collect();
+    let changes = load_changes(look.view, &ids)?;
+    Ok(changes.into_iter().zip(steps_out.into_iter().map(|(_, was)| was)).map(|(change, was)| Step { change, was }).collect())
 }
 
 /// The same part before a change: in its file, or else wherever the change took it from. If it was
 /// renamed and rewritten at once, nobody can tell, and its story begins there.
-fn earlier(look: &Look, (before, after): (Hash, Hash), path: &str, touched: Vec<String>, part: &Part) -> Result<Option<Part>> {
-    let here = look.file_in(before, path)?;
+fn earlier(
+    look: &Look,
+    (before, after): (Hash, Hash),
+    path: &str,
+    here: Option<File>,
+    touched: impl FnOnce() -> Result<Vec<String>>,
+    part: &Part,
+) -> Result<Option<(Part, Option<(Hash, bool)>)>> {
+    let here_ref = here.as_ref().map(|f| (f.hash, f.sealed));
     if let Some(f) = here.as_ref().filter(|f| f.str().contains(&part.text)) {
-        return Ok(Some(Part { path: f.path.clone(), ..part.clone() }));
+        return Ok(Some((Part { path: f.path.clone(), ..part.clone() }, here_ref)));
     }
     let Some(Symbol { name, .. }) = &part.symbol else { return Ok(None) };
     let found = |f: &File, s: &Symbol| Some(Part::new(f, Some(s), &s.lines));
     if let Some(f) = &here && let Some(s) = f.read(look.versions).outline.iter().find(|s| s.name == *name) {
-        return Ok(found(f, s));
+        return Ok(found(f, s).map(|p| (p, here_ref)));
     }
-    // One after the other: a change can touch many files, and each of them can be large.
-    let outline = |tree, path: &str| look.view.file(path, find(look.view, tree, path)?.map(|f| f.hash));
-    let mut old = vec![];
-    for path in [path].into_iter().chain(touched.iter().map(|p| &**p).filter(|p| *p != path)) {
-        if find(look.view, before, path)?.is_some() {
-            old.push(path);
+    let touched = touched()?;
+    let mut old: Vec<(&str, Hash)> = Vec::new();
+    if let Some(f) = &here {
+        old.push((path, f.hash));
+    }
+    for p in touched.iter().map(|p| &**p).filter(|p| *p != path) {
+        if let Some(file) = find(look.view, before, p)? {
+            old.push((p, file.hash));
         }
     }
-    let mut now: Vec<Symbol> = vec![];
-    for path in [&*part.path].into_iter().chain(old.iter().copied().filter(|p| *p != part.path)) {
-        now.extend(outline(after, path)?.outline.iter().cloned());
+    if old.is_empty() {
+        return Ok(None);
     }
-    let Some(this) = now.iter().find(|s| s.name == *name) else { return Ok(None) };
-    for path in old {
-        if let Some(s) = outline(before, path)?.outline.iter().find(|s| became(s, &now).is_some_and(|s| std::ptr::eq(s, this))) {
-            return Ok(look.file_in(before, path)?.and_then(|f| found(&f, s)));
+
+    // Resolve `this` from `part.path` alone first. Only if it is missing there (or a candidate in
+    // `old` passes `may_become`) do we parse the remaining `after` files and build full `now`.
+    let after_primary_hash = find(look.view, after, &part.path)?.map(|f| f.hash);
+    let after_primary = look.view.file(&part.path, after_primary_hash)?;
+    let mut built_now: Option<(Vec<Symbol>, Option<usize>)> = None;
+
+    let target: Symbol = if let Some(s) = after_primary.outline.iter().find(|s| s.name == *name) {
+        s.clone()
+    } else {
+        let (now, this_idx) = ensure_now(look.view, after, &part.path, after_primary_hash, &old, name, &mut built_now)?;
+        let Some(idx) = this_idx else { return Ok(None) };
+        now[idx].clone()
+    };
+
+    // Check `here` first (already parsed in Versions) before warming the rest of `old` in parallel.
+    let start = if here.is_some() {
+        let (p, hash) = old[0];
+        for s in &look.view.file(p, Some(hash))?.outline {
+            if may_become(s, &target) {
+                let (now, this_idx) = ensure_now(look.view, after, &part.path, after_primary_hash, &old, name, &mut built_now)?;
+                if let Some(idx) = this_idx && became(s, now).is_some_and(|m| std::ptr::eq(m, &now[idx])) {
+                    return Ok(here.as_ref().and_then(|f| found(f, s)).map(|p| (p, here_ref)));
+                }
+            }
+        }
+        1
+    } else {
+        0
+    };
+
+    for chunk in old[start..].chunks(256) {
+        if chunk.len() > 1 {
+            look.view.warm_files(chunk.iter().copied())?;
+        }
+        for &(p, hash) in chunk {
+            for s in &look.view.file(p, Some(hash))?.outline {
+                if may_become(s, &target) {
+                    let (now, this_idx) = ensure_now(look.view, after, &part.path, after_primary_hash, &old, name, &mut built_now)?;
+                    if let Some(idx) = this_idx && became(s, now).is_some_and(|m| std::ptr::eq(m, &now[idx])) {
+                        let f = look.file_in(before, p)?;
+                        let fref = f.as_ref().map(|f| (f.hash, f.sealed));
+                        return Ok(f.and_then(|f| found(&f, s)).map(|p| (p, fref)));
+                    }
+                }
+            }
         }
     }
     Ok(None)
+}
+
+/// Lazily warms and collects all `after` outlines in the exact order `[part.path]` followed by `old`.
+fn ensure_now<'b>(
+    view: &View,
+    after: Hash,
+    part_path: &str,
+    after_primary_hash: Option<Hash>,
+    old: &[(&str, Hash)],
+    name: &str,
+    built_now: &'b mut Option<(Vec<Symbol>, Option<usize>)>,
+) -> Result<(&'b [Symbol], Option<usize>)> {
+    if built_now.is_none() {
+        let mut after_files: Vec<(&str, Hash)> = Vec::with_capacity(old.len() + 1);
+        if let Some(hash) = after_primary_hash {
+            after_files.push((part_path, hash));
+        }
+        for &(p, _) in old {
+            if p != part_path && let Some(file) = find(view, after, p)? {
+                after_files.push((p, file.hash));
+            }
+        }
+        if after_files.len() > 1 {
+            for chunk in after_files.chunks(256) {
+                view.warm_files(chunk.iter().copied())?;
+            }
+        }
+        let mut now = Vec::new();
+        for &(p, hash) in &after_files {
+            now.extend(view.file(p, Some(hash))?.outline.iter().cloned());
+        }
+        let this_idx = now.iter().position(|s| s.name == name);
+        *built_now = Some((now, this_idx));
+    }
+    match built_now.as_ref() {
+        Some((now, idx)) => Ok((now.as_slice(), *idx)),
+        None => Ok((&[], None)),
+    }
 }
 
 /// These lines of a text. They count from 1.
@@ -457,7 +778,7 @@ mod tests {
                 assert_symbol_equiv(&look, &fcore, "stay_clone", "same-name shadow in now");
                 assert_symbol_equiv(&look, &fcore, "stay", "surviving shadowed name");
 
-                for range in [1..=10, 1..=3, 4..=10, 1..=0, 100..=200] {
+                for range in [1..=10, 1..=3, 4..=10, std::ops::RangeInclusive::new(1, 0), 100..=200] {
                     assert_origins_equiv(&look, &fb, &range, &format!("src/b.rs {range:?}"));
                 }
                 for range in [1..=25, 1..=5, 6..=15] {
@@ -615,6 +936,39 @@ mod tests {
     }
 
     #[test]
+    fn batched_history_and_change_load_queries_use_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        project
+            .read(|view| {
+                let plan_hist: Vec<(i64, i64, i64, String)> = view.rows(
+                    "EXPLAIN QUERY PLAN \
+                     SELECT c.change, ch.tree, prev.tree, m.path \
+                     FROM paths p \
+                     JOIN change_paths c ON c.path = p.id \
+                     JOIN changes ch ON ch.id = c.change \
+                     LEFT JOIN changes prev ON prev.id = c.change - 1 \
+                     LEFT JOIN paths m ON m.id = c.moved_from \
+                     WHERE p.path = ?1 AND c.change < ?2 \
+                     ORDER BY c.change DESC \
+                     LIMIT ?3",
+                    ("src/a.rs", 100i64, 64i64),
+                )?;
+                let details: Vec<&str> = plan_hist.iter().map(|r| r.3.as_str()).collect();
+                assert!(!details.iter().any(|d| d.contains("SCAN") || d.contains("TEMP B-TREE")), "unexpected history plan: {details:?}");
+
+                let plan_changes: Vec<(i64, i64, i64, String)> = view.rows(
+                    "EXPLAIN QUERY PLAN SELECT id FROM changes WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id DESC",
+                    ("[1,2,3]",),
+                )?;
+                let cdetails: Vec<&str> = plan_changes.iter().map(|r| r.3.as_str()).collect();
+                assert!(cdetails.iter().any(|d| d.contains("SEARCH changes USING INTEGER PRIMARY KEY")), "unexpected load_changes plan: {cdetails:?}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn story_and_origins_match_reference_on_random_history() {
         let seed: u64 = 0x5708_9001_CAFE_BEEF;
         let mut state = seed;
@@ -665,10 +1019,10 @@ mod tests {
                             let other = paths.iter().find(|p| **p != pick).unwrap().clone();
                             if files.get(&pick).unwrap().len() > 1 {
                                 let mut moved = files.get_mut(&pick).unwrap().pop().unwrap();
-                                if next_u64() % 2 == 0 {
-                                    if let Some((_, rest)) = moved.split_once('(') {
-                                        moved = format!("pub fn mv_{rev}({rest}");
-                                    }
+                                if next_u64() % 2 == 0
+                                    && let Some((_, rest)) = moved.split_once('(')
+                                {
+                                    moved = format!("pub fn mv_{rev}({rest}");
                                 }
                                 files.get_mut(&other).unwrap().push(moved);
                                 edits.push((pick.clone(), Some(files[&pick].join("\n"))));
