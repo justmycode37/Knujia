@@ -12,10 +12,21 @@ use std::time::Duration;
 /// So many connections stay open for the next ones who read. Each has a memory of its own.
 const IDLE: usize = 8;
 
+/// Durability pragmas for project and hub databases: checkpoints flush to disk.
+const SYNC_FULL: &str = "PRAGMA synchronous = FULL; PRAGMA checkpoint_fullfsync = 1;";
+/// Durability pragmas for disposable derived databases (such as the search index).
+const SYNC_NORMAL: &str = "PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = 0;";
+/// Durability pragmas for unit tests where nobody pulls the plug.
+const SYNC_TEST: &str = "PRAGMA synchronous = OFF;";
+
 pub struct Db {
     path: PathBuf,
     /// Which file that is.
     file: (u64, u64),
+    /// Durability pragmas applied to every connection opened on this file.
+    sync: &'static str,
+    #[cfg(test)]
+    prod_sync: &'static str,
     writer: Mutex<Connection>,
     /// The ones nobody uses right now. Whoever finds none opens another.
     readers: Mutex<Vec<Connection>>,
@@ -25,7 +36,19 @@ impl Db {
     /// Opens a database and brings its tables up to date. `steps` is everything that ever changed
     /// about them: a new step goes to the end, and an old one stays as it is.
     pub fn open(path: &Path, steps: &[&str]) -> Result<Db> {
-        let mut writer = connect(path).map_err(|e| if is_damaged(&e) { damaged(std::slice::from_ref(&e.message)) } else { e })?;
+        let sync = if cfg!(test) { SYNC_TEST } else { SYNC_FULL };
+        Self::open_with_sync(path, steps, sync, SYNC_FULL)
+    }
+
+    /// Opens a disposable derived database (such as the search index) that is rebuilt on loss, so
+    /// commits avoid per-transaction disk syncs.
+    pub fn open_derived(path: &Path, steps: &[&str]) -> Result<Db> {
+        let sync = if cfg!(test) { SYNC_TEST } else { SYNC_NORMAL };
+        Self::open_with_sync(path, steps, sync, SYNC_NORMAL)
+    }
+
+    fn open_with_sync(path: &Path, steps: &[&str], sync: &'static str, #[cfg_attr(not(test), allow(unused_variables))] prod_sync: &'static str) -> Result<Db> {
+        let mut writer = connect(path, sync).map_err(|e| if is_damaged(&e) { damaged(std::slice::from_ref(&e.message)) } else { e })?;
         let version: i64 = writer.pragma_query_one(None, "user_version")?;
         let done = usize::try_from(version).unwrap_or(usize::MAX);
         if done > steps.len() {
@@ -39,7 +62,15 @@ impl Db {
             tx.pragma_update(None, "user_version", i as i64 + 1)?;
             tx.commit()?;
         }
-        Ok(Db { path: path.into(), file: file_at(path)?, writer: Mutex::new(writer), readers: Mutex::default() })
+        Ok(Db {
+            path: path.into(),
+            file: file_at(path)?,
+            sync,
+            #[cfg(test)]
+            prod_sync,
+            writer: Mutex::new(writer),
+            readers: Mutex::default(),
+        })
     }
 
     /// Another connection. If somebody has deleted the home, or put a copy in the place of the file, what is there
@@ -48,7 +79,7 @@ impl Db {
         if !file_at(&self.path).is_ok_and(|there| there == self.file) {
             return Err(err!("hub_down", "The data of this hub are not where they were.").status(503).next("Try again."));
         }
-        connect(&self.path)
+        connect(&self.path, self.sync)
     }
 
     /// Everything that is read inside belongs to the same moment.
@@ -91,6 +122,20 @@ impl Db {
     /// Empties the log into the file.
     pub fn settle(&self) -> Result<()> {
         Ok(self.writer.lock().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_sync(&self, pragmas: &str) -> Result<()> {
+        self.writer.lock().execute_batch(pragmas)?;
+        for reader in self.readers.lock().iter() {
+            reader.execute_batch(pragmas)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_prod_sync(&self) -> Result<()> {
+        self.apply_sync(self.prod_sync)
     }
 
     /// Writes the file once more, without what was deleted: that stays in there otherwise, until something else
@@ -185,7 +230,7 @@ fn file_at(path: &Path) -> std::io::Result<(u64, u64)> {
     std::fs::metadata(path).map(|file| (file.dev(), file.ino()))
 }
 
-fn connect(path: &Path) -> Result<Connection> {
+fn connect(path: &Path, safe: &str) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.set_prepared_statement_cache_capacity(400);
     db.busy_timeout(Duration::from_secs(10))?;
@@ -193,7 +238,6 @@ fn connect(path: &Path) -> Result<Connection> {
     // cost the last moment but never damages what was there before. That takes a tenth of a second
     // and more, and somebody waits for it: so not after every 30 landings, but after 250.
     // In our tests nobody pulls the plug, and hundreds of them at once would only wait for the disk.
-    let safe = if cfg!(test) { "PRAGMA synchronous = OFF;" } else { "PRAGMA synchronous = FULL; PRAGMA checkpoint_fullfsync = 1;" };
     db.execute_batch(&format!(
         "PRAGMA page_size = 8192; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; {safe}
          PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 8000;",
@@ -224,5 +268,45 @@ mod tests {
         db.copy_to(&copy).unwrap();
         empty(&db, &first);
         empty(&Db::open(&copy, &["CREATE TABLE t (data BLOB)"]).unwrap(), &copy);
+    }
+
+    #[test]
+    fn open_keeps_full_sync_while_open_derived_uses_normal_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("project.db");
+        let index_path = dir.path().join("project.index");
+        let step = ["CREATE TABLE t (v INTEGER)"];
+
+        let main_db = Db::open(&main_path, &step).unwrap();
+        let derived_db = Db::open_derived(&index_path, &step).unwrap();
+        assert_eq!(main_db.prod_sync, SYNC_FULL);
+        assert_eq!(derived_db.prod_sync, SYNC_NORMAL);
+
+        // Verify production pragmas on both writer and freshly opened reader connections.
+        let main_prod = Db::open_with_sync(&dir.path().join("prod_main.db"), &step, SYNC_FULL, SYNC_FULL).unwrap();
+        let derived_prod = Db::open_with_sync(&dir.path().join("prod_index.db"), &step, SYNC_NORMAL, SYNC_NORMAL).unwrap();
+
+        let pragmas = |db: &Db| -> ((i64, i64), (i64, i64)) {
+            let w_sync: i64 = db.writer.lock().pragma_query_value(None, "synchronous", |r| r.get(0)).unwrap();
+            let w_full: i64 = db.writer.lock().pragma_query_value(None, "checkpoint_fullfsync", |r| r.get(0)).unwrap();
+            let reader = db
+                .read(|conn| {
+                    let s: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+                    let f: i64 = conn.pragma_query_value(None, "checkpoint_fullfsync", |r| r.get(0))?;
+                    Ok((s, f))
+                })
+                .unwrap();
+            ((w_sync, w_full), reader)
+        };
+        // SQLite PRAGMA synchronous: 0 = OFF, 1 = NORMAL, 2 = FULL.
+        assert_eq!(pragmas(&main_prod), ((2, 1), (2, 1)));
+        assert_eq!(pragmas(&derived_prod), ((1, 0), (1, 0)));
+
+        // Derived DB supports normal writes, reads, and reopen.
+        derived_db.write(|tx| Ok(tx.execute("INSERT INTO t (v) VALUES (42)", ()).map(drop)?)).unwrap();
+        assert_eq!(derived_db.read(|tx| Ok(tx.query_row("SELECT v FROM t", (), |r| r.get::<_, i64>(0))?)).unwrap(), 42);
+        drop(derived_db);
+        let reopened = Db::open_derived(&index_path, &step).unwrap();
+        assert_eq!(reopened.read(|tx| Ok(tx.query_row("SELECT v FROM t", (), |r| r.get::<_, i64>(0))?)).unwrap(), 42);
     }
 }
