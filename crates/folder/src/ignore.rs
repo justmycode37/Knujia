@@ -1,6 +1,6 @@
 //! What `.gitignore` files say, exactly as Git understands them.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Never worth keeping, or dangerous to share. A project's own file can say otherwise.
 const DEFAULTS: &str = ".DS_Store\nnode_modules/\n__pycache__/\n.venv/\n.env\n.env.*\n!.env.example\n";
@@ -8,6 +8,9 @@ const DEFAULTS: &str = ".DS_Store\nnode_modules/\n__pycache__/\n.venv/\n.env\n.e
 /// As many rules as count for one path. Nobody has that many on purpose, and with 100,000 of them a
 /// look at 10,000 new files would take minutes.
 pub const MOST_RULES: usize = 5000;
+
+/// Path segments kept on the stack before falling back to a heap `Vec`.
+const STACK_SEGS: usize = 128;
 
 /// The rules of one file, on top of those from the directories above it.
 pub struct Ignore {
@@ -35,19 +38,50 @@ enum Part {
     Name(Vec<Piece>),
 }
 
+/// One step of a file-name glob. Merging consecutive literal bytes and boxing the 256-bit class
+/// table keeps every piece compact instead of paying 32 bytes per literal character.
 #[derive(PartialEq)]
 enum Piece {
-    Byte(u8),
+    Lit(Box<[u8]>),
     /// `?`
     One,
     /// `*`
     Many,
-    Class { negated: bool, ranges: Vec<(u8, u8)> },
+    /// `[...]` compiled into a 256-bit byte membership bitmap.
+    Class(Box<[u64; 4]>),
+}
+
+/// Splits `rel` on `/` into a stack buffer for paths up to 128 segments, spilling to a `Vec` only
+/// for deeper paths, and passes the slice to `run`.
+fn with_segments<'a, R>(rel: &'a [u8], run: impl FnOnce(&[&'a [u8]]) -> R) -> R {
+    let mut stack = [&b""[..]; STACK_SEGS];
+    let mut len = 0;
+    let mut iter = rel.split(|&c| c == b'/');
+    for seg in iter.by_ref() {
+        if len < STACK_SEGS {
+            stack[len] = seg;
+            len += 1;
+        } else {
+            let mut heap = Vec::with_capacity(STACK_SEGS + 16);
+            heap.extend_from_slice(&stack);
+            heap.push(seg);
+            heap.extend(iter);
+            return run(&heap);
+        }
+    }
+    run(&stack[..len])
 }
 
 impl Ignore {
     pub fn defaults() -> Arc<Ignore> {
-        Arc::new(Ignore { above: None, prefix: 0, rules: parse(DEFAULTS.as_bytes()).collect(), room: MOST_RULES, is_cut: false })
+        static BASE: OnceLock<Arc<Ignore>> = OnceLock::new();
+        BASE.get_or_init(|| Arc::new(Ignore {
+            above: None,
+            prefix: 0,
+            rules: parse(DEFAULTS.as_bytes()).collect(),
+            room: MOST_RULES,
+            is_cut: false,
+        })).clone()
     }
 
     /// Adds the rules of a file in the directory `dir`, which is "" or ends with a slash.
@@ -59,12 +93,43 @@ impl Ignore {
 
     /// The last rule that fits decides, and a file further down comes before one further up.
     pub fn ignores(&self, path: &str, is_dir: bool) -> bool {
-        let name = path.rsplit('/').next().unwrap_or_default().as_bytes();
+        let bytes = path.as_bytes();
+        let last_slash = bytes.iter().rposition(|&b| b == b'/');
+        let name = match last_slash {
+            Some(i) => &bytes[i + 1..],
+            None => bytes,
+        };
         let mut layer = Some(self);
         while let Some(l) = layer {
-            let inside: Vec<&[u8]> = path.as_bytes()[l.prefix..].split(|c| *c == b'/').collect();
-            if let Some(rule) = l.rules.iter().rfind(|r| (is_dir || !r.only_dirs) && r.fits(&inside, name)) {
-                return !rule.negated;
+            let is_single = last_slash.is_none_or(|i| i < l.prefix);
+            let mut i = l.rules.len();
+            while i > 0 {
+                i -= 1;
+                let r = &l.rules[i];
+                if !is_dir && r.only_dirs {
+                    continue;
+                }
+                if let [Part::Name(pieces)] = r.parts.as_slice() {
+                    if (!r.anchored || is_single) && name_fits(pieces, name) {
+                        return !r.negated;
+                    }
+                    continue;
+                }
+                // First multi-part rule reached: split once on the stack for the rest of the layer.
+                if let Some(negated) = with_segments(&bytes[l.prefix..], |inside| {
+                    l.rules[..=i].iter().rfind(|r| {
+                        if !is_dir && r.only_dirs {
+                            return false;
+                        }
+                        match r.parts.as_slice() {
+                            [Part::Name(pieces)] => (!r.anchored || is_single) && name_fits(pieces, name),
+                            _ => r.fits_multi(inside),
+                        }
+                    }).map(|r| r.negated)
+                }) {
+                    return !negated;
+                }
+                break;
             }
             layer = l.above.as_deref();
         }
@@ -73,30 +138,84 @@ impl Ignore {
 }
 
 impl Rule {
-    fn fits(&self, path: &[&[u8]], name: &[u8]) -> bool {
-        if let [Part::Name(pieces)] = self.parts.as_slice() {
-            return (!self.anchored || path.len() == 1) && name_fits(pieces, name);
-        }
+    fn fits_multi(&self, path: &[&[u8]]) -> bool {
         let is_any = |part: &Part| matches!(part, Part::Any);
         // At the end `**` stands for everything inside, but not for the directory itself.
-        rest(&self.parts, path, is_any, |part, name| matches!(part, Part::Name(pieces) if name_fits(pieces, name))).is_some_and(<[Part]>::is_empty)
+        rest_parts(&self.parts, path, is_any, |part, seg| matches!(part, Part::Name(pieces) if name_fits(pieces, seg))).is_some_and(<[Part]>::is_empty)
     }
 }
 
+fn class_has(bits: &[u64; 4], c: u8) -> bool {
+    (bits[(c >> 6) as usize] >> (c & 63)) & 1 != 0
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else { return true };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let last = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        let Some(off) = haystack[i..=last].iter().position(|&b| b == first) else { return false };
+        let at = i + off;
+        if haystack[at + 1..].starts_with(rest) {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
+}
+
 fn name_fits(pieces: &[Piece], name: &[u8]) -> bool {
-    let is_many = |piece: &Piece| *piece == Piece::Many;
-    let left = rest(pieces, name, is_many, |piece, c| match piece {
-        Piece::Byte(b) => b == c,
-        Piece::One => true,
-        Piece::Many => false,
-        Piece::Class { negated, ranges } => ranges.iter().any(|(from, to)| (from..=to).contains(&c)) != *negated,
-    });
-    left.is_some_and(|left| left.iter().all(is_many))
+    match pieces {
+        [] => return name.is_empty(),
+        [Piece::Lit(lit)] => return name == &**lit,
+        [Piece::Many] => return true,
+        [Piece::Many, Piece::Lit(suf)] => return name.ends_with(suf),
+        [Piece::Lit(pre), Piece::Many] => return name.starts_with(pre),
+        [Piece::Lit(pre), Piece::Many, Piece::Lit(suf)] => {
+            return name.len() >= pre.len() + suf.len() && name.starts_with(pre) && name.ends_with(suf);
+        }
+        [Piece::Many, Piece::Lit(mid), Piece::Many] => return contains_bytes(name, mid),
+        _ => {}
+    }
+    let (mut p, mut t) = (0, 0);
+    let mut wild: Option<(usize, usize)> = None;
+    while t < name.len() {
+        match pieces.get(p) {
+            Some(Piece::Many) => {
+                p += 1;
+                if p == pieces.len() {
+                    return true;
+                }
+                wild = Some((p, t));
+            }
+            Some(Piece::Lit(lit)) if name[t..].starts_with(lit) => {
+                p += 1;
+                t += lit.len();
+            }
+            Some(Piece::One) => {
+                p += 1;
+                t += 1;
+            }
+            Some(Piece::Class(bits)) if class_has(bits, name[t]) => {
+                p += 1;
+                t += 1;
+            }
+            _ => {
+                let Some((after, from)) = wild else { return false };
+                let next = from + 1;
+                (wild, p, t) = (Some((after, next)), after, next);
+            }
+        }
+    }
+    pieces[p..].iter().all(|piece| matches!(piece, Piece::Many))
 }
 
 /// What is left of a pattern when all of `text` is used up, or `None` if it doesn't fit. If something
 /// doesn't fit, the last wildcard takes one more and it goes on from there, so this is never slow.
-fn rest<'p, P, T>(pattern: &'p [P], text: &[T], is_wild: impl Fn(&P) -> bool, fits: impl Fn(&P, &T) -> bool) -> Option<&'p [P]> {
+fn rest_parts<'p>(pattern: &'p [Part], text: &[&[u8]], is_wild: impl Fn(&Part) -> bool, fits: impl Fn(&Part, &&[u8]) -> bool) -> Option<&'p [Part]> {
     let (mut p, mut t) = (0, 0);
     let mut wild: Option<(usize, usize)> = None;
     while t < text.len() {
@@ -154,21 +273,38 @@ fn rule(line: &[u8]) -> Option<Rule> {
 
 fn pieces(mut text: &[u8]) -> Option<Vec<Piece>> {
     let mut out = vec![];
-    while let Some((c, rest)) = text.split_first() {
+    let mut lit = vec![];
+    let flush = |lit: &mut Vec<u8>, out: &mut Vec<Piece>| {
+        if !lit.is_empty() {
+            out.push(Piece::Lit(std::mem::take(lit).into_boxed_slice()));
+        }
+    };
+    while let Some((&c, rest)) = text.split_first() {
         text = rest;
-        out.push(match c {
-            b'*' if out.last() == Some(&Piece::Many) => continue,
-            b'*' => Piece::Many,
-            b'?' => Piece::One,
-            b'[' => class(&mut text)?,
-            b'\\' => {
-                let (c, rest) = text.split_first()?;
-                text = rest;
-                Piece::Byte(*c)
+        match c {
+            b'*' => {
+                flush(&mut lit, &mut out);
+                if out.last() != Some(&Piece::Many) {
+                    out.push(Piece::Many);
+                }
             }
-            c => Piece::Byte(*c),
-        });
+            b'?' => {
+                flush(&mut lit, &mut out);
+                out.push(Piece::One);
+            }
+            b'[' => {
+                flush(&mut lit, &mut out);
+                out.push(class(&mut text)?);
+            }
+            b'\\' => {
+                let (&escaped, rest) = text.split_first()?;
+                text = rest;
+                lit.push(escaped);
+            }
+            b => lit.push(b),
+        }
     }
+    flush(&mut lit, &mut out);
     Some(out)
 }
 
@@ -184,11 +320,18 @@ fn class(text: &mut &[u8]) -> Option<Piece> {
     if negated {
         (c, rest) = take()?;
     }
-    let mut ranges: Vec<(u8, u8)> = vec![];
+    let mut bits = [0u64; 4];
+    let mut set_range = |from: u8, to: u8| {
+        for b in from..=to {
+            bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    };
     loop {
         if c == b'[' && rest.starts_with(b":") {
             let end = rest.windows(2).position(|w| w == b":]").filter(|end| *end > 0)?;
-            ranges.extend_from_slice(named_class(&rest[1..end])?);
+            for &(from, to) in named_class(&rest[1..end])? {
+                set_range(from, to);
+            }
             (0..end + 2).try_for_each(|_| take().map(|_| ()))?;
         } else {
             if c == b'\\' {
@@ -201,14 +344,19 @@ fn class(text: &mut &[u8]) -> Option<Piece> {
                 if to == b'\\' {
                     to = take()?.0;
                 }
-                ranges.push((c, to));
+                set_range(c, to);
             } else {
-                ranges.push((c, c));
+                set_range(c, c);
             }
         }
         (c, rest) = take()?;
         if c == b']' {
-            return Some(Piece::Class { negated, ranges });
+            if negated {
+                for word in &mut bits {
+                    *word = !*word;
+                }
+            }
+            return Some(Piece::Class(Box::new(bits)));
         }
     }
 }
