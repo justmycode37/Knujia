@@ -23,7 +23,7 @@ use desk::{Desk, Errand, tells};
 pub use desk::Shown;
 use gate::Gate;
 use knujia_core::commands::{self, Mark};
-use knujia_core::objects::{EMPTY_TREE, FileRef, Kind};
+use knujia_core::objects::{FileRef, Kind};
 use knujia_core::paths::check_path;
 use knujia_core::reply::Reply;
 use knujia_core::wire::{Read, SignedOut, pack};
@@ -198,7 +198,7 @@ impl Client {
     /// Whether an agent's directory has the project's files already. The command that brings them may
     /// still be at it.
     pub fn has_files(&self) -> bool {
-        self.me.get().and_then(|me| me.desk.folder.lock(at_once() / 4).ok()).is_some_and(|folder| folder.workspace().is_some() || folder.tree() != *EMPTY_TREE)
+        self.me.get().is_some_and(|me| me.desk.folder.has_files(at_once() / 4).unwrap_or(false))
     }
 
     /// What the project calls something in the person's folder, or in a worktree of it.
