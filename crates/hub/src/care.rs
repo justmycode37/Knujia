@@ -13,7 +13,7 @@ use knujia_core::{Hash, Result, err};
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -194,31 +194,131 @@ impl Project {
             // Until there are fewer than it takes at once: while agents work there is always one more.
             while !stopped() && self.write(|tx| tx.run(&sql, (now - age,)))? >= STEP {}
         }
-        let old: Vec<i64> = self.read(|view| {
-            view.column(
-                "SELECT k.id FROM checkpoints k JOIN workspaces w ON w.id = k.workspace
-                 WHERE k.at < ?1 AND k.id IS NOT w.checkpoint AND NOT (k.by_hand AND w.state IN ('active', 'lost'))",
-                (now - CHECKPOINTS,),
-            )
-        })?;
-        for some in old.chunks(STEP / 5).take_while(|_| !stopped()) {
+        if stopped() {
+            return Ok(());
+        }
+        let old: Vec<(i64, i64)> = self.read(|view| view.rows(OLD_CHECKPOINTS_SQL, (now - CHECKPOINTS,)))?;
+        let mut by_workspace: Vec<(i64, Vec<i64>)> = vec![];
+        for (workspace, id) in old {
+            match by_workspace.last_mut() {
+                Some((w, ids)) if *w == workspace => ids.push(id),
+                _ => by_workspace.push((workspace, vec![id])),
+            }
+        }
+        for (workspace, ids) in by_workspace {
+            if !self.forget_workspace_checkpoints(workspace, ids, stopped)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Relinks surviving children past expired checkpoints of one workspace in O(M) using an
+    /// in-memory parent/children map and chunked PK updates/deletes. Returns `false` if stopped.
+    fn forget_workspace_checkpoints(&self, workspace: i64, mut ids: Vec<i64>, stopped: &dyn Fn() -> bool) -> Result<bool> {
+        let Some((initial_checkpoint, initial_updated, mut parents, mut children, mut max_seen_id)) = self.read(|view| {
+            let Some((checkpoint, state, updated)) = view.row::<(Option<i64>, String, Millis)>(WORKSPACE_STATE_SQL, (workspace,))? else {
+                return Ok(None);
+            };
+            let rows: Vec<(i64, Option<i64>, bool)> = view.rows(WORKSPACE_CHECKPOINTS_SQL, (workspace,))?;
+            let max_seen_id = rows.last().map_or(0, |(id, _, _)| *id);
+            let mut parents = HashMap::with_capacity(rows.len());
+            let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+            let mut kept_by_hand = HashSet::new();
+            let protect_by_hand = matches!(state.as_str(), "active" | "lost");
+            for (id, parent, by_hand) in rows {
+                parents.insert(id, parent);
+                if let Some(p) = parent {
+                    children.entry(p).or_default().push(id);
+                }
+                if protect_by_hand && by_hand {
+                    kept_by_hand.insert(id);
+                }
+            }
+            ids.retain(|id| Some(*id) != checkpoint && parents.contains_key(id) && !kept_by_hand.contains(id));
+            Ok(Some((checkpoint, updated, parents, children, max_seen_id)))
+        })?
+        else {
+            return Ok(true);
+        };
+
+        let mut workspace_mutated = false;
+        let mut resolved: HashMap<i64, Option<i64>> = HashMap::new();
+        for some in ids.chunks(STEP / 5) {
+            if stopped() {
+                return Ok(false);
+            }
             self.write(|tx| {
-                for id in some {
-                    // Somebody may have gone back to it meanwhile.
-                    if tx.value::<i64>("SELECT 1 FROM workspaces WHERE checkpoint = ?1 AND id = (SELECT workspace FROM checkpoints WHERE id = ?1)", (id,))?.is_none() {
-                        // The way back leads past it.
-                        tx.run(
-                            "UPDATE checkpoints SET parent = (SELECT parent FROM checkpoints WHERE id = ?1)
-                             WHERE workspace = (SELECT workspace FROM checkpoints WHERE id = ?1) AND parent = ?1",
-                            (id,),
-                        )?;
-                        tx.run("DELETE FROM checkpoints WHERE id = ?1", (id,))?;
+                let Some((current_checkpoint, state, updated)) = tx.row::<(Option<i64>, String, Millis)>(WORKSPACE_STATE_SQL, (workspace,))? else {
+                    return Ok(());
+                };
+                // Because `ids` are deleted in ascending `id` order, `max_seen_id` still exists before
+                // each chunk runs, so any concurrent `INSERT INTO checkpoints` receives `id > max_seen_id`.
+                let new_rows: Vec<(i64, Option<i64>)> = tx.rows(NEW_CHECKPOINTS_SQL, (workspace, max_seen_id))?;
+                for &(id, parent) in &new_rows {
+                    parents.insert(id, parent);
+                    if let Some(p) = parent {
+                        children.entry(p).or_default().push(id);
                     }
+                    if id > max_seen_id {
+                        max_seen_id = id;
+                    }
+                }
+                if current_checkpoint != initial_checkpoint || updated != initial_updated || !new_rows.is_empty() {
+                    workspace_mutated = true;
+                }
+                let check_by_hand = workspace_mutated && matches!(state.as_str(), "active" | "lost");
+
+                let mut to_delete = Vec::with_capacity(some.len());
+                for &id in some {
+                    if Some(id) == current_checkpoint || !parents.contains_key(&id) {
+                        continue;
+                    }
+                    if check_by_hand && tx.value::<bool>(CHECKPOINT_BY_HAND_SQL, (id,))? == Some(true) {
+                        continue;
+                    }
+                    to_delete.push(id);
+                }
+                if to_delete.is_empty() {
+                    return Ok(());
+                }
+
+                let deleting: HashSet<i64> = to_delete.iter().copied().collect();
+                resolved.clear();
+                let mut updates: Vec<(i64, Option<i64>)> = Vec::new();
+                for &k in &to_delete {
+                    let Some(kids) = children.get(&k) else { continue };
+                    let mut ancestor: Option<Option<i64>> = None;
+                    for &child in kids {
+                        if deleting.contains(&child) || !parents.contains_key(&child) {
+                            continue;
+                        }
+                        let anc = *ancestor.get_or_insert_with(|| resolve_ancestor(k, &parents, &deleting, &mut resolved));
+                        updates.push((child, anc.filter(|&p| p != child)));
+                    }
+                }
+
+                for &(child, new_parent) in &updates {
+                    tx.run(RELINK_CHECKPOINT_SQL, (new_parent, child))?;
+                }
+                for &id in &to_delete {
+                    tx.run(DELETE_CHECKPOINT_SQL, (id,))?;
+                }
+
+                for (child, new_parent) in updates {
+                    parents.insert(child, new_parent);
+                    if let Some(p) = new_parent {
+                        children.entry(p).or_default().push(child);
+                    }
+                }
+                for id in to_delete {
+                    parents.remove(&id);
+                    children.remove(&id);
                 }
                 Ok(())
             })?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Deletes objects that nothing refers to, unless they came in while this hub was awake for less
@@ -318,6 +418,42 @@ impl Project {
         Ok(())
     }
 }
+
+/// Walks `parent` upward from `start` to the nearest ancestor outside `deleting`, caching every
+/// visited node and breaking cycles cleanly to `None`.
+fn resolve_ancestor(start: i64, parents: &HashMap<i64, Option<i64>>, deleting: &HashSet<i64>, resolved: &mut HashMap<i64, Option<i64>>) -> Option<i64> {
+    let mut cur = Some(start);
+    let mut path = Vec::new();
+    let ancestor = loop {
+        match cur {
+            None => break None,
+            Some(id) if !deleting.contains(&id) => break Some(id),
+            Some(id) => {
+                if let Some(&cached) = resolved.get(&id) {
+                    break cached;
+                }
+                // Sentinel marks `id` as currently on the path so any cycle inside `deleting` ends at `None`.
+                resolved.insert(id, None);
+                path.push(id);
+                cur = parents.get(&id).copied().flatten();
+            }
+        }
+    };
+    for id in path {
+        resolved.insert(id, ancestor);
+    }
+    ancestor
+}
+
+const OLD_CHECKPOINTS_SQL: &str = "SELECT k.workspace, k.id FROM checkpoints k JOIN workspaces w ON w.id = k.workspace
+    WHERE k.at < ?1 AND k.id IS NOT w.checkpoint AND NOT (k.by_hand AND w.state IN ('active', 'lost'))
+    ORDER BY k.workspace, k.id";
+const WORKSPACE_STATE_SQL: &str = "SELECT checkpoint, state, updated FROM workspaces WHERE id = ?1";
+const WORKSPACE_CHECKPOINTS_SQL: &str = "SELECT id, parent, by_hand FROM checkpoints WHERE workspace = ?1 ORDER BY id";
+const NEW_CHECKPOINTS_SQL: &str = "SELECT id, parent FROM checkpoints WHERE workspace = ?1 AND id > ?2 ORDER BY id";
+const CHECKPOINT_BY_HAND_SQL: &str = "SELECT by_hand FROM checkpoints WHERE id = ?1";
+const RELINK_CHECKPOINT_SQL: &str = "UPDATE checkpoints SET parent = ?1 WHERE id = ?2";
+const DELETE_CHECKPOINT_SQL: &str = "DELETE FROM checkpoints WHERE id = ?1";
 
 fn newest_object(db: &Connection) -> Result<i64> {
     Ok(db.query_one("SELECT coalesce(max(id), 0) FROM objects", (), |row| row.get(0))?)
@@ -634,12 +770,20 @@ mod tests {
                 for id in 202..=361 {
                     add_checkpoint(tx, id, 2, Some(id - 1), false, old);
                 }
+
+                // W3: 401 (by_hand), 402..=560 (auto, old), 561 (w.checkpoint) for undo + save + edit.
+                add_workspace(tx, 3, "cid", "active", Some(561));
+                add_checkpoint(tx, 401, 3, None, true, old);
+                for id in 402..=561 {
+                    add_checkpoint(tx, id, 3, Some(id - 1), false, old);
+                }
                 Ok(())
             })
             .unwrap();
 
         let injected = Cell::new(false);
         let new_id = Cell::new(0i64);
+        let new_id_w3 = Cell::new(0i64);
         let hook = || {
             if !injected.get() {
                 // Wait until W1 chunk 0 has deleted checkpoint 2, while 120 (in chunk 1) still exists.
@@ -649,7 +793,7 @@ mod tests {
                     .is_none();
                 if chunk0_done {
                     injected.set(true);
-                    let id = project
+                    let (id1, id3) = project
                         .write(|tx| {
                             // Agent 1 undid to 120 and made a new edit (checkpoint whose parent is in chunk 1!).
                             let inserted = tx.insert(
@@ -660,10 +804,19 @@ mod tests {
                             tx.run("UPDATE workspaces SET checkpoint = ?1 WHERE id = 1", (inserted,))?;
                             // Agent 2 undid to 320 (which is in W2's chunk 1) without making a new edit.
                             tx.run("UPDATE workspaces SET checkpoint = 320 WHERE id = 2", ())?;
-                            Ok(inserted)
+                            // Agent 3 undid to 520, marked it by_hand (`save`), and moved on to a new checkpoint.
+                            tx.run("UPDATE checkpoints SET by_hand = 1 WHERE id = 520", ())?;
+                            let inserted3 = tx.insert(
+                                "INSERT INTO checkpoints (workspace, parent, base, base_tree, tree, conflicts, note, by_hand, at)
+                                 VALUES (3, 520, 1, ?1, ?1, '[]', '', 0, ?2)",
+                                (*EMPTY_TREE, fresh),
+                            )?;
+                            tx.run("UPDATE workspaces SET checkpoint = ?1, updated = 2 WHERE id = 3", (inserted3,))?;
+                            Ok((inserted, inserted3))
                         })
                         .unwrap();
-                    new_id.set(id);
+                    new_id.set(id1);
+                    new_id_w3.set(id3);
                 }
             }
             false
@@ -682,6 +835,10 @@ mod tests {
         // W2: 201 (by_hand), 320 (concurrently made w.checkpoint, MUST stay!), 361 (original w.checkpoint).
         let w2 = checkpoint_parents(&project, 2);
         assert_eq!(w2, BTreeMap::from([(201, None), (320, Some(201)), (361, Some(320))]));
+
+        // W3: 401 (by_hand), 520 (concurrently saved by_hand, MUST stay!), 561 (relinked to 520), and new_id_w3 (parent 520).
+        let w3 = checkpoint_parents(&project, 3);
+        assert_eq!(w3, BTreeMap::from([(401, None), (520, Some(401)), (561, Some(520)), (new_id_w3.get(), Some(520))]));
     }
 
     #[test]
@@ -716,8 +873,61 @@ mod tests {
         project.forget(NOW, &|| false).unwrap();
 
         let remaining = checkpoint_parents(&project, 1);
-        let ids: Vec<i64> = remaining.keys().copied().collect();
-        assert_eq!(ids, vec![3, 5, 9, 99]);
+        assert_eq!(remaining, BTreeMap::from([(3, None), (5, None), (9, None), (99, Some(5))]));
+    }
+
+    #[test]
+    fn forget_checkpoint_queries_use_indexed_seeks_and_pk_writes() {
+        let (_dir, project) = temp_project();
+        let eqp = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+            project
+                .db
+                .read(|db| {
+                    let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let lines = stmt
+                        .query_map(params, |row| row.get::<_, String>(3))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(lines.join("\n"))
+                })
+                .unwrap()
+        };
+
+        let check = || {
+            let ws_state = eqp(WORKSPACE_STATE_SQL, &[&1i64]);
+            assert!(ws_state.contains("SEARCH workspaces USING INTEGER PRIMARY KEY"), "{ws_state}");
+
+            let ws_ckpts = eqp(WORKSPACE_CHECKPOINTS_SQL, &[&1i64]);
+            assert!(ws_ckpts.contains("SEARCH checkpoints USING INDEX checkpoints_workspace (workspace=?)"), "{ws_ckpts}");
+            assert!(!ws_ckpts.contains("TEMP B-TREE"), "{ws_ckpts}");
+
+            let new_ckpts = eqp(NEW_CHECKPOINTS_SQL, &[&1i64, &10i64]);
+            assert!(new_ckpts.contains("SEARCH checkpoints USING INDEX checkpoints_workspace (workspace=? AND id>?)"), "{new_ckpts}");
+            assert!(!new_ckpts.contains("TEMP B-TREE"), "{new_ckpts}");
+
+            let by_hand = eqp(CHECKPOINT_BY_HAND_SQL, &[&1i64]);
+            assert!(by_hand.contains("SEARCH checkpoints USING INTEGER PRIMARY KEY"), "{by_hand}");
+
+            let relink = eqp(RELINK_CHECKPOINT_SQL, &[&Option::<i64>::Some(1), &2i64]);
+            assert!(relink.contains("SEARCH checkpoints USING INTEGER PRIMARY KEY"), "{relink}");
+            assert!(!relink.contains("SCAN "), "{relink}");
+
+            let delete = eqp(DELETE_CHECKPOINT_SQL, &[&2i64]);
+            assert!(delete.contains("SEARCH checkpoints USING INTEGER PRIMARY KEY"), "{delete}");
+            assert!(!delete.contains("SCAN "), "{delete}");
+        };
+
+        check();
+        project
+            .write(|tx| {
+                add_workspace(tx, 1, "ann", "active", Some(500));
+                for id in 1..=500i64 {
+                    add_checkpoint(tx, id, 1, (id > 1).then_some(id - 1), id % 10 == 0, id);
+                }
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check();
     }
 
     #[test]
