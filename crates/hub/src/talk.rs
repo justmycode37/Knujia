@@ -14,7 +14,7 @@ use knujia_core::keys;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{Millis, ago, now};
 use knujia_core::{Error, Result, err, fail, reply};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::ops::Range;
 
@@ -471,6 +471,8 @@ fn asker(tx: &Tx, m: &Message) -> Result<Vec<String>> {
     Ok(readers)
 }
 
+const TELL_SENDER_NEXT_SQL: &str = "SELECT t.id, t.agent FROM tasks t INDEXED BY tasks_taken CROSS JOIN workspaces w INDEXED BY workspaces_task ON w.task = t.id WHERE t.state = 'taken' AND t.agent <> ?1 AND w.agent = ?1 ORDER BY w.id DESC LIMIT 1";
+
 /// What the sender can't know: who gets it, who is gone, and who could answer instead.
 fn tell_sender(tx: &Tx, a: &Say, to: &To, asks: bool, reply: &mut Reply) -> Result<()> {
     let written = format!("{} {}", a.to.as_deref().unwrap_or_default(), a.text).to_lowercase();
@@ -483,7 +485,7 @@ fn tell_sender(tx: &Tx, a: &Say, to: &To, asks: bool, reply: &mut Reply) -> Resu
             continue;
         }
         let last = tx.agent(name)?.map_or(0, |agent| agent.seen);
-        let next: Option<(TaskId, String)> = tx.row("SELECT t.id, t.agent FROM workspaces w JOIN tasks t ON t.id = w.task WHERE w.agent = ?1 AND t.state = 'taken' AND t.agent <> ?1 ORDER BY w.id DESC LIMIT 1", (name,))?;
+        let next: Option<(TaskId, String)> = tx.row(TELL_SENDER_NEXT_SQL, (name,))?;
         let instead = match next {
             Some((task, agent)) => format!("{agent} goes on with their {task}"),
             None => format!("Here now: {}", some(here(tx)?, 5)),
@@ -534,6 +536,17 @@ pub fn forgotten(view: &View, who: &str) -> Result<Vec<String>> {
     waiting(view, who)?.iter().take(3).map(|m| line(view, m, who, MOST_OF_OLD)).collect()
 }
 
+const WAITING_REPLIES_SQL: &str = "SELECT a.id, a.text, a.reply_to
+    FROM messages a INDEXED BY messages_sender
+    CROSS JOIN receipts r ON r.agent = ?1 AND r.message = a.id
+    WHERE a.sender = ?4 AND a.sender <> '' AND a.id > ?2 AND r.rank <= ?3
+    ORDER BY a.id";
+
+const WAITING_REPLIES_EMPTY_SENDER_SQL: &str = "SELECT a.id, a.text, a.reply_to
+    FROM receipts r CROSS JOIN messages a ON a.id = r.message
+    WHERE r.agent = ?1 AND r.message > ?2 AND r.rank <= ?3 AND a.sender = ?4
+    ORDER BY a.id";
+
 /// These questions, the newest first. Nobody else tells a person of one that they haven't read.
 pub fn waiting(view: &View, who: &str) -> Result<Vec<Message>> {
     let mut open: Vec<Message> = view.all(
@@ -543,23 +556,92 @@ pub fn waiting(view: &View, who: &str) -> Result<Vec<Message>> {
          ORDER BY messages.id DESC",
         (who, rank::ANSWER),
     )?;
+    if open.is_empty() {
+        return Ok(vec![]);
+    }
     let people: Vec<String> = view.column("SELECT name FROM agents WHERE person", ())?;
     open.retain(|m| people.contains(&m.sender) || view.project.is_here(&m.sender));
+    if open.is_empty() {
+        return Ok(vec![]);
+    }
+    // Load candidate replies by `who` once per distinct asker from their earliest open question.
+    let mut since_by_sender: HashMap<String, MessageId> = HashMap::new();
+    for m in &open {
+        since_by_sender.entry(m.sender.clone()).and_modify(|min| *min = (*min).min(m.id)).or_insert(m.id);
+    }
+    let replies_sql = if who.is_empty() { WAITING_REPLIES_EMPTY_SENDER_SQL } else { WAITING_REPLIES_SQL };
+    let mut replies_by_sender: HashMap<String, Vec<(MessageId, String, Option<MessageId>)>> = HashMap::with_capacity(since_by_sender.len());
+    for (sender, min_id) in since_by_sender {
+        let rows = view.rows(replies_sql, (&sender, min_id, rank::DIRECT, who))?;
+        replies_by_sender.insert(sender, rows);
+    }
+    let mut parents: HashMap<MessageId, Option<Option<MessageId>>> = HashMap::new();
+    let mut standalone: HashMap<MessageId, Option<(String, String)>> = HashMap::new();
+    let mut visited: HashSet<MessageId> = HashSet::new();
     let mut waiting = vec![];
     for m in open {
-        // What each replies to, unless that is about this question. What is older isn't.
-        let said: Vec<(String, Option<String>)> = view.rows(
-            "WITH RECURSIVE about (id) AS (SELECT ?2 UNION SELECT m.id FROM about JOIN messages m ON m.reply_to = about.id)
-             SELECT a.text, CASE WHEN a.reply_to IS NOT NULL AND a.reply_to NOT IN about
-               THEN coalesce((SELECT text FROM messages WHERE id = a.reply_to AND id > ?2 AND sender = ?1 AND reply_to IS NULL), '?') END
-             FROM receipts r CROSS JOIN messages a ON a.id = r.message WHERE r.agent = ?1 AND r.message > ?2 AND r.rank <= ?3 AND a.sender = ?4",
-            (&m.sender, m.id, rank::DIRECT, who),
-        )?;
-        if said.iter().all(|(text, to)| asks(text) || to.as_ref().is_some_and(|to| to == "?" || asks(to))) {
+        let said = replies_by_sender.get(m.sender.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let start = said.partition_point(|(id, _, _)| *id <= m.id);
+        let mut answered = false;
+        for (_, text, reply_to) in &said[start..] {
+            if asks(text) {
+                continue;
+            }
+            let Some(parent) = *reply_to else {
+                answered = true;
+                break;
+            };
+            if is_in_thread(view, &mut parents, &mut visited, parent, m.id)? {
+                answered = true;
+                break;
+            }
+            // Outside this question's thread: counts only if replying to a newer standalone non-question from the asker.
+            if parent > m.id && parent_of(view, &mut parents, parent)? == Some(None) {
+                let meta = match standalone.entry(parent) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(view.row("SELECT sender, text FROM messages WHERE id = ?1", (parent,))?),
+                };
+                if let Some((sender, parent_text)) = meta.as_ref()
+                    && *sender == m.sender
+                    && parent_text != "?"
+                    && !asks(parent_text)
+                {
+                    answered = true;
+                    break;
+                }
+            }
+        }
+        if !answered {
             waiting.push(m);
         }
     }
     Ok(waiting)
+}
+
+fn parent_of(view: &View, cache: &mut HashMap<MessageId, Option<Option<MessageId>>>, id: MessageId) -> Result<Option<Option<MessageId>>> {
+    if let Some(&known) = cache.get(&id) {
+        return Ok(known);
+    }
+    let found: Option<Option<MessageId>> = view.value("SELECT reply_to FROM messages WHERE id = ?1", (id,))?;
+    cache.insert(id, found);
+    Ok(found)
+}
+
+fn is_in_thread(view: &View, cache: &mut HashMap<MessageId, Option<Option<MessageId>>>, visited: &mut HashSet<MessageId>, start: MessageId, root: MessageId) -> Result<bool> {
+    visited.clear();
+    let mut cur = start;
+    loop {
+        if cur == root {
+            return Ok(true);
+        }
+        if !visited.insert(cur) {
+            return Ok(false);
+        }
+        match parent_of(view, cache, cur)? {
+            Some(Some(next)) => cur = next,
+            Some(None) | None => return Ok(false),
+        }
+    }
 }
 
 /// What somebody answers who says something to these without naming a message: the question that one
@@ -620,6 +702,8 @@ pub fn below(path: &str) -> (String, String) {
     (format!("{path}/"), format!("{path}0"))
 }
 
+const TAKEN_TASKS_REST: &str = "INDEXED BY tasks_taken WHERE state = 'taken'";
+
 /// Who edits something there, or is on a task that names it.
 fn workers(view: &View, path: &str) -> Result<Vec<String>> {
     let (from, to) = below(path);
@@ -628,7 +712,7 @@ fn workers(view: &View, path: &str) -> Result<Vec<String>> {
          WHERE (p.path = ?1 OR (p.path > ?2 AND p.path < ?3)) AND w.state = 'active'",
         (path, from, to),
     )?;
-    for task in view.all::<Task>("WHERE state = 'taken'", ())? {
+    for task in view.all::<Task>(TAKEN_TASKS_REST, ())? {
         if names::paths(&format!("{} {}", task.title, task.spec)).iter().any(|named| near::is_in(named, path) || near::is_in(path, named)) {
             agents.extend(task.agent);
         }
@@ -678,11 +762,13 @@ pub fn give(tx: &Tx, id: MessageId, name: &str, rank: i64) -> Result<()> {
 
 const DAY: Millis = 24 * 3_600_000;
 
+const CATCH_UP_REST: &str = "INDEXED BY messages_all WHERE at > ?1 AND target = 'all' AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) AND state <> 'replaced'";
+
 /// Agents come and go with every conversation, so what a person or the hub has said to all today is
 /// for whoever joins after it too, once. What agents say to all is for those who are there. A question that has
 /// its answer is over.
 pub fn catch_up(tx: &Tx, name: &str) -> Result<()> {
-    let today: Vec<Message> = tx.all("WHERE at > ?1 AND target = 'all' AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) AND state <> 'replaced'", (now() - DAY,))?;
+    let today: Vec<Message> = tx.all(CATCH_UP_REST, (now() - DAY,))?;
     for m in today.iter().filter(|m| m.state == Talk::Open || !asks(&m.text)) {
         // Of what people say to all somebody new only gets the last few, but what the hub says holds.
         let rank = if m.sender.is_empty() { rank::HUB } else { rank::ALL };
@@ -713,9 +799,13 @@ pub fn tell_about(tx: &Tx, to: &[impl AsRef<str>], target: String, text: &str, t
     Ok(())
 }
 
+const TOLD_ALL_SQL: &str = "SELECT text FROM messages INDEXED BY messages_hub_all WHERE sender = '' AND target = 'all' AND state <> 'replaced' ORDER BY id DESC LIMIT 1";
+const TELL_ALL_DROP_RECEIPTS_SQL: &str = "DELETE FROM receipts INDEXED BY receipts_message WHERE read IS NULL AND message IN (SELECT id FROM messages INDEXED BY messages_hub_all WHERE sender = '' AND target = 'all')";
+const TELL_ALL_REPLACE_SQL: &str = "UPDATE messages INDEXED BY messages_hub_all SET state = 'replaced' WHERE sender = '' AND target = 'all' AND state <> 'replaced'";
+
 /// What the hub has said to all last.
 pub fn told_all(view: &View) -> Result<Option<String>> {
-    view.value("SELECT text FROM messages WHERE sender = '' AND target = 'all' AND state <> 'replaced' ORDER BY id DESC LIMIT 1", ())
+    view.value(TOLD_ALL_SQL, ())
 }
 
 /// What holds for the whole project from now on, in place of what the hub has said to all before. Every agent hears
@@ -724,8 +814,8 @@ pub fn tell_all(tx: &Tx, text: &str) -> Result<()> {
     if told_all(tx)?.as_deref() == Some(text) {
         return Ok(());
     }
-    tx.run("DELETE FROM receipts WHERE read IS NULL AND message IN (SELECT id FROM messages WHERE sender = '' AND target = 'all')", ())?;
-    tx.run("UPDATE messages SET state = 'replaced' WHERE sender = '' AND target = 'all'", ())?;
+    tx.run(TELL_ALL_DROP_RECEIPTS_SQL, ())?;
+    tx.run(TELL_ALL_REPLACE_SQL, ())?;
     let agents: Vec<String> = tx.column("SELECT name FROM agents WHERE NOT person", ())?;
     let readers: Vec<_> = agents.iter().map(|name| (name.as_str(), rank::HUB)).collect();
     deliver(tx, &Message { target: ALL.into(), text: text.into(), ..message("") }, &readers).map(drop)
@@ -799,8 +889,15 @@ const MOST_OF_BRIEF: usize = 200;
 /// What an agent hears with one call from another person and all of that person's agents.
 const MOST_OF_STRANGERS: usize = 5;
 
-/// What waits for an agent. The second parameter is when an answer that nobody confirmed was lost.
-const NEW: &str = "r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2)";
+/// Unread receipts waiting for an agent (whose confirmation window has elapsed if already given).
+const CUT_SQL: &str = "SELECT m.id, CASE WHEN a.person THEN a.name ELSE a.owner END AS whose FROM receipts r INDEXED BY receipts_unread CROSS JOIN messages m ON m.id = r.message JOIN agents a ON a.name = m.sender WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) AND r.rank < 5 AND (whose = '' OR whose <> ?3) ORDER BY m.id DESC";
+const NEWS_FIRST_RANK_SQL: &str = "SELECT r.rank FROM receipts r INDEXED BY receipts_unread WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) ORDER BY r.rank, r.message LIMIT 1";
+const NEWS_MINE_SQL: &str = "SELECT 1 FROM receipts INDEXED BY receipts_unread WHERE agent = ?1 AND read IS NULL LIMIT 1";
+const NEWS_READY_ONE_REST: &str = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = ?1 AND r.read IS NULL AND r.rank <= ?2 ORDER BY r.rank, r.message LIMIT ?3";
+const NEWS_READY_BOTH_REST: &str = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent IN (?1, ?2) AND r.read IS NULL AND r.rank <= ?3 ORDER BY r.rank, r.message LIMIT ?4";
+const NEWS_NEXT_REST: &str = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) AND r.rank < 5 ORDER BY r.rank, r.message LIMIT ?3";
+const NEWS_NEWEST_REST: &str = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) AND r.rank = 5 ORDER BY sender = ?4 DESC, sender IN (SELECT name FROM agents WHERE person) DESC, r.message DESC LIMIT ?3";
+const NEWS_DELETE_ALL_SQL: &str = "DELETE FROM receipts AS r INDEXED BY receipts_unread WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) AND r.rank = 5";
 
 /// Whoever says much to somebody else's agent spends what that costs. So of each other person only the newest
 /// stays, and the rest is a number.
@@ -809,13 +906,7 @@ fn cut(tx: &Tx, me: &str, late: Millis) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     let mine = owner(tx, me)?.unwrap_or_default();
-    let waiting: Vec<(MessageId, String)> = tx.rows(
-        &format!(
-            "SELECT m.id, CASE WHEN a.person THEN a.name ELSE a.owner END AS whose FROM receipts r JOIN messages m ON m.id = r.message JOIN agents a ON a.name = m.sender
-             WHERE {NEW} AND r.rank < 5 AND (whose = '' OR whose <> ?3) ORDER BY m.id DESC"
-        ),
-        (me, late, mine),
-    )?;
+    let waiting: Vec<(MessageId, String)> = tx.rows(CUT_SQL, (me, late, mine))?;
     let mut said: BTreeMap<String, usize> = BTreeMap::new();
     for (id, whose) in waiting {
         let count = said.entry(whose).or_default();
@@ -845,11 +936,11 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
     let again = |view: &View| view.all::<Message>("JOIN receipts r INDEXED BY receipts_given ON r.message = messages.id WHERE r.agent = ?1 AND r.given = ?2 AND r.read IS NULL ORDER BY r.rank, r.message", (me, ctx.id));
     let (given, first, is_due, mine) = ctx.project.read(|view| {
         let given = if ctx.id.is_empty() { vec![] } else { again(view)? };
-        let first: Option<i64> = view.value(&format!("SELECT r.rank FROM receipts r WHERE {NEW} ORDER BY r.rank, r.message LIMIT 1"), (me, late))?;
+        let first: Option<i64> = view.value(NEWS_FIRST_RANK_SQL, (me, late))?;
         let is_due = ctx.project.memory.told_all.lock().get(me).is_none_or(|at| now() - at >= BETWEEN);
         // What is for their person is for the first of their agents.
         let mine = owner(view, me)?.map(|person| any_of(&person));
-        let mine = mine.map(|any| Ok::<_, Error>(view.value::<i64>("SELECT 1 FROM receipts WHERE agent = ?1 AND read IS NULL LIMIT 1", (&any,))?.map(|_| any))).transpose()?.flatten();
+        let mine = mine.map(|any| Ok::<_, Error>(view.value::<i64>(NEWS_MINE_SQL, (&any,))?.map(|_| any))).transpose()?.flatten();
         Ok((given, first, is_due, mine))
     })?;
     if !given.is_empty() {
@@ -862,19 +953,21 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     let ready = ctx.project.read(|view| {
-        let who = "JOIN receipts r ON r.message = messages.id WHERE r.agent IN (?1, ?2) AND r.read IS NULL AND r.rank <= ?3 ORDER BY r.rank, r.message LIMIT ?4";
-        let next: Vec<Message> = view.all(who, (me, mine.as_deref().unwrap_or_default(), rank::DIRECT, MOST as i64))?;
+        let next: Vec<Message> = match mine.as_deref() {
+            None => view.all(NEWS_READY_ONE_REST, (me, rank::DIRECT, MOST as i64))?,
+            Some(any) => view.all(NEWS_READY_BOTH_REST, (me, any, rank::DIRECT, MOST as i64))?,
+        };
         points::ready(view, &next, me, MOST_TEXT)
     })?;
     ctx.project.write(|tx| {
         if let Some(any) = &mine {
             // What they have a receipt for already, they get or have got by themselves.
-            tx.run("UPDATE OR IGNORE receipts SET agent = ?1 WHERE agent = ?2 AND read IS NULL", (me, any))?;
+            tx.run("UPDATE OR IGNORE receipts INDEXED BY receipts_unread SET agent = ?1 WHERE agent = ?2 AND read IS NULL", (me, any))?;
             tx.run("DELETE FROM receipts WHERE agent = ?1", (any,))?;
         }
         let mut lines: Vec<String> = vec![];
         let more = cut(tx, me, late)?;
-        let next: Vec<Message> = tx.all(&format!("JOIN receipts r ON r.message = messages.id WHERE {NEW} AND r.rank < 5 ORDER BY r.rank, r.message LIMIT ?3"), (me, late, MOST as i64 + 1))?;
+        let next: Vec<Message> = tx.all(NEWS_NEXT_REST, (me, late, MOST as i64 + 1))?;
         // Without an id there is no way to know whether it arrives.
         let read = ctx.id.is_empty().then(now);
         let give = |m: &Message| tx.run("UPDATE receipts SET given = ?1, at = ?2, read = ?3 WHERE agent = ?4 AND message = ?5", (ctx.id, now(), read, me, m.id));
@@ -893,10 +986,7 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
             return Ok(lines);
         }
         // What their person says matters most, then what others say who are people, and then what is new.
-        let mut newest: Vec<Message> = tx.all(
-            &format!("JOIN receipts r ON r.message = messages.id WHERE {NEW} AND r.rank = 5 ORDER BY sender = ?4 DESC, sender IN (SELECT name FROM agents WHERE person) DESC, r.message DESC LIMIT ?3"),
-            (me, late, MOST_TO_ALL as i64, owner(tx, me)?.unwrap_or_default()),
-        )?;
+        let mut newest: Vec<Message> = tx.all(NEWS_NEWEST_REST, (me, late, MOST_TO_ALL as i64, owner(tx, me)?.unwrap_or_default()))?;
         if newest.is_empty() {
             return Ok(lines);
         }
@@ -906,7 +996,7 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
             lines.push(line(tx, m, me, MOST_OF_BRIEF)? + &points::told(tx, m, me, &ready)?);
         }
         // Nobody has read the others, so nobody is told that they have.
-        let left = tx.run(&format!("DELETE FROM receipts AS r WHERE {NEW} AND r.rank = 5"), (me, late))?;
+        let left = tx.run(NEWS_DELETE_ALL_SQL, (me, late))?;
         if left > 0 {
             lines.push(format!("{left} more in the chat: show chat"));
         }
@@ -952,8 +1042,70 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
 }
 
 #[cfg(test)]
+pub(crate) fn workers_for_test(view: &View, path: &str) -> Result<Vec<String>> {
+    workers(view, path)
+}
+
+#[cfg(test)]
+pub(crate) fn tell_sender_for_test(tx: &Tx, away_agents: &[&str]) -> Result<Reply> {
+    let say = Say { to: None, text: "ping".into(), show: vec![] };
+    let mut to = To::default();
+    to.reach(away_agents.iter().map(|name| (*name).to_string()), rank::DIRECT);
+    let mut reply = reply! {};
+    tell_sender(tx, &say, &to, false, &mut reply)?;
+    Ok(reply)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::Project;
+    use crate::team::{Newcomer, PATIENCE};
+    use knujia_core::commands::{Call, Land, Show};
+    use knujia_core::objects::EMPTY_TREE;
+    use std::time::Duration;
+
+    /// Verbatim copy of original `talk::waiting` used as an oracle for differential tests.
+    fn waiting_original(view: &View, who: &str) -> Result<Vec<Message>> {
+        let mut open: Vec<Message> = view.all(
+            "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.rank <= ?2
+               AND (r.read IS NOT NULL OR ?1 IN (SELECT name FROM agents WHERE person))
+               AND (EXISTS (SELECT 1 FROM tasks WHERE state IN ('open', 'taken')) OR messages.at >= (SELECT coalesce(max(updated), 0) FROM tasks))
+             ORDER BY messages.id DESC",
+            (who, rank::ANSWER),
+        )?;
+        let people: Vec<String> = view.column("SELECT name FROM agents WHERE person", ())?;
+        open.retain(|m| people.contains(&m.sender) || view.project.is_here(&m.sender));
+        let mut waiting = vec![];
+        for m in open {
+            let said: Vec<(String, Option<String>)> = view.rows(
+                "WITH RECURSIVE about (id) AS (SELECT ?2 UNION SELECT m.id FROM about JOIN messages m ON m.reply_to = about.id)
+                 SELECT a.text, CASE WHEN a.reply_to IS NOT NULL AND a.reply_to NOT IN about
+                   THEN coalesce((SELECT text FROM messages WHERE id = a.reply_to AND id > ?2 AND sender = ?1 AND reply_to IS NULL), '?') END
+                 FROM receipts r CROSS JOIN messages a ON a.id = r.message WHERE r.agent = ?1 AND r.message > ?2 AND r.rank <= ?3 AND a.sender = ?4",
+                (&m.sender, m.id, rank::DIRECT, who),
+            )?;
+            if said.iter().all(|(text, to)| asks(text) || to.as_ref().is_some_and(|to| to == "?" || asks(to))) {
+                waiting.push(m);
+            }
+        }
+        Ok(waiting)
+    }
+
+    fn insert_msg(tx: &Tx, sender: &str, target: &str, text: &str, reply_to: Option<MessageId>, state: &str, at: Millis) -> Result<MessageId> {
+        Ok(MessageId(tx.insert(
+            "INSERT INTO messages (sender, target, text, reply_to, state, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (sender, target, text, reply_to, state, at),
+        )?))
+    }
+
+    fn insert_receipt(tx: &Tx, agent: &str, message: MessageId, rank: i64, given: Option<&str>, at: Option<Millis>, read: Option<Millis>) -> Result<()> {
+        tx.run(
+            "INSERT OR REPLACE INTO receipts (agent, message, rank, given, at, read) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (agent, message, rank, given, at, read),
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn questions_are_told_from_code() {
@@ -978,5 +1130,457 @@ mod tests {
     #[test]
     fn names_that_are_close_are_near() {
         assert_eq!(["ann", "anne", "ben", ""].map(|name| distance(name, "ann")), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn waiting_matches_original_across_threads_senders_asks_and_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("wait_eq", &dir.path().join("wait.db")).unwrap();
+        let pat = project.meet(&Caller::person("pat"), true).unwrap();
+        let ann = project.meet(&Caller { name: "ann".into(), owner: "pat".into(), session: "s_ann".into(), ..Caller::default() }, true).unwrap();
+        let bob = project.meet(&Caller { name: "bob".into(), owner: "pat".into(), session: "s_bob".into(), ..Caller::default() }, true).unwrap();
+        let cid = project.meet(&Caller { name: "cid".into(), owner: "pat".into(), session: "s_cid".into(), ..Caller::default() }, true).unwrap();
+        let away = project.meet(&Caller { name: "away".into(), owner: "pat".into(), session: "s_away".into(), ..Caller::default() }, true).unwrap();
+        let _ = (&pat, &ann, &bob, &cid);
+
+        // Make `away` offline and keep everyone else online.
+        project.let_pass(PATIENCE + Duration::from_secs(5));
+        for c in [&ann, &bob, &cid] {
+            project.meet(c, true).unwrap();
+        }
+        assert!(!project.is_here(&away.name));
+        // `pat` is offline as well, but is a person, so pat's questions must still count.
+        assert!(!project.is_here(&pat.name));
+
+        // Empty DB case.
+        project
+            .read(|view| {
+                for who in ["ann", "bob", "pat", ""] {
+                    assert_eq!(waiting(view, who)?, waiting_original(view, who)?);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let base_t = now();
+        project
+            .write(|tx| {
+                // One open task so all questions pass the task-freshness gate initially.
+                tx.run(
+                    "INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES ('Open', '', 1, 'open', 'pat', '', ?1, ?1)",
+                    (base_t,),
+                )?;
+
+                // Earlier unrelated message before any question.
+                let old_msg = insert_msg(tx, "bob", "", "Old note.", None, "said", base_t - 10_000)?;
+
+                // Q1: bob asks ann; ann only replies with a question back and a broadcast (rank ALL) -> STILL WAITING.
+                let q1 = insert_msg(tx, "bob", "", "@ann Which port?", None, "open", base_t - 500)?;
+                insert_receipt(tx, "ann", q1, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+                let a1_q = insert_msg(tx, "ann", "", "@bob HTTP or HTTPS?", Some(q1), "open", base_t - 490)?;
+                insert_receipt(tx, "bob", a1_q, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+                let a1_all = insert_msg(tx, "ann", "all", "Using 8080.", None, "said", base_t - 480)?;
+                insert_receipt(tx, "bob", a1_all, rank::ALL, None, Some(base_t), Some(base_t))?;
+
+                // Q2: cid asks ann; nested 3-hop chain q2 -> r1 -> r2 -> a2 (non-question) -> ANSWERED.
+                let q2 = insert_msg(tx, "cid", "", "@ann Red or blue?", None, "open", base_t - 450)?;
+                insert_receipt(tx, "ann", q2, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+                let r1 = insert_msg(tx, "ann", "", "@cid For the banner?", Some(q2), "open", base_t - 440)?;
+                insert_receipt(tx, "cid", r1, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+                let r2 = insert_msg(tx, "cid", "", "@ann Yes, for the banner.", Some(r1), "said", base_t - 430)?;
+                insert_receipt(tx, "ann", r2, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let a2 = insert_msg(tx, "ann", "", "@cid Blue.", Some(r2), "said", base_t - 420)?;
+                insert_receipt(tx, "cid", a2, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+
+                // Q3: pat (offline person) asks ann; ann replies to old_msg (< q3), to a cid msg, to a '?' standalone,
+                // to a pat question, and to a pat reply-to-something -> STILL WAITING.
+                let q3 = insert_msg(tx, "pat", "", "@ann Keep the cache?", None, "open", base_t - 400)?;
+                insert_receipt(tx, "ann", q3, rank::PERSON, None, Some(base_t), Some(base_t))?;
+                let a3_old = insert_msg(tx, "ann", "", "@pat Replying to old.", Some(old_msg), "said", base_t - 390)?;
+                insert_receipt(tx, "pat", a3_old, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let pat_q_follow = insert_msg(tx, "pat", "", "Did you mean disk cache?", None, "open", base_t - 380)?;
+                let a3_qf = insert_msg(tx, "ann", "", "@pat Yes disk.", Some(pat_q_follow), "said", base_t - 375)?;
+                insert_receipt(tx, "pat", a3_qf, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let pat_qmark = insert_msg(tx, "pat", "", "?", None, "said", base_t - 370)?;
+                let a3_qm = insert_msg(tx, "ann", "", "@pat Clear.", Some(pat_qmark), "said", base_t - 365)?;
+                insert_receipt(tx, "pat", a3_qm, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let pat_nested = insert_msg(tx, "pat", "", "Another thread.", Some(old_msg), "said", base_t - 360)?;
+                let a3_nest = insert_msg(tx, "ann", "", "@pat Noted.", Some(pat_nested), "said", base_t - 355)?;
+                insert_receipt(tx, "pat", a3_nest, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let cid_side = insert_msg(tx, "cid", "", "Side comment.", None, "said", base_t - 350)?;
+                let a3_side = insert_msg(tx, "ann", "", "@pat Agree with cid.", Some(cid_side), "said", base_t - 345)?;
+                insert_receipt(tx, "pat", a3_side, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+
+                // Q4: pat asks bob; pat adds standalone follow-up ("I mean for the sky.") and bob replies to it -> ANSWERED.
+                let q4 = insert_msg(tx, "pat", "", "@bob Blue or green?", None, "open", base_t - 300)?;
+                insert_receipt(tx, "bob", q4, rank::PERSON, None, Some(base_t), Some(base_t))?;
+                let pat_clarify = insert_msg(tx, "pat", "", "I mean for the sky.", None, "said", base_t - 295)?;
+                let a4 = insert_msg(tx, "bob", "", "@pat Blue.", Some(pat_clarify), "said", base_t - 290)?;
+                insert_receipt(tx, "pat", a4, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+
+                // Q5: away agent asks ann -> filtered out because away is neither person nor here.
+                let q5 = insert_msg(tx, "away", "", "@ann Still there?", None, "open", base_t - 280)?;
+                insert_receipt(tx, "ann", q5, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+
+                // Q6: unread question to ann (not shown to agent) vs unread question to pat (SHOWN to person!).
+                let q6 = insert_msg(tx, "bob", "", "@ann Unread?", None, "open", base_t - 270)?;
+                insert_receipt(tx, "ann", q6, rank::ANSWER, None, Some(base_t), None)?;
+                let q7 = insert_msg(tx, "bob", "", "@pat Unread for person?", None, "open", base_t - 260)?;
+                insert_receipt(tx, "pat", q7, rank::ANSWER, None, Some(base_t), None)?;
+
+                // Q8: self-question from cid to cid.
+                let q8 = insert_msg(tx, "cid", "", "Did I forget?", None, "open", base_t - 250)?;
+                insert_receipt(tx, "cid", q8, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+
+                // Q9: pat asks cid; pat sends empty standalone text "" and cid replies to it -> ANSWERED.
+                let q9 = insert_msg(tx, "pat", "", "@cid Empty follow-up?", None, "open", base_t - 240)?;
+                insert_receipt(tx, "cid", q9, rank::PERSON, None, Some(base_t), Some(base_t))?;
+                let pat_empty = insert_msg(tx, "pat", "", "", None, "said", base_t - 235)?;
+                let a9 = insert_msg(tx, "cid", "", "@pat Done.", Some(pat_empty), "said", base_t - 230)?;
+                insert_receipt(tx, "pat", a9, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+
+                Ok(())
+            })
+            .unwrap();
+
+        let check_all = |label: &str| {
+            project
+                .read(|view| {
+                    for who in ["ann", "bob", "cid", "pat", "away", ""] {
+                        let got = waiting(view, who)?;
+                        let want = waiting_original(view, who)?;
+                        assert_eq!(got, want, "waiting mismatch ({label}) for who={who}");
+                        assert_eq!(forgotten(view, who)?.len(), got.len().min(3));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        check_all("with open task");
+
+        // Close all tasks so the `messages.at >= max(tasks.updated)` gate is exercised too.
+        project
+            .write(|tx| {
+                tx.run("UPDATE tasks SET state = 'done', updated = ?1", (base_t - 350,))?;
+                Ok(())
+            })
+            .unwrap();
+        check_all("after tasks closed");
+
+        // Verify expected waiting counts: ann still waits on Q1 and Q3 (Q2 answered, Q5 away, Q6 unread).
+        project
+            .read(|view| {
+                // After tasks.updated = base_t - 350, Q1 (-500) and Q3 (-400) are older than updated, so 0 waiting for ann.
+                assert!(waiting(view, "ann")?.is_empty());
+                assert_eq!(waiting(view, "pat")?.len(), 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn waiting_matches_original_on_random_message_graphs() {
+        const SEED: u64 = 0x5EED_7A1C_2027_0050;
+        let mut rng = SEED;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let texts = [
+            "What port?",
+            "Using 8080.",
+            "Ready?",
+            "Done.",
+            "?",
+            "",
+            "I mean for the sky.",
+            "Should I land?",
+            "Yes.",
+            "let x = read()?;",
+        ];
+
+        for trial in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let project = Project::open("rand_wait", &dir.path().join("rw.db")).unwrap();
+            let agents = ["pat", "ann", "bob", "cid", "dan"];
+            project.meet(&Caller::person("pat"), true).unwrap();
+            for &name in &agents[1..] {
+                project.meet(&Caller { name: name.into(), owner: "pat".into(), session: format!("s_{name}"), ..Caller::default() }, true).unwrap();
+            }
+            if next_u64() % 2 == 0 {
+                let dan = Caller { name: "dan".into(), owner: "pat".into(), session: "s_dan".into(), ..Caller::default() };
+                project.memory.presence.has_ended(&dan);
+                project.let_pass(Duration::from_secs(15));
+            }
+            let base_t = now();
+            project
+                .write(|tx| {
+                    let task_state = if next_u64() % 3 == 0 { "done" } else { "open" };
+                    tx.run(
+                        "INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES ('T', '', 1, ?1, 'pat', '', ?2, ?2)",
+                        (task_state, base_t - 50),
+                    )?;
+                    let n_msgs = 15 + (next_u64() % 40) as usize;
+                    let mut ids = Vec::with_capacity(n_msgs);
+                    for i in 0..n_msgs {
+                        let sender = if next_u64() % 12 == 0 { "" } else { agents[(next_u64() as usize) % agents.len()] };
+                        let text = texts[(next_u64() as usize) % texts.len()];
+                        let reply_to = if !ids.is_empty() && next_u64() % 3 != 0 {
+                            Some(ids[(next_u64() as usize) % ids.len()])
+                        } else {
+                            None
+                        };
+                        let state = if asks(text) && next_u64() % 3 != 0 { "open" } else { "said" };
+                        let at = base_t - 100 + i as Millis;
+                        let id = insert_msg(tx, sender, "", text, reply_to, state, at)?;
+                        ids.push(id);
+                        for &reader in &agents {
+                            if next_u64() % 2 == 0 {
+                                let rank = (next_u64() % 6) as i64;
+                                let read = (next_u64() % 4 != 0).then_some(at);
+                                insert_receipt(tx, reader, id, rank, None, Some(at), read)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            project
+                .read(|view| {
+                    for &who in &agents {
+                        let got = waiting(view, who)?;
+                        let want = waiting_original(view, who)?;
+                        assert_eq!(got, want, "seed={SEED} trial={trial} who={who}");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn news_catch_up_tell_all_workers_and_tell_sender_cover_all_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("talk_ops", &dir.path().join("talk_ops.db")).unwrap();
+        let pat = project.meet(&Caller::person("pat"), true).unwrap();
+        let eve = project.meet(&Caller::person("eve"), true).unwrap();
+        let ann = project.meet(&Caller { name: "ann".into(), owner: "pat".into(), session: "s_ann".into(), ..Caller::default() }, true).unwrap();
+        let bob = project.meet(&Caller { name: "bob".into(), owner: "pat".into(), session: "s_bob".into(), ..Caller::default() }, true).unwrap();
+        let stranger = project.meet(&Caller { name: "stranger".into(), owner: "eve".into(), session: "s_str".into(), ..Caller::default() }, true).unwrap();
+        let away = project.meet(&Caller { name: "away".into(), owner: "pat".into(), session: "s_away".into(), ..Caller::default() }, true).unwrap();
+        let _ = (&pat, &eve, &bob);
+
+        project.let_pass(PATIENCE + Duration::from_secs(5));
+        for c in [&ann, &bob, &stranger] {
+            project.meet(c, true).unwrap();
+        }
+
+        let ctx_ann = Ctx { project: &project, who: &ann, id: "call-1", late: false };
+        // Idle fast path: no unread receipts.
+        assert!(news(&ctx_ann, None).unwrap().is_empty());
+
+        // tell_all & told_all.
+        assert_eq!(project.read(told_all).unwrap(), None);
+        project.write(|tx| tell_all(tx, "Rule one")).unwrap();
+        assert_eq!(project.read(told_all).unwrap().as_deref(), Some("Rule one"));
+        // Repeating the same text is a no-op.
+        project.write(|tx| tell_all(tx, "Rule one")).unwrap();
+        assert_eq!(project.read(|view| view.value::<i64>("SELECT count(*) FROM messages WHERE sender = '' AND target = 'all'", ())).unwrap(), Some(1));
+        // Replacing with new text marks old replaced and removes old unread receipts.
+        project.write(|tx| tell_all(tx, "Rule two")).unwrap();
+        assert_eq!(project.read(told_all).unwrap().as_deref(), Some("Rule two"));
+        assert_eq!(
+            project.read(|view| view.value::<i64>("SELECT count(*) FROM messages WHERE sender = '' AND target = 'all' AND state <> 'replaced'", ())).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            project.read(|view| view.value::<i64>("SELECT count(*) FROM receipts WHERE agent = 'ann' AND read IS NULL", ())).unwrap(),
+            Some(1)
+        );
+
+        // Stranger flood (> MOST_OF_STRANGERS) + rank 5 broadcast trim + @pat person forwarding.
+        let t = now();
+        project
+            .write(|tx| {
+                for i in 0..8 {
+                    let id = insert_msg(tx, "stranger", "", &format!("@ann spam {i}"), None, "said", t)?;
+                    insert_receipt(tx, "ann", id, rank::DIRECT, None, None, None)?;
+                }
+                let for_pat = insert_msg(tx, "bob", "", "@pat please check", None, "said", t)?;
+                insert_receipt(tx, &any_of("pat"), for_pat, rank::DIRECT, None, None, None)?;
+                for i in 0..5 {
+                    let id = insert_msg(tx, "bob", "all", &format!("all msg {i}"), None, "said", t)?;
+                    insert_receipt(tx, "ann", id, rank::ALL, None, None, None)?;
+                }
+                let person_all = insert_msg(tx, "pat", "all", "Person announcement.", None, "said", t)?;
+                insert_receipt(tx, "ann", person_all, rank::ALL, None, None, None)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Waiting on Land returns empty.
+        let land = Call::Land(Land { summary: "s".into(), why: "w".into(), ruled_out: None, proof: vec![], more: false });
+        assert!(news(&ctx_ann, Some(&land)).unwrap().is_empty());
+
+        // Deliver direct + hub + stranger cut + rank 5 broadcast trim in one call.
+        let batch1 = news(&ctx_ann, None).unwrap();
+        assert!(batch1.iter().any(|l| l.contains("please check")), "{batch1:?}");
+        assert!(batch1.iter().any(|l| l.contains("more from eve")), "{batch1:?}");
+        assert!(batch1.iter().any(|l| l.contains("Person announcement.")), "{batch1:?}");
+        assert!(batch1.iter().any(|l| l.contains("more in the chat: show chat")), "{batch1:?}");
+        // Same call id replays the delivered messages (without ephemeral overflow summary lines).
+        let replay = news(&ctx_ann, None).unwrap();
+        let delivered: Vec<_> = batch1.iter().filter(|l| !l.contains("more from ") && !l.contains("more in the chat")).cloned().collect();
+        assert_eq!(replay, delivered);
+        project.heard("ann", &["call-1"]).unwrap();
+
+        // Show waiting filter wakes on DIRECT, not ALL.
+        let show = Call::Show(Show { what: None, at: None, path: None });
+        assert!(news(&Ctx { project: &project, who: &ann, id: "call-2", late: false }, Some(&show)).unwrap().is_empty());
+
+        // catch_up for newcomer: receives recent hub-all and person-all (non-answered), skips old & replaced & agent-all.
+        let newcomer = project.join(&Newcomer { name: Some("newbie".into()), owner: "pat".into(), ..Newcomer::default() }).unwrap();
+        project
+            .write(|tx| {
+                tx.run("DELETE FROM receipts WHERE agent = ?1", (&newcomer.name,))?;
+                let old_pat = insert_msg(tx, "pat", "all", "Old news.", None, "said", t - DAY - 10_000)?;
+                let answered_q = insert_msg(tx, "pat", "all", "Answered?", None, "answered", t)?;
+                let _ = (old_pat, answered_q);
+                catch_up(tx, &newcomer.name)?;
+                Ok(())
+            })
+            .unwrap();
+        let caught: Vec<(String, i64)> = project
+            .read(|view| view.rows("SELECT m.text, r.rank FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ?1 ORDER BY m.id", (&newcomer.name,)))
+            .unwrap();
+        assert_eq!(caught, vec![("Rule two".into(), rank::HUB), ("Person announcement.".into(), rank::ALL)]);
+
+        // workers & tell_sender.
+        project
+            .write(|tx| {
+                let t_done = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated) VALUES ('Old', 'src/lib.rs', 1, 'done', 'bob', 'pat', 'ok', 1, 1)", ())?);
+                let t_taken = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated) VALUES ('Live', 'Edit src/lib.rs', 1, 'taken', 'bob', 'pat', '', 1, 1)", ())?);
+                tx.insert(
+                    "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('away', ?1, 'closed', 1, ?2, ?2, '', '[]', 1, 1)",
+                    (t_taken, *EMPTY_TREE),
+                )?;
+                tx.insert(
+                    "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('away', ?1, 'closed', 1, ?2, ?2, '', '[]', 2, 2)",
+                    (t_done, *EMPTY_TREE),
+                )?;
+                let w_active = WorkspaceId(tx.insert(
+                    "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('ann', NULL, 'active', 1, ?1, ?1, '', '[]', 3, 3)",
+                    (*EMPTY_TREE,),
+                )?);
+                let pid = tx.path_id("src/lib.rs")?;
+                tx.run("INSERT INTO edits (path, workspace) VALUES (?1, ?2)", (pid, w_active))?;
+
+                let found = workers(tx, "src/lib.rs")?;
+                assert_eq!(found, vec!["ann".to_string(), "bob".to_string()]);
+
+                let reply = tell_sender_for_test(tx, &[&away.name])?;
+                let json = serde_json::Value::from(reply);
+                assert!(json["away"][0].as_str().unwrap().contains(&format!("bob goes on with their {t_taken}")), "{json}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn talk_queries_use_expected_indexes_without_full_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("talk_eqp", &dir.path().join("talk_eqp.db")).unwrap();
+
+        let check = |stage: &str| {
+            let eqp = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+                project
+                    .read(|view| {
+                        let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params)?;
+                        Ok(rows.into_iter().map(|(_, _, _, d)| d).collect::<Vec<_>>().join("\n"))
+                    })
+                    .unwrap()
+            };
+
+            let p_first = eqp(NEWS_FIRST_RANK_SQL, &[&"ann", &1i64]);
+            assert!(p_first.contains("USING INDEX receipts_unread"), "{stage}: {p_first}");
+            assert!(!p_first.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_first}");
+
+            let p_mine = eqp(NEWS_MINE_SQL, &[&"@pat"]);
+            assert!(p_mine.contains("USING COVERING INDEX receipts_unread"), "{stage}: {p_mine}");
+
+            let ready_one_sql = crate::project::select::<Message>(NEWS_READY_ONE_REST);
+            let p_ready_one = eqp(&ready_one_sql, &[&"ann", &rank::DIRECT, &(MOST as i64)]);
+            assert!(p_ready_one.contains("USING COVERING INDEX receipts_unread"), "{stage}: {p_ready_one}");
+            assert!(!p_ready_one.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_ready_one}");
+
+            let ready_both_sql = crate::project::select::<Message>(NEWS_READY_BOTH_REST);
+            let p_ready_both = eqp(&ready_both_sql, &[&"ann", &"@pat", &rank::DIRECT, &(MOST as i64)]);
+            assert!(p_ready_both.contains("USING COVERING INDEX receipts_unread"), "{stage}: {p_ready_both}");
+
+            let next_sql = crate::project::select::<Message>(NEWS_NEXT_REST);
+            let p_next = eqp(&next_sql, &[&"ann", &1i64, &(MOST as i64 + 1)]);
+            assert!(p_next.contains("USING INDEX receipts_unread"), "{stage}: {p_next}");
+            assert!(!p_next.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_next}");
+
+            let newest_sql = crate::project::select::<Message>(NEWS_NEWEST_REST);
+            let p_newest = eqp(&newest_sql, &[&"ann", &1i64, &(MOST_TO_ALL as i64), &"pat"]);
+            assert!(p_newest.contains("USING INDEX receipts_unread"), "{stage}: {p_newest}");
+
+            let p_del = eqp(NEWS_DELETE_ALL_SQL, &[&"ann", &1i64]);
+            assert!(p_del.contains("USING INDEX receipts_unread"), "{stage}: {p_del}");
+
+            let p_cut = eqp(CUT_SQL, &[&"ann", &1i64, &"pat"]);
+            assert!(p_cut.contains("USING INDEX receipts_unread"), "{stage}: {p_cut}");
+
+            let p_wait = eqp(WAITING_REPLIES_SQL, &[&"bob", &MessageId(1), &rank::DIRECT, &"ann"]);
+            assert!(p_wait.contains("SEARCH a USING INDEX messages_sender (sender=? AND id>?)"), "{stage}: {p_wait}");
+            assert!(p_wait.contains("SEARCH r USING PRIMARY KEY (agent=? AND message=?)"), "{stage}: {p_wait}");
+            assert!(!p_wait.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_wait}");
+
+            let catch_sql = crate::project::select::<Message>(CATCH_UP_REST);
+            let p_catch = eqp(&catch_sql, &[&1i64]);
+            assert!(p_catch.contains("SEARCH messages USING INDEX messages_all (at>?)"), "{stage}: {p_catch}");
+
+            let p_told = eqp(TOLD_ALL_SQL, &[]);
+            assert!(p_told.contains("USING INDEX messages_hub_all"), "{stage}: {p_told}");
+            assert!(!p_told.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_told}");
+
+            let p_drop = eqp(TELL_ALL_DROP_RECEIPTS_SQL, &[]);
+            assert!(p_drop.contains("USING COVERING INDEX messages_hub_all") || p_drop.contains("USING INDEX messages_hub_all"), "{stage}: {p_drop}");
+            assert!(p_drop.contains("USING INDEX receipts_message") || p_drop.contains("USING COVERING INDEX receipts_message"), "{stage}: {p_drop}");
+
+            let p_repl = eqp(TELL_ALL_REPLACE_SQL, &[]);
+            assert!(p_repl.contains("USING INDEX messages_hub_all"), "{stage}: {p_repl}");
+
+            let taken_sql = crate::project::select::<Task>(TAKEN_TASKS_REST);
+            let p_taken = eqp(&taken_sql, &[]);
+            assert!(p_taken.contains("USING INDEX tasks_taken"), "{stage}: {p_taken}");
+
+            let p_sender = eqp(TELL_SENDER_NEXT_SQL, &[&"away"]);
+            assert!(p_sender.contains("USING INDEX tasks_taken"), "{stage}: {p_sender}");
+            assert!(p_sender.contains("SEARCH w USING INDEX workspaces_task (task=?)"), "{stage}: {p_sender}");
+        };
+
+        check("empty");
+        project
+            .write(|tx| {
+                for i in 0..200 {
+                    let m = insert_msg(tx, "ann", "", "hi", None, "said", i)?;
+                    insert_receipt(tx, "ann", m, rank::DIRECT, Some("c"), Some(i), Some(i))?;
+                    tx.run(
+                        "INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated) VALUES ('T', '', 1, 'done', 'bob', 'pat', 'ok', ?1, ?1)",
+                        (i,),
+                    )?;
+                }
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check("populated+ANALYZE");
     }
 }

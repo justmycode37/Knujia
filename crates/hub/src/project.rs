@@ -176,6 +176,22 @@ const STEPS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS changes_tree ON changes (tree, id DESC);",
     // Who has read a message, in the order they did, and unread receipts of one message when it is closed or replaced.
     "CREATE INDEX IF NOT EXISTS receipts_message ON receipts (message, read, agent);",
+    // Indexes for checkpoint fallback, unforgotten failed runs with work, closed workspaces per agent,
+    // taken tasks, and chat sender / broadcast lookups. Recreate narrower workspace indexes afterward so
+    // SQLite's unanalyzed tie-breaker keeps preferring them over `workspaces_all_agent`.
+    "CREATE INDEX IF NOT EXISTS checkpoints_tree ON checkpoints (tree, id DESC);
+     CREATE INDEX IF NOT EXISTS check_runs_failed_work ON check_runs (work, id) WHERE NOT forgotten AND (worse OR NOT passed) AND work <> '[]';
+     CREATE INDEX IF NOT EXISTS workspaces_all_agent ON workspaces (agent, id DESC);
+     DROP INDEX IF EXISTS workspaces_task;
+     CREATE INDEX workspaces_task ON workspaces (task, id);
+     DROP INDEX IF EXISTS workspaces_agent;
+     CREATE INDEX workspaces_agent ON workspaces (agent, id) WHERE state IN ('active', 'lost');
+     DROP INDEX IF EXISTS workspaces_active;
+     CREATE INDEX workspaces_active ON workspaces (agent, id) WHERE state = 'active';
+     CREATE INDEX IF NOT EXISTS tasks_taken ON tasks (id) WHERE state = 'taken';
+     CREATE INDEX IF NOT EXISTS messages_sender ON messages (sender, id) WHERE sender <> '';
+     CREATE INDEX IF NOT EXISTS messages_all ON messages (at, id) WHERE target = 'all' AND state <> 'replaced';
+     CREATE INDEX IF NOT EXISTS messages_hub_all ON messages (id DESC) WHERE sender = '' AND target = 'all';",
 ];
 
 pub struct Project {
@@ -660,5 +676,755 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn an_older_project_upgrades_cleanly_with_all_bundled_indexes() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("upgrade.db");
+        let prev_len = STEPS.len() - 1;
+        let old = Db::open(&path, &STEPS[..prev_len]).unwrap();
+        let t = now();
+        let ckpt_tree = Hash::of(b"old-checkpoint-tree");
+        old.write(|db| {
+            db.execute(
+                "INSERT INTO changes (id, hash, tree, kind, agent, model, summary, why, ruled_out, people, detail, at)
+                 VALUES (1, ?1, ?2, 'start', '', '', 'begin', '', '', '', '{}', ?3)",
+                (*EMPTY_TREE, *EMPTY_TREE, t),
+            )?;
+            db.execute(
+                "INSERT INTO agents (name, person, model, session, at, seen, heard, owner)
+                 VALUES ('pat', 1, '', 'sp', ?1, ?1, ?1, 'pat'), ('ann', 0, '', 'sa', ?1, ?1, ?1, 'pat'), ('bob', 0, '', 'sb', ?1, ?1, ?1, 'pat')",
+                (t,),
+            )?;
+            db.execute(
+                "INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated)
+                 VALUES ('Done', '', 1, 'done', 'bob', 'pat', 'ok', ?1, ?1), ('Active', 'src/a.rs', 1, 'taken', 'bob', 'pat', '', ?1, ?1)",
+                (t,),
+            )?;
+            db.execute(
+                "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated)
+                 VALUES ('pat', 1, 'closed', 1, ?1, ?2, '', '[]', ?3, ?3)",
+                (*EMPTY_TREE, ckpt_tree, t),
+            )?;
+            db.execute(
+                "INSERT INTO checkpoints (workspace, base, base_tree, tree, conflicts, note, by_hand, at)
+                 VALUES (1, 1, ?1, ?2, '[]', '', 0, ?3)",
+                (*EMPTY_TREE, ckpt_tree, t),
+            )?;
+            db.execute(
+                "INSERT INTO check_runs (tree, name, run, passed, output, ms, forgotten, at, work, worse)
+                 VALUES (?1, 'test', 'cargo test', 0, 'fail', 10, 0, ?2, '[1]', 0)",
+                (*EMPTY_TREE, t),
+            )?;
+            db.execute(
+                "INSERT INTO messages (sender, target, text, state, at)
+                 VALUES ('', 'all', 'Hub notice', 'said', ?1), ('pat', 'all', 'Team note', 'said', ?1), ('bob', '', '@ann Ready?', 'open', ?1)",
+                (t,),
+            )?;
+            db.execute("INSERT INTO receipts (agent, message, rank, at, read) VALUES ('ann', 3, 1, ?1, ?1)", (t,))?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+
+        let project = Project::open("upgrade", &path).unwrap();
+        project
+            .read(|view| {
+                assert_eq!(view.value::<i64>("PRAGMA user_version", ())?, Some(STEPS.len() as i64));
+                for idx in [
+                    "checkpoints_tree",
+                    "check_runs_failed_work",
+                    "workspaces_all_agent",
+                    "tasks_taken",
+                    "messages_sender",
+                    "messages_all",
+                    "messages_hub_all",
+                ] {
+                    assert!(
+                        view.value::<i64>("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1", (idx,))?.is_some(),
+                        "missing upgraded index {idx}"
+                    );
+                }
+                assert_eq!(crate::talk::told_all(view)?.as_deref(), Some("Hub notice"));
+                assert_eq!(crate::talk::workers_for_test(view, "src/a.rs")?, vec!["bob".to_string()]);
+                assert_eq!(
+                    view.value::<ChangeId>(
+                        "SELECT base FROM checkpoints WHERE tree = ?1 AND workspace IN (SELECT id FROM workspaces WHERE agent = 'pat') ORDER BY id DESC LIMIT 1",
+                        (ckpt_tree,),
+                    )?,
+                    Some(ChangeId(1))
+                );
+                assert_eq!(view.value::<i64>("SELECT count(*) FROM check_runs WHERE NOT forgotten AND (worse OR NOT passed) AND work <> '[]'", ())?, Some(1));
+                // Verify narrower workspace indexes still beat `workspaces_all_agent` on unanalyzed tie-breaks.
+                let plan = |sql: &str| -> Result<String> {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), ())?;
+                    Ok(rows.into_iter().map(|(_, _, _, d)| d).collect::<Vec<_>>().join(" | "))
+                };
+                assert!(plan("SELECT id FROM workspaces WHERE agent = 'ann' AND state = 'active' ORDER BY id DESC")?.contains("workspaces_active"));
+                assert!(plan("SELECT id FROM workspaces WHERE agent = 'ann' AND state IN ('active', 'lost')")?.contains("workspaces_agent"));
+                assert!(plan("SELECT id FROM workspaces WHERE task = 1 AND agent = 'ann' AND state = 'closed'")?.contains("workspaces_task"));
+                assert!(plan("SELECT id FROM workspaces WHERE agent = 'ann' AND review IS NOT NULL ORDER BY id DESC LIMIT 1")?.contains("workspaces_all_agent"));
+                let on_top = plan("SELECT base FROM checkpoints WHERE tree = X'00' AND workspace IN (SELECT id FROM workspaces WHERE agent = 'pat') ORDER BY id DESC LIMIT 1")?;
+                assert!(on_top.contains("SEARCH checkpoints USING INDEX checkpoints_tree (tree=?)"), "{on_top}");
+                assert!(!on_top.contains("USE TEMP B-TREE FOR ORDER BY"), "{on_top}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_hub_sql_indexes_talk_reviews() {
+        use crate::hub::{Caller, Ctx};
+        use knujia_core::objects::{Draft, Edits, FileRef, Kind};
+        use knujia_core::policy::Policy;
+        use knujia_core::time::Millis;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("bench50a", &dir.path().join("bench50a.db")).unwrap();
+        project.set_policy(Policy { approvals: 0, ..Policy::default() }).unwrap();
+
+        let pat = project.meet(&Caller::person("pat"), true).unwrap();
+        let ann = project.meet(&Caller { name: "ann".into(), owner: "pat".into(), session: "s_ann".into(), ..Caller::default() }, true).unwrap();
+        let bob = project.meet(&Caller { name: "bob".into(), owner: "pat".into(), session: "s_bob".into(), ..Caller::default() }, true).unwrap();
+        let cid = project.meet(&Caller { name: "cid".into(), owner: "pat".into(), session: "s_cid".into(), ..Caller::default() }, true).unwrap();
+        let away = project.meet(&Caller { name: "away".into(), owner: "pat".into(), session: "s_away".into(), ..Caller::default() }, true).unwrap();
+        let joiner = project.meet(&Caller { name: "joiner".into(), owner: "pat".into(), session: "s_joiner".into(), ..Caller::default() }, true).unwrap();
+        let mut workers_pool = vec![ann.clone(), bob.clone(), cid.clone()];
+        for i in 0..7 {
+            workers_pool.push(
+                project
+                    .meet(&Caller { name: format!("bot{i}"), owner: "pat".into(), session: format!("s_bot{i}"), ..Caller::default() }, true)
+                    .unwrap(),
+            );
+        }
+        // Put `away` offline and keep active agents online.
+        project.let_pass(crate::team::PATIENCE + Duration::from_secs(5));
+        for c in workers_pool.iter().chain([&joiner]) {
+            project.meet(c, true).unwrap();
+        }
+        assert!(!project.is_here(&away.name));
+        let _ = &pat;
+
+        let t_now = now();
+        let (
+            unread_direct_ids,
+            unread_all_ids,
+            hub_all_ids,
+            sub_join,
+            ws_join,
+            failed_run_ids,
+            target_ckpt_tree,
+            target_edit_file,
+            base_max_msg,
+            base_max_event,
+        ) = project
+            .write(|tx| {
+                // Create blobs/trees for checkpoints and edits.
+                let mut draft = Draft::new(&**tx);
+                let ckpt_blob = b"checkpoint snapshot content\n";
+                let ckpt_file = FileRef { kind: Kind::File, hash: Hash::of(ckpt_blob) };
+                draft.new.blobs.insert(ckpt_file.hash, ckpt_blob.as_slice().into());
+                let mut edits = Edits::new();
+                edits.insert("src/ckpt.rs".into(), Some(ckpt_file));
+                let target_ckpt_tree = draft.apply(*EMPTY_TREE, &edits)?.tree;
+
+                let edit_blob = b"active unlanded edit\n";
+                let target_edit_file = FileRef { kind: Kind::File, hash: Hash::of(edit_blob) };
+                draft.new.blobs.insert(target_edit_file.hash, edit_blob.as_slice().into());
+                let mut edits2 = Edits::new();
+                edits2.insert("src/unlanded.rs".into(), Some(target_edit_file));
+                let edit_tree = draft.apply(*EMPTY_TREE, &edits2)?.tree;
+                tx.put(&tx.pack(draft.new)?)?;
+
+                // 1. 10,000 done/cancelled tasks + 5 taken tasks.
+                {
+                    let mut st_task = tx.db.prepare(
+                        "INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated)
+                         VALUES (?1, ?2, 1, ?3, ?4, 'pat', ?5, ?6, ?6)",
+                    )?;
+                    for i in 0..10_000usize {
+                        let state = if i % 5 == 0 { "cancelled" } else { "done" };
+                        let agent = if state == "done" { Some("bob") } else { None };
+                        st_task.execute((format!("Done task {i}"), format!("Edit src/mod_{}/f.rs", i % 50), state, agent, "ok", t_now - 100_000 + i as Millis))?;
+                    }
+                    for i in 0..5usize {
+                        st_task.execute((format!("Taken task {i}"), format!("Edit src/hot_{i}.rs"), "taken", Some("bob"), "", t_now - 100 + i as Millis))?;
+                    }
+                }
+                let taken_task_id = TaskId(10_005);
+
+                // 2. 10,000 closed workspaces (spread across agents, plus a closed review workspace for `ann` and closed workspaces for `away`).
+                let ws_sub = WorkspaceId(tx.insert(
+                    "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('ann', 'closed', 1, ?1, ?1, '', '[]', 1, 1)",
+                    (*EMPTY_TREE,),
+                )?);
+                let sub_decided = SubmissionId(tx.insert(
+                    "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                     VALUES (?1, 'bob', '', ?2, 1, ?2, ?2, 'landed', 'w', '', '[]', '[]', 0, 'landed', '{}', 1, 1)",
+                    (ws_sub, *EMPTY_TREE),
+                )?);
+                let added_detail = json!({ "changed_in_review": [{ "by": "bob", "edits": ["a.rs"] }] }).to_string();
+                let sub_asked = SubmissionId(tx.insert(
+                    "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                     VALUES (?1, 'ann', '', ?2, 1, ?2, ?2, 'repaired', 'w', '', '[]', '[]', 0, 'open', ?3, 1, 1)",
+                    (ws_sub, *EMPTY_TREE, added_detail),
+                )?);
+                let sub_join = SubmissionId(tx.insert(
+                    "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                     VALUES (?1, 'bob', '', ?2, 1, ?2, ?2, 'for join', 'w', '', '[]', '[]', 0, 'open', '{}', 1, 1)",
+                    (ws_sub, *EMPTY_TREE),
+                )?);
+                tx.run(
+                    "INSERT INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, 'bob', '', 'approve', 'ok', '[]', 1)",
+                    (sub_asked,),
+                )?;
+                let ws_join_id = WorkspaceId(tx.insert(
+                    "INSERT INTO workspaces (agent, review, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('cid', ?1, 'active', 1, ?2, ?2, '', '[]', 1, 1)",
+                    (sub_join, *EMPTY_TREE),
+                )?);
+
+                let mut pat_ws_ids = Vec::new();
+                {
+                    let mut st_ws = tx.db.prepare(
+                        "INSERT INTO workspaces (agent, task, review, state, base, base_tree, tree, note, conflicts, at, updated)
+                         VALUES (?1, ?2, ?3, 'closed', 1, ?4, ?4, '', '[]', ?5, ?5)",
+                    )?;
+                    let other_bots = ["bob", "bot0", "bot1", "bot2", "bot3", "bot4", "bot5", "bot6"];
+                    for i in 0..10_000usize {
+                        let agent = if i < 500 && i % 5 == 0 {
+                            "ann"
+                        } else if i % 10 == 1 {
+                            "away"
+                        } else if i % 10 == 2 {
+                            "pat"
+                        } else {
+                            other_bots[i % other_bots.len()]
+                        };
+                        let task = if agent == "away" {
+                            Some(if i == 101 { taken_task_id.0 } else { ((i % 9_999) + 1) as i64 })
+                        } else {
+                            Some(((i % 9_999) + 1) as i64)
+                        };
+                        let review = (agent == "ann" && i == 475).then_some(sub_decided.0);
+                        let id = st_ws.insert((agent, task, review, *EMPTY_TREE, i as Millis))?;
+                        if agent == "pat" {
+                            pat_ws_ids.push(id);
+                        }
+                    }
+                }
+                // One active workspace of `ann` editing `src/unlanded.rs` for `whose::landed`.
+                let ws_edit = WorkspaceId(tx.insert(
+                    "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('ann', 'active', 1, ?1, ?2, '', '[]', 20000, 20000)",
+                    (*EMPTY_TREE, edit_tree),
+                )?);
+                let unlanded_pid = tx.path_id("src/unlanded.rs")?;
+                tx.run("INSERT INTO edits (path, workspace) VALUES (?1, ?2)", (unlanded_pid, ws_edit))?;
+
+                // 3. 20,000 checkpoints across workspaces, with the target checkpoint near the middle.
+                {
+                    let mut st_ck = tx.db.prepare(
+                        "INSERT INTO checkpoints (workspace, base, base_tree, tree, conflicts, note, by_hand, at)
+                         VALUES (?1, 1, ?2, ?3, '[]', '', 0, ?4)",
+                    )?;
+                    for i in 0..20_000usize {
+                        let ws_id = pat_ws_ids[i % pat_ws_ids.len()];
+                        let tree = if i == 10_000 {
+                            target_ckpt_tree
+                        } else {
+                            Hash::of(&i.to_le_bytes())
+                        };
+                        st_ck.execute((ws_id, *EMPTY_TREE, tree, i as Millis))?;
+                    }
+                }
+
+                // 4. 20,000 check_runs with only 10 unforgotten failed runs with non-empty work.
+                let mut failed_run_ids = Vec::new();
+                {
+                    let mut st_cr = tx.db.prepare(
+                        "INSERT INTO check_runs (tree, name, run, passed, output, ms, forgotten, at, work, worse)
+                         VALUES (?1, 'test', 'cargo test', ?2, '', 10, ?3, ?4, ?5, ?6)",
+                    )?;
+                    let join_work = format!("[{}]", sub_join.0);
+                    for i in 0..20_000usize {
+                        let (passed, forgotten, worse, work_json) = if i < 10 {
+                            (false, false, false, join_work.as_str())
+                        } else if i % 5 == 0 {
+                            (false, true, false, join_work.as_str())
+                        } else if i % 7 == 0 {
+                            (false, false, false, "[]")
+                        } else {
+                            (true, false, false, "[]")
+                        };
+                        let id = st_cr.insert((*EMPTY_TREE, passed, forgotten, i as Millis, work_json, worse))?;
+                        if i < 10 {
+                            failed_run_ids.push(id);
+                        }
+                    }
+                }
+
+                // 5. 50,000 messages + 50,000 receipts for `ann` (almost all read).
+                let mut hub_all_ids = Vec::new();
+                let mut unread_direct_ids = Vec::new();
+                let mut unread_all_ids = Vec::new();
+                {
+                    let mut st_msg = tx.db.prepare(
+                        "INSERT INTO messages (sender, target, text, reply_to, state, at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?;
+                    let mut st_rcpt = tx.db.prepare(
+                        "INSERT INTO receipts (agent, message, rank, given, at, read)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?;
+                    let senders = ["bob", "cid", "pat", "bot0", "bot1", "bot2"];
+                    let mut open_q_ids = Vec::new();
+                    for i in 0..50_000usize {
+                        let at = if i >= 49_950 { t_now - (50_000 - i) as Millis * 100 } else { t_now - 2 * 24 * 3_600_000 + i as Millis };
+                        let (sender, target, text, reply_to, state): (&str, String, String, Option<i64>, &str) = if i == 100 {
+                            ("", "all".into(), "Old hub rule".into(), None, "replaced")
+                        } else if i == 200 {
+                            ("", "all".into(), "Current hub rule".into(), None, "said")
+                        } else if (40_000..40_005).contains(&i) {
+                            // 5 open questions from 3 senders (bob, cid, pat) earlier in history
+                            let q_sender = ["bob", "cid", "pat", "bob", "cid"][i - 40_000];
+                            (q_sender, "".into(), format!("@ann Question {i}?"), None, "open")
+                        } else if i == 40_010 {
+                            // Reply from ann asking back on first open question
+                            ("ann", "".into(), "@bob Clarify?".into(), open_q_ids.first().copied(), "open")
+                        } else if i > 40_010 && i % 400 == 0 {
+                            // Occasional message from ann after open questions (replying to old msg or asking)
+                            ("ann", "".into(), format!("@bob Still checking {i}?"), None, "open")
+                        } else if (49_961..49_981).contains(&i) {
+                            let s = if i % 2 == 0 { "pat" } else { "bob" };
+                            (s, "all".into(), format!("Broadcast {i}."), None, "said")
+                        } else if i == 49_990 {
+                            // Hub notification for `reviews::asked`
+                            ("", sub_asked.to_string(), "Reviewer repaired your submission.".into(), None, "said")
+                        } else {
+                            let s = senders[i % senders.len()];
+                            (s, "".into(), format!("History message {i}."), None, "said")
+                        };
+                        let msg_id = st_msg.insert((sender, target.as_str(), text.as_str(), reply_to, state, at))?;
+                        if i == 100 || i == 200 {
+                            hub_all_ids.push(msg_id);
+                        }
+                        if (40_000..40_005).contains(&i) {
+                            open_q_ids.push(msg_id);
+                        }
+                        let rank = if (40_000..40_005).contains(&i) {
+                            1
+                        } else if i == 49_990 {
+                            3
+                        } else if target == "all" {
+                            5
+                        } else {
+                            2
+                        };
+                        st_rcpt.execute(("ann", msg_id, rank, Some("old"), Some(at), Some(at)))?;
+                        // Give bob/cid/pat realistic receipt history after the open questions too.
+                        if i >= 40_005 {
+                            let recip = ["bob", "cid", "pat"][i % 3];
+                            st_rcpt.execute((recip, msg_id, 2i64, Some("old"), Some(at), Some(at)))?;
+                        }
+                        if i == 40_010 {
+                            st_rcpt.execute(("bob", msg_id, 1, Some("old"), Some(at), Some(at)))?;
+                        }
+                        if i == 49_992 || i == 49_993 {
+                            unread_direct_ids.push(msg_id);
+                        }
+                        if (49_970..49_978).contains(&i) {
+                            unread_all_ids.push(msg_id);
+                        }
+                    }
+                }
+
+                let ws_join = tx.workspace(ws_join_id)?;
+                let sub_join = tx.submission(sub_join)?;
+                let base_max_msg: i64 = tx.value("SELECT coalesce(max(id), 0) FROM messages", ())?.unwrap_or(0);
+                let base_max_event: i64 = tx.value("SELECT coalesce(max(id), 0) FROM events", ())?.unwrap_or(0);
+                Ok((unread_direct_ids, unread_all_ids, hub_all_ids, sub_join, ws_join, failed_run_ids, target_ckpt_tree, target_edit_file, base_max_msg, base_max_event))
+            })
+            .unwrap();
+
+        // Print EXPLAIN QUERY PLAN for every target query.
+        let print_eqp = |label: &str, sql: &str| {
+            let lines: Vec<String> = project
+                .read(|view| {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), ())?;
+                    Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+                })
+                .unwrap();
+            eprintln!("EQP [{label}]: {}", lines.join(" | "));
+        };
+
+        eprintln!("=== EXPLAIN QUERY PLAN (populated, no ANALYZE) ===");
+        print_eqp(
+            "desk::on_top_of",
+            "SELECT base FROM checkpoints WHERE tree = X'00' AND workspace IN (SELECT id FROM workspaces WHERE agent = 'pat') ORDER BY id DESC LIMIT 1",
+        );
+        print_eqp(
+            "reviews::asked",
+            "SELECT ifnull(r.read, r.given) IS NOT NULL FROM receipts r CROSS JOIN messages m ON m.id = r.message WHERE r.agent = 'ann' AND m.sender = '' AND m.target = 'S2' ORDER BY r.message DESC LIMIT 1",
+        );
+        print_eqp(
+            "reviews::decided_without",
+            "SELECT id FROM workspaces INDEXED BY workspaces_all_agent WHERE agent = 'ann' AND review IS NOT NULL ORDER BY id DESC LIMIT 1",
+        );
+        print_eqp(
+            "reviews::join",
+            "UPDATE check_runs INDEXED BY check_runs_failed_work SET forgotten = 1 WHERE NOT forgotten AND (worse OR NOT passed) AND work <> '[]' AND EXISTS (SELECT 1 FROM json_each(work) WHERE value = 3)",
+        );
+        print_eqp(
+            "talk::news first rank",
+            "SELECT r.rank FROM receipts r INDEXED BY receipts_unread WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) ORDER BY r.rank, r.message LIMIT 1",
+        );
+        print_eqp(
+            "talk::news mine",
+            "SELECT 1 FROM receipts INDEXED BY receipts_unread WHERE agent = '@pat' AND read IS NULL LIMIT 1",
+        );
+        print_eqp(
+            "talk::news ready (one)",
+            "SELECT messages.id FROM messages JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = 'ann' AND r.read IS NULL AND r.rank <= 2 ORDER BY r.rank, r.message LIMIT 8",
+        );
+        print_eqp(
+            "talk::news next<5",
+            "SELECT messages.id FROM messages JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank < 5 ORDER BY r.rank, r.message LIMIT 9",
+        );
+        print_eqp(
+            "talk::news newest=5",
+            "SELECT messages.id FROM messages JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank = 5 ORDER BY sender = 'pat' DESC, sender IN (SELECT name FROM agents WHERE person) DESC, r.message DESC LIMIT 3",
+        );
+        print_eqp(
+            "talk::news delete=5",
+            "DELETE FROM receipts AS r INDEXED BY receipts_unread WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank = 5",
+        );
+        print_eqp(
+            "talk::cut",
+            "SELECT m.id, CASE WHEN a.person THEN a.name ELSE a.owner END AS whose FROM receipts r INDEXED BY receipts_unread CROSS JOIN messages m ON m.id = r.message JOIN agents a ON a.name = m.sender WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank < 5 AND (whose = '' OR whose <> 'pat') ORDER BY m.id DESC",
+        );
+        print_eqp(
+            "talk::waiting replies",
+            "SELECT a.id, a.text, a.reply_to FROM messages a INDEXED BY messages_sender CROSS JOIN receipts r ON r.agent = 'bob' AND r.message = a.id WHERE a.sender = 'ann' AND a.sender <> '' AND a.id > 40000 AND r.rank <= 2 ORDER BY a.id",
+        );
+        print_eqp(
+            "talk::catch_up",
+            "SELECT id FROM messages INDEXED BY messages_all WHERE at > 1 AND target = 'all' AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) AND state <> 'replaced'",
+        );
+        print_eqp(
+            "talk::told_all",
+            "SELECT text FROM messages INDEXED BY messages_hub_all WHERE sender = '' AND target = 'all' AND state <> 'replaced' ORDER BY id DESC LIMIT 1",
+        );
+        print_eqp(
+            "talk::tell_all drop",
+            "DELETE FROM receipts INDEXED BY receipts_message WHERE read IS NULL AND message IN (SELECT id FROM messages INDEXED BY messages_hub_all WHERE sender = '' AND target = 'all')",
+        );
+        print_eqp(
+            "talk::workers",
+            "SELECT id FROM tasks INDEXED BY tasks_taken WHERE state = 'taken'",
+        );
+        print_eqp(
+            "talk::tell_sender",
+            "SELECT t.id, t.agent FROM tasks t INDEXED BY tasks_taken CROSS JOIN workspaces w INDEXED BY workspaces_task ON w.task = t.id WHERE t.state = 'taken' AND t.agent <> 'away' AND w.agent = 'away' ORDER BY w.id DESC LIMIT 1",
+        );
+        print_eqp(
+            "tasks::more_may_come busy",
+            "SELECT agent FROM tasks INDEXED BY tasks_taken WHERE state = 'taken' AND agent IS NOT NULL",
+        );
+        print_eqp(
+            "whose::landed edited",
+            "SELECT id FROM workspaces WHERE agent IN (SELECT name FROM agents WHERE owner = 'pat') AND id IN (SELECT e.workspace FROM edits e JOIN paths p ON p.id = e.path WHERE p.path = 'src/unlanded.rs') ORDER BY id DESC LIMIT 50",
+        );
+        print_eqp(
+            "whose::whose saved",
+            "SELECT k.tree, k.base_tree, w.agent, a.owner FROM agents a CROSS JOIN workspaces w INDEXED BY workspaces_all_agent ON w.agent = a.name CROSS JOIN checkpoints k INDEXED BY checkpoints_workspace ON k.workspace = w.id WHERE a.owner <> 'pat' ORDER BY k.id DESC LIMIT 20001",
+        );
+
+        fn measure_fn(label: &str, mut setup: impl FnMut(), mut f: impl FnMut()) {
+            setup();
+            f(); // warm up prepared statement cache
+            setup();
+            let probe_start = Instant::now();
+            f();
+            let probe = probe_start.elapsed();
+            let iters: usize = if probe > Duration::from_millis(20) {
+                3
+            } else if probe > Duration::from_millis(2) {
+                10
+            } else if probe > Duration::from_micros(200) {
+                50
+            } else {
+                200
+            };
+            const RUNS: usize = 5;
+            let mut runs_us = Vec::with_capacity(RUNS);
+            for _ in 0..RUNS {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    setup();
+                    let start = Instant::now();
+                    f();
+                    total += start.elapsed();
+                }
+                runs_us.push(total.as_secs_f64() * 1e6 / iters as f64);
+            }
+            let mut sorted = runs_us.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let median = sorted[sorted.len() / 2];
+            eprintln!("BENCH {label:<34} iters={iters:<3} median_us={median:>9.1}  runs_us={runs_us:.1?}");
+        }
+
+        let ctx_ann = Ctx { project: &project, who: &ann, id: "bench-call", late: false };
+
+        // 1. talk::news idle no-unread fast path
+        measure_fn(
+            "talk_news_idle",
+            || {},
+            || {
+                let out = crate::talk::news(&ctx_ann, None).unwrap();
+                assert!(out.is_empty());
+                std::hint::black_box(out);
+            },
+        );
+
+        // 2. talk::news unread delivery + rank-5 trim path
+        measure_fn(
+            "talk_news_unread_and_trim",
+            || {
+                project.memory.told_all.lock().remove("ann");
+                project
+                    .write(|tx| {
+                        for &id in &unread_direct_ids {
+                            tx.run("UPDATE receipts SET given = NULL, at = NULL, read = NULL, rank = 2 WHERE agent = 'ann' AND message = ?1", (id,))?;
+                        }
+                        for &id in &unread_all_ids {
+                            tx.run("INSERT OR REPLACE INTO receipts (agent, message, rank, given, at, read) VALUES ('ann', ?1, 5, NULL, NULL, NULL)", (id,))?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            },
+            || {
+                let out = crate::talk::news(&ctx_ann, None).unwrap();
+                assert!(out.iter().any(|l| l.contains("more in the chat")), "{out:?}");
+                std::hint::black_box(out);
+            },
+        );
+        // Restore ann receipts to all read so subsequent benches see clean state.
+        project
+            .write(|tx| {
+                for &id in unread_direct_ids.iter().chain(&unread_all_ids) {
+                    tx.run("INSERT OR REPLACE INTO receipts (agent, message, rank, given, at, read) VALUES ('ann', ?1, 2, 'old', 1, 1)", (id,))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // 3. talk::waiting
+        measure_fn(
+            "talk_waiting",
+            || {},
+            || {
+                let out = project.read(|view| crate::talk::waiting(view, "ann")).unwrap();
+                assert_eq!(out.len(), 5);
+                std::hint::black_box(out);
+            },
+        );
+
+        // 4. talk::forgotten
+        measure_fn(
+            "talk_forgotten",
+            || {},
+            || {
+                let out = project.read(|view| crate::talk::forgotten(view, "ann")).unwrap();
+                assert_eq!(out.len(), 3);
+                std::hint::black_box(out);
+            },
+        );
+
+        // 5. talk::catch_up
+        measure_fn(
+            "talk_catch_up",
+            || {
+                project.write(|tx| tx.run("DELETE FROM receipts WHERE agent = ?1", (&joiner.name,))).unwrap();
+            },
+            || {
+                project.write(|tx| crate::talk::catch_up(tx, &joiner.name)).unwrap();
+            },
+        );
+
+        // 6. talk::told_all
+        measure_fn(
+            "talk_told_all",
+            || {},
+            || {
+                let out = project.read(crate::talk::told_all).unwrap();
+                assert_eq!(out.as_deref(), Some("Current hub rule"));
+                std::hint::black_box(out);
+            },
+        );
+
+        // 7. talk::tell_all
+        let mut tell_all_seq = 0u64;
+        measure_fn(
+            "talk_tell_all",
+            || {
+                project
+                    .write(|tx| {
+                        tx.run("DELETE FROM receipts WHERE message > ?1", (base_max_msg,))?;
+                        tx.run("DELETE FROM messages WHERE id > ?1", (base_max_msg,))?;
+                        tx.run("DELETE FROM events WHERE id > ?1", (base_max_event,))?;
+                        tx.run("UPDATE messages SET state = 'said' WHERE id = ?1", (hub_all_ids[1],))?;
+                        Ok(())
+                    })
+                    .unwrap();
+            },
+            || {
+                tell_all_seq += 1;
+                let msg = format!("New hub rule {tell_all_seq}");
+                project.write(|tx| crate::talk::tell_all(tx, &msg)).unwrap();
+            },
+        );
+        // Restore hub_all state after tell_all bench.
+        project
+            .write(|tx| {
+                tx.run("DELETE FROM receipts WHERE message > ?1", (base_max_msg,))?;
+                tx.run("DELETE FROM messages WHERE id > ?1", (base_max_msg,))?;
+                tx.run("DELETE FROM events WHERE id > ?1", (base_max_event,))?;
+                tx.run("UPDATE messages SET state = 'said' WHERE id = ?1", (hub_all_ids[1],))?;
+                Ok(())
+            })
+            .unwrap();
+
+        // 8. talk::workers
+        measure_fn(
+            "talk_workers",
+            || {},
+            || {
+                let out = project.read(|view| crate::talk::workers_for_test(view, "src/hot_2.rs")).unwrap();
+                assert_eq!(out, vec!["bob".to_string()]);
+                std::hint::black_box(out);
+            },
+        );
+
+        // 9. talk::tell_sender
+        measure_fn(
+            "talk_tell_sender",
+            || {},
+            || {
+                let out = project.write(|tx| crate::talk::tell_sender_for_test(tx, &[&away.name])).unwrap();
+                std::hint::black_box(out);
+            },
+        );
+
+        // 10. reviews::asked
+        measure_fn(
+            "reviews_asked",
+            || {},
+            || {
+                let out = project.read(|view| crate::reviews::asked_for_test(view, "ann")).unwrap();
+                assert!(out.is_some());
+                std::hint::black_box(out);
+            },
+        );
+
+        // 11. reviews::decided_without
+        measure_fn(
+            "reviews_decided_without",
+            || {},
+            || {
+                let out = project.read(|view| crate::reviews::decided_without_for_test(view, "ann")).unwrap();
+                assert!(out.is_some());
+                std::hint::black_box(out);
+            },
+        );
+
+        // 12. reviews::join (with 20k check_runs)
+        measure_fn(
+            "reviews_join",
+            || {
+                project
+                    .write(|tx| {
+                        for &id in &failed_run_ids {
+                            tx.run("UPDATE check_runs SET forgotten = 0 WHERE id = ?1", (id,))?;
+                        }
+                        tx.run("UPDATE submissions SET detail = '{}' WHERE id = ?1", (sub_join.id,))?;
+                        Ok(())
+                    })
+                    .unwrap();
+            },
+            || {
+                project.write(|tx| crate::reviews::join_for_test(tx, &sub_join, &ws_join, *EMPTY_TREE)).unwrap();
+            },
+        );
+
+        // 13. tasks::more_may_come (approvals = 0, cid has no open submissions, bob online -> checks all branches and busy taken tasks)
+        measure_fn(
+            "tasks_more_may_come",
+            || {},
+            || {
+                let out = project.read(|view| crate::tasks::more_may_come(view, &cid)).unwrap();
+                assert!(!out);
+                std::hint::black_box(out);
+            },
+        );
+
+        // 14. desk::on_top_of checkpoint fallback query (exact SQL from desk.rs)
+        measure_fn(
+            "desk_on_top_of_fallback",
+            || {},
+            || {
+                let out: Option<ChangeId> = project
+                    .read(|view| {
+                        view.value(
+                            "SELECT base FROM checkpoints WHERE tree = ?1 AND workspace IN (SELECT id FROM workspaces WHERE agent = ?2) ORDER BY id DESC LIMIT 1",
+                            (target_ckpt_tree, "pat"),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(out, Some(ChangeId(1)));
+                std::hint::black_box(out);
+            },
+        );
+
+        // 15. whose::whose edited-workspace fallback (single-owner: 0 stranger agents, 20k checkpoints, 10k closed workspaces)
+        let files = BTreeMap::from([("src/unlanded.rs".to_string(), Some(target_edit_file))]);
+        measure_fn(
+            "whose_landed_single_owner",
+            || {},
+            || {
+                let out = project.read(|view| crate::whose::whose(view, &ann, &files, crate::whose::MOST)).unwrap();
+                assert_eq!(out["src/unlanded.rs"].len(), 1);
+                std::hint::black_box(out);
+            },
+        );
+
+        // 16. whose::whose edited-workspace fallback (multi-owner: 1 stranger with 1 checkpoint + 20k owner checkpoints)
+        project.meet(&Caller { name: "stranger".into(), owner: "eve".into(), session: "s_str".into(), ..Caller::default() }, true).unwrap();
+        project
+            .write(|tx| {
+                let ws_s = WorkspaceId(tx.insert(
+                    "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('stranger', 'closed', 1, ?1, ?1, '', '[]', 1, 1)",
+                    (*EMPTY_TREE,),
+                )?);
+                tx.insert(
+                    "INSERT INTO checkpoints (workspace, base, base_tree, tree, conflicts, note, by_hand, at) VALUES (?1, 1, ?2, ?2, '[]', '', 0, 1)",
+                    (ws_s, *EMPTY_TREE),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        measure_fn(
+            "whose_landed_multi_owner",
+            || {},
+            || {
+                let out = project.read(|view| crate::whose::whose(view, &ann, &files, crate::whose::MOST)).unwrap();
+                assert_eq!(out["src/unlanded.rs"].len(), 1);
+                std::hint::black_box(out);
+            },
+        );
     }
 }
