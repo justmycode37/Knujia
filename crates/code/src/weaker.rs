@@ -10,6 +10,7 @@ use knujia_core::reply::{short, some};
 use knujia_core::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Reads a file of a snapshot, if it is there.
 pub type Read<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>>;
@@ -39,12 +40,51 @@ struct Rule {
     text: String,
 }
 
+/// Bounded per-snapshot file cache for [`follow`]: remembers both found files and misses so
+/// repeated tokens, flags, Makefiles, and helper scripts never walk the snapshot twice.
+struct RuleCache<'a> {
+    read: Read<'a>,
+    entries: HashMap<String, Option<Rc<str>>>,
+    bytes: usize,
+}
+
+const MAX_RULE_CACHE_ENTRIES: usize = 4096;
+const MAX_RULE_CACHE_BYTES: usize = 4 * MAX_TEXT;
+
+impl<'a> RuleCache<'a> {
+    fn new(read: Read<'a>) -> Self {
+        Self { read, entries: HashMap::new(), bytes: 0 }
+    }
+
+    fn get(&mut self, path: &str) -> Result<Option<Rc<str>>> {
+        if let Some(hit) = self.entries.get(path) {
+            return Ok(hit.clone());
+        }
+        let body = text(self.read, path)?;
+        if body.is_empty() {
+            if self.entries.len() < MAX_RULE_CACHE_ENTRIES && self.bytes + path.len() <= MAX_RULE_CACHE_BYTES {
+                self.bytes += path.len();
+                self.entries.insert(path.into(), None);
+            }
+            return Ok(None);
+        }
+        let rc: Rc<str> = body.into();
+        let cost = path.len() + rc.len();
+        if self.entries.len() < MAX_RULE_CACHE_ENTRIES && self.bytes + cost <= MAX_RULE_CACHE_BYTES {
+            self.bytes += cost;
+            self.entries.insert(path.into(), Some(Rc::clone(&rc)));
+        }
+        Ok(Some(rc))
+    }
+}
+
 fn rules(checks: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
     let mut found = vec![];
+    let (mut before_cache, mut after_cache) = (RuleCache::new(before), RuleCache::new(after));
     for run in checks {
         let (mut old, mut new) = (vec![], vec![]);
-        follow(run, "", before, &mut old)?;
-        follow(run, "", after, &mut new)?;
+        follow(run, "", &mut before_cache, &mut old)?;
+        follow(run, "", &mut after_cache, &mut new)?;
         let of = |all: &[Rule], name: &str| all.iter().find(|r| r.name == name).map(|r| r.text.clone()).unwrap_or_default();
         // What a check runs from now on can take the place of what it ran: a `unittest.py` that of
         // `python -m unittest`. But a check that found nothing here yet could only fail.
@@ -83,11 +123,17 @@ fn without(lines: &[&str], other: &[&str]) -> Vec<String> {
     lines.iter().filter(|l| !is_there(l)).map(|l| short(l, 120)).collect()
 }
 
+fn is_clean_rel(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && !path.ends_with('/') && !path.contains("//") && path.split('/').all(|p| !matches!(p, "." | ".."))
+}
+
 /// Finds what a command runs from the files of the project, and what that runs.
-fn follow(command: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result<()> {
+fn follow(command: &str, dir: &str, cache: &mut RuleCache, found: &mut Vec<Rule>) -> Result<()> {
     let mut dir = dir.to_string();
+    let mut words: Vec<&str> = Vec::new();
     for one in command.split(['\n', ';', '|', '&', '(', ')']).take(1000) {
-        let words: Vec<&str> = one.split_whitespace().map(|w| w.trim_matches(['"', '\'', '@'])).skip_while(|w| w.contains('=')).collect();
+        words.clear();
+        words.extend(one.split_whitespace().map(|w| w.trim_matches(['"', '\'', '@'])).skip_while(|w| w.contains('=')));
         let [program, rest @ ..] = &words[..] else { continue };
         let args = || rest.iter().filter(|w| !w.starts_with('-') && !w.contains('='));
         match *program {
@@ -100,24 +146,25 @@ fn follow(command: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result
                 }
                 for name in ["Makefile", "makefile", "GNUmakefile", "justfile", "Justfile"] {
                     let path = join(&dir, name);
-                    let all = text(read, &path)?;
+                    let Some(all) = cache.get(&path)? else { continue };
                     let first = all.lines().find_map(target).map(|(name, _)| name).unwrap_or_default();
                     let mut wanted: Vec<&str> = rest.iter().copied().filter(|w| !w.starts_with('-') && !w.contains('=')).collect();
                     if wanted.is_empty() {
                         wanted.push(first);
                     }
                     for name in wanted {
-                        make(&all, &path, name, &dir, read, found)?;
+                        make(&all, &path, name, &dir, cache, found)?;
                     }
                 }
             }
             "npm" | "pnpm" | "yarn" | "bun" => {
                 let path = join(&dir, "package.json");
-                let json: Value = serde_json::from_str(&text(read, &path)?).unwrap_or_default();
+                let Some(raw) = cache.get(&path)? else { continue };
+                let json: Value = serde_json::from_str(&raw).unwrap_or_default();
                 let script = args().find(|w| !matches!(**w, "run" | "run-script")).map_or("", |w| if *w == "t" { "test" } else { w });
                 for name in [format!("pre{script}"), script.into(), format!("post{script}")] {
                     if let Some(run) = json["scripts"][&name].as_str() {
-                        add(Rule { name: format!("\"{name}\" in {path}"), text: run.into() }, run, &dir, read, found)?;
+                        add(Rule { name: format!("\"{name}\" in {path}"), text: run.into() }, run, &dir, cache, found)?;
                     }
                 }
             }
@@ -125,29 +172,53 @@ fn follow(command: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result
                 // The first file is what it runs. What comes behind is what that looks at.
                 for (i, word) in words.iter().enumerate().filter(|(_, w)| !w.contains(['=', '$'])) {
                     let module = i > 0 && words[i - 1] == "-m";
-                    let place = join(&dir, &if module { word.replace('.', "/") } else { word.to_string() });
-                    let mut paths = if module { vec![format!("{place}.py"), format!("{place}/__init__.py"), format!("{place}/__main__.py")] } else { vec![place] };
-                    paths.retain(|path| !path.is_empty() && !path.ends_with("Cargo.toml"));
-                    let (mut path, mut all) = (String::new(), String::new());
-                    for one in paths {
-                        if all.is_empty() {
-                            (all, path) = (text(read, &one)?, one);
+                    let hit = if module {
+                        let place = join(&dir, &word.replace('.', "/"));
+                        let mut matched = None;
+                        for suffix in [".py", "/__init__.py", "/__main__.py"] {
+                            let candidate = format!("{place}{suffix}");
+                            if !candidate.is_empty()
+                                && !candidate.ends_with("Cargo.toml")
+                                && let Some(all) = cache.get(&candidate)?
+                            {
+                                matched = Some((candidate, all));
+                                break;
+                            }
                         }
-                    }
-                    if !all.is_empty() {
-                        let ending = path.rsplit('.').next().unwrap_or_default();
-                        let is_run = all.starts_with("#!") || ["sh", "py", "js", "mjs", "cjs", "ts", "mts", "rb", "pl", "php"].contains(&ending);
-                        // `cat a.txt` and `grep x a.txt` only look at it.
-                        if is_run && !tests(&path, &all).is_empty() {
-                            // Tests are looked at one by one. Here it only counts that they are there.
-                            add(Rule { name: path, text: "tests".into() }, "", "", read, found)?;
-                        } else if is_run || i > 0 && ["-c", "--config"].contains(&words[i - 1]) {
-                            let shell = ending == "sh" || all.lines().next().is_some_and(|l| l.starts_with("#!") && l.ends_with("sh"));
-                            // `import rules` is a file next to it.
-                            let next = |l: &str| Some(format!("{}.py", l.trim().strip_prefix("import ").or(l.trim().strip_prefix("from "))?.split_whitespace().next()?));
-                            let runs = if shell { all.clone() } else { all.lines().filter_map(next).collect::<Vec<_>>().join("\n") };
-                            let dir = if shell { dir.clone() } else { path.rsplit_once('/').map_or(String::new(), |(dir, _)| dir.into()) };
-                            add(Rule { name: path, text: all }, &runs, &dir, read, found)?;
+                        matched
+                    } else {
+                        let owned;
+                        let candidate: &str = if dir.is_empty() && is_clean_rel(word) {
+                            word
+                        } else {
+                            owned = join(&dir, word);
+                            &owned
+                        };
+                        if !candidate.is_empty()
+                            && !candidate.ends_with("Cargo.toml")
+                            && let Some(all) = cache.get(candidate)?
+                        {
+                            Some((candidate.to_string(), all))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((path, all)) = hit {
+                        if found.len() < 50 && !found.iter().any(|r| r.name == path) {
+                            let ending = path.rsplit('.').next().unwrap_or_default();
+                            let is_run = all.starts_with("#!") || ["sh", "py", "js", "mjs", "cjs", "ts", "mts", "rb", "pl", "php"].contains(&ending);
+                            // `cat a.txt` and `grep x a.txt` only look at it.
+                            if is_run && has_tests(&path, &all) {
+                                // Tests are looked at one by one. Here it only counts that they are there.
+                                add(Rule { name: path, text: "tests".into() }, "", "", cache, found)?;
+                            } else if is_run || i > 0 && ["-c", "--config"].contains(&words[i - 1]) {
+                                let shell = ending == "sh" || all.lines().next().is_some_and(|l| l.starts_with("#!") && l.ends_with("sh"));
+                                // `import rules` is a file next to it.
+                                let next = |l: &str| Some(format!("{}.py", l.trim().strip_prefix("import ").or(l.trim().strip_prefix("from "))?.split_whitespace().next()?));
+                                let runs = if shell { all.to_string() } else { all.lines().filter_map(next).collect::<Vec<_>>().join("\n") };
+                                let dir = if shell { dir.clone() } else { path.rsplit_once('/').map_or(String::new(), |(dir, _)| dir.into()) };
+                                add(Rule { name: path, text: all.to_string() }, &runs, &dir, cache, found)?;
+                            }
                         }
                         break;
                     }
@@ -158,10 +229,10 @@ fn follow(command: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result
     Ok(())
 }
 
-fn add(rule: Rule, runs: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result<()> {
+fn add(rule: Rule, runs: &str, dir: &str, cache: &mut RuleCache, found: &mut Vec<Rule>) -> Result<()> {
     if found.len() < 50 && !found.iter().any(|r| r.name == rule.name) {
         found.push(rule);
-        follow(runs, dir, read, found)?;
+        follow(runs, dir, cache, found)?;
     }
     Ok(())
 }
@@ -173,16 +244,16 @@ fn target(line: &str) -> Option<(&str, &str)> {
     fine.then(|| (name.split_whitespace().next().unwrap_or_default(), needs))
 }
 
-fn make(all: &str, path: &str, name: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result<()> {
+fn make(all: &str, path: &str, name: &str, dir: &str, cache: &mut RuleCache, found: &mut Vec<Rule>) -> Result<()> {
     let mut lines = all.lines().skip_while(|l| target(l).is_none_or(|(n, _)| n != name));
     let Some((_, needs)) = lines.next().and_then(target) else { return Ok(()) };
     let recipe: Vec<&str> = lines.take_while(|l| l.is_empty() || l.starts_with(['\t', ' '])).map(str::trim).collect();
     let known = found.len();
     let text = format!("{name}:{needs}\n{}", recipe.join("\n"));
-    add(Rule { name: format!("\"{name}\" in {path}"), text }, &recipe.join("\n"), dir, read, found)?;
+    add(Rule { name: format!("\"{name}\" in {path}"), text }, &recipe.join("\n"), dir, cache, found)?;
     if found.len() > known {
         for name in needs.split_whitespace() {
-            make(all, path, name, dir, read, found)?;
+            make(all, path, name, dir, cache, found)?;
         }
     }
     Ok(())
@@ -202,85 +273,166 @@ fn join(dir: &str, path: &str) -> String {
 
 // --- Tests ---
 
-struct Test<'t> {
-    name: String,
-    /// It says itself that it doesn't always run, or not everywhere.
-    may_rest: bool,
-    /// What is in it, without its name.
-    lines: Vec<&'t str>,
-}
-
 fn is_comment(line: &str) -> bool {
     line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') || line.starts_with('#') && !line.starts_with("#[")
+}
+
+fn starts_with_ascii_ci(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let rest = &needle[1..];
+    haystack.len() >= needle.len()
+        && haystack[..=haystack.len() - needle.len()]
+            .iter()
+            .enumerate()
+            .any(|(i, b)| b.to_ascii_lowercase() == first && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest))
 }
 
 /// Whether an attribute such as `#[tokio::test(flavor = "…")]` or `@Test` makes a test.
 fn is_test(line: &str) -> bool {
     let line = line.trim_start_matches(['#', '[', '@']);
     let name = &line[..line.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':')).unwrap_or(line.len())];
-    let last = name.rsplit(['.', ':']).next().unwrap_or_default().to_ascii_lowercase();
-    last.ends_with("test") || matches!(&*last, "test_case" | "testcase" | "testmethod" | "fact" | "theory")
+    let last = name.rsplit(['.', ':']).next().unwrap_or_default().as_bytes();
+    last.len() >= 4 && last[last.len() - 4..].eq_ignore_ascii_case(b"test")
+        || [b"test_case".as_slice(), b"testcase", b"testmethod", b"fact", b"theory"]
+            .iter()
+            .any(|word| last.eq_ignore_ascii_case(word))
 }
 
 /// Whether what stands in front of a test says that it doesn't always run: `#[ignore]`,
 /// `#[cfg(target_os = "linux")]`, `@pytest.mark.skipif(…)`, `[Fact(Skip = "…")]`, `it.skip("…")`, `xit("…")`.
 fn may_rest(line: &str) -> bool {
-    let words = line[..line.find(['"', '\'', '`']).unwrap_or(line.len())].to_ascii_lowercase();
-    ["ignore", "skip", "disabled", "enabled", "todo", "pending", "[cfg(", "[cfg_attr("].iter().any(|word| words.contains(word)) || ["xit", "xtest", "xspecify"].iter().any(|word| words.starts_with(word))
+    let end = line.as_bytes().iter().position(|b| matches!(b, b'"' | b'\'' | b'`')).unwrap_or(line.len());
+    let words = &line.as_bytes()[..end];
+    if starts_with_ascii_ci(words, b"xit") || starts_with_ascii_ci(words, b"xtest") || starts_with_ascii_ci(words, b"xspecify") {
+        return true;
+    }
+    for (i, b) in words.iter().enumerate() {
+        let rest = &words[i..];
+        let hit = match b.to_ascii_lowercase() {
+            b'i' => starts_with_ascii_ci(rest, b"ignore"),
+            b's' => starts_with_ascii_ci(rest, b"skip"),
+            b'd' => starts_with_ascii_ci(rest, b"disabled"),
+            b'e' => starts_with_ascii_ci(rest, b"enabled"),
+            b't' => starts_with_ascii_ci(rest, b"todo"),
+            b'p' => starts_with_ascii_ci(rest, b"pending"),
+            b'[' => starts_with_ascii_ci(rest, b"[cfg(") || starts_with_ascii_ci(rest, b"[cfg_attr("),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 const DEFINES: [&str; 6] = ["void ", "fun ", "func ", "fn ", "def ", "function "];
 const CLOSE: [char; 3] = [')', ']', '}'];
+
+/// Single-pass equivalent of `DEFINES.iter().any(|word| line.contains(word))`.
+fn has_define(line: &str) -> bool {
+    let b = line.as_bytes();
+    for i in 2..b.len() {
+        if b[i] != b' ' {
+            continue;
+        }
+        let hit = match b[i - 1] {
+            b'f' => i >= 3 && &b[i - 3..i] == b"def",
+            b'n' => &b[i - 2..i] == b"fn"
+                || i >= 3 && &b[i - 3..i] == b"fun"
+                || i >= 8 && &b[i - 8..i] == b"function",
+            b'c' => i >= 4 && &b[i - 4..i] == b"func",
+            b'd' => i >= 4 && &b[i - 4..i] == b"void",
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
 
 /// How tests are written in such a file: as calls, and as functions whose name says it. Nothing if it
 /// has none.
 fn kinds(path: &str) -> Option<(bool, bool)> {
     let kind = path.rsplit('.').next().unwrap_or_default();
     let by_call = matches!(kind, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "rb" | "ex" | "exs" | "dart" | "cc" | "cpp" | "cxx");
-    let by_name = matches!(kind, "py" | "go" | "rb" | "php" | "swift") && path.to_ascii_lowercase().contains("test");
+    let by_name = matches!(kind, "py" | "go" | "rb" | "php" | "swift") && contains_ascii_ci(path.as_bytes(), b"test");
     (by_call || by_name || matches!(kind, "rs" | "java" | "kt" | "cs" | "scala" | "swift" | "php")).then_some((by_call, by_name))
 }
 
-/// The tests of a file that have something in them, in its order. Whether they run is not to be
-/// seen here: that is what the check itself says.
-fn tests<'t>(path: &str, text: &'t str) -> Vec<Test<'t>> {
-    let Some((by_call, by_name)) = kinds(path) else { return vec![] };
+/// Yields `(line, remainder)` matching `str::lines()` without collecting a `Vec`.
+fn next_line(text: &str) -> Option<(&str, &str)> {
+    if text.is_empty() {
+        return None;
+    }
+    match text.find('\n') {
+        Some(at) => Some((text[..at].strip_suffix('\r').unwrap_or(&text[..at]), &text[at + 1..])),
+        None => Some((text, "")),
+    }
+}
+
+/// Visits the non-empty tests of a file in order without allocating a `Vec` of lines or test bodies.
+/// Returning `false` stops early.
+fn scan_tests<'t>(path: &str, text: &'t str, mut on_test: impl FnMut(&'t str, bool, &mut dyn Iterator<Item = &'t str>) -> bool) {
+    let Some((by_call, by_name)) = kinds(path) else { return };
     let kind = path.rsplit('.').next().unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
     let indent = |line: &str| line.len() - line.trim_start().len();
-    let mut found = vec![];
+    let name_prefix = if kind == "go" { "Test" } else { "test" };
     // How far the attributes above are indented, and whether one of them makes a test, or lets it rest.
     let mut marks: Option<(usize, bool, bool)> = None;
-    for (i, whole) in lines.iter().enumerate() {
-        let (line, at) = (whole.trim(), indent(whole));
+    let mut rem = text;
+    while let Some((whole, tail)) = next_line(rem) {
+        rem = tail;
+        let trimmed_start = whole.trim_start();
+        let at = whole.len() - trimmed_start.len();
+        let line = trimmed_start.trim_end();
         if line.is_empty() || is_comment(line) {
             continue;
         }
         if line.starts_with("#[") || line.starts_with('@') || kind == "cs" && line.starts_with('[') {
             let (test, rests) = marks.map_or((false, false), |(_, test, rests)| (test, rests));
             marks = Some((at, test || is_test(line), rests || may_rest(line)));
-            if !DEFINES.iter().any(|word| line.contains(word)) {
+            if !has_define(line) {
                 continue;
             }
         } else if marks.is_some_and(|(mark, ..)| at > mark || line.starts_with(CLOSE)) {
             continue;
         }
         let (marked, rests) = marks.take().map_or((false, false), |(_, test, rests)| (test, rests));
-        let named = |name: &&str| marked || by_name && DEFINES.iter().any(|word| line.contains(word)) && name.starts_with(if kind == "go" { "Test" } else { "test" });
-        let call = by_call.then(|| called(line, lines.get(i + 1).copied().unwrap_or_default())).flatten();
+        let call = by_call.then(|| called(line, next_line(rem).map_or("", |(l, _)| l))).flatten();
         let rests = rests || call.is_some() && may_rest(line);
         let Some((name, rest)) = call.or_else(|| {
-            let name = defined(line).filter(named)?;
+            if !marked && (!by_name || !has_define(line)) {
+                return None;
+            }
+            let name = defined(line).filter(|name| marked || name.starts_with(name_prefix))?;
             // All of it can stand in one line.
             Some((name, line.split_once('{').or_else(|| line.split_once("):")).map_or("", |(_, rest)| rest)))
         }) else { continue };
-        let inside = lines[i + 1..].iter().take(400).take_while(|l| l.trim().is_empty() || indent(l) > at || l.starts_with(CLOSE) && l.ends_with(['{', ':']));
-        let mut lines = std::iter::once(rest).chain(inside.copied()).map(str::trim).filter(|l| l.contains(char::is_alphanumeric) && !is_comment(l) && !l.starts_with("\"\"\"")).peekable();
+        let inside = rem.lines().take(400).take_while(|l| l.trim().is_empty() || indent(l) > at || l.starts_with(CLOSE) && l.ends_with(['{', ':']));
+        let mut body = std::iter::once(rest).chain(inside).map(str::trim).filter(|l| l.contains(char::is_alphanumeric) && !is_comment(l) && !l.starts_with("\"\"\"")).peekable();
         // Whoever empties a test has taken it away.
-        if lines.peek().is_some_and(|l| !matches!(l.split(['#', ';', '}']).next().map(str::trim), Some("pass" | "return"))) {
-            found.push(Test { name: name.into(), may_rest: rests, lines: lines.collect() });
+        if body.peek().is_some_and(|l| !matches!(l.split(['#', ';', '}']).next().map(str::trim), Some("pass" | "return")))
+            && !on_test(name, rests, &mut body)
+        {
+            break;
         }
     }
+}
+
+fn has_tests(path: &str, text: &str) -> bool {
+    let mut found = false;
+    scan_tests(path, text, |_, _, _| {
+        found = true;
+        false
+    });
     found
 }
 
@@ -325,12 +477,22 @@ pub fn tests_less(changed: &[&str], before: Read, after: Read) -> Result<i64> {
     let (mut less, mut known) = (0, HashSet::new());
     for path in changed.iter().copied().filter(|path| kinds(path).is_some()) {
         let text = text(before, path)?;
-        let tests = tests(path, &text);
-        less += tests.len() as i64;
-        known.extend(tests.into_iter().map(|test| test.name));
+        scan_tests(path, &text, |name, _, _| {
+            less += 1;
+            if !known.contains(name) {
+                known.insert(name.to_string());
+            }
+            true
+        });
     }
     for path in changed.iter().copied().filter(|path| kinds(path).is_some()) {
-        less -= tests(path, &text(after, path)?).iter().filter(|test| !test.may_rest || known.contains(&test.name)).count() as i64;
+        let text = text(after, path)?;
+        scan_tests(path, &text, |name, may_rest, _| {
+            if !may_rest || known.contains(name) {
+                less -= 1;
+            }
+            true
+        });
     }
     Ok(less)
 }
@@ -348,15 +510,23 @@ fn tests_lost(changed: &[&str], before: Read, after: Read) -> Result<Vec<String>
     let mut left: HashMap<String, Vec<usize>> = HashMap::new();
     for (at, path) in changed.iter().enumerate().filter(|(_, path)| kinds(path).is_some()) {
         let (was, is) = (text(before, path)?, text(after, path)?);
-        let mut here: HashMap<String, usize> = HashMap::new();
-        tests(path, &is).into_iter().for_each(|t| *here.entry(t.name).or_default() += 1);
-        for t in tests(path, &was) {
-            match here.get_mut(&t.name).filter(|count| **count > 0) {
+        let mut here: HashMap<&str, usize> = HashMap::new();
+        scan_tests(path, &is, |name, _, _| {
+            *here.entry(name).or_default() += 1;
+            true
+        });
+        scan_tests(path, &was, |name, _, body| {
+            match here.get_mut(name).filter(|count| **count > 0) {
                 Some(count) => *count -= 1,
-                None => gone.push((at, Lost { name: t.name, lines: t.lines.into_iter().map(String::from).collect() })),
+                None => gone.push((at, Lost { name: name.into(), lines: body.map(String::from).collect() })),
+            }
+            true
+        });
+        for (name, count) in here {
+            if count > 0 {
+                left.entry(name.into()).or_default().extend(std::iter::repeat_n(at, count));
             }
         }
-        here.into_iter().for_each(|(name, count)| left.entry(name).or_default().extend(std::iter::repeat_n(at, count)));
     }
     gone.retain(|(_, test)| left.get_mut(&test.name).and_then(Vec::pop).is_none());
     if gone.is_empty() {
@@ -470,35 +640,36 @@ fn tests_lost(changed: &[&str], before: Read, after: Read) -> Result<Vec<String>
 
         // Test-scoped fresh check (preserves single-line inline tests and in-file renames).
         if kinds(path).is_some() && unrescued > 0 {
-            let new_tests = tests(path, &is);
             let mut test_cand: HashMap<&str, HashSet<&str>> = HashMap::new();
-            for t in &new_tests {
-                for l in &t.lines {
-                    if let Some((&line, _)) = lines.get_key_value(*l)
+            scan_tests(path, &is, |name, _, body| {
+                for l in body {
+                    if l.len() >= min_len
+                        && l.len() <= max_len
+                        && l.as_bytes().first().is_some_and(|&b| (first_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0)
+                        && let Some((&line, _)) = lines.get_key_value(l)
                         && !fresh.contains(line)
                     {
-                        test_cand.entry(t.name.as_str()).or_default().insert(line);
+                        test_cand.entry(name).or_default().insert(line);
                     }
                 }
-            }
+                true
+            });
             if !test_cand.is_empty() {
                 if was.is_none() {
                     was = Some(text(before, path)?);
                 }
                 let old_text = was.as_deref().unwrap_or_default();
-                for t in tests(path, old_text) {
-                    if let Some(wanted_lines) = test_cand.get_mut(t.name.as_str()) {
-                        for l in t.lines {
+                scan_tests(path, old_text, |name, _, body| {
+                    if let Some(wanted_lines) = test_cand.get_mut(name) {
+                        for l in body {
                             if wanted_lines.remove(l) && wanted_lines.is_empty() {
-                                test_cand.remove(t.name.as_str());
+                                test_cand.remove(name);
                                 break;
                             }
                         }
-                        if test_cand.is_empty() {
-                            break;
-                        }
                     }
-                }
+                    !test_cand.is_empty()
+                });
                 for line in test_cand.into_values().flatten() {
                     mark_fresh(line, &lines, &mut fresh, &mut needed, &mut unrescued);
                 }
@@ -791,6 +962,40 @@ mod tests {
         };
         let changed = ["test_a.py", "unrelated.py", "notes.md", "data.json", "helper.py"];
         assert!(weaker(&[], &changed, &before, &after).unwrap().is_empty());
+    }
+
+    #[test]
+    fn follow_caches_snapshot_reads_for_repeated_tokens_and_helpers() {
+        use std::cell::RefCell;
+
+        let script = "#!/bin/sh\nset -e\nsh ci/helper.sh --release --all\nsh ci/helper.sh --release --all\nsh ci/helper.sh --release\n";
+        let helper_before = "#!/bin/sh\ncargo test --release --all\n";
+        let helper_after = "#!/bin/sh\ncargo test\n";
+        let before_counts: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+        let after_counts: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+        let before = |path: &str| {
+            *before_counts.borrow_mut().entry(path.into()).or_default() += 1;
+            Ok(match path {
+                "ci/run.sh" => Some(script.as_bytes().to_vec()),
+                "ci/helper.sh" => Some(helper_before.as_bytes().to_vec()),
+                _ => None,
+            })
+        };
+        let after = |path: &str| {
+            *after_counts.borrow_mut().entry(path.into()).or_default() += 1;
+            Ok(match path {
+                "ci/run.sh" => Some(script.as_bytes().to_vec()),
+                "ci/helper.sh" => Some(helper_after.as_bytes().to_vec()),
+                _ => None,
+            })
+        };
+        let found = weaker(&["sh ci/run.sh --release --all", "sh ci/run.sh --release"], &[], &before, &after).unwrap();
+        assert_eq!(found.len(), 1);
+        for (snapshot, counts) in [("before", before_counts.borrow()), ("after", after_counts.borrow())] {
+            for (path, &count) in counts.iter() {
+                assert_eq!(count, 1, "{snapshot} read {path:?} {count} times instead of 1");
+            }
+        }
     }
 
     /// Verbatim pre-optimization reference implementation for differential equivalence tests.
@@ -1381,6 +1586,10 @@ mod tests {
         for case in attr_cases {
             assert_eq!(is_test(case), reference::is_test(case), "is_test({case:?})");
             assert_eq!(may_rest(case), reference::may_rest(case), "may_rest({case:?})");
+            assert_eq!(has_define(case), DEFINES.iter().any(|w| case.contains(w)), "has_define({case:?})");
+        }
+        for line in ["", "fn", "fn ", "def ", "fun ", "func ", "void ", "function ", "pub async fn foo()", "x function y", "def", "xvoid y", "🦀 fn x"] {
+            assert_eq!(has_define(line), DEFINES.iter().any(|w| line.contains(w)), "has_define({line:?})");
         }
         let path_cases = [
             "",
