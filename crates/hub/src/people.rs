@@ -296,13 +296,83 @@ impl Place {
     }
 }
 
+/// All live tokens in memory, plus per-owner counts and a lazy pass-to-owner index for [`People::knows`].
+struct Tokens {
+    by_hash: HashMap<Hash, Arc<Identity>>,
+    owners: HashMap<String, usize>,
+    passes: Option<(String, HashMap<String, String>)>,
+}
+
+impl Tokens {
+    fn new(by_hash: HashMap<Hash, Arc<Identity>>) -> Self {
+        let mut owners = HashMap::new();
+        for identity in by_hash.values() {
+            *owners.entry(identity.who.owner.clone()).or_insert(0) += 1;
+        }
+        Self { by_hash, owners, passes: None }
+    }
+
+    fn insert(&mut self, hash: Hash, identity: Arc<Identity>, front: Option<&str>) {
+        let owner = identity.who.owner.clone();
+        if let Some(prev) = self.by_hash.insert(hash, identity) {
+            self.dec_owner(&prev.who.owner, front);
+        }
+        let count = self.owners.entry(owner.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1
+            && let Some((cached, map)) = &mut self.passes
+        {
+            if front == Some(cached.as_str()) {
+                map.insert(pass_for(cached, &owner), owner);
+            } else {
+                self.passes = None;
+            }
+        }
+    }
+
+    fn remove(&mut self, hash: &Hash, front: Option<&str>) -> Option<Arc<Identity>> {
+        let removed = self.by_hash.remove(hash)?;
+        self.dec_owner(&removed.who.owner, front);
+        Some(removed)
+    }
+
+    fn dec_owner(&mut self, owner: &str, front: Option<&str>) {
+        let Some(count) = self.owners.get_mut(owner) else { return };
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        self.owners.remove(owner);
+        if let Some((cached, map)) = &mut self.passes {
+            if front == Some(cached.as_str()) {
+                map.remove(&pass_for(cached, owner));
+            } else {
+                self.passes = None;
+            }
+        }
+    }
+
+    fn lookup_pass(&self, front: &str, pass: &str) -> Option<(Option<String>, bool)> {
+        let (cached, map) = self.passes.as_ref()?;
+        (cached == front).then(|| (map.get(pass).cloned(), self.by_hash.is_empty()))
+    }
+
+    fn ensure_passes(&mut self, front: &str) {
+        if self.passes.as_ref().is_some_and(|(cached, _)| cached == front) {
+            return;
+        }
+        let map = self.owners.keys().map(|owner| (pass_for(front, owner), owner.clone())).collect();
+        self.passes = Some((front.into(), map));
+    }
+}
+
 pub struct People {
     db: Db,
     /// Where the copy of it is. Whoever has the lock is alone with it.
     copy: Mutex<PathBuf>,
     /// All of them as they are [`kept`], because every request asks. They change when that is committed, before anybody
     /// else can write.
-    tokens: RwLock<HashMap<Hash, Arc<Identity>>>,
+    tokens: RwLock<Tokens>,
     /// The token of the person whose computer this is.
     pub(crate) own: OnceLock<Hash>,
     /// See [`crate::Hub::origin`].
@@ -327,7 +397,7 @@ impl People {
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        Ok(People { db, copy: Mutex::new(copy.into()), tokens: RwLock::new(tokens), own: OnceLock::new(), origin: OnceLock::new(), front: OnceLock::new(), turns: AtomicU64::new(0), out: watch::Sender::new(()) })
+        Ok(People { db, copy: Mutex::new(copy.into()), tokens: RwLock::new(Tokens::new(tokens)), own: OnceLock::new(), origin: OnceLock::new(), front: OnceLock::new(), turns: AtomicU64::new(0), out: watch::Sender::new(()) })
     }
 
     /// If the file is damaged, the last copy takes its place, and without one everybody has to come in
@@ -377,7 +447,7 @@ impl People {
 
     /// By the hash of their token. Everybody here who gets a hash gets this one.
     pub fn by_hash(&self, hash: Hash) -> Option<Arc<Identity>> {
-        self.tokens.read().get(&kept(hash)).cloned()
+        self.tokens.read().by_hash.get(&kept(hash)).cloned()
     }
 
     /// Whose computer this is: whoever was here first. `name` counts only if nobody was.
@@ -443,8 +513,9 @@ impl People {
         self.step(work, |(done, made)| {
             if let Some((hash, identity, old)) = made {
                 let mut tokens = self.tokens.write();
-                old.iter().for_each(|hash| _ = tokens.remove(hash));
-                tokens.insert(hash, Arc::new(identity));
+                let front = self.front.get().map(String::as_str);
+                old.iter().for_each(|hash| _ = tokens.remove(hash, front));
+                tokens.insert(hash, Arc::new(identity), front);
             }
             done
         })
@@ -456,7 +527,7 @@ impl People {
         let Fresh { project, who, by, label, random } = new;
         let token = self.token(&who.owner, label, random);
         let hash = kept(Hash::of(token.as_bytes()));
-        if self.tokens.read().get(&hash).is_some_and(|id| id.who.person && id.who.name == who.name) {
+        if self.tokens.read().by_hash.get(&hash).is_some_and(|id| id.who.person && id.who.name == who.name) {
             return Ok((token, None));
         }
         let (via, passkey) = match *by {
@@ -501,7 +572,7 @@ impl People {
     /// The end of every token that a hub for others gives out. What stands in front of it has the same secret, and sees without asking
     /// us that somebody may wake us up. It opens nothing. A person has one, however many tokens they get, or keep when they are out.
     pub fn pass(&self, person: &str) -> String {
-        self.sealed("wakes", |front| Hash::of_parts(&[b"whose ", front, b" ", person.as_bytes()]).to_string()[..8].into())
+        self.front.get().map_or_else(String::new, |front| format!("_{}", pass_for(front, person)))
     }
 
     /// The same for a code, which stands in an address, and with that in chats and in the memory of browsers: it ends by itself.
@@ -525,9 +596,7 @@ impl People {
 
     fn sealed(&self, kind: &str, begin: impl Fn(&[u8]) -> String) -> String {
         let Some(front) = self.front.get() else { return String::new() };
-        let begin = begin(front.as_bytes());
-        let seal = Hash::of_parts(&[kind.as_bytes(), b" ", front.as_bytes(), b" ", begin.as_bytes()]).to_string();
-        format!("_{begin}{}", &seal[..24])
+        format!("_{}", seal_for(front, kind, &begin(front.as_bytes())))
     }
 
     /// What somebody types on a computer that is connected already to see this hub's site as themselves, wherever they
@@ -538,13 +607,25 @@ impl People {
 
     /// Whether whoever has this pass still has a token.
     pub fn knows(&self, pass: &str) -> bool {
-        let is_of = |person: &str| self.pass(person).strip_prefix('_') == Some(pass);
-        let tokens = self.tokens.read();
-        let person = tokens.values().find(|identity| is_of(&identity.who.owner)).map(|identity| identity.who.owner.clone());
+        let Some(front) = self.front.get() else { return false };
+        if pass.len() != 32 {
+            return false;
+        }
+        let found = self.tokens.read().lookup_pass(front, pass);
+        let (person, is_empty) = match found {
+            Some(found) => found,
+            None => {
+                let mut tokens = self.tokens.write();
+                tokens.ensure_passes(front);
+                tokens.lookup_pass(front, pass).unwrap_or((None, tokens.by_hash.is_empty()))
+            }
+        };
         // The link of the first person is nobody's.
-        let is_first = tokens.is_empty() && !pass.is_empty() && is_of("");
-        drop(tokens);
-        is_first || person.is_some_and(|person| self.belongs(&person))
+        if is_empty {
+            pass_for(front, "") == pass
+        } else {
+            person.is_some_and(|person| self.belongs(&person))
+        }
     }
 
     /// Whether somebody is here for anything. An account stays when its person is sent away from the last project, but what
@@ -579,7 +660,8 @@ impl People {
     pub(crate) fn lock_out<T>(&self, work: impl FnOnce(&Connection) -> Result<(HashSet<Hash>, T)>) -> Result<(Vec<Arc<Identity>>, T)> {
         self.step(work, |(gone, said)| {
             let mut tokens = self.tokens.write();
-            (gone.iter().filter_map(|hash| tokens.remove(hash)).collect(), said)
+            let front = self.front.get().map(String::as_str);
+            (gone.iter().filter_map(|hash| tokens.remove(hash, front)).collect(), said)
         })
     }
 
@@ -810,6 +892,16 @@ impl People {
     }
 }
 
+fn seal_for(front: &str, kind: &str, begin: &str) -> String {
+    let seal = Hash::of_parts(&[kind.as_bytes(), b" ", front.as_bytes(), b" ", begin.as_bytes()]).to_string();
+    format!("{begin}{}", &seal[..24])
+}
+
+fn pass_for(front: &str, person: &str) -> String {
+    let begin = Hash::of_parts(&[b"whose ", front.as_bytes(), b" ", person.as_bytes()]).to_string();
+    seal_for(front, "wakes", &begin[..8])
+}
+
 fn note(db: &Connection, project: i64, agent: &str, person: &str) -> Result<()> {
     db.execute("INSERT OR IGNORE INTO agents (project, name, person) SELECT ?1, ?2, name FROM people WHERE name = ?3", (project, agent, person))?;
     Ok(())
@@ -944,8 +1036,21 @@ mod tests {
     /// What the file says is what everybody is asked for.
     fn is_the_same_in_memory(people: &People) -> HashSet<Hash> {
         let stored = people.read(|db| hashes(db, "SELECT hash FROM tokens", ())).unwrap();
-        assert_eq!(people.tokens.read().keys().copied().collect::<HashSet<_>>(), stored);
-        for id in people.tokens.read().values() {
+        let tokens = people.tokens.read();
+        assert_eq!(tokens.by_hash.keys().copied().collect::<HashSet<_>>(), stored);
+        let mut expected_owners = HashMap::new();
+        for id in tokens.by_hash.values() {
+            *expected_owners.entry(id.who.owner.clone()).or_insert(0usize) += 1;
+        }
+        assert_eq!(tokens.owners, expected_owners);
+        if let Some((cached_front, map)) = &tokens.passes {
+            assert_eq!(people.front.get().map(String::as_str), Some(cached_front.as_str()));
+            let expected_passes: HashMap<String, String> = expected_owners.keys().map(|owner| (pass_for(cached_front, owner), owner.clone())).collect();
+            assert_eq!(*map, expected_passes);
+        }
+        let ids: Vec<Arc<Identity>> = tokens.by_hash.values().cloned().collect();
+        drop(tokens);
+        for id in ids {
             assert!(id.project.is_none_or(|project| people.has_in(project, &id.who.owner).unwrap()), "{} comes in and can't write", id.who.name);
         }
         stored
@@ -1194,7 +1299,46 @@ mod tests {
         people.sign_out("kim", ours).unwrap_err();
         people.let_in_person("kim", None, "").unwrap_err();
         assert!(people.who(&other).is_some());
-        assert_eq!(people.tokens.read().len(), 2);
+        assert_eq!(people.tokens.read().by_hash.len(), 2);
+    }
+
+    #[test]
+    fn knows_populates_pass_cache_lazily_only_after_front_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people(dir.path());
+        let secret = "0123456789abcdef0123456789abcdef";
+
+        // Freshly opened hub has no pass cache yet.
+        assert!(people.tokens.read().passes.is_none());
+        let kim = people.own("kim", None).unwrap();
+        assert_eq!(people.tokens.read().owners.get("kim"), Some(&1));
+        assert!(people.tokens.read().passes.is_none());
+
+        // Calling `knows` before `front` is set does not build any cache.
+        assert!(!people.knows(&pass_for(secret, "kim")));
+        assert!(people.tokens.read().passes.is_none());
+
+        // Setting `front` leaves cache lazy until first `knows` call.
+        _ = people.front.set(secret.into());
+        assert!(people.tokens.read().passes.is_none());
+
+        // First `knows` builds the cache keyed by `front`.
+        let kim_pass = pass_for(secret, "kim");
+        assert!(people.knows(&kim_pass));
+        assert_eq!(people.tokens.read().passes.as_ref().map(|(f, m)| (f.as_str(), m.len())), Some((secret, 1)));
+
+        // Subsequent 1 -> 2 -> 1 -> 0 updates maintain the cache in place.
+        let kim_2 = people.let_in_person("kim", None, "").unwrap();
+        assert_eq!(people.tokens.read().owners.get("kim"), Some(&2));
+        assert!(people.tokens.read().passes.as_ref().is_some_and(|(_, m)| m.get(&kim_pass).map(String::as_str) == Some("kim")));
+        people.forget(Hash::of(kim_2.as_bytes())).unwrap();
+        assert_eq!(people.tokens.read().owners.get("kim"), Some(&1));
+        assert!(people.knows(&kim_pass));
+        people.forget(Hash::of(kim.as_bytes())).unwrap();
+        assert!(!people.tokens.read().owners.contains_key("kim"));
+        assert!(people.tokens.read().passes.as_ref().is_some_and(|(_, m)| !m.contains_key(&kim_pass)));
+        assert!(!people.knows(&kim_pass));
+        is_the_same_in_memory(&people);
     }
 
     #[test]
@@ -1524,7 +1668,7 @@ mod tests {
     fn bench_people_and_guests_auth() {
         let dir = tempfile::tempdir().unwrap();
         let (people, evict_raw, evict_pid, other_pid) = seed_multi_user_hub(dir.path(), 100, 500);
-        let total_tokens = people.tokens.read().len();
+        let total_tokens = people.tokens.read().by_hash.len();
         let miss_pass = people.pass("nobody-at-all").strip_prefix('_').unwrap().to_string();
         let hit_pass = people.pass("u-last").strip_prefix('_').unwrap().to_string();
 
