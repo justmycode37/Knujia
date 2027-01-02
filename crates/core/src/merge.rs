@@ -188,6 +188,10 @@ fn push_unique(list: &mut Vec<String>, note: &str) {
     }
 }
 
+fn hunks_have_marker(lines: &[&[u8]], hunks: &[Hunk]) -> bool {
+    hunks.iter().any(|h| lines[h.b.clone()].iter().any(|l| is_marker(l)))
+}
+
 /// A change that only one side made.
 struct Lone<'a> {
     yours: bool,
@@ -195,6 +199,8 @@ struct Lone<'a> {
     new: HashMap<&'a [u8], usize>,
     /// Where it begins in the base, in your version and in trunk's.
     at: [usize; 3],
+    /// Byte offset of `base[at[0]]` inside `base_bytes`.
+    base_bytes_at: usize,
     /// How long the result was before it, in bytes and in lines.
     out: (usize, usize),
     /// Base range and emitted slice range (in `yours` or `trunk`), finalized if not absorbed by `twin`.
@@ -326,14 +332,28 @@ fn merge_text_with_hunks<'a>(base_bytes: &'a [u8], yours: &'a [u8], trunk: &'a [
     let base = lines(base_bytes);
     let (mut y, mut t) = (Side::new(&base, yours), Side::new(&base, trunk));
     let (blocks, base_open, base_marker) = scan_markers(&base);
-    let (y_blocks, y_open, y_marker) = scan_markers(&y.lines);
-    let (t_blocks, t_open, t_marker) = scan_markers(&t.lines);
+    let (y_blocks, y_open, y_marker) = if base_marker || hunks_have_marker(&y.lines, &y.hunks) {
+        scan_markers(&y.lines)
+    } else {
+        (vec![], false, false)
+    };
+    let (t_blocks, t_open, t_marker) = if base_marker || hunks_have_marker(&t.lines, &t.hunks) {
+        scan_markers(&t.lines)
+    } else {
+        (vec![], false, false)
+    };
     let any_open = base_open || y_open || t_open;
     let any_marker = base_marker || y_marker || t_marker;
-    y.keep_whole(&y_blocks, |h| Hunk { a: h.b, b: h.a });
-    y.keep_whole(&blocks, |h| h);
-    t.keep_whole(&t_blocks, |h| Hunk { a: h.b, b: h.a });
-    t.keep_whole(&blocks, |h| h);
+    if !y_blocks.is_empty() {
+        y.keep_whole(&y_blocks, |h| Hunk { a: h.b, b: h.a });
+    }
+    if !t_blocks.is_empty() {
+        t.keep_whole(&t_blocks, |h| Hunk { a: h.b, b: h.a });
+    }
+    if !blocks.is_empty() {
+        y.keep_whole(&blocks, |h| h);
+        t.keep_whole(&blocks, |h| h);
+    }
     if doc {
         y.keep_apart(&base, &t.hunks);
         t.keep_apart(&base, &y.hunks);
@@ -344,6 +364,7 @@ fn merge_text_with_hunks<'a>(base_bytes: &'a [u8], yours: &'a [u8], trunk: &'a [
     let mut resolved = vec![];
     // Everything in the base before this is dealt with.
     let mut done = 0;
+    let mut done_bytes = 0;
     // The last change, if only one side made it.
     let mut last: Option<Lone> = None;
     let mut asked = 0..DOC_COLLISIONS;
@@ -395,19 +416,25 @@ fn merge_text_with_hunks<'a>(base_bytes: &'a [u8], yours: &'a [u8], trunk: &'a [
             out.text.truncate(prev.out.0);
             out.count = prev.out.1;
             done = start;
+            done_bytes = prev.base_bytes_at;
         } else if let Some(prev) = prev
             && !any_open
         {
             let emitted = if prev.yours { &y.lines[prev.emitted] } else { &t.lines[prev.emitted] };
             cb.record_replacement(&base[prev.base_range], emitted);
         }
-        out.extend(&base[done..start]);
+        let gap_bytes: usize = base[done..start].iter().map(|l| l.len()).sum();
+        out.extend_raw(&base_bytes[done_bytes..done_bytes + gap_bytes], start - done);
+        let start_bytes = done_bytes + gap_bytes;
+        let old_bytes: usize = base[start..end].iter().map(|l| l.len()).sum();
         done = end;
+        done_bytes = start_bytes + old_bytes;
         let (y_lines, t_lines) = (y_start..y.position(end), t_start..t.position(end));
         last = here.filter(|_| !twin).map(|new| Lone {
             yours: y_changed,
             new,
             at: [start, y_start, t_start],
+            base_bytes_at: start_bytes,
             out: (out.text.len(), out.count),
             base_range: start..end,
             emitted: if y_changed { y_lines.clone() } else { t_lines.clone() },
@@ -450,7 +477,8 @@ fn merge_text_with_hunks<'a>(base_bytes: &'a [u8], yours: &'a [u8], trunk: &'a [
         let emitted = if prev.yours { &y.lines[prev.emitted] } else { &t.lines[prev.emitted] };
         cb.record_replacement(&base[prev.base_range], emitted);
     }
-    out.extend(&base[done..]);
+    debug_assert_eq!(done_bytes + base[done..].iter().map(|l| l.len()).sum::<usize>(), base_bytes.len());
+    out.extend_raw(&base_bytes[done_bytes..], base.len() - done);
     let is_back = if !any_open && (regions.is_empty() || !any_marker) {
         cb.triggers(&base, &y, &t)
     } else {
@@ -856,6 +884,19 @@ struct Out {
 impl Out {
     fn extend(&mut self, lines: &[&[u8]]) {
         lines.iter().for_each(|line| self.line(line));
+    }
+
+    /// Appends a contiguous slice of lines already separated by `\n` (except possibly the last),
+    /// matching `extend` without per-line boundary checks.
+    fn extend_raw(&mut self, bytes: &[u8], line_count: usize) {
+        if line_count == 0 {
+            return;
+        }
+        if self.text.last().is_some_and(|c| *c != b'\n') {
+            self.text.push(b'\n');
+        }
+        self.text.extend_from_slice(bytes);
+        self.count += line_count;
     }
 
     fn line(&mut self, line: &[u8]) {
@@ -3251,7 +3292,7 @@ mod tests {
                 done = end;
                 last = here
                     .filter(|_| twin.is_none())
-                    .map(|new| Lone { yours: y_changed, new, at: [start, y_start, t_start], out: (out.text.len(), out.count), base_range: 0..0, emitted: 0..0 });
+                    .map(|new| Lone { yours: y_changed, new, at: [start, y_start, t_start], base_bytes_at: 0, out: (out.text.len(), out.count), base_range: 0..0, emitted: 0..0 });
                 let (y_lines, t_lines) = (y_start..y.position(end), t_start..t.position(end));
                 let old = &base_lines[start..end];
                 let (mine, theirs) = (&y.lines[y_lines.clone()], &t.lines[t_lines.clone()]);
