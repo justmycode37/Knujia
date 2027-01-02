@@ -21,12 +21,12 @@ use knujia_core::{Error, Hash, Result, err, fail};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::Ordering;
 
 /// What travels with one answer, and how many changes. Of a larger one the largest contents stay here, and whoever
@@ -59,23 +59,129 @@ struct Note {
     gone: Vec<Gone>,
 }
 
+/// Maximum number of hub directories kept in the stat-validated seal key cache.
+const KEY_CACHE_CAP: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SealStamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    len: u64,
+}
+
+impl SealStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            len: meta.len(),
+        }
+    }
+}
+
+struct SealEntry {
+    stamp: SealStamp,
+    key: [u8; 32],
+    tick: u64,
+}
+
+#[derive(Default)]
+struct KeyCache {
+    tick: u64,
+    entries: HashMap<PathBuf, SealEntry>,
+}
+
+static KEY_CACHE: LazyLock<Mutex<KeyCache>> = LazyLock::new(|| Mutex::new(KeyCache::default()));
+
+fn key_cache_get(dir: &Path, stamp: SealStamp) -> Option<[u8; 32]> {
+    let mut cache = KEY_CACHE.lock();
+    let tick = cache.tick.wrapping_add(1);
+    let entry = cache.entries.get_mut(dir)?;
+    if entry.stamp != stamp {
+        return None;
+    }
+    entry.tick = tick;
+    let key = entry.key;
+    cache.tick = tick;
+    Some(key)
+}
+
+fn key_cache_put(dir: &Path, stamp: SealStamp, key: [u8; 32]) {
+    let mut cache = KEY_CACHE.lock();
+    if !cache.entries.contains_key(dir)
+        && cache.entries.len() >= KEY_CACHE_CAP
+        && let Some(oldest) = cache.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone())
+    {
+        cache.entries.remove(&oldest);
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    if let Some(entry) = cache.entries.get_mut(dir) {
+        *entry = SealEntry { stamp, key, tick };
+    } else {
+        cache.entries.insert(dir.to_path_buf(), SealEntry { stamp, key, tick });
+    }
+}
+
+fn key_cache_remove(dir: &Path) {
+    KEY_CACHE.lock().entries.remove(dir);
+}
+
+/// Reads an existing 32-byte seal file from a single open descriptor so the cached stat fingerprint
+/// always matches the exact bytes read.
+fn read_seal_file(file: &Path) -> Option<(Option<SealStamp>, [u8; 32])> {
+    let mut f = std::fs::File::open(file).ok()?;
+    let meta = f.metadata().ok()?;
+    if meta.len() != 32 {
+        return None;
+    }
+    let before = SealStamp::of(&meta);
+    let mut buf = Vec::with_capacity(33);
+    (&mut f).take(33).read_to_end(&mut buf).ok()?;
+    let key: [u8; 32] = buf.try_into().ok()?;
+    let stamp = f.metadata().ok().map(|m| SealStamp::of(&m)).filter(|after| *after == before);
+    Some((stamp, key))
+}
+
 /// Lies next to the data of the projects and is made once, so it goes back with them and stays the same.
 pub fn key(dir: &Path) -> Result<[u8; 32]> {
-    static MAKING: Mutex<()> = Mutex::new(());
-    let _one = MAKING.lock();
     let file = dir.join("seal");
-    if let Ok(key) = std::fs::read(&file)
-        && let Ok(key) = key.try_into()
+    if let Ok(meta) = std::fs::metadata(&file)
+        && meta.len() == 32
+        && let Some(key) = key_cache_get(dir, SealStamp::of(&meta))
     {
         return Ok(key);
     }
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _one = MAKING.lock();
+    if let Some((stamp, key)) = read_seal_file(&file) {
+        match stamp {
+            Some(stamp) => key_cache_put(dir, stamp, key),
+            None => key_cache_remove(dir),
+        }
+        return Ok(key);
+    }
+    key_cache_remove(dir);
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(|e| err!("internal", "no random numbers: {e}").status(500))?;
     let new = file.with_extension("new");
     let mut out = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
     out.write_all(&key)?;
     out.sync_all()?;
-    std::fs::rename(new, file)?;
+    std::fs::rename(&new, &file)?;
+    if let Ok(meta) = std::fs::metadata(&file)
+        && meta.len() == 32
+    {
+        key_cache_put(dir, SealStamp::of(&meta), key);
+    }
     Ok(key)
 }
 
@@ -121,8 +227,33 @@ pub fn tree_with(view: &View, on: &Change, taken: &[i64]) -> Result<Hash> {
 
 /// The newest of these that is on trunk.
 fn newest(view: &View, of: &[On]) -> Result<Option<On>> {
-    let on_trunk = of.iter().filter_map(|on| is_on_trunk(view, *on).map(|is| is.then_some(*on)).transpose());
-    Ok(on_trunk.collect::<Result<Vec<_>>>()?.into_iter().max())
+    match of {
+        [] => return Ok(None),
+        [one] => return Ok(is_on_trunk(view, *one)?.then_some(*one)),
+        _ => {}
+    }
+    if of.windows(2).all(|pair| pair[0] >= pair[1]) {
+        let mut prev: Option<On> = None;
+        for &on in of {
+            if prev == Some(on) {
+                continue;
+            }
+            prev = Some(on);
+            if is_on_trunk(view, on)? {
+                return Ok(Some(on));
+            }
+        }
+        return Ok(None);
+    }
+    let mut sorted = of.to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    sorted.dedup();
+    for on in sorted {
+        if is_on_trunk(view, on)? {
+            return Ok(Some(on));
+        }
+    }
+    Ok(None)
 }
 
 /// Receipts of what a computer doesn't have yet, oldest first, with as many bytes of contents as there is `room` for.
@@ -134,6 +265,7 @@ pub fn receipts(project: &Project, knows: &[On], forgotten: Option<Millis>, room
         let is_behind = !knows.is_empty() && forgotten.is_some_and(|at| at < last);
         let known = if is_behind { 0 } else { newest(view, knows)?.map_or(0, |on| on.0.0) };
         let (mut all, mut size) = (vec![], 0);
+        let mut seal_key: Option<[u8; 32]> = None;
         for id in (known.max(head.id.0 - MOST) + 1..=head.id.0).rev() {
             let change = view.get_change(ChangeId(id))?;
             if known == 0 && !is_behind && change.at < head.at - HOUR {
@@ -161,15 +293,26 @@ pub fn receipts(project: &Project, knows: &[On], forgotten: Option<Millis>, room
             let on = (change.id, change.hash);
             let undoes = submission.undoes.map(|id| Ok::<_, Error>((id, view.get_change(id)?.hash))).transpose()?;
             let receipt = pack(&Receipt { project: view.get_change(ChangeId(1))?.hash, on, before: (before.id, before.hash), rows, edits, undoes }, &blobs)?;
-            all.push((on, sealed(project, &receipt)?));
+            let seal_key = match seal_key {
+                Some(k) => k,
+                None => *seal_key.insert(key(&project.dir)?),
+            };
+            all.push((on, seal_with(&seal_key, &receipt)));
         }
         all.reverse();
         Ok(all)
     })
 }
 
+fn seal_with(seal_key: &[u8; 32], receipt: &[u8]) -> Arc<[u8]> {
+    let mut out = Vec::with_capacity(32 + receipt.len());
+    out.extend_from_slice(&seal(seal_key, receipt).0);
+    out.extend_from_slice(receipt);
+    out.into()
+}
+
 fn sealed(project: &Project, receipt: &[u8]) -> Result<Arc<[u8]>> {
-    Ok([&seal(&key(&project.dir)?, receipt).0[..], receipt].concat().into())
+    Ok(seal_with(&key(&project.dir)?, receipt))
 }
 
 /// For a computer that has last heard of something forgotten at this time, if there is more by now.
@@ -1187,6 +1330,18 @@ mod tests {
 
         // 8. Empty answer.blobs with knows=[c2] -> appends C3 receipt cleanly.
         assert_along_eq(&fx.project, &[c2], None, Some(&desk_at_c2), &mk_answer(Some(move_to_c3), vec![]), "empty-blobs");
+    }
+
+    #[test]
+    fn key_cache_stays_bounded_to_cap() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..(KEY_CACHE_CAP + 32) {
+            let dir = root.path().join(format!("hub_{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            let k = key(&dir).unwrap();
+            assert_eq!(k, ref_key(&dir).unwrap());
+            assert!(KEY_CACHE.lock().entries.len() <= KEY_CACHE_CAP);
+        }
     }
 
     #[test]
