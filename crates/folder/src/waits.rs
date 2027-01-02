@@ -14,8 +14,9 @@ use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
 use knujia_core::paths::{fold_name, is_env, is_reserved_name, is_secret, leading, path_problem, runs_as_a_link, runs_by_itself, shown};
 use knujia_core::wire::{Blobs, Move};
 use knujia_core::{Hash, Result, err};
-use rustix::fd::AsFd;
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
@@ -25,6 +26,206 @@ use unicode_normalization::UnicodeNormalization;
 const LIST: &str = "waits";
 /// How many names nobody else knows of are looked at in one go.
 const MOST_HIDDEN: usize = 2000;
+/// Uncached child probes in one directory before listing its subdirectories once.
+const LIST_AFTER: u8 = 4;
+/// Maximum open directory descriptors retained in [`PushesCache`].
+const MAX_OPEN_FDS: usize = 64;
+/// Maximum cached parent paths or directory nodes before resetting [`PushesCache`].
+const MAX_CACHED_PATHS: usize = 65_536;
+/// Maximum total subdirectory names cached across all listed directories.
+const MAX_CACHED_SUBDIRS: usize = 65_536;
+
+/// Cached outcome of resolving an ancestor prefix (everything before the last `/`).
+#[derive(Clone)]
+enum PathState {
+    Dir(usize),
+    None,
+    Blocked(Box<str>),
+}
+
+enum ChildDir {
+    Yes,
+    No,
+    #[cfg(target_os = "macos")]
+    Unknown,
+}
+
+/// Complete set of child subdirectory names for a directory obtained via [`disk::list`].
+struct ListedDir {
+    subdirs: HashSet<Box<str>>,
+    #[cfg(target_os = "macos")]
+    has_non_ascii_dirs: bool,
+}
+
+impl ListedDir {
+    #[inline]
+    fn check(&self, name: &str) -> ChildDir {
+        if self.subdirs.is_empty() {
+            return ChildDir::No;
+        }
+        if self.subdirs.contains(name) {
+            return ChildDir::Yes;
+        }
+        #[cfg(target_os = "macos")]
+        if self.has_non_ascii_dirs && !name.is_ascii() {
+            return ChildDir::Unknown;
+        }
+        ChildDir::No
+    }
+}
+
+struct DirNode {
+    parent: Option<usize>,
+    name: Box<str>,
+    probes: u8,
+    listed: Option<ListedDir>,
+}
+
+/// Lazily populated directory and ancestor cache for [`Locked::pushes_away`], cleared on every
+/// mutation of disk, `index`, or `waits`.
+#[derive(Default)]
+pub(crate) struct PushesCache {
+    /// Node `0` is the folder root (`""`), created lazily on first use.
+    nodes: Vec<DirNode>,
+    by_path: HashMap<Box<str>, PathState>,
+    last_parent: String,
+    last_state: Option<PathState>,
+    open_fds: HashMap<usize, OwnedFd>,
+    open_order: VecDeque<usize>,
+    cached_subdirs: usize,
+}
+
+impl PushesCache {
+    pub(crate) fn clear(&mut self) {
+        if !self.nodes.is_empty() || !self.by_path.is_empty() || self.last_state.is_some() {
+            self.nodes.clear();
+            self.by_path.clear();
+            self.last_parent.clear();
+            self.last_state = None;
+            self.open_fds.clear();
+            self.open_order.clear();
+            self.cached_subdirs = 0;
+        }
+    }
+
+    fn maybe_reset(&mut self) {
+        if self.by_path.len() >= MAX_CACHED_PATHS || self.nodes.len() >= MAX_CACHED_PATHS {
+            self.clear();
+        }
+        if self.nodes.is_empty() {
+            self.nodes.push(DirNode { parent: None, name: "".into(), probes: 0, listed: None });
+        }
+    }
+
+    fn set_last_parent(&mut self, parent: &str, state: &PathState) {
+        self.last_parent.clear();
+        self.last_parent.push_str(parent);
+        self.last_state = Some(state.clone());
+    }
+
+    fn push_node(&mut self, parent: usize, name: &str, fd: OwnedFd) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(DirNode { parent: Some(parent), name: name.into(), probes: 0, listed: None });
+        self.insert_fd(id, fd);
+        id
+    }
+
+    fn insert_fd(&mut self, node: usize, fd: OwnedFd) {
+        if node == 0 {
+            return;
+        }
+        if let MapEntry::Occupied(mut entry) = self.open_fds.entry(node) {
+            entry.insert(fd);
+            return;
+        }
+        while self.open_fds.len() >= MAX_OPEN_FDS {
+            let Some(oldest) = self.open_order.pop_front() else { break };
+            self.open_fds.remove(&oldest);
+        }
+        self.open_fds.insert(node, fd);
+        self.open_order.push_back(node);
+    }
+
+    /// Returns a borrowed fd for `node`, re-opening any evicted ancestors along its chain from root.
+    fn open_node<'a>(&'a mut self, root: BorrowedFd<'a>, node: usize) -> Option<BorrowedFd<'a>> {
+        if node == 0 {
+            return Some(root);
+        }
+        if !self.open_fds.contains_key(&node) {
+            let mut chain = Vec::new();
+            let mut cur = node;
+            while cur != 0 && !self.open_fds.contains_key(&cur) {
+                chain.push(cur);
+                cur = self.nodes[cur].parent?;
+            }
+            for id in chain.into_iter().rev() {
+                let parent_id = self.nodes[id].parent?;
+                let parent_fd = if parent_id == 0 { root } else { self.open_fds.get(&parent_id)?.as_fd() };
+                let name = &self.nodes[id].name;
+                #[cfg(target_os = "macos")]
+                if !matches!(disk::stat(parent_fd, name), Ok(Some((What::Dir, _)))) {
+                    return None;
+                }
+                let fd = disk::open_dir(parent_fd, name.as_ref()).ok()??;
+                self.insert_fd(id, fd);
+            }
+        }
+        self.open_fds.get(&node).map(AsFd::as_fd)
+    }
+
+    /// Checks `name` against `node`'s cached subdirectory listing, populating it lazily once
+    /// `node` has seen `LIST_AFTER` uncached child probes.
+    #[inline]
+    fn check_listed(&mut self, root: BorrowedFd<'_>, node: usize, name: &str) -> Option<ChildDir> {
+        if let Some(listed) = &self.nodes[node].listed {
+            return Some(listed.check(name));
+        }
+        self.maybe_list(root, node)?;
+        self.nodes[node].listed.as_ref().map(|listed| listed.check(name))
+    }
+
+    #[cold]
+    fn maybe_list(&mut self, root: BorrowedFd<'_>, node: usize) -> Option<()> {
+        let probes = &mut self.nodes[node].probes;
+        *probes = probes.saturating_add(1);
+        if *probes < LIST_AFTER || self.cached_subdirs >= MAX_CACHED_SUBDIRS {
+            return None;
+        }
+        let fd = self.open_node(root, node)?;
+        let entries = disk::list(fd).ok()?;
+        let mut subdirs = HashSet::new();
+        #[cfg(target_os = "macos")]
+        let mut has_non_ascii_dirs = false;
+        for (raw_name, what, _) in entries {
+            if matches!(what, What::Dir)
+                && let Ok(name) = String::from_utf8(raw_name)
+            {
+                #[cfg(target_os = "macos")]
+                if !name.is_ascii() {
+                    has_non_ascii_dirs = true;
+                }
+                subdirs.insert(name.into_boxed_str());
+            }
+        }
+        if self.cached_subdirs + subdirs.len() > MAX_CACHED_SUBDIRS {
+            return None;
+        }
+        self.cached_subdirs += subdirs.len();
+        self.nodes[node].listed = Some(ListedDir {
+            subdirs,
+            #[cfg(target_os = "macos")]
+            has_non_ascii_dirs,
+        });
+        Some(())
+    }
+}
+
+struct ScanFrame<'a> {
+    fd: OwnedFd,
+    dir_len: usize,
+    known: Option<&'a Dir>,
+    subdirs: Vec<String>,
+}
 /// What was there when it came, if nobody knows that any more.
 const UNKNOWN: FileRef = FileRef { kind: Kind::File, hash: Hash([0; 32]) };
 const EDITED: &str = "was changed here while another version of it waits for the yes of your person, so this one stays on this computer; if it isn't needed, delete it";
@@ -200,6 +401,10 @@ impl Locked<'_> {
         links
     }
 
+    fn is_hidden(&self, path: &str) -> bool {
+        self.index.files().get(path) == Entry::default() && !self.waits.contains_key(path)
+    }
+
     /// What this path would push away that nobody hears of: something that runs, and is ignored. Or so much that nobody
     /// can tell.
     pub fn pushes_away(&self, path: &str) -> Option<String> {
@@ -207,13 +412,214 @@ impl Locked<'_> {
         if self.folder.is_persons {
             return None;
         }
-        let is_hidden = |path: &str| self.index.files().get(path) == Entry::default() && !self.waits.contains_key(path);
+        if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+            return self.pushes_away_verbatim(path);
+        }
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let leaf_fd = {
+            let mut cache = self.pushes_cache.borrow_mut();
+            cache.maybe_reset();
+            let parent_node = match self.resolve_parent(&mut cache, parent) {
+                PathState::Dir(node) => node,
+                PathState::None => return None,
+                PathState::Blocked(above) => return Some(above.into_string()),
+            };
+            if leaf == "." || leaf == ".." {
+                return None;
+            }
+            let root = self.root.as_fd();
+            match cache.check_listed(root, parent_node, leaf) {
+                Some(ChildDir::No) => return None,
+                Some(ChildDir::Yes) => {
+                    let parent_fd = cache.open_node(root, parent_node)?;
+                    disk::open_dir(parent_fd, leaf).ok()??
+                }
+                _ => {
+                    let parent_fd = cache.open_node(root, parent_node)?;
+                    #[cfg(target_os = "macos")]
+                    if !matches!(disk::stat(parent_fd, leaf), Ok(Some((What::Dir, _)))) {
+                        return None;
+                    }
+                    disk::open_dir(parent_fd, leaf).ok()??
+                }
+            }
+        };
+        self.scan_pushed_dir(path, leaf_fd)
+    }
+
+    fn resolve_parent(&self, cache: &mut PushesCache, parent: &str) -> PathState {
+        if parent.is_empty() {
+            return PathState::Dir(0);
+        }
+        if let Some(state) = &cache.last_state
+            && cache.last_parent == parent
+        {
+            return state.clone();
+        }
+        if let Some(state) = cache.by_path.get(parent).cloned() {
+            cache.set_last_parent(parent, &state);
+            return state;
+        }
+        let mut cur_node = 0usize;
+        let mut start = 0usize;
+        for (end, _) in parent.match_indices('/').chain(std::iter::once((parent.len(), "/"))) {
+            let seg = &parent[start..end];
+            let prefix = &parent[..end];
+            start = end + 1;
+            if seg.is_empty() || seg == "." || seg == ".." {
+                let state = PathState::None;
+                cache.by_path.insert(parent.into(), state.clone());
+                cache.set_last_parent(parent, &state);
+                return state;
+            }
+            if let Some(cached) = cache.by_path.get(prefix) {
+                match cached {
+                    PathState::Dir(next) => {
+                        cur_node = *next;
+                        continue;
+                    }
+                    other => {
+                        let state = other.clone();
+                        if prefix.len() < parent.len() {
+                            cache.by_path.insert(parent.into(), state.clone());
+                        }
+                        cache.set_last_parent(parent, &state);
+                        return state;
+                    }
+                }
+            }
+            let next_state = self.resolve_child_ancestor(cache, cur_node, prefix, seg);
+            cache.by_path.insert(prefix.into(), next_state.clone());
+            match next_state {
+                PathState::Dir(next) => cur_node = next,
+                other => {
+                    if prefix.len() < parent.len() {
+                        cache.by_path.insert(parent.into(), other.clone());
+                    }
+                    cache.set_last_parent(parent, &other);
+                    return other;
+                }
+            }
+        }
+        let state = PathState::Dir(cur_node);
+        cache.set_last_parent(parent, &state);
+        state
+    }
+
+    fn resolve_child_ancestor(&self, cache: &mut PushesCache, parent_node: usize, prefix: &str, seg: &str) -> PathState {
+        let root = self.root.as_fd();
+        if let Some(check) = cache.check_listed(root, parent_node, seg) {
+            match check {
+                ChildDir::Yes => {
+                    let Some(parent_fd) = cache.open_node(root, parent_node) else { return PathState::None };
+                    let Ok(Some(child_fd)) = disk::open_dir(parent_fd, seg) else { return PathState::None };
+                    let id = cache.push_node(parent_node, seg, child_fd);
+                    return PathState::Dir(id);
+                }
+                ChildDir::No => {
+                    if !runs_as_a_link(prefix) || !self.is_hidden(prefix) {
+                        return PathState::None;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                ChildDir::Unknown => {}
+            }
+        }
+        let Some(parent_fd) = cache.open_node(root, parent_node) else { return PathState::None };
+        match disk::stat(parent_fd, seg) {
+            Ok(Some((What::Dir, _))) => {
+                let Ok(Some(child_fd)) = disk::open_dir(parent_fd, seg) else { return PathState::None };
+                let id = cache.push_node(parent_node, seg, child_fd);
+                PathState::Dir(id)
+            }
+            Ok(Some(_)) => {
+                if self.is_hidden(prefix) && runs_as_a_link(prefix) {
+                    PathState::Blocked(prefix.into())
+                } else {
+                    PathState::None
+                }
+            }
+            _ => PathState::None,
+        }
+    }
+
+    /// Walks an existing directory at `path` in exact LIFO DFS order while stepping through
+    /// `self.index.files()` in lockstep and closing finished parent fds before descending.
+    fn scan_pushed_dir(&self, path: &str, first_fd: OwnedFd) -> Option<String> {
+        let has_waits = !self.waits.is_empty();
+        let mut left = MOST_HIDDEN;
+        let mut path_buf = String::with_capacity(path.len() + 64);
+        path_buf.push_str(path);
+        let mut stack: Vec<ScanFrame<'_>> = Vec::new();
+        let mut cur_fd = first_fd;
+        let mut cur_known = self.index.files().dir(path);
+
+        loop {
+            let dir_len = path_buf.len();
+            let mut subdirs = Vec::new();
+            for (raw_name, what, _) in disk::list(cur_fd.as_fd()).unwrap_or_default() {
+                if matches!(what, What::Dir) {
+                    if let Ok(name) = String::from_utf8(raw_name)
+                        && !matches!(name.as_str(), "." | "..")
+                    {
+                        subdirs.push(name);
+                    }
+                    continue;
+                }
+                let Ok(name) = std::str::from_utf8(&raw_name) else { continue };
+                let in_index = cur_known.is_some_and(|dir| dir.files.get(name).is_some_and(|entry| *entry != Entry::default()));
+                if in_index {
+                    continue;
+                }
+                path_buf.push('/');
+                path_buf.push_str(name);
+                if has_waits && self.waits.contains_key(path_buf.as_str()) {
+                    path_buf.truncate(dir_len);
+                    continue;
+                }
+                left -= 1;
+                if left == 0 || runs_as_a_link(&path_buf) {
+                    return Some(path_buf);
+                }
+                path_buf.truncate(dir_len);
+            }
+            if !subdirs.is_empty() {
+                stack.push(ScanFrame { fd: cur_fd, dir_len, known: cur_known, subdirs });
+            }
+
+            loop {
+                let frame = stack.last_mut()?;
+                let Some(child) = frame.subdirs.pop() else {
+                    stack.pop();
+                    continue;
+                };
+                let parent_dir_len = frame.dir_len;
+                let child_known = frame.known.and_then(|dir| dir.dirs.get(child.as_str()));
+                let opened = disk::open_dir(frame.fd.as_fd(), &child);
+                if frame.subdirs.is_empty() {
+                    stack.pop();
+                }
+                if let Ok(Some(next_fd)) = opened {
+                    path_buf.truncate(parent_dir_len);
+                    path_buf.push('/');
+                    path_buf.push_str(&child);
+                    cur_fd = next_fd;
+                    cur_known = child_known;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Fallback for empty or leading/trailing-slash paths, preserving exact verbatim behavior.
+    #[cold]
+    fn pushes_away_verbatim(&self, path: &str) -> Option<String> {
         let mut way = Way::new(self.root.as_fd());
         for (end, _) in path.match_indices('/') {
             let Ok(Some((dir, name))) = way.to(&path[..end]) else { return None };
             match disk::stat(dir, name) {
                 Ok(Some((What::Dir, _))) => {}
-                Ok(Some(_)) => return Some(path[..end].to_string()).filter(|above| is_hidden(above) && runs_as_a_link(above)),
+                Ok(Some(_)) => return Some(path[..end].to_string()).filter(|above| self.is_hidden(above) && runs_as_a_link(above)),
                 _ => return None,
             }
         }
@@ -225,7 +631,7 @@ impl Locked<'_> {
                 let below = format!("{dir}/{name}");
                 if matches!(what, What::Dir) {
                     todo.push(below);
-                } else if is_hidden(&below) {
+                } else if self.is_hidden(&below) {
                     left -= 1;
                     if left == 0 || runs_as_a_link(&below) {
                         return Some(below);
@@ -249,6 +655,7 @@ impl Locked<'_> {
     /// A new directory gets what the person's folder still has, while that waits for a yes.
     pub fn bring_guards(&mut self, guards: Waits) -> Result<()> {
         let Some(other) = self.folder.other.as_deref().filter(|_| !guards.is_empty()) else { return Ok(()) };
+        self.invalidate_read_cache();
         let (root, mut waits) = (disk::open_root(other)?, self.waits.clone());
         waits.extend(guards.clone());
         self.write_waits(waits)?;
@@ -261,6 +668,7 @@ impl Locked<'_> {
                 disk::create(dir, name, file.kind, &data)?;
             }
         }
+        self.invalidate_read_cache();
         Ok(())
     }
 
@@ -351,6 +759,7 @@ impl Locked<'_> {
         }
         self.write_waits(waits)?;
         self.index.learn(&change);
+        self.invalidate_read_cache();
         Ok(())
     }
 
@@ -443,6 +852,7 @@ impl Locked<'_> {
             crate::step()?;
             self.own.write(LIST, &list).map_err(|e| disk_error(&self.folder.state, e.into()))?;
             self.waits = waits;
+            self.pushes_cache.get_mut().clear();
         }
         Ok(())
     }
