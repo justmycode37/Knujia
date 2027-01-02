@@ -9,7 +9,7 @@ use super::*;
 use crate::db::Db;
 use crate::project::Project;
 use knujia_core::diff::MAX_TEXT;
-use knujia_core::objects::{Delta, portion};
+use knujia_core::objects::{Delta, PORTION};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -67,23 +67,26 @@ pub struct Index {
     db: RwLock<Db>,
     /// Only one at a time brings it up to date. The others take it as it is.
     busy: Mutex<()>,
+    /// Cached tree diff `(from, to, deltas)` kept across sliced catch-up calls.
+    pending: Mutex<Option<(Hash, Hash, Vec<Delta>)>>,
     #[cfg(test)]
     diff_calls: std::sync::atomic::AtomicUsize,
 }
 
-/// Files that are read in one go.
-const BATCH: usize = 100;
+/// Files that are read in one go (still bounded in memory by [`PORTION`]).
+const BATCH: usize = 1000;
 /// So many new files come when a project is brought in.
 const MANY: usize = 5000;
 
 impl Index {
     pub fn open(project: &Path) -> Result<Index> {
         let path = project.with_extension("index");
-        let db = Db::open(&path, STEPS).or_else(|_| anew(&path))?;
+        let db = Db::open_derived(&path, STEPS).or_else(|_| anew(&path))?;
         Ok(Index {
             path,
             db: RwLock::new(db),
             busy: Mutex::default(),
+            pending: Mutex::default(),
             #[cfg(test)]
             diff_calls: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -91,6 +94,7 @@ impl Index {
 
     /// Whatever is wrong with it, a new one is as good.
     fn repair(&self) -> Result<()> {
+        *self.pending.lock() = None;
         *self.db.write() = anew(&self.path)?;
         Ok(())
     }
@@ -130,42 +134,63 @@ impl Index {
         loop {
             if state.tree == state.to {
                 if state.to == head {
+                    *self.pending.lock() = None;
                     return Ok(());
                 }
                 (state.to, state.done) = (head, String::new());
             }
-            #[cfg(test)]
-            self.diff_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let deltas = project.read(|view| diff_trees(view, state.tree, state.to))?;
+            let cached = self.pending.lock().take().filter(|(from, to, _)| *from == state.tree && *to == state.to);
+            let deltas = match cached {
+                Some((_, _, deltas)) => deltas,
+                None => {
+                    #[cfg(test)]
+                    self.diff_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    project.read(|view| diff_trees(view, state.tree, state.to))?
+                }
+            };
             let mut left = &deltas[deltas.partition_point(|d| d.path <= state.done)..];
             while !left.is_empty() {
                 if Instant::now() > end {
+                    *self.pending.lock() = Some((state.tree, state.to, deltas));
                     return Ok(());
                 }
                 let texts = project.read(|view| {
-                    // What is too large for a text has no words, so nobody needs to load it.
-                    let size = |d: &Delta| Ok::<_, Error>(d.after.map(|file| view.size(file.hash)).transpose()?.filter(|size| *size <= MAX_TEXT as u64));
+                    let mut room = PORTION;
                     let mut texts = vec![];
-                    for d in portion(&left[..left.len().min(BATCH)], |d| Ok(size(d)?.unwrap_or(0)))? {
+                    for d in &left[..left.len().min(BATCH)] {
+                        // What is too large for a text has no words, so nobody needs to load it.
+                        let small = d.after.map(|file| view.size(file.hash)).transpose()?.filter(|&size| size <= MAX_TEXT as u64);
+                        let next = room.checked_sub(small.unwrap_or(0));
+                        if next.is_none() && !texts.is_empty() {
+                            break;
+                        }
                         let id: Option<i64> = view.value("SELECT id FROM paths WHERE path = ?1", (&d.path,))?;
-                        let text = d.after.map(|file| if size(d)?.is_some() { shown(view, file) } else { Ok(Arc::default()) }).transpose()?;
-                        texts.push((id, &*d.path, text));
+                        let text = id.and(d.after).map(|file| if small.is_some() { shown(view, file) } else { Ok(Arc::default()) }).transpose()?;
+                        texts.push((id, &*d.path, d.before.is_some(), text));
+                        let Some(rest) = next else { break };
+                        room = rest;
                     }
                     Ok(texts)
                 })?;
-                state.done = left[texts.len() - 1].path.clone();
-                left = &left[texts.len()..];
+                let taken = texts.len();
+                state.done = left[taken - 1].path.clone();
+                left = &left[taken..];
+                if left.is_empty() {
+                    state.tree = state.to;
+                }
                 let rows: Vec<_> = texts
                     .into_par_iter()
-                    .map_init(words::Words::default, |bag, (id, path, text)| {
-                        Some((row(Kind::File, id?), text.map(|text| file_words_with(bag, path, &text)).unwrap_or_default()))
+                    .map_init(words::Words::default, |bag, (id, path, replace, text)| {
+                        Some((row(Kind::File, id?), replace, text.map(|text| file_words_with(bag, path, &text)).unwrap_or_default()))
                     })
                     .flatten()
                     .collect();
                 self.write(&rows, state)?;
             }
-            state.tree = state.to;
-            self.write(&[], state)?;
+            if state.tree != state.to {
+                state.tree = state.to;
+                self.write(&[], state)?;
+            }
             if deltas.len() > MANY {
                 // Bringing together what was written bit by bit makes it a third smaller.
                 self.db.read().write(|db| Ok(db.execute("INSERT INTO words (words) VALUES ('optimize')", ()).map(drop)?))?;
@@ -185,7 +210,7 @@ impl Index {
                     .iter()
                     .map(|(_, id, text)| {
                         bag.push_text(text);
-                        (row(kind, *id), bag.finish(MOST_WORDS))
+                        (row(kind, *id), true, bag.finish(MOST_WORDS))
                     })
                     .collect();
                 self.write(&rows, state)?;
@@ -197,16 +222,19 @@ impl Index {
         Ok(())
     }
 
-    fn write(&self, rows: &[(i64, String)], state: &State) -> Result<()> {
+    fn write(&self, rows: &[(i64, bool, String)], state: &State) -> Result<()> {
         self.db.read().write(|db| {
-            let (mut delete, mut insert) = (db.prepare_cached("DELETE FROM words WHERE rowid = ?1")?, db.prepare_cached("INSERT INTO words (rowid, text) VALUES (?1, ?2)")?);
-            for (id, text) in rows {
-                delete.execute((id,))?;
+            let mut delete = db.prepare_cached("DELETE FROM words WHERE rowid = ?1")?;
+            let mut insert = db.prepare_cached("INSERT INTO words (rowid, text) VALUES (?1, ?2)")?;
+            for (id, replace, text) in rows {
+                if *replace {
+                    delete.execute((id,))?;
+                }
                 if !text.is_empty() {
                     insert.execute((id, text))?;
                 }
             }
-            db.execute("INSERT OR REPLACE INTO state (id, value) VALUES (1, ?1)", (Json(state),))?;
+            db.prepare_cached("INSERT OR REPLACE INTO state (id, value) VALUES (1, ?1)")?.execute((Json(state),))?;
             Ok(())
         })
     }
@@ -245,7 +273,7 @@ fn anew(path: &Path) -> Result<Db> {
             return Err(e.into());
         }
     }
-    Db::open(path, STEPS)
+    Db::open_derived(path, STEPS)
 }
 
 fn row(kind: Kind, id: i64) -> i64 {
@@ -505,8 +533,8 @@ mod tests {
     }
 
     fn apply_index_prod_sync(index: &Index) {
-        // Baseline uses `Db::open`, which in production sets FULL + checkpoint_fullfsync = 1.
-        index.db.read().set_sync("PRAGMA synchronous = FULL; PRAGMA checkpoint_fullfsync = 1;").unwrap();
+        // Applies the production durability pragmas of the index's `Db` (`NORMAL; checkpoint_fullfsync = 0`).
+        index.db.read().apply_prod_sync().unwrap();
     }
 
     #[test]
@@ -689,12 +717,58 @@ mod tests {
 
         // Compare final vocabulary against a single-shot rebuild via renew().
         let after_sliced = indexed_terms_for_kind(&project.index, Kind::File);
+        assert!(project.index.pending.lock().is_none(), "pending diff must be cleared once caught up");
         project.index.renew().unwrap();
         assert_eq!(project.index.tree().unwrap(), *EMPTY_TREE);
+        assert!(project.index.pending.lock().is_none());
         project.index.catch_up(&project, Duration::from_secs(10)).unwrap();
         assert_eq!(project.index.tree().unwrap(), t2);
         let after_renew = indexed_terms_for_kind(&project.index, Kind::File);
         assert_eq!(after_sliced, after_renew);
+    }
+
+    #[test]
+    fn pending_diff_cache_is_reused_across_slices_and_cleared_on_renew() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+
+        // 12 files of 2.5 MiB each (~30 MiB > PORTION=16 MiB) forces at least 2 batches.
+        let pad = " ".repeat(2_500_000);
+        let files: Vec<(String, Option<(FileKind, Vec<u8>)>)> = (0..12)
+            .map(|i| (format!("src/chunk_{i:02}.txt"), Some((FileKind::File, format!("marker_{i:02}\n{pad}").into_bytes()))))
+            .collect();
+        let borrowed: Vec<(&str, Option<(FileKind, Vec<u8>)>)> = files.iter().map(|(p, e)| (p.as_str(), e.clone())).collect();
+        let head = commit_files(&project, &borrowed);
+
+        project.index.diff_calls.store(0, Ordering::Relaxed);
+        // Pause mid-diff (first call processes batch 1 of 6 files, then times out before batch 2).
+        let mut slice = Duration::from_micros(500);
+        loop {
+            project.index.catch_up(&project, slice).unwrap();
+            let st = project.index.state().unwrap();
+            if st.tree == head {
+                break;
+            }
+            if !st.done.is_empty() {
+                assert!(project.index.pending.lock().is_some(), "paused catch_up must cache pending diff");
+                assert_eq!(project.index.diff_calls.load(Ordering::Relaxed), 1);
+                break;
+            }
+            slice = (slice * 2).min(Duration::from_secs(2));
+        }
+
+        // Resuming reuses the cached diff without calling diff_trees again.
+        catch_up_sliced(&project, Duration::from_millis(2));
+        assert_eq!(project.index.tree().unwrap(), head);
+        assert_eq!(project.index.diff_calls.load(Ordering::Relaxed), 1);
+        assert!(project.index.pending.lock().is_none(), "pending diff must be dropped on completion");
+
+        // Starting a partial rebuild and calling renew() must clear pending immediately.
+        project.index.renew().unwrap();
+        project.index.catch_up(&project, Duration::ZERO).unwrap();
+        assert!(project.index.pending.lock().is_some());
+        project.index.renew().unwrap();
+        assert!(project.index.pending.lock().is_none(), "renew() must invalidate pending diff");
     }
 
     #[test]
@@ -792,6 +866,70 @@ mod tests {
         assert_eq!(project.index.find(Kind::Task, &["new_task_title".into()], 10).unwrap(), vec![1]);
     }
 
+    /// Reference pre-optimization `Index::files` (BATCH=100, uncached `diff_trees`, duplicate
+    /// `size()`, unconditional `DELETE`, `ref_file_words`) for apples-to-apples benchmark runs.
+    fn ref_catch_up_sliced(index: &Index, project: &Project, initial_slice: Duration) -> (usize, usize) {
+        let head = project.read(|view| view.head()).unwrap().tree;
+        let mut calls = 0usize;
+        let mut diffs = 0usize;
+        let mut slice = initial_slice;
+        while index.tree().unwrap() != head {
+            let before = index.state().unwrap();
+            let end = Instant::now() + slice;
+            let mut state = before.clone();
+            loop {
+                if state.tree == state.to {
+                    if state.to == head {
+                        break;
+                    }
+                    (state.to, state.done) = (head, String::new());
+                }
+                diffs += 1;
+                let deltas = project.read(|view| diff_trees(view, state.tree, state.to)).unwrap();
+                let mut left = &deltas[deltas.partition_point(|d| d.path <= state.done)..];
+                let mut timed_out = false;
+                while !left.is_empty() {
+                    if Instant::now() > end {
+                        timed_out = true;
+                        break;
+                    }
+                    let texts = project
+                        .read(|view| {
+                            let size = |d: &Delta| Ok::<_, Error>(d.after.map(|file| view.size(file.hash)).transpose()?.filter(|size| *size <= MAX_TEXT as u64));
+                            let mut texts = vec![];
+                            for d in knujia_core::objects::portion(&left[..left.len().min(100)], |d| Ok(size(d)?.unwrap_or(0)))? {
+                                let id: Option<i64> = view.value("SELECT id FROM paths WHERE path = ?1", (&d.path,))?;
+                                let text = d.after.map(|file| if size(d)?.is_some() { shown(view, file) } else { Ok(Arc::default()) }).transpose()?;
+                                texts.push((id, &*d.path, text));
+                            }
+                            Ok(texts)
+                        })
+                        .unwrap();
+                    state.done = left[texts.len() - 1].path.clone();
+                    left = &left[texts.len()..];
+                    let rows: Vec<_> = texts
+                        .into_par_iter()
+                        .filter_map(|(id, path, text)| Some((row(Kind::File, id?), true, text.map(|text| ref_file_words(path, &text)).unwrap_or_default())))
+                        .collect();
+                    index.write(&rows, &state).unwrap();
+                }
+                if timed_out {
+                    break;
+                }
+                state.tree = state.to;
+                index.write(&[], &state).unwrap();
+            }
+            calls += 1;
+            let after = index.state().unwrap();
+            if after.tree == before.tree && after.to == before.to && after.done == before.done {
+                slice = (slice * 2).max(Duration::from_millis(1)).min(Duration::from_secs(5));
+            } else {
+                slice = initial_slice;
+            }
+        }
+        (calls, diffs)
+    }
+
     /// Reproducible `--release` benchmark for sliced `Index::catch_up` over 3,000 realistic files.
     /// Run: `cargo test -p knujia-hub --release --lib show::index::tests::bench_index_catch_up_3000_files_sliced -- --ignored --nocapture`
     #[test]
@@ -801,29 +939,40 @@ mod tests {
         let project = build_3000_file_project(dir.path());
         let head = project.read(|view| view.head()).unwrap().tree;
 
-        let mut samples = Vec::with_capacity(5);
-        let mut last_calls = 0;
-        let mut last_diffs = 0;
+        let mut ref_samples = Vec::with_capacity(5);
+        let mut opt_samples = Vec::with_capacity(5);
+        let (mut ref_calls, mut ref_diffs) = (0, 0);
+        let (mut opt_calls, mut opt_diffs) = (0, 0);
         for _ in 0..5 {
+            project.index.renew().unwrap();
+            project.cache.clear();
+            let start = Instant::now();
+            (ref_calls, ref_diffs) = ref_catch_up_sliced(&project.index, &project, Duration::from_millis(5));
+            ref_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(project.index.tree().unwrap(), head);
+
             project.index.renew().unwrap();
             project.cache.clear();
             project.index.diff_calls.store(0, Ordering::Relaxed);
             let start = Instant::now();
-            let calls = catch_up_sliced(&project, Duration::from_millis(5));
-            let elapsed = start.elapsed();
+            opt_calls = catch_up_sliced(&project, Duration::from_millis(5));
+            opt_samples.push(start.elapsed().as_secs_f64() * 1000.0);
             assert_eq!(project.index.tree().unwrap(), head);
             assert_eq!(project.index.find(Kind::File, &["unique_tag_2998".into()], 10).unwrap().len(), 1);
-            last_calls = calls;
-            last_diffs = project.index.diff_calls.load(Ordering::Relaxed);
-            samples.push(elapsed.as_secs_f64() * 1000.0);
+            opt_diffs = project.index.diff_calls.load(Ordering::Relaxed);
         }
-        samples.sort_by(f64::total_cmp);
+        ref_samples.sort_by(f64::total_cmp);
+        opt_samples.sort_by(f64::total_cmp);
         println!(
-            "bench_index_catch_up_3000_files_sliced (5ms slices, test sync): median={:.2}ms samples={:?} catch_up_calls={} diff_trees_calls={}",
-            samples[2],
-            samples.iter().map(|v| format!("{v:.2}ms")).collect::<Vec<_>>(),
-            last_calls,
-            last_diffs
+            "bench_index_catch_up_3000_files_sliced (5ms slices, test sync): ref_median={:.2}ms (calls={} diffs={}) opt_median={:.2}ms (calls={} diffs={}) speedup={:.2}x opt_samples={:?}",
+            ref_samples[2],
+            ref_calls,
+            ref_diffs,
+            opt_samples[2],
+            opt_calls,
+            opt_diffs,
+            ref_samples[2] / opt_samples[2],
+            opt_samples.iter().map(|v| format!("{v:.2}ms")).collect::<Vec<_>>(),
         );
     }
 
@@ -837,30 +986,42 @@ mod tests {
         let project = build_3000_file_project(dir.path());
         let head = project.read(|view| view.head()).unwrap().tree;
 
-        let mut samples = Vec::with_capacity(5);
-        let mut last_calls = 0;
-        let mut last_diffs = 0;
+        let mut ref_samples = Vec::with_capacity(5);
+        let mut opt_samples = Vec::with_capacity(5);
+        let (mut ref_calls, mut ref_diffs) = (0, 0);
+        let (mut opt_calls, mut opt_diffs) = (0, 0);
         for _ in 0..5 {
+            project.index.renew().unwrap();
+            project.index.db.read().apply_sync("PRAGMA synchronous = FULL; PRAGMA checkpoint_fullfsync = 1;").unwrap();
+            project.cache.clear();
+            let start = Instant::now();
+            (ref_calls, ref_diffs) = ref_catch_up_sliced(&project.index, &project, Duration::from_millis(5));
+            ref_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(project.index.tree().unwrap(), head);
+
             project.index.renew().unwrap();
             apply_index_prod_sync(&project.index);
             project.cache.clear();
             project.index.diff_calls.store(0, Ordering::Relaxed);
             let start = Instant::now();
-            let calls = catch_up_sliced(&project, Duration::from_millis(5));
-            let elapsed = start.elapsed();
+            opt_calls = catch_up_sliced(&project, Duration::from_millis(5));
+            opt_samples.push(start.elapsed().as_secs_f64() * 1000.0);
             assert_eq!(project.index.tree().unwrap(), head);
             assert_eq!(project.index.find(Kind::File, &["unique_tag_2998".into()], 10).unwrap().len(), 1);
-            last_calls = calls;
-            last_diffs = project.index.diff_calls.load(Ordering::Relaxed);
-            samples.push(elapsed.as_secs_f64() * 1000.0);
+            opt_diffs = project.index.diff_calls.load(Ordering::Relaxed);
         }
-        samples.sort_by(f64::total_cmp);
+        ref_samples.sort_by(f64::total_cmp);
+        opt_samples.sort_by(f64::total_cmp);
         println!(
-            "bench_index_catch_up_3000_files_prod_durability (5ms slices, prod sync): median={:.2}ms samples={:?} catch_up_calls={} diff_trees_calls={}",
-            samples[2],
-            samples.iter().map(|v| format!("{v:.2}ms")).collect::<Vec<_>>(),
-            last_calls,
-            last_diffs
+            "bench_index_catch_up_3000_files_prod_durability (5ms slices, prod sync): ref_median={:.2}ms (calls={} diffs={}) opt_median={:.2}ms (calls={} diffs={}) speedup={:.2}x opt_samples={:?}",
+            ref_samples[2],
+            ref_calls,
+            ref_diffs,
+            opt_samples[2],
+            opt_calls,
+            opt_diffs,
+            ref_samples[2] / opt_samples[2],
+            opt_samples.iter().map(|v| format!("{v:.2}ms")).collect::<Vec<_>>(),
         );
     }
 
@@ -879,22 +1040,31 @@ mod tests {
             }
             i += 1;
         }
-        let expected = ref_distinct(ref_of(&text));
-        let mut samples = Vec::with_capacity(5);
+        let mut ref_samples = Vec::with_capacity(5);
+        let mut opt_samples = Vec::with_capacity(5);
+        let mut expected = String::new();
         for _ in 0..5 {
             let start = Instant::now();
-            let got = words::distinct_joined(&text, MOST_WORDS);
-            let elapsed = start.elapsed();
-            assert_eq!(got, expected);
-            samples.push(elapsed.as_secs_f64() * 1000.0);
+            let got_ref = ref_distinct(ref_of(&text));
+            ref_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+
+            let start = Instant::now();
+            let got_opt = words::distinct_joined(&text, MOST_WORDS);
+            opt_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+
+            assert_eq!(got_opt, got_ref);
+            expected = got_ref;
         }
-        samples.sort_by(f64::total_cmp);
+        ref_samples.sort_by(f64::total_cmp);
+        opt_samples.sort_by(f64::total_cmp);
         println!(
-            "bench_words_tokenize_2mb ({} bytes, {} output bytes): median={:.2}ms samples={:?}",
+            "bench_words_tokenize_2mb ({} bytes, {} output bytes): ref_median={:.2}ms opt_median={:.2}ms speedup={:.2}x opt_samples={:?}",
             text.len(),
             expected.len(),
-            samples[2],
-            samples.iter().map(|v| format!("{v:.2}ms")).collect::<Vec<_>>()
+            ref_samples[2],
+            opt_samples[2],
+            ref_samples[2] / opt_samples[2],
+            opt_samples.iter().map(|v| format!("{v:.2}ms")).collect::<Vec<_>>()
         );
     }
 }
