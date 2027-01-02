@@ -1,37 +1,561 @@
 //! Nothing that an agent or a folder sends has a secret in it. Everything of theirs goes through here right
 //! before it leaves: files, what somebody says, why something lands, and what proves it.
 
-use crate::keeper::folders;
+use crate::local::{self, Config};
 use crate::project_of;
 use knujia_core::leaks::{Leaks, Value};
-use knujia_core::{Error, Result, err};
-use knujia_folder::secrets;
-use std::collections::BTreeSet;
+use knujia_core::{Error, Hash, Result, err};
+use knujia_folder::{Own, secrets};
+use rustix::fs::OFlags;
+use rustix::io::Errno;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 /// The home of the process that looks after all folders on this computer. Only that one can go to those of other
 /// projects without a question to the person, and all files go through it.
 pub static ALL: OnceLock<PathBuf> = OnceLock::new();
 
-/// What has to stay here, for somebody who works in `dir`. It is read every time: these are a few small files.
-pub fn leaks(dir: Option<&Path>) -> Result<Leaks> {
-    leaks_with_home(dir, ALL.get().map(PathBuf::as_path))
+/// Matches `knujia_folder::seals::MOST`: nobody has a larger sealed list.
+const SEALED_MOST: u64 = 16 << 20;
+/// Matches `knujia_folder::disk::settled`: wait past coarse filesystem clock ticks before trusting timestamps.
+const SETTLE_NS: i64 = 20_000_000;
+
+const MAX_PLACES: usize = 16;
+const MAX_DIRS: usize = 512;
+const MAX_ASSEMBLED: usize = 64;
+
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
+
+/// What has to stay here, for somebody who works in `dir`. Cached across calls and stat-validated
+/// against disk on every call so edits, replacements, deletions, and new projects are seen at once.
+pub fn leaks(dir: Option<&Path>) -> Result<Arc<Leaks>> {
+    leaks_for(dir, ALL.get().map(PathBuf::as_path), &[])
 }
 
-fn leaks_with_home(dir: Option<&Path>, home: Option<&Path>) -> Result<Leaks> {
+/// Like [`leaks`], plus `extra` `(path, text)` files no longer on disk (such as secrets just deleted
+/// in this directory).
+pub fn leaks_with(dir: Option<&Path>, extra: &[(String, Arc<[u8]>)]) -> Result<Arc<Leaks>> {
+    leaks_for(dir, ALL.get().map(PathBuf::as_path), extra)
+}
+
+#[cfg(test)]
+fn leaks_with_home(dir: Option<&Path>, home: Option<&Path>) -> Result<Arc<Leaks>> {
+    leaks_for(dir, home, &[])
+}
+
+fn leaks_for(dir: Option<&Path>, home: Option<&Path>, extra: &[(String, Arc<[u8]>)]) -> Result<Arc<Leaks>> {
     let own: BTreeSet<&Path> = dir.into_iter().chain(dir.and_then(project_of)).collect();
-    let mut leaks = Leaks::default();
-    for dir in &own {
-        secrets(dir)?.iter().for_each(|(path, text)| leaks.add(path, text));
-    }
-    for (dir, _) in home.map(folders).unwrap_or_default() {
-        if !own.contains(&*dir) {
-            // What is wrong in another project is said there.
-            secrets(&dir).unwrap_or_default().iter().for_each(|(path, text)| leaks.add(&dir.join(path).display().to_string(), text));
+    let other_dirs = home.map(resolve_places);
+    let other: Vec<&Path> = other_dirs.as_deref().unwrap_or_default().iter().map(PathBuf::as_path).filter(|dir| !own.contains(dir)).collect();
+
+    // Grab every cached `DirEntry` in one short lock so steady-state hits do not lock per project.
+    let (own_cached, other_cached) = {
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let tick = cache.tick();
+        let mut get = |dir: &Path| {
+            cache.dirs.get_mut(dir).map(|slot| {
+                slot.used = tick;
+                slot.value.clone()
+            })
+        };
+        let own_cached: Vec<Option<Arc<DirEntry>>> = own.iter().map(|dir| get(dir)).collect();
+        let other_cached: Vec<Option<Arc<DirEntry>>> = other.iter().map(|dir| get(dir)).collect();
+        (own_cached, other_cached)
+    };
+
+    let mut own_entries = Vec::with_capacity(own.len());
+    for (dir, cached) in own.iter().zip(own_cached) {
+        if let Some(entry) = resolve_dir(dir, cached, true)?
+            && !entry.entries.is_empty()
+        {
+            own_entries.push(entry);
         }
     }
+    let mut other_entries = Vec::with_capacity(other.len());
+    for (dir, cached) in other.iter().zip(other_cached) {
+        if let Some(entry) = resolve_dir(dir, cached, false)?
+            && !entry.entries.is_empty()
+        {
+            other_entries.push((dir, entry));
+        }
+    }
+
+    // Each `DirEntry::version` is globally unique per `(dir, entries)`, so version lists alone
+    // identify both the contributing directories and their exact byte contents.
+    let key = AssembledKey {
+        own: own_entries.iter().map(|entry| entry.version).collect(),
+        other: other_entries.iter().map(|(_, entry)| entry.version).collect(),
+        extra: extra.iter().map(|(path, text)| (path.clone(), Hash::of(text))).collect(),
+    };
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let tick = cache.tick();
+        if let Some(slot) = cache.assembled.get_mut(&key) {
+            slot.used = tick;
+            return Ok(slot.value.clone());
+        }
+    }
+    let mut leaks = Leaks::default();
+    for entry in &own_entries {
+        entry.entries.iter().for_each(|(path, text)| leaks.add(path, text));
+    }
+    for (dir, entry) in &other_entries {
+        entry.entries.iter().for_each(|(path, text)| leaks.add(&dir.join(path).display().to_string(), text));
+    }
+    extra.iter().for_each(|(path, text)| leaks.add(path, text));
+    let leaks = Arc::new(leaks);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let tick = cache.tick();
+    insert_bounded(&mut cache.assembled, MAX_ASSEMBLED, key, leaks.clone(), tick);
     Ok(leaks)
+}
+
+// --- Stat-validated cache ---
+
+#[derive(Default)]
+struct Cache {
+    clock: u64,
+    next_version: u64,
+    places: HashMap<(PathBuf, Option<PathBuf>), Slot<Arc<PlacesEntry>>>,
+    dirs: HashMap<PathBuf, Slot<Arc<DirEntry>>>,
+    assembled: HashMap<AssembledKey, Slot<Arc<Leaks>>>,
+}
+
+struct Slot<T> {
+    value: T,
+    used: u64,
+}
+
+impl Cache {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn alloc_version(&mut self) -> u64 {
+        self.next_version += 1;
+        self.next_version
+    }
+}
+
+fn insert_bounded<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, Slot<V>>, limit: usize, key: K, value: V, used: u64) {
+    map.insert(key, Slot { value, used });
+    if map.len() > limit {
+        let cutoff = map.values().map(|slot| slot.used).min().unwrap_or(0);
+        let mut evicted = false;
+        map.retain(|_, slot| {
+            if !evicted && slot.used == cutoff {
+                evicted = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    /// 0 = file, 1 = dir, 2 = symlink, 3 = other.
+    kind: u8,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    fn from_meta(meta: &fs::Metadata) -> FileStamp {
+        let ft = meta.file_type();
+        let kind = if ft.is_file() { 0 } else if ft.is_dir() { 1 } else if ft.is_symlink() { 2 } else { 3 };
+        FileStamp {
+            kind,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+
+    fn dir_id(&self) -> DirId {
+        DirId { dev: self.dev, ino: self.ino, mode: self.mode, uid: self.uid, gid: self.gid }
+    }
+
+    fn is_settled(&self, cutoff: (i64, i64)) -> bool {
+        self.mtime < cutoff && self.ctime < cutoff
+    }
+}
+
+/// Identity and permissions of a traversed directory, ignoring `mtime`/`ctime` so unrelated sibling
+/// edits in a project root or `.knujia/desk` do not invalidate cached secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirId {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl DirId {
+    fn from_meta(meta: &fs::Metadata) -> DirId {
+        DirId { dev: meta.dev(), ino: meta.ino(), mode: meta.mode(), uid: meta.uid(), gid: meta.gid() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathState<T> {
+    Present(T),
+    Missing,
+    Denied,
+    /// Symlink where a real directory is required, or an unexpected I/O error: never cached as a hit.
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Watch {
+    /// Directory checked with `lstat`, ignoring timestamps.
+    Dir(PathBuf, PathState<DirId>),
+    /// File, symlink, or non-directory entry checked with `lstat` (NOFOLLOW), including timestamps.
+    Lstat(PathBuf, PathState<FileStamp>),
+    /// Path checked with `stat` (following symlinks), matching `fs::read`/`fs::read_dir`.
+    Stat(PathBuf, PathState<FileStamp>),
+}
+
+impl Watch {
+    fn matches(&self) -> bool {
+        match self {
+            Watch::Dir(path, expected) => !matches!(expected, PathState::Other) && lstat_dir(path) == *expected,
+            Watch::Lstat(path, expected) => !matches!(expected, PathState::Other) && lstat_file(path) == *expected,
+            Watch::Stat(path, expected) => !matches!(expected, PathState::Other) && stat_follow(path) == *expected,
+        }
+    }
+
+    fn is_settled(&self, cutoff: (i64, i64)) -> bool {
+        match self {
+            Watch::Dir(_, PathState::Other) | Watch::Lstat(_, PathState::Other) | Watch::Stat(_, PathState::Other) => false,
+            Watch::Dir(_, _) => true,
+            Watch::Lstat(_, PathState::Present(stamp)) | Watch::Stat(_, PathState::Present(stamp)) => stamp.is_settled(cutoff),
+            Watch::Lstat(_, PathState::Missing | PathState::Denied) | Watch::Stat(_, PathState::Missing | PathState::Denied) => true,
+        }
+    }
+}
+
+fn settled_cutoff() -> (i64, i64) {
+    #[cfg(target_os = "linux")]
+    let clock = rustix::time::ClockId::RealtimeCoarse;
+    #[cfg(not(target_os = "linux"))]
+    let clock = rustix::time::ClockId::Realtime;
+    let now = rustix::time::clock_gettime(clock);
+    let (mut sec, mut nsec) = (now.tv_sec, now.tv_nsec - SETTLE_NS);
+    if nsec < 0 {
+        sec = sec.saturating_sub(1);
+        nsec += 1_000_000_000;
+    }
+    (sec, nsec)
+}
+
+fn stat_follow(path: &Path) -> PathState<FileStamp> {
+    match fs::metadata(path) {
+        Ok(meta) => PathState::Present(FileStamp::from_meta(&meta)),
+        Err(e) if e.kind() == ErrorKind::NotFound => PathState::Missing,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => PathState::Denied,
+        Err(_) => PathState::Other,
+    }
+}
+
+fn lstat_file(path: &Path) -> PathState<FileStamp> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => PathState::Present(FileStamp::from_meta(&meta)),
+        Err(e) if e.kind() == ErrorKind::NotFound => PathState::Missing,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => PathState::Denied,
+        Err(_) => PathState::Other,
+    }
+}
+
+fn lstat_dir(path: &Path) -> PathState<DirId> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => PathState::Present(DirId::from_meta(&meta)),
+        Ok(_) => PathState::Other,
+        Err(e) if e.kind() == ErrorKind::NotFound => PathState::Missing,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => PathState::Denied,
+        Err(_) => PathState::Other,
+    }
+}
+
+fn watches_match(watches: &[Watch]) -> bool {
+    watches.iter().all(Watch::matches)
+}
+
+fn all_settled(watches: &[Watch], cutoff: (i64, i64)) -> bool {
+    watches.iter().all(|w| w.is_settled(cutoff))
+}
+
+// --- Layer 1: registered project folders ---
+
+struct PlacesEntry {
+    watches: Vec<Watch>,
+    settled: bool,
+    dirs: Arc<[PathBuf]>,
+}
+
+fn resolve_places(home: &Path) -> Arc<[PathBuf]> {
+    let key_home = local::home().ok();
+    let cache_key = (home.to_path_buf(), key_home.clone());
+    let cached = {
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let tick = cache.tick();
+        cache.places.get_mut(&cache_key).map(|slot| {
+            slot.used = tick;
+            slot.value.clone()
+        })
+    };
+    if let Some(entry) = cached
+        && entry.settled
+        && watches_match(&entry.watches)
+    {
+        return entry.dirs.clone();
+    }
+    let entry = Arc::new(load_places(home, key_home.as_deref()));
+    let dirs = entry.dirs.clone();
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let tick = cache.tick();
+    insert_bounded(&mut cache.places, MAX_PLACES, cache_key, entry, tick);
+    dirs
+}
+
+fn load_places(home: &Path, key_home: Option<&Path>) -> PlacesEntry {
+    let cutoff = settled_cutoff();
+    let mut watches = Vec::new();
+    let mut has_mark_key = false;
+    if let Some(kh) = key_home {
+        let mark_path = kh.join("mark.json");
+        let mark_state = stat_follow(&mark_path);
+        if matches!(mark_state, PathState::Present(_)) {
+            has_mark_key = fs::read(&mark_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok())
+                .and_then(|map| map.get("key")?.as_str().map(|_| ()))
+                .is_some();
+        }
+        watches.push(Watch::Stat(mark_path, mark_state));
+    }
+
+    let places_dir = home.join("places");
+    let places_state = stat_follow(&places_dir);
+    let places_present = matches!(places_state, PathState::Present(s) if s.kind == 1);
+    watches.push(Watch::Stat(places_dir.clone(), places_state));
+
+    let mut dirs = Vec::new();
+    if places_present {
+        let mut place_paths: Vec<PathBuf> = fs::read_dir(&places_dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        place_paths.sort_unstable();
+        let mut raw_dirs = Vec::new();
+        for path in place_paths {
+            let state = stat_follow(&path);
+            watches.push(Watch::Stat(path.clone(), state));
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(dir) = serde_json::from_slice::<PathBuf>(&bytes)
+            {
+                raw_dirs.push(dir);
+            }
+        }
+        let mut seen = HashSet::new();
+        for dir in raw_dirs {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let own = dir.join(".knujia");
+            let own_state = lstat_dir(&own);
+            let own_is_dir = matches!(own_state, PathState::Present(_));
+            watches.push(Watch::Dir(own.clone(), own_state));
+            if own_is_dir {
+                let cfg = own.join("config.json");
+                watches.push(Watch::Lstat(cfg.clone(), lstat_file(&cfg)));
+            }
+            // Without a key in `mark.json`, `Config::read` falls back to checking `note("places", dir)`.
+            if !has_mark_key
+                && let Some(kh) = key_home
+                && kh != home
+            {
+                let note = kh.join("places").join(&Hash::of(dir.as_os_str().as_encoded_bytes()).to_string()[..16]);
+                watches.push(Watch::Stat(note.clone(), stat_follow(&note)));
+            }
+            if Config::read(&dir).ok().flatten().is_some() {
+                dirs.push(dir);
+            }
+        }
+    }
+    let settled = watches_match(&watches) && all_settled(&watches, cutoff);
+    PlacesEntry { watches, settled, dirs: Arc::from(dirs) }
+}
+
+// --- Layer 2: per-directory secrets ---
+
+struct DirEntry {
+    watches: Vec<Watch>,
+    settled: bool,
+    version: u64,
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+fn resolve_dir(dir: &Path, cached: Option<Arc<DirEntry>>, propagate_err: bool) -> Result<Option<Arc<DirEntry>>> {
+    if let Some(entry) = cached
+        && entry.settled
+        && watches_match(&entry.watches)
+    {
+        return Ok(Some(entry));
+    }
+    let cutoff = settled_cutoff();
+    let watches = probe_dir_watches(dir);
+    let entries = match secrets(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            CACHE.lock().unwrap_or_else(PoisonError::into_inner).dirs.remove(dir);
+            return if propagate_err { Err(e) } else { Ok(None) };
+        }
+    };
+    let settled = watches_match(&watches) && all_settled(&watches, cutoff);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let tick = cache.tick();
+    let version = match cache.dirs.get(dir) {
+        Some(old) if old.value.entries == entries => old.value.version,
+        _ => cache.alloc_version(),
+    };
+    let entry = Arc::new(DirEntry { watches, settled, version, entries });
+    insert_bounded(&mut cache.dirs, MAX_DIRS, dir.to_path_buf(), entry.clone(), tick);
+    Ok(Some(entry))
+}
+
+fn probe_dir_watches(root: &Path) -> Vec<Watch> {
+    let mut watches = Vec::new();
+    let knujia = root.join(".knujia");
+    let desk = knujia.join("desk");
+    for dir in [root, &knujia, &desk] {
+        let state = lstat_dir(dir);
+        let is_dir = matches!(state, PathState::Present(_));
+        watches.push(Watch::Dir(dir.to_path_buf(), state));
+        if !is_dir {
+            return watches;
+        }
+    }
+    let sealed_path = desk.join("sealed");
+    let sealed_state = lstat_file(&sealed_path);
+    match sealed_state {
+        PathState::Missing | PathState::Denied => {
+            watches.push(Watch::Lstat(sealed_path, sealed_state));
+            return watches;
+        }
+        PathState::Present(stamp) if stamp.kind == 0 => {
+            watches.push(Watch::Lstat(sealed_path.clone(), PathState::Present(stamp)));
+        }
+        _ => {
+            watches.push(Watch::Lstat(sealed_path, PathState::Other));
+            return watches;
+        }
+    }
+    let paths = match read_sealed_paths(root) {
+        Ok(Some(paths)) => paths,
+        Ok(None) => return watches,
+        Err(_) => {
+            watches.push(Watch::Lstat(sealed_path, PathState::Other));
+            return watches;
+        }
+    };
+    let mut dir_reached: HashMap<PathBuf, bool> = HashMap::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    for path in paths {
+        // Matches `knujia_folder::disk::Way::to` component-for-component without letting a leading `/` escape `root`.
+        if path.split('/').any(|part| matches!(part, "." | "..")) {
+            continue;
+        }
+        let (above, name) = path.rsplit_once('/').unwrap_or(("", &path));
+        if name.is_empty() {
+            continue;
+        }
+        let mut cur = root.to_path_buf();
+        let mut reached = true;
+        for part in above.split('/').filter(|part| !part.is_empty()) {
+            cur.push(part);
+            let is_dir = *dir_reached.entry(cur.clone()).or_insert_with(|| match lstat_file(&cur) {
+                PathState::Present(stamp) if stamp.kind == 1 => {
+                    watches.push(Watch::Dir(cur.clone(), PathState::Present(stamp.dir_id())));
+                    true
+                }
+                PathState::Present(stamp) => {
+                    watches.push(Watch::Lstat(cur.clone(), PathState::Present(stamp)));
+                    false
+                }
+                PathState::Missing => {
+                    watches.push(Watch::Dir(cur.clone(), PathState::Missing));
+                    false
+                }
+                PathState::Denied => {
+                    watches.push(Watch::Dir(cur.clone(), PathState::Denied));
+                    false
+                }
+                PathState::Other => {
+                    watches.push(Watch::Dir(cur.clone(), PathState::Other));
+                    false
+                }
+            });
+            if !is_dir {
+                reached = false;
+                break;
+            }
+        }
+        if reached {
+            cur.push(name);
+            if seen_files.insert(cur.clone()) {
+                watches.push(Watch::Lstat(cur.clone(), lstat_file(&cur)));
+            }
+        }
+    }
+    watches
+}
+
+fn read_sealed_paths(root: &Path) -> std::result::Result<Option<BTreeSet<String>>, Errno> {
+    let own = match Own::open(root, Path::new(".knujia/desk")) {
+        Err(Errno::NOENT | Errno::ACCESS | Errno::PERM) => return Ok(None),
+        own => own?,
+    };
+    let mut text = String::new();
+    match own.file("sealed", OFlags::RDONLY) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Ok(file) => {
+            if file.take(SEALED_MOST + 1).read_to_string(&mut text).is_err() || text.len() as u64 > SEALED_MOST {
+                return Err(Errno::INVAL);
+            }
+        }
+        Err(_) => return Err(Errno::INVAL),
+    }
+    let mut paths = BTreeSet::new();
+    for line in text.lines() {
+        let Some(path) = line.splitn(3, ' ').nth(2) else { return Err(Errno::INVAL) };
+        paths.insert(path.to_string());
+    }
+    Ok(Some(paths))
+}
+
+// --- Layer 3: assembled `Arc<Leaks>` key ---
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AssembledKey {
+    own: Vec<u64>,
+    other: Vec<u64>,
+    extra: Vec<(String, Hash)>,
 }
 
 /// `what` has a secret in it.

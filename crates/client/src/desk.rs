@@ -3,7 +3,7 @@
 use crate::checks::{self, next};
 use crate::connection::{Connection, LATE, QUIET, at_once, is_away, new_id};
 use crate::gate::{Asks, Gate};
-use crate::guard::{gives_away, leaks};
+use crate::guard::{gives_away, leaks, leaks_with};
 use crate::keeper::agents;
 use crate::keys::{keys, names};
 use crate::later::{Kept, Later, drop_named, named_in};
@@ -524,7 +524,7 @@ impl Desk {
                 if is_hidden(&root.canonicalize()?, &real) && media(&data).is_none() {
                     return Err(err!("private", "{side} is in a hidden folder outside of the project, where programs keep keys, so only pictures and clips are shown from there.").next("Say in words what matters about it, without what is secret."));
                 }
-                self.stays_here(&self.leaks()?, side, &data)?;
+                self.stays_here(&*self.leaks()?, side, &data)?;
                 let hash = Hash::of(&data);
                 self.later.add_file(id, hash, &data)?;
                 sides.push(format!("{side}@{hash}"));
@@ -692,10 +692,9 @@ impl Desk {
     }
 
     /// What may not leave this computer.
-    fn leaks(&self) -> Result<Leaks> {
-        let mut leaks = leaks(Some(self.folder.root()))?;
-        self.gone.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|((path, _), text)| leaks.add(path, text));
-        Ok(leaks)
+    fn leaks(&self) -> Result<Arc<Leaks>> {
+        let gone: Vec<_> = self.gone.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|((path, _), text)| (path.clone(), text.clone())).collect();
+        if gone.is_empty() { leaks(Some(self.folder.root())) } else { leaks_with(Some(self.folder.root()), &gone) }
     }
 
     fn stays_here(&self, leaks: &Leaks, what: &str, body: &[u8]) -> Result<()> {
@@ -919,7 +918,7 @@ impl Desk {
 
     /// The only way out for whatever an agent or a folder has to say.
     fn post(&self, what: &str, headers: &str, body: &[u8], wait: Option<Duration>) -> Result<Vec<u8>> {
-        self.stays_here(&self.leaks()?, SENT, body)?;
+        self.stays_here(&*self.leaks()?, SENT, body)?;
         self.link.post_within(wait, &format!("p/{}/{what}", self.project), headers, body)
     }
 }
