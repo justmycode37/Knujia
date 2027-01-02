@@ -12,9 +12,66 @@ pub struct Hunk {
     pub b: Range<usize>,
 }
 
+/// Returns a mask with bit `8*k + 7` set iff byte `k` of `word` is `b'\n'`, with no cross-byte
+/// borrows/carries for any byte values (including `\n\x0b`).
+#[inline(always)]
+fn newline_mask(word: u64) -> u64 {
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    const MASK7F: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ NL;
+    !((x & MASK7F).wrapping_add(MASK7F) | x) & HI
+}
+
 /// Splits a text into lines that keep their line breaks, so joining them gives the text back.
 pub fn lines(text: &[u8]) -> Vec<&[u8]> {
-    text.split_inclusive(|c| *c == b'\n').collect()
+    if text.is_empty() {
+        return vec![];
+    }
+    // Sample up to 4 KiB to pre-size the output Vec and avoid reallocations on large files.
+    let sample_len = text.len().min(4096);
+    let (sample_chunks, sample_rem) = text[..sample_len].as_chunks::<8>();
+    let mut sample_nl = 0usize;
+    for chunk in sample_chunks {
+        sample_nl += newline_mask(u64::from_le_bytes(*chunk)).count_ones() as usize;
+    }
+    for &b in sample_rem {
+        sample_nl += usize::from(b == b'\n');
+    }
+    let cap = if sample_len == text.len() {
+        sample_nl + usize::from(text[text.len() - 1] != b'\n')
+    } else {
+        let est = ((sample_nl + 1) as u64).saturating_mul(text.len() as u64) / (sample_len as u64);
+        let est = est as usize;
+        est.saturating_add(est >> 3).saturating_add(16).min(text.len())
+    };
+
+    let mut out = Vec::with_capacity(cap);
+    let (chunks, rem) = text.as_chunks::<8>();
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let mut mask = newline_mask(u64::from_le_bytes(*chunk));
+        while mask != 0 {
+            let nl = offset.wrapping_add((mask.trailing_zeros() >> 3) as usize);
+            let next = nl.wrapping_add(1);
+            out.push(&text[start..next]);
+            start = next;
+            mask &= mask.wrapping_sub(1);
+        }
+        offset = offset.wrapping_add(8);
+    }
+    for (i, &b) in rem.iter().enumerate() {
+        if b == b'\n' {
+            let next = offset.wrapping_add(i).wrapping_add(1);
+            out.push(&text[start..next]);
+            start = next;
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
 }
 
 /// Whatever is larger is data.
@@ -182,7 +239,7 @@ pub fn hunks<T: Eq + Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
     if a.is_empty() && b.is_empty() {
         return vec![];
     }
-    if a.is_empty() || b.is_empty() || a.len() >= u32::MAX as usize || b.len() >= u32::MAX as usize {
+    if a.is_empty() || b.is_empty() || a.len() >= i32::MAX as usize || b.len() >= i32::MAX as usize {
         return compact_hunks(orig_a, orig_b, vec![Hunk { a: head..head + a.len(), b: head..head + b.len() }]);
     }
     if a.len() == 1 {
@@ -201,7 +258,15 @@ pub fn hunks<T: Eq + Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
     }
 
     let (k0, k1) = random_keys();
-    let cap = (a.len() + (a.len() >> 1) + 4).next_power_of_two().max(16);
+    let Some(cap) = a
+        .len()
+        .checked_add(a.len() >> 1)
+        .and_then(|n| n.checked_add(4))
+        .and_then(usize::checked_next_power_of_two)
+    else {
+        return compact_hunks(orig_a, orig_b, vec![Hunk { a: head..head + a.len(), b: head..head + b.len() }]);
+    };
+    let cap = cap.max(16);
     let mask = cap - 1;
     let mut table = vec![Slot { tag: 0, id_plus_1: 0 }; cap];
     let mut meta: Vec<Meta> = Vec::with_capacity(a.len());
@@ -214,12 +279,12 @@ pub fn hunks<T: Eq + Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
             let slot = table[idx];
             if slot.id_plus_1 == 0 {
                 let id = meta.len() as u32;
-                table[idx] = Slot { tag, id_plus_1: id + 1 };
+                table[idx] = Slot { tag, id_plus_1: id.wrapping_add(1) };
                 meta.push(Meta { pos_a: i as u32, pos_b: 0, in_a: 1, in_b: 0 });
                 break id;
             }
             if slot.tag == tag {
-                let id = slot.id_plus_1 - 1;
+                let id = slot.id_plus_1.wrapping_sub(1);
                 let m = &mut meta[id as usize];
                 if a[m.pos_a as usize] == line {
                     m.in_a = m.in_a.wrapping_add(1);
@@ -240,7 +305,7 @@ pub fn hunks<T: Eq + Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
             m.pos_b = j as u32;
             m.in_b = m.in_b.wrapping_add(1);
             b_ids.push(id);
-            pred += 1;
+            pred = pred.wrapping_add(1);
             continue;
         }
         let h = hash_val(k0, k1, &line);
@@ -252,15 +317,15 @@ pub fn hunks<T: Eq + Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
                 break NO_MATCH;
             }
             if slot.tag == tag {
-                let id = slot.id_plus_1 - 1;
+                let id = slot.id_plus_1.wrapping_sub(1);
                 let m = &mut meta[id as usize];
                 if a[m.pos_a as usize] == line {
                     m.pos_b = j as u32;
                     m.in_b = m.in_b.wrapping_add(1);
                     if m.in_a == 1 {
-                        pred = m.pos_a as usize + 1;
-                    } else if pred + 1 < a.len() && a_ids[pred + 1] == id {
-                        pred += 2;
+                        pred = (m.pos_a as usize).wrapping_add(1);
+                    } else if pred.wrapping_add(1) < a.len() && a_ids[pred.wrapping_add(1)] == id {
+                        pred = pred.wrapping_add(2);
                     }
                     break id;
                 }
@@ -270,7 +335,19 @@ pub fn hunks<T: Eq + Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
         b_ids.push(id);
     }
 
-    let mut differ = Differ { a: &a_ids, b: &b_ids, meta: &meta, seen: vec![], epoch: 0, hunks: vec![], at: (0, 0) };
+    let mut differ = Differ {
+        a: &a_ids,
+        b: &b_ids,
+        meta: &meta,
+        seen: vec![],
+        epoch: 0,
+        myers_vf: vec![],
+        myers_vb: vec![],
+        myers_trace: vec![],
+        myers_out: vec![],
+        hunks: vec![],
+        at: (0, 0),
+    };
     differ.walk(0..a_ids.len(), 0..b_ids.len(), DEEPEST);
     differ.same(a_ids.len(), b_ids.len(), 0);
     let shift = |r: Range<usize>| r.start + head..r.end + head;
@@ -320,6 +397,11 @@ struct Differ<'a> {
     /// Flat per-ID scratch table reused across sub-range anchor searches.
     seen: Vec<Seen>,
     epoch: u32,
+    /// Reusable flat scratch buffers for small-d unidirectional and large-d bidirectional Myers.
+    myers_vf: Vec<i32>,
+    myers_vb: Vec<i32>,
+    myers_trace: Vec<i32>,
+    myers_out: Vec<(usize, usize)>,
     hunks: Vec<Hunk>,
     /// Everything before this is settled.
     at: (usize, usize),
@@ -328,9 +410,25 @@ struct Differ<'a> {
 /// Past this many edits Myers gives up, and the range counts as replaced.
 const MAX_EDITS: usize = 1500;
 
+/// Up to this many edits Myers uses a single L1-resident flat trace buffer with exact
+/// unidirectional tie-breaking; larger ranges up to `MAX_EDITS` use linear-space bidirectional Myers.
+const SMALL_D: usize = 64;
+
 /// How often a range between two anchors is searched for more of them. A text can be written so that every
 /// range has just one, and a stack that is full ends the whole process.
 const DEEPEST: usize = 50;
+
+struct MiddleSnake {
+    left_a: Range<usize>,
+    left_b: Range<usize>,
+    left_d: usize,
+    snake_a: usize,
+    snake_b: usize,
+    snake_len: usize,
+    right_a: Range<usize>,
+    right_b: Range<usize>,
+    right_d: usize,
+}
 
 impl Differ<'_> {
     /// Notes that `len` lines from here on are the same. Comes in order.
@@ -358,9 +456,7 @@ impl Differ<'_> {
                 vec![]
             };
             if anchors.is_empty() {
-                for (x, y) in self.myers(a.clone(), b.clone()) {
-                    self.same(x, y, 1);
-                }
+                self.myers(a.clone(), b.clone());
             } else {
                 let (mut from_a, mut from_b) = (a.start, b.start);
                 let mut idx = 0;
@@ -416,12 +512,18 @@ impl Differ<'_> {
     /// Root-level unique anchors directly from interned `meta` (already ordered by `a`).
     fn anchors_root(&self) -> Vec<(u32, u32)> {
         let mut pairs = Vec::with_capacity(self.meta.len().min(self.b.len()));
+        let mut prev_b = 0u32;
+        let mut monotonic = true;
         for m in self.meta {
             if m.in_a == 1 && m.in_b == 1 {
+                if !pairs.is_empty() && m.pos_b <= prev_b {
+                    monotonic = false;
+                }
+                prev_b = m.pos_b;
                 pairs.push((m.pos_a, m.pos_b));
             }
         }
-        lis(pairs)
+        if monotonic { pairs } else { lis(pairs) }
     }
 
     /// The longest run of lines, in the same order on both sides, that appear exactly once on each.
@@ -464,31 +566,380 @@ impl Differ<'_> {
         lis(pairs)
     }
 
-    /// The matching lines of a shortest edit script, or none if the ranges are too different.
-    fn myers(&self, a: Range<usize>, b: Range<usize>) -> Vec<(usize, usize)> {
-        let (x_len, y_len) = (a.len() as isize, b.len() as isize);
-        let max = (a.len() + b.len()).min(MAX_EDITS) as isize;
-        // `far[k]` is how far down the old side the diagonal `k` has come. Each step looks at its
-        // neighbours, so what it was before the step is kept to find the way back.
-        let mid = max + 1;
-        let mut far = vec![0i32; 2 * max as usize + 3];
-        let mut trace: Vec<Vec<i32>> = vec![];
-        for d in 0..=max {
-            trace.push(far[(mid - d - 1) as usize..=(mid + d + 1) as usize].to_vec());
-            for k in (-d..=d).step_by(2) {
-                let at = |k: isize| far[(mid + k) as usize] as isize;
-                let down = k == -d || (k != d && at(k - 1) < at(k + 1));
-                let mut x = if down { at(k + 1) } else { at(k - 1) + 1 };
-                while x < x_len && x - k < y_len && self.a[a.start + x as usize] == self.b[b.start + (x - k) as usize] {
-                    x += 1;
+    /// Emits the matching lines of a shortest edit script, or none if the ranges are too different.
+    fn myers(&mut self, a: Range<usize>, b: Range<usize>) {
+        if a.is_empty() || b.is_empty() || (a.len() == 1 && b.len() == 1) {
+            return;
+        }
+        let max_d = (a.len() + b.len()).min(MAX_EDITS);
+        if a.len() == 1 {
+            if b.len() - 1 <= max_d {
+                let id = self.a[a.start];
+                if self.meta[id as usize].in_b > 0
+                    && let Some(off) = self.b[b.clone()].iter().position(|&x| x == id)
+                {
+                    self.same(a.start, b.start + off, 1);
                 }
-                far[(mid + k) as usize] = x as i32;
-                if x >= x_len && x - k >= y_len {
-                    return way_back(&trace, x, x - k).into_iter().map(|(x, y)| (a.start + x, b.start + y)).collect();
+            }
+            return;
+        }
+        if b.len() == 1 {
+            if a.len() - 1 <= max_d {
+                let id = self.b[b.start];
+                if id != NO_MATCH
+                    && let Some(off) = self.a[a.clone()].iter().position(|&x| x == id)
+                {
+                    self.same(a.start + off, b.start, 1);
+                }
+            }
+            return;
+        }
+        if a.len().abs_diff(b.len()) > max_d {
+            return;
+        }
+        // Fast O(N) lower bound on edits using global presence from interning: lines with no
+        // counterpart on the other side can never match.
+        if a.len() + b.len() >= 32 {
+            let matchable_a = self.a[a.clone()].iter().filter(|&&id| self.meta[id as usize].in_b > 0).count();
+            let matchable_b = self.b[b.clone()].iter().filter(|&&id| id != NO_MATCH).count();
+            let m_max = matchable_a.min(matchable_b);
+            if m_max == 0 || a.len() + b.len() - 2 * m_max > max_d {
+                return;
+            }
+        }
+        if a.len().abs_diff(b.len()) <= SMALL_D && self.myers_small(a.clone(), b.clone(), max_d.min(SMALL_D)) {
+            self.emit_myers_out();
+            return;
+        }
+        if max_d <= SMALL_D {
+            return;
+        }
+        if let Some(split) = self.find_middle_snake(a, b, max_d) {
+            self.emit_split(split);
+        }
+    }
+
+    /// Recursively solves a sub-problem produced by `find_middle_snake`, whose exact edit distance
+    /// is `exact_d` (guaranteed `<= max_d / 2` at each level, so recursion depth is at most 6).
+    fn myers_rec(&mut self, a: Range<usize>, b: Range<usize>, exact_d: usize) {
+        let head = self.a[a.clone()].iter().zip(&self.b[b.clone()]).take_while(|(x, y)| x == y).count();
+        if head > 0 {
+            self.same(a.start, b.start, head);
+        }
+        let (a, b) = (a.start + head..a.end, b.start + head..b.end);
+        let tail = self.a[a.clone()].iter().rev().zip(self.b[b.clone()].iter().rev()).take_while(|(x, y)| x == y).count();
+        let (a, b) = (a.start..a.end - tail, b.start..b.end - tail);
+        if !a.is_empty() && !b.is_empty() && !(a.len() == 1 && b.len() == 1) {
+            if a.len() == 1 {
+                if b.len() - 1 <= exact_d {
+                    let id = self.a[a.start];
+                    if let Some(off) = self.b[b.clone()].iter().position(|&x| x == id) {
+                        self.same(a.start, b.start + off, 1);
+                    }
+                }
+            } else if b.len() == 1 {
+                if a.len() - 1 <= exact_d {
+                    let id = self.b[b.start];
+                    if id != NO_MATCH
+                        && let Some(off) = self.a[a.clone()].iter().position(|&x| x == id)
+                    {
+                        self.same(a.start + off, b.start, 1);
+                    }
+                }
+            } else if exact_d <= SMALL_D {
+                if self.myers_small(a.clone(), b.clone(), exact_d) {
+                    self.emit_myers_out();
+                }
+            } else if let Some(split) = self.find_middle_snake(a.clone(), b.clone(), exact_d) {
+                self.emit_split(split);
+            }
+        }
+        if tail > 0 {
+            self.same(a.end, b.end, tail);
+        }
+    }
+
+    fn emit_split(&mut self, split: MiddleSnake) {
+        if !split.left_a.is_empty() && !split.left_b.is_empty() {
+            self.myers_rec(split.left_a, split.left_b, split.left_d);
+        }
+        if split.snake_len > 0 {
+            self.same(split.snake_a, split.snake_b, split.snake_len);
+        }
+        if !split.right_a.is_empty() && !split.right_b.is_empty() {
+            self.myers_rec(split.right_a, split.right_b, split.right_d);
+        }
+    }
+
+    fn emit_myers_out(&mut self) {
+        while let Some((x, y)) = self.myers_out.pop() {
+            let mut len = 1;
+            while self.myers_out.last().is_some_and(|&(nx, ny)| nx == x + len && ny == y + len) {
+                self.myers_out.pop();
+                len += 1;
+            }
+            self.same(x, y, len);
+        }
+    }
+
+    /// Flat L1-resident unidirectional Myers for `d <= max_d <= SMALL_D`, preserving exact
+    /// unidirectional tie-breaking. Populates `self.myers_out` in reverse order on success.
+    fn myers_small(&mut self, a: Range<usize>, b: Range<usize>, max_d: usize) -> bool {
+        let max = max_d as isize;
+        let mid = max + 1;
+        let far_len = (2 * mid + 2) as usize;
+        if self.myers_vf.len() < far_len {
+            self.myers_vf.resize(far_len, 0);
+        }
+        let trace_len = max_d * (max_d + 1) / 2;
+        if self.myers_trace.len() < trace_len {
+            self.myers_trace.resize(trace_len, 0);
+        }
+        let far = &mut self.myers_vf[..far_len];
+        let trace = &mut self.myers_trace[..trace_len];
+        let a_slice = &self.a[a.clone()];
+        let b_slice = &self.b[b.clone()];
+        let (a_len, b_len) = (a_slice.len(), b_slice.len());
+
+        far[(mid + 1) as usize] = 0;
+        let mut row_base = 0usize;
+        for d in 0..=max {
+            let start_i = (mid - d) as usize;
+            let end_i = (mid + d) as usize;
+            // Sentinel `-1` outside `-d..=d` forces `down` at `k = -d` and `right` at `k = d`
+            // without extra branches inside the inner loop.
+            far[start_i - 1] = -1;
+            if d > 0 {
+                far[end_i + 1] = -1;
+            }
+            let mut k = -d;
+            let mut slot = row_base;
+            let save_trace = d < max;
+            for i in (start_i..=end_i).step_by(2) {
+                let left = far[i - 1];
+                let up = far[i + 1];
+                let x = if left < up { up } else { left.wrapping_add(1) };
+                let mut ux = x as usize;
+                let mut uy = (x as isize).wrapping_sub(k) as usize;
+                while ux < a_len && uy < b_len && a_slice[ux] == b_slice[uy] {
+                    ux = ux.wrapping_add(1);
+                    uy = uy.wrapping_add(1);
+                }
+                far[i] = ux as i32;
+                if save_trace {
+                    trace[slot] = ux as i32;
+                    slot = slot.wrapping_add(1);
+                }
+                if ux == a_len && uy == b_len {
+                    self.myers_out.clear();
+                    let (mut cx, mut cy) = (a_len as isize, b_len as isize);
+                    for step in (1..=d).rev() {
+                        let base = (step * (step - 1) / 2) as usize;
+                        let ck = cx - cy;
+                        let at = |q: isize| trace[base + ((q + step - 1) >> 1) as usize] as isize;
+                        let step_down = ck == -step || (ck != step && at(ck - 1) < at(ck + 1));
+                        let (from_x, from_y) = if step_down {
+                            let fx = at(ck + 1);
+                            (fx, fx - ck - 1)
+                        } else {
+                            let fx = at(ck - 1);
+                            (fx, fx - ck + 1)
+                        };
+                        while cx > from_x && cy > from_y {
+                            cx -= 1;
+                            cy -= 1;
+                            self.myers_out.push((a.start + cx as usize, b.start + cy as usize));
+                        }
+                        (cx, cy) = (from_x, from_y);
+                    }
+                    while cx > 0 && cy > 0 {
+                        cx -= 1;
+                        cy -= 1;
+                        self.myers_out.push((a.start + cx as usize, b.start + cy as usize));
+                    }
+                    return true;
+                }
+                k = k.wrapping_add(2);
+            }
+            row_base = row_base.wrapping_add((d + 1) as usize);
+        }
+        false
+    }
+
+    /// Linear-space bidirectional Myers (Myers 1986 §4b): finds the middle snake of a shortest
+    /// edit script within `max_d` edits using only two `O(max_d)` frontier arrays.
+    fn find_middle_snake(&mut self, a: Range<usize>, b: Range<usize>, max_d: usize) -> Option<MiddleSnake> {
+        let a_slice = &self.a[a.clone()];
+        let b_slice = &self.b[b.clone()];
+        let (a_len, b_len) = (a_slice.len(), b_slice.len());
+        let (a_last, b_last) = (a_len - 1, b_len - 1);
+        let delta = a_len as isize - b_len as isize;
+        let odd = (delta & 1) != 0;
+        let max_half = max_d.div_ceil(2) as isize;
+        let mid = max_half + 1;
+        let need = (2 * mid + 2) as usize;
+        if self.myers_vf.len() < need {
+            self.myers_vf.resize(need, -1);
+        }
+        if self.myers_vb.len() < need {
+            self.myers_vb.resize(need, -1);
+        }
+        let vf = &mut self.myers_vf[..need];
+        let vb = &mut self.myers_vb[..need];
+
+        // `head` and `tail` were already stripped, so at `d = 0` both frontiers sit at `(0, 0)`.
+        vf[mid as usize] = 0;
+        vb[mid as usize] = 0;
+
+        for d in 1..=max_half {
+            let start_i = (mid - d) as usize;
+            let end_i = (mid + d) as usize;
+            vf[start_i - 1] = -1;
+            vf[end_i + 1] = -1;
+
+            if odd {
+                let ov_lo = delta - (d - 1);
+                let ov_hi = delta + (d - 1);
+                let mut k = -d;
+                for i in (start_i..=end_i).step_by(2) {
+                    let left = vf[i - 1];
+                    let up = vf[i + 1];
+                    let u = if left < up { up } else { left.wrapping_add(1) };
+                    let mut ux = u as usize;
+                    let mut uy = (u as isize).wrapping_sub(k) as usize;
+                    while ux < a_len && uy < b_len && a_slice[ux] == b_slice[uy] {
+                        ux = ux.wrapping_add(1);
+                        uy = uy.wrapping_add(1);
+                    }
+                    let x = ux as i32;
+                    vf[i] = x;
+                    if k >= ov_lo && k <= ov_hi {
+                        let rk = delta - k;
+                        let rx = vb[(mid + rk) as usize];
+                        if rx >= 0
+                            && ux.wrapping_add(rx as usize) >= a_len
+                            && ux <= a_len
+                            && uy <= b_len
+                            && (rx as usize) <= a_len
+                            && ((rx as isize).wrapping_sub(rk) as usize) <= b_len
+                        {
+                            let down = left < up;
+                            let u_us = u as usize;
+                            let v_us = (u as isize - k) as usize;
+                            let (prev_x, prev_y) = if down { (u_us, v_us - 1) } else { (u_us - 1, v_us) };
+                            return Some(MiddleSnake {
+                                left_a: a.start..a.start + prev_x,
+                                left_b: b.start..b.start + prev_y,
+                                left_d: (d - 1) as usize,
+                                snake_a: a.start + u_us,
+                                snake_b: b.start + v_us,
+                                snake_len: ux - u_us,
+                                right_a: a.start + ux..a.end,
+                                right_b: b.start + uy..b.end,
+                                right_d: (d - 1) as usize,
+                            });
+                        }
+                    }
+                    k = k.wrapping_add(2);
+                }
+            } else {
+                let mut k = -d;
+                for i in (start_i..=end_i).step_by(2) {
+                    let left = vf[i - 1];
+                    let up = vf[i + 1];
+                    let u = if left < up { up } else { left.wrapping_add(1) };
+                    let mut ux = u as usize;
+                    let mut uy = (u as isize).wrapping_sub(k) as usize;
+                    while ux < a_len && uy < b_len && a_slice[ux] == b_slice[uy] {
+                        ux = ux.wrapping_add(1);
+                        uy = uy.wrapping_add(1);
+                    }
+                    vf[i] = ux as i32;
+                    k = k.wrapping_add(2);
+                }
+            }
+
+            if (2 * d) as usize > max_d {
+                break;
+            }
+
+            vb[start_i - 1] = -1;
+            vb[end_i + 1] = -1;
+
+            if !odd {
+                let ov_lo = delta - d;
+                let ov_hi = delta + d;
+                let mut rk = -d;
+                for i in (start_i..=end_i).step_by(2) {
+                    let left = vb[i - 1];
+                    let up = vb[i + 1];
+                    let ru = if left < up { up } else { left.wrapping_add(1) };
+                    let mut ux = ru as usize;
+                    let mut uy = (ru as isize).wrapping_sub(rk) as usize;
+                    while ux < a_len
+                        && uy < b_len
+                        && a_slice[a_last.wrapping_sub(ux)] == b_slice[b_last.wrapping_sub(uy)]
+                    {
+                        ux = ux.wrapping_add(1);
+                        uy = uy.wrapping_add(1);
+                    }
+                    let rx = ux as i32;
+                    vb[i] = rx;
+                    if rk >= ov_lo && rk <= ov_hi {
+                        let k = delta - rk;
+                        let fx = vf[(mid + k) as usize];
+                        if fx >= 0
+                            && (fx as usize).wrapping_add(ux) >= a_len
+                            && ux <= a_len
+                            && uy <= b_len
+                            && (fx as usize) <= a_len
+                            && ((fx as isize).wrapping_sub(k) as usize) <= b_len
+                        {
+                            let down = left < up;
+                            let ru_us = ru as usize;
+                            let rv_us = (ru as isize - rk) as usize;
+                            let (prev_rx, prev_ry) = if down { (ru_us, rv_us - 1) } else { (ru_us - 1, rv_us) };
+                            let start_x = a_len - ux;
+                            let start_y = b_len - uy;
+                            let end_x = a_len - ru_us;
+                            let after_x = a_len - prev_rx;
+                            let after_y = b_len - prev_ry;
+                            return Some(MiddleSnake {
+                                left_a: a.start..a.start + start_x,
+                                left_b: b.start..b.start + start_y,
+                                left_d: d as usize,
+                                snake_a: a.start + start_x,
+                                snake_b: b.start + start_y,
+                                snake_len: end_x - start_x,
+                                right_a: a.start + after_x..a.end,
+                                right_b: b.start + after_y..b.end,
+                                right_d: (d - 1) as usize,
+                            });
+                        }
+                    }
+                    rk = rk.wrapping_add(2);
+                }
+            } else {
+                let mut rk = -d;
+                for i in (start_i..=end_i).step_by(2) {
+                    let left = vb[i - 1];
+                    let up = vb[i + 1];
+                    let ru = if left < up { up } else { left.wrapping_add(1) };
+                    let mut ux = ru as usize;
+                    let mut uy = (ru as isize).wrapping_sub(rk) as usize;
+                    while ux < a_len
+                        && uy < b_len
+                        && a_slice[a_last.wrapping_sub(ux)] == b_slice[b_last.wrapping_sub(uy)]
+                    {
+                        ux = ux.wrapping_add(1);
+                        uy = uy.wrapping_add(1);
+                    }
+                    vb[i] = ux as i32;
+                    rk = rk.wrapping_add(2);
                 }
             }
         }
-        vec![]
+        None
     }
 }
 
@@ -531,28 +982,6 @@ fn lis(pairs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     while i != usize::MAX {
         out.push(pairs[i]);
         i = before[i];
-    }
-    out.reverse();
-    out
-}
-
-fn way_back(trace: &[Vec<i32>], mut x: isize, mut y: isize) -> Vec<(usize, usize)> {
-    let mut out = vec![];
-    for (d, far) in trace.iter().enumerate().rev() {
-        let d = d as isize;
-        let k = x - y;
-        let at = |k: isize| far[(k + d + 1) as usize] as isize;
-        let down = k == -d || (k != d && at(k - 1) < at(k + 1));
-        let (from_x, from_y) = match (d, down) {
-            (0, _) => (0, 0),
-            (_, true) => (at(k + 1), at(k + 1) - k - 1),
-            (_, false) => (at(k - 1), at(k - 1) - k + 1),
-        };
-        while x > from_x && y > from_y {
-            (x, y) = (x - 1, y - 1);
-            out.push((x as usize, y as usize));
-        }
-        (x, y) = (from_x, from_y);
     }
     out.reverse();
     out
@@ -641,6 +1070,15 @@ pub(crate) mod tests {
 
         pub fn lines(text: &[u8]) -> Vec<&[u8]> {
             text.split_inclusive(|c| *c == b'\n').collect()
+        }
+
+        pub fn myers_only(a: &[u32], b: &[u32]) -> Vec<Hunk> {
+            let mut differ = Differ { a, b, hunks: vec![], at: (0, 0) };
+            for (x, y) in differ.myers(0..a.len(), 0..b.len()) {
+                differ.same(x, y, 1);
+            }
+            differ.same(a.len(), b.len(), 0);
+            compact_hunks(a, b, differ.hunks)
         }
 
         pub fn hunks<T: Eq + std::hash::Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
@@ -853,11 +1291,21 @@ pub(crate) mod tests {
             b"a\nb",
             b"a\nb\n",
             b"\x00\xff\n\xfe\x80",
+            b"\n\x0b\n\x0b\n\x0b\n\x0b",
             b"no newline at all across more than 64 bytes of content to exercise chunk scanning",
         ];
         for (i, &buf) in edges.iter().enumerate() {
             assert_eq!(lines(buf), reference::lines(buf), "edge case {i}");
         }
+        // Every byte value 0..=255 immediately after `\n` across all 8-byte alignment offsets
+        // (guards borrow-free SWAR newline detection).
+        let mut all_after_nl = Vec::with_capacity(512);
+        for b in 0..=255u8 {
+            all_after_nl.push(b'\n');
+            all_after_nl.push(b);
+        }
+        assert_eq!(lines(&all_after_nl), reference::lines(&all_after_nl), "all bytes after nl");
+        assert_eq!(lines(&all_after_nl[1..]), reference::lines(&all_after_nl[1..]), "all bytes after nl shifted");
         // Every length 0..=140 with single newline placed at each boundary offset.
         for len in 0..=140 {
             let mut buf = vec![b'x'; len];
@@ -1009,12 +1457,15 @@ pub(crate) mod tests {
             }
         }
 
-        // Exact MAX_EDITS boundary on anchorless Myers (all lines repeated so zero anchors).
-        // `a` = [0; half] + [1; half], `b` = [1; half] + [0; half] => edit distance = 2 * half.
-        for edits in [MAX_EDITS - 2, MAX_EDITS, MAX_EDITS + 2] {
-            let half = edits / 2;
-            let a: Vec<u32> = std::iter::repeat_n(0, half).chain(std::iter::repeat_n(1, half)).collect();
-            let b: Vec<u32> = std::iter::repeat_n(1, half).chain(std::iter::repeat_n(0, half)).collect();
+        // Exact MAX_EDITS boundary on anchorless Myers (even & odd edit distances: 1499, 1500, 1501).
+        for (a_zeros, a_ones, b_ones, b_zeros, edits) in [
+            (749, 750, 750, 750, MAX_EDITS - 1),
+            (750, 750, 750, 750, MAX_EDITS),
+            (750, 751, 750, 750, MAX_EDITS + 1),
+            (751, 751, 751, 751, MAX_EDITS + 2),
+        ] {
+            let a: Vec<u32> = std::iter::repeat_n(0, a_zeros).chain(std::iter::repeat_n(1, a_ones)).collect();
+            let b: Vec<u32> = std::iter::repeat_n(1, b_ones).chain(std::iter::repeat_n(0, b_zeros)).collect();
             let got = hunks(&a, &b);
             verify_hunks(&a, &b, &got, &format!("max_edits={edits}"));
             if edits <= MAX_EDITS {
@@ -1022,6 +1473,44 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(got, vec![Hunk { a: 0..a.len(), b: 0..b.len() }], "should give up past MAX_EDITS at d={edits}");
             }
+        }
+
+        // Direct test of bidirectional Myers (`find_middle_snake`) on small/unbalanced/odd/even inputs.
+        for seed in 1..=500u64 {
+            let mut next = random(seed + 150_000);
+            let kinds = 2 + next(5);
+            let la = 2 + next(28);
+            let lb = 2 + next(28);
+            let mut a: Vec<u32> = (0..la).map(|_| next(kinds) as u32).collect();
+            let mut b: Vec<u32> = (0..lb).map(|_| next(kinds) as u32).collect();
+            // Force differing endpoints so `find_middle_snake` precondition holds directly.
+            a.insert(0, 99);
+            b.insert(0, 98);
+            a.push(97);
+            b.push(96);
+            let meta = vec![Meta { pos_a: 0, pos_b: 0, in_a: 2, in_b: 2 }; 100];
+            let max_d = a.len() + b.len();
+            let mut differ = Differ {
+                a: &a,
+                b: &b,
+                meta: &meta,
+                seen: vec![],
+                epoch: 0,
+                myers_vf: vec![],
+                myers_vb: vec![],
+                myers_trace: vec![],
+                myers_out: vec![],
+                hunks: vec![],
+                at: (0, 0),
+            };
+            if let Some(split) = differ.find_middle_snake(0..a.len(), 0..b.len(), max_d) {
+                differ.emit_split(split);
+            }
+            differ.same(a.len(), b.len(), 0);
+            let got = compact_hunks(&a, &b, differ.hunks);
+            let want = reference::myers_only(&a, &b);
+            verify_hunks(&a, &b, &got, &format!("bidir seed {seed}"));
+            assert_eq!(total_edits(&got), total_edits(&want), "bidir seed {seed}: non-optimal edit distance");
         }
 
         // Determinism across repeated invocations (hash seed randomization must not alter output).
