@@ -7,7 +7,7 @@
 
 use crate::MAX_TEXT;
 use knujia_core::reply::{short, some};
-use knujia_core::{Error, Result};
+use knujia_core::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -16,7 +16,9 @@ pub type Read<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>>;
 
 fn text(read: Read, path: &str) -> Result<String> {
     let bytes = read(path)?.filter(|bytes| bytes.len() <= MAX_TEXT);
-    Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default())
+    Ok(bytes
+        .map(|bytes| String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
+        .unwrap_or_default())
 }
 
 /// One line for everything that got weaker. `checks` are the commands that have to pass, and
@@ -321,13 +323,13 @@ fn called<'t>(line: &'t str, next: &'t str) -> Option<(&'t str, &'t str)> {
 /// counted, as nobody misses it if it doesn't.
 pub fn tests_less(changed: &[&str], before: Read, after: Read) -> Result<i64> {
     let (mut less, mut known) = (0, HashSet::new());
-    for path in changed {
+    for path in changed.iter().copied().filter(|path| kinds(path).is_some()) {
         let text = text(before, path)?;
         let tests = tests(path, &text);
         less += tests.len() as i64;
         known.extend(tests.into_iter().map(|test| test.name));
     }
-    for path in changed {
+    for path in changed.iter().copied().filter(|path| kinds(path).is_some()) {
         less -= tests(path, &text(after, path)?).iter().filter(|test| !test.may_rest || known.contains(&test.name)).count() as i64;
     }
     Ok(less)
@@ -341,12 +343,11 @@ struct Lost {
 
 fn tests_lost(changed: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
     // One file after the other: together they can be larger than the memory.
-    let both = |path: &str| Ok::<_, Error>((text(before, path)?, text(after, path)?));
     let mut gone: Vec<(usize, Lost)> = vec![];
     // By its name, first in its own file, then in any other: it may have moved.
     let mut left: HashMap<String, Vec<usize>> = HashMap::new();
     for (at, path) in changed.iter().enumerate().filter(|(_, path)| kinds(path).is_some()) {
-        let (was, is) = both(path)?;
+        let (was, is) = (text(before, path)?, text(after, path)?);
         let mut here: HashMap<String, usize> = HashMap::new();
         tests(path, &is).into_iter().for_each(|t| *here.entry(t.name).or_default() += 1);
         for t in tests(path, &was) {
@@ -361,45 +362,220 @@ fn tests_lost(changed: &[&str], before: Read, after: Read) -> Result<Vec<String>
     if gone.is_empty() {
         return Ok(vec![]);
     }
-    // Which of their lines are new somewhere, also if only its test is, and which of the names in them
-    // the program doesn't have any more. The test of something goes with it, but what only helped the
-    // tests doesn't count.
-    let lines: HashSet<&str> = gone.iter().flat_map(|(_, t)| t.lines.iter().map(String::as_str)).collect();
-    let wanted: HashSet<&str> = lines.iter().flat_map(|l| names(l)).collect();
-    let (mut fresh, mut had, mut has): (HashSet<&str>, HashSet<&str>, HashSet<&str>) = Default::default();
-    for path in changed {
-        let (was, is) = both(path)?;
-        let old: HashSet<&str> = was.lines().map(str::trim).collect();
-        fresh.extend(is.lines().map(str::trim).filter(|l| !old.contains(l)).filter_map(|l| lines.get::<str>(l).copied()));
-        let old = tests(path, &was);
-        let old: HashSet<(&str, &str)> = old.iter().flat_map(|t| t.lines.iter().map(|l| (&*t.name, *l))).collect();
-        for t in tests(path, &is) {
-            fresh.extend(t.lines.iter().filter(|l| !old.contains(&(&*t.name, **l))).filter_map(|l| lines.get::<str>(l).copied()));
+
+    // Track per-test fresh line thresholds in O(total lost lines) so we can stop as soon as every
+    // lost test is accounted for.
+    let mut lines: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut needed: Vec<usize> = Vec::with_capacity(gone.len());
+    let mut unrescued = 0usize;
+    let (mut min_len, mut max_len) = (usize::MAX, 0usize);
+    let mut first_mask = [0u64; 4];
+    for (idx, (_, t)) in gone.iter().enumerate() {
+        let need = t.lines.len().div_ceil(2);
+        needed.push(need);
+        if need > 0 {
+            unrescued += 1;
         }
-        if !path.contains("test") && !path.contains("spec") {
-            had.extend(was.lines().filter_map(introduces).filter_map(|name| wanted.get(name).copied()));
-            has.extend(is.lines().filter_map(introduces).filter_map(|name| wanted.get(name).copied()));
+        for l in &t.lines {
+            let s = l.as_str();
+            min_len = min_len.min(s.len());
+            max_len = max_len.max(s.len());
+            if let Some(&b) = s.as_bytes().first() {
+                first_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+            lines.entry(s).or_default().push(idx);
         }
     }
+    if unrescued == 0 {
+        return Ok(vec![]);
+    }
+
+    // Visit files that lost or gained tests first: a renamed or moved test usually lives in one of
+    // them, so we can finish without reading unrelated files.
+    let mut seen = vec![false; changed.len()];
+    let mut order = Vec::with_capacity(changed.len());
+    for at in gone.iter().map(|(at, _)| *at).chain(left.values().flat_map(|ats| ats.iter().copied())) {
+        if let Some(slot) = seen.get_mut(at)
+            && !*slot
+        {
+            *slot = true;
+            order.push(at);
+        }
+    }
+    for (at, already) in seen.iter().enumerate() {
+        if !already {
+            order.push(at);
+        }
+    }
+
     // In a heap of tests that nobody reads, names aren't worth the time.
     let few = if gone.len() < 1000 { 200 } else { 0 };
     let mut others: Vec<(usize, Vec<String>)> = left.into_iter().flat_map(|(name, ats)| ats.into_iter().map(move |at| (at, words(&name)))).take(few).collect();
-    let gone = gone.iter().filter(|(at, test)| {
-        if test.lines.iter().filter(|l| fresh.contains(l.as_str())).count() * 2 >= test.lines.len() {
-            return false;
-        }
-        // Another name and another content, but still about the same.
+    if let [(at, test)] = &gone[..] {
         let name = words(&test.name);
         let alike = |other: &Vec<String>| name.iter().filter(|w| other.contains(w)).count() * 2 >= name.len().max(other.len()).max(1);
-        if let Some(i) = others.iter().position(|(there, other)| there == at && alike(other)) {
-            others.swap_remove(i);
-            return false;
+        if others.iter().any(|(there, other)| there == at && alike(other)) {
+            return Ok(vec![]);
         }
-        !test.lines.iter().flat_map(|l| names(l)).any(|name| had.contains(name) && !has.contains(name))
-    });
-    let gone: Vec<&(usize, Lost)> = gone.collect();
+    }
+
+    // Which of their lines are new somewhere, also if only its test is.
+    let mut fresh: HashSet<&str> = HashSet::new();
+
+    fn mark_fresh<'a>(line: &str, lines: &HashMap<&'a str, Vec<usize>>, fresh: &mut HashSet<&'a str>, needed: &mut [usize], unrescued: &mut usize) {
+        if let Some((&canon, owners)) = lines.get_key_value(line)
+            && fresh.insert(canon)
+        {
+            for &idx in owners {
+                if needed[idx] > 0 {
+                    needed[idx] -= 1;
+                    if needed[idx] == 0 {
+                        *unrescued -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for at in order {
+        let path = changed[at];
+        let is = text(after, path)?;
+        let mut was: Option<String> = None;
+
+        // Whole-line fresh check: collect only needed lines present in `is`, and load `was` lazily
+        // only when at least one candidate exists.
+        let mut cand: HashSet<&str> = HashSet::new();
+        for l in is.lines().map(str::trim) {
+            if l.len() >= min_len
+                && l.len() <= max_len
+                && l.as_bytes().first().is_some_and(|&b| (first_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0)
+                && let Some((&line, _)) = lines.get_key_value(l)
+                && !fresh.contains(line)
+            {
+                cand.insert(line);
+            }
+        }
+        if !cand.is_empty() {
+            was = Some(text(before, path)?);
+            let old_text = was.as_deref().unwrap_or_default();
+            for l in old_text.lines().map(str::trim) {
+                if cand.remove(l) && cand.is_empty() {
+                    break;
+                }
+            }
+            for line in cand {
+                mark_fresh(line, &lines, &mut fresh, &mut needed, &mut unrescued);
+            }
+        }
+
+        // Test-scoped fresh check (preserves single-line inline tests and in-file renames).
+        if kinds(path).is_some() && unrescued > 0 {
+            let new_tests = tests(path, &is);
+            let mut test_cand: HashMap<&str, HashSet<&str>> = HashMap::new();
+            for t in &new_tests {
+                for l in &t.lines {
+                    if let Some((&line, _)) = lines.get_key_value(*l)
+                        && !fresh.contains(line)
+                    {
+                        test_cand.entry(t.name.as_str()).or_default().insert(line);
+                    }
+                }
+            }
+            if !test_cand.is_empty() {
+                if was.is_none() {
+                    was = Some(text(before, path)?);
+                }
+                let old_text = was.as_deref().unwrap_or_default();
+                for t in tests(path, old_text) {
+                    if let Some(wanted_lines) = test_cand.get_mut(t.name.as_str()) {
+                        for l in t.lines {
+                            if wanted_lines.remove(l) && wanted_lines.is_empty() {
+                                test_cand.remove(t.name.as_str());
+                                break;
+                            }
+                        }
+                        if test_cand.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                for line in test_cand.into_values().flatten() {
+                    mark_fresh(line, &lines, &mut fresh, &mut needed, &mut unrescued);
+                }
+            }
+        }
+
+        if unrescued == 0 {
+            return Ok(vec![]);
+        }
+    }
+
+    let mut remaining: Vec<&(usize, Lost)> = gone
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            if needed[idx] == 0 {
+                return None;
+            }
+            let (at, test) = entry;
+            // Another name and another content, but still about the same.
+            let name = words(&test.name);
+            let alike = |other: &Vec<String>| name.iter().filter(|w| other.contains(w)).count() * 2 >= name.len().max(other.len()).max(1);
+            if let Some(i) = others.iter().position(|(there, other)| there == at && alike(other)) {
+                others.swap_remove(i);
+                return None;
+            }
+            Some(entry)
+        })
+        .collect();
+    if remaining.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Which of the names in the remaining tests the program doesn't have any more. The test of
+    // something goes with it, but what only helped the tests doesn't count.
+    let mut need_had: HashSet<&str> = remaining
+        .iter()
+        .flat_map(|(_, test)| test.lines.iter().flat_map(|l| names(l)))
+        .filter(|n| n.len() > 3 && !n.starts_with("test"))
+        .collect();
+    if !need_had.is_empty() {
+        let prod_paths: Vec<&str> = changed.iter().copied().filter(|path| !path.contains("test") && !path.contains("spec")).collect();
+        for &path in &prod_paths {
+            let is = text(after, path)?;
+            for name in is.lines().filter_map(introduces) {
+                if need_had.remove(name) && need_had.is_empty() {
+                    break;
+                }
+            }
+            if need_had.is_empty() {
+                break;
+            }
+        }
+        if !need_had.is_empty() {
+            let mut gone_names: HashSet<&str> = HashSet::new();
+            for &path in &prod_paths {
+                let was = text(before, path)?;
+                for name in was.lines().filter_map(introduces) {
+                    if let Some(canon) = need_had.take(name) {
+                        gone_names.insert(canon);
+                        if need_had.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                if need_had.is_empty() {
+                    break;
+                }
+            }
+            if !gone_names.is_empty() {
+                remaining.retain(|(_, test)| !test.lines.iter().flat_map(|l| names(l)).any(|name| gone_names.contains(name)));
+            }
+        }
+    }
+
     let mut found = vec![];
-    for of_file in gone.chunk_by(|a, b| a.0 == b.0) {
+    for of_file in remaining.chunk_by(|a, b| a.0 == b.0) {
         let how_many = if of_file.len() == 1 { "a test is".into() } else { format!("{} tests are", of_file.len()) };
         found.push(format!("{}: {how_many} gone or empty: {}", changed[of_file[0].0], some(of_file.iter().map(|(_, t)| &t.name), 8)));
     }
@@ -431,12 +607,17 @@ fn words(name: &str) -> Vec<String> {
 /// `Queue` for `pub(crate) struct Queue<T> {`. Nothing for what is only known in one place, such as
 /// a `const` inside a function.
 fn introduces(line: &str) -> Option<&str> {
-    if is_comment(line.trim()) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || is_comment(trimmed) {
         return None;
     }
-    let mut words = line.split_whitespace().take(8);
-    let known = ["fn", "def", "func", "function", "fun", "void", "class", "struct", "enum", "trait", "interface", "type", "object", "module"];
-    words.find(|word| known.contains(word) || *word == "const" && !line.starts_with([' ', '\t']))?;
+    let mut words = trimmed.split_whitespace().take(8);
+    words.find(|word| {
+        matches!(
+            *word,
+            "fn" | "def" | "func" | "function" | "fun" | "void" | "class" | "struct" | "enum" | "trait" | "interface" | "type" | "object" | "module"
+        ) || *word == "const" && !line.starts_with([' ', '\t'])
+    })?;
     let name = words.next()?;
     let name = &name[..name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len())];
     (name.len() > 3 && !name.starts_with("test")).then_some(name)
@@ -586,6 +767,30 @@ mod tests {
     fn as_long_as_no_test_is_gone_only_files_with_tests_are_read() {
         let read = |path: &str| if path == "test_a.py" { Ok(Some(PY.into())) } else { panic!("{path}") };
         assert!(weaker(&[], &["big.md", "data.bin", "test_a.py"], &read, &read).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tests_less_only_reads_files_with_tests() {
+        let read = |path: &str| if path == "suite.rs" { Ok(Some(b"#[test]\nfn ok() { assert!(true); }\n".to_vec())) } else { panic!("{path}") };
+        let changed = ["big.md", "data.json", "Cargo.lock", "Cargo.toml", "cfg.yaml", "page.html", "style.css", "app.py", "main.go", "suite.rs"];
+        assert_eq!(tests_less(&changed, &read, &read).unwrap(), 0);
+    }
+
+    #[test]
+    fn tests_lost_pass_two_skips_before_reads_for_unrelated_files() {
+        let before = |path: &str| match path {
+            "test_a.py" => Ok(Some(PY.into())),
+            "helper.py" => Ok(Some(b"x = 1\n".to_vec())),
+            other => panic!("unexpected before read of {other}"),
+        };
+        let after = |path: &str| match path {
+            "test_a.py" => Ok(Some(b"".to_vec())),
+            "unrelated.py" | "notes.md" | "data.json" => Ok(Some(b"nothing matching here\n".to_vec())),
+            "helper.py" => Ok(Some(b"x = 1\nassert add(1, 2) == 3\nassert add(2, 2) == 4\nwith raises(Nothing):\n    add()\n".to_vec())),
+            other => panic!("unexpected after read of {other}"),
+        };
+        let changed = ["test_a.py", "unrelated.py", "notes.md", "data.json", "helper.py"];
+        assert!(weaker(&[], &changed, &before, &after).unwrap().is_empty());
     }
 
     /// Verbatim pre-optimization reference implementation for differential equivalence tests.
