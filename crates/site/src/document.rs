@@ -4,10 +4,12 @@
 //! file, and it takes as long as the text is.
 
 use knujia_hub::view::about::{Document, is_document, picture};
-use maud::{Html, ToHtml, html};
+use maud::{Html, ToHtml};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write;
 
 /// Nobody writes deeper lists, and a browser gives up at some depth.
 const DEEP: usize = 24;
@@ -462,15 +464,24 @@ struct Drawing<'a, 's> {
     open: Vec<Open>,
     /// Number of open `</a>` tags currently on `open`.
     in_link: usize,
-    alt: Option<Alt>,
-    /// HTML that isn't over yet, or something that nobody reads.
-    raw: Option<String>,
+    /// True while collecting alt text for an open image tag.
+    in_alt: bool,
+    /// Reused storage for image alt attributes and text.
+    alt: Alt,
+    /// True while collecting an HTML block in document mode.
+    in_raw: bool,
+    /// True while skipping a YAML metadata block in document mode.
+    in_metadata: bool,
+    /// Reused buffer for HTML block content.
+    raw_buf: String,
     /// True when drawing a chat message (`words()`), false when drawing a document (`draw()`).
     is_words: bool,
     /// Pre-indexed references for a chat message.
     said: Option<&'s mut SaidIndex<'a>>,
-    /// Scratch buffer reused when copying pre-rendered `Html` out of `said`.
+    /// Scratch buffer reused for `Html` extraction, heading `id` assembly, and dark image paths.
     scratch: String,
+    /// Scratch buffer reused when resolving relative project paths in `own_into`.
+    path_buf: String,
     /// All the words of a message that a person sees.
     seen: String,
     /// Where a link in a message leads. One wouldn't see it.
@@ -494,8 +505,14 @@ impl<'a> Drawing<'a, '_> {
         self.out.clear();
         self.open.clear();
         self.in_link = 0;
-        self.alt = None;
-        self.raw = None;
+        self.in_alt = false;
+        self.alt.address.clear();
+        self.alt.title.clear();
+        self.alt.words.clear();
+        self.alt.inside = 0;
+        self.in_raw = false;
+        self.in_metadata = false;
+        self.raw_buf.clear();
         self.seen.clear();
         self.leads = None;
         self.dark = None;
@@ -516,45 +533,150 @@ impl<'a> Drawing<'a, '_> {
     }
 
     fn read(&mut self, text: &str) {
-        let options = if self.is_words { OPTIONS } else { OPTIONS | Options::ENABLE_GFM | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS };
-        // Otherwise wait_s comes in pieces.
-        for (event, span) in TextMergeWithOffset::new(Parser::new_ext(text, options).into_offset_iter()) {
-            if self.out.len() > LONG {
-                break;
+        if !self.is_words {
+            // Document mode needs neither source offsets nor merged `Event::Text` buffers; keep
+            // the `LONG` cutoff identical to `TextMergeWithOffset` by checking once per text run.
+            let parser = Parser::new_ext(text, OPTIONS | Options::ENABLE_GFM | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+            let mut in_text_run = false;
+            for event in parser {
+                if let Event::Text(piece) = event {
+                    if !in_text_run && self.out.len() > LONG {
+                        break;
+                    }
+                    in_text_run = true;
+                    self.text_event(&piece);
+                } else {
+                    in_text_run = false;
+                    if self.out.len() > LONG {
+                        break;
+                    }
+                    self.event(event, "");
+                }
             }
-            self.event(event, &text[span]);
+        } else if self.said.is_none() {
+            let mut in_text_run = false;
+            for (event, span) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
+                if let Event::Text(piece) = event {
+                    if !in_text_run && self.out.len() > LONG {
+                        break;
+                    }
+                    in_text_run = true;
+                    self.text_event(&piece);
+                } else {
+                    in_text_run = false;
+                    if self.out.len() > LONG {
+                        break;
+                    }
+                    self.event(event, &text[span]);
+                }
+            }
+        } else {
+            // Otherwise `wait_s` comes in pieces; merge consecutive `Event::Text` events into one
+            // reusable buffer instead of allocating per merge.
+            let mut iter = Parser::new_ext(text, OPTIONS).into_offset_iter();
+            let mut merged = String::new();
+            let mut pending = iter.next();
+            while let Some((event, span)) = pending.take() {
+                if let Event::Text(first) = event {
+                    if self.out.len() > LONG {
+                        break;
+                    }
+                    match iter.next() {
+                        Some((Event::Text(second), _)) => {
+                            merged.clear();
+                            merged.push_str(&first);
+                            merged.push_str(&second);
+                            loop {
+                                match iter.next() {
+                                    Some((Event::Text(more), _)) => merged.push_str(&more),
+                                    other => {
+                                        pending = other;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !merged.is_empty() {
+                                self.text_event(&merged);
+                            }
+                        }
+                        other => {
+                            pending = other;
+                            self.text_event(&first);
+                        }
+                    }
+                } else {
+                    if self.out.len() > LONG {
+                        break;
+                    }
+                    self.event(event, &text[span]);
+                    pending = iter.next();
+                }
+            }
         }
         while !self.open.is_empty() {
             self.end();
         }
     }
 
+    #[inline]
+    fn text_event(&mut self, text: &str) {
+        if self.in_metadata {
+            return;
+        }
+        if self.in_raw {
+            self.raw_buf.push_str(text);
+        } else if self.in_alt {
+            self.alt.words.push_str(text);
+        } else if !self.is_words || self.open.last().is_some_and(|open| open.close == "</code></pre>") {
+            self.plain(text);
+        } else {
+            self.words(text, false);
+        }
+    }
+
     fn event(&mut self, event: Event, written: &str) {
-        if self.raw.is_some() {
+        if self.in_metadata {
+            if matches!(event, Event::End(TagEnd::MetadataBlock(_))) {
+                self.in_metadata = false;
+            }
+            return;
+        }
+        if self.in_raw {
             return match event {
-                Event::Html(text) | Event::Text(text) => self.raw.iter_mut().for_each(|raw| raw.push_str(&text)),
+                Event::Html(text) | Event::Text(text) => self.raw_buf.push_str(&text),
                 Event::End(TagEnd::HtmlBlock) => {
-                    let raw = self.raw.take().unwrap_or_default();
+                    self.in_raw = false;
+                    let raw = std::mem::take(&mut self.raw_buf);
                     self.html(&raw);
+                    self.raw_buf = raw;
+                    self.raw_buf.clear();
                 }
-                Event::End(TagEnd::MetadataBlock(_)) => self.raw = None,
+                Event::End(TagEnd::MetadataBlock(_)) => {
+                    self.in_raw = false;
+                    self.raw_buf.clear();
+                }
                 _ => {}
             };
         }
-        if let Some(Alt { words, inside, .. }) = &mut self.alt {
+        if self.in_alt {
             match event {
-                Event::Text(text) | Event::Code(text) => words.push_str(&text),
-                Event::SoftBreak | Event::HardBreak => words.push(' '),
-                Event::Start(_) => *inside += 1,
-                Event::End(_) if *inside > 0 => *inside -= 1,
+                Event::Text(text) | Event::Code(text) => self.alt.words.push_str(&text),
+                Event::SoftBreak | Event::HardBreak => self.alt.words.push(' '),
+                Event::Start(_) => self.alt.inside += 1,
+                Event::End(_) if self.alt.inside > 0 => self.alt.inside -= 1,
                 Event::End(_) => {
-                    if let Some(Alt { address, title, words, .. }) = self.alt.take() {
-                        self.picture(&address, None, &words, (None, None));
-                        if self.is_words {
-                            self.plain(&words);
-                            self.aside(&format!(" ({})", format!("{address} {title}").trim()));
-                        }
+                    self.in_alt = false;
+                    let mut alt = std::mem::take(&mut self.alt);
+                    self.picture(&alt.address, None, &alt.words, (None, None));
+                    if self.is_words {
+                        self.plain(&alt.words);
+                        self.aside_pair(&alt.address, &alt.title);
                     }
+                    alt.address.clear();
+                    alt.title.clear();
+                    alt.words.clear();
+                    alt.inside = 0;
+                    self.alt = alt;
                 }
                 _ => {}
             }
@@ -563,13 +685,15 @@ impl<'a> Drawing<'a, '_> {
         match event {
             Event::Html(text) | Event::InlineHtml(text) if self.is_words => {
                 for (i, line) in text.split('\n').enumerate() {
-                    self.out.push_str(if i > 0 { "<br>" } else { "" });
+                    if i > 0 {
+                        self.out.push_str("<br>");
+                    }
                     self.words(line, false);
                 }
             }
             Event::End(TagEnd::Link) if self.leads.is_some() => {
                 let leads = self.leads.take().unwrap_or_default();
-                self.aside(&format!(" ({leads})"));
+                self.aside_wrapped(&leads);
                 self.end();
             }
             Event::Start(tag) => self.start(tag, written),
@@ -607,31 +731,38 @@ impl<'a> Drawing<'a, '_> {
             Tag::Heading { level, .. } => self.begin_heading(level),
             Tag::BlockQuote(kind) => {
                 self.begin("<blockquote>", "</blockquote>");
-                let kind = kind.map(|kind| match kind {
-                    BlockQuoteKind::Note => "Note",
-                    BlockQuoteKind::Tip => "Tip",
-                    BlockQuoteKind::Important => "Important",
-                    BlockQuoteKind::Warning => "Warning",
-                    BlockQuoteKind::Caution => "Careful",
+                let heading = kind.map(|kind| match kind {
+                    BlockQuoteKind::Note => "<p><b>Note</b></p>",
+                    BlockQuoteKind::Tip => "<p><b>Tip</b></p>",
+                    BlockQuoteKind::Important => "<p><b>Important</b></p>",
+                    BlockQuoteKind::Warning => "<p><b>Warning</b></p>",
+                    BlockQuoteKind::Caution => "<p><b>Careful</b></p>",
                 });
-                if let Some(kind) = kind {
-                    self.out.push_str(&html! { p { b { (kind) } } }.into_string());
+                if let Some(heading) = heading {
+                    self.out.push_str(heading);
                 }
             }
             Tag::CodeBlock(kind) => {
                 self.begin("<pre tabindex=\"0\"><code>", "</code></pre>");
                 if let CodeBlockKind::Fenced(language) = kind && self.is_words && !language.is_empty() {
-                    self.aside(&format!("{language}\n"));
+                    self.out.push_str("<small>");
+                    self.plain(&language);
+                    self.plain("\n");
+                    self.out.push_str("</small>");
                 }
             }
             Tag::HtmlBlock if self.is_words => self.begin("<p>", "</p>"),
-            Tag::HtmlBlock | Tag::MetadataBlock(_) => self.raw = Some(String::new()),
-            Tag::List(Some(first)) => self.begin(&format!("<ol start=\"{first}\">"), "</ol>"),
+            Tag::HtmlBlock => {
+                self.in_raw = true;
+                self.raw_buf.clear();
+            }
+            Tag::MetadataBlock(_) => self.in_metadata = true,
+            Tag::List(Some(first)) => self.begin_with("</ol>", |out| _ = write!(out, "<ol start=\"{first}\">")),
             Tag::List(None) => self.begin("<ul>", "</ul>"),
             Tag::Item => match number(written).filter(|_| self.is_words && self.open.len() < DEEP) {
                 Some(n) => {
-                    self.begin(&format!("<li value=\"{n}\">"), "</li>");
-                    self.seen.push_str(&n.to_string());
+                    self.begin_with("</li>", |out| _ = write!(out, "<li value=\"{n}\">"));
+                    _ = write!(self.seen, "{n}");
                 }
                 None => self.begin("<li>", "</li>"),
             },
@@ -645,13 +776,24 @@ impl<'a> Drawing<'a, '_> {
             Tag::Strikethrough => self.begin("<s>", "</s>"),
             Tag::Link { link_type, dest_url, title, .. } => {
                 let is_bare = matches!(link_type, LinkType::Autolink | LinkType::Email);
-                self.leads = (self.is_words && !is_bare).then(|| format!("{dest_url} {title}").trim().to_string());
-                match self.link(&dest_url) {
-                    Some(to) => self.begin(&format!("<a rel=\"nofollow noopener noreferrer\" href=\"{}\">", html! { (to) }.into_string()), "</a>"),
-                    None => self.begin("", ""),
-                }
+                self.leads = (self.is_words && !is_bare).then(|| {
+                    if title.is_empty() {
+                        dest_url.trim().to_string()
+                    } else {
+                        format!("{dest_url} {title}").trim().to_string()
+                    }
+                });
+                self.begin_link(&dest_url);
             }
-            Tag::Image { dest_url, title, .. } => self.alt = Some(Alt { address: dest_url.into_string(), title: title.into_string(), ..Alt::default() }),
+            Tag::Image { dest_url, title, .. } => {
+                self.in_alt = true;
+                self.alt.address.clear();
+                self.alt.address.push_str(&dest_url);
+                self.alt.title.clear();
+                self.alt.title.push_str(&title);
+                self.alt.words.clear();
+                self.alt.inside = 0;
+            }
             _ => self.begin("", ""),
         }
     }
@@ -659,12 +801,70 @@ impl<'a> Drawing<'a, '_> {
     fn begin(&mut self, open: &str, close: &'static str) {
         let at = self.out.len();
         let is_deep = self.open.len() >= DEEP;
-        self.out.push_str(if is_deep { "" } else { open });
+        if !is_deep {
+            self.out.push_str(open);
+        }
         let close = if is_deep { "" } else { close };
         if close == "</a>" {
             self.in_link += 1;
         }
         self.open.push(Open { at, inside: self.out.len(), close });
+    }
+
+    fn begin_with(&mut self, close: &'static str, write_open: impl FnOnce(&mut String)) {
+        let at = self.out.len();
+        let is_deep = self.open.len() >= DEEP;
+        if !is_deep {
+            write_open(&mut self.out);
+        }
+        let close = if is_deep { "" } else { close };
+        if close == "</a>" {
+            self.in_link += 1;
+        }
+        self.open.push(Open { at, inside: self.out.len(), close });
+    }
+
+    /// Writes the opening `<a>` tag directly into `self.out` if `address` is an allowed link.
+    fn begin_link(&mut self, address: &str) {
+        let trimmed = address.trim();
+        if let Some(name) = trimmed.strip_prefix('#') {
+            self.begin_with("</a>", |out| {
+                out.push_str("<a rel=\"nofollow noopener noreferrer\" href=\"#to-");
+                let decoded = percent_decode_str(name).decode_utf8_lossy();
+                push_slug(out, &decoded);
+                out.push_str("\">");
+            });
+            return;
+        }
+        if ["https://", "http://", "mailto:"].iter().any(|scheme| trimmed.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))) {
+            self.begin_with("</a>", |out| {
+                out.push_str("<a rel=\"nofollow noopener noreferrer\" href=\"");
+                push_escaped(out, trimmed);
+                out.push_str("\">");
+            });
+            return;
+        }
+        let mut path_buf = std::mem::take(&mut self.path_buf);
+        let ok = own_into(self.path, trimmed, &mut path_buf) && is_document(&path_buf);
+        if ok {
+            let base = self.base;
+            let frag = trimmed.split_once('#').map(|(_, name)| name);
+            self.begin_with("</a>", |out| {
+                out.push_str("<a rel=\"nofollow noopener noreferrer\" href=\"");
+                push_escaped(out, base);
+                out.push_str("/about/");
+                push_escaped(out, &encoded(&path_buf));
+                out.push_str("?top");
+                if let Some(name) = frag {
+                    out.push_str("#to-");
+                    push_slug(out, name);
+                }
+                out.push_str("\">");
+            });
+        } else {
+            self.begin("", "");
+        }
+        self.path_buf = path_buf;
     }
 
     fn end(&mut self) {
@@ -702,15 +902,21 @@ impl<'a> Drawing<'a, '_> {
         self.in_heading = false;
         self.end();
         if !is_deep && !self.is_words {
-            let mut name = slug(&self.heading);
+            self.scratch.clear();
+            self.scratch.push_str(" id=\"to-");
+            let name_start = self.scratch.len();
+            push_slug(&mut self.scratch, &self.heading);
             self.heading.clear();
-            if !name.is_empty() {
-                let times = self.names.entry(name.clone()).or_default();
-                if *times > 0 {
-                    name = format!("{name}-{times}");
+            if self.scratch.len() > name_start {
+                if let Some(times) = self.names.get_mut(&self.scratch[name_start..]) {
+                    let n = *times;
+                    *times += 1;
+                    _ = write!(self.scratch, "-{n}");
+                } else {
+                    self.names.insert(self.scratch[name_start..].to_string(), 1);
                 }
-                *times += 1;
-                self.out.insert_str(at + 3, &format!(" id=\"to-{name}\""));
+                self.scratch.push('"');
+                self.out.insert_str(at + 3, &self.scratch);
             }
         } else {
             self.heading.clear();
@@ -845,15 +1051,34 @@ impl<'a> Drawing<'a, '_> {
         }
     }
 
-    /// What nobody has to read, but everybody can.
-    fn aside(&mut self, text: &str) {
+    /// Writes `<small> ({text})</small>` without an intermediate `format!` allocation.
+    fn aside_wrapped(&mut self, text: &str) {
         self.out.push_str("<small>");
+        self.plain(" (");
         self.plain(text);
+        self.plain(")");
+        self.out.push_str("</small>");
+    }
+
+    /// Writes `<small> ({trimmed(a b)})</small>` without intermediate allocations.
+    fn aside_pair(&mut self, a: &str, b: &str) {
+        self.out.push_str("<small>");
+        self.plain(" (");
+        if b.trim().is_empty() {
+            self.plain(a.trim());
+        } else if a.trim().is_empty() {
+            self.plain(b.trim());
+        } else {
+            self.plain(a.trim_start());
+            self.plain(" ");
+            self.plain(b.trim_end());
+        }
+        self.plain(")");
         self.out.push_str("</small>");
     }
 
     /// What counts of a tag, wherever it stands.
-    fn tag(&mut self, tag: &Tagged) {
+    fn tag(&mut self, tag: &Tagged<'_>) {
         match &*tag.name {
             "br" => self.out.push_str("<br>"),
             "source" if tag.get("media").contains("dark") => self.dark = tag.get("srcset").split([' ', ',']).next().map(String::from),
@@ -866,45 +1091,39 @@ impl<'a> Drawing<'a, '_> {
     }
 
     fn picture(&mut self, address: &str, dark: Option<&str>, alt: &str, (width, height): (Option<u32>, Option<u32>)) {
-        let own = |address: &str| self.own(address).filter(|path| picture(path).is_some()).map(|path| format!("{}/about/{}?top", self.base, encoded(&path)));
-        let Some(src) = own(address) else { return };
-        let dark = dark.and_then(own);
+        let mut src_buf = std::mem::take(&mut self.path_buf);
+        if !own_into(self.path, address, &mut src_buf) || picture(&src_buf).is_none() {
+            self.path_buf = src_buf;
+            return;
+        }
+        let mut dark_buf = std::mem::take(&mut self.scratch);
+        let has_dark = dark.is_some_and(|d| own_into(self.path, d, &mut dark_buf) && picture(&dark_buf).is_some());
+
+        self.out.push_str("<picture>");
+        if has_dark {
+            self.out.push_str("<source media=\"(prefers-color-scheme: dark)\" srcset=\"");
+            push_escaped(&mut self.out, self.base);
+            self.out.push_str("/about/");
+            push_escaped(&mut self.out, &encoded(&dark_buf));
+            self.out.push_str("?top\">");
+        }
+        self.out.push_str("<img src=\"");
+        push_escaped(&mut self.out, self.base);
+        self.out.push_str("/about/");
+        push_escaped(&mut self.out, &encoded(&src_buf));
+        self.out.push_str("?top\" alt=\"");
+        push_escaped(&mut self.out, alt);
+        self.out.push('"');
         // It keeps its shape, so of two sizes one is enough.
-        let height = height.filter(|_| width.is_none()).map(|height| format!("max-height:{height}px"));
-        self.out.push_str(&html! { picture { @if let Some(dark) = dark { source media="(prefers-color-scheme: dark)" srcset=(dark); } img src=(src) alt=(alt) width=[width] style=[height] loading="lazy"; } }.into_string());
-    }
+        if let Some(width) = width {
+            _ = write!(self.out, " width=\"{width}\"");
+        } else if let Some(height) = height {
+            _ = write!(self.out, " style=\"max-height:{height}px\"");
+        }
+        self.out.push_str(" loading=\"lazy\"></picture>");
 
-    /// Where a link leads: elsewhere, to another document of the project, or to a heading.
-    fn link(&self, address: &str) -> Option<String> {
-        let address = address.trim();
-        if let Some(name) = address.strip_prefix('#') {
-            return Some(format!("#to-{}", slug(&percent_decode_str(name).decode_utf8_lossy())));
-        }
-        if ["https://", "http://", "mailto:"].iter().any(|scheme| address.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))) {
-            return Some(address.into());
-        }
-        let name = address.split_once('#').map(|(_, name)| format!("#to-{}", slug(name))).unwrap_or_default();
-        self.own(address).filter(|path| is_document(path)).map(|path| format!("{}/about/{}?top{name}", self.base, encoded(&path)))
-    }
-
-    /// The path of something in this project, seen from where the text lies.
-    fn own(&self, address: &str) -> Option<String> {
-        let address = address.trim().split(['?', '#']).next().unwrap_or_default();
-        let is_elsewhere = address.starts_with("//") || address.split('/').next().is_some_and(|start| start.contains(':'));
-        if address.is_empty() || is_elsewhere {
-            return None;
-        }
-        let address = percent_decode_str(address).decode_utf8().ok()?;
-        let above = self.path.rsplit_once('/').map_or("", |(above, _)| above);
-        let mut path: Vec<&str> = if address.starts_with('/') { vec![] } else { above.split('/').filter(|part| !part.is_empty()).collect() };
-        for part in address.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => _ = path.pop()?,
-                part => path.push(part),
-            }
-        }
-        Some(path.join("/"))
+        self.path_buf = src_buf;
+        self.scratch = dark_buf;
     }
 
     /// What was written as HTML: its words, its headings, and the project's own pictures.
@@ -912,10 +1131,10 @@ impl<'a> Drawing<'a, '_> {
         let depth = self.open.len();
         while !text.is_empty() {
             let tag = text.find('<').unwrap_or(text.len());
-            let words = text[..tag].replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
-            if !words.trim().is_empty() {
+            let words = unescape_html_entities(&text[..tag]);
+            if !is_blank(&words) {
                 self.line(depth);
-                self.words(&words, false);
+                self.plain(&words);
             }
             text = &text[tag..];
             if let Some(comment) = text.strip_prefix("<!--") {
@@ -970,45 +1189,146 @@ impl<'a> Drawing<'a, '_> {
     }
 }
 
-/// A tag that somebody wrote.
-struct Tagged {
-    name: String,
-    closes: bool,
-    says: Vec<(String, String)>,
+/// Resolves a relative or root-anchored project path into `out`, returning `false` if it escapes
+/// the project or points elsewhere.
+fn own_into(doc_path: &str, address: &str, out: &mut String) -> bool {
+    out.clear();
+    let address = address.trim().split(['?', '#']).next().unwrap_or_default();
+    let is_elsewhere = address.starts_with("//") || address.split('/').next().is_some_and(|start| start.contains(':'));
+    if address.is_empty() || is_elsewhere {
+        return false;
+    }
+    let decoded: Cow<'_, str> = if address.as_bytes().contains(&b'%') {
+        let Ok(decoded) = percent_decode_str(address).decode_utf8() else { return false };
+        decoded
+    } else {
+        Cow::Borrowed(address)
+    };
+    if !decoded.starts_with('/')
+        && let Some((above, _)) = doc_path.rsplit_once('/')
+    {
+        for part in above.split('/') {
+            if !part.is_empty() {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(part);
+            }
+        }
+    }
+    for part in decoded.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.is_empty() {
+                    return false;
+                }
+                if let Some(slash) = out.rfind('/') {
+                    out.truncate(slash);
+                } else {
+                    out.clear();
+                }
+            }
+            part => {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(part);
+            }
+        }
+    }
+    true
 }
 
-impl Tagged {
+/// Single-pass replacement for the five HTML entities decoded in HTML blocks.
+fn unescape_html_entities(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'&') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&nbsp;") {
+            out.push(' ');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+fn lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b < 0x80 && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
+
+/// A tag that somebody wrote.
+struct Tagged<'a> {
+    name: Cow<'a, str>,
+    closes: bool,
+    says: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+}
+
+impl<'a> Tagged<'a> {
     /// Reads one, and what comes behind it.
-    fn read(text: &str) -> Option<(Tagged, &str)> {
+    fn read(text: &'a str) -> Option<(Tagged<'a>, &'a str)> {
         let text = text.strip_prefix('<')?;
         let (closes, text) = text.strip_prefix('/').map_or((false, text), |text| (true, text));
-        let end = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '-').unwrap_or(text.len());
-        let (name, mut text) = (text[..end].to_lowercase(), &text[end..]);
-        let mut says = vec![];
+        let end = text.bytes().take_while(|&b| b.is_ascii_alphanumeric() || b == b'-').count();
+        let name = lowercase_cow(&text[..end]);
+        let keep_attrs = matches!(&*name, "img" | "source");
+        let mut text = &text[end..];
+        let mut says = Vec::new();
         loop {
             text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
             if let Some(rest) = text.strip_prefix('>') {
                 return Some((Tagged { name, closes, says }, rest));
             }
             let end = text.find(|c: char| c.is_whitespace() || ['=', '>', '/'].contains(&c))?;
-            let word = text[..end].to_lowercase();
+            let raw_word = &text[..end];
             text = text[end..].trim_start();
             let Some(value) = text.strip_prefix('=') else {
-                says.push((word, String::new()));
+                if keep_attrs {
+                    says.push((lowercase_cow(raw_word), Cow::Borrowed("")));
+                }
                 continue;
             };
             let value = value.trim_start();
-            let (value, rest) = match value.chars().next()? {
-                quote @ ('"' | '\'') => value[1..].split_once(quote)?,
+            let (value, rest) = match value.as_bytes().first().copied()? {
+                b'"' => value[1..].split_once('"')?,
+                b'\'' => value[1..].split_once('\'')?,
                 _ => value.split_at(value.find(|c: char| c.is_whitespace() || c == '>')?),
             };
-            says.push((word, value.replace("&amp;", "&")));
+            if keep_attrs {
+                let decoded = if value.contains("&amp;") { Cow::Owned(value.replace("&amp;", "&")) } else { Cow::Borrowed(value) };
+                says.push((lowercase_cow(raw_word), decoded));
+            }
             text = rest;
         }
     }
 
     fn get(&self, name: &str) -> &str {
-        self.says.iter().find(|(word, _)| word == name).map_or("", |(_, value)| value)
+        self.says.iter().find(|(word, _)| &**word == name).map_or("", |(_, value)| value)
     }
 
     fn size(&self, side: &str) -> Option<u32> {
@@ -1022,17 +1342,42 @@ fn number(item: &str) -> Option<u32> {
     item[..item.bytes().take_while(u8::is_ascii_digit).count()].parse().ok()
 }
 
-/// What GitHub makes of a heading, so that links to it work here too.
-fn slug(text: &str) -> String {
-    text.trim().chars().filter_map(|c| match c {
-        ' ' | '-' => Some('-'),
-        '_' => Some('_'),
-        c if c.is_alphanumeric() => Some(c),
-        _ => None,
-    }).flat_map(char::to_lowercase).take(100).collect()
+/// Appends GitHub's heading slug for `text` directly to `out` (at most 100 chars).
+fn push_slug(out: &mut String, text: &str) {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut emitted = 0usize;
+    while i < bytes.len() && emitted < 100 {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            let mapped = match b {
+                b' ' | b'-' => b'-',
+                b'_' | b'a'..=b'z' | b'0'..=b'9' => b,
+                b'A'..=b'Z' => b + 32,
+                _ => continue,
+            };
+            out.push(mapped as char);
+            emitted += 1;
+        } else if let Some(c) = trimmed[i..].chars().next() {
+            i += c.len_utf8();
+            if c.is_alphanumeric() {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                    emitted += 1;
+                    if emitted >= 100 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            break;
+        }
+    }
 }
 
-fn encoded(path: &str) -> String {
+fn encoded(path: &str) -> Cow<'_, str> {
     const SAID: AsciiSet = CONTROLS.add(b' ').add(b'"').add(b'#').add(b'<').add(b'>').add(b'?').add(b'`').add(b'%').add(b'{').add(b'}').add(b'\\');
-    utf8_percent_encode(path, &SAID).to_string()
+    utf8_percent_encode(path, &SAID).into()
 }
