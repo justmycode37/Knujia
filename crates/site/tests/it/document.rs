@@ -587,7 +587,7 @@ fn draw_matches_reference_across_markdown_and_html_features() {
         // YAML frontmatter, GFM alerts, tables, tasklists, code blocks.
         ("/ben/p", "p", "README.md", "---\ntitle: hidden\n---\n# Doc\n\n> [!NOTE]\n> note\n\n> [!TIP]\n> tip\n\n> [!IMPORTANT]\n> imp\n\n> [!WARNING]\n> warn\n\n> [!CAUTION]\n> caut\n\n- [x] done\n- [ ] todo `a<b&c\"d`\n\n5. fifth\n6. sixth\n\n| Col & 1 | Col < 2 |\n| --- | ---: |\n| a_b_c | `x > y` |\n\n```rust\nfn wait_s() {\n    let a = \"<>&\\\"\";\n}\n```\n\n    indented_code_line_1\n    indented_code_line_2\n"),
         // HTML blocks, entities, uppercase tags/attrs, comments, skipped tags, unclosed tags, bare `<`.
-        ("/ben/p", "p", "docs/README.md", "<H1 ALIGN=\"center\">The &amp; &lt;Sea&gt; &quot;1&quot;&nbsp;x &amp;lt;</H1>\n<DIV onclick=\"x()\" CLASS='y'>\n<!-- ignored -->\n<SCRIPT>evil()</SCRIPT><STYLE>a{}</STYLE><SVG><path/></SVG><TITLE>t</TITLE><TEXTAREA>ta</TEXTAREA>\nHello < 5 and 3 < b and <br> next\n</DIV>\n<P>a<BR/>b</P>\n<div><img SRC=\"/pic.png\" ALT=\"a &amp; b\" WIDTH=\"120px\" HEIGHT=\"80px\"></div>\n<div><img src=\"pic.svg\" height=\"64px\" alt='single \"quote\"'></div>\n<div><img src=\"pic.svg\" width=\"0\" height=\"2001\"></div>\n<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png 2x, dark1.png 1x\"><img src=\"light.png\" alt=\"both\" width=\"90px\"></picture>\n<div><iframe src=\"unclosed"),
+        ("/ben/p", "p", "docs/README.md", "<H1 ALIGN=\"center\">The &amp; &lt;Sea&gt; &quot;1&quot;&nbsp;x &amp;lt;</H1>\n<DIV onclick=\"x()\" CLASS='y'>\n<!-- ignored -->\n<SCRIPT>evil()</SCRIPT><STYLE>a{}</STYLE><SVG><path/></SVG><TITLE>t</TITLE><TEXTAREA>ta</TEXTAREA>\nHello < 5 and 3 < b and <br> next\n</DIV>\n<P>a<BR/>b</P>\n<div><img SRC=\"/pic.png\" ALT=\"a &amp; b\" WIDTH=\"120px\" HEIGHT=\"80px\"></div>\n<div><img src src=\"/pic.png\" alt alt=\"dup\"></div>\n<div><img src=\"pic.svg\" height=\"64px\" alt='single \"quote\"'></div>\n<div><img src=\"pic.svg\" width=\"0\" height=\"2001\"></div>\n<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png 2x, dark1.png 1x\"><img src=\"light.png\" alt=\"both\" width=\"90px\"></picture>\n<div><iframe src=\"unclosed"),
         // Inline HTML `<picture>`, `<img>`, `<br>`, links, empty `<p>` & `<a>` stripping, `<p class="shown">`.
         ("/ben/p", "p", "docs/README.md", "# A\n\n![alt *text*](sea.png)\n\n![alt](sea.png) with words\n\n[![ext](https://ci.example/b.svg)](https://ci.example) ![ext2](//e.example/x.png)\n\n[web](https://example.com/?a=1&b=\"2\") [mail](MAILTO:a@b.c) [frag](#Zwei%20W%C3%B6rter) [doc](../other.md#Part%201) [bad](javascript:alert(1)) [code](../src/main.rs)\n\nLine1  \nLine2\nLine3\n\n---\n\nText <br> break <img src=\"ok.png\" alt=\"ok\"> end\n"),
     ];
@@ -644,10 +644,34 @@ fn words_matches_reference_for_said_tags_and_fallback() {
         "```rust @ben\nlet x = 1;\n```\n```delete-db",
         // Heading in chat becomes `<p><b>...</b></p>`.
         "# Heading @ben\n## Sub crates/site/src/chat.rs",
+        // Plain single-line paragraph fast-path boundaries (leading/trailing spaces/tabs, Unicode ws, `#`/`-`/`+` mid-line vs start).
+        "   hello @ben   ",
+        "    indented code @ben",
+        "hello @ben\t",
+        "\thello @ben",
+        "   \u{3000}  ",
+        "a\u{0085}b @ben",
+        "a\u{2028}b @ben",
+        "status #42 - ok + fast @ben: https://example.com",
+        "1. ordered @ben",
+        "- bullet @ben",
+        "+ bullet @ben",
+        "\u{e0061}\u{e0062}\u{e003c}",
     ];
     for msg in messages {
         check_words("/ben/knujia", msg, &said);
         check_words("/ben/knujia", msg, &[]);
+    }
+
+    // Single-byte `said` keys at start, middle, and exact end of text (including `i + 1 == len`).
+    let short_said = vec![
+        ("x".into(), 0, html! { b { "X0" } }),
+        ("x".into(), 1, html! { b { "X1" } }),
+        ("@".into(), 0, html! { b { "AT" } }),
+        ("xy".into(), 0, html! { b { "XY" } }),
+    ];
+    for msg in ["x", "xy", "a x", "x y x", "@", "a @ b", "a @", "`@` `x`"] {
+        check_words("/ben/knujia", msg, &short_said);
     }
 
     // Duplicate `(written, which)` entries: FIRST entry in `said` must win.

@@ -6,7 +6,7 @@
 use knujia_hub::view::about::{Document, is_document, picture};
 use maud::{Html, ToHtml};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -19,7 +19,7 @@ const LONG: usize = 4 << 20;
 /// Draws a document of the project whose pages are below `base`. If it has no headline, `title` is it, unless
 /// that is empty.
 pub fn draw(base: &str, title: &str, Document { path, text }: &Document) -> Html {
-    let cap = (text.len() + text.len() / 4).min(LONG);
+    let cap = (text.len() + text.len() / 2).min(LONG);
     let mut page = Drawing {
         base,
         path,
@@ -49,10 +49,28 @@ pub fn draw(base: &str, title: &str, Document { path, text }: &Document) -> Html
 pub fn words(base: &str, text: &str, said: &[(String, usize, Html)]) -> Html {
     let mut index = SaidIndex::new(said);
     let out_cap = (text.len() + text.len() / 4 + 32).min(LONG);
+    // Single-line messages with no Markdown syntax always render as a single `<p>` whose visible
+    // characters equal `text`, so skip `pulldown-cmark`, `seen`, and `letters_eq` completely.
+    if let Some(trimmed) = plain_paragraph(text) {
+        let mut page = Drawing {
+            base,
+            is_words: true,
+            track_seen: false,
+            said: index.as_mut(),
+            out: String::with_capacity(out_cap),
+            open: Vec::with_capacity(4),
+            ..Drawing::default()
+        };
+        page.begin("<p>", "</p>");
+        page.words(trimmed, false);
+        page.end();
+        return Html::from_already_escaped(page.out);
+    }
     let seen_cap = text.len().min(LONG);
     let mut page = Drawing {
         base,
         is_words: true,
+        track_seen: true,
         said: index.as_mut(),
         out: String::with_capacity(out_cap),
         seen: String::with_capacity(seen_cap),
@@ -67,6 +85,60 @@ pub fn words(base: &str, text: &str, said: &[(String, usize, Html)]) -> Html {
         page.end();
     }
     Html::from_already_escaped(page.out)
+}
+
+/// ASCII bytes that may trigger Markdown syntax inside a single line under `OPTIONS`.
+const PLAIN_FORBIDDEN: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut b = 0usize;
+    while b < 0x20 {
+        table[b] = true;
+        b += 1;
+    }
+    table[0x7F] = true;
+    table[b'*' as usize] = true;
+    table[b'_' as usize] = true;
+    table[b'`' as usize] = true;
+    table[b'~' as usize] = true;
+    table[b'[' as usize] = true;
+    table[b']' as usize] = true;
+    table[b'!' as usize] = true;
+    table[b'<' as usize] = true;
+    table[b'>' as usize] = true;
+    table[b'&' as usize] = true;
+    table[b'\\' as usize] = true;
+    table[b'|' as usize] = true;
+    table
+};
+
+/// Returns `Some(trimmed)` if `text` is guaranteed to parse under `OPTIONS` as a single plain
+/// paragraph with no Markdown constructs.
+fn plain_paragraph(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && bytes[start] == b' ' {
+        start += 1;
+        if start > 3 {
+            return None;
+        }
+    }
+    let mut end = bytes.len();
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    let first = bytes[start];
+    if first.is_ascii_digit() || matches!(first, b'#' | b'-' | b'+') {
+        return None;
+    }
+    for &b in &bytes[start..end] {
+        if b < 0x80 && PLAIN_FORBIDDEN[b as usize] {
+            return None;
+        }
+    }
+    Some(&text[start..end])
 }
 
 fn next_letter(s: &str, i: &mut usize) -> Option<char> {
@@ -192,8 +264,8 @@ fn push_escaped(out: &mut String, text: &str) {
     let mut start = 0usize;
     let mut i = 0usize;
     while i < len {
-        while i + 8 <= len {
-            let chunk: [u8; 8] = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
+        let (chunks, _) = bytes[i..].as_chunks::<8>();
+        for &chunk in chunks {
             let word = u64::from_ne_bytes(chunk);
             if has_byte(word, SPLAT_AMP) | has_byte(word, SPLAT_LT) | has_byte(word, SPLAT_GT) | has_byte(word, SPLAT_QUOT) {
                 break;
@@ -233,8 +305,8 @@ fn push_escaped_tags(out: &mut String, text: &str) {
     let mut start = 0usize;
     let mut i = 0usize;
     while i < len {
-        while i + 8 <= len {
-            let chunk: [u8; 8] = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
+        let (chunks, _) = bytes[i..].as_chunks::<8>();
+        for &chunk in chunks {
             let word = u64::from_ne_bytes(chunk);
             if has_byte(word, SPLAT_AMP)
                 | has_byte(word, SPLAT_LT)
@@ -320,7 +392,17 @@ struct SaidKey<'a> {
     extra_start: u32,
     extra_len: u32,
     times: usize,
+    second: u8,
     ends_ok: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    start: u32,
+    count: u32,
+    /// Bitmask of `1 << (second_byte & 31)` across all keys in this bucket, `u32::MAX` if any
+    /// 1-byte key exists, `0` when empty. Rejects empty buckets and second-byte misses in one check.
+    second_bloom: u32,
 }
 
 /// First-byte bucketed index over `said`, sorted longest-first per bucket so the first match wins.
@@ -328,7 +410,7 @@ struct SaidIndex<'a> {
     said: &'a [(String, usize, Html)],
     keys: Vec<SaidKey<'a>>,
     extras: Vec<(usize, usize)>,
-    buckets: [(u32, u32); 256],
+    buckets: [Bucket; 256],
     empty: Option<SaidKey<'a>>,
 }
 
@@ -351,6 +433,7 @@ impl<'a> SaidIndex<'a> {
                     extra_start: idx as u32,
                     extra_len: 0,
                     times: *which,
+                    second: 0,
                     ends_ok: false,
                 });
             }
@@ -368,17 +451,25 @@ impl<'a> SaidIndex<'a> {
         });
 
         let mut extras = Vec::new();
-        let mut buckets = [(0u32, 0u32); 256];
+        let mut buckets = [Bucket::default(); 256];
         let mut write = 0usize;
         let mut read = 0usize;
         let total = keys.len();
         while read < total {
             let written = keys[read].written;
-            let first_byte = written.as_bytes()[0] as usize;
-            if buckets[first_byte].1 == 0 {
-                buckets[first_byte].0 = write as u32;
+            let wb = written.as_bytes();
+            let bucket = &mut buckets[wb[0] as usize];
+            if bucket.count == 0 {
+                bucket.start = write as u32;
             }
-            buckets[first_byte].1 += 1;
+            bucket.count += 1;
+            let second = if wb.len() == 1 {
+                bucket.second_bloom = u32::MAX;
+                0
+            } else {
+                bucket.second_bloom |= 1u32 << (wb[1] & 31);
+                wb[1]
+            };
 
             let mut first_shown = None;
             let extra_start = extras.len() as u32;
@@ -398,7 +489,7 @@ impl<'a> SaidIndex<'a> {
             }
             let extra_len = (extras.len() as u32) - extra_start;
             let ends_ok = written.chars().next_back().is_none_or(|c| !is_blocking(c));
-            keys[write] = SaidKey { written, first_shown, extra_start, extra_len, times: 0, ends_ok };
+            keys[write] = SaidKey { written, first_shown, extra_start, extra_len, times: 0, second, ends_ok };
             write += 1;
         }
         keys.truncate(write);
@@ -421,7 +512,7 @@ impl<'a> SaidIndex<'a> {
                 }
             }
             let extra_len = (extras.len() as u32) - extra_start;
-            Some(SaidKey { written: "", first_shown, extra_start, extra_len, times: 0, ends_ok: true })
+            Some(SaidKey { written: "", first_shown, extra_start, extra_len, times: 0, second: 0, ends_ok: true })
         };
 
         Some(Self { said, keys, extras, buckets, empty })
@@ -476,6 +567,9 @@ struct Drawing<'a, 's> {
     raw_buf: String,
     /// True when drawing a chat message (`words()`), false when drawing a document (`draw()`).
     is_words: bool,
+    /// True while collecting visible text in `seen` for the `letters_eq` check (disabled on
+    /// fallback and on the plain-paragraph fast path).
+    track_seen: bool,
     /// Pre-indexed references for a chat message.
     said: Option<&'s mut SaidIndex<'a>>,
     /// Scratch buffer reused for `Html` extraction, heading `id` assembly, and dark image paths.
@@ -514,6 +608,7 @@ impl<'a> Drawing<'a, '_> {
         self.in_metadata = false;
         self.raw_buf.clear();
         self.seen.clear();
+        self.track_seen = false;
         self.leads = None;
         self.dark = None;
         self.title = false;
@@ -571,32 +666,69 @@ impl<'a> Drawing<'a, '_> {
                 }
             }
         } else {
-            // Otherwise `wait_s` comes in pieces; merge consecutive `Event::Text` events into one
-            // reusable buffer instead of allocating per merge.
+            // Otherwise `wait_s` comes in pieces. Contiguous borrowed slices from `text` are
+            // coalesced by range with zero copies; only non-contiguous runs spill into `merged`.
             let mut iter = Parser::new_ext(text, OPTIONS).into_offset_iter();
             let mut merged = String::new();
             let mut pending = iter.next();
+            let text_bytes = text.as_bytes();
+            let is_slice_of_text = |piece: &CowStr<'_>, span: &std::ops::Range<usize>| -> bool {
+                matches!(piece, CowStr::Borrowed(s) if s.len() == span.len() && span.end <= text_bytes.len() && std::ptr::eq(s.as_ptr(), text_bytes[span.start..].as_ptr()))
+            };
             while let Some((event, span)) = pending.take() {
                 if let Event::Text(first) = event {
                     if self.out.len() > LONG {
                         break;
                     }
                     match iter.next() {
-                        Some((Event::Text(second), _)) => {
-                            merged.clear();
-                            merged.push_str(&first);
-                            merged.push_str(&second);
-                            loop {
-                                match iter.next() {
-                                    Some((Event::Text(more), _)) => merged.push_str(&more),
-                                    other => {
-                                        pending = other;
-                                        break;
+                        Some((Event::Text(second), span2)) => {
+                            if is_slice_of_text(&first, &span) && span.end == span2.start && is_slice_of_text(&second, &span2) {
+                                let run_start = span.start;
+                                let mut run_end = span2.end;
+                                let mut spilled = false;
+                                loop {
+                                    match iter.next() {
+                                        Some((Event::Text(more), span_m)) => {
+                                            if !spilled && run_end == span_m.start && is_slice_of_text(&more, &span_m) {
+                                                run_end = span_m.end;
+                                            } else {
+                                                if !spilled {
+                                                    merged.clear();
+                                                    merged.push_str(&text[run_start..run_end]);
+                                                    spilled = true;
+                                                }
+                                                merged.push_str(&more);
+                                            }
+                                        }
+                                        other => {
+                                            pending = other;
+                                            break;
+                                        }
                                     }
                                 }
-                            }
-                            if !merged.is_empty() {
-                                self.text_event(&merged);
+                                if spilled {
+                                    if !merged.is_empty() {
+                                        self.text_event(&merged);
+                                    }
+                                } else if run_start < run_end {
+                                    self.text_event(&text[run_start..run_end]);
+                                }
+                            } else {
+                                merged.clear();
+                                merged.push_str(&first);
+                                merged.push_str(&second);
+                                loop {
+                                    match iter.next() {
+                                        Some((Event::Text(more), _)) => merged.push_str(&more),
+                                        other => {
+                                            pending = other;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !merged.is_empty() {
+                                    self.text_event(&merged);
+                                }
                             }
                         }
                         other => {
@@ -712,7 +844,7 @@ impl<'a> Drawing<'a, '_> {
             Event::Rule => self.out.push_str("<hr>"),
             Event::TaskListMarker(done) => {
                 self.out.push_str(if done { "☑ " } else { "☐ " });
-                if self.is_words {
+                if self.track_seen {
                     self.seen.push_str(written);
                 }
             }
@@ -762,7 +894,9 @@ impl<'a> Drawing<'a, '_> {
             Tag::Item => match number(written).filter(|_| self.is_words && self.open.len() < DEEP) {
                 Some(n) => {
                     self.begin_with("</li>", |out| _ = write!(out, "<li value=\"{n}\">"));
-                    _ = write!(self.seen, "{n}");
+                    if self.track_seen {
+                        _ = write!(self.seen, "{n}");
+                    }
                 }
                 None => self.begin("<li>", "</li>"),
             },
@@ -934,6 +1068,11 @@ impl<'a> Drawing<'a, '_> {
     }
 
     fn words_indexed(&mut self, text: &str, is_code: bool) {
+        let Some(index) = self.said.take() else {
+            self.plain(text);
+            return;
+        };
+        let has_empty = index.empty.is_some();
         let bytes = text.as_bytes();
         let len = bytes.len();
         let mut from = 0usize;
@@ -965,22 +1104,26 @@ impl<'a> Drawing<'a, '_> {
 
             let b = bytes[i];
             let mut matched: Option<(Option<usize>, &'a str, bool)> = None;
-            if !(is_code && b == b'@')
-                && let Some(index) = &self.said
-            {
-                let (start, count) = index.buckets[b as usize];
-                if count > 0 {
+            if !(is_code && b == b'@') {
+                let bucket = index.buckets[b as usize];
+                let next_bit = if i + 1 < len { 1u32 << (bytes[i + 1] & 31) } else { 1u32 };
+                if (bucket.second_bloom & next_bit) != 0 {
                     let rest_bytes = &bytes[i..];
-                    let start = start as usize;
-                    for (offset, key) in index.keys[start..start + count as usize].iter().enumerate() {
+                    let rest_len = rest_bytes.len();
+                    let start = bucket.start as usize;
+                    for (offset, key) in index.keys[start..start + bucket.count as usize].iter().enumerate() {
                         let kb = key.written.as_bytes();
-                        if rest_bytes.starts_with(kb) && !starts_with_word(text, i + kb.len()) {
+                        if rest_len >= kb.len()
+                            && (kb.len() == 1 || bytes[i + 1] == key.second)
+                            && &rest_bytes[..kb.len()] == kb
+                            && !starts_with_word(text, i + kb.len())
+                        {
                             matched = Some((Some(start + offset), key.written, key.ends_ok));
                             break;
                         }
                     }
                 }
-                if matched.is_none() && index.empty.is_some() && !starts_with_word(text, i) {
+                if has_empty && matched.is_none() && !starts_with_word(text, i) {
                     matched = Some((None, "", true));
                 }
             }
@@ -989,9 +1132,10 @@ impl<'a> Drawing<'a, '_> {
                 if from < i {
                     self.plain(&text[from..i]);
                 }
-                self.seen.push_str(written);
-                let shown = self.said.as_mut().and_then(|index| index.take_shown(key_idx));
-                if let Some(shown) = shown {
+                if self.track_seen {
+                    self.seen.push_str(written);
+                }
+                if let Some(shown) = index.take_shown(key_idx) {
                     self.push_html(shown);
                 } else if b == b'@' {
                     self.out.push_str("<b>");
@@ -1028,6 +1172,7 @@ impl<'a> Drawing<'a, '_> {
             }
         }
 
+        self.said = Some(index);
         if from < len {
             self.plain(&text[from..]);
         }
@@ -1041,7 +1186,9 @@ impl<'a> Drawing<'a, '_> {
             self.heading.push_str(text);
         }
         if self.is_words {
-            self.seen.push_str(text);
+            if self.track_seen {
+                self.seen.push_str(text);
+            }
             push_escaped_tags(&mut self.out, text);
         } else {
             push_escaped(&mut self.out, text);
@@ -1081,10 +1228,10 @@ impl<'a> Drawing<'a, '_> {
     fn tag(&mut self, tag: &Tagged<'_>) {
         match &*tag.name {
             "br" => self.out.push_str("<br>"),
-            "source" if tag.get("media").contains("dark") => self.dark = tag.get("srcset").split([' ', ',']).next().map(String::from),
+            "source" if tag.alt_or_media().contains("dark") => self.dark = tag.src_or_srcset().split([' ', ',']).next().map(String::from),
             "img" => {
                 let dark = self.dark.take();
-                self.picture(tag.get("src"), dark.as_deref(), tag.get("alt"), (tag.size("width"), tag.size("height")));
+                self.picture(tag.src_or_srcset(), dark.as_deref(), tag.alt_or_media(), (tag.size(tag.width.as_deref()), tag.size(tag.height.as_deref())));
             }
             _ => {}
         }
@@ -1282,11 +1429,90 @@ fn lowercase_cow(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// A tag that somebody wrote.
+/// A tag that somebody wrote. Only `img` and `source` attributes are kept, avoiding any `Vec`
+/// allocation while preserving exact attribute syntax parsing for every tag.
 struct Tagged<'a> {
     name: Cow<'a, str>,
     closes: bool,
-    says: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+    src_or_srcset: Option<Cow<'a, str>>,
+    alt_or_media: Option<Cow<'a, str>>,
+    width: Option<Cow<'a, str>>,
+    height: Option<Cow<'a, str>>,
+}
+
+#[inline]
+fn skip_ws_or_slash(mut text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || b == b'/' {
+                i += 1;
+            } else {
+                return &text[i..];
+            }
+        } else {
+            text = &text[i..];
+            return text.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        }
+    }
+    ""
+}
+
+#[inline]
+fn skip_ws(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                return &text[i..];
+            }
+        } else {
+            return text[i..].trim_start();
+        }
+    }
+    ""
+}
+
+#[inline]
+fn find_attr_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || matches!(b, b'=' | b'>' | b'/') {
+                return Some(i);
+            }
+            i += 1;
+        } else {
+            return text[i..].find(|c: char| c.is_whitespace() || ['=', '>', '/'].contains(&c)).map(|at| i + at);
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_unquoted_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || b == b'>' {
+                return Some(i);
+            }
+            i += 1;
+        } else {
+            return text[i..].find(|c: char| c.is_whitespace() || c == '>').map(|at| i + at);
+        }
+    }
+    None
 }
 
 impl<'a> Tagged<'a> {
@@ -1296,43 +1522,81 @@ impl<'a> Tagged<'a> {
         let (closes, text) = text.strip_prefix('/').map_or((false, text), |text| (true, text));
         let end = text.bytes().take_while(|&b| b.is_ascii_alphanumeric() || b == b'-').count();
         let name = lowercase_cow(&text[..end]);
-        let keep_attrs = matches!(&*name, "img" | "source");
+        let is_img = &*name == "img";
+        let is_source = !is_img && &*name == "source";
         let mut text = &text[end..];
-        let mut says = Vec::new();
+        let mut src_or_srcset = None;
+        let mut alt_or_media = None;
+        let mut width = None;
+        let mut height = None;
         loop {
-            text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+            text = skip_ws_or_slash(text);
             if let Some(rest) = text.strip_prefix('>') {
-                return Some((Tagged { name, closes, says }, rest));
+                return Some((Tagged { name, closes, src_or_srcset, alt_or_media, width, height }, rest));
             }
-            let end = text.find(|c: char| c.is_whitespace() || ['=', '>', '/'].contains(&c))?;
+            let end = find_attr_end(text)?;
             let raw_word = &text[..end];
-            text = text[end..].trim_start();
+            text = skip_ws(&text[end..]);
             let Some(value) = text.strip_prefix('=') else {
-                if keep_attrs {
-                    says.push((lowercase_cow(raw_word), Cow::Borrowed("")));
+                if is_img {
+                    if raw_word.eq_ignore_ascii_case("src") && src_or_srcset.is_none() {
+                        src_or_srcset = Some(Cow::Borrowed(""));
+                    } else if raw_word.eq_ignore_ascii_case("alt") && alt_or_media.is_none() {
+                        alt_or_media = Some(Cow::Borrowed(""));
+                    } else if raw_word.eq_ignore_ascii_case("width") && width.is_none() {
+                        width = Some(Cow::Borrowed(""));
+                    } else if raw_word.eq_ignore_ascii_case("height") && height.is_none() {
+                        height = Some(Cow::Borrowed(""));
+                    }
+                } else if is_source {
+                    if raw_word.eq_ignore_ascii_case("srcset") && src_or_srcset.is_none() {
+                        src_or_srcset = Some(Cow::Borrowed(""));
+                    } else if raw_word.eq_ignore_ascii_case("media") && alt_or_media.is_none() {
+                        alt_or_media = Some(Cow::Borrowed(""));
+                    }
                 }
                 continue;
             };
-            let value = value.trim_start();
+            let value = skip_ws(value);
             let (value, rest) = match value.as_bytes().first().copied()? {
                 b'"' => value[1..].split_once('"')?,
                 b'\'' => value[1..].split_once('\'')?,
-                _ => value.split_at(value.find(|c: char| c.is_whitespace() || c == '>')?),
+                _ => value.split_at(find_unquoted_end(value)?),
             };
-            if keep_attrs {
-                let decoded = if value.contains("&amp;") { Cow::Owned(value.replace("&amp;", "&")) } else { Cow::Borrowed(value) };
-                says.push((lowercase_cow(raw_word), decoded));
+            let decode = |v: &'a str| -> Cow<'a, str> {
+                if v.contains("&amp;") { Cow::Owned(v.replace("&amp;", "&")) } else { Cow::Borrowed(v) }
+            };
+            if is_img {
+                if raw_word.eq_ignore_ascii_case("src") && src_or_srcset.is_none() {
+                    src_or_srcset = Some(decode(value));
+                } else if raw_word.eq_ignore_ascii_case("alt") && alt_or_media.is_none() {
+                    alt_or_media = Some(decode(value));
+                } else if raw_word.eq_ignore_ascii_case("width") && width.is_none() {
+                    width = Some(decode(value));
+                } else if raw_word.eq_ignore_ascii_case("height") && height.is_none() {
+                    height = Some(decode(value));
+                }
+            } else if is_source {
+                if raw_word.eq_ignore_ascii_case("srcset") && src_or_srcset.is_none() {
+                    src_or_srcset = Some(decode(value));
+                } else if raw_word.eq_ignore_ascii_case("media") && alt_or_media.is_none() {
+                    alt_or_media = Some(decode(value));
+                }
             }
             text = rest;
         }
     }
 
-    fn get(&self, name: &str) -> &str {
-        self.says.iter().find(|(word, _)| &**word == name).map_or("", |(_, value)| value)
+    fn src_or_srcset(&self) -> &str {
+        self.src_or_srcset.as_deref().unwrap_or("")
     }
 
-    fn size(&self, side: &str) -> Option<u32> {
-        self.get(side).trim_end_matches("px").parse().ok().filter(|size| (1..=2000).contains(size))
+    fn alt_or_media(&self) -> &str {
+        self.alt_or_media.as_deref().unwrap_or("")
+    }
+
+    fn size(&self, value: Option<&str>) -> Option<u32> {
+        value.unwrap_or("").trim_end_matches("px").parse().ok().filter(|size| (1..=2000).contains(size))
     }
 }
 
