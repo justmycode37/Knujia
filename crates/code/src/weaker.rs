@@ -587,4 +587,973 @@ mod tests {
         let read = |path: &str| if path == "test_a.py" { Ok(Some(PY.into())) } else { panic!("{path}") };
         assert!(weaker(&[], &["big.md", "data.bin", "test_a.py"], &read, &read).unwrap().is_empty());
     }
+
+    /// Verbatim pre-optimization reference implementation for differential equivalence tests.
+    mod reference {
+        use super::{MAX_TEXT, Read};
+        use knujia_core::reply::{short, some};
+        use knujia_core::{Error, Result};
+        use serde_json::Value;
+        use std::collections::{HashMap, HashSet};
+
+        fn text(read: Read, path: &str) -> Result<String> {
+            let bytes = read(path)?.filter(|bytes| bytes.len() <= MAX_TEXT);
+            Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default())
+        }
+
+        pub fn weaker(checks: &[&str], changed: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
+            let mut found = rules(checks, before, after)?;
+            found.extend(tests_lost(changed, before, after)?);
+            Ok(found)
+        }
+
+        #[derive(PartialEq)]
+        struct Rule {
+            name: String,
+            text: String,
+        }
+
+        fn rules(checks: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
+            let mut found = vec![];
+            for run in checks {
+                let (mut old, mut new) = (vec![], vec![]);
+                follow(run, "", before, &mut old)?;
+                follow(run, "", after, &mut new)?;
+                let of = |all: &[Rule], name: &str| all.iter().find(|r| r.name == name).map(|r| r.text.clone()).unwrap_or_default();
+                let ran = !old.is_empty() || run.contains(" -m ");
+                for name in old.iter().chain(new.iter().filter(|r| ran && of(&old, &r.name).is_empty())).map(|r| &r.name) {
+                    let (before, after) = (of(&old, name), of(&new, name));
+                    let (was, is) = (said(&before), said(&after));
+                    let what = match () {
+                        () if after.is_empty() => "gone",
+                        () if before.is_empty() => "new",
+                        () if was != is => "different",
+                        () => continue,
+                    };
+                    let (gone, more) = if what == "gone" { (vec![], vec![]) } else { (without(&was, &is), without(&is, &was)) };
+                    let part = |what: &str, lines: &[String]| if lines.is_empty() { String::new() } else { format!("\n{what}: {}", some(lines, 8)) };
+                    let order = if what == "different" && gone.is_empty() && more.is_empty() { "\nthe same lines in another order" } else { "" };
+                    let line = format!("{name}, which a check runs, is {what}{order}{}{}", part("not in it any more", &gone), part("new in it", &more));
+                    if !found.contains(&line) {
+                        found.push(line);
+                    }
+                }
+            }
+            Ok(found)
+        }
+
+        fn said(text: &str) -> Vec<&str> {
+            text.lines().map(str::trim).filter(|l| !l.is_empty() && !is_comment(l)).collect()
+        }
+
+        fn without(lines: &[&str], other: &[&str]) -> Vec<String> {
+            let mut left: HashMap<&str, usize> = HashMap::new();
+            other.iter().for_each(|l| *left.entry(l).or_default() += 1);
+            let mut is_there = |l: &str| left.get_mut(l).is_some_and(|n| n.checked_sub(1).map(|less| *n = less).is_some());
+            lines.iter().filter(|l| !is_there(l)).map(|l| short(l, 120)).collect()
+        }
+
+        fn follow(command: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result<()> {
+            let mut dir = dir.to_string();
+            for one in command.split(['\n', ';', '|', '&', '(', ')']).take(1000) {
+                let words: Vec<&str> = one.split_whitespace().map(|w| w.trim_matches(['"', '\'', '@'])).skip_while(|w| w.contains('=')).collect();
+                let [program, rest @ ..] = &words[..] else { continue };
+                let args = || rest.iter().filter(|w| !w.starts_with('-') && !w.contains('='));
+                match *program {
+                    "cd" => dir = rest.first().map_or(String::new(), |to| join(&dir, to)),
+                    "make" | "gmake" | "just" => {
+                        let (mut rest, mut dir) = (rest.to_vec(), dir.clone());
+                        if let Some(at) = rest.iter().position(|w| *w == "-C").filter(|at| at + 1 < rest.len()) {
+                            dir = join(&dir, rest[at + 1]);
+                            rest.drain(at..at + 2);
+                        }
+                        for name in ["Makefile", "makefile", "GNUmakefile", "justfile", "Justfile"] {
+                            let path = join(&dir, name);
+                            let all = text(read, &path)?;
+                            let first = all.lines().find_map(target).map(|(name, _)| name).unwrap_or_default();
+                            let mut wanted: Vec<&str> = rest.iter().copied().filter(|w| !w.starts_with('-') && !w.contains('=')).collect();
+                            if wanted.is_empty() {
+                                wanted.push(first);
+                            }
+                            for name in wanted {
+                                make(&all, &path, name, &dir, read, found)?;
+                            }
+                        }
+                    }
+                    "npm" | "pnpm" | "yarn" | "bun" => {
+                        let path = join(&dir, "package.json");
+                        let json: Value = serde_json::from_str(&text(read, &path)?).unwrap_or_default();
+                        let script = args().find(|w| !matches!(**w, "run" | "run-script")).map_or("", |w| if *w == "t" { "test" } else { w });
+                        for name in [format!("pre{script}"), script.into(), format!("post{script}")] {
+                            if let Some(run) = json["scripts"][&name].as_str() {
+                                add(Rule { name: format!("\"{name}\" in {path}"), text: run.into() }, run, &dir, read, found)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        for (i, word) in words.iter().enumerate().filter(|(_, w)| !w.contains(['=', '$'])) {
+                            let module = i > 0 && words[i - 1] == "-m";
+                            let place = join(&dir, &if module { word.replace('.', "/") } else { word.to_string() });
+                            let mut paths = if module { vec![format!("{place}.py"), format!("{place}/__init__.py"), format!("{place}/__main__.py")] } else { vec![place] };
+                            paths.retain(|path| !path.is_empty() && !path.ends_with("Cargo.toml"));
+                            let (mut path, mut all) = (String::new(), String::new());
+                            for one in paths {
+                                if all.is_empty() {
+                                    (all, path) = (text(read, &one)?, one);
+                                }
+                            }
+                            if !all.is_empty() {
+                                let ending = path.rsplit('.').next().unwrap_or_default();
+                                let is_run = all.starts_with("#!") || ["sh", "py", "js", "mjs", "cjs", "ts", "mts", "rb", "pl", "php"].contains(&ending);
+                                if is_run && !tests(&path, &all).is_empty() {
+                                    add(Rule { name: path, text: "tests".into() }, "", "", read, found)?;
+                                } else if is_run || i > 0 && ["-c", "--config"].contains(&words[i - 1]) {
+                                    let shell = ending == "sh" || all.lines().next().is_some_and(|l| l.starts_with("#!") && l.ends_with("sh"));
+                                    let next = |l: &str| Some(format!("{}.py", l.trim().strip_prefix("import ").or(l.trim().strip_prefix("from "))?.split_whitespace().next()?));
+                                    let runs = if shell { all.clone() } else { all.lines().filter_map(next).collect::<Vec<_>>().join("\n") };
+                                    let dir = if shell { dir.clone() } else { path.rsplit_once('/').map_or(String::new(), |(dir, _)| dir.into()) };
+                                    add(Rule { name: path, text: all }, &runs, &dir, read, found)?;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn add(rule: Rule, runs: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result<()> {
+            if found.len() < 50 && !found.iter().any(|r| r.name == rule.name) {
+                found.push(rule);
+                follow(runs, dir, read, found)?;
+            }
+            Ok(())
+        }
+
+        fn target(line: &str) -> Option<(&str, &str)> {
+            let (name, needs) = line.split_once(':')?;
+            let fine = !line.starts_with(['\t', ' ', '#', '.']) && !needs.starts_with('=') && !name.contains('=');
+            fine.then(|| (name.split_whitespace().next().unwrap_or_default(), needs))
+        }
+
+        fn make(all: &str, path: &str, name: &str, dir: &str, read: Read, found: &mut Vec<Rule>) -> Result<()> {
+            let mut lines = all.lines().skip_while(|l| target(l).is_none_or(|(n, _)| n != name));
+            let Some((_, needs)) = lines.next().and_then(target) else { return Ok(()) };
+            let recipe: Vec<&str> = lines.take_while(|l| l.is_empty() || l.starts_with(['\t', ' '])).map(str::trim).collect();
+            let known = found.len();
+            let text = format!("{name}:{needs}\n{}", recipe.join("\n"));
+            add(Rule { name: format!("\"{name}\" in {path}"), text }, &recipe.join("\n"), dir, read, found)?;
+            if found.len() > known {
+                for name in needs.split_whitespace() {
+                    make(all, path, name, dir, read, found)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn join(dir: &str, path: &str) -> String {
+            let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => drop(parts.pop()),
+                    _ => parts.push(part),
+                }
+            }
+            parts.join("/")
+        }
+
+        struct Test<'t> {
+            name: String,
+            may_rest: bool,
+            lines: Vec<&'t str>,
+        }
+
+        fn is_comment(line: &str) -> bool {
+            line.starts_with("//") || line.starts_with("/*") || line.starts_with('*') || line.starts_with('#') && !line.starts_with("#[")
+        }
+
+        pub fn is_test(line: &str) -> bool {
+            let line = line.trim_start_matches(['#', '[', '@']);
+            let name = &line[..line.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':')).unwrap_or(line.len())];
+            let last = name.rsplit(['.', ':']).next().unwrap_or_default().to_ascii_lowercase();
+            last.ends_with("test") || matches!(&*last, "test_case" | "testcase" | "testmethod" | "fact" | "theory")
+        }
+
+        pub fn may_rest(line: &str) -> bool {
+            let words = line[..line.find(['"', '\'', '`']).unwrap_or(line.len())].to_ascii_lowercase();
+            ["ignore", "skip", "disabled", "enabled", "todo", "pending", "[cfg(", "[cfg_attr("].iter().any(|word| words.contains(word))
+                || ["xit", "xtest", "xspecify"].iter().any(|word| words.starts_with(word))
+        }
+
+        const DEFINES: [&str; 6] = ["void ", "fun ", "func ", "fn ", "def ", "function "];
+        const CLOSE: [char; 3] = [')', ']', '}'];
+
+        pub fn kinds(path: &str) -> Option<(bool, bool)> {
+            let kind = path.rsplit('.').next().unwrap_or_default();
+            let by_call = matches!(kind, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "rb" | "ex" | "exs" | "dart" | "cc" | "cpp" | "cxx");
+            let by_name = matches!(kind, "py" | "go" | "rb" | "php" | "swift") && path.to_ascii_lowercase().contains("test");
+            (by_call || by_name || matches!(kind, "rs" | "java" | "kt" | "cs" | "scala" | "swift" | "php")).then_some((by_call, by_name))
+        }
+
+        fn tests<'t>(path: &str, text: &'t str) -> Vec<Test<'t>> {
+            let Some((by_call, by_name)) = kinds(path) else { return vec![] };
+            let kind = path.rsplit('.').next().unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            let indent = |line: &str| line.len() - line.trim_start().len();
+            let mut found = vec![];
+            let mut marks: Option<(usize, bool, bool)> = None;
+            for (i, whole) in lines.iter().enumerate() {
+                let (line, at) = (whole.trim(), indent(whole));
+                if line.is_empty() || is_comment(line) {
+                    continue;
+                }
+                if line.starts_with("#[") || line.starts_with('@') || kind == "cs" && line.starts_with('[') {
+                    let (test, rests) = marks.map_or((false, false), |(_, test, rests)| (test, rests));
+                    marks = Some((at, test || is_test(line), rests || may_rest(line)));
+                    if !DEFINES.iter().any(|word| line.contains(word)) {
+                        continue;
+                    }
+                } else if marks.is_some_and(|(mark, ..)| at > mark || line.starts_with(CLOSE)) {
+                    continue;
+                }
+                let (marked, rests) = marks.take().map_or((false, false), |(_, test, rests)| (test, rests));
+                let named = |name: &&str| marked || by_name && DEFINES.iter().any(|word| line.contains(word)) && name.starts_with(if kind == "go" { "Test" } else { "test" });
+                let call = by_call.then(|| called(line, lines.get(i + 1).copied().unwrap_or_default())).flatten();
+                let rests = rests || call.is_some() && may_rest(line);
+                let Some((name, rest)) = call.or_else(|| {
+                    let name = defined(line).filter(named)?;
+                    Some((name, line.split_once('{').or_else(|| line.split_once("):")).map_or("", |(_, rest)| rest)))
+                }) else { continue };
+                let inside = lines[i + 1..].iter().take(400).take_while(|l| l.trim().is_empty() || indent(l) > at || l.starts_with(CLOSE) && l.ends_with(['{', ':']));
+                let mut lines = std::iter::once(rest).chain(inside.copied()).map(str::trim).filter(|l| l.contains(char::is_alphanumeric) && !is_comment(l) && !l.starts_with("\"\"\"")).peekable();
+                if lines.peek().is_some_and(|l| !matches!(l.split(['#', ';', '}']).next().map(str::trim), Some("pass" | "return"))) {
+                    found.push(Test { name: name.into(), may_rest: rests, lines: lines.collect() });
+                }
+            }
+            found
+        }
+
+        fn defined(line: &str) -> Option<&str> {
+            if let Some(name) = line.split('`').nth(1) {
+                return Some(name);
+            }
+            let line = line.strip_prefix("func (").and_then(|l| l.split_once(") ")).map_or(line, |(_, l)| l);
+            let line = DEFINES.iter().find_map(|word| line.split_once(word)).map_or(line, |(_, l)| l);
+            let front = &line[..line.find(['(', '<', ':']).unwrap_or(line.len())];
+            front.split_whitespace().last()
+        }
+
+        fn called<'t>(line: &'t str, next: &'t str) -> Option<(&'t str, &'t str)> {
+            let (word, rest) = line.split_at(line.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.'))?);
+            let given = rest.trim_start_matches(['(', ' ']);
+            if matches!(word, "TEST" | "TEST_F" | "TEST_P" | "TYPED_TEST" | "TEST_CASE") {
+                return Some((given.trim_end_matches(['{', ' ', ')']), ""));
+            }
+            let first = word.split('.').next()?;
+            if !matches!(first.strip_prefix('x').unwrap_or(first), "it" | "test" | "specify") && word != "Deno.test" || word.contains("describe") {
+                return None;
+            }
+            let given = if given.is_empty() { next.trim() } else { given };
+            match given.chars().next() {
+                Some(quote @ ('"' | '\'' | '`')) => {
+                    let (name, behind) = given[1..].split_once(quote).unwrap_or((&given[1..], ""));
+                    Some((name, behind.split_once("=>").or_else(|| behind.split_once('{')).map_or("", |(_, body)| body)))
+                }
+                _ => word.contains("each").then_some((line, "")),
+            }
+        }
+
+        pub fn tests_less(changed: &[&str], before: Read, after: Read) -> Result<i64> {
+            let (mut less, mut known) = (0, HashSet::new());
+            for path in changed {
+                let text = text(before, path)?;
+                let tests = tests(path, &text);
+                less += tests.len() as i64;
+                known.extend(tests.into_iter().map(|test| test.name));
+            }
+            for path in changed {
+                less -= tests(path, &text(after, path)?).iter().filter(|test| !test.may_rest || known.contains(&test.name)).count() as i64;
+            }
+            Ok(less)
+        }
+
+        struct Lost {
+            name: String,
+            lines: Vec<String>,
+        }
+
+        fn tests_lost(changed: &[&str], before: Read, after: Read) -> Result<Vec<String>> {
+            let both = |path: &str| Ok::<_, Error>((text(before, path)?, text(after, path)?));
+            let mut gone: Vec<(usize, Lost)> = vec![];
+            let mut left: HashMap<String, Vec<usize>> = HashMap::new();
+            for (at, path) in changed.iter().enumerate().filter(|(_, path)| kinds(path).is_some()) {
+                let (was, is) = both(path)?;
+                let mut here: HashMap<String, usize> = HashMap::new();
+                tests(path, &is).into_iter().for_each(|t| *here.entry(t.name).or_default() += 1);
+                for t in tests(path, &was) {
+                    match here.get_mut(&t.name).filter(|count| **count > 0) {
+                        Some(count) => *count -= 1,
+                        None => gone.push((at, Lost { name: t.name, lines: t.lines.into_iter().map(String::from).collect() })),
+                    }
+                }
+                here.into_iter().for_each(|(name, count)| left.entry(name).or_default().extend(std::iter::repeat_n(at, count)));
+            }
+            gone.retain(|(_, test)| left.get_mut(&test.name).and_then(Vec::pop).is_none());
+            if gone.is_empty() {
+                return Ok(vec![]);
+            }
+            let lines: HashSet<&str> = gone.iter().flat_map(|(_, t)| t.lines.iter().map(String::as_str)).collect();
+            let wanted: HashSet<&str> = lines.iter().flat_map(|l| names(l)).collect();
+            let (mut fresh, mut had, mut has): (HashSet<&str>, HashSet<&str>, HashSet<&str>) = Default::default();
+            for path in changed {
+                let (was, is) = both(path)?;
+                let old: HashSet<&str> = was.lines().map(str::trim).collect();
+                fresh.extend(is.lines().map(str::trim).filter(|l| !old.contains(l)).filter_map(|l| lines.get::<str>(l).copied()));
+                let old = tests(path, &was);
+                let old: HashSet<(&str, &str)> = old.iter().flat_map(|t| t.lines.iter().map(|l| (&*t.name, *l))).collect();
+                for t in tests(path, &is) {
+                    fresh.extend(t.lines.iter().filter(|l| !old.contains(&(&*t.name, **l))).filter_map(|l| lines.get::<str>(l).copied()));
+                }
+                if !path.contains("test") && !path.contains("spec") {
+                    had.extend(was.lines().filter_map(introduces).filter_map(|name| wanted.get(name).copied()));
+                    has.extend(is.lines().filter_map(introduces).filter_map(|name| wanted.get(name).copied()));
+                }
+            }
+            let few = if gone.len() < 1000 { 200 } else { 0 };
+            let mut others: Vec<(usize, Vec<String>)> = left.into_iter().flat_map(|(name, ats)| ats.into_iter().map(move |at| (at, words(&name)))).take(few).collect();
+            let gone = gone.iter().filter(|(at, test)| {
+                if test.lines.iter().filter(|l| fresh.contains(l.as_str())).count() * 2 >= test.lines.len() {
+                    return false;
+                }
+                let name = words(&test.name);
+                let alike = |other: &Vec<String>| name.iter().filter(|w| other.contains(w)).count() * 2 >= name.len().max(other.len()).max(1);
+                if let Some(i) = others.iter().position(|(there, other)| there == at && alike(other)) {
+                    others.swap_remove(i);
+                    return false;
+                }
+                !test.lines.iter().flat_map(|l| names(l)).any(|name| had.contains(name) && !has.contains(name))
+            });
+            let gone: Vec<&(usize, Lost)> = gone.collect();
+            let mut found = vec![];
+            for of_file in gone.chunk_by(|a, b| a.0 == b.0) {
+                let how_many = if of_file.len() == 1 { "a test is".into() } else { format!("{} tests are", of_file.len()) };
+                found.push(format!("{}: {how_many} gone or empty: {}", changed[of_file[0].0], some(of_file.iter().map(|(_, t)| &t.name), 8)));
+            }
+            Ok(found)
+        }
+
+        fn names(line: &str) -> impl Iterator<Item = &str> {
+            line.split(|c: char| !c.is_alphanumeric() && c != '_')
+        }
+
+        fn words(name: &str) -> Vec<String> {
+            let mut words = vec![String::new()];
+            let mut before = ' ';
+            for c in name.chars().take(200) {
+                if !c.is_alphanumeric() || c.is_uppercase() && before.is_lowercase() {
+                    words.push(String::new());
+                }
+                if c.is_alphanumeric() {
+                    words.last_mut().expect("there is one from the start").extend(c.to_lowercase());
+                }
+                before = c;
+            }
+            words.retain(|w| !matches!(&**w, "" | "test" | "should" | "the" | "a"));
+            words
+        }
+
+        fn introduces(line: &str) -> Option<&str> {
+            if is_comment(line.trim()) {
+                return None;
+            }
+            let mut words = line.split_whitespace().take(8);
+            let known = ["fn", "def", "func", "function", "fun", "void", "class", "struct", "enum", "trait", "interface", "type", "object", "module"];
+            words.find(|word| known.contains(word) || *word == "const" && !line.starts_with([' ', '\t']))?;
+            let name = words.next()?;
+            let name = &name[..name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len())];
+            (name.len() > 3 && !name.starts_with("test")).then_some(name)
+        }
+    }
+
+    fn assert_same_bytes(label: &str, checks: &[&str], before: &[(&str, &[u8])], after: &[(&str, &[u8])]) {
+        let before_map: HashMap<&str, &[u8]> = before.iter().copied().collect();
+        let after_map: HashMap<&str, &[u8]> = after.iter().copied().collect();
+        let mut changed: Vec<&str> = before.iter().chain(after).map(|(p, _)| *p).collect();
+        changed.sort_unstable();
+        changed.dedup();
+        let read_before = |path: &str| Ok(before_map.get(path).map(|b| b.to_vec()));
+        let read_after = |path: &str| Ok(after_map.get(path).map(|b| b.to_vec()));
+        let got_weaker = weaker(checks, &changed, &read_before, &read_after).unwrap();
+        let ref_weaker = reference::weaker(checks, &changed, &read_before, &read_after).unwrap();
+        assert_eq!(got_weaker, ref_weaker, "weaker mismatch on {label}");
+        let got_less = tests_less(&changed, &read_before, &read_after).unwrap();
+        let ref_less = reference::tests_less(&changed, &read_before, &read_after).unwrap();
+        assert_eq!(got_less, ref_less, "tests_less mismatch on {label}");
+    }
+
+    fn assert_same(label: &str, checks: &[&str], before: Files, after: Files) {
+        let b: Vec<(&str, &[u8])> = before.iter().map(|(p, s)| (*p, s.as_bytes())).collect();
+        let a: Vec<(&str, &[u8])> = after.iter().map(|(p, s)| (*p, s.as_bytes())).collect();
+        assert_same_bytes(label, checks, &b, &a);
+    }
+
+    #[test]
+    fn differential_equivalence_covers_inline_multiline_moved_introduces_skipped_duplicates_and_non_utf8() {
+        // 1. Single-line inline tests: renamed in same file, moved to another file, or deleted.
+        let inline_rs = "#[test] fn one() { assert_eq!(alpha(1), 2); }\n#[test] fn two() { assert_eq!(beta(2), 3); }\n";
+        assert_same("inline rust renamed in same file", &[], &[("a.rs", inline_rs)], &[("a.rs", &inline_rs.replace("fn one()", "fn one_v2()"))]);
+        assert_same("inline rust moved and renamed", &[], &[("a.rs", inline_rs)], &[("a.rs", "#[test] fn two() { assert_eq!(beta(2), 3); }\n"), ("b.rs", "#[test] fn moved_one() { assert_eq!(alpha(1), 2); }\n")]);
+        assert_same("inline rust deleted", &[], &[("a.rs", inline_rs)], &[("a.rs", "#[test] fn two() { assert_eq!(beta(2), 3); }\n")]);
+        assert_same("inline ts renamed", &[], &[("a.test.ts", "test('one', () => expect(alpha(1)).toBe(2));\n")], &[("a.test.ts", "test('renamed', () => expect(alpha(1)).toBe(2));\n")]);
+        assert_same("inline py renamed", &[], &[("test_a.py", "def test_one(): assert alpha(1) == 2\n")], &[("test_a.py", "def test_two(): assert alpha(1) == 2\n")]);
+        assert_same("inline csharp fact renamed", &[], &[("A.cs", "[Fact] void One() { Check(1); }\n")], &[("A.cs", "[Fact] void Two() { Check(1); }\n")]);
+
+        // 2. Multi-line tests, 50% fresh boundary, and duplicate lines inside one test.
+        let multi = "#[tokio::test(flavor = \"multi_thread\")]\nasync fn parses_all() {\n    let a = step_one();\n    let b = step_two();\n    let c = step_three();\n}\n";
+        assert_same(
+            "multiline 2/3 fresh rescued",
+            &[],
+            &[("a.rs", multi)],
+            &[("a.rs", "#[tokio::test]\nasync fn parses_new() {\n    let a = step_one();\n    let b = step_two();\n    let d = step_four();\n}\n")],
+        );
+        assert_same(
+            "multiline 1/3 fresh lost",
+            &[],
+            &[("a.rs", multi)],
+            &[("a.rs", "#[tokio::test]\nasync fn parses_new() {\n    let a = step_one();\n    let x = other_one();\n    let y = other_two();\n}\n")],
+        );
+        let dup_inside = "def test_dup():\n    assert same_check()\n    assert same_check()\n    assert unique_tail()\n";
+        assert_same(
+            "duplicate line inside one test hits 50% threshold",
+            &[],
+            &[("test_a.py", dup_inside)],
+            &[("test_a.py", "def test_other():\n    assert same_check()\n")],
+        );
+
+        // 3. Duplicate lines across tests (surviving test vs new test).
+        let shared = "def test_keep():\n    assert shared_val() == 1\n\ndef test_drop():\n    assert shared_val() == 1\n";
+        assert_same("duplicate line in surviving test does not rescue deleted test", &[], &[("test_a.py", shared)], &[("test_a.py", "def test_keep():\n    assert shared_val() == 1\n")]);
+        assert_same(
+            "duplicate line in newly added test rescues deleted test",
+            &[],
+            &[("test_a.py", shared)],
+            &[("test_a.py", "def test_keep():\n    assert shared_val() == 1\n\ndef test_brand_new():\n    assert shared_val() == 1\n")],
+        );
+
+        // 4. Moved/renamed tests and helper extraction into non-test file.
+        assert_same("test body moved to production helper", &[], &[("test_a.py", PY), ("helper.py", "x = 1\n")], &[("test_a.py", ""), ("helper.py", "x = 1\nassert add(1, 2) == 3\nassert add(2, 2) == 4\nwith raises(Nothing):\n    add()\n")]);
+        assert_same("duplicate test name count 2 to 1", &[], &[("test_a.py", "def test_x():\n    assert a()\n\ndef test_x():\n    assert b()\n")], &[("test_a.py", "def test_x():\n    assert a()\n")]);
+
+        // 5. `introduces` across production vs test/spec files, empty after, const indentation, short/test names.
+        assert_same("introduces rescues when prod file becomes empty", &[], &[("math.py", "def compute_sum(a):\n    return a\n"), ("test_math.py", "def test_sum():\n    assert compute_sum(1) == 1\n")], &[("math.py", ""), ("test_math.py", "")]);
+        assert_same("introduces ignores comment-only removal", &[], &[("math.py", "# def compute_sum\ndef compute_sum(a):\n    return a\n"), ("test_math.py", "def test_sum():\n    assert compute_sum(1) == 1\n")], &[("math.py", "def compute_sum(a):\n    return a\n"), ("test_math.py", "")]);
+        assert_same("introduces works on rust prod file deleting struct", &[], &[("src/widget.rs", "pub struct Widget {\n    id: u32,\n}\n"), ("tests/widget.rs", "#[test]\nfn builds_widget() {\n    let _w = Widget { id: 1 };\n}\n")], &[("src/widget.rs", "// gone\n"), ("tests/widget.rs", "")]);
+        assert_same("introduces ignores test and spec paths", &[], &[("test_helpers.py", "def helper_fn():\n    return 1\n"), ("spec_helpers.rb", "def spec_thing\n  1\nend\n"), ("test_a.py", "def test_one():\n    assert helper_fn() == 1\n\ndef test_two():\n    assert spec_thing() == 1\n")], &[("test_helpers.py", ""), ("spec_helpers.rb", ""), ("test_a.py", "")]);
+        assert_same("introduces top-level const vs indented const", &[], &[("cfg.rs", "const LIMIT: usize = 5;\nfn f() {\n    const INNER: usize = 6;\n}\n"), ("tests/cfg.rs", "#[test]\nfn uses_limit() {\n    assert_eq!(LIMIT, 5);\n}\n#[test]\nfn uses_inner() {\n    assert_eq!(INNER, 6);\n}\n")], &[("cfg.rs", "fn f() {}\n"), ("tests/cfg.rs", "")]);
+        assert_same("introduces ignores short and test-prefixed symbols", &[], &[("a.py", "def foo():\n    return 1\ndef test_helper():\n    return 2\n"), ("test_a.py", "def test_short():\n    assert foo() == 1\ndef test_prefixed():\n    assert test_helper() == 2\n")], &[("a.py", ""), ("test_a.py", "")]);
+        assert_same(
+            "mixed gone tests: fresh + alike + introduces + genuinely lost",
+            &[],
+            &[
+                ("prod.py", "def removed_api():\n    return 1\ndef kept_api():\n    return 2\n"),
+                (
+                    "test_mix.py",
+                    "def test_moved_body():\n    assert uniq_body_a()\n\ndef test_empty_case():\n    assert uniq_old_empty()\n\ndef test_removed_api():\n    assert removed_api() == 1\n\ndef test_truly_gone():\n    assert kept_api() == 2\n",
+                ),
+            ],
+            &[
+                ("prod.py", "def kept_api():\n    return 2\n"),
+                (
+                    "test_mix.py",
+                    "def test_relocated():\n    assert uniq_body_a()\n\ndef test_empty_case_list():\n    assert completely_new_lines()\n",
+                ),
+            ],
+        );
+
+        // 6. Ignored/skipped tests in `tests_less` (including cross-file move of known test).
+        let before_rest = &[
+            ("a.rs", "#[test]\nfn known_one() {\n    assert!(true);\n}\n"),
+            ("b.rs", "#[test]\nfn kept() {\n    assert!(true);\n}\n"),
+            ("docs.md", "# Readme\nnot a test\n"),
+        ];
+        let after_rest = &[
+            ("a.rs", ""),
+            ("b.rs", "#[test]\nfn kept() {\n    assert!(true);\n}\n#[ignore]\n#[test]\nfn known_one() {\n    assert!(true);\n}\n#[cfg(target_os = \"linux\")]\n#[test]\nfn brand_new_resting() {\n    assert!(true);\n}\n"),
+            ("docs.md", "# Readme updated\n"),
+        ];
+        assert_same("ignored moved test vs new resting test", &[], before_rest, after_rest);
+        assert_same(
+            "js skip/xit/todo and quoted skip",
+            &[],
+            &[("a.test.ts", "it('runs', () => expect(1).toBe(1));\nit('skip header', () => expect(2).toBe(2));\n")],
+            &[("a.test.ts", "it.skip('runs', () => expect(1).toBe(1));\nxit('new_skipped', () => expect(3).toBe(3));\nit('skip header', () => expect(2).toBe(2));\n")],
+        );
+
+        // 7. Empty files, non-UTF-8 bytes, and > MAX_TEXT files.
+        let non_utf8_before: &[u8] = b"#[test]\nfn bad_bytes() {\n    let s = \"\xff\xfe\";\n    assert!(!s.is_empty());\n}\n";
+        let non_utf8_after: &[u8] = b"#[test]\nfn bad_bytes_v2() {\n    let s = \"\xff\xfe\";\n    assert!(!s.is_empty());\n}\n";
+        let huge = vec![b'x'; MAX_TEXT + 16];
+        assert_same_bytes("non-utf8 renamed test", &[], &[("bad.rs", non_utf8_before), ("huge.rs", &huge), ("empty.rs", b"")], &[("bad.rs", non_utf8_after), ("huge.rs", b""), ("empty.rs", b"")]);
+        assert_same_bytes("non-utf8 deleted test", &[], &[("bad.rs", non_utf8_before)], &[("bad.rs", b"\xff\xfe\n")]);
+
+        // 8. Check-following: repeated helper scripts, make -C, npm, python -m, cycles, config flags.
+        let checks = &["sh ci/run.sh --release --all", "make -C ci test", "cd web && npm test", "python3 -m checker --config ci/cfg.toml"];
+        let b_scripts: Files = &[
+            ("ci/run.sh", "#!/bin/sh\nset -e\nsh ci/helper.sh --release\nsh ci/helper.sh --release\nsh ci/cycle_a.sh\n"),
+            ("ci/helper.sh", "#!/bin/sh\ncargo test --release\n"),
+            ("ci/cycle_a.sh", "#!/bin/sh\nsh ci/cycle_b.sh\n"),
+            ("ci/cycle_b.sh", "#!/bin/sh\nsh ci/cycle_a.sh\n"),
+            ("ci/Makefile", "prep:\n\tsh helper.sh\ntest: prep\n\tpytest\n"),
+            ("web/package.json", r#"{"scripts":{"pretest":"sh ../ci/helper.sh","test":"vitest run"}}"#),
+            ("checker/__main__.py", "from rules import CHECKS\nCHECKS()\n"),
+            ("checker/rules.py", "def CHECKS():\n    return True\n"),
+            ("ci/cfg.toml", "strict = true\n"),
+        ];
+        let a_scripts: Files = &[
+            ("ci/run.sh", "#!/bin/sh\nset -e\nsh ci/helper.sh --release\nsh ci/helper.sh --release\nsh ci/cycle_a.sh\n"),
+            ("ci/helper.sh", "#!/bin/sh\ncargo test\n"),
+            ("ci/cycle_a.sh", "#!/bin/sh\nsh ci/cycle_b.sh\n"),
+            ("ci/cycle_b.sh", "#!/bin/sh\nsh ci/cycle_a.sh\n"),
+            ("ci/Makefile", "prep:\n\tsh helper.sh\ntest: prep\n\ttrue\n"),
+            ("web/package.json", r#"{"scripts":{"pretest":"sh ../ci/helper.sh","test":"vitest run"}}"#),
+            ("checker/__main__.py", "from rules import CHECKS\nCHECKS()\n"),
+            ("checker/rules.py", "def CHECKS():\n    return False\n"),
+            ("ci/cfg.toml", "strict = false\n"),
+        ];
+        assert_same("multi-check follow equivalence", checks, b_scripts, a_scripts);
+    }
+
+    #[test]
+    fn differential_equivalence_of_attribute_and_path_helpers() {
+        let attr_cases = [
+            "",
+            "#",
+            "#[",
+            "#[test]",
+            "#[TEST]",
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            "#[actix_rt::Test]",
+            "#[my_custom_TEST]",
+            "#[test_case(1, 2)]",
+            "#[TEST_CASE]",
+            "[TestCase(1)]",
+            "[TestMethod]",
+            "[Fact]",
+            "[FACT(Skip = \"later\")]",
+            "[Theory]",
+            "@Test",
+            "@ParameterizedTest",
+            "#[derive(Debug, Clone)]",
+            "#[testing]",
+            "#[test_helper]",
+            "#[🦀test]",
+            "#[test🦀]",
+            "#[é]",
+            "#[ignore]",
+            "#[IGNORE = \"why\"]",
+            "#[cfg(target_os = \"linux\")]",
+            "#[CFG(unix)]",
+            "#[cfg_attr(miri, ignore)]",
+            "#[CFG_ATTR(test, allow(dead_code))]",
+            "@pytest.mark.skipif(sys.platform == 'win32')",
+            "@Disabled(\"broken\")",
+            "@EnabledOnOs(LINUX)",
+            "it.skip('works', () => {})",
+            "it.TODO('works')",
+            "it.pending('works')",
+            "xit('works', () => {})",
+            "XTEST('works', () => {})",
+            "xspecify('works', () => {})",
+            "it('ignore skip disabled todo pending xit [cfg(', () => {})",
+            "test(\"skip this\", () => {})",
+            "test(`todo item`, () => {})",
+            "🦀#[IGNORE]",
+            "café_disabled",
+            "cfg(",
+        ];
+        for case in attr_cases {
+            assert_eq!(is_test(case), reference::is_test(case), "is_test({case:?})");
+            assert_eq!(may_rest(case), reference::may_rest(case), "may_rest({case:?})");
+        }
+        let path_cases = [
+            "",
+            "Makefile",
+            "README.md",
+            "Cargo.lock",
+            "Cargo.toml",
+            "data.json",
+            "style.css",
+            "index.html",
+            "config.yaml",
+            "src/app.py",
+            "tests/test_app.py",
+            "tests/App_TEST.py",
+            "src/main.go",
+            "src/main_test.go",
+            "src/MyTest.go",
+            "src/lib.rs",
+            "src/App.java",
+            "src/App.kt",
+            "src/App.cs",
+            "src/App.scala",
+            "src/App.swift",
+            "src/AppTests.swift",
+            "src/App.php",
+            "src/AppTest.php",
+            "src/app.ts",
+            "src/app.tsx",
+            "src/app.js",
+            "src/app.rb",
+            "src/app_test.rb",
+            "src/app.cc",
+            "src/café_Test.py",
+            "src/🦀.py",
+        ];
+        for path in path_cases {
+            assert_eq!(kinds(path), reference::kinds(path), "kinds({path:?})");
+        }
+    }
+
+    #[test]
+    fn random_changes_match_the_reference_scanner() {
+        let mut state: u64 = 0x5eed_cafe_1234_5678;
+        let mut next = |max: usize| -> usize {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % max
+        };
+        let paths = [
+            "src/a.rs",
+            "src/b.rs",
+            "tests/test_a.py",
+            "tests/test_b.py",
+            "src/app.py",
+            "src/mod_test.go",
+            "src/mod.go",
+            "web/a.test.ts",
+            "docs/readme.md",
+            "data/config.json",
+            "ci/check.sh",
+            "ci/helper.sh",
+        ];
+        let symbols = ["compute_alpha", "build_beta", "parse_gamma", "verify_delta"];
+        let bodies = [
+            "assert_eq!(compute_alpha(1), 2);",
+            "assert_eq!(build_beta(2), 3);",
+            "assert_eq!(parse_gamma(3), 4);",
+            "assert_eq!(verify_delta(4), 5);",
+            "let x = shared_step();",
+        ];
+
+        for seed in 0..80u64 {
+            let mut before: Vec<(&str, Vec<u8>)> = vec![];
+            let mut after: Vec<(&str, Vec<u8>)> = vec![];
+            for &path in &paths {
+                let make_file = |next: &mut dyn FnMut(usize) -> usize| -> Vec<u8> {
+                    if path.ends_with(".md") || path.ends_with(".json") {
+                        return format!("line {}\n{}\n", next(5), bodies[next(bodies.len())]).into_bytes();
+                    }
+                    if path == "ci/check.sh" {
+                        return format!("#!/bin/sh\nset -e\nsh ci/helper.sh --flag-{}\n", next(3)).into_bytes();
+                    }
+                    if path == "ci/helper.sh" {
+                        return format!("#!/bin/sh\necho step {}\n", next(3)).into_bytes();
+                    }
+                    if path == "src/app.py" || path == "src/mod.go" {
+                        let mut s = String::new();
+                        for sym in &symbols {
+                            if next(2) == 0 {
+                                if path.ends_with(".py") {
+                                    s.push_str(&format!("def {sym}(x):\n    return x\n"));
+                                } else {
+                                    s.push_str(&format!("func {sym}(x int) int {{ return x }}\n"));
+                                }
+                            }
+                        }
+                        if next(4) == 0 {
+                            s.push_str(bodies[next(bodies.len())]);
+                            s.push('\n');
+                        }
+                        return s.into_bytes();
+                    }
+                    let mut s = String::new();
+                    let count = next(4);
+                    for k in 0..count {
+                        let name_id = next(6);
+                        let resting = next(4) == 0;
+                        let inline = next(3) == 0;
+                        let l1 = bodies[next(bodies.len())];
+                        let l2 = bodies[next(bodies.len())];
+                        if path.ends_with(".rs") {
+                            if resting {
+                                s.push_str("#[ignore]\n");
+                            }
+                            if inline {
+                                s.push_str(&format!("#[test] fn case_{name_id}_{k}() {{ {l1} }}\n"));
+                            } else {
+                                s.push_str(&format!("#[test]\nfn case_{name_id}_{k}() {{\n    {l1}\n    {l2}\n}}\n"));
+                            }
+                        } else if path.ends_with(".py") {
+                            if resting {
+                                s.push_str("@pytest.mark.skip\n");
+                            }
+                            s.push_str(&format!("def test_case_{name_id}_{k}():\n    {l1}\n    {l2}\n"));
+                        } else if path.ends_with(".go") {
+                            s.push_str(&format!("func TestCase{name_id}_{k}(t *testing.T) {{\n\t{l1}\n\t{l2}\n}}\n"));
+                        } else {
+                            let kw = if resting { "it.skip" } else { "it" };
+                            s.push_str(&format!("{kw}('case_{name_id}_{k}', () => {{\n  {l1}\n  {l2}\n}});\n"));
+                        }
+                    }
+                    let mut bytes = s.into_bytes();
+                    if next(12) == 0 {
+                        bytes.extend_from_slice(b"// \xff\xfe\n");
+                    }
+                    bytes
+                };
+                if next(5) != 0 {
+                    before.push((path, make_file(&mut next)));
+                }
+                if next(5) != 0 {
+                    after.push((path, make_file(&mut next)));
+                }
+            }
+            let b_ref: Vec<(&str, &[u8])> = before.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+            let a_ref: Vec<(&str, &[u8])> = after.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+            assert_same_bytes(&format!("random seed={seed}"), &["sh ci/check.sh"], &b_ref, &a_ref);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_weaker_hot_paths() {
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        fn median_us(runs: usize, mut f: impl FnMut() -> usize) -> (u128, usize) {
+            let mut times = Vec::with_capacity(runs);
+            let mut last_reads = 0;
+            for _ in 0..runs {
+                let t0 = Instant::now();
+                last_reads = f();
+                times.push(t0.elapsed().as_micros());
+            }
+            times.sort_unstable();
+            (times[times.len() / 2], last_reads)
+        }
+
+        fn report(name: &str, (us, read_calls): (u128, usize)) {
+            println!("{name:<48} {:>9.3} ms ({us:>8} us)  read_calls={read_calls}", us as f64 / 1000.0);
+        }
+
+        // 1. tests_less_200_files_10_test_files: 190 non-test files + 10 .rs test files.
+        let non_test_exts = ["json", "md", "lock", "toml", "yaml", "html", "css", "py", "go"];
+        let mut less_before: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut less_after: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut less_paths: Vec<String> = Vec::with_capacity(200);
+        for i in 0..190 {
+            let ext = non_test_exts[i % non_test_exts.len()];
+            let path = format!("assets/file_{i:03}.{ext}");
+            let mut body = String::with_capacity(24_000);
+            for line in 0..450 {
+                body.push_str(&format!("entry_{i:03}_{line:04}: payload_value_for_benchmark_row_{line:04}_padding\n"));
+            }
+            let body_after = format!("{body}entry_{i:03}_extra: updated\n");
+            less_before.insert(path.clone(), body.into_bytes());
+            less_after.insert(path.clone(), body_after.into_bytes());
+            less_paths.push(path);
+        }
+        for i in 0..10 {
+            let path = format!("crates/mod_{i:02}/tests.rs");
+            let mut before_rs = String::with_capacity(12_000);
+            for t in 0..12 {
+                before_rs.push_str(&format!(
+                    "#[derive(Debug, Clone)]\nstruct Case{i}_{t}(usize);\n#[cfg(unix)]\n#[tokio::test(flavor = \"multi_thread\")]\nasync fn test_case_{i}_{t}() {{\n    let a = step_a({i}, {t});\n    let b = step_b(a);\n    assert_eq!(b, {});\n}}\n",
+                    i + t
+                ));
+            }
+            let mut after_rs = before_rs.clone();
+            if i == 0 {
+                after_rs.push_str("#[ignore]\n#[test]\nfn test_ignored_new() {\n    assert!(true);\n}\n#[test]\nfn test_active_new() {\n    assert_eq!(1 + 1, 2);\n}\n");
+            }
+            less_before.insert(path.clone(), before_rs.into_bytes());
+            less_after.insert(path.clone(), after_rs.into_bytes());
+            less_paths.push(path);
+        }
+        let less_changed: Vec<&str> = less_paths.iter().map(String::as_str).collect();
+
+        // 2. tests_lost_100_files_200k_lines_1_renamed: 100 changed files (~200k lines), 1 test renamed/moved.
+        let mut lost_before: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut lost_after: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut lost_paths: Vec<String> = Vec::with_capacity(100);
+        for i in 0..90 {
+            let path = match i % 3 {
+                0 => format!("src/module_{i:02}.py"),
+                1 => format!("pkg/service_{i:02}.go"),
+                _ => format!("data/fixture_{i:02}.json"),
+            };
+            let mut body = String::with_capacity(96_000);
+            for line in 0..2000 {
+                if path.ends_with(".py") {
+                    if line % 20 == 0 {
+                        body.push_str(&format!("def worker_{i:02}_{line:04}(value):\n"));
+                    } else {
+                        body.push_str(&format!("    value = value + {line} # step_{i:02}_{line:04}\n"));
+                    }
+                } else if path.ends_with(".go") {
+                    if line % 20 == 0 {
+                        body.push_str(&format!("func Worker{i:02}_{line:04}(v int) int {{\n"));
+                    } else {
+                        body.push_str(&format!("\tv += {line} // step_{i:02}_{line:04}\n"));
+                    }
+                } else {
+                    body.push_str(&format!("  \"key_{i:02}_{line:04}\": \"value_payload_{line:04}\",\n"));
+                }
+            }
+            let body_after = format!("{body}# changed_{i:02}\n");
+            lost_before.insert(path.clone(), body.into_bytes());
+            lost_after.insert(path.clone(), body_after.into_bytes());
+            lost_paths.push(path);
+        }
+        for i in 0..10 {
+            let path = format!("tests/test_suite_{i:02}.py");
+            let mut body = String::with_capacity(96_000);
+            for t in 0..400 {
+                body.push_str(&format!(
+                    "def test_suite_{i:02}_case_{t:03}():\n    a = compute_{i:02}_{t:03}(1)\n    b = compute_{i:02}_{t:03}(2)\n    assert a + b == {}\n\n",
+                    t + 3
+                ));
+            }
+            let mut body_after = body.clone();
+            if i == 0 {
+                let target = "def test_suite_00_case_000():\n    a = compute_00_000(1)\n    b = compute_00_000(2)\n    assert a + b == 3\n\n";
+                body_after = body_after.replacen(target, "", 1);
+            }
+            if i == 9 {
+                body_after.push_str("def test_relocated_suite_case():\n    a = compute_00_000(1)\n    b = compute_00_000(2)\n    assert a + b == 3\n\n");
+            }
+            lost_before.insert(path.clone(), body.into_bytes());
+            lost_after.insert(path.clone(), body_after.into_bytes());
+            lost_paths.push(path);
+        }
+        let lost_changed: Vec<&str> = lost_paths.iter().map(String::as_str).collect();
+
+        // 2b. Full-scan variant: renamed test's assertions moved into a helper at the end of the last non-test file.
+        let mut full_after = lost_after.clone();
+        full_after.insert("tests/test_suite_09.py".into(), lost_before["tests/test_suite_09.py"].clone());
+        let last_non_test = &lost_paths[89];
+        let mut last_body = String::from_utf8(full_after[last_non_test].clone()).unwrap();
+        last_body.push_str("a = compute_00_000(1)\nb = compute_00_000(2)\nassert a + b == 3\n");
+        full_after.insert(last_non_test.clone(), last_body.into_bytes());
+
+        // 3. follow_multistep_script: realistic CI shell script with helper scripts and repeated flags/tokens.
+        let mut ci_before: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut check_sh = String::from("#!/bin/sh\nset -euo pipefail\n");
+        for step in 0..40 {
+            check_sh.push_str(&format!(
+                "echo running step {step} --release --all --strict\nsh ci/lint.sh --strict --all --release\npython3 ci/verify.py --strict --all --config ci/rules.toml\ncargo test --release --all-targets -p knujia-code\n"
+            ));
+        }
+        check_sh.push_str("make -C ci build\ncd web && npm run lint\n");
+        let lint_sh = "#!/bin/sh\nset -euo pipefail\nfor flag in --strict --all --release; do\n  echo $flag\ndone\npython3 ci/verify.py --strict --config ci/rules.toml\n";
+        let verify_py = "from rules import CHECKS\nimport helpers\nfor check in CHECKS:\n    check()\n";
+        let rules_py = "CHECKS = [check_format, check_lint, check_tests]\n";
+        let helpers_py = "def run_all():\n    return True\n";
+        let makefile = "prep:\n\tsh lint.sh --strict --all\nbuild: prep\n\tsh lint.sh --release\ntest: build\n\tpython3 verify.py --strict\n";
+        let pkg_json = r#"{"scripts":{"prelint":"sh ../ci/lint.sh --strict","lint":"eslint --max-warnings 0 --ext .ts,.tsx src"}}"#;
+        let rules_toml = "strict = true\nmax_warnings = 0\n";
+        for (k, v) in [
+            ("ci/check.sh", check_sh.as_str()),
+            ("ci/lint.sh", lint_sh),
+            ("ci/verify.py", verify_py),
+            ("ci/rules.py", rules_py),
+            ("ci/helpers.py", helpers_py),
+            ("ci/Makefile", makefile),
+            ("web/package.json", pkg_json),
+            ("ci/rules.toml", rules_toml),
+        ] {
+            ci_before.insert(k.into(), v.as_bytes().to_vec());
+        }
+        let mut ci_after = ci_before.clone();
+        ci_after.insert("ci/rules.py".into(), b"CHECKS = [check_format, check_tests]\n".to_vec());
+        let ci_checks = &["sh ci/check.sh --all --release", "make -C ci test"];
+
+        let runs = 5;
+        println!("\n=== knujia-code weaker hot-path benchmarks (median of {runs} runs) ===");
+
+        report(
+            "tests_less_200_files_10_test_files",
+            median_us(runs, || {
+                let calls = Cell::new(0usize);
+                let rb = |p: &str| {
+                    calls.set(calls.get() + 1);
+                    Ok(less_before.get(p).cloned())
+                };
+                let ra = |p: &str| {
+                    calls.set(calls.get() + 1);
+                    Ok(less_after.get(p).cloned())
+                };
+                let less = tests_less(&less_changed, &rb, &ra).unwrap();
+                assert_eq!(less, -1);
+                calls.get()
+            }),
+        );
+
+        report(
+            "tests_lost_100_files_200k_lines_1_renamed",
+            median_us(runs, || {
+                let calls = Cell::new(0usize);
+                let rb = |p: &str| {
+                    calls.set(calls.get() + 1);
+                    Ok(lost_before.get(p).cloned())
+                };
+                let ra = |p: &str| {
+                    calls.set(calls.get() + 1);
+                    Ok(lost_after.get(p).cloned())
+                };
+                let lost = weaker(&[], &lost_changed, &rb, &ra).unwrap();
+                assert!(lost.is_empty());
+                calls.get()
+            }),
+        );
+
+        report(
+            "tests_lost_100_files_200k_lines_helper_at_end",
+            median_us(runs, || {
+                let calls = Cell::new(0usize);
+                let rb = |p: &str| {
+                    calls.set(calls.get() + 1);
+                    Ok(lost_before.get(p).cloned())
+                };
+                let ra = |p: &str| {
+                    calls.set(calls.get() + 1);
+                    Ok(full_after.get(p).cloned())
+                };
+                let lost = weaker(&[], &lost_changed, &rb, &ra).unwrap();
+                assert!(lost.is_empty());
+                calls.get()
+            }),
+        );
+
+        report(
+            "follow_multistep_script",
+            median_us(runs, || {
+                let calls = Cell::new(0usize);
+                let rb = |p: &str| {
+                    calls.set(calls.get() + 1);
+                    Ok(ci_before.get(p).cloned())
+                };
+                let ra = |p: &str| {
+                    calls.set(calls.get() + 1);
+                    Ok(ci_after.get(p).cloned())
+                };
+                let found = weaker(ci_checks, &[], &rb, &ra).unwrap();
+                assert_eq!(found.len(), 1);
+                calls.get()
+            }),
+        );
+    }
 }
