@@ -870,16 +870,32 @@ fn bench_site_document() {
     }
 
     let mut runs_readme = Vec::with_capacity(5);
+    let mut ref_readme = Vec::with_capacity(5);
     for _ in 0..5 {
+        let t = Instant::now();
+        let out = reference::draw("/ben/knujia", "knujia", black_box(&readme));
+        ref_readme.push(t.elapsed());
+        black_box(out);
+
         let t = Instant::now();
         let out = draw("/ben/knujia", "knujia", black_box(&readme));
         runs_readme.push(t.elapsed());
         black_box(out);
     }
     let med_readme = median(runs_readme);
+    let med_ref_readme = median(ref_readme);
 
     let mut runs_chat_200 = Vec::with_capacity(5);
+    let mut ref_chat_200 = Vec::with_capacity(5);
     for _ in 0..5 {
+        let t = Instant::now();
+        let mut total = 0usize;
+        for msg in &chat_200 {
+            total += reference::words("/ben/knujia", black_box(msg), black_box(&said)).into_string().len();
+        }
+        ref_chat_200.push(t.elapsed());
+        black_box(total);
+
         let t = Instant::now();
         let mut total = 0usize;
         for msg in &chat_200 {
@@ -889,18 +905,35 @@ fn bench_site_document() {
         black_box(total);
     }
     let med_chat_200 = median(runs_chat_200);
+    let med_ref_chat_200 = median(ref_chat_200);
 
     let mut runs_chat_100kb = Vec::with_capacity(5);
+    let mut ref_chat_100kb = Vec::with_capacity(5);
     for _ in 0..5 {
+        let t = Instant::now();
+        let out = reference::words("/ben/knujia", black_box(&chat_100kb), black_box(&said));
+        ref_chat_100kb.push(t.elapsed());
+        black_box(out);
+
         let t = Instant::now();
         let out = words("/ben/knujia", black_box(&chat_100kb), black_box(&said));
         runs_chat_100kb.push(t.elapsed());
         black_box(out);
     }
     let med_chat_100kb = median(runs_chat_100kb);
+    let med_ref_chat_100kb = median(ref_chat_100kb);
 
     let mut runs_hostile = Vec::with_capacity(5);
+    let mut ref_hostile = Vec::with_capacity(5);
     for _ in 0..5 {
+        let t = Instant::now();
+        let mut total = 0usize;
+        for msg in &hostile {
+            total += reference::words("/ben/knujia", black_box(msg), black_box(&said)).into_string().len();
+        }
+        ref_hostile.push(t.elapsed());
+        black_box(total);
+
         let t = Instant::now();
         let mut total = 0usize;
         for msg in &hostile {
@@ -910,21 +943,36 @@ fn bench_site_document() {
         black_box(total);
     }
     let med_hostile = median(runs_hostile);
+    let med_ref_hostile = median(ref_hostile);
 
-    println!("BENCH draw_500kb_readme ({} B): median = {:.3} ms ({} us)", readme.text.len(), med_readme.as_secs_f64() * 1e3, med_readme.as_micros());
     println!(
-        "BENCH words_200_chat_messages_40_said ({} msgs, {} B): median = {:.3} ms ({} us)",
+        "BENCH draw_500kb_readme ({} B): ref = {:.3} ms -> opt = {:.3} ms ({:.2}x)",
+        readme.text.len(),
+        med_ref_readme.as_secs_f64() * 1e3,
+        med_readme.as_secs_f64() * 1e3,
+        med_ref_readme.as_secs_f64() / med_readme.as_secs_f64()
+    );
+    println!(
+        "BENCH words_200_chat_messages_40_said ({} msgs, {} B): ref = {:.3} ms -> opt = {:.3} ms ({:.2}x)",
         chat_200.len(),
         chat_200.iter().map(String::len).sum::<usize>(),
+        med_ref_chat_200.as_secs_f64() * 1e3,
         med_chat_200.as_secs_f64() * 1e3,
-        med_chat_200.as_micros()
+        med_ref_chat_200.as_secs_f64() / med_chat_200.as_secs_f64()
     );
-    println!("BENCH words_100kb_single_message_40_said ({} B): median = {:.3} ms ({} us)", chat_100kb.len(), med_chat_100kb.as_secs_f64() * 1e3, med_chat_100kb.as_micros());
     println!(
-        "BENCH words_hostile_tag_chars_and_fallback ({} msgs, {} B): median = {:.3} ms ({} us)",
+        "BENCH words_100kb_single_message_40_said ({} B): ref = {:.3} ms -> opt = {:.3} ms ({:.2}x)",
+        chat_100kb.len(),
+        med_ref_chat_100kb.as_secs_f64() * 1e3,
+        med_chat_100kb.as_secs_f64() * 1e3,
+        med_ref_chat_100kb.as_secs_f64() / med_chat_100kb.as_secs_f64()
+    );
+    println!(
+        "BENCH words_hostile_tag_chars_and_fallback ({} msgs, {} B): ref = {:.3} ms -> opt = {:.3} ms ({:.2}x)",
         hostile.len(),
         hostile.iter().map(String::len).sum::<usize>(),
+        med_ref_hostile.as_secs_f64() * 1e3,
         med_hostile.as_secs_f64() * 1e3,
-        med_hostile.as_micros()
+        med_ref_hostile.as_secs_f64() / med_hostile.as_secs_f64()
     );
 }

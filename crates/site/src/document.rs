@@ -184,12 +184,22 @@ fn letters_eq(a: &str, b: &str) -> bool {
 
 const OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenKind {
+    Other,
+    Paragraph,
+    Link,
+    CodeBlock,
+    Heading,
+}
+
 /// What was begun and has to be closed.
 struct Open {
     /// Where it begins, and what is in it.
     at: usize,
     inside: usize,
     close: &'static str,
+    kind: OpenKind,
 }
 
 /// A picture that is being described, and how much is inside of it.
@@ -238,9 +248,9 @@ const fn splat(b: u8) -> u64 {
 }
 
 #[inline(always)]
-fn has_byte(word: u64, mask: u64) -> bool {
+fn byte_mask(word: u64, mask: u64) -> u64 {
     let x = word ^ mask;
-    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
 }
 
 const SPLAT_AMP: u64 = splat(b'&');
@@ -266,8 +276,10 @@ fn push_escaped(out: &mut String, text: &str) {
     while i < len {
         let (chunks, _) = bytes[i..].as_chunks::<8>();
         for &chunk in chunks {
-            let word = u64::from_ne_bytes(chunk);
-            if has_byte(word, SPLAT_AMP) | has_byte(word, SPLAT_LT) | has_byte(word, SPLAT_GT) | has_byte(word, SPLAT_QUOT) {
+            let word = u64::from_le_bytes(chunk);
+            let hit = byte_mask(word, SPLAT_AMP) | byte_mask(word, SPLAT_LT) | byte_mask(word, SPLAT_GT) | byte_mask(word, SPLAT_QUOT);
+            if hit != 0 {
+                i += (hit.trailing_zeros() >> 3) as usize;
                 break;
             }
             i += 8;
@@ -307,13 +319,14 @@ fn push_escaped_tags(out: &mut String, text: &str) {
     while i < len {
         let (chunks, _) = bytes[i..].as_chunks::<8>();
         for &chunk in chunks {
-            let word = u64::from_ne_bytes(chunk);
-            if has_byte(word, SPLAT_AMP)
-                | has_byte(word, SPLAT_LT)
-                | has_byte(word, SPLAT_GT)
-                | has_byte(word, SPLAT_QUOT)
-                | has_byte(word, SPLAT_F3)
-            {
+            let word = u64::from_le_bytes(chunk);
+            let hit = byte_mask(word, SPLAT_AMP)
+                | byte_mask(word, SPLAT_LT)
+                | byte_mask(word, SPLAT_GT)
+                | byte_mask(word, SPLAT_QUOT)
+                | byte_mask(word, SPLAT_F3);
+            if hit != 0 {
+                i += (hit.trailing_zeros() >> 3) as usize;
                 break;
             }
             i += 8;
@@ -357,24 +370,32 @@ fn push_escaped_tags(out: &mut String, text: &str) {
             // UTF-8 of U+E0020..=U+E007E:
             //   0xF3 0xA0 0x80 0xA0..=0xBF -> ASCII 0x20..=0x3F
             //   0xF3 0xA0 0x81 0x80..=0xBE -> ASCII 0x40..=0x7E
-            0xF3 if i + 3 < len
-                && bytes[i + 1] == 0xA0
-                && ((bytes[i + 2] == 0x80 && bytes[i + 3] >= 0xA0)
-                    || (bytes[i + 2] == 0x81 && bytes[i + 3] <= 0xBE)) =>
-            {
-                if start < i {
-                    out.push_str(&text[start..i]);
+            0xF3 => {
+                let mut matched_tag = false;
+                while i + 3 < len
+                    && bytes[i] == 0xF3
+                    && bytes[i + 1] == 0xA0
+                    && ((bytes[i + 2] == 0x80 && bytes[i + 3] >= 0xA0)
+                        || (bytes[i + 2] == 0x81 && bytes[i + 3] <= 0xBE))
+                {
+                    if start < i {
+                        out.push_str(&text[start..i]);
+                    }
+                    let mapped = ((bytes[i + 2] & 1) << 6) | (bytes[i + 3] & 0x3F);
+                    match mapped {
+                        b'&' => out.push_str("&amp;"),
+                        b'<' => out.push_str("&lt;"),
+                        b'>' => out.push_str("&gt;"),
+                        b'"' => out.push_str("&quot;"),
+                        b => out.push(b as char),
+                    }
+                    i += 4;
+                    start = i;
+                    matched_tag = true;
                 }
-                let mapped = ((bytes[i + 2] & 1) << 6) | (bytes[i + 3] & 0x3F);
-                match mapped {
-                    b'&' => out.push_str("&amp;"),
-                    b'<' => out.push_str("&lt;"),
-                    b'>' => out.push_str("&gt;"),
-                    b'"' => out.push_str("&quot;"),
-                    b => out.push(b as char),
+                if !matched_tag {
+                    i += 1;
                 }
-                i += 4;
-                start = i;
             }
             _ => i += 1,
         }
@@ -384,25 +405,18 @@ fn push_escaped_tags(out: &mut String, text: &str) {
     }
 }
 
+const NO_SHOWN: u32 = u32::MAX;
+
 /// A deduplicated `written` key in `said`, with its `which == 0` hit inline and any higher `which`
 /// entries stored contiguously in `SaidIndex::extras`.
 struct SaidKey<'a> {
     written: &'a str,
-    first_shown: Option<usize>,
+    times: usize,
+    first_shown: u32,
     extra_start: u32,
     extra_len: u32,
-    times: usize,
     second: u8,
     ends_ok: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Bucket {
-    start: u32,
-    count: u32,
-    /// Bitmask of `1 << (second_byte & 31)` across all keys in this bucket, `u32::MAX` if any
-    /// 1-byte key exists, `0` when empty. Rejects empty buckets and second-byte misses in one check.
-    second_bloom: u32,
 }
 
 /// First-byte bucketed index over `said`, sorted longest-first per bucket so the first match wins.
@@ -410,7 +424,10 @@ struct SaidIndex<'a> {
     said: &'a [(String, usize, Html)],
     keys: Vec<SaidKey<'a>>,
     extras: Vec<(usize, usize)>,
-    buckets: [Bucket; 256],
+    /// Separate compact second-byte bloom table (1 KB total, 384 B for printable ASCII) so misses
+    /// never touch `ranges`. `0` = empty bucket, `u32::MAX` = bucket contains a 1-byte key.
+    bloom: [u32; 256],
+    ranges: [(u32, u32); 256],
     empty: Option<SaidKey<'a>>,
 }
 
@@ -429,10 +446,10 @@ impl<'a> SaidIndex<'a> {
             } else {
                 keys.push(SaidKey {
                     written: written.as_str(),
-                    first_shown: None,
+                    times: *which,
+                    first_shown: NO_SHOWN,
                     extra_start: idx as u32,
                     extra_len: 0,
-                    times: *which,
                     second: 0,
                     ends_ok: false,
                 });
@@ -441,37 +458,40 @@ impl<'a> SaidIndex<'a> {
         // Group by first byte, longest first so the first prefix match is guaranteed longest, then
         // group identical `written` strings together with `(which, orig_idx)` ascending so the
         // first entry in `said` wins for duplicate `(written, which)`.
-        keys.sort_unstable_by(|a, b| {
-            a.written.as_bytes()[0]
-                .cmp(&b.written.as_bytes()[0])
-                .then_with(|| b.written.len().cmp(&a.written.len()))
-                .then_with(|| a.written.cmp(b.written))
-                .then_with(|| a.times.cmp(&b.times))
-                .then_with(|| a.extra_start.cmp(&b.extra_start))
-        });
+        if keys.len() > 1 {
+            keys.sort_unstable_by(|a, b| {
+                a.written.as_bytes()[0]
+                    .cmp(&b.written.as_bytes()[0])
+                    .then_with(|| b.written.len().cmp(&a.written.len()))
+                    .then_with(|| a.written.cmp(b.written))
+                    .then_with(|| a.times.cmp(&b.times))
+                    .then_with(|| a.extra_start.cmp(&b.extra_start))
+            });
+        }
 
         let mut extras = Vec::new();
-        let mut buckets = [Bucket::default(); 256];
+        let mut bloom = [0u32; 256];
+        let mut ranges = [(0u32, 0u32); 256];
         let mut write = 0usize;
         let mut read = 0usize;
         let total = keys.len();
         while read < total {
             let written = keys[read].written;
             let wb = written.as_bytes();
-            let bucket = &mut buckets[wb[0] as usize];
-            if bucket.count == 0 {
-                bucket.start = write as u32;
+            let b0 = wb[0] as usize;
+            if ranges[b0].1 == 0 {
+                ranges[b0].0 = write as u32;
             }
-            bucket.count += 1;
+            ranges[b0].1 += 1;
             let second = if wb.len() == 1 {
-                bucket.second_bloom = u32::MAX;
+                bloom[b0] = u32::MAX;
                 0
             } else {
-                bucket.second_bloom |= 1u32 << (wb[1] & 31);
+                bloom[b0] |= 1u32 << (wb[1] & 31);
                 wb[1]
             };
 
-            let mut first_shown = None;
+            let mut first_shown = NO_SHOWN;
             let extra_start = extras.len() as u32;
             let mut last_which: Option<usize> = None;
             while read < total && keys[read].written == written {
@@ -480,7 +500,7 @@ impl<'a> SaidIndex<'a> {
                 if last_which != Some(which) {
                     last_which = Some(which);
                     if which == 0 {
-                        first_shown = Some(orig_idx);
+                        first_shown = orig_idx as u32;
                     } else {
                         extras.push((which, orig_idx));
                     }
@@ -489,7 +509,7 @@ impl<'a> SaidIndex<'a> {
             }
             let extra_len = (extras.len() as u32) - extra_start;
             let ends_ok = written.chars().next_back().is_none_or(|c| !is_blocking(c));
-            keys[write] = SaidKey { written, first_shown, extra_start, extra_len, times: 0, second, ends_ok };
+            keys[write] = SaidKey { written, times: 0, first_shown, extra_start, extra_len, second, ends_ok };
             write += 1;
         }
         keys.truncate(write);
@@ -498,24 +518,24 @@ impl<'a> SaidIndex<'a> {
             None
         } else {
             empty_entries.sort_unstable();
-            let mut first_shown = None;
+            let mut first_shown = NO_SHOWN;
             let extra_start = extras.len() as u32;
             let mut last_which: Option<usize> = None;
             for (which, orig_idx) in empty_entries {
                 if last_which != Some(which) {
                     last_which = Some(which);
                     if which == 0 {
-                        first_shown = Some(orig_idx);
+                        first_shown = orig_idx as u32;
                     } else {
                         extras.push((which, orig_idx));
                     }
                 }
             }
             let extra_len = (extras.len() as u32) - extra_start;
-            Some(SaidKey { written: "", first_shown, extra_start, extra_len, times: 0, second: 0, ends_ok: true })
+            Some(SaidKey { written: "", times: 0, first_shown, extra_start, extra_len, second: 0, ends_ok: true })
         };
 
-        Some(Self { said, keys, extras, buckets, empty })
+        Some(Self { said, keys, extras, bloom, ranges, empty })
     }
 
     fn reset_counts(&mut self) {
@@ -535,7 +555,7 @@ impl<'a> SaidIndex<'a> {
         let t = key.times;
         key.times += 1;
         let orig_idx = if t == 0 {
-            key.first_shown
+            (key.first_shown != NO_SHOWN).then_some(key.first_shown as usize)
         } else if key.extra_len == 0 {
             None
         } else {
@@ -759,7 +779,7 @@ impl<'a> Drawing<'a, '_> {
             self.raw_buf.push_str(text);
         } else if self.in_alt {
             self.alt.words.push_str(text);
-        } else if !self.is_words || self.open.last().is_some_and(|open| open.close == "</code></pre>") {
+        } else if !self.is_words || self.open.last().is_some_and(|open| open.kind == OpenKind::CodeBlock) {
             self.plain(text);
         } else {
             self.words(text, false);
@@ -831,7 +851,7 @@ impl<'a> Drawing<'a, '_> {
             Event::Start(tag) => self.start(tag, written),
             Event::End(TagEnd::Heading(_)) => self.end_heading(),
             Event::End(_) => self.end(),
-            Event::Text(text) if !self.is_words || self.open.last().is_some_and(|open| open.close == "</code></pre>") => self.plain(&text),
+            Event::Text(text) if !self.is_words || self.open.last().is_some_and(|open| open.kind == OpenKind::CodeBlock) => self.plain(&text),
             Event::Text(text) => self.words(&text, false),
             Event::Code(text) => {
                 self.begin("<code>", "</code>");
@@ -938,11 +958,15 @@ impl<'a> Drawing<'a, '_> {
         if !is_deep {
             self.out.push_str(open);
         }
-        let close = if is_deep { "" } else { close };
-        if close == "</a>" {
+        let (close, kind) = if is_deep {
+            ("", OpenKind::Other)
+        } else {
+            (close, open_kind(close))
+        };
+        if kind == OpenKind::Link {
             self.in_link += 1;
         }
-        self.open.push(Open { at, inside: self.out.len(), close });
+        self.open.push(Open { at, inside: self.out.len(), close, kind });
     }
 
     fn begin_with(&mut self, close: &'static str, write_open: impl FnOnce(&mut String)) {
@@ -951,11 +975,15 @@ impl<'a> Drawing<'a, '_> {
         if !is_deep {
             write_open(&mut self.out);
         }
-        let close = if is_deep { "" } else { close };
-        if close == "</a>" {
+        let (close, kind) = if is_deep {
+            ("", OpenKind::Other)
+        } else {
+            (close, open_kind(close))
+        };
+        if kind == OpenKind::Link {
             self.in_link += 1;
         }
-        self.open.push(Open { at, inside: self.out.len(), close });
+        self.open.push(Open { at, inside: self.out.len(), close, kind });
     }
 
     /// Writes the opening `<a>` tag directly into `self.out` if `address` is an allowed link.
@@ -1002,15 +1030,15 @@ impl<'a> Drawing<'a, '_> {
     }
 
     fn end(&mut self) {
-        let Some(Open { at, inside, close, .. }) = self.open.pop() else { return };
-        if close == "</a>" {
+        let Some(Open { at, inside, close, kind }) = self.open.pop() else { return };
+        if kind == OpenKind::Link {
             self.in_link -= 1;
         }
         // A picture from elsewhere isn't shown, and then nothing is left of the link or the line it was in.
-        if (close == "</p>" || close == "</a>") && is_blank(&self.out[inside..]) {
+        if (kind == OpenKind::Paragraph || kind == OpenKind::Link) && is_blank(&self.out[inside..]) {
             return self.out.truncate(at);
         }
-        if close == "</p>" && self.wrote <= inside {
+        if kind == OpenKind::Paragraph && self.wrote <= inside {
             self.out.insert_str(at + 2, " class=\"shown\"");
         }
         self.out.push_str(close);
@@ -1105,13 +1133,14 @@ impl<'a> Drawing<'a, '_> {
             let b = bytes[i];
             let mut matched: Option<(Option<usize>, &'a str, bool)> = None;
             if !(is_code && b == b'@') {
-                let bucket = index.buckets[b as usize];
+                let b_bloom = index.bloom[b as usize];
                 let next_bit = if i + 1 < len { 1u32 << (bytes[i + 1] & 31) } else { 1u32 };
-                if (bucket.second_bloom & next_bit) != 0 {
+                if (b_bloom & next_bit) != 0 {
+                    let (start, count) = index.ranges[b as usize];
                     let rest_bytes = &bytes[i..];
                     let rest_len = rest_bytes.len();
-                    let start = bucket.start as usize;
-                    for (offset, key) in index.keys[start..start + bucket.count as usize].iter().enumerate() {
+                    let start = start as usize;
+                    for (offset, key) in index.keys[start..start + count as usize].iter().enumerate() {
                         let kb = key.written.as_bytes();
                         if rest_len >= kb.len()
                             && (kb.len() == 1 || bytes[i + 1] == key.second)
@@ -1331,8 +1360,19 @@ impl<'a> Drawing<'a, '_> {
 
     fn over(&mut self, depth: usize) {
         if self.open.len() > depth {
-            if self.open.last().is_some_and(|open| open.close.starts_with("</h")) { self.end_heading() } else { self.end() }
+            if self.open.last().is_some_and(|open| open.kind == OpenKind::Heading) { self.end_heading() } else { self.end() }
         }
+    }
+}
+
+#[inline]
+fn open_kind(close: &str) -> OpenKind {
+    match close {
+        "</p>" => OpenKind::Paragraph,
+        "</a>" => OpenKind::Link,
+        "</code></pre>" => OpenKind::CodeBlock,
+        "</h1>" | "</h2>" | "</h3>" => OpenKind::Heading,
+        _ => OpenKind::Other,
     }
 }
 
