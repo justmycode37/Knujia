@@ -3,7 +3,6 @@
 use crate::reply::written_out;
 use crate::{Result, fail};
 use std::borrow::Cow;
-use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 /// Two names with the same key are one file on macOS and Windows. "ß" becomes a capital only as "SS",
@@ -20,15 +19,31 @@ fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
-fn visible(name: &str) -> String {
-    name.chars().filter(|c| !is_invisible(*c)).collect()
+/// Fast check for plain lowercase ASCII without branch mispredictions on the hot path.
+fn is_plain_lower_ascii(bytes: &[u8]) -> bool {
+    let mut bad = 0u8;
+    for &b in bytes {
+        bad |= (b & 0x80) | u8::from(b.wrapping_sub(b'A') < 26);
+    }
+    bad == 0
+}
+
+/// Drops invisible marks and folds case as file systems do, borrowing plain lowercase ASCII without allocating.
+fn fold_visible(name: &str) -> Cow<'_, str> {
+    if is_plain_lower_ascii(name.as_bytes()) {
+        return Cow::Borrowed(name);
+    }
+    if name.is_ascii() {
+        return name.to_ascii_lowercase().into();
+    }
+    name.chars().filter(|c| !is_invisible(*c)).flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase).nfc().collect::<String>().into()
 }
 
 pub fn is_reserved_name(name: &str) -> bool {
     if !name.contains(['.', '~']) {
         return false;
     }
-    matches!(fold_name(&visible(name)).trim_end_matches(['.', ' ']), ".git" | ".knujia" | "git~1")
+    matches!(fold_visible(name).trim_end_matches(['.', ' ']), ".git" | ".knujia" | "git~1")
 }
 
 /// Everything that walks through directories calls itself for each of them.
@@ -79,28 +94,205 @@ pub fn is_env(path: &str) -> bool {
 /// Directories with a dot whose programs wait until somebody runs them, or run on the computers of a service.
 const WAIT: [&str; 11] = [".well-known", ".storybook", ".vitepress", ".vuepress", ".changeset", ".streamlit", ".gitlab", ".circleci", ".forgejo", ".gitea", ".buildkite"];
 
-/// Files outside of such a directory that don't wait: for agents, editors and debuggers, shells and Git. With a `HEAD`
-/// a directory is a repository, and Git runs what the `config` in there names.
-static DO_NOT_WAIT: LazyLock<Pattern> = LazyLock::new(|| {
-    let files = ".mcp.json,opencode.json*,crush.json,.crush.json,.aider.conf.yml,conductor.json,_agent/*.json,_agents/*.json,.devcontainer.json,*.code-workspace,buildserver.json,.exrc,_exrc,.vimrc,_vimrc,.gvimrc,_gvimrc,.nvimrc,.nvim.lua,.rprofile,.dir-locals.el,.dir-locals-2.el,.gdbinit,.lldbinit,\
-        .envrc,.tool-versions,mise.toml,mise.*.toml,.mise.toml,.mise.*.toml,mise/config*.toml,lefthook*.*,.lefthook*.*,.pre-commit-config.y*ml,prek.toml,hk.pkl,hk.local.pkl,.prototools,.gitlab/duo/mcp.json,head";
-    Pattern::new(&format!("**/{{{files}}}")).expect("it is short, and has no \"..\"")
-});
+/// 512-bit bloom filter over the 4-byte prefixes of every non-dot, non-`*.code-workspace` auto-run
+/// segment name so ordinary path components are rejected in one cache line with no branch tree.
+const SPECIAL_TAG_BITS: [u64; 8] = {
+    let mut bits = [0u64; 8];
+    let tags: [&[u8; 4]; 14] = [
+        b"head", b"mise", b"hk.p", b"hk.l", b"prek", b"left", b"open",
+        b"crus", b"cond", b"buil", b"_exr", b"_vim", b"_gvi", b"_age",
+    ];
+    let mut i = 0;
+    while i < tags.len() {
+        let h = tag_hash(u32::from_le_bytes(*tags[i]));
+        bits[h >> 6] |= 1u64 << (h & 63);
+        i += 1;
+    }
+    bits
+};
+
+const fn tag_hash(tag: u32) -> usize {
+    (tag.wrapping_mul(0x9e37_79b1) >> 23) as usize
+}
+
+/// Whether a dot-file name outside a dot-directory runs by itself: for agents, editors, debuggers, and shells.
+fn runs_dot_name(seg: &[u8]) -> bool {
+    matches!(
+        seg,
+        b".mcp.json" | b".crush.json" | b".aider.conf.yml" | b".devcontainer.json" | b".exrc" | b".vimrc" | b".gvimrc" | b".nvimrc" | b".nvim.lua"
+            | b".rprofile" | b".dir-locals.el" | b".dir-locals-2.el" | b".gdbinit" | b".lldbinit" | b".envrc" | b".tool-versions" | b".prototools"
+    ) || (seg.starts_with(b".mise.") && seg.ends_with(b".toml"))
+        || seg.strip_prefix(b".lefthook").is_some_and(|rest| rest.contains(&b'.'))
+        || seg.strip_prefix(b".pre-commit-config.y").is_some_and(|rest| rest.ends_with(b"ml"))
+}
+
+fn is_for_github(path: &[u8]) -> bool {
+    path.ends_with(b".yml") || path.ends_with(b".yaml") || path.ends_with(b"/codeowners")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunPrev {
+    None,
+    Dot,
+    Agent,
+    Mise,
+    Gitlab,
+    GitlabDuo,
+}
+
+#[cold]
+fn runs_dot_segment(seg: &[u8], path: &[u8], as_link: bool) -> Option<RunPrev> {
+    if seg.ends_with(b".code-workspace") || runs_dot_name(seg) {
+        return None;
+    }
+    Some(match seg {
+        b".gitlab" => RunPrev::Gitlab,
+        b".github" if !as_link && is_for_github(path) => RunPrev::None,
+        b".github" => RunPrev::Dot,
+        _ if WAIT.iter().any(|w| w.as_bytes() == seg) => RunPrev::None,
+        _ => RunPrev::Dot,
+    })
+}
+
+#[cold]
+fn runs_special_segment(seg: &[u8]) -> Option<RunPrev> {
+    match seg {
+        b"head" | b"hk.pkl" | b"hk.local.pkl" | b"prek.toml" | b"crush.json" | b"conductor.json" | b"buildserver.json" | b"_exrc" | b"_vimrc" | b"_gvimrc" => None,
+        b"mise" => Some(RunPrev::Mise),
+        b"_agent" | b"_agents" => Some(RunPrev::Agent),
+        _ if seg.starts_with(b"opencode.json")
+            || (seg.starts_with(b"mise.") && seg.ends_with(b".toml"))
+            || seg.strip_prefix(b"lefthook").is_some_and(|rest| rest.contains(&b'.')) => None,
+        _ => Some(RunPrev::None),
+    }
+}
+
+/// Evaluates one already-folded segment, returning `None` on a definite auto-run hit.
+#[inline(always)]
+fn step_segment(seg: &[u8], path: &[u8], prev: RunPrev, as_link: bool) -> Option<RunPrev> {
+    if prev != RunPrev::None {
+        match prev {
+            RunPrev::Dot => return None,
+            RunPrev::Agent if seg.ends_with(b".json") => return None,
+            RunPrev::Mise if seg.strip_prefix(b"config").is_some_and(|rest| rest.ends_with(b".toml")) => return None,
+            RunPrev::GitlabDuo if seg == b"mcp.json" => return None,
+            RunPrev::Gitlab if seg == b"duo" => return Some(RunPrev::GitlabDuo),
+            _ => {}
+        }
+    }
+    if seg.first() == Some(&b'.') {
+        return runs_dot_segment(seg, path, as_link);
+    }
+    if seg.len() < 4 {
+        return Some(RunPrev::None);
+    }
+    if seg.len() >= 15 && seg[seg.len() - 1] == b'e' && seg.ends_with(b".code-workspace") {
+        return None;
+    }
+    let h = tag_hash(u32::from_le_bytes([seg[0], seg[1], seg[2], seg[3]]));
+    if (SPECIAL_TAG_BITS[h >> 6] & (1u64 << (h & 63))) == 0 {
+        return Some(RunPrev::None);
+    }
+    runs_special_segment(seg)
+}
+
+#[cold]
+fn runs_folded(path: &[u8], as_link: bool) -> bool {
+    let mut prev = RunPrev::None;
+    for seg in path.split(|&b| b == b'/') {
+        let Some(next) = step_segment(seg, path, prev, as_link) else {
+            return true;
+        };
+        prev = next;
+    }
+    as_link && prev != RunPrev::None
+}
+
+#[cold]
+fn runs_slow(path: &str, as_link: bool) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.is_ascii() && bytes.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf.iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return runs_folded(&buf[..bytes.len()], as_link);
+    }
+    runs_folded(fold_visible(path).as_bytes(), as_link)
+}
+
+/// Single-pass SWAR scan for [`runs_by_itself`] and [`runs_as_a_link`]. Scans 8 bytes at a time for
+/// plain lowercase ASCII and `/` boundaries without allocating, falling back to [`runs_slow`] on any
+/// uppercase ASCII or non-ASCII byte.
+fn runs(path: &str, as_link: bool) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SLASH: u64 = 0x2f2f_2f2f_2f2f_2f2f;
+
+    let bytes = path.as_bytes();
+    let mut prev = RunPrev::None;
+    let mut start = 0;
+    let mut i = 0;
+
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]);
+        // Every lane <= 0x7f after the first check, so lane additions below never carry across bytes.
+        if (w & HI) != 0 || ((w + 0x3f3f_3f3f_3f3f_3f3f) & !(w + 0x2525_2525_2525_2525) & HI) != 0 {
+            return runs_slow(path, as_link);
+        }
+        let x = w ^ SLASH;
+        let mut slashes = !(x + 0x7f7f_7f7f_7f7f_7f7f) & HI;
+        while slashes != 0 {
+            let at = i + (slashes.trailing_zeros() >> 3) as usize;
+            let seg = &bytes[start..at];
+            if !as_link && seg.first() == Some(&b'.') && seg == b".github" && !is_plain_lower_ascii(&bytes[at..]) {
+                return runs_slow(path, as_link);
+            }
+            let Some(next) = step_segment(seg, bytes, prev, as_link) else {
+                return true;
+            };
+            prev = next;
+            start = at + 1;
+            slashes &= slashes - 1;
+        }
+        i += 8;
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b & 0x80) != 0 || b.wrapping_sub(b'A') < 26 {
+            return runs_slow(path, as_link);
+        }
+        if b == b'/' {
+            let seg = &bytes[start..i];
+            if !as_link && seg.first() == Some(&b'.') && seg == b".github" && !is_plain_lower_ascii(&bytes[i..]) {
+                return runs_slow(path, as_link);
+            }
+            let Some(next) = step_segment(seg, bytes, prev, as_link) else {
+                return true;
+            };
+            prev = next;
+            start = i + 1;
+        }
+        i += 1;
+    }
+
+    let Some(next) = step_segment(&bytes[start..], bytes, prev, as_link) else {
+        return true;
+    };
+    as_link && next != RunPrev::None
+}
 
 /// Whether programs on this computer may run a file, or what it names, without being asked to: when somebody
 /// opens the folder, enters it, commits, or pushes. Every month brings another agent or editor with a
 /// directory of its own (.claude, .vscode, .husky), so all of them count, except those that are known to
 /// wait. A Makefile or a package.json waits as well. In .github, GitHub reads the YAML, and agents the rest.
 pub fn runs_by_itself(path: &str) -> bool {
-    let path = visible(path);
-    let path = fold_name(&path);
-    let is_for_github = |dir: &str| dir == ".github" && (path.ends_with(".yml") || path.ends_with(".yaml") || path.ends_with("/codeowners"));
-    path.split('/').rev().skip(1).any(|dir| dir.starts_with('.') && !WAIT.contains(&dir) && !is_for_github(dir)) || DO_NOT_WAIT.covers(&path)
+    runs(path, false)
 }
 
 /// The same for a link, which can be a directory in which programs look for something.
 pub fn runs_as_a_link(path: &str) -> bool {
-    ["", "/x", "/x.json", "/config.toml", "/mcp.json", "/duo/mcp.json"].iter().any(|inside| runs_by_itself(&format!("{path}{inside}")))
+    runs(path, true)
 }
 
 /// Whether a file that programs find by themselves is only read by agents, such as a rule or a skill, and
@@ -122,8 +314,7 @@ pub fn only_tells(path: &str, data: &[u8]) -> bool {
 
 /// Whether agents read a file by themselves and do what it says.
 pub fn tells_agents(path: &str) -> bool {
-    let shown = visible(path);
-    let name = fold_name(shown.rsplit('/').next().unwrap_or_default());
+    let name = fold_visible(path.rsplit('/').next().unwrap_or_default());
     ["agents.md", "agents.override.md", "claude.md", "gemini.md", "skill.md", ".cursorrules", ".windsurfrules", ".clinerules"].contains(&&*name) || runs_by_itself(path) && only_tells(path, b"")
 }
 
@@ -381,6 +572,7 @@ fn matches(parts: &[Part], path: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
 
     fn covers(pattern: &str, path: &str) -> bool {
         Pattern::new(pattern).unwrap().covers(path)
