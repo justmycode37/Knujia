@@ -24,8 +24,9 @@ use knujia_core::ids::*;
 use knujia_core::objects::{FileRef, diff_trees, find};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::wire::Read;
-use knujia_core::{Hash, Result, reply};
+use knujia_core::{Hash, Result, err, reply};
 use parking_lot::Mutex;
+use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -41,12 +42,12 @@ pub fn read(ctx: &Ctx, read: &[Read]) -> Result<()> {
         return Ok(());
     }
     let new = ctx.project.read(|view| {
-        let head = view.head()?;
+        let (head_id, head_tree) = head_of(view)?;
         let w = work::current(view, &ctx.who.name)?;
         let mut new = vec![];
         for r in read.iter().take(MANY) {
-            let at = if find(view, head.tree, &r.path)?.is_some_and(|file| file.hash == r.hash) {
-                head.id
+            let at = if find(view, head_tree, &r.path)?.is_some_and(|file| file.hash == r.hash) {
+                head_id
             } else if let Some(w) = &w
                 && find(view, w.tree, &r.path)?.is_some()
             {
@@ -163,14 +164,14 @@ pub fn outdated(ctx: &Ctx, base: Option<ChangeId>) -> Result<()> {
     let up_to_date = ctx.project.up_to_date.of(who);
     let mut up_to_date = up_to_date.lock();
     let found = ctx.project.read(|view| {
-        let head = view.head()?;
+        let head = head_of(view)?;
         let w = work::current(view, who)?;
-        let now = (head.id, w.as_ref().map_or(head.tree, |w| w.tree));
+        let now = (head.0, w.as_ref().map_or(head.1, |w| w.tree));
         if *up_to_date == Some(now) {
             return Ok(None);
         }
-        let base = base.into_iter().chain(w.as_ref().map(|w| w.base)).min().unwrap_or(head.id);
-        Ok(Some((now, look(view, who, w.as_ref(), base, &head)?)))
+        let base = base.into_iter().chain(w.as_ref().map(|w| w.base)).min().unwrap_or(head.0);
+        Ok(Some((now, look(view, who, w.as_ref(), base, head)?)))
     })?;
     let Some((now, found)) = found else { return Ok(()) };
     if !found.is_empty() {
@@ -213,29 +214,104 @@ impl Found {
 /// A landing with this many files is a new project. Nobody wants to hear about each of them.
 const MANY: usize = 300;
 
-fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, head: &Change) -> Result<Found> {
-    let is_behind = w.is_some_and(|w| w.base != head.id);
-    let mut found = Found { paths: stale(view, who)?, is_behind, ..Found::default() };
-    let mut paths: BTreeSet<String> = found.paths.iter().cloned().collect();
+/// Loads all `seen` rows for one agent together with each path's latest change, using the primary
+/// keys of `seen` `(agent, path, first, last)` and `change_paths` `(path, change)`.
+const ALL_SEEN_SQL: &str = "SELECT p.path, s.first, s.last, s.hash, s.at, s.heard,
+       (SELECT max(c.change) FROM change_paths c WHERE c.path = s.path)
+FROM seen s
+JOIN paths p ON p.id = s.path
+WHERE s.agent = ?1";
+
+struct SeenPath {
+    latest: Option<ChangeId>,
+    entries: Vec<Seen>,
+}
+
+impl SeenPath {
+    fn is_stale(&self) -> bool {
+        self.latest.is_some_and(|max| self.entries.iter().any(|s| max > s.at))
+    }
+}
+
+fn head_of(view: &View) -> Result<(ChangeId, Hash)> {
+    view.row("SELECT id, tree FROM changes ORDER BY id DESC LIMIT 1", ())?
+        .ok_or_else(|| err!("damaged", "This project has no beginning.").status(500))
+}
+
+fn change_tree(view: &View, id: ChangeId) -> Result<Hash> {
+    match view.value("SELECT tree FROM changes WHERE id = ?1", (id,))? {
+        Some(tree) => Ok(tree),
+        None => Ok(view.get_change(id)?.tree),
+    }
+}
+
+fn all_seen(view: &View, who: &str) -> Result<HashMap<String, SeenPath>> {
+    let rows: Vec<(String, u32, u32, Hash, ChangeId, bool, Option<ChangeId>)> = view.rows(ALL_SEEN_SQL, (who,))?;
+    let mut by_path: HashMap<String, SeenPath> = HashMap::new();
+    for (path, first, last, hash, at, heard, latest) in rows {
+        let entry = by_path.entry(path).or_insert_with(|| SeenPath { latest, entries: vec![] });
+        entry.entries.push(Seen { lines: (first > 0).then_some((first, last)), hash, at, heard });
+    }
+    Ok(by_path)
+}
+
+fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, (head_id, head_tree): (ChangeId, Hash)) -> Result<Found> {
+    let is_behind = w.is_some_and(|w| w.base != head_id);
+    if is_behind && w.is_some_and(|w| !w.has_edits()) {
+        return Ok(Found { is_behind: true, ..Found::default() });
+    }
     // Its own edits rely on things too, also on some it hasn't read.
     let mine = w.map(|w| near::footprint(view, w)).transpose()?;
+    if is_behind && mine.as_ref().is_none_or(|mine| mine.files.is_empty()) {
+        return Ok(Found { is_behind: true, ..Found::default() });
+    }
     let calls = w.zip(mine.as_deref()).map(|(w, mine)| near::Calls::of(view, w.tree, mine)).transpose()?;
-    if base < head.id && mine.as_ref().is_some_and(|mine| !mine.files.is_empty()) {
-        let changed = diff_trees(view, view.get_change(base)?.tree, head.tree)?;
+    let mut seen_by_path = all_seen(view, who)?;
+    let mut found = Found { is_behind, ..Found::default() };
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for (path, seen) in &seen_by_path {
+        if !seen.is_stale() {
+            continue;
+        }
+        if !is_behind {
+            found.paths.push(path.clone());
+            paths.insert(path.clone());
+        } else if seen.latest.is_some_and(|max| max > base) || mine.as_ref().is_some_and(|m| m.has(path)) {
+            paths.insert(path.clone());
+        }
+    }
+    if base < head_id && mine.as_ref().is_some_and(|mine| !mine.files.is_empty()) {
+        let changed = diff_trees(view, change_tree(view, base)?, head_tree)?;
         if changed.len() <= MANY {
             paths.extend(changed.into_iter().map(|d| d.path));
         }
     }
-    let mut todo: Vec<(String, Vec<Seen>)> = paths.into_iter().map(|path| Ok((path.clone(), view.seen(who, &path)?))).collect::<Result<_>>()?;
+    let mut todo: Vec<(String, Vec<Seen>)> = paths
+        .into_iter()
+        .map(|path| {
+            let seen = seen_by_path.remove(&path).map_or_else(Vec::new, |s| s.entries);
+            (path, seen)
+        })
+        .collect();
     while let Some((path, seen)) = todo.pop() {
-        let since = seen.iter().map(|s| s.at).chain(mine.is_some().then_some(base)).min().unwrap_or(base);
+        let edits = mine.as_ref().is_some_and(|m| m.has(&path));
+        let now = find(view, head_tree, &path)?.map(|f| f.hash);
+        if is_behind && now.is_none() && !edits {
+            continue;
+        }
+        let since = if is_behind && now.is_some() {
+            base
+        } else {
+            seen.iter().map(|s| s.at).chain(mine.is_some().then_some(base)).min().unwrap_or(base)
+        };
         let steps = steps(view, &path, who, since)?;
-        let concerns = Concerns { view, path: &path, seen: &seen, mine: calls.as_ref(), base, is_behind, collides: w.is_some_and(|w| w.conflicts.iter().any(|c| c.path == path)) };
+        if steps.is_empty() {
+            continue;
+        }
         // The last time, as it may have come back in between.
-        if let Some(gone) = steps.iter().rev().find(|s| s.after.is_none())
-            && find(view, head.tree, &path)?.is_none()
+        if now.is_none()
+            && let Some(gone) = steps.iter().rev().find(|s| s.after.is_none())
         {
-            let edits = mine.as_ref().is_some_and(|m| m.has(&path));
             if seen.iter().any(|s| s.at >= gone.change.id) || !edits && (is_behind || seen.is_empty()) {
                 continue;
             }
@@ -245,32 +321,32 @@ fn look(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, head: &Ch
             found.items.push(Item { concern, text, by: gone.change.clone() });
             if let Some(to) = to {
                 found.moved.push((path.clone(), to.clone()));
-                found.paths.push(to.clone());
+                if !is_behind {
+                    found.paths.push(to.clone());
+                }
                 todo.push((to, seen));
             }
             found.learned.extend(gone.before.map(|hash| Read { path, hash, lines: None }));
             continue;
         }
-        if let Some((item, learned)) = concerns.about(&steps, head)? {
+        let Some(now) = now else { continue };
+        let concerns = Concerns {
+            view,
+            path: &path,
+            seen: &seen,
+            mine: calls.as_ref(),
+            base,
+            is_behind,
+            collides: w.is_some_and(|w| w.conflicts.iter().any(|c| c.path == path)),
+            read: OnceCell::new(),
+        };
+        if let Some((item, learned)) = concerns.about(&steps, now)? {
             found.items.push(item);
             found.learned.extend(learned);
         }
     }
-    if is_behind {
-        // What it has read is looked at again when it gets the new version.
-        found.paths.clear();
-    }
     found.items.sort_by_key(|item| (item.concern, std::cmp::Reverse(item.by.id)));
     Ok(found)
-}
-
-/// The files an agent has read that have changed since.
-fn stale(view: &View, who: &str) -> Result<Vec<String>> {
-    view.column(
-        "SELECT path FROM paths WHERE id IN
-           (SELECT path FROM seen WHERE agent = ?1 AND EXISTS (SELECT 1 FROM change_paths c WHERE c.path = seen.path AND c.change > seen.at))",
-        (who,),
-    )
 }
 
 impl View<'_> {
@@ -322,23 +398,26 @@ struct Concerns<'a> {
     is_behind: bool,
     /// Both versions are in its file.
     collides: bool,
+    /// Line-range outlines for `seen`, populated only when needed.
+    read: OnceCell<Parts<'a>>,
 }
 
-impl Concerns<'_> {
+impl<'a> Concerns<'a> {
     /// What has to be said about the file, and what the agent learns from it.
-    fn about(&self, steps: &[Step], head: &Change) -> Result<Option<(Item, Vec<Read>)>> {
-        let Some(now) = find(self.view, head.tree, self.path)?.map(|f| f.hash) else { return Ok(None) };
+    fn about(&self, steps: &[Step], now: Hash) -> Result<Option<(Item, Vec<Read>)>> {
         // Without functions or sections a file is one thing.
         if self.view.file(self.path, Some(now))?.outline.is_empty() {
             let new = steps.last().filter(|step| !self.is_behind && self.seen.iter().any(|s| s.at < step.change.id));
             return Ok(new.map(|step| (Item { concern: Concern::Read, text: format!("{} is different", self.path), by: step.change.clone() }, vec![])));
         }
-        let read = self.read()?;
         // For each name: the first and the last step that matters, and why.
         let mut names: BTreeMap<String, (usize, usize, Concern)> = BTreeMap::new();
         for (i, step) in steps.iter().enumerate() {
             for change in self.changes(step.before, step.after)? {
-                if let Some(concern) = self.concern(&change, step, &read)?.filter(|c| c.wants(&change) && !(self.collides && change.change == What::Body)) {
+                if matches!(change.change, What::Added { .. }) || (self.collides && change.change == What::Body) {
+                    continue;
+                }
+                if let Some(concern) = self.concern(&change, step)?.filter(|c| c.wants(&change)) {
                     let steps = names.entry(change.name).or_insert((i, i, concern));
                     (steps.1, steps.2) = (i, steps.2.min(concern));
                 }
@@ -379,6 +458,9 @@ impl Concerns<'_> {
     /// What is different between two versions. That more files may use something is no news, as those who could
     /// before still can, and then only what is inside counts.
     fn changes(&self, before: Option<Hash>, after: Option<Hash>) -> Result<Vec<SymbolChange>> {
+        if before == after {
+            return Ok(vec![]);
+        }
         let mut changes = self.view.changes_between(self.path, before, after)?;
         let opens = |c: &SymbolChange| matches!(&c.change, What::Signature { before, after } if only_opens(before, after));
         if changes.iter().any(opens) {
@@ -392,7 +474,10 @@ impl Concerns<'_> {
     }
 
     /// What it has read of the file: all of it, or some names.
-    fn read(&self) -> Result<Parts<'_>> {
+    fn read(&self) -> Result<&Parts<'a>> {
+        if let Some(read) = self.read.get() {
+            return Ok(read);
+        }
         let mut read = Parts::default();
         for s in self.seen {
             let Some(lines) = s.lines else {
@@ -403,14 +488,38 @@ impl Concerns<'_> {
             let concern = if names.len() <= JUST_THIS { Concern::Read } else { Concern::Skimmed };
             names.into_iter().for_each(|name| read.names.entry(name).or_default().push((s, concern)));
         }
-        Ok(read)
+        Ok(self.read.get_or_init(|| read))
     }
 
     /// Why a change to something in this file concerns the agent, if it does.
-    fn concern(&self, change: &SymbolChange, step: &Step, read: &Parts) -> Result<Option<Concern>> {
+    fn concern(&self, change: &SymbolChange, step: &Step) -> Result<Option<Concern>> {
         // Up to which change it knows about this, and why. That it has read the whole file says nothing
         // about a body, as those are passed over in silence.
         let body = change.change == What::Body;
+        if self.is_behind {
+            if body || step.change.id <= self.base {
+                return Ok(None);
+            }
+            let Some(mine) = self.mine else { return Ok(None) };
+            let candidate = if change.kind != Kind::Value && mine.work.edits(self.path, &change.name) {
+                Some(Concern::Edits)
+            } else {
+                let has_use = mine.work.has(self.path) || change.public;
+                (has_use && change.kind != Kind::Section && self.used_in(change)?.is_some()).then_some(Concern::Calls)
+            };
+            let Some(candidate) = candidate else { return Ok(None) };
+            if self.seen.iter().any(|s| s.lines.is_none() && s.at >= step.change.id) {
+                return Ok(None);
+            }
+            if self.seen.iter().any(|s| s.lines.is_some() && s.at >= step.change.id) {
+                let read = self.read()?;
+                if read.names.get(&change.name).into_iter().flatten().any(|&(s, _)| s.at >= step.change.id) {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(candidate));
+        }
+        let read = self.read()?;
         let (mut knows, mut why) = (None, None);
         for &(s, concern) in read.all.iter().chain(read.names.get(&change.name).into_iter().flatten()) {
             if !body || concern == Concern::Read {
@@ -423,11 +532,8 @@ impl Concerns<'_> {
         if knows.is_some_and(|at| at >= step.change.id) {
             return Ok(None);
         }
-        let why = why.filter(|_| !self.is_behind);
         let mine = self.mine.filter(|_| step.change.id > self.base);
-        // What is only inside comes with the next save, which says so. Before that nobody acts on it.
-        let can_wait = self.is_behind && (body || change.kind == Kind::Value);
-        if !can_wait && mine.is_some_and(|mine| mine.work.edits(self.path, &change.name)) {
+        if mine.is_some_and(|mine| mine.work.edits(self.path, &change.name)) {
             return Ok(Some(Concern::Edits));
         }
         if why == Some(Concern::Read) && body {
@@ -974,7 +1080,7 @@ mod tests {
     fn assert_look_equivalent(view: &View, who: &str, w: Option<&Workspace>, base: ChangeId, label: &str) -> LookSnapshot {
         let head = view.head().unwrap();
         let expected = reference_snapshot(view, &ref_look(view, who, w, base, &head).unwrap()).unwrap();
-        let actual = actual_snapshot(view, &look(view, who, w, base, &head).unwrap()).unwrap();
+        let actual = actual_snapshot(view, &look(view, who, w, base, (head.id, head.tree)).unwrap()).unwrap();
         assert_eq!(actual, expected, "mismatch in {label}");
         actual
     }
@@ -1523,6 +1629,25 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn batched_seen_query_uses_primary_keys_without_table_scans() {
+        let env = Env::new();
+        let c2 = env.land("ben", &[("src/a.rs", Some("pub fn a() {}\n"))], None);
+        env.record_seen("ann", "src/a.rs", c2.id, None, false);
+        let plan: Vec<String> = env
+            .project
+            .read(|view| {
+                let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {ALL_SEEN_SQL}"), ("ann",))?;
+                Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+            })
+            .unwrap();
+        let joined = plan.join("\n");
+        assert!(joined.contains("SEARCH s USING PRIMARY KEY (agent=?)"), "{joined}");
+        assert!(joined.contains("SEARCH p USING INTEGER PRIMARY KEY"), "{joined}");
+        assert!(joined.contains("SEARCH c USING PRIMARY KEY (path=?)"), "{joined}");
+        assert!(!joined.contains("SCAN "), "unexpected full scan:\n{joined}");
     }
 
     // --- Release benchmark ---
