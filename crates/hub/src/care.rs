@@ -11,7 +11,7 @@ use knujia_core::plug;
 use knujia_core::time::{Millis, now, span};
 use knujia_core::{Hash, Result, err};
 use parking_lot::Mutex;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use rusqlite::types::ValueRef;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -200,7 +200,7 @@ impl Project {
             let mut agents: Vec<String> = Vec::new();
             let mut by_agent: HashMap<String, usize> = HashMap::new();
             // Per agent: (newest `at`, base call ids present at that `at`, whether seen in `at >= cutoff`).
-            let mut last: Vec<(Millis, Vec<String>, bool)> = Vec::new();
+            let mut last: Vec<(Millis, HashSet<String>, bool)> = Vec::new();
             let mut old: Vec<(usize, String, Millis)> = Vec::new();
 
             {
@@ -217,9 +217,9 @@ impl Project {
                             if at > *max_at {
                                 *max_at = at;
                                 bases.clear();
-                                bases.push(base.to_owned());
-                            } else if at == *max_at && !bases.iter().any(|b| b == base) {
-                                bases.push(base.to_owned());
+                                bases.insert(base.to_owned());
+                            } else if at == *max_at && !bases.contains(base) {
+                                bases.insert(base.to_owned());
                             }
                             idx
                         }
@@ -227,7 +227,9 @@ impl Project {
                             let idx = agents.len();
                             agents.push(agent.to_owned());
                             by_agent.insert(agent.to_owned(), idx);
-                            last.push((at, vec![base.to_owned()], false));
+                            let mut bases = HashSet::with_capacity(1);
+                            bases.insert(base.to_owned());
+                            last.push((at, bases, false));
                             idx
                         }
                     };
@@ -259,19 +261,22 @@ impl Project {
                         *is_fresh = true;
                         *max_at = at;
                         bases.clear();
-                        bases.push(base.to_owned());
+                        bases.insert(base.to_owned());
                         fresh_found += 1;
                         min_fresh_at = at;
-                    } else if at == *max_at && !bases.iter().any(|b| b == base) {
-                        bases.push(base.to_owned());
+                    } else if at == *max_at && !bases.contains(base) {
+                        bases.insert(base.to_owned());
                     }
                 }
             }
 
             old.retain(|(idx, id, at)| {
                 let (max_at, bases, _) = &last[*idx];
-                *at < *max_at && !bases.iter().any(|b| b == call_base(id))
+                *at < *max_at && !bases.contains(call_base(id))
             });
+            // Deleting in PRIMARY KEY (agent, id) order keeps every 500-row chunk on contiguous leaf
+            // pages of the WITHOUT ROWID `calls` table instead of dirtying the whole table per chunk.
+            old.sort_unstable_by(|a, b| agents[a.0].cmp(&agents[b.0]).then_with(|| a.1.cmp(&b.1)));
             Ok((agents, old))
         })?;
 
@@ -279,9 +284,10 @@ impl Project {
             if stopped() {
                 return Ok(false);
             }
-            self.write(|tx| {
+            self.write_db(|db| {
+                let mut del = db.prepare_cached(DELETE_CALL_SQL)?;
                 for (agent, id, at) in some {
-                    tx.run(DELETE_CALL_SQL, (&agents[*agent], id, at))?;
+                    del.execute((&agents[*agent], id, at))?;
                 }
                 Ok(())
             })?;
@@ -334,6 +340,7 @@ impl Project {
             }
 
             old.retain(|&(idx, _, rowid)| rowid < max_rowids[idx]);
+            old.sort_unstable_by_key(|&(_, _, rowid)| rowid);
             Ok((agents, old))
         })?;
 
@@ -341,9 +348,10 @@ impl Project {
             if stopped() {
                 return Ok(false);
             }
-            self.write(|tx| {
+            self.write_db(|db| {
+                let mut del = db.prepare_cached(DELETE_DESK_SQL)?;
                 for &(agent, stamp, rowid) in some {
-                    tx.run(DELETE_DESK_SQL, (&agents[agent], stamp, rowid))?;
+                    del.execute((&agents[agent], stamp, rowid))?;
                 }
                 Ok(())
             })?;
@@ -371,23 +379,34 @@ impl Project {
     /// Relinks surviving children past expired checkpoints of one workspace in O(M) using an
     /// in-memory parent/children map and chunked PK updates/deletes. Returns `false` if stopped.
     fn forget_workspace_checkpoints(&self, workspace: i64, mut ids: Vec<i64>, stopped: &dyn Fn() -> bool) -> Result<bool> {
-        let Some((initial_checkpoint, initial_updated, mut parents, mut children, mut max_seen_id)) = self.read(|view| {
-            let Some((checkpoint, state, updated)) = view.row::<(Option<i64>, String, Millis)>(WORKSPACE_STATE_SQL, (workspace,))? else {
+        let Some((initial_checkpoint, initial_updated, mut parents, mut children, mut max_seen_id)) = self.db.read(|db| {
+            let Some((checkpoint, state, updated)) = db
+                .prepare_cached(WORKSPACE_STATE_SQL)?
+                .query_row((workspace,), |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?, row.get::<_, Millis>(2)?)))
+                .optional()?
+            else {
                 return Ok(None);
             };
-            let rows: Vec<(i64, Option<i64>, bool)> = view.rows(WORKSPACE_CHECKPOINTS_SQL, (workspace,))?;
-            let max_seen_id = rows.last().map_or(0, |(id, _, _)| *id);
-            let mut parents = HashMap::with_capacity(rows.len());
-            let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
-            let mut kept_by_hand = HashSet::new();
             let protect_by_hand = matches!(state.as_str(), "active" | "lost");
-            for (id, parent, by_hand) in rows {
-                parents.insert(id, parent);
-                if let Some(p) = parent {
-                    children.entry(p).or_default().push(id);
-                }
-                if protect_by_hand && by_hand {
-                    kept_by_hand.insert(id);
+            let mut parents: HashMap<i64, Option<i64>> = HashMap::with_capacity(ids.len());
+            let mut children: HashMap<i64, Kids> = HashMap::with_capacity(ids.len());
+            let mut kept_by_hand: HashSet<i64> = HashSet::new();
+            let mut max_seen_id = 0i64;
+            {
+                let mut stmt = db.prepare_cached(WORKSPACE_CHECKPOINTS_SQL)?;
+                let mut rows = stmt.query((workspace,))?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let parent: Option<i64> = row.get(1)?;
+                    let by_hand: bool = row.get(2)?;
+                    max_seen_id = id;
+                    parents.insert(id, parent);
+                    if let Some(p) = parent {
+                        add_child(&mut children, p, id);
+                    }
+                    if protect_by_hand && by_hand {
+                        kept_by_hand.insert(id);
+                    }
                 }
             }
             ids.retain(|id| Some(*id) != checkpoint && parents.contains_key(id) && !kept_by_hand.contains(id));
@@ -398,53 +417,77 @@ impl Project {
         };
 
         let mut workspace_mutated = false;
-        let mut resolved: HashMap<i64, Option<i64>> = HashMap::new();
+        let mut to_delete: Vec<i64> = Vec::with_capacity(STEP / 5);
+        let mut deleting: HashSet<i64> = HashSet::with_capacity(STEP / 5);
+        let mut resolved: HashMap<i64, Option<i64>> = HashMap::with_capacity(STEP / 5);
+        let mut updates: Vec<(i64, Option<i64>)> = Vec::new();
         for some in ids.chunks(STEP / 5) {
             if stopped() {
                 return Ok(false);
             }
-            self.write(|tx| {
-                let Some((current_checkpoint, state, updated)) = tx.row::<(Option<i64>, String, Millis)>(WORKSPACE_STATE_SQL, (workspace,))? else {
+            self.write_db(|db| {
+                let Some((current_checkpoint, state, updated)) = db
+                    .prepare_cached(WORKSPACE_STATE_SQL)?
+                    .query_row((workspace,), |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?, row.get::<_, Millis>(2)?)))
+                    .optional()?
+                else {
                     return Ok(());
                 };
                 // Because `ids` are deleted in ascending `id` order, `max_seen_id` still exists before
                 // each chunk runs, so any concurrent `INSERT INTO checkpoints` receives `id > max_seen_id`.
-                let new_rows: Vec<(i64, Option<i64>)> = tx.rows(NEW_CHECKPOINTS_SQL, (workspace, max_seen_id))?;
-                for &(id, parent) in &new_rows {
-                    parents.insert(id, parent);
-                    if let Some(p) = parent {
-                        children.entry(p).or_default().push(id);
-                    }
-                    if id > max_seen_id {
-                        max_seen_id = id;
+                let mut saw_new = false;
+                {
+                    let mut stmt = db.prepare_cached(NEW_CHECKPOINTS_SQL)?;
+                    let mut rows = stmt.query((workspace, max_seen_id))?;
+                    while let Some(row) = rows.next()? {
+                        let id: i64 = row.get(0)?;
+                        let parent: Option<i64> = row.get(1)?;
+                        saw_new = true;
+                        parents.insert(id, parent);
+                        if let Some(p) = parent {
+                            add_child(&mut children, p, id);
+                        }
+                        if id > max_seen_id {
+                            max_seen_id = id;
+                        }
                     }
                 }
-                if current_checkpoint != initial_checkpoint || updated != initial_updated || !new_rows.is_empty() {
+                if current_checkpoint != initial_checkpoint || updated != initial_updated || saw_new {
                     workspace_mutated = true;
                 }
                 let check_by_hand = workspace_mutated && matches!(state.as_str(), "active" | "lost");
 
-                let mut to_delete = Vec::with_capacity(some.len());
-                for &id in some {
-                    if Some(id) == current_checkpoint || !parents.contains_key(&id) {
-                        continue;
+                to_delete.clear();
+                if check_by_hand {
+                    let mut by_hand_stmt = db.prepare_cached(CHECKPOINT_BY_HAND_SQL)?;
+                    for &id in some {
+                        if Some(id) == current_checkpoint || !parents.contains_key(&id) {
+                            continue;
+                        }
+                        if by_hand_stmt.query_row((id,), |row| row.get::<_, bool>(0)).optional()? == Some(true) {
+                            continue;
+                        }
+                        to_delete.push(id);
                     }
-                    if check_by_hand && tx.value::<bool>(CHECKPOINT_BY_HAND_SQL, (id,))? == Some(true) {
-                        continue;
+                } else {
+                    for &id in some {
+                        if Some(id) != current_checkpoint && parents.contains_key(&id) {
+                            to_delete.push(id);
+                        }
                     }
-                    to_delete.push(id);
                 }
                 if to_delete.is_empty() {
                     return Ok(());
                 }
 
-                let deleting: HashSet<i64> = to_delete.iter().copied().collect();
+                deleting.clear();
+                deleting.extend(to_delete.iter().copied());
                 resolved.clear();
-                let mut updates: Vec<(i64, Option<i64>)> = Vec::new();
+                updates.clear();
                 for &k in &to_delete {
                     let Some(kids) = children.get(&k) else { continue };
                     let mut ancestor: Option<Option<i64>> = None;
-                    for &child in kids {
+                    for &child in kids.as_slice() {
                         if deleting.contains(&child) || !parents.contains_key(&child) {
                             continue;
                         }
@@ -453,20 +496,26 @@ impl Project {
                     }
                 }
 
-                for &(child, new_parent) in &updates {
-                    tx.run(RELINK_CHECKPOINT_SQL, (new_parent, child))?;
-                }
-                for &id in &to_delete {
-                    tx.run(DELETE_CHECKPOINT_SQL, (id,))?;
-                }
-
-                for (child, new_parent) in updates {
-                    parents.insert(child, new_parent);
-                    if let Some(p) = new_parent {
-                        children.entry(p).or_default().push(child);
+                if !updates.is_empty() {
+                    let mut relink = db.prepare_cached(RELINK_CHECKPOINT_SQL)?;
+                    for &(child, new_parent) in &updates {
+                        relink.execute((new_parent, child))?;
                     }
                 }
-                for id in to_delete {
+                {
+                    let mut del = db.prepare_cached(DELETE_CHECKPOINT_SQL)?;
+                    for &id in &to_delete {
+                        del.execute((id,))?;
+                    }
+                }
+
+                for &(child, new_parent) in &updates {
+                    parents.insert(child, new_parent);
+                    if let Some(p) = new_parent {
+                        add_child(&mut children, p, child);
+                    }
+                }
+                for &id in &to_delete {
                     parents.remove(&id);
                     children.remove(&id);
                 }
@@ -474,6 +523,26 @@ impl Project {
             })?;
         }
         Ok(true)
+    }
+
+    /// Runs a write transaction directly on the SQLite connection so tight chunk loops can prepare
+    /// a statement once per transaction while preserving `is_ready()` and `bell` semantics.
+    fn write_db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut changed = false;
+        let result = self.db.write_then(
+            || self.memory.is_ready(),
+            |db| {
+                let before = db.total_changes();
+                let out = f(db)?;
+                changed = db.total_changes() != before;
+                Ok(out)
+            },
+            |out| out,
+        )?;
+        if changed {
+            self.memory.bell.ring(std::iter::empty());
+        }
+        Ok(result)
     }
 
     /// Deletes objects that nothing refers to, unless they came in while this hub was awake for less
@@ -571,6 +640,33 @@ impl Project {
             }
         }
         Ok(())
+    }
+}
+
+/// Inline single-child storage avoids allocating a heap `Vec` for nearly every linear checkpoint.
+enum Kids {
+    One(i64),
+    Many(Vec<i64>),
+}
+
+impl Kids {
+    fn as_slice(&self) -> &[i64] {
+        match self {
+            Kids::One(id) => std::slice::from_ref(id),
+            Kids::Many(ids) => ids,
+        }
+    }
+}
+
+fn add_child(children: &mut HashMap<i64, Kids>, parent: i64, child: i64) {
+    match children.get_mut(&parent) {
+        None => {
+            children.insert(parent, Kids::One(child));
+        }
+        Some(slot) => match slot {
+            Kids::One(first) => *slot = Kids::Many(vec![*first, child]),
+            Kids::Many(list) => list.push(child),
+        },
     }
 }
 
