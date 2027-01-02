@@ -324,19 +324,24 @@ enum Before {
 fn before(view: &View, source: &dyn Source, check: &Check, trunk: Hash, computer: &str) -> Result<Before> {
     let all = runs(view, check, trunk)?;
     let most = |runs: &[CheckRun], on: Option<&str>| runs.iter().filter(|r| r.passed && on.is_none_or(|on| r.computer == on)).map(|r| r.ran).max();
-    let last = last_passed(view, check, computer)?;
-    let then = last.map(|last| runs(view, check, last)).transpose()?.and_then(|runs| most(&runs, Some(computer))).flatten();
+    let then = |last: Hash| Ok::<_, Error>(most(&runs(view, check, last)?, Some(computer)).flatten());
     if all.iter().any(|r| r.computer == computer) {
         // If it fails there, what it runs elsewhere, or ran before, or nobody would see that what repairs it only turns tests off.
-        return Ok(Before::Ran(most(&all, Some(computer)).or_else(|| most(&all, None)).unwrap_or(then)));
+        if let Some(ran) = most(&all, Some(computer)).or_else(|| most(&all, None)) {
+            return Ok(Before::Ran(ran));
+        }
+        return Ok(Before::Ran(last_passed(view, check, computer)?.map(then).transpose()?.flatten()));
     }
-    let Some(last) = last else { return Ok(most(&all, None).map_or(Before::Unknown, Before::AtMost)) };
+    let Some(last) = last_passed(view, check, computer)? else { return Ok(most(&all, None).map_or(Before::Unknown, Before::AtMost)) };
     let cares = looks_at(check);
     // What landed since was none of its business, so what it said still holds.
     if !diff_trees(source, last, trunk)?.iter().any(|d| cares(&d.path)) {
-        return Ok(Before::Ran(then));
+        return Ok(Before::Ran(then(last)?));
     }
-    Ok(most(&all, None).map_or(Before::Unknown, |most| Before::AtMost(most.max(then))))
+    Ok(match most(&all, None) {
+        Some(most) => Before::AtMost(most.max(then(last)?)),
+        None => Before::Unknown,
+    })
 }
 
 /// The newest trunk that passed it on a computer.
@@ -925,13 +930,32 @@ mod tests {
         project.write(|tx| { insert_run(tx, t3, &check, "c2", true, false, Some(80)); Ok(()) }).unwrap();
         assert_eq!(project.read(|v| before(v, v, &check, t3, "c1")).unwrap(), Before::AtMost(Some(80)));
 
-        // 4d. On t3, if NO other computer passed on t3 (delete c2 runs), c1 hasn't run on t3, src changed -> Unknown.
+        // 4d. On t3, if c2 passed with ran = None while c1 had ran = Some(50) on t1:
+        // None.max(Some(50)) -> Before::AtMost(Some(50)).
+        project
+            .write(|tx| {
+                tx.run("DELETE FROM check_runs WHERE tree = ?1", (t3,))?;
+                insert_run(tx, t3, &check, "c2", true, false, None);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(project.read(|v| before(v, v, &check, t3, "c1")).unwrap(), Before::AtMost(Some(50)));
+
+        // 4e. On t3, if NO other computer passed on t3 (delete c2 runs), c1 hasn't run on t3, src changed -> Unknown.
         project.write(|tx| tx.run("DELETE FROM check_runs WHERE tree = ?1", (t3,)).map(drop)).unwrap();
         assert_eq!(project.read(|v| before(v, v, &check, t3, "c1")).unwrap(), Before::Unknown);
 
         // 5. c1 FAILED on t3, no other computer passed on t3 -> falls back to `then` (Some(50)) -> Ran(Some(50)).
-        project.write(|tx| { insert_run(tx, t3, &check, "c1", false, false, None); Ok(()) }).unwrap();
+        // Also verify c3 (never passed before) failing on t3 falls back to Ran(None).
+        project
+            .write(|tx| {
+                insert_run(tx, t3, &check, "c1", false, false, None);
+                insert_run(tx, t3, &check, "c3", false, false, None);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(project.read(|v| before(v, v, &check, t3, "c1")).unwrap(), Before::Ran(Some(50)));
+        assert_eq!(project.read(|v| before(v, v, &check, t3, "c3")).unwrap(), Before::Ran(None));
 
         // 6. c1 FAILED on t3, c2 PASSED on t3 with ran = None -> subtle Option<Option<i64>>:
         // most(&all, Some("c1")) is None; most(&all, None) is Some(None); unwrap_or(then) is None (NOT Some(50))!
