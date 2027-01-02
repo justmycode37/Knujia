@@ -450,3 +450,604 @@ pub fn clock(at: Millis) -> (i64, i64) {
     let minutes = (at + zone(at)).div_euclid(MINUTE);
     (minutes.div_euclid(60).rem_euclid(24), minutes.rem_euclid(60))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::pace::{Pace, Square};
+    use super::*;
+    use knujia_core::objects::EMPTY_TREE;
+    use std::time::{Duration, Instant};
+
+    const DAY: Millis = 24 * HOUR;
+    const BUSY: usize = 10;
+
+    /// Reference `landed` scan (the original full-table implementation) for differential testing.
+    fn ref_landed(view: &View) -> Result<Vec<(ChangeId, Millis, Option<TaskId>, i64, i64)>> {
+        let gone = taken_back(view)?;
+        let mut all = view.rows::<(ChangeId, Millis, Option<TaskId>, i64, i64)>(
+            "SELECT id, at, task, ifnull(added, 0), ifnull(removed, 0) FROM changes WHERE kind <> 'start' ORDER BY id DESC",
+            (),
+        )?;
+        all.retain(|(id, ..)| !gone.contains(id));
+        Ok(all)
+    }
+
+    fn ref_glance(project: &Project) -> Result<Glance> {
+        project.read(|view| {
+            let (all, at_work) = (ref_landed(view)?, workers(&Faces::read(view)?)?);
+            let seen = view.value("SELECT max(seen) FROM agents", ())?.flatten().unwrap_or(0);
+            Ok(Glance { changes: all.len(), last: all.first().map(|(_, at, ..)| *at), seen, at_work: at_work.into_iter().map(|w| w.face).collect() })
+        })
+    }
+
+    fn ref_pace(project: &Project, now: Millis, zone: Millis) -> Result<Pace> {
+        project.read(|view| {
+            let all = ref_landed(view)?;
+            let since = |each: Millis, columns: i64| ((now + zone).div_euclid(each) - columns + 1) * each;
+            let is_busy = all.iter().filter(|(_, at, ..)| at + zone >= since(HOUR, 24)).count() >= BUSY;
+            let days = all.iter().map(|(_, at, ..)| (now + zone).div_euclid(DAY) - (at + zone).div_euclid(DAY) + 1).max().unwrap_or(0);
+            let (each, columns) = if is_busy { (HOUR, 24) } else { (DAY, days.clamp(7, 30)) };
+            let begins = since(each, columns);
+            let here: HashSet<ChangeId> = all.iter().filter(|(_, at, ..)| (begins..=now + zone).contains(&(at + zone))).map(|(id, ..)| *id).collect();
+            let people = Faces::read(view)?;
+            let mut pace = Pace { each, begins, columns: vec![vec![]; columns as usize], lines: (0, 0) };
+            let first = here.iter().min().copied().unwrap_or(ChangeId(i64::MAX));
+            let sql = "SELECT id, at, agent, people, summary, ifnull(added, 0), ifnull(removed, 0), detail FROM changes WHERE id >= ?1 ORDER BY id";
+            for (id, at, agent, words, summary, added, removed, Json(detail)) in view.rows::<(ChangeId, Millis, String, String, String, i64, i64, Json<Map<String, Value>>)>(sql, (first,))? {
+                if here.contains(&id) {
+                    let title = title_and_say(if words.is_empty() { &summary } else { &words }).0.into();
+                    pace.lines = (pace.lines.0 + added, pace.lines.1 + removed);
+                    let n = people.author(&agent, &detail, Mood::Landed).n;
+                    pace.columns[((at + zone - begins) / each) as usize].push(Square { id, title, agent, n, at, added, removed });
+                }
+            }
+            for column in &mut pace.columns {
+                column.sort_by(|a, b| (a.n, &a.agent).cmp(&(b.n, &b.agent)));
+            }
+            Ok(pace)
+        })
+    }
+
+    fn ref_today(project: &Project, since: Millis) -> Result<Today> {
+        project.read(|view| {
+            let people = Faces::read(view)?;
+            let all = ref_landed(view)?;
+            let mut groups: Vec<(Option<TaskId>, Sum, Vec<ChangeId>)> = vec![];
+            let mut of: HashMap<TaskId, Option<usize>> = HashMap::new();
+            for (id, _, task, added, removed) in &all {
+                let has_room = groups.len() < LOOKED_AT;
+                let at = task.and_then(|task| of.get(&task).copied()).unwrap_or_else(|| {
+                    let new = has_room.then_some(groups.len());
+                    task.map(|task| of.insert(task, new));
+                    if has_room {
+                        groups.push((*task, Sum::default(), vec![]));
+                    }
+                    new
+                });
+                if let Some(at) = at {
+                    let (_, sum, ids) = &mut groups[at];
+                    *sum = Sum { changes: sum.changes + 1, added: sum.added + added, removed: sum.removed + removed };
+                    ids.push(*id);
+                }
+            }
+            let done = |(task, sum, ids): (Option<TaskId>, Sum, Vec<ChangeId>)| {
+                let changes: Vec<Landed> = ids.iter().take(LOOKED_AT).map(|id| Ok(change(&people, &view.get_change(*id)?))).collect::<Result<_>>()?;
+                let title = match task.filter(|_| ids.len() > 1) {
+                    Some(task) => sentence(&view.task(task)?),
+                    None => changes[0].title.clone(),
+                };
+                Ok(Done { title, sum, changes })
+            };
+            let new = all.iter().filter(|(_, at, ..)| *at > since).count();
+            let waiting = view.all::<Task>("WHERE state = 'open' ORDER BY priority DESC, id", ())?;
+            let tasks = waiting.iter().map(|t| ToDo { title: sentence(t), who: people.face(&t.made_by, Mood::Waiting), at: t.at });
+            let guests = reviews::of_guests(view)?.into_iter().map(|s| ToDo { title: format!("Needs a yes: {}", s.summary), who: people.face(&s.agent, Mood::Waiting), at: s.at });
+            let waiting = guests.chain(tasks).collect();
+            Ok(Today { since: Since::from(since, now()), new, done: groups.into_iter().map(done).collect::<Result<_>>()?, waiting })
+        })
+    }
+
+    fn landed_key(l: &Landed) -> (ChangeId, Millis, &str, &str, &Face, &Option<Proof>) {
+        (l.id, l.at, &l.title, &l.say, &l.who, &l.proof)
+    }
+
+    fn assert_glance_matches(project: &Project, label: &str) {
+        let got = project.glance().unwrap();
+        let want = ref_glance(project).unwrap();
+        assert_eq!((got.changes, got.last, got.seen, &got.at_work), (want.changes, want.last, want.seen, &want.at_work), "glance mismatch: {label}");
+    }
+
+    fn assert_pace_matches(project: &Project, at_now: Millis, tz: Millis, label: &str) {
+        let got = project.pace(at_now, tz).unwrap();
+        let want = ref_pace(project, at_now, tz).unwrap();
+        assert_eq!(got, want, "pace mismatch ({label}, now={at_now}, zone={tz})");
+    }
+
+    fn assert_today_matches(project: &Project, since: Millis, label: &str) {
+        let got = project.today(since).unwrap();
+        let want = ref_today(project, since).unwrap();
+        assert_eq!(got.new, want.new, "today.new mismatch ({label}, since={since})");
+        if since == 0 {
+            assert_eq!(got.since, Since::Ever, "today.since mismatch ({label})");
+        }
+        assert_eq!(got.done.len(), want.done.len(), "today.done.len mismatch ({label}, since={since})");
+        for (i, (g, w)) in got.done.iter().zip(&want.done).enumerate() {
+            assert_eq!((&g.title, g.sum), (&w.title, w.sum), "today.done[{i}] header mismatch ({label})");
+            let g_changes: Vec<_> = g.changes.iter().map(landed_key).collect();
+            let w_changes: Vec<_> = w.changes.iter().map(landed_key).collect();
+            assert_eq!(g_changes, w_changes, "today.done[{i}].changes mismatch ({label})");
+        }
+        let g_wait: Vec<_> = got.waiting.iter().map(|t| (&t.title, &t.who, t.at)).collect();
+        let w_wait: Vec<_> = want.waiting.iter().map(|t| (&t.title, &t.who, t.at)).collect();
+        assert_eq!(g_wait, w_wait, "today.waiting mismatch ({label})");
+    }
+
+    fn open_project() -> (tempfile::TempDir, std::sync::Arc<Project>) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        (dir, project)
+    }
+
+    fn add_agent(project: &Project, name: &str, person: bool, seen: Millis) {
+        project
+            .write(|tx| {
+                tx.run(
+                    "INSERT INTO agents (name, person, model, session, at, seen, owner) VALUES (?1, ?2, '', 's', ?3, ?3, ?4)",
+                    (name, person, seen, if person { name } else { "pat" }),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn add_task(project: &Project, title: &str, spec: &str, state: &str, at: Millis) -> TaskId {
+        project
+            .write(|tx| {
+                let id = tx.insert(
+                    "INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES (?1, ?2, 1, ?3, 'pat', '', ?4, ?4)",
+                    (title, spec, state, at),
+                )?;
+                Ok(TaskId(id))
+            })
+            .unwrap()
+    }
+
+    fn add_workspace(project: &Project, agent: &str) -> WorkspaceId {
+        project
+            .write(|tx| {
+                let id = tx.insert(
+                    "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (?1, 'closed', 1, ?2, ?2, '', '[]', 1, 1)",
+                    (agent, *EMPTY_TREE),
+                )?;
+                Ok(WorkspaceId(id))
+            })
+            .unwrap()
+    }
+
+    fn insert_change(
+        project: &Project,
+        id: Option<i64>,
+        kind: &str,
+        agent: &str,
+        task: Option<TaskId>,
+        summary: &str,
+        people: &str,
+        at: Millis,
+        added: Option<i64>,
+        removed: Option<i64>,
+    ) -> ChangeId {
+        project
+            .write(|tx| {
+                let next_id = match id {
+                    Some(id) => id,
+                    None => tx.value::<Option<i64>>("SELECT max(id) FROM changes", ())?.flatten().unwrap_or(0) + 1,
+                };
+                let hash = Hash::of(&next_id.to_le_bytes());
+                tx.run(
+                    "INSERT INTO changes (id, hash, tree, kind, agent, model, task, submission, summary, why, ruled_out, people, detail, at, added, removed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, NULL, ?7, '', '', ?8, '{}', ?9, ?10, ?11)",
+                    rusqlite::params![next_id, hash, *EMPTY_TREE, kind, agent, task, summary, people, at, added, removed],
+                )?;
+                Ok(ChangeId(next_id))
+            })
+            .unwrap()
+    }
+
+    fn add_undo(project: &Project, ws: WorkspaceId, agent: &str, undoes: ChangeId, at: Millis) -> ChangeId {
+        let undo_change = insert_change(project, None, "undo", agent, None, &format!("Undo {undoes}"), "", at, Some(0), Some(0));
+        project
+            .write(|tx| {
+                let sub = tx.insert(
+                    "INSERT INTO submissions (workspace, agent, model, undoes, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, change, at, updated)
+                     VALUES (?1, ?2, '', ?3, ?4, 1, ?4, ?4, 'Undo', '', '', '[]', 0, 'landed', '{}', ?5, ?6, ?6)",
+                    rusqlite::params![ws, agent, undoes, *EMPTY_TREE, undo_change, at],
+                )?;
+                tx.run("UPDATE changes SET submission = ?1 WHERE id = ?2", (sub, undo_change))?;
+                Ok(())
+            })
+            .unwrap();
+        undo_change
+    }
+
+    #[test]
+    fn empty_and_start_only_projects_match_reference() {
+        let (_dir, project) = open_project();
+        let t = 1_750_000_000_000_i64;
+        // Start-only project (id = 1, kind = 'start').
+        assert_glance_matches(&project, "start-only");
+        assert_pace_matches(&project, t, 0, "start-only");
+        assert_pace_matches(&project, t, 2 * HOUR, "start-only +2h");
+        assert_today_matches(&project, 0, "start-only since=0");
+        assert_today_matches(&project, t, "start-only since=t");
+
+        // Truly empty `changes` table (no Start row at all).
+        project.write(|tx| tx.run("DELETE FROM changes", ())).unwrap();
+        assert_glance_matches(&project, "empty");
+        assert_pace_matches(&project, t, 0, "empty");
+        assert_today_matches(&project, 0, "empty since=0");
+        assert_today_matches(&project, t, "empty since=t");
+    }
+
+    #[test]
+    fn all_undone_and_undo_of_undo_chains_match_reference() {
+        let (_dir, project) = open_project();
+        add_agent(&project, "ann", false, 100);
+        let ws = add_workspace(&project, "ann");
+        let base = 1_750_000_000_000_i64;
+        let t1 = add_task(&project, "Task one", "", "done", base);
+
+        // Create 20 changes and undo ALL of them (>16 consecutive undone rows at tail).
+        let mut ids = vec![];
+        for i in 0..20_i64 {
+            ids.push(insert_change(&project, None, "land", "ann", Some(t1), &format!("Work {i}"), "", base - (30 - i) * HOUR, Some(5), Some(1)));
+        }
+        let mut undos = vec![];
+        for (i, id) in ids.iter().enumerate() {
+            undos.push(add_undo(&project, ws, "ann", *id, base - (10 - i as i64 / 2) * MINUTE));
+        }
+        assert_glance_matches(&project, "all 20 undone");
+        assert_pace_matches(&project, base, 0, "all 20 undone");
+        assert_today_matches(&project, 0, "all 20 undone since=0");
+        assert_today_matches(&project, base - HOUR, "all 20 undone recent");
+
+        // Undo-of-undo re-instates ids[0].
+        let bring_back = add_undo(&project, ws, "ann", undos[0], base - 2 * MINUTE);
+        assert_glance_matches(&project, "undo of undo brings back ids[0]");
+        assert_pace_matches(&project, base, 0, "undo of undo brings back ids[0]");
+        assert_today_matches(&project, 0, "undo of undo since=0");
+        assert_today_matches(&project, base - 25 * HOUR, "undo of undo mid");
+
+        // Triple undo takes ids[0] away again.
+        add_undo(&project, ws, "ann", bring_back, base - MINUTE);
+        assert_glance_matches(&project, "triple undo");
+        assert_pace_matches(&project, base, 0, "triple undo");
+        assert_today_matches(&project, 0, "triple undo since=0");
+    }
+
+    #[test]
+    fn multi_change_tasks_spanning_past_page_boundary_match_reference() {
+        let (_dir, project) = open_project();
+        add_agent(&project, "ann", false, 100);
+        add_agent(&project, "bob", false, 200);
+        let ws = add_workspace(&project, "ann");
+        let base = 1_750_000_000_000_i64;
+        let long_task = add_task(&project, "Long task…", "Long task full title\nDetails.", "done", base - 100 * HOUR);
+        let single_remaining = add_task(&project, "Should not show task title", "", "done", base - 90 * HOUR);
+        let hidden_task = add_task(&project, "Hidden task", "", "done", base - 80 * HOUR);
+
+        // 24 old changes for `long_task`, including NULL added/removed and 2 undone ones.
+        let mut old_long = vec![];
+        for i in 0..24_i64 {
+            let added = if i % 5 == 0 { None } else { Some(10 + i) };
+            let removed = if i % 7 == 0 { None } else { Some(i) };
+            old_long.push(insert_change(&project, None, "land", "ann", Some(long_task), &format!("Long old {i}"), "", base - (200 - i) * HOUR, added, removed));
+        }
+        add_undo(&project, ws, "ann", old_long[3], base - 170 * HOUR);
+        add_undo(&project, ws, "ann", old_long[19], base - 169 * HOUR);
+
+        // `hidden_task` has an old live change, plus a newer change later that gets undone.
+        insert_change(&project, None, "land", "bob", Some(hidden_task), "Hidden old", "", base - 160 * HOUR, Some(7), Some(2));
+        // `single_remaining` has 2 changes, one of which will be undone -> title must be the change title.
+        let sr1 = insert_change(&project, None, "land", "ann", Some(single_remaining), "Lone survivor title", "", base - 150 * HOUR, Some(3), Some(1));
+
+        // Fill >80 intervening changes (spanning past the 64-row pagination chunk) across distinct tasks/untasked.
+        for i in 0..85_i64 {
+            let task = if i % 3 == 0 { Some(add_task(&project, &format!("Mid task {i}"), "", "done", base - (140 - i) * HOUR)) } else { None };
+            insert_change(&project, None, "land", if i % 2 == 0 { "ann" } else { "bob" }, task, &format!("Filler {i}"), "", base - (140 - i) * HOUR, Some(2), Some(1));
+        }
+
+        // Bring `long_task` and `single_remaining` into the top 20.
+        insert_change(&project, None, "land", "ann", Some(long_task), "Long newest 1", "", base - 3 * HOUR, Some(50), Some(5));
+        insert_change(&project, None, "land", "bob", Some(long_task), "Long newest 2", "", base - 2 * HOUR, Some(60), Some(6));
+        let sr2 = insert_change(&project, None, "land", "ann", Some(single_remaining), "Undone second", "", base - 90 * MINUTE, Some(99), Some(99));
+        add_undo(&project, ws, "ann", sr2, base - 80 * MINUTE);
+        // `hidden_task` gets a change at the top that is undone -> must NOT sneak into top 20!
+        let hidden_new = insert_change(&project, None, "land", "bob", Some(hidden_task), "Hidden newest", "", base - 70 * MINUTE, Some(1), Some(1));
+        add_undo(&project, ws, "bob", hidden_new, base - 60 * MINUTE);
+        // Touch `sr1`? No, sr1 stays older than 85 fillers, so `single_remaining` isn't in top 20 — also test one in top 20!
+        let top_single = add_task(&project, "Top single task", "", "done", base - 50 * MINUTE);
+        insert_change(&project, None, "land", "ann", Some(top_single), "Keep this change title", "", base - 40 * MINUTE, Some(4), Some(2));
+        let top_single_undone = insert_change(&project, None, "land", "ann", Some(top_single), "Gone change", "", base - 30 * MINUTE, Some(4), Some(2));
+        add_undo(&project, ws, "ann", top_single_undone, base - 20 * MINUTE);
+        let _ = sr1;
+
+        assert_glance_matches(&project, "multi-change past 64");
+        assert_pace_matches(&project, base, 0, "multi-change past 64");
+        assert_today_matches(&project, 0, "multi-change past 64 since=0");
+        assert_today_matches(&project, base - 100 * HOUR, "multi-change past 64 since=-100h");
+        assert_today_matches(&project, base - 2 * HOUR, "multi-change past 64 since=-2h");
+        assert_today_matches(&project, base + HOUR, "multi-change past 64 since=+1h");
+    }
+
+    #[test]
+    fn single_task_with_over_hundred_changes_matches_reference() {
+        let (_dir, project) = open_project();
+        add_agent(&project, "ann", false, 100);
+        let base = 1_750_000_000_000_i64;
+        let t1 = add_task(&project, "Mega task", "", "done", base - 200 * HOUR);
+        for i in 0..140_i64 {
+            insert_change(&project, None, "land", "ann", Some(t1), &format!("Step {i}"), "", base - (140 - i) * MINUTE, Some(i), Some(1));
+        }
+        assert_glance_matches(&project, "140 changes one task");
+        assert_today_matches(&project, 0, "140 changes one task since=0");
+        assert_today_matches(&project, base - 30 * MINUTE, "140 changes one task recent");
+    }
+
+    #[test]
+    fn pace_boundaries_timezones_future_and_out_of_order_timestamps_match_reference() {
+        let (_dir, project) = open_project();
+        add_agent(&project, "ann", false, 100);
+        add_agent(&project, "bob", false, 200);
+        let ws = add_workspace(&project, "ann");
+        // 10:30 UTC
+        let base = 20_000 * DAY + 10 * HOUR + 30 * MINUTE;
+        let tz = 5 * HOUR + 30 * MINUTE;
+        let since_24h = ((base + tz).div_euclid(HOUR) - 24 + 1) * HOUR;
+
+        // 1 change right BEFORE the 24h cutoff (must not count toward BUSY), plus an old change 12 days ago.
+        insert_change(&project, None, "land", "ann", None, "Old 12d", "", base - 12 * DAY, Some(10), Some(3));
+        insert_change(&project, None, "land", "ann", None, "Just before 24h", "", since_24h - tz - 1, Some(1), Some(1));
+
+        // Put 8 changes inside the 24h window (including exact lower boundary and exact `now`), plus 1 future change `at > now`.
+        // Total with `at + zone >= since(HOUR, 24)` is 9 (< BUSY = 10 -> daily mode!).
+        insert_change(&project, None, "land", "ann", None, "Exact 24h start", "", since_24h - tz, Some(2), Some(0));
+        for i in 1..=6_i64 {
+            // Deliberately out-of-order timestamps!
+            let at = base - ((7 - i) % 3) * HOUR - i * MINUTE;
+            insert_change(&project, None, "land", if i % 2 == 0 { "ann" } else { "bob" }, None, &format!("Recent {i}"), "", at, Some(i), Some(1));
+        }
+        insert_change(&project, None, "land", "bob", None, "Exact now", "", base, Some(4), Some(2));
+        insert_change(&project, None, "land", "ann", None, "Future +1ms", "", base + 1, Some(99), Some(99));
+
+        for offset in [0, tz, -8 * HOUR, 2 * HOUR] {
+            assert_pace_matches(&project, base, offset, "9 changes (just below BUSY)");
+        }
+        assert_glance_matches(&project, "out-of-order timestamps");
+
+        // Add a 10th change (exact BUSY boundary -> switches to 24h hourly mode!).
+        let tenth = insert_change(&project, None, "land", "ann", None, "Tenth pushes to BUSY", "", base - 2 * HOUR, Some(7), Some(1));
+        for offset in [0, tz, -8 * HOUR, 2 * HOUR] {
+            assert_pace_matches(&project, base, offset, "10 changes (exact BUSY)");
+        }
+
+        // Undo the 10th change -> back to 9 non-gone changes (daily mode again!).
+        // Note the undo change itself is at `base - HOUR`, which is also in `gone`!
+        add_undo(&project, ws, "ann", tenth, base - HOUR);
+        for offset in [0, tz, -8 * HOUR, 2 * HOUR] {
+            assert_pace_matches(&project, base, offset, "10th undone (back below BUSY)");
+        }
+
+        // Put an even older change (40 days ago) -> clamps to 30 days, then undo it -> drops back to 13 days!
+        let ancient = insert_change(&project, None, "land", "bob", None, "Ancient 40d", "", base - 40 * DAY, Some(1), Some(0));
+        assert_pace_matches(&project, base, tz, "ancient 40d clamps to 30");
+        add_undo(&project, ws, "bob", ancient, base - 39 * DAY);
+        assert_pace_matches(&project, base, tz, "ancient 40d undone drops back to 13");
+    }
+
+    #[test]
+    fn gaps_in_change_ids_and_since_edge_cases_match_reference() {
+        let (_dir, project) = open_project();
+        add_agent(&project, "ann", false, 100);
+        let ws = add_workspace(&project, "ann");
+        let base = 1_750_000_000_000_i64;
+        // Set Start change at `base - 1000` so we can test `since == start.at` and `since < start.at` too.
+        project.write(|tx| tx.run("UPDATE changes SET at = ?1 WHERE id = 1", (base - 1000,))).unwrap();
+
+        insert_change(&project, Some(2), "land", "ann", None, "Two", "", base - 500, Some(1), Some(0));
+        // Deliberate gap from 3..=1000 (just like `a_history_of_very_many_changes_is_there_at_once`).
+        let mut last = ChangeId(2);
+        for i in 1..=50_i64 {
+            last = insert_change(&project, Some(1000 + i), "land", "ann", None, &format!("Gap {i}"), "", base + i * 100, Some(2), Some(1));
+        }
+        add_undo(&project, ws, "ann", last, base + 6000);
+
+        assert_glance_matches(&project, "id gaps");
+        for since in [0, base - 2000, base - 1000, base - 500, base, base + 2500, base + 5000, base + 6000, base + 100_000] {
+            assert_today_matches(&project, since, "id gaps");
+        }
+    }
+
+    #[test]
+    fn randomized_histories_match_reference() {
+        for seed in 1..=20_u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = || -> u64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let (_dir, project) = open_project();
+            let agents = ["ann", "bob", "cam", "pat"];
+            for (i, &a) in agents.iter().enumerate() {
+                add_agent(&project, a, a == "pat", 1000 + i as Millis);
+            }
+            let ws = add_workspace(&project, "ann");
+            let base = 1_750_000_000_000_i64;
+            let tasks: Vec<TaskId> = (0..12).map(|i| add_task(&project, &format!("Task {i}"), "", if i < 2 { "open" } else { "done" }, base - i * HOUR)).collect();
+            let mut created = vec![];
+
+            let n = 1 + (next() % 180) as usize;
+            for _ in 0..n {
+                let agent = agents[(next() % agents.len() as u64) as usize];
+                let jitter = (next() % (45 * DAY as u64)) as i64 - (2 * HOUR);
+                let at = base - jitter;
+                if !created.is_empty() && next() % 6 == 0 {
+                    let target = created[(next() % created.len() as u64) as usize];
+                    let undo_id = add_undo(&project, ws, agent, target, at);
+                    created.push(undo_id);
+                } else {
+                    let task = if next() % 3 == 0 { None } else { Some(tasks[(next() % tasks.len() as u64) as usize]) };
+                    let added = if next() % 8 == 0 { None } else { Some((next() % 200) as i64) };
+                    let removed = if next() % 8 == 0 { None } else { Some((next() % 100) as i64) };
+                    let id = insert_change(&project, None, "land", agent, task, &format!("Change {}", created.len()), "", at, added, removed);
+                    created.push(id);
+                }
+            }
+
+            let label = format!("seed {seed}");
+            assert_glance_matches(&project, &label);
+            for tz in [0, 2 * HOUR, -7 * HOUR] {
+                assert_pace_matches(&project, base, tz, &label);
+            }
+            for since in [0, base - 40 * DAY, base - 10 * DAY, base - HOUR, base + 3 * HOUR] {
+                assert_today_matches(&project, since, &label);
+            }
+        }
+    }
+
+    fn seed_large_project(total_changes: i64) -> (tempfile::TempDir, std::sync::Arc<Project>, Millis, Millis) {
+        let (dir, project) = open_project();
+        let now_busy = 1_750_000_000_000_i64;
+        // Shifted 18 hours forward so only the newest 5 changes fall inside the last 24h -> quiet 30d mode.
+        let now_quiet = now_busy + 18 * HOUR;
+
+        project
+            .write(|tx| {
+                for i in 0..10_i64 {
+                    tx.run(
+                        "INSERT INTO agents (name, person, model, session, at, seen, owner) VALUES (?1, 0, 'm', 's', ?2, ?3, 'pat')",
+                        (format!("agent-{i}"), now_busy - 90 * DAY, now_busy - i * MINUTE),
+                    )?;
+                }
+                tx.run(
+                    "INSERT INTO agents (name, person, model, session, at, seen, owner) VALUES ('pat', 1, '', 'p', ?1, ?2, 'pat')",
+                    (now_busy - 90 * DAY, now_busy),
+                )?;
+                let ws = tx.insert(
+                    "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('agent-0', 'closed', 1, ?1, ?1, '', '[]', ?2, ?2)",
+                    (*EMPTY_TREE, now_busy - 90 * DAY),
+                )?;
+                for i in 1..=500_i64 {
+                    let state = if i > 495 { "open" } else { "done" };
+                    tx.run(
+                        "INSERT INTO tasks (id, title, spec, priority, state, made_by, result, at, updated) VALUES (?1, ?2, '', 1, ?3, 'pat', '', ?4, ?4)",
+                        (i, format!("Task number {i}"), state, now_busy - (500 - i) * HOUR),
+                    )?;
+                }
+                tx.run("UPDATE changes SET at = ?1 WHERE id = 1", (now_busy - 401 * DAY,))?;
+
+                let insert_change_sql = "INSERT INTO changes (id, hash, tree, kind, agent, model, task, submission, summary, why, ruled_out, people, detail, at, added, removed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'm', ?6, NULL, ?7, ?8, '', '', '{}', ?9, ?10, ?11)";
+                let insert_sub_sql = "INSERT INTO submissions (workspace, agent, model, undoes, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, change, at, updated)
+                     VALUES (?1, ?2, 'm', ?3, ?4, 1, ?4, ?4, 'Undo', '', '', '[]', 0, 'landed', '{}', ?5, ?6, ?6)";
+
+                let recent_24h = 25_i64;
+                let recent_30d = 175_i64;
+                let old_count = (total_changes - recent_24h - recent_30d).max(0);
+                let mut undoes_to_record: Vec<(i64, i64, Millis)> = vec![];
+
+                for i in 0..total_changes {
+                    let id = i + 2;
+                    let at = if i < old_count {
+                        let span = 370 * DAY;
+                        now_busy - 400 * DAY + (i * span) / old_count.max(1)
+                    } else if i < old_count + recent_30d {
+                        let j = i - old_count;
+                        now_busy - 29 * DAY + (j * 27 * DAY) / recent_30d.max(1)
+                    } else if i < total_changes - 5 {
+                        let j = i - (old_count + recent_30d);
+                        now_busy - 22 * HOUR + j * 30 * MINUTE
+                    } else {
+                        let j = i - (total_changes - 5);
+                        now_busy - 45 * MINUTE + j * 8 * MINUTE
+                    };
+                    // Every 1000th row (and 2 recent rows) is an undo of an earlier row, plus 1 undo-of-undo.
+                    let (kind, undo_target) = if i > 10 && (i % 1000 == 500 || i == total_changes - 8 || i == total_changes - 3) {
+                        ("undo", Some(id - 5))
+                    } else if i == total_changes - 2 {
+                        // Undo of the undo at `total_changes - 3`.
+                        ("undo", Some(id - 1))
+                    } else {
+                        ("land", None)
+                    };
+                    let task: Option<i64> = if undo_target.is_some() || i % 10 < 3 {
+                        None
+                    } else if i >= total_changes - 20 {
+                        // Mix recent long-lived tasks (which also appeared thousands of changes ago) and fresh tasks.
+                        Some(480 + (i % 15))
+                    } else if i % 200 == 0 {
+                        Some(480 + ((i / 200) % 15))
+                    } else {
+                        Some(1 + (i % 480))
+                    };
+                    let agent = format!("agent-{}", i % 10);
+                    let hash = Hash::of(&id.to_le_bytes());
+                    let summary = format!("Change {id} improves module {} and cleans up edge cases", i % 64);
+                    let why = "Keep the hot path fast and simple without extra allocations or schema changes.";
+                    tx.run(insert_change_sql, rusqlite::params![id, hash, *EMPTY_TREE, kind, agent, task, summary, why, at, (i % 80) + 1, i % 30])?;
+                    if let Some(target) = undo_target {
+                        undoes_to_record.push((id, target, at));
+                    }
+                }
+                for (undo_id, target_id, at) in undoes_to_record {
+                    tx.run(insert_sub_sql, rusqlite::params![ws, "agent-0", target_id, *EMPTY_TREE, undo_id, at])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        project.db.settle().unwrap();
+        (dir, project, now_busy, now_quiet)
+    }
+
+    fn median_of_5<T>(mut f: impl FnMut() -> T) -> (Duration, T) {
+        let _warmup = f();
+        let mut times = Vec::with_capacity(5);
+        let mut last = None;
+        for _ in 0..5 {
+            let start = Instant::now();
+            last = Some(f());
+            times.push(start.elapsed());
+        }
+        times.sort();
+        (times[2], last.unwrap())
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with `cargo test -p knujia-hub --release --lib bench_view_100k_changes -- --ignored --nocapture`"]
+    fn bench_view_100k_changes() {
+        let seed_start = Instant::now();
+        let (_dir, project, now_busy, now_quiet) = seed_large_project(100_000);
+        eprintln!("seeded 100,000 changes in {:?}", seed_start.elapsed());
+
+        let (t_glance, glance) = median_of_5(|| project.glance().unwrap());
+        let (t_pace_busy, pace_busy) = median_of_5(|| project.pace(now_busy, 0).unwrap());
+        let (t_pace_quiet, pace_quiet) = median_of_5(|| project.pace(now_quiet, 0).unwrap());
+        let (t_today_recent, today_recent) = median_of_5(|| project.today(now_busy - HOUR).unwrap());
+        let (t_today_zero, today_zero) = median_of_5(|| project.today(0).unwrap());
+
+        assert_eq!(pace_busy.each, HOUR);
+        assert_eq!(pace_busy.columns.len(), 24);
+        assert_eq!(pace_quiet.each, DAY);
+        assert_eq!(pace_quiet.columns.len(), 30);
+        assert_eq!(today_zero.new, glance.changes);
+        assert_eq!(today_recent.done.len(), LOOKED_AT);
+
+        eprintln!("glance()                   : {:>9.3} ms  (changes={}, last={:?})", t_glance.as_secs_f64() * 1000.0, glance.changes, glance.last);
+        eprintln!("pace(now_busy, 0) [24h]    : {:>9.3} ms  (count={})", t_pace_busy.as_secs_f64() * 1000.0, pace_busy.count());
+        eprintln!("pace(now_quiet, 0) [30d]   : {:>9.3} ms  (count={})", t_pace_quiet.as_secs_f64() * 1000.0, pace_quiet.count());
+        eprintln!("today(now_busy - 1h)       : {:>9.3} ms  (new={}, done={})", t_today_recent.as_secs_f64() * 1000.0, today_recent.new, today_recent.done.len());
+        eprintln!("today(0)                   : {:>9.3} ms  (new={}, done={})", t_today_zero.as_secs_f64() * 1000.0, today_zero.new, today_zero.done.len());
+    }
+}
