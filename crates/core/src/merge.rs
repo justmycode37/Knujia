@@ -88,7 +88,12 @@ pub fn is_marker(line: &[u8]) -> bool {
 }
 
 pub fn has_markers(text: &[u8]) -> bool {
-    lines(text).iter().any(|line| line.starts_with(OPEN.as_bytes()) || closes(line) || line.trim_ascii_end() == BASE.as_bytes())
+    text.split_inclusive(|c| *c == b'\n').any(|line| match line.first() {
+        Some(b'<') => line.starts_with(OPEN.as_bytes()),
+        Some(b'>') => closes(line),
+        Some(b'|') => line.trim_ascii_end() == BASE.as_bytes(),
+        _ => false,
+    })
 }
 
 /// Merges two versions of a text. Works on bytes, so text that isn't valid UTF-8 survives.
@@ -314,6 +319,10 @@ impl<'a> ComesBack<'a> {
 const DOC_COLLISIONS: usize = 100;
 
 fn merge_text_inner(base_bytes: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, doc: bool) -> TextMerge {
+    merge_text_with_hunks(base_bytes, yours, trunk, labels, doc).0
+}
+
+fn merge_text_with_hunks<'a>(base_bytes: &'a [u8], yours: &'a [u8], trunk: &'a [u8], labels: &Labels, doc: bool) -> (TextMerge, Vec<&'a [u8]>, Side<'a>, Side<'a>) {
     let base = lines(base_bytes);
     let (mut y, mut t) = (Side::new(&base, yours), Side::new(&base, trunk));
     let (blocks, base_open, base_marker) = scan_markers(&base);
@@ -370,7 +379,7 @@ fn merge_text_inner(base_bytes: &[u8], yours: &[u8], trunk: &[u8], labels: &Labe
                     .find_map(|line| indent(line))
                     .is_some_and(|within| within > 0 && places.is_elsewhere(&base, start, there, there_lines, at, within))
             {
-                return whole_conflict(base_bytes, yours, trunk, labels);
+                return (whole_conflict(base_bytes, yours, trunk, labels), base, y, t);
             }
             here = Some(new_lines(old, new));
         }
@@ -448,9 +457,9 @@ fn merge_text_inner(base_bytes: &[u8], yours: &[u8], trunk: &[u8], labels: &Labe
         comes_back([&base, &y.lines, &t.lines], &out.text)
     };
     if is_back {
-        return whole_conflict(base_bytes, yours, trunk, labels);
+        return (whole_conflict(base_bytes, yours, trunk, labels), base, y, t);
     }
-    TextMerge { text: out.text, regions, resolved }
+    (TextMerge { text: out.text, regions, resolved }, base, y, t)
 }
 
 /// A text with each collision settled by taking one side: yours if that is 0, or trunk's.
@@ -1321,14 +1330,14 @@ pub fn merge_file(source: &dyn Source, path: &str, base: Option<FileRef>, yours:
         return Ok(FileMerge::Text(Kind::Sealed, merged));
     }
     let doc = base.is_some() && is_doc_path(path);
-    let mut merged = merge_text_inner(&b, &y, &t, &labels, doc);
+    let (mut merged, base_lines, y_side, t_side) = merge_text_with_hunks(&b, &y, &t, &labels, doc);
     if let Some(syntax) = options.syntax
         && !has_markers(&y)
         && !has_markers(&t)
     {
         merged = with_syntax(syntax, path, &b, &y, &t, base.is_some(), &labels, merged);
     }
-    if !doc && !merged.resolved.is_empty() && rests_on_what_is_gone(&b, &y, &t) {
+    if !doc && !merged.resolved.is_empty() && rests_on_what_is_gone_hunks(&base_lines, &y_side, &t_side) {
         merged = whole_conflict(&b, &y, &t, &labels);
     }
     Ok(FileMerge::Text(kind, merged))
@@ -1336,19 +1345,75 @@ pub fn merge_file(source: &dyn Source, path: &str, base: Option<FileRef>, yours:
 
 /// Whether one side has done away with a word everywhere, and the other uses it in new places: a
 /// function that is gone, a type with another name. No lines have to collide for that to be broken.
-fn rests_on_what_is_gone(base: &[u8], yours: &[u8], trunk: &[u8]) -> bool {
-    fn count(text: &[u8]) -> HashMap<&[u8], usize> {
-        let mut count = HashMap::new();
-        for word in text.split(|c| !in_word(c)).filter(|word| word.len() > 4) {
-            *count.entry(word).or_default() += 1;
+///
+/// Only words removed by at least 3 in one side's hunks and added in the other's can drop to 0 on
+/// one side while growing on the other, so untouched lines are only scanned if such a word exists.
+fn rests_on_what_is_gone_hunks<'a>(base: &[&'a [u8]], y: &Side<'a>, t: &Side<'a>) -> bool {
+    let words = |line: &'a [u8]| line.split(|c| !in_word(c)).filter(|word| word.len() > 4);
+    let mut deltas: HashMap<&'a [u8], (isize, isize)> = HashMap::new();
+    for h in &y.hunks {
+        for &line in &base[h.a.clone()] {
+            for word in words(line) {
+                deltas.entry(word).or_default().0 -= 1;
+            }
         }
-        count
+        for &line in &y.lines[h.b.clone()] {
+            for word in words(line) {
+                deltas.entry(word).or_default().0 += 1;
+            }
+        }
     }
-    let (yours, trunk) = (count(yours), count(trunk));
-    count(base).into_iter().filter(|(_, was)| *was > 2).any(|(word, was)| {
-        let now = [&yours, &trunk].map(|side| side.get(word).copied().unwrap_or(0));
-        now.contains(&0) && now.iter().any(|now| *now > was)
-    })
+    deltas.retain(|_, (dy, _)| *dy <= -3 || *dy > 0);
+    if deltas.is_empty() {
+        return false;
+    }
+    for h in &t.hunks {
+        for &line in &base[h.a.clone()] {
+            for word in words(line) {
+                if let Some((_, dt)) = deltas.get_mut(word) {
+                    *dt -= 1;
+                }
+            }
+        }
+        for &line in &t.lines[h.b.clone()] {
+            for word in words(line) {
+                if let Some((_, dt)) = deltas.get_mut(word) {
+                    *dt += 1;
+                }
+            }
+        }
+    }
+    let mut candidates: HashMap<&'a [u8], (usize, usize)> = deltas
+        .into_iter()
+        .filter_map(|(word, (dy, dt))| {
+            let need = if dy <= -3 && dt > 0 {
+                (-dy) as usize
+            } else if dt <= -3 && dy > 0 {
+                (-dt) as usize
+            } else {
+                return None;
+            };
+            Some((word, (need, 0usize)))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let mut alive = candidates.len();
+    for &line in base {
+        for word in words(line) {
+            if let Some((need, got)) = candidates.get_mut(word) {
+                *got += 1;
+                if *got == *need + 1 {
+                    alive -= 1;
+                    if alive == 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    candidates.values().any(|&(need, got)| got == need)
 }
 
 /// Gives `syntax` a turn when the lines collided, broke what was right on both sides, or say something
@@ -3254,8 +3319,8 @@ mod tests {
                 if base != yours && base != trunk && yours != trunk {
                     merge_file_bytes(base, yours, trunk, "a.rs")
                 } else {
-                    let mut m = merge_text_inner(base, yours, trunk, &labels, false);
-                    if !m.resolved.is_empty() && rests_on_what_is_gone(base, yours, trunk) {
+                    let (mut m, base_lines, y_side, t_side) = merge_text_with_hunks(base, yours, trunk, &labels, false);
+                    if !m.resolved.is_empty() && rests_on_what_is_gone_hunks(&base_lines, &y_side, &t_side) {
                         m = whole_conflict(base, yours, trunk, &labels);
                     }
                     m
@@ -3505,6 +3570,49 @@ mod tests {
             }
             assert_same(seed, "gone", base.as_bytes(), yours.as_bytes(), trunk.as_bytes(), false);
         }
+    }
+
+    #[test]
+    fn lazy_places_matches_jump_table_before_and_after_budget() {
+        let pool: &[&[u8]] = &[
+            b"fn top() {\n",
+            b"  if cond {\n",
+            b"    for x in xs {\n",
+            b"      inner();\n",
+            b"        deep();\n",
+            b"      }\n",
+            b"    }\n",
+            b"  }\n",
+            b"}\n",
+            b"#define MACRO 1\n",
+            b"  #pragma once\n",
+            b"\n",
+            b"   \n",
+            b"\t\n",
+        ];
+        for seed in 1..=300 {
+            let mut next = random(seed + 300_000);
+            let ls: Vec<&[u8]> = (0..25).map(|_| pool[next(pool.len())]).collect();
+            let direct = Places::default();
+            let table = Places::default();
+            _ = table.around.set(Places::build_around(&ls));
+            for at in 0..=ls.len() {
+                for within in 0..=8 {
+                    assert_eq!(direct.around(&ls, at, within), table.around(&ls, at, within), "seed {seed} at={at} within={within}");
+                }
+            }
+        }
+        // Force crossing `PLACES_WALK_BUDGET` mid-merge while `other_first > 0` so both walk and table paths run.
+        let blank = |i: usize| (0..14).map(|bit| if i >> bit & 1 == 0 { ' ' } else { '\t' }).collect::<String>() + "\n";
+        let base = format!("fn top() {{\n{}}}\n", (0..3_000).map(blank).collect::<String>());
+        let yours = format!("fn top() {{\n{}}}\n", (0..3_000).map(|i| blank(i) + if i % 6 == 0 { "    step();\n" } else { "" }).collect::<String>());
+        let trunk = base.replacen("fn top() {\n", "fn renamed_top() {\n", 1);
+        let labels = Labels::default();
+        let opt = merge_text_inner(base.as_bytes(), yours.as_bytes(), trunk.as_bytes(), &labels, false);
+        let ref_ = reference::ref_merge_text_inner(base.as_bytes(), yours.as_bytes(), trunk.as_bytes(), &labels, false);
+        assert_eq!(opt.text, ref_.text);
+        assert_eq!(opt.regions, ref_.regions);
+        assert_eq!(opt.resolved, ref_.resolved);
     }
 
     #[test]
