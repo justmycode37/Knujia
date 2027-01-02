@@ -5,6 +5,7 @@
 //! function word for word, and that is seen without understanding the file.
 
 use super::*;
+use crate::versions::Blame;
 use knujia_code::{became, may_become};
 use knujia_core::diff::{hunks, lines as split};
 use knujia_core::objects::{FileRef, Kind as FileKind};
@@ -162,85 +163,109 @@ fn of_lines(look: &Look, f: &File, lines: &Lines) -> Result<Vec<Step>> {
     Ok(origins(look, f, lines)?.into_iter().map(|(change, _)| Step { change, was: None }).collect())
 }
 
-/// The changes that these lines come from, the newest first, each with the lines that it was the last
-/// to touch. They count from 0, and empty ones come from nowhere.
-pub fn origins(look: &Look, f: &File, lines: &Lines) -> Result<Vec<(Change, Vec<usize>)>> {
-    if f.text.len() > MAX_TEXT || lines.is_empty() {
-        return Ok(vec![]);
+/// Full-file per-line blame for a trunk file `f` at `look.upto`, cached and incrementally updated
+/// in `Versions::blames` keyed by `(path, last_change, file_hash, sealed, since)`.
+fn blame_of(look: &Look, f: &File) -> Result<Option<Arc<Blame>>> {
+    let since = look.since();
+    // Fast exact-hit probe when `look.upto` itself is the file's last change (0 SQL queries).
+    if let Some(blame) = look.versions.blames.get(&f.path, look.upto, f.hash, f.sealed, since) {
+        return Ok(Some(blame));
     }
-    let f_lines = split(&f.text);
-    let mut left: Vec<(usize, usize)> = f_lines
+    let mut cursor = HistoryCursor::new(look.view, &f.path, ChangeId(look.upto.0 + 1), 2);
+    let Some(first) = cursor.next(MOST)? else { return Ok(None) };
+    let last_change = first.change;
+    if last_change != look.upto
+        && let Some(blame) = look.versions.blames.get(&f.path, last_change, f.hash, f.sealed, since)
+    {
+        return Ok(Some(blame));
+    }
+
+    let mut a_text = f.text.clone();
+    let mut a_lines = split(&a_text);
+    let mut origins: Vec<Option<ChangeId>> = vec![None; a_lines.len()];
+    let mut left: Vec<(usize, usize)> = a_lines
         .iter()
         .enumerate()
-        .take(*lines.end())
-        .skip(lines.start().saturating_sub(1))
         .filter(|(_, line)| !line.trim_ascii().is_empty())
         .map(|(at, _)| (at, at))
         .collect();
     if left.is_empty() {
-        return Ok(vec![]);
-    }
-    // The agent's own edits aren't on trunk yet, and have no reason that it doesn't know.
-    let trunk = look.trunk()?;
-    let (mut cur_path, mut cur_hash, mut cur_sealed, mut a_text) = if look.tree != trunk
-        && let Some(edit) = edits::between(look.view, trunk, look.tree, |p| p == f.path)?.into_iter().find(|e| e.path == f.path)
-    {
-        let path = edit.from.as_ref().unwrap_or(&edit.path);
-        let SmallRef::File(bref) = small_ref_in(look.view, trunk, path)? else { return Ok(vec![]) };
-        let bsealed = bref.kind == FileKind::Sealed;
-        if bref.hash == f.hash && bsealed == f.sealed {
-            (path.clone(), f.hash, f.sealed, f.text.clone())
-        } else {
-            let btext = shown(look.view, bref)?;
-            let blines = split(&btext);
-            _ = go_back_lines(&blines, &f_lines, &mut left);
-            (path.clone(), bref.hash, bsealed, btext)
-        }
-    } else {
-        (f.path.clone(), f.hash, f.sealed, f.text.clone())
-    };
-    if left.is_empty() {
-        return Ok(vec![]);
+        let blame = Arc::new(Blame { origins, steps: 0, complete: true });
+        look.versions.blames.put(&f.path, last_change, f.hash, f.sealed, since, blame.clone());
+        return Ok(Some(blame));
     }
 
-    let mut hits: Vec<(ChangeId, Vec<usize>)> = vec![];
-    let mut cursor = HistoryCursor::new(look.view, &cur_path, ChangeId(look.upto.0 + 1), 16);
+    let mut pending = Some(first);
+    let mut cur_path = f.path.clone();
+    let mut cur_hash = f.hash;
+    let mut cur_sealed = f.sealed;
     let mut steps = 0usize;
-    let since = look.since();
+    let mut complete = false;
 
-    // Advance through history until the next revision that requires a text diff (skipping identical
-    // hashes in O(1) without loading blobs or splitting lines).
     enum NextDiff {
         Diff(ChangeId, Arc<[u8]>),
         Done,
     }
-    let next_diff = |cursor: &mut HistoryCursor,
+
+    let next_diff = |pending: &mut Option<HistoryRow>,
+                     cursor: &mut HistoryCursor,
                      steps: &mut usize,
+                     complete: &mut bool,
                      cur_path: &mut String,
                      cur_hash: &mut Hash,
                      cur_sealed: &mut bool,
                      left: &mut Vec<(usize, usize)>,
-                     hits: &mut Vec<(ChangeId, Vec<usize>)>|
+                     origins: &mut [Option<ChangeId>]|
      -> Result<NextDiff> {
         while *steps < MOST && !left.is_empty() {
-            let Some(row) = cursor.next(MOST - *steps)? else { break };
+            let row = match pending.take() {
+                Some(row) => row,
+                None => match cursor.next(MOST - *steps)? {
+                    Some(row) => row,
+                    None => {
+                        *complete = true;
+                        return Ok(NextDiff::Done);
+                    }
+                },
+            };
+            // Incremental hit on any cached ancestor whose full history still fits within `MOST`.
+            if *steps > 0
+                && let Some(cached) = look.versions.blames.get(cur_path, row.change, *cur_hash, *cur_sealed, since)
+                && *steps + cached.steps <= MOST
+                && cached.complete
+            {
+                for &(cur_line, orig_line) in left.iter() {
+                    origins[orig_line] = cached.origins.get(cur_line).copied().flatten();
+                }
+                left.clear();
+                *steps += cached.steps;
+                *complete = cached.complete;
+                return Ok(NextDiff::Done);
+            }
             *steps += 1;
-            let is_past = row.change <= since;
-            if is_past {
-                hits.push((row.change, left.drain(..).map(|(_, first)| first).collect()));
+            if row.change <= since {
+                for (_, orig_line) in left.drain(..) {
+                    origins[orig_line] = Some(row.change);
+                }
+                *complete = true;
                 return Ok(NextDiff::Done);
             }
             let next_path = row.moved_from.as_deref().unwrap_or(cur_path);
             match small_ref_in(look.view, row.before, next_path)? {
-                SmallRef::TooLarge => return Ok(NextDiff::Done),
+                SmallRef::TooLarge => {
+                    *complete = true;
+                    return Ok(NextDiff::Done);
+                }
                 SmallRef::Missing => {
-                    hits.push((row.change, left.drain(..).map(|(_, first)| first).collect()));
+                    for (_, orig_line) in left.drain(..) {
+                        origins[orig_line] = Some(row.change);
+                    }
+                    *complete = true;
                     return Ok(NextDiff::Done);
                 }
                 SmallRef::File(bref) => {
                     let bsealed = bref.kind == FileKind::Sealed;
-                    let moved = row.moved_from.is_some();
-                    if moved {
+                    if row.moved_from.is_some() {
                         *cur_path = next_path.into();
                         cursor.switch_path(cur_path, row.change);
                     }
@@ -253,36 +278,154 @@ pub fn origins(look: &Look, f: &File, lines: &Lines) -> Result<Vec<(Change, Vec<
                 }
             }
         }
+        if left.is_empty() {
+            *complete = true;
+        }
         Ok(NextDiff::Done)
     };
 
-    // Ping-pong two text slots so every blob's line slice is computed once and carried into the
+    // Ping-pong two text slots so every revision's line slice is computed once and carried into the
     // next revision's diff with at most two blobs live in memory.
-    let mut a_lines = split(&a_text);
     loop {
-        let NextDiff::Diff(change_a, b_text) = next_diff(&mut cursor, &mut steps, &mut cur_path, &mut cur_hash, &mut cur_sealed, &mut left, &mut hits)? else {
+        let NextDiff::Diff(change_a, b_text) = next_diff(&mut pending, &mut cursor, &mut steps, &mut complete, &mut cur_path, &mut cur_hash, &mut cur_sealed, &mut left, &mut origins)? else {
             break;
         };
         let b_lines = split(&b_text);
-        let new = go_back_lines(&b_lines, &a_lines, &mut left);
-        if !new.is_empty() {
-            hits.push((change_a, new));
+        for orig_line in go_back_lines(&b_lines, &a_lines, &mut left) {
+            origins[orig_line] = Some(change_a);
         }
         drop(a_lines);
-        let NextDiff::Diff(change_b, next_a) = next_diff(&mut cursor, &mut steps, &mut cur_path, &mut cur_hash, &mut cur_sealed, &mut left, &mut hits)? else {
+        let NextDiff::Diff(change_b, next_a) = next_diff(&mut pending, &mut cursor, &mut steps, &mut complete, &mut cur_path, &mut cur_hash, &mut cur_sealed, &mut left, &mut origins)? else {
             break;
         };
         a_text = next_a;
         a_lines = split(&a_text);
-        let new = go_back_lines(&a_lines, &b_lines, &mut left);
-        if !new.is_empty() {
-            hits.push((change_b, new));
+        for orig_line in go_back_lines(&a_lines, &b_lines, &mut left) {
+            origins[orig_line] = Some(change_b);
         }
     }
 
-    let ids: Vec<ChangeId> = hits.iter().map(|(id, _)| *id).collect();
+    let blame = Arc::new(Blame { origins, steps, complete });
+    look.versions.blames.put(&f.path, last_change, f.hash, f.sealed, since, blame.clone());
+    Ok(Some(blame))
+}
+
+enum ResolvedBlame {
+    Empty,
+    Direct { blame: Arc<Blame>, start: usize, end: usize },
+    Edited { pairs: Vec<(usize, Option<ChangeId>)> },
+}
+
+fn resolve_blame(look: &Look, f: &File, lines: &Lines) -> Result<ResolvedBlame> {
+    if f.text.len() > MAX_TEXT || lines.is_empty() {
+        return Ok(ResolvedBlame::Empty);
+    }
+    let start = lines.start().saturating_sub(1);
+    let end = *lines.end();
+    let trunk = look.trunk()?;
+    if look.tree != trunk
+        && let Some(edit) = edits::between(look.view, trunk, look.tree, |p| p == f.path)?.into_iter().find(|e| e.path == f.path)
+    {
+        let f_lines = split(&f.text);
+        let mut left: Vec<(usize, usize)> = f_lines
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(start)
+            .filter(|(_, line)| !line.trim_ascii().is_empty())
+            .map(|(at, _)| (at, at))
+            .collect();
+        if left.is_empty() {
+            return Ok(ResolvedBlame::Empty);
+        }
+        let path = edit.from.as_ref().unwrap_or(&edit.path);
+        let SmallRef::File(bref) = small_ref_in(look.view, trunk, path)? else { return Ok(ResolvedBlame::Empty) };
+        let bsealed = bref.kind == FileKind::Sealed;
+        let before = if bref.hash == f.hash && bsealed == f.sealed {
+            File { path: path.clone(), ..f.clone() }
+        } else {
+            let before = file_from_ref(look.view, path, bref)?;
+            _ = go_back_lines(&split(&before.text), &f_lines, &mut left);
+            before
+        };
+        if left.is_empty() {
+            return Ok(ResolvedBlame::Empty);
+        }
+        let Some(blame) = blame_of(look, &before)? else { return Ok(ResolvedBlame::Empty) };
+        let pairs = left.into_iter().map(|(trunk_line, orig_line)| (orig_line, blame.origins.get(trunk_line).copied().flatten())).collect();
+        return Ok(ResolvedBlame::Edited { pairs });
+    }
+    // Avoid triggering a cold full-file blame walk if the requested range has no non-empty lines.
+    let blame = match look.versions.blames.get(&f.path, look.upto, f.hash, f.sealed, look.since()) {
+        Some(hit) => Some(hit),
+        None => {
+            if !split(&f.text).iter().take(end).skip(start).any(|line| !line.trim_ascii().is_empty()) {
+                return Ok(ResolvedBlame::Empty);
+            }
+            blame_of(look, f)?
+        }
+    };
+    let Some(blame) = blame else { return Ok(ResolvedBlame::Empty) };
+    let avail = blame.origins.len().min(end);
+    if start < avail {
+        Ok(ResolvedBlame::Direct { blame, start, end: avail })
+    } else {
+        Ok(ResolvedBlame::Empty)
+    }
+}
+
+/// Maps `f`'s lines in `shown` (1-indexed half-open) back to their trunk `ChangeId`s without hydrating
+/// full `Change` rows.
+pub(super) fn origin_ids(look: &Look, f: &File, shown: std::ops::Range<usize>) -> Result<Vec<Option<ChangeId>>> {
+    let mut out = vec![None; shown.len()];
+    if shown.is_empty() {
+        return Ok(out);
+    }
+    let base = shown.start - 1;
+    match resolve_blame(look, f, &(shown.start..=shown.end - 1))? {
+        ResolvedBlame::Empty => {}
+        ResolvedBlame::Direct { blame, start, end } => {
+            let copy_len = (end - start).min(out.len());
+            out[..copy_len].copy_from_slice(&blame.origins[start..start + copy_len]);
+        }
+        ResolvedBlame::Edited { pairs } => {
+            for (orig_line, cid) in pairs {
+                if let Some(slot) = out.get_mut(orig_line.saturating_sub(base)) {
+                    *slot = cid;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The changes that these lines come from, the newest first, each with the lines that it was the last
+/// to touch. They count from 0, and empty ones come from nowhere.
+pub fn origins(look: &Look, f: &File, lines: &Lines) -> Result<Vec<(Change, Vec<usize>)>> {
+    let mut grouped: BTreeMap<Reverse<ChangeId>, Vec<usize>> = BTreeMap::new();
+    match resolve_blame(look, f, lines)? {
+        ResolvedBlame::Empty => return Ok(vec![]),
+        ResolvedBlame::Direct { blame, start, end } => {
+            for (offset, cid) in blame.origins[start..end].iter().enumerate() {
+                if let Some(cid) = *cid {
+                    grouped.entry(Reverse(cid)).or_default().push(start + offset);
+                }
+            }
+        }
+        ResolvedBlame::Edited { pairs } => {
+            for (orig_line, cid) in pairs {
+                if let Some(cid) = cid {
+                    grouped.entry(Reverse(cid)).or_default().push(orig_line);
+                }
+            }
+        }
+    }
+    if grouped.is_empty() {
+        return Ok(vec![]);
+    }
+    let ids: Vec<ChangeId> = grouped.keys().map(|Reverse(id)| *id).collect();
     let changes = load_changes(look.view, &ids)?;
-    Ok(changes.into_iter().zip(hits.into_iter().map(|(_, lines)| lines)).collect())
+    Ok(changes.into_iter().zip(grouped.into_values()).collect())
 }
 
 /// Finds lines in the version before: where each is now, and where it was in the beginning. Those that
@@ -929,7 +1072,70 @@ mod tests {
             .read(|view| {
                 let look = look_at(view, &who, Some("trunk"), None);
                 let fbig = look.file("big.rs")?.unwrap();
+                assert!(view.versions.blames.get("big.rs", look.upto, fbig.hash, fbig.sealed, ChangeId(0)).is_none());
                 assert_origins_equiv(&look, &fbig, &(1..=10), "after forget_versions");
+                assert!(view.versions.blames.get("big.rs", look.upto, fbig.hash, fbig.sealed, ChangeId(0)).is_some());
+                // Hostile huge range must never OOM or panic.
+                assert_origins_equiv(&look, &fbig, &(1..=usize::MAX), "huge inclusive range");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn incremental_blame_reuses_cached_ancestor_across_edits_renames_and_other_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let who = Caller::named("ann");
+
+        let base = "alpha_one\nbeta_two\ngamma_three\ndelta_four\nepsilon_five\nzeta_six\neta_seven\ntheta_eight\n";
+        let v3 = base.replace("beta_two", "beta_v2");
+        let v5 = v3.replace("gamma_three", "gamma_v3");
+        let v6 = format!("{v5}iota_nine\n");
+
+        let (c2, c3, c4, c5, c6) = project
+            .write(|tx| {
+                let c2 = commit(tx, &[("a.rs", Some(base))], "C2")?.id;
+                let c3 = commit(tx, &[("a.rs", Some(&v3))], "C3")?.id;
+                let c4 = commit(tx, &[("unrelated.rs", Some("x\n"))], "C4 unrelated")?.id;
+                let c5 = commit(tx, &[("a.rs", None), ("b.rs", Some(&v5))], "C5 rename+edit")?.id;
+                let c6 = commit(tx, &[("b.rs", Some(&v6))], "C6 append")?.id;
+                Ok((c2, c3, c4, c5, c6))
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                // Warm cache at C3.
+                let l3 = look_at(view, &who, Some(&c3.to_string()), None);
+                let f3 = l3.file("a.rs")?.unwrap();
+                assert_origins_equiv(&l3, &f3, &(1..=8), "warm C3");
+                let b3 = view.versions.blames.get("a.rs", c3, f3.hash, f3.sealed, ChangeId(0)).unwrap();
+                assert_eq!((b3.steps, b3.complete), (2, true));
+
+                // Query at C4 (unrelated commit): hits exact cached C3 blame!
+                let l4 = look_at(view, &who, Some(&c4.to_string()), None);
+                let f4 = l4.file("a.rs")?.unwrap();
+                assert_origins_equiv(&l4, &f4, &(1..=8), "unrelated C4 reuses C3");
+                let b4 = blame_of(&l4, &f4)?.unwrap();
+                assert!(Arc::ptr_eq(&b3, &b4), "C4 should return exact same Arc<Blame> as C3");
+
+                // Query at C5 (rename a.rs -> b.rs + edit): incremental on top of cached C3!
+                let l5 = look_at(view, &who, Some(&c5.to_string()), None);
+                let f5 = l5.file("b.rs")?.unwrap();
+                assert_origins_equiv(&l5, &f5, &(1..=8), "incremental rename C5");
+                let b5 = view.versions.blames.get("b.rs", c5, f5.hash, f5.sealed, ChangeId(0)).unwrap();
+                assert_eq!((b5.steps, b5.complete), (3, true));
+                assert_eq!(b5.origins[..4], [Some(c2), Some(c3), Some(c5), Some(c2)]);
+
+                // Query at C6 (edit b.rs): incremental on top of cached C5!
+                let l6 = look_at(view, &who, Some(&c6.to_string()), None);
+                let f6 = l6.file("b.rs")?.unwrap();
+                assert_origins_equiv(&l6, &f6, &(1..=9), "incremental edit C6");
+                let b6 = view.versions.blames.get("b.rs", c6, f6.hash, f6.sealed, ChangeId(0)).unwrap();
+                assert_eq!((b6.steps, b6.complete), (4, true));
+                assert_eq!(b6.origins[..4], [Some(c2), Some(c3), Some(c5), Some(c2)]);
+                assert_eq!(b6.origins[8], Some(c6));
                 Ok(())
             })
             .unwrap();

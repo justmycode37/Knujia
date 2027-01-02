@@ -3,7 +3,7 @@
 
 use super::address::{Visit, spot};
 use super::code::{Entry, directory};
-use super::story::origins;
+use super::story::{load_changes, origin_ids};
 use super::*;
 use crate::project::Project;
 use crate::view::{Landed, known};
@@ -89,20 +89,38 @@ fn sheet(look: &Look, f: &File, chosen: Option<Lines>) -> Result<Sheet> {
         sheet.chosen = Some(*chosen.start()..=(*chosen.end()).min(sheet.count));
     }
     sheet.lines = pieces(&f.path, &text, sheet.first - 1);
+    if sheet.lines.is_empty() {
+        return Ok(sheet);
+    }
     let shown = sheet.first..sheet.first + sheet.lines.len();
 
-    let (mut from, mut changes) = (vec![None; sheet.lines.len()], vec![]);
-    for (change, those) in origins(look, f, &(shown.start..=shown.end - 1))? {
-        those.iter().for_each(|line| from[line + 1 - shown.start] = Some(changes.len()));
+    let from = origin_ids(look, f, shown.clone())?;
+    let is_empty: Vec<bool> = sheet.lines.iter().map(|line| line.iter().all(|(_, text)| text.trim().is_empty())).collect();
+    let mut winners: Vec<(Range<usize>, Option<ChangeId>)> = vec![];
+    let mut needed: BTreeSet<Reverse<ChangeId>> = BTreeSet::new();
+    for lines in blocks(&f.read(look.versions).outline, shown, &is_empty) {
+        let mut most: HashMap<ChangeId, usize> = HashMap::new();
+        from[lines.clone()].iter().flatten().for_each(|&id| *most.entry(id).or_default() += 1);
+        // Of two with the same number of lines, the newer one.
+        let by = most.into_iter().max_by_key(|(id, count)| (*count, *id)).map(|(id, _)| id);
+        if let Some(id) = by {
+            needed.insert(Reverse(id));
+        }
+        winners.push((lines, by));
+    }
+    let ids: Vec<ChangeId> = needed.into_iter().map(|Reverse(id)| id).collect();
+    let raw_changes = load_changes(look.view, &ids)?;
+    let mut changes = Vec::with_capacity(raw_changes.len());
+    for change in raw_changes {
         changes.push(look.known(change)?);
     }
-    let origins: Vec<Origin> = known(look.view, &changes)?.into_iter().zip(changes).map(|(change, c)| Origin { change, why: c.why }).collect();
-    let is_empty: Vec<bool> = sheet.lines.iter().map(|line| line.iter().all(|(_, text)| text.trim().is_empty())).collect();
-    for lines in blocks(&f.read(look.versions).outline, shown, &is_empty) {
-        let mut most: HashMap<usize, usize> = HashMap::new();
-        from[lines.clone()].iter().flatten().for_each(|change| *most.entry(*change).or_default() += 1);
-        // Of two with the same number of lines, the newer one.
-        let by = most.into_iter().max_by_key(|(change, count)| (*count, Reverse(*change))).map(|(change, _)| origins[change].clone());
+    let origin_map: HashMap<ChangeId, Origin> = ids
+        .into_iter()
+        .zip(known(look.view, &changes)?.into_iter().zip(changes))
+        .map(|(orig_id, (change, c))| (orig_id, Origin { change, why: c.why }))
+        .collect();
+    for (lines, by) in winners {
+        let by = by.and_then(|id| origin_map.get(&id).cloned());
         match sheet.parts.last_mut() {
             Some(last) if last.by.as_ref().map(|w| w.change.id) == by.as_ref().map(|w| w.change.id) || by.is_none() => last.lines.end = lines.end,
             _ => sheet.parts.push(Part { lines, by }),

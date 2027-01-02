@@ -6,6 +6,7 @@ use crate::project::View;
 use crate::show::users::is_import;
 use knujia_code::{Change, File, SymbolChange};
 use knujia_core::diff::{hunks, is_text, lines};
+use knujia_core::ids::ChangeId;
 use knujia_core::kept::Kept;
 use knujia_core::objects::{FileRef, Source, portion};
 use knujia_core::{Hash, Result};
@@ -81,6 +82,53 @@ impl Rebased {
     }
 }
 
+/// Which change last touched each line of a file (0-based; `None` for blank lines or lines past the step cap).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blame {
+    pub origins: Vec<Option<ChangeId>>,
+    /// How many history revisions were inspected to compute `origins`.
+    pub steps: usize,
+    /// Whether the walk terminated before hitting the revision cap.
+    pub complete: bool,
+}
+
+impl Blame {
+    fn size(&self) -> usize {
+        size_of::<Blame>() + self.origins.len() * size_of::<Option<ChangeId>>()
+    }
+}
+
+fn blame_key(path: &str, last_change: ChangeId, file_hash: Hash, sealed: bool, since: ChangeId) -> Hash {
+    let mut buf = Vec::with_capacity(path.len() + 1 + 8 + 8 + 32 + 1);
+    buf.extend_from_slice(path.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&last_change.0.to_le_bytes());
+    buf.extend_from_slice(&since.0.to_le_bytes());
+    buf.extend_from_slice(&file_hash.0);
+    buf.push(u8::from(sealed));
+    Hash::of(&buf)
+}
+
+/// Bounded per-line blame cache (at most 256 entries / 8 MiB), dropped on `Project::forget_versions()`.
+pub struct Blames(Kept<Hash, Arc<Blame>>);
+
+impl Default for Blames {
+    fn default() -> Self {
+        Blames(Kept::new(256, 8 << 20))
+    }
+}
+
+impl Blames {
+    pub fn get(&self, path: &str, last_change: ChangeId, file_hash: Hash, sealed: bool, since: ChangeId) -> Option<Arc<Blame>> {
+        self.0.get(&blame_key(path, last_change, file_hash, sealed, since))
+    }
+
+    pub fn put(&self, path: &str, last_change: ChangeId, file_hash: Hash, sealed: bool, since: ChangeId, blame: Arc<Blame>) {
+        let size = blame.size();
+        self.0.put(blame_key(path, last_change, file_hash, sealed, since), blame, size);
+    }
+}
+
 /// What was worked out about a project until now. Whatever looks at it goes on with the one that there was when it
 /// began, so nothing that is forgotten meanwhile gets into the next one.
 pub struct Versions {
@@ -89,6 +137,8 @@ pub struct Versions {
     pub collisions: Known<Option<String>>,
     /// (near.rs)
     pub rebased: Rebased,
+    /// Per-line blame cache for `show/story.rs` and `show/sheet.rs`.
+    pub blames: Blames,
     /// Whether some version of a file still has an edit that somebody took along.
     pub still: Known<bool>,
     pub footprints: Known<Footprint, 1000>,
@@ -101,7 +151,17 @@ pub struct Versions {
 
 impl Default for Versions {
     fn default() -> Self {
-        Versions { files: Kept::new(4_000, 64 << 20), collisions: Known::default(), rebased: Rebased::default(), still: Known::default(), footprints: Known::default(), glances: Known::default(), merges: Known::default(), weights: Known::default() }
+        Versions {
+            files: Kept::new(4_000, 64 << 20),
+            collisions: Known::default(),
+            rebased: Rebased::default(),
+            blames: Blames::default(),
+            still: Known::default(),
+            footprints: Known::default(),
+            glances: Known::default(),
+            merges: Known::default(),
+            weights: Known::default(),
+        }
     }
 }
 
@@ -257,14 +317,39 @@ mod tests {
             before.versions.read("a.rs", hash, b"fn a() {}");
             before.versions.still.insert("a.rs", &[Some(hash)], true);
             before.versions.merges.insert("", &[Some(hash), Some(hash), Some(hash)], (true, false));
+            before.versions.blames.put("a.rs", ChangeId(2), hash, false, ChangeId(0), Arc::new(Blame { origins: vec![Some(ChangeId(2))], steps: 1, complete: true }));
             project.read(|after| {
                 assert!(
                     after.versions.files.get(&key("a.rs", &[Some(hash)])).is_none()
                         && after.versions.still.peek("a.rs", &[Some(hash)]).is_none()
                         && after.versions.merges.peek("", &[Some(hash), Some(hash), Some(hash)]).is_none()
+                        && after.versions.blames.get("a.rs", ChangeId(2), hash, false, ChangeId(0)).is_none()
                 );
                 Ok(())
             })
         }).unwrap();
+    }
+
+    #[test]
+    fn blame_cache_is_bounded_and_isolated_by_since() {
+        let blames = Blames::default();
+        let hash = Hash::of(b"fn a() {}\n");
+        let insider = Arc::new(Blame { origins: vec![Some(ChangeId(2))], steps: 1, complete: true });
+        let outsider = Arc::new(Blame { origins: vec![Some(ChangeId(5))], steps: 1, complete: true });
+        blames.put("a.rs", ChangeId(6), hash, false, ChangeId(0), insider.clone());
+        blames.put("a.rs", ChangeId(6), hash, false, ChangeId(5), outsider.clone());
+        assert_eq!(blames.get("a.rs", ChangeId(6), hash, false, ChangeId(0)), Some(insider));
+        assert_eq!(blames.get("a.rs", ChangeId(6), hash, false, ChangeId(5)), Some(outsider));
+        // Over-sized entry (> half of 8 MiB budget) is not retained.
+        let huge = Arc::new(Blame { origins: vec![None; 300_000], steps: 1, complete: true });
+        blames.put("huge.rs", ChangeId(7), hash, false, ChangeId(0), huge);
+        assert!(blames.get("huge.rs", ChangeId(7), hash, false, ChangeId(0)).is_none());
+        // Evicts oldest entries beyond 256.
+        for i in 0..300i64 {
+            let entry = Arc::new(Blame { origins: vec![Some(ChangeId(i))], steps: 1, complete: true });
+            blames.put("many.rs", ChangeId(i), hash, false, ChangeId(0), entry);
+        }
+        assert!(blames.get("many.rs", ChangeId(0), hash, false, ChangeId(0)).is_none());
+        assert!(blames.get("many.rs", ChangeId(299), hash, false, ChangeId(0)).is_some());
     }
 }
