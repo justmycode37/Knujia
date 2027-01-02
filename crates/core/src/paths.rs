@@ -487,4 +487,347 @@ mod tests {
             assert_eq!(fold_name(a), fold_name(b), "{a} {b}");
         }
     }
+
+    #[derive(Clone, Debug)]
+    enum RefPart {
+        Any,
+        Name(String),
+        Glob(Vec<char>),
+    }
+
+    struct RefPattern {
+        options: Vec<Vec<RefPart>>,
+    }
+
+    impl RefPattern {
+        fn new(text: &str) -> Self {
+            let mut clean = text.trim();
+            while let Some(rest) = clean.strip_prefix("./").or_else(|| clean.strip_prefix('/')) {
+                clean = rest;
+            }
+            let clean = match clean.trim_end_matches('/') {
+                "" | "." => "**",
+                other => other,
+            };
+            let part = |part: &str| match part {
+                "**" => RefPart::Any,
+                _ if part.contains(['*', '?']) => RefPart::Glob(part.chars().collect()),
+                _ => RefPart::Name(part.into()),
+            };
+            let options = expand_braces(clean).iter().map(|option| option.split('/').map(part).collect()).collect();
+            Self { options }
+        }
+
+        fn covers(&self, path: &str) -> bool {
+            let all: Vec<&str> = path.split('/').collect();
+            self.options.iter().any(|parts| ref_matches(parts, &all))
+        }
+    }
+
+    fn ref_name_fits(pattern: &[char], name: &str) -> bool {
+        if pattern.first().is_some_and(|first| !"*?".contains(*first) && !name.starts_with(*first)) {
+            return false;
+        }
+        let name: Vec<char> = name.chars().collect();
+        let (mut p, mut n) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while n < name.len() {
+            if p < pattern.len() && pattern[p] == '*' {
+                star = Some((p, n));
+                p += 1;
+            } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+                p += 1;
+                n += 1;
+            } else if let Some((at, from)) = star {
+                star = Some((at, from + 1));
+                p = at + 1;
+                n = from + 1;
+            } else {
+                return false;
+            }
+        }
+        pattern[p..].iter().all(|c| *c == '*')
+    }
+
+    fn ref_matches(parts: &[RefPart], path: &[&str]) -> bool {
+        let (mut p, mut n) = (0, 0);
+        let mut any: Option<(usize, usize)> = None;
+        while let Some(part) = parts.get(p) {
+            let fits = path.get(n).is_some_and(|name| match part {
+                RefPart::Any => false,
+                RefPart::Name(own) => own == name,
+                RefPart::Glob(glob) => ref_name_fits(glob, name),
+            });
+            if matches!(part, RefPart::Any) {
+                any = Some((p, n));
+                p += 1;
+            } else if fits {
+                p += 1;
+                n += 1;
+            } else if let Some((at, from)) = any.filter(|(_, from)| *from < path.len()) {
+                any = Some((at, from + 1));
+                p = at + 1;
+                n = from + 1;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    static REF_DO_NOT_WAIT: LazyLock<RefPattern> = LazyLock::new(|| {
+        let files = ".mcp.json,opencode.json*,crush.json,.crush.json,.aider.conf.yml,conductor.json,_agent/*.json,_agents/*.json,.devcontainer.json,*.code-workspace,buildserver.json,.exrc,_exrc,.vimrc,_vimrc,.gvimrc,_gvimrc,.nvimrc,.nvim.lua,.rprofile,.dir-locals.el,.dir-locals-2.el,.gdbinit,.lldbinit,\
+            .envrc,.tool-versions,mise.toml,mise.*.toml,.mise.toml,.mise.*.toml,mise/config*.toml,lefthook*.*,.lefthook*.*,.pre-commit-config.y*ml,prek.toml,hk.pkl,hk.local.pkl,.prototools,.gitlab/duo/mcp.json,head";
+        RefPattern::new(&format!("**/{{{files}}}"))
+    });
+
+    fn ref_visible(name: &str) -> String {
+        name.chars().filter(|c| !is_invisible(*c)).collect()
+    }
+
+    fn ref_runs_by_itself(path: &str) -> bool {
+        let path = ref_visible(path);
+        let path = fold_name(&path);
+        let is_for_github = |dir: &str| dir == ".github" && (path.ends_with(".yml") || path.ends_with(".yaml") || path.ends_with("/codeowners"));
+        path.split('/').rev().skip(1).any(|dir| dir.starts_with('.') && !WAIT.contains(&dir) && !is_for_github(dir)) || REF_DO_NOT_WAIT.covers(&path)
+    }
+
+    fn ref_runs_as_a_link(path: &str) -> bool {
+        ["", "/x", "/x.json", "/config.toml", "/mcp.json", "/duo/mcp.json"].iter().any(|inside| ref_runs_by_itself(&format!("{path}{inside}")))
+    }
+
+    fn next_u64(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn fast_checks_match_the_reference_on_every_edge_case() {
+        let exact_and_glob_rules = [
+            ".mcp.json", "opencode.json", "opencode.jsonc", "opencode.json.bak", "opencode.jso", "myopencode.json",
+            "crush.json", ".crush.json", ".aider.conf.yml", "conductor.json",
+            "_agent", "_agent/", "_agent/.json", "_agent/a.json", "_agent/a.json/b", "_agent/a.js", "_agent/_agent/a.json",
+            "_agents", "_agents/", "_agents/.json", "_agents/a.json", "_agents/a.txt", "_agent/_agents/a.json",
+            ".devcontainer.json", ".code-workspace", "shop.code-workspace", "a.code-workspace.bak", "code-workspace",
+            "buildserver.json", ".exrc", "_exrc", ".vimrc", "_vimrc", ".gvimrc", "_gvimrc", ".nvimrc", ".nvim.lua",
+            ".rprofile", ".dir-locals.el", ".dir-locals-2.el", ".gdbinit", ".lldbinit", ".envrc", ".tool-versions",
+            "mise", "mise/", "mise.toml", "mise..toml", "mise.local.toml", "mise.a.b.toml", "mise.tom", "mise.toml.bak",
+            ".mise", ".mise.toml", ".mise..toml", ".mise.local.toml", ".mise.tom",
+            "mise/config.toml", "mise/config.local.toml", "mise/config123.toml", "mise/config", "mise/configtoml", "mise/a/config.toml", "mise/mise/config.toml",
+            "lefthook", "lefthook.", "lefthook.yml", "lefthook-local.yml", "lefthook-local", "lefthook..", "lefthook.a.b",
+            ".lefthook", ".lefthook.", ".lefthook.yml", ".lefthook-local.yaml", ".lefthook-local",
+            ".pre-commit-config.yml", ".pre-commit-config.yaml", ".pre-commit-config.y123ml", ".pre-commit-config.ym", ".pre-commit-config.yl", ".pre-commit-config.ml", ".pre-commit-config.yml.bak",
+            "prek.toml", "hk.pkl", "hk.local.pkl", ".prototools",
+            ".gitlab", ".gitlab/", ".gitlab/duo", ".gitlab/duo/", ".gitlab/duo/mcp.json", ".gitlab/duo/mcp.json/x", ".gitlab/duo/other.json",
+            ".gitlab/.gitlab", ".gitlab/.gitlab/duo/mcp.json", ".gitlab/duo/.gitlab/duo/mcp.json", ".gitlab/x/duo/mcp.json", "duo", "duo/mcp.json", "mcp.json",
+            "head", "HEAD", "header", "ahead",
+        ];
+        let dot_and_structural = [
+            "", "/", "//", ".", "..", "./a", "../a", "a/.", "a/..", "/a", "a/", "a//b",
+            ".claude", ".claude/", ".claude/x", "a/.claude", "a/.claude/",
+            ".github", ".github/", ".github/a.yml", ".github/a.yaml", ".github/codeowners", ".github/CODEOWNERS",
+            ".github/a/codeowners", ".github/a.yml/", ".github/.yml", ".github/a.yml.txt", ".github/mycodeowners",
+            ".github/.hidden/a.yml", ".github/lefthook.yml", ".github/workflows/ci.yml", ".github/workflows/ci.YAML",
+            "a/.github/a.yml", ".github/hooks/x.json", ".github/mise/config.yml", ".github/mise/config.toml", ".github/mise/config.toml.yml",
+            ".well-known", ".well-known/a", ".storybook", ".storybook/a", ".storybook/.mcp.json", ".vitepress/a",
+            ".vuepress/a", ".changeset/a", ".streamlit/a", ".circleci/config.yml", ".forgejo/a", ".gitea/a", ".buildkite/a",
+            ".g\u{200b}it/config", "\u{feff}.mcp.json", ".g\u{200c}itlab/d\u{200d}uo/mcp.json", ".g\u{202e}ithub/ci.yml",
+            "mi\u{017f}e/con\u{fb01}g.toml", "MI\u{017f}E.TOML", "HE\u{2060}AD", ".G\u{0130}THUB/ci.yml",
+            "Straße/HEAD", "ẞ/.mcp.json", "a\u{0308}/ä", ".cl\u{200b}aude", "_ag\u{2063}ent", ".g\u{200b}itlab",
+            ".g\u{200b}itlab/d\u{2060}uo", "a/b/c.CODE-WORKSPACE", ".PRE-COMMIT-CONFIG.YAML", "LEFTHOOK.YML",
+            "a/b\u{0308}", "\u{0308}", "src/lib.rs",
+        ];
+
+        for base in exact_and_glob_rules.iter().chain(dot_and_structural.iter()) {
+            for candidate in [base.to_string(), format!("a/{base}"), format!("a/b/{base}"), format!("{base}/sub"), format!("a/{base}/sub/file.txt")] {
+                assert_eq!(runs_by_itself(&candidate), ref_runs_by_itself(&candidate), "runs_by_itself mismatch on {candidate:?}");
+                assert_eq!(runs_as_a_link(&candidate), ref_runs_as_a_link(&candidate), "runs_as_a_link mismatch on {candidate:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_checks_match_the_reference_on_random_paths() {
+        let seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut rng = seed;
+        let pieces = [
+            "", ".", "..", "src", "crates", "lib.rs", "x", "x.json", "config.toml", "config.local.toml", "configtoml",
+            "mcp.json", "duo", "mise", "mise.toml", "mise..toml", "mise.a.toml", ".mise.toml", ".mise..toml",
+            "_agent", "_agents", ".json", ".gitlab", ".github", ".storybook", ".well-known", ".circleci", ".claude", ".vscode",
+            "workflows", "ci.yml", "ci.yaml", "codeowners", "CODEOWNERS", "head", "HEAD", "opencode.json", "opencode.jsonc",
+            "lefthook", "lefthook.", "lefthook.yml", ".lefthook", ".lefthook.", ".pre-commit-config.yml", ".pre-commit-config.yaml",
+            ".pre-commit-config.ym", ".code-workspace", "app.code-workspace", ".mcp.json", "crush.json", "prek.toml", "hk.pkl",
+            ".envrc", ".vimrc", "_vimrc", "buildserver.json", "mi\u{017f}e", "con\u{fb01}g.toml", ".G\u{0130}THUB",
+            "Straße", "ẞ", "A\u{0308}", "ä", "🚀",
+        ];
+        let invisibles = ['\u{200b}', '\u{200c}', '\u{200d}', '\u{202e}', '\u{2060}', '\u{feff}'];
+
+        for case in 0..5_000 {
+            let depth = 1 + (next_u64(&mut rng) % 6) as usize;
+            let mut path = String::new();
+            for d in 0..depth {
+                if d > 0 {
+                    path.push('/');
+                }
+                let seg = pieces[(next_u64(&mut rng) as usize) % pieces.len()];
+                let piece: String = if next_u64(&mut rng).is_multiple_of(6) { seg.to_uppercase() } else { seg.into() };
+                if next_u64(&mut rng).is_multiple_of(8) {
+                    let ch = invisibles[(next_u64(&mut rng) as usize) % invisibles.len()];
+                    let chars: Vec<char> = piece.chars().collect();
+                    let at = (next_u64(&mut rng) as usize) % (chars.len() + 1);
+                    for &c in &chars[..at] {
+                        path.push(c);
+                    }
+                    path.push(ch);
+                    for &c in &chars[at..] {
+                        path.push(c);
+                    }
+                } else {
+                    path.push_str(&piece);
+                }
+            }
+            if next_u64(&mut rng).is_multiple_of(10) {
+                path.push('/');
+            }
+            assert_eq!(runs_by_itself(&path), ref_runs_by_itself(&path), "seed={seed:#x} case={case} runs_by_itself path={path:?}");
+            assert_eq!(runs_as_a_link(&path), ref_runs_as_a_link(&path), "seed={seed:#x} case={case} runs_as_a_link path={path:?}");
+        }
+    }
+
+    #[test]
+    fn patterns_and_globs_match_the_reference_including_unicode() {
+        let glob_cases = [
+            ("", ""), ("", "a"), ("*", ""), ("*", "abc"), ("*", "🚀é中"), ("?", ""), ("?", "a"), ("?", "é"), ("?", "🚀"),
+            ("??", "é"), ("??", "é🚀"), ("*?", ""), ("*?", "é"), ("*?", "🚀"), ("*??", "é"), ("*??", "🚀"), ("*??", "é🚀"),
+            ("*é", "é"), ("*é", "èé"), ("*é", "è"), ("é*", "é"), ("é*", "è"), ("é*", "éa"), ("*?é", "é"), ("*?é", "èé"),
+            ("a?b", "a🚀b"), ("a?b", "ab"), ("*🚀*", "a🚀b"), ("中?文", "中🚀文"), ("中?文", "中文"),
+            ("*.rs", ".rs"), ("*.rs", "a.rs"), ("*.rs", "a.rs.bak"), ("a**b", "ab"), ("a**b", "axxxb"), ("***", ""),
+            ("lefthook*.*", "lefthook."), ("lefthook*.*", "lefthook"), ("*a*b*c*", "xxayybbzzc"),
+        ];
+        for (pat, name) in glob_cases {
+            let p_chars: Vec<char> = pat.chars().collect();
+            assert_eq!(name_fits(&p_chars, name), ref_name_fits(&p_chars, name), "name_fits({pat:?}, {name:?})");
+            let got = Pattern::new(pat).unwrap().covers(name);
+            let want = RefPattern::new(pat).covers(name);
+            assert_eq!(got, want, "Pattern::covers({pat:?}, {name:?})");
+        }
+
+        let seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rng = seed;
+        let pat_segs = ["**", "*", "?", "a", "src", "*.rs", "*.code-workspace", "a?c", "*é", "é*", "*?*", "a*b*c", "🚀?", "{a,b}", "mid"];
+        let path_segs = ["", "a", "b", "src", "mid", "lib.rs", "x.code-workspace", "abc", "a🚀c", "é", "èé", "🚀", "🚀a", "a_b_c", "other"];
+
+        for case in 0..2_000 {
+            let p_len = 1 + (next_u64(&mut rng) % 4) as usize;
+            let pat = (0..p_len).map(|_| pat_segs[(next_u64(&mut rng) as usize) % pat_segs.len()]).collect::<Vec<_>>().join("/");
+            let compiled = Pattern::new(&pat).unwrap();
+            let reference = RefPattern::new(&pat);
+            for _ in 0..5 {
+                let n_len = 1 + (next_u64(&mut rng) % 6) as usize;
+                let path = (0..n_len).map(|_| path_segs[(next_u64(&mut rng) as usize) % path_segs.len()]).collect::<Vec<_>>().join("/");
+                assert_eq!(compiled.covers(&path), reference.covers(&path), "seed={seed:#x} case={case} pat={pat:?} path={path:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_paths_hot_path() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let mut paths = Vec::with_capacity(100_000);
+        for i in 0..100_000usize {
+            let path = match i % 100 {
+                0..=39 => format!("src/p{:02}/a{:02}/f{:06}.rs", i % 20, i % 10, i),
+                40..=59 => format!("crates/core/src/mod_{:02}/file_{:06}.rs", i % 50, i),
+                60..=74 => format!("web/components/ui/item_{:06}.tsx", i),
+                75..=84 => format!("docs/guides/section_{:02}/page_{:06}.md", i % 30, i),
+                85..=89 => format!("tests/integration/case_{:06}.rs", i),
+                90..=91 => format!("crates/App/README_{:06}.md", i),
+                92..=93 => format!("Src/P{:02}/File_{:06}.RS", i % 20, i),
+                94 => format!(".github/workflows/ci_{:06}.yml", i),
+                95 => format!(".storybook/story_{:06}.ts", i),
+                96 => format!(".gitlab/ci_{:06}.yml", i),
+                97 => format!(".claude/settings_{:06}.json", i),
+                98 => match (i / 100) % 4 {
+                    0 => format!("pkg_{:02}/mise.local.toml", i % 50),
+                    1 => format!("pkg_{:02}/lefthook.yml", i % 50),
+                    2 => format!("ws_{:02}/app.code-workspace", i % 50),
+                    _ => format!("sub_{:02}/.mcp.json", i % 50),
+                },
+                _ => match (i / 100) % 3 {
+                    0 => format!("_agents/hook_{:06}.json", i),
+                    1 => ".gitlab/duo/mcp.json".to_string(),
+                    _ => format!("repo_{:02}/HEAD", i % 50),
+                },
+            };
+            paths.push(path);
+        }
+
+        let mut link_paths = Vec::with_capacity(50_000);
+        for i in 0..50_000usize {
+            let path = match i % 25 {
+                0..=16 => format!("src/p{:02}/a{:02}/dir_{:05}", i % 20, i % 10, i),
+                17..=18 => format!("crates/App/Mod_{:05}", i),
+                19 => format!(".storybook/dir_{:05}", i),
+                20 => ".github".to_string(),
+                21 => ".gitlab".to_string(),
+                22 => ".gitlab/duo".to_string(),
+                23 => format!("pkg_{:02}/mise", i % 50),
+                _ => format!("pkg_{:02}/_agents", i % 50),
+            };
+            link_paths.push(path);
+        }
+
+        fn run_bench(name: &str, count: usize, mut f: impl FnMut() -> usize) {
+            let warm_hits = black_box(f());
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let hits = black_box(f());
+                let elapsed = start.elapsed();
+                assert_eq!(hits, warm_hits);
+                times.push(elapsed);
+            }
+            times.sort();
+            let median: Duration = times[2];
+            let ns_per_call = median.as_secs_f64() * 1e9 / count as f64;
+            let all_ms: Vec<String> = times.iter().map(|d| format!("{:.3}", d.as_secs_f64() * 1e3)).collect();
+            eprintln!(
+                "BENCH {name:<36} n={count:<7} hits={warm_hits:<7} median={:.3}ms ({ns_per_call:.1} ns/call) runs=[{}]ms",
+                median.as_secs_f64() * 1e3,
+                all_ms.join(", ")
+            );
+        }
+
+        run_bench("runs_by_itself", paths.len(), || {
+            paths.iter().filter(|p| runs_by_itself(black_box(p.as_str()))).count()
+        });
+        run_bench("runs_as_a_link", link_paths.len(), || {
+            link_paths.iter().filter(|p| runs_as_a_link(black_box(p.as_str()))).count()
+        });
+
+        let pat_src_rs = Pattern::new("src/**/*.rs").unwrap();
+        run_bench("Pattern::covers(src/**/*.rs)", paths.len(), || {
+            paths.iter().filter(|p| pat_src_rs.covers(black_box(p.as_str()))).count()
+        });
+
+        let pat_workspace = Pattern::new("**/*.code-workspace").unwrap();
+        run_bench("Pattern::covers(**/*.code-workspace)", paths.len(), || {
+            paths.iter().filter(|p| pat_workspace.covers(black_box(p.as_str()))).count()
+        });
+
+        let pat_glob = Pattern::new("**/file_?0*.rs").unwrap();
+        run_bench("Pattern::covers(**/file_?0*.rs)", paths.len(), || {
+            paths.iter().filter(|p| pat_glob.covers(black_box(p.as_str()))).count()
+        });
+
+        let pat_plain = Pattern::new("crates/core/src").unwrap();
+        run_bench("Pattern::covers(crates/core/src)", paths.len(), || {
+            paths.iter().filter(|p| pat_plain.covers(black_box(p.as_str()))).count()
+        });
+    }
 }
