@@ -982,7 +982,7 @@ fn after_all(tx: &Tx, who: &Caller, text: &str, s: &Submission) -> Result<Reply>
     }
     tx.run("DELETE FROM reviews WHERE submission = ?1 AND agent = ?2", (id, &who.name))?;
     let s = tx.submission(id)?;
-    let has_seen = tx.first::<Workspace>("WHERE review = ?1 AND agent = ?2 ORDER BY id DESC LIMIT 1", (id, &who.name))?.map(|w| seen(tx, &w)).transpose()?;
+    let has_seen = tx.first::<Workspace>("INDEXED BY workspaces_review WHERE review = ?1 AND agent = ?2 ORDER BY id DESC LIMIT 1", (id, &who.name))?.map(|w| seen(tx, &w)).transpose()?;
     let has_seen = has_seen.and_then(|seen| seen.of(&s)).is_some();
     let is_fit = Judges::of(tx, &s)?.unfit(tx, who)?.is_none();
     if is_fit && has_seen {
@@ -1005,14 +1005,13 @@ fn what_now(view: &View, s: &Submission) -> Result<String> {
     Ok(if is_for_author(view, s, &Judges::of(view, s)?)? { format!("{} has to see what was changed in it.", s.agent) } else { "It needs another review.".into() })
 }
 
+const ASKED_HEARD_SQL: &str = "SELECT ifnull(r.read, r.given) IS NOT NULL FROM receipts r CROSS JOIN messages m ON m.id = r.message WHERE r.agent = ?1 AND m.sender = '' AND m.target = ?2 ORDER BY r.message DESC LIMIT 1";
+
 /// Work of this agent in which a reviewer has changed something, as it was told.
 fn asked(view: &View, who: &str) -> Result<Option<Submission>> {
     for s in view.all::<Submission>("WHERE agent = ?1 AND state = 'open' AND json_extract(detail, '$.changed_in_review') IS NOT NULL ORDER BY id", (who,))? {
         // A yes is only for what somebody knows of. Whatever is newer comes with this answer.
-        let has_heard = view.value::<bool>(
-            "SELECT ifnull(r.read, r.given) IS NOT NULL FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ?1 AND m.sender = '' AND m.target = ?2 ORDER BY m.id DESC LIMIT 1",
-            (who, s.id.to_string()),
-        )?;
+        let has_heard = view.value::<bool>(ASKED_HEARD_SQL, (who, s.id.to_string()))?;
         if has_heard == Some(true) && called::maker(view, &s.agent, &s.detail)?.is_some() && unseen(view, &s)?.is_some() {
             return Ok(Some(s));
         }
@@ -1074,13 +1073,17 @@ fn check_repair(tx: &Tx, who: &Caller, s: &Submission, w: &Workspace) -> Result<
     }
 }
 
+const DECIDED_WITHOUT_REST: &str = "INDEXED BY workspaces_all_agent WHERE agent = ?1 AND review IS NOT NULL ORDER BY id DESC LIMIT 1";
+
 /// What an agent was reviewing last, if that was decided before it has said anything.
 fn decided_without(view: &View, who: &str) -> Result<Option<Submission>> {
-    let last: Option<Workspace> = view.first("WHERE agent = ?1 AND review IS NOT NULL ORDER BY id DESC LIMIT 1", (who,))?;
+    let last: Option<Workspace> = view.first(DECIDED_WITHOUT_REST, (who,))?;
     let Some(s) = last.and_then(|w| w.review).map(|id| view.submission(id)).transpose()? else { return Ok(None) };
     let has_said = all(view, s.id)?.iter().any(|r| r.agent == who);
     Ok((s.state != Landing::Open && !has_said).then_some(s))
 }
+
+const FORGET_FAILED_RUNS_SQL: &str = "UPDATE check_runs INDEXED BY check_runs_failed_work SET forgotten = 1 WHERE NOT forgotten AND (worse OR NOT passed) AND work <> '[]' AND EXISTS (SELECT 1 FROM json_each(work) WHERE value = ?1)";
 
 /// What a reviewer has repaired becomes part of the submission, which stands on the snapshot that
 /// they had in front of them from now on. Whoever said yes before has seen something else.
@@ -1097,7 +1100,7 @@ fn join(tx: &Tx, s: &Submission, w: &Workspace, before: Hash) -> Result<()> {
     tx.run("UPDATE workspaces SET joined = 1 WHERE id = ?1", (w.id,))?;
     tx.run("DELETE FROM reviews WHERE submission = ?1", (s.id,))?;
     // What failed before may be what is repaired now.
-    tx.run("UPDATE check_runs SET forgotten = 1 WHERE (worse OR NOT passed) AND EXISTS (SELECT 1 FROM json_each(work) WHERE value = ?1)", (s.id,))?;
+    tx.run(FORGET_FAILED_RUNS_SQL, (s.id,))?;
     let mut s = tx.submission(s.id)?;
     note_writers(tx, &mut s, w, [w.base_tree, w.tree])?;
     note_weaker(tx, &mut s)
@@ -1668,5 +1671,57 @@ mod tests {
         };
 
         assert_eq!(run_case(true), run_case(false));
+    }
+
+    #[test]
+    fn reviews_queries_use_expected_indexes_without_full_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("rev_eqp", &dir.path().join("rev_eqp.db")).unwrap();
+
+        let check = |stage: &str| {
+            let eqp = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+                project
+                    .read(|view| {
+                        let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params)?;
+                        Ok(rows.into_iter().map(|(_, _, _, d)| d).collect::<Vec<_>>().join("\n"))
+                    })
+                    .unwrap()
+            };
+
+            let asked_plan = eqp(ASKED_HEARD_SQL, &[&"a1", &"S1"]);
+            assert!(asked_plan.contains("SEARCH r USING PRIMARY KEY (agent=?)"), "{stage}: {asked_plan}");
+            assert!(asked_plan.contains("SEARCH m USING INTEGER PRIMARY KEY"), "{stage}: {asked_plan}");
+            assert!(!asked_plan.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {asked_plan}");
+
+            let decided_sql = crate::project::select::<Workspace>(DECIDED_WITHOUT_REST);
+            let decided_plan = eqp(&decided_sql, &[&"a1"]);
+            assert!(decided_plan.contains("SEARCH workspaces USING INDEX workspaces_all_agent (agent=?)"), "{stage}: {decided_plan}");
+            assert!(!decided_plan.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {decided_plan}");
+
+            let join_plan = eqp(FORGET_FAILED_RUNS_SQL, &[&SubmissionId(1)]);
+            assert!(join_plan.contains("USING INDEX check_runs_failed_work") || join_plan.contains("USING COVERING INDEX check_runs_failed_work"), "{stage}: {join_plan}");
+            assert!(!join_plan.lines().any(|l| l == "SCAN check_runs"), "{stage}: {join_plan}");
+        };
+
+        check("empty");
+        project
+            .write(|tx| {
+                for i in 0..200 {
+                    tx.run(
+                        "INSERT INTO workspaces (agent, review, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('a1', NULL, 'closed', 1, ?1, ?1, '', '[]', ?2, ?2)",
+                        (*EMPTY_TREE, i),
+                    )?;
+                    tx.run(
+                        "INSERT INTO check_runs (tree, name, run, passed, output, ms, forgotten, at, work, worse) VALUES (?1, 't', 'r', 1, '', 1, 0, ?2, '[]', 0)",
+                        (*EMPTY_TREE, i),
+                    )?;
+                    let m = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('', 'S1', 'hi', 'said', ?1)", (i,))?;
+                    tx.run("INSERT INTO receipts (agent, message, rank, read) VALUES ('a1', ?1, 3, ?2)", (m, i))?;
+                }
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check("populated+ANALYZE");
     }
 }

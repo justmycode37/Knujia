@@ -403,7 +403,7 @@ const CHOICE: usize = 30;
 const PICK_OPEN_REST: &str = "INDEXED BY tasks_open
  WHERE tasks.state = 'open' AND (tasks.made_by <> ?2 OR tasks.priority > 1)
    AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.state IN ('open', 'taken'))
-   AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
+   AND NOT EXISTS (SELECT 1 FROM workspaces w INDEXED BY workspaces_task WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
      AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
  ORDER BY tasks.priority DESC, tasks.id
  LIMIT ?3";
@@ -413,7 +413,7 @@ const PICK_BELOW_REST: &str = "WHERE tasks.state = 'open'
      WITH RECURSIVE below(id) AS (SELECT needs FROM task_needs WHERE task = ?2 UNION SELECT n.needs FROM task_needs n JOIN below ON n.task = below.id)
      SELECT id FROM below)
    AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.state IN ('open', 'taken'))
-   AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
+   AND NOT EXISTS (SELECT 1 FROM workspaces w INDEXED BY workspaces_task WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
      AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
  ORDER BY tasks.priority DESC, tasks.id
  LIMIT ?3";
@@ -551,18 +551,21 @@ pub fn pick(view: &View, who: &Caller, below: Option<TaskId>) -> Result<Option<T
     Ok(picked.map(|(_, task)| task))
 }
 
+const MORE_MAY_COME_SQL: &str = "SELECT EXISTS (SELECT 1 FROM tasks t INDEXED BY tasks_open JOIN task_needs n ON n.task = t.id JOIN tasks needed ON needed.id = n.needs WHERE t.state = 'open' AND needed.state IN ('open', 'taken'))
+     OR EXISTS (SELECT 1 FROM submissions INDEXED BY submissions_open WHERE state = 'open' AND agent = ?1)
+     OR ?2 AND EXISTS (SELECT 1 FROM tasks INDEXED BY tasks_taken WHERE state = 'taken')";
+const TAKEN_AGENTS_SQL: &str = "SELECT agent FROM tasks INDEXED BY tasks_taken WHERE state = 'taken' AND agent IS NOT NULL";
+
 /// Whether something may come up for an agent that has nothing to do: a task waits for others who are
 /// at it, what it has handed in, or others will, needs it, or whoever
 /// is on a task seems to be gone and leaves it to the others in a moment.
 pub fn more_may_come(view: &View, who: &Caller) -> Result<bool> {
-    let found: bool = view.value(
-        "SELECT EXISTS (SELECT 1 FROM tasks t JOIN task_needs n ON n.task = t.id JOIN tasks needed ON needed.id = n.needs WHERE t.state = 'open' AND needed.state IN ('open', 'taken'))
-             OR EXISTS (SELECT 1 FROM submissions WHERE state = 'open' AND agent = ?1)
-             OR ?2 AND EXISTS (SELECT 1 FROM tasks WHERE state = 'taken')",
-        (&who.name, view.project.policy().approvals > 0),
-    )?.unwrap_or_default();
-    let busy: Vec<String> = view.column("SELECT agent FROM tasks WHERE state = 'taken' AND agent IS NOT NULL", ())?;
-    Ok(found || busy.iter().any(|agent| view.project.seems_gone(agent)))
+    let found: bool = view.value(MORE_MAY_COME_SQL, (&who.name, view.project.policy().approvals > 0))?.unwrap_or_default();
+    if found {
+        return Ok(true);
+    }
+    let busy: Vec<String> = view.column(TAKEN_AGENTS_SQL, ())?;
+    Ok(busy.iter().any(|agent| view.project.seems_gone(agent)))
 }
 
 // --- Telling ---
@@ -1410,5 +1413,43 @@ mod tests {
             })
             .unwrap();
         check("taken with null agent");
+    }
+
+    #[test]
+    fn more_may_come_queries_use_partial_indexes_without_full_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("mmc_eqp", &dir.path().join("mmc_eqp.db")).unwrap();
+
+        let check = |stage: &str| {
+            let eqp = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+                project
+                    .read(|view| {
+                        let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params)?;
+                        Ok(rows.into_iter().map(|(_, _, _, d)| d).collect::<Vec<_>>().join("\n"))
+                    })
+                    .unwrap()
+            };
+
+            let p_exists = eqp(MORE_MAY_COME_SQL, &[&"ann", &true]);
+            assert!(p_exists.contains("USING COVERING INDEX tasks_open") || p_exists.contains("USING INDEX tasks_open"), "{stage}: {p_exists}");
+            assert!(p_exists.contains("USING INDEX submissions_open") || p_exists.contains("USING COVERING INDEX submissions_open"), "{stage}: {p_exists}");
+            assert!(p_exists.contains("USING COVERING INDEX tasks_taken") || p_exists.contains("USING INDEX tasks_taken"), "{stage}: {p_exists}");
+
+            let p_busy = eqp(TAKEN_AGENTS_SQL, &[]);
+            assert!(p_busy.contains("USING INDEX tasks_taken"), "{stage}: {p_busy}");
+            assert!(!p_busy.lines().any(|l| l == "SCAN tasks"), "{stage}: {p_busy}");
+        };
+
+        check("empty");
+        project
+            .write(|tx| {
+                for i in 0..300 {
+                    insert_task(tx, &format!("D{i}"), "", 1, "done", "ann", i)?;
+                }
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check("populated+ANALYZE");
     }
 }

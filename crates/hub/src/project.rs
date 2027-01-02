@@ -765,6 +765,9 @@ mod tests {
                 assert!(plan("SELECT id FROM workspaces WHERE agent = 'ann' AND state IN ('active', 'lost')")?.contains("workspaces_agent"));
                 assert!(plan("SELECT id FROM workspaces WHERE task = 1 AND agent = 'ann' AND state = 'closed'")?.contains("workspaces_task"));
                 assert!(plan("SELECT id FROM workspaces WHERE agent = 'ann' AND review IS NOT NULL ORDER BY id DESC LIMIT 1")?.contains("workspaces_all_agent"));
+                let on_top = plan("SELECT base FROM checkpoints WHERE tree = X'00' AND workspace IN (SELECT id FROM workspaces WHERE agent = 'pat') ORDER BY id DESC LIMIT 1")?;
+                assert!(on_top.contains("SEARCH checkpoints USING INDEX checkpoints_tree (tree=?)"), "{on_top}");
+                assert!(!on_top.contains("USE TEMP B-TREE FOR ORDER BY"), "{on_top}");
                 Ok(())
             })
             .unwrap();
@@ -1025,8 +1028,7 @@ mod tests {
                         // Give bob/cid/pat realistic receipt history after the open questions too.
                         if i >= 40_005 {
                             let recip = ["bob", "cid", "pat"][i % 3];
-                            let r_rank = if sender == "ann" { 2 } else { 2 };
-                            st_rcpt.execute((recip, msg_id, r_rank, Some("old"), Some(at), Some(at)))?;
+                            st_rcpt.execute((recip, msg_id, 2i64, Some("old"), Some(at), Some(at)))?;
                         }
                         if i == 40_010 {
                             st_rcpt.execute(("bob", msg_id, 1, Some("old"), Some(at), Some(at)))?;
@@ -1065,68 +1067,72 @@ mod tests {
             "SELECT base FROM checkpoints WHERE tree = X'00' AND workspace IN (SELECT id FROM workspaces WHERE agent = 'pat') ORDER BY id DESC LIMIT 1",
         );
         print_eqp(
-            "reviews::asked (current)",
-            "SELECT ifnull(r.read, r.given) IS NOT NULL FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = 'ann' AND m.sender = '' AND m.target = 'S2' ORDER BY m.id DESC LIMIT 1",
+            "reviews::asked",
+            "SELECT ifnull(r.read, r.given) IS NOT NULL FROM receipts r CROSS JOIN messages m ON m.id = r.message WHERE r.agent = 'ann' AND m.sender = '' AND m.target = 'S2' ORDER BY r.message DESC LIMIT 1",
         );
         print_eqp(
             "reviews::decided_without",
-            "SELECT id FROM workspaces WHERE agent = 'ann' AND review IS NOT NULL ORDER BY id DESC LIMIT 1",
+            "SELECT id FROM workspaces INDEXED BY workspaces_all_agent WHERE agent = 'ann' AND review IS NOT NULL ORDER BY id DESC LIMIT 1",
         );
         print_eqp(
-            "reviews::join (orig)",
-            "UPDATE check_runs SET forgotten = 1 WHERE (worse OR NOT passed) AND EXISTS (SELECT 1 FROM json_each(work) WHERE value = 3)",
+            "reviews::join",
+            "UPDATE check_runs INDEXED BY check_runs_failed_work SET forgotten = 1 WHERE NOT forgotten AND (worse OR NOT passed) AND work <> '[]' AND EXISTS (SELECT 1 FROM json_each(work) WHERE value = 3)",
         );
         print_eqp(
             "talk::news first rank",
-            "SELECT r.rank FROM receipts r WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) ORDER BY r.rank, r.message LIMIT 1",
+            "SELECT r.rank FROM receipts r INDEXED BY receipts_unread WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) ORDER BY r.rank, r.message LIMIT 1",
         );
         print_eqp(
             "talk::news mine",
-            "SELECT 1 FROM receipts WHERE agent = '@pat' AND read IS NULL LIMIT 1",
+            "SELECT 1 FROM receipts INDEXED BY receipts_unread WHERE agent = '@pat' AND read IS NULL LIMIT 1",
         );
         print_eqp(
-            "talk::news ready",
-            "SELECT messages.id FROM messages JOIN receipts r ON r.message = messages.id WHERE r.agent IN ('ann', '') AND r.read IS NULL AND r.rank <= 2 ORDER BY r.rank, r.message LIMIT 8",
+            "talk::news ready (one)",
+            "SELECT messages.id FROM messages JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = 'ann' AND r.read IS NULL AND r.rank <= 2 ORDER BY r.rank, r.message LIMIT 8",
         );
         print_eqp(
             "talk::news next<5",
-            "SELECT messages.id FROM messages JOIN receipts r ON r.message = messages.id WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank < 5 ORDER BY r.rank, r.message LIMIT 9",
+            "SELECT messages.id FROM messages JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank < 5 ORDER BY r.rank, r.message LIMIT 9",
         );
         print_eqp(
             "talk::news newest=5",
-            "SELECT messages.id FROM messages JOIN receipts r ON r.message = messages.id WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank = 5 ORDER BY sender = 'pat' DESC, sender IN (SELECT name FROM agents WHERE person) DESC, r.message DESC LIMIT 3",
+            "SELECT messages.id FROM messages JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank = 5 ORDER BY sender = 'pat' DESC, sender IN (SELECT name FROM agents WHERE person) DESC, r.message DESC LIMIT 3",
         );
         print_eqp(
             "talk::news delete=5",
-            "DELETE FROM receipts AS r WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank = 5",
+            "DELETE FROM receipts AS r INDEXED BY receipts_unread WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank = 5",
         );
         print_eqp(
             "talk::cut",
-            "SELECT m.id, CASE WHEN a.person THEN a.name ELSE a.owner END AS whose FROM receipts r JOIN messages m ON m.id = r.message JOIN agents a ON a.name = m.sender WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank < 5 AND (whose = '' OR whose <> 'pat') ORDER BY m.id DESC",
+            "SELECT m.id, CASE WHEN a.person THEN a.name ELSE a.owner END AS whose FROM receipts r INDEXED BY receipts_unread CROSS JOIN messages m ON m.id = r.message JOIN agents a ON a.name = m.sender WHERE r.agent = 'ann' AND r.read IS NULL AND (r.given IS NULL OR r.at < 1) AND r.rank < 5 AND (whose = '' OR whose <> 'pat') ORDER BY m.id DESC",
         );
         print_eqp(
-            "talk::waiting open",
-            "SELECT messages.id FROM messages CROSS JOIN receipts r ON r.message = messages.id AND r.agent = 'ann' WHERE messages.state = 'open' AND r.rank <= 1 AND (r.read IS NOT NULL OR 'ann' IN (SELECT name FROM agents WHERE person)) AND (EXISTS (SELECT 1 FROM tasks WHERE state IN ('open', 'taken')) OR messages.at >= (SELECT coalesce(max(updated), 0) FROM tasks)) ORDER BY messages.id DESC",
+            "talk::waiting replies",
+            "SELECT a.id, a.text, a.reply_to FROM messages a INDEXED BY messages_sender CROSS JOIN receipts r ON r.agent = 'bob' AND r.message = a.id WHERE a.sender = 'ann' AND a.sender <> '' AND a.id > 40000 AND r.rank <= 2 ORDER BY a.id",
         );
         print_eqp(
             "talk::catch_up",
-            "SELECT id FROM messages WHERE at > 1 AND target = 'all' AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) AND state <> 'replaced'",
+            "SELECT id FROM messages INDEXED BY messages_all WHERE at > 1 AND target = 'all' AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) AND state <> 'replaced'",
         );
         print_eqp(
             "talk::told_all",
-            "SELECT text FROM messages WHERE sender = '' AND target = 'all' AND state <> 'replaced' ORDER BY id DESC LIMIT 1",
+            "SELECT text FROM messages INDEXED BY messages_hub_all WHERE sender = '' AND target = 'all' AND state <> 'replaced' ORDER BY id DESC LIMIT 1",
+        );
+        print_eqp(
+            "talk::tell_all drop",
+            "DELETE FROM receipts INDEXED BY receipts_message WHERE read IS NULL AND message IN (SELECT id FROM messages INDEXED BY messages_hub_all WHERE sender = '' AND target = 'all')",
         );
         print_eqp(
             "talk::workers",
-            "SELECT id FROM tasks WHERE state = 'taken'",
+            "SELECT id FROM tasks INDEXED BY tasks_taken WHERE state = 'taken'",
         );
         print_eqp(
             "talk::tell_sender",
-            "SELECT t.id, t.agent FROM workspaces w JOIN tasks t ON t.id = w.task WHERE w.agent = 'away' AND t.state = 'taken' AND t.agent <> 'away' ORDER BY w.id DESC LIMIT 1",
+            "SELECT t.id, t.agent FROM tasks t INDEXED BY tasks_taken CROSS JOIN workspaces w INDEXED BY workspaces_task ON w.task = t.id WHERE t.state = 'taken' AND t.agent <> 'away' AND w.agent = 'away' ORDER BY w.id DESC LIMIT 1",
         );
         print_eqp(
             "tasks::more_may_come busy",
-            "SELECT agent FROM tasks WHERE state = 'taken' AND agent IS NOT NULL",
+            "SELECT agent FROM tasks INDEXED BY tasks_taken WHERE state = 'taken' AND agent IS NOT NULL",
         );
         print_eqp(
             "whose::landed edited",
@@ -1134,7 +1140,7 @@ mod tests {
         );
         print_eqp(
             "whose::whose saved",
-            "SELECT k.tree, k.base_tree, w.agent, a.owner FROM checkpoints k JOIN workspaces w ON w.id = k.workspace JOIN agents a ON a.name = w.agent WHERE a.owner <> 'pat' ORDER BY k.id DESC LIMIT 20001",
+            "SELECT k.tree, k.base_tree, w.agent, a.owner FROM agents a CROSS JOIN workspaces w INDEXED BY workspaces_all_agent ON w.agent = a.name CROSS JOIN checkpoints k INDEXED BY checkpoints_workspace ON k.workspace = w.id WHERE a.owner <> 'pat' ORDER BY k.id DESC LIMIT 20001",
         );
 
         fn measure_fn(label: &str, mut setup: impl FnMut(), mut f: impl FnMut()) {

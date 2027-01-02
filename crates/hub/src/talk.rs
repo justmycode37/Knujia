@@ -14,7 +14,7 @@ use knujia_core::keys;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::{Millis, ago, now};
 use knujia_core::{Error, Result, err, fail, reply};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::ops::Range;
 
@@ -471,6 +471,8 @@ fn asker(tx: &Tx, m: &Message) -> Result<Vec<String>> {
     Ok(readers)
 }
 
+const TELL_SENDER_NEXT_SQL: &str = "SELECT t.id, t.agent FROM tasks t INDEXED BY tasks_taken CROSS JOIN workspaces w INDEXED BY workspaces_task ON w.task = t.id WHERE t.state = 'taken' AND t.agent <> ?1 AND w.agent = ?1 ORDER BY w.id DESC LIMIT 1";
+
 /// What the sender can't know: who gets it, who is gone, and who could answer instead.
 fn tell_sender(tx: &Tx, a: &Say, to: &To, asks: bool, reply: &mut Reply) -> Result<()> {
     let written = format!("{} {}", a.to.as_deref().unwrap_or_default(), a.text).to_lowercase();
@@ -483,7 +485,7 @@ fn tell_sender(tx: &Tx, a: &Say, to: &To, asks: bool, reply: &mut Reply) -> Resu
             continue;
         }
         let last = tx.agent(name)?.map_or(0, |agent| agent.seen);
-        let next: Option<(TaskId, String)> = tx.row("SELECT t.id, t.agent FROM workspaces w JOIN tasks t ON t.id = w.task WHERE w.agent = ?1 AND t.state = 'taken' AND t.agent <> ?1 ORDER BY w.id DESC LIMIT 1", (name,))?;
+        let next: Option<(TaskId, String)> = tx.row(TELL_SENDER_NEXT_SQL, (name,))?;
         let instead = match next {
             Some((task, agent)) => format!("{agent} goes on with their {task}"),
             None => format!("Here now: {}", some(here(tx)?, 5)),
@@ -534,6 +536,17 @@ pub fn forgotten(view: &View, who: &str) -> Result<Vec<String>> {
     waiting(view, who)?.iter().take(3).map(|m| line(view, m, who, MOST_OF_OLD)).collect()
 }
 
+const WAITING_REPLIES_SQL: &str = "SELECT a.id, a.text, a.reply_to
+    FROM messages a INDEXED BY messages_sender
+    CROSS JOIN receipts r ON r.agent = ?1 AND r.message = a.id
+    WHERE a.sender = ?4 AND a.sender <> '' AND a.id > ?2 AND r.rank <= ?3
+    ORDER BY a.id";
+
+const WAITING_REPLIES_EMPTY_SENDER_SQL: &str = "SELECT a.id, a.text, a.reply_to
+    FROM receipts r CROSS JOIN messages a ON a.id = r.message
+    WHERE r.agent = ?1 AND r.message > ?2 AND r.rank <= ?3 AND a.sender = ?4
+    ORDER BY a.id";
+
 /// These questions, the newest first. Nobody else tells a person of one that they haven't read.
 pub fn waiting(view: &View, who: &str) -> Result<Vec<Message>> {
     let mut open: Vec<Message> = view.all(
@@ -543,23 +556,92 @@ pub fn waiting(view: &View, who: &str) -> Result<Vec<Message>> {
          ORDER BY messages.id DESC",
         (who, rank::ANSWER),
     )?;
+    if open.is_empty() {
+        return Ok(vec![]);
+    }
     let people: Vec<String> = view.column("SELECT name FROM agents WHERE person", ())?;
     open.retain(|m| people.contains(&m.sender) || view.project.is_here(&m.sender));
+    if open.is_empty() {
+        return Ok(vec![]);
+    }
+    // Load candidate replies by `who` once per distinct asker from their earliest open question.
+    let mut since_by_sender: HashMap<String, MessageId> = HashMap::new();
+    for m in &open {
+        since_by_sender.entry(m.sender.clone()).and_modify(|min| *min = (*min).min(m.id)).or_insert(m.id);
+    }
+    let replies_sql = if who.is_empty() { WAITING_REPLIES_EMPTY_SENDER_SQL } else { WAITING_REPLIES_SQL };
+    let mut replies_by_sender: HashMap<String, Vec<(MessageId, String, Option<MessageId>)>> = HashMap::with_capacity(since_by_sender.len());
+    for (sender, min_id) in since_by_sender {
+        let rows = view.rows(replies_sql, (&sender, min_id, rank::DIRECT, who))?;
+        replies_by_sender.insert(sender, rows);
+    }
+    let mut parents: HashMap<MessageId, Option<Option<MessageId>>> = HashMap::new();
+    let mut standalone: HashMap<MessageId, Option<(String, String)>> = HashMap::new();
+    let mut visited: HashSet<MessageId> = HashSet::new();
     let mut waiting = vec![];
     for m in open {
-        // What each replies to, unless that is about this question. What is older isn't.
-        let said: Vec<(String, Option<String>)> = view.rows(
-            "WITH RECURSIVE about (id) AS (SELECT ?2 UNION SELECT m.id FROM about JOIN messages m ON m.reply_to = about.id)
-             SELECT a.text, CASE WHEN a.reply_to IS NOT NULL AND a.reply_to NOT IN about
-               THEN coalesce((SELECT text FROM messages WHERE id = a.reply_to AND id > ?2 AND sender = ?1 AND reply_to IS NULL), '?') END
-             FROM receipts r CROSS JOIN messages a ON a.id = r.message WHERE r.agent = ?1 AND r.message > ?2 AND r.rank <= ?3 AND a.sender = ?4",
-            (&m.sender, m.id, rank::DIRECT, who),
-        )?;
-        if said.iter().all(|(text, to)| asks(text) || to.as_ref().is_some_and(|to| to == "?" || asks(to))) {
+        let said = replies_by_sender.get(m.sender.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let start = said.partition_point(|(id, _, _)| *id <= m.id);
+        let mut answered = false;
+        for (_, text, reply_to) in &said[start..] {
+            if asks(text) {
+                continue;
+            }
+            let Some(parent) = *reply_to else {
+                answered = true;
+                break;
+            };
+            if is_in_thread(view, &mut parents, &mut visited, parent, m.id)? {
+                answered = true;
+                break;
+            }
+            // Outside this question's thread: counts only if replying to a newer standalone non-question from the asker.
+            if parent > m.id && parent_of(view, &mut parents, parent)? == Some(None) {
+                let meta = match standalone.entry(parent) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(view.row("SELECT sender, text FROM messages WHERE id = ?1", (parent,))?),
+                };
+                if let Some((sender, parent_text)) = meta.as_ref()
+                    && *sender == m.sender
+                    && parent_text != "?"
+                    && !asks(parent_text)
+                {
+                    answered = true;
+                    break;
+                }
+            }
+        }
+        if !answered {
             waiting.push(m);
         }
     }
     Ok(waiting)
+}
+
+fn parent_of(view: &View, cache: &mut HashMap<MessageId, Option<Option<MessageId>>>, id: MessageId) -> Result<Option<Option<MessageId>>> {
+    if let Some(&known) = cache.get(&id) {
+        return Ok(known);
+    }
+    let found: Option<Option<MessageId>> = view.value("SELECT reply_to FROM messages WHERE id = ?1", (id,))?;
+    cache.insert(id, found);
+    Ok(found)
+}
+
+fn is_in_thread(view: &View, cache: &mut HashMap<MessageId, Option<Option<MessageId>>>, visited: &mut HashSet<MessageId>, start: MessageId, root: MessageId) -> Result<bool> {
+    visited.clear();
+    let mut cur = start;
+    loop {
+        if cur == root {
+            return Ok(true);
+        }
+        if !visited.insert(cur) {
+            return Ok(false);
+        }
+        match parent_of(view, cache, cur)? {
+            Some(Some(next)) => cur = next,
+            Some(None) | None => return Ok(false),
+        }
+    }
 }
 
 /// What somebody answers who says something to these without naming a message: the question that one
@@ -620,6 +702,8 @@ pub fn below(path: &str) -> (String, String) {
     (format!("{path}/"), format!("{path}0"))
 }
 
+const TAKEN_TASKS_REST: &str = "INDEXED BY tasks_taken WHERE state = 'taken'";
+
 /// Who edits something there, or is on a task that names it.
 fn workers(view: &View, path: &str) -> Result<Vec<String>> {
     let (from, to) = below(path);
@@ -628,7 +712,7 @@ fn workers(view: &View, path: &str) -> Result<Vec<String>> {
          WHERE (p.path = ?1 OR (p.path > ?2 AND p.path < ?3)) AND w.state = 'active'",
         (path, from, to),
     )?;
-    for task in view.all::<Task>("WHERE state = 'taken'", ())? {
+    for task in view.all::<Task>(TAKEN_TASKS_REST, ())? {
         if names::paths(&format!("{} {}", task.title, task.spec)).iter().any(|named| near::is_in(named, path) || near::is_in(path, named)) {
             agents.extend(task.agent);
         }
@@ -678,11 +762,13 @@ pub fn give(tx: &Tx, id: MessageId, name: &str, rank: i64) -> Result<()> {
 
 const DAY: Millis = 24 * 3_600_000;
 
+const CATCH_UP_REST: &str = "INDEXED BY messages_all WHERE at > ?1 AND target = 'all' AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) AND state <> 'replaced'";
+
 /// Agents come and go with every conversation, so what a person or the hub has said to all today is
 /// for whoever joins after it too, once. What agents say to all is for those who are there. A question that has
 /// its answer is over.
 pub fn catch_up(tx: &Tx, name: &str) -> Result<()> {
-    let today: Vec<Message> = tx.all("WHERE at > ?1 AND target = 'all' AND (sender = '' OR sender IN (SELECT name FROM agents WHERE person)) AND state <> 'replaced'", (now() - DAY,))?;
+    let today: Vec<Message> = tx.all(CATCH_UP_REST, (now() - DAY,))?;
     for m in today.iter().filter(|m| m.state == Talk::Open || !asks(&m.text)) {
         // Of what people say to all somebody new only gets the last few, but what the hub says holds.
         let rank = if m.sender.is_empty() { rank::HUB } else { rank::ALL };
@@ -713,9 +799,13 @@ pub fn tell_about(tx: &Tx, to: &[impl AsRef<str>], target: String, text: &str, t
     Ok(())
 }
 
+const TOLD_ALL_SQL: &str = "SELECT text FROM messages INDEXED BY messages_hub_all WHERE sender = '' AND target = 'all' AND state <> 'replaced' ORDER BY id DESC LIMIT 1";
+const TELL_ALL_DROP_RECEIPTS_SQL: &str = "DELETE FROM receipts INDEXED BY receipts_message WHERE read IS NULL AND message IN (SELECT id FROM messages INDEXED BY messages_hub_all WHERE sender = '' AND target = 'all')";
+const TELL_ALL_REPLACE_SQL: &str = "UPDATE messages INDEXED BY messages_hub_all SET state = 'replaced' WHERE sender = '' AND target = 'all' AND state <> 'replaced'";
+
 /// What the hub has said to all last.
 pub fn told_all(view: &View) -> Result<Option<String>> {
-    view.value("SELECT text FROM messages WHERE sender = '' AND target = 'all' AND state <> 'replaced' ORDER BY id DESC LIMIT 1", ())
+    view.value(TOLD_ALL_SQL, ())
 }
 
 /// What holds for the whole project from now on, in place of what the hub has said to all before. Every agent hears
@@ -724,8 +814,8 @@ pub fn tell_all(tx: &Tx, text: &str) -> Result<()> {
     if told_all(tx)?.as_deref() == Some(text) {
         return Ok(());
     }
-    tx.run("DELETE FROM receipts WHERE read IS NULL AND message IN (SELECT id FROM messages WHERE sender = '' AND target = 'all')", ())?;
-    tx.run("UPDATE messages SET state = 'replaced' WHERE sender = '' AND target = 'all'", ())?;
+    tx.run(TELL_ALL_DROP_RECEIPTS_SQL, ())?;
+    tx.run(TELL_ALL_REPLACE_SQL, ())?;
     let agents: Vec<String> = tx.column("SELECT name FROM agents WHERE NOT person", ())?;
     let readers: Vec<_> = agents.iter().map(|name| (name.as_str(), rank::HUB)).collect();
     deliver(tx, &Message { target: ALL.into(), text: text.into(), ..message("") }, &readers).map(drop)
@@ -799,8 +889,15 @@ const MOST_OF_BRIEF: usize = 200;
 /// What an agent hears with one call from another person and all of that person's agents.
 const MOST_OF_STRANGERS: usize = 5;
 
-/// What waits for an agent. The second parameter is when an answer that nobody confirmed was lost.
-const NEW: &str = "r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2)";
+/// Unread receipts waiting for an agent (whose confirmation window has elapsed if already given).
+const CUT_SQL: &str = "SELECT m.id, CASE WHEN a.person THEN a.name ELSE a.owner END AS whose FROM receipts r INDEXED BY receipts_unread CROSS JOIN messages m ON m.id = r.message JOIN agents a ON a.name = m.sender WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) AND r.rank < 5 AND (whose = '' OR whose <> ?3) ORDER BY m.id DESC";
+const NEWS_FIRST_RANK_SQL: &str = "SELECT r.rank FROM receipts r INDEXED BY receipts_unread WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) ORDER BY r.rank, r.message LIMIT 1";
+const NEWS_MINE_SQL: &str = "SELECT 1 FROM receipts INDEXED BY receipts_unread WHERE agent = ?1 AND read IS NULL LIMIT 1";
+const NEWS_READY_ONE_REST: &str = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = ?1 AND r.read IS NULL AND r.rank <= ?2 ORDER BY r.rank, r.message LIMIT ?3";
+const NEWS_READY_BOTH_REST: &str = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent IN (?1, ?2) AND r.read IS NULL AND r.rank <= ?3 ORDER BY r.rank, r.message LIMIT ?4";
+const NEWS_NEXT_REST: &str = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) AND r.rank < 5 ORDER BY r.rank, r.message LIMIT ?3";
+const NEWS_NEWEST_REST: &str = "JOIN receipts r INDEXED BY receipts_unread ON r.message = messages.id WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) AND r.rank = 5 ORDER BY sender = ?4 DESC, sender IN (SELECT name FROM agents WHERE person) DESC, r.message DESC LIMIT ?3";
+const NEWS_DELETE_ALL_SQL: &str = "DELETE FROM receipts AS r INDEXED BY receipts_unread WHERE r.agent = ?1 AND r.read IS NULL AND (r.given IS NULL OR r.at < ?2) AND r.rank = 5";
 
 /// Whoever says much to somebody else's agent spends what that costs. So of each other person only the newest
 /// stays, and the rest is a number.
@@ -809,13 +906,7 @@ fn cut(tx: &Tx, me: &str, late: Millis) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     let mine = owner(tx, me)?.unwrap_or_default();
-    let waiting: Vec<(MessageId, String)> = tx.rows(
-        &format!(
-            "SELECT m.id, CASE WHEN a.person THEN a.name ELSE a.owner END AS whose FROM receipts r JOIN messages m ON m.id = r.message JOIN agents a ON a.name = m.sender
-             WHERE {NEW} AND r.rank < 5 AND (whose = '' OR whose <> ?3) ORDER BY m.id DESC"
-        ),
-        (me, late, mine),
-    )?;
+    let waiting: Vec<(MessageId, String)> = tx.rows(CUT_SQL, (me, late, mine))?;
     let mut said: BTreeMap<String, usize> = BTreeMap::new();
     for (id, whose) in waiting {
         let count = said.entry(whose).or_default();
@@ -845,11 +936,11 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
     let again = |view: &View| view.all::<Message>("JOIN receipts r INDEXED BY receipts_given ON r.message = messages.id WHERE r.agent = ?1 AND r.given = ?2 AND r.read IS NULL ORDER BY r.rank, r.message", (me, ctx.id));
     let (given, first, is_due, mine) = ctx.project.read(|view| {
         let given = if ctx.id.is_empty() { vec![] } else { again(view)? };
-        let first: Option<i64> = view.value(&format!("SELECT r.rank FROM receipts r WHERE {NEW} ORDER BY r.rank, r.message LIMIT 1"), (me, late))?;
+        let first: Option<i64> = view.value(NEWS_FIRST_RANK_SQL, (me, late))?;
         let is_due = ctx.project.memory.told_all.lock().get(me).is_none_or(|at| now() - at >= BETWEEN);
         // What is for their person is for the first of their agents.
         let mine = owner(view, me)?.map(|person| any_of(&person));
-        let mine = mine.map(|any| Ok::<_, Error>(view.value::<i64>("SELECT 1 FROM receipts WHERE agent = ?1 AND read IS NULL LIMIT 1", (&any,))?.map(|_| any))).transpose()?.flatten();
+        let mine = mine.map(|any| Ok::<_, Error>(view.value::<i64>(NEWS_MINE_SQL, (&any,))?.map(|_| any))).transpose()?.flatten();
         Ok((given, first, is_due, mine))
     })?;
     if !given.is_empty() {
@@ -862,19 +953,21 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     let ready = ctx.project.read(|view| {
-        let who = "JOIN receipts r ON r.message = messages.id WHERE r.agent IN (?1, ?2) AND r.read IS NULL AND r.rank <= ?3 ORDER BY r.rank, r.message LIMIT ?4";
-        let next: Vec<Message> = view.all(who, (me, mine.as_deref().unwrap_or_default(), rank::DIRECT, MOST as i64))?;
+        let next: Vec<Message> = match mine.as_deref() {
+            None => view.all(NEWS_READY_ONE_REST, (me, rank::DIRECT, MOST as i64))?,
+            Some(any) => view.all(NEWS_READY_BOTH_REST, (me, any, rank::DIRECT, MOST as i64))?,
+        };
         points::ready(view, &next, me, MOST_TEXT)
     })?;
     ctx.project.write(|tx| {
         if let Some(any) = &mine {
             // What they have a receipt for already, they get or have got by themselves.
-            tx.run("UPDATE OR IGNORE receipts SET agent = ?1 WHERE agent = ?2 AND read IS NULL", (me, any))?;
+            tx.run("UPDATE OR IGNORE receipts INDEXED BY receipts_unread SET agent = ?1 WHERE agent = ?2 AND read IS NULL", (me, any))?;
             tx.run("DELETE FROM receipts WHERE agent = ?1", (any,))?;
         }
         let mut lines: Vec<String> = vec![];
         let more = cut(tx, me, late)?;
-        let next: Vec<Message> = tx.all(&format!("JOIN receipts r ON r.message = messages.id WHERE {NEW} AND r.rank < 5 ORDER BY r.rank, r.message LIMIT ?3"), (me, late, MOST as i64 + 1))?;
+        let next: Vec<Message> = tx.all(NEWS_NEXT_REST, (me, late, MOST as i64 + 1))?;
         // Without an id there is no way to know whether it arrives.
         let read = ctx.id.is_empty().then(now);
         let give = |m: &Message| tx.run("UPDATE receipts SET given = ?1, at = ?2, read = ?3 WHERE agent = ?4 AND message = ?5", (ctx.id, now(), read, me, m.id));
@@ -893,10 +986,7 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
             return Ok(lines);
         }
         // What their person says matters most, then what others say who are people, and then what is new.
-        let mut newest: Vec<Message> = tx.all(
-            &format!("JOIN receipts r ON r.message = messages.id WHERE {NEW} AND r.rank = 5 ORDER BY sender = ?4 DESC, sender IN (SELECT name FROM agents WHERE person) DESC, r.message DESC LIMIT ?3"),
-            (me, late, MOST_TO_ALL as i64, owner(tx, me)?.unwrap_or_default()),
-        )?;
+        let mut newest: Vec<Message> = tx.all(NEWS_NEWEST_REST, (me, late, MOST_TO_ALL as i64, owner(tx, me)?.unwrap_or_default()))?;
         if newest.is_empty() {
             return Ok(lines);
         }
@@ -906,7 +996,7 @@ pub fn news(ctx: &Ctx, waiting: Option<&Call>) -> Result<Vec<String>> {
             lines.push(line(tx, m, me, MOST_OF_BRIEF)? + &points::told(tx, m, me, &ready)?);
         }
         // Nobody has read the others, so nobody is told that they have.
-        let left = tx.run(&format!("DELETE FROM receipts AS r WHERE {NEW} AND r.rank = 5"), (me, late))?;
+        let left = tx.run(NEWS_DELETE_ALL_SQL, (me, late))?;
         if left > 0 {
             lines.push(format!("{left} more in the chat: show chat"));
         }
@@ -1399,5 +1489,98 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn talk_queries_use_expected_indexes_without_full_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("talk_eqp", &dir.path().join("talk_eqp.db")).unwrap();
+
+        let check = |stage: &str| {
+            let eqp = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+                project
+                    .read(|view| {
+                        let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params)?;
+                        Ok(rows.into_iter().map(|(_, _, _, d)| d).collect::<Vec<_>>().join("\n"))
+                    })
+                    .unwrap()
+            };
+
+            let p_first = eqp(NEWS_FIRST_RANK_SQL, &[&"ann", &1i64]);
+            assert!(p_first.contains("USING INDEX receipts_unread"), "{stage}: {p_first}");
+            assert!(!p_first.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_first}");
+
+            let p_mine = eqp(NEWS_MINE_SQL, &[&"@pat"]);
+            assert!(p_mine.contains("USING COVERING INDEX receipts_unread"), "{stage}: {p_mine}");
+
+            let ready_one_sql = crate::project::select::<Message>(NEWS_READY_ONE_REST);
+            let p_ready_one = eqp(&ready_one_sql, &[&"ann", &rank::DIRECT, &(MOST as i64)]);
+            assert!(p_ready_one.contains("USING COVERING INDEX receipts_unread"), "{stage}: {p_ready_one}");
+            assert!(!p_ready_one.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_ready_one}");
+
+            let ready_both_sql = crate::project::select::<Message>(NEWS_READY_BOTH_REST);
+            let p_ready_both = eqp(&ready_both_sql, &[&"ann", &"@pat", &rank::DIRECT, &(MOST as i64)]);
+            assert!(p_ready_both.contains("USING COVERING INDEX receipts_unread"), "{stage}: {p_ready_both}");
+
+            let next_sql = crate::project::select::<Message>(NEWS_NEXT_REST);
+            let p_next = eqp(&next_sql, &[&"ann", &1i64, &(MOST as i64 + 1)]);
+            assert!(p_next.contains("USING INDEX receipts_unread"), "{stage}: {p_next}");
+            assert!(!p_next.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_next}");
+
+            let newest_sql = crate::project::select::<Message>(NEWS_NEWEST_REST);
+            let p_newest = eqp(&newest_sql, &[&"ann", &1i64, &(MOST_TO_ALL as i64), &"pat"]);
+            assert!(p_newest.contains("USING INDEX receipts_unread"), "{stage}: {p_newest}");
+
+            let p_del = eqp(NEWS_DELETE_ALL_SQL, &[&"ann", &1i64]);
+            assert!(p_del.contains("USING INDEX receipts_unread"), "{stage}: {p_del}");
+
+            let p_cut = eqp(CUT_SQL, &[&"ann", &1i64, &"pat"]);
+            assert!(p_cut.contains("USING INDEX receipts_unread"), "{stage}: {p_cut}");
+
+            let p_wait = eqp(WAITING_REPLIES_SQL, &[&"bob", &MessageId(1), &rank::DIRECT, &"ann"]);
+            assert!(p_wait.contains("SEARCH a USING INDEX messages_sender (sender=? AND id>?)"), "{stage}: {p_wait}");
+            assert!(p_wait.contains("SEARCH r USING PRIMARY KEY (agent=? AND message=?)"), "{stage}: {p_wait}");
+            assert!(!p_wait.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_wait}");
+
+            let catch_sql = crate::project::select::<Message>(CATCH_UP_REST);
+            let p_catch = eqp(&catch_sql, &[&1i64]);
+            assert!(p_catch.contains("SEARCH messages USING INDEX messages_all (at>?)"), "{stage}: {p_catch}");
+
+            let p_told = eqp(TOLD_ALL_SQL, &[]);
+            assert!(p_told.contains("USING INDEX messages_hub_all"), "{stage}: {p_told}");
+            assert!(!p_told.contains("USE TEMP B-TREE FOR ORDER BY"), "{stage}: {p_told}");
+
+            let p_drop = eqp(TELL_ALL_DROP_RECEIPTS_SQL, &[]);
+            assert!(p_drop.contains("USING COVERING INDEX messages_hub_all") || p_drop.contains("USING INDEX messages_hub_all"), "{stage}: {p_drop}");
+            assert!(p_drop.contains("USING INDEX receipts_message") || p_drop.contains("USING COVERING INDEX receipts_message"), "{stage}: {p_drop}");
+
+            let p_repl = eqp(TELL_ALL_REPLACE_SQL, &[]);
+            assert!(p_repl.contains("USING INDEX messages_hub_all"), "{stage}: {p_repl}");
+
+            let taken_sql = crate::project::select::<Task>(TAKEN_TASKS_REST);
+            let p_taken = eqp(&taken_sql, &[]);
+            assert!(p_taken.contains("USING INDEX tasks_taken"), "{stage}: {p_taken}");
+
+            let p_sender = eqp(TELL_SENDER_NEXT_SQL, &[&"away"]);
+            assert!(p_sender.contains("USING INDEX tasks_taken"), "{stage}: {p_sender}");
+            assert!(p_sender.contains("SEARCH w USING INDEX workspaces_task (task=?)"), "{stage}: {p_sender}");
+        };
+
+        check("empty");
+        project
+            .write(|tx| {
+                for i in 0..200 {
+                    let m = insert_msg(tx, "ann", "", "hi", None, "said", i)?;
+                    insert_receipt(tx, "ann", m, rank::DIRECT, Some("c"), Some(i), Some(i))?;
+                    tx.run(
+                        "INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated) VALUES ('T', '', 1, 'done', 'bob', 'pat', 'ok', ?1, ?1)",
+                        (i,),
+                    )?;
+                }
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check("populated+ANALYZE");
     }
 }

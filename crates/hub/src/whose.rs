@@ -17,15 +17,25 @@ use std::collections::BTreeMap;
 /// How often one question may look into a snapshot. Somebody can land a thousand files, and save ten thousand times.
 pub const MOST: usize = 20_000;
 
+const HAS_OTHER_AGENTS_SQL: &str = "SELECT 1 FROM agents WHERE owner <> ?1 LIMIT 1";
+const OTHER_CHECKPOINTS_SQL: &str = "SELECT k.tree, k.base_tree, w.agent, a.owner FROM agents a CROSS JOIN workspaces w INDEXED BY workspaces_all_agent ON w.agent = a.name CROSS JOIN checkpoints k INDEXED BY checkpoints_workspace ON k.workspace = w.id WHERE a.owner <> ?1 ORDER BY k.id DESC LIMIT ?2";
+const EDITED_WORKSPACES_REST: &str = "WHERE agent IN (SELECT name FROM agents WHERE owner = ?2) AND id IN (SELECT e.workspace FROM edits e JOIN paths p ON p.id = e.path WHERE p.path = ?1) ORDER BY id DESC LIMIT 50";
+
 /// The versions that led to these files, or to their end, the newest first, also where they were under another name. One by
 /// nobody means that nobody knows any more. It is there for every file that isn't looked at to the end.
 pub fn whose(view: &View, who: &Caller, files: &BTreeMap<String, Option<FileRef>>, most: usize) -> Result<BTreeMap<String, Vec<Version>>> {
+    if files.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let mut look = Look { view, who, left: most };
     // Somebody's own agent can take over what an agent of somebody else has made, and then it looks like its
-    // own, also on trunk.
-    let saved = "SELECT k.tree, k.base_tree, w.agent, a.owner FROM checkpoints k JOIN workspaces w ON w.id = k.workspace JOIN agents a ON a.name = w.agent WHERE a.owner <> ?1 ORDER BY k.id DESC LIMIT ?2";
+    // own, also on trunk. Skip checkpoint traversal entirely when no agent has another owner.
     // One more than anybody can look at, so that it is noticed when some are left out.
-    let others = view.rows(saved, (&who.owner, most as i64 + 1))?;
+    let others = if view.value::<i64>(HAS_OTHER_AGENTS_SQL, (&who.owner,))?.is_some() {
+        view.rows(OTHER_CHECKPOINTS_SQL, (&who.owner, most as i64 + 1))?
+    } else {
+        vec![]
+    };
     let versions = |(path, file): (&String, &Option<FileRef>)| {
         let mut all = vec![];
         if look.landed(path, *file, &mut all)?.is_none() || look.saved(path, &others, &mut all)?.is_none() {
@@ -105,8 +115,7 @@ impl Look<'_> {
             return Ok(Some(()));
         }
         // It isn't on trunk, but an agent of the same person may have it.
-        let edited = "WHERE agent IN (SELECT name FROM agents WHERE owner = ?2) AND id IN (SELECT e.workspace FROM edits e JOIN paths p ON p.id = e.path WHERE p.path = ?1) ORDER BY id DESC LIMIT 50";
-        for w in view.all::<Workspace>(edited, (here, &self.who.owner))? {
+        for w in view.all::<Workspace>(EDITED_WORKSPACES_REST, (here, &self.who.owner))? {
             let Some(is) = self.find(w.tree, here)? else { return Ok(None) };
             if is == file {
                 all.insert(0, Version { path: here.into(), file: is, change: None, is_own: true, by: w.agent, of: self.who.owner.clone() });
@@ -322,5 +331,53 @@ mod tests {
         assert_eq_all(&evo, "multi-owner-evo");
         assert_eq_all(&ghost, "multi-owner-ghost");
         let _ = file_v2;
+    }
+
+    #[test]
+    fn whose_queries_use_expected_indexes_without_full_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("wh_eqp", &dir.path().join("wh_eqp.db")).unwrap();
+
+        let check = |stage: &str| {
+            let eqp = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> String {
+                project
+                    .read(|view| {
+                        let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params)?;
+                        Ok(rows.into_iter().map(|(_, _, _, d)| d).collect::<Vec<_>>().join("\n"))
+                    })
+                    .unwrap()
+            };
+
+            let p_saved = eqp(OTHER_CHECKPOINTS_SQL, &[&"pat", &(MOST as i64 + 1)]);
+            assert!(p_saved.contains("SEARCH w USING COVERING INDEX workspaces_all_agent (agent=?)") || p_saved.contains("SEARCH w USING INDEX workspaces_all_agent (agent=?)"), "{stage}: {p_saved}");
+            assert!(p_saved.contains("SEARCH k USING INDEX checkpoints_workspace (workspace=?)"), "{stage}: {p_saved}");
+
+            let edited_sql = crate::project::select::<Workspace>(EDITED_WORKSPACES_REST);
+            let p_edited = eqp(&edited_sql, &[&"src/a.rs", &"pat"]);
+            assert!(p_edited.contains("SEARCH workspaces USING INTEGER PRIMARY KEY"), "{stage}: {p_edited}");
+            assert!(!p_edited.lines().any(|l| l == "SCAN workspaces"), "{stage}: {p_edited}");
+        };
+
+        check("empty");
+        project
+            .write(|tx| {
+                tx.run("INSERT INTO agents (name, person, model, session, at, seen, heard, owner) VALUES ('ann', 0, '', 's1', 1, 1, 1, 'pat')", ())?;
+                for i in 0..200 {
+                    let ws = tx.insert(
+                        "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('ann', 'closed', 1, ?1, ?1, '', '[]', ?2, ?2)",
+                        (*EMPTY_TREE, i),
+                    )?;
+                    tx.run(
+                        "INSERT INTO checkpoints (workspace, base, base_tree, tree, conflicts, note, by_hand, at) VALUES (?1, 1, ?2, ?2, '[]', '', 0, ?3)",
+                        (ws, *EMPTY_TREE, i),
+                    )?;
+                }
+                let pid = tx.path_id("src/a.rs")?;
+                tx.run("INSERT INTO edits (path, workspace) VALUES (?1, 1)", (pid,))?;
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check("populated+ANALYZE");
     }
 }
