@@ -8,14 +8,18 @@ use knujia_core::time::{Millis, now};
 use knujia_core::wire::{Blobs, KNOWN, On, blob_offsets};
 use knujia_core::{Error, Hash, Result};
 use knujia_folder::Own;
-use rustix::fs::{OFlags, fstat};
+use rustix::fd::AsFd;
+use rustix::fs::{AtFlags, OFlags, Stat, fstat, statat};
+use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 /// A hub goes back by minutes or hours. That much is enough for a long day.
 const MOST: usize = 32 << 20;
@@ -70,11 +74,133 @@ struct Brought {
     forgotten: Millis,
 }
 
+/// File metadata used to detect when a cached receipt was replaced or modified on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    mtime: i64,
+    ctime: i64,
+    size: u64,
+    inode: u64,
+}
+
+struct Indexed {
+    stamp: Stamp,
+    /// Deduplicated `(hash, file_offset, len)` spans in this receipt.
+    blobs: Vec<(Hash, u64, usize)>,
+}
+
+/// Which receipts hold one content hash. Avoids a heap allocation for the common single-receipt
+/// case while staying O(log n) when many receipts share a hash.
+enum Places {
+    One(On, u64, usize),
+    Many(BTreeMap<On, (u64, usize)>),
+}
+
+impl Places {
+    fn insert(&mut self, on: On, offset: u64, len: usize) {
+        match self {
+            Places::One(existing, off, size) if *existing == on => (*off, *size) = (offset, len),
+            Places::One(existing, off, size) => {
+                let mut map = BTreeMap::new();
+                map.insert(*existing, (*off, *size));
+                map.insert(on, (offset, len));
+                *self = Places::Many(map);
+            }
+            Places::Many(map) => {
+                map.insert(on, (offset, len));
+            }
+        }
+    }
+
+    fn remove(&mut self, on: On) -> bool {
+        match self {
+            Places::One(existing, ..) => *existing == on,
+            Places::Many(map) => {
+                map.remove(&on);
+                map.is_empty()
+            }
+        }
+    }
+
+    fn visit(&self, mut f: impl FnMut(On, u64, usize)) {
+        match self {
+            Places::One(on, offset, len) => f(*on, *offset, *len),
+            Places::Many(map) => {
+                for (&on, &(offset, len)) in map {
+                    f(on, offset, len);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    receipts: HashMap<On, Indexed>,
+    by_hash: HashMap<Hash, Places>,
+}
+
+impl Index {
+    fn clear(&mut self) {
+        self.receipts.clear();
+        self.by_hash.clear();
+    }
+
+    fn remove(&mut self, on: On) {
+        if let Some(old) = self.receipts.remove(&on) {
+            for (hash, _, _) in old.blobs {
+                if let Entry::Occupied(mut slot) = self.by_hash.entry(hash)
+                    && slot.get_mut().remove(on)
+                {
+                    slot.remove();
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, on: On, entry: Indexed) {
+        self.remove(on);
+        for &(hash, offset, len) in &entry.blobs {
+            match self.by_hash.entry(hash) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Places::One(on, offset, len));
+                }
+                Entry::Occupied(mut slot) => {
+                    slot.get_mut().insert(on, offset, len);
+                }
+            }
+        }
+        self.receipts.insert(on, entry);
+    }
+
+    fn remove_if_stamp(&mut self, on: On, stamp: Stamp) {
+        if self.receipts.get(&on).is_some_and(|entry| entry.stamp == stamp) {
+            self.remove(on);
+        }
+    }
+
+    fn collect_hits(&self, wanted: &HashSet<Hash>) -> BTreeMap<On, (Stamp, Vec<(Hash, u64, usize)>)> {
+        let mut hits: BTreeMap<On, (Stamp, Vec<(Hash, u64, usize)>)> = BTreeMap::new();
+        for &hash in wanted {
+            if let Some(places) = self.by_hash.get(&hash) {
+                places.visit(|on, offset, len| {
+                    if let Some(entry) = self.receipts.get(&on) {
+                        hits.entry(on).or_insert_with(|| (entry.stamp, vec![])).1.push((hash, offset, len));
+                    }
+                });
+            }
+        }
+        hits
+    }
+}
+
 /// One for all directories of a project on this computer.
 pub struct Receipts {
     home: PathBuf,
     /// Where they are in there.
     place: PathBuf,
+    /// Header index of receipts on disk, kept in sync lazily against directory listings.
+    index: Mutex<Index>,
 }
 
 impl Receipts {
@@ -83,7 +209,16 @@ impl Receipts {
     }
 
     pub fn at(home: PathBuf, hub: &str, project: &str) -> Receipts {
-        Receipts { home, place: PathBuf::from("landed").join(&Hash::of(format!("{hub}\n{project}").as_bytes()).to_string()[..16]) }
+        Receipts { home, place: PathBuf::from("landed").join(&Hash::of(format!("{hub}\n{project}").as_bytes()).to_string()[..16]), index: Mutex::default() }
+    }
+
+    fn lock_index(&self) -> MutexGuard<'_, Index> {
+        self.index.lock().unwrap_or_else(|e| {
+            self.index.clear_poison();
+            let mut index = e.into_inner();
+            index.clear();
+            index
+        })
     }
 
     fn own(&self) -> Option<Own> {
@@ -97,7 +232,7 @@ impl Receipts {
 
     /// When each was written.
     fn written(&self) -> Vec<(i64, On)> {
-        self.own().map(|own| written_in(&own)).unwrap_or_default()
+        self.own().map(|own| written_in(&own).into_iter().map(|(at, on, _)| (at, on)).collect()).unwrap_or_default()
     }
 
     pub fn read(&self, on: On) -> Option<Vec<u8>> {
@@ -111,27 +246,162 @@ impl Receipts {
             return found;
         }
         let Some(own) = self.own() else {
+            self.lock_index().clear();
             return found;
         };
-        for on in all_in(&own).into_iter().rev() {
+        let mut on_disk = written_in(&own);
+        if on_disk.is_empty() {
+            self.lock_index().clear();
+            return found;
+        }
+        let settled = disk_settled();
+
+        // Sync the cached index against the directory listing without doing file I/O under the lock.
+        let (mut unindexed, check_recent, hits) = {
+            let mut index = self.lock_index();
+            let mut same = 0usize;
+            let mut unindexed = vec![];
+            let mut check_recent = vec![];
+            for (mtime, on, file_name) in &mut on_disk {
+                match index.receipts.get(on) {
+                    Some(entry) if entry.stamp.mtime == *mtime => {
+                        same += 1;
+                        if *mtime >= settled {
+                            check_recent.push((*on, entry.stamp, std::mem::take(file_name)));
+                        }
+                    }
+                    _ => unindexed.push((*on, std::mem::take(file_name))),
+                }
+            }
+            if same < index.receipts.len() {
+                let live: HashMap<On, i64> = on_disk.iter().map(|&(mtime, on, _)| (on, mtime)).collect();
+                let stale: Vec<On> = index.receipts.iter().filter(|&(on, entry)| live.get(on) != Some(&entry.stamp.mtime)).map(|(&on, _)| on).collect();
+                stale.into_iter().for_each(|on| index.remove(on));
+            }
+            let hits = if check_recent.is_empty() { Some(index.collect_hits(&wanted)) } else { None };
+            (unindexed, check_recent, hits)
+        };
+
+        // For receipts written within the filesystem clock tick window, verify full stat so rapid
+        // external replacements are caught immediately even on coarse-clock filesystems.
+        let hits = match hits {
+            Some(hits) => hits,
+            None => {
+                let mut vanished = vec![];
+                let mut changed = vec![];
+                for (on, old, file_name) in check_recent {
+                    match stat_in(&own, &file_name) {
+                        Some(now) if now == old => {}
+                        Some(_) => changed.push((on, old, file_name)),
+                        None => vanished.push((on, old)),
+                    }
+                }
+                let mut index = self.lock_index();
+                for (on, old) in vanished {
+                    index.remove_if_stamp(on, old);
+                }
+                for (on, old, file_name) in changed {
+                    index.remove_if_stamp(on, old);
+                    unindexed.push((on, file_name));
+                }
+                index.collect_hits(&wanted)
+            }
+        };
+
+        // Open each matching cached receipt at most once, newest first, verifying SHA-256 on every hit.
+        let mut stale_hits = vec![];
+        for (on, (stamp, mut spans)) in hits.into_iter().rev() {
             if wanted.is_empty() {
                 break;
             }
-            let Ok(mut file) = own.file(&name(on), OFlags::RDONLY) else { continue };
-            let Ok(stat) = fstat(&file) else { continue };
-            let size = stat.st_size as u64;
-            if !(SEAL..=MAX_FILE).contains(&size) {
+            spans.retain(|(hash, ..)| wanted.contains(hash));
+            if spans.is_empty() {
                 continue;
             }
-            for (hash, offset, len) in read_header(&mut file, size) {
-                if wanted.contains(&hash)
-                    && let Some(data) = read_blob(&file, size, hash, offset, len)
-                {
-                    wanted.remove(&hash);
-                    found.insert(hash, data.into());
+            spans.sort_unstable_by_key(|&(_, offset, _)| offset);
+            let file_name = name(on);
+            let Ok(file) = own.file(&file_name, OFlags::RDONLY) else {
+                stale_hits.push((on, stamp));
+                continue;
+            };
+            let Ok(stat) = fstat(&file) else {
+                stale_hits.push((on, stamp));
+                continue;
+            };
+            let now = stamp_of(&stat);
+            if now != stamp {
+                stale_hits.push((on, stamp));
+                unindexed.push((on, file_name));
+                continue;
+            }
+            if !(SEAL..=MAX_FILE).contains(&now.size) {
+                stale_hits.push((on, stamp));
+                continue;
+            }
+            let mut failed = false;
+            for (hash, offset, len) in spans {
+                match read_blob(&file, now.size, hash, offset, len) {
+                    Some(data) => {
+                        wanted.remove(&hash);
+                        found.insert(hash, data.into());
+                    }
+                    None => failed = true,
+                }
+            }
+            if failed {
+                stale_hits.push((on, stamp));
+            }
+        }
+        if !stale_hits.is_empty() {
+            let mut index = self.lock_index();
+            for (on, stamp) in stale_hits {
+                index.remove_if_stamp(on, stamp);
+            }
+        }
+
+        // Index only receipts not yet in memory, newest first, reading hits from the already-open file.
+        if !wanted.is_empty() && !unindexed.is_empty() {
+            unindexed.sort_unstable_by_key(|&(on, _)| on);
+            unindexed.dedup_by_key(|(on, _)| *on);
+            let mut newly_indexed = Vec::with_capacity(unindexed.len());
+            let mut total_blobs = 0usize;
+            for (on, file_name) in unindexed.into_iter().rev() {
+                if wanted.is_empty() {
+                    break;
+                }
+                let Ok(mut file) = own.file(&file_name, OFlags::RDONLY) else { continue };
+                let Ok(stat) = fstat(&file) else { continue };
+                let stamp = stamp_of(&stat);
+                let blobs = read_header(&mut file, stamp.size);
+                let mut failed = false;
+                for &(hash, offset, len) in &blobs {
+                    if wanted.contains(&hash) {
+                        match read_blob(&file, stamp.size, hash, offset, len) {
+                            Some(data) => {
+                                wanted.remove(&hash);
+                                found.insert(hash, data.into());
+                            }
+                            None => failed = true,
+                        }
+                    }
+                }
+                if !failed {
+                    total_blobs += blobs.len();
+                    newly_indexed.push((on, Indexed { stamp, blobs }));
+                }
+            }
+            if !newly_indexed.is_empty() {
+                let mut index = self.lock_index();
+                index.receipts.reserve(newly_indexed.len());
+                index.by_hash.reserve(total_blobs);
+                for (on, entry) in newly_indexed {
+                    if !index.receipts.get(&on).is_some_and(|cur| cur.stamp.mtime > entry.stamp.mtime) {
+                        index.insert(on, entry);
+                    }
                 }
             }
         }
+
         found
     }
 
@@ -139,6 +409,7 @@ impl Receipts {
         if let Some(own) = self.own() {
             own.remove(&name(on));
         }
+        self.lock_index().remove(on);
     }
 
     /// The hub gets the changes that it has forgotten. `post` asks it something, and `look_for` sends it contents that no
@@ -251,6 +522,7 @@ impl Receipts {
         let known = self.forgotten();
         if at > known {
             self.all().into_iter().for_each(|on| self.remove(on));
+            self.lock_index().clear();
             if let Some(note) = note {
                 local::private_dir(&self.home)?;
                 Own::make(&self.home, &self.place)?.write(NOTE, note)?;
@@ -266,16 +538,32 @@ impl Receipts {
         local::private_dir(&self.home)?;
         let own = Own::make(&self.home, &self.place)?;
         let mut room = MOST.saturating_sub(receipt.len());
-        for old in self.all().into_iter().rev() {
-            let size = std::fs::metadata(self.home.join(&self.place).join(name(old))).map_or(0, |file| file.len() as usize);
+        let mut removed = vec![];
+        for old in all_in(&own).into_iter().rev() {
+            let old_name = name(old);
+            let size = stat_in(&own, &old_name).map_or(0, |stat| usize::try_from(stat.size).unwrap_or(usize::MAX));
             if size > room {
-                own.remove(&name(old));
+                own.remove(&old_name);
+                removed.push(old);
                 room = 0;
             } else {
                 room -= size;
             }
         }
-        Ok(own.write(&name(on), receipt)?)
+        let file_name = name(on);
+        own.write(&file_name, receipt)?;
+        let entry = stat_in(&own, &file_name)
+            .filter(|stamp| stamp.size == receipt.len() as u64)
+            .map(|stamp| Indexed { stamp, blobs: parse_header_slice(receipt) });
+        let mut index = self.lock_index();
+        for old in removed {
+            index.remove(old);
+        }
+        match entry {
+            Some(entry) => index.insert(on, entry),
+            None => index.remove(on),
+        }
+        Ok(())
     }
 }
 
@@ -283,24 +571,77 @@ fn name((id, hash): On) -> String {
     format!("{}-{hash}", id.0)
 }
 
+fn parse_hash(text: &str) -> Option<Hash> {
+    let bytes: &[u8; 64] = text.as_bytes().try_into().ok()?;
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (slot, &[hi, lo]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *slot = digit(hi)? << 4 | digit(lo)?;
+    }
+    Some(Hash(out))
+}
+
 fn parse_name(text: &str) -> Option<On> {
     let (id, hash) = text.split_once('-')?;
     // Reject non-canonical integer forms so each filename maps to at most one `On`.
-    let digits = id.strip_prefix('-').unwrap_or(id);
-    if digits.len() > 1 && digits.starts_with('0') || id == "-0" || id.starts_with('+') {
+    if id.len() > 1 && id.starts_with('0') || id.starts_with('+') {
         return None;
     }
-    Some((ChangeId(id.parse().ok()?), hash.parse().ok()?))
+    Some((ChangeId(id.parse().ok()?), parse_hash(hash)?))
 }
 
-fn written_in(own: &Own) -> Vec<(i64, On)> {
-    own.written().unwrap_or_default().iter().filter_map(|(at, name)| Some((*at, parse_name(name)?))).collect()
+fn written_in(own: &Own) -> Vec<(i64, On, String)> {
+    own.written().unwrap_or_default().into_iter().filter_map(|(at, name)| Some((at, parse_name(&name)?, name))).collect()
 }
 
 fn all_in(own: &Own) -> Vec<On> {
-    let mut all: Vec<On> = written_in(own).into_iter().map(|(_, on)| on).collect();
+    let mut all: Vec<On> = written_in(own).into_iter().map(|(_, on, _)| on).collect();
     all.sort_unstable();
     all
+}
+
+fn nanos(s: i64, ns: i64) -> i64 {
+    s.saturating_mul(1_000_000_000).saturating_add(ns)
+}
+
+/// A file modified after this may be replaced within the same filesystem clock tick.
+fn disk_settled() -> i64 {
+    #[cfg(target_os = "linux")]
+    let clock = ClockId::RealtimeCoarse;
+    #[cfg(not(target_os = "linux"))]
+    let clock = ClockId::Realtime;
+    let now = clock_gettime(clock);
+    nanos(now.tv_sec as _, now.tv_nsec as _) - 20_000_000
+}
+
+fn stamp_of(s: &Stat) -> Stamp {
+    Stamp {
+        mtime: nanos(s.st_mtime as _, s.st_mtime_nsec as _),
+        ctime: nanos(s.st_ctime as _, s.st_ctime_nsec as _),
+        size: s.st_size.max(0) as u64,
+        inode: s.st_ino as _,
+    }
+}
+
+fn stat_in(own: &Own, name: &str) -> Option<Stamp> {
+    Some(stamp_of(&statat(own.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW).ok()?))
+}
+
+/// Parses only the wire header from an in-memory receipt slice after its 32-byte seal.
+fn parse_header_slice(receipt: &[u8]) -> Vec<(Hash, u64, usize)> {
+    let len = receipt.len() as u64;
+    if !(SEAL..=MAX_FILE).contains(&len) {
+        return vec![];
+    }
+    let mut body = &receipt[SEAL as usize..];
+    let Ok(spans) = blob_offsets(&mut body, len - SEAL) else {
+        return vec![];
+    };
+    dedup_last(spans.into_iter().map(|(hash, offset, len)| (hash, offset + SEAL, len)).collect())
 }
 
 /// Parses only the wire header after the 32-byte seal, returning deduplicated `(hash, file_offset, len)` spans.
@@ -318,8 +659,19 @@ fn read_header(file: &mut File, file_len: u64) -> Vec<(Hash, u64, usize)> {
 }
 
 /// Keeps the last occurrence of each hash so duplicate entries match `wire::unpack` and stay bounded.
-fn dedup_last(spans: Vec<(Hash, u64, usize)>) -> Vec<(Hash, u64, usize)> {
+fn dedup_last(mut spans: Vec<(Hash, u64, usize)>) -> Vec<(Hash, u64, usize)> {
     if spans.len() <= 1 {
+        return spans;
+    }
+    if spans.len() <= 32 {
+        let mut write = 0;
+        for read in 0..spans.len() {
+            if !spans[read + 1..].iter().any(|&(other, ..)| other == spans[read].0) {
+                spans[write] = spans[read];
+                write += 1;
+            }
+        }
+        spans.truncate(write);
         return spans;
     }
     let mut seen = HashSet::with_capacity(spans.len());
@@ -561,7 +913,149 @@ mod tests {
         let mut mixed = sealed_receipt(3, "mixed", &[(h1, d1.clone()), (h2, d2.clone())]);
         *mixed.last_mut().unwrap() ^= 1;
         receipts.keep(on(3, "mixed"), &mixed).unwrap();
-        assert_eq!(receipts.contents([h1, h2].into()), [(h1, d1), (h2, d2)].into());
+        assert_eq!(receipts.contents([h1, h2].into()), [(h1, d1.clone()), (h2, d2)].into());
+
+        // Receipt 4: > 32 blobs with duplicates exercises the HashSet dedup path, and non-canonical filenames are ignored.
+        let mut many: Vec<(Hash, Arc<[u8]>)> = (0..40).map(|i| blob(&format!("many-{i}"), 64)).collect();
+        many.push(many[0].clone());
+        receipts.keep(on(4, "many"), &sealed_receipt(4, "many", &many)).unwrap();
+        let weird = home.path().join(&receipts.place).join(format!("01-{}", Hash::of(b"weird")));
+        std::fs::write(&weird, sealed_receipt(1, "weird", &[(h1, d1.clone())])).unwrap();
+        let wanted_many: HashSet<Hash> = [many[0].0, many[39].0].into();
+        assert_eq!(receipts.contents(wanted_many), [many[0].clone(), many[39].clone()].into());
+    }
+
+    #[test]
+    fn directory_removal_and_in_place_blob_corruption_never_serve_stale_or_bad_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let receipts = Receipts::at(home.path().into(), "hub", "p");
+        let (h1, d1) = blob("one", 256);
+        let (h2, d2) = blob("two", 256);
+
+        receipts.keep(on(1, "old"), &sealed_receipt(1, "old", &[(h1, d1.clone())])).unwrap();
+        receipts.keep(on(2, "new"), &sealed_receipt(2, "new", &[(h1, d1.clone()), (h2, d2.clone())])).unwrap();
+        // Warm the index with both receipts.
+        assert_eq!(receipts.contents([h1, h2].into()), [(h1, d1.clone()), (h2, d2.clone())].into());
+
+        // Flip 1 byte of the last blob in receipt 2 in-place (same size, same inode, possibly same mtime tick!).
+        let path2 = home.path().join(&receipts.place).join(name(on(2, "new")));
+        let mut raw = std::fs::read(&path2).unwrap();
+        *raw.last_mut().unwrap() ^= 1;
+        std::fs::write(&path2, &raw).unwrap();
+        // h2 is now damaged (rejected!); h1 still comes through verified.
+        assert_eq!(receipts.contents([h1, h2].into()), [(h1, d1.clone())].into());
+
+        // Removing the entire landed directory clears cached state immediately, and recreation works.
+        std::fs::remove_dir_all(home.path().join(&receipts.place)).unwrap();
+        assert!(receipts.contents([h1].into()).is_empty());
+        assert!(receipts.lock_index().receipts.is_empty());
+        receipts.keep(on(3, "fresh"), &sealed_receipt(3, "fresh", &[(h2, d2.clone())])).unwrap();
+        assert_eq!(receipts.contents([h1, h2].into()), [(h2, d2)].into());
+    }
+
+    #[test]
+    fn random_mutations_match_cold_scan_and_stay_thread_safe() {
+        let home = tempfile::tempdir().unwrap();
+        let warm = Receipts::at(home.path().into(), "hub", "rand");
+        let external = Receipts::at(home.path().into(), "hub", "rand");
+        let pool: Vec<(Hash, Arc<[u8]>)> = (0..12).map(|i| blob(&format!("pool-{i}"), 64 + i * 37)).collect();
+        let seed_start = 42u64;
+        let mut seed = seed_start;
+        let mut next = |n: usize| -> usize {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % n
+        };
+        let mut live_ons = vec![];
+        for step in 0..80 {
+            match next(6) {
+                0 | 1 => {
+                    let id = (next(12) + 1) as i64;
+                    let tag = format!("t{}", next(3));
+                    let target = on(id, &tag);
+                    let count = next(4);
+                    let mut chosen = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        chosen.push(pool[next(pool.len())].clone());
+                    }
+                    let mut raw = sealed_receipt(id, &tag, &chosen);
+                    if !chosen.is_empty() && next(5) == 0 {
+                        // Occasionally corrupt or truncate the receipt.
+                        if next(2) == 0 {
+                            raw.truncate(raw.len() - 5);
+                        } else {
+                            *raw.last_mut().unwrap() ^= 1;
+                        }
+                    }
+                    if next(2) == 0 {
+                        warm.keep(target, &raw).unwrap();
+                    } else {
+                        external.keep(target, &raw).unwrap();
+                    }
+                    if !live_ons.contains(&target) {
+                        live_ons.push(target);
+                    }
+                }
+                2 if !live_ons.is_empty() => {
+                    let target = live_ons.swap_remove(next(live_ons.len()));
+                    if next(2) == 0 {
+                        warm.remove(target);
+                    } else {
+                        external.remove(target);
+                    }
+                }
+                3 if !live_ons.is_empty() => {
+                    // External in-place overwrite with a distinct length so coarse-clock filesystems see it too.
+                    let target = live_ons[next(live_ons.len())];
+                    let chosen = [pool[next(pool.len())].clone()];
+                    let path = home.path().join(&warm.place).join(name(target));
+                    if path.exists() {
+                        let mut raw = sealed_receipt(target.0.0, "ext", &chosen);
+                        raw.extend(std::iter::repeat_n(0u8, step + 1));
+                        std::fs::write(&path, raw).unwrap();
+                    }
+                }
+                4 if step % 25 == 0 => {
+                    warm.forget(step as Millis + 1, Some(b"note")).unwrap();
+                    live_ons.clear();
+                }
+                _ => {}
+            }
+            let mut wanted = HashSet::new();
+            for _ in 0..next(6) {
+                wanted.insert(pool[next(pool.len())].0);
+            }
+            if next(3) == 0 {
+                wanted.insert(Hash::of(b"always-missing"));
+            }
+            let got_warm = warm.contents(wanted.clone());
+            let got_cold = Receipts::at(home.path().into(), "hub", "rand").contents(wanted.clone());
+            assert_eq!(got_warm, got_cold, "seed={seed_start} step={step}");
+            for (hash, data) in &got_warm {
+                assert_eq!(Hash::of(data), *hash, "seed={seed_start} step={step}");
+            }
+        }
+
+        // Concurrent readers + writer on the same Receipts instance.
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let warm = &warm;
+                let pool = &pool;
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        if t == 0 {
+                            let b = &pool[round % pool.len()];
+                            let id = (round % 5 + 1) as i64;
+                            warm.keep(on(id, "conc"), &sealed_receipt(id, "conc", std::slice::from_ref(b))).unwrap();
+                        } else {
+                            let wanted: HashSet<Hash> = pool.iter().step_by(t + 1).map(|(h, _)| *h).collect();
+                            for (hash, data) in warm.contents(wanted) {
+                                assert_eq!(Hash::of(&data), hash);
+                            }
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]
