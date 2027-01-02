@@ -1,7 +1,8 @@
 //! Line diffs. Lines that appear exactly once on both sides anchor the match, which keeps
 //! functions whole (a patience diff). Myers' algorithm handles whatever has no anchor.
 
-use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
 
 /// Lines `a` of the old file became lines `b` of the new one. Either can be empty.
@@ -37,22 +38,241 @@ pub fn media(data: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// Sentinel ID for lines that appear only in `b` and therefore can never match any line in `a`.
+const NO_MATCH: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct Meta {
+    pos_a: u32,
+    pos_b: u32,
+    in_a: u32,
+    in_b: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    tag: u32,
+    /// `0` means empty; otherwise `id + 1`.
+    id_plus_1: u32,
+}
+
+/// Fast keyed 64-bit folded-multiply hasher seeded per call via `RandomState` so hostile inputs
+/// cannot force hash collisions into quadratic probing.
+struct FastHasher {
+    acc: u64,
+    k1: u64,
+}
+
+#[inline(always)]
+fn mix(a: u64, b: u64) -> u64 {
+    let prod = (a as u128).wrapping_mul(b as u128);
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u64(b: &[u8]) -> u64 {
+    match *b {
+        [b0, b1, b2, b3, b4, b5, b6, b7, ..] => u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn read_u32(b: &[u8]) -> u32 {
+    match *b {
+        [b0, b1, b2, b3, ..] => u32::from_ne_bytes([b0, b1, b2, b3]),
+        _ => 0,
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.acc
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        if len == 0 {
+            return;
+        }
+        let s = self.acc ^ (len as u64);
+        if len <= 16 {
+            let (lo, hi) = if len >= 8 {
+                (read_u64(bytes), read_u64(&bytes[len - 8..]))
+            } else if len >= 4 {
+                (read_u32(bytes) as u64, read_u32(&bytes[len - 4..]) as u64)
+            } else {
+                let lo = (bytes[0] as u64) | ((bytes[len >> 1] as u64) << 8) | ((bytes[len - 1] as u64) << 16);
+                (lo, 0)
+            };
+            self.acc = mix(s ^ lo, self.k1 ^ hi);
+            return;
+        }
+        let mut acc = s;
+        let mut rest = bytes;
+        while rest.len() > 16 {
+            let Some((chunk, next)) = rest.split_first_chunk::<16>() else {
+                break;
+            };
+            acc = mix(acc ^ read_u64(chunk), self.k1 ^ read_u64(&chunk[8..]));
+            rest = next;
+        }
+        let tail = &bytes[len - 16..];
+        self.acc = mix(acc ^ read_u64(tail), self.k1 ^ read_u64(&tail[8..]));
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.acc = mix(self.acc ^ (i as u64), self.k1);
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.acc = mix(self.acc ^ (i as u64), self.k1);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.acc = mix(self.acc ^ (i as u64), self.k1);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.acc = mix(self.acc ^ i, self.k1);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.acc = mix(self.acc ^ (i as u64), self.k1);
+    }
+}
+
+fn random_keys() -> (u64, u64) {
+    let state = RandomState::new();
+    (state.hash_one(0u64) ^ 0xa076_1d64_78bd_642f, state.hash_one(1u64) ^ 0xe703_7ed1_a0b4_28db)
+}
+
+#[inline(always)]
+fn hash_val<T: Hash>(k0: u64, k1: u64, val: &T) -> u64 {
+    let mut h = FastHasher { acc: k0, k1 };
+    val.hash(&mut h);
+    h.finish()
+}
+
+/// Finds the unique Patience match or first Myers match when one side has a single line.
+fn single_match<T: Eq>(needle: T, haystack: &[T]) -> Option<usize> {
+    let first = haystack.iter().position(|x| *x == needle)?;
+    if haystack.len() <= MAX_EDITS + 1 || !haystack[first + 1..].contains(&needle) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
 /// How the lines of `a` became the lines of `b`.
-pub fn hunks<T: Eq + std::hash::Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
+pub fn hunks<T: Eq + Hash + Copy>(a: &[T], b: &[T]) -> Vec<Hunk> {
     let (orig_a, orig_b) = (a, b);
     // Most files differ in a few places, so there is no need to look at the rest twice.
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[head..], &b[head..]);
     let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
-    let mut ids = HashMap::with_capacity(a.len());
-    let mut number = |lines: &[T]| -> Vec<u32> {
-        lines.iter().map(|line| { let next = ids.len() as u32; *ids.entry(*line).or_insert(next) }).collect()
-    };
-    let (a, b) = (number(a), number(b));
-    let mut differ = Differ { a: &a, b: &b, hunks: vec![], at: (0, 0) };
-    differ.walk(0..a.len(), 0..b.len(), DEEPEST);
-    differ.same(a.len(), b.len(), 0);
+    if a.is_empty() && b.is_empty() {
+        return vec![];
+    }
+    if a.is_empty() || b.is_empty() || a.len() >= u32::MAX as usize || b.len() >= u32::MAX as usize {
+        return compact_hunks(orig_a, orig_b, vec![Hunk { a: head..head + a.len(), b: head..head + b.len() }]);
+    }
+    if a.len() == 1 {
+        let raw = match single_match(a[0], b) {
+            Some(j) => vec![Hunk { a: head..head, b: head..head + j }, Hunk { a: head + 1..head + 1, b: head + j + 1..head + b.len() }],
+            None => vec![Hunk { a: head..head + 1, b: head..head + b.len() }],
+        };
+        return compact_hunks(orig_a, orig_b, raw);
+    }
+    if b.len() == 1 {
+        let raw = match single_match(b[0], a) {
+            Some(i) => vec![Hunk { a: head..head + i, b: head..head }, Hunk { a: head + i + 1..head + a.len(), b: head + 1..head + 1 }],
+            None => vec![Hunk { a: head..head + a.len(), b: head..head + 1 }],
+        };
+        return compact_hunks(orig_a, orig_b, raw);
+    }
+
+    let (k0, k1) = random_keys();
+    let cap = (a.len() + (a.len() >> 1) + 4).next_power_of_two().max(16);
+    let mask = cap - 1;
+    let mut table = vec![Slot { tag: 0, id_plus_1: 0 }; cap];
+    let mut meta: Vec<Meta> = Vec::with_capacity(a.len());
+    let mut a_ids: Vec<u32> = Vec::with_capacity(a.len());
+    for (i, &line) in a.iter().enumerate() {
+        let h = hash_val(k0, k1, &line);
+        let tag = (h >> 32) as u32;
+        let mut idx = (h as usize) & mask;
+        let id = loop {
+            let slot = table[idx];
+            if slot.id_plus_1 == 0 {
+                let id = meta.len() as u32;
+                table[idx] = Slot { tag, id_plus_1: id + 1 };
+                meta.push(Meta { pos_a: i as u32, pos_b: 0, in_a: 1, in_b: 0 });
+                break id;
+            }
+            if slot.tag == tag {
+                let id = slot.id_plus_1 - 1;
+                let m = &mut meta[id as usize];
+                if a[m.pos_a as usize] == line {
+                    m.in_a = m.in_a.wrapping_add(1);
+                    break id;
+                }
+            }
+            idx = idx.wrapping_add(1) & mask;
+        };
+        a_ids.push(id);
+    }
+
+    let mut b_ids: Vec<u32> = Vec::with_capacity(b.len());
+    let mut pred = 0usize;
+    for (j, &line) in b.iter().enumerate() {
+        if pred < a.len() && line == a[pred] {
+            let id = a_ids[pred];
+            let m = &mut meta[id as usize];
+            m.pos_b = j as u32;
+            m.in_b = m.in_b.wrapping_add(1);
+            b_ids.push(id);
+            pred += 1;
+            continue;
+        }
+        let h = hash_val(k0, k1, &line);
+        let tag = (h >> 32) as u32;
+        let mut idx = (h as usize) & mask;
+        let id = loop {
+            let slot = table[idx];
+            if slot.id_plus_1 == 0 {
+                break NO_MATCH;
+            }
+            if slot.tag == tag {
+                let id = slot.id_plus_1 - 1;
+                let m = &mut meta[id as usize];
+                if a[m.pos_a as usize] == line {
+                    m.pos_b = j as u32;
+                    m.in_b = m.in_b.wrapping_add(1);
+                    if m.in_a == 1 {
+                        pred = m.pos_a as usize + 1;
+                    } else if pred + 1 < a.len() && a_ids[pred + 1] == id {
+                        pred += 2;
+                    }
+                    break id;
+                }
+            }
+            idx = idx.wrapping_add(1) & mask;
+        };
+        b_ids.push(id);
+    }
+
+    let mut differ = Differ { a: &a_ids, b: &b_ids, meta: &meta, seen: vec![], epoch: 0, hunks: vec![], at: (0, 0) };
+    differ.walk(0..a_ids.len(), 0..b_ids.len(), DEEPEST);
+    differ.same(a_ids.len(), b_ids.len(), 0);
     let shift = |r: Range<usize>| r.start + head..r.end + head;
     compact_hunks(orig_a, orig_b, differ.hunks.into_iter().map(|h| Hunk { a: shift(h.a), b: shift(h.b) }).collect())
 }
@@ -85,9 +305,21 @@ fn compact_hunks<T: Eq>(a: &[T], b: &[T], hunks: Vec<Hunk>) -> Vec<Hunk> {
     out
 }
 
+#[derive(Clone, Copy)]
+struct Seen {
+    epoch: u32,
+    pos_b: u32,
+    in_a: u32,
+    in_b: u32,
+}
+
 struct Differ<'a> {
     a: &'a [u32],
     b: &'a [u32],
+    meta: &'a [Meta],
+    /// Flat per-ID scratch table reused across sub-range anchor searches.
+    seen: Vec<Seen>,
+    epoch: u32,
     hunks: Vec<Hunk>,
     /// Everything before this is settled.
     at: (usize, usize),
@@ -117,20 +349,62 @@ impl Differ<'_> {
         let (a, b) = (a.start + head..a.end, b.start + head..b.end);
         let tail = self.a[a.clone()].iter().rev().zip(self.b[b.clone()].iter().rev()).take_while(|(x, y)| x == y).count();
         let (a, b) = (a.start..a.end - tail, b.start..b.end - tail);
-        if !a.is_empty() && !b.is_empty() {
-            let anchors = if deeper > 0 { self.anchors(a.clone(), b.clone()) } else { vec![] };
+        if !a.is_empty() && !b.is_empty() && !(a.len() == 1 && b.len() == 1) {
+            let anchors = if deeper == DEEPEST {
+                self.anchors_root()
+            } else if deeper > 0 {
+                self.anchors_sub(a.clone(), b.clone())
+            } else {
+                vec![]
+            };
             if anchors.is_empty() {
                 for (x, y) in self.myers(a.clone(), b.clone()) {
                     self.same(x, y, 1);
                 }
             } else {
                 let (mut from_a, mut from_b) = (a.start, b.start);
-                for (x, y) in anchors.into_iter().chain([(a.end, b.end)]) {
-                    self.walk(from_a..x, from_b..y, deeper - 1);
-                    if x < a.end {
-                        self.same(x, y, 1);
+                let mut idx = 0;
+                while idx < anchors.len() {
+                    let (x, y) = (anchors[idx].0 as usize, anchors[idx].1 as usize);
+                    if from_a < x && from_b < y {
+                        self.walk(from_a..x, from_b..y, deeper - 1);
                     }
-                    (from_a, from_b) = (x + 1, y + 1);
+                    // Coalesce consecutive anchors and any matching non-anchor lines immediately
+                    // following them up to the next anchor into a single `same` call.
+                    let mut len = 1;
+                    idx += 1;
+                    loop {
+                        while idx < anchors.len()
+                            && anchors[idx].0 as usize == x + len
+                            && anchors[idx].1 as usize == y + len
+                        {
+                            len += 1;
+                            idx += 1;
+                        }
+                        let (nx, ny) = anchors.get(idx).map_or((a.end, b.end), |&(ax, ay)| (ax as usize, ay as usize));
+                        let limit = (nx - (x + len)).min(ny - (y + len));
+                        if limit == 0 {
+                            break;
+                        }
+                        let extra = self.a[x + len..x + len + limit]
+                            .iter()
+                            .zip(&self.b[y + len..y + len + limit])
+                            .take_while(|(p, q)| p == q)
+                            .count();
+                        len += extra;
+                        if idx < anchors.len() && x + len == nx && y + len == ny {
+                            len += 1;
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.same(x, y, len);
+                    from_a = x + len;
+                    from_b = y + len;
+                }
+                if from_a < a.end && from_b < b.end {
+                    self.walk(from_a..a.end, from_b..b.end, deeper - 1);
                 }
             }
         }
@@ -139,46 +413,55 @@ impl Differ<'_> {
         }
     }
 
+    /// Root-level unique anchors directly from interned `meta` (already ordered by `a`).
+    fn anchors_root(&self) -> Vec<(u32, u32)> {
+        let mut pairs = Vec::with_capacity(self.meta.len().min(self.b.len()));
+        for m in self.meta {
+            if m.in_a == 1 && m.in_b == 1 {
+                pairs.push((m.pos_a, m.pos_b));
+            }
+        }
+        lis(pairs)
+    }
+
     /// The longest run of lines, in the same order on both sides, that appear exactly once on each.
-    fn anchors(&self, a: Range<usize>, b: Range<usize>) -> Vec<(usize, usize)> {
-        #[derive(Default)]
-        struct Seen {
-            a: usize,
-            b: usize,
-            in_a: u32,
-            in_b: u32,
+    fn anchors_sub(&mut self, a: Range<usize>, b: Range<usize>) -> Vec<(u32, u32)> {
+        if self.seen.is_empty() {
+            self.seen.resize(self.meta.len(), Seen { epoch: 0, pos_b: 0, in_a: 0, in_b: 0 });
         }
-        let mut seen: HashMap<u32, Seen> = HashMap::with_capacity(a.len());
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.seen.fill(Seen { epoch: 0, pos_b: 0, in_a: 0, in_b: 0 });
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        for &id in &self.a[a.clone()] {
+            let s = &mut self.seen[id as usize];
+            if s.epoch != epoch {
+                *s = Seen { epoch, pos_b: 0, in_a: 1, in_b: 0 };
+            } else {
+                s.in_a = s.in_a.wrapping_add(1);
+            }
+        }
+        let max_pairs = a.len().min(b.len());
+        for j in b {
+            let id = self.b[j];
+            if id != NO_MATCH {
+                let s = &mut self.seen[id as usize];
+                if s.epoch == epoch {
+                    s.pos_b = j as u32;
+                    s.in_b = s.in_b.wrapping_add(1);
+                }
+            }
+        }
+        let mut pairs = Vec::with_capacity(max_pairs);
         for i in a {
-            let s = seen.entry(self.a[i]).or_default();
-            (s.a, s.in_a) = (i, s.in_a + 1);
-        }
-        for i in b {
-            if let Some(s) = seen.get_mut(&self.b[i]) {
-                (s.b, s.in_b) = (i, s.in_b + 1);
+            let s = self.seen[self.a[i] as usize];
+            if s.in_a == 1 && s.in_b == 1 {
+                pairs.push((i as u32, s.pos_b));
             }
         }
-        let mut pairs: Vec<(usize, usize)> = seen.values().filter(|s| s.in_a == 1 && s.in_b == 1).map(|s| (s.a, s.b)).collect();
-        pairs.sort_unstable();
-        // The longest run in which the second numbers grow, too: `ends[n]` is the pair with the
-        // smallest second number that a run of n + 1 pairs can end with.
-        let mut ends: Vec<usize> = vec![];
-        let mut before = vec![usize::MAX; pairs.len()];
-        for (i, pair) in pairs.iter().enumerate() {
-            let len = ends.partition_point(|e| pairs[*e].1 < pair.1);
-            if len > 0 {
-                before[i] = ends[len - 1];
-            }
-            if len == ends.len() { ends.push(i) } else { ends[len] = i }
-        }
-        let mut out = vec![];
-        let mut i = ends.last().copied().unwrap_or(usize::MAX);
-        while i != usize::MAX {
-            out.push(pairs[i]);
-            i = before[i];
-        }
-        out.reverse();
-        out
+        lis(pairs)
     }
 
     /// The matching lines of a shortest edit script, or none if the ranges are too different.
@@ -207,6 +490,50 @@ impl Differ<'_> {
         }
         vec![]
     }
+}
+
+/// The longest run in which the second numbers grow, too, with a zero-allocation fast path when
+/// pairs are already strictly monotonic in `b`.
+fn lis(pairs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if pairs.len() <= 1 {
+        return pairs;
+    }
+    let mut mono_end = 1;
+    while mono_end < pairs.len() && pairs[mono_end - 1].1 < pairs[mono_end].1 {
+        mono_end += 1;
+    }
+    if mono_end == pairs.len() {
+        return pairs;
+    }
+    // `ends[n]` is the pair with the smallest second number that a run of `n + 1` pairs can end with.
+    let mut ends: Vec<usize> = (0..mono_end).collect();
+    let mut before = vec![usize::MAX; pairs.len()];
+    for (i, slot) in before.iter_mut().enumerate().take(mono_end).skip(1) {
+        *slot = i - 1;
+    }
+    for (i, pair) in pairs.iter().enumerate().skip(mono_end) {
+        let len = if ends.last().is_some_and(|&last| pairs[last].1 < pair.1) {
+            ends.len()
+        } else {
+            ends.partition_point(|&e| pairs[e].1 < pair.1)
+        };
+        if len > 0 {
+            before[i] = ends[len - 1];
+        }
+        if len == ends.len() {
+            ends.push(i);
+        } else {
+            ends[len] = i;
+        }
+    }
+    let mut out = Vec::with_capacity(ends.len());
+    let mut i = ends.last().copied().unwrap_or(usize::MAX);
+    while i != usize::MAX {
+        out.push(pairs[i]);
+        i = before[i];
+    }
+    out.reverse();
+    out
 }
 
 fn way_back(trace: &[Vec<i32>], mut x: isize, mut y: isize) -> Vec<(usize, usize)> {
