@@ -286,17 +286,18 @@ impl Desk {
     /// A call leaves this directory only when the hub has answered it. The hub itself makes news of what came of it,
     /// also if that can't work, so any error here says nothing about the call.
     fn send_kept(&self, folder: &Locked, wait: Option<Duration>) -> Result<()> {
-        let names = self.later.names()?;
+        let mut queued = self.later.queued()?;
+        let names = queued.names().to_vec();
         for name in &names {
-            let Some((id, Kept { command, mut request })) = self.later.read(name)? else {
-                self.later.set_aside(name)?;
+            let Some((id, Kept { command, mut request })) = queued.read(name)? else {
+                queued.set_aside(name)?;
                 continue;
             };
-            let send = |request: &Request| self.deliver(&command, LATE, request, &|hash| self.later.content(hash), &id, wait);
+            let send = |request: &Request| self.deliver(&command, LATE, request, &|hash| queued.content(hash), &id, wait);
             self.says_what_it_knows(&mut request);
             // Something in it may have become a secret since, or in a file that it names.
             let leaks = self.leaks()?;
-            drop_named(&mut request.args, |hash| self.later.content(hash).is_ok_and(|data| self.stays_here(&leaks, "It", &data).is_err()));
+            drop_named(&mut request.args, |hash| queued.content(hash).is_ok_and(|data| self.stays_here(&leaks, "It", &data).is_err()));
             request.args = serde_json::from_slice(&leaks.cover(&serde_json::to_vec(&request.args)?))?;
             let mut sent = send(&request);
             for _ in 0..8 {
@@ -315,13 +316,13 @@ impl Desk {
             }
             match sent {
                 // What it shows is gone too, and doesn't come back. Its agent hears that it never got there.
-                Err(e) if e.is("file_gone") => self.later.set_aside(name)?,
+                Err(e) if e.is("file_gone") => queued.set_aside(name)?,
                 sent => {
                     sent?;
-                    self.later.remove(name);
+                    queued.remove(name);
                 }
             }
-            self.later.drop_files(&id)?;
+            queued.drop_files(&id);
         }
         if !names.is_empty() {
             self.later.clear();

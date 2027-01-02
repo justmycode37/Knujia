@@ -11,7 +11,7 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +30,16 @@ const DAY_NANOS: i64 = (DAY.as_secs() as i64) * 1_000_000_000;
 
 pub struct Later {
     root: PathBuf,
+}
+
+/// A snapshot of what waits in `later/`, holding one directory handle so replaying queued calls
+/// lists the directory once and avoids re-opening it per file.
+pub struct Queued {
+    own: Option<Own>,
+    calls: Vec<String>,
+    kept: HashMap<String, HashSet<String>>,
+    named: HashMap<String, Vec<String>>,
+    named_by_hash: HashMap<Hash, HashSet<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,10 +65,39 @@ impl Later {
     }
 
     /// The calls, oldest first.
+    #[cfg(test)]
     pub fn names(&self) -> Result<Vec<String>> {
         let mut names: Vec<String> = self.all()?.into_iter().filter(|name| parts(name).is_some()).collect();
         names.sort_unstable();
         Ok(names)
+    }
+
+    /// Lists the queued calls and any `named-*` attachments once for replaying under the directory lock.
+    pub fn queued(&self) -> Result<Queued> {
+        let Some(own) = self.own()? else {
+            return Ok(Queued { own: None, calls: vec![], kept: HashMap::new(), named: HashMap::new(), named_by_hash: HashMap::new() });
+        };
+        let mut calls = vec![];
+        let mut kept: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut named: HashMap<String, Vec<String>> = HashMap::new();
+        let mut named_by_hash: HashMap<Hash, HashSet<String>> = HashMap::new();
+        for entry in own.names()? {
+            if let Some((_, id)) = parts(&entry) {
+                kept.entry(id.to_string()).or_default().insert(entry.clone());
+                calls.push(entry);
+            } else if let Some(rest) = entry.strip_prefix(NAMED) {
+                if let Some((id, _)) = rest.split_once('-')
+                    && is_id(id)
+                {
+                    named.entry(id.to_string()).or_default().push(entry.clone());
+                }
+                if let Some(hash) = named_hash(&entry) {
+                    named_by_hash.entry(hash).or_default().insert(entry);
+                }
+            }
+        }
+        calls.sort_unstable();
+        Ok(Queued { own: Some(own), calls, kept, named, named_by_hash })
     }
 
     /// If nobody can tell, something may be there.
@@ -96,6 +135,7 @@ impl Later {
 
     /// The id it was asked with, and the call. Nothing if that is no call: an agent can put anything there. It is an
     /// error if it can't be read right now.
+    #[cfg(test)]
     pub fn read(&self, name: &str) -> Result<Option<(String, Kept)>> {
         if parts(name).is_none() {
             return Ok(None);
@@ -131,12 +171,25 @@ impl Later {
     /// After the last call nobody needs the contents either. What a call names that isn't kept is only left if its
     /// program has ended in the middle.
     pub fn clear(&self) {
-        if let Ok(Some(own)) = self.own() {
-            clear_in(&own);
+        let Ok(Some(own)) = self.own() else { return };
+        let Ok(all) = own.written() else { return };
+        if all.iter().any(|(_, name)| parts(name).is_some()) {
+            return;
+        }
+        let cutoff = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|now| i64::try_from(now.as_nanos()).ok())
+            .map(|now| now.saturating_sub(DAY_NANOS));
+        for (at, name) in &all {
+            if !name.starts_with(ASIDE) && (!name.starts_with(NAMED) || cutoff.is_some_and(|cutoff| *at < cutoff)) {
+                own.remove(name);
+            }
         }
     }
 
     /// What is no call any more holds up nothing, and stays until its agent has heard of it.
+    #[cfg(test)]
     pub fn set_aside(&self, name: &str) -> Result<()> {
         Ok(self.own()?.map_or(Ok(()), |own| own.rename(name, &format!("{ASIDE}{name}")))?)
     }
@@ -154,12 +207,90 @@ impl Later {
 
     /// The hub has answered this call, or it is kept here and still needs them.
     pub fn drop_files(&self, id: &str) -> Result<()> {
-        let all = self.all()?;
+        let Some(own) = self.own()? else { return Ok(()) };
+        let all = own.names()?;
         if !all.iter().any(|name| parts(name).is_some_and(|(_, kept)| kept == id)) {
             let its = format!("{NAMED}{id}-");
-            all.iter().filter(|name| name.starts_with(&its)).for_each(|name| self.remove(name));
+            all.iter().filter(|name| name.starts_with(&its)).for_each(|name| own.remove(name));
         }
         Ok(())
+    }
+}
+
+impl Queued {
+    /// The queued calls, oldest first.
+    pub fn names(&self) -> &[String] {
+        &self.calls
+    }
+
+    /// Reads one queued call through the open directory handle.
+    pub fn read(&self, name: &str) -> Result<Option<(String, Kept)>> {
+        let Some(own) = &self.own else { return Ok(None) };
+        read_in(own, name)
+    }
+
+    /// Reads a blob directly by hash, falling back to indexed `named-*` copies without re-listing.
+    pub fn content(&self, hash: Hash) -> Result<Arc<[u8]>> {
+        let Some(own) = &self.own else { return Err(file_gone(hash)) };
+        let name = hash.to_string();
+        let mut unreadable = None;
+        if let Some(data) = read_matching(own, &name, hash, &mut unreadable) {
+            return Ok(data);
+        }
+        if let Some(copies) = self.named_by_hash.get(&hash) {
+            for copy in copies {
+                if let Some(data) = read_matching(own, copy, hash, &mut unreadable) {
+                    return Ok(data);
+                }
+            }
+        }
+        Err(unreadable.map_or_else(|| file_gone(hash), Into::into))
+    }
+
+    pub fn set_aside(&mut self, name: &str) -> Result<()> {
+        if let Some(own) = &self.own {
+            own.rename(name, &format!("{ASIDE}{name}"))?;
+        }
+        self.finish(name);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        if let Some(own) = &self.own {
+            own.remove(name);
+        }
+        self.finish(name);
+    }
+
+    /// Removes any `named-*` attachments known for `id` once no queued call still needs `id`.
+    pub fn drop_files(&mut self, id: &str) {
+        if self.kept.contains_key(id) {
+            return;
+        }
+        let Some(own) = &self.own else { return };
+        let Some(files) = self.named.remove(id) else { return };
+        for name in files {
+            own.remove(&name);
+            if let Some(hash) = named_hash(&name)
+                && let Some(copies) = self.named_by_hash.get_mut(&hash)
+            {
+                copies.remove(&name);
+                if copies.is_empty() {
+                    self.named_by_hash.remove(&hash);
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, name: &str) {
+        if let Some((_, id)) = parts(name)
+            && let Some(calls) = self.kept.get_mut(id)
+        {
+            calls.remove(name);
+            if calls.is_empty() {
+                self.kept.remove(id);
+            }
+        }
     }
 }
 
@@ -196,6 +327,13 @@ fn parts(name: &str) -> Option<(u64, &str)> {
     (number.len() == 20 && is_id(id)).then_some((number.parse().ok()?, id))
 }
 
+/// The content hash at the end of a `named-*` file, if any.
+fn named_hash(name: &str) -> Option<Hash> {
+    let rest = name.strip_prefix(NAMED)?;
+    let start = rest.len().checked_sub(64)?;
+    rest.get(start..)?.parse().ok()
+}
+
 fn file_gone(hash: Hash) -> knujia_core::Error {
     err!("file_gone", "What was to be shown as {hash} isn't here.")
         .status(409)
@@ -228,23 +366,6 @@ fn read_matching(own: &Own, name: &str, hash: Hash, unreadable: &mut Option<io::
         Err(e) => {
             unreadable.get_or_insert(e);
             None
-        }
-    }
-}
-
-fn clear_in(own: &Own) {
-    let Ok(all) = own.written() else { return };
-    if all.iter().any(|(_, name)| parts(name).is_some()) {
-        return;
-    }
-    let cutoff = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|now| i64::try_from(now.as_nanos()).ok())
-        .map(|now| now.saturating_sub(DAY_NANOS));
-    for (at, name) in &all {
-        if !name.starts_with(ASIDE) && (!name.starts_with(NAMED) || cutoff.is_some_and(|cutoff| *at < cutoff)) {
-            own.remove(name);
         }
     }
 }
@@ -512,6 +633,86 @@ mod tests {
     }
 
     #[test]
+    fn queued_replay_reads_content_drops_only_finished_calls_and_preserves_concurrent_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let later = Later::new(dir.path());
+        assert!(later.queued().unwrap().names().is_empty());
+
+        let shared = Hash::of(b"shared-proof");
+        let unique = Hash::of(b"unique-proof");
+        let plain = Hash::of(b"plain-blob");
+        let concurrent = Hash::of(b"concurrent-proof");
+
+        later.add_file(&id(1), shared, b"shared-proof").unwrap();
+        later.add_file(&id(2), shared, b"shared-proof").unwrap();
+        later.add_file(&id(2), unique, b"unique-proof").unwrap();
+        later.add_file(&id(99), shared, b"shared-proof").unwrap();
+
+        later.add(&id(1), &kept(), &HashSet::from([plain]), |_| Ok(b"plain-blob".as_slice().into())).unwrap();
+        // Two queued calls sharing `id(2)` keep `id(2)`'s attachments alive until both finish.
+        later.add(&id(2), &kept(), &HashSet::new(), |_| unreachable!()).unwrap();
+        later.add(&id(2), &kept(), &HashSet::new(), |_| unreachable!()).unwrap();
+        // Call 3 has no attachments and call 4 is corrupt JSON.
+        later.add(&id(3), &kept(), &HashSet::new(), |_| unreachable!()).unwrap();
+        later.add(&id(4), &kept(), &HashSet::new(), |_| unreachable!()).unwrap();
+
+        let place = dir.path().join(PLACE);
+        let corrupt_call = later.names().unwrap()[4].clone();
+        fs::write(place.join(&corrupt_call), "not-json").unwrap();
+        // Hostile `named-*` entries (empty, short, multi-byte UTF-8) must not panic or match valid calls.
+        for hostile in ["named-", "named--x", "named-short-123", &format!("named-{}", "é".repeat(40))] {
+            fs::write(place.join(hostile), b"junk").unwrap();
+        }
+        // Corrupted direct `<shared>` file must still fall back to indexed `named-*-<shared>`.
+        fs::write(place.join(shared.to_string()), b"corrupt").unwrap();
+
+        let mut queued = later.queued().unwrap();
+        let names = queued.names().to_vec();
+        assert_eq!(names.len(), 5);
+        assert_eq!(&*queued.content(plain).unwrap(), b"plain-blob");
+        assert_eq!(&*queued.content(shared).unwrap(), b"shared-proof");
+        assert_eq!(&*queued.content(unique).unwrap(), b"unique-proof");
+
+        // A concurrent `add_file` for a new call arrives mid-replay and must survive replay + clear.
+        later.add_file(&id(100), concurrent, b"concurrent-proof").unwrap();
+
+        // Replay call 1: removes call 1 and ONLY `named-{id(1)}-*`.
+        assert_eq!(queued.read(&names[0]).unwrap().unwrap().0, id(1));
+        queued.remove(&names[0]);
+        queued.drop_files(&id(1));
+        assert!(!place.join(format!("{NAMED}{}-{shared}", id(1))).exists());
+        assert!(place.join(format!("{NAMED}{}-{shared}", id(2))).exists());
+        assert!(place.join(format!("{NAMED}{}-{shared}", id(99))).exists());
+        // Shared content is still readable via `id(2)` / `id(99)` after `id(1)`'s copy was dropped.
+        assert_eq!(&*queued.content(shared).unwrap(), b"shared-proof");
+
+        // Replay first call with `id(2)`: second call with `id(2)` still waits, so attachments stay.
+        queued.remove(&names[1]);
+        queued.drop_files(&id(2));
+        assert!(place.join(format!("{NAMED}{}-{shared}", id(2))).exists());
+        assert!(place.join(format!("{NAMED}{}-{unique}", id(2))).exists());
+
+        // Replay second call with `id(2)`: now `id(2)`'s attachments are removed.
+        queued.remove(&names[2]);
+        queued.drop_files(&id(2));
+        assert!(!place.join(format!("{NAMED}{}-{shared}", id(2))).exists());
+        assert!(!place.join(format!("{NAMED}{}-{unique}", id(2))).exists());
+        assert!(queued.content(unique).unwrap_err().is("file_gone"));
+
+        // Replay call 3 (no attachments) and set aside corrupt call 4.
+        queued.remove(&names[3]);
+        queued.drop_files(&id(3));
+        assert!(queued.read(&names[4]).unwrap().is_none());
+        queued.set_aside(&names[4]).unwrap();
+
+        later.clear();
+        assert!(!place.join(plain.to_string()).exists());
+        assert!(place.join(format!("{ASIDE}{}", names[4])).exists());
+        assert!(place.join(format!("{NAMED}{}-{shared}", id(99))).exists());
+        assert!(place.join(format!("{NAMED}{}-{concurrent}", id(100))).exists());
+    }
+
+    #[test]
     #[ignore]
     fn bench_later_offline_replay() {
         use std::time::Instant;
@@ -526,9 +727,11 @@ mod tests {
                 (Hash::of(&data), data)
             })
             .collect();
+        let expected_bytes: usize = blob_data.iter().map(|(_, d)| d.len()).sum();
         let kept_bytes = serde_json::to_vec(&kept()).unwrap();
 
         let mut content_times = Vec::with_capacity(RUNS);
+        let mut queued_content_times = Vec::with_capacity(RUNS);
         let mut drop_times = Vec::with_capacity(RUNS);
         let mut clear_times = Vec::with_capacity(RUNS);
 
@@ -562,15 +765,26 @@ mod tests {
                 total_bytes += later.content(*hash).unwrap().len();
             }
             let content_ms = t_content.elapsed().as_secs_f64() * 1000.0;
-            assert_eq!(total_bytes, blob_data.iter().map(|(_, d)| d.len()).sum::<usize>());
+            assert_eq!(total_bytes, expected_bytes);
+
+            let queued_ro = later.queued().unwrap();
+            let t_qcontent = Instant::now();
+            let mut queued_bytes = 0usize;
+            for (hash, _) in &blob_data {
+                queued_bytes += queued_ro.content(*hash).unwrap().len();
+            }
+            let queued_content_ms = t_qcontent.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(queued_bytes, expected_bytes);
+            drop(queued_ro);
 
             let t_drop = Instant::now();
-            let names = later.names().unwrap();
+            let mut queued = later.queued().unwrap();
+            let names = queued.names().to_vec();
             assert_eq!(names.len(), CALLS);
             for name in &names {
                 let call_id = parts(name).unwrap().1.to_string();
-                later.remove(name);
-                later.drop_files(&call_id).unwrap();
+                queued.remove(name);
+                queued.drop_files(&call_id);
             }
             let drop_ms = t_drop.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(later.all().unwrap().len(), BLOBS);
@@ -581,13 +795,15 @@ mod tests {
             assert!(later.all().unwrap().is_empty());
 
             eprintln!(
-                "bench_later_offline_replay run {}: content_2000_blobs={:.2} ms, drop_files_50_calls={:.2} ms, clear_2000_blobs={:.2} ms",
+                "bench_later_offline_replay run {}: content_2000_blobs={:.2} ms, queued_content_2000_blobs={:.2} ms, drop_files_50_calls={:.2} ms, clear_2000_blobs={:.2} ms",
                 run + 1,
                 content_ms,
+                queued_content_ms,
                 drop_ms,
                 clear_ms
             );
             content_times.push(content_ms);
+            queued_content_times.push(queued_content_ms);
             drop_times.push(drop_ms);
             clear_times.push(clear_ms);
         }
@@ -597,11 +813,13 @@ mod tests {
             v[v.len() / 2]
         };
         let c = median(&mut content_times);
+        let qc = median(&mut queued_content_times);
         let d = median(&mut drop_times);
         let cl = median(&mut clear_times);
         eprintln!(
-            "bench_later_offline_replay median: content_2000_blobs={c:.2} ms, drop_files_50_calls={d:.2} ms, clear_2000_blobs={cl:.2} ms, total={:.2} ms",
-            c + d + cl
+            "bench_later_offline_replay median: content_2000_blobs={c:.2} ms, queued_content_2000_blobs={qc:.2} ms, drop_files_50_calls={d:.2} ms, clear_2000_blobs={cl:.2} ms, total_direct={:.2} ms, total_queued={:.2} ms",
+            c + d + cl,
+            qc + d + cl
         );
     }
 }
