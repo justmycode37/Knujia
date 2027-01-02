@@ -355,24 +355,61 @@ impl Mirror {
     /// refers to them here afterwards: they are only there to be read with [`Mirror::incoming`].
     pub fn pulls(&self, from: &str, numbers: &[u32]) -> Result<Vec<(u32, String)>> {
         check_address(from)?;
+        if numbers.is_empty() {
+            return Ok(vec![]);
+        }
         let _talking = lock(&self.talking);
-        let name = |n: &u32| format!("refs/knujia/pull/{n}");
-        let get = |numbers: &[u32]| {
-            let refs: Vec<String> = numbers.iter().map(|n| format!("+refs/pull/{n}/head:{}", name(n))).collect();
+        let mut seen = HashSet::with_capacity(numbers.len());
+        let unique: Vec<u32> = numbers.iter().copied().filter(|n| seen.insert(*n)).collect();
+        let get = |batch: &[u32]| {
+            let refs: Vec<String> = batch.iter().map(|n| format!("+refs/pull/{n}/head:refs/knujia/pull/{n}")).collect();
             let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--", from];
             self.far(&self.dir, &args.into_iter().chain(refs.iter().map(String::as_str)).collect::<Vec<_>>(), "fetch", SENDING)
         };
-        // If only one of them is gone, Git gets none.
-        match get(numbers) {
-            Err(error) if error.message.contains("find remote ref") => numbers.iter().for_each(|n| _ = get(&[*n])),
+        // If only one of them is gone, Git gets none; ask once which exist and fetch those in one batch.
+        match get(&unique) {
+            Err(error) if error.message.contains("find remote ref") => {
+                let wanted: Vec<String> = unique.iter().map(|n| format!("refs/pull/{n}/head")).collect();
+                let ls_args: Vec<&str> = ["ls-remote", "--", from].into_iter().chain(wanted.iter().map(String::as_str)).collect();
+                if let Ok(out) = self.far(&self.dir, &ls_args, "reach the other repository", ASKING) {
+                    let present: HashSet<u32> = String::from_utf8_lossy(&out)
+                        .lines()
+                        .filter_map(|line| {
+                            let (_, r) = line.split_once('\t')?;
+                            r.strip_prefix("refs/pull/")?.strip_suffix("/head")?.parse().ok()
+                        })
+                        .collect();
+                    let existing: Vec<u32> = unique.iter().copied().filter(|n| present.contains(n)).collect();
+                    if !existing.is_empty()
+                        && let Err(error) = get(&existing)
+                        && error.message.contains("find remote ref")
+                    {
+                        existing.iter().for_each(|n| _ = get(&[*n]));
+                    }
+                }
+            }
             done => _ = done?,
         }
-        let mut found = vec![];
-        for n in numbers {
-            if let Some(commit) = check(local(&self.dir).args(["rev-parse", "--quiet", "--verify", &name(n)]), "read a name")? {
-                found.push((*n, String::from_utf8_lossy(&commit).trim().to_string()));
-                run(local(&self.dir).args(["update-ref", "-d", &name(n)]), "forget a name")?;
+        let listed = run(local(&self.dir).args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/knujia/pull/"]), "read a name")?;
+        let mut refs: HashMap<u32, String> = HashMap::new();
+        for line in String::from_utf8_lossy(&listed).lines() {
+            if let Some((refname, oid)) = line.split_once(' ')
+                && let Some(n) = refname.strip_prefix("refs/knujia/pull/").and_then(|s| s.parse().ok())
+            {
+                refs.insert(n, oid.to_string());
             }
+        }
+        let mut found = Vec::with_capacity(refs.len().min(numbers.len()));
+        let mut deletes = String::new();
+        use std::fmt::Write as _;
+        for &n in numbers {
+            if let Some(oid) = refs.remove(&n) {
+                found.push((n, oid));
+                _ = writeln!(deletes, "delete refs/knujia/pull/{n}");
+            }
+        }
+        if !deletes.is_empty() {
+            run_with(local(&self.dir).args(["update-ref", "--stdin"]), deletes.as_bytes(), "forget a name")?;
         }
         Ok(found)
     }
