@@ -133,9 +133,8 @@ impl Folder {
         done
     }
 
-    /// Everything else needs the lock. It is gone when it is dropped, or when the process dies, and
-    /// whoever gets it next repairs what was left half done. Fails with `busy` after `wait`.
-    pub fn lock(&self, wait: Duration) -> Result<Locked<'_>> {
+    /// Acquires the exclusive folder lock and index mutex, waiting up to `wait`.
+    fn acquire(&self, wait: Duration) -> Result<(Arc<Own>, Lock, MutexGuard<'_, Index>)> {
         let until = Instant::now() + wait;
         let mut nap = Duration::from_micros(200);
         let own = Arc::new(self.own()?);
@@ -159,6 +158,10 @@ impl Folder {
             *index = Index::default();
             index
         });
+        Ok((own, lock, index))
+    }
+
+    fn open_locked<'a>(&'a self, own: Arc<Own>, lock: Lock, index: MutexGuard<'a, Index>) -> Result<Locked<'a>> {
         let root = disk::open_root(&self.root).map_err(|e| no_directory(&self.root, e))?;
         let mut locked = Locked { folder: self, waits: waits(&self.state, &own)?, taken: vec![], own: own.clone(), index, root, contents: BTreeMap::new(), read_cache: RefCell::default(), unfit: BTreeSet::new(), sent: BTreeMap::new(), unsealed: BTreeSet::new(), opened: Blobs::new(), shut: BTreeSet::new(), kept: None, _lock: lock };
         locked.index.refresh(own).map_err(|e| disk_error(&self.state, e))?;
@@ -166,10 +169,25 @@ impl Folder {
         Ok(locked)
     }
 
-    /// Whether the folder already holds a workspace or non-empty snapshot.
+    /// Everything else needs the lock. It is gone when it is dropped, or when the process dies, and
+    /// whoever gets it next repairs what was left half done. Fails with `busy` after `wait`.
+    pub fn lock(&self, wait: Duration) -> Result<Locked<'_>> {
+        let (own, lock, index) = self.acquire(wait)?;
+        self.open_locked(own, lock, index)
+    }
+
+    /// Whether the folder already holds a workspace or non-empty snapshot, without decoding the
+    /// full file tree from the index. Repairs an interrupted move before answering.
     pub fn has_files(&self, wait: Duration) -> Result<bool> {
-        let locked = self.lock(wait)?;
-        Ok(locked.workspace().is_some() || locked.tree() != *objects::EMPTY_TREE)
+        let (own, lock, mut index) = self.acquire(wait)?;
+        match index.peek_place(&own).map_err(|e| disk_error(&self.state, e))? {
+            None => Ok(false),
+            Some((place, false)) => Ok(place.has_files()),
+            Some((_, true)) => {
+                let locked = self.open_locked(own, lock, index)?;
+                Ok(locked.workspace().is_some() || locked.tree() != *objects::EMPTY_TREE)
+            }
+        }
     }
 }
 
