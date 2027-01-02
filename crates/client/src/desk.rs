@@ -918,13 +918,25 @@ impl Desk {
     }
 }
 
-/// Puts `to` in place using pre-loaded `have` blobs and `fetch` for anything missing.
+/// Matches [`checks::next`]'s batch cap when filtering a miss against pre-loaded blobs.
+const FETCH_LIMIT: usize = 1000;
+
+/// Puts `to` in place, transferring pre-loaded `have` blobs once to the folder without discarding
+/// them on a miss and capping each miss fetch to `FETCH_LIMIT` unique hashes.
 fn put_with(folder: &mut Locked, to: &Move, untold: &[String], mut have: Blobs, fetch: &mut dyn FnMut(&[Hash]) -> Result<Blobs>) -> Result<Put> {
     folder.put(to, untold, &mut |wanted| {
-        if have.contains_key(&wanted[0]) {
+        let Some(&first) = wanted.first() else { return Ok(Blobs::new()) };
+        if have.is_empty() {
+            return fetch(wanted);
+        }
+        if have.contains_key(&first) {
             return Ok(std::mem::take(&mut have));
         }
-        fetch(&wanted.iter().copied().filter(|hash| !have.contains_key(hash)).collect::<Vec<_>>())
+        let mut seen = HashSet::new();
+        let missing: Vec<Hash> = wanted.iter().copied().filter(|hash| !have.contains_key(hash) && seen.insert(*hash)).take(FETCH_LIMIT).collect();
+        let fetched = fetch(&missing)?;
+        have.extend(fetched);
+        Ok(std::mem::take(&mut have))
     })
 }
 
@@ -1054,6 +1066,93 @@ mod tests {
         assert!(err.is("missing_object"), "{err:?}");
     }
 
+    fn assert_single_miss_fetches_once(miss_idx: usize) {
+        let (to, all, list) = build_move(5_001, 32);
+        let missing_hash = list[miss_idx].1;
+        let mut have = Blobs::with_capacity(5_000);
+        for (i, (_, hash, data)) in list.iter().enumerate() {
+            if i != miss_idx {
+                have.insert(*hash, data.clone());
+            }
+        }
+        assert_eq!(have.len(), 5_000);
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        let mut fetch_calls = 0usize;
+        let mut fetched_hashes = Vec::new();
+        let res = put_with(&mut locked, &to, &[], have, &mut |wanted| {
+            fetch_calls += 1;
+            let batch = next(wanted);
+            let mut out = Blobs::with_capacity(batch.len());
+            for hash in batch {
+                fetched_hashes.push(hash);
+                out.insert(hash, all[&hash].clone());
+            }
+            Ok(out)
+        }).unwrap();
+        assert_eq!(res, Put::Done { kept: None }, "miss_idx={miss_idx}");
+        assert_eq!(fetch_calls, 1, "miss_idx={miss_idx}");
+        assert_eq!(fetched_hashes, vec![missing_hash], "miss_idx={miss_idx}");
+        assert_eq!(&std::fs::read(dir.path().join(&list[miss_idx].0)).unwrap()[..], &*list[miss_idx].2);
+        assert_eq!(&std::fs::read(dir.path().join(&list[0].0)).unwrap()[..], &*list[0].2);
+        assert_eq!(&std::fs::read(dir.path().join(&list[5_000].0)).unwrap()[..], &*list[5_000].2);
+    }
+
+    #[test]
+    fn single_miss_at_index_zero_with_5000_cached_blobs_fetches_once() {
+        assert_single_miss_fetches_once(0);
+    }
+
+    #[test]
+    fn single_miss_at_index_500_with_5000_cached_blobs_fetches_once() {
+        assert_single_miss_fetches_once(500);
+    }
+
+    #[test]
+    fn single_miss_past_window_with_5000_cached_blobs_fetches_once() {
+        assert_single_miss_fetches_once(4_800);
+    }
+
+    #[test]
+    fn partial_batch_fetches_never_refetch_preloaded_blobs() {
+        let (to, all, list) = build_move(600, 64);
+        let mut have = Blobs::new();
+        let mut expected_missing = HashSet::new();
+        for (i, (_, hash, data)) in list.iter().enumerate() {
+            if i % 12 == 0 {
+                expected_missing.insert(*hash);
+            } else {
+                have.insert(*hash, data.clone());
+            }
+        }
+        assert_eq!(expected_missing.len(), 50);
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        let mut fetch_calls = 0usize;
+        let mut fetched_hashes = Vec::new();
+        let res = put_with(&mut locked, &to, &[], have, &mut |wanted| {
+            fetch_calls += 1;
+            let mut out = Blobs::new();
+            // Simulate a tight hub response cap returning at most 10 blobs per call.
+            for hash in next(wanted).into_iter().take(10) {
+                fetched_hashes.push(hash);
+                out.insert(hash, all[&hash].clone());
+            }
+            Ok(out)
+        }).unwrap();
+        assert_eq!(res, Put::Done { kept: None });
+        assert_eq!(fetch_calls, 5);
+        assert_eq!(fetched_hashes.len(), 50);
+        assert!(fetched_hashes.iter().all(|h| expected_missing.contains(h)));
+        for (path, _, data) in &list {
+            assert_eq!(&std::fs::read(dir.path().join(path)).unwrap()[..], &**data);
+        }
+    }
+
     #[test]
     #[ignore]
     fn bench_put_mixed_receipts_and_misses() {
@@ -1085,6 +1184,7 @@ mod tests {
                 let mut out = Blobs::new();
                 let mut bytes = 0usize;
                 for hash in batch {
+                    assert!(expected_missing.contains(&hash), "re-fetched pre-loaded blob {hash}");
                     let data = all[&hash].clone();
                     if !out.is_empty() && bytes + data.len() > ALONG {
                         break;
@@ -1097,6 +1197,8 @@ mod tests {
             }).unwrap();
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(res, Put::Done { kept: None });
+            assert_eq!(total_hashes_fetched, 50);
+            assert!(fetch_calls <= 2, "expected at most 2 fetch calls, got {fetch_calls}");
             eprintln!(
                 "bench_put_mixed_receipts_and_misses run {}: {:.2} ms (fetch_calls={}, total_hashes_fetched={})",
                 run + 1,
