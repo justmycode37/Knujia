@@ -1,5 +1,7 @@
 //! What `.gitignore` files say, exactly as Git understands them.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::{Arc, OnceLock};
 
 /// Never worth keeping, or dangerous to share. A project's own file can say otherwise.
@@ -12,30 +14,445 @@ pub const MOST_RULES: usize = 5000;
 /// Path segments kept on the stack before falling back to a heap `Vec`.
 const STACK_SEGS: usize = 128;
 
-/// The rules of one file, on top of those from the directories above it.
+/// Sentinel bucket length marking an empty slot in [`ByteMap`].
+const EMPTY_LEN: u32 = u32::MAX;
+
+#[inline]
+fn mix(a: u64, b: u64) -> u64 {
+    let wide = (a as u128).wrapping_mul(b as u128);
+    (wide as u64) ^ ((wide >> 64) as u64)
+}
+
+/// Per-process random hash secrets shared by every layer so basename and extension hashes are
+/// computed once per lookup while staying immune to HashDoS on hostile `.gitignore` files.
+#[inline]
+fn hash_secrets() -> (u64, u64) {
+    static SECRETS: OnceLock<(u64, u64)> = OnceLock::new();
+    *SECRETS.get_or_init(|| {
+        let state = RandomState::new();
+        let s1 = state.hash_one(0xa076_1d64_78bd_642f_u64) | 1;
+        let s2 = state.hash_one(0xe703_7ed1_a0b4_28db_u64) | 1;
+        (s1, s2)
+    })
+}
+
+#[inline]
+fn read_u32(b: &[u8]) -> u64 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64
+}
+
+#[inline]
+fn read_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[inline]
+fn fast_hash(bytes: &[u8], s1: u64, s2: u64) -> u64 {
+    let len = bytes.len();
+    let mut acc = s1 ^ (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if len <= 16 {
+        let (a, b) = if len >= 8 {
+            (read_u64(&bytes[..8]), read_u64(&bytes[len - 8..]))
+        } else if len >= 4 {
+            (read_u32(&bytes[..4]), read_u32(&bytes[len - 4..]))
+        } else if len > 0 {
+            (((bytes[0] as u64) << 16) | ((bytes[len >> 1] as u64) << 8) | (bytes[len - 1] as u64), 0)
+        } else {
+            (0, 0)
+        };
+        return mix(a ^ acc, b ^ s2);
+    }
+    let mut rem = bytes;
+    while rem.len() > 16 {
+        acc = mix(read_u64(&rem[..8]) ^ acc, read_u64(&rem[8..16]) ^ s2);
+        rem = &rem[16..];
+    }
+    mix(read_u64(&bytes[len - 16..len - 8]) ^ acc, read_u64(&bytes[len - 8..]) ^ s2)
+}
+
+#[derive(Clone, Copy)]
+struct Bucket<V> {
+    hash: u64,
+    start: u32,
+    len: u32,
+    val: V,
+}
+
+/// Flat open-addressed byte-slice map backed by the layer's shared byte arena, avoiding per-key
+/// heap allocations during `Ignore::with` and enabling cross-layer hash reuse during `ignores`.
+struct ByteMap<V> {
+    buckets: Vec<Bucket<V>>,
+    len: usize,
+    /// 256-bit presence filter for the first byte of non-empty keys, skipping probes on quick misses.
+    first_byte: [u64; 4],
+}
+
+impl<V> Default for ByteMap<V> {
+    fn default() -> Self {
+        Self { buckets: Vec::new(), len: 0, first_byte: [0; 4] }
+    }
+}
+
+impl<V: Copy + Default> ByteMap<V> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn may_contain(&self, key: &[u8]) -> bool {
+        !self.buckets.is_empty() && (key.is_empty() || class_has(&self.first_byte, key[0]))
+    }
+
+    #[inline]
+    fn get(&self, arena: &[u8], key: &[u8], hash: u64) -> Option<V> {
+        let cap = self.buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let b = &self.buckets[idx];
+            if b.len == EMPTY_LEN {
+                return None;
+            }
+            if b.hash == hash && b.len as usize == key.len() {
+                let start = b.start as usize;
+                if &arena[start..start + key.len()] == key {
+                    return Some(b.val);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Returns a mutable reference to the value for `key`, inserting `V::default()` if absent, or
+    /// `None` if appending `key` to `arena` would overflow `u32`.
+    fn entry_mut(&mut self, arena: &mut Vec<u8>, key: &[u8], hash: u64) -> Option<&mut V> {
+        if self.buckets.is_empty() {
+            self.grow(8);
+        } else if (self.len + 1) * 10 >= self.buckets.len() * 6 {
+            self.grow(self.buckets.len() * 2);
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let b = &self.buckets[idx];
+            if b.len == EMPTY_LEN {
+                if arena.len().checked_add(key.len())? >= EMPTY_LEN as usize {
+                    return None;
+                }
+                let start = arena.len() as u32;
+                arena.extend_from_slice(key);
+                if let Some(&first) = key.first() {
+                    self.first_byte[(first >> 6) as usize] |= 1u64 << (first & 63);
+                }
+                self.buckets[idx] = Bucket { hash, start, len: key.len() as u32, val: V::default() };
+                self.len += 1;
+                return Some(&mut self.buckets[idx].val);
+            }
+            if b.hash == hash && b.len as usize == key.len() {
+                let start = b.start as usize;
+                if &arena[start..start + key.len()] == key {
+                    return Some(&mut self.buckets[idx].val);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self, new_cap: usize) {
+        let mut next = vec![Bucket { hash: 0, start: 0, len: EMPTY_LEN, val: V::default() }; new_cap];
+        let mask = new_cap - 1;
+        for b in &self.buckets {
+            if b.len == EMPTY_LEN {
+                continue;
+            }
+            let mut idx = (b.hash as usize) & mask;
+            while next[idx].len != EMPTY_LEN {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = *b;
+        }
+        self.buckets = next;
+    }
+}
+
+/// Highest matching rule in a bucket, separated by whether the target is a directory.
+/// Each field packs `(rule_index_1_based << 1) | negated`, with `0` meaning no match, so integer
+/// `max` preserves exact last-match-wins precedence and carries the negation flag in bit 0.
+#[derive(Clone, Copy, Default)]
+struct Match {
+    /// Highest matching rule that applies to both files and directories (`!only_dirs`).
+    any: u32,
+    /// Highest matching rule that applies to directories (always `>= any`).
+    dir: u32,
+}
+
+impl Match {
+    fn record(&mut self, code: u32, only_dirs: bool) {
+        self.dir = self.dir.max(code);
+        if !only_dirs {
+            self.any = self.any.max(code);
+        }
+    }
+
+    #[inline]
+    fn get(self, is_dir: bool) -> u32 {
+        if is_dir { self.dir } else { self.any }
+    }
+}
+
+/// What sits at an indexed basename/extension/trie entry: the highest direct match plus the head of
+/// a descending-rank linked list of complex fallback rules that require this anchor (`0` = none).
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    direct: Match,
+    fallback: u32,
+}
+
+impl Slot {
+    #[inline]
+    fn is_set(self) -> bool {
+        self.direct.dir != 0 || self.fallback != 0
+    }
+}
+
+/// One compressed edge in a [`RadixTrie`]. Storing all edges in a flat arena avoids per-node heap
+/// allocations and keeps node count `<= 2 * rules` even for hostile long patterns.
+struct TrieNode {
+    /// Dispatch byte: first byte of the edge for prefix tries, last byte for suffix tries.
+    key: u8,
+    /// Forward-ordered edge bytes in `RadixTrie::bytes[start..start + len]`.
+    start: u32,
+    len: u32,
+    slot: Slot,
+    /// 1-based node index of the first child (`0` = none).
+    first_child: u32,
+    /// 1-based node index of the next sibling (`0` = none).
+    next_sibling: u32,
+}
+
+impl TrieNode {
+    fn empty() -> Self {
+        Self { key: 0, start: 0, len: 0, slot: Slot::default(), first_child: 0, next_sibling: 0 }
+    }
+}
+
+/// Compact radix trie supporting both prefix (left-to-right) and suffix (right-to-left) matching
+/// with an O(1) root jump table and zero per-node heap allocations.
+#[derive(Default)]
+struct RadixTrie {
+    nodes: Vec<TrieNode>,
+    bytes: Vec<u8>,
+    root: Option<Box<[u32; 256]>>,
+}
+
+impl RadixTrie {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    /// Inserts `key` and returns its mutable [`Slot`], or `None` if the byte pool would overflow `u32`.
+    fn entry(&mut self, mut rem: &[u8], is_suffix: bool) -> Option<&mut Slot> {
+        if self.bytes.len().checked_add(rem.len())? > u32::MAX as usize {
+            return None;
+        }
+        if self.nodes.is_empty() {
+            self.nodes.push(TrieNode::empty());
+            self.root = Some(Box::new([0; 256]));
+        }
+        let mut cur = 0usize;
+        while !rem.is_empty() {
+            let dispatch = if is_suffix { rem[rem.len() - 1] } else { rem[0] };
+            let child = if cur == 0 {
+                self.root.as_ref().expect("root allocated above")[dispatch as usize] as usize
+            } else {
+                let mut c = self.nodes[cur].first_child as usize;
+                while c != 0 && self.nodes[c].key != dispatch {
+                    c = self.nodes[c].next_sibling as usize;
+                }
+                c
+            };
+            if child == 0 {
+                let start = self.bytes.len() as u32;
+                let len = rem.len() as u32;
+                self.bytes.extend_from_slice(rem);
+                let new_idx = self.nodes.len() as u32;
+                let next_sibling = if cur == 0 { 0 } else { self.nodes[cur].first_child };
+                self.nodes.push(TrieNode { key: dispatch, start, len, slot: Slot::default(), first_child: 0, next_sibling });
+                if cur == 0 {
+                    self.root.as_mut().expect("root allocated above")[dispatch as usize] = new_idx;
+                } else {
+                    self.nodes[cur].first_child = new_idx;
+                }
+                return Some(&mut self.nodes[new_idx as usize].slot);
+            }
+
+            let c_start = self.nodes[child].start as usize;
+            let c_len = self.nodes[child].len as usize;
+            let edge = &self.bytes[c_start..c_start + c_len];
+            let common = if is_suffix {
+                rem.iter().rev().zip(edge.iter().rev()).take_while(|(a, b)| a == b).count()
+            } else {
+                rem.iter().zip(edge.iter()).take_while(|(a, b)| a == b).count()
+            };
+
+            if common == c_len {
+                rem = if is_suffix { &rem[..rem.len() - common] } else { &rem[common..] };
+                cur = child;
+                continue;
+            }
+
+            // Split `child` in place so its parent link and `next_sibling` stay untouched.
+            let (shared_start, old_tail_start, old_tail_len, old_tail_key, rem_tail) = if is_suffix {
+                let old_len = c_len - common;
+                (c_start + old_len, c_start, old_len, self.bytes[c_start + old_len - 1], &rem[..rem.len() - common])
+            } else {
+                let old_start = c_start + common;
+                (c_start, old_start, c_len - common, self.bytes[old_start], &rem[common..])
+            };
+
+            let split_idx = self.nodes.len() as u32;
+            let old_slot = self.nodes[child].slot;
+            let old_first = self.nodes[child].first_child;
+            self.nodes.push(TrieNode {
+                key: old_tail_key,
+                start: old_tail_start as u32,
+                len: old_tail_len as u32,
+                slot: old_slot,
+                first_child: old_first,
+                next_sibling: 0,
+            });
+            self.nodes[child].start = shared_start as u32;
+            self.nodes[child].len = common as u32;
+            self.nodes[child].slot = Slot::default();
+            self.nodes[child].first_child = split_idx;
+
+            if rem_tail.is_empty() {
+                return Some(&mut self.nodes[child].slot);
+            }
+            let new_start = self.bytes.len() as u32;
+            let new_len = rem_tail.len() as u32;
+            let new_key = if is_suffix { rem_tail[rem_tail.len() - 1] } else { rem_tail[0] };
+            self.bytes.extend_from_slice(rem_tail);
+            let new_idx = self.nodes.len() as u32;
+            self.nodes.push(TrieNode {
+                key: new_key,
+                start: new_start,
+                len: new_len,
+                slot: Slot::default(),
+                first_child: 0,
+                next_sibling: split_idx,
+            });
+            self.nodes[child].first_child = new_idx;
+            return Some(&mut self.nodes[new_idx as usize].slot);
+        }
+        Some(&mut self.nodes[cur].slot)
+    }
+
+    /// Visits every populated [`Slot`] along the prefix or suffix path matching `rem`.
+    #[inline]
+    fn visit(&self, mut rem: &[u8], is_suffix: bool, mut on_slot: impl FnMut(Slot)) {
+        let Some(root) = self.root.as_deref() else { return };
+        if self.nodes[0].slot.is_set() {
+            on_slot(self.nodes[0].slot);
+        }
+        if rem.is_empty() {
+            return;
+        }
+        let dispatch = if is_suffix { rem[rem.len() - 1] } else { rem[0] };
+        let mut cur = root[dispatch as usize] as usize;
+        while cur != 0 {
+            let node = &self.nodes[cur];
+            let edge = &self.bytes[node.start as usize..node.start as usize + node.len as usize];
+            rem = if is_suffix {
+                let Some(rest) = rem.strip_suffix(edge) else { return };
+                rest
+            } else {
+                let Some(rest) = rem.strip_prefix(edge) else { return };
+                rest
+            };
+            if node.slot.is_set() {
+                on_slot(node.slot);
+            }
+            if rem.is_empty() {
+                return;
+            }
+            let next_byte = if is_suffix { rem[rem.len() - 1] } else { rem[0] };
+            let mut child = node.first_child as usize;
+            cur = 0;
+            while child != 0 {
+                let c = &self.nodes[child];
+                if c.key == next_byte {
+                    cur = child;
+                    break;
+                }
+                child = c.next_sibling as usize;
+            }
+        }
+    }
+}
+
+/// The rules of one file, indexed by pattern shape, on top of those from the directories above it.
 pub struct Ignore {
     above: Option<Arc<Ignore>>,
     /// How much of a path belongs to the directory that the file lies in.
     prefix: usize,
-    rules: Vec<Rule>,
-    /// How many there still can be further down.
+    /// How many rules there still can be further down.
     room: usize,
     /// Some were left out.
     pub is_cut: bool,
+    /// Rules that fit every path (`*`, `**`, `/**`, `**/`, `/**/`).
+    match_all: Match,
+    /// Shared byte arena storing all keys for this layer's `ByteMap`s in one contiguous buffer.
+    arena: Vec<u8>,
+    /// Exact unanchored basenames (`node_modules`, `**/dist`), plus complex rules anchored to an
+    /// exact final segment (`a/**/b`).
+    exact_name: ByteMap<Slot>,
+    /// Unanchored single-dot extensions (`*.log`, `**/*.pyc`), keyed by bytes after the dot, plus
+    /// complex rules ending in `.ext`.
+    exact_ext: ByteMap<Slot>,
+    /// Unanchored `*literal` suffixes with internal dots or no leading dot (`*.min.js`, `*~`),
+    /// plus complex rules anchored on a literal suffix.
+    suffix_trie: RadixTrie,
+    /// Unanchored `literal*` prefixes (`.env.*`, `tmp_*`), plus complex rules anchored on a
+    /// literal prefix.
+    prefix_trie: RadixTrie,
+    /// Anchored exact paths (`/foo`, `a/b/c`, `a//b`).
+    exact_path: ByteMap<Match>,
+    /// Whether `exact_path` contains any multi-segment path (so nested paths can skip it if false).
+    has_multi_exact_path: bool,
+    /// Anchored literal subtrees (`a/**`, `vendor/cache/**`), stored with a trailing `/`.
+    subtree_trie: RadixTrie,
+    /// Multi-segment fallback rules with no literal basename anchor, keyed by exact first segment.
+    fallback_first_seg: ByteMap<u32>,
+    /// Remaining unindexed fallback rules, linked in descending `code` order (`0` = none).
+    fallback_unindexed: u32,
+    /// Arena of complex fallback rules referenced by 1-based linked-list indices.
+    fallbacks: Vec<Fallback>,
 }
 
-struct Rule {
-    parts: Vec<Part>,
-    /// The pattern has a slash, so it counts from its own directory. Others fit a name anywhere.
-    anchored: bool,
-    negated: bool,
+struct Fallback {
+    /// Packed `(rule_index_1_based << 1) | negated`.
+    code: u32,
     only_dirs: bool,
+    /// Next 1-based fallback index in the same anchor bucket (`0` = end), always with smaller `code`.
+    next: u32,
+    kind: FallbackKind,
+}
+
+enum FallbackKind {
+    Single { anchored: bool, pieces: Box<[Piece]> },
+    Multi(Box<[Part]>),
 }
 
 enum Part {
     /// `**`: any number of directories.
     Any,
-    Name(Vec<Piece>),
+    Name(Box<[Piece]>),
 }
 
 /// One step of a file-name glob. Merging consecutive literal bytes and boxing the 256-bit class
@@ -75,74 +492,506 @@ fn with_segments<'a, R>(rel: &'a [u8], run: impl FnOnce(&[&'a [u8]]) -> R) -> R 
 impl Ignore {
     pub fn defaults() -> Arc<Ignore> {
         static BASE: OnceLock<Arc<Ignore>> = OnceLock::new();
-        BASE.get_or_init(|| Arc::new(Ignore {
-            above: None,
-            prefix: 0,
-            rules: parse(DEFAULTS.as_bytes()).collect(),
-            room: MOST_RULES,
-            is_cut: false,
-        })).clone()
+        BASE.get_or_init(|| Arc::new(Ignore::build(None, 0, MOST_RULES, DEFAULTS.as_bytes(), false))).clone()
     }
 
     /// Adds the rules of a file in the directory `dir`, which is "" or ends with a slash.
     pub fn with(self: &Arc<Ignore>, dir: &str, text: &[u8]) -> Arc<Ignore> {
-        let mut all = parse(text);
-        let rules: Vec<Rule> = all.by_ref().take(self.room).collect();
-        Arc::new(Ignore { above: Some(self.clone()), prefix: dir.len(), room: self.room - rules.len(), rules, is_cut: all.next().is_some() })
+        Arc::new(Ignore::build(Some(self.clone()), dir.len(), self.room, text, true))
+    }
+
+    fn build(above: Option<Arc<Ignore>>, prefix: usize, room: usize, text: &[u8], count_room: bool) -> Ignore {
+        let (s1, s2) = hash_secrets();
+        let mut layer = Ignore {
+            above,
+            prefix,
+            room,
+            is_cut: false,
+            match_all: Match::default(),
+            arena: Vec::with_capacity(text.len().min(64 * 1024)),
+            exact_name: ByteMap::default(),
+            exact_ext: ByteMap::default(),
+            suffix_trie: RadixTrie::default(),
+            prefix_trie: RadixTrie::default(),
+            exact_path: ByteMap::default(),
+            has_multi_exact_path: false,
+            subtree_trie: RadixTrie::default(),
+            fallback_first_seg: ByteMap::default(),
+            fallback_unindexed: 0,
+            fallbacks: Vec::new(),
+        };
+        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+        let mut count = 0usize;
+        for line in text.split(|c| *c == b'\n') {
+            let Some(parsed) = parse_line(line) else { continue };
+            if count == room {
+                layer.is_cut = true;
+                break;
+            }
+            let code = ((count as u32 + 1) << 1) | (parsed.negated as u32);
+            layer.insert_parsed(parsed, code, s1, s2);
+            count += 1;
+        }
+        if count_room {
+            layer.room = room - count;
+        }
+        layer
+    }
+
+    fn insert_parsed(&mut self, parsed: Parsed<'_>, code: u32, s1: u64, s2: u64) {
+        let only_dirs = parsed.only_dirs;
+        match parsed.shape {
+            ParsedShape::ExactName(name) => self.record_exact_name(name, code, only_dirs, s1, s2),
+            ParsedShape::ExactPath { path, multi } => self.record_exact_path(path, multi, code, only_dirs, s1, s2),
+            ParsedShape::Suffix(suf) => self.insert_suffix_direct(suf, code, only_dirs, s1, s2),
+            ParsedShape::Prefix(pre) => self.insert_prefix_direct(pre, code, only_dirs),
+            ParsedShape::Subtree(pre_slash) => {
+                if let Some(slot) = self.subtree_trie.entry(pre_slash, false) {
+                    slot.direct.record(code, only_dirs);
+                } else {
+                    let mut parts: Vec<Part> = pre_slash[..pre_slash.len() - 1]
+                        .split(|&c| c == b'/')
+                        .map(|s| Part::Name(if s.is_empty() { Box::new([]) } else { Box::new([Piece::Lit(s.into())]) }))
+                        .collect();
+                    parts.push(Part::Any);
+                    self.push_unindexed(code, only_dirs, FallbackKind::Multi(parts.into_boxed_slice()));
+                }
+            }
+            ParsedShape::General { mut parts, mut anchored } => {
+                // `**/pattern` matches any path whose final segment fits `pattern`.
+                if parts.len() == 2 && matches!(parts[0], Part::Any) && matches!(parts[1], Part::Name(_)) {
+                    let tail = parts.pop().expect("len == 2");
+                    parts.clear();
+                    parts.push(tail);
+                    anchored = false;
+                }
+
+                // Match-all rules (`/**`, `/**/`, `*`, `**`, `**/`).
+                if matches!(parts.as_slice(), [Part::Any])
+                    || (!anchored && matches!(parts.as_slice(), [Part::Name(p)] if matches!(&**p, [Piece::Many])))
+                {
+                    self.match_all.record(code, only_dirs);
+                    return;
+                }
+
+                // Unanchored single-segment rules.
+                if !anchored && parts.len() == 1 {
+                    let Part::Name(pieces) = parts.pop().expect("len == 1") else { return };
+                    match &*pieces {
+                        [] => self.record_exact_name(b"", code, only_dirs, s1, s2),
+                        [Piece::Lit(lit)] => self.record_exact_name(lit, code, only_dirs, s1, s2),
+                        [Piece::Many, Piece::Lit(suf)] => self.insert_suffix_direct(suf, code, only_dirs, s1, s2),
+                        [Piece::Lit(pre), Piece::Many] => self.insert_prefix_direct(pre, code, only_dirs),
+                        _ => self.insert_fallback(code, only_dirs, FallbackKind::Single { anchored: false, pieces }, s1, s2),
+                    }
+                    return;
+                }
+
+                // Anchored exact paths (every segment is literal, possibly empty).
+                if anchored && let Some(joined) = all_literal_path(&parts, false) {
+                    self.record_exact_path(&joined, parts.len() > 1, code, only_dirs, s1, s2);
+                    return;
+                }
+
+                // Anchored literal subtrees (`a/b/**`).
+                if anchored
+                    && parts.len() >= 2
+                    && matches!(parts.last(), Some(Part::Any))
+                    && let Some(joined) = all_literal_path(&parts[..parts.len() - 1], true)
+                    && let Some(slot) = self.subtree_trie.entry(&joined, false)
+                {
+                    slot.direct.record(code, only_dirs);
+                    return;
+                }
+
+                // Complex fallback rule (single-segment anchored or multi-segment).
+                let kind = if parts.len() == 1 {
+                    let Part::Name(pieces) = parts.pop().expect("len == 1") else { return };
+                    FallbackKind::Single { anchored, pieces }
+                } else {
+                    FallbackKind::Multi(parts.into_boxed_slice())
+                };
+                self.insert_fallback(code, only_dirs, kind, s1, s2);
+            }
+        }
+    }
+
+    fn record_exact_name(&mut self, name: &[u8], code: u32, only_dirs: bool, s1: u64, s2: u64) {
+        let hash = fast_hash(name, s1, s2);
+        if let Some(slot) = self.exact_name.entry_mut(&mut self.arena, name, hash) {
+            slot.direct.record(code, only_dirs);
+        } else {
+            let pieces: Box<[Piece]> = if name.is_empty() { Box::new([]) } else { Box::new([Piece::Lit(name.into())]) };
+            self.push_unindexed(code, only_dirs, FallbackKind::Single { anchored: false, pieces });
+        }
+    }
+
+    fn record_exact_path(&mut self, path: &[u8], multi: bool, code: u32, only_dirs: bool, s1: u64, s2: u64) {
+        let hash = fast_hash(path, s1, s2);
+        if let Some(hit) = self.exact_path.entry_mut(&mut self.arena, path, hash) {
+            self.has_multi_exact_path |= multi;
+            hit.record(code, only_dirs);
+        } else if multi {
+            let parts: Vec<Part> = path
+                .split(|&c| c == b'/')
+                .map(|s| Part::Name(if s.is_empty() { Box::new([]) } else { Box::new([Piece::Lit(s.into())]) }))
+                .collect();
+            self.push_unindexed(code, only_dirs, FallbackKind::Multi(parts.into_boxed_slice()));
+        } else {
+            let pieces: Box<[Piece]> = if path.is_empty() { Box::new([]) } else { Box::new([Piece::Lit(path.into())]) };
+            self.push_unindexed(code, only_dirs, FallbackKind::Single { anchored: true, pieces });
+        }
+    }
+
+    fn insert_suffix_direct(&mut self, suf: &[u8], code: u32, only_dirs: bool, s1: u64, s2: u64) {
+        if let Some(ext) = simple_extension(suf) {
+            let hash = fast_hash(ext, s1, s2);
+            if let Some(slot) = self.exact_ext.entry_mut(&mut self.arena, ext, hash) {
+                slot.direct.record(code, only_dirs);
+                return;
+            }
+        } else if let Some(slot) = self.suffix_trie.entry(suf, true) {
+            slot.direct.record(code, only_dirs);
+            return;
+        }
+        let pieces = Box::new([Piece::Many, Piece::Lit(suf.into())]);
+        self.push_unindexed(code, only_dirs, FallbackKind::Single { anchored: false, pieces });
+    }
+
+    fn insert_prefix_direct(&mut self, pre: &[u8], code: u32, only_dirs: bool) {
+        if let Some(slot) = self.prefix_trie.entry(pre, false) {
+            slot.direct.record(code, only_dirs);
+        } else {
+            let pieces = Box::new([Piece::Lit(pre.into()), Piece::Many]);
+            self.push_unindexed(code, only_dirs, FallbackKind::Single { anchored: false, pieces });
+        }
+    }
+
+    fn insert_fallback(&mut self, code: u32, only_dirs: bool, kind: FallbackKind, s1: u64, s2: u64) {
+        let id = self.push_fallback(code, only_dirs, 0, kind);
+        let fb_idx = id as usize - 1;
+        let prev = match &self.fallbacks[fb_idx].kind {
+            FallbackKind::Single { pieces, .. } => {
+                attach_anchor(choose_name_anchor(pieces), id, s1, s2, &mut self.arena, &mut self.exact_name, &mut self.exact_ext, &mut self.prefix_trie, &mut self.suffix_trie, &mut self.fallback_unindexed)
+            }
+            FallbackKind::Multi(parts) => {
+                let anchor = match parts.last() {
+                    Some(Part::Name(pieces)) => choose_name_anchor(pieces),
+                    _ => NameAnchor::None,
+                };
+                if !matches!(anchor, NameAnchor::None) {
+                    attach_anchor(anchor, id, s1, s2, &mut self.arena, &mut self.exact_name, &mut self.exact_ext, &mut self.prefix_trie, &mut self.suffix_trie, &mut self.fallback_unindexed)
+                } else if let Some(Part::Name(first_pieces)) = parts.first()
+                    && let Some(first_lit) = exact_literal(first_pieces)
+                    && let Some(head) = self.fallback_first_seg.entry_mut(&mut self.arena, first_lit, fast_hash(first_lit, s1, s2))
+                {
+                    std::mem::replace(head, id)
+                } else {
+                    std::mem::replace(&mut self.fallback_unindexed, id)
+                }
+            }
+        };
+        self.fallbacks[fb_idx].next = prev;
+    }
+
+    fn push_unindexed(&mut self, code: u32, only_dirs: bool, kind: FallbackKind) {
+        let next = self.fallback_unindexed;
+        let id = self.push_fallback(code, only_dirs, next, kind);
+        self.fallback_unindexed = id;
+    }
+
+    fn push_fallback(&mut self, code: u32, only_dirs: bool, next: u32, kind: FallbackKind) -> u32 {
+        self.fallbacks.push(Fallback { code, only_dirs, next, kind });
+        self.fallbacks.len() as u32
     }
 
     /// The last rule that fits decides, and a file further down comes before one further up.
     pub fn ignores(&self, path: &str, is_dir: bool) -> bool {
+        let (s1, s2) = hash_secrets();
         let bytes = path.as_bytes();
         let last_slash = bytes.iter().rposition(|&b| b == b'/');
         let name = match last_slash {
             Some(i) => &bytes[i + 1..],
             None => bytes,
         };
+        let name_hash = fast_hash(name, s1, s2);
+        let ext = name.iter().rposition(|&b| b == b'.').map(|i| {
+            let ext = &name[i + 1..];
+            (ext, fast_hash(ext, s1, s2))
+        });
         let mut layer = Some(self);
         while let Some(l) = layer {
-            let is_single = last_slash.is_none_or(|i| i < l.prefix);
-            let mut i = l.rules.len();
-            while i > 0 {
-                i -= 1;
-                let r = &l.rules[i];
-                if !is_dir && r.only_dirs {
-                    continue;
-                }
-                if let [Part::Name(pieces)] = r.parts.as_slice() {
-                    if (!r.anchored || is_single) && name_fits(pieces, name) {
-                        return !r.negated;
-                    }
-                    continue;
-                }
-                // First multi-part rule reached: split once on the stack for the rest of the layer.
-                if let Some(negated) = with_segments(&bytes[l.prefix..], |inside| {
-                    l.rules[..=i].iter().rfind(|r| {
-                        if !is_dir && r.only_dirs {
-                            return false;
-                        }
-                        match r.parts.as_slice() {
-                            [Part::Name(pieces)] => (!r.anchored || is_single) && name_fits(pieces, name),
-                            _ => r.fits_multi(inside),
-                        }
-                    }).map(|r| r.negated)
-                }) {
-                    return !negated;
-                }
-                break;
+            if let Some(code) = l.best_match(bytes, last_slash, name, name_hash, ext, is_dir, s1, s2) {
+                return code & 1 == 0;
             }
             layer = l.above.as_deref();
         }
         false
     }
+
+    fn best_match(
+        &self,
+        bytes: &[u8],
+        last_slash: Option<usize>,
+        name: &[u8],
+        name_hash: u64,
+        ext: Option<(&[u8], u64)>,
+        is_dir: bool,
+        s1: u64,
+        s2: u64,
+    ) -> Option<u32> {
+        let mut best = self.match_all.get(is_dir);
+        let is_single = last_slash.is_none_or(|i| i < self.prefix);
+        let rel = bytes.get(self.prefix..).unwrap_or_default();
+
+        let mut pending = [0u32; 8];
+        let mut pending_len = 0usize;
+        let mut pending_extra: Vec<u32> = Vec::new();
+        let mut push_pending = |head: u32| {
+            if head != 0 {
+                if pending_len < pending.len() {
+                    pending[pending_len] = head;
+                    pending_len += 1;
+                } else {
+                    pending_extra.push(head);
+                }
+            }
+        };
+
+        if self.exact_name.may_contain(name)
+            && let Some(slot) = self.exact_name.get(&self.arena, name, name_hash)
+        {
+            best = best.max(slot.direct.get(is_dir));
+            push_pending(slot.fallback);
+        }
+        if let Some((ext, ext_hash)) = ext
+            && self.exact_ext.may_contain(ext)
+            && let Some(slot) = self.exact_ext.get(&self.arena, ext, ext_hash)
+        {
+            best = best.max(slot.direct.get(is_dir));
+            push_pending(slot.fallback);
+        }
+        if !self.prefix_trie.is_empty() {
+            self.prefix_trie.visit(name, false, |slot| {
+                best = best.max(slot.direct.get(is_dir));
+                push_pending(slot.fallback);
+            });
+        }
+        if !self.suffix_trie.is_empty() {
+            self.suffix_trie.visit(name, true, |slot| {
+                best = best.max(slot.direct.get(is_dir));
+                push_pending(slot.fallback);
+            });
+        }
+        if (is_single || self.has_multi_exact_path)
+            && self.exact_path.may_contain(rel)
+            && let Some(hit) = self.exact_path.get(&self.arena, rel, if is_single && rel.len() == name.len() { name_hash } else { fast_hash(rel, s1, s2) })
+        {
+            best = best.max(hit.get(is_dir));
+        }
+        if !is_single && !self.subtree_trie.is_empty() {
+            self.subtree_trie.visit(rel, false, |slot| {
+                best = best.max(slot.direct.get(is_dir));
+            });
+        }
+        if !self.fallback_first_seg.is_empty() {
+            let first = match rel.iter().position(|&b| b == b'/') {
+                Some(i) => &rel[..i],
+                None => rel,
+            };
+            if self.fallback_first_seg.may_contain(first)
+                && let Some(head) = self.fallback_first_seg.get(&self.arena, first, fast_hash(first, s1, s2))
+            {
+                push_pending(head);
+            }
+        }
+        if self.fallback_unindexed != 0 {
+            push_pending(self.fallback_unindexed);
+        }
+
+        if pending_len > 0 {
+            best = self.eval_fallbacks(&pending[..pending_len], &pending_extra, best, rel, is_single, name, is_dir);
+        }
+        (best != 0).then_some(best)
+    }
+
+    /// Walks candidate fallback lists in descending `code` order, splitting `rel` on the stack at
+    /// most once and only when a multi-part rule can actually beat `best`.
+    fn eval_fallbacks(&self, heads: &[u32], extra: &[u32], mut best: u32, rel: &[u8], is_single: bool, name: &[u8], is_dir: bool) -> u32 {
+        let mut need_multi: Option<(usize, u32)> = None;
+        for (list_idx, &head) in heads.iter().chain(extra.iter()).enumerate() {
+            let mut id = head;
+            while id != 0 {
+                let fb = &self.fallbacks[id as usize - 1];
+                if fb.code <= best {
+                    break;
+                }
+                if !is_dir && fb.only_dirs {
+                    id = fb.next;
+                    continue;
+                }
+                match &fb.kind {
+                    FallbackKind::Single { anchored, pieces } => {
+                        if (!*anchored || is_single) && name_fits(pieces, name) {
+                            best = fb.code;
+                            break;
+                        }
+                    }
+                    FallbackKind::Multi(parts) => {
+                        // Filter on the final segment before paying for segment splitting.
+                        if matches!(parts.last(), Some(Part::Name(pieces)) if !name_fits(pieces, name)) {
+                            id = fb.next;
+                            continue;
+                        }
+                        need_multi = Some((list_idx, id));
+                        break;
+                    }
+                }
+                id = fb.next;
+            }
+            if need_multi.is_some() {
+                break;
+            }
+        }
+
+        let Some((start_list, start_id)) = need_multi else { return best };
+        with_segments(rel, |inside| {
+            for (list_idx, &head) in heads.iter().chain(extra.iter()).enumerate().skip(start_list) {
+                let mut id = if list_idx == start_list { start_id } else { head };
+                while id != 0 {
+                    let fb = &self.fallbacks[id as usize - 1];
+                    if fb.code <= best {
+                        break;
+                    }
+                    if !is_dir && fb.only_dirs {
+                        id = fb.next;
+                        continue;
+                    }
+                    let fits = match &fb.kind {
+                        FallbackKind::Single { anchored, pieces } => (!*anchored || is_single) && name_fits(pieces, name),
+                        FallbackKind::Multi(parts) => fits_multi(parts, inside),
+                    };
+                    if fits {
+                        best = fb.code;
+                        break;
+                    }
+                    id = fb.next;
+                }
+            }
+            best
+        })
+    }
 }
 
-impl Rule {
-    fn fits_multi(&self, path: &[&[u8]]) -> bool {
-        let is_any = |part: &Part| matches!(part, Part::Any);
-        // At the end `**` stands for everything inside, but not for the directory itself.
-        rest_parts(&self.parts, path, is_any, |part, seg| matches!(part, Part::Name(pieces) if name_fits(pieces, seg))).is_some_and(<[Part]>::is_empty)
+enum NameAnchor<'a> {
+    None,
+    Exact(&'a [u8]),
+    Ext(&'a [u8]),
+    Prefix(&'a [u8]),
+    Suffix(&'a [u8]),
+}
+
+fn attach_anchor(
+    anchor: NameAnchor<'_>,
+    id: u32,
+    s1: u64,
+    s2: u64,
+    arena: &mut Vec<u8>,
+    exact_name: &mut ByteMap<Slot>,
+    exact_ext: &mut ByteMap<Slot>,
+    prefix_trie: &mut RadixTrie,
+    suffix_trie: &mut RadixTrie,
+    fallback_unindexed: &mut u32,
+) -> u32 {
+    match anchor {
+        NameAnchor::Exact(lit) => {
+            if let Some(slot) = exact_name.entry_mut(arena, lit, fast_hash(lit, s1, s2)) {
+                return std::mem::replace(&mut slot.fallback, id);
+            }
+        }
+        NameAnchor::Ext(ext) => {
+            if let Some(slot) = exact_ext.entry_mut(arena, ext, fast_hash(ext, s1, s2)) {
+                return std::mem::replace(&mut slot.fallback, id);
+            }
+        }
+        NameAnchor::Prefix(pre) => {
+            if let Some(slot) = prefix_trie.entry(pre, false) {
+                return std::mem::replace(&mut slot.fallback, id);
+            }
+        }
+        NameAnchor::Suffix(suf) => {
+            if let Some(slot) = suffix_trie.entry(suf, true) {
+                return std::mem::replace(&mut slot.fallback, id);
+            }
+        }
+        NameAnchor::None => {}
     }
+    std::mem::replace(fallback_unindexed, id)
+}
+
+fn exact_literal(pieces: &[Piece]) -> Option<&[u8]> {
+    match pieces {
+        [] => Some(b""),
+        [Piece::Lit(lit)] => Some(lit),
+        _ => None,
+    }
+}
+
+/// Picks the most selective literal anchor implied by `pieces` (exact name, longer prefix, or suffix).
+fn choose_name_anchor(pieces: &[Piece]) -> NameAnchor<'_> {
+    if let Some(lit) = exact_literal(pieces) {
+        return NameAnchor::Exact(lit);
+    }
+    let pre = match pieces.first() {
+        Some(Piece::Lit(s)) => &**s,
+        _ => b"",
+    };
+    let suf = match pieces.last() {
+        Some(Piece::Lit(s)) => &**s,
+        _ => b"",
+    };
+    if !pre.is_empty() && pre.len() >= suf.len() {
+        NameAnchor::Prefix(pre)
+    } else if !suf.is_empty() {
+        if let Some(ext) = simple_extension(suf) {
+            NameAnchor::Ext(ext)
+        } else {
+            NameAnchor::Suffix(suf)
+        }
+    } else {
+        NameAnchor::None
+    }
+}
+
+fn simple_extension(suf: &[u8]) -> Option<&[u8]> {
+    let ext = suf.strip_prefix(b".")?;
+    (!ext.contains(&b'.')).then_some(ext)
+}
+
+fn all_literal_path(parts: &[Part], trailing_slash: bool) -> Option<Vec<u8>> {
+    let mut total = parts.len().saturating_sub(1) + trailing_slash as usize;
+    for part in parts {
+        let Part::Name(pieces) = part else { return None };
+        total += exact_literal(pieces)?.len();
+    }
+    let mut out = Vec::with_capacity(total);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        let Part::Name(pieces) = part else { return None };
+        out.extend_from_slice(exact_literal(pieces)?);
+    }
+    if trailing_slash {
+        out.push(b'/');
+    }
+    Some(out)
+}
+
+fn fits_multi(parts: &[Part], path: &[&[u8]]) -> bool {
+    let is_any = |part: &Part| matches!(part, Part::Any);
+    // At the end `**` stands for everything inside, but not for the directory itself.
+    rest_parts(parts, path, is_any, |part, seg| matches!(part, Part::Name(pieces) if name_fits(pieces, seg))).is_some_and(<[Part]>::is_empty)
 }
 
 fn class_has(bits: &[u64; 4], c: u8) -> bool {
@@ -234,13 +1083,29 @@ fn rest_parts<'p>(pattern: &'p [Part], text: &[&[u8]], is_wild: impl Fn(&Part) -
     Some(&pattern[p..])
 }
 
-fn parse(text: &[u8]) -> impl Iterator<Item = Rule> {
-    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
-    text.split(|c| *c == b'\n').filter_map(rule)
+struct Parsed<'a> {
+    negated: bool,
+    only_dirs: bool,
+    shape: ParsedShape<'a>,
 }
 
-/// `None` for lines that say nothing, and for patterns that can't fit anything.
-fn rule(line: &[u8]) -> Option<Rule> {
+enum ParsedShape<'a> {
+    ExactName(&'a [u8]),
+    ExactPath { path: &'a [u8], multi: bool },
+    Suffix(&'a [u8]),
+    Prefix(&'a [u8]),
+    Subtree(&'a [u8]),
+    General { parts: Vec<Part>, anchored: bool },
+}
+
+#[inline]
+fn has_glob_byte(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+}
+
+/// `None` for lines that say nothing, and for patterns that can't fit anything. Common literal,
+/// suffix, prefix, and subtree shapes bypass intermediate `Part`/`Piece` allocations.
+fn parse_line(line: &[u8]) -> Option<Parsed<'_>> {
     let mut line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.starts_with(b"#") {
         return None;
@@ -258,6 +1123,34 @@ fn rule(line: &[u8]) -> Option<Rule> {
     line = &line[..line.len() - only_dirs as usize];
     let anchored = line.contains(&b'/');
     line = line.strip_prefix(b"/").unwrap_or(line);
+    if line.is_empty() {
+        return None;
+    }
+
+    // Fast path for the ~85% of rules that need no intermediate Piece/Part allocation.
+    if !has_glob_byte(line) {
+        let shape = if anchored {
+            ParsedShape::ExactPath { path: line, multi: line.contains(&b'/') }
+        } else {
+            ParsedShape::ExactName(line)
+        };
+        return Some(Parsed { negated, only_dirs, shape });
+    }
+    if !anchored && line.len() > 1 {
+        if line[0] == b'*' && !has_glob_byte(&line[1..]) {
+            return Some(Parsed { negated, only_dirs, shape: ParsedShape::Suffix(&line[1..]) });
+        }
+        if line[line.len() - 1] == b'*' && !has_glob_byte(&line[..line.len() - 1]) {
+            return Some(Parsed { negated, only_dirs, shape: ParsedShape::Prefix(&line[..line.len() - 1]) });
+        }
+    }
+    if anchored && line.ends_with(b"/**") {
+        let pre_slash = &line[..line.len() - 2];
+        if !has_glob_byte(pre_slash) {
+            return Some(Parsed { negated, only_dirs, shape: ParsedShape::Subtree(pre_slash) });
+        }
+    }
+
     let mut parts = vec![];
     for part in line.split(|c| *c == b'/') {
         if part.len() > 1 && part.iter().all(|c| *c == b'*') && anchored {
@@ -265,10 +1158,10 @@ fn rule(line: &[u8]) -> Option<Rule> {
                 parts.push(Part::Any);
             }
         } else {
-            parts.push(Part::Name(pieces(part)?));
+            parts.push(Part::Name(pieces(part)?.into_boxed_slice()));
         }
     }
-    (!line.is_empty()).then_some(Rule { parts, anchored, negated, only_dirs })
+    Some(Parsed { negated, only_dirs, shape: ParsedShape::General { parts, anchored } })
 }
 
 fn pieces(mut text: &[u8]) -> Option<Vec<Piece>> {
@@ -388,7 +1281,7 @@ mod tests {
 
     fn ignored(rules: &str, path: &str) -> bool {
         let (path, is_dir) = path.strip_suffix('/').map_or((path, false), |p| (p, true));
-        Arc::new(Ignore { above: None, prefix: 0, rules: parse(rules.as_bytes()).collect(), room: 0, is_cut: false }).ignores(path, is_dir)
+        Ignore::build(None, 0, MOST_RULES, rules.as_bytes(), false).ignores(path, is_dir)
     }
 
     #[test]
