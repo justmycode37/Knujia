@@ -167,6 +167,12 @@ ALTER TABLE invitations ADD COLUMN passkey INTEGER;
 ALTER TABLE projects ADD COLUMN gone INTEGER;
 -- The address of each one that was deleted, by its hash. Folders of it may still be somewhere.
 CREATE TABLE deleted (address BLOB PRIMARY KEY);
+", "
+-- Finding somebody's tokens, their newest agents, and what a token has let in.
+CREATE INDEX IF NOT EXISTS tokens_person_project ON tokens (person, project);
+CREATE INDEX IF NOT EXISTS tokens_person_agents ON tokens (person, id DESC) WHERE project IS NOT NULL;
+CREATE INDEX IF NOT EXISTS passkeys_via ON passkeys (via) WHERE via IS NOT NULL;
+CREATE INDEX IF NOT EXISTS invitations_via ON invitations (via) WHERE via IS NOT NULL;
 "];
 
 tokio::task_local! {
@@ -296,13 +302,83 @@ impl Place {
     }
 }
 
+/// All live tokens in memory, plus per-owner counts and a lazy pass-to-owner index for [`People::knows`].
+struct Tokens {
+    by_hash: HashMap<Hash, Arc<Identity>>,
+    owners: HashMap<String, usize>,
+    passes: Option<(String, HashMap<String, String>)>,
+}
+
+impl Tokens {
+    fn new(by_hash: HashMap<Hash, Arc<Identity>>) -> Self {
+        let mut owners = HashMap::new();
+        for identity in by_hash.values() {
+            *owners.entry(identity.who.owner.clone()).or_insert(0) += 1;
+        }
+        Self { by_hash, owners, passes: None }
+    }
+
+    fn insert(&mut self, hash: Hash, identity: Arc<Identity>, front: Option<&str>) {
+        let owner = identity.who.owner.clone();
+        if let Some(prev) = self.by_hash.insert(hash, identity) {
+            self.dec_owner(&prev.who.owner, front);
+        }
+        let count = self.owners.entry(owner.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1
+            && let Some((cached, map)) = &mut self.passes
+        {
+            if front == Some(cached.as_str()) {
+                map.insert(pass_for(cached, &owner), owner);
+            } else {
+                self.passes = None;
+            }
+        }
+    }
+
+    fn remove(&mut self, hash: &Hash, front: Option<&str>) -> Option<Arc<Identity>> {
+        let removed = self.by_hash.remove(hash)?;
+        self.dec_owner(&removed.who.owner, front);
+        Some(removed)
+    }
+
+    fn dec_owner(&mut self, owner: &str, front: Option<&str>) {
+        let Some(count) = self.owners.get_mut(owner) else { return };
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        self.owners.remove(owner);
+        if let Some((cached, map)) = &mut self.passes {
+            if front == Some(cached.as_str()) {
+                map.remove(&pass_for(cached, owner));
+            } else {
+                self.passes = None;
+            }
+        }
+    }
+
+    fn lookup_pass(&self, front: &str, pass: &str) -> Option<(Option<String>, bool)> {
+        let (cached, map) = self.passes.as_ref()?;
+        (cached == front).then(|| (map.get(pass).cloned(), self.by_hash.is_empty()))
+    }
+
+    fn ensure_passes(&mut self, front: &str) {
+        if self.passes.as_ref().is_some_and(|(cached, _)| cached == front) {
+            return;
+        }
+        let map = self.owners.keys().map(|owner| (pass_for(front, owner), owner.clone())).collect();
+        self.passes = Some((front.into(), map));
+    }
+}
+
 pub struct People {
     db: Db,
     /// Where the copy of it is. Whoever has the lock is alone with it.
     copy: Mutex<PathBuf>,
     /// All of them as they are [`kept`], because every request asks. They change when that is committed, before anybody
     /// else can write.
-    tokens: RwLock<HashMap<Hash, Arc<Identity>>>,
+    tokens: RwLock<Tokens>,
     /// The token of the person whose computer this is.
     pub(crate) own: OnceLock<Hash>,
     /// See [`crate::Hub::origin`].
@@ -327,7 +403,7 @@ impl People {
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
-        Ok(People { db, copy: Mutex::new(copy.into()), tokens: RwLock::new(tokens), own: OnceLock::new(), origin: OnceLock::new(), front: OnceLock::new(), turns: AtomicU64::new(0), out: watch::Sender::new(()) })
+        Ok(People { db, copy: Mutex::new(copy.into()), tokens: RwLock::new(Tokens::new(tokens)), own: OnceLock::new(), origin: OnceLock::new(), front: OnceLock::new(), turns: AtomicU64::new(0), out: watch::Sender::new(()) })
     }
 
     /// If the file is damaged, the last copy takes its place, and without one everybody has to come in
@@ -377,7 +453,7 @@ impl People {
 
     /// By the hash of their token. Everybody here who gets a hash gets this one.
     pub fn by_hash(&self, hash: Hash) -> Option<Arc<Identity>> {
-        self.tokens.read().get(&kept(hash)).cloned()
+        self.tokens.read().by_hash.get(&kept(hash)).cloned()
     }
 
     /// Whose computer this is: whoever was here first. `name` counts only if nobody was.
@@ -443,8 +519,9 @@ impl People {
         self.step(work, |(done, made)| {
             if let Some((hash, identity, old)) = made {
                 let mut tokens = self.tokens.write();
-                old.iter().for_each(|hash| _ = tokens.remove(hash));
-                tokens.insert(hash, Arc::new(identity));
+                let front = self.front.get().map(String::as_str);
+                old.iter().for_each(|hash| _ = tokens.remove(hash, front));
+                tokens.insert(hash, Arc::new(identity), front);
             }
             done
         })
@@ -456,7 +533,7 @@ impl People {
         let Fresh { project, who, by, label, random } = new;
         let token = self.token(&who.owner, label, random);
         let hash = kept(Hash::of(token.as_bytes()));
-        if self.tokens.read().get(&hash).is_some_and(|id| id.who.person && id.who.name == who.name) {
+        if self.tokens.read().by_hash.get(&hash).is_some_and(|id| id.who.person && id.who.name == who.name) {
             return Ok((token, None));
         }
         let (via, passkey) = match *by {
@@ -501,7 +578,7 @@ impl People {
     /// The end of every token that a hub for others gives out. What stands in front of it has the same secret, and sees without asking
     /// us that somebody may wake us up. It opens nothing. A person has one, however many tokens they get, or keep when they are out.
     pub fn pass(&self, person: &str) -> String {
-        self.sealed("wakes", |front| Hash::of_parts(&[b"whose ", front, b" ", person.as_bytes()]).to_string()[..8].into())
+        self.front.get().map_or_else(String::new, |front| format!("_{}", pass_for(front, person)))
     }
 
     /// The same for a code, which stands in an address, and with that in chats and in the memory of browsers: it ends by itself.
@@ -525,9 +602,7 @@ impl People {
 
     fn sealed(&self, kind: &str, begin: impl Fn(&[u8]) -> String) -> String {
         let Some(front) = self.front.get() else { return String::new() };
-        let begin = begin(front.as_bytes());
-        let seal = Hash::of_parts(&[kind.as_bytes(), b" ", front.as_bytes(), b" ", begin.as_bytes()]).to_string();
-        format!("_{begin}{}", &seal[..24])
+        format!("_{}", seal_for(front, kind, &begin(front.as_bytes())))
     }
 
     /// What somebody types on a computer that is connected already to see this hub's site as themselves, wherever they
@@ -538,13 +613,25 @@ impl People {
 
     /// Whether whoever has this pass still has a token.
     pub fn knows(&self, pass: &str) -> bool {
-        let is_of = |person: &str| self.pass(person).strip_prefix('_') == Some(pass);
-        let tokens = self.tokens.read();
-        let person = tokens.values().find(|identity| is_of(&identity.who.owner)).map(|identity| identity.who.owner.clone());
+        let Some(front) = self.front.get() else { return false };
+        if pass.len() != 32 {
+            return false;
+        }
+        let found = self.tokens.read().lookup_pass(front, pass);
+        let (person, is_empty) = match found {
+            Some(found) => found,
+            None => {
+                let mut tokens = self.tokens.write();
+                tokens.ensure_passes(front);
+                tokens.lookup_pass(front, pass).unwrap_or((None, tokens.by_hash.is_empty()))
+            }
+        };
         // The link of the first person is nobody's.
-        let is_first = tokens.is_empty() && !pass.is_empty() && is_of("");
-        drop(tokens);
-        is_first || person.is_some_and(|person| self.belongs(&person))
+        if is_empty {
+            pass_for(front, "") == pass
+        } else {
+            person.is_some_and(|person| self.belongs(&person))
+        }
     }
 
     /// Whether somebody is here for anything. An account stays when its person is sent away from the last project, but what
@@ -579,7 +666,8 @@ impl People {
     pub(crate) fn lock_out<T>(&self, work: impl FnOnce(&Connection) -> Result<(HashSet<Hash>, T)>) -> Result<(Vec<Arc<Identity>>, T)> {
         self.step(work, |(gone, said)| {
             let mut tokens = self.tokens.write();
-            (gone.iter().filter_map(|hash| tokens.remove(hash)).collect(), said)
+            let front = self.front.get().map(String::as_str);
+            (gone.iter().filter_map(|hash| tokens.remove(hash, front)).collect(), said)
         })
     }
 
@@ -810,6 +898,16 @@ impl People {
     }
 }
 
+fn seal_for(front: &str, kind: &str, begin: &str) -> String {
+    let seal = Hash::of_parts(&[kind.as_bytes(), b" ", front.as_bytes(), b" ", begin.as_bytes()]).to_string();
+    format!("{begin}{}", &seal[..24])
+}
+
+fn pass_for(front: &str, person: &str) -> String {
+    let begin = Hash::of_parts(&[b"whose ", front.as_bytes(), b" ", person.as_bytes()]).to_string();
+    seal_for(front, "wakes", &begin[..8])
+}
+
 fn note(db: &Connection, project: i64, agent: &str, person: &str) -> Result<()> {
     db.execute("INSERT OR IGNORE INTO agents (project, name, person) SELECT ?1, ?2, name FROM people WHERE name = ?3", (project, agent, person))?;
     Ok(())
@@ -913,9 +1011,21 @@ pub fn random() -> Result<String> {
 }
 
 #[cfg(test)]
+pub(crate) fn explain_plan(db: &Connection, sql: &str, params: impl rusqlite::Params) -> String {
+    let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    stmt.query_map(params, |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join(" | ")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use knujia_core::wire::SignedOut;
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
 
     fn people(dir: &Path) -> People {
         People::open_or_mend(&dir.join("hub.db"), &dir.join("copy.db")).unwrap()
@@ -932,8 +1042,21 @@ mod tests {
     /// What the file says is what everybody is asked for.
     fn is_the_same_in_memory(people: &People) -> HashSet<Hash> {
         let stored = people.read(|db| hashes(db, "SELECT hash FROM tokens", ())).unwrap();
-        assert_eq!(people.tokens.read().keys().copied().collect::<HashSet<_>>(), stored);
-        for id in people.tokens.read().values() {
+        let tokens = people.tokens.read();
+        assert_eq!(tokens.by_hash.keys().copied().collect::<HashSet<_>>(), stored);
+        let mut expected_owners = HashMap::new();
+        for id in tokens.by_hash.values() {
+            *expected_owners.entry(id.who.owner.clone()).or_insert(0usize) += 1;
+        }
+        assert_eq!(tokens.owners, expected_owners);
+        if let Some((cached_front, map)) = &tokens.passes {
+            assert_eq!(people.front.get().map(String::as_str), Some(cached_front.as_str()));
+            let expected_passes: HashMap<String, String> = expected_owners.keys().map(|owner| (pass_for(cached_front, owner), owner.clone())).collect();
+            assert_eq!(*map, expected_passes);
+        }
+        let ids: Vec<Arc<Identity>> = tokens.by_hash.values().cloned().collect();
+        drop(tokens);
+        for id in ids {
             assert!(id.project.is_none_or(|project| people.has_in(project, &id.who.owner).unwrap()), "{} comes in and can't write", id.who.name);
         }
         stored
@@ -1182,6 +1305,471 @@ mod tests {
         people.sign_out("kim", ours).unwrap_err();
         people.let_in_person("kim", None, "").unwrap_err();
         assert!(people.who(&other).is_some());
-        assert_eq!(people.tokens.read().len(), 2);
+        assert_eq!(people.tokens.read().by_hash.len(), 2);
+    }
+
+    #[test]
+    fn knows_populates_pass_cache_lazily_only_after_front_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people(dir.path());
+        let secret = "0123456789abcdef0123456789abcdef";
+
+        // Freshly opened hub has no pass cache yet.
+        assert!(people.tokens.read().passes.is_none());
+        let kim = people.own("kim", None).unwrap();
+        assert_eq!(people.tokens.read().owners.get("kim"), Some(&1));
+        assert!(people.tokens.read().passes.is_none());
+
+        // Calling `knows` before `front` is set does not build any cache.
+        assert!(!people.knows(&pass_for(secret, "kim")));
+        assert!(people.tokens.read().passes.is_none());
+
+        // Setting `front` leaves cache lazy until first `knows` call.
+        _ = people.front.set(secret.into());
+        assert!(people.tokens.read().passes.is_none());
+
+        // First `knows` builds the cache keyed by `front`.
+        let kim_pass = pass_for(secret, "kim");
+        assert!(people.knows(&kim_pass));
+        assert_eq!(people.tokens.read().passes.as_ref().map(|(f, m)| (f.as_str(), m.len())), Some((secret, 1)));
+
+        // Subsequent 1 -> 2 -> 1 -> 0 updates maintain the cache in place.
+        let kim_2 = people.let_in_person("kim", None, "").unwrap();
+        assert_eq!(people.tokens.read().owners.get("kim"), Some(&2));
+        assert!(people.tokens.read().passes.as_ref().is_some_and(|(_, m)| m.get(&kim_pass).map(String::as_str) == Some("kim")));
+        people.forget(Hash::of(kim_2.as_bytes())).unwrap();
+        assert_eq!(people.tokens.read().owners.get("kim"), Some(&1));
+        assert!(people.knows(&kim_pass));
+        people.forget(Hash::of(kim.as_bytes())).unwrap();
+        assert!(!people.tokens.read().owners.contains_key("kim"));
+        assert!(people.tokens.read().passes.as_ref().is_some_and(|(_, m)| !m.contains_key(&kim_pass)));
+        assert!(!people.knows(&kim_pass));
+        is_the_same_in_memory(&people);
+    }
+
+    #[test]
+    fn knows_handles_front_lifecycle_and_first_person_bootstrap() {
+        let secret = "0123456789abcdef0123456789abcdef";
+
+        // Before `front` is set, `knows` always returns false even with active tokens.
+        let dir = tempfile::tempdir().unwrap();
+        let people = people(dir.path());
+        assert!(!people.knows(""));
+        assert!(!people.knows("0123456789abcdef0123456789abcdef"));
+        let kim_token = people.own("kim", None).unwrap();
+        assert!(!people.knows(""));
+        assert!(!people.knows(&kim_token));
+
+        // Setting `front` afterwards must serve valid passes without stale pre-front state.
+        _ = people.front.set(secret.into());
+        let kim_pass = people.pass("kim").strip_prefix('_').unwrap().to_string();
+        let first_pass = people.pass("").strip_prefix('_').unwrap().to_string();
+        let nobody_pass = people.pass("nobody").strip_prefix('_').unwrap().to_string();
+        assert!(people.knows(&kim_pass));
+        assert!(!people.knows(&first_pass), "non-empty hub rejects bootstrap pass");
+        assert!(!people.knows(&nobody_pass));
+        assert!(!people.knows(""));
+        assert!(!people.knows("short"));
+
+        // Fresh empty hub with `front` set accepts only the bootstrap pass until a token exists.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty = self::people(empty_dir.path());
+        _ = empty.front.set(secret.into());
+        assert!(empty.knows(&first_pass));
+        assert!(!empty.knows(""));
+        assert!(!empty.knows(&kim_pass));
+        assert!(!empty.knows(&nobody_pass));
+
+        empty.own("kim", None).unwrap();
+        assert!(!empty.knows(&first_pass));
+        assert!(empty.knows(&kim_pass));
+        is_the_same_in_memory(&empty);
+    }
+
+    #[test]
+    fn knows_tracks_owner_token_transitions_membership_and_evictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people(dir.path());
+        _ = people.origin.set("https://hub.example".into());
+        _ = people.front.set("0123456789abcdef0123456789abcdef".into());
+        let kim = people.own("kim", None).unwrap();
+        let kim_hash = Hash::of(kim.as_bytes());
+        people.write(|db| ["ben", "eve"].iter().try_for_each(|name| add_person(db, name))).unwrap();
+        let site = begin(&people, "kim", "site");
+        people.write(|db| {
+            put_in(db, site.id, "ben", Some("kim"))?;
+            put_in(db, site.id, "eve", Some("kim"))
+        }).unwrap();
+
+        let pass_of = |name: &str| people.pass(name).strip_prefix('_').unwrap().to_string();
+        let (kim_pass, ben_pass, eve_pass) = (pass_of("kim"), pass_of("ben"), pass_of("eve"));
+
+        // Warm the cache while ben and eve have 0 tokens.
+        assert!(people.knows(&kim_pass));
+        assert!(!people.knows(&ben_pass));
+        assert!(!people.knows(&eve_pass));
+
+        // 0 -> 1 -> 2 -> 3 for ben (computer, agent, browser).
+        let ben_pc = people.let_in_person("ben", None, "").unwrap();
+        let ben_pc_hash = Hash::of(ben_pc.as_bytes());
+        assert!(people.knows(&ben_pass));
+
+        let ben_agent = people.let_in(site.id, &agent("bob", "ben"), ben_pc_hash).unwrap();
+        assert!(people.who(&ben_agent).is_some());
+        assert!(people.knows(&ben_pass));
+
+        let ben_browser = people.let_in_person("ben", Some(kept(ben_pc_hash)), &format!("{BROWSER}Mac")).unwrap();
+        let ben_browser_hash = Hash::of(ben_browser.as_bytes());
+        assert!(people.knows(&ben_pass));
+        is_the_same_in_memory(&people);
+
+        // Sending ben away removes agent token (3 -> 2) and membership, so `belongs("ben")` is false.
+        people.send_away(&site, "ben").unwrap();
+        assert!(!people.knows(&ben_pass));
+        is_the_same_in_memory(&people);
+
+        // Re-adding membership restores `knows` without re-adding a token (ben still has 2 tokens).
+        people.write(|db| put_in(db, site.id, "ben", Some("kim"))).unwrap();
+        assert!(people.knows(&ben_pass));
+
+        // Browser leaves (2 -> 1): still known.
+        people.leave("ben", ben_browser_hash).unwrap();
+        assert!(people.knows(&ben_pass));
+        is_the_same_in_memory(&people);
+
+        // Forgetting last token (1 -> 0): no longer known even though still a member.
+        people.forget(ben_pc_hash).unwrap();
+        assert!(!people.knows(&ben_pass));
+        is_the_same_in_memory(&people);
+
+        // 0 -> 1 again after hitting 0.
+        people.let_in_person("ben", None, "").unwrap();
+        assert!(people.knows(&ben_pass));
+        is_the_same_in_memory(&people);
+
+        // Multi-token lock_out via `sign_out` (3 -> 1) and `shut` (1 -> 0) for eve (with a sure passkey).
+        people.write(|db| Ok(db.execute("INSERT INTO passkeys (name, person, key, label, at, since) VALUES (X'ee', 'eve', X'01', 'Touch ID', 1, 1)", ())?)).unwrap();
+        let eve_1 = people.let_in_person("eve", None, "").unwrap();
+        let eve_1_hash = Hash::of(eve_1.as_bytes());
+        let eve_2 = people.let_in_person("eve", Some(kept(eve_1_hash)), "").unwrap();
+        let eve_2_hash = Hash::of(eve_2.as_bytes());
+        people.let_in(site.id, &agent("eva", "eve"), eve_2_hash).unwrap();
+        assert!(people.knows(&eve_pass));
+
+        people.sign_out("eve", eve_1_hash).unwrap();
+        assert!(people.knows(&eve_pass));
+        is_the_same_in_memory(&people);
+
+        let eve_1_id = people.who(&eve_1).unwrap().id;
+        people.shut("eve", "computer", eve_1_id, kim_hash, None).unwrap();
+        assert!(!people.knows(&eve_pass));
+        is_the_same_in_memory(&people);
+
+        // Agent eviction at `MOST_AGENTS` keeps kim known and memory consistent.
+        for i in 0..(MOST_AGENTS + 5) {
+            people.let_in(site.id, &agent(&format!("bot-{i}"), "kim"), kim_hash).unwrap();
+        }
+        assert!(people.knows(&kim_pass));
+        is_the_same_in_memory(&people);
+    }
+
+    #[test]
+    fn knows_stays_in_sync_when_a_write_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people(dir.path());
+        _ = people.origin.set("https://hub.example".into());
+        _ = people.front.set("0123456789abcdef0123456789abcdef".into());
+        let kim = people.own("kim", None).unwrap();
+        let kim_hash = Hash::of(kim.as_bytes());
+        people.write(|db| add_person(db, "ben")).unwrap();
+        let site = begin(&people, "kim", "site");
+        people.write(|db| put_in(db, site.id, "ben", Some("kim"))).unwrap();
+
+        let kim_pass = people.pass("kim").strip_prefix('_').unwrap().to_string();
+        let ben_pass = people.pass("ben").strip_prefix('_').unwrap().to_string();
+        assert!(people.knows(&kim_pass));
+        assert!(!people.knows(&ben_pass));
+
+        people.write(|db| Ok(db.execute_batch(
+            "CREATE TABLE room (id INTEGER PRIMARY KEY); CREATE TABLE late (id INTEGER REFERENCES room DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER out AFTER DELETE ON tokens BEGIN INSERT INTO late VALUES (1); END;
+             CREATE TRIGGER in_ AFTER INSERT ON tokens BEGIN INSERT INTO late VALUES (1); END;",
+        )?)).unwrap();
+
+        people.let_in_person("ben", None, "").unwrap_err();
+        people.forget(kim_hash).unwrap_err();
+        assert!(people.knows(&kim_pass));
+        assert!(!people.knows(&ben_pass));
+        is_the_same_in_memory(&people);
+    }
+
+    #[test]
+    fn an_older_hub_db_migrates_cleanly_to_latest_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let old = Db::open(&path, &STEPS[..13]).unwrap();
+        let hash = |s: &str| kept(Hash::of(s.as_bytes()));
+        old.write(|db| {
+            db.execute_batch(
+                "INSERT INTO people VALUES ('kim', 1), ('ben', 2);
+                 INSERT INTO projects (id, owner, name, file, at) VALUES (1, 'kim', 'site', 'site', 1);
+                 INSERT INTO members (project, person, at) VALUES (1, 'kim', 1), (1, 'ben', 2);",
+            )?;
+            db.execute("INSERT INTO tokens (hash, person, project, label, at) VALUES (?1, 'kim', NULL, 'mac', 1)", (hash("kim-pc"),))?;
+            db.execute("INSERT INTO tokens (hash, person, project, agent, via, at) VALUES (?1, 'kim', 1, 'ann', ?2, 2)", (hash("ann"), hash("kim-pc")))?;
+            db.execute("INSERT INTO passkeys (name, person, key, via, label, at, since) VALUES (X'01', 'kim', X'02', ?1, 'key', 1, 1)", (hash("kim-pc"),))?;
+            db.execute("INSERT INTO invitations (hash, via, project, inviter, at, until) VALUES (?1, ?2, 1, 'kim', 1, 9999999999999)", (hash("inv"), hash("kim-pc")))?;
+            Ok(())
+        }).unwrap();
+        drop(old);
+
+        let migrated = people(dir.path());
+        _ = migrated.front.set("0123456789abcdef0123456789abcdef".into());
+        let kim_pass = migrated.pass("kim").strip_prefix('_').unwrap().to_string();
+        let ben_pass = migrated.pass("ben").strip_prefix('_').unwrap().to_string();
+        assert!(migrated.knows(&kim_pass));
+        assert!(!migrated.knows(&ben_pass));
+        assert!(migrated.has_in(1, "kim").unwrap());
+        assert_eq!(migrated.ways_in("kim").unwrap().len(), 3);
+        let indexes: BTreeSet<String> = migrated
+            .read(|db| {
+                let mut stmt = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
+                Ok(stmt.query_map((), |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        for expected in ["tokens_person_project", "tokens_person_agents", "passkeys_via", "invitations_via"] {
+            assert!(indexes.contains(expected), "missing migrated index {expected}: {indexes:?}");
+        }
+        is_the_same_in_memory(&migrated);
+    }
+
+    #[test]
+    fn people_auth_queries_use_indexes_without_full_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let (people, evict_raw, evict_pid, _) = seed_multi_user_hub(dir.path(), 5, 20);
+        let via = kept(evict_raw);
+        people
+            .read(|db| {
+                let make_count = explain_plan(db, "SELECT count(*) FROM tokens WHERE person = ?1 AND project IS NULL", ("u-evict",));
+                assert!(make_count.contains("tokens_person_project"), "make count: {make_count}");
+                assert!(!make_count.contains("SCAN tokens"), "make count: {make_count}");
+
+                let make_evict = explain_plan(
+                    db,
+                    "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE person = ?1 AND project IS NOT NULL ORDER BY id DESC LIMIT -1 OFFSET ?2) RETURNING hash",
+                    ("u-evict", MOST_AGENTS),
+                );
+                assert!(make_evict.contains("tokens_person_agents"), "make evict: {make_evict}");
+                assert!(!make_evict.contains("SCAN tokens"), "make evict: {make_evict}");
+                assert!(!make_evict.contains("TEMP B-TREE"), "make evict: {make_evict}");
+
+                let has_in = explain_plan(db, "SELECT 1 FROM tokens WHERE person = ?2 AND project = ?1 LIMIT 1", (evict_pid, "u-last"));
+                assert!(has_in.contains("tokens_person_project"), "has_in: {has_in}");
+                assert!(!has_in.contains("SCAN tokens"), "has_in: {has_in}");
+
+                let send_away = explain_plan(db, "DELETE FROM tokens WHERE project = ?1 AND person = ?2 RETURNING hash", (evict_pid, "u-evict"));
+                assert!(send_away.contains("tokens_person_project"), "send_away: {send_away}");
+                assert!(!send_away.contains("SCAN tokens"), "send_away: {send_away}");
+
+                let forget_tokens = explain_plan(db, "UPDATE tokens SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1 AND project IS NULL", (via,));
+                assert!(forget_tokens.contains("tokens_via"), "forget tokens: {forget_tokens}");
+                assert!(!forget_tokens.contains("SCAN tokens"), "forget tokens: {forget_tokens}");
+
+                let forget_passkeys = explain_plan(db, "UPDATE passkeys SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1", (via,));
+                assert!(forget_passkeys.contains("passkeys_via"), "forget passkeys: {forget_passkeys}");
+                assert!(!forget_passkeys.contains("SCAN passkeys"), "forget passkeys: {forget_passkeys}");
+
+                let forget_inv = explain_plan(db, "UPDATE invitations SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1", (via,));
+                assert!(forget_inv.contains("invitations_via"), "forget invitations: {forget_inv}");
+                assert!(!forget_inv.contains("SCAN invitations"), "forget invitations: {forget_inv}");
+
+                let forget_del = explain_plan(db, "DELETE FROM tokens WHERE hash = ?1 AND project IS NULL OR via = ?1 AND project IS NOT NULL RETURNING hash", (via,));
+                assert!(forget_del.contains("tokens_via"), "forget delete: {forget_del}");
+                assert!(!forget_del.contains("SCAN tokens"), "forget delete: {forget_del}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Seeds a 50k-token multi-user hub for benchmarks and query-plan inspection.
+    fn seed_multi_user_hub(dir: &Path, users: usize, tokens_per_user: usize) -> (People, Hash, i64, i64) {
+        let people = people(dir);
+        let secret = "0123456789abcdef0123456789abcdef";
+        _ = people.origin.set("https://hub.example".into());
+        _ = people.front.set(secret.into());
+
+        let base_at = now();
+        let mut evict_person_raw = Hash::of(b"");
+        let mut evict_project_id = 0;
+        let mut other_project_id = 0;
+
+        people.write(|db| {
+            let mut ins_person = db.prepare("INSERT INTO people (name, at) VALUES (?1, ?2)")?;
+            let mut ins_project = db.prepare("INSERT INTO projects (id, owner, name, file, at) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            let mut ins_member = db.prepare("INSERT INTO members (project, person, at) VALUES (?1, ?2, ?3)")?;
+            let mut ins_token = db.prepare("INSERT INTO tokens (hash, person, project, agent, label, via, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+            let mut ins_passkey = db.prepare("INSERT INTO passkeys (name, person, key, via, label, at, since) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+            let mut ins_inv = db.prepare("INSERT INTO invitations (hash, via, project, inviter, at, until) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+
+            for u in 0..users {
+                let name = format!("u{u:03}");
+                let pid = (u as i64) + 1;
+                if u == 0 {
+                    other_project_id = pid;
+                }
+                ins_person.execute((&name, base_at + u as i64))?;
+                ins_project.execute((pid, &name, "site", &format!("site-{u}"), base_at + u as i64))?;
+                ins_member.execute((pid, &name, base_at + u as i64))?;
+
+                let raw = Hash::of(format!("tok-{name}-pc").as_bytes());
+                let via = kept(raw);
+                ins_token.execute((via, &name, None::<i64>, None::<&str>, "mac", None::<Hash>, base_at + u as i64))?;
+                for a in 1..tokens_per_user {
+                    let h = kept(Hash::of(format!("tok-{name}-a{a}").as_bytes()));
+                    ins_token.execute((h, &name, Some(pid), Some(format!("a{a}")), "", Some(via), base_at + a as i64))?;
+                }
+                for k in 0..5 {
+                    let pk_name = format!("pk-{name}-{k}").into_bytes();
+                    ins_passkey.execute((&pk_name, &name, b"key".as_slice(), Some(via), "Touch ID", base_at + k as i64, base_at + k as i64))?;
+                }
+                for i in 0..10 {
+                    let inv_h = Hash::of(format!("inv-{name}-{i}").as_bytes());
+                    ins_inv.execute((inv_h, Some(via), pid, &name, base_at + i as i64, base_at + 7 * 86_400_000))?;
+                }
+            }
+
+            // Dedicated single-token user for worst-case `knows` hit & `has_in` / `ways_in`.
+            let last_pid = (users as i64) + 1;
+            ins_person.execute(("u-last", base_at + 10_000))?;
+            ins_project.execute((last_pid, "u-last", "site", "site-last", base_at + 10_000))?;
+            ins_member.execute((last_pid, "u-last", base_at + 10_000))?;
+            let last_via = kept(Hash::of(b"tok-u-last-pc"));
+            ins_token.execute((last_via, "u-last", None::<i64>, None::<&str>, "mac", None::<Hash>, base_at + 10_000))?;
+            for k in 0..2 {
+                ins_passkey.execute((format!("pk-last-{k}").into_bytes(), "u-last", b"key".as_slice(), Some(last_via), "Touch ID", base_at + k, base_at + k))?;
+                ins_inv.execute((Hash::of(format!("inv-last-{k}").as_bytes()), Some(last_via), last_pid, "u-last", base_at + k, base_at + 7 * 86_400_000))?;
+            }
+
+            // Dedicated user at exact `MOST_AGENTS` for steady-state eviction in `make`.
+            evict_project_id = (users as i64) + 2;
+            ins_person.execute(("u-evict", base_at + 10_001))?;
+            ins_project.execute((evict_project_id, "u-evict", "site", "site-evict", base_at + 10_001))?;
+            ins_member.execute((evict_project_id, "u-evict", base_at + 10_001))?;
+            evict_person_raw = Hash::of(b"tok-u-evict-pc");
+            let evict_via = kept(evict_person_raw);
+            ins_token.execute((evict_via, "u-evict", None::<i64>, None::<&str>, "mac", None::<Hash>, base_at + 10_001))?;
+            for a in 0..MOST_AGENTS {
+                let h = kept(Hash::of(format!("tok-u-evict-a{a}").as_bytes()));
+                ins_token.execute((h, "u-evict", Some(evict_project_id), Some(format!("a{a}")), "", Some(evict_via), base_at + a))?;
+            }
+            Ok(())
+        }).unwrap();
+        drop(people);
+
+        let reopened = self::people(dir);
+        _ = reopened.origin.set("https://hub.example".into());
+        _ = reopened.front.set(secret.into());
+        (reopened, evict_person_raw, evict_project_id, other_project_id)
+    }
+
+    fn median_ns(runs: usize, max_iters: usize, mut f: impl FnMut()) -> (f64, usize) {
+        let mut iters = 1usize;
+        loop {
+            let t = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            if t.elapsed() >= Duration::from_millis(15) || iters >= max_iters {
+                break;
+            }
+            iters = (iters * 4).min(max_iters);
+        }
+        let mut samples = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            samples.push(t.elapsed().as_nanos() as f64 / iters as f64);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        (samples[runs / 2], iters)
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_auth_query_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let (people, evict_raw, evict_pid, _) = seed_multi_user_hub(dir.path(), 5, 20);
+        let via = kept(evict_raw);
+        let queries: Vec<(&str, String)> = people.read(|db| {
+            Ok(vec![
+                ("people::make count person", explain_plan(db, "SELECT count(*) FROM tokens WHERE person = ?1 AND project IS NULL", ("u-evict",))),
+                ("people::make agent eviction", explain_plan(db, "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE person = ?1 AND project IS NOT NULL ORDER BY id DESC LIMIT -1 OFFSET ?2) RETURNING hash", ("u-evict", MOST_AGENTS))),
+                ("people::has_in", explain_plan(db, "SELECT 1 FROM tokens WHERE person = ?2 AND project = ?1 LIMIT 1", (evict_pid, "u-last"))),
+                ("people::send_away", explain_plan(db, "DELETE FROM tokens WHERE project = ?1 AND person = ?2 RETURNING hash", (evict_pid, "u-evict"))),
+                ("people::forget update tokens", explain_plan(db, "UPDATE tokens SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1 AND project IS NULL", (via,))),
+                ("people::forget update passkeys", explain_plan(db, "UPDATE passkeys SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1", (via,))),
+                ("people::forget update invitations", explain_plan(db, "UPDATE invitations SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1", (via,))),
+                ("people::forget delete tokens", explain_plan(db, "DELETE FROM tokens WHERE hash = ?1 AND project IS NULL OR via = ?1 AND project IS NOT NULL RETURNING hash", (via,))),
+                ("guests::ways_in", explain_plan(db, "SELECT 0, id, label, at, at, NULL, NULL, NULL, 0 FROM tokens WHERE person = ?1 AND project IS NULL UNION ALL SELECT 1, k.id, k.label, k.at, k.since, NULL, t.id, t.label, 0 FROM passkeys k LEFT JOIN tokens t ON t.hash = k.via WHERE k.person = ?1 UNION ALL SELECT 2, i.id, p.owner || '/' || p.name, i.at, i.until, i.guest, NULL, NULL, EXISTS (SELECT 1 FROM members WHERE project = i.project AND person = i.guest) FROM invitations i JOIN projects p ON p.id = i.project AND p.gone IS NULL WHERE i.inviter = ?1 AND (i.guest IS NOT NULL OR i.until > ?2) ORDER BY 4 DESC, 1, 2 DESC", ("u-last", now()))),
+                ("guests::sign_out computers", explain_plan(db, "SELECT hash FROM tokens WHERE person = ?1 AND project IS NULL AND (?2 IS NULL OR via IN (?2, ?3))", ("u-last", None::<Hash>, via))),
+                ("guests::sign_out left", explain_plan(db, "SELECT hash FROM tokens WHERE person = ?1 AND project IS NULL", ("u-last",))),
+                ("guests::leave has_another", explain_plan(db, "SELECT EXISTS (SELECT 1 FROM passkeys WHERE person = ?1) OR EXISTS (SELECT 1 FROM tokens WHERE person = ?1 AND project IS NULL AND hash <> ?2)", ("u-last", via))),
+                ("guests::lost passkeys via", explain_plan(db, "SELECT id FROM passkeys WHERE via = ?1 AND NOT (since = at OR at <= ?2)", (via, now()))),
+                ("guests::take_away delete inv", explain_plan(db, "DELETE FROM invitations WHERE guest IS NULL AND via = ?1", (via,))),
+                ("guests::take_away select inv", explain_plan(db, "SELECT i.id, i.guest, p.owner || '/' || p.name FROM invitations i JOIN projects p ON p.id = i.project JOIN members m ON m.project = i.project AND m.person = i.guest WHERE i.via = ?1", (via,))),
+            ])
+        }).unwrap();
+        for (name, plan) in queries {
+            println!("EQP [{name}]: {plan}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_people_and_guests_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let (people, evict_raw, evict_pid, other_pid) = seed_multi_user_hub(dir.path(), 100, 500);
+        let total_tokens = people.tokens.read().by_hash.len();
+        let miss_pass = people.pass("nobody-at-all").strip_prefix('_').unwrap().to_string();
+        let hit_pass = people.pass("u-last").strip_prefix('_').unwrap().to_string();
+
+        // Warm once before steady-state measurement.
+        assert!(!people.knows(&miss_pass));
+        assert!(people.knows(&hit_pass));
+
+        let (miss_ns, miss_iters) = median_ns(5, 200_000, || {
+            assert!(!black_box(people.knows(black_box(&miss_pass))));
+        });
+        let (hit_ns, hit_iters) = median_ns(5, 20_000, || {
+            assert!(black_box(people.knows(black_box(&hit_pass))));
+        });
+        let mut seq = 0u64;
+        let (make_ns, make_iters) = median_ns(5, 50, || {
+            seq += 1;
+            let caller = agent(&format!("bench-{seq}"), "u-evict");
+            let tok = people.let_in(evict_pid, &caller, evict_raw).unwrap();
+            black_box(tok);
+        });
+        let (has_in_ns, has_in_iters) = median_ns(5, 10_000, || {
+            assert!(!black_box(people.has_in(other_pid, "u-last").unwrap()));
+        });
+        let (ways_in_ns, ways_in_iters) = median_ns(5, 10_000, || {
+            let ways = people.ways_in("u-last").unwrap();
+            assert_eq!(black_box(ways.len()), 5);
+        });
+        let (forget_ns, forget_iters) = median_ns(5, 50, || {
+            let tok = people.let_in_person("u-evict", None, "").unwrap();
+            people.forget(Hash::of(tok.as_bytes())).unwrap();
+        });
+
+        println!("bench_people_and_guests_auth (tokens={total_tokens}, median of 5 runs):");
+        println!("  knows_miss_50k_tokens:          {:10.3} us  ({miss_iters} iters/run)", miss_ns / 1000.0);
+        println!("  knows_hit_last_user_50k_tokens: {:10.3} us  ({hit_iters} iters/run)", hit_ns / 1000.0);
+        println!("  make_agent_eviction_50k_tokens: {:10.3} us  ({make_iters} iters/run)", make_ns / 1000.0);
+        println!("  has_in_50k_tokens:              {:10.3} us  ({has_in_iters} iters/run)", has_in_ns / 1000.0);
+        println!("  ways_in_50k_tokens:             {:10.3} us  ({ways_in_iters} iters/run)", ways_in_ns / 1000.0);
+        println!("  forget_50k_tokens:              {:10.3} us  ({forget_iters} iters/run)", forget_ns / 1000.0);
     }
 }
