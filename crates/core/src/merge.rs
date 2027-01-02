@@ -200,6 +200,7 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
     // The last change, if only one side made it.
     let mut last: Option<Lone> = None;
     let mut asked = 0..DOC_COLLISIONS;
+    let mut doc_state = DocState::default();
     while let Some(mut start) = [y.next(), t.next()].into_iter().flatten().map(|h| h.a.start).min() {
         let (mut y_start, mut t_start) = (y.position(start), t.position(start));
         let (y_first, t_first) = (y.at, t.at);
@@ -252,7 +253,10 @@ fn merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, do
         } else if let Some((one, why)) = resolve_certain(old, mine, theirs) {
             push_unique(&mut resolved, why);
             out.extend(one);
-        } else if doc && asked.next().is_some() && let Some((both, why)) = resolve_doc(&base, start..end, [(&y.lines, y_lines), (&t.lines, t_lines)]) {
+        } else if doc
+            && asked.next().is_some()
+            && let Some((both, why)) = doc_state.resolve(&base, start..end, (&y, y_first, y_lines), (&t, t_first, t_lines))
+        {
             push_unique(&mut resolved, why);
             out.extend(&both);
         } else {
@@ -784,25 +788,35 @@ fn doc_section_level(ls: &[&[u8]]) -> Option<usize> {
     Some(level)
 }
 
-/// The headings that what comes next is under, the nearest first.
-fn doc_under<'a>(before: &[&'a [u8]]) -> Vec<&'a [u8]> {
-    let mut level = usize::MAX;
-    let mut under = vec![];
-    for line in before.iter().rev() {
-        if let Some(outer) = doc_heading_level(line).filter(|outer| *outer < level) {
-            level = outer;
-            under.push(line.trim_ascii());
-        }
-    }
-    under
+/// Monotonic heading stack advanced forward across a document, equivalent to the enclosing headings
+/// before `pos` (outermost to innermost).
+#[derive(Default)]
+struct HeadingCursor<'a> {
+    at: usize,
+    stack: Vec<(usize, &'a [u8])>,
 }
 
-/// Whether the last item or section in `ls` ends there, and doesn't go on in what is `after` it. A
+impl<'a> HeadingCursor<'a> {
+    fn advance(&mut self, lines: &[&'a [u8]], pos: usize) -> &[(usize, &'a [u8])] {
+        for &line in &lines[self.at..pos] {
+            if let Some(lv) = doc_heading_level(line) {
+                while self.stack.last().is_some_and(|(top, _)| *top >= lv) {
+                    self.stack.pop();
+                }
+                self.stack.push((lv, line.trim_ascii()));
+            }
+        }
+        self.at = pos;
+        &self.stack
+    }
+}
+
+/// Whether the last item or section in `ls` ends there, and doesn't go on in what comes next. A
 /// blank line that was there before can cut a new entry in two, and its first half looks whole.
-fn doc_whole(ls: &[&[u8]], after: &[&[u8]]) -> bool {
-    let Some(next) = after.iter().find(|l| !l.trim_ascii().is_empty()) else { return true };
+fn doc_whole_next(ls: &[&[u8]], section_level: Option<usize>, next: Option<&[u8]>) -> bool {
+    let Some(next) = next else { return true };
     let next_level = doc_heading_level(next);
-    if let Some(level) = doc_section_level(ls) {
+    if let Some(level) = section_level {
         return next_level.is_some_and(|next| next <= level);
     }
     let indent = |l: &[u8]| l.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
@@ -826,31 +840,126 @@ fn join_doc_blocks<'a>(first: &[&'a [u8]], second: &[&'a [u8]], blank_between: b
 /// The numbers of issues in it, like `#123`. Two entries about the same one are two versions of one.
 fn doc_refs<'a>(ls: &[&'a [u8]]) -> HashSet<&'a [u8]> {
     let is_ref = |word: &&[u8]| word.len() > 2 && word[0] == b'#' && word[1..].iter().all(u8::is_ascii_digit);
-    ls.iter().flat_map(|line| line.split(|c| !c.is_ascii_digit() && *c != b'#')).filter(is_ref).collect()
+    ls.iter()
+        .filter(|line| line.contains(&b'#'))
+        .flat_map(|line| line.split(|c| !c.is_ascii_digit() && *c != b'#'))
+        .filter(is_ref)
+        .collect()
 }
 
-/// Keeps both if each side added items to the same list, or sections of the same level at the same place.
-fn resolve_doc<'a>(base: &[&'a [u8]], at: Range<usize>, sides: [(&[&'a [u8]], Range<usize>); 2]) -> Option<(Vec<&'a [u8]>, &'static str)> {
-    let [mine, theirs] = sides.each_ref().map(|(ls, at)| &ls[at.clone()]);
-    // Not in an empty document, and not inside of code.
-    if !at.is_empty() || base.iter().all(|l| l.trim_ascii().is_empty()) || !fences_balanced(&base[..at.start]) {
-        return None;
+/// Incremental state shared across document collisions so fence parity, heading context, base refs,
+/// and lookahead stay linear over the whole document instead of rescanning on every collision.
+#[derive(Default)]
+struct DocState<'a> {
+    base_is_empty: OnceCell<bool>,
+    base_refs: OnceCell<HashSet<&'a [u8]>>,
+    fence_at: usize,
+    fence_odd: bool,
+    y_hunk_at: usize,
+    t_hunk_at: usize,
+    heading_changed: bool,
+    y_under: HeadingCursor<'a>,
+    t_under: HeadingCursor<'a>,
+    next_non_blank: [usize; 2],
+}
+
+impl<'a> DocState<'a> {
+    fn next_non_blank<'b>(&mut self, side_idx: usize, ls: &[&'b [u8]], from: usize) -> Option<&'b [u8]> {
+        let cur = &mut self.next_non_blank[side_idx];
+        if *cur < from {
+            *cur = from;
+        }
+        while *cur < ls.len() && ls[*cur].trim_ascii().is_empty() {
+            *cur += 1;
+        }
+        ls.get(*cur).copied()
     }
-    // What was unreleased when one side wrote about it is under a release now.
-    let [under_mine, under_theirs] = sides.each_ref().map(|(ls, at)| doc_under(&ls[..at.start]));
-    if under_mine != under_theirs || sides.iter().any(|(ls, at)| !doc_whole(&ls[at.clone()], &ls[at.end..])) || !doc_openings(mine).is_disjoint(&doc_openings(theirs)) {
-        return None;
+
+    fn headings_changed(&mut self, base: &[&'a [u8]], y: &Side<'a>, y_first: usize, t: &Side<'a>, t_first: usize) -> bool {
+        if !self.heading_changed {
+            let touches_heading = |h: &Hunk, side: &[&[u8]]| {
+                base[h.a.clone()].iter().chain(&side[h.b.clone()]).any(|l| doc_heading_level(l).is_some())
+            };
+            if y.hunks[self.y_hunk_at..y_first].iter().any(|h| touches_heading(h, &y.lines))
+                || t.hunks[self.t_hunk_at..t_first].iter().any(|h| touches_heading(h, &t.lines))
+            {
+                self.heading_changed = true;
+            }
+            self.y_hunk_at = y_first;
+            self.t_hunk_at = t_first;
+        }
+        self.heading_changed
     }
-    let (refs, known) = (doc_refs(theirs), doc_refs(base));
-    if doc_refs(mine).iter().any(|r| refs.contains(r) && !known.contains(r)) {
-        return None;
+
+    /// Keeps both if each side added items to the same list, or sections of the same level at the same place.
+    fn resolve(
+        &mut self,
+        base: &[&'a [u8]],
+        at: Range<usize>,
+        yours: (&Side<'a>, usize, Range<usize>),
+        trunk: (&Side<'a>, usize, Range<usize>),
+    ) -> Option<(Vec<&'a [u8]>, &'static str)> {
+        if !at.is_empty() {
+            return None;
+        }
+        let (y, y_first, y_lines) = yours;
+        let (t, t_first, t_lines) = trunk;
+        let (mine, theirs) = (&y.lines[y_lines.clone()], &t.lines[t_lines.clone()]);
+        // Cheap hunk-local structural checks first before touching the rest of the document.
+        let list_indent = doc_list_indent(mine).filter(|i| doc_list_indent(theirs) == Some(*i));
+        let section_level = if list_indent.is_none() {
+            doc_section_level(mine).filter(|lv| doc_section_level(theirs) == Some(*lv))
+        } else {
+            None
+        };
+        if list_indent.is_none() && section_level.is_none() {
+            return None;
+        }
+        if !doc_openings(mine).is_disjoint(&doc_openings(theirs)) {
+            return None;
+        }
+        let next_mine = self.next_non_blank(0, &y.lines, y_lines.end);
+        let next_theirs = self.next_non_blank(1, &t.lines, t_lines.end);
+        if !doc_whole_next(mine, section_level, next_mine) || !doc_whole_next(theirs, section_level, next_theirs) {
+            return None;
+        }
+        // Not in an empty document, and not inside of code.
+        if *self.base_is_empty.get_or_init(|| base.iter().all(|l| l.trim_ascii().is_empty())) {
+            return None;
+        }
+        for &line in &base[self.fence_at..at.start] {
+            if is_code_fence(line) {
+                self.fence_odd = !self.fence_odd;
+            }
+        }
+        self.fence_at = at.start;
+        if self.fence_odd {
+            return None;
+        }
+        // What was unreleased when one side wrote about it is under a release now.
+        if self.headings_changed(base, y, y_first, t, t_first)
+            && self.y_under.advance(&y.lines, y_lines.start) != self.t_under.advance(&t.lines, t_lines.start)
+        {
+            return None;
+        }
+        // Only scan the whole base for `#refs` if both additions actually mention a common `#ref`.
+        let mine_refs = doc_refs(mine);
+        if !mine_refs.is_empty() {
+            let theirs_refs = doc_refs(theirs);
+            let mut shared = mine_refs.iter().filter(|r| theirs_refs.contains(*r)).peekable();
+            if shared.peek().is_some() {
+                let known = self.base_refs.get_or_init(|| doc_refs(base));
+                if shared.any(|r| !known.contains(r)) {
+                    return None;
+                }
+            }
+        }
+        if list_indent.is_some() {
+            let is_blank = |l: &&[u8]| l.trim_ascii().is_empty();
+            return Some((join_doc_blocks(mine, theirs, mine.iter().chain(theirs).any(is_blank)), "both list items kept"));
+        }
+        Some((join_doc_blocks(mine, theirs, true), "both sections kept"))
     }
-    let both = |of: fn(&[&[u8]]) -> Option<usize>| of(mine).is_some() && of(mine) == of(theirs);
-    if both(doc_list_indent) {
-        let is_blank = |l: &&[u8]| l.trim_ascii().is_empty();
-        return Some((join_doc_blocks(mine, theirs, mine.iter().chain(theirs).any(is_blank)), "both list items kept"));
-    }
-    both(doc_section_level).then(|| (join_doc_blocks(mine, theirs, true), "both sections kept"))
 }
 
 fn is_balanced(lines: &[&[u8]]) -> bool {
@@ -2680,6 +2789,19 @@ mod tests {
             under
         }
 
+        fn ref_doc_whole(ls: &[&[u8]], after: &[&[u8]]) -> bool {
+            let Some(next) = after.iter().find(|l| !l.trim_ascii().is_empty()) else { return true };
+            let next_level = doc_heading_level(next);
+            if let Some(level) = doc_section_level(ls) {
+                return next_level.is_some_and(|next| next <= level);
+            }
+            let indent = |l: &[u8]| l.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+            match ls.iter().rev().find_map(|l| doc_bullet_indent(l)) {
+                Some(bullet) => next_level.is_some() || indent(next) <= bullet,
+                None => true,
+            }
+        }
+
         fn ref_resolve_doc<'a>(base: &[&'a [u8]], at: Range<usize>, sides: [(&[&'a [u8]], Range<usize>); 2]) -> Option<(Vec<&'a [u8]>, &'static str)> {
             let [mine, theirs] = sides.each_ref().map(|(ls, at)| &ls[at.clone()]);
             if !at.is_empty() || base.iter().all(|l| l.trim_ascii().is_empty()) || !fences_balanced(&base[..at.start]) {
@@ -2687,7 +2809,7 @@ mod tests {
             }
             let [under_mine, under_theirs] = sides.each_ref().map(|(ls, at)| ref_doc_under(&ls[..at.start]));
             if under_mine != under_theirs
-                || sides.iter().any(|(ls, at)| !doc_whole(&ls[at.clone()], &ls[at.end..]))
+                || sides.iter().any(|(ls, at)| !ref_doc_whole(&ls[at.clone()], &ls[at.end..]))
                 || !doc_openings(mine).is_disjoint(&doc_openings(theirs))
             {
                 return None;
