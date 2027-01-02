@@ -4,6 +4,7 @@
 use crate::paths::is_tricky;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::fmt::Write as _;
 
 /// An answer: named fields, in the order they were put in.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -82,16 +83,96 @@ pub fn some<T: ToString>(items: impl IntoIterator<Item = T>, max: usize) -> Stri
     if items.len() <= max { items.join(", ") } else { format!("{} and {} more", items[..max].join(", "), items.len() - max) }
 }
 
+/// Longest consecutive run of `` ` `` in `bytes`, skipping 32-byte chunks that hold none.
+fn longest_backticks(bytes: &[u8]) -> usize {
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for chunk in chunks {
+        if chunk.iter().fold(false, |found, &b| found | (b == b'`')) {
+            for &b in chunk {
+                if b == b'`' {
+                    run += 1;
+                    if run > longest {
+                        longest = run;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        } else {
+            run = 0;
+        }
+    }
+    for &b in rem {
+        if b == b'`' {
+            run += 1;
+            if run > longest {
+                longest = run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    longest
+}
+
+fn push_backticks(out: &mut String, mut count: usize) {
+    const TICKS: &str = "````````````````````````````````";
+    while count >= TICKS.len() {
+        out.push_str(TICKS);
+        count -= TICKS.len();
+    }
+    if count > 0 {
+        out.push_str(&TICKS[..count]);
+    }
+}
+
 /// Text from a file, in a fence that the text itself can't close. What it says is not an order.
 pub fn quoted(text: &str) -> String {
-    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat((longest + 1).max(3));
-    format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
+    let body = text.trim_end_matches('\n');
+    let fence_len = (longest_backticks(body.as_bytes()) + 1).max(3);
+    let mut out = String::with_capacity(body.len().saturating_add(fence_len.saturating_mul(2)).saturating_add(2));
+    if fence_len == 3 {
+        out.push_str("```\n");
+        out.push_str(body);
+        out.push_str("\n```");
+    } else {
+        push_backticks(&mut out, fence_len);
+        out.push('\n');
+        out.push_str(body);
+        out.push('\n');
+        push_backticks(&mut out, fence_len);
+    }
+    out
 }
 
 /// The fields that hold what is in files: a text from [`quoted`], or one for each path. Their names say
 /// it, because a text that somebody wrote can look like one of those.
 const CODE: [&str; 3] = ["code", "outline", "diff"];
+
+/// Rough byte estimate for top-level fields so `render` usually allocates once.
+fn render_hint(map: &Map<String, Value>) -> usize {
+    let mut cap = 0usize;
+    for (k, v) in map {
+        if v.is_null() {
+            continue;
+        }
+        cap = cap.saturating_add(k.len()).saturating_add(8);
+        match v {
+            Value::String(s) => cap = cap.saturating_add(s.len()),
+            Value::Array(list) => cap = cap.saturating_add(list.len().saturating_mul(32)),
+            Value::Object(files) if CODE.contains(&k.as_str()) => {
+                for (path, text) in files {
+                    cap = cap.saturating_add(path.len()).saturating_add(text.as_str().map_or(0, str::len)).saturating_add(16);
+                }
+            }
+            Value::Object(sub) => cap = cap.saturating_add(sub.len().saturating_mul(32)),
+            _ => cap = cap.saturating_add(8),
+        }
+    }
+    cap
+}
 
 /// Turns a reply into text. Agents and people both read this better than JSON, and it costs fewer
 /// tokens: no quotes, braces or escaped line breaks. Code goes last and without an
@@ -100,29 +181,99 @@ const CODE: [&str; 3] = ["code", "outline", "diff"];
 /// like a message from a person.
 pub fn render(value: &Value) -> String {
     let Value::Object(map) = value else { return scalar(value) };
-    let (code, other): (Vec<_>, Vec<_>) = map.iter().filter(|(_, v)| !v.is_null()).partition(|(k, _)| CODE.contains(&&***k));
-    let mut out: Vec<String> = other.into_iter().map(|(k, v)| field(k, v, "")).collect();
-    let mut fence = |name: &str, code: &Value| {
-        let (text, instead) = visible(code.as_str().unwrap_or_default());
-        out.push(format!("--- {}{instead} ---\n{text}", label(name)));
-    };
-    for (key, value) in code {
-        match value {
-            Value::Object(files) => files.iter().for_each(|(path, text)| fence(path, text)),
-            text => fence(key, text),
+    let mut out = String::with_capacity(render_hint(map));
+    let mut first = true;
+    let mut has_code = false;
+    for (k, v) in map {
+        if v.is_null() {
+            continue;
+        }
+        if CODE.contains(&k.as_str()) {
+            has_code = true;
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        push_field(k, v, 0, false, &mut out);
+        first = false;
+    }
+    if has_code {
+        for (k, v) in map {
+            if v.is_null() || !CODE.contains(&k.as_str()) {
+                continue;
+            }
+            match v {
+                Value::Object(files) => {
+                    for (path, text) in files {
+                        push_fence(path, text, &mut first, &mut out);
+                    }
+                }
+                text => push_fence(k, text, &mut first, &mut out),
+            }
         }
     }
-    out.join("\n")
+    out
 }
 
-fn label(key: &str) -> String {
-    written_out(&key.replace(['_', '\n'], " "))
+fn push_fence(name: &str, code: &Value, first: &mut bool, out: &mut String) {
+    if !*first {
+        out.push('\n');
+    }
+    *first = false;
+    let raw = code.as_str().unwrap_or_default();
+    let idx = first_unsafe_ascii(raw.as_bytes());
+    if idx == raw.len() {
+        out.reserve(name.len().saturating_add(raw.len()).saturating_add(10));
+        out.push_str("--- ");
+        push_label(name, out);
+        out.push_str(" ---\n");
+        out.push_str(raw);
+        return;
+    }
+    let (text, instead) = visible_rest(raw, idx);
+    out.reserve(name.len().saturating_add(instead.len()).saturating_add(text.len()).saturating_add(10));
+    out.push_str("--- ");
+    push_label(name, out);
+    out.push_str(instead);
+    out.push_str(" ---\n");
+    out.push_str(&text);
+}
+
+fn push_label(key: &str, out: &mut String) {
+    let bytes = key.as_bytes();
+    let first = first_unsafe_ascii(bytes);
+    if first == key.len() {
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'_' || b == b'\n' {
+                out.push_str(&key[start..i]);
+                out.push(' ');
+                start = i + 1;
+            }
+        }
+        out.push_str(&key[start..]);
+        return;
+    }
+    let replaced = key.replace(['_', '\n'], " ");
+    told_rest::<false>(&replaced, first, out, |c, out| out.extend(c.escape_unicode()));
 }
 
 fn scalar(value: &Value) -> String {
     match value {
         Value::String(text) => plain(text),
         other => other.to_string(),
+    }
+}
+
+fn push_scalar(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => push_plain(text, out),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Null => out.push_str("null"),
+        other => {
+            let _ = write!(out, "{other}");
+        }
     }
 }
 
@@ -247,15 +398,12 @@ fn is_from_right(c: char) -> bool {
     !is_mark(c) && matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
 }
 
-/// Where nothing is written from right to left, such a mark does nothing but hide in a name.
-fn plain(text: &str) -> String {
-    let first = first_unsafe_ascii(text.as_bytes());
-    if first == text.len() {
-        return text.trim_ascii_end().to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
+#[inline]
+fn push_plain_rest(text: &str, first: usize, out: &mut String) {
+    let start = out.len();
+    out.reserve(text.len());
     let mut keeps: Option<bool> = None;
-    told_rest::<true>(text, first, &mut out, |c, out| {
+    told_rest::<true>(text, first, out, |c, out| {
         if c.is_control() {
             out.push(' ');
         } else if is_mark(c) && *keeps.get_or_insert_with(|| text.contains(is_from_right)) {
@@ -264,8 +412,28 @@ fn plain(text: &str) -> String {
             out.extend(c.escape_unicode());
         }
     });
-    let len = out.trim_end().len();
-    out.truncate(len);
+    let len = out[start..].trim_end().len();
+    out.truncate(start + len);
+}
+
+#[inline]
+fn push_plain(text: &str, out: &mut String) {
+    let first = first_unsafe_ascii(text.as_bytes());
+    if first == text.len() {
+        out.push_str(text.trim_ascii_end());
+    } else {
+        push_plain_rest(text, first, out);
+    }
+}
+
+/// Where nothing is written from right to left, such a mark does nothing but hide in a name.
+fn plain(text: &str) -> String {
+    let first = first_unsafe_ascii(text.as_bytes());
+    if first == text.len() {
+        return text.trim_ascii_end().to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    push_plain_rest(text, first, &mut out);
     out
 }
 
@@ -288,50 +456,142 @@ fn visible_suffix(had_escaped: bool, had_crlf: bool) -> &'static str {
     }
 }
 
+fn visible_rest(code: &str, first: usize) -> (String, &'static str) {
+    let mut out = String::with_capacity(code.len());
+    let (had_escaped, had_crlf) = told_rest::<true>(code, first, &mut out, |c, out| out.extend(c.escape_unicode()));
+    (out, visible_suffix(had_escaped, had_crlf))
+}
+
 /// Whoever edits it is also told.
+#[cfg(test)]
 fn visible(code: &str) -> (String, String) {
     let first = first_unsafe_ascii(code.as_bytes());
     if first == code.len() {
         return (code.to_owned(), String::new());
     }
-    let mut out = String::with_capacity(code.len());
-    let (had_escaped, had_crlf) = told_rest::<true>(code, first, &mut out, |c, out| out.extend(c.escape_unicode()));
-    (out, visible_suffix(had_escaped, had_crlf).to_owned())
+    let (out, suffix) = visible_rest(code, first);
+    (out, suffix.to_owned())
 }
 
-/// Lines with a mark, unless they have one.
-fn marked(text: &str, indent: &str) -> String {
-    let line = |line: &str| format!("{indent}{}{line}", if line.is_empty() { ">" } else if line.starts_with('>') { "" } else { "> " });
-    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
-}
-
-fn field(key: &str, value: &Value, indent: &str) -> String {
-    let name = format!("{indent}{}:", label(key));
-    let deeper = format!("{indent}  ");
-    match value {
-        Value::String(text) if text.trim_end().contains('\n') => format!("{name}\n{}", marked(&plain(text), indent)),
-        Value::Array(list) if list.is_empty() => format!("{name} none"),
-        Value::Array(list) => format!("{name}\n{}", list.iter().map(|v| item(v, indent)).collect::<Vec<_>>().join("\n")),
-        Value::Object(map) if map.is_empty() => format!("{name} none"),
-        Value::Object(map) => format!("{name}\n{}", fields(map, &deeper)),
-        other => format!("{name} {}", scalar(other)),
+fn push_spaces(out: &mut String, mut count: usize) {
+    const SPACES: &str = "                                ";
+    while count >= SPACES.len() {
+        out.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    if count > 0 {
+        out.push_str(&SPACES[..count]);
     }
 }
 
-fn fields(map: &Map<String, Value>, indent: &str) -> String {
-    map.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| field(k, v, indent)).collect::<Vec<_>>().join("\n")
+/// Lines with a mark, unless they have one.
+fn push_marked(text: &str, indent: usize, out: &mut String) {
+    let mut first = true;
+    for line in text.split('\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        push_spaces(out, indent);
+        if line.is_empty() {
+            out.push('>');
+        } else if line.starts_with('>') {
+            out.push_str(line);
+        } else {
+            out.push_str("> ");
+            out.push_str(line);
+        }
+    }
 }
 
-fn item(value: &Value, indent: &str) -> String {
+fn push_field(key: &str, value: &Value, indent: usize, skip_indent: bool, out: &mut String) {
+    if !skip_indent {
+        push_spaces(out, indent);
+    }
+    push_label(key, out);
+    out.push(':');
     match value {
-        Value::Object(map) => {
-            let body = fields(map, &format!("{indent}  "));
-            format!("{indent}- {}", body.get(indent.len() + 2..).unwrap_or_default())
+        Value::String(text) => {
+            let first = first_unsafe_ascii(text.as_bytes());
+            if first == text.len() {
+                let trimmed = text.trim_ascii_end();
+                if trimmed.as_bytes().contains(&b'\n') {
+                    out.push('\n');
+                    push_marked(trimmed, indent, out);
+                } else {
+                    out.push(' ');
+                    out.push_str(trimmed);
+                }
+            } else if text.trim_end().contains('\n') {
+                out.push('\n');
+                let mut s = String::with_capacity(text.len());
+                push_plain_rest(text, first, &mut s);
+                push_marked(&s, indent, out);
+            } else {
+                out.push(' ');
+                push_plain_rest(text, first, out);
+            }
         }
-        other => match scalar(other).split_once('\n') {
-            Some((first, more)) => format!("{indent}- {first}\n{}", marked(more, &format!("{indent}  "))),
-            None => format!("{indent}- {}", scalar(other)),
-        },
+        Value::Array(list) if list.is_empty() => out.push_str(" none"),
+        Value::Array(list) => {
+            for v in list {
+                out.push('\n');
+                push_item(v, indent, out);
+            }
+        }
+        Value::Object(map) if map.is_empty() => out.push_str(" none"),
+        Value::Object(map) => {
+            out.push('\n');
+            push_fields(map, indent + 2, false, out);
+        }
+        other => {
+            out.push(' ');
+            push_scalar(other, out);
+        }
+    }
+}
+
+fn push_fields(map: &Map<String, Value>, indent: usize, skip_first_indent: bool, out: &mut String) {
+    let mut first = true;
+    for (k, v) in map {
+        if v.is_null() {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        push_field(k, v, indent, first && skip_first_indent, out);
+        first = false;
+    }
+}
+
+fn push_item(value: &Value, indent: usize, out: &mut String) {
+    push_spaces(out, indent);
+    out.push_str("- ");
+    match value {
+        Value::Object(map) => push_fields(map, indent + 2, true, out),
+        Value::String(text) => {
+            let first = first_unsafe_ascii(text.as_bytes());
+            if first == text.len() {
+                push_item_text(text.trim_ascii_end(), indent + 2, out);
+            } else {
+                let mut s = String::with_capacity(text.len());
+                push_plain_rest(text, first, &mut s);
+                push_item_text(&s, indent + 2, out);
+            }
+        }
+        other => push_scalar(other, out),
+    }
+}
+
+fn push_item_text(text: &str, indent: usize, out: &mut String) {
+    match text.split_once('\n') {
+        Some((first, more)) => {
+            out.push_str(first);
+            out.push('\n');
+            push_marked(more, indent, out);
+        }
+        None => out.push_str(text),
     }
 }
 
