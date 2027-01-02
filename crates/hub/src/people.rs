@@ -173,6 +173,18 @@ CREATE INDEX IF NOT EXISTS tokens_person_project ON tokens (person, project);
 CREATE INDEX IF NOT EXISTS tokens_person_agents ON tokens (person, id DESC) WHERE project IS NOT NULL;
 CREATE INDEX IF NOT EXISTS passkeys_via ON passkeys (via) WHERE via IS NOT NULL;
 CREATE INDEX IF NOT EXISTS invitations_via ON invitations (via) WHERE via IS NOT NULL;
+", "
+-- Keep each project's heart count on its row and index public ranking and deleted projects.
+ALTER TABLE projects ADD COLUMN hearts INTEGER NOT NULL DEFAULT 0;
+UPDATE projects SET hearts = (SELECT count(*) FROM hearts WHERE project = projects.id);
+CREATE TRIGGER hearts_add AFTER INSERT ON hearts BEGIN
+  UPDATE projects SET hearts = hearts + 1 WHERE id = NEW.project;
+END;
+CREATE TRIGGER hearts_del AFTER DELETE ON hearts BEGIN
+  UPDATE projects SET hearts = hearts - 1 WHERE id = OLD.project;
+END;
+CREATE INDEX IF NOT EXISTS projects_public_rank ON projects (hearts DESC, id DESC) WHERE since IS NOT NULL AND gone IS NULL;
+CREATE INDEX IF NOT EXISTS projects_gone ON projects (gone) WHERE gone IS NOT NULL;
 "];
 
 tokio::task_local! {
@@ -1541,6 +1553,94 @@ mod tests {
             assert!(indexes.contains(expected), "missing migrated index {expected}: {indexes:?}");
         }
         is_the_same_in_memory(&migrated);
+    }
+
+    #[test]
+    fn migrating_a_hub_with_existing_hearts_preserves_counts_and_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let old = Db::open(&path, &STEPS[..14]).unwrap();
+        let now_at = now();
+        old.write(|db| {
+            db.execute_batch(
+                "INSERT INTO people VALUES ('kim', 1), ('ben', 2), ('eve', 3), ('ida', 4);
+                 INSERT INTO projects (id, owner, name, since, file, at, says, gone) VALUES
+                   (1, 'kim', 'alpha', 1, 'alpha', 1, 'Alpha', NULL),
+                   (2, 'kim', 'beta', 1, 'beta', 2, 'Beta', NULL),
+                   (3, 'kim', 'priv', NULL, 'priv', 3, 'Priv', NULL),
+                   (4, 'kim', 'gone', 1, 'gone', 4, 'Gone', 100),
+                   (5, 'kim', 'zero', 1, 'zero', 5, 'Zero', NULL);
+                 INSERT INTO members (project, person, at) VALUES (1, 'kim', 1), (2, 'kim', 2), (3, 'kim', 3), (4, 'kim', 4), (5, 'kim', 5);
+                 INSERT INTO hearts (project, person, at) VALUES
+                   (1, 'kim', 10), (1, 'ben', 10), (1, 'eve', 10),
+                   (3, 'kim', 10),
+                   (4, 'ben', 10);",
+            )?;
+            db.execute("INSERT INTO hearts (project, person, at) VALUES (2, 'ida', ?1)", (now_at - 1_000,))?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+
+        let migrated = people(dir.path());
+        let assert_hearts_in_sync = |p: &People| {
+            let mismatches: Vec<(i64, i64, i64)> = p
+                .read(|db| {
+                    let mut stmt = db.prepare("SELECT id, hearts, (SELECT count(*) FROM hearts WHERE project = projects.id) FROM projects WHERE hearts <> (SELECT count(*) FROM hearts WHERE project = projects.id)")?;
+                    Ok(stmt.query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            assert!(mismatches.is_empty(), "denormalized projects.hearts out of sync: {mismatches:?}");
+        };
+        assert_hearts_in_sync(&migrated);
+
+        // Verify backfilled values, triggers, and partial indexes.
+        let (counts, triggers, indexes): (Vec<(i64, i64)>, BTreeSet<String>, BTreeSet<String>) = migrated
+            .read(|db| {
+                let counts = db.prepare("SELECT id, hearts FROM projects ORDER BY id")?.query_map((), |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                let triggers = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")?.query_map((), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                let indexes = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?.query_map((), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                Ok((counts, triggers, indexes))
+            })
+            .unwrap();
+        assert_eq!(counts, [(1, 3), (2, 1), (3, 1), (4, 1), (5, 0)]);
+        for trigger in ["hearts_add", "hearts_del"] {
+            assert!(triggers.contains(trigger), "missing trigger {trigger}: {triggers:?}");
+        }
+        for index in ["projects_public_rank", "projects_gone"] {
+            assert!(indexes.contains(index), "missing index {index}: {indexes:?}");
+        }
+
+        let found = migrated.explore(Some("ben"), "").unwrap();
+        let summary: Vec<_> = found.iter().map(|l| (l.place.id, l.hearts, l.is_liked)).collect();
+        assert_eq!(summary, [(2, 1, false), (1, 3, true), (5, 0, false)]);
+        let alpha = migrated.find("kim/alpha", Some("kim")).unwrap();
+        let priv_proj = migrated.find("kim/priv", Some("kim")).unwrap();
+        assert_eq!(migrated.one(&alpha, Some("ben")).unwrap().hearts, 3);
+        assert_eq!(migrated.one(&priv_proj, Some("kim")).unwrap().hearts, 1);
+
+        // Post-migration like/unlike idempotency keeps projects.hearts in sync.
+        migrated.like(&alpha, "ben", true).unwrap();
+        assert_hearts_in_sync(&migrated);
+        assert_eq!(migrated.one(&alpha, Some("ben")).unwrap().hearts, 3);
+        migrated.like(&alpha, "ida", true).unwrap();
+        assert_hearts_in_sync(&migrated);
+        assert_eq!(migrated.one(&alpha, Some("ida")).unwrap().hearts, 4);
+        migrated.like(&alpha, "ben", false).unwrap();
+        migrated.like(&alpha, "ben", false).unwrap();
+        assert_hearts_in_sync(&migrated);
+        assert_eq!(migrated.one(&alpha, Some("ben")).unwrap().hearts, 3);
+
+        // Deleting a project's hearts followed by its row works cleanly with triggers.
+        migrated
+            .write(|db| {
+                db.execute("DELETE FROM hearts WHERE project = 4", ())?;
+                db.execute("DELETE FROM members WHERE project = 4", ())?;
+                db.execute("DELETE FROM projects WHERE id = 4", ())?;
+                Ok(())
+            })
+            .unwrap();
+        assert_hearts_in_sync(&migrated);
     }
 
     #[test]
