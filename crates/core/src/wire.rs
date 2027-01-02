@@ -4,12 +4,13 @@
 //! bytes, the head, then all contents back to back. A message without files may be plain JSON.
 
 use crate::ids::{ChangeId, WorkspaceId};
-use crate::objects::{EMPTY_TREE, Edits, FileRef};
+use crate::objects::{EMPTY_TREE, Edits, FileRef, MAX_FILE};
 use crate::{Error, Hash, Result, err, fail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read as IoRead;
 use std::sync::Arc;
 
 pub type Blobs = HashMap<Hash, Arc<[u8]>>;
@@ -237,6 +238,99 @@ pub fn unpack<T: DeserializeOwned>(message: &[u8]) -> Result<(T, Blobs)> {
     Ok((serde_json::from_value(head).map_err(invalid)?, blobs))
 }
 
+/// Where each content lies inside a packed message, as `(hash, offset, size)`, without reading the
+/// contents themselves. `len` is the total byte length of the message; each offset is from its start.
+pub fn blob_offsets(reader: &mut impl IoRead, len: u64) -> Result<Vec<(Hash, u64, usize)>> {
+    let broken = || err!("bad_input", "The message arrived damaged.");
+    if len == 0 {
+        return Ok(vec![]);
+    }
+    let mut stack = [0u8; 4096];
+    let want = len.min(stack.len() as u64) as usize;
+    let mut got = 0;
+    while got < want {
+        match reader.read(&mut stack[got..want]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(broken()),
+        }
+    }
+    if got < want {
+        return Err(broken());
+    }
+    if stack[0] == b'{' {
+        return Ok(vec![]);
+    }
+    if got < 4 {
+        return Err(broken());
+    }
+    let json_len = u32::from_be_bytes([stack[0], stack[1], stack[2], stack[3]]) as usize;
+    let body_start = 4u64.checked_add(json_len as u64).ok_or_else(broken)?;
+    if body_start > len || json_len as u64 > MAX_FILE {
+        return Err(broken());
+    }
+    let owned;
+    let json = if body_start <= got as u64 {
+        &stack[4..4 + json_len]
+    } else {
+        let remaining = (4 + json_len) - got;
+        let mut buf = Vec::with_capacity(json_len.min(64 << 10));
+        buf.extend_from_slice(&stack[4..got]);
+        if reader.by_ref().take(remaining as u64).read_to_end(&mut buf).map_err(|_| broken())? != remaining {
+            return Err(broken());
+        }
+        owned = buf;
+        &owned[..]
+    };
+    // Parses 64 lowercase hex bytes directly into a `Hash` without allocating per blob entry.
+    struct FastHash(Hash);
+    impl<'de> Deserialize<'de> for FastHash {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<FastHash, D::Error> {
+            struct Hex;
+            impl serde::de::Visitor<'_> for Hex {
+                type Value = FastHash;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a 64-character lowercase hex hash")
+                }
+                fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<FastHash, E> {
+                    let bytes: &[u8; 64] = text.as_bytes().try_into().map_err(|_| E::custom("not a hash"))?;
+                    let digit = |c: u8| match c {
+                        b'0'..=b'9' => Some(c - b'0'),
+                        b'a'..=b'f' => Some(c - b'a' + 10),
+                        _ => None,
+                    };
+                    let mut out = [0u8; 32];
+                    for (slot, &[hi, lo]) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                        let (Some(hi), Some(lo)) = (digit(hi), digit(lo)) else {
+                            return Err(E::custom("not a hash"));
+                        };
+                        *slot = hi << 4 | lo;
+                    }
+                    Ok(FastHash(Hash(out)))
+                }
+            }
+            d.deserialize_str(Hex)
+        }
+    }
+    #[derive(Deserialize)]
+    struct Head {
+        blobs: Vec<(FastHash, usize)>,
+    }
+    let head: Head = read(json)?;
+    let mut at = body_start;
+    let mut spans = Vec::with_capacity(head.blobs.len());
+    for (FastHash(hash), size) in head.blobs {
+        let end = at.checked_add(size as u64).ok_or_else(broken)?;
+        if end > len {
+            return Err(broken());
+        }
+        spans.push((hash, at, size));
+        at = end;
+    }
+    Ok(spans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +389,78 @@ mod tests {
         assert!(unpack::<Request>(b"").unwrap().0.desk.is_none());
         assert!(unpack::<Request>(b"{nope").unwrap_err().is("bad_input"));
         assert!(unpack::<Request>(&[0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn blob_offsets_finds_every_content_without_reading_bodies() {
+        let blobs: Vec<(Hash, Arc<[u8]>)> = [b"".as_slice(), b"hello\0world", &vec![7u8; 8192]].into_iter().map(|b| (Hash::of(b), Arc::from(b))).collect();
+        // Both a small header (< 4 KiB stack buffer) and a large header (> 4 KiB heap path).
+        for pad in [16usize, 6000] {
+            let head = json!({ "pad": "x".repeat(pad), "nested": { "k": [1, 2, 3] } });
+            let packed = pack(&head, &blobs).unwrap();
+            let mut cursor = std::io::Cursor::new(&packed);
+            let spans = blob_offsets(&mut cursor, packed.len() as u64).unwrap();
+            assert_eq!(spans.len(), blobs.len());
+            for ((hash, data), (got_hash, offset, size)) in blobs.iter().zip(spans) {
+                assert_eq!(*hash, got_hash);
+                let start = offset as usize;
+                assert_eq!(&packed[start..start + size], &**data);
+            }
+            // The reader stopped right after the JSON header (or at 4 KiB stack cap), well before the 8 KiB body end.
+            assert!(cursor.position() < packed.len() as u64);
+        }
+
+        // Plain JSON and empty messages carry no blobs.
+        assert!(blob_offsets(&mut &b""[..], 0).unwrap().is_empty());
+        assert!(blob_offsets(&mut &br#"{"a":1}"#[..], 7).unwrap().is_empty());
+
+        // Hostile / truncated / malformed headers fail cleanly without panic or huge allocation.
+        assert!(blob_offsets(&mut &[0, 0, 1][..], 3).is_err());
+        assert!(blob_offsets(&mut &[0, 0, 0, 0][..], 4).is_err());
+        assert!(blob_offsets(&mut &[0, 0, 0, 2, b'{', b'}'][..], 6).is_err());
+        // Uppercase hex hashes are rejected, matching `Hash::from_str`.
+        let upper = format!(r#"{{"blobs":[["{}",0]]}}"#, Hash::of(b"").to_string().to_uppercase());
+        let upper_msg = [&(upper.len() as u32).to_be_bytes()[..], upper.as_bytes()].concat();
+        assert!(blob_offsets(&mut &upper_msg[..], upper_msg.len() as u64).is_err());
+        assert!(blob_offsets(&mut &[0xff, 0xff, 0xff, 0xff, b'{', b'}'][..], u64::MAX).is_err());
+        assert!(blob_offsets(&mut &[0, 0, 0, 10, b'{'][..], 14).is_err());
+        let packed = pack(&json!({}), &blobs).unwrap();
+        assert!(blob_offsets(&mut &packed[..packed.len() - 1], (packed.len() - 1) as u64).is_err());
+        // Lying len larger than actual bytes is caught.
+        assert!(blob_offsets(&mut &packed[..10], packed.len() as u64).is_err());
+    }
+
+    #[test]
+    fn blob_offsets_matches_unpack_on_random_corruptions() {
+        let b1: Arc<[u8]> = b"first".as_slice().into();
+        let b2: Arc<[u8]> = b"second-blob".as_slice().into();
+        let message = pack(&Request { args: json!({ "note": "x" }), ..Request::default() }, &[(Hash::of(&b1), b1), (Hash::of(&b2), b2)]).unwrap();
+        let mut seed = 19u64;
+        let mut below = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..3000 {
+            let mut bytes = message.clone();
+            for _ in 0..1 + below(3) {
+                let at = below(bytes.len());
+                match below(4) {
+                    0 => bytes.truncate(at.max(1)),
+                    1 => bytes[at] ^= 1 << below(8),
+                    2 => bytes[at..].iter_mut().take(4).for_each(|byte| *byte = 0xff),
+                    _ => bytes.splice(at..at, b"{\"blobs\":".repeat(1 + below(100))).for_each(drop),
+                }
+            }
+            let offsets = blob_offsets(&mut &bytes[..], bytes.len() as u64);
+            if let Ok((_, expected)) = unpack::<serde::de::IgnoredAny>(&bytes) {
+                let spans = offsets.expect("valid unpack must have valid blob_offsets");
+                let mut got = Blobs::new();
+                for (hash, offset, size) in spans {
+                    let start = offset as usize;
+                    got.insert(hash, bytes[start..start + size].into());
+                }
+                assert_eq!(got, expected);
+            }
+        }
     }
 }
