@@ -9,14 +9,14 @@ use crate::store::Packed;
 use crate::care::CHECKPOINTS;
 use crate::{back, forget, merging, taken, talk, work};
 use knujia_core::ids::{ChangeId, WorkspaceId};
-use knujia_core::objects::{Draft, EMPTY_TREE, Edits, Kind, MAX_FILE, Source, diff_trees, find};
-use knujia_core::paths::{is_private_key, is_secret, link_problem, path_problem};
+use knujia_core::objects::{Draft, EMPTY_TREE, Edits, FileRef, Kind, MAX_FILE, Source, diff_trees, find, missing};
+use knujia_core::paths::{can_hold_keys, is_private_key, is_secret, link_problem, path_problem};
 use knujia_core::sealed::is_sealed;
 use knujia_core::reply::some;
 use knujia_core::time::{self, now};
 use knujia_core::wire::{Blobs, Desk, Move};
 use knujia_core::{Error, Hash, Result, err};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// What is on an agent's disk, as far as the hub can keep it.
@@ -73,38 +73,45 @@ pub fn take(ctx: &Ctx, desk: &Desk, blobs: &Blobs) -> Result<Held> {
     let who = &ctx.who.name;
     if desk.edits.is_empty() {
         // Most calls bring nothing, and don't have to wait for those that write.
-        let Plan { is_new, held, arrival, .. } = ctx.project.read(|view| plan(view, who, desk, blobs))?;
+        let Plan { is_new, held, arrival, .. } = ctx.project.read(|view| plan_inner(view, who, desk, blobs, false))?;
         if !is_new && arrival.is_none() {
             return Ok(held);
         }
     }
-    ctx.project.change(|view| plan(view, who, desk, blobs), |tx, plan| write(tx, who, desk, plan))
+    ctx.project.change(|view| plan_inner(view, who, desk, blobs, true), |tx, plan| write(tx, who, desk, plan))
 }
 
 pub fn unknown() -> Error {
     err!("unknown_snapshot", "The hub doesn't know the version this directory was made from.").status(409)
 }
 
+#[cfg(test)]
 fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
+    plan_inner(view, who, desk, blobs, true)
+}
+
+fn plan_inner(view: &View, who: &str, desk: &Desk, blobs: &Blobs, pack: bool) -> Result<Plan> {
     let (since, turn, brought) = last_heard(view, who, desk)?;
     // It would follow trunk backwards.
     if desk.tree != *EMPTY_TREE && !desk.on.first().map_or(Ok(true), |on| back::is_on_trunk(view, *on))? {
         return Err(unknown());
     }
-    if !view.has(since, true)? || !view.has(desk.tree, true)? {
+    if !view.has(since, true)? || (desk.tree != since && !view.has(desk.tree, true)?) {
         return Err(unknown());
     }
     let mut draft = Draft::new(view);
     let (tree, left_out) = apply(view, &mut draft, desk, blobs)?;
     let begins = begins_on(view, desk, since)?;
     let tree = with_not_offered(view, &mut draft, desk, tree, since, begins.as_ref())?;
-    let (home, before) = find_home(view, who, desk, brought, since)?;
+    let (is_person, current_id) = agent_info(view, who)?;
+    let mut current_ws: Option<Option<Workspace>> = None;
+    let (home, before) = find_home(view, who, desk, brought, since, is_person, current_id, begins.as_ref(), &mut current_ws)?;
     let held = Held { tree, work: (home != Home::New).then_some(before.id), left_out, since };
     // Before it is merged with anything, or it would be in the text of a collision.
     let (tree, forgotten) = forget::without(view, &mut draft, since, tree, vec![])?;
     let mut after = before.clone();
     let (mut collided, mut seen, mut apart) = (vec![], None, None);
-    let is_here = is_here(view, who, desk, since, home)?;
+    let is_here = is_here(view, home, is_person, current_id, &before, begins.as_ref(), current_ws.as_ref())?;
     if let Some((on, taken)) = begins {
         // Everything in the directory looks new, but it is newer than what the hub has. Only an edit that isn't
         // in there comes back: it may be from another directory.
@@ -125,7 +132,7 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
         let (tree, merged) = merging::merge(view, &mut draft, &before, since, tree, before.tree)?;
         after.tree = tree;
         collided = merged.conflicts;
-        if view.is_person(who)? {
+        if is_person {
             let has = as_seen(view, &before, since, desk.stamp)?.map(|w| Workspace { tree: held.tree, ..w });
             if collided.is_empty() {
                 seen = has;
@@ -145,8 +152,13 @@ fn plan(view: &View, who: &str, desk: &Desk, blobs: &Blobs) -> Result<Plan> {
     let is_back = home == Home::Back && (held.is_news() || !desk.stays);
     let arrival = (after.tree != before.tree || after.conflicts.0 != before.conflicts.0 || is_back || is_here).then_some((home, before, after));
     // What was held has to be there too, or the next request can't be compared with it.
-    let mut packed = view.pack(draft.new)?;
-    packed.relies_on(held.tree);
+    let packed = if pack {
+        let mut packed = view.pack(draft.new)?;
+        packed.relies_on(held.tree);
+        packed
+    } else {
+        Packed::default()
+    };
     Ok(Plan { is_new: desk.stamp != 0 && (held.is_news() || desk.turn > turn), held, forgotten, packed, arrival, seen, apart })
 }
 
@@ -161,21 +173,27 @@ fn write(tx: &Tx, who: &str, desk: &Desk, plan: Plan) -> Result<Option<Held>> {
         forget::tell(tx, who, &forgotten)?;
     }
     if let Some((home, before, mut after)) = arrival {
-        let (home_now, now) = find_home(tx, who, desk, brought, since)?;
+        let begins = begins_on(tx, desk, since)?;
+        let (is_person, current_id) = agent_info(tx, who)?;
+        let mut current_ws: Option<Option<Workspace>> = None;
+        let (home_now, now) = find_home(tx, who, desk, brought, since, is_person, current_id, begins.as_ref(), &mut current_ws)?;
         if (home_now, now.id, now.tree, now.base) != (home, before.id, before.tree, before.base) {
             return Ok(None);
         }
-        let is_here = is_here(tx, who, desk, since, home)?;
+        let is_here = is_here(tx, home, is_person, current_id, &now, begins.as_ref(), current_ws.as_ref())?;
         match home {
             Home::New => {
-                let is_forgotten = begins_on(tx, desk, since)?.is_some() || is_unknown_work(tx, who, desk)?;
+                let current_now = load_current(tx, current_id, &mut current_ws)?;
+                let is_forgotten = begins.is_some()
+                    || is_older_than(current_now.as_ref(), desk)
+                    || desk.workspace.is_some() && tx.value::<i64>("SELECT 1 FROM workspaces WHERE id = ?1 AND agent = ?2", (desk.workspace, who))?.is_none();
                 // It begins without the edits, so that there is something to go back to.
                 let mut begun = before.clone();
                 work::open(tx, &mut begun)?;
-                match work::current(tx, who)? {
+                match current_now {
                     None => _ = work::go_to(tx, &mut begun)?,
                     // They come back to it after the review.
-                    Some(now) if tx.is_person(who)? => _ = tx.run("UPDATE workspaces SET went_to = ?1 WHERE id = ?2", (now.id, begun.id))?,
+                    Some(now) if is_person => _ = tx.run("UPDATE workspaces SET went_to = ?1 WHERE id = ?2", (now.id, begun.id))?,
                     // The hub has forgotten what they are on, and this is all of it.
                     Some(_) if is_forgotten => work::is_on(tx, &begun)?,
                     Some(_) => tell_of_strays(tx, who, desk, begun.id)?,
@@ -221,20 +239,55 @@ fn last_heard(view: &View, who: &str, desk: &Desk) -> Result<(Hash, u64, Option<
     }
 }
 
+/// Whether `who` is a person, and the workspace id their agent row points to, in one lookup.
+fn agent_info(view: &View, who: &str) -> Result<(bool, Option<WorkspaceId>)> {
+    Ok(view.row("SELECT person, workspace FROM agents WHERE name = ?1", (who,))?.unwrap_or((false, None)))
+}
+
+/// Loads and caches the active workspace for `current_id` at most once per plan/write.
+fn load_current<'a>(view: &View, current_id: Option<WorkspaceId>, slot: &'a mut Option<Option<Workspace>>) -> Result<&'a Option<Workspace>> {
+    if slot.is_none() {
+        let ws = match current_id {
+            Some(id) => view.first("WHERE id = ?1 AND state = 'active'", (id,))?,
+            None => None,
+        };
+        *slot = Some(ws);
+    }
+    Ok(slot.as_ref().expect("slot was just initialized"))
+}
+
 /// The hub has forgotten what this agent is on, but its directory says it.
-fn is_here(view: &View, who: &str, desk: &Desk, since: Hash, home: Home) -> Result<bool> {
-    Ok(home == Home::Work && (work::current(view, who)?.is_none() || begins_on(view, desk, since)?.is_some() && !view.is_person(who)?))
+fn is_here(
+    view: &View,
+    home: Home,
+    is_person: bool,
+    current_id: Option<WorkspaceId>,
+    before: &Workspace,
+    begins: Option<&(Change, Vec<i64>)>,
+    current_ws: Option<&Option<Workspace>>,
+) -> Result<bool> {
+    if home != Home::Work {
+        return Ok(false);
+    }
+    if begins.is_some() && !is_person {
+        return Ok(true);
+    }
+    if let Some(current) = current_ws {
+        return Ok(current.is_none());
+    }
+    let Some(id) = current_id else {
+        return Ok(true);
+    };
+    if id == before.id && before.state == WorkState::Active {
+        return Ok(false);
+    }
+    Ok(view.value::<i64>("SELECT 1 FROM workspaces WHERE id = ?1 AND state = 'active'", (id,))?.is_none())
 }
 
 /// What the hub says that this agent is on is from before the directory got something newer.
-fn is_older(view: &View, who: &str, desk: &Desk) -> Result<bool> {
-    let now = work::current(view, who)?.filter(|now| now.review.is_none());
-    Ok(desk.workspace.is_none() && now.is_some_and(|now| desk.on.first().is_some_and(|on| on.0 > now.base)))
-}
-
-/// The same, or the directory was for work that the hub has never heard of.
-fn is_unknown_work(view: &View, who: &str, desk: &Desk) -> Result<bool> {
-    Ok(is_older(view, who, desk)? || desk.workspace.is_some() && view.value::<i64>("SELECT 1 FROM workspaces WHERE id = ?1 AND agent = ?2", (desk.workspace, who))?.is_none())
+fn is_older_than(now: Option<&Workspace>, desk: &Desk) -> bool {
+    let now = now.filter(|now| now.review.is_none());
+    desk.workspace.is_none() && now.is_some_and(|now| desk.on.first().is_some_and(|on| on.0 > now.base))
 }
 
 /// What a directory was at whose snapshot the hub doesn't know, and that holds nothing but edits for it now.
@@ -244,15 +297,23 @@ fn begins_on(view: &View, desk: &Desk, since: Hash) -> Result<Option<(Change, Ve
 
 /// Nobody has deleted what a directory can't offer. So that is still what it was where the directory begins.
 fn with_not_offered(view: &View, draft: &mut Draft, desk: &Desk, tree: Hash, since: Hash, begins: Option<&(Change, Vec<i64>)>) -> Result<Hash> {
+    if desk.tree != *EMPTY_TREE || desk.not_offered.is_empty() {
+        return Ok(tree);
+    }
     let from = match begins {
         Some((on, taken)) => back::tree_with(view, on, taken)?,
         None => since,
     };
     let mut edits = Edits::new();
-    for path in desk.not_offered.keys().filter(|_| desk.tree == *EMPTY_TREE) {
-        if let Some(file) = find(view, from, path)?.filter(|_| !desk.edits.contains_key(path)) {
+    for path in desk.not_offered.keys() {
+        if !desk.edits.contains_key(path)
+            && let Some(file) = find(view, from, path)?
+        {
             edits.insert(path.clone(), Some(file));
         }
+    }
+    if edits.is_empty() {
+        return Ok(tree);
     }
     Ok(draft.apply(tree, &edits)?.tree)
 }
@@ -260,58 +321,89 @@ fn with_not_offered(view: &View, draft: &mut Draft, desk: &Desk, tree: Hash, sin
 /// What a directory brings goes where it has `brought` something before, also if it hasn't heard of that yet:
 /// whatever it takes back is only there. Once it has heard of something newer it has another stamp, and has
 /// brought nothing with that.
-fn find_home(view: &View, who: &str, desk: &Desk, brought: Option<WorkspaceId>, since: Hash) -> Result<(Home, Workspace)> {
-    let (home, mut w) = home_of(view, who, desk, brought, since)?;
-    if home == Home::New && let Some((on, _)) = begins_on(view, desk, since)? {
+#[allow(clippy::too_many_arguments)]
+fn find_home(
+    view: &View,
+    who: &str,
+    desk: &Desk,
+    brought: Option<WorkspaceId>,
+    since: Hash,
+    is_person: bool,
+    current_id: Option<WorkspaceId>,
+    begins: Option<&(Change, Vec<i64>)>,
+    current_ws: &mut Option<Option<Workspace>>,
+) -> Result<(Home, Workspace)> {
+    let (home, mut w) = home_of(view, who, desk, brought, since, is_person, current_id, current_ws)?;
+    if home == Home::New && let Some((on, _)) = begins {
         (w.base, w.base_tree, w.tree) = (on.id, on.tree, on.tree);
     }
     Ok((home, w))
 }
 
-fn home_of(view: &View, who: &str, desk: &Desk, brought: Option<WorkspaceId>, since: Hash) -> Result<(Home, Workspace)> {
-    if view.is_person(who)? {
-        return home_of_a_person(view, who, desk, since);
+#[allow(clippy::too_many_arguments)]
+fn home_of(
+    view: &View,
+    who: &str,
+    desk: &Desk,
+    brought: Option<WorkspaceId>,
+    since: Hash,
+    is_person: bool,
+    current_id: Option<WorkspaceId>,
+    current_ws: &mut Option<Option<Workspace>>,
+) -> Result<(Home, Workspace)> {
+    if is_person {
+        return home_of_a_person(view, who, desk, since, current_id, current_ws);
     }
-    let mut id = brought.or(desk.workspace);
-    while let Some(on) = view.value("SELECT went_to FROM workspaces WHERE id = ?1 AND went_to IS NOT NULL", (id,))? {
-        id = Some(on);
-    }
-    let last: Option<Workspace> = view.first("WHERE id = ?1 AND agent = ?2", (id, who))?;
-    if let Some(w) = last {
-        match w.state {
-            WorkState::Active => return Ok((Home::Work, w)),
-            // A review of something that is decided is over.
-            WorkState::Lost if w.review.map(|id| view.submission(id)).transpose()?.is_some_and(|s| s.state != Landing::Open) => {}
-            WorkState::Lost => {
-                // Somebody may have had the task meanwhile and given it back, with edits of their own.
-                let gone: Option<i64> = view.value(
-                    "SELECT 1 FROM tasks t WHERE id = ?1 AND (state <> 'open' OR EXISTS (SELECT 1 FROM workspaces WHERE task = t.id AND id > ?2))",
-                    (w.task, w.id),
-                )?;
-                return Ok((if gone.is_some() { Home::Old } else { Home::Back }, w));
+    if let Some(mut id) = brought.or(desk.workspace) {
+        while let Some(on) = view.value("SELECT went_to FROM workspaces WHERE id = ?1 AND went_to IS NOT NULL", (id,))? {
+            id = on;
+        }
+        let last: Option<Workspace> = view.first("WHERE id = ?1 AND agent = ?2", (id, who))?;
+        if let Some(w) = last {
+            match w.state {
+                WorkState::Active => return Ok((Home::Work, w)),
+                // A review of something that is decided is over.
+                WorkState::Lost if w.review.map(|id| view.submission(id)).transpose()?.is_some_and(|s| s.state != Landing::Open) => {}
+                WorkState::Lost => {
+                    // Somebody may have had the task meanwhile and given it back, with edits of their own.
+                    let gone: Option<i64> = view.value(
+                        "SELECT 1 FROM tasks t WHERE id = ?1 AND (state <> 'open' OR EXISTS (SELECT 1 FROM workspaces WHERE task = t.id AND id > ?2))",
+                        (w.task, w.id),
+                    )?;
+                    return Ok((if gone.is_some() { Home::Old } else { Home::Back }, w));
+                }
+                WorkState::Landed | WorkState::Closed => {}
             }
-            WorkState::Landed | WorkState::Closed => {}
         }
     }
     // Edits that were made for something else must not land with what its agent is on now, and a
     // review is only about the one it looks at.
-    let is_older = is_older(view, who, desk)?;
-    let now = work::current(view, who)?.filter(|now| !is_older && (now.is_loose() || (desk.workspace.is_none() && now.review.is_none())));
-    match now {
-        Some(w) => Ok((Home::Work, w)),
+    let now = load_current(view, current_id, current_ws)?;
+    let is_older = is_older_than(now.as_ref(), desk);
+    match now.as_ref().filter(|now| !is_older && (now.is_loose() || (desk.workspace.is_none() && now.review.is_none()))) {
+        Some(w) => Ok((Home::Work, w.clone())),
         None => Ok((Home::New, work::blank(view, who)?)),
     }
 }
 
 /// A person has one work for all of their folders, whichever they edit in. Only a review is something else:
 /// what was edited before a folder got to see it is no part of that, and what was edited in it still is.
-fn home_of_a_person(view: &View, who: &str, desk: &Desk, since: Hash) -> Result<(Home, Workspace)> {
-    if let Some(w) = view.first("WHERE id = ?1 AND agent = ?2 AND state = 'active'", (desk.workspace, who))? {
+fn home_of_a_person(
+    view: &View,
+    who: &str,
+    desk: &Desk,
+    since: Hash,
+    current_id: Option<WorkspaceId>,
+    current_ws: &mut Option<Option<Workspace>>,
+) -> Result<(Home, Workspace)> {
+    if let Some(id) = desk.workspace
+        && let Some(w) = view.first("WHERE id = ?1 AND agent = ?2 AND state = 'active'", (id, who))?
+    {
         return Ok((Home::Work, w));
     }
-    let home = match work::current(view, who)? {
+    let home = match load_current(view, current_id, current_ws)? {
         Some(now) if now.review.is_some() => view.first("WHERE went_to = ?1 AND state = 'active'", (now.id,))?,
-        now => now,
+        now => now.clone(),
     };
     home.map_or_else(|| Ok((Home::New, on_top_of(view, who, since)?)), |home| Ok((Home::Work, home)))
 }
@@ -368,63 +460,194 @@ fn apply_blob(view: &View, hash: Hash) -> Result<Arc<[u8]>> {
     view.blob(hash)
 }
 
+/// Minimum byte length for [`is_private_key`] to ever match (`"PRIVATE KEY-----"`).
+const MIN_PRIVATE_KEY_LEN: u64 = b"PRIVATE KEY-----".len() as u64;
+
+fn lookup_size(view: &View, cache: &mut HashMap<Hash, Option<u64>>, hash: Hash) -> Result<Option<u64>> {
+    if let Some(&cached) = cache.get(&hash) {
+        return Ok(cached);
+    }
+    let size: Option<i64> = view.value("SELECT size FROM objects WHERE hash = ?1 AND is_tree = 0", (hash,))?;
+    let size = size.map(|s| s as u64);
+    cache.insert(hash, size);
+    Ok(size)
+}
+
+fn load_blob<'a>(view: &View, hash: Hash, sent: Option<&'a Arc<[u8]>>, slot: &'a mut Option<Arc<[u8]>>) -> Result<&'a [u8]> {
+    if let Some(data) = sent {
+        return Ok(data);
+    }
+    if slot.is_none() {
+        *slot = Some(apply_blob(view, hash)?);
+    }
+    Ok(slot.as_deref().unwrap_or_default())
+}
+
 /// Puts the edits on top of the snapshot, except those that can't be stored.
 fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(Hash, BTreeMap<String, String>)> {
     let mut left_out = BTreeMap::new();
-    let mut missing = vec![];
-    let mut edits = Edits::new();
-    // What has only moved could be read before, or couldn't.
-    let gone = desk.edits.iter().filter(|(_, file)| file.is_none()).filter_map(|(path, _)| find(view, desk.tree, path).transpose());
-    let gone = gone.map(|file| Ok(file?.hash)).collect::<Result<HashSet<Hash>>>()?;
+    if desk.edits.is_empty() {
+        return Ok((desk.tree, left_out));
+    }
+    let mut missing_hashes = vec![];
+    let mut store_sizes: HashMap<Hash, Option<u64>> = HashMap::new();
+    let mut pending: Vec<(&String, Option<(FileRef, Option<&Arc<[u8]>>, u64)>)> = Vec::with_capacity(desk.edits.len());
+    let mut has_deletes = false;
+
+    // Pass 1: validate paths, sizes, and blob availability before loading blobs or walking trees.
     for (path, file) in &desk.edits {
+        if file.is_none() {
+            has_deletes = true;
+        }
         if let Some(problem) = path_problem(path) {
-            left_out.insert(path.clone(), format!("its name {problem}"));
+            if missing_hashes.is_empty() {
+                left_out.insert(path.clone(), format!("its name {problem}"));
+            }
             continue;
         }
-        if let Some(file) = file {
-            let sent = blobs.get(&file.hash);
-            let size = match sent {
-                Some(data) => data.len() as u64,
-                None if view.has(file.hash, false)? => view.size(file.hash)?,
+        let Some(file) = *file else {
+            if missing_hashes.is_empty() {
+                pending.push((path, None));
+            }
+            continue;
+        };
+        let sent = blobs.get(&file.hash);
+        let size = match sent {
+            Some(data) => data.len() as u64,
+            None => match lookup_size(view, &mut store_sizes, file.hash)? {
+                Some(size) => size,
                 None => {
-                    missing.push(file.hash);
+                    missing_hashes.push(file.hash);
                     continue;
                 }
-            };
-            if size > MAX_FILE {
+            },
+        };
+        if size > MAX_FILE {
+            if missing_hashes.is_empty() {
                 left_out.insert(path.clone(), format!("over the limit of {} MB", MAX_FILE >> 20));
-                continue;
             }
-            if file.kind == Kind::Link
-                && let Some(problem) = match sent {
-                    Some(target) => link_problem(target),
-                    None => link_problem(&apply_blob(view, file.hash)?),
-                }
-            {
-                left_out.insert(path.clone(), format!("a link that {problem}"));
-                continue;
-            }
-            let (data, was) = (sent.cloned().map_or_else(|| apply_blob(view, file.hash), Ok)?, find(view, desk.tree, path)?);
-            let known = was.map_or_else(|| find(view, view.head()?.tree, path), |was| Ok(Some(was)))?;
-            let can_be_read = match (file.kind, known) {
-                (Kind::Sealed, None) if gone.contains(&file.hash) => false,
-                (Kind::Sealed, _) => !is_sealed(&data, &was.map(|was| apply_blob(view, was.hash)).transpose()?.unwrap_or_default()),
-                (_, None) => !gone.contains(&file.hash) && (is_secret(path) || is_private_key(path, &data)),
-                (_, Some(known)) if known.kind == Kind::Sealed => true,
-                // Somebody may fill what was empty, or put a key where a word was.
-                (_, Some(known)) if is_secret(path) => !data.is_empty() && view.size(known.hash)? == 0,
-                (_, Some(known)) => is_private_key(path, &data) && !is_private_key(path, &apply_blob(view, known.hash)?),
-            };
-            if can_be_read {
-                left_out.insert(path.clone(), "has secrets in it, and the hub only takes them sealed. If this computer doesn't do that by itself, its Knujia is too old: ask the person to install the newest one".into());
-                continue;
-            }
-            draft.new.blobs.extend(sent.map(|data| (file.hash, data.clone())));
+            continue;
         }
-        edits.insert(path.clone(), *file);
+        if missing_hashes.is_empty() {
+            pending.push((path, Some((file, sent, size))));
+        }
     }
-    if !missing.is_empty() {
-        return Err(err!("missing_object", "The contents of {} files are missing.", missing.len()).status(409).with("missing", missing));
+    if !missing_hashes.is_empty() {
+        return Err(err!("missing_object", "The contents of {} files are missing.", missing_hashes.len()).status(409).with("missing", missing_hashes));
+    }
+
+    let mut edits = Edits::new();
+    let mut gone: Option<HashSet<Hash>> = None;
+    let mut head_tree: Option<Hash> = None;
+    let mut private_keys: HashMap<(Hash, bool), bool> = HashMap::new();
+    let empty_base = desk.tree == *EMPTY_TREE;
+
+    for (path, entry) in pending {
+        let Some((file, sent, size)) = entry else {
+            edits.insert(path.clone(), None);
+            continue;
+        };
+        let mut loaded: Option<Arc<[u8]>> = None;
+        if file.kind == Kind::Link
+            && let Some(problem) = link_problem(load_blob(view, file.hash, sent, &mut loaded)?)
+        {
+            left_out.insert(path.clone(), format!("a link that {problem}"));
+            continue;
+        }
+        let was = if empty_base { None } else { find(view, desk.tree, path)? };
+        let known = match was {
+            Some(was) => Some(was),
+            None => {
+                let head = match head_tree {
+                    Some(tree) => tree,
+                    None => {
+                        let tree: Hash = view.value("SELECT tree FROM changes ORDER BY id DESC LIMIT 1", ())?
+                            .ok_or_else(|| err!("damaged", "This project has no beginning.").status(500))?;
+                        head_tree = Some(tree);
+                        tree
+                    }
+                };
+                find(view, head, path)?
+            }
+        };
+        // What has only moved could be read before, or couldn't. Built only when an edit needs it.
+        let is_gone = |gone: &mut Option<HashSet<Hash>>, hash: Hash| -> Result<bool> {
+            if !has_deletes || empty_base {
+                return Ok(false);
+            }
+            let set = match gone {
+                Some(set) => set,
+                None => {
+                    let mut set = HashSet::new();
+                    for (del_path, del_file) in &desk.edits {
+                        if del_file.is_none()
+                            && let Some(prev) = find(view, desk.tree, del_path)?
+                        {
+                            set.insert(prev.hash);
+                        }
+                    }
+                    gone.insert(set)
+                }
+            };
+            Ok(set.contains(&hash))
+        };
+        let mut check_private_key = |hash: Hash, is_key_path: bool, loaded: &mut Option<Arc<[u8]>>| -> Result<bool> {
+            if let Some(&cached) = private_keys.get(&(hash, is_key_path)) {
+                return Ok(cached);
+            }
+            let hit = if hash == file.hash {
+                is_private_key(path, load_blob(view, file.hash, sent, loaded)?)
+            } else {
+                is_private_key(path, &apply_blob(view, hash)?)
+            };
+            private_keys.insert((hash, is_key_path), hit);
+            Ok(hit)
+        };
+        let can_be_read = match (file.kind, known) {
+            (Kind::Sealed, None) if is_gone(&mut gone, file.hash)? => false,
+            (Kind::Sealed, _) => match was {
+                Some(was) if was.hash == file.hash => false,
+                Some(was) => !is_sealed(load_blob(view, file.hash, sent, &mut loaded)?, &apply_blob(view, was.hash)?),
+                None => !is_sealed(load_blob(view, file.hash, sent, &mut loaded)?, &[]),
+            },
+            (_, None) => {
+                if is_gone(&mut gone, file.hash)? {
+                    false
+                } else if is_secret(path) {
+                    true
+                } else if size < MIN_PRIVATE_KEY_LEN {
+                    false
+                } else {
+                    check_private_key(file.hash, can_hold_keys(path), &mut loaded)?
+                }
+            }
+            (_, Some(known)) if known.kind == Kind::Sealed => true,
+            // Somebody may fill what was empty, or put a key where a word was.
+            (_, Some(known)) if is_secret(path) => {
+                size > 0
+                    && file.hash != known.hash
+                    && lookup_size(view, &mut store_sizes, known.hash)?.ok_or_else(|| missing("File content", known.hash))? == 0
+            }
+            (_, Some(known)) => {
+                if file.hash == known.hash || size < MIN_PRIVATE_KEY_LEN {
+                    false
+                } else {
+                    let is_key_path = can_hold_keys(path);
+                    check_private_key(file.hash, is_key_path, &mut loaded)? && !check_private_key(known.hash, is_key_path, &mut loaded)?
+                }
+            }
+        };
+        if can_be_read {
+            left_out.insert(path.clone(), "has secrets in it, and the hub only takes them sealed. If this computer doesn't do that by itself, its Knujia is too old: ask the person to install the newest one".into());
+            continue;
+        }
+        if let Some(data) = sent {
+            draft.new.blobs.insert(file.hash, data.clone());
+        }
+        edits.insert(path.clone(), Some(file));
+    }
+    if edits.is_empty() {
+        return Ok((desk.tree, left_out));
     }
     loop {
         let applied = draft.apply(desk.tree, &edits)?;
@@ -441,40 +664,82 @@ fn apply(view: &View, draft: &mut Draft, desk: &Desk, blobs: &Blobs) -> Result<(
 /// What the directory of an agent should hold now: its work, or trunk if it has none. In the folder that the
 /// project was made of, what isn't there of its beginning was deleted, until it has heard what that is.
 pub fn place(view: &View, who: &str, held: &Held, desk: &Desk) -> Result<Move> {
-    let (workspace, tree, on) = match work::current(view, who)? {
-        _ if desk.stays => (held.work, held.tree, None),
-        Some(w) => (Some(w.id), w.tree, Some(view.get_change(w.base)?)),
-        None => (None, view.head()?.tree, Some(view.head()?)),
+    let (workspace, tree, on) = if desk.stays {
+        (held.work, held.tree, None)
+    } else if let Some((id, w_tree, base)) = view.row::<(WorkspaceId, Hash, ChangeId)>(
+        "SELECT id, tree, base FROM workspaces WHERE id = (SELECT workspace FROM agents WHERE name = ?1) AND state = 'active'",
+        (who,),
+    )? {
+        let hash: Hash = view.value("SELECT hash FROM changes WHERE id = ?1", (base,))?
+            .ok_or_else(|| err!("not_found", "There is no {base} in this project.").status(404))?;
+        (Some(id), w_tree, Some((base, hash)))
+    } else {
+        let (id, hash, head_tree): (ChangeId, Hash, Hash) = view.row("SELECT id, hash, tree FROM changes ORDER BY id DESC LIMIT 1", ())?
+            .ok_or_else(|| err!("damaged", "This project has no beginning.").status(500))?;
+        (None, head_tree, Some((id, hash)))
     };
-    let deltas = diff_trees(view, held.tree, tree)?.into_iter().filter(|d| !held.left_out.contains_key(&d.path));
-    let mut files: Edits = deltas.map(|d| (d.path, d.after)).collect();
-    let mut left_out: Edits = held.left_out.keys().map(|path| Ok((path.clone(), find(view, tree, path)?))).collect::<Result<_>>()?;
-    for (path, has) in desk.not_offered.iter().filter(|_| desk.tree == *EMPTY_TREE) {
-        match find(view, tree, path)? {
-            // It has to hear that too.
-            None if !files.contains_key(path) => _ = left_out.insert(path.clone(), None),
-            Some(file) if file != *has => _ = files.insert(path.clone(), Some(file)),
-            _ => {}
+    let mut files: Edits = if held.tree == tree {
+        Edits::new()
+    } else if held.left_out.is_empty() {
+        diff_trees(view, held.tree, tree)?.into_iter().map(|d| (d.path, d.after)).collect()
+    } else {
+        diff_trees(view, held.tree, tree)?
+            .into_iter()
+            .filter(|d| !held.left_out.contains_key(&d.path))
+            .map(|d| (d.path, d.after))
+            .collect()
+    };
+    let mut left_out: Edits = if held.left_out.is_empty() {
+        Edits::new()
+    } else {
+        held.left_out.keys().map(|path| Ok((path.clone(), find(view, tree, path)?))).collect::<Result<_>>()?
+    };
+    if desk.tree == *EMPTY_TREE && !desk.not_offered.is_empty() {
+        for (path, has) in &desk.not_offered {
+            match find(view, tree, path)? {
+                // It has to hear that too.
+                None if !files.contains_key(path) => _ = left_out.insert(path.clone(), None),
+                Some(file) if file != *has => _ = files.insert(path.clone(), Some(file)),
+                _ => {}
+            }
         }
     }
-    if let Some(Json((stamp, begun))) = view.value::<Json<(u64, ChangeId)>>("SELECT value FROM settings WHERE key = 'made_of'", ())?
+    if !files.is_empty()
+        && let Some(Json((stamp, begun))) = view.value::<Json<(u64, ChangeId)>>("SELECT value FROM settings WHERE key = 'made_of'", ())?
         && stamp == desk.stamp
     {
-        let gone = diff_trees(view, held.tree, view.get_change(begun)?.tree)?.into_iter().filter(|d| d.before.is_none() && files.get(&d.path) == Some(&d.after));
-        for d in gone.collect::<Vec<_>>() {
-            left_out.extend(files.remove_entry(&d.path));
+        let begun_tree: Hash = view.value("SELECT tree FROM changes WHERE id = ?1", (begun,))?
+            .ok_or_else(|| err!("not_found", "There is no {begun} in this project.").status(404))?;
+        if held.tree != begun_tree {
+            for d in diff_trees(view, held.tree, begun_tree)? {
+                if d.before.is_none() && files.get(&d.path) == Some(&d.after) {
+                    left_out.extend(files.remove_entry(&d.path));
+                }
+            }
         }
     }
-    Ok(Move { workspace, tree, on: on.map(|c| (c.id, c.hash)), files, left_out })
+    Ok(Move { workspace, tree, on, files, left_out })
 }
 
 /// What travels with an answer. The client asks for the rest.
 const SENT_ALONG: usize = 8 << 20;
 
 pub fn contents(view: &View, to: &Move) -> Result<Vec<(Hash, Arc<[u8]>)>> {
-    let mut blobs: Vec<(Hash, Arc<[u8]>)> = vec![];
+    if to.files.is_empty() {
+        return Ok(vec![]);
+    }
+    if to.files.len() == 1 {
+        let Some(Some(file)) = to.files.values().next() else { return Ok(vec![]) };
+        return if view.size(file.hash)? as usize <= SENT_ALONG {
+            Ok(vec![(file.hash, view.blob(file.hash)?)])
+        } else {
+            Ok(vec![])
+        };
+    }
+    let hashes: BTreeSet<Hash> = to.files.values().flatten().map(|f| f.hash).collect();
+    let mut blobs: Vec<(Hash, Arc<[u8]>)> = Vec::with_capacity(hashes.len().min(64));
     let mut total = 0;
-    for hash in to.files.values().flatten().map(|f| f.hash).collect::<BTreeSet<_>>() {
+    for hash in hashes {
         total += view.size(hash)? as usize;
         if total > SENT_ALONG {
             break;
@@ -1335,6 +1600,74 @@ mod tests {
                 assert!(contents(view, &empty_move)?.is_empty());
                 let one_move = Move { workspace: None, tree: c2.tree, on: None, files: Edits::from([("a.txt".into(), Some(FileRef { kind: Kind::File, hash: Hash::of(&file_a) }))]), left_out: Edits::new() };
                 assert_eq!(contents(view, &one_move)?, ref_contents(view, &one_move)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn apply_skips_blob_reads_on_missing_unchanged_moved_secret_and_sealed_edits() {
+        let (_dir, project) = open_project();
+        let keys = Keys::new(&[[5u8; 32]]);
+        let sealed_env = keys.seal(true, b"PORT=3000\nAPI_KEY=secret\n", b"").unwrap();
+        let open_env = b"PORT=3000\n".to_vec();
+        let open_env2 = b"PORT=4000\n".to_vec();
+        let big_a = rust_source(1, 8192);
+        let big_b = rust_source(2, 8192);
+        let big_c = rust_source(3, 8192);
+
+        let base = project
+            .write(|tx| {
+                store_blobs(tx, &[&open_env2, &big_c])?;
+                let base = build_tree(
+                    tx,
+                    *EMPTY_TREE,
+                    &[
+                        ("src/a.rs", Kind::File, &big_a),
+                        ("src/b.rs", Kind::File, &big_b),
+                        ("open.env", Kind::File, &open_env),
+                        ("sealed.env", Kind::Sealed, &sealed_env),
+                    ],
+                )?;
+                tx.add_change(Change { summary: "base".into(), ..Change::new(ChangeKind::Land, base) })?;
+                Ok(base)
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                let empty = Blobs::new();
+                // 1. Missing blob at the end must do ZERO blob reads for earlier stored blobs.
+                let mut miss_edits = Edits::new();
+                miss_edits.insert("new_c.rs".into(), Some(FileRef { kind: Kind::File, hash: Hash::of(&big_c) }));
+                miss_edits.insert("zzz_missing.rs".into(), Some(FileRef { kind: Kind::File, hash: Hash::of(b"missing") }));
+                reset_blob_reads();
+                let mut draft = Draft::new(view);
+                assert!(apply(view, &mut draft, &Desk { tree: base, edits: miss_edits, ..Desk::default() }, &empty).unwrap_err().is("missing_object"));
+                assert_eq!(take_blob_reads(), 0);
+
+                // 2. Unchanged regular, moved regular, updated open .env, new secret .env, unchanged sealed, and sealed->plain overwrite all do ZERO blob reads.
+                let mut zero_edits = Edits::new();
+                zero_edits.insert("src/a.rs".into(), Some(FileRef { kind: Kind::File, hash: Hash::of(&big_a) }));
+                zero_edits.insert("src/b.rs".into(), None);
+                zero_edits.insert("dst/b_moved.rs".into(), Some(FileRef { kind: Kind::File, hash: Hash::of(&big_b) }));
+                zero_edits.insert("open.env".into(), Some(FileRef { kind: Kind::File, hash: Hash::of(&open_env2) }));
+                zero_edits.insert("brand_new.env".into(), Some(FileRef { kind: Kind::File, hash: Hash::of(&open_env2) }));
+                zero_edits.insert("sealed.env".into(), Some(FileRef { kind: Kind::Sealed, hash: Hash::of(&sealed_env) }));
+                let desk = Desk { tree: base, edits: zero_edits, ..Desk::default() };
+                reset_blob_reads();
+                assert_apply_eq(view, &desk, &empty, "zero blob reads case");
+                assert_eq!(take_blob_reads(), 0);
+
+                // 3. Repeated new stored blob across 5 paths reads the blob only ONCE via private_keys cache.
+                let mut dup_edits = Edits::new();
+                for i in 0..5usize {
+                    dup_edits.insert(format!("copy_{i}.rs"), Some(FileRef { kind: Kind::File, hash: Hash::of(&big_c) }));
+                }
+                let desk = Desk { tree: base, edits: dup_edits, ..Desk::default() };
+                reset_blob_reads();
+                assert_apply_eq(view, &desk, &empty, "deduped private key blob read");
+                assert_eq!(take_blob_reads(), 1);
                 Ok(())
             })
             .unwrap();
