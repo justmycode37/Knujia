@@ -19,6 +19,8 @@ const MANY_BYTES: usize = 64 << 20;
 
 /// So many files that differ are looked at together, as the first commit or a thousand small ones.
 const MANY_CHANGES: usize = 5_000;
+/// Consecutive commits diffed in one BFS wave so `git cat-file` batches stay full.
+const WAVE: usize = 500;
 
 /// Of a longer line only the newest commits become changes, on top of what was there then.
 const MOST_COMMITS: usize = 200_000;
@@ -32,10 +34,7 @@ const MOST_CONTENTS_OF_OTHERS: usize = if cfg!(test) { 100 } else { 1_000_000 };
 /// is complete; from then on `store` must have it. Says in the end whether all of it has arrived.
 pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others: bool, store: &mut S, mut keep: impl FnMut(&mut S, NewObjects, Option<Commit>) -> Result<()>) -> Result<Arrived> {
     let mut contents = Contents::open(repo, until, is_for_others)?;
-    // Where a history ends that isn't whole.
-    let ends = std::fs::read_to_string(repo.join("shallow")).unwrap_or_default();
-    let ends: HashSet<&str> = ends.lines().collect();
-    let line = main_line(&mut contents.reader, head, MOST_COMMITS, |name, _| Ok(!ends.contains(name)))?;
+    let line = main_line(repo, head, None, MOST_COMMITS, until)?;
     let mut trees = Trees::open(repo, until)?;
     let read = Cell::new(0);
     let goes_on = |size: usize| {
@@ -66,7 +65,7 @@ pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others:
         let commits = contents.reader.commits(&steps.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())?;
         for ((name, changes), raw) in steps.drain(..).zip(commits) {
             let mut draft = Draft::new(&*store);
-            let step = contents.apply(&mut draft, tree, &changes)?;
+            let step = contents.apply(&mut draft, tree, &changes, false)?;
             goes_on(raw.message.len())?;
             new.trees = draft.new.trees;
             tree = step.tree;
@@ -77,20 +76,34 @@ pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others:
         Ok::<_, Error>(())
     };
     let (mut steps, mut size) = (vec![], 0);
-    let mut before = None;
-    for (name, tree) in line {
-        let changes = trees.compare(before.as_deref(), Some(&tree))?;
-        before = Some(tree);
+    // Diff the first commit alone so a large initial snapshot flushes without inflating a multi-commit wave.
+    if let Some((name, tree)) = line.first() {
+        let changes = trees.compare_many(&[(None, Some(tree.as_str()))], MOST_CHANGES)?.pop().unwrap_or_default();
         size += changes.len() + 1;
-        // A directory without a file in it is no change, and takes as long.
         goes_on(0)?;
-        if trees.looked > MOST_CHANGES {
-            return Err(too_large("its commits change files millions of times"));
-        }
-        steps.push((name, changes));
+        steps.push((name.clone(), changes));
         if size > MANY_CHANGES {
             size = 0;
             some(store, &mut steps)?;
+        }
+    }
+    let mut prev = line.first().map(|(_, tree)| tree.as_str());
+    for chunk in line.get(1..).unwrap_or_default().chunks(WAVE) {
+        let mut pairs = Vec::with_capacity(chunk.len());
+        for (_, tree) in chunk {
+            pairs.push((prev, Some(tree.as_str())));
+            prev = Some(tree.as_str());
+        }
+        let all_changes = trees.compare_many(&pairs, MOST_CHANGES)?;
+        for ((name, _), changes) in chunk.iter().zip(all_changes) {
+            size += changes.len() + 1;
+            // A directory without a file in it is no change, and takes as long.
+            goes_on(0)?;
+            steps.push((name.clone(), changes));
+            if size > MANY_CHANGES {
+                size = 0;
+                some(store, &mut steps)?;
+            }
         }
     }
     some(store, &mut steps)?;
@@ -206,7 +219,8 @@ impl Contents {
     }
 
     /// Applies what a commit changed to a snapshot. Its contents must have been fetched.
-    pub fn apply(&self, draft: &mut Draft, tree: Hash, changes: &[RawChange]) -> Result<Step> {
+    /// Set `track_unseen` when the caller needs `Step::unseen` (for `Mirror::incoming`).
+    pub fn apply(&self, draft: &mut Draft, tree: Hash, changes: &[RawChange], track_unseen: bool) -> Result<Step> {
         let mut edits: Edits = changes
             .iter()
             .filter_map(|c| {
@@ -224,15 +238,17 @@ impl Contents {
             applied.collisions.iter().for_each(|path| _ = edits.remove(path));
         };
         let mut unseen = BTreeMap::new();
-        for c in changes {
-            // Whatever Git has and the snapshot hasn't, before a deletion and after anything else.
-            let at = if c.mode.is_none() { tree } else { after };
-            let seen = match usable(&c.path) {
-                Some(path) => find(draft, at, path)?.is_some(),
-                None => false,
-            };
-            if !seen {
-                unseen.insert(quote(&c.path), c.mode.clone().map(|mode| (mode, c.object.clone())));
+        if track_unseen {
+            for c in changes {
+                // Whatever Git has and the snapshot hasn't, before a deletion and after anything else.
+                let at = if c.mode.is_none() { tree } else { after };
+                let seen = match usable(&c.path) {
+                    Some(path) => find(draft, at, path)?.is_some(),
+                    None => false,
+                };
+                if !seen {
+                    unseen.insert(quote(&c.path), c.mode.clone().map(|mode| (mode, c.object.clone())));
+                }
             }
         }
         Ok(Step { tree: after, unseen })
