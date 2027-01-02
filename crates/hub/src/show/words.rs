@@ -1,7 +1,9 @@
 //! Words as the index has them. A name such as `changed_for_you` or `nextJob` is there as a whole
 //! and in parts, and a part without its ending, so that "conflicts" finds `settle_conflict`.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 /// Marks a word as a name that a file defines. No text has these letters: they mean nothing.
 const DEFINES: char = '\u{e000}';
@@ -10,20 +12,21 @@ const IN_NAME: char = '\u{e001}';
 /// Marks where a file is.
 const PATH: char = '\u{e002}';
 
-/// Byte classification for scanning identifiers:
-/// 0 = ASCII delimiter, 1 = ASCII lowercase/digit, 2 = ASCII uppercase, 3 = '_', 4 = non-ASCII.
+/// Bitmask classification for scanning identifiers:
+/// 0 = ASCII delimiter, bit 0 (1) = ASCII alnum, bit 1 (2) = ASCII uppercase,
+/// bit 2 (4) = '_', bit 3 (8) = non-ASCII byte.
 const CHAR_CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut i = 0;
     while i < 256 {
         table[i] = if i >= 0x80 {
-            4
+            8
         } else if (i >= b'a' as usize && i <= b'z' as usize) || (i >= b'0' as usize && i <= b'9' as usize) {
             1
         } else if i >= b'A' as usize && i <= b'Z' as usize {
-            2
-        } else if i == b'_' as usize {
             3
+        } else if i == b'_' as usize {
+            4
         } else {
             0
         };
@@ -31,6 +34,132 @@ const CHAR_CLASS: [u8; 256] = {
     }
     table
 };
+
+/// Fast keyed 64-bit folded-multiply hasher seeded via `RandomState` so hostile inputs cannot
+/// force hash collisions into quadratic probing.
+#[derive(Clone, Copy)]
+struct FastBuildHasher {
+    k0: u64,
+    k1: u64,
+}
+
+struct FastHasher {
+    acc: u64,
+    k1: u64,
+}
+
+#[inline(always)]
+fn mix(a: u64, b: u64) -> u64 {
+    let prod = (a as u128).wrapping_mul(b as u128);
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u64(b: &[u8]) -> u64 {
+    match *b {
+        [b0, b1, b2, b3, b4, b5, b6, b7, ..] => u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn read_u32(b: &[u8]) -> u32 {
+    match *b {
+        [b0, b1, b2, b3, ..] => u32::from_ne_bytes([b0, b1, b2, b3]),
+        _ => 0,
+    }
+}
+
+impl FastBuildHasher {
+    fn new() -> Self {
+        let state = RandomState::new();
+        let k0 = state.hash_one(0x9e37_79b9_7f4a_7c15u64) | 1;
+        let k1 = state.hash_one(0xbf58_476d_1ce4_e5b9u64) | 1;
+        Self { k0, k1 }
+    }
+
+    #[inline(always)]
+    fn hash_word(&self, prefix: u64, bytes: &[u8]) -> u64 {
+        if bytes.len() <= 8 {
+            mix(self.k0 ^ (bytes.len() as u64) ^ prefix, self.k1)
+        } else {
+            let mut h = FastHasher { acc: self.k0, k1: self.k1 };
+            h.write(bytes);
+            h.finish()
+        }
+    }
+}
+
+impl Default for FastBuildHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher { acc: self.k0, k1: self.k1 }
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.acc
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        if len == 0 {
+            return;
+        }
+        let s = self.acc ^ (len as u64);
+        if len <= 16 {
+            let (lo, hi) = if len >= 8 {
+                (read_u64(bytes), read_u64(&bytes[len - 8..]))
+            } else if len >= 4 {
+                (read_u32(bytes) as u64, read_u32(&bytes[len - 4..]) as u64)
+            } else {
+                let lo = (bytes[0] as u64) | ((bytes[len >> 1] as u64) << 8) | ((bytes[len - 1] as u64) << 16);
+                (lo, 0)
+            };
+            self.acc = mix(s ^ lo, self.k1 ^ hi);
+            return;
+        }
+        let mut acc = s;
+        let mut rest = bytes;
+        while rest.len() > 16 {
+            let Some((chunk, next)) = rest.split_first_chunk::<16>() else {
+                break;
+            };
+            acc = mix(acc ^ read_u64(chunk), self.k1 ^ read_u64(&chunk[8..]));
+            rest = next;
+        }
+        let tail = &bytes[len - 16..];
+        self.acc = mix(acc ^ read_u64(tail), self.k1 ^ read_u64(&tail[8..]));
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.acc = mix(self.acc ^ (i as u64), self.k1);
+    }
+}
+
+/// First 8 bytes as big-endian `u64`, zero-padded: preserves exact lexicographical byte order.
+#[inline(always)]
+fn prefix_u64(bytes: &[u8]) -> u64 {
+    if bytes.len() >= 8 {
+        u64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        u64::from_be_bytes(buf)
+    }
+}
 
 pub fn defines(name: &str) -> String {
     format!("{DEFINES}{}", name.to_lowercase())
@@ -86,15 +215,16 @@ pub fn names(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c| !is_letter(c)).filter(|w| is_name(w) && w.chars().any(char::is_alphanumeric))
 }
 
-/// Scans identifiers in `text`, yielding `(name, is_ascii, has_underscore, has_upper)` identically
-/// to [`names`] in a single pass.
-fn for_each_name<'a>(text: &'a str, mut f: impl FnMut(&'a str, bool, bool, bool)) {
+/// Scans identifiers in `text`, yielding `(name, flags)` identically to [`names`] in a single pass.
+/// `flags`: bit 0 = alnum (always set), bit 1 = ASCII uppercase, bit 2 = '_', bit 3 = non-ASCII.
+#[inline]
+fn for_each_name<'a>(text: &'a str, mut f: impl FnMut(&'a str, u8)) {
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut i = 0;
+    let mut i = 0usize;
     while i < len {
         while i < len && CHAR_CLASS[bytes[i] as usize] == 0 {
-            i += 1;
+            i = i.wrapping_add(1);
         }
         if i >= len {
             break;
@@ -102,102 +232,86 @@ fn for_each_name<'a>(text: &'a str, mut f: impl FnMut(&'a str, bool, bool, bool)
         if bytes[i] >= 0x80 {
             let Some(c) = text[i..].chars().next() else { break };
             if !c.is_alphanumeric() {
-                i += c.len_utf8();
+                i = i.wrapping_add(c.len_utf8());
                 continue;
             }
         }
         let start = i;
-        let mut has_alnum = false;
-        let mut has_underscore = false;
-        let mut has_upper = false;
-        let mut is_ascii = true;
-        let mut part_len = 0usize;
-        let mut too_long_part = false;
+        let mut flags = 0u8;
         while i < len {
-            match CHAR_CLASS[bytes[i] as usize] {
-                0 => break,
-                1 => {
-                    has_alnum = true;
-                    part_len += 1;
-                    too_long_part |= part_len > 60;
-                    i += 1;
-                }
-                2 => {
-                    has_alnum = true;
-                    has_upper = true;
-                    part_len += 1;
-                    too_long_part |= part_len > 60;
-                    i += 1;
-                }
-                3 => {
-                    has_underscore = true;
-                    part_len = 0;
-                    i += 1;
-                }
-                _ => {
-                    let Some(c) = text[i..].chars().next() else { break };
-                    if c.is_alphanumeric() {
-                        has_alnum = true;
-                        is_ascii = false;
-                        let clen = c.len_utf8();
-                        part_len += clen;
-                        too_long_part |= part_len > 60;
-                        i += clen;
-                    } else {
-                        break;
-                    }
-                }
+            let c = CHAR_CLASS[bytes[i] as usize];
+            if c == 0 {
+                break;
             }
+            if c == 8 {
+                let Some(ch) = text[i..].chars().next() else { break };
+                if !ch.is_alphanumeric() {
+                    break;
+                }
+                flags |= 9;
+                i = i.wrapping_add(ch.len_utf8());
+                continue;
+            }
+            flags |= c;
+            i = i.wrapping_add(1);
         }
-        if has_alnum && !too_long_part && i - start <= 200 {
-            f(&text[start..i], is_ascii, has_underscore, has_upper);
+        let wlen = i.wrapping_sub(start);
+        if (flags & 1) != 0 && wlen <= 200 {
+            let name = &text[start..i];
+            if wlen <= 60 || name.split('_').all(|part| part.len() <= 60) {
+                f(name, flags);
+            }
         }
     }
 }
 
-/// Streams every indexed word of `text` to `emit`, reusing `scratch` to avoid per-word allocations.
-fn scan_words(text: &str, scratch: &mut String, mut emit: impl FnMut(&str)) {
-    let mut first_seen: Option<&str> = None;
-    let mut seen: Option<HashSet<&str>> = None;
-    for_each_name(text, |name, is_ascii, has_underscore, has_upper| {
-        if let Some(set) = &mut seen {
-            if !set.insert(name) {
-                return;
-            }
-        } else if let Some(first) = first_seen {
-            if first == name {
-                return;
-            }
-            let mut set = HashSet::with_capacity((text.len() / 128).clamp(16, 2048));
-            set.insert(first);
-            set.insert(name);
-            seen = Some(set);
-        } else {
-            first_seen = Some(name);
-        }
-
-        if is_ascii {
-            if !has_upper {
-                if !has_underscore {
-                    emit(stem_str(name));
-                } else {
-                    emit(name);
-                    for part in name.split('_').filter(|part| !part.is_empty()) {
-                        emit(stem_str(part));
-                    }
+/// Emits indexed words for a single identifier `name` (with `flags` from [`for_each_name`]).
+#[inline]
+fn emit_name(name: &str, flags: u8, scratch: &mut String, mut emit: impl FnMut(&str)) {
+    let is_ascii = (flags & 8) == 0;
+    let has_underscore = (flags & 4) != 0;
+    let has_upper = (flags & 2) != 0;
+    if is_ascii {
+        if !has_upper {
+            if !has_underscore {
+                emit(stem_str(name));
+            } else {
+                emit(name);
+                for part in name.split('_').filter(|part| !part.is_empty()) {
+                    emit(stem_str(part));
                 }
-                return;
             }
-            let mut iter = Parts::new(name, true);
-            let first = iter.next();
-            let second = iter.next();
-            if second.is_some() || has_underscore {
+            return;
+        }
+        let mut iter = Parts::new(name, true);
+        let first = iter.next();
+        let second = iter.next();
+        if second.is_some() || has_underscore {
+            scratch.clear();
+            scratch.push_str(name);
+            scratch.make_ascii_lowercase();
+            emit(scratch);
+        }
+        for part in [first, second].into_iter().flatten().chain(iter) {
+            if part.bytes().any(|b| b.is_ascii_uppercase()) {
                 scratch.clear();
-                scratch.push_str(name);
+                scratch.push_str(part);
                 scratch.make_ascii_lowercase();
-                emit(scratch);
+                emit(stem_str(scratch));
+            } else {
+                emit(stem_str(part));
             }
-            for part in [first, second].into_iter().flatten().chain(iter) {
+        }
+    } else {
+        let mut iter = Parts::new(name, false);
+        let first = iter.next();
+        let second = iter.next();
+        if second.is_some() || has_underscore {
+            let lower = name.to_lowercase();
+            emit(&lower);
+        }
+        for part in [first, second].into_iter().flatten().chain(iter) {
+            if part.is_ascii() {
                 if part.bytes().any(|b| b.is_ascii_uppercase()) {
                     scratch.clear();
                     scratch.push_str(part);
@@ -206,31 +320,35 @@ fn scan_words(text: &str, scratch: &mut String, mut emit: impl FnMut(&str)) {
                 } else {
                     emit(stem_str(part));
                 }
-            }
-        } else {
-            let mut iter = Parts::new(name, false);
-            let first = iter.next();
-            let second = iter.next();
-            if second.is_some() || has_underscore {
-                let lower = name.to_lowercase();
-                emit(&lower);
-            }
-            for part in [first, second].into_iter().flatten().chain(iter) {
-                if part.is_ascii() {
-                    if part.bytes().any(|b| b.is_ascii_uppercase()) {
-                        scratch.clear();
-                        scratch.push_str(part);
-                        scratch.make_ascii_lowercase();
-                        emit(stem_str(scratch));
-                    } else {
-                        emit(stem_str(part));
-                    }
-                } else {
-                    let lower = part.to_lowercase();
-                    emit(stem_str(&lower));
-                }
+            } else {
+                let lower = part.to_lowercase();
+                emit(stem_str(&lower));
             }
         }
+    }
+}
+
+/// Streams every indexed word of `text` to `emit`, reusing `scratch` to avoid per-word allocations.
+fn scan_words(text: &str, hasher: FastBuildHasher, scratch: &mut String, mut emit: impl FnMut(&str)) {
+    let mut first_seen: Option<&str> = None;
+    let mut seen: Option<HashSet<&str, FastBuildHasher>> = None;
+    for_each_name(text, |name, flags| {
+        if let Some(set) = &mut seen {
+            if !set.insert(name) {
+                return;
+            }
+        } else if let Some(first) = first_seen {
+            if first == name {
+                return;
+            }
+            let mut set = HashSet::with_capacity_and_hasher((text.len() / 128).clamp(16, 4096), hasher);
+            set.insert(first);
+            set.insert(name);
+            seen = Some(set);
+        } else {
+            first_seen = Some(name);
+        }
+        emit_name(name, flags, scratch, &mut emit);
     });
 }
 
@@ -238,103 +356,219 @@ fn scan_words(text: &str, scratch: &mut String, mut emit: impl FnMut(&str)) {
 pub fn of(text: &str) -> Vec<String> {
     let mut out = vec![];
     let mut scratch = String::new();
-    scan_words(text, &mut scratch, |word| out.push(word.to_owned()));
+    scan_words(text, FastBuildHasher::new(), &mut scratch, |word| out.push(word.to_owned()));
     out
 }
 
 /// Collects every distinct indexed word of `text` into `out`, reusing a single scratch buffer.
 pub fn collect_into(text: &str, out: &mut BTreeSet<String>) {
     let mut scratch = String::new();
-    scan_words(text, &mut scratch, |word| {
+    scan_words(text, FastBuildHasher::new(), &mut scratch, |word| {
         if !out.contains(word) {
             out.insert(word.to_owned());
         }
     });
 }
 
+struct Entry {
+    prefix: u64,
+    hash: u64,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Default)]
+struct Table {
+    buf: String,
+    entries: Vec<Entry>,
+    /// Open-addressing hash table of indices into `entries` (`0` = empty, `idx + 1` = occupied).
+    slots: Vec<u32>,
+    hasher: FastBuildHasher,
+}
+
+impl Table {
+    fn reserve_for_text(&mut self, text_len: usize) {
+        if self.slots.is_empty() && text_len >= 1024 {
+            let want = (text_len / 32).next_power_of_two().clamp(128, 32_768);
+            self.slots.resize(want, 0);
+            self.entries.reserve(want / 2);
+            self.buf.reserve(text_len.min(256 << 10));
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, word: &str) {
+        let bytes = word.as_bytes();
+        let prefix = prefix_u64(bytes);
+        let hash = self.hasher.hash_word(prefix, bytes);
+        if self.entries.len() >= (self.slots.len() >> 1) {
+            self.grow();
+        }
+        let mask = self.slots.len().wrapping_sub(1);
+        let mut slot = (hash as usize) & mask;
+        let wlen = bytes.len();
+        loop {
+            let tag = self.slots[slot];
+            if tag == 0 {
+                let (Ok(start), Ok(new_tag)) = (u32::try_from(self.buf.len()), u32::try_from(self.entries.len().wrapping_add(1))) else {
+                    return;
+                };
+                self.buf.push_str(word);
+                let Ok(end) = u32::try_from(self.buf.len()) else {
+                    self.buf.truncate(start as usize);
+                    return;
+                };
+                self.entries.push(Entry { prefix, hash, start, end });
+                self.slots[slot] = new_tag;
+                return;
+            }
+            let e = &self.entries[(tag as usize).wrapping_sub(1)];
+            if e.prefix == prefix && (e.end.wrapping_sub(e.start) as usize) == wlen && (wlen <= 8 || (e.hash == hash && &self.buf[e.start as usize..e.end as usize] == word)) {
+                return;
+            }
+            slot = slot.wrapping_add(1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_len = (self.slots.len().wrapping_mul(2)).max(128);
+        self.slots.clear();
+        self.slots.resize(new_len, 0);
+        let mask = new_len.wrapping_sub(1);
+        for (i, e) in self.entries.iter().enumerate() {
+            let Ok(tag) = u32::try_from(i.wrapping_add(1)) else { break };
+            let mut slot = (e.hash as usize) & mask;
+            while self.slots[slot] != 0 {
+                slot = slot.wrapping_add(1) & mask;
+            }
+            self.slots[slot] = tag;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        if self.slots.len() > 2048 && self.entries.len().wrapping_mul(4) < self.slots.len() {
+            self.slots.truncate(512);
+        }
+        self.slots.fill(0);
+        self.entries.clear();
+    }
+
+    fn finish(&mut self, max: usize) -> String {
+        if max == 0 || self.entries.is_empty() {
+            self.clear();
+            return String::new();
+        }
+        let buf = &self.buf;
+        let cmp = |a: &Entry, b: &Entry| {
+            a.prefix.cmp(&b.prefix).then_with(|| buf[a.start as usize..a.end as usize].cmp(&buf[b.start as usize..b.end as usize]))
+        };
+        if self.entries.len() > max {
+            self.entries.select_nth_unstable_by(max, cmp);
+            self.entries.truncate(max);
+        }
+        self.entries.sort_unstable_by(cmp);
+        let total_len: usize = self.entries.iter().map(|e| (e.end - e.start) as usize).sum::<usize>() + self.entries.len() - 1;
+        let mut out = String::with_capacity(total_len);
+        for (i, e) in self.entries.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(&buf[e.start as usize..e.end as usize]);
+        }
+        self.clear();
+        out
+    }
+}
+
 /// Reusable arena for collecting, deduplicating, and joining indexed words without per-token
 /// heap allocations.
 #[derive(Default)]
 pub struct Words {
-    buf: String,
-    spans: Vec<(usize, usize)>,
+    table: Table,
     scratch: String,
+    mark: String,
 }
 
 impl Words {
     pub fn push_text(&mut self, text: &str) {
-        let buf = &mut self.buf;
-        let spans = &mut self.spans;
-        scan_words(text, &mut self.scratch, |word| {
-            let start = buf.len();
-            buf.push_str(word);
-            spans.push((start, buf.len()));
+        self.table.reserve_for_text(text.len());
+        let table = &mut self.table;
+        let hasher = table.hasher;
+        let scratch = &mut self.scratch;
+        let mut first_seen: Option<&str> = None;
+        let mut seen: Option<HashSet<&str, FastBuildHasher>> = None;
+        for_each_name(text, |name, flags| {
+            // Plain lowercase ASCII words emit a single stem directly into `table`, skipping `seen`.
+            if flags == 1 {
+                table.insert(stem_str(name));
+                return;
+            }
+            if let Some(set) = &mut seen {
+                if !set.insert(name) {
+                    return;
+                }
+            } else if let Some(first) = first_seen {
+                if first == name {
+                    return;
+                }
+                let mut set = HashSet::with_capacity_and_hasher((text.len() / 256).clamp(16, 4096), hasher);
+                set.insert(first);
+                set.insert(name);
+                seen = Some(set);
+            } else {
+                first_seen = Some(name);
+            }
+            emit_name(name, flags, scratch, |word| table.insert(word));
         });
     }
 
     pub fn push_in_name(&mut self, text: &str) {
-        let buf = &mut self.buf;
-        let spans = &mut self.spans;
-        scan_words(text, &mut self.scratch, |word| {
-            let start = buf.len();
-            buf.push(IN_NAME);
-            buf.push_str(word);
-            spans.push((start, buf.len()));
+        let table = &mut self.table;
+        let hasher = table.hasher;
+        let mark = &mut self.mark;
+        scan_words(text, hasher, &mut self.scratch, |word| {
+            mark.clear();
+            mark.push(IN_NAME);
+            mark.push_str(word);
+            table.insert(mark);
         });
     }
 
     pub fn push_defines(&mut self, name: &str) {
-        let start = self.buf.len();
-        self.buf.push(DEFINES);
+        self.mark.clear();
+        self.mark.push(DEFINES);
         if name.is_ascii() {
             self.scratch.clear();
             self.scratch.push_str(name);
             self.scratch.make_ascii_lowercase();
-            self.buf.push_str(&self.scratch);
+            self.mark.push_str(&self.scratch);
         } else {
-            self.buf.push_str(&name.to_lowercase());
+            self.mark.push_str(&name.to_lowercase());
         }
-        self.spans.push((start, self.buf.len()));
+        self.table.insert(&self.mark);
     }
 
     pub fn push_path_part(&mut self, name: &str) {
-        let start = self.buf.len();
-        self.buf.push(PATH);
-        push_path_sanitized(&mut self.buf, name);
-        self.spans.push((start, self.buf.len()));
+        self.mark.clear();
+        self.mark.push(PATH);
+        push_path_sanitized(&mut self.mark, name);
+        self.table.insert(&self.mark);
     }
 
     pub fn push_path(&mut self, path: &str) {
-        let start = self.buf.len();
-        self.buf.push(PATH);
-        self.buf.push('_');
-        push_path_sanitized(&mut self.buf, path);
-        self.spans.push((start, self.buf.len()));
+        self.mark.clear();
+        self.mark.push(PATH);
+        self.mark.push('_');
+        push_path_sanitized(&mut self.mark, path);
+        self.table.insert(&self.mark);
     }
 
     /// Sorts and deduplicates collected words, keeps at most `max` in lexicographical order, and
     /// joins them with spaces into one pre-sized string. Clears the arena for reuse.
     pub fn finish(&mut self, max: usize) -> String {
-        if max == 0 || self.spans.is_empty() {
-            self.buf.clear();
-            self.spans.clear();
-            return String::new();
-        }
-        let buf = &self.buf;
-        self.spans.sort_unstable_by(|&(a0, a1), &(b0, b1)| buf[a0..a1].cmp(&buf[b0..b1]));
-        self.spans.dedup_by(|&mut (a0, a1), &mut (b0, b1)| buf[a0..a1] == buf[b0..b1]);
-        self.spans.truncate(max);
-        let total_len: usize = self.spans.iter().map(|&(s, e)| e - s).sum::<usize>() + self.spans.len() - 1;
-        let mut out = String::with_capacity(total_len);
-        for (i, &(s, e)) in self.spans.iter().enumerate() {
-            if i > 0 {
-                out.push(' ');
-            }
-            out.push_str(&buf[s..e]);
-        }
-        self.buf.clear();
-        self.spans.clear();
-        out
+        self.table.finish(max)
     }
 }
 
