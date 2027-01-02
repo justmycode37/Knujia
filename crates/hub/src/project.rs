@@ -172,6 +172,8 @@ const STEPS: &[&str] = &[
     "CREATE INDEX changes_at ON changes (at, id);",
     // Who has heard, before they landed an edit of a file, that something was taken out of it for good, and when that was.
     "CREATE TABLE looked (agent TEXT NOT NULL, path INTEGER NOT NULL REFERENCES paths, at INTEGER NOT NULL, PRIMARY KEY (agent, path)) WITHOUT ROWID;",
+    // Finding the newest trunk with a given snapshot, such as the last one that passed a check.
+    "CREATE INDEX IF NOT EXISTS changes_tree ON changes (tree, id DESC);",
 ];
 
 pub struct Project {
@@ -610,6 +612,7 @@ mod tests {
             .read(|view| {
                 assert_eq!(view.value::<i64>("PRAGMA user_version", ())?, Some(STEPS.len() as i64));
                 assert_eq!(view.column::<String>("SELECT program FROM agents ORDER BY id", ())?, ["", "codex", "antigravity"]);
+                assert!(view.value::<i64>("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'changes_tree'", ())?.is_some());
                 Ok(())
             })
             .unwrap();

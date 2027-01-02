@@ -89,8 +89,12 @@ pub struct Failure {
 /// trunk by this much.
 const NOISE: f64 = 0.05;
 
+/// Looks up runs for one snapshot via `check_runs_tree` so SQLite does not break the
+/// two-column tie in favor of `check_runs_name` and scan every historical run of the check.
+const RUNS: &str = "INDEXED BY check_runs_tree WHERE tree = ?1 AND name = ?2 AND run = ?3 AND NOT forgotten ORDER BY id";
+
 pub fn runs(view: &View, check: &Check, tree: Hash) -> Result<Vec<CheckRun>> {
-    view.all("WHERE tree = ?1 AND name = ?2 AND run = ?3 AND NOT forgotten ORDER BY id", (tree, &check.name, &check.run))
+    view.all(RUNS, (tree, &check.name, &check.run))
 }
 
 /// **A check counts from its first pass on.** Projects come with tests that fail since years, or that
@@ -344,10 +348,33 @@ fn before(view: &View, source: &dyn Source, check: &Check, trunk: Hash, computer
     })
 }
 
+/// Whether this computer has any non-forgotten pass for this check at all.
+const HAS_PASSED: &str = "SELECT 1 FROM check_runs INDEXED BY check_runs_computer
+    WHERE name = ?1 AND run = ?2 AND computer = ?3 AND passed = 1 AND NOT forgotten LIMIT 1";
+
+/// Fast path when a recent trunk passed: probes at most 200 changes via `check_runs_tree`.
+const RECENT_PASSED: &str = "SELECT tree FROM changes c
+    WHERE c.id > (SELECT max(id) FROM changes) - 200
+      AND EXISTS (SELECT 1 FROM check_runs INDEXED BY check_runs_tree WHERE tree = c.tree AND name = ?1 AND run = ?2 AND computer = ?3 AND passed = 1 AND NOT forgotten)
+    ORDER BY c.id DESC LIMIT 1";
+
+/// Fallback when the last pass is older than 200 changes: walks passed runs on this computer and
+/// picks each tree's newest trunk entry via `changes_tree` (O(R log C), never quadratic on reverts).
+const FALLBACK_PASSED: &str = "SELECT r.tree, max((SELECT id FROM changes INDEXED BY changes_tree WHERE tree = r.tree ORDER BY id DESC LIMIT 1))
+    FROM check_runs r INDEXED BY check_runs_computer
+    WHERE r.name = ?1 AND r.run = ?2 AND r.computer = ?3 AND r.passed = 1 AND NOT r.forgotten";
+
 /// The newest trunk that passed it on a computer.
 fn last_passed(view: &View, check: &Check, computer: &str) -> Result<Option<Hash>> {
-    let has_passed = "SELECT 1 FROM check_runs WHERE tree = c.tree AND name = ?1 AND run = ?2 AND computer = ?3 AND passed AND NOT forgotten";
-    view.value(&format!("SELECT tree FROM changes c WHERE EXISTS ({has_passed}) ORDER BY id DESC LIMIT 1"), (&check.name, &check.run, computer))
+    let args = (&check.name, &check.run, computer);
+    if view.value::<i64>(HAS_PASSED, args)?.is_none() {
+        return Ok(None);
+    }
+    if let Some(tree) = view.value::<Hash>(RECENT_PASSED, args)? {
+        return Ok(Some(tree));
+    }
+    let row: Option<(Option<Hash>, Option<i64>)> = view.row(FALLBACK_PASSED, args)?;
+    Ok(row.and_then(|(tree, id)| id.and(tree)))
 }
 
 fn best(measure: &Measure, runs: &[CheckRun]) -> Option<f64> {
@@ -834,6 +861,99 @@ mod tests {
     }
 
     #[test]
+    fn checking_queries_use_expected_indexes_without_table_scans() {
+        let (_dir, project) = open_project();
+        let check = Check::new("test", "cargo test");
+        let explain = |view: &View, sql: &str, params: (&str, &str, &str)| -> Vec<String> {
+            let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params).unwrap();
+            rows.into_iter().map(|(_, _, _, detail)| detail).collect()
+        };
+        project
+            .read(|v| {
+                let runs_sql = crate::project::select::<CheckRun>(RUNS);
+                let runs_rows: Vec<(i64, i64, i64, String)> =
+                    v.rows(&format!("EXPLAIN QUERY PLAN {runs_sql}"), (*EMPTY_TREE, &check.name, &check.run)).unwrap();
+                let p0 = runs_rows.into_iter().map(|(_, _, _, detail)| detail).collect::<Vec<_>>().join(" | ");
+                let p1 = explain(v, HAS_PASSED, (&check.name, &check.run, "c1")).join(" | ");
+                let p2 = explain(v, RECENT_PASSED, (&check.name, &check.run, "c1")).join(" | ");
+                let p3 = explain(v, FALLBACK_PASSED, (&check.name, &check.run, "c1")).join(" | ");
+                assert!(p0.contains("USING INDEX check_runs_tree (tree=? AND name=?)"), "RUNS plan: {p0}");
+                assert!(!p0.contains("SCAN ") && !p0.contains("TEMP B-TREE"), "RUNS must not scan or sort: {p0}");
+                assert!(p1.contains("USING INDEX check_runs_computer (name=? AND run=? AND computer=? AND passed=?)"), "HAS_PASSED plan: {p1}");
+                assert!(!p1.contains("SCAN "), "HAS_PASSED must not scan: {p1}");
+                assert!(p2.contains("USING INTEGER PRIMARY KEY (rowid>?)"), "RECENT_PASSED outer plan: {p2}");
+                assert!(p2.contains("USING INDEX check_runs_tree (tree=? AND name=?)"), "RECENT_PASSED inner plan: {p2}");
+                assert!(!p2.contains("SCAN "), "RECENT_PASSED must not scan: {p2}");
+                assert!(p3.contains("USING INDEX check_runs_computer (name=? AND run=? AND computer=? AND passed=?)"), "FALLBACK_PASSED outer plan: {p3}");
+                assert!(p3.contains("USING COVERING INDEX changes_tree (tree=?)"), "FALLBACK_PASSED inner plan: {p3}");
+                assert!(!p3.contains("SCAN ") && !p3.contains("TEMP B-TREE"), "FALLBACK_PASSED must not scan or sort: {p3}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn fallback_passed_handles_nulls_orderings_and_repeated_reverts() {
+        let (_dir, project) = open_project();
+        let check = Check::new("test", "cargo test");
+        let run_fallback = || {
+            project
+                .read(|v| {
+                    let row: Option<(Option<Hash>, Option<i64>)> = v.row(FALLBACK_PASSED, (&check.name, &check.run, "c1"))?;
+                    Ok(row.and_then(|(tree, id)| id.and(tree)))
+                })
+                .unwrap()
+        };
+
+        let cases: &[(&str, &[(i64, i64)], &[i64], Option<i64>)] = &[
+            ("empty", &[], &[], None),
+            ("all unlanded", &[(1, 1)], &[99, 100, 101], None),
+            ("max first then smaller and null", &[(10, 1), (50, 2), (100, 3)], &[3, 2, 99, 1], Some(3)),
+            ("null then smaller then max then null", &[(10, 1), (50, 2), (100, 3)], &[98, 1, 3, 2, 99], Some(3)),
+            ("max last", &[(10, 1), (50, 2), (100, 3)], &[98, 1, 2, 3], Some(3)),
+            ("revert makes older run win", &[(10, 1), (50, 2), (200, 1)], &[1, 2], Some(1)),
+            ("duplicate runs on winning tree", &[(10, 1), (100, 3)], &[3, 98, 1, 3, 99], Some(3)),
+        ];
+        for &(label, changes_rows, run_trees, expected) in cases {
+            project
+                .write(|tx| {
+                    tx.run("DELETE FROM check_runs", ())?;
+                    tx.run("DELETE FROM changes", ())?;
+                    for &(id, tree_id) in changes_rows {
+                        insert_change(tx, id, tree_hash(tree_id));
+                    }
+                    for &tree_id in run_trees {
+                        insert_run(tx, tree_hash(tree_id), &check, "c1", true, false, Some(1));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(run_fallback(), expected.map(tree_hash), "case: {label}");
+        }
+
+        // Adversarial revert loop: 2,000 changes alternating between two trees and 2,000 passing runs
+        // on tree 1 (plus a newer unlanded suffix of 250 changes so last_passed enters FALLBACK_PASSED).
+        project
+            .write(|tx| {
+                tx.run("DELETE FROM check_runs", ())?;
+                tx.run("DELETE FROM changes", ())?;
+                for id in 1..=2_000_i64 {
+                    insert_change(tx, id, tree_hash(if id % 2 == 0 { 1 } else { 2 }));
+                }
+                for id in 2_001..=2_250_i64 {
+                    insert_change(tx, id, tree_hash(id));
+                }
+                for _ in 0..2_000 {
+                    insert_run(tx, tree_hash(1), &check, "c1", true, false, Some(1));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(project.read(|v| last_passed(v, &check, "c1")).unwrap(), Some(tree_hash(1)));
+        assert_eq!(run_fallback(), Some(tree_hash(1)));
+    }
+
+    #[test]
     fn last_passed_matches_reference_scan_on_random_histories() {
         let seed: u64 = 0x5eed_c0de_7777;
         let mut state = seed;
@@ -884,8 +1004,11 @@ mod tests {
                 for check in &checks {
                     for computer in computers {
                         let actual = last_passed(v, check, computer)?;
+                        let fallback: Option<(Option<Hash>, Option<i64>)> = v.row(FALLBACK_PASSED, (&check.name, &check.run, computer))?;
+                        let fallback = fallback.and_then(|(tree, id)| id.and(tree));
                         let expected = reference_last_passed(v, check, computer)?;
-                        assert_eq!(actual, expected, "mismatch for seed={seed:#x} check={check:?} computer={computer}");
+                        assert_eq!(actual, expected, "last_passed mismatch for seed={seed:#x} check={check:?} computer={computer}");
+                        assert_eq!(fallback, expected, "fallback mismatch for seed={seed:#x} check={check:?} computer={computer}");
                     }
                 }
                 Ok(())
