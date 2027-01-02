@@ -4,8 +4,9 @@
 //! It looks for exactly these values, and doesn't guess what a secret looks like. Only those count that
 //! look drawn at random: "localhost" is in every project.
 
+use crate::hash::Hash;
 use crate::keys::is_random;
-use crate::sealed::{is_name, is_open, parts as names, said};
+use crate::sealed::{is_name, is_open, parts as names, said_of};
 use std::collections::{HashMap, HashSet};
 
 /// Shorter ones are found by chance.
@@ -21,6 +22,9 @@ pub struct Leaks {
     forms: Vec<(Vec<u8>, usize)>,
     values: Vec<Value>,
     windows: HashMap<[u8; STEP], Vec<(u32, u8)>>,
+    /// Files and secret parts already indexed, so repeated worktrees do no redundant work.
+    seen_files: HashSet<Hash>,
+    seen_parts: HashSet<Vec<u8>>,
 }
 
 /// A value that has to stay here.
@@ -34,24 +38,54 @@ pub struct Value {
 impl Leaks {
     /// Adds what is in a file of this computer: a `.env`, or a key, which is a file of lines without names.
     pub fn add(&mut self, path: &str, text: &[u8]) {
-        let said = said(text);
-        let (open, hidden): (Vec<_>, Vec<_>) = names(text).into_iter().partition(|(name, value)| is_open(name, value, &said));
-        let open: HashSet<_> = open.into_iter().flat_map(|(_, value)| parts(value)).collect();
+        if text.is_empty() || !self.seen_files.insert(Hash::of(text)) {
+            return;
+        }
+        let all = names(text);
+        let said = said_of(&all);
+        let mut open = HashSet::new();
+        let mut hidden = Vec::with_capacity(all.len());
+        for (name, value) in all {
+            if is_open(name, value, &said) {
+                open.extend(parts(value).filter(|part| part.len() >= LEAST));
+            } else {
+                hidden.push((name, value));
+            }
+        }
         let mut left = MOST;
         for (name, value) in hidden {
-            let parts: Vec<_> = parts(value).filter(|part| !open.contains(part) && is_drawn(part)).take(left).collect();
-            if parts.is_empty() {
-                continue;
-            }
-            left -= parts.len();
-            let name = is_name(name).then(|| String::from_utf8_lossy(name).into_owned());
-            self.values.push(Value { path: path.into(), name });
-            for form in parts.into_iter().flat_map(forms) {
-                for at in 0..STEP {
-                    let window = form[at..at + STEP].try_into().expect("every form is longer than two of them");
-                    self.windows.entry(window).or_default().push((self.forms.len() as u32, at as u8));
+            let mut value_idx = None;
+            for part in parts(value) {
+                if left == 0 {
+                    break;
                 }
-                self.forms.push((form, self.values.len() - 1));
+                if part.len() < LEAST || (!open.is_empty() && open.contains(part)) {
+                    continue;
+                }
+                if self.seen_parts.contains(part) {
+                    left -= 1;
+                    continue;
+                }
+                if !is_drawn(part) {
+                    continue;
+                }
+                left -= 1;
+                let value_idx = *value_idx.get_or_insert_with(|| {
+                    let name = is_name(name).then(|| String::from_utf8_lossy(name).into_owned());
+                    self.values.push(Value { path: path.into(), name });
+                    self.values.len() - 1
+                });
+                self.seen_parts.insert(part.to_vec());
+                for form in forms(part) {
+                    for at in 0..STEP {
+                        let window = form[at..at + STEP].try_into().expect("every form is longer than two of them");
+                        self.windows.entry(window).or_default().push((self.forms.len() as u32, at as u8));
+                    }
+                    self.forms.push((form, value_idx));
+                }
+            }
+            if left == 0 {
+                break;
             }
         }
     }
@@ -97,32 +131,108 @@ fn parts(value: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// How a value may look in a text: as it is, in an address, and in base64, wherever it begins there. JSON
 /// changes nothing that is in it.
 fn forms(value: &[u8]) -> Vec<Vec<u8>> {
-    let mut forms = vec![value.to_vec()];
-    forms.extend((0..3).map(|shift| base64(value, shift)));
-    let in_address = forms.iter().map(|form| form.iter().flat_map(|c| if b"+/".contains(c) { format!("%{c:02X}").into_bytes() } else { vec![*c] }).collect());
-    let for_address = forms[1..].iter().map(|form| form.iter().map(|c| match c { b'+' => b'-', b'/' => b'_', c => *c }).collect());
-    let more: Vec<Vec<u8>> = in_address.chain(for_address).collect();
-    forms.extend(more);
+    let mut forms = Vec::with_capacity(11);
+    forms.push(value.to_vec());
+    for shift in 0..3 {
+        forms.push(base64(value, shift));
+    }
+    let base_count = forms.len();
+    for i in 0..base_count {
+        if has_plus_or_slash(&forms[i]) {
+            let mut escaped = Vec::with_capacity(forms[i].len() + 8);
+            for &c in &forms[i] {
+                match c {
+                    b'+' => escaped.extend_from_slice(b"%2B"),
+                    b'/' => escaped.extend_from_slice(b"%2F"),
+                    c => escaped.push(c),
+                }
+            }
+            forms.push(escaped);
+        }
+    }
+    for i in 1..base_count {
+        if has_plus_or_slash(&forms[i]) {
+            let url_safe = forms[i]
+                .iter()
+                .map(|&c| match c {
+                    b'+' => b'-',
+                    b'/' => b'_',
+                    c => c,
+                })
+                .collect();
+            forms.push(url_safe);
+        }
+    }
     forms.sort_unstable();
     forms.dedup();
     forms
 }
 
+fn has_plus_or_slash(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&c| c == b'+' || c == b'/')
+}
+
 /// The letters that only depend on `value`, if `shift` bytes of something else stand before it.
 fn base64(value: &[u8], shift: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + value.len() / 3 + 2);
+    encode_base64(value, shift, &mut out);
+    out
+}
+
+fn encode_base64(value: &[u8], shift: usize, out: &mut Vec<u8>) {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bit = |at: usize| value[at / 8 - shift] >> (7 - at % 8) & 1;
-    let letters = (shift * 8).div_ceil(6)..(shift + value.len()) * 8 / 6;
-    letters.map(|n| LETTERS[(n * 6..n * 6 + 6).fold(0, |all, at| all << 1 | bit(at)) as usize]).collect()
+    let rest = match shift {
+        0 => value,
+        1 => {
+            let Some((&[a, b], rest)) = value.split_first_chunk::<2>() else { return };
+            out.push(LETTERS[(((a & 0x0f) << 2) | (b >> 6)) as usize]);
+            out.push(LETTERS[(b & 0x3f) as usize]);
+            rest
+        }
+        2 => {
+            let Some((&a, rest)) = value.split_first() else { return };
+            out.push(LETTERS[(a & 0x3f) as usize]);
+            rest
+        }
+        _ => return,
+    };
+    let (chunks, rem) = rest.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        out.extend_from_slice(&[
+            LETTERS[(a >> 2) as usize],
+            LETTERS[(((a & 0x03) << 4) | (b >> 4)) as usize],
+            LETTERS[(((b & 0x0f) << 2) | (c >> 6)) as usize],
+            LETTERS[(c & 0x3f) as usize],
+        ]);
+    }
+    match *rem {
+        [a] => out.push(LETTERS[(a >> 2) as usize]),
+        [a, b] => out.extend_from_slice(&[
+            LETTERS[(a >> 2) as usize],
+            LETTERS[(((a & 0x03) << 4) | (b >> 4)) as usize],
+        ]),
+        _ => {}
+    }
 }
 
 /// Letters and digits change all the time in what a program has drawn, and not in "gpt-4o-mini-2024-07-18".
 fn is_drawn(part: &[u8]) -> bool {
-    let kind = |c: &u8| (c.is_ascii_digit(), c.is_ascii_uppercase());
-    let kinds: Vec<_> = part.iter().filter(|c| c.is_ascii_alphanumeric()).map(kind).collect();
     // Every token of this kind begins with the same.
-    let is_head = part.starts_with(b"eyJ");
-    part.len() >= LEAST && !is_head && is_random(part) && kinds.windows(2).filter(|two| two[0] != two[1]).count() * 5 >= kinds.len()
+    if part.len() < LEAST || part.starts_with(b"eyJ") || !is_random(part) {
+        return false;
+    }
+    let (mut count, mut changes, mut prev) = (0usize, 0usize, None);
+    for &c in part {
+        if c.is_ascii_alphanumeric() {
+            let kind = (c.is_ascii_digit(), c.is_ascii_uppercase());
+            if prev.is_some_and(|last| last != kind) {
+                changes += 1;
+            }
+            prev = Some(kind);
+            count += 1;
+        }
+    }
+    changes.saturating_mul(5) >= count
 }
 
 #[cfg(test)]
@@ -347,6 +457,31 @@ mod tests {
                     assert!(covered.windows(format!("[K_{seed}]").len()).any(|w| w == format!("[K_{seed}]").as_bytes()), "seed {seed}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn base64_and_forms_match_reference_for_all_lengths_and_shifts() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for len in 0..=64 {
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (state >> 56) as u8
+                })
+                .collect();
+            for shift in 0..3 {
+                assert_eq!(base64(&bytes, shift), ref_base64(&bytes, shift), "len {len} shift {shift}");
+            }
+            if len >= LEAST {
+                assert_eq!(forms(&bytes), ref_forms(&bytes), "forms len {len}");
+            }
+        }
+        for fixed in [vec![0u8; 32], vec![0xffu8; 32], vec![b'+'; 20], vec![b'/'; 20], b"a+b/c+d/e+f/g+h/".to_vec()] {
+            for shift in 0..3 {
+                assert_eq!(base64(&fixed, shift), ref_base64(&fixed, shift));
+            }
+            assert_eq!(forms(&fixed), ref_forms(&fixed));
         }
     }
 
