@@ -395,8 +395,10 @@ impl Receipts {
                 index.receipts.reserve(newly_indexed.len());
                 index.by_hash.reserve(total_blobs);
                 for (on, entry) in newly_indexed {
-                    if !index.receipts.get(&on).is_some_and(|cur| cur.stamp.mtime > entry.stamp.mtime) {
-                        index.insert(on, entry);
+                    match index.receipts.get(&on).map(|cur| cur.stamp) {
+                        Some(cur) if cur == entry.stamp || cur.mtime > entry.stamp.mtime => {}
+                        Some(cur) if cur.mtime == entry.stamp.mtime => index.remove(on),
+                        _ => index.insert(on, entry),
                     }
                 }
             }
