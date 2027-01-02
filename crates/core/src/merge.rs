@@ -2604,4 +2604,696 @@ mod tests {
             }
         }
     }
+
+    /// Unoptimized reference implementation of merge checks, kept strictly in tests to verify
+    /// byte-for-byte equivalence across randomized differential fuzz suites.
+    mod reference {
+        use super::*;
+
+        struct RefPlaces<'a> {
+            lines: Vec<&'a [u8]>,
+            around: Vec<Option<usize>>,
+            times: OnceCell<HashMap<&'a [u8], usize>>,
+        }
+
+        impl<'a> RefPlaces<'a> {
+            fn new(lines: Vec<&'a [u8]>) -> RefPlaces<'a> {
+                let mut places = RefPlaces { around: Vec::with_capacity(lines.len()), lines, times: OnceCell::new() };
+                for at in 0..places.lines.len() {
+                    let around = match (indent(places.lines[at]), at.checked_sub(1)) {
+                        (Some(within), _) => places.further_out(at, within),
+                        (None, Some(before)) if indent(places.lines[before]).is_none() => places.around[before],
+                        (None, before) => before,
+                    };
+                    places.around.push(around);
+                }
+                places
+            }
+
+            fn further_out(&self, at: usize, within: usize) -> Option<usize> {
+                let mut now = at.checked_sub(1);
+                while let Some(at) = now.filter(|at| {
+                    let line = self.lines[*at];
+                    line.starts_with(b"#") || !line.iter().any(in_word) || indent(line).is_none_or(|here| here >= within)
+                }) {
+                    now = self.around[at];
+                }
+                now
+            }
+
+            fn around(&self, at: usize, within: usize) -> Vec<&'a [u8]> {
+                std::iter::successors(self.further_out(at, within), |at| self.around[*at])
+                    .take(DEEP)
+                    .map(|at| self.lines[at].trim_ascii())
+                    .collect()
+            }
+
+            fn has_one(&self, line: &[u8]) -> bool {
+                let count = || {
+                    self.lines.iter().fold(HashMap::new(), |mut times, line| {
+                        *times.entry(line.trim_ascii()).or_default() += 1;
+                        times
+                    })
+                };
+                self.times.get_or_init(count).get(line) == Some(&1)
+            }
+
+            fn is_elsewhere(&self, at: usize, there: &RefPlaces, at_there: usize, within: usize) -> bool {
+                let (before, now) = (self.around(at, within), there.around(at_there, within));
+                let new: Vec<_> = now.iter().filter(|line| !before.contains(line)).collect();
+                before.iter().filter(|line| !now.contains(line)).any(|old| {
+                    new.iter()
+                        .any(|new| self.has_one(old) && there.has_one(old) || self.has_one(new) && there.has_one(new))
+                })
+            }
+        }
+
+        fn ref_doc_under<'a>(before: &[&'a [u8]]) -> Vec<&'a [u8]> {
+            let mut level = usize::MAX;
+            let mut under = vec![];
+            for line in before.iter().rev() {
+                if let Some(outer) = doc_heading_level(line).filter(|outer| *outer < level) {
+                    level = outer;
+                    under.push(line.trim_ascii());
+                }
+            }
+            under
+        }
+
+        fn ref_resolve_doc<'a>(base: &[&'a [u8]], at: Range<usize>, sides: [(&[&'a [u8]], Range<usize>); 2]) -> Option<(Vec<&'a [u8]>, &'static str)> {
+            let [mine, theirs] = sides.each_ref().map(|(ls, at)| &ls[at.clone()]);
+            if !at.is_empty() || base.iter().all(|l| l.trim_ascii().is_empty()) || !fences_balanced(&base[..at.start]) {
+                return None;
+            }
+            let [under_mine, under_theirs] = sides.each_ref().map(|(ls, at)| ref_doc_under(&ls[..at.start]));
+            if under_mine != under_theirs
+                || sides.iter().any(|(ls, at)| !doc_whole(&ls[at.clone()], &ls[at.end..]))
+                || !doc_openings(mine).is_disjoint(&doc_openings(theirs))
+            {
+                return None;
+            }
+            let (refs, known) = (doc_refs(theirs), doc_refs(base));
+            if doc_refs(mine).iter().any(|r| refs.contains(r) && !known.contains(r)) {
+                return None;
+            }
+            let both = |of: fn(&[&[u8]]) -> Option<usize>| of(mine).is_some() && of(mine) == of(theirs);
+            if both(doc_list_indent) {
+                let is_blank = |l: &&[u8]| l.trim_ascii().is_empty();
+                return Some((join_doc_blocks(mine, theirs, mine.iter().chain(theirs).any(is_blank)), "both list items kept"));
+            }
+            both(doc_section_level).then(|| (join_doc_blocks(mine, theirs, true), "both sections kept"))
+        }
+
+        fn ref_comes_back(versions: [&[&[u8]]; 3], merged: &[u8]) -> bool {
+            let [base, yours, trunk] = versions.map(|lines| count(lines).0);
+            let (now, inside) = count(&lines(merged));
+            base.into_iter().filter(|(_, was)| *was == 1).any(|(line, _)| {
+                let [yours, trunk] = [&yours, &trunk].map(|side| side.get(line).copied().unwrap_or(0));
+                yours.max(trunk) < 2 && now.get(line).is_some_and(|now| *now > yours.min(trunk).max(inside.contains(line).into()))
+            })
+        }
+
+        pub(super) fn ref_rests_on_what_is_gone(base: &[u8], yours: &[u8], trunk: &[u8]) -> bool {
+            fn word_count(text: &[u8]) -> HashMap<&[u8], usize> {
+                let mut count = HashMap::new();
+                for word in text.split(|c| !in_word(c)).filter(|word| word.len() > 4) {
+                    *count.entry(word).or_default() += 1;
+                }
+                count
+            }
+            let (yours, trunk) = (word_count(yours), word_count(trunk));
+            word_count(base).into_iter().filter(|(_, was)| *was > 2).any(|(word, was)| {
+                let now = [&yours, &trunk].map(|side| side.get(word).copied().unwrap_or(0));
+                now.contains(&0) && now.iter().any(|now| *now > was)
+            })
+        }
+
+        pub(super) fn ref_merge_text_inner(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, doc: bool) -> TextMerge {
+            let base_lines = lines(base);
+            let (mut y, mut t) = (Side::new(&base_lines, yours), Side::new(&base_lines, trunk));
+            let blocks = marker_blocks(&base_lines);
+            for side in [&mut y, &mut t] {
+                side.keep_whole(&marker_blocks(&side.lines), |h| Hunk { a: h.b, b: h.a });
+                side.keep_whole(&blocks, |h| h);
+            }
+            if doc {
+                y.keep_apart(&base_lines, &t.hunks);
+                t.keep_apart(&base_lines, &y.hunks);
+            }
+            let [places, y_places, t_places] = [&base_lines, &y.lines, &t.lines].map(|ls| RefPlaces::new(ls.clone()));
+            let mut out = Out::default();
+            let mut regions = vec![];
+            let mut resolved = vec![];
+            let mut done = 0;
+            let mut last: Option<Lone> = None;
+            let mut asked = 0..DOC_COLLISIONS;
+            while let Some(mut start) = [y.next(), t.next()].into_iter().flatten().map(|h| h.a.start).min() {
+                let (mut y_start, mut t_start) = (y.position(start), t.position(start));
+                let (y_first, t_first) = (y.at, t.at);
+                let mut end = start;
+                loop {
+                    let before = (end, y.at, t.at);
+                    end = y.take(end);
+                    end = t.take(end);
+                    if before == (end, y.at, t.at) {
+                        break;
+                    }
+                }
+                let (y_changed, t_changed) = (y.at > y_first, t.at > t_first);
+                let alone = y_changed != t_changed;
+                let mut here = None;
+                if alone {
+                    let (new, there, at) = if y_changed {
+                        (&y.lines[y_start..y.position(end)], &t_places, t_start)
+                    } else {
+                        (&t.lines[t_start..t.position(end)], &y_places, y_start)
+                    };
+                    let old = &base_lines[start..end];
+                    if new.iter().chain(old).find_map(|line| indent(line)).is_some_and(|within| places.is_elsewhere(start, there, at, within)) {
+                        return whole_conflict(&base_lines.concat(), yours, trunk, labels);
+                    }
+                    here = Some(new_lines(old, new));
+                }
+                let twin = last.take().filter(|last| {
+                    last.yours != y_changed
+                        && !base_lines[done..start].iter().any(|l| l.iter().any(in_word))
+                        && here.as_ref().is_some_and(|here| is_same_block(&last.new, here))
+                });
+                if let Some(twin) = &twin {
+                    [start, y_start, t_start] = twin.at;
+                    out.text.truncate(twin.out.0);
+                    out.count = twin.out.1;
+                    done = start;
+                }
+                out.extend(&base_lines[done..start]);
+                done = end;
+                last = here
+                    .filter(|_| twin.is_none())
+                    .map(|new| Lone { yours: y_changed, new, at: [start, y_start, t_start], out: (out.text.len(), out.count) });
+                let (y_lines, t_lines) = (y_start..y.position(end), t_start..t.position(end));
+                let old = &base_lines[start..end];
+                let (mine, theirs) = (&y.lines[y_lines.clone()], &t.lines[t_lines.clone()]);
+                if twin.is_some() {
+                    emit_conflict_zealous(old, mine, theirs, y_start, labels, &mut out, &mut regions);
+                    continue;
+                }
+                if !t_changed || mine == theirs {
+                    out.extend(mine);
+                } else if !y_changed {
+                    out.extend(theirs);
+                } else if let Some((one, why)) = resolve_certain(old, mine, theirs) {
+                    push_unique(&mut resolved, why);
+                    out.extend(one);
+                } else if doc
+                    && asked.next().is_some()
+                    && let Some((both, why)) = ref_resolve_doc(&base_lines, start..end, [(&y.lines, y_lines), (&t.lines, t_lines)])
+                {
+                    push_unique(&mut resolved, why);
+                    out.extend(&both);
+                } else {
+                    emit_conflict_zealous(old, mine, theirs, y_start, labels, &mut out, &mut regions);
+                }
+            }
+            out.extend(&base_lines[done..]);
+            if ref_comes_back([&base_lines, &y.lines, &t.lines], &out.text) {
+                return whole_conflict(&base_lines.concat(), yours, trunk, labels);
+            }
+            TextMerge { text: out.text, regions, resolved }
+        }
+
+        pub(super) fn ref_merge_file_text(base: &[u8], yours: &[u8], trunk: &[u8], labels: &Labels, doc: bool) -> TextMerge {
+            let mut merged = ref_merge_text_inner(base, yours, trunk, labels, doc);
+            if !doc && !merged.resolved.is_empty() && ref_rests_on_what_is_gone(base, yours, trunk) {
+                merged = whole_conflict(base, yours, trunk, labels);
+            }
+            merged
+        }
+    }
+
+    fn merge_file_bytes(base: &[u8], yours: &[u8], trunk: &[u8], path: &str) -> TextMerge {
+        let mut store = MemoryStore::default();
+        let mut draft = Draft::new(&store);
+        let put = |d: &mut Draft, bytes: &[u8]| FileRef { kind: Kind::File, hash: d.put_blob(bytes) };
+        let (b, y, t) = (put(&mut draft, base), put(&mut draft, yours), put(&mut draft, trunk));
+        let new = draft.new;
+        store.keep(new);
+        match merge_file(&store, path, Some(b), y, t, &Options::default()).unwrap() {
+            FileMerge::Same(f) => TextMerge { text: store.blob(f.hash).unwrap().to_vec(), ..TextMerge::default() },
+            FileMerge::Text(_, m) => m,
+            FileMerge::Binary => panic!("expected text merge"),
+        }
+    }
+
+    #[test]
+    fn optimized_merge_matches_reference_byte_for_byte() {
+        let labels = Labels::default();
+        let assert_same = |seed: u64, kind: &str, base: &[u8], yours: &[u8], trunk: &[u8], doc: bool| {
+            let expected = reference::ref_merge_file_text(base, yours, trunk, &labels, doc);
+            let actual = if doc {
+                merge_text_inner(base, yours, trunk, &labels, true)
+            } else {
+                // Avoid FileMerge::Same short-circuit when yours == trunk or base == yours/trunk
+                // by testing both merge_text_inner and merge_file when inputs are distinct.
+                if base != yours && base != trunk && yours != trunk {
+                    merge_file_bytes(base, yours, trunk, "a.rs")
+                } else {
+                    let mut m = merge_text_inner(base, yours, trunk, &labels, false);
+                    if !m.resolved.is_empty() && rests_on_what_is_gone(base, yours, trunk) {
+                        m = whole_conflict(base, yours, trunk, &labels);
+                    }
+                    m
+                }
+            };
+            assert_eq!(actual.text, expected.text, "{kind} seed {seed}: text mismatch\nbase={base:?}\nyours={yours:?}\ntrunk={trunk:?}");
+            assert_eq!(actual.regions, expected.regions, "{kind} seed {seed}: regions mismatch");
+            assert_eq!(actual.resolved, expected.resolved, "{kind} seed {seed}: resolved mismatch");
+        };
+
+        // 1) 2,500 randomized code/text merges: indented blocks, braces, `#define`, markers,
+        //    duplicate lines, moved lines, shared-edge/whitespace resolutions, word-removal,
+        //    non-ASCII/non-UTF-8 bytes, and missing trailing newlines.
+        let code_pool: &[&[u8]] = &[
+            b"fn alpha_fn() {\n",
+            b"fn beta_fn() {\n",
+            b"    alpha_word(1);\n",
+            b"    alpha_word(2);\n",
+            b"    beta_word();\n",
+            b"        nested_call();\n",
+            b"    }\n",
+            b"}\n",
+            b"#define FLAG 1\n",
+            b"\n",
+            b"   \n",
+            b"    \xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0();\n",
+            b"    bad_\xff_word();\n",
+            b"<<<<<<< yours: old\n",
+            b"||||||| before\n",
+            b"=======\n",
+            b">>>>>>> theirs: old\n",
+            b">>>>>>> trunk: legacy\n",
+        ];
+        for seed in 1..=2500 {
+            let mut next = random(seed);
+            let len = next(20);
+            let mut base_lines: Vec<Vec<u8>> = (0..len)
+                .map(|i| {
+                    if next(4) == 0 {
+                        format!("    unique_{i}();\n").into_bytes()
+                    } else {
+                        code_pool[next(code_pool.len())].to_vec()
+                    }
+                })
+                .collect();
+            if next(5) == 0 {
+                // Inject a complete older conflict marker block.
+                let block = format!("{OPEN}a\n    mine_blk();\n{BASE}\n    orig_blk();\n{SPLIT}\n    theirs_blk();\n{CLOSE}b\n");
+                let at = next(base_lines.len() + 1);
+                for (k, l) in lines(block.as_bytes()).into_iter().enumerate() {
+                    base_lines.insert(at + k, l.to_vec());
+                }
+            }
+            let mutate = |next: &mut dyn FnMut(usize) -> usize, src: &[Vec<u8>], tag: &str| -> Vec<u8> {
+                let mut out = src.to_vec();
+                let ops = 1 + next(4);
+                for op in 0..ops {
+                    match next(7) {
+                        0 => {
+                            // Insert line
+                            let at = next(out.len() + 1);
+                            let line = match next(5) {
+                                0 => format!("    {tag}_added_{op}();\n").into_bytes(),
+                                1 => b"    alpha_word(9);\n".to_vec(),
+                                2 => b"    shared_add();\n".to_vec(),
+                                3 => code_pool[next(code_pool.len())].to_vec(),
+                                _ => format!("    {tag}_line_{op}() \n").into_bytes(),
+                            };
+                            out.insert(at, line);
+                        }
+                        1 if !out.is_empty() => {
+                            // Delete line(s)
+                            let at = next(out.len());
+                            let n = (1 + next(2)).min(out.len() - at);
+                            out.drain(at..at + n);
+                        }
+                        2 if !out.is_empty() => {
+                            // Replace line (sometimes trailing-space only to hit resolve_whitespace)
+                            let at = next(out.len());
+                            if next(3) == 0 && out[at].ends_with(b"\n") {
+                                let mut s = out[at][..out[at].len() - 1].to_vec();
+                                s.extend_from_slice(b"  \n");
+                                out[at] = s;
+                            } else if next(2) == 0 {
+                                out[at] = b"    shared_edit();\n".to_vec();
+                            } else {
+                                out[at] = format!("    {tag}_edit_{op}();\n").into_bytes();
+                            }
+                        }
+                        3 if out.len() >= 2 => {
+                            // Move a line or block (triggers comes_back / Places)
+                            let from = next(out.len());
+                            let len = (1 + next(2)).min(out.len() - from);
+                            let blk: Vec<_> = out.drain(from..from + len).collect();
+                            let to = next(out.len() + 1);
+                            out.splice(to..to, blk);
+                        }
+                        4 => {
+                            // Delete every occurrence of `alpha_word` (triggers rests_on_what_is_gone)
+                            for line in &mut out {
+                                if line.windows(10).any(|w| w == b"alpha_word") {
+                                    *line = b"    renamed_fn();\n".to_vec();
+                                }
+                            }
+                        }
+                        5 => {
+                            // Add a 3-line balanced block (triggers twin / resolve_shared_edge)
+                            let at = next(out.len() + 1);
+                            let blk = [b"fn blk() {\n".to_vec(), b"    step_one();\n".to_vec(), b"    step_two();\n".to_vec(), b"}\n".to_vec()];
+                            out.splice(at..at, blk);
+                        }
+                        _ => {}
+                    }
+                }
+                let mut bytes: Vec<u8> = out.into_iter().flatten().collect();
+                if next(6) == 0 && bytes.ends_with(b"\n") {
+                    bytes.pop();
+                }
+                bytes
+            };
+            let mut base_bytes: Vec<u8> = base_lines.iter().flatten().copied().collect();
+            if next(6) == 0 && base_bytes.ends_with(b"\n") {
+                base_bytes.pop();
+            }
+            let yours = mutate(&mut next, &base_lines, "y");
+            let trunk = mutate(&mut next, &base_lines, "t");
+            assert_same(seed, "code", &base_bytes, &yours, &trunk, false);
+        }
+
+        // 2) 2,500 randomized Markdown / AsciiDoc merges: headings, release cuts, fenced code
+        //    blocks, nested bullets, `#refs`, blank docs, markers, and missing trailing newlines.
+        let doc_pool: &[&[u8]] = &[
+            b"# Top\n",
+            b"## Unreleased\n",
+            b"## 1.0\n",
+            b"### Fixed\n",
+            b"= Doc\n",
+            b"== Sec\n",
+            b"- item one (#101)\n",
+            b"- item two (#102)\n",
+            b"* star item\n",
+            b"  - nested item\n",
+            b"    continuation\n",
+            b"```\n",
+            b"~~~\n",
+            b"  ```rust\n",
+            b"plain paragraph\n",
+            b"\n",
+            b"  \n",
+            b"=======\n",
+            b"<<<<<<< yours: a\n",
+        ];
+        for seed in 1..=2500 {
+            let mut next = random(seed + 100_000);
+            let len = if next(15) == 0 { next(4) } else { 1 + next(20) };
+            let base_lines: Vec<Vec<u8>> = if next(20) == 0 {
+                // Blank-only document
+                vec![b"\n".to_vec(); len]
+            } else {
+                (0..len).map(|_| doc_pool[next(doc_pool.len())].to_vec()).collect()
+            };
+            // Choose 1..=3 insertion points so both sides frequently collide at the same line.
+            let spots: Vec<usize> = (0..1 + next(3)).map(|_| next(base_lines.len() + 1)).collect();
+            let mutate_doc = |next: &mut dyn FnMut(usize) -> usize, src: &[Vec<u8>], tag: &str| -> Vec<u8> {
+                let mut out = src.to_vec();
+                let mut inserts: Vec<(usize, Vec<Vec<u8>>)> = vec![];
+                for &spot in &spots {
+                    let block: Vec<Vec<u8>> = match next(8) {
+                        0 => vec![format!("- {tag} fix (#{}).\n", 101 + next(4)).into_bytes()],
+                        1 => vec![format!("- {tag} item (#200).\n").into_bytes(), b"  detail line\n".to_vec()],
+                        2 => vec![format!("* {tag} star.\n").into_bytes(), b"\n".to_vec()],
+                        3 => vec![format!("## {tag} section\n").into_bytes(), b"\n".to_vec(), format!("Body {tag}.\n").into_bytes()],
+                        4 => vec![b"- shared opening\n".to_vec()],
+                        5 => vec![b"  - indented bullet\n".to_vec()],
+                        6 => vec![b"```\n".to_vec(), format!("code {tag}\n").into_bytes(), if next(2) == 0 { b"```\n".to_vec() } else { b"unclosed\n".to_vec() }],
+                        _ => vec![format!("plain {tag}\n").into_bytes()],
+                    };
+                    inserts.push((spot, block));
+                }
+                inserts.sort_by_key(|(at, _)| Reverse(*at));
+                for (at, blk) in inserts {
+                    let at = at.min(out.len());
+                    out.splice(at..at, blk);
+                }
+                // Occasionally rename/insert/delete a heading or move a line.
+                if next(3) == 0 && !out.is_empty() {
+                    let at = next(out.len());
+                    match next(4) {
+                        0 => out[at] = format!("## Release {tag}\n").into_bytes(),
+                        1 => out.insert(at, b"## 2.0\n".to_vec()),
+                        2 => {
+                            out.remove(at);
+                        }
+                        _ => {
+                            let line = out.remove(at);
+                            let to = next(out.len() + 1);
+                            out.insert(to, line);
+                        }
+                    }
+                }
+                let mut bytes: Vec<u8> = out.into_iter().flatten().collect();
+                if next(8) == 0 && bytes.ends_with(b"\n") {
+                    bytes.pop();
+                }
+                bytes
+            };
+            let mut base_bytes: Vec<u8> = base_lines.iter().flatten().copied().collect();
+            if next(8) == 0 && base_bytes.ends_with(b"\n") {
+                base_bytes.pop();
+            }
+            let yours = mutate_doc(&mut next, &base_lines, "yours");
+            let trunk = mutate_doc(&mut next, &base_lines, "trunk");
+            assert_same(seed, "doc", &base_bytes, &yours, &trunk, true);
+        }
+
+        // 3) 1,000 targeted stress seeds: >DOC_COLLISIONS docs, `rests_on_what_is_gone` threshold
+        //    boundaries (was=2 vs was=3), and `Places` with >10 blank lines / `#define` / `}`.
+        for seed in 1..=1000 {
+            let mut next = random(seed + 200_000);
+            if matches!(seed, 100 | 500 | 1000) {
+                let n = DOC_COLLISIONS + 5;
+                let base: String = (0..n).map(|i| format!("## S{i}\n\n- base {i}\n\n")).collect();
+                let yours: String = (0..n).map(|i| format!("## S{i}\n\n- y {i}\n- base {i}\n\n")).collect();
+                let trunk: String = (0..n).map(|i| format!("## S{i}\n\n- t {i}\n- base {i}\n\n")).collect();
+                assert_same(seed, "many_doc", base.as_bytes(), yours.as_bytes(), trunk.as_bytes(), true);
+                continue;
+            }
+            let count = 1 + next(5);
+            let mut base = String::from("fn header() {\n");
+            for i in 0..count {
+                base.push_str(&format!("    target_token({i});\n"));
+            }
+            base.push_str("    common_line();\n}\n");
+            // Both sides resolve via shared-edge / whitespace while one deletes `target_token`
+            // everywhere and the other adds one more occurrence.
+            let mut yours = base.replace("common_line();\n", "common_line(); \n");
+            let mut trunk = base.replace("common_line();\n", "common_line_v2();\n");
+            if next(2) == 0 {
+                yours = yours.replace("target_token", "other_token");
+            }
+            if next(2) == 0 {
+                trunk.push_str("    target_token(99);\n");
+            }
+            if next(3) == 0 {
+                // Swap sides
+                std::mem::swap(&mut yours, &mut trunk);
+            }
+            assert_same(seed, "gone", base.as_bytes(), yours.as_bytes(), trunk.as_bytes(), false);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_merge_file_performance() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        fn bench(name: &str, path: &str, base: &[u8], yours: &[u8], trunk: &[u8], check: impl Fn(&TextMerge)) {
+            let mut store = MemoryStore::default();
+            let mut draft = Draft::new(&store);
+            let put = |d: &mut Draft, bytes: &[u8]| FileRef { kind: Kind::File, hash: d.put_blob(bytes) };
+            let (b, y, t) = (put(&mut draft, base), put(&mut draft, yours), put(&mut draft, trunk));
+            let new = draft.new;
+            store.keep(new);
+            let opts = Options::default();
+
+            // Warm-up + correctness check
+            match merge_file(&store, path, Some(b), y, t, &opts).unwrap() {
+                FileMerge::Text(_, m) => check(&m),
+                _ => panic!("{name}: expected text merge"),
+            }
+
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let res = merge_file(black_box(&store), black_box(path), black_box(Some(b)), black_box(y), black_box(t), black_box(&opts)).unwrap();
+                black_box(&res);
+                times.push(start.elapsed());
+            }
+            times.sort();
+            let median = times[2];
+            let fmt = |d: Duration| format!("{:.3} ms", d.as_secs_f64() * 1000.0);
+            println!(
+                "BENCH {name:<30} median={}  runs=[{}]",
+                fmt(median),
+                times.iter().map(|d| fmt(*d)).collect::<Vec<_>>().join(", ")
+            );
+        }
+
+        // Build 30,000-line CHANGELOG.md (100 sections x 300 lines = 30,000 lines, containing #1..#10000).
+        let build_changelog = |collisions: &[usize], shared_ref: bool| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let mut base = String::with_capacity(1_500_000);
+            let mut yours = String::with_capacity(1_510_000);
+            let mut trunk = String::with_capacity(1_510_000);
+            let mut ref_id = 1usize;
+            for sec in 0..100usize {
+                let heading = format!("## Release {sec}\n\n");
+                base.push_str(&heading);
+                yours.push_str(&heading);
+                trunk.push_str(&heading);
+                if collisions.contains(&sec) {
+                    if shared_ref {
+                        yours.push_str(&format!("- Yours update for section {sec} (#{}).\n", sec + 100));
+                        trunk.push_str(&format!("- Trunk update for section {sec} (#{}).\n", sec + 100));
+                    } else {
+                        yours.push_str(&format!("- Yours update for section {sec} (#{}).\n", 91_000 + sec));
+                        trunk.push_str(&format!("- Trunk update for section {sec} (#{}).\n", 92_000 + sec));
+                    }
+                }
+                for item in 0..297usize {
+                    let r = ((ref_id - 1) % 10_000) + 1;
+                    ref_id += 1;
+                    let line = format!("- Entry {sec}.{item} fixing issue #{r}.\n");
+                    base.push_str(&line);
+                    yours.push_str(&line);
+                    trunk.push_str(&line);
+                }
+                base.push('\n');
+                yours.push('\n');
+                trunk.push('\n');
+            }
+            (base.into_bytes(), yours.into_bytes(), trunk.into_bytes())
+        };
+
+        let c1 = vec![50];
+        let c20: Vec<usize> = (0..20).map(|i| i * 5).collect();
+        let c100: Vec<usize> = (0..100).collect();
+
+        let (b, y, t) = build_changelog(&c1, false);
+        bench("changelog_30k_1_collision", "CHANGELOG.md", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved == ["both list items kept"]);
+        });
+
+        let (b, y, t) = build_changelog(&c20, false);
+        bench("changelog_30k_20_collisions", "CHANGELOG.md", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved == ["both list items kept"]);
+        });
+
+        let (b, y, t) = build_changelog(&c100, false);
+        bench("changelog_30k_100_collisions", "CHANGELOG.md", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved == ["both list items kept"]);
+        });
+
+        let (b, y, t) = build_changelog(&c100, true);
+        bench("changelog_30k_100_shared_ref", "CHANGELOG.md", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved == ["both list items kept"]);
+        });
+
+        // Build 50,000-line `.rs` file (5,000 functions x 10 lines = 50,000 lines).
+        let build_rs = |y_edits: &[usize], t_edits: &[usize], resolved_at: Option<(usize, usize)>| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let mut base = String::with_capacity(1_800_000);
+            let mut yours = String::with_capacity(1_800_000);
+            let mut trunk = String::with_capacity(1_800_000);
+            for f in 0..5000usize {
+                let header = format!("fn func_{f}(input: usize) -> usize {{\n    let a = input + {f};\n    let b = a * 2;\n");
+                let mid = format!("    let c = compute_{f}(b);\n    let d = combine_{f}(c, a);\n");
+                let tail = format!("    let e = adjust_{f}(d);\n    let f_val = finalize_{f}(e);\n    f_val + 1\n}}\n\n");
+                base.push_str(&header);
+                base.push_str(&mid);
+                base.push_str(&tail);
+
+                yours.push_str(&header);
+                trunk.push_str(&header);
+                if y_edits.contains(&f) {
+                    yours.push_str(&format!("    let c = compute_{f}_yours(b);\n    let d = combine_{f}(c, a);\n"));
+                    trunk.push_str(&mid);
+                } else if t_edits.contains(&f) {
+                    yours.push_str(&mid);
+                    trunk.push_str(&format!("    let c = compute_{f}_trunk(b);\n    let d = combine_{f}(c, a);\n"));
+                } else if resolved_at.is_some_and(|(r1, _)| f == r1) {
+                    // Shared edge edit: both change `c`, trunk also changes `d`.
+                    yours.push_str(&format!("    let c = compute_{f}(b + 1);\n    let d = combine_{f}(c, a);\n"));
+                    trunk.push_str(&format!("    let c = compute_{f}(b + 1);\n    let d = combine_{f}_v2(c, a);\n"));
+                } else if resolved_at.is_some_and(|(_, r2)| f == r2) {
+                    // Whitespace normalization: yours adds trailing space, trunk edits.
+                    yours.push_str(&format!("    let c = compute_{f}(b);  \n    let d = combine_{f}(c, a);\n"));
+                    trunk.push_str(&format!("    let c = compute_{f}_fast(b);\n    let d = combine_{f}(c, a);\n"));
+                } else {
+                    yours.push_str(&mid);
+                    trunk.push_str(&mid);
+                }
+                yours.push_str(&tail);
+                trunk.push_str(&tail);
+            }
+            (base.into_bytes(), yours.into_bytes(), trunk.into_bytes())
+        };
+
+        let (b, y, t) = build_rs(&[500, 1500, 2500, 3500, 4500], &[800, 1800, 2800, 3800, 4800], None);
+        bench("code_50k_5_spread_edits_rs", "src/lib.rs", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved.is_empty());
+        });
+
+        let (b, y, t) = build_rs(&[500, 1500, 2500, 3500, 4500], &[800, 1800, 2800, 3800, 4800], Some((1000, 3000)));
+        bench("code_50k_2_resolved_rs", "src/lib.rs", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved.len() == 2);
+        });
+
+        let (b, y, t) = build_rs(&[2500, 2502, 2504, 2506, 2508], &[2501, 2503, 2505, 2507, 2509], None);
+        bench("code_50k_5_local_edits_rs", "src/lib.rs", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved.is_empty());
+        });
+
+        let (b, y, t) = build_rs(&[2500, 2502, 2504, 2506, 2508], &[2501, 2503, 2505, 2507, 2509], Some((2510, 2512)));
+        bench("code_50k_local_resolved_rs", "src/lib.rs", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved.len() == 2);
+        });
+
+        // Build 50,000-line `.txt` file (indent 0 lines) with 5 small edits per side.
+        let build_txt = |y_lines: &[usize], t_lines: &[usize]| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let mut base = String::with_capacity(1_500_000);
+            let mut yours = String::with_capacity(1_500_000);
+            let mut trunk = String::with_capacity(1_500_000);
+            for i in 0..50_000usize {
+                let l = format!("record {i:05} payload value alpha_{i} beta_{i}\n");
+                base.push_str(&l);
+                if y_lines.contains(&i) {
+                    yours.push_str(&format!("record {i:05} payload value yours_{i} beta_{i}\n"));
+                    trunk.push_str(&l);
+                } else if t_lines.contains(&i) {
+                    yours.push_str(&l);
+                    trunk.push_str(&format!("record {i:05} payload value trunk_{i} beta_{i}\n"));
+                } else {
+                    yours.push_str(&l);
+                    trunk.push_str(&l);
+                }
+            }
+            (base.into_bytes(), yours.into_bytes(), trunk.into_bytes())
+        };
+        let (b, y, t) = build_txt(&[5_000, 15_000, 25_000, 35_000, 45_000], &[8_000, 18_000, 28_000, 38_000, 48_000]);
+        bench("text_50k_5_spread_edits_txt", "data.txt", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved.is_empty());
+        });
+        let (b, y, t) = build_txt(&[25_000, 25_004, 25_008, 25_012, 25_016], &[25_002, 25_006, 25_010, 25_014, 25_018]);
+        bench("text_50k_5_local_edits_txt", "data.txt", &b, &y, &t, |m| {
+            assert!(m.regions.is_empty() && m.resolved.is_empty());
+        });
+    }
 }
