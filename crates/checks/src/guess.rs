@@ -3,42 +3,144 @@
 
 use knujia_core::policy::Check;
 use serde_json::Value;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
 
 /// What has to pass before work lands. For the first day of a project: after that people decide.
 /// `names` lists the files right in a directory, such as "" or "src/".
 pub fn checks(file: &dyn Fn(&str) -> Option<String>, names: &dyn Fn(&str) -> Vec<String>) -> Vec<Check> {
-    guess_checks(&Look { file, on_path: &on_path }, names)
+    let path_dirs: OnceCell<Vec<PathBuf>> = OnceCell::new();
+    let on_path = |program: &str| {
+        let dirs = path_dirs.get_or_init(|| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect());
+        dirs.iter().any(|dir| dir.join(program).is_file())
+    };
+    guess_checks(&Look::new(file, names, &on_path))
+}
+
+/// Cached listing of a directory: preserves order and builds a set after a few lookups in large dirs.
+struct Dir {
+    list: Rc<Vec<String>>,
+    set: Option<HashSet<String>>,
+    lookups: u8,
 }
 
 /// The files of a project, and the programs of this computer.
 struct Look<'a> {
     file: &'a dyn Fn(&str) -> Option<String>,
+    names: &'a dyn Fn(&str) -> Vec<String>,
     on_path: &'a dyn Fn(&str) -> bool,
+    dirs: RefCell<HashMap<&'static str, Dir>>,
+    files: RefCell<HashMap<String, Option<Rc<String>>>>,
+    programs: RefCell<HashMap<&'static str, bool>>,
 }
 
-impl Look<'_> {
-    fn read(&self, name: &str) -> String {
-        (self.file)(name).unwrap_or_default()
-    }
-
-    fn any(&self, names: &[&str]) -> bool {
-        names.iter().any(|name| (self.file)(name).is_some())
-    }
-
-    fn says(&self, names: &[&str], word: &str) -> bool {
-        names.iter().any(|name| self.read(name).contains(word))
+fn split_path(path: &'static str) -> (&'static str, &'static str) {
+    match path.rfind('/') {
+        Some(at) => (&path[..=at], &path[at + 1..]),
+        None => ("", path),
     }
 }
 
-fn on_path(program: &str) -> bool {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| dir.join(program).is_file())
+impl<'a> Look<'a> {
+    fn new(
+        file: &'a dyn Fn(&str) -> Option<String>,
+        names: &'a dyn Fn(&str) -> Vec<String>,
+        on_path: &'a dyn Fn(&str) -> bool,
+    ) -> Look<'a> {
+        Look {
+            file,
+            names,
+            on_path,
+            dirs: RefCell::new(HashMap::new()),
+            files: RefCell::new(HashMap::new()),
+            programs: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn dir_list(&self, dir: &'static str) -> Rc<Vec<String>> {
+        if let Some(entry) = self.dirs.borrow().get(dir) {
+            return Rc::clone(&entry.list);
+        }
+        let list = Rc::new((self.names)(dir));
+        self.dirs.borrow_mut().insert(dir, Dir { list: Rc::clone(&list), set: None, lookups: 0 });
+        list
+    }
+
+    fn has(&self, path: &'static str) -> bool {
+        let (dir, base) = split_path(path);
+        let mut dirs = self.dirs.borrow_mut();
+        let entry = dirs.entry(dir).or_insert_with(|| Dir {
+            list: Rc::new((self.names)(dir)),
+            set: None,
+            lookups: 0,
+        });
+        if let Some(set) = &entry.set {
+            return set.contains(base);
+        }
+        entry.lookups = entry.lookups.saturating_add(1);
+        if entry.list.len() > 32 && entry.lookups >= 5 {
+            let set: HashSet<String> = entry.list.iter().cloned().collect();
+            let found = set.contains(base);
+            entry.set = Some(set);
+            return found;
+        }
+        entry.list.iter().any(|name| name == base)
+    }
+
+    fn file_text(&self, name: &'static str) -> Option<Rc<String>> {
+        if !self.has(name) {
+            return None;
+        }
+        self.read_present(name)
+    }
+
+    fn read_present(&self, name: &str) -> Option<Rc<String>> {
+        if let Some(cached) = self.files.borrow().get(name) {
+            return cached.clone();
+        }
+        let loaded = (self.file)(name).map(Rc::new);
+        self.files.borrow_mut().insert(name.to_string(), loaded.clone());
+        loaded
+    }
+
+    fn any(&self, names: &[&'static str]) -> bool {
+        names.iter().any(|name| self.has(name))
+    }
+
+    fn says(&self, names: &[&'static str], word: &str) -> bool {
+        names.iter().any(|name| self.file_text(name).is_some_and(|text| text.contains(word)))
+    }
+
+    fn has_program(&self, program: &'static str) -> bool {
+        if let Some(&found) = self.programs.borrow().get(program) {
+            return found;
+        }
+        let found = (self.on_path)(program);
+        self.programs.borrow_mut().insert(program, found);
+        found
+    }
 }
 
-fn guess_checks(look: &Look, names: &dyn Fn(&str) -> Vec<String>) -> Vec<Check> {
+fn guess_checks(look: &Look) -> Vec<Check> {
     // Where small projects have their tests, with what is in them. A name alone says too little.
-    let tests: Vec<(String, String)> = ["", "test/", "tests/", "spec/", "src/", "lib/", "__tests__/"].iter()
-        .flat_map(|dir| names(dir).into_iter().filter(|name| is_test(name)).map(move |name| format!("{dir}{name}")))
-        .take(100).map(|path| (path.clone(), look.read(&path))).collect();
+    let mut tests: Vec<(String, Rc<String>)> = Vec::new();
+    for dir in ["", "test/", "tests/", "spec/", "src/", "lib/", "__tests__/"] {
+        if tests.len() >= 100 {
+            break;
+        }
+        for name in look.dir_list(dir).iter() {
+            if tests.len() >= 100 {
+                break;
+            }
+            if is_test(name) {
+                let path = format!("{dir}{name}");
+                let text = look.read_present(&path).unwrap_or_default();
+                tests.push((path, text));
+            }
+        }
+    }
     let mut checks = vec![];
     // Node finds these by itself.
     let node = tests.iter().any(|(path, text)| (path.contains(".test.") || path.starts_with("test")) && !path.starts_with("tests/") && text.contains("node:test"));
@@ -71,15 +173,23 @@ fn guess_checks(look: &Look, names: &dyn Fn(&str) -> Vec<String>) -> Vec<Check> 
         // Not every computer has kept the wrapper's right to be started.
         () if look.any(&["pom.xml"]) => Some(format!("{} -B -ntp test", if look.any(&["mvnw"]) { "sh mvnw" } else { "mvn" })),
         () if look.any(&["build.gradle", "build.gradle.kts"]) => Some(format!("{} test", if look.any(&["gradlew"]) { "sh gradlew" } else { "gradle" })),
-        () if names("").iter().any(|name| [".sln", ".slnx", ".csproj", ".fsproj"].iter().any(|end| name.ends_with(end))) => Some("dotnet test".into()),
+        () if look.dir_list("").iter().any(|name| [".sln", ".slnx", ".csproj", ".fsproj"].iter().any(|end| name.ends_with(end))) => Some("dotnet test".into()),
         () => python_tests(look, &tests).or_else(|| ruby_tests(look, &tests)).or_else(|| php_tests(look, &tests)),
     };
-    let make = || look.read("Makefile").lines().find_map(|line| ["test", "check"].into_iter().find(|name| line.starts_with(&format!("{name}:")))).map(|name| format!("make {name}"));
+    let make = || {
+        let text = look.file_text("Makefile")?;
+        text.lines().find_map(|line| ["test", "check"].into_iter().find(|name| line.starts_with(&format!("{name}:")))).map(|name| format!("make {name}"))
+    };
     checks.extend(run.or_else(make).map(|run| Check::new("tests", &run)));
     if checks.is_empty() {
         let dir = ".github/workflows/";
-        let all = names(dir).into_iter().filter(|name| name.ends_with(".yml") || name.ends_with(".yaml")).take(50);
-        checks.extend(all.filter_map(|name| workflow_tests(&look.read(&format!("{dir}{name}")))).next().map(|run| Check::new("tests", &run)));
+        let list = look.dir_list(dir);
+        let all = list.iter().filter(|name| name.ends_with(".yml") || name.ends_with(".yaml")).take(50);
+        checks.extend(
+            all.filter_map(|name| look.read_present(&format!("{dir}{name}")).and_then(|text| workflow_tests(&text)))
+                .next()
+                .map(|run| Check::new("tests", &run)),
+        );
     }
     checks
 }
@@ -144,19 +254,20 @@ pub fn install(lock: &str) -> Option<String> {
 
 impl Package {
     fn read(look: &Look) -> Option<Package> {
-        let json: Value = serde_json::from_str(&(look.file)("package.json")?).ok()?;
+        let json: Value = serde_json::from_str(&look.file_text("package.json")?).ok()?;
         let needs: Vec<_> = ["dependencies", "devDependencies"].iter().filter_map(|key| json[key].as_object()).flat_map(|all| all.keys()).collect();
         // Of several, one that is kept up to date, and if there is a choice, for a program that is here.
         let mut locked: Vec<_> = MANAGERS.iter().filter(|(lock, ..)| look.any(&[lock])).collect();
-        let knows_all = |lock: &str| {
-            let text = look.read(lock);
+        let knows_all = |lock: &'static str| {
+            let text = look.file_text(lock);
+            let text = text.as_deref().map_or("", String::as_str);
             needs.iter().take(500).all(|name| text.contains(*name))
         };
         if locked.len() > 1 && locked.iter().any(|(lock, ..)| knows_all(lock)) {
             locked.retain(|(lock, ..)| knows_all(lock));
         }
-        let (_, program, elsewhere, install) = locked.iter().find(|(_, program, ..)| (look.on_path)(program)).or(locked.first()).copied().unwrap_or(&MANAGERS[0]);
-        let manager = if (look.on_path)(program) { program } else { elsewhere };
+        let (_, program, elsewhere, install) = locked.iter().find(|(_, program, ..)| look.has_program(program)).or(locked.first()).copied().unwrap_or(&MANAGERS[0]);
+        let manager = if look.has_program(program) { program } else { elsewhere };
         Some(Package { manager, install: format!("{manager} {install}"), json })
     }
 
@@ -175,7 +286,7 @@ const NEEDS: [&str; 9] = ["pyproject.toml", "requirements.txt", "requirements-de
 /// from the cache.
 const PATH: &str = "PATH=~/venv/bin:$PATH";
 
-fn python_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
+fn python_tests(look: &Look, tests: &[(String, Rc<String>)]) -> Option<String> {
     let tests: Vec<_> = tests.iter().filter(|(path, text)| path.ends_with(".py") && text.contains("def test")).collect();
     let (more, run): (&[&str], _) = match () {
         () if look.any(&["pytest.ini", "conftest.py", "tests/conftest.py"]) || look.says(&NEEDS, "pytest") => (&["pytest"], "python -m pytest -q"),
@@ -193,9 +304,10 @@ fn python_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
 
 /// Installs what the project needs, and what we need to run it. `None` if that is nothing.
 fn python(look: &Look, more: &[&str]) -> Option<String> {
-    let project = look.read("pyproject.toml");
+    let project_rc = look.file_text("pyproject.toml");
+    let project = project_rc.as_deref().map_or("", String::as_str);
     let has = |name: &str| project.lines().any(|line| line.trim_start().strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with('=')));
-    let uv = (look.on_path)("uv");
+    let uv = look.has_program("uv");
     let extras: Vec<_> = if project.contains("[project.optional-dependencies]") { ["test", "tests", "dev"].into_iter().filter(|name| has(name)).collect() } else { vec![] };
     if uv && look.any(&["uv.lock"]) {
         let extras: String = extras.iter().map(|name| format!(" --extra {name}")).collect();
@@ -229,7 +341,7 @@ fn python(look: &Look, more: &[&str]) -> Option<String> {
 
 // --- Ruby and PHP ---
 
-fn ruby_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
+fn ruby_tests(look: &Look, tests: &[(String, Rc<String>)]) -> Option<String> {
     let has = |end: &str| tests.iter().any(|(path, _)| path.ends_with(end));
     let run = match () {
         () if look.any(&["bin/rails"]) && look.any(&["test/test_helper.rb"]) => "ruby bin/rails test",
@@ -241,8 +353,8 @@ fn ruby_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
     Some(if look.any(&["Gemfile"]) { format!("export BUNDLE_PATH=~/bundle && bundle install --quiet && bundle exec {run}") } else { run.into() })
 }
 
-fn php_tests(look: &Look, tests: &[(String, String)]) -> Option<String> {
-    let composer: Value = serde_json::from_str(&(look.file)("composer.json")?).ok()?;
+fn php_tests(look: &Look, tests: &[(String, Rc<String>)]) -> Option<String> {
+    let composer: Value = serde_json::from_str(&look.file_text("composer.json")?).ok()?;
     let run = match () {
         () if !composer["scripts"]["test"].is_null() => "composer test",
         () if look.any(&["phpunit.xml", "phpunit.xml.dist"]) => "vendor/bin/phpunit",
@@ -264,8 +376,9 @@ mod tests {
 
     /// On a computer with these programs.
     fn checked(here: &[&str], files: Files) -> Vec<String> {
+        let file = read(files);
         let names = |dir: &str| files.iter().filter_map(|(path, _)| path.strip_prefix(dir)).filter(|name| !name.contains('/')).map(String::from).collect();
-        guess_checks(&Look { file: &read(files), on_path: &|name| here.contains(&name) }, &names).into_iter().map(|check| check.run).collect()
+        guess_checks(&Look::new(&file, &names, &|name| here.contains(&name))).into_iter().map(|check| check.run).collect()
     }
 
     const VITE: &str = r#"{ "scripts": { "test": "vitest", "lint": "eslint", "dev": "vite --host" }, "devDependencies": { "vite": "1" } }"#;
@@ -591,7 +704,7 @@ mod tests {
                 on_path_calls.set(on_path_calls.get() + 1);
                 here.contains(&program)
             };
-            let out = guess_checks(&Look { file: &file, on_path: &on_path }, &names);
+            let out = guess_checks(&Look::new(&file, &names, &on_path));
             (out, Counts { file_calls: file_calls.get(), file_bytes: file_bytes.get(), names_calls: names_calls.get(), on_path_calls: on_path_calls.get() })
         }
 
