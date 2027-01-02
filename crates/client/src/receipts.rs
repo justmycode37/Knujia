@@ -265,6 +265,49 @@ fn name((id, hash): On) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use knujia_core::objects::MAX_FILE;
+    use knujia_core::wire::pack;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn on(id: i64, tag: &str) -> On {
+        (ChangeId(id), Hash::of(tag.as_bytes()))
+    }
+
+    fn blob(label: &str, size: usize) -> (Hash, Arc<[u8]>) {
+        let mut data = vec![0u8; size];
+        let seed = Hash::of(label.as_bytes()).0;
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = seed[i % seed.len()].wrapping_add((i >> 5) as u8);
+        }
+        let data: Arc<[u8]> = data.into();
+        (Hash::of(&data), data)
+    }
+
+    fn sealed_receipt(id: i64, tag: &str, blobs: &[(Hash, Arc<[u8]>)]) -> Vec<u8> {
+        let this = on(id, tag);
+        let before = on(id - 1, "before");
+        let head = json!({
+            "project": Hash::of(b"project"),
+            "on": this,
+            "before": before,
+            "rows": [
+                ["changes", { "id": id, "hash": this.1.to_string(), "summary": format!("change {id}"), "at": id * 1000 }],
+                ["submissions", { "id": id, "agent": "ann", "at": id * 1000 }],
+            ],
+            "edits": {},
+            "undoes": null,
+        });
+        let body = pack(&head, blobs).unwrap();
+        let seal = Hash::of_parts(&[b"seal", &body]);
+        [&seal.0[..], &body].concat()
+    }
+
+    #[test]
+    fn receipts_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Receipts>();
+    }
 
     #[test]
     fn nobody_gives_up_without_asking_once_more() {
@@ -277,8 +320,7 @@ mod tests {
     #[test]
     fn the_newest_receipts_stay_as_long_as_there_is_room() {
         let home = tempfile::tempdir().unwrap();
-        let receipts = Receipts { home: home.path().into(), place: "landed/x".into() };
-        let on = |id: i64, what: &str| (ChangeId(id), Hash::of(what.as_bytes()));
+        let receipts = Receipts::at(home.path().into(), "hub", "x");
         assert!(receipts.all().is_empty());
         for id in 1..=5 {
             receipts.keep(on(id, "a"), &vec![0; MOST / 4 + 1]).unwrap();
@@ -299,5 +341,169 @@ mod tests {
         receipts.keep(on(6, "a"), b"6").unwrap();
         assert!(forget(7));
         assert_eq!(receipts.all(), [on(6, "a")]);
+    }
+
+    #[test]
+    fn contents_finds_blobs_across_receipts_and_skips_json_only_and_short_files() {
+        let home = tempfile::tempdir().unwrap();
+        let receipts = Receipts::at(home.path().into(), "hub", "p");
+        assert!(receipts.contents(HashSet::new()).is_empty());
+        assert!(receipts.contents([Hash::of(b"missing")].into()).is_empty());
+
+        let (h1, d1) = blob("a1", 128);
+        let (h2, d2) = blob("a2", 256);
+        let (h3, d3) = blob("b1", 512);
+        let (h_empty, d_empty) = (Hash::of(b""), Arc::<[u8]>::from(&b""[..]));
+        receipts.keep(on(1, "r1"), &sealed_receipt(1, "r1", &[(h1, d1.clone()), (h2, d2.clone())])).unwrap();
+        // Plain JSON receipt (0 blobs) starts with `{` right after the 32-byte seal.
+        receipts.keep(on(2, "r2"), &sealed_receipt(2, "r2", &[])).unwrap();
+        // Too short to have a wire body, and exact 32-byte seal with empty body.
+        receipts.keep(on(3, "short"), &[0u8; 10]).unwrap();
+        receipts.keep(on(4, "seal_only"), &[0u8; 32]).unwrap();
+        receipts.keep(on(5, "r5"), &sealed_receipt(5, "r5", &[(h3, d3.clone()), (h_empty, d_empty.clone())])).unwrap();
+
+        let miss = Hash::of(b"never");
+        let wanted: HashSet<Hash> = [h1, h2, h3, h_empty, miss].into();
+        let expected: Blobs = [(h1, d1), (h2, d2), (h3, d3), (h_empty, d_empty)].into();
+        // Warm (reused instance after keep) and cold (fresh instance) both match.
+        assert_eq!(receipts.contents(wanted.clone()), expected);
+        assert_eq!(receipts.contents(wanted.clone()), expected);
+        let cold = Receipts::at(home.path().into(), "hub", "p");
+        assert_eq!(cold.contents(wanted.clone()), expected);
+        assert_eq!(cold.contents(HashSet::new()), Blobs::new());
+    }
+
+    #[test]
+    fn corrupt_truncated_damaged_and_oversized_receipts_fall_back_to_older_ones() {
+        let home = tempfile::tempdir().unwrap();
+        let receipts = Receipts::at(home.path().into(), "hub", "p");
+        let (h1, d1) = blob("good1", 300);
+        let (h2, d2) = blob("good2", 400);
+        let (h_only_bad, d_only_bad) = blob("only_bad", 200);
+
+        // Oldest receipt holds valid copies of h1 and h2.
+        receipts.keep(on(1, "old"), &sealed_receipt(1, "old", &[(h1, d1.clone()), (h2, d2.clone())])).unwrap();
+
+        // Receipt 2: truncated in the middle of its blob payload.
+        let mut trunc_body = sealed_receipt(2, "trunc_body", &[(h1, d1.clone())]);
+        trunc_body.truncate(trunc_body.len() - 10);
+        receipts.keep(on(2, "trunc_body"), &trunc_body).unwrap();
+
+        // Receipt 3: truncated inside the JSON header.
+        let mut trunc_head = sealed_receipt(3, "trunc_head", &[(h1, d1.clone())]);
+        trunc_head.truncate(45);
+        receipts.keep(on(3, "trunc_head"), &trunc_head).unwrap();
+
+        // Receipt 4: invalid JSON header after length prefix.
+        let mut bad_json = vec![0u8; 32];
+        bad_json.extend_from_slice(&5u32.to_be_bytes());
+        bad_json.extend_from_slice(b"nope!");
+        receipts.keep(on(4, "bad_json"), &bad_json).unwrap();
+
+        // Receipt 5: damaged blob bytes (bit flip in payload) for h1 and h_only_bad.
+        let mut damaged = sealed_receipt(5, "damaged", &[(h1, d1.clone()), (h_only_bad, d_only_bad.clone())]);
+        let end = damaged.len();
+        damaged[end - 1] ^= 1;
+        damaged[end - d_only_bad.len() - 1] ^= 1;
+        receipts.keep(on(5, "damaged"), &damaged).unwrap();
+
+        // Receipt 6: oversized sparse file (> MAX_FILE).
+        let huge = home.path().join(&receipts.place).join(name(on(6, "huge")));
+        std::fs::File::create(&huge).unwrap().set_len(MAX_FILE + 1).unwrap();
+
+        let wanted: HashSet<Hash> = [h1, h2, h_only_bad].into();
+        let expected: Blobs = [(h1, d1), (h2, d2)].into();
+        assert_eq!(receipts.contents(wanted.clone()), expected);
+        let cold = Receipts::at(home.path().into(), "hub", "p");
+        assert_eq!(cold.contents(wanted), expected);
+    }
+
+    #[test]
+    fn cache_tracks_remove_forget_and_external_mutations() {
+        let home = tempfile::tempdir().unwrap();
+        let a = Receipts::at(home.path().into(), "hub", "p");
+        let b = Receipts::at(home.path().into(), "hub", "p");
+        let (h1, d1) = blob("v1", 256);
+        let (h2, d2) = blob("v2", 384);
+        let (h3, d3) = blob("v3", 512);
+
+        a.keep(on(1, "r1"), &sealed_receipt(1, "r1", &[(h1, d1.clone())])).unwrap();
+        assert_eq!(a.contents([h1].into()), [(h1, d1.clone())].into());
+
+        // External instance adds receipt 2: `a` sees it immediately.
+        b.keep(on(2, "r2"), &sealed_receipt(2, "r2", &[(h2, d2.clone())])).unwrap();
+        assert_eq!(a.contents([h1, h2].into()), [(h1, d1.clone()), (h2, d2.clone())].into());
+
+        // External atomic replacement of receipt 2 (new inode, different content/size): `a` sees h3 and drops h2.
+        b.keep(on(2, "r2"), &sealed_receipt(2, "r2", &[(h3, d3.clone())])).unwrap();
+        assert_eq!(a.contents([h2, h3].into()), [(h3, d3.clone())].into());
+
+        // External in-place overwrite (same inode, different content/size) of receipt 1.
+        let path1 = home.path().join(&a.place).join(name(on(1, "r1")));
+        std::fs::write(&path1, sealed_receipt(1, "r1", &[(h2, d2.clone())])).unwrap();
+        assert_eq!(a.contents([h1, h2].into()), [(h2, d2.clone())].into());
+
+        // External deletion of receipt 1.
+        std::fs::remove_file(&path1).unwrap();
+        assert!(a.contents([h2].into()).is_empty());
+
+        // `remove` and `forget` invalidate immediately.
+        a.keep(on(3, "r3"), &sealed_receipt(3, "r3", &[(h1, d1.clone())])).unwrap();
+        assert_eq!(a.contents([h1].into()), [(h1, d1.clone())].into());
+        a.remove(on(3, "r3"));
+        assert!(a.contents([h1].into()).is_empty());
+
+        a.keep(on(4, "r4"), &sealed_receipt(4, "r4", &[(h1, d1.clone())])).unwrap();
+        assert_eq!(a.contents([h1, h3].into()), [(h1, d1), (h3, d3)].into());
+        assert!(a.forget(100, Some(b"note")).unwrap());
+        assert!(a.contents([h1, h3].into()).is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_contents() {
+        let home = tempfile::tempdir().unwrap();
+        let receipts = Receipts::at(home.path().into(), "hub", "bench");
+        // 50 receipts x 16 blobs x 32 KiB = 25.6 MiB (fits under MOST = 32 MiB).
+        let mut per_receipt: Vec<Vec<Hash>> = Vec::with_capacity(50);
+        for r in 1..=50i64 {
+            let blobs: Vec<(Hash, Arc<[u8]>)> = (0..16).map(|b| blob(&format!("r{r}-b{b}"), 32 << 10)).collect();
+            per_receipt.push(blobs.iter().map(|(h, _)| *h).collect());
+            receipts.keep(on(r, &format!("r{r}")), &sealed_receipt(r, &format!("r{r}"), &blobs)).unwrap();
+        }
+        assert_eq!(receipts.all().len(), 50);
+
+        let miss1: HashSet<Hash> = [Hash::of(b"not-in-any-receipt")].into();
+        let oldest_hit: HashSet<Hash> = [per_receipt[0][0]].into();
+        let mut spread: HashSet<Hash> = [Hash::of(b"miss-a"), Hash::of(b"miss-b")].into();
+        for idx in [0, 10, 20, 35, 49] {
+            spread.insert(per_receipt[idx][3]);
+            spread.insert(per_receipt[idx][11]);
+        }
+
+        fn measure(label: &str, expected: usize, mut f: impl FnMut() -> Blobs) {
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let got = std::hint::black_box(f());
+                times.push(start.elapsed());
+                assert_eq!(got.len(), expected);
+            }
+            times.sort();
+            let med = times[times.len() / 2];
+            eprintln!("{label:<38} median = {:>9.3} ms ({:>9} us)", med.as_secs_f64() * 1e3, med.as_micros());
+        }
+
+        eprintln!("--- Receipts::contents benchmark (50 x 512 KiB = 25.6 MiB, median of 5) ---");
+        measure("1_miss (cold)", 0, || Receipts::at(home.path().into(), "hub", "bench").contents(miss1.clone()));
+        measure("1_hit_oldest (cold)", 1, || Receipts::at(home.path().into(), "hub", "bench").contents(oldest_hit.clone()));
+        measure("10_hits_5_receipts_2_misses (cold)", 10, || Receipts::at(home.path().into(), "hub", "bench").contents(spread.clone()));
+
+        let warm = Receipts::at(home.path().into(), "hub", "bench");
+        // Warm up the cache once before timing warm steady-state lookups.
+        assert!(warm.contents(miss1.clone()).is_empty());
+        measure("1_miss (warm)", 0, || warm.contents(miss1.clone()));
+        measure("1_hit_oldest (warm)", 1, || warm.contents(oldest_hit.clone()));
+        measure("10_hits_5_receipts_2_misses (warm)", 10, || warm.contents(spread.clone()));
     }
 }
