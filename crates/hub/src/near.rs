@@ -618,22 +618,32 @@ fn doing(view: &View, w: &Workspace) -> Result<String> {
     Ok(if note.is_empty() { on } else { format!("{on}: {note}") })
 }
 
+// Explicit index hints keep SQLite off full table scans on closed workspaces and read receipts.
+const OVER_SQL: &str = "UPDATE receipts INDEXED BY receipts_unread SET read = ?1 WHERE read IS NULL
+    AND agent IN (
+        SELECT agent FROM workspaces WHERE id = ?3
+        UNION
+        SELECT w.agent FROM workspaces w INDEXED BY workspaces_active
+        WHERE w.state = 'active' AND EXISTS (SELECT 1 FROM told WHERE workspace = w.id AND other = ?3)
+    )
+    AND (SELECT sender = '' AND (target LIKE ?2 || ' for W%' OR target LIKE 'W% for ' || ?2) FROM messages WHERE id = message)";
+
+const BEGIN_ANEW_MINE_SQL: &str = "DELETE FROM told WHERE workspace = ?1 AND what NOT LIKE 'has %'";
+const BEGIN_ANEW_OTHERS_SQL: &str = "DELETE FROM told WHERE workspace IN (SELECT id FROM workspaces INDEXED BY workspaces_active WHERE state = 'active') AND other = ?1 AND what NOT LIKE 'has %'";
+
 /// This work has landed or was given up. What nobody has heard yet about it and other work, nobody
 /// needs to hear: not that it is under way, and not who was in its way.
 pub fn over(tx: &Tx, w: WorkspaceId) -> Result<()> {
-    tx.run(
-        "UPDATE receipts SET read = ?1 WHERE read IS NULL
-           AND agent IN (SELECT agent FROM workspaces w WHERE id = ?3 OR state = 'active' AND EXISTS (SELECT 1 FROM told WHERE workspace = w.id AND other = ?3))
-           AND (SELECT sender = '' AND (target LIKE ?2 || ' for W%' OR target LIKE 'W% for ' || ?2) FROM messages WHERE id = message)",
-        (now(), w.to_string(), w),
-    )?;
+    tx.run(OVER_SQL, (now(), w.to_string(), w))?;
     Ok(())
 }
 
 /// From here on the workspace is other work. Whoever has met its agent there meets them for the first
 /// time now, and both sides hear it. What they have of each other they still have.
 pub fn begin_anew(tx: &Tx, w: WorkspaceId) -> Result<()> {
-    tx.run("DELETE FROM told WHERE what NOT LIKE 'has %' AND (workspace = ?1 OR other = ?1 AND workspace IN (SELECT id FROM workspaces WHERE state = 'active'))", (w,)).map(drop)
+    tx.run(BEGIN_ANEW_MINE_SQL, (w,))?;
+    tx.run(BEGIN_ANEW_OTHERS_SQL, (w,))?;
+    Ok(())
 }
 
 /// Whether this is with the hub as it is. Then it is for the others to get along with it.
@@ -1100,5 +1110,81 @@ mod tests {
         };
         eprintln!("BENCH near::over       runs_us={over_us:?} median_us={:.1}", median(&over_us));
         eprintln!("BENCH near::begin_anew runs_us={begin_us:?} median_us={:.1}", median(&begin_us));
+    }
+
+    #[test]
+    fn over_and_begin_anew_use_indexes_without_table_scans() {
+        use crate::project::Project;
+        use knujia_core::objects::EMPTY_TREE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("eqp", &dir.path().join("eqp.db")).unwrap();
+
+        let check = || {
+            let eqp_over: Vec<String> = project
+                .read(|view| {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {OVER_SQL}"), (1i64, "W1", WorkspaceId(1)))?;
+                    Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+                })
+                .unwrap();
+            let over_joined = eqp_over.join("\n");
+            assert!(over_joined.contains("SEARCH receipts USING INDEX receipts_unread") || over_joined.contains("SEARCH receipts USING COVERING INDEX receipts_unread"), "{over_joined}");
+            assert!(over_joined.contains("SEARCH workspaces USING INTEGER PRIMARY KEY"), "{over_joined}");
+            assert!(over_joined.contains("USING COVERING INDEX workspaces_active") || over_joined.contains("USING INDEX workspaces_active"), "{over_joined}");
+            assert!(over_joined.contains("SEARCH told"), "{over_joined}");
+            assert!(over_joined.contains("SEARCH messages USING INTEGER PRIMARY KEY"), "{over_joined}");
+            for line in &eqp_over {
+                assert!(!line.starts_with("SCAN workspaces") && !line.starts_with("SCAN receipts") && !line.starts_with("SCAN told") && !line.starts_with("SCAN messages"), "unexpected full scan: {line}\n{over_joined}");
+                if line.starts_with("SCAN w") {
+                    assert!(line.contains("workspaces_active"), "unexpected scan on w: {line}\n{over_joined}");
+                }
+            }
+
+            let eqp_mine: Vec<String> = project
+                .read(|view| {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {BEGIN_ANEW_MINE_SQL}"), (WorkspaceId(1),))?;
+                    Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+                })
+                .unwrap();
+            let mine_joined = eqp_mine.join("\n");
+            assert!(mine_joined.contains("SEARCH told USING PRIMARY KEY (workspace=?)"), "{mine_joined}");
+            assert!(!mine_joined.contains("SCAN "), "{mine_joined}");
+
+            let eqp_others: Vec<String> = project
+                .read(|view| {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {BEGIN_ANEW_OTHERS_SQL}"), (WorkspaceId(1),))?;
+                    Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+                })
+                .unwrap();
+            let others_joined = eqp_others.join("\n");
+            assert!(others_joined.contains("SEARCH told USING PRIMARY KEY (workspace=? AND other=?)"), "{others_joined}");
+            assert!(others_joined.contains("USING COVERING INDEX workspaces_active") || others_joined.contains("USING INDEX workspaces_active"), "{others_joined}");
+            for line in &eqp_others {
+                assert!(!line.starts_with("SCAN told"), "unexpected full scan on told: {line}\n{others_joined}");
+                if line.starts_with("SCAN workspaces") {
+                    assert!(line.contains("workspaces_active"), "unexpected full scan on workspaces: {line}\n{others_joined}");
+                }
+            }
+        };
+
+        // Verify both before and after populating data + running ANALYZE.
+        check();
+        project
+            .write(|tx| {
+                for i in 0..200 {
+                    tx.run(
+                        "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (?1, 'closed', 1, ?2, ?2, '', '[]', 1, 1)",
+                        (format!("a{}", i % 5), *EMPTY_TREE),
+                    )?;
+                }
+                tx.run(
+                    "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('a0', 'active', 1, ?1, ?1, '', '[]', 1, 1)",
+                    (*EMPTY_TREE,),
+                )?;
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check();
     }
 }
