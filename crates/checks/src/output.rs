@@ -280,40 +280,311 @@ pub fn last_number(output: &[u8]) -> Option<f64> {
     None
 }
 
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+
+#[inline(always)]
+fn swar_eq(w: u64, byte: u8) -> u64 {
+    let x = w ^ (SWAR_LO * u64::from(byte));
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline(always)]
+fn swar_digit(w: u64) -> u64 {
+    let lo = w & 0x7F7F_7F7F_7F7F_7F7F;
+    !w & !(lo + 0x4646_4646_4646_4646) & (lo + 0x5050_5050_5050_5050) & SWAR_HI
+}
+
+#[inline(always)]
+fn swar_non_plain(w: u64) -> u64 {
+    let lo = w & 0x7F7F_7F7F_7F7F_7F7F;
+    let printable = !w & !(lo + SWAR_LO) & (lo + 0x6060_6060_6060_6060) & SWAR_HI;
+    let tab = swar_eq(w, b'\t');
+    !(printable | tab) & SWAR_HI
+}
+
+const SEP_RIGHT: u8 = 1;
+const SEP_LEFT: u8 = 2;
+const RAN_BYTE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b' ' as usize] = SEP_RIGHT | SEP_LEFT;
+    t[b',' as usize] = SEP_RIGHT | SEP_LEFT;
+    t[b';' as usize] = SEP_RIGHT | SEP_LEFT;
+    t[b'(' as usize] = SEP_RIGHT | SEP_LEFT;
+    t[b')' as usize] = SEP_RIGHT | SEP_LEFT;
+    t[b'|' as usize] = SEP_RIGHT | SEP_LEFT;
+    t[b'\t' as usize] = SEP_RIGHT | SEP_LEFT;
+    t[b'=' as usize] = SEP_LEFT;
+    t[b':' as usize] = SEP_LEFT;
+    // Line terminators act as right boundaries when scanning directly in the input buffer.
+    t[b'\n' as usize] = SEP_RIGHT;
+    t[b'\r' as usize] = SEP_RIGHT;
+    t
+};
+
+#[inline]
+fn check_u32_at(bytes: &[u8], start: usize) -> bool {
+    let left_ok = if start == 0 {
+        true
+    } else {
+        let prev = bytes[start - 1];
+        if (RAN_BYTE[prev as usize] & SEP_LEFT) != 0 {
+            true
+        } else if prev == b'+' {
+            start == 1 || (RAN_BYTE[bytes[start - 2] as usize] & SEP_LEFT) != 0
+        } else {
+            false
+        }
+    };
+    if !left_ok {
+        return false;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && is_digit(bytes[end]) {
+        end += 1;
+    }
+    while end < bytes.len() && bytes[end] == b'.' {
+        end += 1;
+    }
+    end == bytes.len() || (RAN_BYTE[bytes[end] as usize] & SEP_RIGHT) != 0
+}
+
+#[inline]
+fn word_has_u32(bytes: &[u8], base: usize, dm: u64, prev_was_digit: bool) -> bool {
+    let prev_dm = (dm << 8) | if prev_was_digit { 0x80 } else { 0 };
+    let mut starts = dm & !prev_dm;
+    while starts != 0 {
+        let lane = (starts.trailing_zeros() >> 3) as usize;
+        if check_u32_at(bytes, base + lane) {
+            return true;
+        }
+        starts &= starts - 1;
+    }
+    false
+}
+
+/// Yields `(raw_line, has_digit, all_plain_ascii, has_standalone_u32)` in a single SWAR pass,
+/// matching `String::from_utf8_lossy(output).lines()` byte-for-byte.
+#[inline]
+fn next_ran_line<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8], bool, bool, bool)> {
+    let bytes = *rest;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut has_digit = false;
+    let mut non_plain = false;
+    let mut maybe_u32 = false;
+    let mut prev_was_digit = false;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        let lf = swar_eq(w, b'\n');
+        if lf != 0 {
+            let lane = (lf.trailing_zeros() >> 3) as usize;
+            let end = i + lane;
+            let line = &bytes[..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.len() > i {
+                let mask = (1u64 << ((line.len() - i) * 8)) - 1;
+                let dm = swar_digit(w) & mask;
+                if dm != 0 {
+                    has_digit = true;
+                    if !maybe_u32 && !non_plain {
+                        maybe_u32 = word_has_u32(bytes, i, dm, prev_was_digit);
+                    }
+                }
+                non_plain |= (swar_non_plain(w) & mask) != 0;
+            }
+            *rest = &bytes[end + 1..];
+            return Some((line, has_digit, !non_plain, maybe_u32));
+        }
+        let dm = swar_digit(w);
+        non_plain |= swar_non_plain(w) != 0;
+        if dm != 0 {
+            has_digit = true;
+            if !maybe_u32 && !non_plain {
+                maybe_u32 = word_has_u32(bytes, i, dm, prev_was_digit);
+            }
+            prev_was_digit = (dm & (0x80u64 << 56)) != 0;
+        } else {
+            prev_was_digit = false;
+        }
+        i += 8;
+    }
+    for (j, &b) in tail.iter().enumerate() {
+        if b == b'\n' {
+            let end = i + j;
+            let line = &bytes[..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            *rest = &bytes[end + 1..];
+            return Some((line, has_digit, !non_plain, maybe_u32));
+        }
+        let d = is_digit(b);
+        if d {
+            has_digit = true;
+            if !maybe_u32 && !non_plain && !prev_was_digit {
+                maybe_u32 = check_u32_at(bytes, i + j);
+            }
+        }
+        prev_was_digit = d;
+        non_plain |= !is_plain_ascii(b);
+    }
+    *rest = &[];
+    Some((bytes, has_digit, !non_plain, maybe_u32))
+}
+
+#[derive(Default)]
+struct RanCounts {
+    passed: Option<i64>,
+    all: Option<i64>,
+    skipped: Option<i64>,
+    failures: Option<i64>,
+    errors: Option<i64>,
+}
+
+/// Single-pass extraction of all runner count categories without allocating a token `Vec`.
+/// Preserves the first-match semantics of scanning each keyword group independently.
+fn scan_ran_line(line: &str) -> RanCounts {
+    let mut out = RanCounts::default();
+    let mut has_fail: Option<bool> = None;
+    let count = |word: &str| word.parse::<u32>().ok().map(i64::from);
+    let number = |word: Option<&str>| count(word?.trim_end_matches('.'));
+
+    let mut words = line.split([' ', ',', ';', '(', ')', '|', '\t']).filter(|w| !w.is_empty()).peekable();
+    let mut prev: Option<&str> = None;
+    while let Some(word) = words.next() {
+        let next = words.peek().copied();
+        let b0 = word.as_bytes()[0];
+        if matches!(b0, b'p' | b't' | b'e' | b'r' | b's' | b'i' | b'd' | b'f') {
+            let (name, value) = word.split_once(['=', ':']).unwrap_or((word, ""));
+            let key = name.trim_end_matches('.');
+            let slot: Option<&mut Option<i64>> = match b0 {
+                b'p' => match key {
+                    "passed" | "passing" | "pass" => Some(&mut out.passed),
+                    "pending" => Some(&mut out.skipped),
+                    _ => None,
+                },
+                b't' => match key {
+                    "tests" | "test" => Some(&mut out.all),
+                    _ => None,
+                },
+                b'e' => match key {
+                    "examples" => Some(&mut out.all),
+                    "errors" | "error" => {
+                        if *has_fail.get_or_insert_with(|| line.contains("fail")) {
+                            Some(&mut out.errors)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                b'r' => match key {
+                    "runs" | "run" => Some(&mut out.all),
+                    _ => None,
+                },
+                b's' => match key {
+                    "skipped" | "skips" => Some(&mut out.skipped),
+                    _ => None,
+                },
+                b'i' => match key {
+                    "ignored" | "incomplete" => Some(&mut out.skipped),
+                    _ => None,
+                },
+                b'd' => (key == "disabled").then_some(&mut out.skipped),
+                b'f' => match key {
+                    "failures" | "failure" => Some(&mut out.failures),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(slot) = slot
+                && slot.is_none()
+            {
+                let behind = || count(value).or_else(|| number(next));
+                let found = if name.len() < word.len() { behind() } else { number(prev).or_else(behind) };
+                if found.is_some() {
+                    *slot = found;
+                }
+            }
+        }
+        prev = Some(word);
+    }
+    out
+}
+
+#[inline]
+fn apply_ran(plain_line: &str, raw_low: &str, passed: &mut Option<i64>, all: &mut Option<i64>, left_out: &mut i64) {
+    let counts = scan_ran_line(plain_line);
+    if counts.passed.is_none() && counts.all.is_none() && counts.skipped.is_none() && counts.failures.is_none() && counts.errors.is_none() {
+        return;
+    }
+    // Files are no tests, and what is announced hasn't run yet.
+    if raw_low.contains("files") || raw_low.contains("suites") || raw_low.contains("running") || raw_low.contains("collected") {
+        return;
+    }
+    if let Some(n) = counts.passed {
+        *passed = Some(passed.unwrap_or(0) + n);
+    }
+    if let Some(n) = counts.all {
+        *all = Some(all.unwrap_or(0) + n);
+    }
+    *left_out += counts.skipped.unwrap_or(0) + counts.failures.unwrap_or(0) + counts.errors.unwrap_or(0);
+}
+
 /// How many tests a command says it has run, all its summaries together. Nearly every runner says
 /// it, as "57 passed", "# pass 57" or "Tests run: 57, Skipped: 2". `None` if it says nothing. One that
 /// failed counts as little as one that was left out: a runner can be told to go on all the same.
 pub fn ran(output: &[u8]) -> Option<i64> {
-    let text = String::from_utf8_lossy(output).to_lowercase();
     let (mut passed, mut all, mut left_out) = (None, None, 0);
-    let add = |sum: &mut Option<i64>, more: Option<i64>| *sum = more.map(|n| sum.unwrap_or(0) + n).or(*sum);
-    // Files are no tests, and what is announced hasn't run yet.
-    for line in text.lines().filter(|l| l.len() < 300 && !["files", "suites", "running", "collected"].iter().any(|w| l.contains(w))) {
-        let line = plain(line);
-        add(&mut passed, beside(&line, &["passed", "passing", "pass"]));
-        add(&mut all, beside(&line, &["tests", "test", "examples", "runs", "run"]));
-        left_out += beside(&line, &["skipped", "pending", "ignored", "skips", "disabled", "incomplete"]).unwrap_or(0);
-        if line.contains("fail") {
-            left_out += beside(&line, &["failures", "failure"]).unwrap_or(0) + beside(&line, &["errors", "error"]).unwrap_or(0);
+    let mut low_buf = String::new();
+    let mut plain_buf = String::new();
+    let mut rest = output;
+    while let Some((raw, has_digit, all_plain, maybe_u32)) = next_ran_line(&mut rest) {
+        // Any valid UTF-8 char is at most 4 bytes and lowercases to >= 1 byte, so >= 1200 raw bytes
+        // can never lowercase to < 300 bytes.
+        if !has_digit || raw.len() >= 1200 {
+            continue;
+        }
+        if all_plain && raw.len() < 300 {
+            if !maybe_u32 {
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(raw) {
+                low_buf.clear();
+                low_buf.push_str(s);
+                low_buf.make_ascii_lowercase();
+                let p = plain_into(&low_buf, &mut plain_buf);
+                apply_ran(p, &low_buf, &mut passed, &mut all, &mut left_out);
+            }
+            continue;
+        }
+        if raw.is_ascii() {
+            if raw.len() >= 300 {
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(raw) {
+                low_buf.clear();
+                low_buf.push_str(s);
+                low_buf.make_ascii_lowercase();
+                let p = plain_into(&low_buf, &mut plain_buf);
+                apply_ran(p, &low_buf, &mut passed, &mut all, &mut left_out);
+            }
+        } else {
+            let text = match std::str::from_utf8(raw) {
+                Ok(s) => Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(raw),
+            };
+            let low = text.to_lowercase();
+            if low.len() >= 300 {
+                continue;
+            }
+            let p = plain_into(&low, &mut plain_buf);
+            apply_ran(p, &low, &mut passed, &mut all, &mut left_out);
         }
     }
     passed.or(all.map(|n| (n - left_out).max(0)))
-}
-
-/// The number that stands next to one of these words: before it, or behind it in "Skipped: 2". What
-/// is below zero or above four billion counts no tests, and is none. So no sum of them is too big.
-fn beside(line: &str, names: &[&str]) -> Option<i64> {
-    let words: Vec<&str> = line.split([' ', ',', ';', '(', ')', '|', '\t']).filter(|w| !w.is_empty()).collect();
-    let count = |word: &str| word.parse::<u32>().ok().map(i64::from);
-    let number = |at: usize| count(words.get(at)?.trim_end_matches('.'));
-    words.iter().enumerate().find_map(|(i, word)| {
-        let (name, value) = word.split_once(['=', ':']).unwrap_or((word, ""));
-        if !names.contains(&name.trim_end_matches('.')) {
-            return None;
-        }
-        let behind = || count(value).or_else(|| number(i + 1));
-        if name.len() < word.len() { behind() } else { i.checked_sub(1).and_then(number).or_else(behind) }
-    })
 }
 
 #[cfg(test)]
