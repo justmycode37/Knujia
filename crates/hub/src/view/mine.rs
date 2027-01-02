@@ -177,27 +177,47 @@ fn handed_in(people: &Faces, s: &Submission, why: Why) -> Wanted {
 }
 
 /// What is for all, or for everybody who has to do with a file, is for nobody by name.
-const MEANT: &str = "FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ?1 AND r.rank <= ?2 AND m.sender NOT IN ('', ?1) AND m.state <> 'replaced'";
+/// `CROSS JOIN` keeps `receipts` as the outer loop so reverse PK walks and `receipts_unread` never flip to a `messages` scan.
+const MEANT: &str = "CROSS JOIN messages m ON m.id = r.message WHERE r.agent = ?1 AND r.rank <= ?2 AND m.sender NOT IN ('', ?1) AND m.state <> 'replaced'";
+
+fn words_for_sql() -> String {
+    // `r.message DESC` walks `receipts`'s PK `(agent, message)` backwards and stops at `LIMIT`, avoiding a temp B-tree over all past receipts.
+    format!(
+        "SELECT m.id, m.sender, m.text, m.at, r.read IS NULL, coalesce((SELECT p.sender = ?1 FROM messages p WHERE p.id = m.reply_to), 0) \
+         FROM receipts r {MEANT} ORDER BY r.message DESC LIMIT ?3"
+    )
+}
+
+fn unread_words_sql(limit_one: bool) -> String {
+    // `INDEXED BY receipts_unread` keeps unread checks O(unread) instead of scanning all historical read receipts in the PK.
+    let (cols, limit) = if limit_one { ("1", " LIMIT 1") } else { ("r.message", "") };
+    format!("SELECT {cols} FROM receipts r INDEXED BY receipts_unread {MEANT} AND r.read IS NULL{limit}")
+}
 
 impl Project {
     /// What was said to somebody by name, and what answers them, the newest first.
     pub fn words_for(&self, me: &str, most: usize) -> Result<Vec<Word>> {
         self.read(|view| {
+            let limit = i64::try_from(most).unwrap_or(i64::MAX);
+            let found: Vec<(MessageId, String, String, Millis, bool, bool)> = view.rows(&words_for_sql(), (me, talk::rank::DIRECT, limit))?;
+            if found.is_empty() {
+                return Ok(vec![]);
+            }
             let people = Faces::read(view)?;
-            let found = view.rows::<(MessageId, bool)>(&format!("SELECT m.id, r.read IS NULL {MEANT} ORDER BY m.id DESC LIMIT ?3"), (me, talk::rank::DIRECT, most as i64))?;
-            let word = |(id, is_new)| {
-                let m = view.message(id)?;
-                let is_answer = m.reply_to.map(|id| view.message(id)).transpose()?.is_some_and(|m| m.sender == me);
-                Ok(Word { said: word(&people, &m), is_answer, is_new })
-            };
-            found.into_iter().map(word).collect::<Result<Vec<_>>>()
+            Ok(found
+                .into_iter()
+                .map(|(id, sender, text, at, is_new, is_answer)| Word { said: asked(&people, id, &sender, &text, at), is_answer, is_new })
+                .collect())
         })
     }
 
     /// They want nothing of it to be new any more.
     pub fn saw_words(&self, me: &str) -> Result<()> {
-        let new = self.read(|view| view.rows::<(MessageId,)>(&format!("SELECT m.id {MEANT} AND r.read IS NULL"), (me, talk::rank::DIRECT)))?;
-        self.saw(me, &new.into_iter().map(|(id,)| id).collect::<Vec<_>>())
+        let new: Vec<MessageId> = self.read(|view| view.column(&unread_words_sql(false), (me, talk::rank::DIRECT)))?;
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.saw(me, &new)
     }
 }
 
@@ -205,6 +225,7 @@ impl Hub {
     /// Whether any project of somebody has such words that are new. Every page asks, so a project that is closed
     /// isn't opened again for it.
     pub fn has_words(&self, me: &str) -> Result<bool> {
+        let sql = unread_words_sql(true);
         let has = |place| {
             let memory = self.memory(place);
             let now = memory.bell.news();
@@ -212,7 +233,7 @@ impl Hub {
                 return *has;
             }
             // One that is damaged says so elsewhere.
-            let has = self.reach(place).and_then(|project| project.read(|view| view.value::<i64>(&format!("SELECT 1 {MEANT} AND r.read IS NULL LIMIT 1"), (me, talk::rank::DIRECT)))).is_ok_and(|found| found.is_some());
+            let has = self.reach(place).and_then(|project| project.read(|view| view.value::<i64>(&sql, (me, talk::rank::DIRECT)))).is_ok_and(|found| found.is_some());
             memory.has_words.lock().insert(me.into(), (now, has));
             has
         };
@@ -221,7 +242,11 @@ impl Hub {
 }
 
 fn word(people: &Faces, m: &Message) -> Wanted {
-    Wanted { why: Why::Asks, who: people.face(&m.sender, Mood::Waiting), text: short(&first_line(talk::without_names(&m.text)).replace('`', ""), 200), thing: Ref::Message(m.id), at: m.at }
+    asked(people, m.id, &m.sender, &m.text, m.at)
+}
+
+fn asked(people: &Faces, id: MessageId, sender: &str, text: &str, at: Millis) -> Wanted {
+    Wanted { why: Why::Asks, who: people.face(sender, Mood::Waiting), text: short(&first_line(talk::without_names(text)).replace('`', ""), 200), thing: Ref::Message(id), at }
 }
 
 #[cfg(test)]
@@ -564,6 +589,68 @@ mod tests {
         assert_eq!(project.words_for("pat", 2).unwrap().len(), 2);
         assert!(project.words_for("pat", 0).unwrap().is_empty());
         assert!(project.words_for("nobody", 10).unwrap().is_empty());
+
+        // Exact equivalence against the original multi-query `words_for` logic.
+        let reference: Vec<(Ref, String, Option<u32>, String, Millis, bool, bool)> = project
+            .read(|view| {
+                let people = Faces::read(view)?;
+                let found = view.rows::<(MessageId, bool)>(
+                    "SELECT m.id, r.read IS NULL FROM receipts r JOIN messages m ON m.id = r.message
+                     WHERE r.agent = ?1 AND r.rank <= ?2 AND m.sender NOT IN ('', ?1) AND m.state <> 'replaced'
+                     ORDER BY m.id DESC LIMIT ?3",
+                    ("pat", talk::rank::DIRECT, 20i64),
+                )?;
+                found
+                    .into_iter()
+                    .map(|(id, is_new)| {
+                        let m = view.message(id)?;
+                        let is_answer = m.reply_to.map(|id| view.message(id)).transpose()?.is_some_and(|p| p.sender == "pat");
+                        let said = word(&people, &m);
+                        Ok((said.thing, said.who.name, said.who.n, said.text, said.at, is_answer, is_new))
+                    })
+                    .collect()
+            })
+            .unwrap();
+        let actual: Vec<_> = all.iter().map(|w| (w.said.thing, w.said.who.name.clone(), w.said.who.n, w.said.text.clone(), w.said.at, w.is_answer, w.is_new)).collect();
+        assert_eq!(actual, reference);
+    }
+
+    #[test]
+    fn words_for_and_unread_queries_avoid_temp_btree_and_use_indexes() {
+        let (_dir, _hub, project) = setup();
+        project
+            .write(|tx| {
+                add_agent(tx, "pat", "pat", true, 10);
+                add_agent(tx, "Basil", "pat", false, 20);
+                for id in 1..=200 {
+                    tx.run("INSERT INTO messages (id, sender, target, text, state, at) VALUES (?1, 'Basil', '', '@pat hi', 'said', ?1)", (id,)).unwrap();
+                    let read = (id <= 195).then_some(id);
+                    tx.run("INSERT INTO receipts (agent, message, rank, read) VALUES ('pat', ?1, ?2, ?3)", (id, talk::rank::DIRECT, read)).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let check_plans = || {
+            let wf = plan(&project, &words_for_sql(), ("pat", talk::rank::DIRECT, 20i64));
+            assert!(wf.iter().any(|s| s.contains("SEARCH r USING PRIMARY KEY (agent=?)")), "expected receipts PK reverse walk, got: {wf:?}");
+            assert!(wf.iter().any(|s| s.contains("SEARCH m USING INTEGER PRIMARY KEY")), "expected messages PK lookup, got: {wf:?}");
+            assert!(!wf.iter().any(|s| s.contains("TEMP B-TREE")), "unexpected temp B-tree in words_for: {wf:?}");
+            assert!(!wf.iter().any(|s| s.starts_with("SCAN ")), "unexpected table scan in words_for: {wf:?}");
+
+            for (label, sql) in [("saw_words", unread_words_sql(false)), ("has_words", unread_words_sql(true))] {
+                let steps = plan(&project, &sql, ("pat", talk::rank::DIRECT));
+                assert!(steps.iter().any(|s| s.contains("USING COVERING INDEX receipts_unread")), "{label}: expected receipts_unread covering index, got: {steps:?}");
+                assert!(steps.iter().any(|s| s.contains("SEARCH m USING INTEGER PRIMARY KEY")), "{label}: expected messages PK lookup, got: {steps:?}");
+                assert!(!steps.iter().any(|s| s.contains("TEMP B-TREE")), "{label}: unexpected temp B-tree: {steps:?}");
+                assert!(!steps.iter().any(|s| s.starts_with("SCAN ")), "{label}: unexpected table scan: {steps:?}");
+            }
+        };
+
+        check_plans();
+        // Plans remain optimal even after ANALYZE populates sqlite_stat1.
+        project.write(|tx| tx.run("ANALYZE", ()).map(drop)).unwrap();
+        check_plans();
     }
 
     #[test]
@@ -703,26 +790,12 @@ mod tests {
             .unwrap();
         eprintln!("Seeded {TOTAL_CHANGES} changes ({RECENT_CHANGES} recent) and {READ_RECEIPTS} read + {UNREAD_RECEIPTS} unread receipts in {:?}", seed_start.elapsed());
 
-        // Print EXPLAIN QUERY PLAN for the baseline/current queries.
+        // Print EXPLAIN QUERY PLAN for the active queries.
         eprintln!("--- EXPLAIN QUERY PLAN ---");
-        eprintln!("mine lately (current baseline check): {:?}", plan(&project, "SELECT id FROM changes WHERE at >= ?1 AND kind <> 'start' ORDER BY id DESC", (since,)));
-        eprintln!("mine lately (+id DESC):               {:?}", plan(&project, "SELECT id FROM changes WHERE at >= ?1 AND kind <> 'start' ORDER BY +id DESC", (since,)));
-        eprintln!(
-            "words_for (m.id DESC):                {:?}",
-            plan(&project, &format!("SELECT m.id, r.read IS NULL {MEANT} ORDER BY m.id DESC LIMIT ?3"), ("pat", talk::rank::DIRECT, 20i64))
-        );
-        eprintln!(
-            "words_for (r.message DESC):           {:?}",
-            plan(&project, &format!("SELECT m.id, r.read IS NULL {MEANT} ORDER BY r.message DESC LIMIT ?3"), ("pat", talk::rank::DIRECT, 20i64))
-        );
-        eprintln!(
-            "saw_words (no INDEXED BY):            {:?}",
-            plan(&project, &format!("SELECT m.id {MEANT} AND r.read IS NULL"), ("pat", talk::rank::DIRECT))
-        );
-        eprintln!(
-            "has_words (no INDEXED BY):            {:?}",
-            plan(&project, &format!("SELECT 1 {MEANT} AND r.read IS NULL LIMIT 1"), ("pat", talk::rank::DIRECT))
-        );
+        eprintln!("mine lately: {:?}", plan(&project, LATELY_SQL, (since,)));
+        eprintln!("words_for:   {:?}", plan(&project, &words_for_sql(), ("pat", talk::rank::DIRECT, 20i64)));
+        eprintln!("saw_words:   {:?}", plan(&project, &unread_words_sql(false), ("pat", talk::rank::DIRECT)));
+        eprintln!("has_words:   {:?}", plan(&project, &unread_words_sql(true), ("pat", talk::rank::DIRECT)));
         eprintln!(
             "passes():                             {:?}",
             plan(
