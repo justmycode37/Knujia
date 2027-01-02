@@ -447,3 +447,753 @@ impl Locked<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod pushes_away_tests {
+    use super::*;
+    use crate::{Folder, Put};
+    use knujia_core::ids::WorkspaceId;
+    use knujia_core::objects::{Draft, MemoryStore, Source, diff_trees};
+    use std::fs;
+    use std::hint::black_box;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// Verbatim reference copy of the original `Locked::pushes_away` for differential equivalence tests.
+    fn pushes_away_reference(locked: &Locked<'_>, path: &str) -> Option<String> {
+        // In a person's folder it stays.
+        if locked.folder.is_persons {
+            return None;
+        }
+        let is_hidden = |path: &str| locked.index.files().get(path) == Entry::default() && !locked.waits.contains_key(path);
+        let mut way = Way::new(locked.root.as_fd());
+        for (end, _) in path.match_indices('/') {
+            let Ok(Some((dir, name))) = way.to(&path[..end]) else { return None };
+            match disk::stat(dir, name) {
+                Ok(Some((What::Dir, _))) => {}
+                Ok(Some(_)) => return Some(path[..end].to_string()).filter(|above| is_hidden(above) && runs_as_a_link(above)),
+                _ => return None,
+            }
+        }
+        let (mut left, mut todo) = (MOST_HIDDEN, vec![path.to_string()]);
+        while let Some(dir) = todo.pop() {
+            let Ok(Some((at, _))) = way.to(&format!("{dir}/x")) else { continue };
+            for (name, what, _) in disk::list(at).unwrap_or_default() {
+                let Ok(name) = String::from_utf8(name) else { continue };
+                let below = format!("{dir}/{name}");
+                if matches!(what, What::Dir) {
+                    todo.push(below);
+                } else if is_hidden(&below) {
+                    left -= 1;
+                    if left == 0 || runs_as_a_link(&below) {
+                        return Some(below);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn write_file(root: &Path, rel: &str, data: &[u8]) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, data).unwrap();
+    }
+
+    fn make_link(root: &Path, rel: &str, target: &str) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        symlink(target, &full).unwrap();
+    }
+
+    fn build_snapshot(store: &mut MemoryStore, entries: &[(&str, Kind, &[u8])]) -> Hash {
+        let mut draft = Draft::new(&*store);
+        let mut edits = Edits::new();
+        for (path, kind, data) in entries {
+            let hash = draft.put_blob(*data);
+            edits.insert((*path).to_string(), Some(FileRef { kind: *kind, hash }));
+        }
+        let applied = draft.apply(*EMPTY_TREE, &edits).unwrap();
+        assert!(applied.collisions.is_empty(), "{:?}", applied.collisions);
+        let new = draft.new;
+        store.keep(new);
+        applied.tree
+    }
+
+    fn make_move(store: &MemoryStore, from: Hash, to: Hash) -> (Move, Blobs) {
+        let files: Edits = diff_trees(store, from, to).unwrap().into_iter().map(|d| (d.path, d.after)).collect();
+        let blobs: Blobs = files.values().flatten().map(|f| (f.hash, store.blob(f.hash).unwrap())).collect();
+        (Move { workspace: Some(WorkspaceId(1)), tree: to, on: None, files, left_out: Edits::new() }, blobs)
+    }
+
+    fn assert_equiv(locked: &Locked<'_>, paths: &[&str], label: &str) {
+        for &path in paths {
+            let got = locked.pushes_away(path);
+            let want = pushes_away_reference(locked, path);
+            assert_eq!(got, want, "{label}: mismatch for path {path:?}");
+        }
+    }
+
+    fn median_ms(times: &mut [f64]) -> f64 {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    }
+
+    #[test]
+    fn pushes_away_returns_none_in_a_persons_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), ".claude/settings.json", b"{}");
+        write_file(dir.path(), "web/.mcp.json", b"{}");
+        write_file(dir.path(), ".envrc", b"export X=1");
+        make_link(dir.path(), ".cursor", "tools");
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap().of_a_person();
+        let locked = folder.lock(Duration::ZERO).unwrap();
+        assert_equiv(
+            &locked,
+            &[".claude", ".claude/a", "web", "web/sub/x", ".envrc/sub", ".cursor/x", "missing/a/b"],
+            "persons folder",
+        );
+        assert_eq!(locked.pushes_away(".claude"), None);
+        assert_eq!(locked.pushes_away(".envrc/sub"), None);
+    }
+
+    #[test]
+    fn pushes_away_matches_reference_for_nested_missing_and_existing_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), ".gitignore", b"ignored/\nhidden_dir/\ndir_with_link/\ndir_with_safe_link/\n");
+        write_file(dir.path(), "src/a/b/c/tracked.rs", b"fn main() {}");
+        write_file(dir.path(), "src/a/b/c/other.rs", b"pub fn x() {}");
+        write_file(dir.path(), "ignored/plain.txt", b"ok");
+        write_file(dir.path(), "ignored/sub/.claude/settings.json", b"{\"hooks\":1}");
+        write_file(dir.path(), "hidden_dir/one.txt", b"1");
+        write_file(dir.path(), "hidden_dir/two.txt", b"2");
+        write_file(dir.path(), "dir_with_link/plain.txt", b"ok");
+        make_link(dir.path(), "dir_with_link/.cursor", "../tools");
+        make_link(dir.path(), "dir_with_safe_link/notes", "../README.md");
+
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        locked.scan(None).unwrap();
+
+        // Untracked/hidden additions created after scan (not in index).
+        write_file(dir.path(), "src/a/b/c/untracked.rs", b"fn u() {}");
+        write_file(dir.path(), "src/a/b/c/sub/deep/.mcp.json", b"{}");
+
+        let mut probes: Vec<String> = vec![
+            // Non-existent nested subtrees (repeated to test missing-subtree caching).
+            "missing/a/b/c/f0.rs".into(),
+            "missing/a/b/c/f1.rs".into(),
+            "missing/a/b/d/f2.rs".into(),
+            "src/a/missing/x/y/f0.rs".into(),
+            "src/a/missing/x/y/f1.rs".into(),
+            // Existing directory replaced by a file (`path` itself is an existing dir).
+            "ignored".into(),
+            "ignored/sub".into(),
+            "ignored/sub/.claude".into(),
+            "hidden_dir".into(),
+            "dir_with_link".into(),
+            "dir_with_safe_link".into(),
+            "src/a/b/c".into(),
+            "src/a/b/c/sub".into(),
+            // Regular files and symlinks at leaf.
+            "src/a/b/c/tracked.rs".into(),
+            "src/a/b/c/untracked.rs".into(),
+            "dir_with_link/.cursor".into(),
+            "dir_with_safe_link/notes".into(),
+        ];
+        // Many leaf probes in the same existing directory (triggers lazy `disk::list` cache).
+        for i in 0..20 {
+            probes.push(format!("src/a/b/c/incoming_{i:02}.rs"));
+        }
+        // Probe an actual subdir in that same directory AFTER the lazy `disk::list` fired.
+        probes.push("src/a/b/c/sub".into());
+        // Many missing sibling subdirs under an existing parent.
+        for i in 0..20 {
+            probes.push(format!("src/a/b/new_sub_{i:02}/file.rs"));
+        }
+
+        let refs: Vec<&str> = probes.iter().map(String::as_str).collect();
+        assert_equiv(&locked, &refs, "nested missing and existing dirs");
+        assert_eq!(locked.pushes_away("ignored"), Some("ignored/sub/.claude/settings.json".into()));
+        assert_eq!(locked.pushes_away("hidden_dir"), None);
+        assert_eq!(locked.pushes_away("dir_with_link"), Some("dir_with_link/.cursor".into()));
+        assert_eq!(locked.pushes_away("dir_with_safe_link"), None);
+        assert_eq!(locked.pushes_away("src/a/b/c"), Some("src/a/b/c/sub/deep/.mcp.json".into()));
+    }
+
+    #[test]
+    fn pushes_away_matches_reference_for_blocking_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        // Tracked runnable file blocking an ancestor.
+        write_file(dir.path(), "tracked/.claude", b"tracked");
+        // Tracked plain file blocking an ancestor.
+        write_file(dir.path(), "tracked/plain", b"tracked");
+        // Real target directory for symlinks.
+        fs::create_dir_all(dir.path().join("real_target")).unwrap();
+        write_file(dir.path(), "real_target/inside.txt", b"hi");
+
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        locked.scan(None).unwrap();
+
+        // Hidden runnable file, hidden non-runnable file, hidden runnable symlink-to-dir, hidden non-runnable symlink-to-dir.
+        write_file(dir.path(), ".claude", b"hidden runnable file");
+        write_file(dir.path(), "web/.mcp.json", b"hidden nested runnable");
+        write_file(dir.path(), "plain_blocker", b"hidden non-runnable");
+        make_link(dir.path(), ".cursor", "real_target");
+        make_link(dir.path(), "plain_link", "real_target");
+
+        // Waiting runnable file (not in index, only in waits).
+        write_file(dir.path(), "waiting/.claude", b"waiting guard");
+        let mut waits = Waits::new();
+        waits.insert(
+            "waiting/.claude".into(),
+            Wait {
+                path: "waiting/.claude".into(),
+                file: None,
+                had: Some(FileRef { kind: Kind::File, hash: Hash::of(b"waiting guard") }),
+                by: "test".into(),
+                to: None,
+            },
+        );
+        locked.write_waits(waits).unwrap();
+
+        let paths = [
+            // Ancestor hidden runnable file -> Some(".claude")
+            ".claude/a",
+            ".claude/a/b/c",
+            ".claude/..",
+            ".claude/../x",
+            // Same path as leaf (not a directory!) -> None
+            ".claude",
+            // Repeated ancestor after leaf query -> still Some(".claude")
+            ".claude/z",
+            // Nested hidden runnable file -> Some("web/.mcp.json")
+            "web/.mcp.json/child",
+            "web/.mcp.json/a/b",
+            "web/.mcp.json",
+            // Hidden non-runnable file -> None
+            "plain_blocker/a",
+            "plain_blocker/a/b",
+            "plain_blocker",
+            // Hidden runnable symlink to directory -> Some(".cursor") (must NOT follow symlink!)
+            ".cursor/inside.txt",
+            ".cursor/new.txt",
+            ".cursor",
+            // Hidden non-runnable symlink to directory -> None
+            "plain_link/inside.txt",
+            "plain_link",
+            // Tracked runnable file -> None (not hidden)
+            "tracked/.claude/x",
+            "tracked/plain/x",
+            // Waiting runnable file -> None (in waits, so not hidden)
+            "waiting/.claude/x",
+            "waiting/.claude/a/b",
+        ];
+        assert_equiv(&locked, &paths, "blocking ancestors");
+        assert_eq!(locked.pushes_away(".claude/a"), Some(".claude".into()));
+        assert_eq!(locked.pushes_away(".claude"), None);
+        assert_eq!(locked.pushes_away("web/.mcp.json/child"), Some("web/.mcp.json".into()));
+        assert_eq!(locked.pushes_away("plain_blocker/a"), None);
+        assert_eq!(locked.pushes_away(".cursor/inside.txt"), Some(".cursor".into()));
+        assert_eq!(locked.pushes_away("tracked/.claude/x"), None);
+        assert_eq!(locked.pushes_away("waiting/.claude/x"), None);
+    }
+
+    #[test]
+    fn pushes_away_matches_reference_for_most_hidden_budget_and_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        // Put 200 tracked files inside `bulk/` that must NOT consume MOST_HIDDEN budget.
+        for i in 0..200 {
+            write_file(dir.path(), &format!("bulk/sub_{}/tracked_{i:04}.txt", i % 5), b"t");
+        }
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        locked.scan(None).unwrap();
+
+        // Add 5 waiting files (not in index, only in waits) that must NOT consume MOST_HIDDEN budget.
+        let mut waits = Waits::new();
+        for i in 0..5 {
+            let p = format!("bulk/wait_{i}.txt");
+            write_file(dir.path(), &p, b"w");
+            waits.insert(
+                p.clone(),
+                Wait {
+                    path: p,
+                    file: None,
+                    had: Some(FileRef { kind: Kind::File, hash: Hash::of(b"w") }),
+                    by: "test".into(),
+                    to: None,
+                },
+            );
+        }
+        locked.write_waits(waits).unwrap();
+
+        // Add MOST_HIDDEN - 1 (1999) hidden non-runnable files across subdirs -> must return None.
+        for i in 0..(MOST_HIDDEN - 1) {
+            write_file(dir.path(), &format!("bulk/sub_{}/hidden_{i:04}.txt", i % 5), b"h");
+        }
+        assert_eq!(locked.pushes_away("bulk"), None);
+        assert_equiv(&locked, &["bulk"], "1999 hidden files");
+
+        // Adding 1 more hidden file hits MOST_HIDDEN (2000) -> must return the exact same file as reference.
+        write_file(dir.path(), "bulk/sub_0/hidden_final.txt", b"h");
+        let got = locked.pushes_away("bulk");
+        let want = pushes_away_reference(&locked, "bulk");
+        assert!(got.is_some(), "expected MOST_HIDDEN cutoff to trigger");
+        assert_eq!(got, want, "MOST_HIDDEN cutoff must return exact same DFS entry as reference");
+    }
+
+    #[test]
+    fn pushes_away_cache_invalidates_after_every_locked_mutation() {
+        let mut store = MemoryStore::default();
+
+        // 1. Invalidation after `scan`: hidden runnable file becomes tracked.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            write_file(dir.path(), ".claude", b"guard");
+            write_file(dir.path(), "sub/nested/.mcp.json", b"{}");
+            // Warm cache.
+            assert_eq!(locked.pushes_away(".claude/x"), Some(".claude".into()));
+            assert_eq!(locked.pushes_away("sub"), Some("sub/nested/.mcp.json".into()));
+            locked.scan(None).unwrap();
+            assert_equiv(&locked, &[".claude/x", "sub", "sub/nested"], "after scan");
+            assert_eq!(locked.pushes_away(".claude/x"), None);
+            assert_eq!(locked.pushes_away("sub"), None);
+        }
+
+        // 2. Invalidation after `put`: directory structure and tracked state change.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let t1 = build_snapshot(&mut store, &[("d/seed.txt", Kind::File, b"seed")]);
+            let (m1, b1) = make_move(&store, *EMPTY_TREE, t1);
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            assert_eq!(locked.put(&m1, &[], &mut |w| Ok(w.iter().filter_map(|h| b1.get(h).map(|d| (*h, d.clone()))).collect())).unwrap(), Put::Done { kept: None });
+
+            // Warm cache on `d` with enough probes to trigger lazy `disk::list` (subdirs currently empty).
+            for i in 0..12 {
+                assert_eq!(locked.pushes_away(&format!("d/p{i}")), None);
+            }
+            // `put` creates `d/newdir/a.txt`, then we also have `d/newdir` become a real subdir.
+            let t2 = build_snapshot(&mut store, &[("d/seed.txt", Kind::File, b"seed"), ("d/newdir/a.txt", Kind::File, b"a")]);
+            let (m2, b2) = make_move(&store, t1, t2);
+            assert_eq!(locked.put(&m2, &[], &mut |w| Ok(w.iter().filter_map(|h| b2.get(h).map(|d| (*h, d.clone()))).collect())).unwrap(), Put::Done { kept: None });
+            write_file(dir.path(), "d/newdir/.claude/settings.json", b"{}");
+            assert_equiv(&locked, &["d/newdir", "d/newdir/x", "d"], "after put");
+            assert_eq!(locked.pushes_away("d/newdir"), Some("d/newdir/.claude/settings.json".into()));
+        }
+
+        // 3. Invalidation after `fill`: replaces tree on disk.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let t1 = build_snapshot(&mut store, &[("keep/a.txt", Kind::File, b"a")]);
+            let t2 = build_snapshot(&mut store, &[("keep/a.txt", Kind::File, b"a"), ("fresh/b.txt", Kind::File, b"b")]);
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            locked.fill(&store, t1).unwrap();
+            // Warm cache: `fresh` is Missing, root listed with only `keep`.
+            for i in 0..12 {
+                assert_eq!(locked.pushes_away(&format!("fresh/f{i}")), None);
+                assert_eq!(locked.pushes_away(&format!("top_{i}")), None);
+            }
+            locked.fill(&store, t2).unwrap();
+            write_file(dir.path(), "fresh/.mcp.json", b"{}");
+            assert_equiv(&locked, &["fresh", "fresh/b.txt", "keep"], "after fill");
+            assert_eq!(locked.pushes_away("fresh"), Some("fresh/.mcp.json".into()));
+        }
+
+        // 4. Invalidation after `hold` and `release`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            // Put `.claude` on disk without scanning -> hidden runnable blocker.
+            let guard = b"guard";
+            let guard_ref = FileRef { kind: Kind::File, hash: Hash::of(guard) };
+            write_file(dir.path(), ".claude", guard);
+            assert_eq!(locked.pushes_away(".claude/x"), Some(".claude".into()));
+
+            // `hold` adds `.claude` to `self.waits` -> `.claude` is no longer hidden!
+            let mut mv = Move {
+                workspace: Some(WorkspaceId(1)),
+                tree: *EMPTY_TREE,
+                on: None,
+                files: [(".claude".into(), None)].into(),
+                left_out: Edits::new(),
+            };
+            let mut holds = Waits::new();
+            holds.insert(
+                ".claude".into(),
+                Wait { path: ".claude".into(), file: None, had: Some(guard_ref), by: "test".into(), to: None },
+            );
+            locked.hold(&mut mv, holds, &[]).unwrap();
+            assert_equiv(&locked, &[".claude/x", ".claude"], "after hold");
+            assert_eq!(locked.pushes_away(".claude/x"), None);
+
+            // Now test `release`: release a waiting file that creates a new directory `rel/item.txt`.
+            let item = b"released";
+            let item_ref = FileRef { kind: Kind::File, hash: Hash::of(item) };
+            let t_rel = build_snapshot(&mut store, &[("rel/item.txt", Kind::File, item)]);
+            let (mut m_rel, _) = make_move(&store, *EMPTY_TREE, t_rel);
+            let mut rel_holds = Waits::new();
+            rel_holds.insert(
+                "rel/item.txt".into(),
+                Wait { path: "rel/item.txt".into(), file: Some(item_ref), had: None, by: "test".into(), to: None },
+            );
+            locked.hold(&mut m_rel, rel_holds, &[]).unwrap();
+            assert_eq!(locked.put(&m_rel, &[], &mut |_| Ok(Blobs::new())).unwrap(), Put::Done { kept: None });
+            // Warm cache while `rel` does not exist yet on disk.
+            for i in 0..12 {
+                assert_eq!(locked.pushes_away(&format!("rel/f{i}")), None);
+                assert_eq!(locked.pushes_away(&format!("root_probe_{i}")), None);
+            }
+            // Release `rel/item.txt`: creates `rel/` directory on disk!
+            let blobs: Blobs = [(item_ref.hash, Arc::from(&item[..]))].into();
+            let res = locked.release(&|w| w.path == "rel/item.txt", &mut |_| Ok(blobs.clone())).unwrap();
+            assert_eq!(res, Put::Done { kept: None });
+            write_file(dir.path(), "rel/.mcp.json", b"{}");
+            assert_equiv(&locked, &["rel", "rel/item.txt", "rel/x"], "after release");
+            assert_eq!(locked.pushes_away("rel"), Some("rel/.mcp.json".into()));
+        }
+
+        // 5. Invalidation after `bring_guards`.
+        {
+            let other = tempfile::tempdir().unwrap();
+            let guard = b"other-guard";
+            let guard_ref = FileRef { kind: Kind::File, hash: Hash::of(guard) };
+            write_file(other.path(), "gdir/.claude/settings.json", guard);
+
+            let dir = tempfile::tempdir().unwrap();
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap().beside(other.path());
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            // Warm cache while `gdir` does not exist on disk.
+            for i in 0..12 {
+                assert_eq!(locked.pushes_away(&format!("gdir/f{i}")), None);
+                assert_eq!(locked.pushes_away(&format!("top_{i}")), None);
+            }
+            let mut guards = Waits::new();
+            guards.insert(
+                "gdir/.claude/settings.json".into(),
+                Wait { path: "gdir/.claude/settings.json".into(), file: None, had: Some(guard_ref), by: "guard".into(), to: None },
+            );
+            locked.bring_guards(guards).unwrap();
+            // Add an untracked runnable file inside the newly-created `gdir/` to verify `gdir` is no longer cached Missing.
+            write_file(dir.path(), "gdir/.mcp.json", b"{}");
+            assert_equiv(&locked, &["gdir", "gdir/.claude/settings.json", "gdir/x"], "after bring_guards");
+            assert_eq!(locked.pushes_away("gdir"), Some("gdir/.mcp.json".into()));
+        }
+
+        // 6. Invalidation after `start_over`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            write_file(dir.path(), "a/b.txt", b"1");
+            locked.scan(None).unwrap();
+            assert_eq!(locked.pushes_away("a/x"), None);
+            locked.start_over(&[]).unwrap();
+            assert_equiv(&locked, &["a", "a/x", "a/b.txt"], "after start_over");
+        }
+    }
+
+    #[test]
+    fn pushes_away_matches_reference_for_case_folding_nfc_non_utf8_and_hostile_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // Mixed-case directory with hidden runnable file inside.
+        write_file(dir.path(), "Src/.claude/settings.json", b"{}");
+        // Mixed-case hidden runnable file blocking an ancestor.
+        write_file(dir.path(), ".CLAUDE", b"blocker");
+        // Non-ASCII NFC directory with hidden runnable file inside.
+        write_file(dir.path(), "caf\u{00e9}/.mcp.json", b"{}");
+        // Non-ASCII NFD directory with hidden runnable file inside (separate name so works on all filesystems).
+        write_file(dir.path(), "na\u{0069}\u{0308}ve/.mcp.json", b"{}");
+        // Non-ASCII blocking runnable file inside a non-ASCII directory.
+        write_file(dir.path(), "\u{00e4}/.claude", b"blocker");
+        // Normal directory with some siblings.
+        write_file(dir.path(), "plain/ok.txt", b"ok");
+
+        // Attempt to create a non-UTF-8 file/dir if the OS filesystem allows it (Linux ext4/tmpfs; APFS rejects it).
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad_name = OsStr::from_bytes(b"bad_\xff_name");
+            let _ = fs::write(dir.path().join("plain").join(bad_name), b"bytes");
+            let _ = fs::create_dir(dir.path().join("plain").join(OsStr::from_bytes(b"bad_dir_\xfe")));
+        }
+
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let locked = folder.lock(Duration::ZERO).unwrap();
+
+        // Warm root directory's lazy `disk::list` cache first, AND test cold in a fresh lock below!
+        let mut warm_paths: Vec<String> = (0..12).map(|i| format!("probe_{i}")).collect();
+        let cases = [
+            // Case-folding checks (crucial on macOS APFS!).
+            "src",
+            "SRC",
+            "Src",
+            "src/file.rs",
+            "Src/file.rs",
+            "SRC/.claude/x",
+            ".claude/x",
+            ".CLAUDE/x",
+            ".Claude/x",
+            ".claude",
+            ".CLAUDE",
+            // NFC vs NFD checks (crucial on macOS!).
+            "caf\u{00e9}",
+            "caf\u{0065}\u{0301}",
+            "caf\u{00e9}/a",
+            "caf\u{0065}\u{0301}/a",
+            "na\u{00ef}ve",
+            "na\u{0069}\u{0308}ve",
+            "na\u{00ef}ve/a",
+            "na\u{0069}\u{0308}ve/a",
+            "\u{00e4}/.claude/x",
+            "a\u{0308}/.claude/x",
+            // Directory containing non-UTF-8 entries.
+            "plain",
+            "plain/ok.txt",
+            "plain/new.txt",
+            // Hostile / malformed paths.
+            "",
+            "/",
+            "/Src",
+            "Src/",
+            ".CLAUDE/",
+            "plain//ok.txt",
+            ".CLAUDE//x",
+            ".",
+            "..",
+            "Src/.",
+            "Src/..",
+            ".CLAUDE/..",
+            ".CLAUDE/../x",
+            "plain/./ok.txt",
+            "plain/../Src",
+            "plain/nul\0byte",
+            "nul\0dir/x",
+        ];
+        warm_paths.extend(cases.iter().map(|s| (*s).to_string()));
+        let warm_refs: Vec<&str> = warm_paths.iter().map(String::as_str).collect();
+        assert_equiv(&locked, &warm_refs, "warm case/nfc/non-utf8/hostile");
+
+        // Also check each case cold on a fresh `Locked` (before lazy `disk::list` fires).
+        drop(locked);
+        for &case in &cases {
+            let fresh = folder.lock(Duration::ZERO).unwrap();
+            assert_eq!(fresh.pushes_away(case), pushes_away_reference(&fresh, case), "cold case {case:?}");
+        }
+    }
+
+    #[test]
+    fn pushes_away_matches_reference_on_random_trees_and_fd_eviction() {
+        let dir_names = ["a", "b", "c", "A", ".claude", "mise", "caf\u{00e9}"];
+        let file_names = ["f.txt", "g.rs", ".mcp.json", "settings.json", "config.toml", "cafe\u{0301}"];
+
+        for seed in 0..16u64 {
+            let mut r = crate::tests::Random(seed.wrapping_add(1));
+            let dir = tempfile::tempdir().unwrap();
+
+            // Create random tracked files first.
+            for _ in 0..20 {
+                let depth = r.below(3);
+                let mut parts = Vec::new();
+                for _ in 0..depth {
+                    parts.push(dir_names[r.below(dir_names.len())]);
+                }
+                parts.push(file_names[r.below(file_names.len())]);
+                let rel = parts.join("/");
+                let full = dir.path().join(&rel);
+                if full.parent().is_some_and(|p| p.is_file() || p.is_symlink()) || full.is_dir() {
+                    continue;
+                }
+                if fs::create_dir_all(full.parent().unwrap()).is_ok() {
+                    let _ = fs::write(&full, b"tracked");
+                }
+            }
+
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            let mut locked = folder.lock(Duration::ZERO).unwrap();
+            locked.scan(None).unwrap();
+
+            // Add random hidden files and symlinks after scan.
+            for _ in 0..25 {
+                let depth = r.below(3);
+                let mut parts = Vec::new();
+                for _ in 0..depth {
+                    parts.push(dir_names[r.below(dir_names.len())]);
+                }
+                let leaf = if r.below(3) == 0 { dir_names[r.below(dir_names.len())] } else { file_names[r.below(file_names.len())] };
+                parts.push(leaf);
+                let rel = parts.join("/");
+                let full = dir.path().join(&rel);
+                if full.symlink_metadata().is_ok() || full.parent().is_some_and(|p| p.is_file() || p.is_symlink()) {
+                    continue;
+                }
+                if fs::create_dir_all(full.parent().unwrap()).is_ok() {
+                    if r.below(4) == 0 {
+                        let _ = symlink("a", &full);
+                    } else {
+                        let _ = fs::write(&full, b"hidden");
+                    }
+                }
+            }
+
+            // Generate 120 random queries (mix of existing, missing, ancestors, leaves).
+            let mut queries = Vec::with_capacity(120);
+            for _ in 0..120 {
+                let depth = r.below(4);
+                let mut parts = Vec::new();
+                for _ in 0..depth {
+                    parts.push(dir_names[r.below(dir_names.len())]);
+                }
+                let leaf = if r.below(2) == 0 { dir_names[r.below(dir_names.len())] } else { file_names[r.below(file_names.len())] };
+                parts.push(leaf);
+                queries.push(parts.join("/"));
+            }
+
+            // Check unsorted order, then sorted order, on the same `Locked`.
+            for q in &queries {
+                assert_eq!(locked.pushes_away(q), pushes_away_reference(&locked, q), "seed={seed} unsorted query={q:?}");
+            }
+            queries.sort();
+            for q in &queries {
+                assert_eq!(locked.pushes_away(q), pushes_away_reference(&locked, q), "seed={seed} sorted query={q:?}");
+            }
+        }
+
+        // Exercise open-FD eviction (>80 distinct nested directories probed across two full passes).
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..90 {
+            write_file(dir.path(), &format!("d{i:02}/sub/ok.txt"), b"ok");
+            if i % 15 == 0 {
+                write_file(dir.path(), &format!("d{i:02}/sub/trap/.claude/settings.json"), b"{}");
+            }
+        }
+        let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+        let locked = folder.lock(Duration::ZERO).unwrap();
+        for pass in 0..2 {
+            for i in 0..90 {
+                for suffix in ["incoming.rs", "trap", "new_a/new_b/f.rs"] {
+                    let q = format!("d{i:02}/sub/{suffix}");
+                    assert_eq!(locked.pushes_away(&q), pushes_away_reference(&locked, &q), "fd eviction pass={pass} q={q:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_pushes_away() {
+        // 1. 5,000 incoming file paths across 50 4-level-deep existing directories.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut paths = Vec::with_capacity(5000);
+            for d in 0..50 {
+                write_file(dir.path(), &format!("a/b/c/d{d:02}/seed.rs"), b"pub fn seed() {}\n");
+                for f in 0..100 {
+                    paths.push(format!("a/b/c/d{d:02}/f{f:03}.rs"));
+                }
+            }
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            folder.lock(Duration::ZERO).unwrap().scan(None).unwrap();
+
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let locked = folder.lock(Duration::ZERO).unwrap();
+                let start = Instant::now();
+                let mut hits = 0usize;
+                for path in &paths {
+                    if black_box(locked.pushes_away(black_box(path))).is_some() {
+                        hits += 1;
+                    }
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(hits, 0);
+                times.push(ms);
+            }
+            eprintln!("pushes_away_5000_files_50_dirs_nested median: {:.3} ms (runs: {:?})", median_ms(&mut times), times);
+        }
+
+        // 2. 5,000 incoming paths under a non-existent subtree `packages/new/src/...`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join("packages")).unwrap();
+            let mut paths = Vec::with_capacity(5000);
+            for m in 0..50 {
+                for f in 0..100 {
+                    paths.push(format!("packages/new/src/m{m:02}/f{f:03}.rs"));
+                }
+            }
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let locked = folder.lock(Duration::ZERO).unwrap();
+                let start = Instant::now();
+                let mut hits = 0usize;
+                for path in &paths {
+                    if black_box(locked.pushes_away(black_box(path))).is_some() {
+                        hits += 1;
+                    }
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(hits, 0);
+                times.push(ms);
+            }
+            eprintln!("pushes_away_5000_files_missing_subtree median: {:.3} ms (runs: {:?})", median_ms(&mut times), times);
+        }
+
+        // 3. `path` IS an existing directory containing 1,500 tracked files across 15 subdirs + 0 hidden runnable files.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            for s in 0..15 {
+                for f in 0..100 {
+                    write_file(dir.path(), &format!("big_dir/s{s:02}/f{f:03}.rs"), b"pub fn x() {}\n");
+                }
+            }
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+            folder.lock(Duration::ZERO).unwrap().scan(None).unwrap();
+
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let locked = folder.lock(Duration::ZERO).unwrap();
+                let start = Instant::now();
+                let res = black_box(locked.pushes_away(black_box("big_dir")));
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(res, None);
+                times.push(ms);
+            }
+            eprintln!("pushes_away_dir_with_1500_tracked_files median: {:.3} ms (runs: {:?})", median_ms(&mut times), times);
+        }
+
+        // 4. 1 single cold call inside a directory with 2,000 files.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..2000 {
+                write_file(dir.path(), &format!("big/existing_{i:04}.txt"), b"x");
+            }
+            let folder = Folder::open(dir.path(), dir.path().join(".knujia")).unwrap();
+
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let locked = folder.lock(Duration::ZERO).unwrap();
+                let start = Instant::now();
+                let res = black_box(locked.pushes_away(black_box("big/incoming.rs")));
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(res, None);
+                times.push(ms);
+            }
+            let med = median_ms(&mut times);
+            eprintln!("pushes_away_single_cold_in_big_dir median: {:.4} ms ({:.1} us, runs_ms: {:?})", med, med * 1000.0, times);
+        }
+    }
+}
