@@ -1690,6 +1690,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn radix_trie_splits_and_fallback_buckets_match_reference() {
+        // Exercises every radix split direction (prefix, suffix, subtree), overlapping negations,
+        // `fallback_first_seg`, `fallback_unindexed`, and >8 simultaneous pending fallback lists.
+        let rules = "\
+            abcdef*\n\
+            !abc*\n\
+            abxyz*\n\
+            abc/\n\
+            !abcdef/\n\
+            *foobar.min.js\n\
+            !*bar.min.js\n\
+            *xbar.min.js\n\
+            *bar.min.js/\n\
+            a/b/c/**\n\
+            !a/b/**\n\
+            a/**\n\
+            a/x/**/\n\
+            top/*/**\n\
+            !top/*/*mid*\n\
+            *mid*\n\
+            **/deep/**\n\
+            ?\n\
+            [a-z]\n\
+            p*/**\n\
+            a*1\n\
+            ab*2\n\
+            abc*3\n\
+            abcd*4\n\
+            abcde*5\n\
+            abcdef*6\n\
+            abcdefg*7\n\
+            abcdefgh*8\n\
+            abcdefghi*9\n\
+            abcdefghij*0\n\
+            !src/**/abcdefghijk*z\n\
+            src/**/abcdefghijkl*z\n\
+        ";
+        let actual = Ignore::defaults().with("", rules.as_bytes());
+        let expected = reference::RefIgnore::defaults().with("", rules.as_bytes());
+        let paths = [
+            "abcdef1", "abc1", "abxyz1", "abc", "abcdef", "q", "1", "foo_mid_bar",
+            "xfoobar.min.js", "zzbar.min.js", "xxbar.min.js", "bar.min.js",
+            "a", "a/b", "a/b/c", "a/b/c/d", "a/x/y", "a/y",
+            "top/sub/leaf", "top/sub/xmidy", "x/deep/y", "pre/sub",
+            "src/a/abcdefghijkl_test_z", "src/a/abcdefghijk_test_z",
+            "src/a/abcdefghijkl_nomatch", "src/a/abcdefghij_0",
+        ];
+        for path in paths {
+            for is_dir in [false, true] {
+                assert_eq!(
+                    actual.ignores(path, is_dir),
+                    expected.ignores(path, is_dir),
+                    "path={path:?} is_dir={is_dir}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_and_hostile_rule_sets_match_reference() {
+        // 3,000-rule monorepo benchmark stack matches the reference matcher on every sampled path.
+        let (r0, r1, r2) = (bench_rules(3100, 1800), bench_rules(3200, 750), bench_rules(3300, 450));
+        let actual = Ignore::defaults().with("", &r0).with("packages/", &r1).with("packages/web/", &r2);
+        let expected = reference::RefIgnore::defaults().with("", &r0).with("packages/", &r1).with("packages/web/", &r2);
+        for (path, is_dir) in bench_paths(0xbee_f00d, 400) {
+            assert_eq!(actual.ignores(&path, is_dir), expected.ignores(&path, is_dir), "bench path={path:?} is_dir={is_dir}");
+        }
+
+        // Long hostile prefix/suffix/subtree patterns stay linear in memory and time.
+        let pad = "a".repeat(300);
+        let mut hostile = String::new();
+        for i in 0..1000 {
+            hostile.push_str(&format!("{pad}_{i}*\n*{pad}_{i}\n{pad}/{i}/**\n"));
+        }
+        let actual = Ignore::defaults().with("", hostile.as_bytes());
+        let expected = reference::RefIgnore::defaults().with("", hostile.as_bytes());
+        for path in [format!("{pad}_500_tail"), format!("head_{pad}_999"), format!("{pad}/42/x"), format!("{pad}_miss")] {
+            assert_eq!(actual.ignores(&path, false), expected.ignores(&path, false), "{path}");
+        }
+    }
+
     fn bench_rules(seed: u64, count: usize) -> Vec<u8> {
         let mut r = Random(seed);
         let mut out = String::with_capacity(count * 20);
