@@ -741,6 +741,13 @@ pub fn sweep(whose: &Path) {
     temporary_links(whose).iter().for_each(|link| _ = fs::remove_file(link));
 }
 
+/// Ends everything that runs for any of these directories.
+pub fn sweep_many(dirs: &[PathBuf]) {
+    for dir in dirs {
+        sweep(dir);
+    }
+}
+
 /// What a command may read in the person's home: tools, and what is on the PATH.
 fn tools(home: &Path) -> Vec<PathBuf> {
     let on_path = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default();
@@ -763,11 +770,14 @@ fn tools(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Read;
+    #[cfg(target_os = "macos")]
+    use std::io::Write;
     use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
 
     /// Runs until it is dropped.
     struct Sleeper(Child);
@@ -780,11 +790,13 @@ mod tests {
             Sleeper(child)
         }
 
+        #[cfg(target_os = "macos")]
         fn belongs(&self, whose: &Path) -> bool {
             belongs(self.0.id() as i32, &real_path(whose))
         }
 
         /// What [`inside`] says in there.
+        #[cfg(target_os = "macos")]
         fn is_inside(&self) -> bool {
             system::walled(self.0.id() as i32)
         }
@@ -797,7 +809,14 @@ mod tests {
         }
     }
 
+    fn confined_sleeper(whose: &Path) -> Sleeper {
+        let mut command = Command::new("/usr/bin/env");
+        confine(&mut command, &Walls { closed: vec![], open: vec![], own: vec![whose.into()], whose: whose.into() }).unwrap();
+        Sleeper::new(command)
+    }
+
     /// A program that starts in the place of another one has its number, as a stranger would later on.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_signal_is_for_one_process_and_not_for_its_number() {
         for is_for_the_first in [true, false] {
@@ -821,6 +840,7 @@ mod tests {
     }
 
     /// Whoever is taken for ours gets killed, so this only asks.
+    #[cfg(target_os = "macos")]
     #[test]
     fn nobody_in_a_sandbox_of_somebody_else_is_ever_ours() {
         if inside() {
@@ -829,12 +849,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ann, ben) = (dir.path().join("ann"), dir.path().join("ben"));
         [&ann, &ben].into_iter().for_each(|dir| fs::create_dir(dir).unwrap());
-        let ours = |whose: &Path| {
-            let mut command = Command::new("/usr/bin/env");
-            confine(&mut command, &Walls { closed: vec![], open: vec![], own: vec![whose.into()], whose: whose.into() }).unwrap();
-            Sleeper::new(command)
-        };
-        let anns = ours(&ann);
+        let anns = confined_sleeper(&ann);
         assert!(anns.is_inside() && anns.belongs(&ann) && !anns.belongs(&ben) && !anns.belongs(dir.path()));
         let real = real_path(&ann).display().to_string();
         let others = [
@@ -866,5 +881,109 @@ mod tests {
         drop(anns);
         assert!(!belongs(number, &real_path(&ann)));
         temporary_links(&ann).iter().for_each(|link| _ = fs::remove_file(link));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_check_null_identifies_sandboxed_processes() {
+        if inside() {
+            return;
+        }
+        unsafe extern "C" {
+            fn sandbox_check(pid: libc::c_int, operation: *const libc::c_char, kind: libc::c_int, ...) -> libc::c_int;
+        }
+        let query = |pid: i32| unsafe { sandbox_check(pid, std::ptr::null(), 0) };
+        let dir = tempfile::tempdir().unwrap();
+        let ann = dir.path().join("ann");
+        fs::create_dir(&ann).unwrap();
+        let ours = confined_sleeper(&ann);
+        let free = Sleeper::new(Command::new("/usr/bin/env"));
+        let mut foreign_cmd = Command::new("/usr/bin/sandbox-exec");
+        foreign_cmd.args(["-p", "(version 1) (allow default)"]);
+        let foreign = Sleeper::new(foreign_cmd);
+        assert_eq!(query(ours.0.id() as i32), 1);
+        assert_eq!(query(foreign.0.id() as i32), 1);
+        assert_eq!(query(free.0.id() as i32), 0);
+        let dead = free.0.id() as i32;
+        drop(free);
+        // On macOS, sandbox_check fails closed for a dead PID (returning 1, never 0).
+        assert_ne!(query(dead), 0);
+        drop((ours, foreign));
+        temporary_links(&ann).iter().for_each(|link| _ = fs::remove_file(link));
+    }
+
+    #[test]
+    fn sweep_many_ends_only_processes_in_the_given_directories() {
+        if inside() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, ben, cat] = ["ann", "ben", "cat"].map(|name| dir.path().join(name));
+        [&ann, &ben, &cat].into_iter().for_each(|path| fs::create_dir(path).unwrap());
+        let mut a = confined_sleeper(&ann);
+        let mut b = confined_sleeper(&ben);
+        let mut c = confined_sleeper(&cat);
+        let mut free = Sleeper::new(Command::new("/usr/bin/env"));
+        #[cfg(target_os = "macos")]
+        let mut foreign: Vec<Sleeper> = [
+            "(version 1) (deny default) (allow process* file-read* sysctl-read)",
+            "(version 1) (allow default)",
+            r#"(version 1) (allow default) (deny mach-lookup (global-name "knujia.refused"))"#,
+        ]
+        .into_iter()
+        .map(|profile| {
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.args(["-p", profile]);
+            Sleeper::new(cmd)
+        })
+        .collect();
+
+        sweep_many(&[]);
+        assert!(a.0.try_wait().unwrap().is_none());
+        assert!(b.0.try_wait().unwrap().is_none());
+
+        sweep_many(&[ann.clone(), ben.clone()]);
+        assert!(!a.0.wait().unwrap().success());
+        assert!(!b.0.wait().unwrap().success());
+        assert!(c.0.try_wait().unwrap().is_none());
+        assert!(free.0.try_wait().unwrap().is_none());
+        #[cfg(target_os = "macos")]
+        for other in &mut foreign {
+            assert!(other.0.try_wait().unwrap().is_none());
+        }
+        drop((c, free));
+        #[cfg(target_os = "macos")]
+        drop(foreign);
+        for path in [&ann, &ben, &cat] {
+            temporary_links(path).iter().for_each(|link| _ = fs::remove_file(link));
+        }
+    }
+
+    /// Measures sweep cost on nonexistent temp paths (never sends any signal):
+    /// `cargo test -p knujia-checks --release --lib sandbox::tests::bench_sandbox_sweep -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures"]
+    fn bench_sandbox_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs: Vec<PathBuf> = (1..=20).map(|i| dir.path().join(format!("slot-{i}"))).collect();
+
+        fn measure(name: &str, reps: u32, mut f: impl FnMut()) {
+            f();
+            let mut samples = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                for _ in 0..reps {
+                    f();
+                }
+                samples.push(start.elapsed() / reps);
+            }
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            let all: Vec<String> = samples.iter().map(|d: &Duration| format!("{:.3} ms", d.as_secs_f64() * 1e3)).collect();
+            println!("{name}: median {:.1} us ({:.3} ms) [{}]", median.as_secs_f64() * 1e6, median.as_secs_f64() * 1e3, all.join(", "));
+        }
+
+        measure("sweep_single_dir", 20, || sweep(&dirs[0]));
+        measure("sweep_20_slot_dirs", 5, || sweep_many(&dirs));
     }
 }
