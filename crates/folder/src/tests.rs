@@ -2014,3 +2014,324 @@ fn how_fast() {
         put(&mut folder, &Move { workspace: None, tree, on: None, files: Edits::new(), left_out: Edits::new() }, &Blobs::new()).unwrap();
     });
 }
+
+#[test]
+fn locked_read_handles_duplicate_hashes_and_invalidation() {
+    let mut w = World::new();
+    let shared = "shared content across two files\n";
+    let unique = "unique content\n";
+    let shared_hash = Hash::of(shared.as_bytes());
+    let unique_hash = Hash::of(unique.as_bytes());
+    let empty_hash = Hash::of(b"");
+    let link_target = "../target";
+    let link_hash = Hash::of(link_target.as_bytes());
+    w.write("a/sub/first.txt", shared);
+    w.write("b/sub/second.txt", shared);
+    w.write("a/sub/unique.txt", unique);
+    w.write("a/sub/empty.txt", "");
+    symlink(link_target, w.at("a/sub/link")).unwrap();
+
+    let folder = w.folder();
+    let mut locked = folder.lock(Duration::ZERO).unwrap();
+    assert_eq!(locked.scan(None).unwrap().edits.len(), 5);
+    locked.contents.clear();
+
+    // Reading regular files, empty files, and symlinks works from disk fallback.
+    assert_eq!(&*locked.read(shared_hash).unwrap(), shared.as_bytes());
+    assert_eq!(&*locked.read(unique_hash).unwrap(), unique.as_bytes());
+    assert_eq!(&*locked.read(empty_hash).unwrap(), b"");
+    assert_eq!(&*locked.read(link_hash).unwrap(), link_target.as_bytes());
+
+    // Changing the first duplicate still finds the hash in the second file.
+    w.write("a/sub/first.txt", "modified first\n");
+    assert_eq!(&*locked.read(shared_hash).unwrap(), shared.as_bytes());
+
+    // Replacing a cached parent directory still reads the file when recreated with the same content.
+    fs::remove_dir_all(w.at("a/sub")).unwrap();
+    w.write("a/sub/unique.txt", unique);
+    assert_eq!(&*locked.read(unique_hash).unwrap(), unique.as_bytes());
+
+    // Changing the second duplicate too causes `changed`.
+    w.write("b/sub/second.txt", "modified second\n");
+    assert!(locked.read(shared_hash).unwrap_err().is("changed"));
+
+    // Unknown hashes also fail with `changed`.
+    assert!(locked.read(Hash::of(b"never existed")).unwrap_err().is("changed"));
+
+    // Invalidation after `scan`: new edits are visible and stale hashes fail.
+    let updated = "after rescan\n";
+    let updated_hash = Hash::of(updated.as_bytes());
+    w.write("c/deep/new.txt", updated);
+    locked.scan(None).unwrap();
+    locked.contents.clear();
+    assert_eq!(&*locked.read(updated_hash).unwrap(), updated.as_bytes());
+    assert!(locked.read(shared_hash).unwrap_err().is("changed"));
+
+    // Invalidation after `put`: committed files are no longer edits.
+    let to = w.snapshot(&files(&[("a/sub/first.txt", "modified first\n"), ("a/sub/unique.txt", unique), ("b/sub/second.txt", "modified second\n"), ("c/deep/new.txt", updated)]));
+    let (mv, blobs) = w.answer(locked.tree(), to);
+    assert_eq!(put(&mut locked, &mv, &blobs).unwrap(), DONE);
+    locked.contents.clear();
+    assert!(locked.read(updated_hash).unwrap_err().is("changed"));
+
+    // Invalidation after `start_over`: all tracked files become edits again.
+    locked.start_over(&[]).unwrap();
+    locked.contents.clear();
+    assert_eq!(&*locked.read(updated_hash).unwrap(), updated.as_bytes());
+    assert_eq!(&*locked.read(unique_hash).unwrap(), unique.as_bytes());
+}
+
+#[test]
+fn locked_give_serves_cached_and_disk_contents_without_duplicates() {
+    let w = World::new();
+    let shared = "same blob\n";
+    let other = "other blob\n";
+    let h_shared = Hash::of(shared.as_bytes());
+    let h_other = Hash::of(other.as_bytes());
+    let h_missing = Hash::of(b"not here");
+    w.write("d1/a.txt", shared);
+    w.write("d2/b.txt", shared);
+    w.write("d2/c.txt", other);
+
+    let folder = w.folder();
+    let mut locked = folder.lock(Duration::ZERO).unwrap();
+    locked.scan(None).unwrap();
+
+    // Empty `wanted` is a no-op.
+    let mut empty = HashSet::new();
+    let mut called = 0usize;
+    locked.give(&mut empty, &mut |_, _| { called += 1; Ok(()) }).unwrap();
+    assert_eq!(called, 0);
+
+    // Serves from in-memory scan contents when present.
+    let mut wanted: HashSet<Hash> = [h_shared, h_other, h_missing].into_iter().collect();
+    let mut got: HashMap<Hash, Vec<u8>> = HashMap::new();
+    locked.give(&mut wanted, &mut |h, data| {
+        assert!(got.insert(h, data.to_vec()).is_none(), "duplicate callback for {h}");
+        Ok(())
+    }).unwrap();
+    assert_eq!(wanted, [h_missing].into_iter().collect());
+    assert_eq!(got.get(&h_shared).map(Vec::as_slice), Some(shared.as_bytes()));
+    assert_eq!(got.get(&h_other).map(Vec::as_slice), Some(other.as_bytes()));
+
+    // Serves from disk when `contents` is cleared, and calls `take` once for duplicate files.
+    locked.contents.clear();
+    let mut wanted: HashSet<Hash> = [h_shared, h_other, h_missing].into_iter().collect();
+    let mut got: HashMap<Hash, Vec<u8>> = HashMap::new();
+    locked.give(&mut wanted, &mut |h, data| {
+        assert!(got.insert(h, data.to_vec()).is_none(), "duplicate callback for {h}");
+        Ok(())
+    }).unwrap();
+    assert_eq!(wanted, [h_missing].into_iter().collect());
+    assert_eq!(got.get(&h_shared).map(Vec::as_slice), Some(shared.as_bytes()));
+    assert_eq!(got.get(&h_other).map(Vec::as_slice), Some(other.as_bytes()));
+}
+
+#[test]
+fn remove_all_handles_wide_deep_locked_and_missing_paths() {
+    let w = World::new();
+    let root = disk::open_root(w.dir.path()).unwrap();
+
+    // Non-existent path succeeds.
+    disk::remove_all(root.as_fd(), "does_not_exist").unwrap();
+
+    // Single unlocked and permission-locked files.
+    w.write("plain.txt", "ok");
+    disk::remove_all(root.as_fd(), "plain.txt").unwrap();
+    assert!(!w.at("plain.txt").exists());
+
+    w.write("locked_mode.txt", "000");
+    fs::set_permissions(w.at("locked_mode.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    disk::remove_all(root.as_fd(), "locked_mode.txt").unwrap();
+    assert!(!w.at("locked_mode.txt").exists());
+
+    // Unix permission locks: 0o000, 0o400, 0o500 nested dirs with files and empty subdirs.
+    w.write("perms/ro/a/file1", "1");
+    w.write("perms/ro/b/file2", "2");
+    fs::create_dir_all(w.at("perms/ro/empty_zero")).unwrap();
+    fs::set_permissions(w.at("perms/ro/empty_zero"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(w.at("perms/ro/a"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(w.at("perms/ro/b"), fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(w.at("perms/ro"), fs::Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(w.at("perms"), fs::Permissions::from_mode(0o000)).unwrap();
+    disk::remove_all(root.as_fd(), "perms").unwrap();
+    assert!(!w.at("perms").exists());
+
+    // Wide parallel tree: > 1,000 subdirectories and > 2,000 files.
+    {
+        use rayon::prelude::*;
+        let wide = w.at("wide");
+        fs::create_dir_all(&wide).unwrap();
+        (0..35usize).into_par_iter().for_each(|p| {
+            let pkg = wide.join(format!("p_{p:02}"));
+            for d in 0..29 {
+                let dir = pkg.join(format!("d_{d:02}"));
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("a"), "a").unwrap();
+                fs::write(dir.join("b"), "b").unwrap();
+            }
+        });
+    }
+    disk::remove_all(root.as_fd(), "wide").unwrap();
+    assert!(!w.at("wide").exists());
+
+    // Deeply nested tree with multiple top-level branches on a 256 KiB stack.
+    let deep_root = w.at("deep_multi");
+    deep(&deep_root.join("branch_a"), 600);
+    deep(&deep_root.join("branch_b"), 200);
+    let target = deep_root.clone();
+    std::thread::Builder::new().stack_size(256 << 10).spawn(move || remove_all(&target)).unwrap().join().unwrap();
+    assert!(!deep_root.exists());
+
+    // macOS-specific locks: empty locked dir, locked single file, locked symlink preserving target lock.
+    #[cfg(target_os = "macos")]
+    {
+        w.write("outside_target", "keep");
+        let setup = "chflags uchg outside_target; \
+            mkdir -p mac_locked/empty_dir mac_locked/sub; \
+            echo 1 > mac_locked/sub/f; \
+            ln -s ../outside_target mac_locked/link; \
+            ln -s outside_target direct_link; \
+            chflags -h uchg mac_locked/link direct_link; \
+            chmod +a 'everyone deny delete,writesecurity' mac_locked/empty_dir; \
+            chflags uchg mac_locked/empty_dir; \
+            chmod +a 'everyone deny delete,delete_child,list,search,readattr,writeattr,writesecurity' mac_locked/sub; \
+            chmod +a 'everyone deny delete,delete_child' mac_locked; \
+            chflags uchg mac_locked";
+        let out = std::process::Command::new("sh").args(["-c", setup]).current_dir(w.at("")).output().unwrap();
+        assert!(out.stderr.is_empty(), "{out:?}");
+        disk::remove_all(root.as_fd(), "mac_locked").unwrap();
+        assert!(fs::symlink_metadata(w.at("mac_locked")).is_err());
+        disk::remove_all(root.as_fd(), "direct_link").unwrap();
+        assert!(fs::symlink_metadata(w.at("direct_link")).is_err());
+        // Target of the locked symlinks must remain locked.
+        assert!(fs::write(w.at("outside_target"), "changed").is_err());
+        disk::remove_all(root.as_fd(), "outside_target").unwrap();
+        assert!(fs::symlink_metadata(w.at("outside_target")).is_err());
+    }
+}
+
+/// Baseline/after benchmark for `Locked::read`:
+/// `cargo test --release -p knujia-folder bench_locked_read -- --ignored --nocapture`
+#[test]
+#[ignore = "prints release benchmark numbers"]
+fn bench_locked_read() {
+    let w = World::new();
+    let mut expected_bytes = 0usize;
+    for m in 0..10 {
+        for s in 0..6 {
+            let dir = w.at(&format!("src/mod_{m:02}/sub_{s:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for f in 0..50 {
+                let text = format!("pub fn f_{m:02}_{s:02}_{f:02}() -> usize {{ {} }}\n", m * 10_000 + s * 100 + f);
+                expected_bytes += text.len();
+                fs::write(dir.join(format!("file_{f:02}.rs")), text).unwrap();
+            }
+        }
+    }
+    let folder = w.folder();
+    let hashes: Vec<Hash> = {
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        let scan = locked.scan(None).unwrap();
+        assert_eq!(scan.edits.len(), 3_000);
+        scan.edits.values().flatten().map(|f| f.hash).collect()
+    };
+    let mut times_ms = Vec::with_capacity(5);
+    for run in 0..5 {
+        let mut locked = folder.lock(Duration::ZERO).unwrap();
+        locked.contents.clear();
+        let start = Instant::now();
+        let mut total = 0usize;
+        for &hash in &hashes {
+            total += locked.read(hash).unwrap().len();
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(std::hint::black_box(total), expected_bytes);
+        println!("bench_locked_read run {}: {:.2} ms", run + 1, ms);
+        times_ms.push(ms);
+    }
+    times_ms.sort_by(f64::total_cmp);
+    println!("bench_locked_read (3000 files, 60 subdirs): median {:.2} ms (best {:.2} ms)", times_ms[2], times_ms[0]);
+}
+
+/// Baseline/after benchmark for `disk::remove_all`:
+/// `cargo test --release -p knujia-folder bench_remove_all -- --ignored --nocapture`
+#[test]
+#[ignore = "prints release benchmark numbers"]
+fn bench_remove_all() {
+    use rayon::prelude::*;
+    let make_tree = |root: &Path| {
+        fs::create_dir_all(root).unwrap();
+        // 50 packages x 20 dirs = 1,000 subdirs; 5 files/dir = 5,000 files.
+        (0..50usize).into_par_iter().for_each(|p| {
+            let pkg = root.join(format!("pkg_{p:02}"));
+            fs::create_dir_all(&pkg).unwrap();
+            for f in 0..5 {
+                fs::write(pkg.join(format!("index_{f}.js")), format!("export const p = {p}_{f};\n")).unwrap();
+            }
+            for d in 0..10 {
+                let dir = pkg.join(format!("lib_{d:02}"));
+                fs::create_dir_all(&dir).unwrap();
+                for f in 0..5 {
+                    fs::write(dir.join(format!("file_{f}.js")), format!("export const d = {p}_{d}_{f};\n")).unwrap();
+                }
+            }
+            let nested = pkg.join("nested");
+            fs::create_dir_all(&nested).unwrap();
+            for f in 0..5 {
+                fs::write(nested.join(format!("file_{f}.js")), format!("export const n = {p}_{f};\n")).unwrap();
+            }
+            for s in 0..8 {
+                let dir = nested.join(format!("sub_{s:02}"));
+                fs::create_dir_all(&dir).unwrap();
+                for f in 0..5 {
+                    fs::write(dir.join(format!("file_{f}.js")), format!("export const s = {p}_{s}_{f};\n")).unwrap();
+                }
+            }
+        });
+    };
+
+    let mut unlocked_ms = Vec::with_capacity(5);
+    for run in 0..5 {
+        let dir = TempDir::new().unwrap();
+        make_tree(&dir.path().join("tree"));
+        let above = disk::open_root(dir.path()).unwrap();
+        let start = Instant::now();
+        disk::remove_all(above.as_fd(), "tree").unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(!dir.path().join("tree").exists());
+        println!("bench_remove_all unlocked run {}: {:.2} ms", run + 1, ms);
+        unlocked_ms.push(ms);
+    }
+    unlocked_ms.sort_by(f64::total_cmp);
+    println!("bench_remove_all unlocked (1000 dirs, 5000 files): median {:.2} ms (best {:.2} ms)", unlocked_ms[2], unlocked_ms[0]);
+
+    let mut locked_ms = Vec::with_capacity(5);
+    for run in 0..5 {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("locked_tree");
+        for d in 0..20 {
+            let sub = target.join(format!("d_{d:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..5 {
+                fs::write(sub.join(format!("f_{f}.txt")), format!("data {d} {f}\n")).unwrap();
+            }
+            fs::set_permissions(&sub, fs::Permissions::from_mode(if d % 2 == 0 { 0o500 } else { 0o000 })).unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let lock_cmd = "chmod +a 'everyone deny delete,delete_child' d_00 d_02; chflags uchg d_00 d_02 .";
+            let out = std::process::Command::new("sh").args(["-c", lock_cmd]).current_dir(&target).output().unwrap();
+            assert!(out.stderr.is_empty(), "{out:?}");
+        }
+        let above = disk::open_root(dir.path()).unwrap();
+        let start = Instant::now();
+        disk::remove_all(above.as_fd(), "locked_tree").unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(!target.exists());
+        println!("bench_remove_all locked run {}: {:.2} ms", run + 1, ms);
+        locked_ms.push(ms);
+    }
+    locked_ms.sort_by(f64::total_cmp);
+    println!("bench_remove_all locked (20 dirs, 100 files): median {:.2} ms (best {:.2} ms)", locked_ms[2], locked_ms[0]);
+}
