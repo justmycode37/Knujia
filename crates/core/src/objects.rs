@@ -509,4 +509,386 @@ pub(crate) mod tests {
         assert_eq!(edit(&mut store, tree, &[("q", Some("2")), ("Q", Some("3"))]).collisions, ["Q", "q"]);
         assert!(edit(&mut store, tree, &[("README", None), ("readme", Some("1"))]).collisions.is_empty());
     }
+
+    #[test]
+    fn tree_hash_matches_encoded_bytes_for_all_shapes() {
+        let h = |s: &[u8]| Hash::of(s);
+        let check = |tree: Tree| {
+            let expected = Hash::of_parts(&[b"tree\0", &tree.encode()]);
+            assert_eq!(tree.hash(), expected);
+        };
+        check(Tree::default());
+        check(Tree::new(vec![
+            Entry { name: "dir".into(), node: Node::Dir(h(b"d")) },
+            Entry { name: "file".into(), node: Node::File(FileRef { kind: Kind::File, hash: h(b"f") }) },
+            Entry { name: "exec".into(), node: Node::File(FileRef { kind: Kind::Executable, hash: h(b"x") }) },
+            Entry { name: "link".into(), node: Node::File(FileRef { kind: Kind::Link, hash: h(b"l") }) },
+            Entry { name: "seal".into(), node: Node::File(FileRef { kind: Kind::Sealed, hash: h(b"s") }) },
+            Entry { name: "Straße".into(), node: Node::File(FileRef { kind: Kind::File, hash: h(b"u") }) },
+            Entry { name: "🦀".into(), node: Node::File(FileRef { kind: Kind::File, hash: h(b"e") }) },
+        ]));
+        // Crosses stack buffer boundaries repeatedly.
+        let large: Vec<Entry> = (0..1_200u32)
+            .map(|i| Entry {
+                name: format!("file_{i:05}.rs").into(),
+                node: Node::File(FileRef { kind: Kind::File, hash: h(&i.to_le_bytes()) }),
+            })
+            .collect();
+        check(Tree::new(large));
+        // Entry larger than a 4 KiB stack buffer must stream cleanly without panicking.
+        check(Tree::new(vec![
+            Entry { name: "a".into(), node: Node::File(FileRef { kind: Kind::File, hash: h(b"a") }) },
+            Entry { name: "x".repeat(5_000).into(), node: Node::File(FileRef { kind: Kind::File, hash: h(b"big") }) },
+            Entry { name: "z".into(), node: Node::Dir(h(b"z")) },
+        ]));
+    }
+
+    #[test]
+    fn ascii_and_unicode_case_collisions_and_edge_cases_hold() {
+        let mut store = MemoryStore::default();
+        // ASCII: both modified and newly added colliding names are reported.
+        let base = snapshot(&mut store, &[("README", "1"), ("keep", "1")]);
+        assert_eq!(edit(&mut store, base, &[("README", Some("2")), ("readme", Some("3"))]).collisions, ["README", "readme"]);
+        assert_eq!(edit(&mut store, base, &[("AA", Some("1")), ("Aa", Some("2")), ("aa", Some("3"))]).collisions, ["AA", "Aa", "aa"]);
+
+        // Unicode case folds in both directions (ASCII existing + Unicode new, and vice versa).
+        for (existing, incoming) in [
+            ("Straße", "STRASSE"),
+            ("STRASSE", "Straße"),
+            ("straße", "Straße"),
+            ("ß", "ẞ"),
+            ("aß", "ASS"),
+            ("ASS", "aß"),
+            ("ä", "Ä"),
+            ("ä", "A\u{308}"),
+            ("A\u{308}", "ä"),
+            ("ﬁx", "FIX"),
+            ("FIX", "ﬁx"),
+            ("aﬁx", "AFIX"),
+            ("AFIX", "aﬁx"),
+            ("ſrc", "src"),
+            ("src", "ſrc"),
+            ("\u{212a}", "k"),
+            ("k", "\u{212a}"),
+        ] {
+            let t = snapshot(&mut store, &[(existing, "1"), ("other.rs", "1")]);
+            let r = edit(&mut store, t, &[(incoming, Some("2"))]);
+            assert_eq!(r.collisions, [incoming], "existing={existing:?} incoming={incoming:?}");
+        }
+
+        // Pre-colliding tree (already contains both README and readme): modifying or no-op editing
+        // one of the twins still reports it, while deleting it or editing an unrelated file does not.
+        let colliding = edit(&mut store, base, &[("readme", Some("2"))]);
+        assert_eq!(colliding.collisions, ["readme"]);
+        assert_eq!(edit(&mut store, colliding.tree, &[("readme", Some("2"))]).collisions, ["readme"]);
+        assert_eq!(edit(&mut store, colliding.tree, &[("readme", Some("3"))]).collisions, ["readme"]);
+        assert!(edit(&mut store, colliding.tree, &[("readme", None)]).collisions.is_empty());
+        assert!(edit(&mut store, colliding.tree, &[("keep", Some("2"))]).collisions.is_empty());
+
+        // Large batch (> 8 names) collision check.
+        let batch_edits: Vec<(String, Option<&str>)> = (0..12)
+            .map(|i| (format!("f{i:02}"), Some("v")))
+            .chain(std::iter::once(("F05".to_string(), Some("v"))))
+            .collect();
+        let batch_refs: Vec<(&str, Option<&str>)> = batch_edits.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        assert_eq!(edit(&mut store, base, &batch_refs).collisions, ["F05", "f05"]);
+
+        // File vs dir deletions, empty-dir pruning, and no-op edits.
+        let nested = snapshot(&mut store, &[("a", "1"), ("a-b", "2"), ("d/e/f", "3")]);
+        // Deleting a file at a directory's path is a no-op.
+        let del_dir_as_file = edit(&mut store, nested, &[("d", None)]);
+        assert!(del_dir_as_file.collisions.is_empty());
+        assert_eq!(del_dir_as_file.tree, nested);
+        // Deleting a non-existent path inside a non-existent directory leaves tree unchanged.
+        let del_missing = edit(&mut store, nested, &[("no/such/path", None)]);
+        assert!(del_missing.collisions.is_empty());
+        assert_eq!(del_missing.tree, nested);
+        // Deleting under an existing file doesn't report deletions as collisions, only additions.
+        let under_file = edit(&mut store, nested, &[("a/del", None), ("a/add", Some("x"))]);
+        assert_eq!(under_file.collisions, ["a/add"]);
+        // Deleting the last file in nested directories prunes all empty ancestors.
+        let pruned = edit(&mut store, nested, &[("d/e/f", None)]);
+        assert!(pruned.collisions.is_empty());
+        assert_eq!(paths(&store, pruned.tree), ["a", "a-b"]);
+        // Writing the exact same FileRef is a no-op.
+        let noop = edit(&mut store, nested, &[("d/e/f", Some("3"))]);
+        assert!(noop.collisions.is_empty());
+        assert_eq!(noop.tree, nested);
+        // Empty edits on non-empty tree and empty tree.
+        let empty = edit(&mut store, nested, &[]);
+        assert!(empty.collisions.is_empty());
+        assert_eq!(empty.tree, nested);
+        let empty_on_empty = edit(&mut store, *EMPTY_TREE, &[]);
+        assert!(empty_on_empty.collisions.is_empty());
+        assert_eq!(empty_on_empty.tree, *EMPTY_TREE);
+        // Applying even empty edits to a missing tree hash must still fail.
+        assert!(Draft::new(&store).apply(Hash::of(b"missing-tree"), &Edits::new()).is_err());
+    }
+
+    /// Reference implementation of `Draft::apply` matching the original `BTreeMap` + `HashMap`
+    /// semantics, used to verify bit-for-bit equivalence under randomized inputs.
+    fn reference_apply(draft: &mut Draft, tree: Hash, edits: &Edits) -> Result<Applied> {
+        fn below<'e>(draft: &mut Draft, tree: Option<Hash>, edits: &[Step<'e>], collisions: &mut BTreeSet<&'e str>) -> Result<Option<Hash>> {
+            let current = tree.map(|t| draft.tree(t)).transpose()?.unwrap_or_default();
+            let mut entries: BTreeMap<&str, Node> = current.entries.iter().map(|e| (&*e.name, e.node)).collect();
+            let mut by_name: BTreeMap<&'e str, Vec<Step<'e>>> = BTreeMap::new();
+            for step in edits {
+                by_name.entry(step.rest.split('/').next().unwrap_or_default()).or_default().push(*step);
+            }
+            for (name, steps) in &by_name {
+                let own = steps.iter().rfind(|s| s.rest.len() == name.len());
+                let sub: Vec<Step> = steps.iter().filter(|s| s.rest.len() > name.len()).map(|s| Step { rest: &s.rest[name.len() + 1..], ..*s }).collect();
+                if own.is_some_and(|s| s.file.is_none()) && matches!(entries.get(name), Some(Node::File(_))) {
+                    entries.remove(name);
+                }
+                if !sub.is_empty() {
+                    match entries.get(name).copied() {
+                        Some(Node::File(_)) => collisions.extend(sub.iter().filter(|s| s.file.is_some()).map(|s| s.path)),
+                        dir => {
+                            let dir = dir.map(|node| if let Node::Dir(hash) = node { hash } else { *EMPTY_TREE });
+                            match below(draft, dir, &sub, collisions)? {
+                                Some(hash) => entries.insert(name, Node::Dir(hash)),
+                                None => entries.remove(name),
+                            };
+                        }
+                    }
+                }
+                if let Some(Step { path, file: Some(file), .. }) = own {
+                    match entries.get(name) {
+                        Some(Node::Dir(_)) => _ = collisions.insert(path),
+                        _ => _ = entries.insert(name, Node::File(*file)),
+                    }
+                }
+            }
+            let mut folded: HashMap<_, &str> = HashMap::with_capacity(entries.len());
+            for name in entries.keys() {
+                if let Some(twin) = folded.insert(fold_name(name), name) {
+                    for name in [twin, name] {
+                        collisions.extend(by_name.get(name).into_iter().flatten().filter(|s| s.file.is_some()).map(|s| s.path));
+                    }
+                }
+            }
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            let built = Tree { entries: entries.into_iter().map(|(name, node)| Entry { name: name.into(), node }).collect() };
+            let hash = Hash::of_parts(&[b"tree\0", &built.encode()]);
+            draft.new.trees.insert(hash, Arc::new(built));
+            Ok(Some(hash))
+        }
+
+        let mut collisions = BTreeSet::new();
+        let steps: Vec<Step> = edits.iter().map(|(path, file)| Step { path, rest: path, file: *file }).collect();
+        let root = below(draft, Some(tree), &steps, &mut collisions)?;
+        let tree = match root {
+            Some(root) => root,
+            None => {
+                let hash = Hash::of_parts(&[b"tree\0", &Tree::default().encode()]);
+                draft.new.trees.insert(hash, Arc::new(Tree::default()));
+                hash
+            }
+        };
+        Ok(Applied { tree, collisions: collisions.into_iter().map(String::from).collect() })
+    }
+
+    #[test]
+    fn random_edits_match_reference_apply_bit_for_bit() {
+        const SEED: u64 = 0x5eed_cafe_1616_2027;
+        let mut rng = SEED;
+        let mut next = |bound: usize| -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng as usize) % bound
+        };
+        let names = [
+            "a", "A", "a-b", "b", "B", "dir", "DIR", "readme", "README",
+            "Straße", "STRASSE", "aß", "ASS", "ä", "Ä", "A\u{308}", "ﬁx", "FIX", "ſrc", "src",
+            "f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08", "f09",
+        ];
+        let kinds = [Kind::File, Kind::Executable, Kind::Link, Kind::Sealed];
+
+        let mut store = MemoryStore::default();
+        let mut blobs = vec![];
+        for i in 0..8u8 {
+            let mut draft = Draft::new(&store);
+            let hash = draft.put_blob(vec![i; 4]);
+            let new = draft.new;
+            store.keep(new);
+            blobs.push(hash);
+        }
+
+        let mut tree = *EMPTY_TREE;
+        for step in 0..400 {
+            let count = match next(10) {
+                0 => 0,
+                1..=4 => 1,
+                5..=7 => 2 + next(5),
+                _ => 9 + next(14),
+            };
+            let mut edits = Edits::new();
+            for _ in 0..count {
+                let depth = 1 + next(3);
+                let path: String = (0..depth).map(|_| names[next(names.len())]).collect::<Vec<_>>().join("/");
+                let value = if next(3) == 0 {
+                    None
+                } else {
+                    Some(FileRef { kind: kinds[next(kinds.len())], hash: blobs[next(blobs.len())] })
+                };
+                edits.insert(path, value);
+            }
+
+            let mut ref_draft = Draft::new(&store);
+            let expected = reference_apply(&mut ref_draft, tree, &edits).unwrap();
+
+            let mut opt_draft = Draft::new(&store);
+            let actual = opt_draft.apply(tree, &edits).unwrap();
+
+            assert_eq!(actual.collisions, expected.collisions, "seed={SEED:#x} step={step} edits={edits:?}");
+            assert_eq!(actual.tree, expected.tree, "seed={SEED:#x} step={step} edits={edits:?}");
+
+            let opt_files = files(&opt_draft, actual.tree).unwrap();
+            let ref_files = files(&ref_draft, expected.tree).unwrap();
+            assert_eq!(opt_files, ref_files, "seed={SEED:#x} step={step}");
+
+            let new = opt_draft.new;
+            store.keep(new);
+            // Keep evolving (occasionally even across colliding trees to exercise pre-colliding inputs).
+            tree = actual.tree;
+        }
+    }
+
+    #[test]
+    #[ignore = "performance benchmark: run with cargo test -p knujia-core --release bench_core_objects -- --ignored --nocapture"]
+    fn bench_core_objects() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let make_blob = |i: usize| Hash::of(&i.to_le_bytes());
+        let file = |i: usize| FileRef { kind: Kind::File, hash: make_blob(i) };
+
+        // Build a 10,000-file flat directory bottom-up.
+        let mut flat_store = MemoryStore::default();
+        let flat_entries: Vec<Entry> = (0..10_000)
+            .map(|i| Entry { name: format!("f{i:06}.rs").into(), node: Node::File(file(i)) })
+            .collect();
+        let flat_tree_obj = Tree::new(flat_entries);
+        let flat_root = {
+            let mut draft = Draft::new(&flat_store);
+            let hash = draft.put_tree(flat_tree_obj);
+            let new = draft.new;
+            flat_store.keep(new);
+            hash
+        };
+
+        // 1. 1,000 sequential 1-file edits in a 10,000-file directory.
+        let start = Instant::now();
+        {
+            let mut draft = Draft::new(&flat_store);
+            let mut cur = flat_root;
+            for i in 0..1_000 {
+                let mut edits = Edits::new();
+                edits.insert(format!("f{:06}.rs", i * 7 % 10_000), Some(file(100_000 + i)));
+                cur = draft.apply(cur, &edits).unwrap().tree;
+            }
+            black_box(cur);
+        }
+        let b1 = start.elapsed();
+
+        // 2. 1,000 sequential 1-file additions in a 10,000-file directory.
+        let start = Instant::now();
+        {
+            let mut draft = Draft::new(&flat_store);
+            let mut cur = flat_root;
+            for i in 0..1_000 {
+                let mut edits = Edits::new();
+                edits.insert(format!("new_{i:06}.rs"), Some(file(200_000 + i)));
+                cur = draft.apply(cur, &edits).unwrap().tree;
+            }
+            black_box(cur);
+        }
+        let b2 = start.elapsed();
+
+        // 3. 1,000 sequential no-op edits (500 identical FileRef + 500 missing deletes) in a 10,000-file directory.
+        let start = Instant::now();
+        {
+            let mut draft = Draft::new(&flat_store);
+            let mut cur = flat_root;
+            for i in 0..500 {
+                let mut edits = Edits::new();
+                let idx = i * 13 % 10_000;
+                edits.insert(format!("f{idx:06}.rs"), Some(file(idx)));
+                cur = draft.apply(cur, &edits).unwrap().tree;
+            }
+            for i in 0..500 {
+                let mut edits = Edits::new();
+                edits.insert(format!("missing_{i:06}.rs"), None);
+                cur = draft.apply(cur, &edits).unwrap().tree;
+            }
+            assert_eq!(cur, flat_root);
+            black_box(cur);
+        }
+        let b3 = start.elapsed();
+
+        // 4. 100 Tree::hash calls on a 10,000-entry directory.
+        let root_obj = flat_store.tree(flat_root).unwrap();
+        let start = Instant::now();
+        for _ in 0..100 {
+            black_box(root_obj.hash());
+        }
+        let b4 = start.elapsed();
+
+        // 5. 500 1-file edits in a realistic nested 100,000-file tree (src/p00/a00/f000000.rs).
+        // 10 p-dirs x 10 a-dirs x 1,000 files = 100,000 files.
+        let mut nested_store = MemoryStore::default();
+        let nested_root = {
+            let mut draft = Draft::new(&nested_store);
+            let mut p_entries = Vec::with_capacity(10);
+            let mut id = 0usize;
+            for p in 0..10 {
+                let mut a_entries = Vec::with_capacity(10);
+                for a in 0..10 {
+                    let mut f_entries = Vec::with_capacity(1_000);
+                    for _ in 0..1_000 {
+                        f_entries.push(Entry {
+                            name: format!("f{id:06}.rs").into(),
+                            node: Node::File(file(id)),
+                        });
+                        id += 1;
+                    }
+                    let a_hash = draft.put_tree(Tree::new(f_entries));
+                    a_entries.push(Entry { name: format!("a{a:02}").into(), node: Node::Dir(a_hash) });
+                }
+                let p_hash = draft.put_tree(Tree::new(a_entries));
+                p_entries.push(Entry { name: format!("p{p:02}").into(), node: Node::Dir(p_hash) });
+            }
+            let src_hash = draft.put_tree(Tree::new(p_entries));
+            let root_hash = draft.put_tree(Tree::new(vec![Entry { name: "src".into(), node: Node::Dir(src_hash) }]));
+            let new = draft.new;
+            nested_store.keep(new);
+            root_hash
+        };
+
+        let start = Instant::now();
+        {
+            let mut draft = Draft::new(&nested_store);
+            let mut cur = nested_root;
+            for i in 0..500 {
+                let p = i % 10;
+                let a = (i / 10) % 10;
+                let f = (p * 10 + a) * 1_000 + (i * 17 % 1_000);
+                let mut edits = Edits::new();
+                edits.insert(format!("src/p{p:02}/a{a:02}/f{f:06}.rs"), Some(file(500_000 + i)));
+                cur = draft.apply(cur, &edits).unwrap().tree;
+            }
+            black_box(cur);
+        }
+        let b5 = start.elapsed();
+
+        println!("bench_1_edit_10k_1000x:    {:>8.2} ms ({:>7.2} us/op)", b1.as_secs_f64() * 1e3, b1.as_secs_f64() * 1e6 / 1_000.0);
+        println!("bench_2_add_10k_1000x:     {:>8.2} ms ({:>7.2} us/op)", b2.as_secs_f64() * 1e3, b2.as_secs_f64() * 1e6 / 1_000.0);
+        println!("bench_3_noop_10k_1000x:    {:>8.2} ms ({:>7.2} us/op)", b3.as_secs_f64() * 1e3, b3.as_secs_f64() * 1e6 / 1_000.0);
+        println!("bench_4_hash_10k_100x:     {:>8.2} ms ({:>7.2} us/op)", b4.as_secs_f64() * 1e3, b4.as_secs_f64() * 1e6 / 100.0);
+        println!("bench_5_nested_100k_500x:  {:>8.2} ms ({:>7.2} us/op)", b5.as_secs_f64() * 1e3, b5.as_secs_f64() * 1e6 / 500.0);
+    }
 }
