@@ -659,3 +659,737 @@ impl Project {
 pub(crate) fn remove(file: &Path) -> Result<()> {
     std::fs::remove_file(file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.into()) })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::chain;
+    use knujia_core::ids::{CheckpointId, WorkspaceId};
+    use knujia_core::objects::{EMPTY_TREE, Entry, Tree};
+    use serde_json::{Map, Value, json};
+    use std::time::{Duration, Instant};
+
+    fn open_project(dir: &Path, name: &str) -> Arc<Project> {
+        let path = dir.join("hub/projects").join(format!("{name}.db"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        Project::open(name, &path).unwrap()
+    }
+
+    fn put_change(tx: &Tx, tree: Hash, at: Millis) -> ChangeId {
+        tx.add_change(Change { at, ..Change::new(ChangeKind::Land, tree) }).unwrap().id
+    }
+
+    fn make_tree(tx: &Tx, base: Hash, entries: &[(&str, Option<&[u8]>)]) -> Hash {
+        let mut draft = Draft::new(&**tx);
+        let mut edits = Edits::new();
+        for (path, data) in entries {
+            let file = data.map(|bytes| FileRef { kind: Kind::File, hash: draft.put_blob(bytes.to_vec()) });
+            edits.insert((*path).to_string(), file);
+        }
+        let tree = draft.apply(base, &edits).unwrap().tree;
+        let packed = tx.pack(draft.new).unwrap();
+        assert!(tx.put(&packed).unwrap());
+        tree
+    }
+
+    /// Reference SQL implementation of `states()` directly from `STATES`.
+    fn reference_states(view: &View, since: Millis) -> Vec<(ChangeId, Hash)> {
+        let each = STATES.iter().flat_map(|(table, columns, base, at)| {
+            columns.iter().map(move |tree| format!("SELECT ifnull({base}, 1), {tree} FROM {table} WHERE {at} >= ?1 AND {tree} NOT IN (SELECT tree FROM changes)"))
+        });
+        let mut rows: Vec<(ChangeId, Hash)> = view.rows(&each.collect::<Vec<_>>().join(" UNION "), (since,)).unwrap();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    #[test]
+    fn states_matches_sql_with_non_monotonic_change_timestamps() {
+        let home = tempfile::tempdir().unwrap();
+        let project = open_project(home.path(), "nonmono");
+        let (t_desk_early, t_desk_mid, t_desk_tie, t_desk_late, t_run_a, t_run_b, t_trunk, t_ws, t_cp, t_sub_h, t_sub_t, t_taken) = project
+            .write(|tx| {
+                // C1 is the initial Start change; set its timestamp explicitly so ordering is deterministic.
+                tx.run("UPDATE changes SET at = 1000 WHERE id = 1", ())?;
+                let mut prev = *EMPTY_TREE;
+                let mut add = |name: &str, text: &[u8], at: Millis| -> Hash {
+                    let tree = make_tree(tx, prev, &[(name, Some(text))]);
+                    put_change(tx, tree, at);
+                    prev = tree;
+                    tree
+                };
+                // Non-monotonic timestamps: C1=1000, C2=5000, C3=3000, C4=3000, C5=2000, C6=6000.
+                let _c2 = add("f2.txt", b"content two", 5000);
+                let _c3 = add("f3.txt", b"content three", 3000);
+                let _c4 = add("f4.txt", b"content four", 3000);
+                let c5 = add("f5.txt", b"content five", 2000);
+                let _c6 = add("f6.txt", b"content six", 6000);
+
+                let t_desk_early = make_tree(tx, *EMPTY_TREE, &[("d1.txt", Some(b"desk early"))]);
+                let t_desk_mid = make_tree(tx, *EMPTY_TREE, &[("d2.txt", Some(b"desk mid"))]);
+                let t_desk_tie = make_tree(tx, *EMPTY_TREE, &[("d3.txt", Some(b"desk tie"))]);
+                let t_desk_late = make_tree(tx, *EMPTY_TREE, &[("d4.txt", Some(b"desk late"))]);
+                let t_run_a = make_tree(tx, *EMPTY_TREE, &[("r1.txt", Some(b"run a"))]);
+                let t_run_b = make_tree(tx, *EMPTY_TREE, &[("r2.txt", Some(b"run b"))]);
+                let t_ws = make_tree(tx, *EMPTY_TREE, &[("w1.txt", Some(b"ws edit"))]);
+                let t_cp = make_tree(tx, *EMPTY_TREE, &[("cp1.txt", Some(b"cp edit"))]);
+                let t_sub_h = make_tree(tx, *EMPTY_TREE, &[("sh.txt", Some(b"sub handed"))]);
+                let t_sub_t = make_tree(tx, *EMPTY_TREE, &[("st.txt", Some(b"sub tree"))]);
+                let t_taken = make_tree(tx, *EMPTY_TREE, &[("tk.txt", Some(b"taken tree"))]);
+
+                // Desks across all timestamp boundaries + one pointing to a trunk tree (must be excluded).
+                for (stamp, tree, at) in [
+                    (1i64, t_desk_early, 500i64),  // before all changes -> ifnull(..., 1) = C1
+                    (2, t_desk_mid, 2500),         // <= 2500 are {C1(1000), C5(2000)} -> max id = C5
+                    (3, t_desk_tie, 3000),         // <= 3000 are {C1, C3, C4, C5} -> max id = C5
+                    (4, t_desk_late, 6500),        // <= 6500 -> max id = C6
+                    (5, c5, 4000),                 // trunk tree -> excluded
+                ] {
+                    tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('ann', ?1, 1, ?2, ?3)", (stamp, tree, at))?;
+                }
+                // Check runs across boundaries + duplicate tree + trunk tree.
+                for (tree, at) in [(t_run_a, 1500i64), (t_run_b, 4999), (t_run_b, 5000), (c5, 5500)] {
+                    tx.run(
+                        "INSERT INTO check_runs (tree, name, run, passed, output, ms, forgotten, at, work) VALUES (?1, 't', 'true', 0, 'out', 1, 0, ?2, '[]')",
+                        (tree, at),
+                    )?;
+                }
+                // Workspaces, checkpoints, submissions, taken.
+                tx.run(
+                    "INSERT INTO workspaces (id, agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (1, 'ann', 'active', 2, ?1, ?2, '', '[]', 2000, 4200)",
+                    (c5, t_ws),
+                )?;
+                tx.run(
+                    "INSERT INTO checkpoints (id, workspace, base, base_tree, tree, conflicts, note, by_hand, at) VALUES (1, 1, 3, ?1, ?2, '[]', '', 1, 3100)",
+                    (c5, t_cp),
+                )?;
+                tx.run(
+                    "INSERT INTO submissions (id, workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, at, updated)
+                     VALUES (1, 1, 'ann', '', ?1, 4, ?2, ?3, 's', 'w', '', '[]', 0, 'failed', '{}', 2000, 5200)",
+                    (t_sub_h, c5, t_sub_t),
+                )?;
+                tx.run("INSERT INTO taken (id, work, base_tree, tree) VALUES (1, 1, ?1, ?2)", (c5, t_taken))?;
+                Ok((t_desk_early, t_desk_mid, t_desk_tie, t_desk_late, t_run_a, t_run_b, c5, t_ws, t_cp, t_sub_h, t_sub_t, t_taken))
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                for since in [0, 1000, 2500, 3500, 5000, 7000] {
+                    let mut got = states(view, since)?;
+                    got.sort_unstable();
+                    got.dedup();
+                    let expected = reference_states(view, since);
+                    assert_eq!(got, expected, "mismatch at since={since}");
+                }
+                let all = states(view, 0)?;
+                assert!(all.contains(&(ChangeId(1), t_desk_early)));
+                assert!(all.contains(&(ChangeId(5), t_desk_mid)));
+                assert!(all.contains(&(ChangeId(5), t_desk_tie)));
+                assert!(all.contains(&(ChangeId(6), t_desk_late)));
+                assert!(all.contains(&(ChangeId(1), t_run_a)));
+                assert!(all.contains(&(ChangeId(5), t_run_b)));
+                assert!(all.contains(&(ChangeId(2), t_ws)));
+                assert!(all.contains(&(ChangeId(3), t_cp)));
+                assert!(all.contains(&(ChangeId(4), t_sub_h)));
+                assert!(all.contains(&(ChangeId(4), t_sub_t)));
+                assert!(all.contains(&(ChangeId(2), t_taken)));
+                assert!(!all.iter().any(|(_, t)| *t == t_trunk), "trunk trees must be excluded");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn needed_preserves_lexicographical_last_path_for_duplicate_hashes() {
+        let home = tempfile::tempdir().unwrap();
+        let project = open_project(home.path(), "tiebreak");
+        let shared_a = b"shared_secret_alpha_123456";
+        let shared_b = b"shared_secret_beta_789012";
+        project
+            .write(|tx| {
+                // First put both secrets in target.txt, then replace target.txt while keeping copies in paths
+                // where directory walk order ("a" < "a-b.txt") differs from path order ("a-b.txt" < "a/z.txt")
+                // and across identical subdirectories ("dir1/sub/f.txt" vs "dir2/sub/f.txt").
+                let t2 = make_tree(tx, *EMPTY_TREE, &[("target.txt", Some(shared_a))]);
+                put_change(tx, t2, 100);
+                let t3 = make_tree(tx, t2, &[("target.txt", Some(shared_b))]);
+                put_change(tx, t3, 200);
+                let t4 = make_tree(
+                    tx,
+                    t3,
+                    &[
+                        ("target.txt", Some(b"cleaned_out_now")),
+                        ("a-b.txt", Some(shared_a)),
+                        ("a/z.txt", Some(shared_a)),
+                        ("dir1/sub/f.txt", Some(shared_b)),
+                        ("dir2/sub/f.txt", Some(shared_b)),
+                        ("clean1/x.txt", Some(b"clean shared dir")),
+                        ("clean2/x.txt", Some(b"clean shared dir")),
+                    ],
+                );
+                put_change(tx, t4, 300);
+                Ok(())
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                let found = look(view, &["target.txt".into()], Found::default())?;
+                let head = view.head()?;
+                let expected: BTreeMap<Hash, String> = files(view, head.tree)?
+                    .into_iter()
+                    .filter(|(_, file)| found.held.contains_key(&file.hash))
+                    .map(|(path, file)| (file.hash, path))
+                    .collect();
+                assert_eq!(found.needed, expected);
+                // Specifically assert "a/z.txt" wins over "a-b.txt" ('/' = 0x2F > '-' = 0x2D)
+                // and "dir2/sub/f.txt" wins over "dir1/sub/f.txt".
+                assert_eq!(found.needed.get(&Hash::of(shared_a)).map(String::as_str), Some("a/z.txt"));
+                assert_eq!(found.needed.get(&Hash::of(shared_b)).map(String::as_str), Some("dir2/sub/f.txt"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn has_gone_memoizes_clean_and_dirty_shared_subtrees_accurately() {
+        let home = tempfile::tempdir().unwrap();
+        let project = open_project(home.path(), "hasgone");
+        let secret = b"top_secret_value_0001";
+        let (clean_root, dirty_root_early, dirty_after_clean, clean_only_sibling, missing_tree) = project
+            .write(|tx| {
+                let clean_root = make_tree(tx, *EMPTY_TREE, &[("a/f1.txt", Some(b"clean one")), ("b/f2.txt", Some(b"clean two"))]);
+                // Dirty file in `a/` followed by clean dir `z/` (tests short-circuiting doesn't poison `z/`).
+                let dirty_root_early = make_tree(tx, *EMPTY_TREE, &[("a/secret.txt", Some(secret)), ("z/ok.txt", Some(b"clean sibling"))]);
+                // Clean dir `a/` followed by dirty dir `z/`.
+                let dirty_after_clean = make_tree(tx, *EMPTY_TREE, &[("a/f1.txt", Some(b"clean one")), ("z/secret.txt", Some(secret))]);
+                // Only the `z/ok.txt` subtree (must remain clean even after dirty_root_early short-circuited!).
+                let clean_only_sibling = make_tree(tx, *EMPTY_TREE, &[("z/ok.txt", Some(b"clean sibling"))]);
+                tx.run("INSERT INTO forgotten (hash, path, by, at) VALUES (?1, 'a/secret.txt', 'eva', 100)", (Hash::of(secret),))?;
+                Ok((clean_root, dirty_root_early, dirty_after_clean, clean_only_sibling, Hash::of(b"not_in_store")))
+            })
+            .unwrap();
+
+        project
+            .write(|tx| {
+                let mut known = HashMap::new();
+                assert!(!has_gone(tx, clean_root, &mut known)?);
+                assert!(has_gone(tx, dirty_root_early, &mut known)?);
+                assert!(!has_gone(tx, clean_only_sibling, &mut known)?);
+                assert!(has_gone(tx, dirty_after_clean, &mut known)?);
+                // Re-querying memoized results must stay identical.
+                assert!(!has_gone(tx, clean_root, &mut known)?);
+                assert!(has_gone(tx, dirty_root_early, &mut known)?);
+                assert!(!has_gone(tx, clean_only_sibling, &mut known)?);
+                assert!(has_gone(tx, dirty_after_clean, &mut known)?);
+                assert!(has_gone(tx, missing_tree, &mut known).is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn unprint_deduplicates_outputs_skips_scrubbed_and_scrubs_tasks_submissions_and_messages() {
+        const WORD: &str = "What was printed here is gone: something in those files was taken out for good.";
+        let home = tempfile::tempdir().unwrap();
+        let project = open_project(home.path(), "unprint_edge");
+        let secret = b"secret_in_check_run_987654";
+
+        project
+            .write(|tx| {
+                let clean_tree = make_tree(tx, *EMPTY_TREE, &[("ok.txt", Some(b"just fine"))]);
+                let dirty_tree = make_tree(tx, *EMPTY_TREE, &[("secret.txt", Some(secret)), ("ok.txt", Some(b"just fine"))]);
+                let c2 = put_change(tx, clean_tree, 100);
+                tx.run("INSERT INTO forgotten (hash, path, by, at) VALUES (?1, 'secret.txt', 'eva', 200)", (Hash::of(secret),))?;
+
+                // Workspace for submissions.
+                tx.run(
+                    "INSERT INTO workspaces (id, agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (1, 'ann', 'closed', ?1, ?2, ?2, '', '[]', 100, 100)",
+                    (c2, clean_tree),
+                )?;
+
+                // Check runs:
+                // 1-3: dirty, repeated identical output "line: leaked_token_xyz"
+                // 4: dirty, shorter substring output "leaked_token_xyz" (order matters!)
+                // 5: dirty, already scrubbed WORD
+                // 6: clean, distinct output "keep_this_clean_output"
+                // 7: dirty, work=[1] (so S1 gets scrubbed even though S1's own trees are clean!)
+                let runs = [
+                    (dirty_tree, "line: leaked_token_xyz", "[]"),
+                    (dirty_tree, "line: leaked_token_xyz", "[]"),
+                    (dirty_tree, "line: leaked_token_xyz", "[]"),
+                    (dirty_tree, "leaked_token_xyz", "[]"),
+                    (dirty_tree, WORD, "[]"),
+                    (clean_tree, "keep_this_clean_output", "[]"),
+                    (dirty_tree, "other_secret_out", "[1]"),
+                ];
+                for (i, (tree, output, work)) in runs.iter().enumerate() {
+                    tx.run(
+                        "INSERT INTO check_runs (id, tree, name, run, passed, output, ms, forgotten, at, work) VALUES (?1, ?2, 'test', 'cmd', 0, ?3, 1, 0, 150, ?4)",
+                        ((i + 1) as i64, *tree, *output, *work),
+                    )?;
+                }
+
+                // Tasks:
+                // T1: matches both longer output and shorter output (longer runs first -> single WORD for "line: leaked_token_xyz", then WORD for bare "leaked_token_xyz")
+                // T2: matches other_secret_out
+                // T3: matches only clean check output (must stay untouched)
+                // T4: empty spec
+                let tasks = [
+                    (1i64, "See line: leaked_token_xyz and also leaked_token_xyz here."),
+                    (2, "Failure: other_secret_out"),
+                    (3, "Clean: keep_this_clean_output"),
+                    (4, ""),
+                ];
+                for (id, spec) in tasks {
+                    tx.run(
+                        "INSERT INTO tasks (id, title, spec, priority, state, made_by, result, at, updated) VALUES (?1, 't', ?2, 1, 'open', 'eva', '', 100, 100)",
+                        (id, spec),
+                    )?;
+                }
+
+                // Submissions:
+                // S1: clean trees, but referenced by dirty check run 7 (`work=[1]`) -> scrubbed
+                // S2: dirty tree -> scrubbed
+                // S3: dirty handed -> scrubbed
+                // S4: clean trees, not in `about` -> untouched
+                // S5: no `$.output` in detail -> untouched
+                let subs = [
+                    (1i64, clean_tree, clean_tree, json!({ "output": "other_secret_out" }).to_string()),
+                    (2, dirty_tree, clean_tree, json!({ "output": "bad tree out" }).to_string()),
+                    (3, clean_tree, dirty_tree, json!({ "output": "bad handed out" }).to_string()),
+                    (4, clean_tree, clean_tree, json!({ "output": "keep_this_clean_output" }).to_string()),
+                    (5, dirty_tree, dirty_tree, json!({ "other": "val" }).to_string()),
+                ];
+                for (id, tree, handed, detail) in subs {
+                    tx.run(
+                        "INSERT INTO submissions (id, workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, at, updated)
+                         VALUES (?1, 1, 'ann', '', ?2, ?3, ?4, ?5, 's', 'w', '', '[]', 0, 'failed', ?6, 100, 100)",
+                        (id, handed, c2, clean_tree, tree, detail),
+                    )?;
+                }
+
+                // Messages:
+                // M1..M4: hub messages for S1..S4 with newline
+                // M5: hub message for S1 without newline (untouched)
+                // M6: non-hub message for S1 with newline (untouched)
+                let msgs = [
+                    (1i64, "", "S1", "S1 failed\nother_secret_out"),
+                    (2, "", "S2", "S2 failed\nbad tree out"),
+                    (3, "", "S3", "S3 failed\nbad handed out"),
+                    (4, "", "S4", "S4 failed\nkeep_this_clean_output"),
+                    (5, "", "S1", "S1 single line no newline"),
+                    (6, "ann", "S1", "Agent msg\nkeep me"),
+                ];
+                for (id, sender, target, text) in msgs {
+                    tx.run(
+                        "INSERT INTO messages (id, sender, target, text, state, at) VALUES (?1, ?2, ?3, ?4, 'said', 100)",
+                        (id, sender, target, text),
+                    )?;
+                }
+
+                unprint(tx)?;
+                Ok(())
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                let run_out = |id: i64| view.value::<String>("SELECT output FROM check_runs WHERE id = ?1", (id,)).unwrap().unwrap();
+                for id in [1, 2, 3, 4, 5, 7] {
+                    assert_eq!(run_out(id), WORD, "check_run {id}");
+                }
+                assert_eq!(run_out(6), "keep_this_clean_output");
+
+                let task_spec = |id: i64| view.value::<String>("SELECT spec FROM tasks WHERE id = ?1", (id,)).unwrap().unwrap();
+                assert_eq!(task_spec(1), format!("See {WORD} and also {WORD} here."));
+                assert_eq!(task_spec(2), format!("Failure: {WORD}"));
+                assert_eq!(task_spec(3), "Clean: keep_this_clean_output");
+                assert_eq!(task_spec(4), "");
+
+                let sub_out = |id: i64| view.value::<Option<String>>("SELECT json_extract(detail, '$.output') FROM submissions WHERE id = ?1", (id,)).unwrap().flatten();
+                for id in [1, 2, 3] {
+                    assert_eq!(sub_out(id).as_deref(), Some(WORD), "submission {id}");
+                }
+                assert_eq!(sub_out(4).as_deref(), Some("keep_this_clean_output"));
+                assert_eq!(sub_out(5), None);
+
+                let msg_text = |id: i64| view.value::<String>("SELECT text FROM messages WHERE id = ?1", (id,)).unwrap().unwrap();
+                assert_eq!(msg_text(1), format!("S1 failed\n{WORD}"));
+                assert_eq!(msg_text(2), format!("S2 failed\n{WORD}"));
+                assert_eq!(msg_text(3), format!("S3 failed\n{WORD}"));
+                assert_eq!(msg_text(4), "S4 failed\nkeep_this_clean_output");
+                assert_eq!(msg_text(5), "S1 single line no newline");
+                assert_eq!(msg_text(6), "Agent msg\nkeep me");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn incremental_look_without_and_clean_preserve_semantics() {
+        let home = tempfile::tempdir().unwrap();
+        let project = open_project(home.path(), "incr");
+        let secret1 = b"first_secret_payload_11111_long_enough_for_rename_detection\n";
+        let secret2 = b"second_secret_payload_22222_long_enough_for_rename_detection\n";
+
+        let (c2, c3, t_trunk) = project
+            .write(|tx| {
+                let t2 = make_tree(tx, *EMPTY_TREE, &[("secret.txt", Some(secret1)), ("keep.txt", Some(b"keep line\n"))]);
+                let c2 = put_change(tx, t2, 100);
+                let t3 = make_tree(tx, t2, &[("secret.txt", Some(b"clean now\n"))]);
+                let c3 = put_change(tx, t3, 200);
+                // Active workspace holding an edit with secret1 moved to moved.txt.
+                let w_tree = make_tree(tx, t2, &[("secret.txt", None), ("moved.txt", Some(secret1)), ("keep.txt", Some(b"keep line\nmore\n"))]);
+                tx.run(
+                    "INSERT INTO workspaces (id, agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (1, 'ann', 'active', ?1, ?2, ?3, '', '[]', 150, 150)",
+                    (c2, t2, w_tree),
+                )?;
+                Ok((c2, c3, t3))
+            })
+            .unwrap();
+
+        let before = project.read(|view| look(view, &["secret.txt".into()], Found::default())).unwrap();
+        assert!(before.held.contains_key(&Hash::of(secret1)));
+        assert!(before.open.contains("ann"));
+
+        // Now land a new change putting secret1 in another file `copy.txt` AND secret2 in `secret.txt`.
+        let t_trunk2 = project
+            .write(|tx| {
+                let t4 = make_tree(tx, t_trunk, &[("copy.txt", Some(secret1)), ("secret.txt", Some(secret2))]);
+                put_change(tx, t4, 300);
+                let t5 = make_tree(tx, t4, &[("copy.txt", Some(b"gone from copy\n")), ("secret.txt", Some(b"clean again\n"))]);
+                put_change(tx, t5, 400);
+                Ok(t5)
+            })
+            .unwrap();
+
+        let after = project.read(|view| look(view, &["secret.txt".into()], before)).unwrap();
+        assert!(after.held.contains_key(&Hash::of(secret1)));
+        assert!(after.held.contains_key(&Hash::of(secret2)));
+        assert_eq!(after.elsewhere.get(&Hash::of(secret1)).map(|(p, s)| (p.as_str(), s.as_str())), Some(("copy.txt", " since C4")));
+        assert!(!after.elsewhere.contains_key(&Hash::of(secret2)));
+
+        // Test `without` when secret1 is forgotten and moved in workspace edits.
+        project
+            .write(|tx| {
+                tx.run("INSERT INTO forgotten (hash, path, by, at) VALUES (?1, 'secret.txt', 'eva', 500)", (Hash::of(secret1),))?;
+                let w = tx.workspace(WorkspaceId(1))?;
+                let mut draft = Draft::new(&**tx);
+                let (cleaned_tree, better) = without(tx, &mut draft, w.base_tree, w.tree, vec!["secret.txt".into()])?;
+                // Both moved.txt (which held secret1) and secret.txt (the moved-from path) must be replaced from trunk.
+                assert!(better.contains_key("moved.txt"));
+                assert!(better.contains_key("secret.txt"));
+                assert_eq!(find(&draft, cleaned_tree, "moved.txt")?, None);
+                assert_eq!(find(&draft, cleaned_tree, "secret.txt")?, find(&draft, t_trunk2, "secret.txt")?);
+                // Unrelated edit in keep.txt is preserved.
+                assert_eq!(find(&draft, cleaned_tree, "keep.txt")?.map(|f| f.hash), Some(Hash::of(b"keep line\nmore\n")));
+                let _ = (c2, c3, CheckpointId(1));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Builds a large project fixture for benchmarking `ahead` and `for_good`:
+    /// - 2,000 files in trunk (20 dirs x 100 files)
+    /// - 3,000 changes touching files (with a secret edited & renamed across history)
+    /// - 500 `check_runs` (sharing 5 distinct outputs, mix of trunk and non-trunk trees, some with secret)
+    /// - 50 `desks` (non-trunk trees across timestamps)
+    /// - 100 `tasks` (20 referencing check outputs)
+    /// - 50 `submissions` (with `detail.output` and hub messages)
+    fn build_bench_db(db_path: &Path) {
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let project = Project::open("bench", db_path).unwrap();
+        let secret_v1 = b"BENCH_SECRET_ALPHA_9f8e7d6c5b4a3210_do_not_leak\n";
+        let secret_v2 = b"BENCH_SECRET_BETA_1234567890abcdef_do_not_leak\n";
+
+        project
+            .write(|tx| {
+                tx.run(
+                    "INSERT INTO agents (name, owner, person, model, session, at, seen, heard) VALUES ('eva', 'eva', 1, '', 's', 1, 1, 1), ('ann', 'eva', 0, '', 'a', 1, 1, 1)",
+                    (),
+                )?;
+                tx.run("UPDATE changes SET at = 1000 WHERE id = 1", ())?;
+
+                // Build initial 2,000-file tree directly via Tree::new (fast!).
+                let mut draft = Draft::new(&**tx);
+                let mut dir_entries = Vec::with_capacity(20);
+                for d in 0..20usize {
+                    let mut entries = Vec::with_capacity(100);
+                    for f in 0..100usize {
+                        let name = format!("f{f:03}.txt");
+                        let data = format!("dir {d:02} file {f:03} initial payload content\n").into_bytes();
+                        let file = FileRef { kind: Kind::File, hash: draft.put_blob(data) };
+                        entries.push(Entry { name: name.as_str().into(), node: Node::File(file) });
+                    }
+                    let dir_hash = draft.put_tree(Tree::new(entries));
+                    dir_entries.push(Entry { name: format!("dir{d:02}").into(), node: Node::Dir(dir_hash) });
+                }
+                let base_2k = draft.put_tree(Tree::new(dir_entries));
+                let packed = tx.pack(draft.new)?;
+                assert!(tx.put(&packed)?);
+
+                // Helper to insert a change directly with change_paths (avoids per-change diff_trees overhead while staying 100% schema-valid).
+                let mut last_id = 1i64;
+                let mut last_hash: Hash = tx.value("SELECT hash FROM changes WHERE id = 1", ())?.unwrap();
+                let mut path_ids: HashMap<String, i64> = HashMap::new();
+                let mut get_path_id = |tx: &Tx, path: &str| -> Result<i64> {
+                    if let Some(&id) = path_ids.get(path) {
+                        return Ok(id);
+                    }
+                    let id = tx.path_id(path)?;
+                    path_ids.insert(path.to_string(), id);
+                    Ok(id)
+                };
+                let mut insert_change = |tx: &Tx, tree: Hash, at: Millis, touched: &[(&str, Option<&str>)]| -> Result<ChangeId> {
+                    last_id += 1;
+                    let mut c = Change { id: ChangeId(last_id), at, ..Change::new(ChangeKind::Land, tree) };
+                    c.hash = chain(Some(last_hash), &c)?;
+                    last_hash = c.hash;
+                    tx.run(
+                        "INSERT INTO changes (id, hash, tree, kind, agent, model, task, submission, summary, why, ruled_out, people, detail, at, person, day, files, added, removed)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                        rusqlite::params![c.id, c.hash, c.tree, c.kind, c.agent, c.model, c.task, c.submission, c.summary, c.why, c.ruled_out, c.people, c.detail, c.at, c.person, c.day, c.files, c.added, c.removed],
+                    )?;
+                    for (path, moved_from) in touched {
+                        let pid = get_path_id(tx, path)?;
+                        let mid = moved_from.map(|from| get_path_id(tx, from)).transpose()?;
+                        tx.run("INSERT INTO change_paths (path, change, moved_from) VALUES (?1, ?2, ?3)", (pid, c.id, mid))?;
+                    }
+                    Ok(c.id)
+                };
+
+                // C2: initial 2,000 files.
+                let mut all_initial_paths: Vec<String> = Vec::with_capacity(2000);
+                for d in 0..20usize {
+                    for f in 0..100usize {
+                        all_initial_paths.push(format!("dir{d:02}/f{f:03}.txt"));
+                    }
+                }
+                let initial_refs: Vec<(&str, Option<&str>)> = all_initial_paths.iter().map(|p| (p.as_str(), None)).collect();
+                insert_change(tx, base_2k, 2_000, &initial_refs)?;
+
+                // C3: add config/old_secret.txt = secret_v1
+                // C4: edit config/old_secret.txt = secret_v2
+                // C5: rename config/old_secret.txt -> config/new_secret.txt (secret_v2)
+                // C6: replace config/new_secret.txt = clean
+                let t3 = make_tree(tx, base_2k, &[("config/old_secret.txt", Some(secret_v1))]);
+                insert_change(tx, t3, 3_000, &[("config/old_secret.txt", None)])?;
+                let t4 = make_tree(tx, t3, &[("config/old_secret.txt", Some(secret_v2))]);
+                insert_change(tx, t4, 4_000, &[("config/old_secret.txt", None)])?;
+                let t5 = make_tree(tx, t4, &[("config/old_secret.txt", None), ("config/new_secret.txt", Some(secret_v2))]);
+                insert_change(tx, t5, 5_000, &[("config/old_secret.txt", None), ("config/new_secret.txt", Some("config/old_secret.txt"))])?;
+                let t6 = make_tree(tx, t5, &[("config/new_secret.txt", Some(b"REDACTED_CLEAN_CONFIG_VALUE\n"))]);
+                insert_change(tx, t6, 6_000, &[("config/new_secret.txt", None)])?;
+
+                // C7..C3001: 2,995 changes, each updating 1 file, packed in batches for fast setup.
+                let mut cur_tree = t6;
+                let mut trunk_trees: Vec<(ChangeId, Hash, Millis)> = vec![(ChangeId(3), t3, 3_000), (ChangeId(4), t4, 4_000), (ChangeId(5), t5, 5_000), (ChangeId(6), t6, 6_000)];
+                let mut draft = Draft::new(&**tx);
+                for i in 0..2_995usize {
+                    let d = i % 20;
+                    let f = (i / 20) % 100;
+                    let path = format!("dir{d:02}/f{f:03}.txt");
+                    let data = format!("dir {d:02} file {f:03} revision {i}\n").into_bytes();
+                    let file = FileRef { kind: Kind::File, hash: draft.put_blob(data) };
+                    let mut edits = Edits::new();
+                    edits.insert(path.clone(), Some(file));
+                    cur_tree = draft.apply(cur_tree, &edits)?.tree;
+                    let at = 7_000 + (i as i64) * 1_000;
+                    let cid = insert_change(tx, cur_tree, at, &[(&path, None)])?;
+                    if i % 60 == 0 {
+                        trunk_trees.push((cid, cur_tree, at));
+                    }
+                    if i % 500 == 499 {
+                        let packed = tx.pack(std::mem::take(&mut draft.new))?;
+                        assert!(tx.put(&packed)?);
+                    }
+                }
+                if !draft.new.trees.is_empty() || !draft.new.blobs.is_empty() {
+                    let packed = tx.pack(std::mem::take(&mut draft.new))?;
+                    assert!(tx.put(&packed)?);
+                }
+
+                // Create 100 distinct non-trunk snapshot trees (50 based on dirty t5 + edit, 50 based on clean trunk + edit).
+                let mut dirty_snaps = Vec::with_capacity(50);
+                let mut clean_snaps = Vec::with_capacity(50);
+                let mut snap_draft = Draft::new(&**tx);
+                for i in 0..50usize {
+                    let mut edits = Edits::new();
+                    let blob_d = snap_draft.put_blob(format!("dirty pr branch edit #{i}\n").into_bytes());
+                    edits.insert(format!("dir00/f{:03}.txt", i % 100), Some(FileRef { kind: Kind::File, hash: blob_d }));
+                    dirty_snaps.push(snap_draft.apply(t5, &edits)?.tree);
+
+                    let (_, base_clean, _) = trunk_trees[4 + (i % (trunk_trees.len() - 4))];
+                    let mut edits_c = Edits::new();
+                    let blob_c = snap_draft.put_blob(format!("clean pr branch edit #{i}\n").into_bytes());
+                    edits_c.insert(format!("dir01/f{:03}.txt", i % 100), Some(FileRef { kind: Kind::File, hash: blob_c }));
+                    clean_snaps.push(snap_draft.apply(base_clean, &edits_c)?.tree);
+                }
+                let packed = tx.pack(snap_draft.new)?;
+                assert!(tx.put(&packed)?);
+
+                // 50 desks spread across timestamps (non-trunk trees).
+                for i in 0..50usize {
+                    let at = 10_000 + (i as i64) * 55_000;
+                    let tree = clean_snaps[i];
+                    tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('ann', ?1, 1, ?2, ?3)", ((i + 1) as i64, tree, at))?;
+                }
+
+                // 5 distinct check outputs.
+                let outputs = [
+                    "FAIL test_auth: leaked BENCH_SECRET_ALPHA_9f8e7d6c5b4a3210_do_not_leak in stderr",
+                    "FAIL test_cfg: leaked BENCH_SECRET_BETA_1234567890abcdef_do_not_leak in stderr",
+                    "FAIL test_parse: unexpected token near line 42",
+                    "FAIL test_io: timeout waiting for socket",
+                    "FAIL test_lint: unused import in module",
+                ];
+
+                // 500 check_runs: 250 dirty non-trunk, 150 clean non-trunk, 100 clean trunk; sharing the 5 outputs.
+                for i in 0..500usize {
+                    let (tree, at, work) = if i < 250 {
+                        let sub_id = (i % 25) + 1;
+                        (dirty_snaps[i % 50], 5_500 + (i as i64) * 1_000, format!("[{sub_id}]"))
+                    } else if i < 400 {
+                        let sub_id = 26 + (i % 25);
+                        (clean_snaps[i % 50], 1_000_000 + (i as i64) * 3_000, format!("[{sub_id}]"))
+                    } else {
+                        let (_, t, t_at) = trunk_trees[4 + (i % (trunk_trees.len() - 4))];
+                        (t, t_at + 100, "[]".to_string())
+                    };
+                    let out = if i < 250 { outputs[i % 2] } else { outputs[2 + (i % 3)] };
+                    tx.run(
+                        "INSERT INTO check_runs (tree, name, run, passed, output, ms, forgotten, at, work) VALUES (?1, 'check', 'cargo test', 0, ?2, 10, 0, ?3, ?4)",
+                        (tree, out, at, work),
+                    )?;
+                }
+
+                // 100 tasks (20 mentioning check outputs).
+                for i in 0..100usize {
+                    let spec = if i < 20 {
+                        format!("Investigate failure:\n{}\nPlease repair.", outputs[i % 5])
+                    } else {
+                        format!("Regular task #{i} specification with details about dir{:02}.", i % 20)
+                    };
+                    tx.run(
+                        "INSERT INTO tasks (id, title, spec, priority, state, made_by, result, at, updated) VALUES (?1, ?2, ?3, 1, 'open', 'eva', '', 1000, 1000)",
+                        ((i + 1) as i64, format!("Task {i}"), spec),
+                    )?;
+                }
+
+                // 1 closed workspace + 50 submissions (25 dirty, 25 clean) with detail.output and hub messages + 200 regular chat messages.
+                tx.run(
+                    "INSERT INTO workspaces (id, agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (1, 'ann', 'closed', 6, ?1, ?1, '', '[]', 6000, 6000)",
+                    (t6,),
+                )?;
+                for i in 0..50usize {
+                    let id = (i + 1) as i64;
+                    let (tree, out) = if i < 25 { (dirty_snaps[i], outputs[i % 2]) } else { (clean_snaps[i - 25], outputs[2 + (i % 3)]) };
+                    let mut detail = Map::new();
+                    detail.insert("output".into(), Value::String(out.into()));
+                    tx.run(
+                        "INSERT INTO submissions (id, workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, at, updated)
+                         VALUES (?1, 1, 'ann', '', ?2, 6, ?3, ?2, 'sub', 'why', '', '[]', 0, 'failed', ?4, 6000, 6000)",
+                        (id, tree, t6, serde_json::to_string(&detail)?),
+                    )?;
+                    tx.run(
+                        "INSERT INTO messages (sender, target, text, state, at) VALUES ('', ?1, ?2, 'said', 6000)",
+                        (format!("S{id}"), format!("S{id} failed check\n{out}")),
+                    )?;
+                }
+                for i in 0..200usize {
+                    tx.run(
+                        "INSERT INTO messages (sender, target, text, state, at) VALUES ('ann', 'all', ?1, 'said', 7000)",
+                        (format!("Regular chat message #{i}\nsecond line"),),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn median_ms(samples: &mut [Duration]) -> f64 {
+        samples.sort();
+        samples[samples.len() / 2].as_secs_f64() * 1000.0
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_forget_ahead_and_for_good() {
+        let template_dir = tempfile::tempdir().unwrap();
+        let template_db = template_dir.path().join("hub/projects/bench.db");
+        let t_build = Instant::now();
+        build_bench_db(&template_db);
+        eprintln!("fixture built in {:.1} ms", t_build.elapsed().as_secs_f64() * 1000.0);
+
+        let cmd = Forget { path: "config/new_secret.txt".into(), also: vec![], for_good: false };
+        let cmd_purge = Forget { path: "config/new_secret.txt".into(), also: vec![], for_good: true };
+
+        // 1. Benchmark `ahead` (cold project open, 5 runs).
+        let mut ahead_cold = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let project = Project::open("bench", &template_db).unwrap();
+            let t0 = Instant::now();
+            let (reply, _mark) = ahead(&project, &cmd).unwrap();
+            ahead_cold.push(t0.elapsed());
+            let val = Value::from(reply);
+            assert!(val.to_string().contains("2 contents"), "{val}");
+        }
+
+        // 2. Benchmark `ahead` (warm tree cache, 5 runs).
+        let warm_project = Project::open("bench", &template_db).unwrap();
+        let _ = ahead(&warm_project, &cmd).unwrap();
+        let mut ahead_warm = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let (reply, _mark) = ahead(&warm_project, &cmd).unwrap();
+            ahead_warm.push(t0.elapsed());
+            let val = Value::from(reply);
+            assert!(val.to_string().contains("2 contents"), "{val}");
+        }
+        drop(warm_project);
+
+        // 3. Benchmark `take_out` + `unprint` (fresh DB copy per run, 5 runs).
+        let mut take_out_times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let run_dir = tempfile::tempdir().unwrap();
+            let run_db = run_dir.path().join("hub/projects/bench.db");
+            std::fs::create_dir_all(run_db.parent().unwrap()).unwrap();
+            std::fs::copy(&template_db, &run_db).unwrap();
+            let project = Project::open("bench", &run_db).unwrap();
+            let paths = named(&cmd_purge);
+            let found = project.read(|view| look(view, &paths, Found::default())).unwrap();
+            let at = now();
+            let gone: Vec<Gone> = found.contents().into_iter().flat_map(|hash| found.lives.keys().map(move |path| Gone { hash, path: path.clone(), by: "eva".into(), at })).collect();
+            let refs: Vec<&Gone> = gone.iter().collect();
+            let t0 = Instant::now();
+            project.write(|tx| take_out(tx, &refs, &found.in_git)).unwrap();
+            take_out_times.push(t0.elapsed());
+            assert_eq!(project.read(|view| view.value::<i64>("SELECT count(*) FROM forgotten", ())).unwrap(), Some(4));
+        }
+
+        // 4. Benchmark full `for_good` (fresh DB copy per run, 5 runs).
+        let mut for_good_times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let run_dir = tempfile::tempdir().unwrap();
+            let run_db = run_dir.path().join("hub/projects/bench.db");
+            std::fs::create_dir_all(run_db.parent().unwrap()).unwrap();
+            std::fs::copy(&template_db, &run_db).unwrap();
+            let project = Project::open("bench", &run_db).unwrap();
+            let eva = Caller::person("eva");
+            let ctx = Ctx { project: &project, who: &eva, id: "", late: false };
+            let t0 = Instant::now();
+            let reply = for_good(&ctx, &cmd_purge, |_| true).unwrap();
+            for_good_times.push(t0.elapsed());
+            let val = Value::from(reply);
+            assert!(val.to_string().contains("2 contents"), "{val}");
+        }
+
+        let fmt = |v: &[Duration]| v.iter().map(|d| format!("{:.2}", d.as_secs_f64() * 1000.0)).collect::<Vec<_>>().join(", ");
+        eprintln!("ahead_cold  (ms): [{}] -> median {:.2} ms", fmt(&ahead_cold), median_ms(&mut ahead_cold));
+        eprintln!("ahead_warm  (ms): [{}] -> median {:.2} ms", fmt(&ahead_warm), median_ms(&mut ahead_warm));
+        eprintln!("take_out    (ms): [{}] -> median {:.2} ms", fmt(&take_out_times), median_ms(&mut take_out_times));
+        eprintln!("for_good    (ms): [{}] -> median {:.2} ms", fmt(&for_good_times), median_ms(&mut for_good_times));
+    }
+}
