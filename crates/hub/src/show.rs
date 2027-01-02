@@ -39,7 +39,7 @@ use knujia_code::{Kind, Symbol};
 use knujia_core::commands::Show;
 use knujia_core::diff::{MAX_TEXT, is_text};
 use knujia_core::ids::*;
-use knujia_core::objects::{EMPTY_TREE, Node, Source, diff_trees, find};
+use knujia_core::objects::{EMPTY_TREE, Kind as FileKind, Node, Source, diff_trees, find};
 use knujia_core::reply::{Reply, quoted, render, short, some};
 use knujia_core::sealed::shown;
 use knujia_core::time::ago;
@@ -47,7 +47,7 @@ use knujia_core::wire::Read;
 use knujia_core::{Error, Hash, Result, err, reply};
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -80,8 +80,9 @@ pub fn show(ctx: &Ctx, a: &Show) -> Result<Reply> {
     }
     let (reply, seen, heard) = project.read(|view| {
         let mut look = Look::new(view, ctx.who, a)?;
-        let is_behind = look.fresh.len() == MOST_FRESH;
-        let mut reply = answer(&mut look, what).map_err(|e| if is_behind { e.next(BEHIND) } else { e })?;
+        let answered = answer(&mut look, what);
+        let is_behind = look.is_behind();
+        let mut reply = answered.map_err(|e| if is_behind { e.next(BEHIND) } else { e })?;
         if is_behind {
             reply.put("incomplete", BEHIND);
         }
@@ -113,8 +114,10 @@ struct Look<'a> {
     /// and nothing else.
     closely: bool,
     /// Files that differ from what the index knows: the edits of whose version this is, and what
-    /// landed since. Or as many as one can look at.
-    fresh: Vec<String>,
+    /// landed since. Computed lazily so direct file and web views skip opening the index.
+    fresh: OnceCell<Vec<String>>,
+    /// The tree of `upto` on trunk, cached lazily when `Look` starts from a workspace or submission.
+    trunk: OnceCell<Hash>,
     /// What the agent gets to read of its own files.
     seen: RefCell<Vec<Read>>,
     /// The messages it gets to read.
@@ -129,6 +132,7 @@ struct Look<'a> {
 struct File {
     path: String,
     hash: Hash,
+    sealed: bool,
     text: Arc<[u8]>,
 }
 
@@ -145,12 +149,13 @@ impl File {
 
 impl<'a> Look<'a> {
     fn new(view: &'a View<'a>, who: &'a Caller, a: &Show) -> Result<Look<'a>> {
-        let Version { tree, upto, .. } = version(view, a.at.as_deref().unwrap_or(&who.name))?;
+        let Version { tree, upto, made_in, .. } = version(view, a.at.as_deref().unwrap_or(&who.name))?;
         let (index, versions) = (&view.project.index, &view.versions);
-        let known = index.tree()?;
-        let differ = if view.has(known, true)? { diff_trees(view, known, tree)? } else { vec![] };
-        let fresh = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
-        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, closely: false, fresh, seen: RefCell::default(), heard: RefCell::default(), room: Cell::new(ROOM), visit: None };
+        let trunk = OnceCell::new();
+        if made_in.is_none() {
+            let _ = trunk.set(tree);
+        }
+        let mut look = Look { view, index, versions, who, tree, upto, at: a.at.as_ref().map_or(String::new(), |at| format!(" --at {at}")), within: String::new(), lines: None, closely: false, fresh: OnceCell::new(), trunk, seen: RefCell::default(), heard: RefCell::default(), room: Cell::new(ROOM), visit: None };
         if let Some(path) = a.path.as_deref().filter(|_| a.what.is_some()) {
             let mut clean = path.trim().trim_start_matches("./").trim_matches('/');
             if let Some((path, lines)) = clean.split_once(':').and_then(|(path, which)| Some((path, code::range(which)?))) {
@@ -165,6 +170,28 @@ impl<'a> Look<'a> {
             }
         }
         Ok(look)
+    }
+
+    fn fresh(&self) -> Result<&[String]> {
+        if let Some(fresh) = self.fresh.get() {
+            return Ok(fresh);
+        }
+        let known = self.index.tree()?;
+        let differ = if self.view.has(known, true)? { diff_trees(self.view, known, self.tree)? } else { vec![] };
+        let fresh: Vec<String> = differ.into_iter().filter(|d| d.after.is_some()).map(|d| d.path).take(MOST_FRESH).collect();
+        Ok(self.fresh.get_or_init(|| fresh))
+    }
+
+    fn is_behind(&self) -> bool {
+        self.fresh.get().is_some_and(|fresh| fresh.len() == MOST_FRESH)
+    }
+
+    fn trunk(&self) -> Result<Hash> {
+        if let Some(&tree) = self.trunk.get() {
+            return Ok(tree);
+        }
+        let tree = self.view.value::<Hash>("SELECT tree FROM changes WHERE id = ?1", (self.upto,))?.ok_or_else(|| err!("not_found", "There is no {} in this project.", self.upto).status(404))?;
+        Ok(*self.trunk.get_or_init(|| tree))
     }
 
     fn is_within(&self, path: &str) -> bool {
@@ -192,7 +219,7 @@ impl<'a> Look<'a> {
 
     fn file_in(&self, tree: Hash, path: &str) -> Result<Option<File>> {
         let Some(file) = find(self.view, tree, path)? else { return Ok(None) };
-        Ok(Some(File { path: path.into(), hash: file.hash, text: shown(self.view, file)? }))
+        Ok(Some(File { path: path.into(), hash: file.hash, sealed: file.kind == FileKind::Sealed, text: shown(self.view, file)? }))
     }
 
     /// Whether a file is none of those that take a lot of memory. That is known without reading it.
@@ -212,7 +239,7 @@ impl<'a> Look<'a> {
                 continue;
             }
             left = left.saturating_sub(size);
-            files.push(File { path: path.clone(), hash: file.hash, text: shown(self.view, file)? });
+            files.push(File { path: path.clone(), hash: file.hash, sealed: file.kind == FileKind::Sealed, text: shown(self.view, file)? });
         }
         Ok((files, left_out))
     }
@@ -224,7 +251,7 @@ impl<'a> Look<'a> {
 
     /// The paths of files from the index, and before them those that it doesn't know as they are.
     fn paths(&self, ids: Vec<i64>) -> Result<Vec<String>> {
-        let mut paths = self.fresh.clone();
+        let mut paths = self.fresh()?.to_vec();
         for id in ids {
             paths.extend(self.view.value::<String>("SELECT path FROM paths WHERE id = ?1", (id,))?);
         }
@@ -371,4 +398,46 @@ pub fn one_line(text: &str, most: usize) -> String {
         out.push_str(word);
     }
     short(&out, most)
+}
+
+#[cfg(test)]
+mod lazy_fresh_tests {
+    use super::*;
+    use crate::project::Project;
+    use knujia_core::objects::{Draft, Edits, FileRef};
+
+    #[test]
+    fn direct_file_and_web_views_do_not_compute_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        project
+            .write(|tx| {
+                let mut draft = Draft::new(&**tx);
+                let mut edits = Edits::new();
+                edits.insert("src/a.rs".into(), Some(FileRef { kind: FileKind::File, hash: draft.put_blob(b"pub fn a() {}\n".as_slice()) }));
+                let tree = draft.apply(tx.head()?.tree, &edits)?.tree;
+                tx.put(&tx.pack(draft.new)?)?;
+                tx.add_change(Change { agent: "ann".into(), summary: "add".into(), ..Change::new(ChangeKind::Land, tree) })?;
+                Ok(())
+            })
+            .unwrap();
+        let who = Caller::named("ann");
+        let visit = Visit { who: &who, base: "/p/p", since: None };
+        project
+            .read(|view| {
+                let mut look = Look::by(view, &visit, "src/a.rs", None)?;
+                assert!(look.fresh.get().is_none(), "Look::by should not compute fresh eagerly");
+                assert!(look.trunk.get().is_some(), "Look::by on trunk should know trunk tree without SQL");
+                let _ = answer(&mut look, "src/a.rs")?;
+                assert!(look.fresh.get().is_none(), "direct file answer should not touch fresh");
+                let _ = answer(&mut look, "src/a.rs:1-1")?;
+                assert!(look.fresh.get().is_none(), "direct line range answer should not touch fresh");
+                // Searching / calling paths initializes fresh lazily.
+                let fresh = look.fresh()?;
+                assert_eq!(fresh, ["src/a.rs"]);
+                assert!(look.fresh.get().is_some());
+                Ok(())
+            })
+            .unwrap();
+    }
 }
