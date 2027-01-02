@@ -396,7 +396,7 @@ impl Mirror {
                 objects.blobs.insert(found.hash, found.data);
                 Ok(())
             })?;
-            let mut step = contents.apply(&mut draft, tree, &changes)?;
+            let mut step = contents.apply(&mut draft, tree, &changes, true)?;
             step.tree = give_back(&mut draft, &objects.blobs, tree, step.tree)?;
             Ok::<_, Error>(step)
         };

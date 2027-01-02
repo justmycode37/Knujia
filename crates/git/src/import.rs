@@ -65,7 +65,7 @@ pub fn history<S: Source>(repo: &Path, head: &str, until: &Until, is_for_others:
         let commits = contents.reader.commits(&steps.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())?;
         for ((name, changes), raw) in steps.drain(..).zip(commits) {
             let mut draft = Draft::new(&*store);
-            let step = contents.apply(&mut draft, tree, &changes)?;
+            let step = contents.apply(&mut draft, tree, &changes, false)?;
             goes_on(raw.message.len())?;
             new.trees = draft.new.trees;
             tree = step.tree;
@@ -219,7 +219,8 @@ impl Contents {
     }
 
     /// Applies what a commit changed to a snapshot. Its contents must have been fetched.
-    pub fn apply(&self, draft: &mut Draft, tree: Hash, changes: &[RawChange]) -> Result<Step> {
+    /// Set `track_unseen` when the caller needs `Step::unseen` (for `Mirror::incoming`).
+    pub fn apply(&self, draft: &mut Draft, tree: Hash, changes: &[RawChange], track_unseen: bool) -> Result<Step> {
         let mut edits: Edits = changes
             .iter()
             .filter_map(|c| {
@@ -237,15 +238,17 @@ impl Contents {
             applied.collisions.iter().for_each(|path| _ = edits.remove(path));
         };
         let mut unseen = BTreeMap::new();
-        for c in changes {
-            // Whatever Git has and the snapshot hasn't, before a deletion and after anything else.
-            let at = if c.mode.is_none() { tree } else { after };
-            let seen = match usable(&c.path) {
-                Some(path) => find(draft, at, path)?.is_some(),
-                None => false,
-            };
-            if !seen {
-                unseen.insert(quote(&c.path), c.mode.clone().map(|mode| (mode, c.object.clone())));
+        if track_unseen {
+            for c in changes {
+                // Whatever Git has and the snapshot hasn't, before a deletion and after anything else.
+                let at = if c.mode.is_none() { tree } else { after };
+                let seen = match usable(&c.path) {
+                    Some(path) => find(draft, at, path)?.is_some(),
+                    None => false,
+                };
+                if !seen {
+                    unseen.insert(quote(&c.path), c.mode.clone().map(|mode| (mode, c.object.clone())));
+                }
             }
         }
         Ok(Step { tree: after, unseen })

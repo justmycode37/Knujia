@@ -326,19 +326,20 @@ impl Trees {
                 // Pack enough pairs to fill one `AT_ONCE` batch of uncached tree reads.
                 while pos < level.len() && pos - start < AT_ONCE * 4 {
                     let (_, _, ref before, ref after) = level[pos];
+                    let mut missing_pair = [None; 2];
                     let mut need = 0usize;
                     for opt in [before.as_deref(), after.as_deref()].into_iter().flatten() {
-                        if !self.is_hot_or_promote(opt) && !seen.contains(opt) {
+                        if !self.is_hot_or_promote(opt) && !seen.contains(opt) && !missing_pair[..need].contains(&Some(opt)) {
+                            missing_pair[need] = Some(opt);
                             need += 1;
                         }
                     }
                     if pos > start && to_load.len() + need > AT_ONCE {
                         break;
                     }
-                    for opt in [before.as_deref(), after.as_deref()].into_iter().flatten() {
-                        if !self.is_hot_or_promote(opt) && seen.insert(opt) {
-                            to_load.push(opt.to_string());
-                        }
+                    for opt in missing_pair.into_iter().take(need).flatten() {
+                        seen.insert(opt);
+                        to_load.push(opt.to_string());
                     }
                     pos += 1;
                 }
