@@ -950,3 +950,293 @@ pub fn tell_those_on(tx: &Tx, task: TaskId, from: &str, text: &str) -> Result<()
     let agents: Vec<String> = tx.column("SELECT DISTINCT agent FROM workspaces WHERE task = ?1 AND state = 'active' AND agent <> ?2", (task, from))?;
     talk::update(tx, &agents, task, text, Some(task))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knujia_core::objects::{FileRef, Kind, Source};
+    use knujia_core::Hash;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn open_project() -> (tempfile::TempDir, Arc<Project>) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        (dir, project)
+    }
+
+    fn add_agent(tx: &Tx, name: &str, person: bool) -> Result<()> {
+        tx.run(
+            "INSERT INTO agents (name, person, model, session, at, seen, heard, owner) VALUES (?1, ?2, '', 's', 1, 1, 1, ?3)",
+            (name, person, if person { name } else { "" }),
+        )?;
+        Ok(())
+    }
+
+    fn build_tree(tx: &Tx, base: Hash, files: &[(&str, Option<&[u8]>)]) -> Result<Hash> {
+        let mut draft = Draft::new(&**tx);
+        let mut edits = Edits::new();
+        for (path, data) in files {
+            let file = data.map(|bytes| FileRef { kind: Kind::File, hash: draft.put_blob(bytes) });
+            edits.insert((*path).to_string(), file);
+        }
+        let tree = draft.apply(base, &edits)?.tree;
+        assert!(tx.put(&tx.pack(draft.new)?)?);
+        Ok(tree)
+    }
+
+    fn db_edit_paths(view: &View, w: WorkspaceId) -> BTreeSet<String> {
+        view.column::<String>("SELECT p.path FROM edits e JOIN paths p ON p.id = e.path WHERE e.workspace = ?1", (w,))
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn start_matches_expected_behavior_across_empty_what_named_what_loose_review_and_taken_edits() {
+        let (_dir, proj) = open_project();
+        let (t1, t2, t3, sub_id) = proj
+            .write(|tx| {
+                add_agent(tx, "pat", true)?;
+                add_agent(tx, "ann", false)?;
+                add_agent(tx, "ben", false)?;
+                add_agent(tx, "cid", false)?;
+
+                let base = build_tree(tx, *EMPTY_TREE, &[("a.rs", Some(b"fn a() {}\n")), ("b.rs", Some(b"fn b() {}\n"))])?;
+                let c2 = tx.add_change(Change { summary: "seed".into(), ..Change::new(ChangeKind::Land, base) })?;
+
+                // Person pat has active edits in a.rs (so taken::left_for is non-empty!).
+                let pat_tree = build_tree(tx, base, &[("a.rs", Some(b"fn a() { 1 }\n"))])?;
+                let mut wp = Workspace { base: c2.id, base_tree: base, tree: pat_tree, ..blank(tx, "pat")? };
+                open(tx, &mut wp)?;
+                is_on(tx, &wp)?;
+
+                let t1 = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES ('Fix a.rs', 'touch a.rs', 3, 'open', 'pat', '', 1, 1)", ())?);
+                let t2 = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES ('Fix b.rs', 'touch b.rs', 2, 'open', 'pat', '', 1, 1)", ())?);
+                let t3 = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES ('Fix c.rs', 'touch c.rs', 1, 'open', 'pat', '', 1, 1)", ())?);
+
+                // Open submission by ben for review.
+                let ben_tree = build_tree(tx, base, &[("b.rs", Some(b"fn b() { 2 }\n"))])?;
+                let mut wb = Workspace { task: None, base: c2.id, base_tree: base, tree: ben_tree, ..blank(tx, "ben")? };
+                open(tx, &mut wb)?;
+                let sub_id = SubmissionId(tx.insert(
+                    "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, at, updated)
+                     VALUES (?1, 'ben', '', ?2, ?3, ?4, ?2, 'Improve b', 'Better', '', '[]', 0, 'open', '{}', 1, 1)",
+                    (wb.id, ben_tree, c2.id, base),
+                )?);
+
+                // Loose edits for cid (waiting, not current).
+                let cid_tree = build_tree(tx, base, &[("c.rs", Some(b"fn c() {}\n"))])?;
+                let mut wc = Workspace { base: c2.id, base_tree: base, tree: cid_tree, ..blank(tx, "cid")? };
+                open(tx, &mut wc)?;
+                Ok((t1, t2, t3, sub_id))
+            })
+            .unwrap();
+
+        let ann = Caller::named("ann");
+        let cid = Caller::named("cid");
+        let pat = Caller::person("pat");
+        proj.meet(&ann, true).unwrap();
+        proj.meet(&cid, true).unwrap();
+        proj.meet(&pat, true).unwrap();
+
+        // 1. Person calling start with non-submission fails with for_agents.
+        let pat_ctx = Ctx { project: &proj, who: &pat, id: "", late: false };
+        assert!(start(&pat_ctx, &Start { what: None }).err().is_some_and(|e| e.is("for_agents")));
+
+        // 2. ann calls start(what = None): picks highest-priority task T1; `not_on_trunk` MUST NOT be present!
+        let ann_ctx = Ctx { project: &proj, who: &ann, id: "", late: false };
+        let res_empty = start(&ann_ctx, &Start { what: None }).unwrap();
+        assert_eq!(res_empty.reply.get("task").and_then(|v| v.as_str()), Some("T1 Fix a.rs"));
+        assert!(res_empty.reply.get("not_on_trunk").is_none(), "what=None must omit not_on_trunk: {:?}", res_empty.reply);
+        assert_eq!(proj.read(|v| v.value::<bool>("SELECT goes_on FROM agents WHERE name = 'ann'", ())).unwrap(), Some(true));
+        let _ = t1;
+
+        // 3. ann calls start(what = Some(T2)): `!mine && !what.is_empty()` -> `not_on_trunk` MUST be present!
+        let res_named = start(&ann_ctx, &Start { what: Some(t2.to_string()) }).unwrap();
+        assert!(res_named.reply.get("not_on_trunk").is_some(), "what=Some(T2) must include not_on_trunk: {:?}", res_named.reply);
+        assert_eq!(proj.read(|v| v.value::<bool>("SELECT goes_on FROM agents WHERE name = 'ann'", ())).unwrap(), Some(false));
+
+        // 4. ann calls start(what = Some(T2)) again -> `mine == true` -> `not_on_trunk` omitted!
+        let res_again = start(&ann_ctx, &Start { what: Some(t2.to_string()) }).unwrap();
+        assert!(res_again.reply.get("not_on_trunk").is_none(), "mine=true must omit not_on_trunk: {:?}", res_again.reply);
+
+        // 5. ann calls start(what = Some(S1)) -> review, `!mine && !what.is_empty()` -> `not_on_trunk` present!
+        let res_rev = start(&ann_ctx, &Start { what: Some(sub_id.to_string()) }).unwrap();
+        assert!(res_rev.reply.get("not_on_trunk").is_some(), "named review must include not_on_trunk: {:?}", res_rev.reply);
+
+        // 6. cid calls start(what = None): picks waiting loose edits (`mine == true`).
+        let cid_ctx = Ctx { project: &proj, who: &cid, id: "", late: false };
+        let res_loose = start(&cid_ctx, &Start { what: None }).unwrap();
+        assert!(res_loose.reply.get("edits").is_some(), "cid should resume loose edits: {:?}", res_loose.reply);
+        assert!(res_loose.reply.get("not_on_trunk").is_none());
+
+        // 7. cid claims T3 and verifies describe produces expected results for mine=false vs mine=true.
+        let res_t3 = start(&cid_ctx, &Start { what: Some(t3.to_string()) }).unwrap();
+        assert!(res_t3.reply.get("not_on_trunk").is_some());
+        let cid_w = proj.read(|v| current(v, "cid")).unwrap().unwrap();
+        let desc_mine = proj.read(|v| describe(v, &cid_w, true)).unwrap();
+        let desc_fresh = proj.read(|v| describe(v, &cid_w, false)).unwrap();
+        assert!(desc_mine.get("goes_on_from").is_none());
+        assert!(desc_fresh.get("goes_on_from").is_none());
+    }
+
+    #[test]
+    fn store_and_set_keep_edits_table_exact_across_random_edits_reverts_and_rebases() {
+        const SEED: u64 = 0x50b0_a04c_2027_0102;
+        let (_dir, proj) = open_project();
+        let mut state = SEED;
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let paths: Vec<String> = (0..16).map(|i| format!("src/f_{i:02}.rs")).collect();
+        proj.write(|tx| {
+            add_agent(tx, "ann", false)?;
+            let mut init: Vec<(&str, Option<&[u8]>)> = paths.iter().take(12).map(|p| (p.as_str(), Some(&b"base\n"[..]))).collect();
+            let t0 = build_tree(tx, *EMPTY_TREE, &init)?;
+            let c2 = tx.add_change(Change { summary: "seed".into(), ..Change::new(ChangeKind::Land, t0) })?;
+            let mut w = Workspace { base: c2.id, base_tree: t0, tree: t0, ..blank(tx, "ann")? };
+            open(tx, &mut w)?;
+            assert!(db_edit_paths(tx, w.id).is_empty(), "seed={SEED} fresh open must have empty edits");
+
+            for step in 0..40usize {
+                let before = w.clone();
+                // Occasionally rebase base_tree onto a modified trunk tree.
+                if next() % 3 == 0 {
+                    let mut base_changes = vec![];
+                    for p in &paths {
+                        if next() % 4 == 0 {
+                            let val: Option<&[u8]> = if next() % 2 == 0 { Some(b"trunk_v2\n") } else { None };
+                            base_changes.push((p.as_str(), val));
+                        }
+                    }
+                    w.base_tree = build_tree(tx, w.base_tree, &base_changes)?;
+                    if next() % 5 == 0 {
+                        // Clean rebase (no edits left).
+                        w.tree = w.base_tree;
+                    }
+                }
+                // Apply random edits to w.tree (including reverting some files to base_tree).
+                if next() % 6 != 0 {
+                    let mut changes: Vec<(&str, Option<Vec<u8>>)> = vec![];
+                    for p in &paths {
+                        match next() % 5 {
+                            0 => {
+                                let base_file = find(&**tx, w.base_tree, p)?;
+                                let base_bytes = base_file.map(|f| tx.blob(f.hash)).transpose()?.map(|b| b.to_vec());
+                                changes.push((p.as_str(), base_bytes));
+                            }
+                            1 => changes.push((p.as_str(), Some(format!("edit_{step}_{p}\n").into_bytes()))),
+                            2 => changes.push((p.as_str(), None)),
+                            _ => {}
+                        }
+                    }
+                    let borrowed: Vec<(&str, Option<&[u8]>)> = changes.iter().map(|(p, b)| (*p, b.as_deref())).collect();
+                    w.tree = build_tree(tx, w.tree, &borrowed)?;
+                }
+                store(tx, Some(&before), &mut w, "", false)?;
+                let expected: BTreeSet<String> = edited(tx, &w)?.into_iter().collect();
+                let actual = db_edit_paths(tx, w.id);
+                assert_eq!(actual, expected, "seed={SEED} step={step} edits table drifted");
+            }
+            // Test store(tx, None, ...) full rebuild too.
+            store(tx, None, &mut w, "", false)?;
+            let expected: BTreeSet<String> = edited(tx, &w)?.into_iter().collect();
+            assert_eq!(db_edit_paths(tx, w.id), expected, "seed={SEED} store(None) drifted");
+
+            // Test closed workspace leaves edits empty.
+            close(tx, &w, WorkState::Closed)?;
+            assert!(db_edit_paths(tx, w.id).is_empty());
+            init.clear();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn next_waiting_elsewhere_waits_free_and_sweep_match_all_states() {
+        let (_dir, proj) = open_project();
+        let (w_loose_wait, w_handed, t_open) = proj
+            .write(|tx| {
+                add_agent(tx, "ann", false)?;
+                add_agent(tx, "ben", false)?;
+                let base = build_tree(tx, *EMPTY_TREE, &[("a.txt", Some(b"a\n"))])?;
+                let c2 = tx.add_change(Change { summary: "seed".into(), ..Change::new(ChangeKind::Land, base) })?;
+
+                // ann has a loose workspace with edits (not current).
+                let t_loose = build_tree(tx, base, &[("loose.txt", Some(b"l\n"))])?;
+                let mut w_loose_wait = Workspace { base: c2.id, base_tree: base, tree: t_loose, ..blank(tx, "ann")? };
+                open(tx, &mut w_loose_wait)?;
+
+                // ann has an active task workspace whose final submission is open, with extra unhanded edits.
+                let t_done_soon = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated) VALUES ('Handed', '', 1, 'taken', 'ann', 'pat', '', 1, 1)", ())?);
+                let t_handed = build_tree(tx, base, &[("a.txt", Some(b"handed\n"))])?;
+                let t_after = build_tree(tx, t_handed, &[("extra.txt", Some(b"after\n"))])?;
+                let mut w_handed = Workspace { task: Some(t_done_soon), base: c2.id, base_tree: base, tree: t_after, ..blank(tx, "ann")? };
+                open(tx, &mut w_handed)?;
+                tx.insert(
+                    "INSERT INTO submissions (workspace, agent, model, task, handed, base, base_tree, tree, summary, why, ruled_out, proof, more, state, detail, at, updated)
+                     VALUES (?1, 'ann', '', ?2, ?3, ?4, ?5, ?3, 's', 'w', '', '[]', 0, 'open', '{}', 1, 1)",
+                    (w_handed.id, t_done_soon, t_handed, c2.id, base),
+                )?;
+
+                // ben has an active task workspace without edits (will be swept when ben is offline).
+                let t_open = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated) VALUES ('Ben task', '', 1, 'taken', 'ben', 'pat', '', 1, 1)", ())?);
+                let mut w_ben = Workspace { task: Some(t_open), base: c2.id, base_tree: base, tree: base, ..blank(tx, "ben")? };
+                open(tx, &mut w_ben)?;
+                is_on(tx, &w_ben)?;
+
+                Ok((w_loose_wait, w_handed, t_open))
+            })
+            .unwrap();
+
+        let ann = Caller::named("ann");
+        let ben = Caller::named("ben");
+        proj.meet(&ann, true).unwrap();
+        proj.meet(&ben, true).unwrap();
+
+        proj.read(|view| {
+            // `free`: ann has no unfinished (w_handed has open final submission, w_loose_wait is loose), ben is busy.
+            assert_eq!(free(view)?, vec!["ann".to_string()]);
+            // `waiting_elsewhere` for ann lists both w_handed (unhanded edits) and w_loose_wait.
+            let waiting = waiting_elsewhere(view, "ann")?;
+            assert_eq!(waiting.len(), 2, "{waiting:?}");
+            // `next` for ann picks waiting loose workspace first.
+            match next(view, &ann)? {
+                Some(Next::Mine(w)) => assert_eq!(w.id, w_loose_wait.id),
+                _ => panic!("expected waiting loose workspace"),
+            }
+            // `waits` on untouched ben workspace is None.
+            let w_ben = current(view, "ben")?.unwrap();
+            assert!(waits(view, &w_ben)?.is_none());
+            assert!(waits_elsewhere(view, &w_ben)?.is_none());
+            assert!(waits_elsewhere(view, &w_loose_wait)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+
+        // Close loose workspace -> next for ann should find w_handed (unhanded edits after last_step).
+        proj.write(|tx| close(tx, &w_loose_wait, WorkState::Closed)).unwrap();
+        proj.read(|view| {
+            match next(view, &ann)? {
+                Some(Next::Mine(w)) => assert_eq!(w.id, w_handed.id),
+                _ => panic!("expected workspace with unhanded edits after last_step"),
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // Sweep does nothing while ben is present, then loses ben's task once ben is gone.
+        sweep(&proj).unwrap();
+        assert_eq!(proj.read(|v| v.task(t_open)).unwrap().state, TaskState::Taken);
+        proj.let_pass(crate::team::PATIENCE);
+        proj.meet(&ann, true).unwrap();
+        sweep(&proj).unwrap();
+        assert_eq!(proj.read(|v| v.task(t_open)).unwrap().state, TaskState::Open);
+    }
+}
