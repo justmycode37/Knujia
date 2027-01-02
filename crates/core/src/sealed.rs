@@ -251,12 +251,23 @@ impl Sealed<'_> {
 /// such as `# public: PORT=3000`. The value has to stand there as well: the comment may come from somebody who
 /// waits for the next one. Of several for one name, somebody could be trying which one it is.
 pub(crate) fn said(text: &[u8]) -> HashMap<&[u8], &[u8]> {
-    let parts = parts(text);
-    let real: HashSet<_> = parts.iter().filter_map(|(name, value)| Some((*name, plain(value)?))).filter(|(_, value)| !is_placeholder(value)).collect();
+    said_of(&parts(text))
+}
+
+pub(crate) fn said_of<'a>(parts: &[(&'a [u8], &'a [u8])]) -> HashMap<&'a [u8], &'a [u8]> {
     let mut said = HashMap::<_, HashSet<_>>::new();
     for (name, value) in parts.iter().filter(|(name, _)| *name == COMMENT).filter_map(|(_, line)| public(line)) {
         said.entry(name).or_default().insert(value);
     }
+    if said.is_empty() {
+        return HashMap::new();
+    }
+    let real: HashSet<_> = parts
+        .iter()
+        .filter(|(name, _)| said.contains_key(name))
+        .filter_map(|(name, value)| Some((*name, plain(value)?)))
+        .filter(|(_, value)| !is_placeholder(value))
+        .collect();
     said.into_iter().filter(|(_, values)| values.len() == 1).flat_map(|(name, values)| values.into_iter().map(move |value| (name, value))).filter(|pair| real.contains(pair)).collect()
 }
 
@@ -272,8 +283,12 @@ pub(crate) fn is_open(name: &[u8], value: &[u8], said: &HashMap<&[u8], &[u8]>) -
     let is_said = |(name, value): (&[u8], &[u8])| said.get(name) == Some(&value);
     match name {
         b"" => false,
-        COMMENT => public(value).is_some_and(is_said),
-        name => is_placeholder(value) || plain(value).is_some_and(|value| is_in_browsers(name) || is_said((name, value))),
+        COMMENT => !said.is_empty() && public(value).is_some_and(is_said),
+        name => {
+            is_placeholder(value)
+                || (is_in_browsers(name) && plain(value).is_some())
+                || (!said.is_empty() && plain(value).is_some_and(|value| is_said((name, value))))
+        }
     }
 }
 
@@ -297,8 +312,9 @@ pub fn is_sealed(text: &[u8], before: &[u8]) -> bool {
     fn bare<'a>((name, value): (&'a [u8], &'a [u8])) -> (&'a [u8], &'a [u8]) {
         (name, value.trim_ascii_end())
     }
-    let (said, before): (_, HashSet<_>) = (said(text), parts(before).into_iter().map(bare).collect());
-    parts(text).into_iter().all(|(name, value)| {
+    let (now, before): (_, HashSet<_>) = (parts(text), parts(before).into_iter().map(bare).collect());
+    let said = said_of(&now);
+    now.into_iter().all(|(name, value)| {
         let token = value.strip_prefix(if name == COMMENT { COMMENT } else { b"" }).unwrap_or(value);
         read_token(token).is_some() || is_open(name, value, &said) || before.contains(&bare((name, value)))
     })
@@ -446,10 +462,14 @@ fn read_token(token: &[u8]) -> Option<(&[u8], &[u8])> {
     (sealed.len().is_multiple_of(2) && size > 0 && size.is_multiple_of(BLOCK) && is_hex(key) && is_hex(sealed)).then_some((key, sealed))
 }
 
-/// Copies a text, and `value` writes something else for each value, for each comment, and for each line where
-/// it isn't certain what is a name, because everybody can read those.
-fn rewrite<'a>(text: &'a [u8], mut value: impl FnMut(&'a [u8], &'a [u8], &mut Vec<u8>)) -> Vec<u8> {
-    let (mut out, mut rest) = (vec![], text);
+enum Piece<'a> {
+    Plain(&'a [u8]),
+    Part(&'a [u8], &'a [u8]),
+}
+
+/// Walks a text once, yielding unchanged slices and each value, comment, or uncertain line without copying.
+fn visit<'a>(text: &'a [u8], mut each: impl FnMut(Piece<'a>)) {
+    let mut rest = text;
     // The last line of a key looks like a name without a value, also with the quote that ends it.
     let mut had_name = true;
     let is_end = |first: &[u8]| matches!(first.trim_ascii(), b"" | b"'" | b"\"" | b"`");
@@ -459,33 +479,47 @@ fn rewrite<'a>(text: &'a [u8], mut value: impl FnMut(&'a [u8], &'a [u8], &mut Ve
         let line = &rest[..end_of_line(rest)];
         let mut took = line.len();
         if line.trim_ascii().is_empty() || is_marker(line) {
-            out.extend_from_slice(line);
+            each(Piece::Plain(line));
         } else if is_comment(line) {
-            value(COMMENT, line, &mut out);
+            each(Piece::Part(COMMENT, line));
         } else if let Some((name, first)) = assignment(line).filter(|(_, first)| had_name || !is_end(first)) {
             had_name = true;
             let begin = line.len() - first.len();
             took = begin + size_of_value(&rest[begin..]);
-            out.extend_from_slice(&line[..begin]);
-            value(name, &rest[begin..took], &mut out);
+            each(Piece::Plain(&line[..begin]));
+            each(Piece::Part(name, &rest[begin..took]));
         } else {
             had_name = false;
             took = size_of_value(rest);
-            value(b"", &rest[..took], &mut out);
+            each(Piece::Part(b"", &rest[..took]));
         }
         rest = &rest[took..];
         if let Some(after) = rest.strip_prefix(b"\n") {
-            out.push(b'\n');
+            each(Piece::Plain(b"\n"));
             rest = after;
         }
     }
+}
+
+/// Copies a text, and `value` writes something else for each value, for each comment, and for each line where
+/// it isn't certain what is a name, because everybody can read those.
+fn rewrite<'a>(text: &'a [u8], mut value: impl FnMut(&'a [u8], &'a [u8], &mut Vec<u8>)) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    visit(text, |piece| match piece {
+        Piece::Plain(plain) => out.extend_from_slice(plain),
+        Piece::Part(name, text) => value(name, text, &mut out),
+    });
     out
 }
 
-/// The names in a text with their values, as `rewrite` finds them.
+/// The names in a text with their values, as `rewrite` finds them, without copying the text.
 pub(crate) fn parts(text: &[u8]) -> Vec<(&[u8], &[u8])> {
     let mut parts = vec![];
-    rewrite(text, |name, value, _| parts.push((name, value)));
+    visit(text, |piece| {
+        if let Piece::Part(name, value) = piece {
+            parts.push((name, value));
+        }
+    });
     parts
 }
 
@@ -556,13 +590,14 @@ fn end_of_quote(text: &[u8], start: usize) -> Option<usize> {
 pub fn is_placeholder(value: &[u8]) -> bool {
     const WORDS: [&[u8]; 20] = [b"your", b"api", b"key", b"token", b"secret", b"password", b"id", b"url", b"here", b"client", b"access", b"project", b"user", b"name", b"value", b"host", b"database", b"app", b"the", b"goes"];
     let value = value.trim_ascii();
-    let bare = b"\"'`".iter().find_map(|quote| value.strip_prefix(&[*quote])?.strip_suffix(&[*quote])).unwrap_or(value).to_ascii_lowercase();
-    let is_known = |text: &[u8]| text.split(|c| b" _-".contains(c)).all(|word| WORDS.contains(&word));
-    [STAND_IN, ANEW].contains(&&*bare)
-        || bare.is_empty()
-        || bare.len() > 2 && bare.iter().all(|c| b"x.*".contains(c))
+    let bare = b"\"'`".iter().find_map(|quote| value.strip_prefix(&[*quote])?.strip_suffix(&[*quote])).unwrap_or(value);
+    let is_known = |text: &[u8]| text.split(|c| b" _-".contains(c)).all(|word| WORDS.iter().any(|known| word.eq_ignore_ascii_case(known)));
+    bare.is_empty()
+        || bare.eq_ignore_ascii_case(STAND_IN)
+        || bare.eq_ignore_ascii_case(ANEW)
+        || bare.len() > 2 && bare.iter().all(|c| matches!(c, b'x' | b'X' | b'.' | b'*'))
         || bare.strip_prefix(b"<").and_then(|rest| rest.strip_suffix(b">")).is_some_and(is_known)
-        || bare.strip_prefix(b"your").is_some_and(|rest| !rest.is_empty()) && is_known(&bare)
+        || bare.len() > 4 && bare[..4].eq_ignore_ascii_case(b"your") && is_known(bare)
 }
 
 #[cfg(test)]
