@@ -240,7 +240,16 @@ fn not_landed(why: &str, w: &Workspace) -> Reply {
 /// Whether other work is before this one. What still needs a review isn't: it may take long.
 fn somebody_waits(view: &View, w: &Workspace) -> Result<bool> {
     let others: Vec<Submission> = view.all("WHERE state = 'open' AND workspace <> ?1", (w.id,))?;
-    others.iter().try_fold(false, |found, s| Ok(found || reviews::approved(view, s)?))
+    if others.is_empty() {
+        return Ok(false);
+    }
+    let mut review_ctx = reviews::ReviewContext::new(view);
+    for s in &others {
+        if review_ctx.approved(view, s)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub struct Words {
@@ -866,6 +875,7 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &[Wanted]) -> Re
     // Trunk may fail for one person and pass for another. That one goes on.
     let is_held = |person: &str| fails.as_ref().map_or(Ok(false), |check| Ok::<_, knujia_core::Error>(!checking::passes_for(view, check, trunk, person)?));
     let tried = checking::tried(view)?;
+    let mut review_ctx = reviews::ReviewContext::new(view);
     let mut line: Vec<Step> = vec![];
     let (mut jobs, mut alone) = (vec![], vec![]);
     // Of each work all steps so far, and whether trunk passes with them. `None` if the last one has to
@@ -899,11 +909,11 @@ fn look(view: &View, draft: &mut Draft, head: &Change, running: &[Wanted]) -> Re
         };
         if matches!(verdict, Verdict::Passed) {
             let fewer = checking::fewer(view, draft, onto, step.tree, false)?;
-            if reviews::is_new(view, &s, &fewer)? {
+            if review_ctx.is_new(view, &s, &fewer)? {
                 return Ok(Next::Do(Act::Fewer(Box::new(s), fewer)));
             }
         }
-        let may_land = reviews::approved(view, &s)? && before.is_none_or(|id| line.iter().any(|step| step.s.id == id));
+        let may_land = review_ctx.approved(view, &s)? && before.is_none_or(|id| line.iter().any(|step| step.s.id == id));
         steps.insert(s.workspace, Some((own.clone(), matches!(verdict, Verdict::Passed))));
         let held = is_held(&person)?;
         match verdict {
@@ -1180,8 +1190,9 @@ fn perform(tx: &Tx, basis: &Basis, act: Act) -> Result<bool> {
             }
         }
         Act::Land(steps) => {
+            let mut review_ctx = reviews::ReviewContext::new(tx);
             for step in &steps {
-                if !holds(&step.s)? || !reviews::approved(tx, &step.s)? {
+                if !holds(&step.s)? || !review_ctx.approved(tx, &step.s)? {
                     return Ok(false);
                 }
             }
@@ -1882,10 +1893,10 @@ mod tests {
             assert!(!jobs.is_empty());
         });
 
-        // 3. reviews::approved across 20 open submissions with 50 online agents (both approvals=1 and approvals=0+weaker).
+        // 3. reviews::approved vs ReviewContext::approved across 20 open submissions with 50 online agents.
         let open_subs: Vec<Submission> = q.project.read(|view| view.all("WHERE state = 'open' ORDER BY id", ())).unwrap();
         assert_eq!(open_subs.len(), 20);
-        let (rev_med, rev_runs) = time_5(|| {
+        let (rev_single_med, rev_single_runs) = time_5(|| {
             q.project
                 .read(|view| {
                     let mut count = 0usize;
@@ -1899,8 +1910,23 @@ mod tests {
                 })
                 .unwrap();
         });
+        let (rev_ctx_med, rev_ctx_runs) = time_5(|| {
+            q.project
+                .read(|view| {
+                    let mut ctx = reviews::ReviewContext::new(view);
+                    let mut count = 0usize;
+                    for s in &open_subs {
+                        if ctx.approved(view, s)? {
+                            count += 1;
+                        }
+                    }
+                    assert_eq!(count, 18);
+                    Ok(())
+                })
+                .unwrap();
+        });
 
-        // Also benchmark with approvals=0 and all 20 submissions marked WEAKER (forces Judges/here(view)/people()).
+        // Also benchmark with approvals=0 and all 20 submissions marked WEAKER (forces team/people lookup).
         let weaker_subs: Vec<Submission> = open_subs
             .iter()
             .cloned()
@@ -1910,7 +1936,7 @@ mod tests {
             })
             .collect();
         q.project.set_policy(Policy { checks: q.project.policy().checks.clone(), approvals: 0, mirror: None }).unwrap();
-        let (rev_weaker_med, rev_weaker_runs) = time_5(|| {
+        let (rev_weaker_single_med, rev_weaker_single_runs) = time_5(|| {
             q.project
                 .read(|view| {
                     let mut count = 0usize;
@@ -1924,11 +1950,28 @@ mod tests {
                 })
                 .unwrap();
         });
+        let (rev_weaker_ctx_med, rev_weaker_ctx_runs) = time_5(|| {
+            q.project
+                .read(|view| {
+                    let mut ctx = reviews::ReviewContext::new(view);
+                    let mut count = 0usize;
+                    for s in &weaker_subs {
+                        if ctx.approved(view, s)? {
+                            count += 1;
+                        }
+                    }
+                    assert_eq!(count, 18);
+                    Ok(())
+                })
+                .unwrap();
+        });
 
         println!("=== bench_landing_look_queue (median of 5) ===");
-        println!("look_20_open_submissions_bisecting: {:>8.3} ms  (runs: {:?})", look_med.as_secs_f64() * 1000.0, look_runs);
-        println!("advance_idle_steady_state:          {:>8.3} ms  (runs: {:?})", adv_med.as_secs_f64() * 1000.0, adv_runs);
-        println!("reviews_approved_20_submissions:    {:>8.3} ms  (runs: {:?})", rev_med.as_secs_f64() * 1000.0, rev_runs);
-        println!("reviews_approved_20_weaker:         {:>8.3} ms  (runs: {:?})", rev_weaker_med.as_secs_f64() * 1000.0, rev_weaker_runs);
+        println!("look_20_open_submissions_bisecting:         {:>8.3} ms  (runs: {:?})", look_med.as_secs_f64() * 1000.0, look_runs);
+        println!("advance_idle_steady_state:                  {:>8.3} ms  (runs: {:?})", adv_med.as_secs_f64() * 1000.0, adv_runs);
+        println!("reviews_approved_20_submissions (single):   {:>8.3} ms  (runs: {:?})", rev_single_med.as_secs_f64() * 1000.0, rev_single_runs);
+        println!("reviews_approved_20_submissions (ctx):      {:>8.3} ms  (runs: {:?})", rev_ctx_med.as_secs_f64() * 1000.0, rev_ctx_runs);
+        println!("reviews_approved_20_weaker (single):        {:>8.3} ms  (runs: {:?})", rev_weaker_single_med.as_secs_f64() * 1000.0, rev_weaker_single_runs);
+        println!("reviews_approved_20_weaker (ctx):           {:>8.3} ms  (runs: {:?})", rev_weaker_ctx_med.as_secs_f64() * 1000.0, rev_weaker_ctx_runs);
     }
 }

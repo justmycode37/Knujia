@@ -10,6 +10,7 @@ use crate::{Topic, called, chat, checking, landing, merging, models, taken, talk
 use knujia_core::commands::{Review, Verdict};
 use knujia_core::ids::{ChangeId, SubmissionId, WorkspaceId};
 use knujia_core::objects::{Delta, Draft, FileRef, Source, diff_trees, find};
+use knujia_core::policy::Policy;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
 use knujia_core::{Error, Hash, Result, err, reply};
@@ -75,33 +76,204 @@ fn person_of(a: &Agent) -> &str {
     if a.person { &a.name } else { &a.owner }
 }
 
+fn host_in(people: &[String], who: &str) -> Option<String> {
+    let (owner, guests) = people.split_first()?;
+    guests.iter().any(|guest| guest == who).then(|| owner.clone())
+}
+
 /// Whose project it is, if this is the work of somebody whom they have let in, or of an agent of theirs.
 pub(crate) fn host(view: &View, s: &Submission) -> Result<Option<String>> {
     let Some(author) = called::maker(view, &s.agent, &s.detail)? else { return Ok(None) };
-    let mut people = view.project.people()?.into_iter();
-    let owner = people.next();
-    Ok(owner.filter(|_| people.any(|guest| guest == person_of(&author))))
+    Ok(host_in(&view.project.people()?, person_of(&author)))
 }
 
-impl Judges {
-    fn of(view: &View, s: &Submission) -> Result<Judges> {
-        Judges::among(view, &here(view)?, s)
+/// Cached team, project membership, agents, and open approvals for checking many submissions within
+/// one [`View`]. Built once per queue pass or listing so `agents` and `hub.db` are queried at most once.
+pub(crate) struct ReviewContext {
+    policy: Arc<Policy>,
+    people: Option<Vec<String>>,
+    team: Option<Vec<Agent>>,
+    agents: HashMap<String, Option<Agent>>,
+    open_approvals: Option<HashMap<SubmissionId, Vec<String>>>,
+    batch: bool,
+}
+
+impl ReviewContext {
+    pub(crate) fn new(view: &View) -> ReviewContext {
+        ReviewContext { policy: view.project.policy(), people: None, team: None, agents: HashMap::new(), open_approvals: None, batch: true }
     }
 
-    fn among(view: &View, team: &[Agent], s: &Submission) -> Result<Judges> {
+    fn single(view: &View) -> ReviewContext {
+        ReviewContext { batch: false, ..ReviewContext::new(view) }
+    }
+
+    fn people(&mut self, view: &View) -> Result<&[String]> {
+        if self.people.is_none() {
+            self.people = Some(view.project.people()?);
+        }
+        Ok(self.people.as_deref().unwrap_or(&[]))
+    }
+
+    fn agent(&mut self, view: &View, name: &str) -> Result<Option<&Agent>> {
+        if !self.agents.contains_key(name) {
+            let found = view.agent(name)?;
+            self.agents.insert(name.into(), found);
+        }
+        Ok(self.agents.get(name).and_then(Option::as_ref))
+    }
+
+    fn ensure_team(&mut self, view: &View) -> Result<()> {
+        if self.team.is_none() {
+            let all: Vec<Agent> = view.all("WHERE NOT person", ())?;
+            let mut team = Vec::with_capacity(all.len());
+            for a in all {
+                if view.project.is_here(&a.name) {
+                    self.agents.entry(a.name.clone()).or_insert_with(|| Some(a.clone()));
+                    team.push(a);
+                } else {
+                    self.agents.entry(a.name.clone()).or_insert(Some(a));
+                }
+            }
+            self.team = Some(team);
+        }
+        Ok(())
+    }
+
+    fn ensure_open_approvals(&mut self, view: &View) -> Result<()> {
+        if self.open_approvals.is_none() {
+            let rows: Vec<(SubmissionId, String)> = view.rows(
+                "SELECT r.submission, r.agent FROM submissions s JOIN reviews r ON r.submission = s.id WHERE s.state = 'open' AND r.verdict = ?1 ORDER BY r.submission, r.agent",
+                (Verdict::Approve,),
+            )?;
+            let mut map: HashMap<SubmissionId, Vec<String>> = HashMap::new();
+            for (id, agent) in rows {
+                map.entry(id).or_default().push(agent);
+            }
+            self.open_approvals = Some(map);
+        }
+        Ok(())
+    }
+
+    fn approver_names(&mut self, view: &View, s: &Submission, skip: &str) -> Result<Vec<String>> {
+        if self.batch && s.state == Landing::Open {
+            self.ensure_open_approvals(view)?;
+            return Ok(self
+                .open_approvals
+                .as_ref()
+                .and_then(|map| map.get(&s.id))
+                .map(|names| names.iter().filter(|name| name.as_str() != skip).cloned().collect())
+                .unwrap_or_default());
+        }
+        view.column("SELECT agent FROM reviews WHERE submission = ?1 AND verdict = ?2 AND agent <> ?3 ORDER BY agent", (s.id, Verdict::Approve, skip))
+    }
+
+    fn ensure_agents(&mut self, view: &View, names: &[String]) -> Result<()> {
+        for name in names {
+            if !self.agents.contains_key(name.as_str()) {
+                let found = view.agent(name)?;
+                self.agents.insert(name.clone(), found);
+            }
+        }
+        Ok(())
+    }
+
+    fn given_by(&mut self, view: &View, s: &Submission) -> Result<Vec<Agent>> {
+        let names = self.approver_names(view, s, &s.agent)?;
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        self.ensure_agents(view, &names)?;
+        Ok(names.iter().filter_map(|name| self.agents.get(name).and_then(Option::as_ref).cloned()).collect())
+    }
+
+    /// How many non-author approvals `s` has. `None` if a person is among them.
+    fn approval_count(&mut self, view: &View, s: &Submission) -> Result<Option<usize>> {
+        let names = self.approver_names(view, s, &s.agent)?;
+        if names.is_empty() {
+            return Ok(Some(0));
+        }
+        self.ensure_agents(view, &names)?;
+        let given: Vec<&Agent> = names.iter().filter_map(|name| self.agents.get(name).and_then(Option::as_ref)).collect();
+        Ok((!given.iter().any(|a| a.person)).then(|| count_refs(&given)))
+    }
+
+    fn writers_of(&mut self, view: &View, s: &Submission) -> Result<Vec<Agent>> {
+        let Some(names) = writer_names(s) else { return Ok(vec![]) };
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut seen = HashSet::with_capacity(names.len());
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if seen.insert(name) && let Some(agent) = self.agent(view, name)? {
+                out.push(agent.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn unseen(&mut self, view: &View, s: &Submission) -> Result<Option<String>> {
+        let Some(by) = s.detail.get(ADDED).and_then(|all| all.as_array()?.last()?.get("by")?.as_str()) else { return Ok(None) };
+        let theirs = self.agent(view, by)?.map(|a| a.session.clone()).unwrap_or_default();
+        let others = self.approver_names(view, s, by)?;
+        if theirs.is_empty() {
+            return Ok(others.is_empty().then(|| by.into()));
+        }
+        self.ensure_agents(view, &others)?;
+        for name in &others {
+            if self.agents.get(name).and_then(Option::as_ref).map_or("", |a| &*a.session) != theirs {
+                return Ok(None);
+            }
+        }
+        Ok(Some(by.into()))
+    }
+
+    pub(crate) fn host(&mut self, view: &View, s: &Submission) -> Result<Option<String>> {
+        if s.detail.contains_key("origin") || self.people(view)?.len() <= 1 {
+            return Ok(None);
+        }
+        let Some(who) = self.agent(view, &s.agent)?.map(|a| person_of(a).to_string()) else { return Ok(None) };
+        Ok(host_in(self.people(view)?, &who))
+    }
+
+    fn by_person(&mut self, view: &View, s: &Submission) -> Result<bool> {
+        if s.detail.contains_key("origin") {
+            return Ok(false);
+        }
+        let Some(who) = self.agent(view, &s.agent)?.filter(|a| a.person).map(|a| person_of(a).to_string()) else {
+            return Ok(false);
+        };
+        Ok(host_in(self.people(view)?, &who).is_none())
+    }
+
+    fn needs_none(&mut self, view: &View, s: &Submission) -> Result<bool> {
+        Ok(self.policy.approvals == 0 && !s.detail.contains_key(WEAKER) || self.by_person(view, s)?)
+    }
+
+    pub(crate) fn is_new(&mut self, view: &View, s: &Submission, fewer: &[String]) -> Result<bool> {
+        Ok(!fewer.is_empty() && !knows_fewer(s) && !self.by_person(view, s)?)
+    }
+
+    fn judges(&mut self, view: &View, s: &Submission) -> Result<Judges> {
+        self.ensure_team(view)?;
         let is_pushed = s.detail.contains_key("origin");
         // It stays what it was handed in with, whatever they name later.
         let named = |a: Agent| if s.model.is_empty() { a } else { Agent { model: s.model.clone(), ..a } };
-        let author = view.agent(&s.agent)?.filter(|_| !is_pushed).map(named);
+        let author = if is_pushed { None } else { self.agent(view, &s.agent)?.cloned().map(named) };
+        let writers = self.writers_of(view, s)?;
+        let given = self.given_by(view, s)?;
+        let host = self.host(view, s)?;
+        let unseen = self.unseen(view, s)?;
+        let team = self.team.as_deref().unwrap_or(&[]);
         let mut judges = Judges {
-            writers: view.all("WHERE name IN (SELECT value FROM json_each(?1))", (Json(names(s)),))?,
-            given: given_by(view, s)?,
+            writers,
+            given,
             here: vec![],
-            host: host(view, s)?,
+            host,
             are_others: false,
             is_alone: team.iter().all(|a| author.as_ref().map_or(a.name == s.agent, |author| is_one(a, author))),
             author_is_here: !is_pushed && team.iter().any(|a| a.name == s.agent),
-            unseen: unseen(view, s)?,
+            unseen,
             author,
         };
         let may: Vec<&Agent> = team.iter().filter(|a| a.name != s.agent && judges.wrote(a).is_none()).collect();
@@ -110,6 +282,56 @@ impl Judges {
         let here = if are_others || judges.host.is_some() { others } else { may }.into_iter().cloned().collect();
         (judges.are_others, judges.here) = (are_others, here);
         Ok(judges)
+    }
+
+    fn unfit(&mut self, view: &View, judges: &Judges, who: &Caller) -> Result<Option<Unfit>> {
+        Ok(self.agent(view, &who.name)?.and_then(|mine| judges.unfit_agent(mine)))
+    }
+
+    pub(crate) fn approved(&mut self, view: &View, s: &Submission) -> Result<bool> {
+        let approvals = self.policy.approvals as usize;
+        let weaker = s.detail.contains_key(WEAKER);
+        if approvals == 0 && !weaker {
+            return Ok(true);
+        }
+        if self.by_person(view, s)? {
+            return Ok(true);
+        }
+        if approvals > 0 {
+            let Some(given) = self.approval_count(view, s)? else { return Ok(true) };
+            return Ok(given >= approvals && self.unseen(view, s)?.is_none());
+        }
+        // approvals == 0 && weaker: check wanted = (host.is_some() || !is_alone) without cloning `team`.
+        let is_pushed = s.detail.contains_key("origin");
+        let has_host = self.host(view, s)?.is_some();
+        self.ensure_team(view)?;
+        if !is_pushed && !self.agents.contains_key(&s.agent) {
+            let found = view.agent(&s.agent)?;
+            self.agents.insert(s.agent.clone(), found);
+        }
+        let author = (!is_pushed).then(|| self.agents.get(&s.agent).and_then(Option::as_ref)).flatten();
+        let team = self.team.as_deref().unwrap_or(&[]);
+        let is_alone = team.iter().all(|a| author.map_or(a.name == s.agent, |author| is_one(a, author)));
+        let author_is_here = !is_pushed && team.iter().any(|a| a.name == s.agent);
+        let Some(given) = self.approval_count(view, s)? else { return Ok(true) };
+        if !has_host && is_alone {
+            return Ok(true);
+        }
+        if given == 0 {
+            return Ok(false);
+        }
+        let Some(by) = self.unseen(view, s)? else { return Ok(true) };
+        if author_is_here {
+            return Ok(false);
+        }
+        let judges = self.judges(view, s)?;
+        Ok(judges.here.iter().all(|a| a.name == by))
+    }
+}
+
+impl Judges {
+    fn of(view: &View, s: &Submission) -> Result<Judges> {
+        ReviewContext::single(view).judges(view, s)
     }
 
     /// Whom this one is or talks as, of those who have written it.
@@ -128,29 +350,27 @@ impl Judges {
     }
 
     fn unfit(&self, view: &View, who: &Caller) -> Result<Option<Unfit>> {
-        let Some(mine) = view.agent(&who.name)? else { return Ok(None) };
-        let host = self.host.as_ref().filter(|_| self.author.as_ref().is_some_and(|author| !is_other(&mine, author, true)));
+        Ok(view.agent(&who.name)?.and_then(|mine| self.unfit_agent(&mine)))
+    }
+
+    fn unfit_agent(&self, mine: &Agent) -> Option<Unfit> {
+        let host = self.host.as_ref().filter(|_| self.author.as_ref().is_some_and(|author| !is_other(mine, author, true)));
         if mine.person && host.is_none() {
-            return Ok(None);
+            return None;
         }
-        Ok(match (self.wrote(&mine), &self.author) {
+        match (self.wrote(mine), &self.author) {
             // What a reviewer has added isn't their own.
             (_, Some(author)) if author.name == mine.name => self.unseen.is_none().then_some(Unfit::Author),
             (Some(wrote), _) => Some(Unfit::Wrote(wrote.name.clone())),
-            _ if let Some(said) = self.given.iter().find(|a| a.name != mine.name && is_one(a, &mine)) => Some(Unfit::Said(said.name.clone())),
-            _ if let Some(host) = host => Some(Unfit::Guests { guest: person_of(&mine).into(), host: host.clone() }),
-            (None, Some(author)) if self.are_others && !is_other(&mine, author, false) => {
-                let runs_on = if mine.model.is_empty() { mine.program } else { mine.model };
+            _ if let Some(said) = self.given.iter().find(|a| a.name != mine.name && is_one(a, mine)) => Some(Unfit::Said(said.name.clone())),
+            _ if let Some(host) = host => Some(Unfit::Guests { guest: person_of(mine).into(), host: host.clone() }),
+            (None, Some(author)) if self.are_others && !is_other(mine, author, false) => {
+                let runs_on = if mine.model.is_empty() { mine.program.clone() } else { mine.model.clone() };
                 Some(Unfit::Alike { mine: runs_on, author: author.name.clone(), theirs: author.model.clone() })
             }
             _ => None,
-        })
+        }
     }
-}
-
-/// The agents who are here.
-fn here(view: &View) -> Result<Vec<Agent>> {
-    Ok(view.all::<Agent>("WHERE NOT person", ())?.into_iter().filter(|a| view.project.is_here(&a.name)).collect())
 }
 
 /// Who else has written something in it, by name. What is proposed to its author after that isn't in it.
@@ -169,7 +389,11 @@ pub fn note_writers(tx: &Tx, s: &mut Submission, w: &Workspace, edits: [Hash; 2]
 }
 
 fn names(s: &Submission) -> Vec<String> {
-    s.detail.get(WRITERS).and_then(|all| serde_json::from_value(all.clone()).ok()).unwrap_or_default()
+    writer_names(s).unwrap_or_default().into_iter().map(String::from).collect()
+}
+
+fn writer_names(s: &Submission) -> Option<Vec<&str>> {
+    s.detail.get(WRITERS)?.as_array()?.iter().map(Value::as_str).collect()
 }
 
 /// Whoever else has written something in these edits. Wherever edits of others get into some work, [`taken::along`]
@@ -278,8 +502,8 @@ impl Unfit {
 /// How many approvals it needs. Whoever makes the checks weaker needs one in any project, if anybody
 /// is here but the author. If all of those have written something in it, it waits for somebody else, and a
 /// guest's work always does.
-fn wanted(view: &View, s: &Submission, judges: &Judges) -> usize {
-    let wanted = view.project.policy().approvals as usize;
+fn wanted_with(policy: &Policy, s: &Submission, judges: &Judges) -> usize {
+    let wanted = policy.approvals as usize;
     if wanted > 0 || !s.detail.contains_key(WEAKER) {
         return wanted;
     }
@@ -288,19 +512,20 @@ fn wanted(view: &View, s: &Submission, judges: &Judges) -> usize {
 
 /// Whether it has all the approvals that it needs. The word of a person is enough.
 pub fn approved(view: &View, s: &Submission) -> Result<bool> {
-    Ok(needs_none(view, s)? || approved_by(view, s, &Judges::of(view, s)?)?)
+    ReviewContext::single(view).approved(view, s)
 }
 
 /// What is still missing, for whoever asks why it waits.
 pub fn gate(view: &View, s: &Submission) -> Result<Option<String>> {
-    if needs_none(view, s)? {
+    let mut ctx = ReviewContext::single(view);
+    if ctx.needs_none(view, s)? {
         return Ok(None);
     }
-    let judges = Judges::of(view, s)?;
-    if approved_by(view, s, &judges)? {
+    let judges = ctx.judges(view, s)?;
+    if approved_by_policy(&ctx.policy, s, &judges) {
         return Ok(None);
     }
-    let is_for_author = is_for_author(view, s, &judges)?;
+    let is_for_author = is_for_author_with(&ctx.policy, s, &judges);
     if let Some(host) = judges.host.as_ref().filter(|_| !is_for_author) {
         return Ok(Some(format!("a review by somebody of another person: {host} has been asked")));
     }
@@ -308,28 +533,23 @@ pub fn gate(view: &View, s: &Submission) -> Result<Option<String>> {
     Ok(Some(if is_anybody_left { "a review" } else { "a review, and nobody here can give it: it counts from a person, or from an agent who hasn't written any of it" }.into()))
 }
 
-fn needs_none(view: &View, s: &Submission) -> Result<bool> {
-    Ok(view.project.policy().approvals == 0 && !s.detail.contains_key(WEAKER) || by_person(view, s)?)
-}
-
-fn approved_by(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
-    let wanted = wanted(view, s, judges);
-    let Some(given) = judges.approvals() else { return Ok(true) };
+fn approved_by_policy(policy: &Policy, s: &Submission, judges: &Judges) -> bool {
+    let wanted = wanted_with(policy, s, judges);
+    let Some(given) = judges.approvals() else { return true };
     // Where only weaker checks need a yes, nobody waits for somebody who isn't there.
-    let is_seen = |by: &String| view.project.policy().approvals == 0 && !judges.author_is_here && judges.here.iter().all(|a| a.name == *by);
-    Ok(wanted == 0 || given >= wanted && judges.unseen.as_ref().is_none_or(is_seen))
+    let is_seen = |by: &String| policy.approvals == 0 && !judges.author_is_here && judges.here.iter().all(|a| a.name == *by);
+    wanted == 0 || given >= wanted && judges.unseen.as_ref().is_none_or(is_seen)
 }
 
 /// Whether only the author's yes to what a reviewer has changed is missing. As long as it needs another
 /// review anyway, that one is for all of it.
 fn is_for_author(view: &View, s: &Submission, judges: &Judges) -> Result<bool> {
-    let wanted = wanted(view, s, judges);
-    Ok(judges.unseen.is_some() && judges.author_is_here && judges.approvals().is_none_or(|given| given >= wanted))
+    Ok(is_for_author_with(&view.project.policy(), s, judges))
 }
 
-/// Who has said yes, except for the author.
-fn given_by(view: &View, s: &Submission) -> Result<Vec<Agent>> {
-    view.all("WHERE name IN (SELECT agent FROM reviews WHERE submission = ?1 AND verdict = ?2) AND name <> ?3", (s.id, Verdict::Approve, &s.agent))
+fn is_for_author_with(policy: &Policy, s: &Submission, judges: &Judges) -> bool {
+    let wanted = wanted_with(policy, s, judges);
+    judges.unseen.is_some() && judges.author_is_here && judges.approvals().is_none_or(|given| given >= wanted)
 }
 
 /// How many they are, by conversation.
@@ -337,15 +557,20 @@ fn count(all: &[Agent]) -> usize {
     all.iter().enumerate().filter(|(i, a)| !all[..*i].iter().any(|b| is_one(a, b))).count()
 }
 
+fn count_refs(all: &[&Agent]) -> usize {
+    all.iter().enumerate().filter(|(i, a)| !all[..*i].iter().any(|b| is_one(a, b))).count()
+}
+
 /// A person has made it, and no guest.
 fn by_person(view: &View, s: &Submission) -> Result<bool> {
-    Ok(called::maker(view, &s.agent, &s.detail)?.is_some_and(|a| a.person) && host(view, s)?.is_none())
+    ReviewContext::single(view).by_person(view, s)
 }
 
 /// Nobody of the guest's own can say yes, so the host hears of it, by the first of their agents who does something.
 pub fn ask_host(tx: &Tx, s: &Submission) -> Result<()> {
-    let Some(host) = host(tx, s)? else { return Ok(()) };
-    if approved(tx, s)? {
+    let mut ctx = ReviewContext::single(tx);
+    let Some(host) = ctx.host(tx, s)? else { return Ok(()) };
+    if ctx.approved(tx, s)? {
         return Ok(());
     }
     let text = format!("{} \"{}\" by {} is a guest's work and waits for a yes of yours: start {} gives it to an agent.", s.id, short(&s.summary, 80), s.agent, s.id);
@@ -355,7 +580,20 @@ pub fn ask_host(tx: &Tx, s: &Submission) -> Result<()> {
 /// What guests have handed in and somebody of the project has to look at.
 pub fn of_guests(view: &View) -> Result<Vec<Submission>> {
     let open = view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())?;
-    open.into_iter().filter_map(|s| host(view, &s).and_then(|host| Ok(host.is_some() && !approved(view, &s)?)).map(|waits| waits.then_some(s)).transpose()).collect()
+    if open.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut ctx = ReviewContext::new(view);
+    if ctx.people(view)?.len() <= 1 {
+        return Ok(vec![]);
+    }
+    let mut out = vec![];
+    for s in open {
+        if ctx.host(view, &s)?.is_some() && !ctx.approved(view, &s)? {
+            out.push(s);
+        }
+    }
+    Ok(out)
 }
 
 fn is_person(view: &View, name: &str) -> Result<bool> {
@@ -364,17 +602,17 @@ fn is_person(view: &View, name: &str) -> Result<bool> {
 
 /// The oldest submission that waits for a review which this agent may give.
 pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
-    let mut team = None;
-    for s in view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())? {
-        if needs_none(view, &s)? || all(view, s.id)?.iter().any(|r| r.agent == who.name) {
+    let open = view.all::<Submission>("WHERE state = 'open' ORDER BY id", ())?;
+    if open.is_empty() {
+        return Ok(None);
+    }
+    let mut ctx = ReviewContext::new(view);
+    for s in open {
+        if ctx.needs_none(view, &s)? || view.value::<i64>("SELECT 1 FROM reviews WHERE submission = ?1 AND agent = ?2", (s.id, &who.name))?.is_some() {
             continue;
         }
-        let team = match &mut team {
-            Some(team) => team,
-            none => none.insert(here(view)?),
-        };
-        let judges = Judges::among(view, team, &s)?;
-        if judges.unfit(view, who)?.is_some() || approved_by(view, &s, &judges)? {
+        let judges = ctx.judges(view, &s)?;
+        if ctx.unfit(view, &judges, who)?.is_some() || approved_by_policy(&ctx.policy, &s, &judges) {
             continue;
         }
         let mut reviewers = judges.given.clone();
@@ -382,15 +620,17 @@ pub fn next(view: &View, who: &Caller) -> Result<Option<SubmissionId>> {
         // Whoever has gone silent, or does something else, isn't at it any more.
         for name in view.column::<String>("SELECT agent FROM workspaces WHERE review = ?1 AND id IN (SELECT workspace FROM agents)", (s.id,))? {
             unseen &= judges.unseen.as_ref() == Some(&name);
-            reviewers.extend(view.agent(&name)?.filter(|a| a.name != s.agent));
+            if name != s.agent && let Some(agent) = ctx.agent(view, &name)? {
+                reviewers.push(agent.clone());
+            }
         }
         if who.name == s.agent {
-            if unseen && is_for_author(view, &s, &judges)? {
+            if unseen && is_for_author_with(&ctx.policy, &s, &judges) {
                 return Ok(Some(s.id));
             }
             continue;
         }
-        if unseen && !judges.author_is_here || count(&reviewers) < wanted(view, &s, &judges) {
+        if unseen && !judges.author_is_here || count(&reviewers) < wanted_with(&ctx.policy, &s, &judges) {
             return Ok(Some(s.id));
         }
     }
@@ -513,11 +753,6 @@ pub fn read(source: &dyn Source, tree: Hash, path: &str) -> Result<Option<Vec<u8
         Some(file) if source.size(file.hash)? <= knujia_code::MAX_TEXT as u64 => Ok(Some(source.blob(file.hash)?.to_vec())),
         _ => Ok(None),
     }
-}
-
-/// Whether somebody still has to hear that fewer tests ran on this.
-pub fn is_new(view: &View, s: &Submission, fewer: &[String]) -> Result<bool> {
-    Ok(!fewer.is_empty() && !knows_fewer(s) && !by_person(view, s)?)
 }
 
 /// Whether an agent has repaired something in it as a reviewer.
@@ -1068,10 +1303,11 @@ mod tests {
                 assert_eq!(hosts[3].as_deref(), Some("pat"));
                 assert_eq!(hosts[4], None);
                 assert!(of_guests(view)?.is_empty());
-                assert!(!is_new(view, &subs[1], &["The check test ran 1 tests".into()])?);
-                assert!(is_new(view, &subs[2], &["The check test ran 1 tests".into()])?);
-                assert!(is_new(view, &subs[0], &["The check test ran 1 tests".into()])?);
-                assert!(!is_new(view, &subs[0], &[])?);
+                let mut ctx = ReviewContext::new(view);
+                assert!(!ctx.is_new(view, &subs[1], &["The check test ran 1 tests".into()])?);
+                assert!(ctx.is_new(view, &subs[2], &["The check test ran 1 tests".into()])?);
+                assert!(ctx.is_new(view, &subs[0], &["The check test ran 1 tests".into()])?);
+                assert!(!ctx.is_new(view, &subs[0], &[])?);
                 Ok(())
             })
             .unwrap();
@@ -1142,5 +1378,134 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// Reference implementation mirroring the original unbatched `approved` logic directly from SQL.
+    fn reference_approved(view: &View, s: &Submission) -> Result<bool> {
+        let policy = view.project.policy();
+        let author_raw = called::maker(view, &s.agent, &s.detail)?;
+        let people = view.project.people()?;
+        let ref_host = author_raw.as_ref().and_then(|a| {
+            let mut it = people.iter();
+            let owner = it.next()?;
+            it.any(|g| g == person_of(a)).then(|| owner.clone())
+        });
+        let by_person = author_raw.as_ref().is_some_and(|a| a.person) && ref_host.is_none();
+        if policy.approvals == 0 && !s.detail.contains_key(WEAKER) || by_person {
+            return Ok(true);
+        }
+        let team: Vec<Agent> = view.all::<Agent>("WHERE NOT person", ())?.into_iter().filter(|a| view.project.is_here(&a.name)).collect();
+        let is_pushed = s.detail.contains_key("origin");
+        let named = |a: Agent| if s.model.is_empty() { a } else { Agent { model: s.model.clone(), ..a } };
+        let author = view.agent(&s.agent)?.filter(|_| !is_pushed).map(named);
+        let writers: Vec<Agent> = view.all("WHERE name IN (SELECT value FROM json_each(?1))", (Json(names(s)),))?;
+        let given: Vec<Agent> = view.all("WHERE name IN (SELECT agent FROM reviews WHERE submission = ?1 AND verdict = ?2) AND name <> ?3", (s.id, Verdict::Approve, &s.agent))?;
+        let mut judges = Judges {
+            writers,
+            given,
+            here: vec![],
+            host: ref_host,
+            are_others: false,
+            is_alone: team.iter().all(|a| author.as_ref().map_or(a.name == s.agent, |author| is_one(a, author))),
+            author_is_here: !is_pushed && team.iter().any(|a| a.name == s.agent),
+            unseen: unseen(view, s)?,
+            author,
+        };
+        let may: Vec<&Agent> = team.iter().filter(|a| a.name != s.agent && judges.wrote(a).is_none()).collect();
+        let others: Vec<&Agent> = may.iter().filter(|a| judges.author.as_ref().is_some_and(|author| is_other(a, author, judges.host.is_some()))).copied().collect();
+        let are_others = others.iter().any(|a| !judges.has_said_yes(a));
+        judges.here = if are_others || judges.host.is_some() { others } else { may }.into_iter().cloned().collect();
+        judges.are_others = are_others;
+        Ok(approved_by_policy(&policy, s, &judges))
+    }
+
+    #[test]
+    fn review_context_matches_reference_implementation_across_all_edge_cases() {
+        let (_dir, _hub, project) = listed_project();
+        for (name, owner, model, session, person) in [
+            ("pat", "pat", "", "sp", true),
+            ("eva", "eva", "", "se", true),
+            ("a1", "pat", "claude-opus-5-6", "s1", false),
+            ("a2", "pat", "gpt-6.3-astra", "s2", false),
+            ("a2b", "pat", "gpt-6.3-astra", "s2", false),
+            ("a3", "pat", "gemini-4-neon", "s3", false),
+            ("g1", "eva", "claude-opus-5-6", "sg1", false),
+        ] {
+            project.meet(&caller(name, owner, model, session, person), true).unwrap();
+        }
+        let subs = project
+            .write(|tx| {
+                let mut list = vec![
+                    open_submission(tx, "a1", "claude-opus-5-6", Map::new()),
+                    open_submission(tx, "pat", "", Map::new()),
+                    open_submission(tx, "eva", "", Map::new()),
+                    open_submission(tx, "g1", "claude-opus-5-6", Map::new()),
+                ];
+                let mut git_d = Map::new();
+                git_d.insert("origin".into(), json!({ "commit": "123" }));
+                list.push(open_submission(tx, "pat", "", git_d));
+                let mut weak_d = Map::new();
+                weak_d.insert(WEAKER.into(), json!(["less"]));
+                list.push(open_submission(tx, "a1", "claude-opus-5-6", weak_d.clone()));
+                let mut weak_added = weak_d.clone();
+                weak_added.insert(ADDED.into(), json!([{ "by": "a2", "edits": ["x.rs"] }]));
+                let s_wa = open_submission(tx, "a1", "claude-opus-5-6", weak_added);
+                approve(tx, s_wa.id, "a2", "gpt-6.3-astra");
+                list.push(s_wa);
+                let mut writer_d = weak_d;
+                writer_d.insert(WRITERS.into(), json!(["a2", "a3"]));
+                let s_wr = open_submission(tx, "a1", "claude-opus-5-6", writer_d);
+                approve(tx, s_wr.id, "a2", "gpt-6.3-astra");
+                list.push(s_wr);
+                let s_twin = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                approve(tx, s_twin.id, "a2", "gpt-6.3-astra");
+                approve(tx, s_twin.id, "a2b", "gpt-6.3-astra");
+                list.push(s_twin);
+                let s_person = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                approve(tx, s_person.id, "pat", "");
+                list.push(s_person);
+                let s_guest_weak = open_submission(tx, "g1", "claude-opus-5-6", {
+                    let mut m = Map::new();
+                    m.insert(WEAKER.into(), json!(["less"]));
+                    m
+                });
+                list.push(s_guest_weak);
+                // Closed/landed submission with approval to exercise non-open fallback path.
+                let s_closed = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                approve(tx, s_closed.id, "a2", "gpt-6.3-astra");
+                tx.run("UPDATE submissions SET state = 'landed' WHERE id = ?1", (s_closed.id,))?;
+                list.push(tx.submission(s_closed.id)?);
+                Ok(list)
+            })
+            .unwrap();
+
+        for online_subset in [0u8, 1, 2] {
+            if online_subset == 1 {
+                // Only a2 online (a1 gone).
+                project.let_pass(crate::team::PATIENCE);
+                project.meet(&caller("a2", "pat", "gpt-6.3-astra", "s2", false), true).unwrap();
+            } else if online_subset == 2 {
+                // Only a1 online (author alone!).
+                project.let_pass(crate::team::PATIENCE);
+                project.meet(&caller("a1", "pat", "claude-opus-5-6", "s1", false), true).unwrap();
+            }
+            for approvals in [0u32, 1, 2] {
+                project.set_policy(Policy { approvals, ..Policy::default() }).unwrap();
+                project
+                    .read(|view| {
+                        let mut ctx = ReviewContext::new(view);
+                        let fewer = vec!["The check test ran 1 tests".into()];
+                        for s in &subs {
+                            let expected = reference_approved(view, s)?;
+                            assert_eq!(ctx.approved(view, s)?, expected, "batch approved mismatch for {} (approvals={approvals}, online={online_subset})", s.id);
+                            assert_eq!(approved(view, s)?, expected, "single approved mismatch for {} (approvals={approvals}, online={online_subset})", s.id);
+                            assert_eq!(ctx.host(view, s)?, host(view, s)?, "host mismatch for {}", s.id);
+                            assert_eq!(ctx.is_new(view, s, &fewer)?, ReviewContext::single(view).is_new(view, s, &fewer)?, "is_new mismatch for {}", s.id);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
     }
 }
