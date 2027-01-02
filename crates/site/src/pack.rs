@@ -6,6 +6,8 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use std::sync::Mutex;
+use zstd::bulk::Compressor;
 use zstd::stream::raw::{Encoder, InBuffer, Operation, OutBuffer};
 use zstd::zstd_safe::{CParameter, Strategy};
 
@@ -15,6 +17,27 @@ const SMALL: usize = 256;
 const MOST: usize = 16 << 20;
 /// Fast zstd level for one-shot pages and assets.
 const LEVEL: i32 = 3;
+/// Cap on idle zstd contexts kept in the pool across worker threads.
+const POOL_MAX: usize = 16;
+/// Don't keep a context that grew for a multi-megabyte body parked in the pool.
+const POOL_BODY_MAX: usize = 1 << 20;
+
+static POOL: Mutex<Vec<Compressor<'static>>> = Mutex::new(Vec::new());
+
+fn compress_zstd(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut compressor = match POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        Some(c) => c,
+        None => Compressor::new(LEVEL)?,
+    };
+    let packed = compressor.compress(raw);
+    if packed.is_ok() && raw.len() <= POOL_BODY_MAX {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < POOL_MAX {
+            pool.push(compressor);
+        }
+    }
+    packed
+}
 
 /// Whether the client accepts `zstd` (respecting `;q=0`).
 pub fn accepts_zstd(headers: &HeaderMap) -> bool {
@@ -81,7 +104,7 @@ pub async fn compress(request: Request, next: Next) -> Response {
     }
     let (mut parts, body) = response.into_parts();
     let Ok(raw) = to_bytes(body, MOST).await else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    match zstd::bulk::compress(&raw, LEVEL) {
+    match compress_zstd(&raw) {
         Ok(packed) if packed.len() < raw.len() => {
             parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
             parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(packed.len()));

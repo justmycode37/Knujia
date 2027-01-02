@@ -389,7 +389,7 @@ async fn assets_and_favicon_preserve_headers_and_round_trip_with_zstd_head_and_q
         let expected_type = if name.ends_with(".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" };
 
         // Plain GET (no Accept-Encoding).
-        let plain_resp = site.send(Request::get(&path).body(Body::empty()).unwrap()).await;
+        let plain_resp = site.send(Request::get(path).body(Body::empty()).unwrap()).await;
         assert_eq!(plain_resp.status(), StatusCode::OK, "{name}");
         assert_eq!(plain_resp.headers()[header::CONTENT_TYPE], expected_type, "{name}");
         assert_eq!(plain_resp.headers()[header::CACHE_CONTROL], "public, max-age=31536000, s-maxage=31536000, immutable", "{name}");
@@ -400,7 +400,7 @@ async fn assets_and_favicon_preserve_headers_and_round_trip_with_zstd_head_and_q
         assert!(!plain_bytes.is_empty(), "{name}");
 
         // GET with Accept-Encoding: zstd.
-        let zstd_resp = site.send(Request::get(&path).header(header::ACCEPT_ENCODING, "gzip, zstd").body(Body::empty()).unwrap()).await;
+        let zstd_resp = site.send(Request::get(path).header(header::ACCEPT_ENCODING, "gzip, zstd").body(Body::empty()).unwrap()).await;
         assert_eq!(zstd_resp.status(), StatusCode::OK, "{name}");
         assert_eq!(zstd_resp.headers()[header::CONTENT_TYPE], expected_type, "{name}");
         assert_eq!(zstd_resp.headers()[header::CACHE_CONTROL], "public, max-age=31536000, s-maxage=31536000, immutable", "{name}");
@@ -417,7 +417,7 @@ async fn assets_and_favicon_preserve_headers_and_round_trip_with_zstd_head_and_q
 
     // Old version gets Cache-Control: no-store, still compresses with zstd and round-trips.
     let style_path = asset("style.css").unwrap();
-    let plain_style = to_bytes(site.send(Request::get(&style_path).body(Body::empty()).unwrap()).await.into_body(), usize::MAX).await.unwrap();
+    let plain_style = to_bytes(site.send(Request::get(style_path).body(Body::empty()).unwrap()).await.into_body(), usize::MAX).await.unwrap();
     let old = site.send(Request::get("/assets/000000000000/style.css").header(header::ACCEPT_ENCODING, "ZSTD;q=0.8").body(Body::empty()).unwrap()).await;
     assert_eq!(old.status(), StatusCode::OK);
     assert_eq!(old.headers()[header::CACHE_CONTROL], "no-store");
@@ -427,7 +427,7 @@ async fn assets_and_favicon_preserve_headers_and_round_trip_with_zstd_head_and_q
 
     // zstd;q=0 disables compression and returns exact uncompressed body.
     for q0 in ["zstd;q=0", "gzip, zstd; q=0.0", "zstd;Q=0"] {
-        let resp = site.send(Request::get(&style_path).header(header::ACCEPT_ENCODING, q0).body(Body::empty()).unwrap()).await;
+        let resp = site.send(Request::get(style_path).header(header::ACCEPT_ENCODING, q0).body(Body::empty()).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!resp.headers().contains_key(header::CONTENT_ENCODING), "{q0}");
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -436,7 +436,7 @@ async fn assets_and_favicon_preserve_headers_and_round_trip_with_zstd_head_and_q
 
     // HEAD on asset with and without zstd must NOT set Content-Encoding and must have empty body.
     for ae in [Some("zstd"), None] {
-        let mut req = Request::builder().method(Method::HEAD).uri(&style_path);
+        let mut req = Request::builder().method(Method::HEAD).uri(style_path);
         if let Some(ae) = ae {
             req = req.header(header::ACCEPT_ENCODING, ae);
         }
@@ -730,7 +730,7 @@ async fn bench_pack_compress_and_assets_serve() {
     for _ in 0..10 {
         let r = html_app.clone().oneshot(Request::get("/p").header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.headers()[header::CONTENT_ENCODING], "zstd");
-        let r = site.send(Request::get(&style_path).header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap()).await;
+        let r = site.send(Request::get(style_path).header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap()).await;
         assert_eq!(r.headers()[header::CONTENT_ENCODING], "zstd");
         let r = site.send(Request::get("/favicon.svg").header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap()).await;
         assert_eq!(r.headers()[header::CONTENT_ENCODING], "zstd");
@@ -752,7 +752,7 @@ async fn bench_pack_compress_and_assets_serve() {
     for _ in 0..5 {
         let start = Instant::now();
         for _ in 0..1000 {
-            let r = site.send(Request::get(&style_path).header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap()).await;
+            let r = site.send(Request::get(style_path).header(header::ACCEPT_ENCODING, "zstd").body(Body::empty()).unwrap()).await;
             let b = to_bytes(r.into_body(), usize::MAX).await.unwrap();
             black_box(b);
         }
