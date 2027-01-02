@@ -942,3 +942,205 @@ pub fn over(tx: &Tx, s: &Submission, how: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::Hub;
+    use crate::project::Project;
+    use knujia_core::objects::EMPTY_TREE;
+    use knujia_core::policy::Policy;
+    use serde_json::{Map, json};
+
+    fn listed_project() -> (tempfile::TempDir, Hub, Arc<Project>) {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path()).unwrap();
+        hub.people.home("pat").unwrap();
+        let project = hub.begin("pat", "p").unwrap();
+        let place = hub.people.projects_of("pat").unwrap().pop().unwrap();
+        hub.people
+            .write(|db| {
+                db.execute("INSERT INTO people (name, at) VALUES ('eva', 1)", ())?;
+                db.execute("INSERT INTO members (project, person, at) VALUES (?1, 'eva', 2)", (place.id,))?;
+                Ok(())
+            })
+            .unwrap();
+        (dir, hub, project)
+    }
+
+    fn caller(name: &str, owner: &str, model: &str, session: &str, person: bool) -> Caller {
+        Caller { name: name.into(), owner: owner.into(), model: model.into(), computer: "c1".into(), session: session.into(), person }
+    }
+
+    fn open_submission(tx: &Tx, agent: &str, model: &str, detail: Map<String, Value>) -> Submission {
+        let mut w = work::blank(tx, agent).unwrap();
+        work::open(tx, &mut w).unwrap();
+        let id = SubmissionId(
+            tx.insert(
+                "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?4, ?4, 's', 'w', '', '[]', '[]', 0, 'open', ?5, 1, 1)",
+                (w.id, agent, model, *EMPTY_TREE, Json(detail)),
+            )
+            .unwrap(),
+        );
+        tx.submission(id).unwrap()
+    }
+
+    fn approve(tx: &Tx, s: SubmissionId, agent: &str, model: &str) {
+        tx.run(
+            "INSERT OR REPLACE INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, ?2, ?3, ?4, 'ok', '[]', 1)",
+            (s, agent, model, Verdict::Approve),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn approval_host_guest_and_next_rules_cover_all_authorship_and_policy_cases() {
+        let (_dir, _hub, project) = listed_project();
+        let pat = project.meet(&caller("pat", "pat", "", "s_pat", true), true).unwrap();
+        let eva = project.meet(&caller("eva", "eva", "", "s_eva", true), true).unwrap();
+        let a1 = project.meet(&caller("a1", "pat", "claude-opus-5-6", "s_a1", false), true).unwrap();
+        let a2 = project.meet(&caller("a2", "pat", "gpt-6.3-astra", "s_a2", false), true).unwrap();
+        let a2_twin = project.meet(&caller("a2_twin", "pat", "gpt-6.3-astra", "s_a2", false), true).unwrap();
+        let a3 = project.meet(&caller("a3", "pat", "gemini-4-neon", "s_a3", false), true).unwrap();
+        let g1 = project.meet(&caller("g1", "eva", "claude-opus-5-6", "s_g1", false), true).unwrap();
+        let g2 = project.meet(&caller("g2", "eva", "gpt-6.3-astra", "s_g2", false), true).unwrap();
+        let _ = (&pat, &eva, &a1, &a2_twin, &a3, &g1);
+
+        let subs = project
+            .write(|tx| {
+                // 0: plain bot by pat
+                let s0 = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                // 1: owner person submission
+                let s1 = open_submission(tx, "pat", "", Map::new());
+                // 2: guest person submission
+                let s2 = open_submission(tx, "eva", "", Map::new());
+                // 3: guest bot submission
+                let s3 = open_submission(tx, "g1", "claude-opus-5-6", Map::new());
+                // 4: git origin submission (even if agent name is pat)
+                let mut d4 = Map::new();
+                d4.insert("origin".into(), json!({ "commit": "abc" }));
+                let s4 = open_submission(tx, "pat", "", d4);
+                // 5: weaker checks submission by a1
+                let mut d5 = Map::new();
+                d5.insert(WEAKER.into(), json!(["deleted test"]));
+                let s5 = open_submission(tx, "a1", "claude-opus-5-6", d5);
+                // 6: submission with writers = ["a2"]
+                let mut d6 = Map::new();
+                d6.insert(WRITERS.into(), json!(["a2"]));
+                let s6 = open_submission(tx, "a1", "claude-opus-5-6", d6);
+                // 7: submission with malformed writers JSON (treated as empty)
+                let mut d7 = Map::new();
+                d7.insert(WRITERS.into(), json!(["a2", 42]));
+                let s7 = open_submission(tx, "a1", "claude-opus-5-6", d7);
+                // 8: submission with reviewer repair (unseen by a2)
+                let mut d8 = Map::new();
+                d8.insert(ADDED.into(), json!([{ "by": "a2", "edits": ["a.rs"] }]));
+                let s8 = open_submission(tx, "a1", "claude-opus-5-6", d8);
+                approve(tx, s8.id, "a2", "gpt-6.3-astra");
+                // 9: submission approved by two names in the same session (counts as 1)
+                let s9 = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                approve(tx, s9.id, "a2", "gpt-6.3-astra");
+                approve(tx, s9.id, "a2_twin", "gpt-6.3-astra");
+                // 10: submission approved by a person (overrides approvals count)
+                let s10 = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                approve(tx, s10.id, "pat", "");
+                // 11: weaker submission with repair by a2, author offline later
+                let mut d11 = Map::new();
+                d11.insert(WEAKER.into(), json!(["deleted test"]));
+                d11.insert(ADDED.into(), json!([{ "by": "a2", "edits": ["b.rs"] }]));
+                let s11 = open_submission(tx, "a1", "claude-opus-5-6", d11);
+                approve(tx, s11.id, "a2", "gpt-6.3-astra");
+                Ok(vec![s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11])
+            })
+            .unwrap();
+
+        // approvals = 0: only WEAKER submissions need review; guests with plain work still pass if approvals = 0.
+        project.set_policy(Policy { approvals: 0, ..Policy::default() }).unwrap();
+        project
+            .read(|view| {
+                let got: Vec<bool> = subs.iter().map(|s| approved(view, s)).collect::<Result<_>>()?;
+                assert_eq!(got, vec![true, true, true, true, true, false, true, true, true, true, true, false]);
+                let hosts: Vec<Option<String>> = subs.iter().map(|s| host(view, s)).collect::<Result<_>>()?;
+                assert_eq!(hosts[0], None);
+                assert_eq!(hosts[1], None);
+                assert_eq!(hosts[2].as_deref(), Some("pat"));
+                assert_eq!(hosts[3].as_deref(), Some("pat"));
+                assert_eq!(hosts[4], None);
+                assert!(of_guests(view)?.is_empty());
+                assert!(!is_new(view, &subs[1], &["The check test ran 1 tests".into()])?);
+                assert!(is_new(view, &subs[2], &["The check test ran 1 tests".into()])?);
+                assert!(is_new(view, &subs[0], &["The check test ran 1 tests".into()])?);
+                assert!(!is_new(view, &subs[0], &[])?);
+                Ok(())
+            })
+            .unwrap();
+
+        // approvals = 1: s1 (owner person), s9 (1 session approval), s10 (person approval) pass;
+        // s8 & s11 wait on unseen repair; s2 & s3 appear in of_guests.
+        project.set_policy(Policy { approvals: 1, ..Policy::default() }).unwrap();
+        project
+            .read(|view| {
+                let got: Vec<bool> = subs.iter().map(|s| approved(view, s)).collect::<Result<_>>()?;
+                assert_eq!(got, vec![false, true, false, false, false, false, false, false, false, true, true, false]);
+                let guest_ids: Vec<SubmissionId> = of_guests(view)?.into_iter().map(|s| s.id).collect();
+                assert_eq!(guest_ids, vec![subs[2].id, subs[3].id]);
+                // g2 (guest's bot) cannot review guest work s2/s3, so next skips to owner's work s0.
+                assert_eq!(next(view, &g2)?, Some(subs[0].id));
+                // a2 is in s6's writers, so unfit for s6, but valid for s0 and malformed s7.
+                assert!(Judges::of(view, &subs[6])?.unfit(view, &a2)?.is_some());
+                assert!(Judges::of(view, &subs[7])?.unfit(view, &a2)?.is_none());
+                // a1 (pat's bot) is first offered oldest guest submission s2, and is also fit to confirm repair on s8.
+                assert_eq!(next(view, &a1)?, Some(subs[2].id));
+                let j8 = Judges::of(view, &subs[8])?;
+                assert!(j8.unfit(view, &a1)?.is_none());
+                assert!(is_for_author(view, &subs[8], &j8)?);
+                Ok(())
+            })
+            .unwrap();
+
+        // approvals = 2: s9 (same-session twin) now fails; s10 (person) still passes.
+        project.set_policy(Policy { approvals: 2, ..Policy::default() }).unwrap();
+        project
+            .read(|view| {
+                let got: Vec<bool> = subs.iter().map(|s| approved(view, s)).collect::<Result<_>>()?;
+                assert_eq!(got, vec![false, true, false, false, false, false, false, false, false, false, true, false]);
+                Ok(())
+            })
+            .unwrap();
+
+        // Ghost reviewer (not in agents table) seeing s8 clears unseen, and second distinct session approves s9.
+        project
+            .write(|tx| {
+                approve(tx, subs[8].id, "ghost", "");
+                approve(tx, subs[9].id, "a3", "gemini-4-neon");
+                Ok(())
+            })
+            .unwrap();
+        project.set_policy(Policy { approvals: 1, ..Policy::default() }).unwrap();
+        project
+            .read(|view| {
+                assert!(approved(view, &subs[8])?, "ghost reviewer clears unseen");
+                Ok(())
+            })
+            .unwrap();
+        project.set_policy(Policy { approvals: 2, ..Policy::default() }).unwrap();
+        project
+            .read(|view| {
+                assert!(approved(view, &subs[9])?, "two distinct sessions satisfy approvals=2");
+                Ok(())
+            })
+            .unwrap();
+
+        // With approvals = 0 and everyone else offline except a2 (who repaired s11), s11's unseen repair no longer blocks.
+        project.let_pass(crate::team::PATIENCE);
+        project.meet(&a2, true).unwrap();
+        project.set_policy(Policy { approvals: 0, ..Policy::default() }).unwrap();
+        project
+            .read(|view| {
+                assert!(approved(view, &subs[11])?, "weaker unseen repair passes when only repairer is online and author is gone");
+                Ok(())
+            })
+            .unwrap();
+    }
+}

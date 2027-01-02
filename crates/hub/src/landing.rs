@@ -1292,7 +1292,9 @@ mod replay;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use knujia_core::objects::EMPTY_TREE;
+    use crate::hub::{Caller, Hub};
+    use knujia_core::computer::Here;
+    use knujia_core::objects::{EMPTY_TREE, Edits, FileRef, Kind};
 
     /// Between looking and doing others go on, for a millisecond or so. No storm meets that often
     /// enough to rely on it.
@@ -1348,5 +1350,585 @@ mod tests {
             assert!(!lands.load(Ordering::Relaxed), "it breaks here, because it has begun");
         });
         assert!(merge.is_err() && !lands.load(Ordering::Relaxed));
+    }
+
+    /// Generates a multi-function Rust module so 3-way merges exercise real line and syntax merging.
+    fn rust_module(mod_idx: usize, funcs: usize, tweaks: &[(usize, &str)]) -> Vec<u8> {
+        let mut s = format!("//! Module {mod_idx}: realistic Rust workload for landing queue tests.\n\n");
+        s.push_str(&format!("pub struct State{mod_idx} {{\n    pub count: usize,\n    pub tag: &'static str,\n}}\n\n"));
+        for f in 0..funcs {
+            let body = tweaks
+                .iter()
+                .find(|(idx, _)| *idx == f)
+                .map_or("let acc = x.wrapping_mul(31).wrapping_add(y);\n    acc ^ (acc >> 3)", |(_, b)| *b);
+            s.push_str(&format!(
+                "pub fn compute_{mod_idx}_{f}(x: usize, y: usize) -> usize {{\n    {body}\n}}\n\n"
+            ));
+        }
+        s.into_bytes()
+    }
+
+    fn put_tree(tx: &Tx, base: Hash, files: &[(&str, Vec<u8>)]) -> Result<Hash> {
+        let mut draft = Draft::new(&**tx);
+        let mut edits = Edits::new();
+        for (path, bytes) in files {
+            let hash = draft.put_blob(bytes.as_slice());
+            edits.insert((*path).to_string(), Some(FileRef { kind: Kind::File, hash }));
+        }
+        let tree = draft.apply(base, &edits)?.tree;
+        tx.put(&tx.pack(draft.new)?)?;
+        Ok(tree)
+    }
+
+    fn listed_hub_project() -> (tempfile::TempDir, Hub, Arc<Project>) {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path()).unwrap();
+        hub.people.home("pat").unwrap();
+        let project = hub.begin("pat", "busy").unwrap();
+        let place = hub.people.projects_of("pat").unwrap().pop().unwrap();
+        hub.people
+            .write(|db| {
+                db.execute("INSERT INTO people (name, at) VALUES ('eva', 1)", ())?;
+                db.execute("INSERT INTO members (project, person, at) VALUES (?1, 'eva', 2)", (place.id,))?;
+                Ok(())
+            })
+            .unwrap();
+        (dir, hub, project)
+    }
+
+    fn insert_run(tx: &Tx, tree: Hash, check: &Check, computer: &str, passed: bool, work: &[SubmissionId], at: i64) {
+        let ids: Vec<i64> = work.iter().map(|id| id.0).collect();
+        tx.run(
+            "INSERT INTO check_runs (tree, name, run, passed, output, ms, forgotten, at, ran, computer, work)
+             VALUES (?1, ?2, ?3, ?4, '', 500, 0, ?5, 42, ?6, ?7)",
+            (tree, &check.name, &check.run, passed, at, computer, Json(ids)),
+        )
+        .unwrap();
+    }
+
+    struct BusyQueue {
+        _dir: tempfile::TempDir,
+        _hub: Hub,
+        project: Arc<Project>,
+        _asking: Vec<crate::computers::Asking>,
+        head: Change,
+        running: Vec<Wanted>,
+        open_ids: Vec<SubmissionId>,
+        shared_taken_pair: (SubmissionId, SubmissionId),
+        multi_step_pair: (SubmissionId, SubmissionId),
+    }
+
+    /// Builds a realistic busy team project: 20 open submissions touching multi-function Rust files
+    /// on an older base (forcing 3-way merges), 50 online agents, 2 computers, 3 checks, mixed
+    /// passing/failing/bisecting group check runs, reviews + approvals, and shared/disjoint `taken`.
+    fn build_busy_queue() -> BusyQueue {
+        let (dir, hub, project) = listed_hub_project();
+        let checks = vec![
+            Check::new("test", "cargo test"),
+            Check { paths: vec!["src".into()], ..Check::new("lint", "cargo clippy") },
+            Check { paths: vec!["docs".into()], ..Check::new("docs", "mdbook test") },
+        ];
+        project.set_policy(Policy { checks: checks.clone(), approvals: 1, mirror: None }).unwrap();
+
+        // 50 online agents across 2 people and 2 models.
+        for i in 0..40 {
+            let model = if i % 2 == 0 { "claude-opus-5-6" } else { "gpt-6.3-astra" };
+            let comp = if i % 2 == 0 { "mac" } else { "linux" };
+            let c = Caller { name: format!("bot_{i:02}"), owner: "pat".into(), model: model.into(), computer: comp.into(), session: format!("sess_p_{i}"), person: false };
+            project.meet(&c, true).unwrap();
+        }
+        for i in 0..10 {
+            let model = if i % 2 == 0 { "claude-opus-5-6" } else { "gpt-6.3-astra" };
+            let c = Caller { name: format!("guest_{i:02}"), owner: "eva".into(), model: model.into(), computer: "box".into(), session: format!("sess_e_{i}"), person: false };
+            project.meet(&c, true).unwrap();
+        }
+
+        // Two online computers belonging to pat ("pat mac" and "pat linux").
+        let ask = |computer: &str| {
+            let p = project.clone();
+            let here = Here { computer: computer.into(), system: "Mac".into(), places: 4, jobs: vec![], ..Here::default() };
+            project.memory.asks_for_work("pat", here, Box::new(move || Ok(p.clone()))).unwrap()
+        };
+        let asking = vec![ask("mac"), ask("linux")];
+
+        let (head, open_ids, shared_taken_pair, multi_step_pair) = project
+            .write(|tx| {
+                // C2: initial codebase with 20 Rust modules + shared.rs + docs/.
+                let mut base_files: Vec<(String, Vec<u8>)> = (0..20).map(|i| (format!("src/mod_{i:02}.rs"), rust_module(i, 16, &[]))).collect();
+                base_files.push(("src/shared.rs".into(), rust_module(99, 32, &[])));
+                base_files.push(("docs/guide.md".into(), b"# Guide\n\nInitial docs.\n".to_vec()));
+                let refs: Vec<(&str, Vec<u8>)> = base_files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+                let c2_tree = put_tree(tx, *EMPTY_TREE, &refs)?;
+                let c2 = tx.add_change(Change { summary: "Seed codebase".into(), ..Change::new(ChangeKind::Land, c2_tree) })?;
+
+                // C3 (trunk): edits function 0 in every module and in src/shared.rs, forcing 3-way merges.
+                let mut trunk_edits: Vec<(String, Vec<u8>)> = (0..20)
+                    .map(|i| (format!("src/mod_{i:02}.rs"), rust_module(i, 16, &[(0, "x.wrapping_add(y).wrapping_add(1000)")])))
+                    .collect();
+                trunk_edits.push(("src/shared.rs".into(), rust_module(99, 32, &[(0, "x.wrapping_add(999)")])));
+                let refs: Vec<(&str, Vec<u8>)> = trunk_edits.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+                let c3_tree = put_tree(tx, c2_tree, &refs)?;
+                let head = tx.add_change(Change { summary: "Trunk refactor".into(), ..Change::new(ChangeKind::Land, c3_tree) })?;
+
+                // All 3 checks have passed on trunk on both computers.
+                for check in &checks {
+                    insert_run(tx, head.tree, check, "pat mac", true, &[], head.at);
+                    insert_run(tx, head.tree, check, "pat linux", true, &[], head.at);
+                }
+
+                // Create taken rows (including a split parent -> two leaves) to exercise taken::share.
+                let mut pw = work::blank(tx, "pat")?;
+                work::open(tx, &mut pw)?;
+                let t_root = taken::new(tx, pw.id, [c2_tree, c2_tree], None)?;
+                let t_parent = Taken { id: t_root, work: pw.id, base_tree: c2_tree, tree: c2_tree, landed: None, part_of: None, origin: None };
+                let t_leaf_a = taken::new(tx, pw.id, [c2_tree, c2_tree], Some(&t_parent))?;
+                let t_leaf_b = taken::new(tx, pw.id, [c2_tree, c2_tree], Some(&t_parent))?;
+                let t_other_1 = taken::new(tx, pw.id, [c2_tree, c2_tree], None)?;
+                let t_other_2 = taken::new(tx, pw.id, [c2_tree, c2_tree], None)?;
+
+                let mut open_ids = Vec::with_capacity(20);
+                let mut multi_ws: Option<(WorkspaceId, Hash)> = None;
+
+                // 18 approved pat submissions (0..18), 1 unapproved guest submission (18), 1 unapproved weaker pat submission (19).
+                for i in 0..20usize {
+                    let is_guest = i == 18;
+                    let is_weaker = i == 19;
+                    let is_second_step = i == 17;
+                    let agent = if is_guest { "guest_00".to_string() } else if is_second_step { "bot_16".to_string() } else { format!("bot_{i:02}") };
+                    let model = if i % 2 == 0 { "claude-opus-5-6" } else { "gpt-6.3-astra" };
+                    let path = format!("src/mod_{i:02}.rs");
+                    let edit_body = format!("x.wrapping_mul({}).wrapping_add(y)", i + 3);
+                    let shared_fn = 2 + 2 * i;
+                    let shared_body = format!("x.wrapping_add(y).wrapping_add({})", i + 10);
+                    let doc_path = format!("docs/section_{i}.md");
+
+                    let (ws_id, base_tree, tree) = if let Some((w_id, prev_tree)) = multi_ws.filter(|_| is_second_step) {
+                        let next_tree = put_tree(tx, prev_tree, &[(&path, rust_module(i, 16, &[(4, &edit_body)]))])?;
+                        tx.run("UPDATE workspaces SET tree = ?2 WHERE id = ?1", (w_id, next_tree))?;
+                        (w_id, prev_tree, next_tree)
+                    } else {
+                        let mut files_to_put = vec![(path.as_str(), rust_module(i, 16, &[(4, &edit_body)]))];
+                        if i < 12 {
+                            files_to_put.push(("src/shared.rs", rust_module(99, 32, &[(shared_fn, &shared_body)])));
+                        }
+                        if i == 14 || i == 15 {
+                            files_to_put.push((doc_path.as_str(), format!("# Section {i}\n\nDetails.\n").into_bytes()));
+                        }
+                        let tree = put_tree(tx, c2_tree, &files_to_put)?;
+                        let mut w = Workspace { base: c2.id, base_tree: c2_tree, tree, ..work::blank(tx, &agent)? };
+                        work::open(tx, &mut w)?;
+                        if i == 16 {
+                            multi_ws = Some((w.id, tree));
+                        }
+                        (w.id, c2_tree, tree)
+                    };
+
+                    // Taken entries: i==4 has t_root (expands to t_leaf_a & t_leaf_b), i==5 has t_leaf_a (shares with i==4!),
+                    // i==6 has t_other_1, i==7 has t_other_2 (disjoint!).
+                    let taken_list = match i {
+                        4 => vec![t_root],
+                        5 => vec![t_leaf_a],
+                        6 => vec![t_other_1],
+                        7 => vec![t_other_2],
+                        13 => vec![t_leaf_b],
+                        _ => vec![],
+                    };
+                    let mut detail = Map::new();
+                    if is_weaker {
+                        detail.insert(reviews::WEAKER.into(), serde_json::json!(["removed a test"]));
+                    }
+                    if i == 2 {
+                        detail.insert(reviews::WRITERS.into(), serde_json::json!(["bot_39"]));
+                    }
+                    if i == 3 {
+                        detail.insert(reviews::ADDED.into(), serde_json::json!([{ "by": "bot_38", "edits": ["src/mod_03.rs"] }]));
+                    }
+                    let more = i == 16;
+                    let sid = SubmissionId(tx.insert(
+                        "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4, ?7, 'because', '', '[]', ?8, ?9, 'open', ?10, ?11, ?11)",
+                        rusqlite::params![ws_id, agent, model, tree, c2.id, base_tree, format!("Work {i}"), Json(taken_list), more, Json(detail), head.at + 1 + i as i64],
+                    )?);
+                    if !is_guest && !is_weaker {
+                        let reviewer = if i % 2 == 0 { "bot_37" } else { "bot_36" };
+                        let r_model = if i % 2 == 0 { "gpt-6.3-astra" } else { "claude-opus-5-6" };
+                        tx.run(
+                            "INSERT INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, ?2, ?3, 'approve', 'lgtm', '[]', ?4)",
+                            (sid, reviewer, r_model, head.at + 100),
+                        )?;
+                    }
+                    open_ids.push(sid);
+                }
+
+                // Stack helper to materialize realistic group snapshots in check_runs.
+                let stack_ids = |tx: &Tx, subset: &[SubmissionId]| -> Result<Hash> {
+                    let mut draft = Draft::new(&**tx);
+                    let mut tree = head.tree;
+                    for &id in subset {
+                        let s = tx.submission(id)?;
+                        let step = fit(tx, &mut draft, &s, tree)?.expect("bench submissions merge cleanly");
+                        tree = step.tree;
+                    }
+                    tx.put(&tx.pack(draft.new)?)?;
+                    Ok(tree)
+                };
+
+                // Failing combined runs forcing multi-level bisection:
+                // big = [0..12 without 5], mid = [2..8 without 5], small = [2, 3, 4].
+                // Note: open_ids[4] and open_ids[5] share a taken leaf, so stack skips open_ids[5] when open_ids[4] is present.
+                let big: Vec<SubmissionId> = (0..12).filter(|&i| i != 5).map(|i| open_ids[i]).collect();
+                let mid: Vec<SubmissionId> = (2..8).filter(|&i| i != 5).map(|i| open_ids[i]).collect();
+                let small: Vec<SubmissionId> = (2..5).map(|i| open_ids[i]).collect();
+                let passed_group: Vec<SubmissionId> = vec![open_ids[14], open_ids[15], open_ids[16]];
+
+                let big_tree = stack_ids(tx, &big)?;
+                let mid_tree = stack_ids(tx, &mid)?;
+                let small_tree = stack_ids(tx, &small)?;
+                let passed_tree = stack_ids(tx, &passed_group)?;
+
+                insert_run(tx, big_tree, &checks[0], "pat mac", false, &big, head.at + 200);
+                insert_run(tx, mid_tree, &checks[0], "pat mac", false, &mid, head.at + 210);
+                insert_run(tx, small_tree, &checks[0], "pat mac", false, &small, head.at + 220);
+
+                // Passed tried run on [14, 15, 16]: Loop 3 evaluates it, but waits because older [5, 12] is running.
+                for check in &checks {
+                    insert_run(tx, passed_tree, check, "pat mac", true, &passed_group, head.at + 230);
+                }
+
+                let shared_pair = (open_ids[4], open_ids[5]);
+                let multi_pair = (open_ids[16], open_ids[17]);
+                Ok((head, open_ids, shared_pair, multi_pair))
+            })
+            .unwrap();
+
+        // Mark two jobs as currently running:
+        // 1. [open_ids[0], open_ids[1]] — subset of `big` (exercises `tells` bisection continuation).
+        // 2. [open_ids[5], open_ids[12]] — older non-suspect run so Loop 3 `waits` holds for [14, 15, 16]
+        //    and Loop 4 runs full bisection + stacking.
+        let run_bisect = vec![open_ids[0], open_ids[1]];
+        let run_older = vec![open_ids[5], open_ids[12]];
+        let (run_bisect_tree, run_older_tree) = project
+            .write(|tx| {
+                let mut draft = Draft::new(&**tx);
+                let mut build = |work: &[SubmissionId]| -> Result<Hash> {
+                    let mut tree = head.tree;
+                    for &id in work {
+                        let s = tx.submission(id)?;
+                        tree = fit(tx, &mut draft, &s, tree)?.unwrap().tree;
+                    }
+                    Ok(tree)
+                };
+                let t1 = build(&run_bisect)?;
+                let t2 = build(&run_older)?;
+                tx.put(&tx.pack(draft.new)?)?;
+                Ok((t1, t2))
+            })
+            .unwrap();
+        let running = vec![
+            Wanted {
+                tree: run_bisect_tree,
+                checks: vec![checks[0].clone(), checks[1].clone()],
+                on: Some("pat mac".into()),
+                authors: vec![Author { name: "bot_00".into(), owner: "pat".into(), computer: "pat mac".into() }],
+                work: run_bisect,
+                is_trunk: false,
+            },
+            Wanted {
+                tree: run_older_tree,
+                checks: vec![checks[0].clone(), checks[1].clone()],
+                on: Some("pat linux".into()),
+                authors: vec![Author { name: "bot_05".into(), owner: "pat".into(), computer: "pat linux".into() }],
+                work: run_older,
+                is_trunk: false,
+            },
+        ];
+
+        BusyQueue { _dir: dir, _hub: hub, project, _asking: asking, head, running, open_ids, shared_taken_pair, multi_step_pair }
+    }
+
+    #[test]
+    fn look_handles_bisection_taken_sharing_multi_step_and_mixed_computers() {
+        let q = build_busy_queue();
+        let (jobs, packed_empty) = q
+            .project
+            .read(|view| {
+                let mut draft = Draft::new(view);
+                let next = look(view, &mut draft, &q.head, &q.running)?;
+                let Next::Find(jobs) = next else { panic!("expected Next::Find during active bisection") };
+                let packed = view.pack(draft.new)?;
+                Ok((jobs, packed.is_empty()))
+            })
+            .unwrap();
+
+        assert!(!packed_empty, "bisection merges produce new trees");
+        assert!(!jobs.is_empty());
+        // No job may ever stack two submissions that share a taken leaf.
+        let (a, b) = q.shared_taken_pair;
+        assert!(
+            jobs.iter().all(|j| !(j.work.contains(&a) && j.work.contains(&b))),
+            "shared taken pair ({a}, {b}) must never stack together: {jobs:?}"
+        );
+        // Second step of a multi-step workspace never appears without its first step.
+        let (step1, step2) = q.multi_step_pair;
+        assert!(
+            jobs.iter().all(|j| !j.work.contains(&step2) || j.work.contains(&step1)),
+            "second step {step2} cannot stack without {step1}: {jobs:?}"
+        );
+        // Running bisection half [open_ids[0], open_ids[1]] is kept first (tells who failed in quarter).
+        assert_eq!(jobs[0].work, vec![q.open_ids[0], q.open_ids[1]]);
+        // Unapproved guest (18) and weaker (19) submissions are never stacked with approved work.
+        let unapproved = [q.open_ids[18], q.open_ids[19]];
+        assert!(jobs.iter().all(|j| j.work.len() == 1 || unapproved.iter().all(|id| !j.work.contains(id))));
+        // Non-suspect work (e.g. open_ids[12]) gets stacked in a batch job.
+        assert!(jobs.iter().any(|j| j.work.contains(&q.open_ids[12])), "non-suspect work must be scheduled: {jobs:?}");
+        // Determinism: a second look() produces the exact same Wanted list bit-for-bit.
+        let jobs2 = q
+            .project
+            .read(|view| {
+                let mut draft = Draft::new(view);
+                let Next::Find(jobs) = look(view, &mut draft, &q.head, &q.running)? else { panic!("expected Find") };
+                Ok(jobs)
+            })
+            .unwrap();
+        assert_eq!(jobs, jobs2);
+    }
+
+    #[test]
+    fn advance_idle_steady_state_returns_same_jobs_when_packed_is_empty() {
+        let (_dir, _hub, project) = listed_hub_project();
+        let check = Check::new("test", "cargo test");
+        project.set_policy(Policy { checks: vec![check.clone()], approvals: 1, mirror: None }).unwrap();
+        for i in 0..20 {
+            let model = if i % 2 == 0 { "claude-opus-5-6" } else { "gpt-6.3-astra" };
+            let c = Caller { name: format!("bot_{i:02}"), owner: "pat".into(), model: model.into(), computer: "mac".into(), session: format!("s{i}"), person: false };
+            project.meet(&c, true).unwrap();
+        }
+        let p = project.clone();
+        let _asking = project.memory.asks_for_work("pat", Here { computer: "mac".into(), system: "Mac".into(), places: 2, ..Here::default() }, Box::new(move || Ok(p.clone()))).unwrap();
+
+        let (head, sub_tree, sub_id) = project
+            .write(|tx| {
+                let base_tree = put_tree(tx, *EMPTY_TREE, &[("src/a.rs", rust_module(0, 16, &[]))])?;
+                let head = tx.add_change(Change { summary: "Seed".into(), ..Change::new(ChangeKind::Land, base_tree) })?;
+                insert_run(tx, head.tree, &check, "pat mac", true, &[], head.at);
+                // Submission based directly on current trunk (from == trunk -> merge produces zero new objects).
+                let tree = put_tree(tx, head.tree, &[("src/a.rs", rust_module(0, 16, &[(4, "x + y + 1")]))])?;
+                let mut w = Workspace { base: head.id, base_tree: head.tree, tree, ..work::blank(tx, "bot_00")? };
+                work::open(tx, &mut w)?;
+                let sid = SubmissionId(tx.insert(
+                    "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                     VALUES (?1, 'bot_00', 'claude-opus-5-6', ?2, ?3, ?4, ?2, 'Edit', 'why', '', '[]', '[]', 0, 'open', '{}', ?5, ?5)",
+                    (w.id, tree, head.id, head.tree, head.at + 1),
+                )?);
+                tx.run("INSERT INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, 'bot_01', 'gpt-6.3-astra', 'approve', 'ok', '[]', ?2)", (sid, head.at + 2))?;
+                // Also add 5 unapproved open submissions based on current trunk.
+                for i in 2..7 {
+                    let t = put_tree(tx, head.tree, &[("src/a.rs", rust_module(0, 16, &[(i, "x + 2")]))])?;
+                    let mut uw = Workspace { base: head.id, base_tree: head.tree, tree: t, ..work::blank(tx, &format!("bot_{i:02}"))? };
+                    work::open(tx, &mut uw)?;
+                    tx.insert(
+                        "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                         VALUES (?1, ?2, 'claude-opus-5-6', ?3, ?4, ?5, ?3, 'Unapproved', 'why', '', '[]', '[]', 0, 'open', '{}', ?6, ?6)",
+                        (uw.id, format!("bot_{i:02}"), t, head.id, head.tree, head.at + 10 + i as i64),
+                    )?;
+                }
+                Ok((head, tree, sid))
+            })
+            .unwrap();
+
+        let (expected_jobs, is_packed_empty) = project
+            .read(|view| {
+                let mut draft = Draft::new(view);
+                let Next::Find(jobs) = look(view, &mut draft, &head, &[])? else { panic!("expected Find") };
+                Ok((jobs, view.pack(draft.new)?.is_empty()))
+            })
+            .unwrap();
+        assert!(is_packed_empty, "steady state with trunk-based submissions must produce an empty Packed");
+        assert_eq!(expected_jobs[0].tree, sub_tree);
+        assert_eq!(expected_jobs[0].work, vec![sub_id]);
+
+        let before_objects: i64 = project.read(|view| Ok(view.value("SELECT count(*) FROM objects", ())?.unwrap_or(0))).unwrap();
+        let actual_jobs = advance(&project).unwrap();
+        let after_objects: i64 = project.read(|view| Ok(view.value("SELECT count(*) FROM objects", ())?.unwrap_or(0))).unwrap();
+        assert_eq!(actual_jobs, expected_jobs);
+        assert_eq!(before_objects, after_objects);
+    }
+
+    #[test]
+    fn somebody_waits_distinguishes_approved_unapproved_and_own_workspace() {
+        let (_dir, _hub, project) = listed_hub_project();
+        project.set_policy(Policy { checks: vec![], approvals: 1, mirror: None }).unwrap();
+        let a1 = Caller { name: "a1".into(), owner: "pat".into(), model: "claude-opus-5-6".into(), computer: "mac".into(), session: "s1".into(), person: false };
+        let a2 = Caller { name: "a2".into(), owner: "pat".into(), model: "gpt-6.3-astra".into(), computer: "mac".into(), session: "s2".into(), person: false };
+        project.meet(&a1, true).unwrap();
+        project.meet(&a2, true).unwrap();
+
+        let (w1, s2) = project
+            .write(|tx| {
+                let mut w1 = work::blank(tx, "a1")?;
+                work::open(tx, &mut w1)?;
+                let mut w2 = work::blank(tx, "a2")?;
+                work::open(tx, &mut w2)?;
+                let insert = |w: &Workspace, agent: &str| -> Result<SubmissionId> {
+                    Ok(SubmissionId(tx.insert(
+                        "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                         VALUES (?1, ?2, 'claude-opus-5-6', ?3, 1, ?3, ?3, 's', 'w', '', '[]', '[]', 0, 'open', '{}', 1, 1)",
+                        (w.id, agent, *EMPTY_TREE),
+                    )?))
+                };
+                let s1 = insert(&w1, "a1")?;
+                let s2 = insert(&w2, "a2")?;
+                // Approve s1 (own workspace) only.
+                tx.run("INSERT INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, 'a2', 'gpt-6.3-astra', 'approve', 'ok', '[]', 1)", (s1,))?;
+                Ok((w1, s2))
+            })
+            .unwrap();
+
+        assert!(!project.read(|view| somebody_waits(view, &w1)).unwrap(), "unapproved other submission does not make w1 wait");
+        project
+            .write(|tx| tx.run("INSERT INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, 'a1', 'claude-opus-5-6', 'approve', 'ok', '[]', 1)", (s2,)).map(drop))
+            .unwrap();
+        assert!(project.read(|view| somebody_waits(view, &w1)).unwrap(), "approved other submission makes w1 wait");
+    }
+
+    #[test]
+    #[ignore = "Release benchmark: cargo test --release -p knujia-hub --lib bench_landing_look_queue -- --ignored --nocapture"]
+    fn bench_landing_look_queue() {
+        fn median(mut times: Vec<Duration>) -> Duration {
+            times.sort();
+            times[times.len() / 2]
+        }
+        fn time_5(mut f: impl FnMut()) -> (Duration, Vec<Duration>) {
+            f(); // warmup
+            let mut runs = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                f();
+                runs.push(start.elapsed());
+            }
+            (median(runs.clone()), runs)
+        }
+
+        // 1. Full landing::look with 20 open submissions, 50 agents, 2 computers, 3 checks, bisecting + stacking.
+        let q = build_busy_queue();
+        let (look_med, look_runs) = time_5(|| {
+            let jobs = q
+                .project
+                .read(|view| {
+                    let mut draft = Draft::new(view);
+                    let Next::Find(jobs) = look(view, &mut draft, &q.head, &q.running)? else { panic!("expected Find") };
+                    Ok(jobs)
+                })
+                .unwrap();
+            assert!(!jobs.is_empty());
+        });
+
+        // 2. Steady-state landing::advance with packed.is_empty() and jobs already running.
+        let (_dir2, _hub2, project2) = listed_hub_project();
+        let checks2 = vec![
+            Check::new("test", "cargo test"),
+            Check { paths: vec!["src".into()], ..Check::new("lint", "cargo clippy") },
+            Check { paths: vec!["docs".into()], ..Check::new("docs", "mdbook test") },
+        ];
+        project2.set_policy(Policy { checks: checks2.clone(), approvals: 1, mirror: None }).unwrap();
+        for i in 0..50 {
+            let model = if i % 2 == 0 { "claude-opus-5-6" } else { "gpt-6.3-astra" };
+            let c = Caller { name: format!("idle_bot_{i:02}"), owner: "pat".into(), model: model.into(), computer: "mac".into(), session: format!("is_{i}"), person: false };
+            project2.meet(&c, true).unwrap();
+        }
+        let p2 = project2.clone();
+        let _asking2 = project2.memory.asks_for_work("pat", Here { computer: "mac".into(), system: "Mac".into(), places: 4, ..Here::default() }, Box::new(move || Ok(p2.clone()))).unwrap();
+        project2
+            .write(|tx| {
+                let mut base_files: Vec<(String, Vec<u8>)> = (0..10).map(|i| (format!("src/mod_{i:02}.rs"), rust_module(i, 16, &[]))).collect();
+                base_files.push(("docs/guide.md".into(), b"# Guide\n".to_vec()));
+                let refs: Vec<(&str, Vec<u8>)> = base_files.iter().map(|(p, b)| (p.as_str(), b.clone())).collect();
+                let base_tree = put_tree(tx, *EMPTY_TREE, &refs)?;
+                let head = tx.add_change(Change { summary: "Seed".into(), ..Change::new(ChangeKind::Land, base_tree) })?;
+                for check in &checks2 {
+                    insert_run(tx, head.tree, check, "pat mac", true, &[], head.at);
+                }
+                // 1 approved + 19 unapproved submissions all based on current trunk -> packed.is_empty() == true!
+                for i in 0..20usize {
+                    let path = format!("src/mod_{:02}.rs", i % 10);
+                    let tree = put_tree(tx, head.tree, &[(&path, rust_module(i % 10, 16, &[(1 + i % 14, "x + y + 7")]))])?;
+                    let agent = format!("idle_bot_{i:02}");
+                    let mut w = Workspace { base: head.id, base_tree: head.tree, tree, ..work::blank(tx, &agent)? };
+                    work::open(tx, &mut w)?;
+                    let sid = SubmissionId(tx.insert(
+                        "INSERT INTO submissions (workspace, agent, model, handed, base, base_tree, tree, summary, why, ruled_out, proof, taken, more, state, detail, at, updated)
+                         VALUES (?1, ?2, 'claude-opus-5-6', ?3, ?4, ?5, ?3, 'Work', 'why', '', '[]', '[]', 0, 'open', '{}', ?6, ?6)",
+                        (w.id, agent, tree, head.id, head.tree, head.at + 1 + i as i64),
+                    )?);
+                    if i == 0 {
+                        tx.run("INSERT INTO reviews (submission, agent, model, verdict, text, repaired, at) VALUES (?1, 'idle_bot_49', 'gpt-6.3-astra', 'approve', 'ok', '[]', ?2)", (sid, head.at + 50))?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        // Verify packed is indeed empty before timing.
+        let idle_empty = project2
+            .read(|view| {
+                let head = view.head()?;
+                let mut draft = Draft::new(view);
+                let _ = look(view, &mut draft, &head, &[])?;
+                Ok(view.pack(draft.new)?.is_empty())
+            })
+            .unwrap();
+        assert!(idle_empty, "advance_idle_steady_state must have packed.is_empty()");
+        let (adv_med, adv_runs) = time_5(|| {
+            let jobs = advance(&project2).unwrap();
+            assert!(!jobs.is_empty());
+        });
+
+        // 3. reviews::approved across 20 open submissions with 50 online agents (both approvals=1 and approvals=0+weaker).
+        let open_subs: Vec<Submission> = q.project.read(|view| view.all("WHERE state = 'open' ORDER BY id", ())).unwrap();
+        assert_eq!(open_subs.len(), 20);
+        let (rev_med, rev_runs) = time_5(|| {
+            q.project
+                .read(|view| {
+                    let mut count = 0usize;
+                    for s in &open_subs {
+                        if reviews::approved(view, s)? {
+                            count += 1;
+                        }
+                    }
+                    assert_eq!(count, 18);
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        // Also benchmark with approvals=0 and all 20 submissions marked WEAKER (forces Judges/here(view)/people()).
+        let weaker_subs: Vec<Submission> = open_subs
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                s.detail.insert(reviews::WEAKER.into(), serde_json::json!(["removed a test"]));
+                s
+            })
+            .collect();
+        q.project.set_policy(Policy { checks: q.project.policy().checks.clone(), approvals: 0, mirror: None }).unwrap();
+        let (rev_weaker_med, rev_weaker_runs) = time_5(|| {
+            q.project
+                .read(|view| {
+                    let mut count = 0usize;
+                    for s in &weaker_subs {
+                        if reviews::approved(view, s)? {
+                            count += 1;
+                        }
+                    }
+                    assert_eq!(count, 18);
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        println!("=== bench_landing_look_queue (median of 5) ===");
+        println!("look_20_open_submissions_bisecting: {:>8.3} ms  (runs: {:?})", look_med.as_secs_f64() * 1000.0, look_runs);
+        println!("advance_idle_steady_state:          {:>8.3} ms  (runs: {:?})", adv_med.as_secs_f64() * 1000.0, adv_runs);
+        println!("reviews_approved_20_submissions:    {:>8.3} ms  (runs: {:?})", rev_med.as_secs_f64() * 1000.0, rev_runs);
+        println!("reviews_approved_20_weaker:         {:>8.3} ms  (runs: {:?})", rev_weaker_med.as_secs_f64() * 1000.0, rev_weaker_runs);
     }
 }
