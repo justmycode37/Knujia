@@ -451,6 +451,64 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn receipts_queries_by_message_use_receipts_message_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        project
+            .read(|view| {
+                // chat.rs:85 (`said`): covering index seek with zero table scan and zero temp B-tree sort.
+                let read_by = explain(
+                    view,
+                    "SELECT agent FROM receipts WHERE message = ?1 AND read IS NOT NULL ORDER BY read, agent",
+                    (MessageId(1),),
+                );
+                assert!(
+                    read_by.iter().any(|line| line.contains("SEARCH receipts USING COVERING INDEX receipts_message (message=? AND read>?)")),
+                    "expected covering index seek on receipts_message: {read_by:?}"
+                );
+                assert!(read_by.iter().all(|line| !line.contains("SCAN ") && !line.contains("TEMP B-TREE")), "unexpected scan/sort: {read_by:?}");
+
+                // talk.rs:457 (`readers_of_answer`): indexed by message.
+                let readers = explain(
+                    view,
+                    "SELECT agent FROM receipts WHERE message = ?1 AND agent NOT LIKE '@%' AND rank < 5",
+                    (MessageId(1),),
+                );
+                assert!(
+                    readers.iter().any(|line| line.contains("SEARCH receipts USING INDEX receipts_message (message=?)")),
+                    "expected receipts_message lookup in readers_of_answer: {readers:?}"
+                );
+                assert!(readers.iter().all(|line| !line.contains("SCAN receipts")), "unexpected receipts scan: {readers:?}");
+
+                // talk.rs:510 (`close`): indexed by (message, read IS NULL) inside write tx.
+                let close = explain(
+                    view,
+                    "DELETE FROM receipts WHERE message = ?1 AND read IS NULL AND (rank < 5 OR (SELECT sender FROM messages WHERE id = ?1) NOT IN (SELECT name FROM agents WHERE person))",
+                    (MessageId(1),),
+                );
+                assert!(
+                    close.iter().any(|line| line.contains("SEARCH receipts USING INDEX receipts_message (message=? AND read=?)")),
+                    "expected receipts_message lookup in close: {close:?}"
+                );
+                assert!(close.iter().all(|line| !line.contains("SCAN receipts")), "unexpected receipts scan in close: {close:?}");
+
+                // talk.rs:727 (`tell_all`): indexed by (message, read IS NULL) inside write tx.
+                let tell_all = explain(
+                    view,
+                    "DELETE FROM receipts WHERE read IS NULL AND message IN (SELECT id FROM messages WHERE sender = '' AND target = 'all')",
+                    (),
+                );
+                assert!(
+                    tell_all.iter().any(|line| line.contains("SEARCH receipts USING INDEX receipts_message (message=? AND read=?)")),
+                    "expected receipts_message lookup in tell_all: {tell_all:?}"
+                );
+                assert!(tell_all.iter().all(|line| !line.contains("SCAN receipts")), "unexpected receipts scan in tell_all: {tell_all:?}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// Reproducible `--release` benchmark on a realistic project with 500,000 receipts
     /// (10,000 messages x 50 agents) and 50,000 changes + 50,000 submissions.
     /// Run with: `cargo test -p knujia-hub --release --lib chat::tests::bench_chat_receipts_and_about -- --ignored --nocapture`

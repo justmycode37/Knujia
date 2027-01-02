@@ -174,6 +174,8 @@ const STEPS: &[&str] = &[
     "CREATE TABLE looked (agent TEXT NOT NULL, path INTEGER NOT NULL REFERENCES paths, at INTEGER NOT NULL, PRIMARY KEY (agent, path)) WITHOUT ROWID;",
     // Finding the newest trunk with a given snapshot, such as the last one that passed a check.
     "CREATE INDEX IF NOT EXISTS changes_tree ON changes (tree, id DESC);",
+    // Who has read a message, in the order they did, and unread receipts of one message when it is closed or replaced.
+    "CREATE INDEX IF NOT EXISTS receipts_message ON receipts (message, read, agent);",
 ];
 
 pub struct Project {
@@ -613,6 +615,10 @@ mod tests {
                 assert_eq!(view.value::<i64>("PRAGMA user_version", ())?, Some(STEPS.len() as i64));
                 assert_eq!(view.column::<String>("SELECT program FROM agents ORDER BY id", ())?, ["", "codex", "antigravity"]);
                 assert!(view.value::<i64>("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'changes_tree'", ())?.is_some());
+                assert_eq!(
+                    view.value::<String>("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'receipts_message'", ())?,
+                    Some("receipts_message".into())
+                );
                 Ok(())
             })
             .unwrap();
