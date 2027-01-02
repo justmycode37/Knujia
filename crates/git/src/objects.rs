@@ -146,6 +146,17 @@ impl Reader {
         })?;
         if out.len() == names.len() { Ok(out) } else { Err(too_large("the message of a commit has more than a megabyte")) }
     }
+
+    /// Returns the first parent of each commit in `names`, batched through `cat-file`.
+    pub fn parents(&mut self, names: &[&str]) -> Result<Vec<Option<String>>> {
+        let mut out = Vec::with_capacity(names.len());
+        self.up_to(LARGEST_COMMIT, names, |name, data| {
+            let data = data.ok_or_else(|| missing(name))?;
+            out.push(parse_parent(&data));
+            Ok(())
+        })?;
+        if out.len() == names.len() { Ok(out) } else { Err(too_large("the message of a commit has more than a megabyte")) }
+    }
 }
 
 pub fn missing(commit: &str) -> Error {
@@ -163,6 +174,19 @@ pub struct RawCommit {
     pub at: Millis,
     pub zone: Millis,
     pub message: String,
+}
+
+fn parse_parent(data: &[u8]) -> Option<String> {
+    for line in data.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(parent) = line.strip_prefix(b"parent ") {
+            return Some(String::from_utf8_lossy(parent).into_owned());
+        }
+    }
+    None
 }
 
 /// Nobody reads more than this of a message.

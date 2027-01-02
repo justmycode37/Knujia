@@ -373,8 +373,8 @@ fn mirror_add_rebuild_preserves_fast_forward_after_local_commits() {
     let dir = TempDir::new().unwrap();
     let remote = bare(&dir, "remote");
     let mut store = MemoryStore::default();
-    let mut edit = |base: Hash, path: &str, text: &[u8]| -> Hash {
-        let mut draft = Draft::new(&store);
+    let edit = |store: &mut MemoryStore, base: Hash, path: &str, text: &[u8]| -> Hash {
+        let mut draft = Draft::new(&*store);
         let edits: Edits = BTreeMap::from([(path.to_string(), Some(FileRef { kind: Kind::File, hash: draft.put_blob(text) }))]);
         let applied = draft.apply(base, &edits).unwrap();
         store.keep(draft.new);
@@ -383,7 +383,7 @@ fn mirror_add_rebuild_preserves_fast_forward_after_local_commits() {
 
     let m1_dir = dir.path().join("m1");
     let m1 = Mirror::open(&m1_dir, "main", Some(remote.to_str().unwrap())).unwrap();
-    let t1 = edit(*EMPTY_TREE, "a.txt", b"1\n");
+    let t1 = edit(&mut store, *EMPTY_TREE, "a.txt", b"1\n");
     let c1 = Change {
         id: ChangeId(1),
         tree: t1,
@@ -439,9 +439,91 @@ fn mirror_add_rebuild_preserves_fast_forward_after_local_commits() {
     // Rebuild from scratch in one single `add(&[c1, c2])` call!
     let m2_dir = dir.path().join("m2");
     let m2 = Mirror::open(&m2_dir, "main", Some(remote.to_str().unwrap())).unwrap();
-    m2.add(&[c1, c2], &store).unwrap();
+    m2.add(&[c1.clone(), c2.clone()], &store).unwrap();
     assert_eq!(git(&m2_dir, &["rev-parse", "main"]), expected_head);
     assert_eq!(m2.exchange().unwrap(), None);
+
+    // Also test a diverged merge followed by a remote commit descending from THAT merge!
+    // Make a local commit `c3` AND a diverged push on remote, merge them (`c4`), push, then person commits `c5` on top.
+    let t3 = edit(&mut store, c2.tree, "ours.txt", b"ours\n");
+    let c3 = Change {
+        id: ChangeId(3),
+        tree: t3,
+        author: "opus-1".into(),
+        person: false,
+        on_behalf_of: None,
+        model: String::new(),
+        at: 1_700_000_003_000,
+        summary: "Local 3".into(),
+        why: String::new(),
+        ruled_out: String::new(),
+        task: None,
+        reviewers: vec![],
+        origin: None,
+    };
+    m1.add(std::slice::from_ref(&c3), &store).unwrap();
+    std::fs::write(work.join("p3.txt"), "p3\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "Person 3 diverged"]);
+    git(&work, &["push", "-q"]);
+    let diverged = m1.exchange().unwrap().unwrap();
+    let inc_div = m1.incoming(&diverged, &store).unwrap();
+    store.keep(inc_div.objects);
+    // Land `c4` with exact same tree as `inc_div.commit.tree` (so `origin.tree == change.tree`, yet diverged from c3!).
+    let c4 = Change {
+        id: ChangeId(4),
+        tree: inc_div.commit.tree,
+        author: inc_div.commit.author.clone(),
+        person: true,
+        on_behalf_of: None,
+        model: String::new(),
+        at: inc_div.commit.at,
+        summary: inc_div.commit.summary.clone(),
+        why: inc_div.commit.why.clone(),
+        ruled_out: String::new(),
+        task: None,
+        reviewers: vec![],
+        origin: Some(inc_div.commit.origin),
+    };
+    m1.add(std::slice::from_ref(&c4), &store).unwrap();
+    assert_eq!(m1.exchange().unwrap(), None);
+
+    // Person pulls the merge commit created by `c4` and commits `c5` on top!
+    git(&work, &["pull", "-q", "--ff-only"]);
+    std::fs::write(work.join("p4.txt"), "p4\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-q", "-m", "Person 4 on top of merge"]);
+    git(&work, &["push", "-q"]);
+    let on_top = m1.exchange().unwrap().unwrap();
+    let inc_top = m1.incoming(&on_top, &store).unwrap();
+    store.keep(inc_top.objects);
+    let c5 = Change {
+        id: ChangeId(5),
+        tree: inc_top.commit.tree,
+        author: inc_top.commit.author.clone(),
+        person: true,
+        on_behalf_of: None,
+        model: String::new(),
+        at: inc_top.commit.at,
+        summary: inc_top.commit.summary.clone(),
+        why: inc_top.commit.why.clone(),
+        ruled_out: String::new(),
+        task: None,
+        reviewers: vec![],
+        origin: Some(inc_top.commit.origin),
+    };
+    m1.add(std::slice::from_ref(&c5), &store).unwrap();
+    assert_eq!(m1.exchange().unwrap(), None);
+    let expected_final = git(&m1_dir, &["rev-parse", "main"]);
+    assert_eq!(expected_final, git(&work, &["rev-parse", "HEAD"]));
+
+    // Rebuilding ALL 5 changes at once must produce the exact same commit graph and final SHA!
+    let m3_dir = dir.path().join("m3");
+    let m3 = Mirror::open(&m3_dir, "main", Some(remote.to_str().unwrap())).unwrap();
+    m3.add(&[c1, c2, c3, c4, c5], &store).unwrap();
+    assert_eq!(git(&m3_dir, &["rev-parse", "main"]), expected_final);
+    assert_eq!(git(&m3_dir, &["log", "--format=%H %P", "main"]), git(&m1_dir, &["log", "--format=%H %P", "main"]));
+    assert_eq!(m3.exchange().unwrap(), None);
 }
 
 /// `Mirror::incoming` handles >100 commits, merges with second-parent tip, and skewed timestamps accurately.

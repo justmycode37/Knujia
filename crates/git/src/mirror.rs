@@ -10,7 +10,7 @@ use knujia_core::reply::short;
 use knujia_core::wire::Blobs;
 use knujia_core::{Error, Hash, Result, err, fail, sealed};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -171,51 +171,75 @@ impl Mirror {
     pub fn add(&self, changes: &[Change], source: &dyn Source) -> Result<()> {
         let mut held = lock(&self.tip);
         let mut tip = held.clone();
-        let mut writer: Option<Writer> = None;
-        let mut reader: Option<Reader> = None;
+        let mut pending: Vec<&Change> = Vec::new();
+        let mut seen_id = tip.change;
         for change in changes {
-            if change.id <= tip.change {
-                continue;
+            if change.id > seen_id {
+                pending.push(change);
+                seen_id = change.id;
             }
+        }
+        let parents = self.origin_parents(&pending)?;
+
+        let mut writer: Option<Writer> = None;
+        // Once true, `writer`'s uncommitted tip has an ancestor that no remaining candidate `origin`
+        // descends from, so subsequent `origin` changes can append straight to the open `fast-import`
+        // stream without closing it or running `git merge-base`.
+        let mut writer_isolated = false;
+
+        for (idx, &change) in pending.iter().enumerate() {
             // A project begins with its first file, or with the history it came with.
             let begins = tip.commit.is_none() && writer.is_none();
             match &change.origin {
                 Some(origin) => {
-                    if let Some(writer) = writer.take() {
-                        tip.commit = Some(writer.finish()?);
-                    }
-                    let reader = match &mut reader {
-                        Some(reader) => reader,
-                        none => {
-                            if let Some(remote) = self.remote.as_ref().filter(|_| !self.has(&origin.commit)) {
-                                // The mirror was lost. The remote has what this project came with.
-                                self.fetch(&self.dir, remote, &self.branch, "refs/knujia/remote")?;
-                            }
-                            none.insert(Reader::open(&self.dir, None)?)
-                        }
-                    };
-                    let parent = reader.commits(&[&origin.commit])?.remove(0).parent;
-                    // The commit that people made stands for itself, if it goes on from here and
-                    // nothing was changed on its way in. Otherwise a new one joins the two lines.
-                    let goes_on = match &tip.commit {
-                        None => true,
-                        Some(tip) => parent.as_ref() == Some(tip) || self.contains(Some(&origin.commit), tip, &self.until())?,
-                    };
-                    if goes_on && origin.tree == change.tree {
-                        tip.commit = Some(origin.commit.clone());
+                    if origin.tree != change.tree || (writer.is_some() && writer_isolated) {
+                        let w = match &mut writer {
+                            Some(w) => w,
+                            none => none.insert(Writer::open(&self.dir, tip.commit.take().map(|commit| (commit, tip.tree)))?),
+                        };
+                        w.add(source, change, Some(origin))?;
                     } else {
-                        let mut joined = Writer::open(&self.dir, tip.commit.take().map(|commit| (commit, tip.tree)))?;
-                        joined.add(source, change, Some(origin))?;
-                        writer = Some(joined);
+                        if let Some(w) = writer.take() {
+                            tip.commit = Some(w.finish()?);
+                            writer_isolated = false;
+                        }
+                        let parent = parents.get(origin.commit.as_str()).and_then(Option::as_deref);
+                        // The commit that people made stands for itself, if it goes on from here and
+                        // nothing was changed on its way in. Otherwise a new one joins the two lines.
+                        let goes_on = match &tip.commit {
+                            None => true,
+                            Some(current) if parent == Some(current.as_str()) => true,
+                            Some(current) => {
+                                let remaining: Vec<&str> = pending[idx..]
+                                    .iter()
+                                    .filter_map(|c| c.origin.as_ref().filter(|o| o.tree == c.tree).map(|o| o.commit.as_str()))
+                                    .collect();
+                                if remaining.len() <= 1 {
+                                    self.contains(Some(&origin.commit), current, &self.until())?
+                                } else if !self.any_descends_from(current, &remaining)? {
+                                    writer_isolated = true;
+                                    false
+                                } else {
+                                    self.contains(Some(&origin.commit), current, &self.until())?
+                                }
+                            }
+                        };
+                        if goes_on {
+                            tip.commit = Some(origin.commit.clone());
+                        } else {
+                            let mut joined = Writer::open(&self.dir, tip.commit.take().map(|commit| (commit, tip.tree)))?;
+                            joined.add(source, change, Some(origin))?;
+                            writer = Some(joined);
+                        }
                     }
                 }
                 None if begins && change.tree == *EMPTY_TREE => {}
                 None => {
-                    let writer = match &mut writer {
-                        Some(writer) => writer,
+                    let w = match &mut writer {
+                        Some(w) => w,
                         none => none.insert(Writer::open(&self.dir, tip.commit.take().map(|commit| (commit, tip.tree)))?),
                     };
-                    writer.add(source, change, None)?;
+                    w.add(source, change, None)?;
                 }
             }
             (tip.change, tip.tree) = (change.id, change.tree);
@@ -234,6 +258,54 @@ impl Mirror {
         // it is no fault of what landed, and `exchange` will say so.
         _ = self.publish(held.commit.as_deref(), before.as_deref());
         Ok(())
+    }
+
+    /// Batch-reads the first parent of every `origin` commit in `changes`. Fetches once from `remote`
+    /// if the mirror was rebuilt and is missing any of them.
+    fn origin_parents<'a>(&self, changes: &[&'a Change]) -> Result<HashMap<&'a str, Option<String>>> {
+        let mut oids: Vec<&'a str> = Vec::new();
+        let mut seen: HashSet<&'a str> = HashSet::new();
+        for c in changes {
+            if let Some(origin) = &c.origin
+                && seen.insert(origin.commit.as_str())
+            {
+                oids.push(origin.commit.as_str());
+            }
+        }
+        if oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let read = || Reader::open(&self.dir, None)?.parents(&oids);
+        let list = match read() {
+            Err(error) if error.is("git_history_missing") && self.remote.is_some() => {
+                // The mirror was lost. The remote has what this project came with.
+                let remote = self.remote.as_ref().expect("checked is_some");
+                self.fetch(&self.dir, remote, &self.branch, "refs/knujia/remote")?;
+                read()?
+            }
+            res => res?,
+        };
+        Ok(oids.into_iter().zip(list).collect())
+    }
+
+    /// Whether `commit` is equal to or an ancestor of any commit in `targets`.
+    fn any_descends_from(&self, commit: &str, targets: &[&str]) -> Result<bool> {
+        if targets.contains(&commit) {
+            return Ok(true);
+        }
+        let mut input = String::with_capacity((targets.len() + 1) * 42);
+        input.push('^');
+        input.push_str(commit);
+        input.push('\n');
+        let mut seen = HashSet::with_capacity(targets.len());
+        for &target in targets {
+            if seen.insert(target) {
+                input.push_str(target);
+                input.push('\n');
+            }
+        }
+        let out = run_with(bounded(&self.dir, FAR).args(["rev-list", "--ancestry-path", "--max-count=1", "--stdin"]), input.as_bytes(), "compare commits")?;
+        Ok(!out.is_empty())
     }
 
     /// Brings the branch and the remote up to date. Gives the commit that people have pushed, here
