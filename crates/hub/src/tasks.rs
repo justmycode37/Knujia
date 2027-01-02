@@ -398,28 +398,35 @@ pub fn is_urgent(tx: &Tx, task: TaskId) -> Result<()> {
 /// How many tasks that matter equally are compared.
 const CHOICE: usize = 30;
 
+// Explicit index hint keeps SQLite walking `tasks_open` in priority order and stopping at LIMIT.
+const PICK_OPEN_REST: &str = "INDEXED BY tasks_open
+ WHERE tasks.state = 'open' AND (tasks.made_by <> ?2 OR tasks.priority > 1)
+   AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.state IN ('open', 'taken'))
+   AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
+     AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
+ ORDER BY tasks.priority DESC, tasks.id
+ LIMIT ?3";
+
+const PICK_BELOW_REST: &str = "WHERE tasks.state = 'open'
+   AND tasks.id IN (
+     WITH RECURSIVE below(id) AS (SELECT needs FROM task_needs WHERE task = ?2 UNION SELECT n.needs FROM task_needs n JOIN below ON n.task = below.id)
+     SELECT id FROM below)
+   AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.state IN ('open', 'taken'))
+   AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
+     AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
+ ORDER BY tasks.priority DESC, tasks.id
+ LIMIT ?3";
+
 /// The best task to begin: what is urgent comes first, then what is far from everyone else's edits. Only what belongs to `below` if that is given.
 /// One that this agent has given back only comes up again when something has happened to it since,
 /// such as its parts being done.
 pub fn pick(view: &View, who: &Caller, below: Option<TaskId>) -> Result<Option<Task>> {
-    let ready: Vec<TaskId> = view.column(
-        &format!("SELECT tasks.id FROM tasks
-         WHERE tasks.state = 'open' AND (tasks.made_by <> ?3 OR tasks.priority > 1 OR ?2 IS NOT NULL)
-           AND NOT EXISTS (SELECT 1 FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id AND t.{TO_DO})
-           AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.task = tasks.id AND w.agent = ?1 AND w.state = 'closed' AND w.updated >= tasks.updated
-             AND w.updated >= coalesce((SELECT max(t.updated) FROM task_needs n JOIN tasks t ON t.id = n.needs WHERE n.task = tasks.id), 0))
-           AND (?2 IS NULL OR tasks.id IN (
-             WITH RECURSIVE below(id) AS (SELECT needs FROM task_needs WHERE task = ?2 UNION SELECT n.needs FROM task_needs n JOIN below ON n.task = below.id) SELECT id FROM below))
-         ORDER BY tasks.priority DESC, tasks.id"),
-        (&who.name, below, FROM_ELSEWHERE),
-    )?;
-    let mut best = vec![];
-    for id in ready {
-        let task = view.task(id)?;
-        if best.first().is_some_and(|first: &Task| first.priority != task.priority) || best.len() == CHOICE {
-            break;
-        }
-        best.push(task);
+    let mut best: Vec<Task> = match below {
+        None => view.all(PICK_OPEN_REST, (&who.name, FROM_ELSEWHERE, CHOICE as i64))?,
+        Some(goal) => view.all(PICK_BELOW_REST, (&who.name, goal, CHOICE as i64))?,
+    };
+    if let Some(top) = best.first().map(|task| task.priority) {
+        best.retain(|task| task.priority == top);
     }
     if best.len() < 2 {
         return Ok(best.pop());
@@ -771,6 +778,73 @@ mod tests {
             })
             .unwrap();
         assert_same(&project, &ann, None, "0 active workspaces");
+    }
+
+    #[test]
+    fn pick_queries_use_indexes_without_full_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("eqp", &dir.path().join("eqp.db")).unwrap();
+
+        let explain = |sql: &str, params: (&str, &str, i64)| -> Vec<String> {
+            project
+                .read(|view| {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), params)?;
+                    Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+                })
+                .unwrap()
+        };
+
+        let check = || {
+            let open_sql = crate::project::select::<Task>(PICK_OPEN_REST);
+            let open_eqp = explain(&open_sql, ("ann", FROM_ELSEWHERE, CHOICE as i64));
+            let open_joined = open_eqp.join("\n");
+            assert!(open_joined.contains("USING INDEX tasks_open"), "{open_joined}");
+            assert!(!open_joined.contains("USE TEMP B-TREE FOR ORDER BY"), "{open_joined}");
+            assert!(open_joined.contains("SEARCH w USING INDEX workspaces_task"), "{open_joined}");
+            for line in &open_eqp {
+                if line.starts_with("SCAN tasks") {
+                    assert!(line.contains("USING INDEX tasks_open"), "unexpected full scan on tasks: {line}\n{open_joined}");
+                }
+                assert!(!line.starts_with("SCAN w") && !line.starts_with("SCAN workspaces"), "unexpected full scan on workspaces: {line}\n{open_joined}");
+            }
+
+            let below_sql = crate::project::select::<Task>(PICK_BELOW_REST);
+            let below_eqp: Vec<String> = project
+                .read(|view| {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {below_sql}"), ("ann", TaskId(1), CHOICE as i64))?;
+                    Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+                })
+                .unwrap();
+            let below_joined = below_eqp.join("\n");
+            assert!(
+                below_joined.contains("SEARCH tasks USING INTEGER PRIMARY KEY") || below_joined.contains("USING INDEX tasks_open"),
+                "{below_joined}"
+            );
+            assert!(below_joined.contains("SEARCH w USING INDEX workspaces_task"), "{below_joined}");
+            for line in &below_eqp {
+                assert!(!line.starts_with("SCAN tasks") || line.contains("USING INDEX tasks_open"), "unexpected full scan on tasks: {line}\n{below_joined}");
+                assert!(!line.starts_with("SCAN w") && !line.starts_with("SCAN workspaces"), "unexpected full scan on workspaces: {line}\n{below_joined}");
+            }
+        };
+
+        // Verify both before and after populating data + running ANALYZE.
+        check();
+        project
+            .write(|tx| {
+                let goal = insert_task(tx, "Goal", "", 1, "taken", "ann", 1)?;
+                for i in 0..300 {
+                    let state = if i % 2 == 0 { "open" } else { "done" };
+                    let id = insert_task(tx, &format!("T{i}"), "src/a.rs", (i % 3) as u32, state, "ann", 1)?;
+                    if i < 20 {
+                        tx.run("INSERT INTO task_needs (task, needs) VALUES (?1, ?2)", (goal, id))?;
+                    }
+                    insert_workspace(tx, "ann", Some(id), None, "closed", 1)?;
+                }
+                tx.run("ANALYZE", ())?;
+                Ok(())
+            })
+            .unwrap();
+        check();
     }
 
     #[test]
