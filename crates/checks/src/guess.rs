@@ -4,7 +4,7 @@
 use knujia_core::policy::Check;
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -235,15 +235,24 @@ fn guess_checks(look: &Look) -> Vec<Check> {
     };
     let make = || {
         let text = look.file_text("Makefile")?;
-        text.lines().find_map(|line| {
-            if line.starts_with("test:") {
-                Some("make test".into())
-            } else if line.starts_with("check:") {
-                Some("make check".into())
-            } else {
-                None
-            }
-        })
+        if text.starts_with("test:") {
+            return Some("make test".into());
+        }
+        if text.starts_with("check:") {
+            return Some("make check".into());
+        }
+        let test_at = text.find("\ntest:");
+        let check_slice = match test_at {
+            Some(at) => &text[..at],
+            None => &text,
+        };
+        if check_slice.contains("\ncheck:") {
+            Some("make check".into())
+        } else if test_at.is_some() {
+            Some("make test".into())
+        } else {
+            None
+        }
     };
     checks.extend(run.or_else(make).map(|run| Check::new("tests", &run)));
     if checks.is_empty() {
@@ -285,20 +294,44 @@ fn workflow_starts(first: u8) -> &'static [&'static str] {
     }
 }
 
+/// Skips leading ASCII spaces without touching Unicode tables on ordinary lines.
+fn trim_leading(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if i < bytes.len() && (bytes[i] < b' ' || bytes[i] >= 0x80) {
+        s[i..].trim_start()
+    } else {
+        &s[i..]
+    }
+}
+
 /// The first line of a workflow of GitHub that runs tests and means the same on any computer.
 fn workflow_tests(text: &str) -> Option<String> {
     text.lines().take(5000).find_map(|line| {
-        let line = line.trim();
+        let line = trim_leading(line);
         if line.is_empty() || line.starts_with('#') {
             return None;
         }
-        let line = line.trim_start_matches("- ").trim();
-        let run = line.strip_prefix("run:").unwrap_or(line).trim();
-        let run = run
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| run.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            .unwrap_or(run);
+        let line = trim_leading(line.trim_start_matches("- "));
+        let run = trim_leading(line.strip_prefix("run:").unwrap_or(line));
+        let first = *run.as_bytes().first()?;
+        let quoted = first == b'"' || first == b'\'';
+        if !quoted && workflow_starts(first).is_empty() {
+            return None;
+        }
+        // Only trim trailing whitespace once the leading token looks like a candidate command.
+        let run = run.trim_end();
+        let run = if quoted {
+            run.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| run.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(run)
+        } else {
+            run
+        };
         let bytes = run.as_bytes();
         if bytes.len() < 3 || bytes.len() >= 300 {
             return None;
@@ -356,24 +389,407 @@ pub fn install(lock: &str) -> Option<String> {
 impl Package {
     fn read(look: &Look) -> Option<Package> {
         let json: Value = serde_json::from_str(&look.file_text("package.json")?).ok()?;
-        let needs: Vec<_> = ["dependencies", "devDependencies"].iter().filter_map(|key| json[key].as_object()).flat_map(|all| all.keys()).collect();
         // Of several, one that is kept up to date, and if there is a choice, for a program that is here.
-        let mut locked: Vec<_> = MANAGERS.iter().filter(|(lock, ..)| look.any(&[lock])).collect();
-        let knows_all = |lock: &'static str| {
-            let text = look.file_text(lock);
-            let text = text.as_deref().map_or("", String::as_str);
-            needs.iter().take(500).all(|name| text.contains(*name))
-        };
-        if locked.len() > 1 && locked.iter().any(|(lock, ..)| knows_all(lock)) {
-            locked.retain(|(lock, ..)| knows_all(lock));
+        let mut locked: Vec<&(&'static str, &'static str, &'static str, &'static str)> = Vec::new();
+        for entry in &MANAGERS {
+            if look.any(&[entry.0]) {
+                locked.push(entry);
+            }
         }
-        let (_, program, elsewhere, install) = locked.iter().find(|(_, program, ..)| look.has_program(program)).or(locked.first()).copied().unwrap_or(&MANAGERS[0]);
-        let manager = if look.has_program(program) { program } else { elsewhere };
-        Some(Package { manager, install: format!("{manager} {install}"), json })
+        let (entry, is_here) = if locked.is_empty() {
+            (&MANAGERS[0], true)
+        } else if locked.len() == 1 {
+            let entry = locked[0];
+            (entry, entry.1 == entry.2 || look.has_program(entry.1))
+        } else {
+            select_lockfile(look, &json, &locked)
+        };
+        let manager = if is_here { entry.1 } else { entry.2 };
+        Some(Package { manager, install: format!("{manager} {}", entry.3), json })
     }
 
     fn script(&self, name: &str) -> Option<&str> {
         self.json["scripts"][name].as_str()
+    }
+}
+
+/// Picks the best lock file among two or more without reading lock files that cannot win.
+fn select_lockfile<'a>(
+    look: &Look,
+    json: &Value,
+    locked: &[&'a (&'static str, &'static str, &'static str, &'static str)],
+) -> (&'a (&'static str, &'static str, &'static str, &'static str), bool) {
+    let mut seen = HashSet::new();
+    let needs: Vec<&str> = ["dependencies", "devDependencies"]
+        .iter()
+        .filter_map(|key| json[key].as_object())
+        .flat_map(|all| all.keys())
+        .take(500)
+        .map(String::as_str)
+        .filter(|name| !name.is_empty() && seen.insert(*name))
+        .collect();
+    if needs.is_empty() {
+        return match locked.iter().find(|entry| look.has_program(entry.1)) {
+            Some(&entry) => (entry, true),
+            None => (locked[0], false),
+        };
+    }
+
+    let max_pat_len = needs.iter().map(|p| p.len()).max().unwrap_or(0);
+    let mut matcher: Option<AllMatcher<'_>> = None;
+    let mut knows_all = |lock: &'static str| -> bool {
+        let Some(text) = look.file_text(lock) else { return false };
+        if text.len() < max_pat_len {
+            return false;
+        }
+        let m = matcher.get_or_insert_with(|| AllMatcher::new(&needs));
+        m.matches_all(&text)
+    };
+
+    // Pass 1: first lock file whose program is installed and that knows all dependencies.
+    let mut first_here: Option<usize> = None;
+    let mut not_here = [false; MANAGERS.len()];
+    for (i, &entry) in locked.iter().enumerate() {
+        if look.has_program(entry.1) {
+            if first_here.is_none() {
+                first_here = Some(i);
+            }
+            if knows_all(entry.0) {
+                return (entry, true);
+            }
+        } else {
+            not_here[i] = true;
+        }
+    }
+    // Pass 2: no installed program's lock file knew all deps; pick first remaining one that does.
+    for (i, &entry) in locked.iter().enumerate() {
+        if not_here[i] && knows_all(entry.0) {
+            return (entry, false);
+        }
+    }
+    // Fallback: no lock file knew all deps; prefer first installed program, else first lock file.
+    match first_here {
+        Some(i) => (locked[i], true),
+        None => (locked[0], false),
+    }
+}
+
+/// Minimum pattern count to justify building a multi-pattern index over direct `str::contains`.
+const DIRECT_MAX_PATS: usize = 4;
+/// Up to this many short patterns (< 6 bytes) are peeled to direct `str::contains` so Wu-Manber
+/// gets a wider shift window on the remaining dependencies.
+const SHORT_PEEL_MAX: usize = 8;
+const SHORT_PAT_LEN: usize = 6;
+/// Maximum entries in one fallback DFA transition table (4 MB at 4 bytes per entry).
+const MAX_TABLE_ENTRIES: usize = 1_000_000;
+/// Patterns longer than this are checked directly with linear two-way search so any single
+/// pattern in a batch fits comfortably inside `MAX_TABLE_ENTRIES`.
+const MAX_DFA_PAT_LEN: usize = 3_500;
+const BUCKET_BIT: u16 = 1 << 15;
+const MATCH_BIT: u32 = 1 << 31;
+const NO_PAT: u16 = u16::MAX;
+
+/// Sub-linear Wu-Manber multi-pattern checker with bounded Aho-Corasick DFA fallback so hostile
+/// inputs never go quadratic.
+struct AllMatcher<'a> {
+    direct: Vec<&'a str>,
+    wm: Option<WuManber<'a>>,
+    dfa: Vec<Dfa>,
+}
+
+struct WuManber<'a> {
+    patterns: Vec<&'a str>,
+    min_len: usize,
+    /// Single 128 KB L1-resident table indexed by 2-byte block: positive values are shifts (1..=255),
+    /// values with `BUCKET_BIT` set indicate shift 0 and carry the bucket index in the low 15 bits.
+    table: Vec<u16>,
+    buckets: Vec<Vec<u16>>,
+}
+
+struct Dfa {
+    class: [u16; 256],
+    stride: usize,
+    trans: Vec<u32>,
+    match_pat: Vec<u16>,
+    dict_link: Vec<u32>,
+    pat_count: usize,
+}
+
+impl<'a> AllMatcher<'a> {
+    fn new(patterns: &[&'a str]) -> AllMatcher<'a> {
+        if patterns.len() <= DIRECT_MAX_PATS {
+            return AllMatcher { direct: patterns.to_vec(), wm: None, dfa: Vec::new() };
+        }
+        let one_byte_count = patterns.iter().filter(|p| p.len() < 2).count();
+        if one_byte_count > SHORT_PEEL_MAX {
+            let (dfa, direct) = build_dfa_batches(patterns);
+            return AllMatcher { direct, wm: None, dfa };
+        }
+        let short_count = patterns.iter().filter(|p| p.len() < SHORT_PAT_LEN).count();
+        let peel_len = if short_count <= SHORT_PEEL_MAX && patterns.len() - short_count > DIRECT_MAX_PATS {
+            SHORT_PAT_LEN
+        } else {
+            2
+        };
+        let mut direct = Vec::new();
+        let mut wm_pats = Vec::with_capacity(patterns.len());
+        for &pat in patterns {
+            if pat.len() < peel_len {
+                direct.push(pat);
+            } else {
+                wm_pats.push(pat);
+            }
+        }
+        let wm = (!wm_pats.is_empty()).then(|| WuManber::build(wm_pats));
+        AllMatcher { direct, wm, dfa: Vec::new() }
+    }
+
+    fn matches_all(&self, text: &str) -> bool {
+        if !self.direct.iter().all(|pat| text.contains(*pat)) {
+            return false;
+        }
+        if let Some(wm) = &self.wm && !wm.matches_all(text) {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        self.dfa.iter().all(|dfa| dfa.matches_all(bytes))
+    }
+}
+
+impl<'a> WuManber<'a> {
+    fn build(patterns: Vec<&'a str>) -> WuManber<'a> {
+        // Cap the prefix window at 256 bytes so build time stays bounded even on huge hostile keys.
+        let min_len = patterns.iter().map(|p| p.len()).min().unwrap_or(2).min(256);
+        let default_shift = (min_len - 1) as u16;
+        let mut table = vec![default_shift; 65_536];
+        let mut buckets: Vec<Vec<u16>> = Vec::new();
+
+        for (pat_id, &pat) in patterns.iter().enumerate() {
+            let bytes = pat.as_bytes();
+            for j in 0..(min_len - 2) {
+                let h = (bytes[j] as usize) | ((bytes[j + 1] as usize) << 8);
+                let dist = (min_len - 2 - j) as u16;
+                if table[h] & BUCKET_BIT == 0 && dist < table[h] {
+                    table[h] = dist;
+                }
+            }
+            let h = (bytes[min_len - 2] as usize) | ((bytes[min_len - 1] as usize) << 8);
+            if table[h] & BUCKET_BIT != 0 {
+                let id = (table[h] & !BUCKET_BIT) as usize;
+                buckets[id].push(pat_id as u16);
+            } else {
+                let id = buckets.len();
+                buckets.push(vec![pat_id as u16]);
+                table[h] = BUCKET_BIT | (id as u16);
+            }
+        }
+        WuManber { patterns, min_len, table, buckets }
+    }
+
+    fn matches_all(&self, text_str: &str) -> bool {
+        let text = text_str.as_bytes();
+        let m = self.min_len;
+        if text.len() < m {
+            return false;
+        }
+        let work_budget = text.len() / 2 + 4096;
+        let mut work = 0usize;
+        let mut remaining = self.patterns.len();
+        let mut found = vec![false; self.patterns.len()];
+        let table = &self.table;
+        let mut pos = m - 1;
+
+        while pos < text.len() {
+            let h = (text[pos - 1] as usize) | ((text[pos] as usize) << 8);
+            let entry = table[h];
+            if (entry as i16) > 0 {
+                pos += entry as usize;
+                continue;
+            }
+            let bucket = &self.buckets[(entry & !BUCKET_BIT) as usize];
+            work += bucket.len();
+            let start = pos + 1 - m;
+            let first = text[start];
+            for &pat_id in bucket {
+                let idx = pat_id as usize;
+                if found[idx] {
+                    continue;
+                }
+                let pat = self.patterns[idx].as_bytes();
+                if pat[0] == first {
+                    work += pat.len();
+                    if text.len() - start >= pat.len() && &text[start..start + pat.len()] == pat {
+                        found[idx] = true;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if work > work_budget {
+                // Excessive bucket collisions (hostile input): finish remaining patterns in linear time.
+                let left: Vec<&str> = self
+                    .patterns
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| !found[i])
+                    .map(|(_, &pat)| pat)
+                    .collect();
+                let (batches, long) = build_dfa_batches(&left);
+                return long.iter().all(|pat| text_str.contains(*pat))
+                    && batches.iter().all(|dfa| dfa.matches_all(&text[start..]));
+            }
+            pos += 1;
+        }
+        false
+    }
+}
+
+fn build_dfa_batches<'a>(patterns: &[&'a str]) -> (Vec<Dfa>, Vec<&'a str>) {
+    let mut batches = Vec::new();
+    let mut direct = Vec::new();
+    let mut batch: Vec<&[u8]> = Vec::new();
+    let mut states_est = 1usize;
+    let mut seen = [0u64; 4];
+
+    for &pat in patterns {
+        let bytes = pat.as_bytes();
+        if bytes.len() > MAX_DFA_PAT_LEN {
+            direct.push(pat);
+            continue;
+        }
+        let mut next_seen = seen;
+        for &b in bytes {
+            next_seen[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+        let next_stride = 1 + next_seen.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+        let next_states = states_est + bytes.len();
+        if !batch.is_empty() && next_states * next_stride > MAX_TABLE_ENTRIES {
+            batches.push(Dfa::build(&batch));
+            batch.clear();
+            states_est = 1;
+            seen = [0u64; 4];
+            for &b in bytes {
+                seen[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+            states_est += bytes.len();
+        } else {
+            seen = next_seen;
+            states_est = next_states;
+        }
+        batch.push(bytes);
+    }
+    if !batch.is_empty() {
+        batches.push(Dfa::build(&batch));
+    }
+    (batches, direct)
+}
+
+impl Dfa {
+    fn build(patterns: &[&[u8]]) -> Dfa {
+        let mut class = [0u16; 256];
+        let mut stride = 1usize;
+        for &pat in patterns {
+            for &b in pat {
+                if class[b as usize] == 0 {
+                    class[b as usize] = stride as u16;
+                    stride += 1;
+                }
+            }
+        }
+
+        let mut trans = vec![0u32; stride];
+        let mut match_pat = vec![NO_PAT];
+        for (pat_id, &pat) in patterns.iter().enumerate() {
+            let mut state = 0usize;
+            for &b in pat {
+                let c = class[b as usize] as usize;
+                let slot = state * stride + c;
+                let next = trans[slot] as usize;
+                if next == 0 {
+                    let id = match_pat.len();
+                    trans.resize(trans.len() + stride, 0);
+                    match_pat.push(NO_PAT);
+                    trans[slot] = id as u32;
+                    state = id;
+                } else {
+                    state = next;
+                }
+            }
+            match_pat[state] = pat_id as u16;
+        }
+
+        let num_states = match_pat.len();
+        let mut fail = vec![0usize; num_states];
+        let mut dict_link = vec![0u32; num_states];
+        let mut queue = VecDeque::new();
+        for &child in &trans[..stride] {
+            if child != 0 {
+                queue.push_back(child as usize);
+            }
+        }
+        while let Some(s) = queue.pop_front() {
+            let f = fail[s];
+            dict_link[s] = if match_pat[f] != NO_PAT { f as u32 } else { dict_link[f] };
+            let s_off = s * stride;
+            let f_off = f * stride;
+            for c in 0..stride {
+                let child = trans[s_off + c] as usize;
+                if child != 0 {
+                    fail[child] = trans[f_off + c] as usize;
+                    queue.push_back(child);
+                } else {
+                    trans[s_off + c] = trans[f_off + c];
+                }
+            }
+        }
+
+        let stride_u32 = stride as u32;
+        for slot in &mut trans {
+            let target = *slot as usize;
+            let has_match = match_pat[target] != NO_PAT || dict_link[target] != 0;
+            *slot = ((target as u32) * stride_u32) | if has_match { MATCH_BIT } else { 0 };
+        }
+
+        Dfa { class, stride, trans, match_pat, dict_link, pat_count: patterns.len() }
+    }
+
+    fn matches_all(&self, text: &[u8]) -> bool {
+        let mut remaining = self.pat_count;
+        let mut found = vec![false; self.pat_count];
+        let mut visited = vec![false; self.match_pat.len()];
+        let mut state = 0usize;
+        let stride = self.stride;
+        let trans = &self.trans;
+        let class = &self.class;
+        for &b in text {
+            let c = class[b as usize] as usize;
+            let next = trans[state + c];
+            if (next as i32) < 0 {
+                let next_off = (next & !MATCH_BIT) as usize;
+                state = next_off;
+                let idx = next_off / stride;
+                if !visited[idx] {
+                    let mut cur = idx;
+                    while cur != 0 && !visited[cur] {
+                        visited[cur] = true;
+                        let pat = self.match_pat[cur];
+                        if pat != NO_PAT && !found[pat as usize] {
+                            found[pat as usize] = true;
+                            remaining -= 1;
+                            if remaining == 0 {
+                                return true;
+                            }
+                        }
+                        cur = self.dict_link[cur] as usize;
+                    }
+                }
+            } else {
+                state = next as usize;
+            }
+        }
+        false
     }
 }
 
@@ -1082,6 +1498,162 @@ mod tests {
         assert_same("workflow 300 rejected then 299 accepted", &Repo::new(vec![
             (".github/workflows/ci.yml".into(), format!("- run: {bad_300}\n- run: {ok_299}\n")),
         ]), &[]);
+    }
+
+    #[test]
+    fn workflow_first_byte_dispatch_covers_every_command_exactly() {
+        let mut from_dispatch = Vec::new();
+        for b in 0u8..=255 {
+            for &cmd in workflow_starts(b) {
+                assert_eq!(cmd.as_bytes()[0], b, "wrong bucket for {cmd}");
+                from_dispatch.push(cmd);
+            }
+        }
+        from_dispatch.sort_unstable();
+        let mut expected = STARTS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(from_dispatch, expected);
+
+        // Verify every command in STARTS matches identically against reference.
+        for cmd in STARTS {
+            let repo = Repo::new(vec![
+                (".github/workflows/ci.yml".into(), format!("- run: {cmd} --flag\n")),
+            ]);
+            assert_same(cmd, &repo, &[]);
+        }
+    }
+
+    #[test]
+    fn all_matcher_handles_overlaps_utf8_long_patterns_and_batch_splits() {
+        // Overlapping patterns (substring / prefix / suffix / single-byte / UTF-8).
+        let pats = ["a", "ab", "bc", "abc", "react", "react-dom", "@types/react", "café", "é"];
+        let matcher = AllMatcher::new(&pats);
+        assert!(matcher.matches_all("xx @types/react-dom abc café yy"));
+        assert!(!matcher.matches_all("xx @types/react-dom ab café yy"));
+
+        // Long pattern (> MAX_DFA_PAT_LEN) alongside normal DFA patterns.
+        let long_pat = "z".repeat(MAX_DFA_PAT_LEN + 50);
+        let mixed: Vec<&str> = vec!["alpha", "beta", "gamma", "delta", "epsilon", long_pat.as_str()];
+        let mixed_matcher = AllMatcher::new(&mixed);
+        let haystack = format!("alpha beta gamma delta epsilon {long_pat}");
+        assert!(mixed_matcher.matches_all(&haystack));
+        assert!(!mixed_matcher.matches_all(&haystack[..haystack.len() - 1]));
+
+        // Multi-batch DFA split (forces > 1 batch when states * stride > MAX_TABLE_ENTRIES).
+        let big_pats: Vec<String> = (0..40)
+            .map(|i| {
+                let mut s = String::with_capacity(400);
+                for j in 0..380 {
+                    s.push((b'!' + ((i * 7 + j) % 90) as u8) as char);
+                }
+                s.push_str(&format!("_{i:02}"));
+                s
+            })
+            .collect();
+        let big_refs: Vec<&str> = big_pats.iter().map(String::as_str).collect();
+        let (batches, long) = build_dfa_batches(&big_refs);
+        assert!(batches.len() > 1, "expected multi-batch split");
+        assert!(long.is_empty());
+        let multi = AllMatcher::new(&big_refs);
+        let full = big_pats.join("\n");
+        assert!(multi.matches_all(&full));
+        assert!(!multi.matches_all(&full[..full.len() - 2]));
+
+        // Adversarial suffix-collision input that trips Wu-Manber's work budget into linear DFA fallback.
+        let suffix_pats: Vec<String> = (0..60).map(|i| format!("{i:02}{}", "a".repeat(50))).collect();
+        let suffix_refs: Vec<&str> = suffix_pats.iter().map(String::as_str).collect();
+        let suffix_matcher = AllMatcher::new(&suffix_refs);
+        let mut suffix_haystack = "a".repeat(20_000);
+        for pat in &suffix_pats {
+            suffix_haystack.push_str(pat);
+        }
+        assert!(suffix_matcher.matches_all(&suffix_haystack));
+        assert!(!suffix_matcher.matches_all(&suffix_haystack[..suffix_haystack.len() - 52]));
+
+        // Patterns longer than the 256-byte Wu-Manber prefix window still match their full length.
+        let wide_pats: Vec<String> = (0..10).map(|i| format!("{}{i:02}", "x".repeat(300))).collect();
+        let wide_refs: Vec<&str> = wide_pats.iter().map(String::as_str).collect();
+        let wide_matcher = AllMatcher::new(&wide_refs);
+        let wide_haystack = wide_pats.join("\n");
+        assert!(wide_matcher.matches_all(&wide_haystack));
+        assert!(!wide_matcher.matches_all(&wide_haystack[..wide_haystack.len() - 1]));
+
+        // Many 1-byte patterns bypass Wu-Manber cleanly via DFA path.
+        let single_chars: Vec<String> = (b'a'..=b'z').map(|c| (c as char).to_string()).collect();
+        let single_refs: Vec<&str> = single_chars.iter().map(String::as_str).collect();
+        let single_matcher = AllMatcher::new(&single_refs);
+        assert!(single_matcher.wm.is_none());
+        assert!(single_matcher.matches_all("the quick brown fox jumps over the lazy dog"));
+        assert!(!single_matcher.matches_all("the quick brown fox jumps over the lazy do"));
+    }
+
+    #[test]
+    fn lazy_cached_look_avoids_redundant_blob_and_directory_reads() {
+        // Lightweight equivalents of each workload so debug test runs stay well under 100 ms.
+        let mut rust_entries = vec![("Cargo.toml".into(), "[package]\n".into())];
+        for i in 0..100 {
+            rust_entries.push((format!("tests/test_{i:03}.py"), "def test_a(): pass\n".into()));
+        }
+        let (cur, ref_c) = assert_same("rust_counts", &Repo::new(rust_entries), &[]);
+        assert_eq!(cur.file_calls, 0);
+        assert!(ref_c.file_calls >= 100);
+
+        let mut js_ok = vec![
+            ("package.json".into(), r#"{"scripts":{"test":"vitest"},"dependencies":{"react":"1","vite":"1","zod":"1","ts":"1","eslint":"1"}}"#.into()),
+            ("package-lock.json".into(), "react vite zod ts eslint".into()),
+            ("pnpm-lock.yaml".into(), "react vite zod ts eslint".into()),
+        ];
+        let mut js_outdated = vec![
+            ("package.json".into(), r#"{"scripts":{"test":"vitest"},"dependencies":{"react":"1","vite":"1","zod":"1","ts":"1","eslint":"1"}}"#.into()),
+            ("package-lock.json".into(), "react vite zod ts".into()),
+            ("pnpm-lock.yaml".into(), "react vite zod ts eslint".into()),
+        ];
+        for i in 0..50 {
+            js_ok.push((format!("tests/t{i}.test.js"), "x".into()));
+            js_ok.push((format!("__tests__/t{i}.test.js"), "x".into()));
+            js_outdated.push((format!("tests/t{i}.test.js"), "x".into()));
+            js_outdated.push((format!("__tests__/t{i}.test.js"), "x".into()));
+        }
+        let (cur, ref_c) = assert_same("js_ok_counts", &Repo::new(js_ok), NODE);
+        assert_eq!(cur.file_calls, 2);
+        assert_eq!(cur.on_path_calls, 1);
+        assert!(ref_c.file_calls >= 105);
+
+        let (cur, _) = assert_same("js_outdated_counts", &Repo::new(js_outdated), NODE);
+        assert_eq!(cur.file_calls, 3);
+        assert_eq!(cur.on_path_calls, 2);
+
+        let mut py_entries = vec![
+            ("pyproject.toml".into(), "[project]\n".into()),
+            ("uv.lock".into(), "version = 1\n".into()),
+            ("tests/conftest.py".into(), "import pytest\n".into()),
+        ];
+        for i in 0..100 {
+            py_entries.push((format!("tests/test_{i:03}.py"), "def test_a(): pass\n".into()));
+        }
+        let (cur, ref_c) = assert_same("python_counts", &Repo::new(py_entries), &["uv"]);
+        assert_eq!(cur.file_calls, 1);
+        assert!(ref_c.file_calls >= 100);
+
+        let mut ruby_entries = vec![("Gemfile".into(), "source 'x'\n".into())];
+        for i in 0..100 {
+            ruby_entries.push((format!("spec/m{i:03}_spec.rb"), "describe {}\n".into()));
+        }
+        let (cur, ref_c) = assert_same("ruby_counts", &Repo::new(ruby_entries), &[]);
+        assert_eq!(cur.file_calls, 0);
+        assert!(ref_c.file_calls >= 100);
+
+        let mut php_entries = vec![("composer.json".into(), "{}".into())];
+        for i in 0..100 {
+            php_entries.push((format!("tests/M{i:03}Test.php"), "<?php\n".into()));
+        }
+        let (cur, ref_c) = assert_same("php_counts", &Repo::new(php_entries), &[]);
+        assert_eq!(cur.file_calls, 1);
+        assert!(ref_c.file_calls >= 100);
+
+        let (cur, ref_c) = assert_same("empty_counts", &Repo::from_slice(&[]), &[]);
+        assert_eq!(cur.file_calls, 0);
+        assert!(ref_c.file_calls >= 25);
     }
 
     #[test]
