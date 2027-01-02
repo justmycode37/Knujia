@@ -26,6 +26,16 @@ struct Dir {
     lookups: u8,
 }
 
+/// Directories searched for standalone test files, in priority order.
+const TEST_DIRS: [&str; 7] = ["", "test/", "tests/", "spec/", "src/", "lib/", "__tests__/"];
+
+/// Test files found inside one directory, kept as indices into the cached listing.
+struct TestGroup {
+    dir: &'static str,
+    list: Rc<Vec<String>>,
+    indices: Vec<usize>,
+}
+
 /// The files of a project, and the programs of this computer.
 struct Look<'a> {
     file: &'a dyn Fn(&str) -> Option<String>,
@@ -34,6 +44,7 @@ struct Look<'a> {
     dirs: RefCell<HashMap<&'static str, Dir>>,
     files: RefCell<HashMap<String, Option<Rc<String>>>>,
     programs: RefCell<HashMap<&'static str, bool>>,
+    tests: OnceCell<Vec<TestGroup>>,
 }
 
 fn split_path(path: &'static str) -> (&'static str, &'static str) {
@@ -56,6 +67,46 @@ impl<'a> Look<'a> {
             dirs: RefCell::new(HashMap::new()),
             files: RefCell::new(HashMap::new()),
             programs: RefCell::new(HashMap::new()),
+            tests: OnceCell::new(),
+        }
+    }
+
+    /// Up to 100 test files across `TEST_DIRS`, collected on demand without reading their contents.
+    fn test_groups(&self) -> &[TestGroup] {
+        self.tests.get_or_init(|| {
+            let mut groups = Vec::new();
+            let mut remaining = 100usize;
+            for dir in TEST_DIRS {
+                if remaining == 0 {
+                    break;
+                }
+                let list = self.dir_list(dir);
+                let mut indices = Vec::new();
+                for (i, name) in list.iter().enumerate() {
+                    if is_test(name) {
+                        indices.push(i);
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+                if !indices.is_empty() {
+                    groups.push(TestGroup { dir, list, indices });
+                }
+            }
+            groups
+        })
+    }
+
+    fn read_in_dir(&self, dir: &'static str, name: &str) -> Option<Rc<String>> {
+        if dir.is_empty() {
+            self.read_present(name)
+        } else {
+            let mut path = String::with_capacity(dir.len() + name.len());
+            path.push_str(dir);
+            path.push_str(name);
+            self.read_present(&path)
         }
     }
 
@@ -123,33 +174,37 @@ impl<'a> Look<'a> {
     }
 }
 
+/// Whether Node's built-in test runner would find a test file using `node:test`.
+fn has_node_test(look: &Look) -> bool {
+    for group in look.test_groups() {
+        if group.dir == "tests/" {
+            continue;
+        }
+        let dir_starts_test = group.dir == "test/";
+        for &i in &group.indices {
+            let name = &group.list[i];
+            let matches_path = if dir_starts_test {
+                true
+            } else if group.dir.is_empty() {
+                (name.contains(".test.") || name.starts_with("test")) && !name.starts_with("tests/")
+            } else {
+                name.contains(".test.")
+            };
+            if matches_path && look.read_in_dir(group.dir, name).is_some_and(|text| text.contains("node:test")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn guess_checks(look: &Look) -> Vec<Check> {
-    // Where small projects have their tests, with what is in them. A name alone says too little.
-    let mut tests: Vec<(String, Rc<String>)> = Vec::new();
-    for dir in ["", "test/", "tests/", "spec/", "src/", "lib/", "__tests__/"] {
-        if tests.len() >= 100 {
-            break;
-        }
-        for name in look.dir_list(dir).iter() {
-            if tests.len() >= 100 {
-                break;
-            }
-            if is_test(name) {
-                let path = format!("{dir}{name}");
-                let text = look.read_present(&path).unwrap_or_default();
-                tests.push((path, text));
-            }
-        }
-    }
     let mut checks = vec![];
-    // Node finds these by itself.
-    let node = tests.iter().any(|(path, text)| (path.contains(".test.") || path.starts_with("test")) && !path.starts_with("tests/") && text.contains("node:test"));
     let package = Package::read(look);
-    if package.is_none() && node {
-        checks.push(Check::new("test", "node --test"));
-    }
     if let Some(package) = package {
         let is_written = |name: &str| package.script(name).is_some_and(|line| !line.contains("no test specified"));
+        // Node finds these by itself; only inspect test files if no test script is written.
+        let node = !is_written("test") && has_node_test(look);
         let mut names: Vec<_> = ["typecheck", "lint", "test"].into_iter().filter(|name| is_written(name) || *name == "test" && node).collect();
         // What nobody has written tests for should at least still build. Next.js writes types that a
         // typecheck needs, and checks all of them, only when it builds.
@@ -165,6 +220,8 @@ fn guess_checks(look: &Look) -> Vec<Check> {
             let run = if is_written(name) || name == "build" { format!("{} run {name}", package.manager) } else { "node --test".into() };
             checks.push(Check::new(name, &(install + &run)));
         }
+    } else if has_node_test(look) {
+        checks.push(Check::new("test", "node --test"));
     }
     let run = match () {
         () if look.any(&["Cargo.toml"]) => Some("cargo test --quiet".into()),
@@ -173,12 +230,20 @@ fn guess_checks(look: &Look) -> Vec<Check> {
         // Not every computer has kept the wrapper's right to be started.
         () if look.any(&["pom.xml"]) => Some(format!("{} -B -ntp test", if look.any(&["mvnw"]) { "sh mvnw" } else { "mvn" })),
         () if look.any(&["build.gradle", "build.gradle.kts"]) => Some(format!("{} test", if look.any(&["gradlew"]) { "sh gradlew" } else { "gradle" })),
-        () if look.dir_list("").iter().any(|name| [".sln", ".slnx", ".csproj", ".fsproj"].iter().any(|end| name.ends_with(end))) => Some("dotnet test".into()),
-        () => python_tests(look, &tests).or_else(|| ruby_tests(look, &tests)).or_else(|| php_tests(look, &tests)),
+        () if look.dir_list("").iter().any(|name| name.ends_with(".sln") || name.ends_with(".slnx") || name.ends_with(".csproj") || name.ends_with(".fsproj")) => Some("dotnet test".into()),
+        () => python_tests(look).or_else(|| ruby_tests(look)).or_else(|| php_tests(look)),
     };
     let make = || {
         let text = look.file_text("Makefile")?;
-        text.lines().find_map(|line| ["test", "check"].into_iter().find(|name| line.starts_with(&format!("{name}:")))).map(|name| format!("make {name}"))
+        text.lines().find_map(|line| {
+            if line.starts_with("test:") {
+                Some("make test".into())
+            } else if line.starts_with("check:") {
+                Some("make check".into())
+            } else {
+                None
+            }
+        })
     };
     checks.extend(run.or_else(make).map(|run| Check::new("tests", &run)));
     if checks.is_empty() {
@@ -186,7 +251,7 @@ fn guess_checks(look: &Look) -> Vec<Check> {
         let list = look.dir_list(dir);
         let all = list.iter().filter(|name| name.ends_with(".yml") || name.ends_with(".yaml")).take(50);
         checks.extend(
-            all.filter_map(|name| look.read_present(&format!("{dir}{name}")).and_then(|text| workflow_tests(&text)))
+            all.filter_map(|name| look.read_in_dir(dir, name).and_then(|text| workflow_tests(&text)))
                 .next()
                 .map(|run| Check::new("tests", &run)),
         );
@@ -196,27 +261,63 @@ fn guess_checks(look: &Look) -> Vec<Check> {
 
 /// How tests are started, in whatever language. Only these are taken from a workflow, because others publish something
 /// or change the computer that they run on.
+#[cfg(test)]
 const STARTS: [&str; 24] = [
     "make test", "make check", "just test", "task test", "pytest", "python -m pytest", "python3 -m pytest", "python -m unittest", "python3 -m unittest", "tox", "nox", "cargo test", "go test", "npm test", "deno test", "bun test", "mix test", "zig build test", "sbt test", "flutter test", "dart test", "ctest", "bazel test", "cabal test",
 ];
 
+/// Workflow test commands indexed by their first byte so non-matching lines exit in one compare.
+fn workflow_starts(first: u8) -> &'static [&'static str] {
+    match first {
+        b'b' => &["bun test", "bazel test"],
+        b'c' => &["cargo test", "ctest", "cabal test"],
+        b'd' => &["deno test", "dart test"],
+        b'f' => &["flutter test"],
+        b'g' => &["go test"],
+        b'j' => &["just test"],
+        b'm' => &["make test", "make check", "mix test"],
+        b'n' => &["nox", "npm test"],
+        b'p' => &["pytest", "python -m pytest", "python3 -m pytest", "python -m unittest", "python3 -m unittest"],
+        b's' => &["sbt test"],
+        b't' => &["task test", "tox"],
+        b'z' => &["zig build test"],
+        _ => &[],
+    }
+}
+
 /// The first line of a workflow of GitHub that runs tests and means the same on any computer.
 fn workflow_tests(text: &str) -> Option<String> {
-    let line = |line: &str| {
-        let line = line.trim().trim_start_matches("- ").trim();
+    text.lines().take(5000).find_map(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        let line = line.trim_start_matches("- ").trim();
         let run = line.strip_prefix("run:").unwrap_or(line).trim();
-        let run = ['"', '\''].iter().find_map(|quote| run.strip_prefix(*quote)?.strip_suffix(*quote)).unwrap_or(run);
-        let is_it = STARTS.iter().any(|start| run.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
+        let run = run
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| run.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(run);
+        let bytes = run.as_bytes();
+        if bytes.len() < 3 || bytes.len() >= 300 {
+            return None;
+        }
+        let starts = workflow_starts(bytes[0]);
+        if starts.is_empty() {
+            return None;
+        }
+        let is_it = starts.iter().any(|start| run.strip_prefix(start).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
         // What goes on in the next line, what only GitHub fills in, and a second command that does something else.
-        (is_it && run.len() < 300 && !run.ends_with('\\') && !run.contains("${{") && !run.contains(['|', '&', ';', '>', '<', '`', '$'])).then(|| run.to_string())
-    };
-    text.lines().take(5000).find_map(line)
+        (is_it && !run.ends_with('\\') && !bytes.iter().any(|b| matches!(b, b'|' | b'&' | b';' | b'>' | b'<' | b'`' | b'$'))).then(|| run.to_string())
+    })
 }
 
 /// `test_sum.py`, `sum_test.rb`, `sum.test.js`, `sum_spec.rb`, `SumTest.php`.
 fn is_test(name: &str) -> bool {
-    let (stem, end) = name.rsplit_once('.').unwrap_or((name, ""));
-    ["py", "rb", "php", "js", "mjs", "cjs"].contains(&end) && (stem.starts_with("test") || ["test", "Test", "spec"].iter().any(|word| stem.ends_with(word)))
+    let Some((stem, end)) = name.rsplit_once('.') else { return false };
+    matches!(end, "py" | "rb" | "php" | "js" | "mjs" | "cjs")
+        && (stem.starts_with("test") || stem.ends_with("test") || stem.ends_with("Test") || stem.ends_with("spec"))
 }
 
 /// A `package.json`, and what belongs to it.
@@ -286,18 +387,53 @@ const NEEDS: [&str; 9] = ["pyproject.toml", "requirements.txt", "requirements-de
 /// from the cache.
 const PATH: &str = "PATH=~/venv/bin:$PATH";
 
-fn python_tests(look: &Look, tests: &[(String, Rc<String>)]) -> Option<String> {
-    let tests: Vec<_> = tests.iter().filter(|(path, text)| path.ends_with(".py") && text.contains("def test")).collect();
-    let (more, run): (&[&str], _) = match () {
-        () if look.any(&["pytest.ini", "conftest.py", "tests/conftest.py"]) || look.says(&NEEDS, "pytest") => (&["pytest"], "python -m pytest -q"),
-        () if look.any(&["manage.py"]) => (&["django"], "python manage.py test"),
-        // Python's own runner finds neither functions without a class nor these names.
-        () if tests.iter().any(|(path, text)| path.ends_with("_test.py") || text.contains("import pytest") || text.lines().any(|line| line.starts_with("def test") || line.starts_with("async def test"))) => (&["pytest"], "python -m pytest -q"),
-        () if look.any(&["tests/__init__.py", "test/__init__.py"]) || tests.iter().any(|(path, _)| !path.contains('/')) => (&[], "python -m unittest -q"),
+fn python_tests(look: &Look) -> Option<String> {
+    let (more, run): (&[&str], _) = if look.any(&["pytest.ini", "conftest.py", "tests/conftest.py"]) || look.says(&NEEDS, "pytest") {
+        (&["pytest"], "python -m pytest -q")
+    } else if look.any(&["manage.py"]) {
+        (&["django"], "python manage.py test")
+    } else {
+        // Only inspect .py test files when no top-level marker already picked pytest or Django.
+        let mut is_pytest = false;
+        let mut has_root = false;
+        let mut has_tests_dir = false;
+        let mut has_test_dir = false;
+        'scan: for group in look.test_groups() {
+            for &i in &group.indices {
+                let name = &group.list[i];
+                if !name.ends_with(".py") {
+                    continue;
+                }
+                let Some(text) = look.read_in_dir(group.dir, name) else { continue };
+                if !text.contains("def test") {
+                    continue;
+                }
+                // Python's own runner finds neither functions without a class nor these names.
+                if name.ends_with("_test.py") || text.contains("import pytest") || text.lines().any(|line| line.starts_with("def test") || line.starts_with("async def test")) {
+                    is_pytest = true;
+                    break 'scan;
+                }
+                if group.dir.is_empty() && !name.contains('/') {
+                    has_root = true;
+                } else if group.dir == "tests/" || (group.dir.is_empty() && name.starts_with("tests/")) {
+                    has_tests_dir = true;
+                } else if group.dir == "test/" || (group.dir.is_empty() && name.starts_with("test/")) {
+                    has_test_dir = true;
+                }
+            }
+        }
+        if is_pytest {
+            (&["pytest"], "python -m pytest -q")
+        } else if has_root || look.any(&["tests/__init__.py", "test/__init__.py"]) {
+            (&[], "python -m unittest -q")
         // It doesn't look into a directory that is no package, unless it is told to.
-        () if tests.iter().any(|(path, _)| path.starts_with("tests/")) => (&[], "python -m unittest discover -q -s tests"),
-        () if tests.iter().any(|(path, _)| path.starts_with("test/")) => (&[], "python -m unittest discover -q -s test"),
-        () => return None,
+        } else if has_tests_dir {
+            (&[], "python -m unittest discover -q -s tests")
+        } else if has_test_dir {
+            (&[], "python -m unittest discover -q -s test")
+        } else {
+            return None;
+        }
     };
     Some(python(look, more).map_or_else(|| run.replacen("python", "python3", 1), |install| format!("{install} && {PATH} {run}")))
 }
@@ -306,23 +442,57 @@ fn python_tests(look: &Look, tests: &[(String, Rc<String>)]) -> Option<String> {
 fn python(look: &Look, more: &[&str]) -> Option<String> {
     let project_rc = look.file_text("pyproject.toml");
     let project = project_rc.as_deref().map_or("", String::as_str);
-    let has = |name: &str| project.lines().any(|line| line.trim_start().strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with('=')));
-    let uv = look.has_program("uv");
-    let extras: Vec<_> = if project.contains("[project.optional-dependencies]") { ["test", "tests", "dev"].into_iter().filter(|name| has(name)).collect() } else { vec![] };
-    if uv && look.any(&["uv.lock"]) {
+    let has_uv_lock = look.any(&["uv.lock"]);
+    let has_project = !project.is_empty() && project.contains("[project]");
+    let has_opt_deps = !project.is_empty() && project.contains("[project.optional-dependencies]");
+    let has_dep_groups = !project.is_empty() && project.contains("[dependency-groups]");
+    let has_build_system = !project.is_empty() && project.contains("[build-system]");
+
+    let mut uv_cached: Option<bool> = None;
+    let mut is_uv = || *uv_cached.get_or_insert_with(|| look.has_program("uv"));
+
+    let (mut has_test, mut has_tests, mut has_dev) = (false, false, false);
+    if has_opt_deps || (has_dep_groups && is_uv()) {
+        for line in project.lines() {
+            let trimmed = line.trim_start();
+            if !has_tests && trimmed.strip_prefix("tests").is_some_and(|rest| rest.trim_start().starts_with('=')) {
+                has_tests = true;
+            } else if !has_test && trimmed.strip_prefix("test").is_some_and(|rest| rest.trim_start().starts_with('=')) {
+                has_test = true;
+            } else if !has_dev && trimmed.strip_prefix("dev").is_some_and(|rest| rest.trim_start().starts_with('=')) {
+                has_dev = true;
+            }
+            if has_test && has_tests && has_dev {
+                break;
+            }
+        }
+    }
+    let mut extras: Vec<&str> = Vec::new();
+    if has_opt_deps {
+        if has_test {
+            extras.push("test");
+        }
+        if has_tests {
+            extras.push("tests");
+        }
+        if has_dev {
+            extras.push("dev");
+        }
+    }
+    if has_uv_lock && is_uv() {
         let extras: String = extras.iter().map(|name| format!(" --extra {name}")).collect();
         return Some(format!("uv venv -q --clear ~/venv && UV_PROJECT_ENVIRONMENT=~/venv uv sync -q --frozen{extras}"));
     }
     let mut needs = vec![];
-    if project.contains("[build-system]") || look.any(&["setup.py"]) {
+    if has_build_system || look.any(&["setup.py"]) {
         needs.push(if extras.is_empty() { "-e .".into() } else { format!("-e '.[{}]'", extras.join(",")) });
-    } else if uv && project.contains("[project]") {
+    } else if has_project && is_uv() {
         needs.push("-r pyproject.toml".into());
     }
-    if needs.is_empty() || !project.contains("[project]") {
+    if needs.is_empty() || !has_project {
         needs.extend(["requirements.txt", "requirements-dev.txt", "dev-requirements.txt"].iter().filter(|name| look.any(&[name])).map(|name| format!("-r {name}")));
     }
-    if uv && project.contains("[dependency-groups]") && has("dev") {
+    if has_dep_groups && has_dev && is_uv() {
         needs.push("--group dev".into());
     }
     needs.extend(more.iter().map(|name| name.to_string()));
@@ -330,35 +500,40 @@ fn python(look: &Look, more: &[&str]) -> Option<String> {
     if needs.is_empty() {
         return None;
     }
-    if !uv {
+    if !is_uv() {
         return Some(format!("python3 -m venv --clear ~/venv && ~/venv/bin/pip install -q {needs}"));
     }
     let install = |version: &str| format!("uv venv -q --clear{version} ~/venv && uv pip install -q -p ~/venv {needs}");
     // Without a word about the version, packages of a few years ago may only fit an older one.
-    let is_said = project.contains("requires-python") || look.any(&[".python-version"]);
+    let is_said = (!project.is_empty() && project.contains("requires-python")) || look.any(&[".python-version"]);
     Some(if is_said { install("") } else { format!("for v in 3.12 3.10; do {} && break; done", install(" -p $v")) })
 }
 
 // --- Ruby and PHP ---
 
-fn ruby_tests(look: &Look, tests: &[(String, Rc<String>)]) -> Option<String> {
-    let has = |end: &str| tests.iter().any(|(path, _)| path.ends_with(end));
+fn ruby_tests(look: &Look) -> Option<String> {
     let run = match () {
         () if look.any(&["bin/rails"]) && look.any(&["test/test_helper.rb"]) => "ruby bin/rails test",
-        () if look.any(&[".rspec", "spec/spec_helper.rb"]) || has("_spec.rb") => "rspec",
-        () if ["TestTask", "task :test", "task test"].iter().any(|word| look.says(&["Rakefile"], word)) => "rake test",
-        () if tests.iter().any(|(path, _)| path.starts_with("test/") && path.ends_with(".rb")) => "ruby -Ilib -Itest -e 'Dir[\"./test/**/{test_*,*_test}.rb\"].each { |file| require file }'",
+        () if look.any(&[".rspec", "spec/spec_helper.rb"]) || look.test_groups().iter().any(|g| g.indices.iter().any(|&i| g.list[i].ends_with("_spec.rb"))) => "rspec",
+        () if look.file_text("Rakefile").is_some_and(|text| text.contains("TestTask") || text.contains("task :test") || text.contains("task test")) => "rake test",
+        () if look.test_groups().iter().any(|g| {
+            (g.dir == "test/" && g.indices.iter().any(|&i| g.list[i].ends_with(".rb")))
+                || (g.dir.is_empty() && g.indices.iter().any(|&i| g.list[i].starts_with("test/") && g.list[i].ends_with(".rb")))
+        }) => "ruby -Ilib -Itest -e 'Dir[\"./test/**/{test_*,*_test}.rb\"].each { |file| require file }'",
         () => return None,
     };
     Some(if look.any(&["Gemfile"]) { format!("export BUNDLE_PATH=~/bundle && bundle install --quiet && bundle exec {run}") } else { run.into() })
 }
 
-fn php_tests(look: &Look, tests: &[(String, Rc<String>)]) -> Option<String> {
+fn php_tests(look: &Look) -> Option<String> {
     let composer: Value = serde_json::from_str(&look.file_text("composer.json")?).ok()?;
     let run = match () {
         () if !composer["scripts"]["test"].is_null() => "composer test",
         () if look.any(&["phpunit.xml", "phpunit.xml.dist"]) => "vendor/bin/phpunit",
-        () if tests.iter().any(|(path, _)| path.starts_with("tests/") && path.ends_with(".php")) => "vendor/bin/phpunit tests",
+        () if look.test_groups().iter().any(|g| {
+            (g.dir == "tests/" && g.indices.iter().any(|&i| g.list[i].ends_with(".php")))
+                || (g.dir.is_empty() && g.indices.iter().any(|&i| g.list[i].starts_with("tests/") && g.list[i].ends_with(".php")))
+        }) => "vendor/bin/phpunit tests",
         () => return None,
     };
     Some(format!("composer install --quiet --no-interaction && {run}"))
