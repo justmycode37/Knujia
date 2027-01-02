@@ -266,9 +266,12 @@ impl Project {
 
     pub fn glance(&self) -> Result<Glance> {
         self.read(|view| {
-            let (all, at_work) = (landed(view)?, workers(&Faces::read(view)?)?);
+            let gone = taken_back(view)?;
+            let changes = count_landed(view, &gone)?;
+            let last = if changes == 0 { None } else { newest_landed(view, &gone)? };
+            let at_work = workers(&Faces::read(view)?)?;
             let seen = view.value("SELECT max(seen) FROM agents", ())?.flatten().unwrap_or(0);
-            Ok(Glance { changes: all.len(), last: all.first().map(|(_, at, ..)| *at), seen, at_work: at_work.into_iter().map(|w| w.face).collect() })
+            Ok(Glance { changes, last, seen, at_work: at_work.into_iter().map(|w| w.face).collect() })
         })
     }
 }
@@ -348,6 +351,37 @@ pub fn taken_back(view: &View) -> Result<HashSet<ChangeId>> {
         }
     }
     Ok(gone)
+}
+
+/// How many non-start changes have landed and are still there.
+/// Only `id = 1` is ever `ChangeKind::Start` (`Project::open_with`), so counting `changes_at` avoids scanning the table.
+pub(crate) fn count_landed(view: &View, gone: &HashSet<ChangeId>) -> Result<usize> {
+    let total: i64 = view.value("SELECT count(*) FROM changes INDEXED BY changes_at", ())?.unwrap_or(0);
+    let has_start = view.value::<i64>("SELECT 1 FROM changes WHERE id = 1 AND kind = 'start'", ())?.is_some();
+    let gone = gone.len() - usize::from(has_start && gone.contains(&ChangeId(1)));
+    Ok((total as usize).saturating_sub(usize::from(has_start) + gone))
+}
+
+/// When the newest non-start change still on trunk landed, if any.
+fn newest_landed(view: &View, gone: &HashSet<ChangeId>) -> Result<Option<Millis>> {
+    let mut before = i64::MAX;
+    let mut limit = if gone.is_empty() { 1_i64 } else { 16_i64 };
+    loop {
+        let batch: Vec<(ChangeId, Millis)> = view.rows(
+            "SELECT id, at FROM changes WHERE id <= ?1 AND kind <> 'start' ORDER BY id DESC LIMIT ?2",
+            (before, limit),
+        )?;
+        if let Some((_, at)) = batch.iter().find(|(id, _)| !gone.contains(id)) {
+            return Ok(Some(*at));
+        }
+        let Some((last, _)) = batch.last() else { return Ok(None) };
+        if batch.len() < limit as usize {
+            return Ok(None);
+        }
+        let Some(next) = last.0.checked_sub(1) else { return Ok(None) };
+        before = next;
+        limit = (limit * 2).min(256);
+    }
 }
 
 /// Everything that has landed and is still there, the newest first: when that was, for which task, and
@@ -667,6 +701,33 @@ mod tests {
             })
             .unwrap();
         undo_change
+    }
+
+    #[test]
+    fn query_plans_for_glance_and_pace_use_indexes() {
+        let (_dir, project) = open_project();
+        let plan = |sql: &str| -> String {
+            let rows: Vec<(i64, i64, i64, String)> = project.read(|view| view.rows(&format!("EXPLAIN QUERY PLAN {sql}"), ())).unwrap();
+            rows.into_iter().map(|(.., detail)| detail).collect::<Vec<_>>().join(" | ")
+        };
+
+        let count_plan = plan("SELECT count(*) FROM changes INDEXED BY changes_at");
+        assert!(count_plan.contains("COVERING INDEX changes_at"), "count_plan: {count_plan}");
+
+        let newest_plan = plan("SELECT id, at FROM changes WHERE id <= 100 AND kind <> 'start' ORDER BY id DESC LIMIT 16");
+        assert!(newest_plan.contains("SEARCH changes USING INTEGER PRIMARY KEY") && !newest_plan.contains("TEMP B-TREE"), "newest_plan: {newest_plan}");
+
+        let busy_plan = plan("SELECT id, at FROM changes INDEXED BY changes_at WHERE at >= 100 AND kind <> 'start' ORDER BY at, id LIMIT 10");
+        assert!(busy_plan.contains("SEARCH changes USING INDEX changes_at") && !busy_plan.contains("TEMP B-TREE"), "busy_plan: {busy_plan}");
+
+        let busy_next_plan = plan("SELECT id, at FROM changes INDEXED BY changes_at WHERE (at, id) > (100, 5) AND kind <> 'start' ORDER BY at, id LIMIT 32");
+        assert!(busy_next_plan.contains("SEARCH changes USING INDEX changes_at") && !busy_next_plan.contains("TEMP B-TREE"), "busy_next_plan: {busy_next_plan}");
+
+        let earliest_plan = plan("SELECT id, at FROM changes INDEXED BY changes_at WHERE kind <> 'start' ORDER BY at, id LIMIT 1");
+        assert!(earliest_plan.contains("USING INDEX changes_at") && !earliest_plan.contains("TEMP B-TREE"), "earliest_plan: {earliest_plan}");
+
+        let window_plan = plan("SELECT id, at, agent, people, summary, ifnull(added, 0), ifnull(removed, 0), detail FROM changes INDEXED BY changes_at WHERE at BETWEEN 100 AND 200 AND kind <> 'start'");
+        assert!(window_plan.contains("SEARCH changes USING INDEX changes_at") && !window_plan.contains("TEMP B-TREE"), "window_plan: {window_plan}");
     }
 
     #[test]

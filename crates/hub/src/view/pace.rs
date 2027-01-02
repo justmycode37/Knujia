@@ -1,7 +1,7 @@
 //! How fast it goes: everything that has landed lately, one square for each.
 
-use super::{Faces, HOUR, Mood, landed, title_and_say};
-use crate::project::Project;
+use super::{Faces, HOUR, Mood, taken_back, title_and_say};
+use crate::project::{Project, View};
 use crate::rows::Json;
 use knujia_core::Result;
 use knujia_core::ids::ChangeId;
@@ -48,19 +48,34 @@ impl Project {
     /// whoever looks is ahead of the one in Greenwich.
     pub fn pace(&self, now: Millis, zone: Millis) -> Result<Pace> {
         self.read(|view| {
-            let all = landed(view)?;
+            let gone = taken_back(view)?;
             let since = |each: Millis, columns: i64| ((now + zone).div_euclid(each) - columns + 1) * each;
-            let is_busy = all.iter().filter(|(_, at, ..)| at + zone >= since(HOUR, 24)).count() >= BUSY;
-            let days = all.iter().map(|(_, at, ..)| (now + zone).div_euclid(DAY) - (at + zone).div_euclid(DAY) + 1).max().unwrap_or(0);
-            let (each, columns) = if is_busy { (HOUR, 24) } else { (DAY, days.clamp(7, 30)) };
+            let mut recent = 0;
+            by_at(view, Some(since(HOUR, 24) - zone), &gone, if gone.is_empty() { BUSY as i64 } else { 32 }, |_, _| {
+                recent += 1;
+                recent < BUSY
+            })?;
+            let (each, columns) = if recent >= BUSY {
+                (HOUR, 24)
+            } else {
+                let mut first = None;
+                by_at(view, None, &gone, if gone.is_empty() { 1 } else { 16 }, |_, at| {
+                    first = Some(at);
+                    false
+                })?;
+                let days = first.map_or(0, |at| (now + zone).div_euclid(DAY) - (at + zone).div_euclid(DAY) + 1);
+                (DAY, days.clamp(7, 30))
+            };
             let begins = since(each, columns);
-            let here: HashSet<ChangeId> = all.iter().filter(|(_, at, ..)| (begins..=now + zone).contains(&(at + zone))).map(|(id, ..)| *id).collect();
-            let people = Faces::read(view)?;
             let mut pace = Pace { each, begins, columns: vec![vec![]; columns as usize], lines: (0, 0) };
-            let first = here.iter().min().copied().unwrap_or(ChangeId(i64::MAX));
-            let sql = "SELECT id, at, agent, people, summary, ifnull(added, 0), ifnull(removed, 0), detail FROM changes WHERE id >= ?1 ORDER BY id";
-            for (id, at, agent, words, summary, added, removed, Json(detail)) in view.rows::<(ChangeId, Millis, String, String, String, i64, i64, Json<Map<String, Value>>)>(sql, (first,))? {
-                if here.contains(&id) {
+            let people = Faces::read(view)?;
+            let sql = "SELECT id, at, agent, people, summary, ifnull(added, 0), ifnull(removed, 0), detail
+                       FROM changes INDEXED BY changes_at
+                       WHERE at BETWEEN ?1 AND ?2 AND kind <> 'start'";
+            for (id, at, agent, words, summary, added, removed, Json(detail)) in
+                view.rows::<(ChangeId, Millis, String, String, String, i64, i64, Json<Map<String, Value>>)>(sql, (begins - zone, now))?
+            {
+                if !gone.contains(&id) {
                     let title = title_and_say(if words.is_empty() { &summary } else { &words }).0.into();
                     pace.lines = (pace.lines.0 + added, pace.lines.1 + removed);
                     let n = people.author(&agent, &detail, Mood::Landed).n;
@@ -68,9 +83,43 @@ impl Project {
                 }
             }
             for column in &mut pace.columns {
-                column.sort_by(|a, b| (a.n, &a.agent).cmp(&(b.n, &b.agent)));
+                column.sort_by(|a, b| (a.n, &a.agent, a.id).cmp(&(b.n, &b.agent, b.id)));
             }
             Ok(pace)
         })
+    }
+}
+
+/// Steps through non-start changes still on trunk in `(at, id)` order from `from` (or the beginning),
+/// stopping once `keep_going` returns `false`.
+fn by_at(view: &View, from: Option<Millis>, gone: &HashSet<ChangeId>, first_limit: i64, mut keep_going: impl FnMut(ChangeId, Millis) -> bool) -> Result<()> {
+    let mut after: Option<(Millis, ChangeId)> = None;
+    let mut limit = first_limit;
+    loop {
+        let batch: Vec<(ChangeId, Millis)> = match (after, from) {
+            (Some((at, id)), _) => view.rows(
+                "SELECT id, at FROM changes INDEXED BY changes_at WHERE (at, id) > (?1, ?2) AND kind <> 'start' ORDER BY at, id LIMIT ?3",
+                (at, id, limit),
+            )?,
+            (None, Some(from)) => view.rows(
+                "SELECT id, at FROM changes INDEXED BY changes_at WHERE at >= ?1 AND kind <> 'start' ORDER BY at, id LIMIT ?2",
+                (from, limit),
+            )?,
+            (None, None) => view.rows(
+                "SELECT id, at FROM changes INDEXED BY changes_at WHERE kind <> 'start' ORDER BY at, id LIMIT ?1",
+                (limit,),
+            )?,
+        };
+        for &(id, at) in &batch {
+            if !gone.contains(&id) && !keep_going(id, at) {
+                return Ok(());
+            }
+        }
+        if batch.len() < limit as usize {
+            return Ok(());
+        }
+        let Some(&(id, at)) = batch.last() else { return Ok(()) };
+        after = Some((at, id));
+        limit = (limit * 2).min(256);
     }
 }
