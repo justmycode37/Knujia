@@ -565,6 +565,11 @@ mod system {
     use std::io::Error;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
+    use std::sync::Arc;
+
+    /// Cached network-only Landlock ruleset keyed by sorted guarded hub ports, avoiding 65,535
+    /// `landlock_add_rule` syscalls per check start.
+    static NETWORK_RULES: Mutex<Option<(Vec<u16>, Arc<OwnedFd>)>> = Mutex::new(None);
 
     const READ: u64 = 0b1101;
     /// Everything that changes something, up to version 5: writing, truncating, making, removing, renaming, devices.
@@ -603,7 +608,7 @@ mod system {
         if inside() {
             return Ok(());
         }
-        let rules = rules(walls).map_err(|error| {
+        let (fs_rules, net_rules) = rules(walls).map_err(|error| {
             err!("no_walls", "This Linux can't keep programs in their place: {error}").next("It takes Linux 5.13 or newer, with Landlock turned on: \"landlock\" has to be in /sys/kernel/security/lsm. Until then nothing runs here.")
         })?;
         let mut steps = filter();
@@ -615,7 +620,10 @@ mod system {
                 // It can't be more than an administrator allows. Then only the process group ends.
                 libc::setrlimit(libc::RLIMIT_LOCKS, &raw const limit);
                 check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
-                check(libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0))?;
+                check(libc::syscall(libc::SYS_landlock_restrict_self, fs_rules.as_raw_fd(), 0))?;
+                if let Some(net_rules) = &net_rules {
+                    check(libc::syscall(libc::SYS_landlock_restrict_self, net_rules.as_raw_fd(), 0))?;
+                }
                 let filter = libc::sock_fprog { len: steps.len() as u16, filter: steps.as_mut_ptr() };
                 check(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const filter).into())?;
                 Ok(())
@@ -636,7 +644,40 @@ mod system {
         if result < 0 { Err(Error::last_os_error()) } else { Ok(result) }
     }
 
-    fn rules(walls: &Walls) -> std::io::Result<OwnedFd> {
+    /// Builds or reuses a cached network-only Landlock ruleset denying TCP bind/connect on guarded hub ports.
+    fn network_rules(version: i64) -> std::io::Result<Option<Arc<OwnedFd>>> {
+        if version < 4 {
+            return Ok(None);
+        }
+        let mut hubs = HUBS.lock().clone();
+        if hubs.is_empty() {
+            return Ok(None);
+        }
+        hubs.sort_unstable();
+        hubs.dedup();
+        let mut cache = NETWORK_RULES.lock();
+        if let Some((_, fd)) = cache.as_ref().filter(|(cached, _)| *cached == hubs) {
+            return Ok(Some(Arc::clone(fd)));
+        }
+        // Listening (1) and connecting (2) with TCP. `landlock_create_ruleset` creates an O_CLOEXEC fd.
+        let rules = Rules { files: 0, network: 3, scoped: 0 };
+        // SAFETY: `rules` is what the call expects, at least 2 u64s long. The result is a new O_CLOEXEC descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(check(libc::syscall(libc::SYS_landlock_create_ruleset, &raw const rules, 2 * size_of::<u64>(), 0))? as i32) };
+        // It can't forbid a port, only allow all others.
+        for port in 0..=u16::MAX {
+            if hubs.binary_search(&port).is_ok() {
+                continue;
+            }
+            let rule = [3u64, u64::from(port)];
+            // SAFETY: a rule of kind 2 is two numbers, the rights and the port.
+            check(unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 2, &raw const rule, 0) })?;
+        }
+        let fd = Arc::new(fd);
+        *cache = Some((hubs, Arc::clone(&fd)));
+        Ok(Some(fd))
+    }
+
+    fn rules(walls: &Walls) -> std::io::Result<(OwnedFd, Option<Arc<OwnedFd>>)> {
         let version = version()?;
         let known = match version {
             ..=1 => (1 << 13) - 1,
@@ -646,10 +687,7 @@ mod system {
             // Sockets that are files, unless they were made behind the same walls.
             _ => (1 << 17) - 1,
         };
-        let hubs = HUBS.lock().clone();
-        // Listening (1) and connecting (2) with TCP.
-        let network = if version < 4 || hubs.is_empty() { 0 } else { 3 };
-        let rules = Rules { files: known, network, scoped: if version >= 6 { 3 } else { 0 } };
+        let rules = Rules { files: known, network: 0, scoped: if version >= 6 { 3 } else { 0 } };
         let size = match version {
             ..=3 => size_of::<u64>(),
             4 | 5 => 2 * size_of::<u64>(),
@@ -671,13 +709,7 @@ mod system {
         }
         walls.own.iter().for_each(|path| allow(path, READ | WRITE));
         ["null", "zero", "full", "random", "urandom", "fd"].iter().for_each(|name| allow(&Path::new("/dev").join(name), READ | WRITE));
-        // It can't forbid a port, only allow all others.
-        for port in (0..=u16::MAX).filter(|port| network != 0 && !hubs.contains(port)) {
-            let rule = [network, port.into()];
-            // SAFETY: a rule of kind 2 is two numbers, the rights and the port.
-            check(unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 2, &raw const rule, 0) })?;
-        }
-        Ok(fd)
+        Ok((fd, network_rules(version)?))
     }
 
     /// Calls `each` for everything below a directory that neither is closed nor has something closed in it.
