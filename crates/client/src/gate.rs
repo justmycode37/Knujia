@@ -21,8 +21,9 @@ use knujia_core::paths::{fold_name, harmless, leading, only_tells, path_problem,
 use knujia_core::wire::{Move, Version};
 use knujia_core::{Hash, Result};
 use knujia_folder::{Link, Locked, Reach, Wait, Waits, in_the_way};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
@@ -33,6 +34,8 @@ pub struct Gate {
     list: PathBuf,
     hub: String,
     hooks: Mutex<HashMap<PathBuf, CachedHooks>>,
+    /// Stat-validated cache of `list`, refreshed on any metadata change or `Gate::add`.
+    known: Mutex<Option<(Option<FileStamp>, Arc<Known>)>>,
 }
 
 /// How long cached Git hook paths are reused without re-running `git` while the repository's config hasn't changed.
@@ -246,7 +249,7 @@ fn here(folder: &Locked, path: &str) -> Option<FileRef> {
 impl Gate {
     pub fn new(hub: &str, project: &str) -> Result<Gate> {
         let name = Hash::of(format!("{hub}\n{project}").as_bytes()).to_string();
-        Ok(Gate { list: local::home()?.join("yes").join(&name[..32]), hub: hub.into(), hooks: Mutex::default() })
+        Ok(Gate { list: local::home()?.join("yes").join(&name[..32]), hub: hub.into(), hooks: Mutex::default(), known: Mutex::default() })
     }
 
     /// Something else that is kept with the list. No check can write there, and no agent in a sandbox. One without a
@@ -255,10 +258,55 @@ impl Gate {
         self.list.with_extension(what)
     }
 
-    pub fn known(&self) -> Known {
-        let text = std::fs::read(&self.list).unwrap_or_default();
+    pub fn known(&self) -> Arc<Known> {
+        let stamp = match std::fs::metadata(&self.list) {
+            Ok(meta) => Some(Some(FileStamp::of(&meta))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        };
+        if let Some(stamp) = stamp {
+            let cache = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((cached_stamp, known)) = &*cache
+                && *cached_stamp == stamp
+            {
+                return Arc::clone(known);
+            }
+        }
+        self.load_known()
+    }
+
+    fn load_known(&self) -> Arc<Known> {
+        let mut file = match std::fs::File::open(&self.list) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let known = Arc::new(Known::new(vec![]));
+                *self.known.lock().unwrap_or_else(PoisonError::into_inner) = Some((None, Arc::clone(&known)));
+                return known;
+            }
+            Err(_) => {
+                *self.known.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                return Arc::new(Known::new(vec![]));
+            }
+        };
+        let before = file.metadata().ok().map(|meta| FileStamp::of(&meta));
+        let mut text = Vec::new();
+        if file.read_to_end(&mut text).is_err() {
+            *self.known.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            return Arc::new(Known::new(vec![]));
+        }
+        let after = file.metadata().ok().map(|meta| FileStamp::of(&meta));
         let lines: Vec<String> = String::from_utf8_lossy(&text).lines().filter(|line| !line.is_empty()).map(String::from).collect();
-        Known::new(lines)
+        let known = Arc::new(Known::new(lines));
+        let mut cache = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some(before), Some(after)) = (before, after)
+            && before == after
+            && before.len == text.len() as u64
+        {
+            *cache = Some((Some(before), Arc::clone(&known)));
+        } else {
+            *cache = None;
+        }
+        known
     }
 
     /// From now on these may be here, made of what comes third.
@@ -279,7 +327,9 @@ impl Gate {
             return Ok(());
         }
         local::private_dir(self.list.parent().unwrap_or(&self.list))?;
-        Ok(std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.list)?.write_all(new.as_bytes())?)
+        let wrote = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&self.list)?.write_all(new.as_bytes());
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(wrote?)
     }
 
     /// Notes what somebody has made in this directory. In a sandbox it can't be written, and then the
@@ -289,8 +339,8 @@ impl Gate {
         if edits.is_empty() {
             return;
         }
-        let known = self.known();
-        let found = folder.reach(&waiting(folder, &known, hub).unwrap_or_default(), &self.folder_hooks(folder), &Edits::new());
+        let waiting_links = if has_waiting_links(folder) { waiting(folder, &self.known(), hub).unwrap_or_default() } else { vec![] };
+        let found = folder.reach(&waiting_links, &self.folder_hooks(folder), &Edits::new());
         // Whoever makes a link means what it leads to.
         let links: Edits = edits.iter().filter(|(_, file)| file.is_some_and(|file| file.kind == Kind::Link)).map(|(path, file)| (path.clone(), *file)).collect();
         let opened = if links.is_empty() { BTreeMap::new() } else { opened(folder, &Edits::new(), &folder.reach(&[], &[], &links), &folder.reach(&[], &[], &Edits::new())).unwrap_or_default() };
@@ -377,29 +427,50 @@ impl Gate {
         if to.files.is_empty() {
             return Ok(Waits::new());
         }
-        let (known, hooks) = (self.known(), self.folder_hooks(folder));
-        let mut links = waiting(folder, &known, hub)?;
+        let known_cell = OnceCell::new();
+        let known = || known_cell.get_or_init(|| self.known());
+        let hooks = self.folder_hooks(folder);
+        let mut links = if has_waiting_links(folder) { waiting(folder, known(), hub)? } else { vec![] };
         links.retain(|link| !to.files.contains_key(&link.path));
-        let (coming, to_where) = self.coming(folder, to, &known, &links, &hooks, hub)?;
+        let (coming, to_where) = if to.files.values().any(|file| file.is_some_and(|file| file.kind == Kind::Link)) {
+            self.coming(folder, to, known(), &links, &hooks, hub)?
+        } else {
+            Default::default()
+        };
         links.extend(coming.iter().cloned());
         let found = folder.reach(&links, &hooks, &Edits::new());
         // Whoever deletes such a file may take away what keeps programs from something.
         let is_asked = |path: &str, file: &Option<FileRef>| {
-            let is = file.or_else(|| folder.what_is_at(path));
+            let Some(is) = (match file {
+                Some(file) => Some(*file),
+                None if runs(path, Kind::Link, &found) => folder.what_is_at(path),
+                None => None,
+            }) else {
+                return false;
+            };
+            if !runs(path, is.kind, &found) || (file.is_none() && tells(path, b"", &found)) {
+                return false;
+            }
+            let known = known();
             let had = here(folder, path);
             // The person's folder may be behind, so that something is there says only that it was here.
             let is_here = file.is_some_and(|file| folder.is_here(path, file)) && !known.is_back(path, *file, had);
-            is.is_some_and(|is| runs(path, is.kind, &found)) && !is_here && !known.may(path, *file, had)
-                && !(file.is_none() && tells(path, b"", &found))
+            !is_here && !known.may(path, *file, had)
         };
-        let asks = to.files.iter().filter(|(path, file)| is_asked(path, file)).map(|(path, file)| (path.clone(), *file)).collect();
+        let asks: Edits = to.files.iter().filter(|(path, file)| is_asked(path, file)).map(|(path, file)| (path.clone(), *file)).collect();
         let hold = |(path, by): (String, String)| (path.clone(), Wait { file: to.files[&path], had: None, by, to: to_where.get(&path).cloned(), path });
-        let mut holds: Waits = self.others(folder, &known, asks, &found, hub)?.into_iter().map(hold).collect();
+        let mut holds: Waits = if asks.is_empty() {
+            Waits::new()
+        } else {
+            self.others(folder, known(), asks, &found, hub)?.into_iter().map(hold).collect()
+        };
         // Where only the case of a name changes, the old one goes when the new one comes.
-        let new: HashMap<_, _> = to.files.iter().filter(|(path, file)| file.is_some() && !holds.contains_key(*path)).map(|(path, _)| (fold_name(path), path)).collect();
-        let is_renamed = |path: &str| to.files.get(path) == Some(&None) && new.get(&fold_name(path)).is_some_and(|new| folder.is_one_file(path, new));
-        let renamed: Vec<String> = holds.keys().filter(|path| is_renamed(path)).cloned().collect();
-        renamed.iter().for_each(|path| _ = holds.remove(path));
+        if !holds.is_empty() {
+            let new: HashMap<_, _> = to.files.iter().filter(|(path, file)| file.is_some() && !holds.contains_key(*path)).map(|(path, _)| (fold_name(path), path)).collect();
+            let is_renamed = |path: &str| to.files.get(path) == Some(&None) && new.get(&fold_name(path)).is_some_and(|new| folder.is_one_file(path, new));
+            let renamed: Vec<String> = holds.keys().filter(|path| is_renamed(path)).cloned().collect();
+            renamed.iter().for_each(|path| _ = holds.remove(path));
+        }
 
         for (path, _) in to.files.iter().filter(|(_, file)| file.is_some()) {
             if let Some(away) = folder.pushes_away(path) {
@@ -418,7 +489,7 @@ impl Gate {
         let after = folder.reach(&new, &hooks, &Edits::new());
         let mut opened = opened(folder, &to.files, &folder.reach(&[], &hooks, &Edits::new()), &after)?;
         opened.retain(|path, _| !holds.contains_key(path) && !to_where.contains_key(path));
-        if let Some((path, by)) = self.strange(folder, &known, opened, &after, hub)?.into_iter().next() {
+        if let Some((path, by)) = self.strange(folder, known(), opened, &after, hub)?.into_iter().next() {
             holds.extend(new.iter().map(|link| hold((link.path.clone(), format!("it leads to {}, {by}", shown(&path))))));
         }
         Ok(holds)
@@ -477,6 +548,9 @@ impl Gate {
 
     /// The links that wait and never come, because they don't say plainly where they lead.
     pub fn never(&self, folder: &Locked, hub: &dyn Asks) -> Result<HashSet<String>> {
+        if !has_waiting_links(folder) {
+            return Ok(HashSet::new());
+        }
         let links = waiting(folder, &self.known(), hub)?;
         if links.iter().all(|link| link.to.is_some()) {
             return Ok(HashSet::new());
@@ -618,6 +692,11 @@ fn may(folder: &Locked, known: &Known, wait: &Wait) -> bool {
     known.may(&wait.path, wait.file, if wait.file.is_none() { wait.had } else { here(folder, &wait.path) })
 }
 
+/// Whether any waiting entry is a link, which is the only case where `waiting` reads `Known` or asks the hub.
+fn has_waiting_links(folder: &Locked) -> bool {
+    folder.waits().values().any(|wait| wait.file.is_some_and(|file| file.kind == Kind::Link))
+}
+
 /// The links that wait, and where they lead if they can ever come.
 fn waiting(folder: &Locked, known: &Known, hub: &dyn Asks) -> Result<Vec<Link>> {
     let links = folder.waits().values().filter_map(|wait| Some((wait, wait.file.filter(|file| file.kind == Kind::Link)?.hash)));
@@ -684,7 +763,7 @@ mod tests {
     }
 
     fn test_gate(list: PathBuf) -> Gate {
-        Gate { list, hub: "https://hub.example".into(), hooks: Mutex::default() }
+        Gate { list, hub: "https://hub.example".into(), hooks: Mutex::default(), known: Mutex::default() }
     }
 
     fn file_ref(kind: Kind, data: &[u8]) -> FileRef {
@@ -955,6 +1034,101 @@ mod tests {
         let linked_target = write_file(&person_dir, "tools/hooks.json", b"{\"run\":1}");
         gate.made_here(&locked, &BTreeMap::from([("tools/hooks.json".into(), Some(linked_target))]), &hub);
         assert!(gate.known().has("tools/hooks.json", Some(linked_target)));
+    }
+
+    #[test]
+    fn known_cache_hits_when_unchanged_and_reloads_on_external_change_or_add() {
+        let tmp = tempfile::tempdir().unwrap();
+        let list = tmp.path().join("yes/project");
+        let gate = test_gate(list.clone());
+
+        let f1 = file_ref(Kind::File, b"one");
+        let f2 = file_ref(Kind::File, b"two");
+        let f3 = file_ref(Kind::File, b"tre");
+
+        // Missing file caches an empty Known and hits on repeat calls.
+        let k1 = gate.known();
+        let k2 = gate.known();
+        assert!(Arc::ptr_eq(&k1, &k2));
+        assert!(!k1.has(".claude/settings.json", Some(f1)));
+
+        // Gate::add immediately invalidates and populates fresh Known, hitting on subsequent calls.
+        gate.add([(".claude/settings.json", Some(f1), None)].into_iter()).unwrap();
+        let k3 = gate.known();
+        assert!(!Arc::ptr_eq(&k2, &k3));
+        assert!(k3.has(".claude/settings.json", Some(f1)));
+        let k4 = gate.known();
+        assert!(Arc::ptr_eq(&k3, &k4));
+
+        // No-op Gate::add keeps the cached Arc intact.
+        gate.add([(".claude/settings.json", Some(f1), None)].into_iter()).unwrap();
+        let k5 = gate.known();
+        assert!(Arc::ptr_eq(&k4, &k5));
+
+        // External append immediately misses and reloads.
+        let mut out = fs::OpenOptions::new().append(true).open(&list).unwrap();
+        writeln!(out, "file {} .mcp.json", f2.hash).unwrap();
+        drop(out);
+        let k6 = gate.known();
+        assert!(!Arc::ptr_eq(&k5, &k6));
+        assert!(k6.has(".mcp.json", Some(f2)));
+
+        // External atomic rename replacement with identical byte length misses via inode change.
+        let original = fs::read_to_string(&list).unwrap();
+        let replaced = original.replace(&f2.hash.to_string(), &f3.hash.to_string());
+        assert_eq!(original.len(), replaced.len());
+        let tmp_list = list.with_extension("new");
+        fs::write(&tmp_list, &replaced).unwrap();
+        fs::rename(&tmp_list, &list).unwrap();
+        let k7 = gate.known();
+        assert!(!Arc::ptr_eq(&k6, &k7));
+        assert!(k7.has(".mcp.json", Some(f3)) && !k7.has(".mcp.json", Some(f2)));
+
+        // External removal immediately misses and returns empty Known.
+        fs::remove_file(&list).unwrap();
+        let k8 = gate.known();
+        assert!(!Arc::ptr_eq(&k7, &k8));
+        assert!(!k8.has(".claude/settings.json", Some(f1)));
+    }
+
+    #[test]
+    fn made_here_and_holds_skip_known_when_unused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let person_dir = tmp.path().join("person");
+        init_git_repo(&person_dir, None);
+        let list = tmp.path().join("yes/project");
+        seed_known_lines(&list, 20);
+        let gate = test_gate(list);
+
+        let folder = Folder::open(&person_dir, person_dir.join(".knujia/desk")).unwrap().of_a_person();
+        let mut locked = folder.lock(Duration::from_secs(5)).unwrap();
+        let hub = MockHub::new();
+
+        let src = write_file(&person_dir, "src/lib.rs", b"pub fn x() {}\n");
+        let edits = BTreeMap::from([("src/lib.rs".into(), Some(src))]);
+
+        // Normal edit with no waiting links never reads Known.
+        gate.made_here(&locked, &edits, &hub);
+        assert!(gate.known.lock().unwrap().is_none());
+
+        // Normal incoming file and normal deletion never read Known.
+        let held = gate.holds(&locked, &move_with([("src/a.rs".into(), Some(file_ref(Kind::File, b"a"))), ("src/lib.rs".into(), None)]), &hub).unwrap();
+        assert!(held.is_empty());
+        assert!(gate.known.lock().unwrap().is_none());
+
+        // A waiting regular file (non-link) still lets made_here skip Known.
+        let wait_file = Wait { path: ".mcp.json".into(), file: Some(file_ref(Kind::File, b"{}")), had: None, by: "evo".into(), to: None };
+        let mut incoming = move_with([(".mcp.json".into(), wait_file.file)]);
+        locked.hold(&mut incoming, BTreeMap::from([(".mcp.json".into(), wait_file)]), &[]).unwrap();
+        gate.made_here(&locked, &edits, &hub);
+        assert!(gate.known.lock().unwrap().is_none());
+
+        // A waiting link causes made_here to load Known.
+        let wait_link = Wait { path: ".claude".into(), file: Some(FileRef { kind: Kind::Link, hash: Hash::of(b"tools") }), had: None, by: "evo".into(), to: Some("tools".into()) };
+        let mut incoming = move_with([(".claude".into(), wait_link.file)]);
+        locked.hold(&mut incoming, BTreeMap::from([(".claude".into(), wait_link)]), &[]).unwrap();
+        gate.made_here(&locked, &edits, &hub);
+        assert!(gate.known.lock().unwrap().is_some());
     }
 
     fn median(mut times: Vec<Duration>) -> Duration {
