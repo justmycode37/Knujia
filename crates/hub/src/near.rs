@@ -851,4 +851,254 @@ mod tests {
         let a2 = edit(&ann, b"fn f() -> i32 { 4 }\nfn g() -> i32 { 1 }\n");
         assert!(!is_known(a2));
     }
+
+    #[test]
+    fn over_marks_unread_meeting_receipts_in_both_directions_and_leaves_others_untouched() {
+        use crate::project::Project;
+        use knujia_core::objects::EMPTY_TREE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let (w_ann, w_bob, w_cid, w_old) = project
+            .write(|tx| {
+                for name in ["ann", "bob", "cid", "dan"] {
+                    tx.run("INSERT INTO agents (name, person, model, session, at, seen) VALUES (?1, 0, '', 's', 1, 1)", (name,))?;
+                }
+                let mk = |agent: &str, state: &str| {
+                    tx.insert(
+                        "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (?1, ?2, 1, ?3, ?3, '', '[]', 1, 1)",
+                        (agent, state, *EMPTY_TREE),
+                    )
+                    .map(WorkspaceId)
+                };
+                let (w_ann, w_bob, w_cid, w_old) = (mk("ann", "active")?, mk("bob", "active")?, mk("cid", "active")?, mk("dan", "closed")?);
+                // Active bob and closed dan were told about w_ann; active cid was told about w_bob.
+                tx.run("INSERT INTO told (workspace, other, what) VALUES (?1, ?2, ''), (?3, ?2, ''), (?4, ?1, '')", (w_bob, w_ann, w_old, w_cid))?;
+                let msg = |sender: &str, target: &str, agent: &str, read: Option<i64>| -> Result<i64> {
+                    let id = tx.insert(
+                        "INSERT INTO messages (sender, target, text, state, at) VALUES (?1, ?2, 'hi', 'said', 1)",
+                        (sender, target),
+                    )?;
+                    tx.run("INSERT INTO receipts (agent, message, rank, read) VALUES (?1, ?2, 2, ?3)", (agent, id, read))?;
+                    Ok(id)
+                };
+                // 1: W1 for W2 -> bob (should be marked read)
+                msg("", &format!("{w_ann} for {w_bob}"), "bob", None)?;
+                // 2: W2 for W1 -> ann (should be marked read)
+                msg("", &format!("{w_bob} for {w_ann}"), "ann", None)?;
+                // 3: W1 for W99 -> bob (matches W1 for W%, should be marked read)
+                msg("", &format!("{w_ann} for W99"), "bob", None)?;
+                // 4: W10 for W2 -> bob (W10 != W1, must stay unread)
+                msg("", &format!("W{}0 for {w_bob}", w_ann.0), "bob", None)?;
+                // 5: W2 for W10 -> ann (W10 != W1, must stay unread)
+                msg("", &format!("{w_bob} for W{}0", w_ann.0), "ann", None)?;
+                // 6: non-empty sender -> ann (must stay unread)
+                msg("bob", &format!("{w_ann} for {w_bob}"), "ann", None)?;
+                // 7: closed dan told about W1 -> dan (workspace closed, must stay unread)
+                msg("", &format!("{w_ann} for {w_old}"), "dan", None)?;
+                // 8: unrelated active cid -> cid (must stay unread)
+                msg("", &format!("{w_bob} for {w_cid}"), "cid", None)?;
+                // 9: already read receipt for bob -> must keep original timestamp 12345
+                msg("", &format!("{w_ann} for {w_bob}"), "bob", Some(12345))?;
+                Ok((w_ann, w_bob, w_cid, w_old))
+            })
+            .unwrap();
+        let _ = (w_bob, w_cid, w_old);
+
+        project.write(|tx| over(tx, w_ann)).unwrap();
+
+        let states: Vec<(i64, String, Option<i64>)> = project
+            .read(|view| view.rows("SELECT message, agent, read FROM receipts ORDER BY message", ()))
+            .unwrap();
+        assert_eq!(states.len(), 9);
+        assert!(states[0].2.is_some(), "W1 for W2 to bob must be marked read");
+        assert!(states[1].2.is_some(), "W2 for W1 to ann must be marked read");
+        assert!(states[2].2.is_some(), "W1 for W99 to bob must be marked read");
+        assert_eq!(states[3].2, None, "W10 for W2 must stay unread");
+        assert_eq!(states[4].2, None, "W2 for W10 must stay unread");
+        assert_eq!(states[5].2, None, "non-empty sender must stay unread");
+        assert_eq!(states[6].2, None, "closed workspace agent must stay unread");
+        assert_eq!(states[7].2, None, "unrelated active agent must stay unread");
+        assert_eq!(states[8].2, Some(12345), "already read receipt must keep timestamp");
+    }
+
+    #[test]
+    fn begin_anew_clears_active_meetings_in_both_directions_and_keeps_has_and_closed_rows() {
+        use crate::project::Project;
+        use knujia_core::objects::EMPTY_TREE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let (w1, w2, w3, w4) = project
+            .write(|tx| {
+                let mk = |agent: &str, state: &str| {
+                    tx.insert(
+                        "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (?1, ?2, 1, ?3, ?3, '', '[]', 1, 1)",
+                        (agent, state, *EMPTY_TREE),
+                    )
+                    .map(WorkspaceId)
+                };
+                let (w1, w2, w3, w4) = (mk("ann", "active")?, mk("bob", "active")?, mk("cid", "active")?, mk("dan", "closed")?);
+                let rows = [
+                    (w1, w2, ""),
+                    (w1, w2, "lines a.rs"),
+                    (w1, w2, "has [\"a.rs\",null,null]"),
+                    (w1, w4, "note"),
+                    (w2, w1, ""),
+                    (w2, w1, "has [\"b.rs\",null,null]"),
+                    (w4, w1, ""),
+                    (w2, w3, ""),
+                ];
+                for (ws, other, what) in rows {
+                    tx.run("INSERT INTO told (workspace, other, what) VALUES (?1, ?2, ?3)", (ws, other, what))?;
+                }
+                Ok((w1, w2, w3, w4))
+            })
+            .unwrap();
+
+        project.write(|tx| begin_anew(tx, w1)).unwrap();
+
+        let remaining: Vec<(WorkspaceId, WorkspaceId, String)> = project
+            .read(|view| view.rows("SELECT workspace, other, what FROM told ORDER BY workspace, other, what", ()))
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![
+                (w1, w2, "has [\"a.rs\",null,null]".into()),
+                (w2, w1, "has [\"b.rs\",null,null]".into()),
+                (w2, w3, String::new()),
+                (w4, w1, String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_near_over_and_begin_anew() {
+        use crate::project::Project;
+        use knujia_core::objects::EMPTY_TREE;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("bench", &dir.path().join("bench.db")).unwrap();
+
+        let (target_ws, active_other, target_msgs) = project
+            .write(|tx| {
+                for i in 0..20 {
+                    tx.run("INSERT INTO agents (name, person, model, session, at, seen) VALUES (?1, 0, '', 's', 1, 1)", (format!("agent_{i}"),))?;
+                }
+                // 30,000 closed historical workspaces.
+                for i in 0..30_000 {
+                    tx.run(
+                        "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (?1, 'closed', 1, ?2, ?2, '', '[]', 1, 1)",
+                        (format!("agent_{}", i % 20), *EMPTY_TREE),
+                    )?;
+                }
+                // 20 active workspaces.
+                let mut active = Vec::with_capacity(20);
+                for i in 0..20 {
+                    let id = tx.insert(
+                        "INSERT INTO workspaces (agent, state, base, base_tree, tree, note, conflicts, at, updated) VALUES (?1, 'active', 1, ?2, ?2, '', '[]', 1, 1)",
+                        (format!("agent_{i}"), *EMPTY_TREE),
+                    )?;
+                    active.push(WorkspaceId(id));
+                }
+                let target_ws = active[0];
+                let active_other = active[1];
+
+                // 50,000 told rows across historical workspaces + active rows.
+                for i in 1..=49_990i64 {
+                    let ws = ((i - 1) % 30_000) + 1;
+                    let other = ((i * 7) % 30_000) + 1;
+                    let what = if i % 5 == 0 { format!("has [\"f{i}.rs\",null,null]") } else { format!("lines f{i}.rs") };
+                    tx.run("INSERT OR IGNORE INTO told (workspace, other, what) VALUES (?1, ?2, ?3)", (ws, other, what))?;
+                }
+                // Ensure told rows involving target_ws.
+                tx.run("INSERT OR IGNORE INTO told (workspace, other, what) VALUES (?1, ?2, 'has [\"keep.rs\",null,null]')", (target_ws, active_other))?;
+                tx.run("INSERT OR IGNORE INTO told (workspace, other, what) VALUES (?1, ?2, 'has [\"keep2.rs\",null,null]')", (active_other, target_ws))?;
+
+                // 50,000 read receipts + 50 unread receipts.
+                for _ in 0..2_500 {
+                    let m = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('agent_0', 'all', 'hist', 'said', 1)", ())?;
+                    for a in 0..20 {
+                        tx.run("INSERT INTO receipts (agent, message, rank, read) VALUES (?1, ?2, 2, 100)", (format!("agent_{a}"), m))?;
+                    }
+                }
+                // 46 unrelated unread receipts across active agents.
+                for i in 0..46 {
+                    let m = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('agent_2', 'all', 'unread', 'said', 1)", ())?;
+                    tx.run("INSERT INTO receipts (agent, message, rank, read) VALUES (?1, ?2, 2, NULL)", (format!("agent_{}", (i % 18) + 2), m))?;
+                }
+                // 4 target meeting messages (both directions).
+                let mut target_msgs = vec![];
+                for (agent, target) in [
+                    ("agent_1", format!("{target_ws} for {active_other}")),
+                    ("agent_0", format!("{active_other} for {target_ws}")),
+                    ("agent_1", format!("{target_ws} for {}", active[2])),
+                    ("agent_0", format!("{} for {target_ws}", active[2])),
+                ] {
+                    let m = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('', ?1, 'meet', 'said', 1)", (target,))?;
+                    tx.run("INSERT INTO receipts (agent, message, rank, read) VALUES (?1, ?2, 2, NULL)", (agent, m))?;
+                    target_msgs.push((agent.to_string(), m));
+                }
+                Ok((target_ws, active_other, target_msgs))
+            })
+            .unwrap();
+
+        let reseed_over = || {
+            project
+                .write(|tx| {
+                    tx.run("INSERT OR IGNORE INTO told (workspace, other, what) VALUES (?1, ?2, '')", (active_other, target_ws))?;
+                    for (agent, m) in &target_msgs {
+                        tx.run("UPDATE receipts SET read = NULL WHERE agent = ?1 AND message = ?2", (agent, *m))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        let reseed_begin_anew = || {
+            project
+                .write(|tx| {
+                    tx.run("INSERT OR IGNORE INTO told (workspace, other, what) VALUES (?1, ?2, ''), (?1, ?2, 'lines a.rs'), (?2, ?1, ''), (?2, ?1, 'note')", (target_ws, active_other))?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        const RUNS: usize = 5;
+        const ITERS: usize = 5;
+
+        let mut over_us = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let mut total = std::time::Duration::ZERO;
+            for _ in 0..ITERS {
+                reseed_over();
+                let start = Instant::now();
+                project.write(|tx| over(tx, target_ws)).unwrap();
+                total += start.elapsed();
+            }
+            over_us.push(total.as_secs_f64() * 1e6 / ITERS as f64);
+        }
+
+        let mut begin_us = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let mut total = std::time::Duration::ZERO;
+            for _ in 0..ITERS {
+                reseed_begin_anew();
+                let start = Instant::now();
+                project.write(|tx| begin_anew(tx, target_ws)).unwrap();
+                total += start.elapsed();
+            }
+            begin_us.push(total.as_secs_f64() * 1e6 / ITERS as f64);
+        }
+
+        let median = |vals: &[f64]| {
+            let mut sorted = vals.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            sorted[sorted.len() / 2]
+        };
+        eprintln!("BENCH near::over       runs_us={over_us:?} median_us={:.1}", median(&over_us));
+        eprintln!("BENCH near::begin_anew runs_us={begin_us:?} median_us={:.1}", median(&begin_us));
+    }
 }
