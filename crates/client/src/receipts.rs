@@ -3,18 +3,25 @@
 
 use crate::local;
 use knujia_core::ids::ChangeId;
+use knujia_core::objects::MAX_FILE;
 use knujia_core::time::{Millis, now};
-use knujia_core::wire::{Blobs, KNOWN, On, unpack};
+use knujia_core::wire::{Blobs, KNOWN, On, blob_offsets};
 use knujia_core::{Error, Hash, Result};
 use knujia_folder::Own;
-use serde::de::IgnoredAny;
+use rustix::fs::{OFlags, fstat};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 /// A hub goes back by minutes or hours. That much is enough for a long day.
 const MOST: usize = 32 << 20;
+
+/// Each stored receipt begins with a 32-byte seal from its hub before the packed wire message.
+const SEAL: u64 = 32;
 
 /// How long a directory waits for other computers to bring back what it stands on, in milliseconds. If nobody does, all that
 /// the hub doesn't know counts as edits of its own.
@@ -85,15 +92,12 @@ impl Receipts {
 
     /// Oldest first.
     pub fn all(&self) -> Vec<On> {
-        let mut all: Vec<On> = self.written().into_iter().map(|(_, on)| on).collect();
-        all.sort_unstable();
-        all
+        self.own().map(|own| all_in(&own)).unwrap_or_default()
     }
 
     /// When each was written.
     fn written(&self) -> Vec<(i64, On)> {
-        let names = self.own().and_then(|own| own.written().ok()).unwrap_or_default();
-        names.iter().filter_map(|(at, name)| Some((*at, name.split_once('-')?))).filter_map(|(at, (id, hash))| Some((at, (ChangeId(id.parse().ok()?), hash.parse().ok()?)))).collect()
+        self.own().map(|own| written_in(&own)).unwrap_or_default()
     }
 
     pub fn read(&self, on: On) -> Option<Vec<u8>> {
@@ -103,13 +107,30 @@ impl Receipts {
     /// As many of these contents as are in here.
     pub fn contents(&self, mut wanted: HashSet<Hash>) -> Blobs {
         let mut found = Blobs::new();
-        for on in self.all().into_iter().rev() {
+        if wanted.is_empty() {
+            return found;
+        }
+        let Some(own) = self.own() else {
+            return found;
+        };
+        for on in all_in(&own).into_iter().rev() {
             if wanted.is_empty() {
                 break;
             }
-            // The seal is only for the hub. That a content is what its hash says is looked at here too.
-            let receipt = self.read(on).and_then(|receipt| unpack::<IgnoredAny>(receipt.get(32..)?).ok());
-            found.extend(receipt.into_iter().flat_map(|(_, blobs)| blobs).filter(|(hash, _)| wanted.remove(hash)));
+            let Ok(mut file) = own.file(&name(on), OFlags::RDONLY) else { continue };
+            let Ok(stat) = fstat(&file) else { continue };
+            let size = stat.st_size as u64;
+            if !(SEAL..=MAX_FILE).contains(&size) {
+                continue;
+            }
+            for (hash, offset, len) in read_header(&mut file, size) {
+                if wanted.contains(&hash)
+                    && let Some(data) = read_blob(&file, size, hash, offset, len)
+                {
+                    wanted.remove(&hash);
+                    found.insert(hash, data.into());
+                }
+            }
         }
         found
     }
@@ -260,6 +281,66 @@ impl Receipts {
 
 fn name((id, hash): On) -> String {
     format!("{}-{hash}", id.0)
+}
+
+fn parse_name(text: &str) -> Option<On> {
+    let (id, hash) = text.split_once('-')?;
+    // Reject non-canonical integer forms so each filename maps to at most one `On`.
+    let digits = id.strip_prefix('-').unwrap_or(id);
+    if digits.len() > 1 && digits.starts_with('0') || id == "-0" || id.starts_with('+') {
+        return None;
+    }
+    Some((ChangeId(id.parse().ok()?), hash.parse().ok()?))
+}
+
+fn written_in(own: &Own) -> Vec<(i64, On)> {
+    own.written().unwrap_or_default().iter().filter_map(|(at, name)| Some((*at, parse_name(name)?))).collect()
+}
+
+fn all_in(own: &Own) -> Vec<On> {
+    let mut all: Vec<On> = written_in(own).into_iter().map(|(_, on)| on).collect();
+    all.sort_unstable();
+    all
+}
+
+/// Parses only the wire header after the 32-byte seal, returning deduplicated `(hash, file_offset, len)` spans.
+fn read_header(file: &mut File, file_len: u64) -> Vec<(Hash, u64, usize)> {
+    let Some(body_len) = file_len.checked_sub(SEAL).filter(|_| file_len <= MAX_FILE) else {
+        return vec![];
+    };
+    if file.seek(SeekFrom::Start(SEAL)).is_err() {
+        return vec![];
+    }
+    let Ok(spans) = blob_offsets(file, body_len) else {
+        return vec![];
+    };
+    dedup_last(spans.into_iter().map(|(hash, offset, len)| (hash, offset + SEAL, len)).collect())
+}
+
+/// Keeps the last occurrence of each hash so duplicate entries match `wire::unpack` and stay bounded.
+fn dedup_last(spans: Vec<(Hash, u64, usize)>) -> Vec<(Hash, u64, usize)> {
+    if spans.len() <= 1 {
+        return spans;
+    }
+    let mut seen = HashSet::with_capacity(spans.len());
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans.into_iter().rev() {
+        if seen.insert(span.0) {
+            out.push(span);
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Reads one blob by offset and checks its SHA-256 hash so damaged bytes never leave here.
+fn read_blob(file: &File, file_len: u64, hash: Hash, offset: u64, len: usize) -> Option<Vec<u8>> {
+    if offset.checked_add(len as u64).is_none_or(|end| end > file_len) {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    file.read_exact_at(&mut buf, offset).ok()?;
+    (Hash::of(&buf) == hash).then_some(buf)
 }
 
 #[cfg(test)]
@@ -457,6 +538,30 @@ mod tests {
         assert_eq!(a.contents([h1, h3].into()), [(h1, d1), (h3, d3)].into());
         assert!(a.forget(100, Some(b"note")).unwrap());
         assert!(a.contents([h1, h3].into()).is_empty());
+    }
+
+    #[test]
+    fn large_headers_duplicate_entries_and_partial_corruption_are_handled() {
+        let home = tempfile::tempdir().unwrap();
+        let receipts = Receipts::at(home.path().into(), "hub", "p");
+        let (h1, d1) = blob("alpha", 256);
+        let (h2, d2) = blob("beta", 384);
+
+        // Receipt 1: valid backup for h2.
+        receipts.keep(on(1, "backup"), &sealed_receipt(1, "backup", &[(h2, d2.clone())])).unwrap();
+
+        // Receipt 2: JSON header > 4 KiB (exercises heap fallback) + duplicate hash entry.
+        let big_head = json!({ "pad": "z".repeat(6000) });
+        let body = pack(&big_head, &[(h1, d1.clone()), (h1, d1.clone())]).unwrap();
+        let sealed = [&[0u8; 32][..], &body].concat();
+        receipts.keep(on(2, "big"), &sealed).unwrap();
+        assert_eq!(receipts.contents([h1].into()), [(h1, d1.clone())].into());
+
+        // Receipt 3: h1 intact, h2 damaged -> h1 comes from receipt 3 (verified), h2 falls back to receipt 1.
+        let mut mixed = sealed_receipt(3, "mixed", &[(h1, d1.clone()), (h2, d2.clone())]);
+        *mixed.last_mut().unwrap() ^= 1;
+        receipts.keep(on(3, "mixed"), &mixed).unwrap();
+        assert_eq!(receipts.contents([h1, h2].into()), [(h1, d1), (h2, d2)].into());
     }
 
     #[test]
