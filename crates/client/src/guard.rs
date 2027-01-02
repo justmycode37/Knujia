@@ -378,9 +378,28 @@ fn load_places(home: &Path, key_home: Option<&Path>) -> PlacesEntry {
                 continue;
             }
             let own = dir.join(".knujia");
-            let own_state = lstat_dir(&own);
-            let own_is_dir = matches!(own_state, PathState::Present(_));
-            watches.push(Watch::Dir(own.clone(), own_state));
+            let own_is_dir = match lstat_file(&own) {
+                PathState::Present(stamp) if stamp.kind == 1 => {
+                    watches.push(Watch::Dir(own.clone(), PathState::Present(stamp.dir_id())));
+                    true
+                }
+                PathState::Present(stamp) => {
+                    watches.push(Watch::Lstat(own.clone(), PathState::Present(stamp)));
+                    false
+                }
+                PathState::Missing => {
+                    watches.push(Watch::Dir(own.clone(), PathState::Missing));
+                    false
+                }
+                PathState::Denied => {
+                    watches.push(Watch::Dir(own.clone(), PathState::Denied));
+                    false
+                }
+                PathState::Other => {
+                    watches.push(Watch::Dir(own.clone(), PathState::Other));
+                    false
+                }
+            };
             if own_is_dir {
                 let cfg = own.join("config.json");
                 watches.push(Watch::Lstat(cfg.clone(), lstat_file(&cfg)));
@@ -839,6 +858,207 @@ mod tests {
 
         let l2 = leaks_with_home(Some(&proj), Some(&home)).unwrap();
         assert!(found_in(&l2, &s1).is_none());
+    }
+
+    #[test]
+    fn steady_state_calls_reuse_same_arc_even_across_unrelated_file_churn() {
+        crate::it::home();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let own_proj = root.path().join("own");
+        let other_proj = root.path().join("other");
+        let agent = own_proj.join(".knujia/agents/ann");
+        fs::create_dir_all(&agent).unwrap();
+        register_project(&home, "own", &own_proj);
+        register_project(&home, "other", &other_proj);
+
+        let (s1, s2, s3) = (secret_value(1100), secret_value(1200), secret_value(1300));
+        write_sealed(&agent, &[".env"]);
+        fs::write(agent.join(".env"), format!("OWN={s1}\n")).unwrap();
+        write_sealed(&other_proj, &[".env"]);
+        fs::write(other_proj.join(".env"), format!("OTH={s2}\n")).unwrap();
+
+        std::thread::sleep(Duration::from_millis(40));
+
+        let l1 = leaks_with_home(Some(&agent), Some(&home)).unwrap();
+        let l2 = leaks_with_home(Some(&agent), Some(&home)).unwrap();
+        assert!(Arc::ptr_eq(&l1, &l2));
+
+        // Unrelated file writes in project root, agent root, other project, and `.knujia/desk`
+        // (such as `lock`, `index`, `slips`, `on`) must not bust the cache.
+        fs::write(agent.join("main.rs"), "fn main() {}\n").unwrap();
+        fs::write(own_proj.join("README.md"), "hello\n").unwrap();
+        fs::write(other_proj.join("scratch.txt"), "data\n").unwrap();
+        fs::write(agent.join(".knujia/desk/unrelated_slip"), "slip\n").unwrap();
+        fs::write(other_proj.join(".knujia/desk/unrelated_slip"), "slip\n").unwrap();
+
+        let l3 = leaks_with_home(Some(&agent), Some(&home)).unwrap();
+        assert!(Arc::ptr_eq(&l1, &l3));
+
+        // Editing a secret in another project immediately produces a new `Arc<Leaks>`.
+        fs::write(other_proj.join(".env"), format!("OTH={s3}\n")).unwrap();
+        let l4 = leaks_with_home(Some(&agent), Some(&home)).unwrap();
+        assert!(!Arc::ptr_eq(&l1, &l4));
+        assert!(found_in(&l4, &s3).is_some());
+        assert!(found_in(&l4, &s2).is_none());
+    }
+
+    #[test]
+    fn config_tampering_place_edit_and_symlinked_knujia_are_handled_cleanly() {
+        crate::it::home();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let own_proj = root.path().join("own");
+        let other_proj = root.path().join("other");
+        let third_proj = root.path().join("third");
+        let symlink_proj = root.path().join("symlinked");
+        for d in [&own_proj, &other_proj, &third_proj, &symlink_proj] {
+            fs::create_dir_all(d).unwrap();
+        }
+        register_project(&home, "own", &own_proj);
+        register_project(&home, "other", &other_proj);
+        Config { hub: "http://127.0.0.1:7420".into(), project: "third".into(), agent: None, token: None }.write(&third_proj).unwrap();
+
+        // A project whose `.knujia` is a symlink is ignored by `Config::read`, and must not prevent settling.
+        symlink(other_proj.join(".knujia"), symlink_proj.join(".knujia")).unwrap();
+        fs::write(home.join("places/symlinked"), serde_json::to_vec(&symlink_proj).unwrap()).unwrap();
+
+        let (s_other, s_third, s_sym) = (secret_value(1400), secret_value(1500), secret_value(1600));
+        write_sealed(&other_proj, &[".env"]);
+        fs::write(other_proj.join(".env"), format!("OTH={s_other}\n")).unwrap();
+        write_sealed(&third_proj, &[".env"]);
+        fs::write(third_proj.join(".env"), format!("THD={s_third}\n")).unwrap();
+
+        std::thread::sleep(Duration::from_millis(40));
+        let l1 = leaks_with_home(Some(&own_proj), Some(&home)).unwrap();
+        let l2 = leaks_with_home(Some(&own_proj), Some(&home)).unwrap();
+        assert!(Arc::ptr_eq(&l1, &l2));
+        assert!(found_in(&l1, &s_other).is_some());
+        assert!(found_in(&l1, &s_third).is_none());
+
+        // Tampering with `other_proj/.knujia/config.json` invalidates its mark -> immediately excluded.
+        let cfg_path = other_proj.join(".knujia/config.json");
+        let good_cfg = fs::read_to_string(&cfg_path).unwrap();
+        fs::write(&cfg_path, good_cfg.replace("\"other\"", "\"tampered\"")).unwrap();
+        let l3 = leaks_with_home(Some(&own_proj), Some(&home)).unwrap();
+        assert!(found_in(&l3, &s_other).is_none());
+
+        // Restoring valid config brings it back immediately.
+        fs::write(&cfg_path, good_cfg).unwrap();
+        let l4 = leaks_with_home(Some(&own_proj), Some(&home)).unwrap();
+        assert!(found_in(&l4, &s_other).is_some());
+
+        // Overwriting `home/places/other` in-place to point at `third_proj` is detected immediately.
+        fs::write(home.join("places/other"), serde_json::to_vec(&third_proj).unwrap()).unwrap();
+        let l5 = leaks_with_home(Some(&own_proj), Some(&home)).unwrap();
+        assert!(found_in(&l5, &s_third).is_some());
+        assert!(found_in(&l5, &s_other).is_none());
+
+        // Replacing `symlink_proj/.knujia` symlink with a real valid project is detected immediately.
+        fs::remove_file(symlink_proj.join(".knujia")).unwrap();
+        Config { hub: "http://127.0.0.1:7420".into(), project: "symlinked".into(), agent: None, token: None }.write(&symlink_proj).unwrap();
+        write_sealed(&symlink_proj, &[".env"]);
+        fs::write(symlink_proj.join(".env"), format!("SYM={s_sym}\n")).unwrap();
+        let l6 = leaks_with_home(Some(&own_proj), Some(&home)).unwrap();
+        assert!(found_in(&l6, &s_sym).is_some());
+    }
+
+    #[test]
+    fn leaks_with_extra_caches_deleted_secrets_and_preserves_priority() {
+        crate::it::home();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let proj = root.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        register_project(&home, "proj", &proj);
+
+        let (s_own, s_gone, s_gone2) = (secret_value(1700), secret_value(1800), secret_value(1900));
+        write_sealed(&proj, &[".env"]);
+        fs::write(proj.join(".env"), format!("OWN={s_own}\n")).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+
+        let extra1 = vec![
+            ("deleted.env".into(), Arc::from(format!("GONE={s_gone}\nDUP={s_own}\n").into_bytes())),
+        ];
+        let l1 = leaks_for(Some(&proj), Some(&home), &extra1).unwrap();
+        let l2 = leaks_for(Some(&proj), Some(&home), &extra1).unwrap();
+        assert!(Arc::ptr_eq(&l1, &l2));
+        assert_eq!(found_in(&l1, &s_own), Some((".env".into(), Some("OWN".into()))));
+        assert_eq!(found_in(&l1, &s_gone), Some(("deleted.env".into(), Some("GONE".into()))));
+
+        let extra2 = vec![
+            ("deleted.env".into(), Arc::from(format!("GONE2={s_gone2}\n").into_bytes())),
+        ];
+        let l3 = leaks_for(Some(&proj), Some(&home), &extra2).unwrap();
+        assert!(!Arc::ptr_eq(&l1, &l3));
+        assert!(found_in(&l3, &s_gone2).is_some());
+        assert!(found_in(&l3, &s_gone).is_none());
+
+        let l4 = leaks_for(Some(&proj), Some(&home), &[]).unwrap();
+        assert!(found_in(&l4, &s_own).is_some());
+        assert!(found_in(&l4, &s_gone2).is_none());
+    }
+
+    #[test]
+    fn assembled_cache_stays_bounded_under_many_distinct_dirs() {
+        crate::it::home();
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..(MAX_ASSEMBLED + 20) {
+            let dir = root.path().join(format!("d-{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            let secret = secret_value(20_000 + i as u64);
+            write_sealed(&dir, &[".env"]);
+            fs::write(dir.join(".env"), format!("K={secret}\n")).unwrap();
+            let leaks = leaks_with_home(Some(&dir), None).unwrap();
+            assert!(found_in(&leaks, &secret).is_some());
+        }
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(cache.assembled.len() <= MAX_ASSEMBLED, "assembled cache exceeded limit: {}", cache.assembled.len());
+        assert!(cache.dirs.len() <= MAX_DIRS, "dirs cache exceeded limit: {}", cache.dirs.len());
+        assert!(cache.places.len() <= MAX_PLACES, "places cache exceeded limit: {}", cache.places.len());
+    }
+
+    #[test]
+    fn concurrent_reads_and_writes_never_see_stale_secret_after_write_completes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        crate::it::home();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let proj = root.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        register_project(&home, "proj", &proj);
+
+        let initial = secret_value(30_000);
+        write_sealed(&proj, &[".env"]);
+        fs::write(proj.join(".env"), format!("K={initial}\n")).unwrap();
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let (proj, home, done) = (&proj, &home, &done);
+                scope.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = leaks_with_home(Some(proj), Some(home)).unwrap();
+                    }
+                });
+            }
+            let mut prev = initial;
+            for step in 1..=25u64 {
+                let next = secret_value(30_000 + step);
+                if step % 2 == 0 {
+                    let tmp = proj.join(".env.tmp");
+                    fs::write(&tmp, format!("K={next}\n")).unwrap();
+                    fs::rename(&tmp, proj.join(".env")).unwrap();
+                } else {
+                    fs::write(proj.join(".env"), format!("K={next}\n")).unwrap();
+                }
+                let seen = leaks_with_home(Some(&proj), Some(&home)).unwrap();
+                assert!(found_in(&seen, &next).is_some(), "missed new secret at step {step}");
+                assert!(found_in(&seen, &prev).is_none(), "saw stale secret at step {step}");
+                prev = next;
+            }
+            done.store(true, Ordering::Relaxed);
+        });
     }
 
     #[test]
