@@ -165,13 +165,15 @@ pub fn about_thing(view: &View, thing: &Ref) -> Result<Vec<Message>> {
         _ => None,
     };
     if let Some(last) = last {
-        let tries: Vec<SubmissionId> = view.column(
-            "SELECT id FROM submissions s WHERE workspace = (SELECT workspace FROM submissions WHERE id = ?1) AND id <= ?1
-               AND NOT EXISTS (SELECT 1 FROM submissions l WHERE l.workspace = s.workspace AND l.change IS NOT NULL AND l.id >= s.id AND l.id < ?1)
-             ORDER BY id DESC LIMIT 20",
+        // Every qualifying try is a contiguous suffix of submissions in this workspace up to `last`
+        // after the most recent earlier landed submission, so reading at most 20 rows avoids scanning
+        // older landed history in long-lived workspaces.
+        let recent: Vec<(SubmissionId, Option<ChangeId>)> = view.rows(
+            "SELECT id, change FROM submissions WHERE workspace = (SELECT workspace FROM submissions WHERE id = ?1) AND id <= ?1 ORDER BY id DESC LIMIT 20",
             (last,),
         )?;
-        places.extend(tries.into_iter().map(|id| place_of(&Ref::Submission(id))));
+        let tries = recent.into_iter().take_while(|(id, change)| *id == last || change.is_none()).map(|(id, _)| id);
+        places.extend(tries.map(|id| place_of(&Ref::Submission(id))));
     }
     let mut found: BTreeMap<MessageId, Message> = BTreeMap::new();
     for place in places {
@@ -388,12 +390,17 @@ mod tests {
 
                 let tries_plan = explain(
                     view,
-                    "SELECT id FROM submissions s WHERE workspace = (SELECT workspace FROM submissions WHERE id = ?1) AND id <= ?1
-                       AND NOT EXISTS (SELECT 1 FROM submissions l WHERE l.workspace = s.workspace AND l.change IS NOT NULL AND l.id >= s.id AND l.id < ?1)
-                     ORDER BY id DESC LIMIT 20",
+                    "SELECT id, change FROM submissions WHERE workspace = (SELECT workspace FROM submissions WHERE id = ?1) AND id <= ?1 ORDER BY id DESC LIMIT 20",
                     (SubmissionId(1),),
                 );
-                assert!(tries_plan.iter().all(|line| !line.contains("SCAN ")), "unexpected scan in tries: {tries_plan:?}");
+                assert!(
+                    tries_plan.iter().any(|line| line.contains("SEARCH submissions USING INDEX submissions_workspace")),
+                    "expected submissions_workspace index lookup: {tries_plan:?}"
+                );
+                assert!(
+                    tries_plan.iter().all(|line| !line.contains("SCAN ") && !line.contains("CORRELATED")),
+                    "unexpected scan or correlated subquery in tries: {tries_plan:?}"
+                );
 
                 let places_plan = explain(
                     view,
@@ -404,6 +411,56 @@ mod tests {
 
                 let replies_plan = explain(view, "SELECT id FROM messages WHERE reply_to = ?1 AND sender <> '' ORDER BY id LIMIT 20", (MessageId(1),));
                 assert!(replies_plan.iter().all(|line| !line.contains("SCAN ")), "unexpected scan in replies: {replies_plan:?}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn about_thing_tries_matches_correlated_reference_across_many_tries() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        let (subs, changes): (Vec<SubmissionId>, Vec<Option<ChangeId>>) = project
+            .write(|tx| {
+                let at = now();
+                insert_agent(tx, "ann", false, "pat", at);
+                let w = insert_workspace(tx, "ann");
+                // Pattern: landed, 3 failed, landed, 25 failed (tests LIMIT 20 cap), landed.
+                let pattern = [true, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true];
+                let (mut subs, mut changes) = (vec![], vec![]);
+                for (i, landed) in pattern.into_iter().enumerate() {
+                    let s = insert_submission(tx, w, "ann", if landed { "open" } else { "failed" });
+                    let c = landed.then(|| insert_change(tx, ChangeKind::Land, "ann", Some(s)));
+                    let m = insert_message(tx, "ann", &s.to_string(), &format!("note {i}"), None, Talk::Said, at + i as i64);
+                    tx.run("INSERT INTO places (path, message) VALUES (?1, ?2)", (place_of(&Ref::Submission(s)), m)).unwrap();
+                    subs.push(s);
+                    changes.push(c);
+                }
+                Ok((subs, changes))
+            })
+            .unwrap();
+
+        project
+            .read(|view| {
+                for (&s, &c) in subs.iter().zip(&changes) {
+                    let expected_tries: Vec<SubmissionId> = view.column(
+                        "SELECT id FROM submissions s WHERE workspace = (SELECT workspace FROM submissions WHERE id = ?1) AND id <= ?1
+                           AND NOT EXISTS (SELECT 1 FROM submissions l WHERE l.workspace = s.workspace AND l.change IS NOT NULL AND l.id >= s.id AND l.id < ?1)
+                         ORDER BY id DESC LIMIT 20",
+                        (s,),
+                    )?;
+                    let expected_texts: Vec<String> = expected_tries
+                        .iter()
+                        .rev()
+                        .map(|id| format!("note {}", subs.iter().position(|x| x == id).unwrap()))
+                        .collect();
+                    let got_sub: Vec<String> = about_thing(view, &Ref::Submission(s))?.into_iter().map(|m| m.text).collect();
+                    assert_eq!(got_sub, expected_texts, "submission {s}");
+                    if let Some(c) = c {
+                        let got_change: Vec<String> = about_thing(view, &Ref::Change(c))?.into_iter().map(|m| m.text).collect();
+                        assert_eq!(got_change, expected_texts, "change {c}");
+                    }
+                }
                 Ok(())
             })
             .unwrap();
