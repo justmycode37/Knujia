@@ -4,12 +4,13 @@ use crate::hub::{Caller, Ctx};
 use crate::project::{Tx, View};
 use crate::rows::*;
 use crate::show::change_line;
-use crate::{Topic, called, chat, landing, names, near, taken, talk, work};
+use crate::{Topic, called, chat, landing, names, taken, talk, work};
 use knujia_core::commands::{NewTask, Task as Args, TaskWord};
 use knujia_core::ids::*;
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::time::now;
 use knujia_core::{Result, err, fail, reply};
+use std::collections::HashMap;
 
 pub fn task(ctx: &Ctx, a: &Args) -> Result<Reply> {
     let reply = ctx.commit(|tx| {
@@ -417,6 +418,63 @@ const PICK_BELOW_REST: &str = "WHERE tasks.state = 'open'
  ORDER BY tasks.priority DESC, tasks.id
  LIMIT ?3";
 
+// Explicit index hint and join order keep SQLite on active workspaces -> edits_workspace -> paths PK.
+const ACTIVE_EDITS_SQL: &str = "SELECT w.id, w.agent, p.path
+ FROM workspaces w INDEXED BY workspaces_active
+ CROSS JOIN edits e ON e.workspace = w.id
+ CROSS JOIN paths p ON p.id = e.path
+ WHERE w.state = 'active' AND w.review IS NULL AND w.agent <> ?1";
+
+/// Path-segment trie over active edited paths matching SQL's
+/// `p = named OR (p > named || '/' AND p < named || '0')` in linear time.
+struct ActivePaths<'a> {
+    children: HashMap<(usize, &'a str), usize>,
+    /// Strictly increasing workspace indices matching each node's exact path or a file beneath it.
+    workspaces: Vec<Vec<usize>>,
+}
+
+impl<'a> ActivePaths<'a> {
+    fn build(by_workspace: &'a [Vec<String>]) -> Self {
+        let total: usize = by_workspace.iter().map(Vec::len).sum();
+        let mut children = HashMap::with_capacity(total);
+        let mut workspaces = Vec::with_capacity(total + 1);
+        workspaces.push(vec![]);
+        for (ws_idx, paths) in by_workspace.iter().enumerate() {
+            for path in paths {
+                let mut node = 0;
+                let mut parts = path.split('/').peekable();
+                let mut rest = path.len();
+                while let Some(part) = parts.next() {
+                    rest -= part.len();
+                    let next = *children.entry((node, part)).or_insert_with(|| {
+                        let id = workspaces.len();
+                        workspaces.push(vec![]);
+                        id
+                    });
+                    // Exact match or strict child (at least one byte after the '/').
+                    if parts.peek().is_none() || rest > 1 {
+                        let list = &mut workspaces[next];
+                        if list.last() != Some(&ws_idx) {
+                            list.push(ws_idx);
+                        }
+                    }
+                    rest = rest.saturating_sub(1);
+                    node = next;
+                }
+            }
+        }
+        Self { children, workspaces }
+    }
+
+    fn lookup(&self, named: &str) -> Option<&[usize]> {
+        let mut node = 0;
+        for part in named.split('/') {
+            node = *self.children.get(&(node, part))?;
+        }
+        Some(&self.workspaces[node])
+    }
+}
+
 /// The best task to begin: what is urgent comes first, then what is far from everyone else's edits. Only what belongs to `below` if that is given.
 /// One that this agent has given back only comes up again when something has happened to it since,
 /// such as its parts being done.
@@ -431,12 +489,66 @@ pub fn pick(view: &View, who: &Caller, below: Option<TaskId>) -> Result<Option<T
     if best.len() < 2 {
         return Ok(best.pop());
     }
-    let mut free = vec![];
+    let active_edits: Vec<(WorkspaceId, String, String)> = view.rows(ACTIVE_EDITS_SQL, (&who.name,))?;
+    let mut here: HashMap<String, bool> = HashMap::new();
+    let mut ws_map: HashMap<WorkspaceId, usize> = HashMap::new();
+    let mut by_workspace: Vec<Vec<String>> = vec![];
+    for (ws, agent, path) in active_edits {
+        let present = match here.get(&agent) {
+            Some(&present) => present,
+            None => {
+                let present = view.project.is_here(&agent);
+                here.insert(agent, present);
+                present
+            }
+        };
+        if !present {
+            continue;
+        }
+        let idx = *ws_map.entry(ws).or_insert_with(|| {
+            let idx = by_workspace.len();
+            by_workspace.push(vec![]);
+            idx
+        });
+        by_workspace[idx].push(path);
+    }
+    if by_workspace.is_empty() {
+        return Ok(best.into_iter().next());
+    }
+    let active = ActivePaths::build(&by_workspace);
+    let mut seen = vec![0u32; by_workspace.len()];
+    let mut stamp = 0u32;
+    let mut picked: Option<(usize, Task)> = None;
     for task in best {
         let paths = names::paths(&format!("{} {}", task.title, task.spec));
-        free.push((near::others(view, &who.name, Some(&paths))?.len(), task));
+        if paths.is_empty() {
+            return Ok(Some(task));
+        }
+        stamp += 1;
+        let best_count = picked.as_ref().map_or(usize::MAX, |(count, _)| *count);
+        let stop = best_count.min(by_workspace.len());
+        let mut overlap = 0usize;
+        'paths: for named in &paths {
+            if let Some(ws_list) = active.lookup(named) {
+                for &ws_idx in ws_list {
+                    if seen[ws_idx] != stamp {
+                        seen[ws_idx] = stamp;
+                        overlap += 1;
+                        if overlap >= stop {
+                            break 'paths;
+                        }
+                    }
+                }
+            }
+        }
+        if overlap == 0 {
+            return Ok(Some(task));
+        }
+        if overlap < best_count {
+            picked = Some((overlap, task));
+        }
     }
-    Ok(free.into_iter().min_by_key(|(others, _)| *others).map(|(_, task)| task))
+    Ok(picked.map(|(_, task)| task))
 }
 
 /// Whether something may come up for an agent that has nothing to do: a task waits for others who are
@@ -531,7 +643,7 @@ mod tests {
         let mut free = vec![];
         for task in best {
             let paths = names::paths(&format!("{} {}", task.title, task.spec));
-            free.push((near::others(view, &who.name, Some(&paths))?.len(), task));
+            free.push((crate::near::others(view, &who.name, Some(&paths))?.len(), task));
         }
         Ok(free.into_iter().min_by_key(|(others, _)| *others).map(|(_, task)| task))
     }
@@ -794,10 +906,11 @@ mod tests {
                 .unwrap()
         };
 
-        let check = || {
+        let check = |stage: &str| {
             let open_sql = crate::project::select::<Task>(PICK_OPEN_REST);
             let open_eqp = explain(&open_sql, ("ann", FROM_ELSEWHERE, CHOICE as i64));
             let open_joined = open_eqp.join("\n");
+            println!("=== EQP PICK_OPEN ({stage}) ===\n{open_joined}");
             assert!(open_joined.contains("USING INDEX tasks_open"), "{open_joined}");
             assert!(!open_joined.contains("USE TEMP B-TREE FOR ORDER BY"), "{open_joined}");
             assert!(open_joined.contains("SEARCH w USING INDEX workspaces_task"), "{open_joined}");
@@ -816,6 +929,7 @@ mod tests {
                 })
                 .unwrap();
             let below_joined = below_eqp.join("\n");
+            println!("=== EQP PICK_BELOW ({stage}) ===\n{below_joined}");
             assert!(
                 below_joined.contains("SEARCH tasks USING INTEGER PRIMARY KEY") || below_joined.contains("USING INDEX tasks_open"),
                 "{below_joined}"
@@ -825,10 +939,32 @@ mod tests {
                 assert!(!line.starts_with("SCAN tasks") || line.contains("USING INDEX tasks_open"), "unexpected full scan on tasks: {line}\n{below_joined}");
                 assert!(!line.starts_with("SCAN w") && !line.starts_with("SCAN workspaces"), "unexpected full scan on workspaces: {line}\n{below_joined}");
             }
+
+            let edits_eqp: Vec<String> = project
+                .read(|view| {
+                    let rows: Vec<(i64, i64, i64, String)> = view.rows(&format!("EXPLAIN QUERY PLAN {ACTIVE_EDITS_SQL}"), ("ann",))?;
+                    Ok(rows.into_iter().map(|(_, _, _, detail)| detail).collect())
+                })
+                .unwrap();
+            let edits_joined = edits_eqp.join("\n");
+            println!("=== EQP ACTIVE_EDITS ({stage}) ===\n{edits_joined}");
+            assert!(edits_joined.contains("USING INDEX workspaces_active"), "{edits_joined}");
+            assert!(
+                edits_joined.contains("SEARCH e USING COVERING INDEX edits_workspace") || edits_joined.contains("SEARCH e USING INDEX edits_workspace"),
+                "{edits_joined}"
+            );
+            assert!(edits_joined.contains("SEARCH p USING INTEGER PRIMARY KEY"), "{edits_joined}");
+            for line in &edits_eqp {
+                if line.starts_with("SCAN w") || line.starts_with("SCAN workspaces") {
+                    assert!(line.contains("workspaces_active"), "unexpected full scan on workspaces: {line}\n{edits_joined}");
+                }
+                assert!(!line.starts_with("SCAN p") && !line.starts_with("SCAN paths"), "unexpected full scan on paths: {line}\n{edits_joined}");
+                assert!(!line.starts_with("SCAN e") && !line.starts_with("SCAN edits"), "unexpected full scan on edits: {line}\n{edits_joined}");
+            }
         };
 
         // Verify both before and after populating data + running ANALYZE.
-        check();
+        check("empty");
         project
             .write(|tx| {
                 let goal = insert_task(tx, "Goal", "", 1, "taken", "ann", 1)?;
@@ -840,11 +976,45 @@ mod tests {
                     }
                     insert_workspace(tx, "ann", Some(id), None, "closed", 1)?;
                 }
+                for i in 0..500 {
+                    tx.path_id(&format!("src/sub_{}/file_{i}.rs", i % 10))?;
+                }
+                let active_ws = insert_workspace(tx, "bob", None, None, "active", 1)?;
+                add_edit(tx, active_ws, "src/sub_0/file_0.rs")?;
                 tx.run("ANALYZE", ())?;
                 Ok(())
             })
             .unwrap();
-        check();
+        check("populated+ANALYZE");
+    }
+
+    #[test]
+    fn pick_handles_hostile_specs_and_deep_paths_in_linear_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("hostile", &dir.path().join("hostile.db")).unwrap();
+        let ann = project.join(&Newcomer { name: Some("ann".into()), ..Newcomer::default() }).unwrap();
+        let bob = project.join(&Newcomer { name: Some("bob".into()), ..Newcomer::default() }).unwrap();
+
+        let deep_path: String = (0..2_000).map(|_| "a").collect::<Vec<_>>().join("/");
+        let huge_spec: String = (0..5_000).map(|i| format!("src/f{i}.rs ")).collect();
+
+        project
+            .write(|tx| {
+                let w_bob = insert_workspace(tx, &bob.name, None, None, "active", 10)?;
+                add_edit(tx, w_bob, &deep_path)?;
+                add_edit(tx, w_bob, "src/f0.rs")?;
+                add_edit(tx, w_bob, "\0/weird/\u{0}")?;
+
+                insert_task(tx, "Huge spec", &huge_spec, 2, "open", "ann", 10)?;
+                insert_task(tx, "Deep prefix", "Touch a/a/a and \0/weird", 2, "open", "ann", 10)?;
+                insert_task(tx, "Weird chars", "/// ::: () Ⅻ::ß", 2, "open", "ann", 10)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let before = knujia_core::time::worked();
+        assert_same(&project, &ann, None, "hostile inputs");
+        assert!((knujia_core::time::worked() - before).as_secs() < 5, "{:?}", knujia_core::time::worked() - before);
     }
 
     #[test]
