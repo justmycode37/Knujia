@@ -30,10 +30,65 @@ const KEYS: &[(&str, &str, usize)] = &[
     ("xAI", "xai-", 70),
 ];
 
+/// Shortest possible matching key (`AKIA` + 16 = 20).
+const MIN_KEY_LEN: usize = {
+    let mut min = usize::MAX;
+    let mut i = 0;
+    while i < KEYS.len() {
+        let total = KEYS[i].1.len().saturating_add(KEYS[i].2);
+        if total < min {
+            min = total;
+        }
+        i += 1;
+    }
+    min
+};
+
+/// Bytes that stay inside a candidate key word.
+const IS_WORD: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        i += 1;
+    }
+    table
+};
+
+/// Bitmasks of `KEYS` indices matching the byte at prefix positions 0, 1, and 2 (lowest bit first).
+const BY_BYTE: [[u32; 256]; 3] = {
+    assert!(KEYS.len() <= 32);
+    assert!(MIN_KEY_LEN >= 3);
+    let mut tables = [[0u32; 256]; 3];
+    let mut i = 0;
+    while i < KEYS.len() {
+        let begin = KEYS[i].1.as_bytes();
+        assert!(begin.len() >= 3);
+        let mut j = 0;
+        while j < begin.len() {
+            assert!(IS_WORD[begin[j] as usize]);
+            j += 1;
+        }
+        tables[0][begin[0] as usize] |= 1u32 << i;
+        tables[1][begin[1] as usize] |= 1u32 << i;
+        tables[2][begin[2] as usize] |= 1u32 << i;
+        i += 1;
+    }
+    tables
+};
+
 pub struct Key<'a> {
     pub line: usize,
     pub whose: &'static str,
     pub text: &'a [u8],
+}
+
+struct Hit<'a> {
+    offset: usize,
+    is_word: bool,
+    whose: &'static str,
+    text: &'a [u8],
 }
 
 /// The first key in a file that wasn't in it before.
@@ -54,29 +109,107 @@ pub fn new<'a>(path: &str, before: &[u8], text: &'a [u8]) -> Vec<Key<'a>> {
 /// All keys in a file, except those that say they are fake, in their line or in the file's name,
 /// and those that nobody has drawn at random.
 pub fn find<'a>(path: &str, text: &'a [u8]) -> Vec<Key<'a>> {
-    let mut found = vec![];
     if !is_text(text) || says_fake(path.as_bytes()) {
-        return found;
+        return vec![];
     }
-    let mut lines = text.split(|c| *c == b'\n').enumerate().peekable();
-    while let Some((at, line)) = lines.next() {
-        let before = found.len();
-        if line.trim_ascii_start().starts_with(b"-----BEGIN ") && line.trim_ascii_end().ends_with(b"PRIVATE KEY-----") {
-            found.extend(lines.peek().filter(|(_, next)| next.len() >= 40 && is_random(next)).map(|(_, next)| Key { line: at + 1, whose: "a server or a person", text: next }));
-        }
-        for word in line.split(|c| !c.is_ascii_alphanumeric() && !b"_-".contains(c)) {
-            if let Some((whose, begin, least)) = KEYS.iter().find(|(_, begin, _)| word.starts_with(begin.as_bytes()))
-                && word.len() - begin.len() >= *least
-                && is_random(&word[begin.len()..])
-            {
-                found.push(Key { line: at + 1, whose, text: word });
-            }
-        }
-        if found.len() > before && says_fake(line) {
-            found.truncate(before);
-        }
+    let mut hits = vec![];
+    scan_keys(text, &mut hits);
+    scan_pem(text, &mut hits);
+    if hits.is_empty() {
+        return vec![];
+    }
+    hits.sort_unstable_by_key(|h| (h.offset, h.is_word));
+    let mut found = Vec::with_capacity(hits.len());
+    let (mut pos, mut line) = (0usize, 1usize);
+    for hit in hits {
+        line += text[pos..hit.offset].iter().filter(|&&b| b == b'\n').count();
+        pos = hit.offset;
+        found.push(Key { line, whose: hit.whose, text: hit.text });
     }
     found
+}
+
+/// Stride-`MIN_KEY_LEN` probe: a non-word byte rules out any key overlapping the preceding window.
+fn scan_keys<'a>(text: &'a [u8], hits: &mut Vec<Hit<'a>>) {
+    let mut checked = 0;
+    // Cache the last checked line so many keys on one long line never re-scan it.
+    let mut line_cache: Option<(usize, bool)> = None;
+    while checked + MIN_KEY_LEN <= text.len() {
+        let probe = checked + MIN_KEY_LEN - 1;
+        if !IS_WORD[text[probe] as usize] {
+            checked = probe + 1;
+            continue;
+        }
+        let mut start = probe;
+        while start > checked && IS_WORD[text[start - 1] as usize] {
+            start -= 1;
+        }
+        let mut end = probe + 1;
+        while end < text.len() && IS_WORD[text[end] as usize] {
+            end += 1;
+        }
+        if end - start >= MIN_KEY_LEN {
+            let word = &text[start..end];
+            if let Some(whose) = match_key(word) {
+                let is_fake = match line_cache {
+                    Some((line_end, fake)) if start < line_end => fake,
+                    prev => {
+                        let floor = prev.map_or(0, |(prev_end, _)| prev_end + 1);
+                        let (line_start, line_end) = enclosing_line(text, floor, start, end);
+                        let fake = says_fake(&text[line_start..line_end]);
+                        line_cache = Some((line_end, fake));
+                        fake
+                    }
+                };
+                if !is_fake {
+                    hits.push(Hit { offset: start, is_word: true, whose, text: word });
+                }
+            }
+        }
+        if end == text.len() {
+            break;
+        }
+        checked = end + 1;
+    }
+}
+
+/// Preserves exact `KEYS` order so earlier prefixes (such as `sk_test_`) shadow later ones (`sk_`).
+fn match_key(word: &[u8]) -> Option<&'static str> {
+    let first = BY_BYTE[0][word[0] as usize];
+    if first == 0 {
+        return None;
+    }
+    let mut mask = first & BY_BYTE[1][word[1] as usize] & BY_BYTE[2][word[2] as usize];
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let (whose, begin, least) = KEYS[i];
+        if word.starts_with(begin.as_bytes()) {
+            return (word.len() - begin.len() >= least && is_random(&word[begin.len()..])).then_some(whose);
+        }
+    }
+    None
+}
+
+fn enclosing_line(text: &[u8], floor: usize, start: usize, end: usize) -> (usize, usize) {
+    let line_start = text[floor..start].iter().rposition(|&b| b == b'\n').map_or(floor, |i| floor + i + 1);
+    let line_end = text[end..].iter().position(|&b| b == b'\n').map_or(text.len(), |i| end + i);
+    (line_start, line_end)
+}
+
+fn scan_pem<'a>(text: &'a [u8], hits: &mut Vec<Hit<'a>>) {
+    let mut offset = 0;
+    let mut lines = text.split(|c| *c == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        if line.trim_ascii_start().starts_with(b"-----BEGIN ")
+            && line.trim_ascii_end().ends_with(b"PRIVATE KEY-----")
+            && let Some(next) = lines.peek().copied().filter(|next| next.len() >= 40 && is_random(next))
+            && !says_fake(line)
+        {
+            hits.push(Hit { offset, is_word: false, whose: "a server or a person", text: next });
+        }
+        offset += line.len() + 1;
+    }
 }
 
 fn says_fake(text: &[u8]) -> bool {
