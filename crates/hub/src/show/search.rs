@@ -1,6 +1,9 @@
 //! A question in words: code, reasons, tasks and messages in one list, the best first.
 
+use knujia_core::objects::{FileRef, Kind as FileKind, Tree};
 use knujia_core::paths::leading;
+use std::collections::HashMap;
+use std::ops::ControlFlow;
 use super::users::is_import;
 use super::*;
 use crate::talk::distance;
@@ -225,32 +228,177 @@ fn in_texts(look: &Look, wanted: &Wanted) -> Result<Vec<Hit>> {
 
 /// So many of the last changes are looked through for something that is gone.
 const BACK: i64 = 1000;
+/// Directories with at most this many known paths seek `change_paths` per path instead of scanning batches.
+const GONE_DIR_PATHS: usize = 256;
+
+const GONE_SUBPATHS_SQL: &str = "SELECT id, path FROM paths WHERE path >= ?1 AND path < ?2 LIMIT ?3";
+const GONE_EXACT_PATH_SQL: &str = "SELECT id FROM paths WHERE path = ?1";
+const GONE_EXACT_FILE_SQL: &str = "SELECT c.change, prev.tree
+     FROM paths p
+     CROSS JOIN change_paths c ON c.path = p.id
+     CROSS JOIN changes prev ON prev.id = c.change - 1
+     WHERE p.path = ?1 AND c.moved_from IS NULL AND c.change < ?2 AND c.change >= ?3
+     UNION ALL
+     SELECT c.change, prev.tree
+     FROM paths m
+     CROSS JOIN change_paths c ON c.moved_from = m.id
+     CROSS JOIN changes prev ON prev.id = c.change - 1
+     WHERE m.path = ?1 AND c.moved_from IS NOT NULL AND c.change < ?2 AND c.change >= ?3
+     ORDER BY 1 DESC";
+const GONE_PATH_DIRECT_SQL: &str = "SELECT change FROM change_paths WHERE path = ?1 AND moved_from IS NULL AND change < ?2 AND change >= ?3";
+const GONE_PATH_MOVED_SQL: &str = "SELECT change, path FROM change_paths WHERE moved_from = ?1 AND moved_from IS NOT NULL AND change < ?2 AND change >= ?3";
+const GONE_PATH_BY_ID_SQL: &str = "SELECT path FROM paths WHERE id = ?1";
+const GONE_BATCH_SQL: &str = "SELECT c.change, prev.tree, coalesce(c.moved_from, c.path)
+     FROM change_paths c
+     CROSS JOIN changes prev ON prev.id = c.change - 1
+     WHERE c.change < ?1 AND c.change >= ?2
+     ORDER BY c.change DESC";
+
+/// Tracks byte budget, prebuilt matcher, and local caches across a `gone` walk.
+struct GoneScan<'a> {
+    name: &'a str,
+    finder: memmem::Finder<'a>,
+    left: u64,
+    /// Cached `(size, negative_kind_mask)` per blob hash; bit 0 = plain negative, bit 1 = sealed negative.
+    seen: HashMap<Hash, (u64, u8)>,
+    /// Local lock-free cache of trees touched during this walk.
+    trees: HashMap<Hash, Arc<Tree>>,
+}
+
+impl<'a> GoneScan<'a> {
+    fn new(name: &'a str) -> GoneScan<'a> {
+        GoneScan { name, finder: memmem::Finder::new(name.as_bytes()), left: MOST_BYTES * 16, seen: HashMap::new(), trees: HashMap::new() }
+    }
+
+    fn find_file(&mut self, view: &View, tree: Hash, path: &str) -> Result<Option<FileRef>> {
+        let mut at = tree;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let dir = match self.trees.get(&at) {
+                Some(t) => t,
+                None => {
+                    let t = view.tree(at)?;
+                    self.trees.entry(at).or_insert(t)
+                }
+            };
+            match (dir.get(part), parts.peek()) {
+                (Some(Node::File(file)), None) => return Ok(Some(file)),
+                (Some(Node::Dir(hash)), Some(_)) => at = hash,
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn check(&mut self, look: &Look, id: ChangeId, before: Hash, path: &str) -> Result<ControlFlow<Option<Reply>>> {
+        let Some(file) = self.find_file(look.view, before, path)? else { return Ok(ControlFlow::Continue(())) };
+        let sealed_bit = 1u8 << u8::from(file.kind == FileKind::Sealed);
+        let (size, neg_mask) = match self.seen.get(&file.hash) {
+            Some(&entry) => entry,
+            None => {
+                let size = look.view.size(file.hash)?;
+                self.seen.insert(file.hash, (size, 0));
+                (size, 0)
+            }
+        };
+        // What is that large was made by a program.
+        if size > MOST_BYTES / 4 {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if size > self.left {
+            return Ok(ControlFlow::Break(None));
+        }
+        self.left -= size;
+        if neg_mask & sealed_bit != 0 {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let text = shown(look.view, file)?;
+        let is_part = |at: Option<&u8>| at.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        if self.finder.find_iter(&text).any(|at| !is_part(at.checked_sub(1).and_then(|at| text.get(at))) && !is_part(text.get(at + self.name.len()))) {
+            let c = look.view.get_change(id)?;
+            return Ok(ControlFlow::Break(Some(reply! { "gone": change_line(look.view, &c)?, "it_was_in": format!("{path}: show {path}:{} --at {}", self.name, ChangeId(id.0 - 1)) })));
+        }
+        if let Some(entry) = self.seen.get_mut(&file.hash) {
+            entry.1 |= sealed_bit;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
 
 /// A name that nothing has any more: which change took it out, and where one can still read it.
 fn gone(look: &Look, what: &str) -> Result<Option<Reply>> {
     let Some(name) = what.trim().trim_end_matches("()").rsplit(['.', ':']).next().filter(|name| name.len() > 3 && name.chars().all(words::is_letter)) else { return Ok(None) };
-    let (mut below, mut left) = (look.upto.0 + 1, MOST_BYTES * 16);
-    let until = below - BACK;
-    while below > until.max(1) {
-        let touched: Vec<(ChangeId, String)> = look.view.rows("SELECT c.change, coalesce(m.path, p.path) FROM change_paths c JOIN paths p ON p.id = c.path LEFT JOIN paths m ON m.id = c.moved_from WHERE c.change < ?1 AND c.change >= ?2 ORDER BY c.change DESC", (below, below - 50))?;
+    let (mut below, floor) = (look.upto.0 + 1, (look.upto.0 + 1 - BACK).max(1));
+    if below <= floor {
+        return Ok(None);
+    }
+    let mut scan = GoneScan::new(name);
+    if !look.within.is_empty() {
+        let (lo, hi) = (format!("{}/", look.within), format!("{}0", look.within));
+        let mut subpaths: Vec<(i64, String)> = look.view.rows(GONE_SUBPATHS_SQL, (&lo, &hi, (GONE_DIR_PATHS + 1) as i64))?;
+        if subpaths.is_empty() {
+            // Exact file: seek directly through `change_paths` PK and `change_paths_moved`.
+            let touched: Vec<(ChangeId, Hash)> = look.view.rows(GONE_EXACT_FILE_SQL, (&look.within, below, floor))?;
+            for (id, before) in touched {
+                if let ControlFlow::Break(found) = scan.check(look, id, before, &look.within)? {
+                    return Ok(found);
+                }
+            }
+            return Ok(None);
+        }
+        if subpaths.len() <= GONE_DIR_PATHS {
+            if let Some(exact_id) = look.view.value::<i64>(GONE_EXACT_PATH_SQL, (&look.within,))? {
+                subpaths.push((exact_id, look.within.clone()));
+            }
+            let mut touched: Vec<(ChangeId, i64, usize)> = vec![];
+            for (idx, &(pid, _)) in subpaths.iter().enumerate() {
+                for id in look.view.column::<ChangeId>(GONE_PATH_DIRECT_SQL, (pid, below, floor))? {
+                    touched.push((id, pid, idx));
+                }
+                for (id, c_path) in look.view.rows::<(ChangeId, i64)>(GONE_PATH_MOVED_SQL, (pid, below, floor))? {
+                    touched.push((id, c_path, idx));
+                }
+            }
+            // Match `change_paths_change` reverse order `(change DESC, c.path DESC)`.
+            touched.sort_unstable_by_key(|&(id, c_path, _)| (Reverse(id), Reverse(c_path)));
+            let mut last_prev: Option<(ChangeId, Option<Hash>)> = None;
+            for (id, _, idx) in touched {
+                let before = match last_prev {
+                    Some((prev_id, tree)) if prev_id == id => tree,
+                    _ => {
+                        let tree: Option<Hash> = look.view.value("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))?;
+                        last_prev = Some((id, tree));
+                        tree
+                    }
+                };
+                if let Some(before) = before
+                    && let ControlFlow::Break(found) = scan.check(look, id, before, &subpaths[idx].1)?
+                {
+                    return Ok(found);
+                }
+            }
+            return Ok(None);
+        }
+    }
+    let mut paths: HashMap<i64, Option<(String, bool)>> = HashMap::new();
+    while below > floor {
+        let low = (below - 50).max(floor);
+        let touched: Vec<(ChangeId, Hash, i64)> = look.view.rows(GONE_BATCH_SQL, (below, low))?;
         below -= 50;
-        for (id, path) in touched {
-            let Some(before) = look.view.value::<Hash>("SELECT tree FROM changes WHERE id = ?1", (id.0 - 1,))? else { continue };
-            let Some(file) = find(look.view, before, &path)?.filter(|_| look.is_within(&path)) else { continue };
-            let size = look.view.size(file.hash)?;
-            // What is that large was made by a program.
-            if size > MOST_BYTES / 4 {
-                continue;
-            }
-            if size > left {
-                return Ok(None);
-            }
-            left -= size;
-            let text = shown(look.view, file)?;
-            let is_part = |at: Option<&u8>| at.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
-            if memmem::find_iter(&text, name).any(|at| !is_part(at.checked_sub(1).and_then(|at| text.get(at))) && !is_part(text.get(at + name.len()))) {
-                let c = look.view.get_change(id)?;
-                return Ok(Some(reply! { "gone": change_line(look.view, &c)?, "it_was_in": format!("{path}: show {path}:{name} --at {}", ChangeId(id.0 - 1)) }));
+        for (id, before, pid) in touched {
+            let entry = match paths.get(&pid) {
+                Some(entry) => entry,
+                None => {
+                    let loaded = look.view.value::<String>(GONE_PATH_BY_ID_SQL, (pid,))?.map(|path| {
+                        let ok = look.is_within(&path);
+                        (path, ok)
+                    });
+                    paths.entry(pid).or_insert(loaded)
+                }
+            };
+            let Some((path, true)) = entry.as_ref() else { continue };
+            if let ControlFlow::Break(found) = scan.check(look, id, before, path)? {
+                return Ok(found);
             }
         }
     }
@@ -1240,18 +1388,65 @@ mod tests {
     fn gone_query_plans_use_indexes_without_table_scans() {
         let dir = tempfile::tempdir().unwrap();
         let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+
+        let verify = |project: &Project, phase: &str| {
+            project
+                .read(|view| {
+                    let sub = explain(view, GONE_SUBPATHS_SQL, ("src/", "src0", (GONE_DIR_PATHS + 1) as i64));
+                    assert!(sub.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1")), "{phase} subpaths: {sub:?}");
+                    assert!(sub.iter().all(|l| !l.contains("SCAN ")), "{phase} subpaths scan: {sub:?}");
+
+                    let exact_path = explain(view, GONE_EXACT_PATH_SQL, ("src/target.rs",));
+                    assert!(exact_path.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1")), "{phase} exact_path: {exact_path:?}");
+                    assert!(exact_path.iter().all(|l| !l.contains("SCAN ")), "{phase} exact_path scan: {exact_path:?}");
+
+                    let exact_file = explain(view, GONE_EXACT_FILE_SQL, ("src/target.rs", 1001_i64, 1_i64));
+                    assert!(exact_file.iter().any(|l| l.contains("SEARCH p USING COVERING INDEX sqlite_autoindex_paths_1")), "{phase} exact_file paths p: {exact_file:?}");
+                    assert!(exact_file.iter().any(|l| l.contains("SEARCH m USING COVERING INDEX sqlite_autoindex_paths_1")), "{phase} exact_file paths m: {exact_file:?}");
+                    assert!(exact_file.iter().any(|l| l.contains("SEARCH c USING PRIMARY KEY (path=? AND change>? AND change<?)")), "{phase} exact_file PK: {exact_file:?}");
+                    assert!(exact_file.iter().any(|l| l.contains("SEARCH c USING COVERING INDEX change_paths_moved (moved_from=? AND change>? AND change<?)")), "{phase} exact_file moved: {exact_file:?}");
+                    assert!(exact_file.iter().all(|l| !l.contains("SCAN ") && !l.contains("TEMP B-TREE")), "{phase} exact_file scan/sort: {exact_file:?}");
+
+                    let direct = explain(view, GONE_PATH_DIRECT_SQL, (1_i64, 1001_i64, 1_i64));
+                    assert!(direct.iter().any(|l| l.contains("SEARCH change_paths USING PRIMARY KEY (path=? AND change>? AND change<?)")), "{phase} direct: {direct:?}");
+                    assert!(direct.iter().all(|l| !l.contains("SCAN ")), "{phase} direct scan: {direct:?}");
+
+                    let moved = explain(view, GONE_PATH_MOVED_SQL, (1_i64, 1001_i64, 1_i64));
+                    assert!(moved.iter().any(|l| l.contains("SEARCH change_paths USING COVERING INDEX change_paths_moved (moved_from=? AND change>? AND change<?)")), "{phase} moved: {moved:?}");
+                    assert!(moved.iter().all(|l| !l.contains("SCAN ")), "{phase} moved scan: {moved:?}");
+
+                    let batch = explain(view, GONE_BATCH_SQL, (1001_i64, 951_i64));
+                    assert!(batch.iter().any(|l| l.contains("SEARCH c USING INDEX change_paths_change (change>? AND change<?)")), "{phase} batch: {batch:?}");
+                    assert!(batch.iter().any(|l| l.contains("SEARCH prev USING INTEGER PRIMARY KEY (rowid=?)")), "{phase} batch prev: {batch:?}");
+                    assert!(batch.iter().all(|l| !l.contains("SCAN ") && !l.contains("TEMP B-TREE")), "{phase} batch scan/sort: {batch:?}");
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        verify(&project, "empty_db");
+
+        // Also verify query plans remain optimal after populating data and running ANALYZE.
         project
-            .read(|view| {
-                // Verify baseline indexes exist for paths, change_paths PK, change_paths_moved, change_paths_change.
-                let p1 = explain(view, "SELECT 1 FROM paths WHERE path >= ?1 AND path < ?2 LIMIT 1", ("src/", "src0"));
-                assert!(p1.iter().any(|l| l.contains("SEARCH paths USING COVERING INDEX")), "paths range: {p1:?}");
-                let p2 = explain(view, "SELECT change FROM change_paths WHERE path = ?1 AND change < ?2 AND change >= ?3 ORDER BY change DESC", (1_i64, 1000_i64, 1_i64));
-                assert!(p2.iter().any(|l| l.contains("SEARCH change_paths USING PRIMARY KEY")), "change_paths PK: {p2:?}");
-                let p3 = explain(view, "SELECT change FROM change_paths WHERE moved_from = ?1 AND moved_from IS NOT NULL AND change < ?2 AND change >= ?3 ORDER BY change DESC", (1_i64, 1000_i64, 1_i64));
-                assert!(p3.iter().any(|l| l.contains("SEARCH change_paths USING COVERING INDEX change_paths_moved")), "change_paths_moved: {p3:?}");
+            .write(|tx| {
+                let target_pid = tx.path_id("src/target.rs")?;
+                let old_pid = tx.path_id("src/old.rs")?;
+                let other_pids: Vec<i64> = (0..100).map(|i| tx.path_id(&format!("src/f{i:03}.rs")).unwrap()).collect();
+                for id in 2..=1001i64 {
+                    let mut touched: Vec<(i64, Option<i64>)> = (0..10).map(|k| (other_pids[(id as usize + k) % other_pids.len()], None)).collect();
+                    if id == 500 {
+                        touched.push((target_pid, Some(old_pid)));
+                    } else if id % 200 == 0 {
+                        touched.push((target_pid, None));
+                    }
+                    fast_insert_change(tx, id, *EMPTY_TREE, &format!("C{id}"), now() + id, &touched);
+                }
+                tx.run("ANALYZE", ())?;
                 Ok(())
             })
             .unwrap();
+
+        verify(&project, "post_analyze");
     }
 
     /// Reproducible `--release` benchmark for `gone`, `nothing`, `in_file`, and `in_best`.
