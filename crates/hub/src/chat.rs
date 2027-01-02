@@ -10,7 +10,7 @@ use knujia_core::reply::short;
 use knujia_core::time::{Millis, now};
 use knujia_core::Result;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A message as its page shows it.
 pub struct Said {
@@ -48,21 +48,18 @@ pub struct Quote {
 /// The newest messages of everybody, or those before one, the oldest first. What the hub says is in it
 /// only if it is for all.
 pub fn page(view: &View, before: Option<MessageId>, most: usize) -> Result<Vec<Said>> {
-    let names = Names::read(view)?;
-    messages(view, before, most)?.iter().map(|m| said(view, &names, m)).collect()
+    all_said(view, &messages(view, before, most)?)
 }
 
 /// What was said about one thing, the oldest first.
 pub fn page_about(view: &View, thing: &Ref) -> Result<Vec<Said>> {
-    let names = Names::read(view)?;
-    about_thing(view, thing)?.iter().map(|m| said(view, &names, m)).collect()
+    all_said(view, &about_thing(view, thing)?)
 }
 
 /// Messages from `from` through `to` (inclusive), the oldest first.
 pub fn between(view: &View, from: MessageId, to: MessageId, most: usize) -> Result<Vec<Said>> {
-    let names = Names::read(view)?;
     let found: Vec<Message> = view.all("WHERE sender <> '' AND id >= ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3", (from, to, most as i64))?;
-    found.iter().map(|m| said(view, &names, m)).collect()
+    all_said(view, &found)
 }
 
 pub fn messages(view: &View, before: Option<MessageId>, most: usize) -> Result<Vec<Message>> {
@@ -71,11 +68,38 @@ pub fn messages(view: &View, before: Option<MessageId>, most: usize) -> Result<V
     Ok(found)
 }
 
-fn said(view: &View, names: &Names, m: &Message) -> Result<Said> {
+/// Builds a page of messages, caching each sender's person and owner lookup once across the page.
+fn all_said(view: &View, found: &[Message]) -> Result<Vec<Said>> {
+    if found.is_empty() {
+        return Ok(vec![]);
+    }
+    let names = Names::read(view)?;
+    let mut voices: HashMap<&str, (bool, Option<String>)> = HashMap::new();
+    found.iter().map(|m| said(view, &names, &mut voices, m)).collect()
+}
+
+fn voice<'a>(view: &View, voices: &mut HashMap<&'a str, (bool, Option<String>)>, sender: &'a str) -> Result<Voice> {
+    let (is_person, owner) = match voices.get(sender) {
+        Some(known) => known.clone(),
+        None => {
+            let found = match view.row::<(bool, String)>("SELECT person, owner FROM agents WHERE name = ?1", (sender,))? {
+                Some((true, _)) => (true, None),
+                Some((false, owner)) if !owner.is_empty() => (false, Some(owner)),
+                Some((false, _)) => (false, talk::owner(view, sender)?),
+                None => (false, None),
+            };
+            voices.insert(sender, found.clone());
+            found
+        }
+    };
+    Ok(Voice { is_person, owner, name: sender.into() })
+}
+
+fn said<'a>(view: &View, names: &Names, voices: &mut HashMap<&'a str, (bool, Option<String>)>, m: &'a Message) -> Result<Said> {
     let answers = m.reply_to.map(|id| view.message(id)).transpose()?.filter(|m| !m.sender.is_empty());
     Ok(Said {
         id: m.id,
-        by: Voice { is_person: view.is_person(&m.sender)?, owner: talk::owner(view, &m.sender)?, name: m.sender.clone() },
+        by: voice(view, voices, &m.sender)?,
         names: talk::mentions(&m.text).into_iter().filter_map(|name| Some((name.into(), names.find(name)?.into()))).collect(),
         is_for_all: talk::is_for_all(m),
         about: m.target.split(", ").filter(|thing| !["", talk::ALL].contains(thing)).map(String::from).collect(),
@@ -91,6 +115,9 @@ impl Project {
     /// Somebody has had these in front of them. So they are no news any more, and whoever wrote them can see
     /// that they were read.
     pub fn saw(&self, who: &str, these: &[MessageId]) -> Result<()> {
+        if these.is_empty() {
+            return Ok(());
+        }
         const THESE: &str = "FROM messages WHERE id IN (SELECT value FROM json_each(?2)) AND sender <> ?1";
         let these = serde_json::to_string(&these.iter().map(|id| id.0).collect::<Vec<_>>())?;
         // Whoever looks again and again has read most of it, and reading is free.
@@ -301,6 +328,75 @@ mod tests {
         assert_eq!(fold.len(), 1);
         assert_eq!(fold[0].id, m1);
         assert_eq!(fold[0].waits_for, ["dan"]);
+    }
+
+    #[test]
+    fn chat_said_cached_voices_match_person_and_owner_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("p", &dir.path().join("p.db")).unwrap();
+        project
+            .write(|tx| {
+                let at = now();
+                insert_agent(tx, "pat", true, "pat", at);
+                insert_agent(tx, "ann", false, "pat", at);
+                insert_agent(tx, "old", false, "", at);
+                // Emit each sender twice to exercise both cache miss and cache hit.
+                for (i, (sender, target)) in [
+                    ("pat", "all"),
+                    ("ann", ""),
+                    ("old", ""),
+                    ("", "all"),
+                    ("ghost", ""),
+                    ("pat", "all"),
+                    ("ann", ""),
+                    ("old", ""),
+                    ("", "all"),
+                    ("ghost", ""),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    insert_message(tx, sender, target, &format!("msg {i}"), None, Talk::Said, at + i as i64);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let check = |project: &Project, expected_old_owner: Option<&str>| {
+            project
+                .read(|view| {
+                    let got = page(view, None, 20)?;
+                    assert_eq!(got.len(), 10);
+                    for s in &got {
+                        assert_eq!(s.by.is_person, view.is_person(&s.by.name)?, "is_person for {:?}", s.by.name);
+                        assert_eq!(s.by.owner, talk::owner(view, &s.by.name)?, "owner for {:?}", s.by.name);
+                    }
+                    assert!(got[0].by.is_person);
+                    assert_eq!(got[0].by.owner, None);
+                    assert!(!got[1].by.is_person);
+                    assert_eq!(got[1].by.owner.as_deref(), Some("pat"));
+                    assert!(!got[2].by.is_person);
+                    assert_eq!(got[2].by.owner.as_deref(), expected_old_owner);
+                    assert!(!got[3].by.is_person);
+                    assert_eq!(got[3].by.owner, None);
+                    assert!(!got[4].by.is_person);
+                    assert_eq!(got[4].by.owner, None);
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        // Single person: legacy agent with empty owner resolves to "pat".
+        check(&project, Some("pat"));
+
+        // Second person joins: legacy agent with empty owner resolves to None.
+        project
+            .write(|tx| {
+                insert_agent(tx, "sam", true, "sam", now());
+                Ok(())
+            })
+            .unwrap();
+        check(&project, None);
     }
 
     #[test]
