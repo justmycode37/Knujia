@@ -642,3 +642,59 @@ fn a_merge_does_not_depend_on_what_was_read_before() {
     };
     assert!(merged("X", |_| {}) == merged("Y", |text| drop(knujia_code::outline("A.cs", text.as_bytes()))));
 }
+
+#[test]
+fn large_list_elements_merge_deduplicate_and_preserve_duplicates() {
+    let entry = |id: &str, pad: &str| {
+        format!("    {{\"id\": \"{id}\", \"desc\": \"{pad}payload_padding_that_is_certainly_longer_than_one_hundred_and_twenty_eight_bytes_0123456789_0123456789_0123456789\"}}")
+    };
+    let a = entry("a", "");
+    let b = entry("b", "");
+    let c = entry("c", "");
+    // Both add distinct >128-byte elements.
+    let base = format!("[\n{a}\n]\n");
+    let yours = format!("[\n{a},\n{b}\n]\n");
+    let trunk = format!("[\n{a},\n{c}\n]\n");
+    let merged = merge("a.json", &base, &yours, &trunk).unwrap();
+    assert!(merged.contains("\"id\": \"b\"") && merged.contains("\"id\": \"c\""), "{merged}");
+
+    // Both add the exact same >128-byte element: appears only once.
+    let merged_same = merge("a.json", &base, &yours, &yours).unwrap();
+    assert_eq!(merged_same.matches("\"id\": \"b\"").count(), 1, "{merged_same}");
+
+    // Duplicate identical >128-byte elements in base keep their places.
+    let dup_base = format!("[\n{a},\n{a}\n]\n");
+    let dup_yours = format!("[\n{b},\n{a},\n{a}\n]\n");
+    let dup_trunk = format!("[\n{a},\n{a},\n{c}\n]\n");
+    let dup_merged = merge("a.json", &dup_base, &dup_yours, &dup_trunk).unwrap();
+    assert_eq!(dup_merged.matches("\"id\": \"a\"").count(), 2, "{dup_merged}");
+    assert_eq!(dup_merged.matches("\"id\": \"b\"").count(), 1, "{dup_merged}");
+    assert_eq!(dup_merged.matches("\"id\": \"c\"").count(), 1, "{dup_merged}");
+
+    // Same element formatted differently across 128-byte raw boundary (normalized < 128 bytes).
+    let compact = "    {\"id\": \"same\", \"tags\": [1, 2, 3, 4]}";
+    let spaced = format!("    {{\n{}\"id\": \"same\",\n{}\"tags\": [1, 2, 3, 4]\n    }}", " ".repeat(60), " ".repeat(60));
+    assert!(compact.len() < 128 && spaced.len() > 128);
+    let m = merge("a.json", &base, &format!("[\n{a},\n{compact}\n]\n"), &format!("[\n{a},\n{spaced}\n]\n"));
+    // Either deduplicated or conflicted, never duplicated twice.
+    assert!(m.as_ref().is_none_or(|t| t.matches("\"id\": \"same\"").count() == 1), "{m:?}");
+}
+
+#[test]
+fn comment_only_signature_change_does_not_block_new_call_and_dual_deletions_are_checked() {
+    // Comment-only change in function header leaves usage hash identical, so a new call merges cleanly.
+    let base = "fn f(n: i32) {}\n\nfn a() {\n    f(1);\n}\n";
+    let yours = "fn f(/* count */ n: i32) {}\n\nfn a() {\n    f(1);\n}\n\nfn c() {}\n";
+    let trunk = "fn f(n: i32) {}\n\nfn a() {\n    f(1);\n    f(2);\n}\n\nfn b() {}\n";
+    assert!(merge("a.rs", base, yours, trunk).is_some());
+
+    // Both sides delete different functions; trunk adds a new call to the one yours deleted -> conflict.
+    let base = "fn gone_y() {}\n\nfn gone_t() {}\n\nfn keep() {}\n";
+    let yours = "fn gone_t() {}\n\nfn keep() {}\n";
+    let trunk = "fn gone_y() {}\n\nfn keep() {\n    gone_y();\n}\n";
+    assert_eq!(whole("a.rs", [base, yours, trunk]), None);
+
+    // Both sides delete different unused functions -> merges cleanly.
+    let trunk_ok = "fn gone_y() {}\n\nfn keep() {\n    1;\n}\n";
+    assert!(whole("a.rs", [base, yours, trunk_ok]).is_some());
+}
