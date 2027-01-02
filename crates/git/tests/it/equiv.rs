@@ -600,6 +600,11 @@ fn mirror_incoming_handles_long_branches_and_second_parent_merges() {
     assert!(inc.commit.why.contains("Feature 119"));
     assert!(!inc.commit.why.contains("Feature 19\n"));
 
+    // Calling `incoming` on a commit already reachable from `tip` (e.g., an already-merged PR)
+    // still returns `Ok` using that commit's metadata instead of failing with `git_history_missing`.
+    let already_in = mirror.incoming(&base_head, &store).unwrap();
+    assert_eq!(already_in.commit.origin.commit, base_head);
+
     // Verify `history` directly on a shallow copy matches the last 5 commits.
     let shallow_repo = dir.path().join("shallow");
     git(dir.path(), &["clone", "-q", "--bare", "--no-local", "--depth=5", remote.to_str().unwrap(), shallow_repo.to_str().unwrap()]);
