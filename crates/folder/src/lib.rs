@@ -133,9 +133,8 @@ impl Folder {
         done
     }
 
-    /// Everything else needs the lock. It is gone when it is dropped, or when the process dies, and
-    /// whoever gets it next repairs what was left half done. Fails with `busy` after `wait`.
-    pub fn lock(&self, wait: Duration) -> Result<Locked<'_>> {
+    /// Acquires the exclusive folder lock and index mutex, waiting up to `wait`.
+    fn acquire(&self, wait: Duration) -> Result<(Arc<Own>, Lock, MutexGuard<'_, Index>)> {
         let until = Instant::now() + wait;
         let mut nap = Duration::from_micros(200);
         let own = Arc::new(self.own()?);
@@ -159,11 +158,36 @@ impl Folder {
             *index = Index::default();
             index
         });
+        Ok((own, lock, index))
+    }
+
+    fn open_locked<'a>(&'a self, own: Arc<Own>, lock: Lock, index: MutexGuard<'a, Index>) -> Result<Locked<'a>> {
         let root = disk::open_root(&self.root).map_err(|e| no_directory(&self.root, e))?;
         let mut locked = Locked { folder: self, waits: waits(&self.state, &own)?, taken: vec![], own: own.clone(), index, root, contents: BTreeMap::new(), read_cache: RefCell::default(), unfit: BTreeSet::new(), sent: BTreeMap::new(), unsealed: BTreeSet::new(), opened: Blobs::new(), shut: BTreeSet::new(), kept: None, _lock: lock };
         locked.index.refresh(own).map_err(|e| disk_error(&self.state, e))?;
         locked.repair()?;
         Ok(locked)
+    }
+
+    /// Everything else needs the lock. It is gone when it is dropped, or when the process dies, and
+    /// whoever gets it next repairs what was left half done. Fails with `busy` after `wait`.
+    pub fn lock(&self, wait: Duration) -> Result<Locked<'_>> {
+        let (own, lock, index) = self.acquire(wait)?;
+        self.open_locked(own, lock, index)
+    }
+
+    /// Whether the folder already holds a workspace or non-empty snapshot, without decoding the
+    /// full file tree from the index. Repairs an interrupted move before answering.
+    pub fn has_files(&self, wait: Duration) -> Result<bool> {
+        let (own, lock, mut index) = self.acquire(wait)?;
+        match index.peek_place(&own).map_err(|e| disk_error(&self.state, e))? {
+            None => Ok(false),
+            Some((place, false)) => Ok(place.has_files()),
+            Some((_, true)) => {
+                let locked = self.open_locked(own, lock, index)?;
+                Ok(locked.workspace().is_some() || locked.tree() != *objects::EMPTY_TREE)
+            }
+        }
     }
 }
 
@@ -1512,5 +1536,458 @@ mod pipeline_tests {
             times.push(ms);
         }
         eprintln!("bench_put_nested_5k_existing_dirs median: {:.2} ms", median_ms(&mut times));
+    }
+}
+
+#[cfg(test)]
+mod has_files_tests {
+    use super::*;
+    use crate::disk::Stat;
+    use crate::index::Intent;
+    use std::fs;
+    use std::path::Path;
+
+    fn lock_has_files(folder: &Folder) -> Result<bool> {
+        let locked = folder.lock(Duration::ZERO)?;
+        Ok(locked.workspace().is_some() || locked.tree() != *objects::EMPTY_TREE)
+    }
+
+    fn non_empty_tree(seed: u8) -> Hash {
+        Hash::of(&[seed; 32])
+    }
+
+    fn file_ref(data: &[u8]) -> FileRef {
+        FileRef { kind: Kind::File, hash: Hash::of(data) }
+    }
+
+    fn sample_dir(prefix: &str, count: usize) -> Dir {
+        let mut dir = Dir::default();
+        for i in 0..count {
+            let f = file_ref(format!("{prefix}-{i}").as_bytes());
+            dir.set(
+                &format!("d{}/f{i:03}.txt", i % 4),
+                Entry {
+                    base: Some(f),
+                    now: Some(Now { file: f, stat: Some(Stat { size: 42, mtime: 100 + i as i64, ctime: 200 + i as i64, inode: 1000 + i as u64 }) }),
+                },
+            );
+        }
+        dir
+    }
+
+    fn write_index_atomic(state: &Path, bytes: &[u8]) {
+        let tmp = state.join("index.tmp");
+        fs::write(&tmp, bytes).unwrap();
+        fs::rename(&tmp, state.join("index")).unwrap();
+    }
+
+    /// Builds a realistic 50,000-file `.knujia/desk/index` (~6–7 MB) with a full snapshot record
+    /// plus `deltas` appended delta records that update files and `Place`.
+    fn build_large_index(file_count: usize, deltas: usize) -> Vec<u8> {
+        let mut root = Dir::default();
+        for i in 0..file_count {
+            let l0 = i / 5000;
+            let l1 = (i / 500) % 10;
+            let l2 = (i / 100) % 5;
+            let d0 = root.dirs.entry(format!("packages_{l0:02}").into()).or_default();
+            let d1 = d0.dirs.entry(format!("module_{l1:02}").into()).or_default();
+            let d2 = d1.dirs.entry(format!("sub_{l2:02}").into()).or_default();
+            let base = FileRef { kind: Kind::File, hash: Hash::of(&i.to_le_bytes()) };
+            let now_file = if i % 10 == 0 {
+                FileRef { kind: Kind::File, hash: Hash::of(&(i as u64 ^ 0x5555_aaaa).to_le_bytes()) }
+            } else {
+                base
+            };
+            let stat = Stat { size: 512 + (i % 4096) as u64, mtime: 1_700_000_000_000 + i as i64, ctime: 1_700_000_000_000 + i as i64, inode: 10_000 + i as u64 };
+            d2.files.insert(
+                format!("component_handler_impl_{i:05}_source.rs").into(),
+                Entry { base: Some(base), now: Some(Now { file: now_file, stat: Some(stat) }) },
+            );
+        }
+        let place0 = Place { tree: non_empty_tree(1), workspace: Some(WorkspaceId(42)), stamp: 777, turn: 1 };
+        let mut bytes = index::encode(place0, None, &root).unwrap();
+        for d in 0..deltas {
+            let mut delta = Dir::default();
+            for j in 0..20 {
+                let idx = (d * 20 + j) % file_count;
+                let l0 = idx / 5000;
+                let l1 = (idx / 500) % 10;
+                let l2 = (idx / 100) % 5;
+                let path = format!("packages_{l0:02}/module_{l1:02}/sub_{l2:02}/component_handler_impl_{idx:05}_source.rs");
+                let f = FileRef { kind: Kind::File, hash: Hash::of(&(idx * 31 + d + 1).to_le_bytes()) };
+                let stat = Stat { size: 600 + j as u64, mtime: 1_700_000_100_000 + d as i64, ctime: 1_700_000_100_000 + d as i64, inode: 50_000 + j as u64 };
+                delta.set(&path, Entry { base: Some(f), now: Some(Now { file: f, stat: Some(stat) }) });
+            }
+            let place = Place { tree: non_empty_tree((d + 2) as u8), workspace: Some(WorkspaceId(42 + d as i64)), stamp: 777, turn: 2 + d as u64 };
+            bytes.extend_from_slice(&index::encode(place, None, &delta).unwrap());
+        }
+        bytes
+    }
+
+    fn median_ms(times: &mut [f64]) -> f64 {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    }
+
+    #[test]
+    fn has_files_matches_lock_for_empty_missing_and_place_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+
+        // Missing index.
+        let folder = Folder::open(dir.path(), &state).unwrap();
+        assert!(!folder.has_files(Duration::ZERO).unwrap());
+        assert!(!lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap());
+
+        // Empty 0-byte index.
+        write_index_atomic(&state, &[]);
+        assert!(!Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap());
+        assert!(!lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap());
+
+        let cases = [
+            (Place { tree: *objects::EMPTY_TREE, workspace: None, stamp: 1, turn: 5 }, false),
+            (Place { tree: *objects::EMPTY_TREE, workspace: Some(WorkspaceId(7)), stamp: 2, turn: 6 }, true),
+            (Place { tree: non_empty_tree(3), workspace: None, stamp: 3, turn: 7 }, true),
+            (Place { tree: non_empty_tree(4), workspace: Some(WorkspaceId(9)), stamp: 4, turn: 8 }, true),
+        ];
+        let files = sample_dir("base", 8);
+        for (place, expected) in cases {
+            let record = index::encode(place, None, &files).unwrap();
+            write_index_atomic(&state, &record);
+            let fast = Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap();
+            let full = lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap();
+            assert_eq!(fast, expected, "{place:?}");
+            assert_eq!(full, expected, "{place:?}");
+        }
+    }
+
+    #[test]
+    fn has_files_tracks_snapshot_and_appended_deltas_changing_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+        let long_lived = Folder::open(dir.path(), &state).unwrap();
+
+        let sequence = [
+            (Place { tree: *objects::EMPTY_TREE, workspace: None, stamp: 1, turn: 1 }, false),
+            (Place { tree: non_empty_tree(10), workspace: Some(WorkspaceId(1)), stamp: 2, turn: 2 }, true),
+            (Place { tree: *objects::EMPTY_TREE, workspace: None, stamp: 3, turn: 3 }, false),
+            (Place { tree: non_empty_tree(20), workspace: None, stamp: 4, turn: 4 }, true),
+            (Place { tree: *objects::EMPTY_TREE, workspace: Some(WorkspaceId(2)), stamp: 5, turn: 5 }, true),
+            (Place { tree: *objects::EMPTY_TREE, workspace: None, stamp: 6, turn: 6 }, false),
+        ];
+
+        let mut log = Vec::new();
+        for (step, (place, expected)) in sequence.into_iter().enumerate() {
+            let change = sample_dir(&format!("step{step}"), 3);
+            log.extend_from_slice(&index::encode(place, None, &change).unwrap());
+            fs::write(state.join("index"), &log).unwrap();
+
+            let fresh = Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap();
+            let cached = long_lived.has_files(Duration::ZERO).unwrap();
+            let full = lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap();
+            assert_eq!(fresh, expected, "step {step}");
+            assert_eq!(cached, expected, "step {step}");
+            assert_eq!(full, expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn has_files_stops_at_last_valid_record_on_truncation_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+        let _ = Folder::open(dir.path(), &state).unwrap();
+
+        let p_true = Place { tree: non_empty_tree(1), workspace: Some(WorkspaceId(5)), stamp: 10, turn: 1 };
+        let p_false = Place { tree: *objects::EMPTY_TREE, workspace: None, stamp: 11, turn: 2 };
+        let rec1 = index::encode(p_true, None, &sample_dir("r1", 5)).unwrap();
+        let rec2 = index::encode(p_false, None, &sample_dir("r2", 3)).unwrap();
+
+        // First record truncated at every interesting offset -> false.
+        for cut in [1usize, 4, 11, 12, 13, 40, 69, 70, rec1.len() - 1] {
+            write_index_atomic(&state, &rec1[..cut]);
+            let fast = Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap();
+            let full = lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap();
+            assert_eq!(fast, full, "first record truncated at {cut}");
+            assert!(!fast, "first record truncated at {cut}");
+        }
+
+        // Valid rec1 (true) + truncated rec2 (false) -> stops at rec1 (true).
+        for cut in [1usize, 4, 11, 12, 13, 40, 69, 70, rec2.len() - 1] {
+            let mut log = rec1.clone();
+            log.extend_from_slice(&rec2[..cut]);
+            write_index_atomic(&state, &log);
+            let fast = Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap();
+            let full = lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap();
+            assert!(fast, "trailing record truncated at {cut}");
+            assert_eq!(fast, full, "trailing record truncated at {cut}");
+        }
+
+        // Valid rec1 (true) + corrupt checksum in rec2 (false) + valid rec3 (false) -> MUST stop at rec1 (true).
+        let mut bad_rec2 = rec2.clone();
+        *bad_rec2.last_mut().unwrap() ^= 0x01;
+        let mut mid_corrupt = rec1.clone();
+        mid_corrupt.extend_from_slice(&bad_rec2);
+        mid_corrupt.extend_from_slice(&rec2);
+        write_index_atomic(&state, &mid_corrupt);
+        let fast = Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap();
+        let full = lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap();
+        assert!(fast);
+        assert_eq!(fast, full);
+
+        // Valid rec1 (true) + re-sealed rec2 with wrong FORMAT byte + valid rec3 (false) -> stops at rec1 (true).
+        for bad_format in [0u8, 2, 255] {
+            let mut wrong_fmt = rec2.clone();
+            wrong_fmt[12] = bad_format;
+            let wrong_fmt = index::seal(wrong_fmt).unwrap();
+            let mut log = rec1.clone();
+            log.extend_from_slice(&wrong_fmt);
+            log.extend_from_slice(&rec2);
+            write_index_atomic(&state, &log);
+            let fast = Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap();
+            let full = lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap();
+            assert!(fast, "bad_format {bad_format}");
+            assert_eq!(fast, full, "bad_format {bad_format}");
+        }
+    }
+
+    #[test]
+    fn has_files_repairs_interrupted_move_with_intent() {
+        // Case A: crash mid-initial-checkout; pre-intent place is empty (false), post-repair place is populated (true).
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+        let _ = Folder::open(dir.path(), &state).unwrap();
+        let content = b"repaired-content\n";
+        let fref = file_ref(content);
+        fs::create_dir_all(state.join("moving/new")).unwrap();
+        fs::write(state.join("moving/new/a.txt"), content).unwrap();
+
+        let target_place = Place { tree: non_empty_tree(99), workspace: Some(WorkspaceId(12)), stamp: 500, turn: 1 };
+        let intent = Intent {
+            place: target_place,
+            steps: vec![Step { path: "a.txt".into(), after: Some(fref) }],
+            left_out: vec![],
+        };
+        let rec = index::encode(Place::default(), Some(&intent), &Dir::default()).unwrap();
+        write_index_atomic(&state, &rec);
+
+        let folder = Folder::open(dir.path(), &state).unwrap();
+        assert!(folder.has_files(Duration::ZERO).unwrap());
+        assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), content);
+        assert!(folder.has_files(Duration::ZERO).unwrap());
+        assert!(lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap());
+
+        // Case B: crash where staged file is missing; repair abandons move and keeps Place::default() (false).
+        let dir2 = tempfile::tempdir().unwrap();
+        let state2 = dir2.path().join(".knujia");
+        let _ = Folder::open(dir2.path(), &state2).unwrap();
+        let rec2 = index::encode(Place::default(), Some(&intent), &Dir::default()).unwrap();
+        write_index_atomic(&state2, &rec2);
+
+        let folder2 = Folder::open(dir2.path(), &state2).unwrap();
+        assert!(!folder2.has_files(Duration::ZERO).unwrap());
+        assert!(!lock_has_files(&Folder::open(dir2.path(), &state2).unwrap()).unwrap());
+
+        // Case C: completed move (intent record followed by completion record clearing intent) -> no repair needed.
+        let dir3 = tempfile::tempdir().unwrap();
+        let state3 = dir3.path().join(".knujia");
+        let _ = Folder::open(dir3.path(), &state3).unwrap();
+        let mut completed = index::encode(Place::default(), Some(&intent), &Dir::default()).unwrap();
+        completed.extend_from_slice(&index::encode(Place::default(), None, &Dir::default()).unwrap());
+        write_index_atomic(&state3, &completed);
+        assert!(!Folder::open(dir3.path(), &state3).unwrap().has_files(Duration::ZERO).unwrap());
+        assert!(!dir3.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn has_files_rejects_oversize_index_and_respects_lock_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+        let folder = Folder::open(dir.path(), &state).unwrap();
+
+        // Sparse file > MOST takes 0 disk blocks and must fail with "damaged".
+        fs::File::create(state.join("index")).unwrap().set_len(index::MOST + 1).unwrap();
+        let err_fast = folder.has_files(Duration::ZERO).unwrap_err();
+        let err_lock = folder.lock(Duration::ZERO).err().unwrap();
+        assert!(err_fast.is("damaged"), "{err_fast:?}");
+        assert!(err_lock.is("damaged"), "{err_lock:?}");
+
+        // Valid index + lock contention.
+        let rec = index::encode(Place { tree: non_empty_tree(7), workspace: Some(WorkspaceId(3)), stamp: 1, turn: 1 }, None, &Dir::default()).unwrap();
+        write_index_atomic(&state, &rec);
+
+        let holder = Folder::open(dir.path(), &state).unwrap();
+        let held = holder.lock(Duration::ZERO).unwrap();
+        let busy = folder.has_files(Duration::from_millis(5)).unwrap_err();
+        assert!(busy.is("busy"), "{busy:?}");
+
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| folder.has_files(Duration::from_secs(10)));
+            std::thread::sleep(Duration::from_millis(5));
+            drop(held);
+            assert!(waiter.join().unwrap().unwrap());
+        });
+    }
+
+    #[test]
+    fn has_files_stays_in_sync_across_repeated_calls_append_compact_truncate_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+        let folder = Folder::open(dir.path(), &state).unwrap();
+
+        // 1. Missing -> false.
+        assert!(!folder.has_files(Duration::ZERO).unwrap());
+
+        // 2. Write snapshot (false) and repeat.
+        let r0 = index::encode(Place { tree: *objects::EMPTY_TREE, workspace: None, stamp: 1, turn: 1 }, None, &sample_dir("a", 2)).unwrap();
+        write_index_atomic(&state, &r0);
+        assert!(!folder.has_files(Duration::ZERO).unwrap());
+        assert!(!folder.has_files(Duration::ZERO).unwrap());
+
+        // 3. Append delta (true) on same inode and repeat.
+        let mut log = r0.clone();
+        let r1 = index::encode(Place { tree: non_empty_tree(5), workspace: Some(WorkspaceId(1)), stamp: 1, turn: 2 }, None, &sample_dir("b", 2)).unwrap();
+        log.extend_from_slice(&r1);
+        fs::write(state.join("index"), &log).unwrap();
+        assert!(folder.has_files(Duration::ZERO).unwrap());
+        assert!(folder.has_files(Duration::ZERO).unwrap());
+
+        // 4. Load full index via lock(), then verify 0-I/O cache hit + subsequent external delta append.
+        drop(folder.lock(Duration::ZERO).unwrap());
+        assert!(folder.has_files(Duration::ZERO).unwrap());
+
+        let r2 = index::encode(Place { tree: *objects::EMPTY_TREE, workspace: None, stamp: 1, turn: 3 }, None, &Dir::default()).unwrap();
+        log.extend_from_slice(&r2);
+        fs::write(state.join("index"), &log).unwrap();
+        assert!(!folder.has_files(Duration::ZERO).unwrap());
+        assert!(!folder.has_files(Duration::ZERO).unwrap());
+
+        // 5. External compaction (new inode via atomic rename).
+        let r3 = index::encode(Place { tree: non_empty_tree(8), workspace: None, stamp: 2, turn: 1 }, None, &Dir::default()).unwrap();
+        write_index_atomic(&state, &r3);
+        assert!(folder.has_files(Duration::ZERO).unwrap());
+
+        // 6. External truncation to 0 bytes.
+        fs::write(state.join("index"), []).unwrap();
+        assert!(!folder.has_files(Duration::ZERO).unwrap());
+
+        // 7. Delete index completely.
+        fs::remove_file(state.join("index")).unwrap();
+        assert!(!folder.has_files(Duration::ZERO).unwrap());
+    }
+
+    #[test]
+    fn has_files_handles_hostile_and_random_corruptions_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+        let _ = Folder::open(dir.path(), &state).unwrap();
+
+        // Explicit hostile payloads: tiny sizes, u32::MAX size, truncated sealed header, intent with short payload.
+        let mut hostile: Vec<Vec<u8>> = vec![
+            index::seal(vec![0; 12]).unwrap(),                      // size 0
+            index::seal([vec![0; 12], vec![1]].concat()).unwrap(),  // size 1
+            index::seal([vec![0; 12], vec![1; 57]].concat()).unwrap(), // size 57 (< 58)
+            index::seal([vec![0; 12], vec![1; 58]].concat()).unwrap(), // size 58 (no Dir)
+            index::seal([vec![0; 12], vec![1; 65]].concat()).unwrap(), // size 65 (< 66)
+        ];
+        // Valid 58-byte header with intent = 1 but total size 100 (< 130).
+        let mut short_intent = vec![0; 12];
+        short_intent.push(1); // FORMAT
+        short_intent.extend_from_slice(&[0; 56]); // Place
+        short_intent.push(1); // has_intent = true
+        short_intent.extend_from_slice(&[0; 42]); // total payload = 100
+        hostile.push(index::seal(short_intent).unwrap());
+        // Huge declared size u32::MAX.
+        let mut huge_size = vec![0xff, 0xff, 0xff, 0xff];
+        huge_size.extend_from_slice(&[0u8; 32]);
+        hostile.push(huge_size);
+
+        for (i, data) in hostile.iter().enumerate() {
+            write_index_atomic(&state, data);
+            let fast = Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap();
+            let full = lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap();
+            assert_eq!(fast, full, "hostile case {i}");
+        }
+
+        // Seeded random corruptions across a multi-record index.
+        let base_log = [
+            index::encode(Place { tree: non_empty_tree(1), workspace: Some(WorkspaceId(1)), stamp: 1, turn: 1 }, None, &sample_dir("a", 4)).unwrap(),
+            index::encode(Place { tree: *objects::EMPTY_TREE, workspace: None, stamp: 1, turn: 2 }, None, &sample_dir("b", 2)).unwrap(),
+            index::encode(Place { tree: non_empty_tree(2), workspace: None, stamp: 2, turn: 3 }, None, &sample_dir("c", 3)).unwrap(),
+        ].concat();
+
+        for seed in 0..32u64 {
+            let mut r = crate::tests::Random(seed);
+            let mut mutated = base_log.clone();
+            let edits = 1 + r.below(4);
+            for _ in 0..edits {
+                if mutated.is_empty() {
+                    break;
+                }
+                let at = r.below(mutated.len());
+                match r.below(4) {
+                    0 => mutated.truncate(at),
+                    1 => mutated[at] ^= 1 << r.below(8),
+                    2 => mutated[at..].iter_mut().take(12).for_each(|b| *b = 0xff),
+                    _ => {
+                        let end = (at + 1 + r.below(32)).min(mutated.len());
+                        mutated.drain(at..end);
+                    }
+                }
+            }
+            write_index_atomic(&state, &mutated);
+            let fast = Folder::open(dir.path(), &state).unwrap().has_files(Duration::ZERO).unwrap();
+            let full = lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap();
+            assert_eq!(fast, full, "random corruption seed {seed}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_has_files_50k_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+        let _ = Folder::open(dir.path(), &state).unwrap();
+        let bytes = build_large_index(50_000, 5);
+        write_index_atomic(&state, &bytes);
+        eprintln!("bench_has_files_50k_index: index size = {:.2} MiB ({} bytes)", bytes.len() as f64 / (1024.0 * 1024.0), bytes.len());
+
+        // Sanity check equivalence before timing.
+        assert!(lock_has_files(&Folder::open(dir.path(), &state).unwrap()).unwrap());
+
+        let mut times = Vec::with_capacity(5);
+        for run in 0..5 {
+            let start = Instant::now();
+            let folder = Folder::open(dir.path(), &state).unwrap();
+            let has = folder.has_files(Duration::ZERO).unwrap();
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert!(has);
+            eprintln!("bench_has_files_50k_index run {}: {:.3} ms", run + 1, ms);
+            times.push(ms);
+        }
+        eprintln!("bench_has_files_50k_index median: {:.3} ms", median_ms(&mut times));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_has_files_50_calls_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".knujia");
+        let _ = Folder::open(dir.path(), &state).unwrap();
+        let bytes = build_large_index(50_000, 5);
+        write_index_atomic(&state, &bytes);
+        eprintln!("bench_has_files_50_calls_repeated: index size = {:.2} MiB ({} bytes)", bytes.len() as f64 / (1024.0 * 1024.0), bytes.len());
+
+        let mut times = Vec::with_capacity(5);
+        for run in 0..5 {
+            let start = Instant::now();
+            let folder = Folder::open(dir.path(), &state).unwrap();
+            for _ in 0..50 {
+                assert!(folder.has_files(Duration::ZERO).unwrap());
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("bench_has_files_50_calls_repeated run {}: {:.3} ms", run + 1, ms);
+            times.push(ms);
+        }
+        eprintln!("bench_has_files_50_calls_repeated median: {:.3} ms", median_ms(&mut times));
     }
 }

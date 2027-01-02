@@ -12,6 +12,7 @@ use knujia_core::reply::{Reply, render};
 use knujia_core::wire::Read;
 use knujia_core::{Hash, Result};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,6 +104,8 @@ struct Hook {
     desk: Option<PathBuf>,
     /// The caller itself is one of the team, not only somebody's helper.
     is_agent: bool,
+    /// Memoized `client.has_files()` for this hook invocation; cleared when `first_look` runs.
+    has_files: Cell<Option<bool>>,
 }
 
 impl Hook {
@@ -114,14 +117,14 @@ impl Hook {
         own.lives_in_what_started_us();
         if own.agent().is_some() || event.helper.is_none() {
             let desk = own.agent().map(|_| own.dir().to_path_buf());
-            return Ok(Hook { is_agent: desk.is_some(), desk, client: own });
+            return Ok(Hook { is_agent: desk.is_some(), desk, client: own, has_files: Cell::new(None) });
         }
         // A helper works in the directory of the agent that called it, but what it reads isn't in
         // the agent's head, and news for the agent would be lost on it.
         // Nor does it run on the same model.
         let parent = find(event.session.clone(), None)?;
         parent.lives_in_what_started_us();
-        Ok(Hook { desk: parent.agent().map(|_| parent.dir().to_path_buf()), is_agent: false, client: parent })
+        Ok(Hook { desk: parent.agent().map(|_| parent.dir().to_path_buf()), is_agent: false, client: parent, has_files: Cell::new(None) })
     }
 
     /// An agent gets its copy of the project with its first look into it, or it reads everything in
@@ -131,8 +134,10 @@ impl Hook {
         if !looks || self.desk.is_some() || event.helper.is_some() || event.dialect == Dialect::Antigravity || self.client.dir() != self.client.project_dir() {
             return Ok(None);
         }
+        self.has_files.set(None);
         let (answer, _) = crate::cli::call(&self.client, "recall", json!({}))?;
         (self.desk, self.is_agent) = (self.client.agent().map(|_| self.client.dir().to_path_buf()), true);
+        self.has_files.set(None);
         Ok(Some(render(&answer.reply.into())))
     }
 
@@ -235,6 +240,16 @@ impl Hook {
         path.strip_prefix(self.desk.as_ref()?).ok()?.to_str().map(str::to_string)
     }
 
+    /// Memoizes `client.has_files()` so multi-file hooks check the index at most once.
+    fn has_files(&self) -> bool {
+        if let Some(has) = self.has_files.get() {
+            return has;
+        }
+        let has = self.client.has_files();
+        self.has_files.set(Some(has));
+        has
+    }
+
     /// The caller's own copy of what is in the person's folder, or in a worktree of it. Those are as
     /// old as their commit, and nothing lands from there. Nor from a copy inside of the own one, which
     /// is where `.knujia/agents/ann/a.txt` leads from there.
@@ -244,7 +259,7 @@ impl Hook {
             Ok(inside) => in_a_copy(inside).filter(|(name, _)| desk.ends_with(name))?.1,
             Err(_) => self.client.in_project(path).filter(|path| !path.starts_with(".knujia"))?,
         };
-        self.client.has_files().then(|| desk.join(same))
+        self.has_files().then(|| desk.join(same))
     }
 
     /// Why a file must not be edited from here, if so.
@@ -496,5 +511,107 @@ mod tests {
         for name in ["Notification", "BeforeTool", "preToolUse"] {
             assert_eq!(read(&json!({ "hook_event_name": name, "session_id": "x", "cwd": "/" })), None);
         }
+    }
+
+    #[test]
+    fn own_file_memoizes_has_files_across_patches_and_invalidates_on_first_look() {
+        use knujia_client::{Person, local};
+        use knujia_hub::server::{Server, With};
+        use std::fs::{self, File};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let hub_dir = tempfile::tempdir().unwrap();
+        let project_tmp = tempfile::tempdir().unwrap();
+        let project = project_tmp.path().canonicalize().unwrap();
+        local::use_home(home.path().to_path_buf()).unwrap();
+
+        let server = Arc::new(Server::open(hub_dir.path()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let token = server.person("tester", None).unwrap();
+        local::save_token(&address, &token).unwrap();
+
+        let running = server.clone();
+        let thread = std::thread::spawn(move || running.run(vec![listener], With::default()));
+
+        let person = Person::at(&address).unwrap();
+        person.create_project("p").unwrap();
+        fs::write(project.join("a.txt"), "hello\n").unwrap();
+        person.settle_in("p", &project).unwrap();
+        let owner = Client::find(&project, Who::default()).unwrap();
+        owner.call("land", json!({ "summary": "initial file", "why": "test setup" })).unwrap();
+
+        let mut patch = String::from("*** Begin Patch\n");
+        for i in 0..50 {
+            patch.push_str(&format!("*** Update File: f{i:02}.txt\n@@\n-old\n+new\n"));
+        }
+        patch.push_str("*** End Patch\n");
+
+        let before_patch = event(json!({
+            "session_id": "memo-session",
+            "turn_id": "t1",
+            "cwd": project,
+            "model": "gpt-6.3-astra",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_input": { "command": patch },
+        }));
+
+        // Part 1: first_look must invalidate any previously cached `has_files == false`.
+        let mut fresh = Hook::new(&before_patch).unwrap();
+        assert!(fresh.desk.is_none());
+        assert!(!fresh.has_files());
+        assert_eq!(fresh.has_files.get(), Some(false));
+        fresh.first_look(&before_patch).unwrap();
+        assert_eq!(fresh.has_files.get(), None);
+        let desk = fresh.desk.clone().expect("first_look assigns the agent desk");
+        assert_eq!(fresh.own_file(&project.join("a.txt")), Some(desk.join("a.txt")));
+        assert_eq!(fresh.has_files.get(), Some(true));
+
+        // Part 2: positive memoization across a 50-file patch.
+        // Prime the cache once, then hold the exclusive desk lock AND remove the index on disk.
+        // Without memoization, the remaining 49 calls would block on the lock or return None.
+        let positive = Hook::new(&before_patch).unwrap();
+        assert_eq!(positive.has_files.get(), None);
+        assert_eq!(positive.own_file(&project.join("f00.txt")), Some(desk.join("f00.txt")));
+        assert_eq!(positive.has_files.get(), Some(true));
+
+        let index_path = desk.join(".knujia/desk/index");
+        let saved_index = fs::read(&index_path).unwrap();
+        let lock_file = File::options().write(true).open(desk.join(".knujia/desk/lock")).unwrap();
+        lock_file.lock().unwrap();
+        fs::remove_file(&index_path).unwrap();
+
+        let started = Instant::now();
+        let (files, rewritten) = patched(&patch, &project, |path| positive.own_file(&path));
+        assert!(started.elapsed() < Duration::from_secs(1), "memoized patch should not hit locked desk");
+        assert_eq!(files.len(), 50);
+        assert!(files.iter().all(|path| path.starts_with(&desk)));
+        assert!(rewritten.contains(&desk.join("f49.txt").display().to_string()));
+        drop(lock_file);
+
+        // Part 3: negative memoization across a 50-file patch.
+        // With the index still removed, prime `Some(false)`, then restore the index AND hold the lock.
+        let negative = Hook::new(&before_patch).unwrap();
+        assert_eq!(negative.own_file(&project.join("f00.txt")), None);
+        assert_eq!(negative.has_files.get(), Some(false));
+
+        fs::write(&index_path, &saved_index).unwrap();
+        let lock_file = File::options().write(true).open(desk.join(".knujia/desk/lock")).unwrap();
+        lock_file.lock().unwrap();
+
+        let started = Instant::now();
+        let (files, rewritten) = patched(&patch, &project, |path| negative.own_file(&path));
+        assert!(started.elapsed() < Duration::from_secs(1), "memoized negative patch should not hit locked desk");
+        assert_eq!(files.len(), 50);
+        assert!(files.iter().all(|path| path.starts_with(&project) && !path.starts_with(&desk)));
+        assert_eq!(rewritten, patch);
+        drop(lock_file);
+
+        server.end();
+        thread.join().unwrap().unwrap();
     }
 }
