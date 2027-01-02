@@ -9,16 +9,77 @@ use crate::{care, landing, merging, talk, work};
 use knujia_core::commands::Forget;
 use knujia_core::ids::{ChangeId, SubmissionId};
 use knujia_core::merge::renames;
-use knujia_core::objects::{Delta, Draft, Edits, FileRef, Kind, Node, Source, diff_trees, files, find, missing};
+use knujia_core::objects::{Delta, Draft, EMPTY_TREE, Edits, FileRef, Kind, Node, Source, Tree, diff_trees, files, find, missing};
 use knujia_core::reply::{Reply, short, some};
 use knujia_core::sealed::in_the_open;
 use knujia_core::time::{Millis, now};
 use knujia_core::{Error, Hash, Result, err, reply};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+
+const TREE_CACHE_CAP: usize = 8_192;
+
+/// Per-operation local cache of decoded trees on top of [`View`], avoiding repeated mutex locks
+/// and database reads when traversing overlapping snapshots.
+struct CachedSource<'a, 'v> {
+    view: &'a View<'v>,
+    trees: RefCell<HashMap<Hash, Arc<Tree>>>,
+}
+
+impl<'a, 'v> CachedSource<'a, 'v> {
+    fn new(view: &'a View<'v>) -> Self {
+        Self { view, trees: RefCell::new(HashMap::new()) }
+    }
+}
+
+impl Source for CachedSource<'_, '_> {
+    fn tree(&self, hash: Hash) -> Result<Arc<Tree>> {
+        if hash == *EMPTY_TREE {
+            return Ok(Arc::default());
+        }
+        if let Some(tree) = self.trees.borrow().get(&hash) {
+            return Ok(tree.clone());
+        }
+        let tree = self.view.tree(hash)?;
+        let mut cache = self.trees.borrow_mut();
+        if cache.len() >= TREE_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(hash, tree.clone());
+        Ok(tree)
+    }
+
+    fn blob(&self, hash: Hash) -> Result<Arc<[u8]>> {
+        self.view.blob(hash)
+    }
+
+    fn size(&self, hash: Hash) -> Result<u64> {
+        self.view.size(hash)
+    }
+}
+
+fn forgotten_hashes(view: &View) -> Result<HashSet<Hash>> {
+    Ok(view.column("SELECT DISTINCT hash FROM forgotten", ())?.into_iter().collect())
+}
+
+fn head_id_tree(view: &View) -> Result<(ChangeId, Hash)> {
+    view.row("SELECT id, tree FROM changes ORDER BY id DESC LIMIT 1", ())?
+        .ok_or_else(|| err!("damaged", "This project has no beginning.").status(500))
+}
+
+fn change_tree(view: &View, cache: &mut HashMap<ChangeId, Hash>, id: ChangeId) -> Result<Hash> {
+    if let Some(&tree) = cache.get(&id) {
+        return Ok(tree);
+    }
+    let tree = view.value("SELECT tree FROM changes WHERE id = ?1", (id,))?
+        .ok_or_else(|| err!("not_found", "There is no {id} in this project.").status(404))?;
+    cache.insert(id, tree);
+    Ok(tree)
+}
 
 /// Stands for a content that is gone, in front of the word that everybody gets in its place. Nothing that is stored
 /// begins like this and has another length than it says.
@@ -276,8 +337,8 @@ fn look(view: &View, paths: &[String], mut found: Found) -> Result<Found> {
     Ok(found)
 }
 
-fn edits_one_of(view: &View, base: ChangeId, tree: Hash, contents: &BTreeSet<Hash>) -> Result<bool> {
-    Ok(diff_trees(view, view.get_change(base)?.tree, tree)?.iter().any(|d| d.after.is_some_and(|file| contents.contains(&file.hash))))
+fn edits_one_of(source: &dyn Source, base_tree: Hash, tree: Hash, contents: &BTreeSet<Hash>) -> Result<bool> {
+    Ok(base_tree != tree && diff_trees(source, base_tree, tree)?.iter().any(|d| d.after.is_some_and(|file| contents.contains(&file.hash))))
 }
 
 pub fn is_gone(view: &View, hash: Hash) -> Result<bool> {
@@ -405,9 +466,10 @@ fn git_name(data: &[u8]) -> String {
 /// For nobody any more, from this moment on. What is left on the disk goes in [`Project::clean_up`]. Says in whose open work
 /// edits of it stay.
 fn take_out(tx: &Tx, gone: &[&Gone], in_git: &BTreeMap<Hash, String>) -> Result<BTreeSet<String>> {
+    let already = forgotten_hashes(tx)?;
     let mut new: BTreeMap<Hash, &str> = BTreeMap::new();
     for one in gone {
-        if !is_gone(tx, one.hash)? {
+        if !already.contains(&one.hash) {
             new.insert(one.hash, &one.by);
         }
     }
@@ -418,12 +480,17 @@ fn take_out(tx: &Tx, gone: &[&Gone], in_git: &BTreeMap<Hash, String>) -> Result<
     let contents: BTreeSet<Hash> = new.keys().copied().collect();
     let by = gone.first().map_or("", |one| &one.by);
     let about = some(&names, 3);
+    let cached = CachedSource::new(tx);
+    let mut change_trees = HashMap::new();
     for s in tx.all::<Submission>("WHERE state = 'open' ORDER BY id", ())? {
         // It may be out with the one before it.
         let is_open = tx.submission(s.id)?.state == Landing::Open;
-        if is_open && (edits_one_of(tx, s.base, s.handed, &contents)? || edits_one_of(tx, s.base, s.tree, &contents)?) {
-            let next = landing::leave_line(tx, &s)?.1.task.map_or_else(|| "land it again".into(), |task| format!("land it again, and if you are on something else by now, start {task} first"));
-            talk::tell(tx, std::slice::from_ref(&s.agent), &format!("{by} has taken out for good what {about} held. {} \"{}\" had it, so that isn't in line any more. Its other edits are as they were: {next}.", s.id, short(&s.summary, 80)), None)?;
+        if is_open {
+            let base_tree = change_tree(tx, &mut change_trees, s.base)?;
+            if edits_one_of(&cached, base_tree, s.handed, &contents)? || edits_one_of(&cached, base_tree, s.tree, &contents)? {
+                let next = landing::leave_line(tx, &s)?.1.task.map_or_else(|| "land it again".into(), |task| format!("land it again, and if you are on something else by now, start {task} first"));
+                talk::tell(tx, std::slice::from_ref(&s.agent), &format!("{by} has taken out for good what {about} held. {} \"{}\" had it, so that isn't in line any more. Its other edits are as they were: {next}.", s.id, short(&s.summary, 80)), None)?;
+            }
         }
     }
     // Work that still has it goes on without. This comes before the contents go, so that edits can be put on top of what trunk has.
@@ -447,8 +514,9 @@ fn take_out(tx: &Tx, gone: &[&Gone], in_git: &BTreeMap<Hash, String>) -> Result<
         tx.run(sql, (hash, word.len() as i64, [GONE, word.as_bytes()].concat()))?;
     }
     // Git has of a sealed file what stands in the open, and the one that trunk has now may have the same.
-    for file in files(&**tx, tx.head()?.tree)?.into_values().filter(|file| file.kind == Kind::Sealed) {
-        to_clean.remove(&git_name(&in_the_open(&tx.blob(file.hash)?).unwrap_or_default()));
+    if !to_clean.is_empty() {
+        let (_, head_tree) = head_id_tree(tx)?;
+        unmark_sealed(&cached, head_tree, &mut to_clean, &mut HashSet::new())?;
     }
     tx.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('to_clean', ?1)", (Json(to_clean),))?;
     // Whoever hasn't got an answer yet gets it once more from here, and it may have the content in it.
@@ -461,41 +529,140 @@ fn take_out(tx: &Tx, gone: &[&Gone], in_git: &BTreeMap<Hash, String>) -> Result<
     Ok(theirs)
 }
 
+/// Removes Git object names of sealed files still on trunk from `to_clean`, without allocating path strings.
+fn unmark_sealed(source: &dyn Source, tree: Hash, to_clean: &mut BTreeSet<String>, visited: &mut HashSet<Hash>) -> Result<()> {
+    if !visited.insert(tree) || to_clean.is_empty() {
+        return Ok(());
+    }
+    for entry in source.tree(tree)?.entries() {
+        match entry.node {
+            Node::File(file) if file.kind == Kind::Sealed => {
+                to_clean.remove(&git_name(&in_the_open(&source.blob(file.hash)?).unwrap_or_default()));
+                if to_clean.is_empty() {
+                    return Ok(());
+                }
+            }
+            Node::File(_) => {}
+            Node::Dir(below) => unmark_sealed(source, below, to_clean, visited)?,
+        }
+    }
+    Ok(())
+}
+
 /// Whether something in a snapshot was forgotten. Most of them share nearly all of their directories, so each is read once.
-fn has_gone(tx: &Tx, tree: Hash, known: &mut HashMap<Hash, bool>) -> Result<bool> {
-    if let Some(known) = known.get(&tree) {
-        return Ok(*known);
+fn has_gone(source: &dyn Source, tree: Hash, forgotten: &HashSet<Hash>, known: &mut HashMap<Hash, bool>) -> Result<bool> {
+    if let Some(&has) = known.get(&tree) {
+        return Ok(has);
     }
-    let mut has = false;
-    for entry in tx.tree(tree)?.entries() {
-        has |= match entry.node {
-            Node::Dir(below) => has_gone(tx, below, known)?,
-            Node::File(file) => is_gone(tx, file.hash)?,
+    for entry in source.tree(tree)?.entries() {
+        let found = match entry.node {
+            Node::Dir(below) => has_gone(source, below, forgotten, known)?,
+            Node::File(file) => forgotten.contains(&file.hash),
         };
+        if found {
+            known.insert(tree, true);
+            return Ok(true);
+        }
     }
-    known.insert(tree, has);
-    Ok(has)
+    known.insert(tree, false);
+    Ok(false)
 }
 
 /// What a check prints may have it too, and so has whatever says how that went.
 fn unprint(tx: &Tx) -> Result<()> {
     const WORD: &str = "What was printed here is gone: something in those files was taken out for good.";
+    debug_assert!(!WORD.contains('\''));
+    let forgotten = forgotten_hashes(tx)?;
+    if forgotten.is_empty() {
+        return Ok(());
+    }
+    let cached = CachedSource::new(tx);
     let mut known = HashMap::new();
     // Nobody knows any more what was in a snapshot that isn't there.
-    let mut had_it = |tree: Hash| has_gone(tx, tree, &mut known).unwrap_or(true);
+    let mut had_it = |tree: Hash| match has_gone(&cached, tree, &forgotten, &mut known) {
+        Ok(has) => has,
+        Err(_) => {
+            known.insert(tree, true);
+            true
+        }
+    };
     // It was checked together with what others have landed, so what is said about work isn't only from its own files.
-    let mut about = BTreeSet::new();
-    for (id, tree, output, Json(work)) in tx.rows::<(i64, Hash, String, Json<Vec<i64>>)>("SELECT id, tree, output, work FROM check_runs WHERE output <> ''", ())? {
+    let mut about = HashSet::new();
+    let mut outputs: Vec<String> = vec![];
+    let mut seen_outputs: HashSet<String> = HashSet::new();
+    let mut scrub_runs: Vec<i64> = vec![];
+    tx.each(&format!("SELECT id, tree, output, work FROM check_runs WHERE output <> '' AND output <> '{WORD}'"), |row| {
+        let tree: Hash = row.get(1)?;
         if had_it(tree) {
+            let id: i64 = row.get(0)?;
+            let output = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+            let Json(work): Json<Vec<i64>> = row.get(3)?;
             about.extend(work.into_iter().map(SubmissionId));
-            tx.run("UPDATE check_runs SET output = ?2 WHERE id = ?1", (id, WORD))?;
-            tx.run("UPDATE tasks SET spec = replace(spec, ?1, ?2) WHERE instr(spec, ?1)", (output, WORD))?;
+            scrub_runs.push(id);
+            if !seen_outputs.contains(output) {
+                let owned = output.to_string();
+                seen_outputs.insert(owned.clone());
+                outputs.push(owned);
+            }
+        }
+        Ok(())
+    })?;
+    for id in scrub_runs {
+        tx.run("UPDATE check_runs SET output = ?2 WHERE id = ?1", (id, WORD))?;
+    }
+    if !outputs.is_empty() {
+        let min_len = outputs.iter().map(String::len).min().unwrap_or(0);
+        let mut updates: Vec<(i64, String)> = vec![];
+        tx.each("SELECT id, spec FROM tasks WHERE spec <> ''", |row| {
+            let spec = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+            if spec.len() < min_len {
+                return Ok(());
+            }
+            let mut current: Option<String> = None;
+            for out in &outputs {
+                let text = current.as_deref().unwrap_or(spec);
+                if text.len() >= out.len() && text.contains(out.as_str()) {
+                    current = Some(text.replace(out.as_str(), WORD));
+                }
+            }
+            if let Some(updated) = current {
+                updates.push((row.get(0)?, updated));
+            }
+            Ok(())
+        })?;
+        for (id, spec) in updates {
+            tx.run("UPDATE tasks SET spec = ?2 WHERE id = ?1", (id, &spec))?;
         }
     }
-    for s in tx.all::<Submission>("WHERE json_extract(detail, '$.output') IS NOT NULL", ())? {
-        if about.contains(&s.id) || had_it(s.tree) || had_it(s.handed) {
-            tx.run("UPDATE submissions SET detail = json_set(detail, '$.output', ?2) WHERE id = ?1", (s.id, WORD))?;
-            tx.run("UPDATE messages SET text = substr(text, 1, instr(text, char(10))) || ?2 WHERE sender = '' AND target = ?1 AND instr(text, char(10))", (s.id.to_string(), WORD))?;
+    let mut scrub_subs: Vec<SubmissionId> = vec![];
+    tx.each(
+        &format!("SELECT id, tree, handed FROM submissions WHERE json_extract(detail, '$.output') IS NOT NULL AND json_extract(detail, '$.output') <> '{WORD}'"),
+        |row| {
+            let id: SubmissionId = row.get(0)?;
+            let tree: Hash = row.get(1)?;
+            let handed: Hash = row.get(2)?;
+            if about.contains(&id) || had_it(tree) || had_it(handed) {
+                scrub_subs.push(id);
+            }
+            Ok(())
+        },
+    )?;
+    if !scrub_subs.is_empty() {
+        let mut targets: HashSet<String> = HashSet::with_capacity(scrub_subs.len());
+        for &id in &scrub_subs {
+            tx.run("UPDATE submissions SET detail = json_set(detail, '$.output', ?2) WHERE id = ?1", (id, WORD))?;
+            targets.insert(id.to_string());
+        }
+        let mut msg_ids: Vec<i64> = vec![];
+        tx.each("SELECT id, target FROM messages WHERE sender = '' AND target <> '' AND instr(text, char(10))", |row| {
+            let target = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+            if targets.contains(target) {
+                msg_ids.push(row.get(0)?);
+            }
+            Ok(())
+        })?;
+        for id in msg_ids {
+            tx.run("UPDATE messages SET text = substr(text, 1, instr(text, char(10))) || ?2 WHERE id = ?1", (id, WORD))?;
         }
     }
     Ok(())
@@ -523,24 +690,40 @@ pub fn once_more(project: &Project, gone: &[Gone]) -> Result<()> {
 /// Also gives what each file with something has now.
 pub fn without(view: &View, draft: &mut Draft, base: Hash, tree: Hash, names: Vec<String>) -> Result<(Hash, Edits)> {
     let mut better = Edits::new();
-    if last(view)? == 0 {
+    if base == tree && names.is_empty() {
+        return Ok((tree, better));
+    }
+    let gone = forgotten_hashes(view)?;
+    if gone.is_empty() {
         return Ok((tree, better));
     }
     let edits = diff_trees(draft, base, tree)?;
     let edited = edits.iter().map(|d| d.path.clone());
-    let head = view.head()?.tree;
+    let mut head: Option<Hash> = None;
     for path in names.into_iter().chain(edited).collect::<BTreeSet<_>>() {
         if let Some(file) = find(draft, tree, &path)?
-            && is_gone(view, file.hash)?
+            && gone.contains(&file.hash)
         {
-            better.insert(path.clone(), find(draft, head, &path)?);
+            let head_tree = match head {
+                Some(h) => h,
+                None => {
+                    let h = head_id_tree(view)?.1;
+                    head = Some(h);
+                    h
+                }
+            };
+            better.insert(path.clone(), find(draft, head_tree, &path)?);
         }
     }
     // If it was moved to where it is gone now, it is back at its old place, or trunk would lose the file.
     if edits.iter().any(|d| d.before.is_none() && better.contains_key(&d.path)) {
+        let head_tree = match head {
+            Some(h) => h,
+            None => head_id_tree(view)?.1,
+        };
         let names: HashSet<String> = view.column("SELECT DISTINCT path FROM forgotten", ())?.into_iter().collect();
         for d in edits.iter().filter(|d| d.after.is_none() && names.contains(&d.path)) {
-            better.insert(d.path.clone(), find(draft, head, &d.path)?);
+            better.insert(d.path.clone(), find(draft, head_tree, &d.path)?);
         }
     }
     Ok((if better.is_empty() { tree } else { draft.apply(tree, &better)?.tree }, better))
@@ -873,17 +1056,19 @@ mod tests {
 
         project
             .write(|tx| {
+                let forgotten = forgotten_hashes(tx)?;
+                let cached = CachedSource::new(tx);
                 let mut known = HashMap::new();
-                assert!(!has_gone(tx, clean_root, &mut known)?);
-                assert!(has_gone(tx, dirty_root_early, &mut known)?);
-                assert!(!has_gone(tx, clean_only_sibling, &mut known)?);
-                assert!(has_gone(tx, dirty_after_clean, &mut known)?);
+                assert!(!has_gone(&cached, clean_root, &forgotten, &mut known)?);
+                assert!(has_gone(&cached, dirty_root_early, &forgotten, &mut known)?);
+                assert!(!has_gone(&cached, clean_only_sibling, &forgotten, &mut known)?);
+                assert!(has_gone(&cached, dirty_after_clean, &forgotten, &mut known)?);
                 // Re-querying memoized results must stay identical.
-                assert!(!has_gone(tx, clean_root, &mut known)?);
-                assert!(has_gone(tx, dirty_root_early, &mut known)?);
-                assert!(!has_gone(tx, clean_only_sibling, &mut known)?);
-                assert!(has_gone(tx, dirty_after_clean, &mut known)?);
-                assert!(has_gone(tx, missing_tree, &mut known).is_err());
+                assert!(!has_gone(&cached, clean_root, &forgotten, &mut known)?);
+                assert!(has_gone(&cached, dirty_root_early, &forgotten, &mut known)?);
+                assert!(!has_gone(&cached, clean_only_sibling, &forgotten, &mut known)?);
+                assert!(has_gone(&cached, dirty_after_clean, &forgotten, &mut known)?);
+                assert!(has_gone(&cached, missing_tree, &forgotten, &mut known).is_err());
                 Ok(())
             })
             .unwrap();
@@ -1022,6 +1207,45 @@ mod tests {
                 assert_eq!(msg_text(4), "S4 failed\nkeep_this_clean_output");
                 assert_eq!(msg_text(5), "S1 single line no newline");
                 assert_eq!(msg_text(6), "Agent msg\nkeep me");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn unprint_returns_early_when_forgotten_is_empty_and_deduplicates_word_substring_outputs() {
+        const WORD: &str = "What was printed here is gone: something in those files was taken out for good.";
+        let home = tempfile::tempdir().unwrap();
+        let project = open_project(home.path(), "unprint_word_sub");
+        let secret = b"secret_for_word_substring_check_0001";
+
+        project
+            .write(|tx| {
+                let dirty = make_tree(tx, *EMPTY_TREE, &[("s.txt", Some(secret))]);
+                put_change(tx, dirty, 100);
+                // Three dirty runs sharing an output ("gone") that is a substring of WORD.
+                for id in 1..=3i64 {
+                    tx.run(
+                        "INSERT INTO check_runs (id, tree, name, run, passed, output, ms, forgotten, at, work) VALUES (?1, ?2, 't', 'c', 0, 'gone', 1, 0, 100, '[]')",
+                        (id, dirty),
+                    )?;
+                }
+                tx.run(
+                    "INSERT INTO tasks (id, title, spec, priority, state, made_by, result, at, updated) VALUES (1, 't', 'status: gone', 1, 'open', 'eva', '', 100, 100)",
+                    (),
+                )?;
+                // With empty `forgotten`, unprint is a complete no-op.
+                unprint(tx)?;
+                assert_eq!(tx.value::<String>("SELECT output FROM check_runs WHERE id = 1", ())?.as_deref(), Some("gone"));
+                assert_eq!(tx.value::<String>("SELECT spec FROM tasks WHERE id = 1", ())?.as_deref(), Some("status: gone"));
+
+                // Once forgotten, deduplication replaces 'gone' once rather than repeatedly inside WORD.
+                tx.run("INSERT INTO forgotten (hash, path, by, at) VALUES (?1, 's.txt', 'eva', 200)", (Hash::of(secret),))?;
+                unprint(tx)?;
+                for id in 1..=3i64 {
+                    assert_eq!(tx.value::<String>("SELECT output FROM check_runs WHERE id = ?1", (id,))?.as_deref(), Some(WORD));
+                }
+                assert_eq!(tx.value::<String>("SELECT spec FROM tasks WHERE id = 1", ())?.as_deref(), Some(format!("status: {WORD}").as_str()));
                 Ok(())
             })
             .unwrap();
@@ -1231,9 +1455,8 @@ mod tests {
                 assert!(tx.put(&packed)?);
 
                 // 50 desks spread across timestamps (non-trunk trees).
-                for i in 0..50usize {
+                for (i, &tree) in clean_snaps.iter().enumerate() {
                     let at = 10_000 + (i as i64) * 55_000;
-                    let tree = clean_snaps[i];
                     tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('ann', ?1, 1, ?2, ?3)", ((i + 1) as i64, tree, at))?;
                 }
 
