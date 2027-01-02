@@ -1295,4 +1295,120 @@ mod tests {
             .unwrap();
         measure("pick_no_below_1000_open_0_active", None);
     }
+
+    /// Verbatim copy of original `tasks::more_may_come` for differential equivalence tests.
+    fn more_may_come_original(view: &View, who: &Caller) -> Result<bool> {
+        let found: bool = view.value(
+            "SELECT EXISTS (SELECT 1 FROM tasks t JOIN task_needs n ON n.task = t.id JOIN tasks needed ON needed.id = n.needs WHERE t.state = 'open' AND needed.state IN ('open', 'taken'))
+                 OR EXISTS (SELECT 1 FROM submissions WHERE state = 'open' AND agent = ?1)
+                 OR ?2 AND EXISTS (SELECT 1 FROM tasks WHERE state = 'taken')",
+            (&who.name, view.project.policy().approvals > 0),
+        )?.unwrap_or_default();
+        let busy: Vec<String> = view.column("SELECT agent FROM tasks WHERE state = 'taken' AND agent IS NOT NULL", ())?;
+        Ok(found || busy.iter().any(|agent| view.project.seems_gone(agent)))
+    }
+
+    #[test]
+    fn more_may_come_matches_original_across_all_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("mmc", &dir.path().join("mmc.db")).unwrap();
+        let join = |name: &str| project.join(&Newcomer { name: Some(name.into()), ..Newcomer::default() }).unwrap();
+        let ann = join("ann");
+        let bob = join("bob");
+
+        let check = |label: &str| {
+            for approvals in [0u32, 1] {
+                project.set_policy(knujia_core::policy::Policy { approvals, ..Default::default() }).unwrap();
+                project
+                    .read(|view| {
+                        for who in [&ann, &bob] {
+                            assert_eq!(more_may_come(view, who)?, more_may_come_original(view, who)?, "{label} approvals={approvals} who={}", who.name);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        };
+
+        // 0. Empty project -> false.
+        check("empty");
+
+        // 1. Only done/cancelled tasks -> false.
+        project
+            .write(|tx| {
+                insert_task(tx, "Done", "", 1, "done", "ann", 1)?;
+                insert_task(tx, "Cancelled", "", 1, "cancelled", "ann", 1)?;
+                Ok(())
+            })
+            .unwrap();
+        check("only done/cancelled");
+
+        // 2. Open task with done need -> false.
+        let t_open = project
+            .write(|tx| {
+                let done = insert_task(tx, "Done2", "", 1, "done", "ann", 1)?;
+                let open = insert_task(tx, "Open1", "", 1, "open", "ann", 1)?;
+                tx.run("INSERT INTO task_needs (task, needs) VALUES (?1, ?2)", (open, done))?;
+                Ok(open)
+            })
+            .unwrap();
+        check("open with done need");
+
+        // 3. Taken task by online bob -> true iff approvals > 0.
+        let t_taken = project
+            .write(|tx| {
+                let id = insert_task(tx, "Taken1", "", 1, "taken", "ann", 1)?;
+                tx.run("UPDATE tasks SET agent = 'bob' WHERE id = ?1", (id,))?;
+                Ok(id)
+            })
+            .unwrap();
+        check("taken by online bob");
+        project.set_policy(knujia_core::policy::Policy { approvals: 0, ..Default::default() }).unwrap();
+        assert!(!project.read(|view| more_may_come(view, &ann)).unwrap());
+        project.set_policy(knujia_core::policy::Policy { approvals: 1, ..Default::default() }).unwrap();
+        assert!(project.read(|view| more_may_come(view, &ann)).unwrap());
+
+        // 4. Taken task by bob who seems_gone -> true even when approvals == 0.
+        project.memory.presence.has_ended(&bob);
+        check("taken by seems_gone bob");
+        project.set_policy(knujia_core::policy::Policy { approvals: 0, ..Default::default() }).unwrap();
+        assert!(project.read(|view| more_may_come(view, &ann)).unwrap());
+
+        // Bring bob back online and clear taken task; add open submission by ann.
+        project.meet(&bob, true).unwrap();
+        let sub_id = project
+            .write(|tx| {
+                tx.run("UPDATE tasks SET state = 'done', agent = NULL WHERE id = ?1", (t_taken,))?;
+                let ws = insert_workspace(tx, "ann", None, None, "closed", 1)?;
+                insert_submission(tx, ws, "ann")
+            })
+            .unwrap();
+        check("open submission by ann");
+        project.set_policy(knujia_core::policy::Policy { approvals: 0, ..Default::default() }).unwrap();
+        assert!(project.read(|view| more_may_come(view, &ann)).unwrap());
+        assert!(!project.read(|view| more_may_come(view, &bob)).unwrap());
+
+        // 5. Close submission; add open task waiting on another open task -> true for everyone.
+        project
+            .write(|tx| {
+                tx.run("UPDATE submissions SET state = 'landed' WHERE id = ?1", (sub_id,))?;
+                let dep = insert_task(tx, "Dep", "", 1, "open", "ann", 1)?;
+                tx.run("INSERT INTO task_needs (task, needs) VALUES (?1, ?2)", (t_open, dep))?;
+                Ok(())
+            })
+            .unwrap();
+        check("open waiting on open");
+        project.set_policy(knujia_core::policy::Policy { approvals: 0, ..Default::default() }).unwrap();
+        assert!(project.read(|view| more_may_come(view, &bob)).unwrap());
+
+        // 6. Taken task with NULL agent.
+        project
+            .write(|tx| {
+                tx.run("DELETE FROM task_needs", ())?;
+                tx.run("UPDATE tasks SET state = 'taken', agent = NULL WHERE id = ?1", (t_open,))?;
+                Ok(())
+            })
+            .unwrap();
+        check("taken with null agent");
+    }
 }

@@ -1179,6 +1179,21 @@ pub fn over(tx: &Tx, s: &Submission, how: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn asked_for_test(view: &View, who: &str) -> Result<Option<Submission>> {
+    asked(view, who)
+}
+
+#[cfg(test)]
+pub(crate) fn decided_without_for_test(view: &View, who: &str) -> Result<Option<Submission>> {
+    decided_without(view, who)
+}
+
+#[cfg(test)]
+pub(crate) fn join_for_test(tx: &Tx, s: &Submission, w: &Workspace, before: Hash) -> Result<()> {
+    join(tx, s, w, before)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hub::Hub;
@@ -1507,5 +1522,151 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    /// Verbatim copy of original `reviews::asked` for differential equivalence tests.
+    fn asked_original(view: &View, who: &str) -> Result<Option<Submission>> {
+        for s in view.all::<Submission>("WHERE agent = ?1 AND state = 'open' AND json_extract(detail, '$.changed_in_review') IS NOT NULL ORDER BY id", (who,))? {
+            let has_heard = view.value::<bool>(
+                "SELECT ifnull(r.read, r.given) IS NOT NULL FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ?1 AND m.sender = '' AND m.target = ?2 ORDER BY m.id DESC LIMIT 1",
+                (who, s.id.to_string()),
+            )?;
+            if has_heard == Some(true) && called::maker(view, &s.agent, &s.detail)?.is_some() && unseen(view, &s)?.is_some() {
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Verbatim copy of original `reviews::decided_without` for differential equivalence tests.
+    fn decided_without_original(view: &View, who: &str) -> Result<Option<Submission>> {
+        let last: Option<Workspace> = view.first("WHERE agent = ?1 AND review IS NOT NULL ORDER BY id DESC LIMIT 1", (who,))?;
+        let Some(s) = last.and_then(|w| w.review).map(|id| view.submission(id)).transpose()? else { return Ok(None) };
+        let has_said = all(view, s.id)?.iter().any(|r| r.agent == who);
+        Ok((s.state != Landing::Open && !has_said).then_some(s))
+    }
+
+    #[test]
+    fn asked_decided_without_and_join_match_original_queries() {
+        let (_dir, _hub, project) = listed_project();
+        project.meet(&caller("pat", "pat", "", "sp", true), true).unwrap();
+        project.meet(&caller("a1", "pat", "claude-opus-5-6", "s1", false), true).unwrap();
+        project.meet(&caller("a2", "pat", "gpt-6.3-astra", "s2", false), true).unwrap();
+        project.meet(&caller("a3", "pat", "gemini-4-neon", "s3", false), true).unwrap();
+
+        let (s_unheard, s_heard, s_re_notified, s_seen_by_other, s_landed, s_changes) = project
+            .write(|tx| {
+                let mut added = Map::new();
+                added.insert(ADDED.into(), json!([{ "by": "a2", "edits": ["a.rs"] }]));
+
+                // s_unheard: open with changed_in_review, only unread & ungiven hub notification -> None
+                let s_unheard = open_submission(tx, "a1", "claude-opus-5-6", added.clone());
+                let m1 = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('', ?1, 'hi', 'said', 1)", (s_unheard.id.to_string(),))?;
+                tx.run("INSERT INTO receipts (agent, message, rank) VALUES ('a1', ?1, 3)", (m1,))?;
+
+                // s_re_notified: older read notification, THEN newer unread notification -> newest wins (Some(false) -> skipped!)
+                let s_re_notified = open_submission(tx, "a1", "claude-opus-5-6", added.clone());
+                let m2a = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('', ?1, 'old', 'said', 1)", (s_re_notified.id.to_string(),))?;
+                tx.run("INSERT INTO receipts (agent, message, rank, given, read) VALUES ('a1', ?1, 3, 'c1', 1)", (m2a,))?;
+                let m2b = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('', ?1, 'new', 'said', 2)", (s_re_notified.id.to_string(),))?;
+                tx.run("INSERT INTO receipts (agent, message, rank) VALUES ('a1', ?1, 3)", (m2b,))?;
+                // Non-hub message with same target after m2b must be ignored by `m.sender = ''`.
+                let m2c = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('a2', ?1, 'chat', 'said', 3)", (s_re_notified.id.to_string(),))?;
+                tx.run("INSERT INTO receipts (agent, message, rank, given, read) VALUES ('a1', ?1, 2, 'c2', 2)", (m2c,))?;
+
+                // s_seen_by_other: heard, but a3 already approved -> unseen is None -> skipped
+                let s_seen_by_other = open_submission(tx, "a1", "claude-opus-5-6", added.clone());
+                approve(tx, s_seen_by_other.id, "a2", "gpt-6.3-astra");
+                approve(tx, s_seen_by_other.id, "a3", "gemini-4-neon");
+                let m3 = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('', ?1, 'heard', 'said', 4)", (s_seen_by_other.id.to_string(),))?;
+                tx.run("INSERT INTO receipts (agent, message, rank, read) VALUES ('a1', ?1, 3, 4)", (m3,))?;
+
+                // s_heard: heard via `given` (read IS NULL, given IS NOT NULL) and still unseen -> MATCH!
+                let s_heard = open_submission(tx, "a1", "claude-opus-5-6", added.clone());
+                approve(tx, s_heard.id, "a2", "gpt-6.3-astra");
+                let m4 = tx.insert("INSERT INTO messages (sender, target, text, state, at) VALUES ('', ?1, 'given', 'said', 5)", (s_heard.id.to_string(),))?;
+                tx.run("INSERT INTO receipts (agent, message, rank, given) VALUES ('a1', ?1, 3, 'call-x')", (m4,))?;
+
+                // Submissions for decided_without tests.
+                let s_landed = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                tx.run("UPDATE submissions SET state = 'landed' WHERE id = ?1", (s_landed.id,))?;
+                let s_changes = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                tx.run("UPDATE submissions SET state = 'changes' WHERE id = ?1", (s_changes.id,))?;
+                approve(tx, s_landed.id, "a3", "gemini-4-neon");
+
+                // Review and non-review workspaces for a2 and a3.
+                tx.insert(
+                    "INSERT INTO workspaces (agent, review, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('a2', ?1, 'closed', 1, ?2, ?2, '', '[]', 1, 1)",
+                    (s_landed.id, *EMPTY_TREE),
+                )?;
+                tx.insert(
+                    "INSERT INTO workspaces (agent, review, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('a2', NULL, 'closed', 1, ?1, ?1, '', '[]', 2, 2)",
+                    (*EMPTY_TREE,),
+                )?;
+                tx.insert(
+                    "INSERT INTO workspaces (agent, review, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('a3', ?1, 'closed', 1, ?2, ?2, '', '[]', 1, 1)",
+                    (s_landed.id, *EMPTY_TREE),
+                )?;
+                Ok((s_unheard, s_heard, s_re_notified, s_seen_by_other, s_landed, s_changes))
+            })
+            .unwrap();
+        let _ = (s_unheard, s_re_notified, s_seen_by_other, s_changes);
+
+        project
+            .read(|view| {
+                for who in ["a1", "a2", "a3", "pat"] {
+                    assert_eq!(asked(view, who)?, asked_original(view, who)?, "asked mismatch for {who}");
+                    assert_eq!(decided_without(view, who)?, decided_without_original(view, who)?, "decided_without mismatch for {who}");
+                }
+                assert_eq!(asked(view, "a1")?.map(|s| s.id), Some(s_heard.id));
+                assert_eq!(decided_without(view, "a2")?.map(|s| s.id), Some(s_landed.id));
+                assert_eq!(decided_without(view, "a3")?, None);
+                Ok(())
+            })
+            .unwrap();
+
+        // Differential test for `join` forgetting failed/worse check_runs across all combinations of
+        // (forgotten, passed, worse, work).
+        let cases: &[(bool, bool, bool, &str)] = &[
+            (false, false, false, "[]"),
+            (false, false, false, "[1]"),
+            (false, false, false, "[2]"),
+            (false, false, false, "[1,2]"),
+            (false, false, true, "[1]"),
+            (false, true, false, "[1]"),
+            (false, true, true, "[1]"),
+            (false, true, true, "[]"),
+            (true, false, false, "[1]"),
+            (true, true, true, "[1]"),
+            (true, true, false, "[1]"),
+        ];
+
+        let run_case = |use_join: bool| -> Vec<bool> {
+            let d = tempfile::tempdir().unwrap();
+            let p = Project::open("join_eq", &d.path().join("j.db")).unwrap();
+            p.meet(&caller("a1", "pat", "claude-opus-5-6", "s1", false), true).unwrap();
+            p.meet(&caller("a2", "pat", "gpt-6.3-astra", "s2", false), true).unwrap();
+            p.write(|tx| {
+                let s = open_submission(tx, "a1", "claude-opus-5-6", Map::new());
+                assert_eq!(s.id, SubmissionId(1));
+                let mut rev = Workspace { review: Some(s.id), ..work::blank(tx, "a2")? };
+                work::open(tx, &mut rev)?;
+                for (i, &(forgotten, passed, worse, work_json)) in cases.iter().enumerate() {
+                    tx.run(
+                        "INSERT INTO check_runs (tree, name, run, passed, output, ms, forgotten, at, work, worse) VALUES (?1, ?2, 't', ?3, '', 1, ?4, 1, ?5, ?6)",
+                        (*EMPTY_TREE, format!("c{i}"), passed, forgotten, work_json, worse),
+                    )?;
+                }
+                if use_join {
+                    join(tx, &s, &rev, *EMPTY_TREE)?;
+                } else {
+                    tx.run("UPDATE check_runs SET forgotten = 1 WHERE (worse OR NOT passed) AND EXISTS (SELECT 1 FROM json_each(work) WHERE value = ?1)", (s.id,))?;
+                }
+                tx.column::<bool>("SELECT forgotten FROM check_runs ORDER BY id", ())
+            })
+            .unwrap()
+        };
+
+        assert_eq!(run_case(true), run_case(false));
     }
 }

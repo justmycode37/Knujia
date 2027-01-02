@@ -952,8 +952,70 @@ pub fn line(view: &View, m: &Message, reader: &str, most: usize) -> Result<Strin
 }
 
 #[cfg(test)]
+pub(crate) fn workers_for_test(view: &View, path: &str) -> Result<Vec<String>> {
+    workers(view, path)
+}
+
+#[cfg(test)]
+pub(crate) fn tell_sender_for_test(tx: &Tx, away_agents: &[&str]) -> Result<Reply> {
+    let say = Say { to: None, text: "ping".into(), show: vec![] };
+    let mut to = To::default();
+    to.reach(away_agents.iter().map(|name| (*name).to_string()), rank::DIRECT);
+    let mut reply = reply! {};
+    tell_sender(tx, &say, &to, false, &mut reply)?;
+    Ok(reply)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project::Project;
+    use crate::team::{Newcomer, PATIENCE};
+    use knujia_core::commands::{Call, Land, Show};
+    use knujia_core::objects::EMPTY_TREE;
+    use std::time::Duration;
+
+    /// Verbatim copy of original `talk::waiting` used as an oracle for differential tests.
+    fn waiting_original(view: &View, who: &str) -> Result<Vec<Message>> {
+        let mut open: Vec<Message> = view.all(
+            "CROSS JOIN receipts r ON r.message = messages.id AND r.agent = ?1 WHERE messages.state = 'open' AND r.rank <= ?2
+               AND (r.read IS NOT NULL OR ?1 IN (SELECT name FROM agents WHERE person))
+               AND (EXISTS (SELECT 1 FROM tasks WHERE state IN ('open', 'taken')) OR messages.at >= (SELECT coalesce(max(updated), 0) FROM tasks))
+             ORDER BY messages.id DESC",
+            (who, rank::ANSWER),
+        )?;
+        let people: Vec<String> = view.column("SELECT name FROM agents WHERE person", ())?;
+        open.retain(|m| people.contains(&m.sender) || view.project.is_here(&m.sender));
+        let mut waiting = vec![];
+        for m in open {
+            let said: Vec<(String, Option<String>)> = view.rows(
+                "WITH RECURSIVE about (id) AS (SELECT ?2 UNION SELECT m.id FROM about JOIN messages m ON m.reply_to = about.id)
+                 SELECT a.text, CASE WHEN a.reply_to IS NOT NULL AND a.reply_to NOT IN about
+                   THEN coalesce((SELECT text FROM messages WHERE id = a.reply_to AND id > ?2 AND sender = ?1 AND reply_to IS NULL), '?') END
+                 FROM receipts r CROSS JOIN messages a ON a.id = r.message WHERE r.agent = ?1 AND r.message > ?2 AND r.rank <= ?3 AND a.sender = ?4",
+                (&m.sender, m.id, rank::DIRECT, who),
+            )?;
+            if said.iter().all(|(text, to)| asks(text) || to.as_ref().is_some_and(|to| to == "?" || asks(to))) {
+                waiting.push(m);
+            }
+        }
+        Ok(waiting)
+    }
+
+    fn insert_msg(tx: &Tx, sender: &str, target: &str, text: &str, reply_to: Option<MessageId>, state: &str, at: Millis) -> Result<MessageId> {
+        Ok(MessageId(tx.insert(
+            "INSERT INTO messages (sender, target, text, reply_to, state, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (sender, target, text, reply_to, state, at),
+        )?))
+    }
+
+    fn insert_receipt(tx: &Tx, agent: &str, message: MessageId, rank: i64, given: Option<&str>, at: Option<Millis>, read: Option<Millis>) -> Result<()> {
+        tx.run(
+            "INSERT OR REPLACE INTO receipts (agent, message, rank, given, at, read) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (agent, message, rank, given, at, read),
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn questions_are_told_from_code() {
@@ -978,5 +1040,364 @@ mod tests {
     #[test]
     fn names_that_are_close_are_near() {
         assert_eq!(["ann", "anne", "ben", ""].map(|name| distance(name, "ann")), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn waiting_matches_original_across_threads_senders_asks_and_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("wait_eq", &dir.path().join("wait.db")).unwrap();
+        let pat = project.meet(&Caller::person("pat"), true).unwrap();
+        let ann = project.meet(&Caller { name: "ann".into(), owner: "pat".into(), session: "s_ann".into(), ..Caller::default() }, true).unwrap();
+        let bob = project.meet(&Caller { name: "bob".into(), owner: "pat".into(), session: "s_bob".into(), ..Caller::default() }, true).unwrap();
+        let cid = project.meet(&Caller { name: "cid".into(), owner: "pat".into(), session: "s_cid".into(), ..Caller::default() }, true).unwrap();
+        let away = project.meet(&Caller { name: "away".into(), owner: "pat".into(), session: "s_away".into(), ..Caller::default() }, true).unwrap();
+        let _ = (&pat, &ann, &bob, &cid);
+
+        // Make `away` offline and keep everyone else online.
+        project.let_pass(PATIENCE + Duration::from_secs(5));
+        for c in [&ann, &bob, &cid] {
+            project.meet(c, true).unwrap();
+        }
+        assert!(!project.is_here(&away.name));
+        // `pat` is offline as well, but is a person, so pat's questions must still count.
+        assert!(!project.is_here(&pat.name));
+
+        // Empty DB case.
+        project
+            .read(|view| {
+                for who in ["ann", "bob", "pat", ""] {
+                    assert_eq!(waiting(view, who)?, waiting_original(view, who)?);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let base_t = now();
+        project
+            .write(|tx| {
+                // One open task so all questions pass the task-freshness gate initially.
+                tx.run(
+                    "INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES ('Open', '', 1, 'open', 'pat', '', ?1, ?1)",
+                    (base_t,),
+                )?;
+
+                // Earlier unrelated message before any question.
+                let old_msg = insert_msg(tx, "bob", "", "Old note.", None, "said", base_t - 10_000)?;
+
+                // Q1: bob asks ann; ann only replies with a question back and a broadcast (rank ALL) -> STILL WAITING.
+                let q1 = insert_msg(tx, "bob", "", "@ann Which port?", None, "open", base_t - 500)?;
+                insert_receipt(tx, "ann", q1, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+                let a1_q = insert_msg(tx, "ann", "", "@bob HTTP or HTTPS?", Some(q1), "open", base_t - 490)?;
+                insert_receipt(tx, "bob", a1_q, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+                let a1_all = insert_msg(tx, "ann", "all", "Using 8080.", None, "said", base_t - 480)?;
+                insert_receipt(tx, "bob", a1_all, rank::ALL, None, Some(base_t), Some(base_t))?;
+
+                // Q2: cid asks ann; nested 3-hop chain q2 -> r1 -> r2 -> a2 (non-question) -> ANSWERED.
+                let q2 = insert_msg(tx, "cid", "", "@ann Red or blue?", None, "open", base_t - 450)?;
+                insert_receipt(tx, "ann", q2, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+                let r1 = insert_msg(tx, "ann", "", "@cid For the banner?", Some(q2), "open", base_t - 440)?;
+                insert_receipt(tx, "cid", r1, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+                let r2 = insert_msg(tx, "cid", "", "@ann Yes, for the banner.", Some(r1), "said", base_t - 430)?;
+                insert_receipt(tx, "ann", r2, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let a2 = insert_msg(tx, "ann", "", "@cid Blue.", Some(r2), "said", base_t - 420)?;
+                insert_receipt(tx, "cid", a2, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+
+                // Q3: pat (offline person) asks ann; ann replies to old_msg (< q3), to a cid msg, to a '?' standalone,
+                // to a pat question, and to a pat reply-to-something -> STILL WAITING.
+                let q3 = insert_msg(tx, "pat", "", "@ann Keep the cache?", None, "open", base_t - 400)?;
+                insert_receipt(tx, "ann", q3, rank::PERSON, None, Some(base_t), Some(base_t))?;
+                let a3_old = insert_msg(tx, "ann", "", "@pat Replying to old.", Some(old_msg), "said", base_t - 390)?;
+                insert_receipt(tx, "pat", a3_old, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let pat_q_follow = insert_msg(tx, "pat", "", "Did you mean disk cache?", None, "open", base_t - 380)?;
+                let a3_qf = insert_msg(tx, "ann", "", "@pat Yes disk.", Some(pat_q_follow), "said", base_t - 375)?;
+                insert_receipt(tx, "pat", a3_qf, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let pat_qmark = insert_msg(tx, "pat", "", "?", None, "said", base_t - 370)?;
+                let a3_qm = insert_msg(tx, "ann", "", "@pat Clear.", Some(pat_qmark), "said", base_t - 365)?;
+                insert_receipt(tx, "pat", a3_qm, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let pat_nested = insert_msg(tx, "pat", "", "Another thread.", Some(old_msg), "said", base_t - 360)?;
+                let a3_nest = insert_msg(tx, "ann", "", "@pat Noted.", Some(pat_nested), "said", base_t - 355)?;
+                insert_receipt(tx, "pat", a3_nest, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+                let cid_side = insert_msg(tx, "cid", "", "Side comment.", None, "said", base_t - 350)?;
+                let a3_side = insert_msg(tx, "ann", "", "@pat Agree with cid.", Some(cid_side), "said", base_t - 345)?;
+                insert_receipt(tx, "pat", a3_side, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+
+                // Q4: pat asks bob; pat adds standalone follow-up ("I mean for the sky.") and bob replies to it -> ANSWERED.
+                let q4 = insert_msg(tx, "pat", "", "@bob Blue or green?", None, "open", base_t - 300)?;
+                insert_receipt(tx, "bob", q4, rank::PERSON, None, Some(base_t), Some(base_t))?;
+                let pat_clarify = insert_msg(tx, "pat", "", "I mean for the sky.", None, "said", base_t - 295)?;
+                let a4 = insert_msg(tx, "bob", "", "@pat Blue.", Some(pat_clarify), "said", base_t - 290)?;
+                insert_receipt(tx, "pat", a4, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+
+                // Q5: away agent asks ann -> filtered out because away is neither person nor here.
+                let q5 = insert_msg(tx, "away", "", "@ann Still there?", None, "open", base_t - 280)?;
+                insert_receipt(tx, "ann", q5, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+
+                // Q6: unread question to ann (not shown to agent) vs unread question to pat (SHOWN to person!).
+                let q6 = insert_msg(tx, "bob", "", "@ann Unread?", None, "open", base_t - 270)?;
+                insert_receipt(tx, "ann", q6, rank::ANSWER, None, Some(base_t), None)?;
+                let q7 = insert_msg(tx, "bob", "", "@pat Unread for person?", None, "open", base_t - 260)?;
+                insert_receipt(tx, "pat", q7, rank::ANSWER, None, Some(base_t), None)?;
+
+                // Q8: self-question from cid to cid.
+                let q8 = insert_msg(tx, "cid", "", "Did I forget?", None, "open", base_t - 250)?;
+                insert_receipt(tx, "cid", q8, rank::ANSWER, None, Some(base_t), Some(base_t))?;
+
+                // Q9: pat asks cid; pat sends empty standalone text "" and cid replies to it -> ANSWERED.
+                let q9 = insert_msg(tx, "pat", "", "@cid Empty follow-up?", None, "open", base_t - 240)?;
+                insert_receipt(tx, "cid", q9, rank::PERSON, None, Some(base_t), Some(base_t))?;
+                let pat_empty = insert_msg(tx, "pat", "", "", None, "said", base_t - 235)?;
+                let a9 = insert_msg(tx, "cid", "", "@pat Done.", Some(pat_empty), "said", base_t - 230)?;
+                insert_receipt(tx, "pat", a9, rank::DIRECT, None, Some(base_t), Some(base_t))?;
+
+                Ok(())
+            })
+            .unwrap();
+
+        let check_all = |label: &str| {
+            project
+                .read(|view| {
+                    for who in ["ann", "bob", "cid", "pat", "away", ""] {
+                        let got = waiting(view, who)?;
+                        let want = waiting_original(view, who)?;
+                        assert_eq!(got, want, "waiting mismatch ({label}) for who={who}");
+                        assert_eq!(forgotten(view, who)?.len(), got.len().min(3));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        check_all("with open task");
+
+        // Close all tasks so the `messages.at >= max(tasks.updated)` gate is exercised too.
+        project
+            .write(|tx| {
+                tx.run("UPDATE tasks SET state = 'done', updated = ?1", (base_t - 350,))?;
+                Ok(())
+            })
+            .unwrap();
+        check_all("after tasks closed");
+
+        // Verify expected waiting counts: ann still waits on Q1 and Q3 (Q2 answered, Q5 away, Q6 unread).
+        project
+            .read(|view| {
+                // After tasks.updated = base_t - 350, Q1 (-500) and Q3 (-400) are older than updated, so 0 waiting for ann.
+                assert!(waiting(view, "ann")?.is_empty());
+                assert_eq!(waiting(view, "pat")?.len(), 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn waiting_matches_original_on_random_message_graphs() {
+        const SEED: u64 = 0x5EED_7A1C_2027_0050;
+        let mut rng = SEED;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let texts = [
+            "What port?",
+            "Using 8080.",
+            "Ready?",
+            "Done.",
+            "?",
+            "",
+            "I mean for the sky.",
+            "Should I land?",
+            "Yes.",
+            "let x = read()?;",
+        ];
+
+        for trial in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let project = Project::open("rand_wait", &dir.path().join("rw.db")).unwrap();
+            let agents = ["pat", "ann", "bob", "cid", "dan"];
+            project.meet(&Caller::person("pat"), true).unwrap();
+            for &name in &agents[1..] {
+                project.meet(&Caller { name: name.into(), owner: "pat".into(), session: format!("s_{name}"), ..Caller::default() }, true).unwrap();
+            }
+            if next_u64() % 2 == 0 {
+                let dan = Caller { name: "dan".into(), owner: "pat".into(), session: "s_dan".into(), ..Caller::default() };
+                project.memory.presence.has_ended(&dan);
+                project.let_pass(Duration::from_secs(15));
+            }
+            let base_t = now();
+            project
+                .write(|tx| {
+                    let task_state = if next_u64() % 3 == 0 { "done" } else { "open" };
+                    tx.run(
+                        "INSERT INTO tasks (title, spec, priority, state, made_by, result, at, updated) VALUES ('T', '', 1, ?1, 'pat', '', ?2, ?2)",
+                        (task_state, base_t - 50),
+                    )?;
+                    let n_msgs = 15 + (next_u64() % 40) as usize;
+                    let mut ids = Vec::with_capacity(n_msgs);
+                    for i in 0..n_msgs {
+                        let sender = if next_u64() % 12 == 0 { "" } else { agents[(next_u64() as usize) % agents.len()] };
+                        let text = texts[(next_u64() as usize) % texts.len()];
+                        let reply_to = if !ids.is_empty() && next_u64() % 3 != 0 {
+                            Some(ids[(next_u64() as usize) % ids.len()])
+                        } else {
+                            None
+                        };
+                        let state = if asks(text) && next_u64() % 3 != 0 { "open" } else { "said" };
+                        let at = base_t - 100 + i as Millis;
+                        let id = insert_msg(tx, sender, "", text, reply_to, state, at)?;
+                        ids.push(id);
+                        for &reader in &agents {
+                            if next_u64() % 2 == 0 {
+                                let rank = (next_u64() % 6) as i64;
+                                let read = (next_u64() % 4 != 0).then_some(at);
+                                insert_receipt(tx, reader, id, rank, None, Some(at), read)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            project
+                .read(|view| {
+                    for &who in &agents {
+                        let got = waiting(view, who)?;
+                        let want = waiting_original(view, who)?;
+                        assert_eq!(got, want, "seed={SEED} trial={trial} who={who}");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn news_catch_up_tell_all_workers_and_tell_sender_cover_all_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("talk_ops", &dir.path().join("talk_ops.db")).unwrap();
+        let pat = project.meet(&Caller::person("pat"), true).unwrap();
+        let eve = project.meet(&Caller::person("eve"), true).unwrap();
+        let ann = project.meet(&Caller { name: "ann".into(), owner: "pat".into(), session: "s_ann".into(), ..Caller::default() }, true).unwrap();
+        let bob = project.meet(&Caller { name: "bob".into(), owner: "pat".into(), session: "s_bob".into(), ..Caller::default() }, true).unwrap();
+        let stranger = project.meet(&Caller { name: "stranger".into(), owner: "eve".into(), session: "s_str".into(), ..Caller::default() }, true).unwrap();
+        let away = project.meet(&Caller { name: "away".into(), owner: "pat".into(), session: "s_away".into(), ..Caller::default() }, true).unwrap();
+        let _ = (&pat, &eve, &bob);
+
+        project.let_pass(PATIENCE + Duration::from_secs(5));
+        for c in [&ann, &bob, &stranger] {
+            project.meet(c, true).unwrap();
+        }
+
+        let ctx_ann = Ctx { project: &project, who: &ann, id: "call-1", late: false };
+        // Idle fast path: no unread receipts.
+        assert!(news(&ctx_ann, None).unwrap().is_empty());
+
+        // tell_all & told_all.
+        assert_eq!(project.read(told_all).unwrap(), None);
+        project.write(|tx| tell_all(tx, "Rule one")).unwrap();
+        assert_eq!(project.read(told_all).unwrap().as_deref(), Some("Rule one"));
+        // Repeating the same text is a no-op.
+        project.write(|tx| tell_all(tx, "Rule one")).unwrap();
+        assert_eq!(project.read(|view| view.value::<i64>("SELECT count(*) FROM messages WHERE sender = '' AND target = 'all'", ())).unwrap(), Some(1));
+        // Replacing with new text marks old replaced and removes old unread receipts.
+        project.write(|tx| tell_all(tx, "Rule two")).unwrap();
+        assert_eq!(project.read(told_all).unwrap().as_deref(), Some("Rule two"));
+        assert_eq!(
+            project.read(|view| view.value::<i64>("SELECT count(*) FROM messages WHERE sender = '' AND target = 'all' AND state <> 'replaced'", ())).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            project.read(|view| view.value::<i64>("SELECT count(*) FROM receipts WHERE agent = 'ann' AND read IS NULL", ())).unwrap(),
+            Some(1)
+        );
+
+        // Stranger flood (> MOST_OF_STRANGERS) + rank 5 broadcast trim + @pat person forwarding.
+        let t = now();
+        project
+            .write(|tx| {
+                for i in 0..8 {
+                    let id = insert_msg(tx, "stranger", "", &format!("@ann spam {i}"), None, "said", t)?;
+                    insert_receipt(tx, "ann", id, rank::DIRECT, None, None, None)?;
+                }
+                let for_pat = insert_msg(tx, "bob", "", "@pat please check", None, "said", t)?;
+                insert_receipt(tx, &any_of("pat"), for_pat, rank::DIRECT, None, None, None)?;
+                for i in 0..5 {
+                    let id = insert_msg(tx, "bob", "all", &format!("all msg {i}"), None, "said", t)?;
+                    insert_receipt(tx, "ann", id, rank::ALL, None, None, None)?;
+                }
+                let person_all = insert_msg(tx, "pat", "all", "Person announcement.", None, "said", t)?;
+                insert_receipt(tx, "ann", person_all, rank::ALL, None, None, None)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Waiting on Land returns empty.
+        let land = Call::Land(Land { summary: "s".into(), why: "w".into(), ruled_out: None, proof: vec![], more: false });
+        assert!(news(&ctx_ann, Some(&land)).unwrap().is_empty());
+
+        // Deliver direct + hub + stranger cut + rank 5 broadcast trim in one call.
+        let batch1 = news(&ctx_ann, None).unwrap();
+        assert!(batch1.iter().any(|l| l.contains("please check")), "{batch1:?}");
+        assert!(batch1.iter().any(|l| l.contains("more from eve")), "{batch1:?}");
+        assert!(batch1.iter().any(|l| l.contains("Person announcement.")), "{batch1:?}");
+        assert!(batch1.iter().any(|l| l.contains("more in the chat: show chat")), "{batch1:?}");
+        // Same call id replays the delivered messages (without ephemeral overflow summary lines).
+        let replay = news(&ctx_ann, None).unwrap();
+        let delivered: Vec<_> = batch1.iter().filter(|l| !l.contains("more from ") && !l.contains("more in the chat")).cloned().collect();
+        assert_eq!(replay, delivered);
+        project.heard("ann", &["call-1"]).unwrap();
+
+        // Show waiting filter wakes on DIRECT, not ALL.
+        let show = Call::Show(Show { what: None, at: None, path: None });
+        assert!(news(&Ctx { project: &project, who: &ann, id: "call-2", late: false }, Some(&show)).unwrap().is_empty());
+
+        // catch_up for newcomer: receives recent hub-all and person-all (non-answered), skips old & replaced & agent-all.
+        let newcomer = project.join(&Newcomer { name: Some("newbie".into()), owner: "pat".into(), ..Newcomer::default() }).unwrap();
+        project
+            .write(|tx| {
+                tx.run("DELETE FROM receipts WHERE agent = ?1", (&newcomer.name,))?;
+                let old_pat = insert_msg(tx, "pat", "all", "Old news.", None, "said", t - DAY - 10_000)?;
+                let answered_q = insert_msg(tx, "pat", "all", "Answered?", None, "answered", t)?;
+                let _ = (old_pat, answered_q);
+                catch_up(tx, &newcomer.name)?;
+                Ok(())
+            })
+            .unwrap();
+        let caught: Vec<(String, i64)> = project
+            .read(|view| view.rows("SELECT m.text, r.rank FROM receipts r JOIN messages m ON m.id = r.message WHERE r.agent = ?1 ORDER BY m.id", (&newcomer.name,)))
+            .unwrap();
+        assert_eq!(caught, vec![("Rule two".into(), rank::HUB), ("Person announcement.".into(), rank::ALL)]);
+
+        // workers & tell_sender.
+        project
+            .write(|tx| {
+                let t_done = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated) VALUES ('Old', 'src/lib.rs', 1, 'done', 'bob', 'pat', 'ok', 1, 1)", ())?);
+                let t_taken = TaskId(tx.insert("INSERT INTO tasks (title, spec, priority, state, agent, made_by, result, at, updated) VALUES ('Live', 'Edit src/lib.rs', 1, 'taken', 'bob', 'pat', '', 1, 1)", ())?);
+                tx.insert(
+                    "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('away', ?1, 'closed', 1, ?2, ?2, '', '[]', 1, 1)",
+                    (t_taken, *EMPTY_TREE),
+                )?;
+                tx.insert(
+                    "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('away', ?1, 'closed', 1, ?2, ?2, '', '[]', 2, 2)",
+                    (t_done, *EMPTY_TREE),
+                )?;
+                let w_active = WorkspaceId(tx.insert(
+                    "INSERT INTO workspaces (agent, task, state, base, base_tree, tree, note, conflicts, at, updated) VALUES ('ann', NULL, 'active', 1, ?1, ?1, '', '[]', 3, 3)",
+                    (*EMPTY_TREE,),
+                )?);
+                let pid = tx.path_id("src/lib.rs")?;
+                tx.run("INSERT INTO edits (path, workspace) VALUES (?1, ?2)", (pid, w_active))?;
+
+                let found = workers(tx, "src/lib.rs")?;
+                assert_eq!(found, vec!["ann".to_string(), "bob".to_string()]);
+
+                let reply = tell_sender_for_test(tx, &[&away.name])?;
+                let json = serde_json::Value::from(reply);
+                assert!(json["away"][0].as_str().unwrap().contains(&format!("bob goes on with their {t_taken}")), "{json}");
+                Ok(())
+            })
+            .unwrap();
     }
 }
