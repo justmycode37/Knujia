@@ -115,6 +115,13 @@ pub fn became<'s>(old: &Symbol, now: &'s [Symbol]) -> Option<&'s Symbol> {
     same.next().filter(|_| same.next().is_none())
 }
 
+/// Whether [`became`] could map `old` to `target` in some later outline.
+/// If this returns false, `became(old, now)` can never return `Some(target)`.
+pub fn may_become(old: &Symbol, target: &Symbol) -> bool {
+    old.kind == target.kind
+        && (old.name == target.name || (target.inside != outline::NOTHING && (old.usage, old.inside) == (target.usage, target.inside)))
+}
+
 /// One symbol that isn't what it was. Written out, it is the shortest way to tell an agent:
 /// "new: retry(times: u8)", "go() takes wait: u64 too", "x: u16, was x: u8", "parse() is gone", "land(): body".
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,3 +263,60 @@ mod merging;
 #[cfg(test)]
 #[path = "../tests/understanding.rs"]
 mod understanding;
+
+#[cfg(test)]
+mod may_become_tests {
+    use super::*;
+
+    fn sym(name: &str, kind: Kind, usage: u64, inside: u64) -> Symbol {
+        Symbol {
+            name: name.into(),
+            kind,
+            lines: 1..=1,
+            signature: String::new(),
+            about: String::new(),
+            public: true,
+            usage,
+            inside,
+        }
+    }
+
+    #[test]
+    fn may_become_is_always_true_whenever_became_matches() {
+        let names = ["a", "b", "c"];
+        let kinds = [Kind::Function, Kind::Type, Kind::Value];
+        let usages = [outline::NOTHING, 1, 2];
+        let insides = [outline::NOTHING, 10, 20];
+        let mut pool = Vec::new();
+        for &n in &names {
+            for &k in &kinds {
+                for &u in &usages {
+                    for &i in &insides {
+                        pool.push(sym(n, k, u, i));
+                    }
+                }
+            }
+        }
+        let seed: u64 = 0xBECA_4E00_1234_5678;
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize
+        };
+        for trial in 0..2000 {
+            let len = 1 + (next() % 8);
+            let now: Vec<Symbol> = (0..len).map(|_| pool[next() % pool.len()].clone()).collect();
+            let old = &pool[next() % pool.len()];
+            if let Some(target) = became(old, &now) {
+                assert!(may_become(old, target), "seed={seed:#x} trial={trial}: became matched {old:?} -> {target:?}, but may_become returned false");
+            }
+        }
+        // Empty-body NOTHING symbols with different names must never match.
+        let stub_a = sym("a", Kind::Function, 1, outline::NOTHING);
+        let stub_b = sym("b", Kind::Function, 1, outline::NOTHING);
+        assert!(!may_become(&stub_a, &stub_b));
+        assert!(may_become(&stub_a, &sym("a", Kind::Function, 99, outline::NOTHING)));
+    }
+}

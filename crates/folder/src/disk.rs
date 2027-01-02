@@ -238,36 +238,116 @@ pub fn is_strange(at: BorrowedFd, name: &str, known: &[Option<FileRef>]) -> Io<b
     Ok(stat(at, name)?.is_some() && !matches!(read(at, name), Ok(Some((file, _))) if known.contains(&Some(file))))
 }
 
+enum Opened {
+    Link(Vec<u8>),
+    File(Kind, Stat, File),
+}
+
+/// Opens a regular file or reads a link under exact name matching, enforcing `MAX_FILE`.
+fn open_file(at: BorrowedFd, name: &str) -> Io<Option<Opened>> {
+    let Some((What::File(kind), stat)) = stat(at, name)? else { return Ok(None) };
+    if kind == Kind::Link {
+        return match rustix::fs::readlinkat(at, name, vec![]) {
+            Err(Errno::NOENT | Errno::INVAL) => Ok(None),
+            target => Ok(Some(Opened::Link(target?.into_bytes()))),
+        };
+    }
+    // Without NONBLOCK this would wait forever if a pipe had taken the file's place.
+    let file = match rustix::fs::openat(at, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+        Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
+        file => file?,
+    };
+    let mode = rustix::fs::fstat(&file)?.st_mode;
+    if FileType::from_raw_mode(mode as _) != FileType::RegularFile {
+        return Ok(None);
+    }
+    if stat.size > MAX_FILE {
+        return Err(Errno::FBIG);
+    }
+    Ok(Some(Opened::File(self::kind(mode), stat, File::from(file))))
+}
+
+/// Reads a file or link without hashing its content. `None` if there is no file or link under that name.
+pub fn read_raw(at: BorrowedFd, name: &str) -> Io<Option<(Kind, Vec<u8>)>> {
+    match open_file(at, name)? {
+        None => Ok(None),
+        Some(Opened::Link(data)) => Ok(Some((Kind::Link, data))),
+        Some(Opened::File(kind, stat, file)) => {
+            let mut data = Vec::with_capacity(stat.size as usize + 1);
+            file.take(MAX_FILE + 1).read_to_end(&mut data).map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+            if data.len() as u64 > MAX_FILE {
+                return Err(Errno::FBIG);
+            }
+            Ok(Some((kind, data)))
+        }
+    }
+}
+
+/// Reads up to `max` bytes of a file or link without hashing, while still enforcing `MAX_FILE`.
+pub fn read_prefix(at: BorrowedFd, name: &str, max: usize) -> Io<Option<(Kind, Vec<u8>)>> {
+    match open_file(at, name)? {
+        None => Ok(None),
+        Some(Opened::Link(mut data)) => {
+            data.truncate(max);
+            Ok(Some((Kind::Link, data)))
+        }
+        Some(Opened::File(kind, stat, mut file)) => {
+            let cap = stat.size.min(max as u64) as usize;
+            let mut data = Vec::with_capacity(cap);
+            let mut buf = [0u8; 4096];
+            while data.len() < max {
+                let want = (max - data.len()).min(buf.len());
+                match file.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if data.len() as u64 + n as u64 > MAX_FILE {
+                            return Err(Errno::FBIG);
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(Errno::from_io_error(&e).unwrap_or(Errno::IO)),
+                }
+            }
+            Ok(Some((kind, data)))
+        }
+    }
+}
+
+/// Streams a file or link into `buf`, stopping early when `visit` returns `false`.
+pub fn read_chunks(at: BorrowedFd, name: &str, buf: &mut [u8], mut visit: impl FnMut(&[u8]) -> bool) -> Io<Option<Kind>> {
+    match open_file(at, name)? {
+        None => Ok(None),
+        Some(Opened::Link(data)) => {
+            _ = visit(&data);
+            Ok(Some(Kind::Link))
+        }
+        Some(Opened::File(kind, _, mut file)) => {
+            let mut total = 0u64;
+            while !buf.is_empty() {
+                match file.read(buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n as u64;
+                        if total > MAX_FILE {
+                            return Err(Errno::FBIG);
+                        }
+                        if !visit(&buf[..n]) {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(Errno::from_io_error(&e).unwrap_or(Errno::IO)),
+                }
+            }
+            Ok(Some(kind))
+        }
+    }
+}
+
 /// Reads a file. `None` if there is no file or link under that name.
 pub fn read(at: BorrowedFd, name: &str) -> Io<Option<(FileRef, Vec<u8>)>> {
-    let Some((What::File(kind), stat)) = stat(at, name)? else { return Ok(None) };
-    let (kind, data) = if kind == Kind::Link {
-        match rustix::fs::readlinkat(at, name, vec![]) {
-            Err(Errno::NOENT | Errno::INVAL) => return Ok(None),
-            target => (kind, target?.into_bytes()),
-        }
-    } else {
-        // Without NONBLOCK this would wait forever if a pipe had taken the file's place.
-        let file = match rustix::fs::openat(at, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
-            Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
-            file => file?,
-        };
-        let mode = rustix::fs::fstat(&file)?.st_mode;
-        if FileType::from_raw_mode(mode as _) != FileType::RegularFile {
-            return Ok(None);
-        }
-        if stat.size > MAX_FILE {
-            return Err(Errno::FBIG);
-        }
-        let mut data = Vec::with_capacity(stat.size as usize + 1);
-        let mut file = File::from(file).take(MAX_FILE + 1);
-        file.read_to_end(&mut data).map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
-        if data.len() as u64 > MAX_FILE {
-            return Err(Errno::FBIG);
-        }
-        (self::kind(mode), data)
-    };
-    Ok(Some((FileRef { kind, hash: Hash::of(&data) }, data)))
+    Ok(read_raw(at, name)?.map(|(kind, data)| (FileRef { kind, hash: Hash::of(&data) }, data)))
 }
 
 /// Reads a file or link only if its content matches `expected`, skipping `stat` and extra EOF reads.
