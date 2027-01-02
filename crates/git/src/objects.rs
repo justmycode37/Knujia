@@ -806,4 +806,162 @@ mod tests {
             assert_eq!(got_dirs, ref_dirs, "dir diff mismatch on seed {seed}");
         }
     }
+
+    /// Reference unbuffered `git cat-file --batch-command` reader (no `--buffer`, one command at a time).
+    fn reference_unbuffered_each(repo: &Path, names: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut child = std::process::Command::new("git")
+            .args(["-c", "gc.auto=0", "--git-dir"])
+            .arg(repo)
+            .args(["cat-file", "--batch-command"])
+            .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut out = Vec::new();
+        let mut line = String::new();
+        for &name in names {
+            writeln!(stdin, "info {name}").unwrap();
+            stdin.flush().unwrap();
+            line.clear();
+            stdout.read_line(&mut line).unwrap();
+            let mut words = line.split_ascii_whitespace().skip(1);
+            match (words.next(), words.next().and_then(|s| s.parse::<usize>().ok())) {
+                (Some("missing"), _) => out.push((name.to_string(), None)),
+                (Some(_), Some(size)) if size as u64 <= LARGEST => {
+                    writeln!(stdin, "contents {name}").unwrap();
+                    stdin.flush().unwrap();
+                    line.clear();
+                    stdout.read_line(&mut line).unwrap();
+                    let mut data = vec![0u8; size];
+                    stdout.read_exact(&mut data).unwrap();
+                    let mut nl = [0u8; 1];
+                    stdout.read_exact(&mut nl).unwrap();
+                    out.push((name.to_string(), Some(data)));
+                }
+                (Some(_), Some(_)) => {}
+                _ => panic!("unexpected line: {line:?}"),
+            }
+        }
+        drop(stdin);
+        drop(stdout);
+        assert!(child.wait().unwrap().success());
+        out
+    }
+
+    #[test]
+    fn reader_matches_unbuffered_cat_file_across_counts_missing_and_large_blobs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().join("r.git");
+        let run_git = |args: &[&str], input: &[u8]| {
+            let mut child = std::process::Command::new("git")
+                .args(["-c", "gc.auto=0", "--git-dir"])
+                .arg(&repo)
+                .args(args)
+                .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q", "--bare", "-b", "main"], b"");
+
+        // Build 500 distinct blobs (including empty, small, and multiple >100 KiB blobs) plus 1 oversized blob.
+        let mut stream = Vec::new();
+        writeln!(stream, "commit refs/heads/main\ncommitter Ann <a@example.org> 1700000000 +0000\ndata 4\nInit").unwrap();
+        for i in 0..500usize {
+            let body: Vec<u8> = if i == 0 {
+                Vec::new()
+            } else if i % 50 == 1 {
+                // >100 KiB blob (~150 KiB) to stress stdout pipe buffering and deadlock freedom.
+                (0..150_000usize).map(|j| ((i.wrapping_mul(31) + j.wrapping_mul(17)) & 0xff) as u8).collect()
+            } else {
+                format!("blob-{i:04}-payload-{}\n", "xyz".repeat(i % 20)).into_bytes()
+            };
+            write!(stream, "M 100644 inline f{i:04}.bin\ndata {}\n", body.len()).unwrap();
+            stream.extend_from_slice(&body);
+            stream.push(b'\n');
+        }
+        // Oversized blob (> LARGEST = 1 MiB in tests) should be skipped cleanly.
+        let oversized = vec![b'Z'; (LARGEST as usize) + 64];
+        write!(stream, "M 100644 inline oversized.bin\ndata {}\n", oversized.len()).unwrap();
+        stream.extend_from_slice(&oversized);
+        stream.extend_from_slice(b"\n\ndone\n");
+        run_git(&["fast-import", "--quiet", "--done"], &stream);
+
+        let ls = run_git(&["ls-tree", "-r", "main"], b"");
+        let mut oids: Vec<String> = Vec::new();
+        let mut oversized_oid = String::new();
+        for line in ls.lines() {
+            let (meta, path) = line.split_once('\t').unwrap();
+            let oid = meta.split(' ').nth(2).unwrap().to_string();
+            if path == "oversized.bin" {
+                oversized_oid = oid;
+            } else {
+                oids.push(oid);
+            }
+        }
+        assert_eq!(oids.len(), 500);
+        assert!(!oversized_oid.is_empty());
+
+        let missing_a = "1111111111111111111111111111111111111111";
+        let missing_b = "2222222222222222222222222222222222222222";
+        let mut reader = Reader::open(&repo, None).unwrap();
+
+        for count in [0usize, 1, 50, 200, 500] {
+            // Pure existing batch: exact order and byte-for-byte parity.
+            let pure: Vec<&str> = oids[..count].iter().map(String::as_str).collect();
+            let mut got_pure = Vec::new();
+            reader
+                .each(&pure, |name, data| {
+                    got_pure.push((name.to_string(), data));
+                    Ok(())
+                })
+                .unwrap();
+            let want_pure = reference_unbuffered_each(&repo, &pure);
+            assert_eq!(got_pure, want_pure, "pure mismatch for count={count}");
+
+            // Mixed batch with missing and oversized objects: exact present order + exact missing set.
+            if count >= 50 {
+                let mut mixed = pure;
+                mixed.insert(0, missing_a);
+                mixed.insert(count / 2, oversized_oid.as_str());
+                mixed.push(missing_b);
+                let mut got = Vec::new();
+                reader
+                    .each(&mixed, |name, data| {
+                        got.push((name.to_string(), data));
+                        Ok(())
+                    })
+                    .unwrap();
+                let want = reference_unbuffered_each(&repo, &mixed);
+                let got_some: Vec<_> = got.iter().filter(|(_, d)| d.is_some()).collect();
+                let want_some: Vec<_> = want.iter().filter(|(_, d)| d.is_some()).collect();
+                assert_eq!(got_some, want_some, "present order mismatch for count={count}");
+                let got_map: BTreeMap<_, _> = got.into_iter().collect();
+                let want_map: BTreeMap<_, _> = want.into_iter().collect();
+                assert_eq!(got_map, want_map, "mixed map mismatch for count={count}");
+            }
+        }
+
+        // Also test a batch made solely of >100 KiB blobs to verify zero pipe deadlock on heavy output.
+        let large_only: Vec<&str> = (0..220).map(|i| oids[(i % 10) * 50 + 1].as_str()).collect();
+        let mut large_count = 0usize;
+        reader
+            .each(&large_only, |_, data| {
+                assert_eq!(data.unwrap().len(), 150_000);
+                large_count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(large_count, large_only.len());
+    }
 }

@@ -305,7 +305,14 @@ fn is_noise(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{author, message};
+    use super::*;
+    use crate::Mirror;
+    use knujia_core::objects::{Kind, MemoryStore, Tree};
+    use std::io::{BufWriter, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
 
     #[test]
     fn messages_lose_what_only_programs_read() {
@@ -332,5 +339,566 @@ mod tests {
         let (summary, why) = message(&format!("\u{1b}[2JOne\u{2066}\n\n{}", "long\n".repeat(1_000_000)));
         assert_eq!(summary, "[2JOne");
         assert!(why.len() < 25_000);
+    }
+
+    fn git_out(dir: &Path, args: &[&str], input: &[u8]) -> String {
+        let mut child = Command::new("git")
+            .args(["-c", "gc.auto=0", "-c", "core.ignoreCase=false"])
+            .arg("--git-dir")
+            .arg(dir)
+            .args(args)
+            .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Verbatim baseline `Contents::apply` used as differential oracle.
+    fn apply_reference(known: &HashMap<String, Hash>, draft: &mut Draft, tree: Hash, changes: &[RawChange], track_unseen: bool) -> Result<Step> {
+        let mut edits: Edits = changes
+            .iter()
+            .filter_map(|c| {
+                let path = usable(&c.path)?.to_string();
+                Some((path, c.kind().and_then(|kind| Some(FileRef { kind, hash: *known.get(&c.object)? }))))
+            })
+            .collect();
+        let after = loop {
+            let applied = draft.apply(tree, &edits)?;
+            if applied.collisions.is_empty() {
+                break applied.tree;
+            }
+            applied.collisions.iter().for_each(|path| _ = edits.remove(path));
+        };
+        let mut unseen = BTreeMap::new();
+        if track_unseen {
+            for c in changes {
+                let at = if c.mode.is_none() { tree } else { after };
+                let seen = match usable(&c.path) {
+                    Some(path) => find(draft, at, path)?.is_some(),
+                    None => false,
+                };
+                if !seen {
+                    unseen.insert(quote(&c.path), c.mode.clone().map(|mode| (mode, c.object.clone())));
+                }
+            }
+        }
+        Ok(Step { tree: after, unseen })
+    }
+
+    fn assert_apply_equiv(contents: &Contents, store: &MemoryStore, tree: Hash, changes: &[RawChange], label: &str) {
+        let mut d_got = Draft::new(store);
+        let mut d_ref = Draft::new(store);
+        let got = contents.apply(&mut d_got, tree, changes, true).unwrap();
+        let want = apply_reference(&contents.known, &mut d_ref, tree, changes, true).unwrap();
+        assert_eq!(got.tree, want.tree, "tree mismatch: {label}");
+        assert_eq!(got.unseen, want.unseen, "unseen mismatch: {label}");
+        assert_eq!(d_got.new.trees, d_ref.new.trees, "draft.new.trees mismatch: {label}");
+        assert_eq!(d_got.new.blobs, d_ref.new.blobs, "draft.new.blobs mismatch: {label}");
+    }
+
+    #[test]
+    fn contents_apply_track_unseen_matches_reference_across_all_edge_cases() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("r.git");
+        git_out(&repo, &["init", "-q", "--bare", "-b", "main"], b"");
+        let until = Until::new(Duration::from_secs(60), &Arc::new(AtomicBool::new(false)));
+        let mut contents = Contents::open(&repo, &until, false).unwrap();
+
+        let mut store = MemoryStore::default();
+        let mut put = |oid: &str, data: &[u8]| -> Hash {
+            let h = Hash::of(data);
+            store.0.blobs.insert(h, Arc::from(data));
+            contents.known.insert(oid.to_string(), h);
+            h
+        };
+        let h1 = put("1111111111111111111111111111111111111111", b"one");
+        let _h2 = put("2222222222222222222222222222222222222222", b"two");
+        let _h3 = put("3333333333333333333333333333333333333333", b"three");
+        let oid1 = "1111111111111111111111111111111111111111";
+        let oid2 = "2222222222222222222222222222222222222222";
+        let oid3 = "3333333333333333333333333333333333333333";
+        let unknown_oid = "9999999999999999999999999999999999999999";
+
+        let rc = |path: &[u8], mode: Option<&str>, oid: &str| RawChange {
+            path: path.to_vec(),
+            mode: mode.map(String::from),
+            object: oid.to_string(),
+        };
+
+        // 1. Deletions against EMPTY_TREE (both usable and unusable paths).
+        assert_apply_equiv(
+            &contents,
+            &store,
+            *EMPTY_TREE,
+            &[
+                rc(b"a/b/c/d.txt", None, ""),
+                rc(b"bad\xffutf8", None, ""),
+                rc(b".git/config", None, ""),
+            ],
+            "deletes_on_empty_tree",
+        );
+
+        // Build an initial nested tree.
+        let mut init_draft = Draft::new(&store);
+        let init_edits: Edits = [
+            "a/b/c/keep.txt",
+            "a/b/c/del.txt",
+            "a/b/c/mod.txt",
+            "case/lower.txt",
+            "dir/child.txt",
+            "file_not_dir",
+            "to_sub",
+        ]
+        .into_iter()
+        .map(|p| (p.to_string(), Some(FileRef { kind: Kind::File, hash: h1 })))
+        .collect();
+        let base_tree = init_draft.apply(*EMPTY_TREE, &init_edits).unwrap().tree;
+        store.keep(init_draft.new);
+
+        // 2. Comprehensive mixed batch covering additions, mods, deletes, case collisions,
+        //    file/dir collisions, submodules, unusable paths, and unfetched large blobs.
+        let mixed = vec![
+            // Normal deep additions & modifications
+            rc(b"a/b/c/new.txt", Some("100644"), oid2),
+            rc(b"a/b/c/exec.sh", Some("100755"), oid2),
+            rc(b"a/b/c/sym", Some("120000"), oid2),
+            rc(b"a/b/c/mod.txt", Some("100644"), oid3),
+            // Deletions (existing + nonexistent)
+            rc(b"a/b/c/del.txt", None, ""),
+            rc(b"a/b/c/nonexistent.txt", None, ""),
+            // Case collisions: new twin vs existing, and two new twins against each other
+            rc(b"case/LOWER.txt", Some("100644"), oid2),
+            rc(b"case/lower.txt", Some("100644"), oid3),
+            rc(b"twin/foo.rs", Some("100644"), oid1),
+            rc(b"twin/FOO.rs", Some("100644"), oid2),
+            // File/dir collisions in both directions and within the same batch
+            rc(b"dir", Some("100644"), oid2),
+            rc(b"file_not_dir/sub.txt", Some("100644"), oid2),
+            rc(b"both_fd", Some("100644"), oid1),
+            rc(b"both_fd/inner", Some("100644"), oid2),
+            // Submodules: new, replacing existing file, and deleting
+            rc(b"sub_new", Some("160000"), oid1),
+            rc(b"to_sub", Some("160000"), oid2),
+            rc(b"gone_sub", None, ""),
+            // Unusable paths (non-UTF8, backslash, reserved, empty)
+            rc(b"bad\xffpath", Some("100644"), oid1),
+            rc(b"bad\\slash", Some("100644"), oid1),
+            rc(b".git/HEAD", Some("100644"), oid1),
+            rc(b"bad\xffdel", None, ""),
+            // Unfetched blob (e.g. > LARGEST)
+            rc(b"huge/file.bin", Some("100644"), unknown_oid),
+        ];
+        assert_apply_equiv(&contents, &store, base_tree, &mixed, "comprehensive_mixed");
+
+        // 3. Deleting every file in the tree (collapses back to EMPTY_TREE).
+        let delete_all: Vec<RawChange> = init_edits.keys().map(|p| rc(p.as_bytes(), None, "")).collect();
+        assert_apply_equiv(&contents, &store, base_tree, &delete_all, "delete_all_to_empty");
+
+        // 4. Randomized differential fuzzing across 50 seeds.
+        let pool_paths: &[&[u8]] = &[
+            b"d0/d1/a.txt",
+            b"d0/d1/A.txt",
+            b"d0/d1/b.txt",
+            b"d0/d2/c.txt",
+            b"d0/d2",
+            b"d0/D1/x.txt",
+            b"top",
+            b"top/nested",
+            b"sub",
+            b"bad\xffx",
+            b".git/x",
+            b"ok/deep/1/2/file.rs",
+        ];
+        let modes: &[Option<&str>] = &[None, Some("100644"), Some("100755"), Some("120000"), Some("160000")];
+        let oids = [oid1, oid2, oid3, unknown_oid];
+        for seed in 0..50u64 {
+            let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut rand = |n: usize| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s as usize) % n
+            };
+            // Build random base tree.
+            let mut d = Draft::new(&store);
+            let mut base_edits = Edits::new();
+            for _ in 0..rand(8) {
+                let p = pool_paths[rand(pool_paths.len())];
+                if let Some(u) = usable(p) {
+                    base_edits.insert(u.to_string(), Some(FileRef { kind: Kind::File, hash: h1 }));
+                }
+            }
+            let base = loop {
+                let applied = d.apply(*EMPTY_TREE, &base_edits).unwrap();
+                if applied.collisions.is_empty() {
+                    break applied.tree;
+                }
+                applied.collisions.iter().for_each(|p| _ = base_edits.remove(p));
+            };
+            store.keep(d.new);
+
+            let count = rand(18);
+            let changes: Vec<RawChange> = (0..count)
+                .map(|_| {
+                    let p = pool_paths[rand(pool_paths.len())];
+                    let m = modes[rand(modes.len())];
+                    let o = if m.is_none() { "" } else { oids[rand(oids.len())] };
+                    rc(p, m, o)
+                })
+                .collect();
+            assert_apply_equiv(&contents, &store, base, &changes, &format!("seed {seed}"));
+        }
+    }
+
+    #[test]
+    fn history_and_arrived_verify_multi_flush_and_catch_corruption() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("r.git");
+        git_out(&repo, &["init", "-q", "--bare", "-b", "main"], b"");
+
+        // 150 files + 60 commits editing 100 files each => 6,150 changes > MANY_CHANGES (5,000),
+        // exercising multiple flushes and persistent worker reuse while staying < 1s.
+        let mut child = Command::new("git")
+            .args(["-c", "gc.auto=0", "--git-dir"])
+            .arg(&repo)
+            .args(["fast-import", "--quiet", "--done"])
+            .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufWriter::new(child.stdin.take().unwrap());
+        // Include a duplicate blob shared across two paths and a submodule to verify `arrived`.
+        writeln!(out, "blob\nmark :1\ndata 11\nshared_dup\n").unwrap();
+        for c in 0..61usize {
+            let msg = format!("Commit {c:03}");
+            writeln!(out, "commit refs/heads/main\ncommitter Ann <a@example.org> {} +0000\ndata {}\n{msg}", 1_700_000_000 + c, msg.len()).unwrap();
+            if c == 0 {
+                for f in 0..150usize {
+                    let body = format!("f{f:03}-c0-{}\n", "a".repeat(120));
+                    write!(out, "M 100644 inline d{}/f{f:03}.txt\ndata {}\n{body}\n", f % 5, body.len()).unwrap();
+                }
+                writeln!(out, "M 100644 :1 shared/a.txt").unwrap();
+                writeln!(out, "M 100644 :1 shared/b.txt").unwrap();
+                writeln!(out, "M 160000 1111111111111111111111111111111111111111 sub").unwrap();
+            } else {
+                for k in 0..100usize {
+                    let f = (c * 13 + k) % 150;
+                    let body = format!("f{f:03}-c{c}-{}\n", "b".repeat(120));
+                    write!(out, "M 100644 inline d{}/f{f:03}.txt\ndata {}\n{body}\n", f % 5, body.len()).unwrap();
+                }
+            }
+            writeln!(out).unwrap();
+        }
+        out.write_all(b"done\n").unwrap();
+        drop(out);
+        assert!(child.wait().unwrap().success());
+
+        let head = git_out(&repo, &["rev-parse", "main"], b"");
+        let until = Until::new(Duration::from_secs(60), &Arc::new(AtomicBool::new(false)));
+
+        let mut store = MemoryStore::default();
+        let mut commits = Vec::new();
+        let res = history(&repo, &head, &until, false, &mut store, |store: &mut MemoryStore, new, commit| {
+            store.keep(new);
+            commits.extend(commit);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(commits.len(), 61);
+        // 150 numbered files + 2 shared duplicate files = 152 same; 1 submodule in `others`.
+        assert_eq!(res.same, 152);
+        assert_eq!(res.others, vec!["sub".to_string()]);
+        let final_tree = commits.last().unwrap().tree;
+
+        // Verify `arrived` independently catches a corrupted blob hash and an extra file in `store`.
+        let mut draft = Draft::new(&store);
+        let bad_hash = draft.put_blob(b"corrupted content".as_slice());
+        let bad_edits: Edits = BTreeMap::from([
+            ("d0/f000.txt".to_string(), Some(FileRef { kind: Kind::File, hash: bad_hash })),
+            ("extra.txt".to_string(), Some(FileRef { kind: Kind::File, hash: bad_hash })),
+        ]);
+        let corrupted_tree = draft.apply(final_tree, &bad_edits).unwrap().tree;
+        store.keep(draft.new);
+
+        let mut trees = Trees::open(&repo, &until).unwrap();
+        let last = trees.compare(None, Some(&format!("{head}^{{tree}}"))).unwrap();
+        let mut reader = Reader::open(&repo, Some(until.clone())).unwrap();
+        let check = arrived(&mut reader, &last, &store, corrupted_tree).unwrap();
+        assert_eq!(check.same, 151);
+        assert!(check.others.contains(&"d0/f000.txt".to_string()), "{check:?}");
+        assert!(check.others.contains(&"extra.txt".to_string()), "{check:?}");
+        assert!(check.others.contains(&"sub".to_string()), "{check:?}");
+
+        // Single-reader (`is_for_others = true`) path produces identical tree and `Arrived`.
+        let mut other_store = MemoryStore::default();
+        let mut other_tree = *EMPTY_TREE;
+        // Build a small repo under `MOST_CONTENTS_OF_OTHERS` (100 in cfg(test)).
+        let small = dir.path().join("small.git");
+        git_out(&small, &["init", "-q", "--bare", "-b", "main"], b"");
+        let mut small_stream = String::from("commit refs/heads/main\ncommitter Ann <a@a> 1700000000 +0000\ndata 1\nx\n");
+        for i in 0..40usize {
+            let body = format!("v{i}\n");
+            small_stream.push_str(&format!("M 100644 inline f{i:02}.txt\ndata {}\n{body}\n", body.len()));
+        }
+        small_stream.push_str("\ndone\n");
+        git_out(&small, &["fast-import", "--quiet", "--done"], small_stream.as_bytes());
+        let small_head = git_out(&small, &["rev-parse", "main"], b"");
+        let small_arrived = history(&small, &small_head, &until, true, &mut other_store, |s: &mut MemoryStore, new, commit| {
+            s.keep(new);
+            if let Some(c) = commit {
+                other_tree = c.tree;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(small_arrived, Arrived { same: 40, others: vec![] });
+        assert_ne!(other_tree, *EMPTY_TREE);
+    }
+
+    /// Counting `Source` that re-decodes stored trees on every `tree()` miss (modeling SQLite+zstd).
+    struct CountingSource {
+        encoded_trees: HashMap<Hash, Vec<u8>>,
+        blobs: HashMap<Hash, Arc<[u8]>>,
+        tree_calls: Cell<usize>,
+    }
+
+    impl CountingSource {
+        fn from_store(store: &MemoryStore) -> CountingSource {
+            let encoded_trees = store.0.trees.iter().map(|(&h, t)| (h, t.encode())).collect();
+            CountingSource { encoded_trees, blobs: store.0.blobs.clone(), tree_calls: Cell::new(0) }
+        }
+
+        fn reset(&self) {
+            self.tree_calls.set(0);
+        }
+
+        fn calls(&self) -> usize {
+            self.tree_calls.get()
+        }
+    }
+
+    impl Source for CountingSource {
+        fn tree(&self, hash: Hash) -> Result<Arc<Tree>> {
+            self.tree_calls.set(self.tree_calls.get() + 1);
+            if hash == *EMPTY_TREE {
+                return Ok(Arc::default());
+            }
+            let raw = self.encoded_trees.get(&hash).ok_or_else(|| knujia_core::objects::missing("Directory", hash))?;
+            Ok(Arc::new(Tree::decode(raw)?))
+        }
+
+        fn blob(&self, hash: Hash) -> Result<Arc<[u8]>> {
+            self.blobs.get(&hash).cloned().ok_or_else(|| knujia_core::objects::missing("File content", hash))
+        }
+    }
+
+    fn run_bench(name: &str, reps: usize, mut run: impl FnMut(usize) -> String) {
+        let mut runs = Vec::with_capacity(reps);
+        let mut note = String::new();
+        for i in 0..reps {
+            let start = Instant::now();
+            note = run(i);
+            runs.push(start.elapsed());
+        }
+        runs.sort();
+        let med = runs[runs.len() / 2];
+        let detail: Vec<String> = runs.iter().map(|d| format!("{:.2}ms", d.as_secs_f64() * 1000.0)).collect();
+        println!("{name:40} median={:>9.2}ms  runs=[{}]  {note}", med.as_secs_f64() * 1000.0, detail.join(", "));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_git_pulls_apply_and_import() {
+        let dir = TempDir::new().unwrap();
+        let until = Until::new(Duration::from_secs(3600), &Arc::new(AtomicBool::new(false)));
+        let reps = 5;
+
+        println!("\n=== Perf #53 Benchmarks (median of {reps} runs) ===");
+
+        // Build local bare remote with 50 PR refs (`refs/pull/1/head` .. `refs/pull/50/head`).
+        let pr_remote = dir.path().join("pr_remote.git");
+        git_out(&pr_remote, &["init", "-q", "--bare", "-b", "main"], b"");
+        {
+            let mut child = Command::new("git")
+                .args(["-c", "gc.auto=0", "--git-dir"])
+                .arg(&pr_remote)
+                .args(["fast-import", "--quiet", "--done"])
+                .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut out = BufWriter::new(child.stdin.take().unwrap());
+            writeln!(out, "commit refs/heads/main\nmark :1\ncommitter Ann <a@example.org> 1700000000 +0000\ndata 4\nBase\nM 100644 inline base.txt\ndata 5\nbase\n\n").unwrap();
+            for n in 1..=50u32 {
+                let msg = format!("PR {n}");
+                let body = format!("pr body {n}\n");
+                write!(
+                    out,
+                    "commit refs/pull/{n}/head\ncommitter Ann <a@example.org> {} +0000\ndata {}\n{msg}\nfrom :1\nM 100644 inline pr_{n}.txt\ndata {}\n{body}\n\n",
+                    1_700_000_000 + n,
+                    msg.len(),
+                    body.len()
+                )
+                .unwrap();
+            }
+            out.write_all(b"done\n").unwrap();
+            drop(out);
+            assert!(child.wait().unwrap().success());
+        }
+        let pr_from = pr_remote.to_str().unwrap().to_string();
+
+        // 1. mirror_pulls_50_local_prs
+        {
+            let prs_50: Vec<u32> = (1..=50).collect();
+            let mirrors: Vec<Mirror> = (0..reps).map(|i| Mirror::open(&dir.path().join(format!("m50_{i}.git")), "main", None).unwrap()).collect();
+            run_bench("mirror_pulls_50_local_prs", reps, |i| {
+                let got = mirrors[i].pulls(&pr_from, &prs_50).unwrap();
+                assert_eq!(got.len(), 50);
+                format!("found={}", got.len())
+            });
+        }
+
+        // 2. mirror_pulls_30_with_5_missing
+        {
+            let mut prs_30: Vec<u32> = (1..=25).collect();
+            prs_30.extend([901, 902, 903, 904, 905]);
+            let mirrors: Vec<Mirror> = (0..reps).map(|i| Mirror::open(&dir.path().join(format!("m30_{i}.git")), "main", None).unwrap()).collect();
+            run_bench("mirror_pulls_30_with_5_missing", reps, |i| {
+                let got = mirrors[i].pulls(&pr_from, &prs_30).unwrap();
+                assert_eq!(got.len(), 25);
+                format!("found={}", got.len())
+            });
+        }
+
+        // 3 & 4. contents_apply_unseen_5000_deletes & contents_apply_unseen_5000_adds
+        {
+            let dummy_repo = dir.path().join("apply_dummy.git");
+            git_out(&dummy_repo, &["init", "-q", "--bare", "-b", "main"], b"");
+            let mut contents = Contents::open(&dummy_repo, &until, false).unwrap();
+            let mut store = MemoryStore::default();
+            let oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let h = Hash::of(b"file-content");
+            store.0.blobs.insert(h, Arc::from(b"file-content".as_slice()));
+            contents.known.insert(oid.to_string(), h);
+
+            // 5,000 files at depth 4: l0_{a}/l1_{b}/l2_{c}/f_{d}.txt (5 * 5 * 8 * 25 = 5,000; 1 + 5 + 25 + 200 = 231 unique trees).
+            let mut paths = Vec::with_capacity(5_000);
+            for a in 0..5 {
+                for b in 0..5 {
+                    for c in 0..8 {
+                        for d in 0..25 {
+                            paths.push(format!("l0_{a}/l1_{b}/l2_{c}/f_{d:02}.txt"));
+                        }
+                    }
+                }
+            }
+            assert_eq!(paths.len(), 5_000);
+            let mut draft = Draft::new(&store);
+            let all_edits: Edits = paths.iter().map(|p| (p.clone(), Some(FileRef { kind: Kind::File, hash: h }))).collect();
+            let full_tree = draft.apply(*EMPTY_TREE, &all_edits).unwrap().tree;
+            store.keep(draft.new);
+            let counting = CountingSource::from_store(&store);
+
+            let del_changes: Vec<RawChange> = paths.iter().map(|p| RawChange { path: p.as_bytes().to_vec(), mode: None, object: String::new() }).collect();
+            let add_changes: Vec<RawChange> = paths.iter().map(|p| RawChange { path: p.as_bytes().to_vec(), mode: Some("100644".into()), object: oid.into() }).collect();
+
+            run_bench("contents_apply_unseen_5000_deletes", reps, |_| {
+                counting.reset();
+                let mut d = Draft::new(&counting);
+                let step = contents.apply(&mut d, full_tree, &del_changes, true).unwrap();
+                assert_eq!(step.tree, *EMPTY_TREE);
+                assert!(step.unseen.is_empty());
+                format!("source.tree()={}", counting.calls())
+            });
+
+            run_bench("contents_apply_unseen_5000_adds", reps, |_| {
+                counting.reset();
+                let mut d = Draft::new(&counting);
+                let step = contents.apply(&mut d, *EMPTY_TREE, &add_changes, true).unwrap();
+                assert_eq!(step.tree, full_tree);
+                assert!(step.unseen.is_empty());
+                format!("source.tree()={}", counting.calls())
+            });
+        }
+
+        // 5. import_history_2000_files_100_commits & import_arrived_2000_files (~16 MiB, 100 commits, 3 flushes)
+        {
+            let imp_repo = dir.path().join("import_2000.git");
+            git_out(&imp_repo, &["init", "-q", "--bare", "-b", "main"], b"");
+            {
+                let mut child = Command::new("git")
+                    .args(["-c", "gc.auto=0", "--git-dir"])
+                    .arg(&imp_repo)
+                    .args(["fast-import", "--quiet", "--done"])
+                    .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut out = BufWriter::with_capacity(1 << 20, child.stdin.take().unwrap());
+                // 2,000 files * ~8 KiB = ~16 MiB; 100 commits with 150 edits each => 16,850 changes (multiple MANY_CHANGES flushes).
+                let pad = "0123456789abcdef".repeat(512); // 8,192 bytes
+                for c in 0..100usize {
+                    let msg = format!("Step {c:03}");
+                    writeln!(out, "commit refs/heads/main\ncommitter Ann <a@example.org> {} +0000\ndata {}\n{msg}", 1_700_000_000 + c, msg.len()).unwrap();
+                    if c == 0 {
+                        for f in 0..2_000usize {
+                            let body = format!("file {f:04} commit 0\n{pad}");
+                            write!(out, "M 100644 inline d{:02}/f{f:04}.txt\ndata {}\n{body}\n", f % 20, body.len()).unwrap();
+                        }
+                    } else {
+                        for k in 0..150usize {
+                            let f = (c * 97 + k * 13) % 2_000;
+                            let body = format!("file {f:04} commit {c:03} edit {k:03}\n{}", &pad[..1024]);
+                            write!(out, "M 100644 inline d{:02}/f{f:04}.txt\ndata {}\n{body}\n", f % 20, body.len()).unwrap();
+                        }
+                    }
+                    writeln!(out).unwrap();
+                }
+                out.write_all(b"done\n").unwrap();
+                drop(out);
+                assert!(child.wait().unwrap().success());
+            }
+            let head = git_out(&imp_repo, &["rev-parse", "main"], b"");
+
+            let mut final_store = MemoryStore::default();
+            let mut final_tree = *EMPTY_TREE;
+            run_bench("import_history_2000_files_100_commits", reps, |_| {
+                let mut store = MemoryStore::default();
+                let mut count = 0usize;
+                let mut tree = *EMPTY_TREE;
+                let res = history(&imp_repo, &head, &until, false, &mut store, |s: &mut MemoryStore, new, commit| {
+                    s.keep(new);
+                    if let Some(c) = commit {
+                        count += 1;
+                        tree = c.tree;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(count, 100);
+                assert_eq!(res.same, 2_000);
+                assert!(res.others.is_empty());
+                final_store = store;
+                final_tree = tree;
+                format!("same={}", res.same)
+            });
+
+            let mut trees = Trees::open(&imp_repo, &until).unwrap();
+            let last = trees.compare(None, Some(&format!("{head}^{{tree}}"))).unwrap();
+            assert_eq!(last.len(), 2_000);
+            run_bench("import_arrived_2000_files", reps, |_| {
+                let mut reader = Reader::open(&imp_repo, Some(until.clone())).unwrap();
+                let res = arrived(&mut reader, &last, &final_store, final_tree).unwrap();
+                assert_eq!(res.same, 2_000);
+                assert!(res.others.is_empty());
+                format!("same={}", res.same)
+            });
+        }
     }
 }
