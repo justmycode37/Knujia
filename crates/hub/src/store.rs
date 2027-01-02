@@ -136,6 +136,7 @@ fn compress_with(compressor: &mut Compressor<'static>, probe: &mut Vec<u8>, data
     Ok(if small.len() < data.len() / 10 * 9 { small } else { data.into() })
 }
 
+#[cfg(test)]
 fn compress(data: &[u8]) -> Result<Vec<u8>> {
     CompressWorker::new().compress(data)
 }
@@ -269,9 +270,14 @@ impl View<'_> {
         for (hash, tree) in new.trees {
             if self.has(hash, true)? { packed.known.push((hash, true)) } else { todo.push((hash, true, tree.encode().into())) }
         }
-        let pack = |(hash, is_tree, data): (Hash, bool, Arc<[u8]>)| Ok((hash, is_tree, data.len(), compress(&data)?));
+        let pack_one = |worker: &mut CompressWorker, (hash, is_tree, data): (Hash, bool, Arc<[u8]>)| Ok((hash, is_tree, data.len(), worker.compress(&data)?));
         // Handing out the work costs more than a few small files.
-        packed.new = if todo.len() < 32 && todo.iter().map(|(.., data)| data.len()).sum::<usize>() < 1 << 20 { todo.into_iter().map(pack).collect::<Result<_>>()? } else { todo.into_par_iter().map(pack).collect::<Result<_>>()? };
+        packed.new = if todo.len() < 32 && todo.iter().map(|(.., data)| data.len()).sum::<usize>() < 1 << 20 {
+            let mut worker = CompressWorker::new();
+            todo.into_iter().map(|item| pack_one(&mut worker, item)).collect::<Result<_>>()?
+        } else {
+            todo.into_par_iter().map_init(CompressWorker::new, pack_one).collect::<Result<_>>()?
+        };
         for (hash, (size, name)) in new.in_git {
             if self.has(hash, false)? { packed.known.push((hash, false)) } else { packed.new.push((hash, false, size, [IN_GIT, name.as_bytes()].concat())) }
         }
