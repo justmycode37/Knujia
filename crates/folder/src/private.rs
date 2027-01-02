@@ -25,7 +25,147 @@ const MOST: u64 = 64 << 20;
 
 /// For something that isn't read anyway.
 pub fn is_secret(dir: BorrowedFd, name: &str) -> bool {
-    paths::is_secret(name) || matches!(disk::read(dir, name), Ok(Some((_, data))) if paths::is_private_key(name, &data))
+    paths::is_secret(name) || is_private_key_file(dir, name)
+}
+
+const KEY_START: &[u8] = b"-----BEGIN ";
+const KEY_END: &[u8; 16] = b"PRIVATE KEY-----";
+
+/// Checks whether `name` in `dir` holds a private key without reading or hashing the whole file.
+fn is_private_key_file(dir: BorrowedFd, name: &str) -> bool {
+    if paths::can_hold_keys(name) {
+        is_private_key_stream(dir, name)
+    } else {
+        is_private_key_first_line(dir, name)
+    }
+}
+
+/// Maintains the last `N` bytes pushed into a fixed-size sliding window.
+fn push_window<const N: usize>(buf: &mut [u8; N], len: &mut usize, bytes: &[u8]) {
+    if bytes.len() >= N {
+        buf.copy_from_slice(&bytes[bytes.len() - N..]);
+        *len = N;
+        return;
+    }
+    let drop = (*len + bytes.len()).saturating_sub(N);
+    if drop > 0 {
+        buf.copy_within(drop..*len, 0);
+        *len -= drop;
+    }
+    buf[*len..*len + bytes.len()].copy_from_slice(bytes);
+    *len += bytes.len();
+}
+
+/// Horspool scan for `KEY_END`, skipping 16 bytes at a time over ordinary base64 text.
+fn contains_key_end(haystack: &[u8]) -> bool {
+    const SHIFT: [u8; 256] = {
+        let mut table = [16u8; 256];
+        let mut i = 0;
+        while i < 15 {
+            table[KEY_END[i] as usize] = (15 - i) as u8;
+            i += 1;
+        }
+        table
+    };
+    if haystack.len() < KEY_END.len() {
+        return false;
+    }
+    let last = haystack.len() - KEY_END.len();
+    let mut i = 0;
+    while i <= last {
+        let tail = haystack[i + 15];
+        if tail == b'-' && &haystack[i..i + 16] == KEY_END {
+            return true;
+        }
+        i += SHIFT[tail as usize] as usize;
+    }
+    false
+}
+
+/// Streams a `.pem`/`.key`/`.p8` file in 64 KiB stack chunks looking for `PRIVATE KEY-----`.
+fn is_private_key_stream(dir: BorrowedFd, name: &str) -> bool {
+    const OVERLAP: usize = KEY_END.len() - 1;
+    let mut buf = [0u8; 65536];
+    let mut tail = [0u8; OVERLAP];
+    let mut tail_len = 0usize;
+    let mut found = false;
+    let res = disk::read_chunks(dir, name, &mut buf, |chunk| {
+        if tail_len > 0 {
+            let take = chunk.len().min(OVERLAP);
+            let mut bridge = [0u8; OVERLAP * 2];
+            bridge[..tail_len].copy_from_slice(&tail[..tail_len]);
+            bridge[tail_len..tail_len + take].copy_from_slice(&chunk[..take]);
+            if contains_key_end(&bridge[..tail_len + take]) {
+                found = true;
+                return false;
+            }
+        }
+        if contains_key_end(chunk) {
+            found = true;
+            return false;
+        }
+        push_window(&mut tail, &mut tail_len, chunk);
+        true
+    });
+    res.is_ok_and(|kind| kind.is_some()) && found
+}
+
+/// Streams only the leading whitespace and first line of a non-key-extension file, exiting on the
+/// first chunk for almost all files.
+fn is_private_key_first_line(dir: BorrowedFd, name: &str) -> bool {
+    let mut buf = [0u8; 4096];
+    let mut started = false;
+    let mut matched = 0usize;
+    let mut failed = false;
+    let mut committed = [0u8; 16];
+    let mut committed_len = 0usize;
+    let mut ws = [0u8; 16];
+    let mut ws_len = 0usize;
+
+    let res = disk::read_chunks(dir, name, &mut buf, |mut chunk| {
+        if !started {
+            chunk = chunk.trim_ascii_start();
+            if chunk.is_empty() {
+                return true;
+            }
+            started = true;
+        }
+        if matched < KEY_START.len() {
+            let take = chunk.len().min(KEY_START.len() - matched);
+            if chunk[..take] != KEY_START[matched..matched + take] {
+                failed = true;
+                return false;
+            }
+            matched += take;
+            chunk = &chunk[take..];
+            if matched < KEY_START.len() || chunk.is_empty() {
+                return true;
+            }
+        }
+        let line_end = chunk.iter().position(|&b| b == b'\n');
+        let part = match line_end {
+            Some(i) => &chunk[..i],
+            None => chunk,
+        };
+        let trimmed = part.trim_ascii_end();
+        if trimmed.is_empty() {
+            push_window(&mut ws, &mut ws_len, part);
+        } else {
+            if trimmed.len() >= KEY_END.len() {
+                push_window(&mut committed, &mut committed_len, trimmed);
+            } else {
+                if ws_len > 0 {
+                    push_window(&mut committed, &mut committed_len, &ws[..ws_len]);
+                }
+                push_window(&mut committed, &mut committed_len, trimmed);
+            }
+            ws_len = 0;
+            push_window(&mut ws, &mut ws_len, &part[trimmed.len()..]);
+        }
+        line_end.is_none()
+    });
+
+    res.is_ok_and(|kind| kind.is_some()) && !failed && matched == KEY_START.len() && committed_len == KEY_END.len() && &committed == KEY_END
 }
 
 /// The paths in the list, under what `is_listed` looks for. What the project has and this computer can't
@@ -227,6 +367,11 @@ mod tests {
             ("begin_ws_eof.txt", b"-----BEGIN    \t\r".to_vec()),
             ("double_space.txt", b"-----BEGIN  PRIVATE KEY-----".to_vec()),
             ("only_ws.txt", vec![b' '; 10_000]),
+            // Chunk-boundary (4096) straddling for first-line streaming.
+            ("chunk_split_start.txt", [vec![b' '; 4091], b"-----BEGIN PRIVATE KEY-----\n".to_vec()].concat()),
+            ("chunk_exact_start.txt", [vec![b' '; 4085], b"-----BEGIN PRIVATE KEY-----".to_vec()].concat()),
+            ("chunk_split_space.txt", [b"-----BEGIN ".as_slice(), &vec![b'A'; 4078], b"PRIVATE KEY-----\n".as_slice()].concat()),
+            ("chunk_split_crlf.txt", [b"-----BEGIN ".as_slice(), &vec![b'A'; 4068], b"PRIVATE KEY-----\r\n".as_slice()].concat()),
             // Large 8 MiB non-key and large 8 MiB key file.
             ("large_8mb_plain.bin", b"0123456789abcdef".repeat(512 * 1024)),
             ("large_8mb_key.txt", [b"  \n-----BEGIN RSA PRIVATE KEY-----\n".as_slice(), &vec![b'A'; 8 * 1024 * 1024]].concat()),
@@ -289,6 +434,7 @@ mod tests {
             "crlf_key.txt", "leading_ws_key.txt", "leading_vtab.txt", "inner_vtab.txt", "trailing_ws_long_ok.txt",
             "trailing_ws_long_bad.txt", "long_first_line_ok.txt", "long_first_line_bad.txt", "tab_in_end.txt",
             "short_end.txt", "begin_only.txt", "begin_ws_eof.txt", "double_space.txt", "only_ws.txt",
+            "chunk_split_start.txt", "chunk_exact_start.txt", "chunk_split_space.txt", "chunk_split_crlf.txt",
             "large_8mb_plain.bin", "large_8mb_key.txt", ".env", ".env.local", "id_rsa", "bundle.p12",
             "README", "readme", "empty.pem", "no_key.pem", "mid_key.pem", "dashes.key", "almost.p8",
             "upper.PEM", "mixed.Key", "upper.P8", "over_max_plain.txt", "over_max_key.pem",

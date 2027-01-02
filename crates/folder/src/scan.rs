@@ -77,7 +77,8 @@ pub fn look(root: impl AsFd, known: &Dir, dirty: &Dirty, private: &HashMap<Strin
 /// Whether a program says of this directory that it can make everything in it again, as cargo, pytest,
 /// ruff and many others do: https://bford.info/cachedir
 fn is_cache(dir: BorrowedFd) -> bool {
-    disk::read(dir, "CACHEDIR.TAG").is_ok_and(|tag| tag.is_some_and(|(_, text)| text.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")))
+    const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    disk::read_prefix(dir, "CACHEDIR.TAG", TAG.len()).is_ok_and(|tag| tag.is_some_and(|(_, text)| text.starts_with(TAG)))
 }
 
 /// Whether a scan would pass over a new file.
@@ -130,7 +131,7 @@ impl Look<'_> {
         let ignored = ignored || !path.is_empty() && list.iter().any(|(name, ..)| name == b"CACHEDIR.TAG") && is_cache(dir);
         let mut ignore = Cow::Borrowed(ignore);
         if !ignored && list.iter().any(|(name, what, _)| name == b".gitignore" && matches!(what, What::File(kind) if *kind != Kind::Link)) {
-            match disk::read(dir, ".gitignore") {
+            match disk::read_raw(dir, ".gitignore") {
                 Ok(Some((_, rules))) => {
                     ignore = Cow::Owned(ignore.with(path, &rules));
                     if ignore.is_cut {
