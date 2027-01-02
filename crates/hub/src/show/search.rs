@@ -179,26 +179,53 @@ fn ascii_lower_cow(text: &str) -> Cow<'_, str> {
     if !text.as_bytes().iter().any(u8::is_ascii_uppercase) { Cow::Borrowed(text) } else { Cow::Owned(text.to_ascii_lowercase()) }
 }
 
-/// The 1-based `one_based`-th line of `text`, matching `str::lines().nth(one_based - 1)`.
-fn nth_line(text: &str, one_based: usize) -> &str {
-    let bytes = text.as_bytes();
+thread_local! {
+    /// Thread-local scratch buffer for ASCII lowercasing in `in_file` to avoid per-file 100 KiB allocations.
+    static LOWER_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Maximum `LOWER_BUF` capacity kept across calls so a single large file never pins thread memory.
+const MAX_SCRATCH_CAP: usize = 256 << 10;
+
+/// Copies `src` into `dst` with ASCII uppercase lowercased in one pass; returns whether all bytes are ASCII.
+fn copy_ascii_lower(src: &[u8], dst: &mut Vec<u8>) -> bool {
+    dst.resize(src.len(), 0);
+    let (src_chunks, src_rem) = src.as_chunks::<32>();
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<32>();
+    let mut high = 0u8;
+    for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        for i in 0..32 {
+            let b = sc[i];
+            high |= b;
+            dc[i] = b | (u8::from(b.wrapping_sub(b'A') < 26) << 5);
+        }
+    }
+    for (&b, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        high |= b;
+        *d = b | (u8::from(b.wrapping_sub(b'A') < 26) << 5);
+    }
+    high < 0x80
+}
+
+/// The 1-based `one_based`-th line of `bytes`, matching `readable(bytes).lines().nth(one_based - 1)`.
+fn nth_line_bytes(bytes: &[u8], one_based: usize) -> &[u8] {
     let start = if one_based <= 1 {
         0
     } else {
         match memchr::memchr_iter(b'\n', bytes).nth(one_based - 2) {
             Some(nl) => nl + 1,
-            None => return "",
+            None => return b"",
         }
     };
     if start >= bytes.len() {
-        return "";
+        return b"";
     }
     match memchr::memchr(b'\n', &bytes[start..]) {
         Some(off) => {
-            let line = &text[start..start + off];
-            line.strip_suffix('\r').unwrap_or(line)
+            let line = &bytes[start..start + off];
+            line.strip_suffix(b"\r").unwrap_or(line)
         }
-        None => &text[start..],
+        None => &bytes[start..],
     }
 }
 
@@ -257,59 +284,24 @@ fn in_best(versions: &Versions, f: &File, wanted: &Wanted, score: f64, lines: &[
         }
     }
     let name = knujia_code::at(symbols, lines[0]).map_or(String::new(), |s| format!(" {}", call(s)));
-    let text = f.str();
-    let line = nth_line(&text, lines[0]);
+    let line = readable(nth_line_bytes(&f.text, lines[0]));
     let others = if lines.len() > 1 { format!(" (also {})", some(&lines[1..], 6)) } else { String::new() };
     let place = format!("{}{name}", f.path);
-    hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(line)), place, line: format!("{lead}:{}{name}: `{}`{others}", lines[0], excerpt(line, wanted, 100)) });
+    hits.push(Hit { score: score * aside(is_test(&f.path, name.trim()) || is_import(&line)), place, line: format!("{lead}:{}{name}: `{}`{others}", lines[0], excerpt(&line, wanted, 100)) });
     hits
 }
 
 /// How far apart words can be and still be about the same.
 const NEAR: usize = 5;
 
-/// How well a file fits, and the lines for it, the best first.
-fn in_file(f: &File, wanted: &Wanted) -> Option<(f64, Vec<usize>)> {
-    let text = f.str();
-    let bytes = text.as_bytes();
-    if let Some(finder) = &wanted.exact_finder {
-        let (mut pos, mut cur_line) = (0usize, 1usize);
-        let mut lines: Vec<usize> = vec![];
-        for at in finder.find_iter(bytes).take(500) {
-            if at > pos {
-                cur_line += memchr::memchr_iter(b'\n', &bytes[pos..at]).count();
-                pos = at;
-            }
-            if lines.last() != Some(&cur_line) {
-                lines.push(cur_line);
-            }
-        }
-        return (!lines.is_empty()).then(|| (10.0 + lines.len().min(20) as f64 / 20.0, lines));
-    }
-    if wanted.words.is_empty() {
-        return None;
-    }
-    // The same places in small letters. Only ASCII, so that they stay where they are.
-    let small = ascii_lower_cow(&text);
-    let in_path = weight(&f.path, wanted);
-    // Single-word queries score every hit line identically, so the earliest occurrence always wins.
-    if let [only] = wanted.words.as_slice() {
-        if let Some(at) = occurrences(&text, &small, &only.finder).next() {
-            let line = 1 + memchr::memchr_iter(b'\n', &bytes[..at]).count();
-            return Some((only.weight + only.weight * 0.3 + in_path * 0.5, vec![line]));
-        }
-        return (in_path > 0.0).then(|| (in_path * 0.8, vec![1]));
-    }
-    let mut hits: Vec<(usize, u32)> = vec![];
-    for (i, w) in wanted.words.iter().enumerate() {
-        let bit = 1u32 << i;
-        hits.extend(occurrences(&text, &small, &w.finder).take(500).map(|at| (at, bit)));
-    }
+/// Converts byte-offset hits `(at, bit)` into deduplicated `(line, bits)` and returns the best line score.
+fn score_hits(bytes: &[u8], mut hits: Vec<(usize, u32)>, needs_sort: bool, in_path: f64, wanted: &Wanted) -> Option<(f64, Vec<usize>)> {
     if hits.is_empty() {
         return (in_path > 0.0).then(|| (in_path * 0.8, vec![1]));
     }
-    // Sort by byte offset so a single monotonic `memchr('\n')` pass converts all offsets to lines in place.
-    hits.sort_by_key(|&(at, _)| at);
+    if needs_sort {
+        hits.sort_by_key(|&(at, _)| at);
+    }
     let (mut pos, mut cur_line, mut out_len) = (0usize, 1usize, 0usize);
     for idx in 0..hits.len() {
         let (at, bit) = hits[idx];
@@ -376,6 +368,103 @@ fn in_file(f: &File, wanted: &Wanted) -> Option<(f64, Vec<usize>)> {
     }
     let (score, line) = best.or_else(|| (in_path > 0.0).then_some((in_path * 0.8, 1)))?;
     Some((score, vec![line]))
+}
+
+/// How well a file fits, and the lines for it, the best first.
+fn in_file(f: &File, wanted: &Wanted) -> Option<(f64, Vec<usize>)> {
+    if let Some(finder) = &wanted.exact_finder {
+        // Any valid UTF-8 needle without U+FFFD matches the exact same lines in raw bytes as in lossy UTF-8.
+        let lossy = wanted.exact.as_ref().is_some_and(|s| s.contains('\u{fffd}'));
+        let owned = lossy.then(|| f.str());
+        let bytes = owned.as_deref().map_or(&*f.text, str::as_bytes);
+        let (mut pos, mut cur_line) = (0usize, 1usize);
+        let mut lines: Vec<usize> = vec![];
+        for at in finder.find_iter(bytes).take(500) {
+            if at > pos {
+                cur_line += memchr::memchr_iter(b'\n', &bytes[pos..at]).count();
+                pos = at;
+            }
+            if lines.last() != Some(&cur_line) {
+                lines.push(cur_line);
+            }
+        }
+        return (!lines.is_empty()).then(|| (10.0 + lines.len().min(20) as f64 / 20.0, lines));
+    }
+    if wanted.words.is_empty() {
+        return None;
+    }
+    let in_path = weight(&f.path, wanted);
+    // Single-pass ASCII validation + lowercasing into a thread-local scratch buffer skips `from_utf8` and heap churn.
+    let ascii_res = LOWER_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let all_ascii = copy_ascii_lower(&f.text, &mut buf);
+        let out = if all_ascii {
+            let res = if let [only] = wanted.words.as_slice() {
+                if let Some(at) = only.finder.find_iter(&buf).find(|&at| is_word_start_ascii(&f.text, at)) {
+                    let line = 1 + memchr::memchr_iter(b'\n', &buf[..at]).count();
+                    Some((only.weight + only.weight * 0.3 + in_path * 0.5, vec![line]))
+                } else {
+                    (in_path > 0.0).then(|| (in_path * 0.8, vec![1]))
+                }
+            } else {
+                let mut hits: Vec<(usize, u32)> = vec![];
+                let mut matched_words = 0usize;
+                for (i, w) in wanted.words.iter().enumerate() {
+                    let before = hits.len();
+                    let bit = 1u32 << i;
+                    hits.extend(w.finder.find_iter(&buf).filter(|&at| is_word_start_ascii(&f.text, at)).take(500).map(|at| (at, bit)));
+                    if hits.len() > before {
+                        matched_words += 1;
+                    }
+                }
+                score_hits(&buf, hits, matched_words > 1, in_path, wanted)
+            };
+            Some(res)
+        } else {
+            None
+        };
+        if buf.capacity() > MAX_SCRATCH_CAP {
+            *buf = Vec::new();
+        }
+        out
+    });
+    if let Some(res) = ascii_res {
+        return res;
+    }
+    let text = f.str();
+    let bytes = text.as_bytes();
+    let small = ascii_lower_cow(&text);
+    if let [only] = wanted.words.as_slice() {
+        if let Some(at) = occurrences(&text, &small, &only.finder).next() {
+            let line = 1 + memchr::memchr_iter(b'\n', &bytes[..at]).count();
+            return Some((only.weight + only.weight * 0.3 + in_path * 0.5, vec![line]));
+        }
+        return (in_path > 0.0).then(|| (in_path * 0.8, vec![1]));
+    }
+    let mut hits: Vec<(usize, u32)> = vec![];
+    let mut matched_words = 0usize;
+    for (i, w) in wanted.words.iter().enumerate() {
+        let before = hits.len();
+        let bit = 1u32 << i;
+        hits.extend(occurrences(&text, &small, &w.finder).take(500).map(|at| (at, bit)));
+        if hits.len() > before {
+            matched_words += 1;
+        }
+    }
+    score_hits(bytes, hits, matched_words > 1, in_path, wanted)
+}
+
+/// Fast word-start check when `bytes` is known to be all ASCII.
+#[inline]
+fn is_word_start_ascii(bytes: &[u8], at: usize) -> bool {
+    if at == 0 {
+        return true;
+    }
+    let prev = bytes[at - 1];
+    if !prev.is_ascii_alphanumeric() || prev.is_ascii_digit() {
+        return true;
+    }
+    prev.is_ascii_lowercase() && bytes.get(at).is_some_and(u8::is_ascii_uppercase)
 }
 
 /// Whether byte offset `at` starts a word (or camelCase / post-digit subword) in `text`.
@@ -531,16 +620,40 @@ struct GoneScan<'a> {
     seen: HashMap<Hash, (u64, u8)>,
     /// Local lock-free cache of trees touched during this walk.
     trees: HashMap<Hash, Arc<Tree>>,
+    /// Most recently accessed root tree, reused across files in the same commit.
+    last_root: Option<(Hash, Arc<Tree>)>,
 }
 
 impl<'a> GoneScan<'a> {
     fn new(name: &'a str) -> GoneScan<'a> {
-        GoneScan { name, finder: memmem::Finder::new(name.as_bytes()), left: MOST_BYTES * 16, seen: HashMap::new(), trees: HashMap::new() }
+        GoneScan { name, finder: memmem::Finder::new(name.as_bytes()), left: MOST_BYTES * 16, seen: HashMap::new(), trees: HashMap::new(), last_root: None }
     }
 
     fn find_file(&mut self, view: &View, tree: Hash, path: &str) -> Result<Option<FileRef>> {
-        let mut at = tree;
         let mut parts = path.split('/').peekable();
+        let Some(first) = parts.next() else { return Ok(None) };
+        let root_node = if let Some((h, t)) = &self.last_root
+            && *h == tree
+        {
+            t.get(first)
+        } else {
+            let t = match self.trees.get(&tree) {
+                Some(t) => t.clone(),
+                None => {
+                    let t = view.tree(tree)?;
+                    self.trees.insert(tree, t.clone());
+                    t
+                }
+            };
+            let node = t.get(first);
+            self.last_root = Some((tree, t));
+            node
+        };
+        let mut at = match (root_node, parts.peek()) {
+            (Some(Node::File(file)), None) => return Ok(Some(file)),
+            (Some(Node::Dir(hash)), Some(_)) => hash,
+            _ => return Ok(None),
+        };
         while let Some(part) = parts.next() {
             let dir = match self.trees.get(&at) {
                 Some(t) => t,
@@ -994,10 +1107,25 @@ mod tests {
     }
 
     #[test]
-    fn nth_line_matches_str_lines_across_line_endings() {
-        for text in ["", "\n", "\r", "\r\n", "a", "a\n", "a\r", "a\r\n", "a\nb\nc", "a\r\nb\r\nc\r", "a\rb\n\nc\r\n"] {
+    fn nth_line_bytes_matches_str_lines_across_line_endings_and_invalid_utf8() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\r",
+            b"\r\n",
+            b"a",
+            b"a\n",
+            b"a\r",
+            b"a\r\n",
+            b"a\nb\nc",
+            b"a\r\nb\r\nc\r",
+            b"a\rb\n\nc\r\n",
+            b"gr\xfc\xdfe\r\nsecond\xffline\nbare\r",
+        ];
+        for &bytes in cases {
+            let full = readable(bytes);
             for n in 1..=6 {
-                assert_eq!(nth_line(text, n), text.lines().nth(n - 1).unwrap_or_default(), "text={text:?} n={n}");
+                assert_eq!(readable(nth_line_bytes(bytes, n)), full.lines().nth(n - 1).unwrap_or_default(), "bytes={bytes:?} n={n}");
             }
         }
     }
@@ -1110,6 +1238,11 @@ mod tests {
             "}\n",
         );
 
+        let invalid_utf8 = File {
+            path: "src/latin.rs".into(),
+            hash: Hash::of(b"gr\xfc\xdfe search\r\npub fn parseSearchQuery() {}\n"),
+            text: b"gr\xfc\xdfe search\r\npub fn parseSearchQuery() {}\n".as_slice().into(),
+        };
         let files = [
             make_file("src/search_engine.rs", src),
             make_file("src/crlf_file.rs", &src.replace('\n', "\r\n")),
@@ -1118,6 +1251,7 @@ mod tests {
             make_file("src/path_only_match.rs", "pub fn unrelated() {}\n"),
             make_file("src/unicode_café.rs", "/// Handles café and über requests.\npub fn café_handler() { let aÜ = 1; let büber = 2; }\n"),
             make_file("src/many_hits.rs", &(0..650).map(|i| format!("let hit_word = {i}; // repeat hit_word\n")).collect::<String>()),
+            invalid_utf8,
         ];
 
         let queries: &[(&[(&str, f64)], Option<&str>)] = &[
@@ -1132,6 +1266,7 @@ mod tests {
             (&[("import", 2.0), ("hashmap", 3.0)], None),
             (&[("parse", 2.0), ("search", 2.0)], Some("parseSearchQuery")),
             (&[("hit", 2.0)], Some("hit_word")),
+            (&[("search", 2.0)], Some("gr\u{fffd}\u{fffd}e")),
             (&[("missing", 3.0)], Some("does_not_exist_anywhere")),
             (&[], None),
         ];
