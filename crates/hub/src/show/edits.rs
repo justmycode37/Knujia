@@ -3,14 +3,13 @@
 use super::*;
 use crate::near::called;
 use knujia_code::Change as What;
-use knujia_core::diff::{hunks, lines};
+use knujia_core::diff::{Hunk, hunks, lines};
 use knujia_core::merge::{has_markers, renames};
 use knujia_core::objects::{Delta, FileRef, Kind as FileKind, portion};
 use knujia_core::paths::leading;
 use knujia_core::sealed::names;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::ops::Range;
 
 /// One edited file.
 pub struct Edit {
@@ -65,9 +64,16 @@ fn in_words_from(source: &dyn Source, versions: Option<&Versions>, edits: &[Edit
         [e.before, e.after].iter().flatten().try_fold(0, |sum, file| Ok(sum + source.size(file.hash)?))
     };
     let one = |(e, [a, b]): (&Edit, [Option<Arc<[u8]>>; 2])| {
-        let from = e.from.as_ref().map_or(String::new(), |from| format!(", was {from}"));
-        let words = if is_same(e) { String::new() } else { format!(": {}", words(versions, &e.path, e.raw_hashes(), a.as_deref(), b.as_deref())) };
-        format!("{}{from}{words}", leading(&e.path))
+        let mut line = leading(&e.path);
+        if let Some(from) = &e.from {
+            line.push_str(", was ");
+            line.push_str(from);
+        }
+        if !is_same(e) {
+            line.push_str(": ");
+            line.push_str(&words(versions, &e.path, e.raw_hashes(), a.as_deref(), b.as_deref()));
+        }
+        line
     };
     let (mut left, mut all) = (edits, Vec::with_capacity(edits.len()));
     while !left.is_empty() {
@@ -150,60 +156,132 @@ impl Edit {
             return Ok((words(None, &self.path, [None, None], Some(&old), Some(&new)), None));
         }
         let (a, b) = (lines(&old), lines(&new));
-        // What to show: at each line, which ones are gone before it, and whether it is new.
-        let mut shown: BTreeMap<usize, (Range<usize>, bool)> = BTreeMap::new();
-        for h in hunks(&a, &b) {
-            for n in h.b.start.saturating_sub(AROUND)..(h.b.end + AROUND).min(b.len()) {
-                shown.entry(n + 1).or_default().1 |= h.b.contains(&n);
-            }
-            shown.entry(h.b.start + 1).or_default().0 = h.a;
+        let hunks = hunks(&a, &b);
+        if hunks.is_empty() {
+            return Ok((String::new(), None));
         }
-        let from = |n: usize| shown.range(n..).take_while(|(n, _)| *n <= wanted.end());
-        let change = |n: usize| from(n).find(|(_, (gone, is_new))| *is_new || !gone.is_empty()).map(|(n, _)| *n);
+        let end_wanted = *wanted.end();
+        let change = |n: usize| -> Option<usize> {
+            let idx = hunks.partition_point(|h| hunk_change_end(h) < n);
+            let h = hunks.get(idx)?;
+            let at = (h.b.start + 1).max(n);
+            (at <= end_wanted).then_some(at)
+        };
         // Where to begin, so that the next change comes with what is around it.
         let begin = |n: usize| change(n).map(|at| at.saturating_sub(AROUND).max(n));
         let Some(first) = begin(*wanted.start()) else { return Ok((String::new(), None)) };
-        let symbols = if new.is_empty() || !knujia_code::will_read(&self.path, new.len() as u64) || has_markers(&new) {
+        let symbols = if new.is_empty() || !knujia_code::will_read(&self.path, new.len() as u64) || lines_have_markers(&b) {
             Outline::Owned(vec![])
         } else {
             outline_for(versions, &self.path, self.raw_hashes()[1], &new)
         };
-        let (mut out, mut last, mut has_change) = (String::new(), 0, false);
-        for (n, (gone, is_new)) in from(first) {
-            let mut part = String::new();
-            if out.is_empty() || *n > last + 1 {
-                let Some(at) = change(*n) else { break };
-                part = format!("@@ {at}{}\n", knujia_code::at(symbols.as_slice(), at).map_or(String::new(), |s| format!(" {}", call(s))));
+        let mut out = String::with_capacity(most.min(8192));
+        let mut part = String::with_capacity(256);
+        let mut has_change = false;
+        let mut h_idx = hunks.partition_point(|h| hunk_hi(h, b.len()) < first);
+        while h_idx < hunks.len() {
+            let win_start = hunk_lo(&hunks[h_idx]).max(first);
+            if win_start > end_wanted {
+                break;
             }
-            for i in gone.clone() {
-                // However much is gone at once, it goes on behind it.
-                if !has_change && part.len() > most {
-                    let how = if before.is_empty() { String::new() } else { format!(": show {}:{}-{} --at {before}", self.from.as_ref().unwrap_or(&self.path), i + 1, gone.end) };
-                    part += &format!("… {} more lines are gone here{how}\n", gone.end - i);
-                    break;
+            let mut win_end = hunk_hi(&hunks[h_idx], b.len());
+            let mut next_h = h_idx + 1;
+            while next_h < hunks.len() && hunk_lo(&hunks[next_h]) <= win_end + 1 {
+                win_end = win_end.max(hunk_hi(&hunks[next_h], b.len()));
+                next_h += 1;
+            }
+            let win_end = win_end.min(end_wanted);
+            let Some(at) = change(win_start) else { break };
+            let mut cur_h = h_idx;
+            for n in win_start..=win_end {
+                part.clear();
+                if n == win_start {
+                    let _ = write!(part, "@@ {at}");
+                    if let Some(s) = knujia_code::at(symbols.as_slice(), at) {
+                        part.push(' ');
+                        part.push_str(&call(s));
+                    }
+                    part.push('\n');
                 }
-                write(&mut part, '-', a[i]);
+                while cur_h < next_h && hunk_change_end(&hunks[cur_h]) < n {
+                    cur_h += 1;
+                }
+                let (gone, is_new) = if cur_h < next_h {
+                    let h = &hunks[cur_h];
+                    let gone = if h.b.start + 1 == n { h.a.clone() } else { 0..0 };
+                    let is_new = h.b.start < n && n <= h.b.end;
+                    (gone, is_new)
+                } else {
+                    (0..0, false)
+                };
+                for i in gone.clone() {
+                    // However much is gone at once, it goes on behind it.
+                    if !has_change && part.len() > most {
+                        let _ = write!(part, "… {} more lines are gone here", gone.end - i);
+                        if !before.is_empty() {
+                            let _ = write!(part, ": show {}:{}-{} --at {before}", self.from.as_ref().unwrap_or(&self.path), i + 1, gone.end);
+                        }
+                        part.push('\n');
+                        break;
+                    }
+                    write_line(&mut part, '-', a[i]);
+                }
+                if let Some(line) = b.get(n - 1) {
+                    write_line(&mut part, if is_new { '+' } else { ' ' }, line);
+                }
+                if has_change && out.len() + part.len() > most {
+                    return Ok((out, begin(n)));
+                }
+                out.push_str(&part);
+                has_change |= is_new || !gone.is_empty();
             }
-            if let Some(line) = b.get(n - 1) {
-                write(&mut part, if *is_new { '+' } else { ' ' }, line);
-            }
-            if has_change && out.len() + part.len() > most {
-                return Ok((out, begin(*n)));
-            }
-            out += &part;
-            last = *n;
-            has_change |= *is_new || !gone.is_empty();
+            h_idx = next_h;
         }
         Ok((out, None))
     }
 }
 
-fn write(out: &mut String, sign: char, line: &[u8]) {
-    let text = String::from_utf8_lossy(line);
-    let text = text.strip_suffix('\n').unwrap_or(&text);
-    let cut = if text.len() > LONGEST { "…" } else { "" };
-    let end = if line.ends_with(b"\n") { "" } else { "\\ No newline at end of file\n" };
-    *out += &format!("{sign}{}{cut}\n{end}", &text[..text.floor_char_boundary(LONGEST)]);
+fn hunk_lo(h: &Hunk) -> usize {
+    h.b.start.saturating_sub(AROUND) + 1
+}
+
+fn hunk_hi(h: &Hunk, b_len: usize) -> usize {
+    h.b.end.saturating_add(AROUND).min(b_len).max(h.b.start + 1)
+}
+
+fn hunk_change_end(h: &Hunk) -> usize {
+    h.b.end.max(h.b.start + 1)
+}
+
+fn lines_have_markers(lines: &[&[u8]]) -> bool {
+    lines.iter().any(|line| matches!(line.first(), Some(b'<' | b'>' | b'|')) && has_markers(line))
+}
+
+fn has_markers_fast(text: &[u8]) -> bool {
+    let check = |start: usize| {
+        matches!(text.get(start), Some(b'<' | b'>' | b'|')) && {
+            let end = memchr::memchr(b'\n', &text[start..]).map_or(text.len(), |i| start + i + 1);
+            has_markers(&text[start..end])
+        }
+    };
+    check(0) || memchr::memchr_iter(b'\n', text).any(|nl| check(nl + 1))
+}
+
+fn write_line(out: &mut String, sign: char, line: &[u8]) {
+    let has_nl = line.ends_with(b"\n");
+    let raw = if has_nl { &line[..line.len() - 1] } else { line };
+    let text = readable(raw);
+    out.push(sign);
+    if text.len() > LONGEST {
+        out.push_str(&text[..text.floor_char_boundary(LONGEST)]);
+        out.push('…');
+    } else {
+        out.push_str(&text);
+    }
+    out.push('\n');
+    if !has_nl {
+        out.push_str("\\ No newline at end of file\n");
+    }
 }
 
 /// The most things that are told about one file.
@@ -243,7 +321,7 @@ fn words(versions: Option<&Versions>, path: &str, hashes: [Option<Hash>; 2], bef
     let (a, b) = match (before, after) {
         (_, None) => return "gone".into(),
         // Whoever reads that as code finds things that nobody has written.
-        (_, Some(text)) if has_markers(text) => return "still has both versions in it".into(),
+        (_, Some(text)) if has_markers_fast(text) => return "still has both versions in it".into(),
         (None, Some(text)) => {
             let names = if path.ends_with(".json") {
                 String::new()
@@ -253,7 +331,7 @@ fn words(versions: Option<&Versions>, path: &str, hashes: [Option<Hash>; 2], bef
             };
             return format!("new, {}{}", size(text), if names.is_empty() { String::new() } else { format!(": {names}") });
         }
-        (Some(a), Some(b)) if !is_text(a) || !is_text(b) || has_markers(a) => return format!("{}, was {}", size(b), size(a)),
+        (Some(a), Some(b)) if !is_text(a) || !is_text(b) || has_markers_fast(a) => return format!("{}, was {}", size(b), size(a)),
         (Some(a), Some(b)) => (a, b),
     };
     let changes = if !knujia_code::will_read(path, a.len() as u64) && !knujia_code::will_read(path, b.len() as u64) {
@@ -320,6 +398,7 @@ mod tests {
     use knujia_core::sealed::Keys;
     use std::cell::RefCell;
     use std::hint::black_box;
+    use std::ops::Range;
     use std::sync::Weak;
 
     /// Makes each content when it is asked for, and knows which ones somebody still has.
@@ -1016,6 +1095,36 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn marker_and_line_count_helpers_match_core_across_edge_cases() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"a",
+            b"a\n",
+            b"a\nb",
+            b"a\nb\n",
+            b"<<<<<<< yours: a",
+            b"<<<<<<< yours: a\n",
+            b"a\n<<<<<<< yours: a\n",
+            b"a\n>>>>>>> theirs: b\n",
+            b"a\n>>>>>>> trunk: b\n",
+            b"a\n||||||| before\n",
+            b"a\n||||||| before   \r\n",
+            b"a\n||||||| before extra\n",
+            b"a\n=======\n",
+            b"a\n<<<<<<< not_ours\n",
+            b"a\n<foo>\n>bar\n|baz\n",
+            b"\xff\xfe\n<<<<<<< yours: x\n\xc3",
+            b"\xff\xfe\n=======\n\xc3",
+        ];
+        for &text in cases {
+            assert_eq!(line_count(text), lines(text).len(), "line_count mismatch for {text:?}");
+            assert_eq!(has_markers_fast(text), has_markers(text), "has_markers_fast mismatch for {text:?}");
+            assert_eq!(lines_have_markers(&lines(text)), has_markers(text), "lines_have_markers mismatch for {text:?}");
+        }
     }
 
     #[test]
