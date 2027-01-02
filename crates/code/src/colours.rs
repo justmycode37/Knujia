@@ -170,10 +170,10 @@ mod tests {
         // CRLF, invalid UTF-8.
         let extra: &[(&str, &[u8])] = &[
             ("edge.rs", b"//! Crate doc\n/// Fn doc\npub fn /* c */ calc(x: i32, y: f64) -> usize {\n    /* outer /* nested */ outer */\n    let s = \"a\\nb\";\n    let r = r#\"raw\"#;\n    let c = 'z';\n    // empty comment follows:\n    //\n    42 + 3.14 as usize\n}\nstruct S { f: u8 }\nfn broken(x: { let s = \"unclosed;\n"),
-            ("edge.ts", b"/** JSDoc */\nexport const f = (a: number, b: string = \"hi\\n\") => `pre ${a + 1} mid ${b} post`;\ninterface I { n: number; }\nenum E { A = 1 }\n// trailing\nexport function broken( { const x = `unclosed ${;\n"),
+            ("edge.ts", b"/** JSDoc */\nexport const f = (a: number, b: string = \"hi\\n\") => `pre ${a + 1} mid ${b} post`;\nconst u: unique symbol = Symbol();\nconst v: unique /* c */ symbol = Symbol();\ninterface I { n: number; }\nenum E { A = 1 }\n// trailing\nexport function broken( { const x = `unclosed ${;\n"),
             ("edge.tsx", b"export const App = ({ name }: { name: string }) => <div data-n={123} title=\"a\\nb\">{/* jsx comment */}{name}</div>;\nconst bad = <div x={;\n"),
             ("edge.js", b"/* block */ function go(a = 1) { return `x ${a + 2} y` + 'a\\nb' + \"\"; }\nclass C { m() { return 0xff; } }\nfunction broken( { return [;\n"),
-            ("edge.py", b"# comment\ndef go(x: int = 1, y = \"a\\nb\"):\n    \"\"\"doc\"\"\"\n    return f\"val={x + 1}\" + r'raw' + 3.5\nclass C:\n    pass\ndef broken(:\n    x = f\"{unclosed\n"),
+            ("edge.py", b"# comment\ndef go(x: int = 1, y = \"a\\nb\"):\n    \"\"\"doc\"\"\"\n    if x is not None and x not in y:\n        return f\"val={x + 1}\" + r'raw' + 3.5\nclass C:\n    pass\ndef broken(:\n    x = f\"{unclosed\n"),
             ("edge.go", b"package main\n/* block */ // line\nfunc go(a int) string {\n    r := 'x'\n    s := `raw` + \"a\\nb\"\n    return s\n}\nfunc broken( { a := [\n"),
             ("edge.java", b"/** doc */ class A { int n = 1; double d = 2.5; char c = 'x'; String s = \"a\\nb\"; void go(int x) {} }\nclass Broken { void f( { }\n"),
             ("edge.c", b"/* c */ // line\n#include <stdio.h>\nint *fn(int a, char c) { char *s = \"a\\nb\"; return 0; }\nint broken( { char *s = \"unclosed\n"),

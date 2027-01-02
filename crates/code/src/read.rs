@@ -75,7 +75,7 @@ pub(crate) fn collect(parsed: &Parsed, leaf: Node, above: Option<Node>, out: &mu
 pub fn uses(path: &str, text: &[u8]) -> Vec<Use> {
     let Some(parsed) = parse(path, text) else { return vec![] };
     let lang = parsed.language;
-    let mut out: Vec<Use> = Vec::new();
+    let mut out: Vec<Use> = Vec::with_capacity((text.len() / 64).min(8_192));
     let mut cur_line = 0usize;
     let mut seen_on_line = 0usize;
     let mut seen_set: HashSet<Cow<'_, str>> = HashSet::new();

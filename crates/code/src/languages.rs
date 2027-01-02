@@ -302,6 +302,8 @@ pub struct Language {
     roles: Vec<Role>,
     /// Static bitflags per `kind_id` (`WHOLE_*`, `COMMENT`, `USED_LEAF`, ...).
     kind_flags: Vec<u16>,
+    /// Whether this grammar defines an `escape_sequence` kind at all.
+    has_escape_seq: bool,
     /// Precomputed field IDs to avoid per-node C string lookups.
     pub(crate) f_name: Option<NonZeroU16>,
     pub(crate) f_declarator: Option<NonZeroU16>,
@@ -327,12 +329,18 @@ impl Language {
     /// than `escape_sequence`, avoiding `node.walk()` allocation on the common cases.
     #[inline]
     pub(crate) fn is_whole_string(&self, node: tree_sitter::Node) -> bool {
+        let count = node.named_child_count();
+        if count == 0 {
+            return true;
+        }
+        if !self.has_escape_seq {
+            return false;
+        }
         let is_esc = |kid: tree_sitter::Node| (self.flags(kid.kind_id()) & ESCAPE_SEQ) != 0;
-        match node.named_child_count() {
-            0 => true,
-            1 => node.named_child(0).is_some_and(is_esc),
-            2 => node.named_child(0).is_some_and(is_esc) && node.named_child(1).is_some_and(is_esc),
-            _ => node.named_child(0).is_some_and(is_esc) && node.named_children(&mut node.walk()).skip(1).all(is_esc),
+        if count <= 4 {
+            (0..count as u32).all(|i| node.named_child(i).is_some_and(is_esc))
+        } else {
+            node.named_child(0).is_some_and(is_esc) && node.named_children(&mut node.walk()).skip(1).all(is_esc)
         }
     }
 
@@ -374,6 +382,7 @@ impl Language {
         let count = grammar.node_kind_count().min(u16::MAX as usize);
         let mut roles = Vec::with_capacity(count);
         let mut kind_flags = Vec::with_capacity(count);
+        let mut has_escape_seq = false;
         for id in 0..count {
             let id = id as u16;
             let is_named = grammar.node_kind_is_named(id);
@@ -405,6 +414,7 @@ impl Language {
             }
             if kind == "escape_sequence" {
                 flags |= ESCAPE_SEQ;
+                has_escape_seq = true;
             }
             if kind.contains("comment") {
                 flags |= COMMENT;
@@ -447,6 +457,7 @@ impl Language {
             public: row.public,
             roles,
             kind_flags,
+            has_escape_seq,
         }
     }
 }
