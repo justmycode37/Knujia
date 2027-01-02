@@ -421,3 +421,621 @@ const NAMED_AND_GONE: &str = "SELECT count(*) FROM (
     UNION SELECT tree FROM checkpoints UNION SELECT base_tree FROM checkpoints
     UNION SELECT tree FROM submissions UNION SELECT base_tree FROM submissions UNION SELECT handed FROM submissions
   ) AS named WHERE tree <> ?1 AND NOT EXISTS (SELECT 1 FROM objects WHERE hash = named.tree AND is_tree)";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, HashMap};
+
+    const NOW: Millis = 1_000_000_000_000;
+
+    fn temp_project() -> (tempfile::TempDir, Arc<Project>) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open("test", &dir.path().join("test.db")).unwrap();
+        (dir, project)
+    }
+
+    fn add_workspace(tx: &crate::project::Tx, id: i64, agent: &str, state: &str, checkpoint: Option<i64>) {
+        tx.run(
+            "INSERT INTO workspaces (id, agent, state, base, base_tree, tree, checkpoint, note, conflicts, at, updated)
+             VALUES (?1, ?2, ?3, 1, ?4, ?4, ?5, '', '[]', 1, 1)",
+            (id, agent, state, *EMPTY_TREE, checkpoint),
+        )
+        .unwrap();
+    }
+
+    fn add_checkpoint(tx: &crate::project::Tx, id: i64, workspace: i64, parent: Option<i64>, by_hand: bool, at: Millis) {
+        tx.run(
+            "INSERT INTO checkpoints (id, workspace, parent, base, base_tree, tree, conflicts, note, by_hand, at)
+             VALUES (?1, ?2, ?3, 1, ?4, ?4, '[]', '', ?5, ?6)",
+            (id, workspace, parent, *EMPTY_TREE, by_hand, at),
+        )
+        .unwrap();
+    }
+
+    fn checkpoint_parents(project: &Project, workspace: i64) -> BTreeMap<i64, Option<i64>> {
+        project
+            .read(|view| view.rows::<(i64, Option<i64>)>("SELECT id, parent FROM checkpoints WHERE workspace = ?1 ORDER BY id", (workspace,)))
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
+
+    /// Reference oracle simulating single-row deletion and relinking of expired checkpoints.
+    fn reference_relink(rows: &[(i64, Option<i64>, bool, Millis)], state: &str, active: Option<i64>, cutoff: Millis) -> BTreeMap<i64, Option<i64>> {
+        let mut parents: BTreeMap<i64, Option<i64>> = rows.iter().map(|&(id, parent, _, _)| (id, parent)).collect();
+        let protected = matches!(state, "active" | "lost");
+        let expired: Vec<i64> = rows
+            .iter()
+            .filter(|&&(id, _, by_hand, at)| at < cutoff && Some(id) != active && !(by_hand && protected))
+            .map(|&(id, ..)| id)
+            .collect();
+        for id in expired {
+            let parent = parents.remove(&id).flatten();
+            for p in parents.values_mut() {
+                if *p == Some(id) {
+                    *p = parent;
+                }
+            }
+        }
+        parents
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    #[test]
+    fn forget_relinks_linear_branching_and_multi_workspace_checkpoints() {
+        let (_dir, project) = temp_project();
+        let old = NOW - CHECKPOINTS - 10_000;
+        let fresh = NOW - 1_000;
+
+        project
+            .write(|tx| {
+                // W1 (active): linear chain + undo branches + root auto-checkpoint + by_hand + fresh + w.checkpoint.
+                //   1 (auto, old, root)
+                //     <- 2 (auto, old)
+                //       <- 3 (by_hand, old)
+                //         <- 4 (auto, old)
+                //           <- 5 (auto, old) <- 6 (auto, fresh)          [branch A]
+                //           <- 7 (auto, old) <- 8 (by_hand, old)         [branch B]
+                //       <- 9 (auto, old) <- 10 (auto, old, w.checkpoint) [branch C off expired 2]
+                add_workspace(tx, 1, "ann", "active", Some(10));
+                add_checkpoint(tx, 1, 1, None, false, old);
+                add_checkpoint(tx, 2, 1, Some(1), false, old);
+                add_checkpoint(tx, 3, 1, Some(2), true, old);
+                add_checkpoint(tx, 4, 1, Some(3), false, old);
+                add_checkpoint(tx, 5, 1, Some(4), false, old);
+                add_checkpoint(tx, 6, 1, Some(5), false, fresh);
+                add_checkpoint(tx, 7, 1, Some(4), false, old);
+                add_checkpoint(tx, 8, 1, Some(7), true, old);
+                add_checkpoint(tx, 9, 1, Some(2), false, old);
+                add_checkpoint(tx, 10, 1, Some(9), false, old);
+
+                // W2 (lost): by_hand checkpoints stay just like active.
+                add_workspace(tx, 2, "ben", "lost", Some(13));
+                add_checkpoint(tx, 11, 2, None, true, old);
+                add_checkpoint(tx, 12, 2, Some(11), false, old);
+                add_checkpoint(tx, 13, 2, Some(12), false, old);
+
+                // W3 (closed): even by_hand old checkpoints go, except w.checkpoint.
+                add_workspace(tx, 3, "cid", "closed", Some(16));
+                add_checkpoint(tx, 14, 3, None, true, old);
+                add_checkpoint(tx, 15, 3, Some(14), true, old);
+                add_checkpoint(tx, 16, 3, Some(15), false, old);
+
+                // W4 (landed): even by_hand old checkpoints go; fresh ones stay and relink past deleted.
+                add_workspace(tx, 4, "dan", "landed", Some(19));
+                add_checkpoint(tx, 17, 4, None, true, old);
+                add_checkpoint(tx, 18, 4, Some(17), false, fresh);
+                add_checkpoint(tx, 19, 4, Some(18), true, old);
+                Ok(())
+            })
+            .unwrap();
+
+        project.forget(NOW, &|| false).unwrap();
+
+        assert_eq!(
+            checkpoint_parents(&project, 1),
+            BTreeMap::from([(3, None), (6, Some(3)), (8, Some(3)), (10, None)])
+        );
+        assert_eq!(checkpoint_parents(&project, 2), BTreeMap::from([(11, None), (13, Some(11))]));
+        assert_eq!(checkpoint_parents(&project, 3), BTreeMap::from([(16, None)]));
+        assert_eq!(checkpoint_parents(&project, 4), BTreeMap::from([(18, None), (19, Some(18))]));
+    }
+
+    #[test]
+    fn forget_matches_reference_model_on_random_checkpoint_graphs() {
+        let seed = 0x5EED_CAFE_1234_ABCDu64;
+        let mut rng = Rng(seed);
+        let states = ["active", "lost", "closed", "landed"];
+        let cutoff = NOW - CHECKPOINTS;
+
+        for trial in 0..20 {
+            let (_dir, project) = temp_project();
+            let mut next_id = 1i64;
+            let mut expected: Vec<(i64, BTreeMap<i64, Option<i64>>)> = vec![];
+
+            project
+                .write(|tx| {
+                    let workspaces = 1 + rng.below(4);
+                    for w in 1..=(workspaces as i64) {
+                        let state = states[rng.below(states.len())];
+                        // First workspace in some trials crosses STEP / 5 = 100 chunk boundary.
+                        let count = if w == 1 && trial % 3 == 0 { 220 + rng.below(40) } else { 15 + rng.below(45) };
+                        let mut rows: Vec<(i64, Option<i64>, bool, Millis)> = Vec::with_capacity(count);
+                        for i in 0..count {
+                            let id = next_id;
+                            next_id += 1;
+                            let parent = if i == 0 || rng.below(20) == 0 {
+                                None
+                            } else if rng.below(4) == 0 {
+                                Some(rows[rng.below(i)].0)
+                            } else {
+                                Some(rows[i - 1].0)
+                            };
+                            let by_hand = rng.below(6) == 0;
+                            let at = if rng.below(5) == 0 { cutoff + (rng.below(10_000) as i64) } else { cutoff - 1 - (rng.below(10_000) as i64) };
+                            rows.push((id, parent, by_hand, at));
+                        }
+                        let active = if rng.below(10) == 0 { None } else { Some(rows[rng.below(rows.len())].0) };
+                        add_workspace(tx, w, &format!("a{w}"), state, active);
+                        for &(id, parent, by_hand, at) in &rows {
+                            add_checkpoint(tx, id, w, parent, by_hand, at);
+                        }
+                        expected.push((w, reference_relink(&rows, state, active, cutoff)));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            project.forget(NOW, &|| false).unwrap();
+
+            for (w, want) in expected {
+                let got = checkpoint_parents(&project, w);
+                assert_eq!(got, want, "seed={seed:#x} trial={trial} workspace={w}");
+            }
+        }
+    }
+
+    #[test]
+    fn forget_handles_concurrent_undo_and_new_checkpoint_on_deleted_parent() {
+        let (_dir, project) = temp_project();
+        let old = NOW - CHECKPOINTS - 10_000;
+        let fresh = NOW - 1_000;
+
+        project
+            .write(|tx| {
+                // W1: 1 (by_hand), 2..=160 (auto, old), 161 (w.checkpoint).
+                // Chunk 0 deletes 2..=101 (100 rows); Chunk 1 deletes 102..=160.
+                add_workspace(tx, 1, "ann", "active", Some(161));
+                add_checkpoint(tx, 1, 1, None, true, old);
+                for id in 2..=161 {
+                    add_checkpoint(tx, id, 1, Some(id - 1), false, old);
+                }
+
+                // W2: 201 (by_hand), 202..=360 (auto, old), 361 (w.checkpoint).
+                add_workspace(tx, 2, "ben", "active", Some(361));
+                add_checkpoint(tx, 201, 2, None, true, old);
+                for id in 202..=361 {
+                    add_checkpoint(tx, id, 2, Some(id - 1), false, old);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let injected = Cell::new(false);
+        let new_id = Cell::new(0i64);
+        let hook = || {
+            if !injected.get() {
+                // Wait until W1 chunk 0 has deleted checkpoint 2, while 120 (in chunk 1) still exists.
+                let chunk0_done = project
+                    .read(|view| view.value::<i64>("SELECT 1 FROM checkpoints WHERE id = 2", ()))
+                    .unwrap()
+                    .is_none();
+                if chunk0_done {
+                    injected.set(true);
+                    let id = project
+                        .write(|tx| {
+                            // Agent 1 undid to 120 and made a new edit (checkpoint whose parent is in chunk 1!).
+                            let inserted = tx.insert(
+                                "INSERT INTO checkpoints (workspace, parent, base, base_tree, tree, conflicts, note, by_hand, at)
+                                 VALUES (1, 120, 1, ?1, ?1, '[]', '', 0, ?2)",
+                                (*EMPTY_TREE, fresh),
+                            )?;
+                            tx.run("UPDATE workspaces SET checkpoint = ?1 WHERE id = 1", (inserted,))?;
+                            // Agent 2 undid to 320 (which is in W2's chunk 1) without making a new edit.
+                            tx.run("UPDATE workspaces SET checkpoint = 320 WHERE id = 2", ())?;
+                            Ok(inserted)
+                        })
+                        .unwrap();
+                    new_id.set(id);
+                }
+            }
+            false
+        };
+
+        project.forget(NOW, &hook).unwrap();
+        assert!(injected.get(), "hook should have fired between checkpoint chunks");
+
+        // W1: 1 (by_hand), 161 (was w.checkpoint at initial read, so not in `old`), and new_id (fresh, relinked to 1).
+        let w1 = checkpoint_parents(&project, 1);
+        assert_eq!(w1.get(&1), Some(&None));
+        assert_eq!(w1.get(&new_id.get()), Some(&Some(1)), "new checkpoint must relink past deleted 120 to 1: {w1:?}");
+        assert_eq!(w1.get(&161), Some(&Some(1)));
+        assert!(!w1.contains_key(&120));
+
+        // W2: 201 (by_hand), 320 (concurrently made w.checkpoint, MUST stay!), 361 (original w.checkpoint).
+        let w2 = checkpoint_parents(&project, 2);
+        assert_eq!(w2, BTreeMap::from([(201, None), (320, Some(201)), (361, Some(320))]));
+    }
+
+    #[test]
+    fn forget_does_not_loop_on_cyclic_checkpoint_parents() {
+        let (_dir, project) = temp_project();
+        let old = NOW - CHECKPOINTS - 10_000;
+        let fresh = NOW - 1_000;
+
+        project
+            .write(|tx| {
+                add_workspace(tx, 1, "ann", "active", Some(99));
+                // 2-cycle of expired nodes (1 <-> 2) with surviving child 3 -> 2.
+                add_checkpoint(tx, 1, 1, Some(2), false, old);
+                add_checkpoint(tx, 2, 1, Some(1), false, old);
+                add_checkpoint(tx, 3, 1, Some(2), false, fresh);
+                // Self-loop on expired node 4 -> 4 with surviving child 5 -> 4.
+                add_checkpoint(tx, 4, 1, Some(4), false, old);
+                add_checkpoint(tx, 5, 1, Some(4), true, old);
+                // Isolated 3-cycle of expired nodes 6 -> 7 -> 8 -> 6.
+                add_checkpoint(tx, 6, 1, Some(7), false, old);
+                add_checkpoint(tx, 7, 1, Some(8), false, old);
+                add_checkpoint(tx, 8, 1, Some(6), false, old);
+                // 2-cycle crossing surviving/expired boundary: 9 (by_hand) -> 10 (expired) -> 9.
+                add_checkpoint(tx, 9, 1, Some(10), true, old);
+                add_checkpoint(tx, 10, 1, Some(9), false, old);
+                // Active checkpoint.
+                add_checkpoint(tx, 99, 1, Some(5), false, fresh);
+                Ok(())
+            })
+            .unwrap();
+
+        project.forget(NOW, &|| false).unwrap();
+
+        let remaining = checkpoint_parents(&project, 1);
+        let ids: Vec<i64> = remaining.keys().copied().collect();
+        assert_eq!(ids, vec![3, 5, 9, 99]);
+    }
+
+    #[test]
+    fn forget_leaves_a_valid_parent_chain_when_stopped_midway() {
+        let (_dir, project) = temp_project();
+        let old = NOW - CHECKPOINTS - 10_000;
+
+        project
+            .write(|tx| {
+                add_workspace(tx, 1, "ann", "active", Some(260));
+                for id in 1..=260 {
+                    let parent = (id > 1).then_some(id - 1);
+                    let by_hand = id == 1 || id % 30 == 0;
+                    add_checkpoint(tx, id, 1, parent, by_hand, old);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Stop immediately after the first checkpoint chunk commits.
+        let stop = || {
+            let left: i64 = project
+                .read(|view| view.value("SELECT count(*) FROM checkpoints WHERE workspace = 1", ()))
+                .unwrap()
+                .unwrap();
+            left < 260
+        };
+
+        project.forget(NOW, &stop).unwrap();
+
+        let mid = checkpoint_parents(&project, 1);
+        assert!(mid.len() < 260 && mid.len() > 20, "expected partial cleanup, got {} rows left", mid.len());
+        // Zero dangling parents!
+        for (&id, &parent) in &mid {
+            if let Some(p) = parent {
+                assert!(mid.contains_key(&p), "dangling parent {p} from checkpoint {id}");
+            }
+        }
+        // Walking parent from w.checkpoint (260) reaches every by_hand checkpoint in reverse order.
+        let mut chain = vec![];
+        let mut cur = Some(260);
+        while let Some(id) = cur {
+            chain.push(id);
+            cur = *mid.get(&id).expect("chain node must exist");
+        }
+        let expected_by_hand = [240, 210, 180, 150, 120, 90, 60, 30, 1];
+        let seen_by_hand: Vec<i64> = chain.iter().copied().filter(|id| expected_by_hand.contains(id)).collect();
+        assert_eq!(seen_by_hand, expected_by_hand);
+
+        // Finishing the cleanup yields the exact final chain.
+        project.forget(NOW, &|| false).unwrap();
+        let done = checkpoint_parents(&project, 1);
+        assert_eq!(
+            done,
+            BTreeMap::from([
+                (1, None),
+                (30, Some(1)),
+                (60, Some(30)),
+                (90, Some(60)),
+                (120, Some(90)),
+                (150, Some(120)),
+                (180, Some(150)),
+                (210, Some(180)),
+                (240, Some(210)),
+                (260, Some(240)),
+            ])
+        );
+    }
+
+    #[test]
+    fn forget_desks_keeps_newest_rowid_and_protects_concurrently_replaced_desk() {
+        let (_dir, project) = temp_project();
+        let old = NOW - DESKS - 10_000;
+        let fresh = NOW - 1_000;
+
+        project
+            .write(|tx| {
+                // ann: only old desks, stamps out of order; max rowid (stamp=5) must survive even though stamp=99 has higher stamp & at.
+                tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('ann', 99, 1, ?1, ?2)", (*EMPTY_TREE, old + 500))?;
+                tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('ann', 5, 2, ?1, ?2)", (*EMPTY_TREE, old))?;
+
+                // ben: old + fresh; old row with rowid < max_rowid goes, fresh stays.
+                tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('ben', 1, 1, ?1, ?2)", (*EMPTY_TREE, old))?;
+                tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('ben', 2, 1, ?1, ?2)", (*EMPTY_TREE, fresh))?;
+
+                // cid: fresh row inserted first, then old row (clock skew): neither should be deleted!
+                tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('cid', 1, 1, ?1, ?2)", (*EMPTY_TREE, fresh))?;
+                tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('cid', 2, 1, ?1, ?2)", (*EMPTY_TREE, old))?;
+
+                // dan: single old desk must stay.
+                tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('dan', 7, 1, ?1, ?2)", (*EMPTY_TREE, old))?;
+
+                // eve: 650 old desks (> STEP = 500) to test chunking + concurrent INSERT OR REPLACE.
+                for stamp in 1..=650i64 {
+                    tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES ('eve', ?1, 1, ?2, ?3)", (stamp, *EMPTY_TREE, old + stamp))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let replaced_stamp = Cell::new(0i64);
+        let hook = || {
+            if replaced_stamp.get() == 0 {
+                let left: i64 = project.read(|view| view.value("SELECT count(*) FROM desks WHERE agent = 'eve'", ())).unwrap().unwrap();
+                if left < 650 && left > 1 {
+                    // Pick an existing non-latest desk of eve that is still queued for deletion and replace it.
+                    let stamp: i64 = project
+                        .read(|view| view.value("SELECT stamp FROM desks WHERE agent = 'eve' AND stamp < 650 ORDER BY rowid ASC LIMIT 1", ()))
+                        .unwrap()
+                        .unwrap();
+                    project
+                        .write(|tx| {
+                            tx.run(
+                                "INSERT OR REPLACE INTO desks (agent, stamp, turn, tree, at) VALUES ('eve', ?1, 99, ?2, ?3)",
+                                (stamp, *EMPTY_TREE, fresh),
+                            )
+                        })
+                        .unwrap();
+                    replaced_stamp.set(stamp);
+                }
+            }
+            false
+        };
+
+        project.forget(NOW, &hook).unwrap();
+        assert_ne!(replaced_stamp.get(), 0, "hook should have fired between desk chunks");
+
+        let rows: Vec<(String, i64, i64)> = project.read(|view| view.rows("SELECT agent, stamp, turn FROM desks ORDER BY agent, stamp", ())).unwrap();
+        let mut by_agent: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        for (agent, stamp, turn) in rows {
+            by_agent.entry(agent).or_default().push((stamp, turn));
+        }
+        assert_eq!(by_agent["ann"], vec![(5, 2)]);
+        assert_eq!(by_agent["ben"], vec![(2, 1)]);
+        assert_eq!(by_agent["cid"], vec![(1, 1), (2, 1)]);
+        assert_eq!(by_agent["dan"], vec![(7, 1)]);
+        // eve keeps its concurrently replaced desk (turn=99) AND stamp 650 (which was the previous max rowid,
+        // wait: once replaced_stamp gets a newer rowid, 650 might or might not be deleted depending on when max(rowid) was computed;
+        // either way replaced_stamp with turn=99 MUST survive!).
+        assert!(
+            by_agent["eve"].contains(&(replaced_stamp.get(), 99)),
+            "concurrently replaced desk {} must survive: {:?}",
+            replaced_stamp.get(),
+            by_agent["eve"]
+        );
+    }
+
+    #[test]
+    fn forget_calls_keeps_newest_call_all_its_steps_and_protects_concurrent_reinsert() {
+        let (_dir, project) = temp_project();
+        let old = NOW - CALLS - 10_000;
+        let fresh = NOW - 1_000;
+
+        project
+            .write(|tx| {
+                // ann: single old call stays.
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('ann', 'only', '{}', ?1)", (old,))?;
+
+                // ben: multi-step newest call ('42', '42, next', '42, told') must ALL stay; older '41' and '41, next' go.
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('ben', '41', '{}', ?1)", (old,))?;
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('ben', '41, next', '{}', ?1)", (old + 1,))?;
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('ben', '42', '{}', ?1)", (old + 10,))?;
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('ben', '42, told', '{}', ?1)", (old + 12,))?;
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('ben', '42, next', '{}', ?1)", (old + 15,))?;
+
+                // cid: tie at max(at) keeps both tied calls, deletes older call.
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('cid', 'old', '{}', ?1)", (old,))?;
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('cid', 'tie1', '{}', ?1)", (old + 50,))?;
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('cid', 'tie2', '{}', ?1)", (old + 50,))?;
+
+                // dan: old first step of a fresh call stays; unrelated old call goes.
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('dan', 'old', '{}', ?1)", (old,))?;
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('dan', '99', '{}', ?1)", (old + 5,))?;
+                tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('dan', '99, next', '{}', ?1)", (fresh,))?;
+
+                // eve: 650 old calls (> STEP = 500) to test chunking + concurrent re-insert with newer `at`.
+                for i in 0..650i64 {
+                    tx.run("INSERT INTO calls (agent, id, reply, at) VALUES ('eve', ?1, '{}', ?2)", (format!("c{i:04}"), old + i))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let reinserted = RefCell::new(String::new());
+        let hook = || {
+            if reinserted.borrow().is_empty() {
+                let left: i64 = project.read(|view| view.value("SELECT count(*) FROM calls WHERE agent = 'eve'", ())).unwrap().unwrap();
+                if left < 650 && left > 1 {
+                    let id: String = project
+                        .read(|view| view.value("SELECT id FROM calls WHERE agent = 'eve' AND id <> 'c0649' ORDER BY at ASC LIMIT 1", ()))
+                        .unwrap()
+                        .unwrap();
+                    project.write(|tx| tx.run("UPDATE calls SET at = ?1 WHERE agent = 'eve' AND id = ?2", (fresh, &id))).unwrap();
+                    *reinserted.borrow_mut() = id;
+                }
+            }
+            false
+        };
+
+        project.forget(NOW, &hook).unwrap();
+        let saved_id = reinserted.into_inner();
+        assert!(!saved_id.is_empty(), "hook should have fired between call chunks");
+
+        let of = |agent: &str| -> Vec<String> {
+            project.read(|view| view.column("SELECT id FROM calls WHERE agent = ?1 ORDER BY id", (agent,))).unwrap()
+        };
+        assert_eq!(of("ann"), vec!["only"]);
+        assert_eq!(of("ben"), vec!["42", "42, next", "42, told"]);
+        assert_eq!(of("cid"), vec!["tie1", "tie2"]);
+        assert_eq!(of("dan"), vec!["99", "99, next"]);
+        let eve = of("eve");
+        assert!(eve.contains(&saved_id), "concurrently refreshed call {saved_id} must survive: {eve:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_care_forget() {
+        const RUNS: usize = 5;
+
+        fn median_ms(samples: &mut [f64]) -> f64 {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples[samples.len() / 2]
+        }
+
+        // 1. forget_checkpoints_3000: 4,000 checkpoints in 1 workspace (3,000 expired auto + 200 by_hand + 800 fresh, branching undo trees).
+        let mut ckpt_ms = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let (_dir, project) = temp_project();
+            let old = NOW - CHECKPOINTS - 10_000;
+            let fresh = NOW - 1_000;
+            project
+                .write(|tx| {
+                    add_workspace(tx, 1, "ann", "active", Some(4_000));
+                    for id in 1..=4_000i64 {
+                        let parent = if id == 1 {
+                            None
+                        } else if id > 25 && id % 40 == 0 {
+                            Some(id - 25)
+                        } else {
+                            Some(id - 1)
+                        };
+                        let (by_hand, at) = if id <= 3_200 {
+                            (id % 16 == 1, old + id)
+                        } else {
+                            (id % 20 == 0, fresh + (id - 3_200))
+                        };
+                        add_checkpoint(tx, id, 1, parent, by_hand, at);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            let start = Instant::now();
+            project.forget(NOW, &|| false).unwrap();
+            ckpt_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+
+            let left: i64 = project.read(|view| view.value("SELECT count(*) FROM checkpoints", ())).unwrap().unwrap();
+            let dangling: i64 = project
+                .read(|view| view.value("SELECT count(*) FROM checkpoints WHERE parent IS NOT NULL AND parent NOT IN (SELECT id FROM checkpoints)", ()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(left, 1_000);
+            assert_eq!(dangling, 0);
+        }
+
+        // 2. forget_desks_10000: 10,000 expired desks across 5 agents.
+        let mut desk_ms = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let (_dir, project) = temp_project();
+            let old = NOW - DESKS - 100_000;
+            project
+                .write(|tx| {
+                    for i in 0..10_000i64 {
+                        let agent = format!("agent{}", i % 5);
+                        let stamp = i / 5 + 1;
+                        tx.run("INSERT INTO desks (agent, stamp, turn, tree, at) VALUES (?1, ?2, 1, ?3, ?4)", (&agent, stamp, *EMPTY_TREE, old + i))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            let start = Instant::now();
+            project.forget(NOW, &|| false).unwrap();
+            desk_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+
+            let left: i64 = project.read(|view| view.value("SELECT count(*) FROM desks", ())).unwrap().unwrap();
+            assert_eq!(left, 5);
+        }
+
+        // 3. forget_calls_10000: 10,000 expired calls across 10 agents with 2 KB JSON reply payloads.
+        let payload = format!(r#"{{"ok":true,"data":"{}"}}"#, "x".repeat(2027));
+        assert_eq!(payload.len(), 2048);
+        let mut call_ms = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let (_dir, project) = temp_project();
+            let old = NOW - CALLS - 100_000;
+            project
+                .write(|tx| {
+                    for i in 0..10_000i64 {
+                        let agent = format!("agent{}", i % 10);
+                        let seq = i / 10;
+                        let id = if seq % 5 == 4 { format!("c{}, next", seq - 1) } else { format!("c{seq}") };
+                        tx.run("INSERT INTO calls (agent, id, reply, at) VALUES (?1, ?2, ?3, ?4)", (&agent, &id, &payload, old + i))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            let start = Instant::now();
+            project.forget(NOW, &|| false).unwrap();
+            call_ms.push(start.elapsed().as_secs_f64() * 1_000.0);
+
+            let left: i64 = project.read(|view| view.value("SELECT count(*) FROM calls", ())).unwrap().unwrap();
+            assert_eq!(left, 20);
+        }
+
+        eprintln!("BENCH forget_checkpoints_3000 runs_ms={ckpt_ms:?} median_ms={:.2}", median_ms(&mut ckpt_ms));
+        eprintln!("BENCH forget_desks_10000      runs_ms={desk_ms:?} median_ms={:.2}", median_ms(&mut desk_ms));
+        eprintln!("BENCH forget_calls_10000      runs_ms={call_ms:?} median_ms={:.2}", median_ms(&mut call_ms));
+    }
+}
