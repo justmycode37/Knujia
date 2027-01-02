@@ -23,9 +23,9 @@ mod heart;
 mod kiwi;
 mod overview;
 mod person;
-mod assets;
+pub mod assets;
 mod chat;
-mod code;
+pub mod code;
 pub mod days;
 pub mod document;
 mod live;
@@ -33,7 +33,7 @@ mod made;
 mod marks;
 pub mod pack;
 mod off;
-mod page;
+pub mod page;
 mod pages;
 pub mod people;
 pub mod proof;
@@ -47,7 +47,7 @@ mod team;
 
 use axum::body::Bytes;
 use axum::extract::{Form, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
@@ -118,7 +118,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/{owner}/{project}/about/{*path}", get(picture))
         .route("/{owner}/{project}", get(show))
         .route("/{owner}/{project}/{*place}", get(show))
-        .route("/assets/{version}/{name}", get(async |Path((version, name)): Path<(String, String)>| assets::serve(&version, &name)))
+        .route("/assets/{version}/{name}", get(async |method: Method, headers: HeaderMap, Path((version, name)): Path<(String, String)>| assets::serve(&version, &name, &method, &headers)))
         .route("/favicon.svg", get(assets::icon))
         .route("/icon.png", get(assets::touch_icon))
         .route("/knujia.png", get(assets::preview))
