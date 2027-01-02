@@ -220,7 +220,7 @@ pub struct Index {
 const FORMAT: u8 = 1;
 const HEAD: usize = 12;
 /// Room for some million files. More than that isn't from us, and all of it would be in memory.
-const MOST: u64 = 512 << 20;
+pub(crate) const MOST: u64 = 512 << 20;
 /// A name that says nothing takes a few bytes in the file, and thirty times as many in memory.
 const MOST_NAMES: u32 = 5_000_000;
 
