@@ -509,7 +509,7 @@ fn add_passkey(db: &Connection, person: &str, NewPasskey { name, key, label }: N
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::people::add_person;
+    use crate::people::{add_person, explain_plan};
 
     fn people(dir: &std::path::Path) -> People {
         let p = People::open_or_mend(&dir.join("hub.db"), &dir.join("copy.db")).unwrap();
@@ -553,5 +553,78 @@ mod tests {
         assert!(people.who(&kim_pc2).is_none());
         assert!(people.invitation(&open_code).is_err());
         assert!(people.passkeys_of("kim").unwrap().is_empty());
+    }
+
+    #[test]
+    fn guests_auth_queries_use_indexes_without_full_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let people = people(dir.path());
+        let kim_pc = people.own("kim", None).unwrap();
+        let via = kept(Hash::of(kim_pc.as_bytes()));
+        let site = people.begin("kim", "site", |_| false).unwrap();
+        people.add_passkey("kim", NewPasskey { name: b"pk-1", key: b"key-1", label: "Touch ID" }, Hash::of(kim_pc.as_bytes())).unwrap();
+        people.invite(&site, "kim", Some(Hash::of(kim_pc.as_bytes()))).unwrap();
+
+        people
+            .read(|db| {
+                let ways_in = explain_plan(
+                    db,
+                    "SELECT 0, id, label, at, at, NULL, NULL, NULL, 0 FROM tokens WHERE person = ?1 AND project IS NULL
+                     UNION ALL SELECT 1, k.id, k.label, k.at, k.since, NULL, t.id, t.label, 0 FROM passkeys k LEFT JOIN tokens t ON t.hash = k.via WHERE k.person = ?1
+                     UNION ALL SELECT 2, i.id, p.owner || '/' || p.name, i.at, i.until, i.guest, NULL, NULL,
+                       EXISTS (SELECT 1 FROM members WHERE project = i.project AND person = i.guest) FROM invitations i JOIN projects p ON p.id = i.project AND p.gone IS NULL
+                       WHERE i.inviter = ?1 AND (i.guest IS NOT NULL OR i.until > ?2)
+                     ORDER BY 4 DESC, 1, 2 DESC",
+                    ("kim", now()),
+                );
+                assert!(ways_in.contains("tokens_person_project"), "ways_in: {ways_in}");
+                assert!(ways_in.contains("passkeys_person"), "ways_in: {ways_in}");
+                assert!(ways_in.contains("invitations_inviter"), "ways_in: {ways_in}");
+                assert!(!ways_in.contains("SCAN tokens"), "ways_in: {ways_in}");
+                assert!(!ways_in.contains("SCAN passkeys"), "ways_in: {ways_in}");
+                assert!(!ways_in.contains("SCAN invitations"), "ways_in: {ways_in}");
+
+                let sign_out_computers = explain_plan(db, "SELECT hash FROM tokens WHERE person = ?1 AND project IS NULL AND (?2 IS NULL OR via IN (?2, ?3))", ("kim", None::<Hash>, via));
+                assert!(sign_out_computers.contains("tokens_person_project"), "sign_out computers: {sign_out_computers}");
+                assert!(!sign_out_computers.contains("SCAN tokens"), "sign_out computers: {sign_out_computers}");
+
+                let sign_out_left = explain_plan(db, "SELECT hash FROM tokens WHERE person = ?1 AND project IS NULL", ("kim",));
+                assert!(sign_out_left.contains("tokens_person_project"), "sign_out left: {sign_out_left}");
+                assert!(!sign_out_left.contains("SCAN tokens"), "sign_out left: {sign_out_left}");
+
+                let leave = explain_plan(db, "SELECT EXISTS (SELECT 1 FROM passkeys WHERE person = ?1) OR EXISTS (SELECT 1 FROM tokens WHERE person = ?1 AND project IS NULL AND hash <> ?2)", ("kim", via));
+                assert!(leave.contains("passkeys_person"), "leave: {leave}");
+                assert!(leave.contains("tokens_person_project"), "leave: {leave}");
+                assert!(!leave.contains("SCAN tokens"), "leave: {leave}");
+                assert!(!leave.contains("SCAN passkeys"), "leave: {leave}");
+
+                let later_tokens = explain_plan(db, "SELECT hash FROM tokens WHERE person = ?1 AND project IS NULL AND via IN (?2, ?3)", ("kim", via, via));
+                assert!(later_tokens.contains("tokens_person_project"), "later tokens: {later_tokens}");
+                assert!(!later_tokens.contains("SCAN tokens"), "later tokens: {later_tokens}");
+
+                let lost_tokens = explain_plan(db, "SELECT hash FROM tokens WHERE via = ?1", (via,));
+                assert!(lost_tokens.contains("tokens_via"), "lost tokens: {lost_tokens}");
+                assert!(!lost_tokens.contains("SCAN tokens"), "lost tokens: {lost_tokens}");
+
+                let lost_passkeys = explain_plan(db, &format!("SELECT id FROM passkeys WHERE via = ?1 AND NOT {}", sure()), (via,));
+                assert!(lost_passkeys.contains("passkeys_via"), "lost passkeys: {lost_passkeys}");
+                assert!(!lost_passkeys.contains("SCAN passkeys"), "lost passkeys: {lost_passkeys}");
+
+                let take_away_del = explain_plan(db, "DELETE FROM invitations WHERE guest IS NULL AND via = ?1", (via,));
+                assert!(take_away_del.contains("invitations_via"), "take_away delete: {take_away_del}");
+                assert!(!take_away_del.contains("SCAN invitations"), "take_away delete: {take_away_del}");
+
+                let take_away_sel = explain_plan(
+                    db,
+                    "SELECT i.id, i.guest, p.owner || '/' || p.name FROM invitations i JOIN projects p ON p.id = i.project
+                     JOIN members m ON m.project = i.project AND m.person = i.guest WHERE i.via = ?1",
+                    (via,),
+                );
+                assert!(take_away_sel.contains("invitations_via"), "take_away select: {take_away_sel}");
+                assert!(!take_away_sel.contains("SCAN i"), "take_away select: {take_away_sel}");
+                assert!(!take_away_sel.contains("SCAN invitations"), "take_away select: {take_away_sel}");
+                Ok(())
+            })
+            .unwrap();
     }
 }

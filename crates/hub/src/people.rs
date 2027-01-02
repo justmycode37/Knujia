@@ -167,6 +167,12 @@ ALTER TABLE invitations ADD COLUMN passkey INTEGER;
 ALTER TABLE projects ADD COLUMN gone INTEGER;
 -- The address of each one that was deleted, by its hash. Folders of it may still be somewhere.
 CREATE TABLE deleted (address BLOB PRIMARY KEY);
+", "
+-- Finding somebody's tokens, their newest agents, and what a token has let in.
+CREATE INDEX IF NOT EXISTS tokens_person_project ON tokens (person, project);
+CREATE INDEX IF NOT EXISTS tokens_person_agents ON tokens (person, id DESC) WHERE project IS NOT NULL;
+CREATE INDEX IF NOT EXISTS passkeys_via ON passkeys (via) WHERE via IS NOT NULL;
+CREATE INDEX IF NOT EXISTS invitations_via ON invitations (via) WHERE via IS NOT NULL;
 "];
 
 tokio::task_local! {
@@ -1525,7 +1531,64 @@ mod tests {
         assert!(!migrated.knows(&ben_pass));
         assert!(migrated.has_in(1, "kim").unwrap());
         assert_eq!(migrated.ways_in("kim").unwrap().len(), 3);
+        let indexes: BTreeSet<String> = migrated
+            .read(|db| {
+                let mut stmt = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
+                Ok(stmt.query_map((), |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        for expected in ["tokens_person_project", "tokens_person_agents", "passkeys_via", "invitations_via"] {
+            assert!(indexes.contains(expected), "missing migrated index {expected}: {indexes:?}");
+        }
         is_the_same_in_memory(&migrated);
+    }
+
+    #[test]
+    fn people_auth_queries_use_indexes_without_full_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let (people, evict_raw, evict_pid, _) = seed_multi_user_hub(dir.path(), 5, 20);
+        let via = kept(evict_raw);
+        people
+            .read(|db| {
+                let make_count = explain_plan(db, "SELECT count(*) FROM tokens WHERE person = ?1 AND project IS NULL", ("u-evict",));
+                assert!(make_count.contains("tokens_person_project"), "make count: {make_count}");
+                assert!(!make_count.contains("SCAN tokens"), "make count: {make_count}");
+
+                let make_evict = explain_plan(
+                    db,
+                    "DELETE FROM tokens WHERE id IN (SELECT id FROM tokens WHERE person = ?1 AND project IS NOT NULL ORDER BY id DESC LIMIT -1 OFFSET ?2) RETURNING hash",
+                    ("u-evict", MOST_AGENTS),
+                );
+                assert!(make_evict.contains("tokens_person_agents"), "make evict: {make_evict}");
+                assert!(!make_evict.contains("SCAN tokens"), "make evict: {make_evict}");
+                assert!(!make_evict.contains("TEMP B-TREE"), "make evict: {make_evict}");
+
+                let has_in = explain_plan(db, "SELECT 1 FROM tokens WHERE person = ?2 AND project = ?1 LIMIT 1", (evict_pid, "u-last"));
+                assert!(has_in.contains("tokens_person_project"), "has_in: {has_in}");
+                assert!(!has_in.contains("SCAN tokens"), "has_in: {has_in}");
+
+                let send_away = explain_plan(db, "DELETE FROM tokens WHERE project = ?1 AND person = ?2 RETURNING hash", (evict_pid, "u-evict"));
+                assert!(send_away.contains("tokens_person_project"), "send_away: {send_away}");
+                assert!(!send_away.contains("SCAN tokens"), "send_away: {send_away}");
+
+                let forget_tokens = explain_plan(db, "UPDATE tokens SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1 AND project IS NULL", (via,));
+                assert!(forget_tokens.contains("tokens_via"), "forget tokens: {forget_tokens}");
+                assert!(!forget_tokens.contains("SCAN tokens"), "forget tokens: {forget_tokens}");
+
+                let forget_passkeys = explain_plan(db, "UPDATE passkeys SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1", (via,));
+                assert!(forget_passkeys.contains("passkeys_via"), "forget passkeys: {forget_passkeys}");
+                assert!(!forget_passkeys.contains("SCAN passkeys"), "forget passkeys: {forget_passkeys}");
+
+                let forget_inv = explain_plan(db, "UPDATE invitations SET (via, passkey) = (SELECT via, passkey FROM tokens WHERE hash = ?1) WHERE via = ?1", (via,));
+                assert!(forget_inv.contains("invitations_via"), "forget invitations: {forget_inv}");
+                assert!(!forget_inv.contains("SCAN invitations"), "forget invitations: {forget_inv}");
+
+                let forget_del = explain_plan(db, "DELETE FROM tokens WHERE hash = ?1 AND project IS NULL OR via = ?1 AND project IS NOT NULL RETURNING hash", (via,));
+                assert!(forget_del.contains("tokens_via"), "forget delete: {forget_del}");
+                assert!(!forget_del.contains("SCAN tokens"), "forget delete: {forget_del}");
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Seeds a 50k-token multi-user hub for benchmarks and query-plan inspection.
