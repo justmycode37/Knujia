@@ -5,6 +5,7 @@ use crate::{Kind, MAX_TEXT};
 use knujia_core::Hash;
 use knujia_core::kept::Kept;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -98,8 +99,35 @@ fn thread_time() -> Duration {
     Duration::new(time.tv_sec.try_into().unwrap_or(0), time.tv_nsec.try_into().unwrap_or(0))
 }
 
-pub fn children(node: Node) -> Vec<Node> {
-    node.children(&mut node.walk()).collect()
+/// Finds the first index of `needle` inside `haystack`.
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let Some((&first, _)) = needle.split_first() else { return Some(0) };
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        let off = haystack[i..].iter().position(|&b| b == first)?;
+        let at = i + off;
+        if haystack[at..].starts_with(needle) {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// Whether `haystack` contains `word` not touching an ASCII identifier byte on either side.
+pub(crate) fn contains_word(haystack: &[u8], word: &[u8]) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut at = 0;
+    while let Some(off) = find_subslice(&haystack[at..], word) {
+        let pos = at + off;
+        let before_ok = pos == 0 || !is_ident(haystack[pos - 1]);
+        let after_ok = pos + word.len() == haystack.len() || !is_ident(haystack[pos + word.len()]);
+        if before_ok && after_ok {
+            return true;
+        }
+        at = pos + 1;
+    }
+    false
 }
 
 /// Calls `emit` with each non-whitespace piece and single-space separator of `bytes`, stopping
@@ -236,7 +264,7 @@ impl<'a> Parsed<'a> {
     /// Calls `see` for every node without children, from first to last, with its parent.
     pub fn leaves<'t>(&self, root: Node<'t>, mut see: impl FnMut(Node<'t>, Option<Node<'t>>)) {
         let mut cursor = root.walk();
-        let mut above = vec![];
+        let mut above = Vec::with_capacity(32);
         loop {
             let node = cursor.node();
             if !self.language.is_whole(node) && cursor.goto_first_child() {
@@ -244,6 +272,92 @@ impl<'a> Parsed<'a> {
                 continue;
             }
             see(node, above.last().copied());
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+                above.pop();
+            }
+        }
+    }
+
+    /// Visits every leaf whose exact bytes are in `wanted`, skipping subtrees with no raw byte
+    /// match. Stops early when `see` returns `ControlFlow::Break(())`.
+    pub fn leaves_matching<'t, 'k>(
+        &'t self,
+        wanted: &[&'k [u8]],
+        mut see: impl FnMut(Node<'t>, Option<Node<'t>>, &'k [u8]) -> ControlFlow<()>,
+    ) {
+        if wanted.is_empty() {
+            return;
+        }
+        let has_empty = wanted.iter().any(|w| w.is_empty());
+        let (mut min_len, mut max_len) = (usize::MAX, 0usize);
+        for &w in wanted {
+            min_len = min_len.min(w.len());
+            max_len = max_len.max(w.len());
+        }
+        // Collect raw match start offsets so untouched subtrees skip in O(1).
+        const MAX_HITS: usize = 512;
+        let hits: Option<Vec<usize>> = if has_empty || wanted.len() > 16 {
+            None
+        } else {
+            let mut all = Vec::new();
+            let mut overflowed = false;
+            'collect: for &needle in wanted {
+                let mut at = 0;
+                while let Some(off) = find_subslice(&self.text[at..], needle) {
+                    if all.len() >= MAX_HITS {
+                        overflowed = true;
+                        break 'collect;
+                    }
+                    let pos = at + off;
+                    all.push(pos);
+                    at = pos + 1;
+                }
+            }
+            if overflowed {
+                None
+            } else if all.is_empty() {
+                return;
+            } else {
+                all.sort_unstable();
+                all.dedup();
+                Some(all)
+            }
+        };
+        let single = (wanted.len() == 1).then(|| wanted[0]);
+        let set: Option<HashSet<&'k [u8]>> = (wanted.len() > 1).then(|| wanted.iter().copied().collect());
+        let mut cursor = self.tree.root_node().walk();
+        let mut above: Vec<Node<'t>> = Vec::with_capacity(32);
+        loop {
+            let node = cursor.node();
+            if let Some(hits) = &hits {
+                let i = hits.partition_point(|&h| h < node.start_byte());
+                if i >= hits.len() || hits[i] >= node.end_byte() {
+                    while !cursor.goto_next_sibling() {
+                        if !cursor.goto_parent() {
+                            return;
+                        }
+                        above.pop();
+                    }
+                    continue;
+                }
+            }
+            if !self.language.is_whole(node) && cursor.goto_first_child() {
+                above.push(node);
+                continue;
+            }
+            let text = &self.text[node.byte_range()];
+            if text.len() >= min_len && text.len() <= max_len {
+                let matched = match single {
+                    Some(s) => (text == s).then_some(s),
+                    None => set.as_ref().and_then(|s| s.get(text).copied()),
+                };
+                if let Some(key) = matched && see(node, above.last().copied(), key).is_break() {
+                    return;
+                }
+            }
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
                     return;
@@ -633,6 +747,39 @@ mod tests {
                 assert_eq!(flat_bytes(bytes, Some(cap)), expected_flat.chars().take(cap).collect::<String>(), "flat cap={cap}");
                 assert_eq!(lossy_capped(bytes, Some(cap)), expected_lossy.chars().take(cap).collect::<String>(), "lossy cap={cap}");
             }
+        }
+    }
+
+    #[test]
+    fn leaves_matching_matches_full_leaf_walk() {
+        let mut src = String::from("fn helper() { let s = \"helper\"; }\n");
+        for i in 0..30 {
+            src.push_str(&format!("fn f_{i}() {{ helper(); other_{i}(); }}\n"));
+        }
+        let parsed = parse("a.rs", src.as_bytes()).unwrap();
+        let sets: &[&[&[u8]]] = &[
+            &[],
+            &[b"missing_symbol"],
+            &[b"helper"],
+            &[b"\"helper\""],
+            &[b"helper", b"other_15", b"missing"],
+            &[b""],
+            &[b"("], // triggers overflow or many hits
+        ];
+        for wanted in sets {
+            let mut expected = vec![];
+            parsed.leaves(parsed.tree.root_node(), |leaf, above| {
+                let text = &parsed.text[leaf.byte_range()];
+                if wanted.contains(&text) {
+                    expected.push((leaf.id(), above.map(|n| n.id()), text.to_vec()));
+                }
+            });
+            let mut got = vec![];
+            parsed.leaves_matching(wanted, |leaf, above, key| {
+                got.push((leaf.id(), above.map(|n| n.id()), key.to_vec()));
+                ControlFlow::Continue(())
+            });
+            assert_eq!(got, expected, "wanted={wanted:?}");
         }
     }
 }
